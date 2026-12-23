@@ -1,0 +1,257 @@
+/// Aggregates that put values together: `list`, `string_agg`, `min(x, n)`, `arg_max(x, y)` and what else depends
+/// on an order of its own. All are a window's list or text over whole groups, of which grouping then takes any row's.
+namespace engine
+
+/// Such a call, bound.
+@derive(Eq)
+priv struct GatherCall {
+    priv id: u64,
+    /// `List`, `Join`, or `LastValue` for the last row there is.
+    priv kind: exec.WindowKind,
+    priv value: exec.Ex,
+    /// The type of the column it makes.
+    priv typ: exec.Type,
+    /// Expressions, whether they go down, and whether nulls come first.
+    priv order: Vec<(exec.Ex, bool, bool)>,
+    /// None or one: which rows count.
+    priv keep: Vec<exec.Ex>,
+    priv distinct: bool = false,
+    priv most: i64 = std.i64.MAX,
+    priv between: str = "",
+}
+
+/// Stands for what a call takes, in what it is ordered by.
+priv const GIVEN: u64 = 0xffff_ffff
+
+/// Whether call `c` is bound by [[gather_call]]. It is over rows in an order, where `ordered`.
+priv fn gathers(c: sql.Call, ordered: bool) -> bool {
+    match c.name {
+        "list" | "array_agg" | "string_agg" | "group_concat" | "listagg" | "arg_min" | "arg_max" | "argmin" | "argmax" | "min_by" | "max_by" => true,
+        "min" | "max" => c.args.len() > 1,
+        "first" | "arbitrary" | "any_value" => c.order.len() > 0 || ordered && c.over.len() == 0,
+        "last" => c.order.len() > 0 || c.over.len() == 0,
+        _ => false,
+    }
+}
+
+/// Binds `c`, and says whether its value is the only one of the list it makes.
+priv fn gather_call(mut b: Binder, c: sql.Call) -> (GatherCall, bool) fails { exec.Error } {
+    let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    let (least, most): (u64, u64) = match c.name {
+        "list" | "array_agg" | "first" | "arbitrary" | "any_value" | "last" => (1, 1),
+        "string_agg" | "group_concat" | "listagg" => (1, 2),
+        "min" | "max" => (2, 2),
+        _ => (2, 3),
+    }
+    if args.len() < least || args.len() > most { fail at_error(c.at, "${c.name} doesn't take ${args.len()} arguments") }
+    let g = GatherCall { id: 0, kind: .List, value: args[0].clone(), typ: .Null, order: [], keep: [], distinct: c.distinct }
+    let keep: exec.Ex = exec.Ex.truth(true)
+    for e in bind_all(mut b, c.filter)? { keep = both(move keep, truth(e)?) }
+    let own: Vec<(exec.Ex, bool, bool)> = []
+    for o in c.order {
+        let x: exec.Ex = bind_expr(mut b, o.expr)?
+        own.push((order_of(x), o.descending, o.nulls_first ?? false))
+    }
+    let one: bool = false
+    match c.name {
+        "list" | "array_agg" => {}
+        "string_agg" | "group_concat" | "listagg" => {
+            g.kind = .Join
+            g.between = ","
+            g.value = cast(args[0].clone(), .Text)?
+            if args.len() == 2 {
+                if !args[1].is_const() || !(args[1].typ is .Text | .Null) { fail at_error(c.at, "${c.name} takes a constant text to put between") }
+                g.between = args[1].s.clone()
+                // With nothing known between, nothing is known.
+                if args[1].op == .Null { keep = exec.Ex.truth(false) }
+            }
+        }
+        "first" | "arbitrary" => { one = true }
+        "any_value" => {
+            one = true
+            keep = both(move keep, negate(is_null(args[0])))
+        }
+        "last" => {
+            one = own.len() > 0
+            own = [(e.clone(), !down, !first) for (e, down, first) in own]
+            if !one { g.kind = .LastValue }
+        }
+        _ => {
+            // The least or greatest rows by the last value that isn't how many.
+            let plain: bool = c.name == "min" || c.name == "max"
+            let by: exec.Ex = args[if plain { 0u64 } else { 1u64 }].clone()
+            let down: bool = c.name.contains("max")
+            for i in 0..(if plain { 1u64 } else { 2u64 }) { keep = both(move keep, negate(is_null(args[i]))) }
+            let all: Vec<(exec.Ex, bool, bool)> = [(order_of(by), down, false)]
+            all.append_cloned(own)
+            own = move all
+            one = args.len() == 2 && !plain
+            if !one {
+                let n: exec.Ex = args[args.len() - 1].clone()
+                if n.op != .Const || n.typ != .Int || n.v < 1 { fail at_error(c.at, "${c.name} takes a constant count above 0") }
+                g.most = n.v
+            }
+        }
+    }
+    if one { g.most = 1 }
+    if g.distinct {
+        for (e, _, _) in own {
+            // Equal values then stand together, as they have the same keys.
+            if regroup(e, [args[0].clone(), order_of(args[0])], [GIVEN, GIVEN]).column_list().any(|x: u64| -> bool { x != GIVEN }) { fail at_error(c.at, "with DISTINCT, ORDER BY can only use what ${c.name} takes") }
+        }
+        own.push((order_of(g.value), false, false))
+    }
+    if g.value.typ == .Null { g.value = exec.Ex.null(if g.kind == .Join { .Text } else { .Int }) }
+    g.typ = if g.kind == .List { whole_type(mut b, list_parts(parts_for(b, args[0].typ)?)) } else { g.value.typ }
+    if !keep.is_true() { g.keep = [move keep] }
+    g.order = move own
+    (move g, one)
+}
+
+/// The value of column `id` that `g` makes.
+priv fn gathered_value(mut b: Binder, g: GatherCall, id: u64, one: bool, at: u64) -> exec.Ex fails { exec.Error } {
+    let x: exec.Ex = exec.Ex.col(id, g.typ)
+    if one { item_of(mut b, x, exec.Ex.int(1), at)? } else { x }
+}
+
+/// Binds `c` as an aggregate of a group.
+priv fn bind_gather(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
+    b.calls[top].refuse = "an aggregate"
+    let (g, one) = gather_call(mut b, c)?
+    b.calls[top].refuse = ""
+    for old in b.calls[top].gathers {
+        g.id = old.id
+        if old == g { return gathered_value(mut b, g, old.id, one, c.at)? }
+    }
+    g.id = new_column(mut b, c.name, g.typ)
+    let id: u64 = g.id
+    b.calls[top].gathers.push(g.clone())
+    gathered_value(mut b, g, id, one, c.at)?
+}
+
+/// `p`, the input of aggregate `agg`, with a column for each of `all`, and `agg` with those. A grouping set needs
+/// columns of its own, which the items that come with it choose from after grouping.
+priv fn gather_groups(mut b: Binder, p: Plan, mut agg: AggInfo, all: Vec<GatherCall>, place: Option<u64>) -> (Plan, Vec<(u64, exec.Ex)>) fails { exec.Error } {
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
+    let keys: Vec<u64> = []
+    for i in 0..agg.keys.len() {
+        keys.push(put_item(mut b, mut items, agg.keys[i].1))
+        agg.keys[i].1 = col(b, keys[i])
+    }
+    let sets: Vec<Vec<u64>> = if agg.sets.len() > 0 { agg.sets.clone() } else { [[i for i in 0..keys.len()]] }
+    // Which set a row after grouping is of.
+    let picks: Vec<exec.Ex> = []
+    if agg.sets.len() > 0 {
+        let bits: Vec<exec.Ex> = []
+        for i in 0..keys.len() {
+            let id: u64 = new_column(mut b, "", .Int)
+            agg.grouping.push((id, i))
+            bits.push(col(b, id))
+        }
+        for s in sets { picks.push(exec.Ex.all([compare(.Eq, bits[i].clone(), exec.Ex.int(if s.contains(i) { 0 } else { 1 }))? for i in 0..keys.len()])) }
+    }
+    let calls: Vec<exec.WindowCall> = []
+    let after: Vec<(u64, exec.Ex)> = []
+    for g in all {
+        let value: u64 = put_item(mut b, mut items, g.value)
+        let keep: Vec<u64> = [put_item(mut b, mut items, e) for e in g.keep]
+        let order: Vec<exec.SortKey> = []
+        if g.kind == .LastValue && keep.len() > 0 {
+            // The rows that count come last.
+            order.push(exec.SortKey { id: keep[0], descending: false, nulls_first: true })
+            value = put_item(mut b, mut items, choose([g.keep[0].clone(), g.value.clone(), exec.Ex.null(g.typ)])?)
+        }
+        for (e, down, first) in g.order { order.push(exec.SortKey { id: put_item(mut b, mut items, e), descending: down, nulls_first: first }) }
+        if g.order.len() == 0 { if place is .Some(id) { order.push(exec.SortKey { id: id, descending: false, nulls_first: false }) } }
+        let args: Vec<exec.Ex> = []
+        for i in 0..sets.len() {
+            let made: u64 = new_column(mut b, "", g.typ)
+            calls.push(exec.WindowCall {
+                id: made, kind: g.kind, args: [value], n: g.most, partition: [keys[k] for k in sets[i]], order: order.clone(), from: .Start, to: .End,
+                typ: g.typ, between: g.between.clone(), distinct: g.distinct, keep: if g.kind == .LastValue { [] } else { keep.clone() },
+            })
+            let id: u64 = if agg.sets.len() > 0 { new_column(mut b, "", g.typ) } else { g.id }
+            agg.aggs.push(exec.Agg { id: id, kind: .Any, arg: [col(b, made)] })
+            if i + 1 < sets.len() { args.push(picks[i].clone()) }
+            args.push(col(b, id))
+        }
+        if agg.sets.len() > 0 { after.push((g.id, if args.len() == 1 { args[0].clone() } else { exec.Ex { op: .Case, typ: g.typ, args: move args } })) }
+    }
+    (Plan.Window { input: Plan.Project { input: p.clone(), items: move items }, calls: move calls }, move after)
+}
+
+/// The column that `e` is among `items`, added if new.
+priv fn put_item(mut b: Binder, mut items: Vec<(u64, exec.Ex)>, e: exec.Ex) -> u64 {
+    for (id, x) in items { if x == e { return id } }
+    let id: u64 = new_column(mut b, "", e.typ)
+    items.push((id, e.clone()))
+    id
+}
+
+/// `p` over `named`'s columns as well, computed from its own.
+priv fn with_items(b: Binder, p: Plan, named: Vec<(u64, exec.Ex)>) -> Plan {
+    if named.len() == 0 { return p.clone() }
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
+    items.append_cloned(named)
+    Plan.Project { input: p.clone(), items: move items }
+}
+
+/// Binds `c` over a window.
+priv fn gather_window(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    let (g, one) = gather_call(mut b, c)?
+    let call: exec.WindowCall = window_over(mut b, c.over[0])?
+    if g.order.len() > 0 {
+        // The frame's rows in an order that isn't the window's: by their number in it.
+        let order: Vec<exec.SortKey> = [exec.SortKey { id: window_input(mut b, e), descending: down, nulls_first: first } for (e, down, first) in g.order]
+        let rank: u64 = new_column(mut b, "", .Int)
+        b.calls[top].ranks.push(exec.WindowCall { id: rank, kind: .RowNumber, args: [], partition: call.partition.clone(), order: move order, from: .Start, to: .End })
+        call.rank = [rank]
+    }
+    call.kind = g.kind
+    call.args = [window_input(mut b, g.value)]
+    call.n = g.most
+    call.typ = g.typ
+    call.between = g.between.clone()
+    call.distinct = g.distinct
+    call.keep = [window_input(mut b, e) for e in g.keep]
+    let id: u64 = new_column(mut b, c.name, g.typ)
+    call.id = id
+    b.calls[top].windows.push(move call)
+    gathered_value(mut b, g, id, one, c.at)?
+}
+
+/// `p`, an ordered query, with the place of each row in that order as one more column, `place`. `.None` where it
+/// has no order.
+priv fn numbered(b: Binder, p: Plan, place: u64) -> Option<Plan> {
+    let (sorted, items): (Plan, Vec<(u64, exec.Ex)>) = match p {
+        .Project { input, items } => (input.clone(), items.clone()),
+        _ => (p.clone(), [(id, col(b, id)) for id in p.outputs()]),
+    }
+    let .Sort { input, keys, limit, offset } = sorted else { return .None }
+    if keys.len() == 0 { return .None }
+    let call = exec.WindowCall { id: place, kind: .RowNumber, args: [], partition: [], order: keys.clone(), from: .Start, to: .End }
+    let below: Plan = if limit is .None && offset == 0 { input.clone() } else { sorted.clone() }
+    items.push((place, col(b, place)))
+    .Some(Plan.Project { input: Plan.Window { input: move below, calls: [move call] }, items: move items })
+}
+
+/// `p` without what [[numbered]] added to it.
+priv fn unnumbered(p: Plan, place: u64) -> Plan {
+    match p {
+        .Project { input: .Window { input, calls }, items } if calls.len() == 1 && calls[0].id == place => Plan.Project { input: input.clone(), items: [(id, e.clone()) for (id, e) in items if id != place] },
+        .Shared { query, ids, from } if ids.contains(place) => Plan.Shared { query: query, ids: ids[0..ids.len() - 1].to_vec(), from: from[0..from.len() - 1].to_vec() },
+        _ => p.over([unnumbered(i, place) for i in p.inputs()]),
+    }
+}
+
+/// Has the `WITH` query that `p` reads number its rows, where `place` is that number.
+priv fn number_shared(mut b: Binder, p: Plan, place: u64) {
+    if p is .Shared { query, ids, .. } && ids.contains(place) {
+        for (sorted, id) in b.shared[query].ordered.clone() { if numbered(b, sorted, id) is .Some(whole) { b.shared[query].plan = whole.clone() } }
+        return
+    }
+    for i in p.inputs() { number_shared(mut b, i, place) }
+}
