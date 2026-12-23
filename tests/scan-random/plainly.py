@@ -95,6 +95,11 @@ for i in range(N):
         if got != want:
             bad += 1
             print('DIFFERS', *more, q, '\n  ', got, want)
+# Structs are compared field by field in the order of the first, whatever order the other's are in.
+for w in "{'a': x, 'b': p} < {'b': 3, 'a': 40}", "{'a': d, 'b': x} <= {'b': 40, 'a': 3}", "{'b': 40, 'a': 3} = {'a': d, 'b': x}":
+    q = f'select count(*) from solid where {w}'
+    got, _ = ice(q)
+    if got != [str(C.execute(q).fetchone()[0])]: bad += 1; print('DIFFERS', q, got)
 for w, most in {'greatest(x, 5) < -210': 0, 'greatest(x, -500) < -210': 1, 'abs(x) < 50': 2, 'case when d = 3 then true else false end': 1, 'if(d = 3, true, false)': 1, "d::varchar = '3'": 1, 'coalesce(d = 3, false)': 1,
                 "strftime(ts, '%Y-%m-%d') = '2026-01-05'": 1, "ts::date in ('2026-01-05', '2026-01-20')": 2, "(ts, x) > (timestamp '2026-01-29', 5)": 1, 'round(x / 100.0) = 3': 2}.items():
     got, said = ice(f'select sum(p) from solid where {w}', '--stats')
