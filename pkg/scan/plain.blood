@@ -1,0 +1,414 @@
+/// Parquet files that belong to no table, read as if they were one. A table is made of what their footers
+/// say, with a field for each column and an entry for each file, so that everything that plans and runs the
+/// scan of an Iceberg table does the same for them.
+///
+/// Such files can be replaced at any time. Each is therefore read at the version that was found first:
+/// see [[objstore.pinned]].
+namespace scan
+
+/// A file, and what finding it told.
+pub struct PlainFile {
+    /// How a query sees it named.
+    pub name: str,
+    /// [[objstore.pinned]].
+    pub url: str,
+    pub size: u64,
+    /// Its last bytes, if they came along.
+    pub end: Vec<u8>,
+}
+
+/// Read of a file whose length isn't known, together with that length.
+priv const FIRST_END: u64 = 65_536
+
+/// At most this much of a file's end is read before its footer's length is known.
+priv const LONGEST_END: u64 = 262_144
+
+/// The files that `names` stand for, in order: paths, URLs, and patterns as in [[objstore.Pool.glob]]. As in
+/// DuckDB, a name that isn't a file is taken for a directory, whose `.parquet` files are meant, and one file
+/// may come several times. A name without files is an error unless `may_lack` any.
+pub fn find_files(names: Vec<str>, may_lack: bool, pool: objstore.Pool) -> Vec<PlainFile> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let singles: Vec<str> = [n.clone() for n in names if !objstore.has_pattern(n)]
+    let ends: Vec<Result<objstore.End, objstore.StoreError>> = []
+    if singles.len() > 0 { ends = pool.ends(singles, FIRST_END) catch { e => fail .Store { error: e.clone() } } }
+    let out: Vec<PlainFile> = []
+    let next: u64 = 0
+    for n in names {
+        let before: u64 = out.len()
+        if objstore.has_pattern(n) {
+            add_matches(n, pool, mut out)?
+            // A file may have such a name itself.
+            if out.len() == before && objstore.is_local(n) {
+                let own: Vec<Result<objstore.End, objstore.StoreError>> = pool.ends([n.clone()], FIRST_END) catch { e => fail .Store { error: e.clone() } }
+                if own[0] is .Ok(e) { out.push(plain_file(n, e.size, e.tag, e.bytes)) }
+            }
+        } else {
+            match ends[next] {
+                .Ok(e) => out.push(plain_file(n, e.size, e.tag, e.bytes)),
+                .Err(e) => {
+                    if !not_there(e) || n.starts_with("http") { fail .Store { error: e.clone() } }
+                    add_matches("${if n.ends_with("/") { n[0..n.len() - 1].clone() } else { n.clone() }}/**/*.parquet", pool, mut out)?
+                }
+            }
+            next += 1
+        }
+        if out.len() == before && !may_lack { fail .Store { error: .Pattern { what: "no files match $n" } } }
+    }
+    number_places(mut out)
+    out
+}
+
+priv fn not_there(e: objstore.StoreError) -> bool { e is .Local { .. } | .Http { status: 404, .. } }
+
+priv fn add_matches(pattern: str, pool: objstore.Pool, mut out: Vec<PlainFile>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let found: Vec<objstore.Found> = pool.glob(pattern) catch { e => fail .Store { error: e.clone() } }
+    for f in found { out.push(plain_file(f.url, f.size, f.tag, [])) }
+}
+
+priv fn plain_file(name: str, size: u64, tag: str, end: Vec<u8>) -> PlainFile {
+    PlainFile { name: if objstore.is_local(name) { objstore.local_path(name).clone() } else { name.clone() }, url: tag.clone(), size: size, end: end.clone() }
+}
+
+/// Gives each file the URL to read it by, in place of its tag, so that no two are alike.
+priv fn number_places(mut files: Vec<PlainFile>) {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let name: str = files[i].name.clone()
+        let n: u64 = seen.lookup(name) ?? 0
+        seen.insert(name.clone(), n + 1)
+        let tag: str = files[i].url.clone()
+        // Without a tag nothing tells whether what is in memory is still the file.
+        let turn: u64 = if tag.len() == 0 && !objstore.is_local(name) { n + 1 } else { n }
+        files[i].url = objstore.pinned(name, tag, turn)
+    }
+}
+
+/// `f` as a file of a table, with the values that its rows have in the columns that aren't in it.
+pub fn PlainFile.entry(f: PlainFile, values: Vec<iceberg.Datum>) -> iceberg.Entry {
+    iceberg.Entry {
+        content: .Data, url: f.url.clone(), format: "parquet", spec_id: 0, partition: values.clone(), rows: 0, size: f.size, seq: 0, bounds: [], equality_ids: [],
+        referenced: .None, blob_at: 0, blob_len: 0,
+    }
+}
+
+// ---- Footers ----
+
+/// The footers of `files`, read on every worker. Those in a store stay in memory for the scan.
+pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool) -> Vec<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let out: Vec<parquet.FileMetaData> = []
+    let n: u64 = std.num.min(pool.workers(), files.len())
+    if n == 0 { return out }
+    let parts: Vec<Result<Vec<parquet.FileMetaData>, ScanError>> = std.tasks.run_workers<Result<Vec<parquet.FileMetaData>, ScanError>>(n, |k: u64| -> Result<Vec<parquet.FileMetaData>, ScanError> {
+        try footers_share(files, k, n, pool)
+    })
+    let each: Vec<Vec<parquet.FileMetaData>> = []
+    for r in move parts { match move r { .Ok(ms) => each.push(move ms), .Err(e) => fail e } }
+    for i in 0..files.len() { out.push(each[i % n][i / n].clone()) }
+    out
+}
+
+/// The footer of every `n`th of `files` from the `k`th on.
+priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool) -> Vec<parquet.FileMetaData>
+    needs { std.sys.Fs, objstore.Host } fails { ScanError } requires n > 0
+{
+    let mine: Vec<u64> = [i for i in 0..files.len() if i % n == k]
+    let ends: Vec<Vec<u8>> = [[] for _ in mine]
+    // Files whose end is still to be fetched, by their place in `mine`, and how much of it.
+    let want: Vec<(u64, u64)> = []
+    for j in 0..mine.len() {
+        let f: view PlainFile = files[mine[j]]
+        if f.size < 12 { fail parquet_error(f.url, .Truncated) }
+        if objstore.is_local(f.url) { continue }
+        if f.end.len() > 0 { ends[j] = f.end.clone() } else if pool.cache.get(f.url) is .Some(b) { ends[j] = b.clone() } else {
+            want.push((j, std.num.min(f.size, objstore.first_read(f.size, LONGEST_END, FIRST_END, files.len()))))
+        }
+    }
+    let read: Vec<Option<parquet.FileMetaData>> = [.None for _ in mine]
+    // The second round is for footers longer than the guess.
+    for _ in 0..2 {
+        fetch_ends(files, mine, want, k, pool, mut ends)?
+        want.clear()
+        for j in 0..mine.len() {
+            if read[j] is .Some(_) { continue }
+            let f: view PlainFile = files[mine[j]]
+            if objstore.is_local(f.url) { read[j] = .Some(local_footer(f.url)?); continue }
+            let r: Result<parquet.FileMetaData, u64> = parquet.read_metadata_tail(ends[j], f.size) catch { e => fail parquet_error(f.url, e) }
+            match move r {
+                .Ok(m) => {
+                    if !objstore.may_change(f.url) { keep_footer(pool.cache, f.url, f.size, m, ends[j]) }
+                    read[j] = .Some(move m)
+                }
+                .Err(len) => want.push((j, len)),
+            }
+        }
+    }
+    let out: Vec<parquet.FileMetaData> = []
+    for j in 0..mine.len() {
+        let .Some(m) = read[j] else { fail parquet_error(files[mine[j]].url, .Truncated) }
+        out.push(m.clone())
+    }
+    out
+}
+
+priv fn fetch_ends(files: Vec<PlainFile>, mine: Vec<u64>, want: Vec<(u64, u64)>, k: u64, pool: objstore.Pool, mut ends: Vec<Vec<u8>>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    if want.len() == 0 { return }
+    let urls: Vec<str> = [files[mine[j]].url.clone() for (j, _) in want]
+    let ranges: Vec<objstore.Range> = [objstore.Range { off: files[mine[j]].size - len, len: len } for (j, len) in want]
+    let got: Vec<Vec<u8>> = pool.read_ends_on(k, urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    for i in 0..want.len() { ends[want[i].0] = got[i].clone() }
+}
+
+priv fn local_footer(url: str) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
+    let m: std.ReadMap = open_map(objstore.local_path(url).clone())?
+    defer close_map(move m)
+    parquet.read_metadata_slice(m.view_of()) catch { e => fail parquet_error(url, e) }
+}
+
+// ---- Schemas ----
+
+/// The type of the values in element `e`. DuckDB reads bytes that nothing is said about as BLOB, unless told
+/// that `text` is meant.
+pub fn plain_type(e: parquet.SchemaElement, text: bool) -> iceberg.Type {
+    let .Some(p) = e.phys_type else { return .Other }
+    match e.logical {
+        .Text | .Json => .Text,
+        .Uuid => .Uuid,
+        .Decimal => if p == .ByteArray || (e.precision ?? 0) < 1 || (e.precision ?? 0) > 38 { .Other } else { .Decimal { precision: (e.precision ?? 0).to_u32(), scale: (e.scale ?? 0).to_u32() } },
+        .Date => .Date,
+        .Time => .Time,
+        .Timestamp { utc } => if e.unit == .Nanos { if utc { .TimestampTzNs } else { .TimestampNs } } else if utc { .TimestampTz } else { .Timestamp },
+        .Geometry => .Geometry,
+        .Geography => .Geography,
+        .Interval | .Half | .Variant | .List | .Map => .Other,
+        .Null => .Unknown,
+        .Integer | .None | .Bson => match p {
+            .Boolean => .Bool,
+            .Int32 => if e.is_unsigned { .Long } else { .Int },
+            // The upper half of these needs more than 64 bits with a sign.
+            .Int64 => if e.is_unsigned { .Decimal { precision: 20, scale: 0 } } else { .Long },
+            .Int96 => .Timestamp,
+            .Float => .Float,
+            .Double => .Double,
+            .ByteArray => if text { .Text } else { .Binary },
+            .FixedLenByteArray => .Binary,
+        },
+    }
+}
+
+/// Whether the scan of a column of type `want` gets the right values from a file that has it as `has`.
+pub fn reads_as(has: iceberg.Type, want: iceberg.Type) -> bool {
+    match (has, want) {
+        (.Unknown, _) => true,
+        (.Int, .Long) | (.Long, .Int) | (.Float, .Double) | (.Double, .Float) => true,
+        (.Timestamp, .TimestampNs) | (.TimestampNs, .Timestamp) | (.TimestampTz, .TimestampTzNs) | (.TimestampTzNs, .TimestampTz) | (.Date, .Timestamp) | (.Date, .TimestampNs) => true,
+        (.Int, .Decimal { scale: 0, .. }) | (.Long, .Decimal { scale: 0, .. }) => true,
+        (.Decimal { precision: a, scale: x }, .Decimal { precision: b, scale: y }) => a <= b && x == y,
+        _ => has == want,
+    }
+}
+
+/// What SQL calls `t`, near enough for a message.
+priv fn type_name(t: iceberg.Type) -> str {
+    match t {
+        .Int => "INTEGER",
+        .Long => "BIGINT",
+        .Bool => "BOOLEAN",
+        .Date => "DATE",
+        .Time => "TIME",
+        .Timestamp => "TIMESTAMP",
+        .TimestampTz => "TIMESTAMPTZ",
+        .TimestampNs => "TIMESTAMP_NS",
+        .TimestampTzNs => "TIMESTAMPTZ_NS",
+        .Decimal { precision, scale } => "DECIMAL($precision,$scale)",
+        .Float => "FLOAT",
+        .Double => "DOUBLE",
+        .Text => "VARCHAR",
+        .Uuid => "UUID",
+        .Binary => "BLOB",
+        _ => "$t",
+    }
+}
+
+/// The columns of a file, each followed by the fields inside it if it is a struct. Their ids count down from
+/// `first`. As in DuckDB, a name that an earlier column has in any case gets `_1` at its end.
+pub fn plain_fields(meta: parquet.FileMetaData, first: i32, text: bool) -> (Vec<iceberg.Field>, Vec<(i32, Vec<str>)>) {
+    let w = Schema { schema: meta.schema.clone(), es: elements_of(meta.schema), first: first, text: text, fields: [], aliases: [] }
+    let taken: Map<str, bool> = Map.new()
+    for i in children_of(w.es, 0) {
+        let own: str = w.schema[i].name.clone()
+        let name: str = own.clone()
+        let n: u64 = 0
+        while taken.lookup(std.text.lower(name)) is .Some(_) {
+            n += 1
+            name = "${own}_$n"
+        }
+        taken.insert(std.text.lower(name), true)
+        w.add(i, name, true, 0)
+        if n > 0 { w.aliases.push((w.id(i), [own.clone()])) }
+    }
+    (w.fields, w.aliases)
+}
+
+/// The footer being turned into fields.
+priv struct Schema {
+    priv schema: Vec<parquet.SchemaElement>,
+    priv es: Vec<Element>,
+    priv first: i32,
+    priv text: bool,
+    priv fields: Vec<iceberg.Field>,
+    priv aliases: Vec<(i32, Vec<str>)>,
+}
+
+priv fn Schema.id(w: Schema, i: u64) -> i32 { w.first - i.to_i32() }
+
+/// Structs may be this deep in one another.
+priv const DEEPEST: u64 = 32
+
+/// Adds element `i` as a field called `name`. `must` says whether what it is in always has a value.
+priv fn Schema.add(mut w: Schema, i: u64, name: str, must: bool, depth: u64) {
+    let how: parquet.RepetitionType = w.schema[i].repetition ?? .Optional
+    let group: bool = w.es[i].size > 1
+    let t: iceberg.Type = if how == .Repeated { .Other } else { plain_type(w.schema[i], w.text) }
+    let parts: Vec<iceberg.Part> = []
+    let ok: bool = (group || t.is_rich()) && how != .Repeated && w.part(i, "", depth, mut parts)
+    if !ok { parts.clear() }
+    let form: str = if parts.len() == 0 { "" } else { match parts[0].form { .List => "list", .Map => "map", .Struct => "struct", .Value => "" } }
+    let always: bool = must && how == .Required
+    w.fields.push(iceberg.Field {
+        id: w.id(i), name: name.clone(), typ: if parts.len() > 0 && parts[0].form == .Value { parts[0].typ } else { t }, required: always, initial: .Null, inside: depth > 0,
+        label: if form.len() > 0 { form.clone() } else if t == .Other { w.stored_as(i) } else { type_name(t) }, nested: move parts,
+    })
+    if form == "struct" && depth < DEEPEST { for k in children_of(w.es, i) { w.add(k, "$name.${w.schema[k].name}", always, depth + 1) } }
+}
+
+/// How the file calls a type that can't be read.
+priv fn Schema.stored_as(w: Schema, i: u64) -> str {
+    let p: str = if w.schema[i].phys_type is .Some(t) { t.label() } else { "group" }
+    if w.schema[i].logical == .None { p } else { "${w.schema[i].logical} in $p" }
+}
+
+/// Adds the parts of element `i`, itself first. Returns whether the scan can deliver all of it.
+priv fn Schema.part(w: Schema, i: u64, name: str, depth: u64, mut out: Vec<iceberg.Part>) -> bool {
+    let id: i32 = w.id(i)
+    let at: u64 = out.len()
+    let e: view parquet.SchemaElement = w.schema[i]
+    if w.es[i].size == 1 {
+        let t: iceberg.Type = plain_type(e, w.text)
+        out.push(iceberg.Part { form: .Value, id: id, name: name.clone(), typ: t, detail: if t is .Geometry | .Geography { "OGC:CRS84" } else { "" } })
+        return t != .Other
+    }
+    if depth >= DEEPEST { return false }
+    if e.logical == .Variant {
+        out.push(iceberg.Part { form: .Value, id: id, name: name.clone(), typ: .Variant })
+        // Inside other types none is put together yet.
+        return at == 0
+    }
+    let ok: bool = true
+    if e.logical == .List {
+        let .Some((_, x)) = list_within(w.schema, w.es, i) else { return false }
+        out.push(iceberg.Part { form: .List, id: id, name: name.clone() })
+        ok = w.part(x, "element", depth + 1, mut out)
+    } else if e.logical == .Map {
+        let kids: Vec<u64> = children_of(w.es, i)
+        if kids.len() != 1 { return false }
+        let pair: Vec<u64> = children_of(w.es, kids[0])
+        if pair.len() != 2 { return false }
+        out.push(iceberg.Part { form: .Map, id: id, name: name.clone() })
+        let k: bool = w.part(pair[0], "key", depth + 1, mut out)
+        ok = w.part(pair[1], "value", depth + 1, mut out) && k
+    } else {
+        out.push(iceberg.Part { form: .Struct, id: id, name: name.clone() })
+        for k in children_of(w.es, i) {
+            if w.schema[k].repetition == .Some(.Repeated) { return false }
+            if !w.part(k, w.schema[k].name, depth + 1, mut out) { ok = false }
+        }
+    }
+    out[at].size = out.len() - at
+    ok
+}
+
+/// A table of such fields. The values of `constants`, in this order, are what its entries have as partitions.
+pub fn plain_table(name: str, fields: Vec<iceberg.Field>, aliases: Vec<(i32, Vec<str>)>, constants: Vec<i32>, strict: bool) -> iceberg.Table {
+    let spec = iceberg.PartSpec { id: 0, fields: [iceberg.PartField { source_id: id, field_id: id, transform: .Identity } for id in constants] }
+    iceberg.Table {
+        location: name.clone(), version: 2, fields: fields.clone(), past: [], specs: [move spec], snapshot: .Some(iceberg.Snapshot { id: 0, seq: 0, list: "", manifests: [] }), aliases: aliases.clone(), strict: strict,
+    }
+}
+
+// ---- Statistics ----
+
+/// Notes in `e` what the footer of its file says about rows, nulls and bounds, as a manifest would.
+pub fn measure(t: iceberg.Table, meta: parquet.FileMetaData, mut e: iceberg.Entry) {
+    e.rows = std.num.max(meta.num_rows, 0).to_u64()
+    let of: Vec<iceberg.Field> = [f.clone() for f in t.fields if f.id <= iceberg.PLAIN_ID && f.nested.len() == 0 && f.typ != .Other]
+    let columns: Vec<Column> = [Column { field_id: f.id, name: f.name.clone(), kind: kind_of(f.typ), aliases: t.aliases_of(f.id), unit: unit_of(f.typ) } for f in of]
+    let cols: Vec<Option<u64>> = resolve_columns(meta, DataFile { url: "", size: 0 }, ScanSpec { columns: columns.clone(), ranges: [] })
+    for c in 0..of.len() {
+        if cols[c] is .Some(k) { e.bounds.push(bounds_in(meta, k, columns[c], of[c], e.rows)) } else if !t.strict { e.bounds.push(iceberg.Bounds { field_id: of[c].id, lo: .None, hi: .None, values: e.rows.to_i64(), nulls: e.rows.to_i64() }) }
+    }
+}
+
+/// [[measure]] for `files[i]` of each `i` in `which`, whose footers are read for it.
+pub fn measure_all(t: iceberg.Table, mut files: Vec<iceberg.Entry>, which: Vec<u64>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let metas: Vec<parquet.FileMetaData> = read_footers([PlainFile { name: "", url: files[i].url.clone(), size: files[i].size, end: [] } for i in which], pool)?
+    for j in 0..which.len() { measure(t, metas[j], mut files[which[j]]) }
+}
+
+/// What the row groups of a file say together about leaf `k`, which is column `c`.
+priv fn bounds_in(meta: parquet.FileMetaData, k: u64, c: Column, f: iceberg.Field, rows: u64) -> iceberg.Bounds {
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    let out = iceberg.Bounds { field_id: f.id, lo: .None, hi: .None, values: rows.to_i64(), nulls: if leaf.levels == 0 { 0 } else { -1 } }
+    let nulls: i64 = 0
+    let counted: bool = leaf.levels == 0 || meta.counts_nulls
+    let scale: i64 = if leaf.unit == .Millis && c.unit == .Micros { 1000 } else { 1 }
+    let bounded: bool = scale > 1 || bounds_usable(leaf, c)
+    // The least and the greatest so far: of numbers as filters compare them, or of strings.
+    let ends: Option<(i64, i64)> = .None
+    let texts: Option<(Vec<u8>, Vec<u8>)> = .None
+    for g in meta.row_groups {
+        let .Some(cm) = g.columns[k].meta_data else { return out }
+        let .Some(st) = cm.statistics else { return out }
+        if leaf.levels > 0 { if st.null_count is .Some(n) { nulls += n } else { counted = false } }
+        // Nulls have no bounds.
+        if st.null_count == .Some(g.num_rows) && meta.counts_nulls { continue }
+        if !bounded || !st.has_min_value || !st.has_max_value { bounded = false; continue }
+        if c.kind == .Str {
+            if !(leaf.phys_type is .ByteArray) || std.slice.cmp(st.min_value, st.max_value) == .Greater { bounded = false; continue }
+            let (lo, hi): (Vec<u8>, Vec<u8>) = (st.min_value.clone(), st.max_value.clone())
+            if texts is .Some((a, z)) {
+                if std.slice.cmp(a, lo) == .Less { lo = a.clone() }
+                if std.slice.cmp(z, hi) == .Greater { hi = z.clone() }
+            }
+            texts = .Some((move lo, move hi))
+            continue
+        }
+        let .Some((lo, hi)) = ends_of(st.min_value, st.max_value, leaf.phys_type, false) else { bounded = false; continue }
+        if lo > hi { bounded = false; continue }
+        ends = if ends is .Some((a, z)) { .Some((std.num.min(a, lo), std.num.max(z, hi))) } else { .Some((lo, hi)) }
+    }
+    if counted { out.nulls = nulls }
+    if !bounded { return out }
+    if texts is .Some((a, z)) {
+        out.lo = .Some(a.clone())
+        out.hi = .Some(z.clone())
+    }
+    let .Some((a, z)) = ends else { return out }
+    if a < std.i64.MIN / scale || z > std.i64.MAX / scale { return out }
+    out.lo = single_value(f.typ, a * scale)
+    out.hi = single_value(f.typ, z * scale)
+    out
+}
+
+/// `v` as Iceberg stores bounds of type `t`.
+@overflow(wrap)
+priv fn single_value(t: iceberg.Type, v: i64) -> Option<Vec<u8>> {
+    match t {
+        .Bool => .Some([(v & 1).to_u8()]),
+        .Decimal { .. } => .Some(iceberg.number_bytes(v)),
+        // Back from the number that sorts as the double does.
+        .Float | .Double => .Some(little(if v < 0 { (-v) | std.i64.MIN } else { v })),
+        _ => .Some(little(v)),
+    }
+}
+
+@overflow(wrap)
+priv fn little(v: i64) -> Vec<u8> { [((v >> (8 * i)) & 255).to_u8() for i in 0i64..8] }
