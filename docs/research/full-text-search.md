@@ -1,6 +1,6 @@
 # Full-text search on Iceberg: research and design
 
-As of 23 December 2026. The same findings, shorter and with a drawing, are in the [shared document](https://claude.ai/artifact/HA7iTAWm3uRnLzberoeKEe). What is built is tracked in [research.md](../research.md#full-text-search), not here.
+As of 23 December 2026. What is built is tracked in [research.md](../research.md#full-text-search), not here.
 
 **In short.** Build an optional inverted index in Puffin files that the table's `statistics` list names, laid out much like Apache Doris's S3 index and ClickHouse's text index. A missing, stale or damaged index may only cost speed: the files it would cover are scanned with the same tokenizer and the same scoring.
 
