@@ -64,11 +64,11 @@ On 4 million comments of Hacker News (586 MB compressed) an index took 12 second
 with 4 cores, and is 521 MB, of which positions are 280.
 
 There is no stemming and no `drop index` yet. New rows are found without
-`reindex`, only more slowly. After compaction, run `reindex` too.
-Other engines may drop an index from the table's metadata: Spark does when it computes statistics of its own or
-expires the snapshot that the index hangs on. Searches then read the texts again. How each index was made stays in a
-table property (`iceblood.index.text.` and the column's id), and `reindex` makes it again from that, vector indexes
-too. `--stats` shows `searched` and `answered` for a scan that used an index.
+`reindex`, only more slowly. After compaction, run `reindex` too. Iceberg keeps one statistics file
+for each snapshot, so Spark's `compute_table_stats` on the snapshot that has an index drops the index, and so does its
+`expire_snapshots` when that snapshot goes. Searches still give the same answers. How each index was made stays in a table
+property (`iceblood.index.text.` and the column's id), and `reindex` makes it again from that, vector indexes too.
+`--stats` shows `searched` and `answered` for a scan that used an index.
 
 ## Vectors
 
