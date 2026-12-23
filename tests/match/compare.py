@@ -351,6 +351,8 @@ class Case:
         if self.long:
             # Rows for several batches, only for DuckDB to compare.
             (n, cut), k = r.choice([(5000, 100000), (20000, 50), (20000, 700), (100000, 200)]), r.randint(1, 1000)
+            # From every row on, one long partition would have millions of rows in its answer.
+            cut = min(cut, 50) if self.skip == "next" else cut
             table = f"SELECT i // {cut} AS p, i AS o, CASE WHEN i % 13 <> 5 THEN (i * i * 31 + i * {k}) % 11 % 7 END AS x, (i * 5 + i * i * {k}) % 17 % 7 AS y FROM range({n}) s(i)"
         self.sql = (
             f"SELECT * FROM ({table}) t MATCH_RECOGNIZE (PARTITION BY p ORDER BY o MEASURES "
