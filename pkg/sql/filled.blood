@@ -1,0 +1,471 @@
+/// A statement with what the session keeps put in its place: variables, macros, options and the values of a prepared
+/// statement. It happens before anything else looks at the tree, so nothing after it knows of any.
+namespace sql
+
+/// What a session keeps, but for prepared statements.
+pub struct Kept {
+    /// Each with a value that reads as what it was.
+    pub variables: Vec<(str, Expr)> = [],
+    pub macros: Vec<Macro> = [],
+    /// Temporary tables, and the places that they stand for.
+    pub tables: Vec<(str, str)> = [],
+    /// Every option that `current_setting` knows.
+    pub options: Vec<(str, str)> = [],
+    /// Where nulls go if a query doesn't say, which `descending` can turn around. `.None` for last.
+    pub nulls: Option<NullOrder> = .None,
+    /// Whether an order that says neither is descending.
+    pub descending: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum NullOrder {
+    First
+    /// `NULLS FIRST` where the smallest value is first, and last elsewhere, as in SQLite. Then the other way round, as in
+    /// Postgres.
+    AsLeast
+    AsGreatest
+}
+
+/// How deep macros can call each other.
+priv const MAX_CALLS: u64 = 64
+
+pub struct Filling {
+    priv kept: Kept,
+    /// The values of parameters, if they are known by now.
+    priv values: Vec<Expr> = [],
+    /// What the macro's parameters stand for.
+    priv args: Vec<(str, Expr)> = [],
+    /// How many SELECTs of the macro are around what is being filled.
+    priv level: u64 = 0,
+    /// In a macro, where its call is in the text.
+    priv call: Option<u64> = .None,
+    priv serial: u64 = 0,
+    priv depth: u64 = 0,
+    /// The queries that `WITH` has named around what is being filled, in small letters.
+    priv named: Vec<str> = [],
+    /// Whether anything was put in.
+    pub filled: bool = false,
+}
+
+/// What was around a macro's call.
+pub struct Outer {
+    priv args: Vec<(str, Expr)>,
+    priv call: Option<u64>,
+    priv depth: u64,
+    priv level: u64,
+}
+
+pub fn Filling.new(kept: Kept, values: Vec<Expr>) -> Filling { Filling { kept: kept.clone(), values: values.clone() } }
+
+/// The name of a temporary table or view that `path` could be, which can say that it is one.
+pub fn temp_name(path: Vec<str>) -> Option<str> {
+    let said: bool = path.len() > 1 && std.text.lower(path[0]) == "temp"
+    if path.len() == 1 || said && (path.len() == 2 || path.len() == 3 && std.text.lower(path[1]) == "main") { .Some(path[path.len() - 1].clone()) } else { .None }
+}
+
+/// The temporary table `path`, if it is one: its name and its place.
+fn Filling.temp(f: Filling, path: Vec<str>) -> Option<(str, str)> {
+    if f.kept.tables.len() == 0 { return .None }
+    let n: str = temp_name(path) ?? return .None
+    for (name, place) in f.kept.tables { if std.text.eq_ignore_ascii_case(name, n) { return .Some((name.clone(), place.clone())) } }
+    .None
+}
+
+/// `path`, or the place of the temporary table that it is.
+fn Filling.target(f: Filling, path: Vec<str>) -> Vec<str> { if f.temp(path) is .Some((_, place)) { [place] } else { path.clone() } }
+
+fn Filling.alias(f: Filling, path: Vec<str>, alias: str) -> str { if alias.len() == 0 && f.temp(path) is .Some((name, _)) { name } else { alias.clone() } }
+
+/// Where a node is. Nodes are told apart by it, so those of a macro get numbers of their own above the place of its call.
+fn Filling.place(mut f: Filling, at: u64) -> u64 {
+    let .Some(c) = f.call else { return at }
+    f.serial += 1
+    f.serial << 32 | c & 0xffff_ffff
+}
+
+fn Filling.each(mut f: Filling, es: Vec<Expr>) -> Vec<Expr> fails { SyntaxError } { [f.over(e)? for e in es] }
+
+fn Filling.rows(mut f: Filling, rows: Vec<Vec<Expr>>) -> Vec<Vec<Expr>> fails { SyntaxError } { [f.each(r)? for r in rows] }
+
+fn Filling.items(mut f: Filling, xs: Vec<SelectItem>) -> Vec<SelectItem> fails { SyntaxError } { [SelectItem { expr: f.over(x.expr)?, alias: x.alias.clone(), text: x.text.clone() } for x in xs] }
+
+fn Filling.order(mut f: Filling, os: Vec<OrderItem>) -> Vec<OrderItem> fails { SyntaxError } {
+    let out: Vec<OrderItem> = []
+    for o in os {
+        let first: Option<bool> = o.nulls_first
+        if first is .None && f.kept.nulls is .Some(n) { first = .Some(n == .First || (n == .AsLeast) != o.descending) }
+        out.push(OrderItem { expr: f.over(o.expr)?, descending: o.descending, nulls_first: first })
+    }
+    out
+}
+
+fn Filling.named(mut f: Filling, xs: Vec<(str, Expr)>) -> Vec<(str, Expr)> fails { SyntaxError } { [(x.0.clone(), f.over(x.1)?) for x in xs] }
+
+fn Filling.shown(mut f: Filling, xs: Vec<(Expr, str)>) -> Vec<(Expr, str)> fails { SyntaxError } { [(f.over(x.0)?, x.1.clone()) for x in xs] }
+
+fn Filling.window(mut f: Filling, w: Window) -> Window fails { SyntaxError } {
+    let from: Edge = f.edge(w.frame.from)?
+    let to: Edge = f.edge(w.frame.to)?
+    Window {
+        partition: f.each(w.partition)?,
+        order: f.order(w.order)?,
+        frame: Frame { from: move from, to: move to, ..w.frame.clone() },
+        pattern: [f.matching(m)? for m in w.pattern],
+    }
+}
+
+fn Filling.edge(mut f: Filling, e: Edge) -> Edge fails { SyntaxError } {
+    match e {
+        .Preceding { by } => .Preceding { by: f.over(by)? },
+        .Following { by } => .Following { by: f.over(by)? },
+        _ => e.clone(),
+    }
+}
+
+fn Filling.matching(mut f: Filling, m: Match) -> Match fails { SyntaxError } {
+    Match {
+        input: f.table(m.input)?,
+        partition: f.items(m.partition)?,
+        order: f.order(m.order)?,
+        measures: f.shown(m.measures)?,
+        defines: f.named(m.defines)?,
+        at: f.place(m.at),
+        ..m.clone()
+    }
+}
+
+/// What starts the path of a column that isn't one of the innermost SELECTs', before how many of them that is.
+pub const OUTSIDE: str = "\0out"
+
+/// `e` with its columns looked up outside the `n` SELECTs that it is put into, so that none of theirs takes their place.
+/// Queries in it stay as they are.
+fn outside(e: Expr, n: u64) -> Expr {
+    let names: Vec<(Vec<str>, Expr)> = []
+    for p in paths_in(e) {
+        let before: u64 = if p[0].starts_with(OUTSIDE) { std.text.parse_u64(p[0][OUTSIDE.len()..]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 } } else { 0 }
+        let to: Vec<str> = ["$OUTSIDE${before + n}"]
+        to.append_cloned(if before > 0 { p[1..].to_vec() } else { p })
+        names.push((p.clone(), .Column { path: move to, at: 0 }))
+    }
+    Swap { paths: move names }.over(e)
+}
+
+/// `e` with everything put in, also in its queries.
+pub fn Filling.over(mut f: Filling, e: Expr) -> Expr fails { SyntaxError } {
+    match e {
+        .Column { path, at } => {
+            for (name, to) in f.args {
+                if !std.text.eq_ignore_ascii_case(name, path[0]) { continue }
+                let out: Expr = if f.level > 0 { outside(to, f.level) } else { to.clone() }
+                for k in 1..path.len() { out = call_to("struct_extract", [move out, Expr.Text { value: path[k].clone() }], at) }
+                return out
+            }
+            .Column { path: path.clone(), at: f.place(at) }
+        }
+        .Star { table, drop, swap, rename } => .Star { table: table.clone(), drop: drop.clone(), swap: f.shown(swap)?, rename: rename.clone() },
+        .Columns { which, spread } => .Columns { which: f.over(which)?, spread: spread },
+        .Number { .. } | .Text { .. } | .Bool(_) | .Null => e.clone(),
+        .Parameter { index } => if index < f.values.len() { f.values[index].clone() } else { e.clone() },
+        .Interval { amount, unit } => .Interval { amount: f.over(amount)?, unit: unit.clone() },
+        .Not(x) => .Not(f.over(x)?),
+        .Negate(x) => .Negate(f.over(x)?),
+        .Binary { op, left, right } => {
+            let l: Expr = f.over(left)?
+            .Binary { op: op, left: move l, right: f.over(right)? }
+        }
+        .IsNull { arg, negated } => .IsNull { arg: f.over(arg)?, negated: negated },
+        .Between { arg, lo, hi, negated } => {
+            let xs: Vec<Expr> = f.each([arg.clone(), lo.clone(), hi.clone()])?
+            .Between { arg: xs[0].clone(), lo: xs[1].clone(), hi: xs[2].clone(), negated: negated }
+        }
+        .InList { arg, items, negated } => {
+            let x: Expr = f.over(arg)?
+            .InList { arg: move x, items: f.each(items)?, negated: negated }
+        }
+        .InQuery { arg, query, negated } => {
+            let x: Expr = f.over(arg)?
+            .InQuery { arg: move x, query: f.query(query)?, negated: negated }
+        }
+        .Exists { query } => .Exists { query: f.query(query)? },
+        .Scalar { query } => .Scalar { query: f.query(query)? },
+        .Like { arg, pattern, escape, fold, negated } => {
+            let x: Expr = f.over(arg)?
+            .Like { arg: move x, pattern: f.over(pattern)?, escape: escape.clone(), fold: fold, negated: negated }
+        }
+        .Case { operand, whens, other } => {
+            let first: Vec<Expr> = f.each(operand)?
+            let middle: Vec<Expr> = f.each(whens)?
+            .Case { operand: move first, whens: move middle, other: f.each(other)? }
+        }
+        .Cast { arg, to } => .Cast { arg: f.over(arg)?, to: to.clone() },
+        .Row { items } => .Row { items: f.each(items)? },
+        .Lambda { params, body } => {
+            // A parameter of its own hides the macro's.
+            let inner: Vec<(str, Expr)> = [a.clone() for a in f.args if !params.any(|p: str| -> bool { std.text.eq_ignore_ascii_case(p, a.0) })]
+            let around: Vec<(str, Expr)> = std.mem.replace(mut f.args, move inner)
+            let b: Expr = f.over(body)?
+            f.args = move around
+            .Lambda { params: params.clone(), body: move b }
+        }
+        .Call { call } => f.called(call)?,
+    }
+}
+
+fn Filling.called(mut f: Filling, call: Call) -> Expr fails { SyntaxError } {
+    let c = Call {
+        args: f.each(call.args)?,
+        named: f.named(call.named)?,
+        order: f.order(call.order)?,
+        filter: f.each(call.filter)?,
+        over: [f.window(w)? for w in call.over],
+        ..call.clone()
+    }
+    if f.macro_for(c.name) is .Some(m) {
+        if c.distinct || c.star || c.order.len() + c.filter.len() + c.over.len() > 0 { fail SyntaxError { at: call.at, what: "${c.name} is a macro, so only values can be in its parentheses and nothing after them" } }
+        let form: MacroForm = f.enter_macro(m, c)?
+        if form.value.len() == 0 { fail SyntaxError { at: call.at, what: "${c.name} makes a table, so it goes after FROM" } }
+        let around: Outer = f.scope(form, c)?
+        let out: Expr = f.over(form.value[0])?
+        f.leave_macro(move around)
+        return out
+    }
+    if c.name is "getvariable" | "current_setting" && c.args.len() == 1 && c.named.len() == 0 {
+        let .Text { value } = c.args[0] else { fail SyntaxError { at: call.at, what: "${c.name} takes a name in quotes" } }
+        f.filled = true
+        if c.name == "getvariable" {
+            for (name, v) in f.kept.variables { if std.text.eq_ignore_ascii_case(name, value) { return v.clone() } }
+            return Expr.Null
+        }
+        for (name, v) in f.kept.options { if std.text.eq_ignore_ascii_case(name, value) { return Expr.Text { value: v.clone() } } }
+        fail SyntaxError { at: call.at, what: "there is no option called $value" }
+    }
+    c.at = f.place(call.at)
+    .Call { call: move c }
+}
+
+fn Filling.macro_for(f: Filling, name: str) -> Option<Macro> {
+    for m in f.kept.macros { if std.text.eq_ignore_ascii_case(m.name, name) { return .Some(m.clone()) } }
+    .None
+}
+
+/// The form of `m` that takes the arguments of `c`.
+fn Filling.enter_macro(mut f: Filling, m: Macro, c: Call) -> MacroForm fails { SyntaxError } {
+    f.filled = true
+    if f.depth >= MAX_CALLS { fail SyntaxError { at: f.call ?? c.at, what: "${m.name} calls itself without an end" } }
+    for g in m.forms {
+        if c.args.len() > g.params.len() { continue }
+        let fits: bool = true
+        for (name, _) in c.named { fits = fits && g.params[c.args.len()..].any(|p: MacroParam| -> bool { p.name == std.text.lower(name) }) }
+        for i in c.args.len()..g.params.len() { fits = fits && (g.params[i].usual.len() > 0 || c.named.any(|n: (str, Expr)| -> bool { std.text.lower(n.0) == g.params[i].name })) }
+        if fits { return g.clone() }
+    }
+    let forms: Vec<str> = ["${m.name}(${std.text.join([p.name.clone() for p in g.params], ", ")})" for g in m.forms]
+    fail SyntaxError { at: f.call ?? c.at, what: "these arguments don't fit the macro ${std.text.join(forms, " or ")}" }
+}
+
+/// Makes the parameters of `form` stand for the arguments of `c`, and returns what did before.
+fn Filling.scope(mut f: Filling, form: MacroForm, c: Call) -> Outer fails { SyntaxError } {
+    let before = Outer { args: f.args.clone(), call: f.call, depth: f.depth, level: f.level }
+    f.call = .Some(f.call ?? c.at)
+    f.depth += 1
+    let args: Vec<(str, Expr)> = []
+    for i in 0..form.params.len() {
+        let p: view MacroParam = form.params[i]
+        let x: Option<Expr> = if i < c.args.len() { .Some(c.args[i].clone()) } else { .None }
+        for (name, v) in c.named { if std.text.lower(name) == p.name { x = .Some(v.clone()) } }
+        let v: Expr = x ?? f.over(p.usual[0])?
+        args.push((p.name.clone(), if p.typ.len() > 0 { Expr.Cast { arg: move v, to: p.typ[0].clone() } } else { move v }))
+    }
+    f.args = move args
+    f.level = 0
+    before
+}
+
+fn Filling.leave_macro(mut f: Filling, move o: Outer) {
+    f.args = o.args.clone()
+    f.call = o.call
+    f.depth = o.depth
+    f.level = o.level
+}
+
+pub fn Filling.query(mut f: Filling, q: Query) -> Query fails { SyntaxError } {
+    let around: u64 = f.named.len()
+    let with: Vec<Cte> = f.ctes(q.with)?
+    let body: Body = f.body(q.body)?
+    // It sees what the SELECT does.
+    f.level += 1
+    let order: Vec<OrderItem> = f.order(q.order)?
+    f.level -= 1
+    let limit: Vec<Expr> = f.each(q.limit)?
+    let offset: Vec<Expr> = f.each(q.offset)?
+    f.named.truncate(around)
+    Query { with: move with, body: move body, order: move order, limit: move limit, offset: move offset, percent: q.percent }
+}
+
+/// Names them, too, for what comes after them.
+fn Filling.ctes(mut f: Filling, with: Vec<Cte>) -> Vec<Cte> fails { SyntaxError } {
+    let out: Vec<Cte> = []
+    for c in with {
+        // One that is no recursion can still read a table of its own name.
+        if c.recursive { f.named.push(std.text.lower(c.name)) }
+        let q: Vec<Query> = f.queries(c.query)?
+        if !c.recursive { f.named.push(std.text.lower(c.name)) }
+        out.push(Cte { name: c.name.clone(), recursive: c.recursive, columns: c.columns.clone(), query: move q })
+    }
+    out
+}
+
+fn Filling.queries(mut f: Filling, qs: Vec<Query>) -> Vec<Query> fails { SyntaxError } { [f.query(q)? for q in qs] }
+
+fn Filling.body(mut f: Filling, b: Body) -> Body fails { SyntaxError } {
+    match b {
+        .Nested { query } => .Nested { query: f.query(query)? },
+        .Values { rows } => .Values { rows: f.rows(rows)? },
+        .Set { op, all, named, left, right } => {
+            let l: Body = f.body(left)?
+            .Set { op: op, all: all, named: named, left: move l, right: f.body(right)? }
+        }
+        .Select { select } => {
+            f.level += 1
+            let s = Select {
+                distinct: select.distinct,
+                on: f.each(select.on)?,
+                items: f.items(select.items)?,
+                from: f.tables(select.from)?,
+                filter: f.each(select.filter)?,
+                group: [f.group(g)? for g in select.group],
+                having: f.each(select.having)?,
+                qualify: f.each(select.qualify)?,
+                sample: [f.sample(s)? for s in select.sample],
+            }
+            f.level -= 1
+            .Select { select: move s }
+        }
+    }
+}
+
+fn Filling.group(mut f: Filling, g: GroupItem) -> GroupItem fails { SyntaxError } {
+    match g {
+        .One { expr } => .One { expr: f.over(expr)? },
+        .All => .All,
+        .Rollup { items } => .Rollup { items: f.rows(items)? },
+        .Cube { items } => .Cube { items: f.rows(items)? },
+        .Sets { items } => .Sets { items: f.rows(items)? },
+    }
+}
+
+fn Filling.sample(mut f: Filling, s: Sample) -> Sample fails { SyntaxError } { Sample { count: f.over(s.count)?, percent: s.percent, exact: s.exact, seed: s.seed } }
+
+fn Filling.tables(mut f: Filling, ts: Vec<TableRef>) -> Vec<TableRef> fails { SyntaxError } { [f.table(t)? for t in ts] }
+
+fn Filling.table(mut f: Filling, t: TableRef) -> TableRef fails { SyntaxError } {
+    match t {
+        .Table { path, alias, columns, at } if !(path.len() == 1 && f.named.contains(std.text.lower(path[0]))) => .Table { path: f.target(path), alias: f.alias(path, alias), columns: columns.clone(), at: f.place(at) },
+        .Table { path, alias, columns, at } => .Table { path: path.clone(), alias: alias.clone(), columns: columns.clone(), at: f.place(at) },
+        .Derived { query, alias, columns } => .Derived { query: f.query(query)?, alias: alias.clone(), columns: columns.clone() },
+        .Join { kind, left, right, on, using, natural, nearest } => {
+            let l: TableRef = f.table(left)?
+            let r: TableRef = f.table(right)?
+            .Join { kind: kind, left: move l, right: move r, on: f.each(on)?, using: using.clone(), natural: natural, nearest: nearest }
+        }
+        .Unnest { args, ordinal, alias, columns, at } => .Unnest { args: f.each(args)?, ordinal: ordinal, alias: alias.clone(), columns: columns.clone(), at: f.place(at) },
+        .Past { path, moment, alias, columns, at } => {
+            let m: Moment = match moment {
+                .Version(e) => .Version(f.over(e)?),
+                .Time(e) => .Time(f.over(e)?),
+                .Branch(e) => .Branch(f.over(e)?),
+                .Tag(e) => .Tag(f.over(e)?),
+            }
+            .Past { path: f.target(path), moment: move m, alias: f.alias(path, alias), columns: columns.clone(), at: f.place(at) }
+        }
+        .Function { name, args, named, alias, columns, at } => {
+            let c = Call { name: name.clone(), args: f.each(args)?, named: f.named(named)?, at: at }
+            let .Some(m) = f.macro_for(name) else { return .Function { name: name.clone(), args: c.args.clone(), named: c.named.clone(), alias: alias.clone(), columns: columns.clone(), at: f.place(at) } }
+            let form: MacroForm = f.enter_macro(m, c)?
+            if form.query.len() == 0 { fail SyntaxError { at: at, what: "$name makes a value, not a table: SELECT $name(..)" } }
+            let around: Outer = f.scope(form, c)?
+            let q: Query = f.query(form.query[0])?
+            f.leave_macro(move around)
+            .Derived { query: move q, alias: if alias.len() > 0 { alias.clone() } else { name.clone() }, columns: columns.clone() }
+        }
+        .Pivot { source, on, made, group, alias, columns } => {
+            let s: TableRef = f.table(source)?
+            let each: Vec<PivotOn> = [PivotOn { on: f.each(o.on)?, values: f.items(o.values)?, query: f.queries(o.query)?, at: f.place(o.at) } for o in on]
+            .Pivot { source: move s, on: move each, made: f.items(made)?, group: group.clone(), alias: alias.clone(), columns: columns.clone() }
+        }
+        .Unpivot { source, items, name, values, nulls, alias, columns } => {
+            let s: TableRef = f.table(source)?
+            .Unpivot { source: move s, items: f.items(items)?, name: name.clone(), values: values.clone(), nulls: nulls, alias: alias.clone(), columns: columns.clone() }
+        }
+        .Sampled { source, sample } => {
+            let s: TableRef = f.table(source)?
+            .Sampled { source: move s, sample: f.sample(sample)? }
+        }
+        .Match { spec } => .Match { spec: f.matching(spec)? },
+    }
+}
+
+fn Filling.assigns(mut f: Filling, xs: Vec<Assign>) -> Vec<Assign> fails { SyntaxError } { [Assign { column: x.column.clone(), value: f.each(x.value)?, at: x.at } for x in xs] }
+
+pub fn Filling.statement(mut f: Filling, s: Statement) -> Statement fails { SyntaxError } {
+    match s {
+        .Query { query } => .Query { query: f.query(query)? },
+        .Explain { analyze, json, of } => .Explain { analyze: analyze, json: json, of: f.statement(of)? },
+        .Describe { query } => .Describe { query: f.query(query)? },
+        .Summarize { query } => .Summarize { query: f.query(query)? },
+        .CreateTable { make } => .CreateTable { make: CreateTable { query: f.queries(make.query)?, columns: [ColumnDef { name: c.name.clone(), typ: c.typ.clone(), required: c.required, initial: f.each(c.initial)?, at: c.at } for c in make.columns], ..make.clone() } },
+        // It is filled each time it is read.
+        .CreateView { temp: true, .. } => s.clone(),
+        .CreateView { query, .. } => {
+            let was: bool = f.filled
+            f.filled = false
+            let _ = f.query(query)?
+            // Its text is what is kept, and others read it.
+            if f.filled { fail SyntaxError { at: 0, what: "a view outlasts the session, so it can't use the session's macros, variables or options" } }
+            f.filled = was
+            s.clone()
+        }
+        .Insert { name, columns, by_name, query } => .Insert { name: f.target(name), columns: columns.clone(), by_name: by_name, query: f.queries(query)? },
+        .Delete { name, alias, using, filter } => {
+            let from: Vec<TableRef> = f.tables(using)?
+            .Delete { name: f.target(name), alias: f.alias(name, alias), using: move from, filter: f.each(filter)? }
+        }
+        .Update { name, alias, sets, from, filter } => {
+            let to: Vec<Assign> = f.assigns(sets)?
+            let tables: Vec<TableRef> = f.tables(from)?
+            .Update { name: f.target(name), alias: f.alias(name, alias), sets: move to, from: move tables, filter: f.each(filter)? }
+        }
+        .Merge { merge } => {
+            let whens: Vec<When> = []
+            for w in merge.whens {
+                let act: MergeAct = match w.act {
+                    .Nothing => .Nothing,
+                    .Delete => .Delete,
+                    .Update { sets, by_name } => .Update { sets: f.assigns(sets)?, by_name: by_name },
+                    .Insert { columns, values, by_name } => .Insert { columns: columns.clone(), values: f.assigns(values)?, by_name: by_name },
+                    .Error { message } => .Error { message: f.each(message)? },
+                }
+                whens.push(When { kind: w.kind, also: f.each(w.also)?, act: move act })
+            }
+            .Merge { merge: Merge { name: f.target(merge.name), alias: f.alias(merge.name, merge.alias), source: f.table(merge.source)?, on: f.each(merge.on)?, using: merge.using.clone(), whens: move whens } }
+        }
+        .Change { with, returning, of } => {
+            let before: Vec<Cte> = f.ctes(with)?
+            let back: Vec<SelectItem> = f.items(returning)?
+            let inner: Statement = f.statement(of)?
+            f.named = []
+            .Change { with: move before, returning: move back, of: move inner }
+        }
+        .Copy { copy } => .Copy { copy: CopyTo { query: f.query(copy.query)?, to: copy.to.clone(), options: copy.options.clone() } },
+        .Keep { keep: .Variable { name, value } } => .Keep { keep: .Variable { name: name.clone(), value: f.over(value)? } },
+        .Execute { call } => .Execute { call: Call { name: call.name.clone(), args: f.each(call.args)?, named: f.named(call.named)?, at: call.at } },
+        // Renaming one is only a matter of the session.
+        .Alter { name, absent, change } if !(change is .RenameTable { .. }) => .Alter { name: f.target(name), absent: absent, change: change.clone() },
+        .Truncate { name } => .Truncate { name: f.target(name) },
+        .ShowIndexes { of } => .ShowIndexes { of: f.target(of) },
+        .Reindex { name } => .Reindex { name: f.target(name) },
+        .CreateIndex { make } => .CreateIndex { make: CreateIndex { table: f.target(make.table), ..make.clone() } },
+        .DropIndex { name, absent, table } => .DropIndex { name: name.clone(), absent: absent, table: f.target(table) },
+        _ => s.clone(),
+    }
+}

@@ -28,6 +28,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Category | Statements |
 |---|---|
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
@@ -38,6 +39,41 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
 See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+
+## Session state
+
+```sql
+SET VARIABLE since = (SELECT max(day) FROM loads);
+CREATE MACRO margin(price, cost := 0) AS (price - cost) / price;
+CREATE MACRO top_customers(n) AS TABLE SELECT customer, sum(total) AS total FROM orders GROUP BY ALL ORDER BY total DESC LIMIT n;
+PREPARE recent AS SELECT * FROM orders WHERE day > getvariable('since') AND region = $region;
+
+CREATE TEMP TABLE big AS SELECT * FROM orders WHERE total > 1000;
+CREATE TEMP VIEW big_eu AS SELECT * FROM big WHERE region = 'eu';
+
+SELECT margin(total, cost := 3) FROM top_customers(10);
+EXECUTE recent(region := 'eu');
+```
+
+- **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
+- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views.
+- **Macros**: A form for each number of parameters (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. An argument's columns are always those of the query that calls the macro.
+- **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory` and removed when the session ends.
+- **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
+- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, and macros, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
+- **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
+- **Views** can't use macros, variables, or temporary tables, since other sessions and engines read them.
+
+| Option | Default | Description |
+|---|---|---|
+| `threads` | `--workers` | Threads for each query |
+| `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
+| `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
+| `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
+| `schema`, `search_path` | | One schema, as with `USE` |
+| `TimeZone` | `UTC` | Only `UTC` |
+
+Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text. All other options are errors.
 
 ## Data types
 
@@ -159,7 +195,6 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
 - `AT TIME ZONE`, `COLLATE`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
