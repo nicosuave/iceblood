@@ -1,0 +1,154 @@
+/// Lists, maps and structs as Arrow's columns inside columns.
+namespace results
+
+priv fn part_type(parts: [iceberg.Part], i: u64) -> arrow.DataType requires i < parts.len() {
+    let inner: Vec<u64> = iceberg.parts_of(parts, i)
+    match parts[i].form {
+        .Value => arrow_type(exec.type_of(parts[i].typ) ?? .Null, []),
+        .List => .List { item: std.Box.new(arrow.Field.new("element", part_type(parts, i + 1), true)) },
+        .Struct => .Struct { fields: [arrow.Field.new(parts[k].name, part_type(parts, k), true) for k in inner] },
+        .Map => {
+            let pair: Vec<arrow.Field> = [arrow.Field.new(if k == i + 1 { "key" } else { "value" }, part_type(parts, k), k != i + 1) for k in inner]
+            .Map { entries: std.Box.new(arrow.Field.new("entries", .Struct { fields: move pair }, false)), sorted: false }
+        }
+    }
+}
+
+/// The values of one part over a batch, gathered from all its rows.
+priv struct Gathered {
+    priv rows: u64 = 0,
+    priv nulls: u64 = 0,
+    /// A bit for each that isn't null.
+    priv valid: Vec<u8> = [],
+    priv words: Vec<i64> = [],
+    priv high: Vec<i64> = [],
+    /// Text and bytes end to end. `ends` says where each stops, or how many entries lists have so far.
+    priv bytes: Vec<u8> = [],
+    priv ends: Vec<u32> = [],
+    priv inside: Vec<Gathered> = [],
+}
+
+priv fn empty_of(parts: [iceberg.Part], i: u64) -> Gathered { Gathered { inside: [empty_of(parts, k) for k in iceberg.parts_of(parts, i)] } }
+
+/// Notes a row, and whether it is null.
+@overflow(wrap)
+priv fn note_row(mut g: Gathered, there: bool) {
+    if (g.rows & 7) == 0 { g.valid.push(0) }
+    if there { g.valid[g.rows >> 3] = g.valid[g.rows >> 3] | (1u8 << (g.rows & 7).to_u8()) } else { g.nulls += 1 }
+    g.rows += 1
+}
+
+priv fn is_string(t: iceberg.Type) -> bool { t is .Text | .Uuid | .Binary }
+
+/// Adds a null to part `i` and, in a struct, to its fields, which have as many rows as it does.
+priv fn gather_null(parts: [iceberg.Part], i: u64, mut g: Gathered) {
+    note_row(mut g, false)
+    match parts[i].form {
+        .Value => {
+            if parts[i].typ == .Uuid { for _ in 0..16 { g.bytes.push(0) } }
+            if is_string(parts[i].typ) { g.ends.push(g.bytes.len().to_u32()) } else {
+                g.words.push(0)
+                if scan.is_long(parts[i].typ) { g.high.push(0) }
+            }
+        }
+        .List | .Map => g.ends.push(g.inside[0].rows.to_u32()),
+        .Struct => {
+            let k: u64 = 0
+            for p in iceberg.parts_of(parts, i) {
+                gather_null(parts, p, mut g.inside[k])
+                k += 1
+            }
+        }
+    }
+}
+
+/// Adds the value at `at`, which isn't null, and moves past it.
+priv fn gather(parts: [iceberg.Part], i: u64, b: [u8], mut at: u64, mut g: Gathered) {
+    note_row(mut g, true)
+    let inner: Vec<u64> = iceberg.parts_of(parts, i)
+    match parts[i].form {
+        .Value => {
+            if is_string(parts[i].typ) {
+                let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
+                g.bytes.push_bytes(b[at + 4..at + 4 + n])
+                g.ends.push(g.bytes.len().to_u32())
+                at += 4 + n
+                return
+            }
+            g.words.push(std.bytes.load_i64_le(b, at))
+            at += 8
+            if scan.is_long(parts[i].typ) {
+                g.high.push(std.bytes.load_i64_le(b, at))
+                at += 8
+            }
+        }
+        .Struct => { for k in 0..inner.len() { gather_part(parts, inner[k], b, mut at, mut g.inside[k]) } }
+        .List | .Map => {
+            let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
+            at += 4
+            for _ in 0..n { for k in 0..inner.len() { gather_part(parts, inner[k], b, mut at, mut g.inside[k]) } }
+            g.ends.push(g.inside[0].rows.to_u32())
+        }
+    }
+}
+
+priv fn gather_part(parts: [iceberg.Part], i: u64, b: [u8], mut at: u64, mut g: Gathered) {
+    at += 1
+    if b[at - 1] == 0 { gather_null(parts, i, mut g) } else { gather(parts, i, b, mut at, mut g) }
+}
+
+priv fn write_nested(mut body: arrow.BatchBody, col: exec.Col, words: parquet.StrTable, parts: [iceberg.Part], from: u64, to: u64) {
+    let g: Gathered = empty_of(parts, 0)
+    for i in from..to {
+        let at: u64 = 0
+        if col.has(i) { gather(parts, 0, words.at(col.vals[i].to_u64()), mut at, mut g) } else { gather_null(parts, 0, mut g) }
+    }
+    write_part(mut body, parts, 0, g)
+}
+
+priv fn write_part(mut body: arrow.BatchBody, parts: [iceberg.Part], i: u64, g: Gathered) {
+    body.node(g.rows, g.nulls)
+    body.begin()
+    if g.nulls > 0 { body.out.push_bytes(g.valid) }
+    body.end()
+    let inner: Vec<u64> = iceberg.parts_of(parts, i)
+    match parts[i].form {
+        .Value => {
+            if is_string(parts[i].typ) {
+                if parts[i].typ != .Uuid { write_ends(mut body, g.ends) }
+                body.begin()
+                body.out.push_bytes(g.bytes)
+                body.end()
+                return
+            }
+            body.begin()
+            if scan.is_long(parts[i].typ) {
+                for k in 0..g.words.len() {
+                    body.out.push_u64_le(g.words[k].to_u64())
+                    body.out.push_u64_le(g.high[k].to_u64())
+                }
+            } else { write_values(mut body.out, exec.type_of(parts[i].typ) ?? .Null, g.words, 0, g.words.len()) }
+            body.end()
+        }
+        .Struct => { for k in 0..inner.len() { write_part(mut body, parts, inner[k], g.inside[k]) } }
+        .List => {
+            write_ends(mut body, g.ends)
+            write_part(mut body, parts, inner[0], g.inside[0])
+        }
+        .Map => {
+            write_ends(mut body, g.ends)
+            // The pairs are a struct that is never null.
+            body.node(g.inside[0].rows, 0)
+            body.begin()
+            body.end()
+            for k in 0..inner.len() { write_part(mut body, parts, inner[k], g.inside[k]) }
+        }
+    }
+}
+
+priv fn write_ends(mut body: arrow.BatchBody, ends: [u32]) {
+    body.begin()
+    body.out.push_u32_le(0)
+    for e in ends { body.out.push_u32_le(e) }
+    body.end()
+}

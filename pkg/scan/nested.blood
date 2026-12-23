@@ -1,0 +1,366 @@
+/// Lists, maps and structs as values. The scan reads each single value inside one as a column of its
+/// own, with its levels, and puts the whole together as a string of bytes, so that everything that
+/// numbers strings can carry it.
+///
+/// A part is a 0 byte when it is null. Otherwise it is a 1 byte, which the whole leaves out, and then:
+/// - a number of 64 bits, or of 128 for a decimal of more than 18 digits, or the bits of a double
+/// - for text and bytes, their count in 32 bits and themselves
+/// - for a list or a map, the count of its elements or pairs in 32 bits, and each of them
+/// - for a struct, each field
+///
+/// All numbers are little-endian. Equal values have equal bytes, whatever file they come from.
+namespace scan
+
+/// Where a file has a part, and what its levels say.
+@derive(Copy, Eq, Show)
+priv struct Place {
+    /// Whether the file has it at all.
+    priv there: bool,
+    /// The definition level from which it isn't null.
+    priv def: u32 = 0,
+    /// Of a list or a map: the level from which it has an entry, and the repetition level of those
+    /// after the first.
+    priv item: u32 = 0,
+    priv rep: u32 = 0,
+}
+
+/// How a file stores nested column `col`. Its single values are columns `from..` of the scan.
+@derive(Eq, Show)
+priv struct Nest {
+    priv col: u64,
+    priv from: u64,
+    priv places: Vec<Place>,
+    /// How many single values come before each part.
+    priv before: Vec<u64>,
+}
+
+/// Whether column `c` is a single value in one of these nested ones that the file lacks, so that it is
+/// read off the levels of another.
+priv fn is_borrowed(nests: [Nest], spec: ScanSpec, c: u64) -> bool {
+    let .Some((col, i)) = spec.columns[c].part else { return false }
+    for n in nests { if n.col == col { return !n.places[i].there } }
+    false
+}
+
+/// Whether `t` takes 128 bits in a nested value.
+pub fn is_long(t: iceberg.Type) -> bool { if t is .Decimal { precision, .. } { precision > 18 } else { false } }
+
+priv fn kind_of(t: iceberg.Type) -> ColKind {
+    match t {
+        .Text | .Uuid | .Binary => .Str,
+        .Float | .Double => .Float,
+        _ => .Int,
+    }
+}
+
+/// Adds a column to `spec` for each single value inside its nested ones.
+priv fn add_parts(mut spec: ScanSpec) {
+    for c in 0..spec.columns.len() {
+        for i in 0..spec.columns[c].nested.len() {
+            let p: iceberg.Part = spec.columns[c].nested[i].clone()
+            if p.form != .Value { continue }
+            spec.columns.push(Column { field_id: p.id, name: "${spec.columns[c].name}.${p.name}", kind: kind_of(p.typ), loose: true, output: spec.columns[c].output, part: .Some((c, i)) })
+        }
+    }
+}
+
+/// An element of a file's schema with what is inside it.
+@derive(Copy)
+priv struct Element {
+    priv size: u64,
+    priv def: u32,
+    priv rep: u32,
+    /// The first leaf that is in it or after it.
+    priv leaf: u64,
+}
+
+priv fn elements_of(schema: Vec<parquet.SchemaElement>) -> Vec<Element> {
+    let out: Vec<Element> = []
+    // The groups around the next element, with how many children are still to come.
+    let around: Vec<(u64, i64)> = []
+    let leaf: u64 = 0
+    for i in 0..schema.len() {
+        while around.len() > 0 && around[around.len() - 1].1 == 0 {
+            let (k, _) = around[around.len() - 1]
+            out[k].size = i - k
+            around.truncate(around.len() - 1)
+        }
+        let def: u32 = 0
+        let rep: u32 = 0
+        if around.len() > 0 {
+            let top: u64 = around.len() - 1
+            let (k, left) = around[top]
+            around[top] = (k, left - 1)
+            let how: parquet.RepetitionType = schema[i].repetition ?? .Optional
+            def = out[k].def + (if how == .Required { 0 } else { 1 })
+            rep = out[k].rep + (if how == .Repeated { 1 } else { 0 })
+        }
+        out.push(Element { size: 1, def: def, rep: rep, leaf: leaf })
+        let kids: i64 = (schema[i].num_children ?? 0).to_i64()
+        if kids > 0 { around.push((i, kids)) } else if schema[i].phys_type is .Some(_) { leaf += 1 }
+    }
+    for (k, _) in around { out[k].size = schema.len() - k }
+    out
+}
+
+priv fn children_of(es: Vec<Element>, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k: u64 = i + 1
+    while k < i + es[i].size {
+        out.push(k)
+        k += es[k].size
+    }
+    out
+}
+
+/// The child of element `e` that is part `p`, by id, or by name in a file without ids.
+priv fn child_named(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64, p: iceberg.Part, ids: bool) -> Option<u64> {
+    for k in children_of(es, e) {
+        if if ids { schema[k].field_id == .Some(p.id) } else { schema[k].name == p.name || p.aliases.any(|a: str| -> bool { a == schema[k].name || a.ends_with(".${schema[k].name}") }) } { return .Some(k) }
+    }
+    .None
+}
+
+/// The element of nested column `c`, which is at the top or a field of a struct.
+priv fn element_of(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, c: Column, ids: bool) -> Option<u64> {
+    // Where the groups around the next element end, and what they start its name with.
+    let around: Vec<(u64, str)> = []
+    for i in 1..schema.len() {
+        while around.len() > 0 && around[around.len() - 1].0 <= i { around.truncate(around.len() - 1) }
+        let name: str = if around.len() > 0 { "${around[around.len() - 1].1}${schema[i].name}" } else { schema[i].name.clone() }
+        if es[i].rep == 0 && (if ids && c.field_id >= 0 { schema[i].field_id == .Some(c.field_id) } else { name == c.name || c.aliases.contains(name) }) { return .Some(i) }
+        if es[i].size > 1 { around.push((i + es[i].size, "$name.")) }
+    }
+    .None
+}
+
+/// What repeats inside list `e`, and the element of it: itself in files of old writers that left out a
+/// level. The rules are those under "Backward-compatibility rules" in Parquet's LogicalTypes.md.
+priv fn list_within(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64) -> Option<(u64, u64)> {
+    let kids: Vec<u64> = children_of(es, e)
+    if kids.len() != 1 || schema[kids[0]].repetition != .Some(.Repeated) { return .None }
+    let r: u64 = kids[0]
+    let inner: Vec<u64> = children_of(es, r)
+    let name: view str = schema[r].name
+    if inner.len() != 1 || name == "array" || name == "${schema[e].name}_tuple" { .Some((r, r)) } else { .Some((r, inner[0])) }
+}
+
+/// Finds part `i` of `parts` at element `at`, which is inside or the same as `near`, and fills in its
+/// place and those of all in it. `leaves` gets the leaf of each single value. For a missing one, it
+/// is one that tells whether what is around it is null.
+priv fn place_part(
+    schema: Vec<parquet.SchemaElement>, es: Vec<Element>, parts: Vec<iceberg.Part>, i: u64, at: Option<u64>, near: u64, ids: bool, mut n: Nest, mut leaves: Vec<u64>,
+) {
+    let p: view iceberg.Part = parts[i]
+    let e: u64 = at ?? near
+    let fits: bool = at is .Some(_)
+    let around: Option<(u64, u64)> = .None
+    if fits {
+        match p.form {
+            .Value => { if es[e].size != 1 || schema[e].phys_type is .None { fits = false } }
+            .Struct => { if es[e].size == 1 { fits = false } }
+            .List => {
+                around = list_within(schema, es, e)
+                if around is .None { fits = false }
+            }
+            .Map => {
+                let kids: Vec<u64> = children_of(es, e)
+                if kids.len() != 1 || schema[kids[0]].repetition != .Some(.Repeated) || es[kids[0]].size < 2 { fits = false } else { around = .Some((kids[0], kids[0])) }
+            }
+        }
+    }
+    if !fits {
+        for k in i..i + p.size { if parts[k].form == .Value { leaves.push(least_repeated(es, near)) } }
+        return
+    }
+    n.places[i] = Place { there: true, def: es[e].def }
+    if around is .Some((r, _)) {
+        n.places[i].item = es[r].def
+        n.places[i].rep = es[r].rep
+    }
+    match p.form {
+        .Value => leaves.push(es[e].leaf),
+        .Struct => { for k in iceberg.parts_of(parts, i) { place_part(schema, es, parts, k, child_named(schema, es, e, parts[k], ids), e, ids, mut n, mut leaves) } }
+        .List => { if around is .Some((r, x)) { place_part(schema, es, parts, i + 1, .Some(x), r, ids, mut n, mut leaves) } }
+        .Map => {
+            let .Some((r, _)) = around else { return }
+            // Keys come first, whatever they are called.
+            let kids: Vec<u64> = children_of(es, r)
+            let k: u64 = 0
+            for part in iceberg.parts_of(parts, i) {
+                place_part(schema, es, parts, part, if k < kids.len() { .Some(kids[k]) } else { .None }, r, ids, mut n, mut leaves)
+                k += 1
+            }
+        }
+    }
+}
+
+/// A leaf in element `e` that has the fewest entries.
+priv fn least_repeated(es: Vec<Element>, e: u64) -> u64 {
+    let best: u64 = es[e].leaf
+    let rep: u32 = std.u32.MAX
+    for k in e..e + es[e].size {
+        if es[k].size == 1 && es[k].rep < rep {
+            best = es[k].leaf
+            rep = es[k].rep
+        }
+    }
+    best
+}
+
+/// How the file stores each nested column that it has. The leaves of their single values go in `cols`.
+priv fn find_nests(meta: parquet.FileMetaData, spec: ScanSpec, ids: bool, mut cols: Vec<Option<u64>>) -> Vec<Nest> {
+    let out: Vec<Nest> = []
+    if !spec.columns.any(|c: Column| -> bool { c.nested.len() > 0 }) { return out }
+    let es: Vec<Element> = elements_of(meta.schema)
+    let from: u64 = 0
+    while from < spec.columns.len() && spec.columns[from].part is .None { from += 1 }
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.nested.len() == 0 { continue }
+        let n = Nest { col: c, from: from, places: Vec.filled<Place>(col.nested.len(), Place { there: false }), before: [] }
+        let k: u64 = 0
+        for p in col.nested {
+            n.before.push(k)
+            if p.form == .Value { k += 1 }
+        }
+        n.before.push(k)
+        from += k
+        let .Some(e) = element_of(meta.schema, es, col, ids) else { continue }
+        let leaves: Vec<u64> = []
+        place_part(meta.schema, es, col.nested, 0, .Some(e), e, ids, mut n, mut leaves)
+        for i in 0..leaves.len() { cols[n.from + i] = .Some(leaves[i]) }
+        out.push(move n)
+    }
+    out
+}
+
+/// Puts the rows of one nested column together.
+priv struct Joiner {
+    priv nest: Nest,
+    priv leaves: Vec<parquet.RowCursor>,
+    /// Rows passed over since the last read.
+    priv owed: u64 = 0,
+    priv out: Vec<u8> = [],
+}
+
+priv fn is_joined(js: Vec<Joiner>, c: u64) -> bool { js.any(|j: Joiner| -> bool { j.nest.col == c }) }
+
+/// Opens the leaves of `n` in unit `u`.
+priv fn open_nest(u: Unit, n: Nest, spec: ScanSpec, bytes: [u8], at: objstore.ReadPlan) -> Joiner fails { parquet.Error } {
+    let j = Joiner { nest: n.clone(), leaves: [] }
+    for i in 0..n.before[n.before.len() - 1] {
+        let c: u64 = n.from + i
+        j.leaves.push(parquet.RowCursor.new(open_column(u, c, bytes, at)?, u.rows, if is_borrowed(u.nests, spec, c) { .Levels } else if spec.columns[c].kind == .Str { .Strings } else { .Numbers }))
+    }
+    j
+}
+
+/// Passes over the leaves' entries for all of part `i`, of which there is one unless a missing part is
+/// read off a leaf that repeats deeper than `rep`.
+@overflow(wrap)
+priv fn Joiner.pass(mut j: Joiner, i: u64, size: u64, rep: u32) {
+    for k in j.nest.before[i]..j.nest.before[i + size] {
+        let at: u64 = j.leaves[k].at + 1
+        while at < j.leaves[k].end && j.leaves[k].reps[at] > rep { at += 1 }
+        j.leaves[k].at = at
+    }
+}
+
+/// Appends part `i` of the row that the leaves are at. `rep` is the level at which the list around it
+/// repeats.
+@overflow(wrap)
+priv fn Joiner.write(mut j: Joiner, spec: ScanSpec, parts: Vec<iceberg.Part>, absent: [Const], names: Vec<parquet.StrTable>, i: u64, rep: u32) fails { parquet.Error } {
+    let p: view iceberg.Part = parts[i]
+    let l: Place = j.nest.places[i]
+    let k: u64 = j.nest.before[i]
+    if j.leaves[k].at >= j.leaves[k].end { fail .InvalidPage }
+    let def: u32 = j.leaves[k].defs[j.leaves[k].at]
+    if !l.there || def < l.def {
+        // A field added since reads as its default where the struct is there.
+        if !l.there && p.form == .Value { write_absent(mut j.out, p.typ, absent[j.nest.from + k]) } else { j.out.push(0) }
+        j.pass(i, p.size, rep)
+        return
+    }
+    j.out.push(1)
+    match p.form {
+        .Value => {
+            let at: u64 = j.leaves[k].at
+            let v: i64 = j.leaves[k].words[at]
+            if kind_of(p.typ) == .Str {
+                write_bytes(mut j.out, names[j.nest.from + k].at(v.to_u64()))
+            } else {
+                push_word(mut j.out, v)
+                if is_long(p.typ) { push_word(mut j.out, if j.leaves[k].high.len() > 0 { j.leaves[k].high[at] } else { v >> 63 }) }
+            }
+            j.leaves[k].at = at + 1
+        }
+        .Struct => { for q in iceberg.parts_of(parts, i) { j.write(spec, parts, absent, names, q, rep)? } }
+        .List | .Map => {
+            let start: u64 = j.out.len()
+            for _ in 0..4 { j.out.push(0) }
+            if def < l.item {
+                j.pass(i, p.size, rep)
+                return
+            }
+            let n: u32 = 0
+            loop {
+                for q in iceberg.parts_of(parts, i) { j.write(spec, parts, absent, names, q, l.rep)? }
+                n += 1
+                let c: view parquet.RowCursor = j.leaves[k]
+                if c.at >= c.end || c.reps[c.at] < l.rep { break }
+            }
+            let dst: [u8] = j.out.slice_mut(start, start + 4)
+            std.bytes.store_u32_le_slice(mut dst, 0, n)
+        }
+    }
+}
+
+priv fn push_word(mut out: Vec<u8>, v: i64) {
+    let b: u64 = v.to_u64()
+    for i in 0..8 { out.push(((b >> (i * 8).to_u32()) & 255).to_u8()) }
+}
+
+priv fn write_bytes(mut out: Vec<u8>, s: [u8]) {
+    let n: u64 = s.len()
+    for i in 0..4 { out.push(((n >> (i * 8).to_u32()) & 255).to_u8()) }
+    out.push_bytes(s)
+}
+
+priv fn write_absent(mut out: Vec<u8>, t: iceberg.Type, v: Const) {
+    match v {
+        .Int(x) => {
+            out.push(1)
+            push_word(mut out, x)
+            if is_long(t) { push_word(mut out, x >> 63) }
+        }
+        .Text(x) => {
+            out.push(1)
+            write_bytes(mut out, x)
+        }
+        .Null | .Unread => out.push(0),
+    }
+}
+
+/// Reads the next `n` rows of nested column `j`, and makes strings in `names[c]` of those in `sel`.
+@overflow(wrap)
+priv fn join_rows(mut j: Joiner, spec: ScanSpec, absent: [Const], bytes: [u8], n: u64, sel: [u64], mut names: Vec<parquet.StrTable>, mut ids: Vec<u32>) fails { parquet.Error } {
+    let c: u64 = j.nest.col
+    for k in 0..j.leaves.len() {
+        if j.owed > 0 { j.leaves[k].skip(bytes, j.owed, mut names[j.nest.from + k])? }
+        j.leaves[k].read(bytes, n, mut names[j.nest.from + k])?
+    }
+    j.owed = 0
+    let ends: Vec<u64> = [x.end for x in j.leaves]
+    for i in 0..n {
+        if (sel[i >> 6] >> (i & 63)) & 1 == 0 {
+            j.pass(0, spec.columns[c].nested[0].size, 0)
+            continue
+        }
+        j.out.clear()
+        j.write(spec, spec.columns[c].nested, absent, names, 0, 0)?
+        ids[i] = if j.out[0] == 0 { parquet.NULL_ID } else if names[c].loose { names[c].add(j.out[1..j.out.len()]) } else { names[c].intern(j.out[1..j.out.len()]) }
+    }
+    // Leaves that disagree on the number of rows or entries can't be from one table.
+    for k in 0..ends.len() { if j.leaves[k].at != ends[k] { fail .InvalidPage } }
+}

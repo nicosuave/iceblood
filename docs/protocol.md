@@ -100,6 +100,9 @@ nobody has read a stream of it for 60 seconds.
 | timestamp | `Timestamp(MICROSECOND)` without a time zone |
 | timestamptz | `Timestamp(MICROSECOND)` with the time zone `UTC` |
 | text | `Utf8` |
+| list | `List` |
+| map | `Map`, keys not sorted |
+| struct | `Struct` |
 | null | `Null` |
 
 A decimal column with a value past 64 bits, or past the precision it was declared with, has precision
