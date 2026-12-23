@@ -73,7 +73,7 @@ priv fn write_files(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.
 {
     let all: Vec<iceberg.Field> = fields.clone()
     if p.ids is .Some(_) { all.push(row_id_field("_row_id")) }
-    let s: pqwrite.Schema = pqwrite.Schema.new(all) catch { e => fail write_error(e) }
+    let s: pqwrite.Schema = pqwrite.Schema.shaped(all, shapes_of(a, p, fields)) catch { e => fail write_error(e) }
     let opt = pqwrite.Options { codec: codec_of(o) }
     let target: u64 = (try std.text.parse_u64(o.prop("write.target-file-size-bytes", ""))).ok() ?? FILE_BYTES
     let spread: Spread = spread_rows(a, p, fields, o)?
@@ -125,6 +125,31 @@ priv fn padded(n: u64) -> str {
     s
 }
 
+/// Rows that the columns of variants are chosen by. Spark takes the first 4096; these are spread over all.
+priv const SURVEY_ROWS: u64 = 4096
+
+/// The columns that the variants in the rows of `a` that `p` picks get, for each of `fields`.
+priv fn shapes_of(a: Answer, p: Picked, fields: Vec<iceberg.Field>) -> Vec<Option<pqwrite.Shape>> {
+    let out: Vec<Option<pqwrite.Shape>> = [.None for _ in fields]
+    let c: u64 = 0
+    for i in 0..fields.len() {
+        if fields[i].inside || fields[i].typ == .Unknown { continue }
+        c += 1
+        if fields[i].typ != .Variant { continue }
+        let x: view exec.Col = a.column(p.base + c - 1)
+        let words: view parquet.StrTable = a.words(p.base + c - 1)
+        let s: pqwrite.Survey = pqwrite.Survey.new()
+        let all: u64 = if p.rows.len() > 0 { p.rows.len() } else { a.rows() }
+        let n: u64 = std.num.min(all, SURVEY_ROWS)
+        for k in 0..n {
+            let r: u64 = row_at(p.rows, k * all / n)
+            if x.has(r) { s.add(words.at(x.vals[r].to_u64())) }
+        }
+        out[i] = .Some(s.shape())
+    }
+    out
+}
+
 /// Encodes a row group, a chunk for each single value of each column.
 priv fn encode_batch(a: Answer, p: Picked, s: pqwrite.Schema, order: Vec<u32>, b: Batch, opt: pqwrite.Options) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
     let out: Vec<pqwrite.Chunk> = []
@@ -137,7 +162,16 @@ priv fn encode_batch(a: Answer, p: Picked, s: pqwrite.Schema, order: Vec<u32>, b
         }
         let x: view exec.Col = a.column(p.base + c)
         let words: view parquet.StrTable = if a.types[p.base + c].is_bytes() { a.words(p.base + c) } else { none }
-        if s.fields[c].nested.len() == 0 {
+        if s.is_split(c) {
+            let sp: pqwrite.Splitter = s.splitter(c)
+            for i in b.from..b.to {
+                let r: u64 = row_at(order, i)
+                sp.add(s, c, if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
+            }
+            for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc)?) }
+            continue
+        }
+        if s.fields[c].nested.len() == 0 || s.fields[c].typ.is_rich() {
             out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), words, opt, mut sc)?)
             continue
         }
@@ -287,16 +321,37 @@ priv fn part_codes(x: exec.Col, words: parquet.StrTable, rows: Vec<u32>, n: u64,
 /// What the manifest says about a finished file.
 priv fn record_of(f: pqwrite.File, s: pqwrite.Schema, url: str, part: Vec<iceberg.Datum>) -> iceberg.FileRecord {
     let r = iceberg.FileRecord { url: url.clone(), partition: part.clone(), rows: f.rows.to_i64(), size: f.bytes.len().to_i64(), splits: [x.to_i64() for x in f.splits], order: .Some(0) }
+    // A variant has the bytes of all its leaves, and the rest from its metadata.
+    let parts: Vec<u64> = []
+    let column: u64 = 0
     for i in 0..f.totals.len() {
         let t: view pqwrite.Total = f.totals[i]
         let l: view pqwrite.Leaf = s.leaves[i]
+        if l.role is .Rest | .Own { .. } {
+            parts.push(i)
+            let k: u64 = r.sizes.len() - 1
+            r.sizes[k] = (t.id, r.sizes[k].1 + t.bytes.to_i64())
+            if i + 1 < s.leaves.len() && s.leaves[i + 1].role is .Rest | .Own { .. } { continue }
+            if column <= BOUND_COLUMNS && f.variant_bounds(s, parts, BOUND_COLUMNS, BOUND_BYTES) is .Some((lo, hi)) {
+                r.lows.push((t.id, move lo))
+                r.highs.push((t.id, move hi))
+            }
+            parts.clear()
+            continue
+        }
         r.sizes.push((t.id, t.bytes.to_i64()))
-        if i >= BOUND_COLUMNS { continue }
+        column += 1
+        if column > BOUND_COLUMNS { continue }
         r.values.push((t.id, t.values.to_i64()))
         r.nulls.push((t.id, t.nulls.to_i64()))
         if t.nans >= 0 { r.nans.push((t.id, t.nans)) }
         // Inside a list or a map bounds aren't of the rows.
-        if l.repeats() { continue }
+        if l.repeats() || l.role == .Metadata { continue }
+        if t.area is .Some(x) {
+            if x.corner(l.typ, false) is .Some(p) { r.lows.push((t.id, move p)) }
+            if x.corner(l.typ, true) is .Some(p) { r.highs.push((t.id, move p)) }
+            continue
+        }
         if t.lo is .Some(b) && bound_of(l, b, false) is .Some(x) { r.lows.push((t.id, move x)) }
         if t.hi is .Some(b) && bound_of(l, b, true) is .Some(x) { r.highs.push((t.id, move x)) }
     }
