@@ -196,9 +196,9 @@ Text keys get the same filter over their hashes. It is asked once for each text 
 
 | Query | Before | With the filter | DuckDB 2.0.1 |
 |---|---|---|---|
-| the orders of one quarter | 388 ms | 253 ms | 303 ms |
-| the orders of ten days | 337 ms | 182 ms | 257 ms |
-| TPC-H Q3 | 558 ms | 439 ms | |
+| the orders of one quarter | 382 ms | 242 ms | 303 ms |
+| the orders of ten days | 331 ms | 174 ms | 257 ms |
+| TPC-H Q3 | 943 ms | 404 ms | |
 
 Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
