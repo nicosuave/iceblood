@@ -82,7 +82,7 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
+In SQL: `SUMMARIZE` and `EXPLAIN`.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -92,8 +92,6 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
 [Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
-
-In tables: writing columns of the types variant, geometry and geography. They are read.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 

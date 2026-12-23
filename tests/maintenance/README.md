@@ -10,6 +10,7 @@ python tests/maintenance/compact.py iceblood 1
 python tests/maintenance/stats.py iceblood
 python tests/maintenance/adopt.py iceblood
 python tests/maintenance/relocate.py iceblood
+python tests/maintenance/rich.py iceblood
 python tests/maintenance/rest.py iceblood tests/writes/rest_catalog.py
 ```
 
@@ -20,4 +21,5 @@ python tests/maintenance/rest.py iceblood tests/writes/rest_catalog.py
 | `stats.py` | Distinct counts and partition statistics, on both versions. Each sketch's hashes are worked out again from PyIceberg's bytes, DataSketches reads it, and the partitions are compared with the manifests as PyIceberg reads them |
 | `adopt.py` | Files of DuckDB and PyArrow added to tables, tables registered under another name, and manifests with wrong sizes and counts repaired |
 | `relocate.py` | Tables moved to another path, whole and then version by version. The original is taken away, and PyIceberg reads every snapshot as before |
+| `rich.py` | Variant and geometry columns keep their values through compaction |
 | `rest.py` | The same on simulated S3 (`moto`), behind a small REST catalog, `tests/writes/rest_catalog.py`, that has PyIceberg validate each commit |

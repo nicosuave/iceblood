@@ -94,12 +94,12 @@ type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits
 
 ```sql
 create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
-  partitioned by (day(at), bucket(16, id)) with ('write.parquet.compression-codec' = 'zstd');
+  partitioned by (day(at), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
 insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
 
-A table gets format version 2, or 3 if it has defaults or times in nanoseconds; `with ('format-version' = 3)` chooses.
+A table gets format version 2, or 3 if it has defaults, times in nanoseconds, variants or geometries; `with ('format-version' = 3)` chooses.
 `location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
 table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
 
@@ -108,15 +108,17 @@ one snapshot: readers see all of it or nothing. Several writers can insert into 
 change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
 writing only if there is no object yet, as S3, Google Cloud Storage and Azure do. A directory that a catalog manages is refused.
 
-The rows of one insert have to fit in memory.
+Each column of a row group gets the encoding that is cheapest to fetch and undo, judged on a sample: a dictionary,
+differences (`DELTA_BINARY_PACKED`), lengths before text (`DELTA_LENGTH_BYTE_ARRAY`) or plain values, with zstd only
+where it pays. The property `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4` or `none`) sets one
+codec for all. A table made elsewhere that asks for `brotli` gets `zstd`, which other engines read as well. Spark's
+vectorized reader takes differences from Iceberg 1.10 on and such text from 1.11 on; for older ones, set
+`'iceblood.parquet.delta-encodings' = 'false'`.
 
-Files are compressed with `zstd`, or with `gzip` or not at all if `write.parquet.compression-codec` says so. A table
-made elsewhere that asks for `snappy`, `lz4` or `brotli` gets `zstd`, which other engines read as well.
+The rows of one insert have to fit in memory.
 
 A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
-
-`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
 
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
@@ -135,6 +137,57 @@ left goes away whole. If another writer changes the table meanwhile, the stateme
 `merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
 `by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
 `update .. from` or `delete .. using` meets several times counts once.
+
+```sql
+with old as (select id from archive.orders) delete from sales.orders o using old where o.id = old.id;
+update sales.orders set region = 'us' where id = 3 returning id, upper(region) as region;
+```
+
+`insert`, `update`, `delete` and `merge` can have queries named before them, and `returning` answers with the rows that
+they changed: as they are now, or as they were if they were deleted. For `merge`, `merge_action` says which it was.
+
+```sql
+create or replace table sales.top partitioned by (region) as select region, count(*) n from sales.orders group by region;
+alter table sales.orders add column note varchar;
+alter table sales.orders add column items.element.price decimal(9, 2);
+alter table sales.orders rename column at to placed_at;
+alter table sales.orders alter column note set not null;
+alter table sales.orders set partitioned by (month(placed_at));
+alter table sales.orders set ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
+drop table if exists sales.top;
+create schema archive;
+drop schema archive cascade;
+```
+
+A table made from a query gets its columns' types from it: every whole number is stored as a `bigint`, and every fraction
+that isn't a decimal as a `double`. The table is there with its rows or not at all. A replaced table keeps its history, so
+its older snapshots stay readable, but its columns are new ones.
+
+`alter table` writes only metadata. A column can become wider (`int` to `bigint`, `float` to `double`, more digits before a
+decimal's point, and in version 3 `date` to `timestamp`), and nothing else. Data that is there keeps its partitions when
+those of the table change. A default for a new column, which older rows then have too, takes version 3.
+
+`drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
+Outside a catalog tables can't be renamed, and those in a store can't be dropped yet.
+
+```sql
+create view sales.recent (id, region) as select id, region from sales.orders where placed_at > timestamp '2026-01-01';
+create or replace view sales.recent as select * from sales.orders where region = 'eu';
+alter view sales.recent rename to european;
+drop view sales.european;
+```
+
+Views are kept as the Iceberg view specification says, with their query's dialect given as `duckdb`. A catalog that knows
+views gives them to its other clients too. Without a catalog a view is a directory with its metadata in `view/metadata`,
+which only iceblood looks for. Names without a schema mean what they meant when the view was made.
+
+```sql
+show tables;  show tables from sales;  show all tables;  show schemas;
+describe sales.orders;  describe select region, count(*) from sales.orders group by region;
+```
+
+These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
+iceblood computes with, so `bigint` for every whole number.
 
 ## Looking after tables
 
@@ -195,7 +248,7 @@ what it did. `where` limits it to files that may have matching rows. Files of an
 Others can go on writing meanwhile. Rows that they delete from a file being rewritten are deleted from its successor. If
 they replace such a file themselves, the call gives way and leaves nothing behind. Row ids stay as they are.
 
-Not there yet: a branch other than `main`, `output-spec-id`, and tables with variants or geometries.
+Not there yet: a branch other than `main`, and `output-spec-id`.
 
 ## Geometries
 
@@ -204,6 +257,11 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 `st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
 `st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
 (`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+In `CREATE TABLE` the types are `geometry`, `geometry('EPSG:3857')`, `geography` and `geography('OGC:CRS84', 'karney')`,
+the last saying how edges run. Without a reference system they have Iceberg's own, longitude and latitude. Files and
+manifests get the box around all geometries; for geographies only when they are points, since an edge on the globe can
+leave the box around its ends. `&&` with a constant skips files and row groups by those boxes.
 
 Geometric computation, such as distances and areas, isn't there.
 
@@ -224,8 +282,13 @@ There are `variant_extract`, `variant_extract_string`, `variant_exists`, `varian
 
 Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
 from whatever columns each file has for it. A query that takes only fields of it (`v.a`, `v.b.c::date`, `v.l[1].x`) reads
-only the columns those are in, and a filter on such a field skips what the bounds of its column rule out. In Arrow they are the extension type `arrow.parquet.variant`: a struct of
-`metadata` and `value`.
+only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
+In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
+
+A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
+manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
+widest. Variants inside lists and structs are written whole.
 
 ## Storage
 

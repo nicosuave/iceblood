@@ -1,8 +1,9 @@
 # Variant columns of tables, shredded at random by DuckDB, compared with DuckDB over the same files: cols.py BIN [SEED] [ROWS]
+# With WRITE=1 in the environment the table is one that iceblood wrote from those.
 import pyarrow as pa,pyarrow.parquet as pq
 import sys,os,shutil,tempfile,json,random,subprocess,csv,io,duckdb,concurrent.futures as cf
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-from tab import table
+from tab import table,written
 B=sys.argv[1]; seed=int(sys.argv[2]) if len(sys.argv)>2 else 1; N=int(sys.argv[3]) if len(sys.argv)>3 else 3000; R=random.Random(seed)
 W=os.environ.get('KEEP') or tempfile.mkdtemp(prefix='cols'); os.makedirs(W,exist_ok=True); c=duckdb.connect(); c.sql("set timezone='UTC'")
 S=['a','b','x','','NULL','a b','c,d','it\'s','"q"','[1]','7','1.5','2020-01-01','é','日本','(x)']; K=['a','b','k','x y','l']
@@ -53,7 +54,8 @@ for f in range(3):
     st=pa.struct([fld('v',v.type,4),fld('i',pa.int64(),5)]); sch=pa.schema([fld('id',pa.int64(),1),fld('v',v.type,2),fld('s',st,3),fld('l',pa.list_(fld('element',v.type,7)),6)])
     pq.write_table(pa.Table.from_arrays([i,v,s.cast(st),l.cast(sch.field('l').type)],schema=sch),p,row_group_size=R.choice([700,2048,100000]),write_page_index=R.random()<.6,data_page_size=R.choice([2000,20000,1000000]),use_dictionary=R.random()<.7,data_page_version=R.choice(['1.0','2.0']),compression=R.choice(['snappy','zstd','none'])); files.append(p)
 F=[{'id':1,'name':'id','type':'long','required':False},{'id':2,'name':'v','type':'variant','required':False},{'id':3,'name':'s','required':False,'type':{'type':'struct','fields':[{'id':4,'name':'v','type':'variant','required':False},{'id':5,'name':'i','type':'long','required':False}]}},{'id':6,'name':'l','required':False,'type':{'type':'list','element-id':7,'element':'variant','element-required':False}}]
-table(W+'/t',F,files); c.execute("drop table t; alter table all_ rename to t")
+table(W+'/t',F,files); c.execute("drop table t; alter table all_ rename to t"); bad=0; W0=W
+if os.environ.get('WRITE'): W,bad=written(B,W,'id bigint, v variant, s struct(v variant, i bigint), l variant[]',3*N,N//2+1,c)
 print(sql(T)[:200])
 Q='''select id,v from t order by id
 select id,s from t order by id
@@ -82,7 +84,6 @@ def run(x):
     r=list(csv.reader(io.StringIO(p.stdout)))[1:]; return [tuple(y) for y in r]
 def d(v): return 'NULL' if v is None else v
 def n(rs): return [tuple(x.replace("''=","'': ") for x in r) for r in rs]
-bad=0
 with cf.ThreadPoolExecutor(3) as ex:
     ours=list(ex.map(run,Q))
 for x,o in zip(Q,ours):
@@ -99,5 +100,5 @@ for x,o in zip(Q,ours):
             if n([a])!=n([b]): print('   duckdb',str(a)[:300],'\n   ours  ',str(b)[:300]); k+=1
             if k==2: break
 print(len(Q),'queries',bad,'different, seed',seed)
-if not os.environ.get('KEEP') and not bad: shutil.rmtree(W)
+if not os.environ.get('KEEP') and not bad: shutil.rmtree(W0)
 sys.exit(bad>0)

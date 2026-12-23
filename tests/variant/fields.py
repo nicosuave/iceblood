@@ -1,9 +1,9 @@
 # Reading only some fields of shredded variants, and skipping by their bounds, compared with DuckDB over the same files:
-# fields.py BIN [SEED] [QUERIES] [ROWS]
+# fields.py BIN [SEED] [QUERIES] [ROWS]. With WRITE=1 in the environment the table is one that iceblood wrote from those.
 import pyarrow.parquet as pq
 import sys,os,shutil,datetime as dt,tempfile,random,subprocess,csv,io,re,duckdb,concurrent.futures as cf
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
-from tab import table
+from tab import table,written
 B=sys.argv[1]; seed=int(sys.argv[2]) if len(sys.argv)>2 else 1; M=int(sys.argv[3]) if len(sys.argv)>3 else 150; N=int(sys.argv[4]) if len(sys.argv)>4 else 20000; R=random.Random(seed)
 W=os.environ.get('KEEP') or tempfile.mkdtemp(prefix='fields'); os.makedirs(W,exist_ok=True); c=duckdb.connect(); c.sql("set timezone='UTC'")
 # Every field grows with the row, so that bounds are worth something, and in some stretches it is missing or of another type.
@@ -35,6 +35,8 @@ for f in range(3):
     x=pq.read_table(q); c.execute(('create table t as ' if f==0 else 'insert into t ')+f"select * from '{q}'")
     pq.write_table(x,p,row_group_size=R.choice([3000,7000,100000]),write_page_index=R.random()<.8,data_page_size=R.choice([2000,20000]),use_dictionary=R.random()<.5,compression=R.choice(['snappy','zstd'])); files.append(p)
 table(W+'/t',[{'id':1,'name':'id','type':'long','required':False},{'id':2,'name':'v','type':'variant','required':False}],files)
+bad=0
+if os.environ.get('WRITE'): W0=W; W,bad=written(B,W,'id bigint, v variant',3*N,N//4,c)
 def path():
     s='v'
     for _ in range(R.choice([0,0,0,1,1,2])): s+=R.choice(['.o',"['o']"])
@@ -84,13 +86,13 @@ def run(x):
     p=subprocess.run([B,'--warehouse',W,'--stats','--file','/dev/stdin'],input=x+';',capture_output=True,text=True)
     if p.returncode: return 'ERR '+p.stderr[:300],''
     return [tuple(y) for y in list(csv.reader(io.StringIO(p.stdout)))[1:]],p.stderr
-bad=0; pruned=0; errs=0
+pruned=0; errs=0
 with cf.ThreadPoolExecutor(4) as ex: ours=list(ex.map(run,Q))
 def tidy(rs): return [tuple('NULL' if v in ('',None) else re.sub(r"(?<![\w.])\.(?=\d)","0.",v.replace("''=","'': ")) for v in r) for r in rs]
 for x,(o,st) in zip(Q,ours):
     try: w=c.sql(f'select columns(*)::varchar from ({x})').fetchall()
     except Exception as e: w='ERR '+str(e)[:200]
-    pruned+=any(int(n) for n in re.findall(r'(?:groups|pages)_pruned: (\d+)',st))
+    pruned+=any(int(n) for n in re.findall(r'(?:files|groups|pages)_pruned: (\d+)',st))
     if isinstance(o,str) or isinstance(w,str):
         errs+=1
         # Which casts are tried depends on what is skipped and on the order of the filters, so only one side may fail.
@@ -100,5 +102,5 @@ for x,(o,st) in zip(Q,ours):
     if tidy(o)!=tidy(w):
         bad+=1; k=[(a,b) for a,b in zip(tidy(w),tidy(o)) if a!=b][:1]; print('DIFF',x,len(w),len(o),'\n   ',*(str(z)[:600] for z in k))
 print(M,'queries',bad,'different,',errs,'with a cast that fails, skipping in',pruned,'seed',seed)
-if not os.environ.get('KEEP') and not bad: shutil.rmtree(W)
+if not os.environ.get('KEEP') and not bad: shutil.rmtree(W0 if os.environ.get('WRITE') else W)
 sys.exit(bad>0)
