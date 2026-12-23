@@ -54,7 +54,7 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 - Computed whole numbers are `BIGINT`, and go to 128 bits where DuckDB reports an overflow:
   `9223372036854775807 + 1` is `9223372036854775808`.
-- Intervals are constants only: `interval 1 hour * id` is an error.
+- Intervals can't be columns of a table or a Parquet file.
 - `update .. from` and `delete .. using` count a row once; `merge` refuses to update a row twice.
 
 ## Not supported
