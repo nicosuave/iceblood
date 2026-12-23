@@ -1,0 +1,112 @@
+/// Queries whose rows go into a table: each column gets the type that the table has.
+namespace engine
+
+/// How the columns of a query go with those of a table.
+priv struct Filling {
+    /// The table's columns, without the fields inside them and those that can only be null.
+    priv fields: Vec<iceberg.Field>,
+    /// What a column that isn't given gets, as text, or a null.
+    priv others: Vec<Option<str>>,
+    /// The columns that the statement names, or none for all in order.
+    priv named: Vec<str>,
+    /// `BY NAME`: by the names of the query's columns.
+    priv by_name: bool,
+}
+
+fn Filling.other(f: Filling, i: u64) -> exec.Ex { if f.others[i] is .Some(s) { exec.Ex.text(s) } else { exec.Ex.null(.Null) } }
+
+/// Binds `q` so that it returns a column for each of `f`'s fields.
+priv fn bind_into(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, f: Filling) -> Statement fails { exec.Error } {
+    let b: Binder = new_binder(tables, values)
+    if q.body is .Values { rows } && q.with.len() + q.order.len() + q.limit.len() + q.offset.len() == 0 { return bind_rows(mut b, rows, f)? }
+    let (plan, output) = bind_query(mut b, q)?
+    let names: Vec<str> = if f.by_name { [o.name.clone() for o in output] } else { f.named.clone() }
+    let from: Vec<Option<u64>> = places_of(f, names, f.by_name || names.len() > 0, output.len())?
+    let (base, ids) = laid_bare(plan, [o.id for o in output])
+    let items: Vec<(u64, exec.Ex)> = []
+    let out: Vec<Output> = []
+    for i in 0..f.fields.len() {
+        let g: view iceberg.Field = f.fields[i]
+        let x: exec.Ex = match from[i] { .Some(k) => col(b, ids[k]), .None => f.other(i) }
+        let y: exec.Ex = as_field(mut b, x, g)?
+        let id: u64 = new_column(mut b, g.name, y.typ)
+        items.push((id, move y))
+        out.push(Output { id: id, name: g.name.clone() })
+    }
+    finished(b, compute_over(base, items, b.columns), out)
+}
+
+/// The same for rows of `VALUES`. Each value becomes what its column takes by itself, so that they needn't
+/// have a type in common, as in DuckDB.
+priv fn bind_rows(mut b: Binder, rows: Vec<Vec<sql.Expr>>, f: Filling) -> Statement fails { exec.Error } {
+    let from: Vec<Option<u64>> = places_of(f, f.named, f.named.len() > 0, rows[0].len())?
+    let all: Vec<Vec<exec.Ex>> = []
+    for r in rows {
+        if r.len() != rows[0].len() { fail wrong("the rows of VALUES have different lengths") }
+        let cells: Vec<exec.Ex> = []
+        for i in 0..f.fields.len() {
+            let x: exec.Ex = match from[i] { .Some(k) => bind_expr(mut b, r[k])?, .None => f.other(i) }
+            if x.column_list().len() > 0 { fail unsupported("VALUES with columns") }
+            cells.push(as_field(mut b, x, f.fields[i])?)
+        }
+        all.push(move cells)
+    }
+    let (plan, output) = lay_rows(mut b, move all)?
+    finished(b, move plan, output)
+}
+
+/// `x` as the type of column `f`.
+priv fn as_field(mut b: Binder, x: exec.Ex, f: iceberg.Field) -> exec.Ex fails { exec.Error } {
+    if f.nested.len() > 0 { return become(mut b, x, f.nested)? }
+    let .Some(t) = exec.type_of(f.typ) else {
+        if x.typ == .Null { return exec.Ex.null(.Text) }
+        fail unsupported("writing ${f.name}, a column of type ${f.label}")
+    }
+    if x.typ is .Nested(_) && t != .Text { fail wrong("${type_text(b, x.typ)} can't become ${t.name()}, the type of ${f.name}") }
+    cast(x.clone(), t)?
+}
+
+/// For each field of `f`, which of the query's `n` columns it gets.
+priv fn places_of(f: Filling, names: Vec<str>, named: bool, n: u64) -> Vec<Option<u64>> fails { exec.Error } {
+    let out: Vec<Option<u64>> = [.None for _ in f.fields]
+    if !named {
+        if n != f.fields.len() { fail wrong("the table has ${f.fields.len()} columns, and the query returns $n") }
+        for i in 0..n { out[i] = .Some(i) }
+        return out
+    }
+    if n != names.len() { fail wrong("the statement names ${names.len()} columns, and the query returns $n") }
+    for k in 0..names.len() {
+        let .Some(i) = place_named(f.fields, names[k]) else { fail wrong("there is no column ${names[k]}") }
+        if out[i] is .Some(_) { fail wrong("${names[k]} is there twice") }
+        out[i] = .Some(k)
+    }
+    out
+}
+
+/// The column that `name` means: one of exactly that name, or else one that differs in case.
+priv fn place_named(fields: Vec<iceberg.Field>, name: str) -> Option<u64> {
+    for i in 0..fields.len() { if fields[i].name == name { return .Some(i) } }
+    for i in 0..fields.len() { if same_name(fields[i].name, name) { return .Some(i) } }
+    .None
+}
+
+/// `p` without a projection on top that only hides what its rows are sorted by, and where `ids` are then.
+priv fn laid_bare(p: Plan, ids: Vec<u64>) -> (Plan, Vec<u64>) {
+    if p is .Project { input, items } && input is .Sort { .. } && all_columns(items) {
+        let out: Vec<u64> = ids.clone()
+        for i in 0..ids.len() { for (id, e) in items { if id == ids[i] { out[i] = e.v.to_u64() } } }
+        return (input.clone(), move out)
+    }
+    (p.clone(), ids.clone())
+}
+
+/// `items` over the rows of `p`, in the order that `p` has them.
+priv fn compute_over(p: Plan, items: Vec<(u64, exec.Ex)>, columns: Vec<ColumnInfo>) -> Plan {
+    if p is .Sort { input, keys, limit, offset } && keys.len() > 0 {
+        // A projection above the sort would lose its order.
+        let all: Vec<(u64, exec.Ex)> = items.clone()
+        for id in input.outputs() { all.push((id, exec.Ex.col(id, columns[id].typ))) }
+        return Plan.Sort { input: Plan.Project { input: input.clone(), items: move all }, keys: keys.clone(), limit: limit, offset: offset }
+    }
+    Plan.Project { input: p.clone(), items: items.clone() }
+}
