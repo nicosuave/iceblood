@@ -296,8 +296,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | **Missing** |
-| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | **Missing** |
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `exec/distance.blood`. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
+| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
 | N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
 | N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
 | N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |
