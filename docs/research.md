@@ -98,7 +98,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I8 | Load a query's tables together (DI 1646) | | Built |
 | I9 | Keep metadata apart from credentials (DI 1739) | | Built: credentials live in the pool |
 | I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
-| I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | **Missing** |
+| I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | Built: the `ndv` that a theta sketch's writer leaves in the metadata, for the very snapshot that is read, as D does. The Puffin file isn't opened. Estimates only |
 | I12 | Split offsets (CH 141711) | Check against the footer | **Missing** |
 | I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | **Missing** (our idea) |
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
