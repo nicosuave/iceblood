@@ -9,18 +9,19 @@ priv const ROWS_A_LIST: u64 = 200
 
 /// Makes an index of a column of vectors that has none for this metric.
 priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let (metric, lists): (vector.Metric, u64) = (.Line, 0)
+    let (metric, lists, whole): (vector.Metric, u64, bool) = (.Line, 0, true)
     for (k, v) in make.options {
         if k == "metric" && v is "l2" | "l2sq" { metric = .Line }
         else if k == "metric" && v == "cosine" { metric = .Angle }
         else if k == "metric" && v == "ip" { metric = .NegDot }
+        else if k == "vectors" && v is "true" | "false" { whole = v == "true" }
         else if k == "lists" {
             let n: Option<u64> = try std.text.parse_u64(v)
             let .Some(some) = n else { fail said("lists is a number, and not $v") }
             if some == 0 || some > 1_000_000 { fail said("an index has 1 to 1000000 lists, and not $v") }
             lists = some
         }
-        else { fail said("a vector index has the options metric, which is l2, cosine or ip, and lists, and not $k = $v") }
+        else { fail said("a vector index has the options metric, which is l2, cosine or ip, lists, and vectors, which is true or false, and not $k = $v") }
     }
     let o: ledger.Open = open_target(make.table, mut lake, pool)?
     let .Some(f) = o.table.field(make.column) else { fail said("the table has no column ${make.column}") }
@@ -32,24 +33,22 @@ priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore
     }
     let files: Vec<iceberg.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let .Some(m) = find_clusters(j, o, f, metric, lists, files, pool)? else { fail said("column ${f.name} has no vectors yet, and an index is made from those that there are") }
-    let ps: Vec<ledger.Piece> = vector_parts(j, o, f, index_name(make, f), m, files, pool)?
-    ledger.attach(mut o, move ps, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    attach_vectors(j, mut o, f, index_name(make, f), m, whole, files, mut lake, pool)?
 }
 
 priv fn is_vectors(f: iceberg.Field) -> bool { f.nested.len() == 2 && f.nested[0].form == .List && f.nested[1].typ is .Float | .Double }
 
-/// Pieces for the data files that vector indexes don't cover. They go in the clusters that there are.
-priv fn more_vectors(j: Job, o: ledger.Open, files: Vec<iceberg.Entry>, pool: objstore.Pool) -> Vec<ledger.Piece> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let out: Vec<ledger.Piece> = []
+/// Adds the data files that vector indexes don't cover. They go in the clusters that there are.
+priv fn more_vectors(j: Job, mut o: ledger.Open, files: Vec<iceberg.Entry>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for x in move scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) } {
         let .Some(f) = o.table.field_by_id(x.field) else { continue }
         let more: Vec<iceberg.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
         if more.len() == 0 { continue }
+        let (whole, name): (bool, str) = (x.whole, x.name.clone())
         let m: vector.Model = move x.model
         m.ready()
-        for p in move vector_parts(j, o, f, x.name, m, more, pool)? { out.push(move p) }
+        attach_vectors(j, mut o, f, name, m, whole, more, mut lake, pool)?
     }
-    out
 }
 
 /// Finds clusters for column `f`, or none if it has no vectors. `lists` 0 means as many as suit the rows.
@@ -85,14 +84,18 @@ priv fn find_clusters(j: Job, o: ledger.Open, f: iceberg.Field, metric: vector.M
 
 priv fn files_of(o: ledger.Open, files: Vec<iceberg.Entry>) -> scan.Relation { .Listed { table: o.table.clone(), files: files.clone(), seen: files.len() } }
 
-/// Makes index parts for column `f` of data files `files`.
+/// Makes index parts for column `f` of data files `files`, and adds each to the table as soon as it is made.
+/// They have the vectors too if they should be `whole`, unless those are doubles: distances from these
+/// rounded to floats wouldn't be exact.
 @overflow(wrap)
-priv fn vector_parts(j: Job, o: ledger.Open, f: iceberg.Field, name: str, m: vector.Model, files: Vec<iceberg.Entry>, pool: objstore.Pool) -> Vec<ledger.Piece>
+priv fn attach_vectors(j: Job, mut o: ledger.Open, f: iceberg.Field, name: str, m: vector.Model, whole: bool, files: Vec<iceberg.Entry>, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let out: Vec<ledger.Piece> = []
-    // A part is made in memory: twice a code and its factors for each row, and all of it again when it is put in order.
-    let most: u64 = std.num.clamp(j.limits.memory / 2 / (4 * (m.centroids.dims / 8 + 40)), 1, 0xffff_ffff)
+    let keep: bool = whole && f.nested[1].typ == .Float
+    let d: u64 = m.centroids.dims
+    // A part is made in memory: twice a code and its factors for each row, and all of it again when it is put in order
+    // and in a file. The same goes for the vectors.
+    let most: u64 = std.num.clamp(j.limits.memory / 2 / (4 * (d / 8 + 40) + if keep { 2 * vector.stored_size(d) } else { 0 }), 1, 0xffff_ffff)
     let from: u64 = 0
     while from < files.len() {
         let mine: Vec<iceberg.Entry> = []
@@ -105,13 +108,15 @@ priv fn vector_parts(j: Job, o: ledger.Open, f: iceberg.Field, name: str, m: vec
             from += 1
         }
         if rows > 0xffff_ffff { fail .Unsupported { what: "an index of a data file with four billion rows or more" } }
-        let r: scan.ScanResult<scan.VectorSink> = scan.run<vector.Model, scan.VectorSink>(files_of(o, mine), scan.vector_spec(f.name, m.centroids.dims), pool, j.limits.scan, m, scan.VectorSink { builder: vector.Builder.new(), bases: move bases }) catch { e => fail scan_error(e) }
+        let r: scan.ScanResult<scan.VectorSink> = scan.run<vector.Model, scan.VectorSink>(files_of(o, mine), scan.vector_spec(f.name, m.centroids.dims), pool, j.limits.scan, m, scan.VectorSink { builder: vector.Builder.new(), whole: keep, bases: move bases }) catch { e => fail scan_error(e) }
         // Rows go by their file's number, so the scan must number them the same way.
         if r.urls != [e.url.clone() for e in mine] { fail said("the table's data files were listed twice") }
         let made: vector.Built = r.sink.builder.finish(m, f.id, [vector.Covered { path: e.url.clone(), rows: e.rows } for e in mine])
         let blob = puffin.Blob { typ: vector.PART_TYPE, fields: [f.id], props: [(vector.HEAD, "${made.head.len()}"), ("name", name.clone()), ("metric", m.metric.name())] }
         if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
-        out.push(ledger.Piece { blob: move blob, bytes: [std.mem.take(mut made.lists), std.mem.take(mut made.head)] })
+        let bytes: Vec<Vec<u8>> = [std.mem.take(mut made.lists)]
+        for x in move made.vectors { bytes.push(move x) }
+        bytes.push(std.mem.take(mut made.head))
+        ledger.attach(mut o, [ledger.Piece { blob: move blob, bytes: move bytes }], mut lake.rest, pool) catch { e => fail ledger_error(e) }
     }
-    out
 }
