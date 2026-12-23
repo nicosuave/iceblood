@@ -1,0 +1,155 @@
+/// The best rows of each partition, for queries that keep only those with a low rank.
+namespace exec
+
+/// Fewer rows than this are sorted sooner than they are thinned out.
+priv const THIN_ROWS: u64 = 8192
+/// The most bits a partition's number may take.
+priv const PART_BITS: u64 = 16
+
+/// The rows of `table` that can be among the first `n` of their partition, and maybe some more: those
+/// that the first sort key leaves behind `n` others go. Gives `table` itself where that wouldn't save
+/// much. DuckDB 2.0 turns such a query into an `arg_min(.., n)`, but only for `row_number`
+/// (`TopNWindowElimination`); rows level with the last one stay here, so `rank` works as well.
+@overflow(wrap)
+pub fn leading_rows(mut cx: Context, table: u64, partition: Vec<u64>, order: Vec<SortKey>, n: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if cx.on_disk(table) || n == 0 || order.len() == 0 { return table }
+    let store: u64 = cx.tables[table].store
+    if cx.stores[store].n < THIN_ROWS { return table }
+    let by: Vec<u64> = places(cx, table, partition)?
+    let at: u64 = cx.column(table, order[0].id)?
+    let r: view Rows = cx.stores[store]
+    let key: view Col = r.cols[at]
+    if key.high.len() > 0 { return table }
+    let packing: Vec<(i64, u64)> = part_bits(r, by) ?? { return table }
+    let bits: u64 = 0
+    for (_, w) in packing { bits += w }
+    let spans: Vec<(u64, u64)> = []
+    let step: u64 = r.n / cx.workers + 1
+    for k in 0..cx.workers { spans.push((std.num.min(k * step, r.n), std.num.min((k + 1) * step, r.n))) }
+    let counts: Vec<Vec<u64>> = std.tasks.par_map<(u64, u64), Vec<u64>>(spans, |s: (u64, u64)| -> Vec<u64> { part_counts(r, by, packing, bits, s) })
+    let left: u64 = 0
+    for p in 0..1u64 << bits {
+        let all: u64 = 0
+        for c in counts { all += c[p] }
+        left += std.num.min(all, n)
+    }
+    if left > r.n / 4 { return table }
+    let ranks: Vec<i64> = if key.typ.is_bytes() { text_ranks(key, cx.dicts[key.dict]) } else { [] }
+    let best: Vec<Vec<Vec<i64>>> = std.tasks.par_map<(u64, u64), Vec<Vec<i64>>>(spans, |s: (u64, u64)| -> Vec<Vec<i64>> { best_of(r, by, packing, bits, key, ranks, order[0], n, s) })
+    let bars: Vec<i64> = []
+    for p in 0..1u64 << bits {
+        let all: Vec<i64> = []
+        for b in best { all.append_copy(b[p]) }
+        bars.push(if all.len() < n { std.i64.MAX } else { nth(mut all, n) })
+    }
+    let kept: Vec<Vec<u32>> = std.tasks.par_map<(u64, u64), Vec<u32>>(spans, |s: (u64, u64)| -> Vec<u32> { within_bars(r, by, packing, key, ranks, order[0], bars, s) })
+    let rows: Vec<u32> = []
+    for k in kept { rows.append_copy(k) }
+    if rows.len() > r.n / 2 { return table }
+    let ids: Vec<u64> = cx.tables[table].ids.clone()
+    let out: Rows = r.take_wide(rows)
+    while ids.len() < out.cols.len() { ids.push(NO_NAME) }
+    cx.add(move out, ids)
+}
+
+/// How to number partitions by the columns `by`: each one's least value, and the bits it takes with 0
+/// for null. `.None` when they span too much.
+@overflow(wrap)
+priv fn part_bits(r: Rows, by: Vec<u64>) -> Option<Vec<(i64, u64)>> needs { std.tasks.Tasks } {
+    let out: Vec<(i64, u64)> = []
+    let bits: u64 = 0
+    for c in by {
+        if r.cols[c].high.len() > 0 { return .None }
+        let (lo, hi) = slice_bounds(r.cols[c].vals)
+        let span: u64 = (hi - lo).to_u64()
+        if span >= 1u64 << PART_BITS { return .None }
+        out.push((lo, bits_for(span + 1)))
+        bits += bits_for(span + 1)
+    }
+    if bits > PART_BITS { .None } else { .Some(move out) }
+}
+
+/// The partitions of rows `from..from + codes.len()`.
+@overflow(wrap)
+priv fn part_codes(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, from: u64, mut codes: [u64]) {
+    std.slice.fill<u64>(mut codes, 0)
+    for k in 0..by.len() {
+        let c: view Col = r.cols[by[k]]
+        let (lo, w) = packing[k]
+        let xs: [i64] = c.vals[from..from + codes.len()]
+        if c.nulls {
+            for i in 0..codes.len() { codes[i] = codes[i] << w | (if bit(c.valid, from + i) { (xs[i] - lo).to_u64() + 1 } else { 0 }) }
+        } else { for i in 0..codes.len() { codes[i] = codes[i] << w | ((xs[i] - lo).to_u64() + 1) } }
+    }
+}
+
+/// The places of the same rows by the first sort key. A null shares its place with the least or
+/// greatest value there is, which may keep a row too many.
+priv fn key_places(c: Col, ranks: Vec<i64>, k: SortKey, from: u64, mut out: [i64]) {
+    let xs: [i64] = if ranks.len() > 0 { ranks } else { c.vals }
+    let reals: bool = c.typ == .Double
+    for i in 0..out.len() { out[i] = place_of(xs[from + i], reals, k.descending) }
+    if c.nulls { for i in 0..out.len() { if !bit(c.valid, from + i) { out[i] = if k.nulls_first { std.i64.MIN } else { std.i64.MAX } } } }
+}
+
+@overflow(wrap)
+priv fn part_counts(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, bits: u64, span: (u64, u64)) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(1u64 << bits, 0)
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let from: u64 = span.0
+    while from < span.1 {
+        let m: u64 = std.num.min(BATCH, span.1 - from)
+        part_codes(r, by, packing, from, mut codes.slice_mut(0, m))
+        for i in 0..m { out[codes[i]] = out[codes[i]] + 1 }
+        from += m
+    }
+    out
+}
+
+/// The `n`th least of `xs`, which keeps only the `n` least.
+priv fn nth(mut xs: Vec<i64>, n: u64) -> i64 requires n > 0 {
+    xs.sort()
+    xs.truncate(n)
+    xs[xs.len() - 1]
+}
+
+/// The `n` first places of each partition among the rows of `span`, and maybe as many more.
+priv fn best_of(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, bits: u64, key: Col, ranks: Vec<i64>, k: SortKey, n: u64, span: (u64, u64)) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = []
+    for _ in 0..1u64 << bits { out.push([]) }
+    let bars: Vec<i64> = Vec.filled<i64>(1u64 << bits, std.i64.MAX)
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let at: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let full: u64 = std.num.max(std.u64.saturating_mul(n, 2), 64)
+    let from: u64 = span.0
+    while from < span.1 {
+        let m: u64 = std.num.min(BATCH, span.1 - from)
+        part_codes(r, by, packing, from, mut codes.slice_mut(0, m))
+        key_places(key, ranks, k, from, mut at.slice_mut(0, m))
+        for i in 0..m {
+            let p: u64 = codes[i]
+            if at[i] >= bars[p] { continue }
+            out[p].push(at[i])
+            if out[p].len() >= full { bars[p] = nth(mut out[p], n) }
+        }
+        from += m
+    }
+    out
+}
+
+/// The rows of `span` that no bar turns away.
+@overflow(wrap)
+priv fn within_bars(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, key: Col, ranks: Vec<i64>, k: SortKey, bars: Vec<i64>, span: (u64, u64)) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let at: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let from: u64 = span.0
+    while from < span.1 {
+        let m: u64 = std.num.min(BATCH, span.1 - from)
+        part_codes(r, by, packing, from, mut codes.slice_mut(0, m))
+        key_places(key, ranks, k, from, mut at.slice_mut(0, m))
+        for i in 0..m { if at[i] <= bars[codes[i]] { out.push((from + i).to_u32()) } }
+        from += m
+    }
+    out
+}
