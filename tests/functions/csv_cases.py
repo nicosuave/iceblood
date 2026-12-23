@@ -30,7 +30,8 @@ def sniffed(r):
     if isinstance(r,str) or 'Prompt' not in r[0]: return r
     return r[0],r[1],[[' '.join(sorted(re.split(r',\s*|\(|\);',v))) if n in('UserArguments','Prompt') else v for n,v in zip(r[0],row)] for row in r[2]]
 # Calls whose answers differ on purpose, or that wait for something else.
-KNOWN=[(r'buffer_size','rows have to fit in the buffer there, and some faults depend on where one ends'),
+KNOWN=[(r'timestamp_tz\.csv.*TIMESTAMPTZ.*timestampformat','the format is used for times with a zone too'),
+    (r'buffer_size','rows have to fit in the buffer there, and some faults depend on where one ends'),
     (r"unterminated_quote_escape\.csv'$",'a file with nothing but three quotes'),
     (r'timestamp_with_tz\.csv|ubn\*|ubn\[(12|23)\]|ubn\[!1-2\]','times with the name of a zone stay text'),
     (r'normalize_names_6','letters with another form, such as m²'),
