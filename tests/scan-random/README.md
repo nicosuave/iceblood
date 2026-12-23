@@ -13,3 +13,5 @@ makes a run repeatable. A script ends with an error when an answer differs.
   `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
 - `nest.py BIN N`: fields of structs, with nulls at each level.
 - `tz.py BIN N SEED`: timestamps with and without a zone, and partitions by year, month, day and hour.
+- `sess.py BIN N SEED [CACHE_MB [TABLES]]`: many queries on one server, so that later ones are answered from its caches. TPC-H at scale
+  factor 1, made on first use, read through the simulated store.
