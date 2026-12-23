@@ -7,7 +7,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 ## Queries
 
 - `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`; `ASOF` joins of every kind, and `POSITIONAL` joins
 - Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
 - `FROM t, LATERAL (SELECT ... WHERE x = t.x ORDER BY y LIMIT 3)`: subqueries in `FROM` can read the tables before them, with or without `LATERAL`
 - Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
@@ -108,7 +108,6 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `ASOF` and `POSITIONAL` joins
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
 - `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows
 - `AT TIME ZONE`, `COLLATE`

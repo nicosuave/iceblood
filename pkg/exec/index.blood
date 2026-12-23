@@ -18,6 +18,13 @@ pub struct Index {
     /// Whether some row has a null in its key, and how many rows there are.
     priv nulls: bool,
     priv rows: u64,
+    /// The column by which each key's rows are in order, as [[Context.nearest_index]] puts them, and its values in the
+    /// order of `list`. Nulls come last, and `ends[i]` is where those of key `i` start.
+    priv by: Option<u64> = .None,
+    priv values: Vec<i64> = [],
+    priv ends: Vec<u32> = [],
+    /// Whether `values` are doubles, by [[ordered]].
+    priv reals: bool = false,
 }
 
 /// Bits of the direct table: enough for keys that fill an eighth of their range, but no more than 2^28
@@ -25,7 +32,7 @@ pub struct Index {
 priv fn direct_bits(rows: u64) -> u64 { std.num.min(std.num.max(bits_for(rows * 8), 16), 28) }
 
 /// The memory it takes.
-pub fn Index.size(ix: Index) -> u64 { ix.groups.size() + (ix.first.len() + ix.starts.len() + ix.list.len()) * 4 }
+pub fn Index.size(ix: Index) -> u64 { ix.groups.size() + (ix.first.len() + ix.starts.len() + ix.list.len() + ix.ends.len()) * 4 + ix.values.len() * 8 }
 
 /// Has every worker help with the indexes that the joins of `p` from step `from` up to `to` need, if
 /// their tables are large. [[Context.index]] finds them later.
@@ -39,7 +46,8 @@ pub fn Context.index_wide(mut cx: Context, p: Pipeline, from: u64, to: u64) need
         let cols: Vec<u64> = []
         for id in join.built { cols.push(cx.column(join.build, id)?) }
         let done: bool = false
-        for x in cx.indexes { done = done || (x.store == store && x.cols == cols) }
+        let by: Option<u64> = if join.nearest is .Some(x) { .Some(cx.column(join.build, x.built)?) } else { .None }
+        for x in cx.indexes { done = done || (x.store == store && x.cols == cols && x.by == by) }
         for c in cols { done = done || rows.cols[c].high.len() > 0 }
         if done { continue }
         let ix: Index = blank_index(store, cols, rows.n)
@@ -56,6 +64,7 @@ pub fn Context.index_wide(mut cx: Context, p: Pipeline, from: u64, to: u64) need
         for c in cols { ix.nulls = ix.nulls || rows.cols[c].any_null() }
         let gid: Vec<u32> = ix.groups.fill_wide(rows, cols, cx.workers)
         if gid.len() > 0 { ix.list_wide(gid) }
+        if by is .Some(c) { ix.order_wide(rows.cols[c], c) }
         cx.indexes.push(move ix)
     }
 }
@@ -71,7 +80,7 @@ priv fn blank_index(store: u64, cols: Vec<u64>, n: u64) -> Index {
 @overflow(wrap)
 pub fn Context.index(mut cx: Context, store: u64, cols: Vec<u64>) -> u64 {
     for i in 0..cx.indexes.len() {
-        if cx.indexes[i].store == store && cx.indexes[i].cols == cols { return i }
+        if cx.indexes[i].store == store && cx.indexes[i].cols == cols && cx.indexes[i].by is .None { return i }
     }
     let rows: view Rows = cx.stores[store]
     let ix = build_index(rows, store, cols, rows.n * 32 > cx.disk.memory / 4)
@@ -281,4 +290,167 @@ pub fn Groups.expect(mut g: Groups, ends: Vec<(i64, i64)>, n: u64, fill: bool) {
 @overflow(wrap)
 priv fn first_rows(first: [u32], n: u64, mut at: [i64]) requires n <= at.len() {
     for i in 0..n { if at[i] >= 0 { at[i] = first[at[i].to_u64()].to_i64() } }
+}
+
+// ---- ASOF ----
+
+/// The index over columns `cols` of a store with each key's rows in the order of column `by`.
+@overflow(wrap)
+pub fn Context.nearest_index(mut cx: Context, store: u64, cols: Vec<u64>, by: u64) -> u64 {
+    for i in 0..cx.indexes.len() { if cx.indexes[i].store == store && cx.indexes[i].cols == cols && cx.indexes[i].by == .Some(by) { return i } }
+    let rows: view Rows = cx.stores[store]
+    let ix: Index = build_index(rows, store, cols, rows.n * 32 > cx.disk.memory / 4)
+    ix.list_each()
+    let part: Ordered = ordered_part(ix, rows.cols[by], 0, ix.groups.n)
+    ix.take_order([move part], rows.cols[by], by)
+    cx.indexes.push(move ix)
+    cx.indexes.len() - 1
+}
+
+/// The same with every worker, for an index that has its rows listed.
+@overflow(wrap)
+priv fn Index.order_wide(mut ix: Index, c: Col, by: u64) needs { std.tasks.Tasks } {
+    ix.list_each()
+    // Ranges of keys with about as many rows each.
+    let cuts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for g in 0..ix.groups.n {
+        if g + 1 < ix.groups.n && (ix.starts[g + 1] - ix.starts[from]).to_u64() < RANKED { continue }
+        cuts.push((from, g + 1))
+        from = g + 1
+    }
+    let parts: Vec<Ordered> = std.tasks.par_map_dynamic<(u64, u64), Ordered>(cuts, 1, |k: (u64, u64)| -> Ordered { ordered_part(ix, c, k.0, k.1) })
+    ix.take_order(move parts, c, by)
+}
+
+/// Lists the rows of an index that has one for each key.
+priv fn Index.list_each(mut ix: Index) {
+    if ix.starts.len() > 0 { return }
+    ix.starts = [i.to_u32() for i in 0..ix.groups.n + 1]
+    ix.list = [i.to_u32() for i in 0..ix.groups.n]
+}
+
+/// The rows of some keys in order, their values, and where each key's nulls start if there are any.
+priv struct Ordered {
+    list: Vec<u32>,
+    values: Vec<i64>,
+    ends: Vec<u32>,
+}
+
+priv fn Index.take_order(mut ix: Index, move parts: Vec<Ordered>, c: Col, by: u64) {
+    ix.by = .Some(by)
+    ix.reals = c.typ == .Double
+    ix.values = Vec.with_capacity<i64>(ix.list.len())
+    ix.list = Vec.with_capacity<u32>(ix.list.len())
+    for p in move parts {
+        ix.values.append_copy(p.values)
+        ix.list.append_copy(p.list)
+        ix.ends.append_copy(p.ends)
+    }
+}
+
+/// Keys `first..past` of `ix` with their rows in the order of column `c`, nulls last.
+@overflow(wrap)
+priv fn ordered_part(ix: Index, c: Col, first: u64, past: u64) -> Ordered {
+    let reals: bool = c.typ == .Double
+    let out = Ordered { list: [], values: [], ends: [] }
+    if first == past { return out }
+    let base: u64 = ix.starts[first].to_u64()
+    let n: u64 = ix.starts[past].to_u64() - base
+    out.list = ix.list[base..base + n].to_vec()
+    out.values = Vec.with_capacity<i64>(n)
+    for i in out.list { out.values.push(if reals { ordered(c.vals[i.to_u64()]) } else { c.vals[i.to_u64()] }) }
+    let some: Vec<(i64, u32)> = []
+    for g in first..past {
+        let from: u64 = ix.starts[g].to_u64() - base
+        let to: u64 = ix.starts[g + 1].to_u64() - base
+        let end: u64 = if c.nulls { out.nulls_last(c, from, to) } else { to }
+        if c.nulls { out.ends.push((base + end).to_u32()) }
+        if is_rising(out.values[from..end]) { continue }
+        some.clear()
+        for i in from..end { some.push((out.values[i], out.list[i])) }
+        some.sort()
+        for i in 0..some.len() {
+            out.values[from + i] = some[i].0
+            out.list[from + i] = some[i].1
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn is_rising(xs: [i64]) -> bool {
+    for i in 1..xs.len() { if xs[i - 1] > xs[i] { return false } }
+    true
+}
+
+/// Moves those of rows `from..to` whose value is null behind the others, and returns where they start.
+@overflow(wrap)
+priv fn Ordered.nulls_last(mut o: Ordered, c: Col, from: u64, to: u64) -> u64 {
+    let end: u64 = from
+    for i in from..to {
+        if !bit(c.valid, o.list[i].to_u64()) { continue }
+        if end < i {
+            let (v, r): (i64, u32) = (o.values[i], o.list[i])
+            o.values[i] = o.values[end]
+            o.list[i] = o.list[end]
+            o.values[end] = v
+            o.list[end] = r
+        }
+        end += 1
+    }
+    end
+}
+
+/// Which rows an `ASOF` join looks at: those below or above a value, and with `strict` none that are level with it.
+@derive(Copy)
+pub struct Toward {
+    pub below: bool,
+    pub strict: bool,
+}
+
+/// For each of `n` probing rows with key `key[i]`, the row that comes nearest to `to`, or -1. The lookups are done
+/// step by step for all rows, so that the waits for memory overlap.
+@overflow(wrap)
+pub fn Index.nearest(ix: Index, key: [i64], to: Reg, n: u64, side: Toward, mut out: Vec<i64>) {
+    let from: Vec<u32> = Vec.filled<u32>(n, 0)
+    let past: Vec<u32> = Vec.filled<u32>(n, 0)
+    let ends: view Vec<u32> = ix.ends
+    for i in 0..n {
+        if key[i] < 0 || to.nulls && !bit(to.valid, i) { continue }
+        let g: u64 = key[i].to_u64()
+        from[i] = ix.starts[g]
+        past[i] = if ends.len() > 0 { ends[g] } else { ix.starts[g + 1] }
+    }
+    // Below, the first value past those that will do. Above, the first that will.
+    let over: bool = side.below != side.strict
+    out.clear()
+    for i in 0..n {
+        let v: i64 = if ix.reals { ordered(to.vals[i]) } else { to.vals[i] }
+        let at: u64 = first_past(ix.values, from[i].to_u64(), past[i].to_u64(), if over { v } else { v - 1 }, !over && v == std.i64.MIN)
+        let least: u64 = from[i].to_u64()
+        if !side.below { out.push(if at < past[i].to_u64() { at.to_i64() } else { -1 }) }
+        else if at == least { out.push(-1) }
+        else {
+            // Of rows with the same value the first, as from above.
+            at -= 1
+            if at > least && ix.values[at - 1] == ix.values[at] { at = first_past(ix.values, least, at, ix.values[at] - 1, ix.values[at] == std.i64.MIN) }
+            out.push(at.to_i64())
+        }
+    }
+    for i in 0..n { if out[i] >= 0 { out[i] = ix.list[out[i].to_u64()].to_i64() } }
+}
+
+/// The first of the rising values `xs[from..to]` that is more than `v`, or just the first if `any`.
+@overflow(wrap)
+priv fn first_past(xs: [i64], from: u64, to: u64, v: i64, any: bool) -> u64 {
+    if any { return from }
+    let lo: u64 = from
+    let n: u64 = to - from
+    while n > 0 {
+        let half: u64 = (n + 1) / 2
+        lo += if xs[lo + half - 1] <= v { half } else { 0 }
+        n -= half
+    }
+    lo
 }
