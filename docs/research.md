@@ -390,7 +390,7 @@ The whole write-up, with what was measured, what was set aside and why: [researc
 
 ## Table maintenance
 
-The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G16 there are the traps that each part has to pass.
+The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G18 there are the traps that each part has to pass.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
@@ -405,9 +405,9 @@ The whole write-up, with a list of every operation (O1 to O28) and who has it: [
 | U9 | Position deletes merged, and turned into deletion vectors in v3 (Iceberg, DI 1871) | Positions of files that are gone are dropped | **Missing** |
 | U10 | Equality deletes turned into deletion vectors or position deletes (Iceberg's Flink module) | Only rows with a lower sequence number | **Missing** |
 | U11 | Deletes that no longer apply dropped (Iceberg 17205) | G14 | **Missing** |
-| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | **Missing** |
-| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Missing** |
-| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Missing** |
-| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | **Missing** |
+| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | Built, `CALL system.rewrite_manifests`. Entries keep their numbers and row ids, manifests aim at `commit.manifest.target-size-bytes`, and other writers' appends meanwhile are kept. Where Iceberg caches the entries on disk or in memory, they are held in memory |
+| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Differs** on purpose, `CALL system.expire_snapshots`. Statistics entries with search indexes move to a snapshot that stays, on an empty one if none has room. Naming `snapshot_ids` expires only those, where Iceberg also takes old ones. One file under two names (`s3a://` and `s3://`, or through a link) counts as one. Files outside the table's own directories stay, as does everything in a table copied from elsewhere (G17). Metadata goes first, and if anything still needed can't be read, no file is removed |
+| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Differs** on purpose, `CALL system.remove_orphan_files`. The directory is listed before the metadata is read, so what is committed in between counts as used. Under 24 hours only a dry run is allowed. Refused: another table inside the directory, a copied table (G17), and a file whose age the store doesn't tell stays |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | Built: `CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `cherrypick_snapshot`, `publish_changes`, `fast_forward`, `ancestors_of`. Writing to a branch isn't there yet |
 | U16 | Table and partition statistics written (Iceberg) | Entries of other blobs in the same snapshot are kept (G9) | **Missing** |
 | U17 | Tables and partitions ranked by what a rewrite would save (AutoComp, [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite | **Missing** |

@@ -1,0 +1,298 @@
+/// A table's snapshots, branches and tags, and moving between them. The rules are those of Iceberg's
+/// `SetSnapshotOperation`, `UpdateSnapshotReferencesOperation` and `CherryPickOperation`.
+namespace ledger
+
+@derive(Eq, Show)
+pub struct Snap {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub at: i64,
+    pub schema_id: i64,
+    pub list: str,
+    /// Named in place by old tables without a manifest list.
+    pub manifests: Vec<str>,
+    pub summary: Doc,
+}
+
+/// How often a change is worked out again when others get there first.
+priv const CHANGE_TRIES: u64 = 20
+
+pub fn snaps_in(d: Doc) -> Vec<Snap> fails { std.json.Bad } {
+    let out: Vec<Snap> = []
+    for t in d.list("snapshots")? {
+        let s: Doc = Doc.parse(t)?
+        let ms: Vec<str> = []
+        for m in s.list("manifests")? { ms.push(std.json.decode<str>(m)?) }
+        out.push(Snap { id: s.long("snapshot-id") ?? -1, parent: s.long("parent-snapshot-id"), at: s.long("timestamp-ms") ?? 0, schema_id: s.long("schema-id") ?? -1, list: s.text("manifest-list") ?? "", manifests: ms, summary: s.object("summary")? })
+    }
+    out
+}
+
+pub fn Open.snaps(o: Open) -> Vec<Snap> fails { LedgerError } { snaps_in(o.doc) catch { _ => fail bad_metadata(o.table.location) } }
+
+pub fn Open.refs(o: Open) -> Vec<Ref> fails { LedgerError } { refs_in(o.doc) catch { _ => fail bad_metadata(o.table.location) } }
+
+pub fn find_ref(rs: Vec<Ref>, name: str) -> Option<Ref> {
+    for r in rs { if r.name == name { return .Some(r.clone()) } }
+    .None
+}
+
+pub fn find_snap(ss: Vec<Snap>, id: i64) -> Option<Snap> {
+    for s in ss { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+/// Snapshot `id` and those it came from, newest first, as far as they are known.
+pub fn lineage(ss: Vec<Snap>, id: i64) -> Vec<i64> {
+    let from: Map<i64, i64> = Map.new()
+    for s in ss { from.insert(s.id, s.parent ?? -1) }
+    let out: Vec<i64> = []
+    let at: i64 = id
+    // Metadata that goes round in a circle must not keep this one going.
+    while out.len() < ss.len() && from.lookup(at) is .Some(up) {
+        out.push(at)
+        at = up
+    }
+    out
+}
+
+/// Commits what `plan` makes of the table's newest version. It is asked again when others were faster. No
+/// updates mean there is nothing to do.
+fn change(mut o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool, plan: |Open| -> Result<Vec<Update>, LedgerError>) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for k in 0..CHANGE_TRIES {
+        if k > 0 {
+            std.sys.Clock.sleep(std.time.millis(fresh_id()? % 50 * k.to_i64()))
+            o = o.again(mut cat, pool)?
+        }
+        let us: Vec<Update> = match plan(o) { .Ok(us) => us.clone(), .Err(e) => fail e.clone() }
+        if us.len() == 0 { return }
+        let done: Result<(), LedgerError> = try commit(mut o, refs_as_they_are(o, us)?, us, mut cat, pool)
+        match done {
+            .Ok(_) => return,
+            .Err(e) => if !(e is .Conflict { .. }) { fail e.clone() },
+        }
+    }
+    fail .Conflict { name: o.name.clone() }
+}
+
+/// That no branch or tag has moved, and that those to be made aren't there.
+fn refs_as_they_are(o: Open, us: Vec<Update>) -> Vec<Need> fails { LedgerError } {
+    let rs: Vec<Ref> = o.refs()?
+    let out: Vec<Need> = [Need.At { ref: r.name.clone(), snapshot: .Some(r.snapshot) } for r in rs]
+    for u in us { if u is .SetRef { ref } { if find_ref(rs, ref.name) is .None { out.push(.At { ref: ref.name.clone(), snapshot: .None }) } } }
+    out
+}
+
+/// Where a table is to go back or on to.
+@derive(Eq, Show)
+pub enum Target {
+    /// Any snapshot.
+    Snapshot { id: i64 }
+    /// One that the current one came from.
+    Ancestor { id: i64 }
+    /// The newest such one before a time.
+    Before { at: i64 }
+    Named { ref: str }
+}
+
+priv fn unknown_snapshot(id: i64) -> LedgerError { .Wrong { what: "there is no snapshot $id" } }
+
+/// Makes another snapshot the current one. Returns the one before and the new one.
+pub fn set_current(mut o: Open, to: Target, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> (Option<i64>, i64) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let (was, now): (Option<i64>, i64) = (.None, -1)
+    change(mut o, mut cat, pool, |o: Open| -> Result<Vec<Update>, LedgerError> {
+        try {
+            was = snapshot_id(o)
+            now = pick_target(o, to)?
+            if was == .Some(now) { [] } else { [.SetRef { ref: moved_ref(o, "main", now)? }] }
+        }
+    })?
+    (was, now)
+}
+
+/// Branch `name` at snapshot `id`, kept for as long as before.
+priv fn moved_ref(o: Open, name: str, id: i64) -> Ref fails { LedgerError } {
+    let r: Ref = find_ref(o.refs()?, name) ?? Ref { name: name.clone(), branch: true, snapshot: id }
+    r.snapshot = id
+    r
+}
+
+fn pick_target(o: Open, to: Target) -> i64 fails { LedgerError } {
+    let ss: Vec<Snap> = o.snaps()?
+    let line: Vec<i64> = lineage(ss, snapshot_id(o) ?? -1)
+    match to {
+        .Snapshot { id } => if find_snap(ss, id) is .Some(_) { id } else { fail unknown_snapshot(id) },
+        .Ancestor { id } => {
+            if find_snap(ss, id) is .None { fail unknown_snapshot(id) }
+            if !line.contains(id) { fail .Wrong { what: "the table can't be rolled back to snapshot $id, which the current one didn't come from; set_current_snapshot can go there" } }
+            id
+        }
+        .Before { at } => {
+            for id in line { if find_snap(ss, id) is .Some(s) { if s.at < at { return id } } }
+            fail .Wrong { what: "no snapshot that the current one came from is older than that" }
+        }
+        .Named { ref } => if find_ref(o.refs()?, ref) is .Some(r) { r.snapshot } else { fail .Wrong { what: "there is no branch or tag $ref" } },
+    }
+}
+
+/// A branch or a tag to make.
+pub struct NewRef {
+    pub ref: Ref,
+    /// Whether it says which snapshot. Otherwise it is the current one.
+    pub placed: bool,
+    pub create: bool,
+    pub replace: bool,
+    pub absent: bool,
+}
+
+pub fn make_ref(mut o: Open, n: NewRef, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    change(mut o, mut cat, pool, |o: Open| -> Result<Vec<Update>, LedgerError> { try { ref_change(o, n)? } })?
+}
+
+fn ref_change(o: Open, n: NewRef) -> Vec<Update> fails { LedgerError } {
+    let r: Ref = n.ref.clone()
+    let kind: str = if r.branch { "branch" } else { "tag" }
+    if r.name.len() == 0 { fail .Wrong { what: "a $kind needs a name" } }
+    let old: Option<Ref> = find_ref(o.refs()?, r.name)
+    if !n.placed {
+        let .Some(id) = snapshot_id(o) else { fail .Wrong { what: "a table without rows has no snapshot for a $kind yet" } }
+        r.snapshot = id
+    }
+    if find_snap(o.snaps()?, r.snapshot) is .None { fail unknown_snapshot(r.snapshot) }
+    match old {
+        .Some(was) => {
+            if n.absent { return [] }
+            if !n.replace { fail .Wrong { what: "there is a ${if was.branch { "branch" } else { "tag" }} ${r.name} already" } }
+            if was.branch != r.branch { fail .Wrong { what: "${r.name} is a ${if was.branch { "branch" } else { "tag" }}, not a $kind" } }
+            if r.name == "main" && !n.placed && r.keep_count is .None && r.keep_age is .None { return [] }
+            if r.ref_age is .None { r.ref_age = was.ref_age }
+            if r.keep_age is .None { r.keep_age = was.keep_age }
+            if r.keep_count is .None { r.keep_count = was.keep_count }
+        }
+        .None => if !n.create { fail .Wrong { what: "there is no $kind ${r.name}" } },
+    }
+    if r.name == "main" && r.ref_age is .Some(_) { fail .Wrong { what: "the main branch never goes away, so it has no age limit" } }
+    if (r.keep_count ?? 1) < 1 { fail .Wrong { what: "a branch keeps at least one snapshot" } }
+    [.SetRef { ref: r }]
+}
+
+pub fn drop_ref(mut o: Open, name: str, branch: bool, absent: bool, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let kind: str = if branch { "branch" } else { "tag" }
+    if name == "main" { fail .Wrong { what: "the main branch can't be dropped" } }
+    change(mut o, mut cat, pool, |o: Open| -> Result<Vec<Update>, LedgerError> {
+        try {
+            match find_ref(o.refs()?, name) {
+                .Some(r) => if r.branch == branch { [.RemoveRef { name: name.clone() }] } else { fail .Wrong { what: "$name isn't a $kind" } },
+                .None => if absent { [] } else { fail .Wrong { what: "there is no $kind $name" } },
+            }
+        }
+    })?
+}
+
+/// Moves branch `name` on to where `to` is, which has to come from it. Returns the snapshots before and after.
+pub fn fast_forward(mut o: Open, name: str, to: str, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> (Option<i64>, i64) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let (was, now): (Option<i64>, i64) = (.None, -1)
+    change(mut o, mut cat, pool, |o: Open| -> Result<Vec<Update>, LedgerError> {
+        try {
+            let rs: Vec<Ref> = o.refs()?
+            let .Some(goal) = find_ref(rs, to) else { fail .Wrong { what: "there is no branch or tag $to" } }
+            now = goal.snapshot
+            if find_ref(rs, name) is .Some(r) {
+                if !r.branch { fail .Wrong { what: "$name is a tag, and only branches move" } }
+                was = .Some(r.snapshot)
+                if !lineage(o.snaps()?, goal.snapshot).contains(r.snapshot) { fail .Wrong { what: "$name can't be moved on to $to, which doesn't come from it" } }
+            }
+            if was == .Some(now) { [] } else { [.SetRef { ref: moved_ref(o, name, now)? }] }
+        }
+    })?
+    (was, now)
+}
+
+// ---- Cherry-picking ----
+
+/// Applies what snapshot `id` did on top of the current one. Returns the current snapshot afterwards.
+pub fn cherry_pick(mut o: Open, id: i64, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> i64 needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for k in 0..CHANGE_TRIES {
+        if k > 0 { o = o.again(mut cat, pool)? }
+        let done: Result<(), LedgerError> = try pick_once(mut o, id, mut cat, pool)
+        match done {
+            .Ok(_) => return snapshot_id(o.again(mut cat, pool)?) ?? id,
+            .Err(e) => if !(e is .Conflict { .. }) { fail e.clone() },
+        }
+    }
+    fail .Conflict { name: o.name.clone() }
+}
+
+priv fn pick_once(mut o: Open, id: i64, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let ss: Vec<Snap> = o.snaps()?
+    let .Some(s) = find_snap(ss, id) else { fail unknown_snapshot(id) }
+    let now: Option<i64> = snapshot_id(o)
+    let line: Vec<i64> = lineage(ss, now ?? -1)
+    if line.contains(id) { fail .Wrong { what: "snapshot $id is part of the table already" } }
+    let wap: Option<str> = s.summary.text("wap.id")
+    for a in line {
+        let .Some(x) = find_snap(ss, a) else { continue }
+        if x.summary.text("source-snapshot-id") == .Some("$id") { fail .Wrong { what: "snapshot $id was picked before, as snapshot $a" } }
+        if wap is .Some(w) { if x.summary.text("wap.id") == wap || x.summary.text("published-wap-id") == wap { fail .Wrong { what: "the changes called $w were published before, in snapshot $a" } } }
+    }
+    if s.parent == now {
+        commit(mut o, refs_as_they_are(o, [])?, [.SetRef { ref: moved_ref(o, "main", id)? }], mut cat, pool)?
+        return
+    }
+    let op: str = s.summary.text("operation") ?? ""
+    let swaps: bool = op == "overwrite" && s.summary.text("replace-partitions") == .Some("true")
+    if op != "append" && !swaps { fail .Wrong { what: "snapshot $id can't be picked: it neither only adds rows, nor replaces partitions, nor follows the current snapshot" } }
+    if swaps && s.parent is .Some(p) { if !line.contains(p) { fail .Wrong { what: "snapshot $id replaced partitions of a snapshot that the current one doesn't come from" } } }
+    let (added, removed) = files_changed(o, s, pool)?
+    if swaps { check_untouched(o, ss, line, s, added, pool)? }
+    let notes: Vec<(str, str)> = [("source-snapshot-id", "$id")]
+    if wap is .Some(w) { notes.push(("published-wap-id", w.clone())) }
+    let specs: Vec<i32> = [x for (x, _) in added]
+    specs.sort()
+    specs.dedup()
+    // A manifest is of one spec, and so is a statement's work.
+    if specs.len() > 1 { fail .Unsupported { what: "picking a snapshot that added files of several partition specs" } }
+    commit_work(mut o, Work { operation: op, added: [f.clone() for (_, f) in added], spec_id: if specs.len() > 0 { specs[0] } else { 0 }, removed: removed, notes: notes }, mut cat, pool)?
+}
+
+/// The data files that snapshot `s` itself added, by spec, and the names of those it removed.
+priv fn files_changed(o: Open, s: Snap, pool: objstore.Pool) -> (Vec<(i32, iceberg.FileRecord)>, Vec<str>) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_at(o, s, pool)? if m.snapshot == s.id && !m.deletes]
+    let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, ms, pool)?
+    let (added, removed): (Vec<(i32, iceberg.FileRecord)>, Vec<str>) = ([], [])
+    for i in 0..ms.len() {
+        for f in files[i] {
+            if f.snapshot != .Some(s.id) { continue }
+            match f.status {
+                .Added => {
+                    // It counts as new here, rows and all.
+                    let g: iceberg.FileRecord = f.clone()
+                    g.seq = .None
+                    g.file_seq = .None
+                    g.first_row = .None
+                    added.push((ms[i].spec_id, move g))
+                }
+                .Deleted => removed.push(f.url.clone()),
+                .Existing => {}
+            }
+        }
+    }
+    (move added, move removed)
+}
+
+/// Fails if a partition that `added` replaces got files since the snapshot that `s` was made from.
+priv fn check_untouched(o: Open, ss: Vec<Snap>, line: Vec<i64>, s: Snap, added: Vec<(i32, iceberg.FileRecord)>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for a in line {
+        if s.parent == .Some(a) { return }
+        let .Some(x) = find_snap(ss, a) else { continue }
+        for (spec, f) in files_changed(o, x, pool)?.0 {
+            for (k, g) in added { if k == spec && g.partition == f.partition { fail .Wrong { what: "snapshot ${s.id} can't be picked: snapshot $a has since added to a partition that it replaces" } } }
+        }
+    }
+}
+
+/// The snapshot whose changes were staged under `wap`.
+pub fn staged_as(o: Open, wap: str) -> i64 fails { LedgerError } {
+    for s in o.snaps()? { if s.summary.text("wap.id") == .Some(wap.clone()) { return s.id } }
+    fail .Wrong { what: "no snapshot has changes called $wap" }
+}

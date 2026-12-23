@@ -1,0 +1,333 @@
+/// Forgetting old snapshots, and removing the files that only they had. Follows Iceberg's `RemoveSnapshots`
+/// and `ReachableFileCleanup`.
+///
+/// The new metadata is committed before any file goes. If anything that is still needed can't be read, no
+/// file goes at all: what is left over then is for [[remove_orphans]].
+namespace ledger
+
+/// What to expire. What isn't said comes from the table's properties.
+pub struct Expiry {
+    pub older_than: Option<i64> = .None,
+    pub keep_last: Option<i64> = .None,
+    /// With these, nothing else goes unless `older_than` or `keep_last` says so.
+    pub ids: Vec<i64> = [],
+    /// Also forgets schemas and partition specs that nothing uses.
+    pub metadata: bool = false,
+    /// Whether to remove files. Otherwise only the metadata changes.
+    pub files: bool = true,
+    /// Empty snapshots made to have room for statistics. They stay and don't count as kept. For [[expire]] itself.
+    pub spare: Vec<i64> = [],
+}
+
+/// How many files of each kind went.
+@derive(Eq, Show)
+pub struct Expired {
+    pub snapshots: u64 = 0,
+    pub data: u64 = 0,
+    pub positions: u64 = 0,
+    pub equalities: u64 = 0,
+    pub manifests: u64 = 0,
+    pub lists: u64 = 0,
+    pub statistics: u64 = 0,
+    /// Files outside the table's own directories, which stay.
+    pub outside: u64 = 0,
+}
+
+priv const DAY_MS: i64 = 86_400_000
+/// Manifests to have in memory at once.
+priv const MANIFEST_BATCH: u64 = 256
+/// Removals to ask for at once.
+priv const REMOVE_BATCH: u64 = 1000
+
+fn Open.number(o: Open, key: str, other: i64) -> i64 { (try std.text.parse_i64(o.prop(key, ""))).ok() ?? other }
+
+/// Fails unless files of the table may be removed.
+fn check_removable(o: Open) needs { std.sys.Fs } fails { LedgerError } {
+    if std.text.lower(o.prop("gc.enabled", "true")) == "false" { fail .Wrong { what: "the table's property gc.enabled is false, because other tables may use its files, so none can be removed" } }
+    if o.home is .Folder { dir, .. } && !same_place(dir, o.table.location) { fail .Wrong { what: "the table is in $dir, but its metadata says ${o.table.location}, so this may be a copy, and removing files could damage the original" } }
+}
+
+priv fn same_place(a: str, b: str) -> bool needs { std.sys.Fs } { plain_place(a) == plain_place(b) }
+
+priv fn plain_place(url: str) -> str needs { std.sys.Fs } { trimmed(one_name(url)) }
+
+/// The snapshots and the branches and tags that go, at time `now`.
+fn choose_expired(o: Open, x: Expiry, now: i64) -> (Vec<i64>, Vec<str>) fails { LedgerError } {
+    let ss: Vec<Snap> = o.snaps()?
+    for id in x.ids { if find_snap(ss, id) is .None { fail unknown_snapshot(id) } }
+    if x.ids.len() > 0 && x.older_than is .None && x.keep_last is .None {
+        for r in o.refs()? { if x.ids.contains(r.snapshot) { fail still_at(r) } }
+        return ([s.id for s in ss if x.ids.contains(s.id)], [])
+    }
+    let older: i64 = x.older_than ?? now - o.number("history.expire.max-snapshot-age-ms", 5 * DAY_MS)
+    let last: i64 = x.keep_last ?? o.number("history.expire.min-snapshots-to-keep", 1)
+    if last < 1 { fail .Wrong { what: "at least one snapshot has to stay" } }
+    let ref_age: i64 = o.number("history.expire.max-ref-age-ms", std.i64.MAX)
+    let gone: Vec<str> = []
+    let kept: Vec<Ref> = []
+    for r in o.refs()? {
+        let s: Option<Snap> = find_snap(ss, r.snapshot)
+        let stays: bool = r.name == "main" || match s { .Some(t) => now - t.at <= (r.ref_age ?? ref_age), .None => false }
+        if stays { kept.push(r.clone()) } else { gone.push(r.name.clone()) }
+    }
+    let stay: Map<i64, bool> = Map.new()
+    // Those that a branch or a tag leads to. Others go by age alone.
+    let led: Map<i64, bool> = Map.new()
+    for r in kept {
+        if x.ids.contains(r.snapshot) { fail still_at(r) }
+        stay.insert(r.snapshot, true)
+        led.insert(r.snapshot, true)
+        if !r.branch { continue }
+        let since: i64 = if r.keep_age is .Some(a) { now - a } else { older }
+        let count: i64 = r.keep_count ?? last
+        let n: i64 = 0
+        let going: bool = true
+        for id in lineage(ss, r.snapshot) {
+            led.insert(id, true)
+            if x.spare.contains(id) { stay.insert(id, true); continue }
+            let at: i64 = if find_snap(ss, id) is .Some(s) { s.at } else { 0 }
+            going = going && (n < count || at >= since)
+            if going { stay.insert(id, true); n += 1 }
+        }
+    }
+    let out: Vec<i64> = []
+    for s in ss {
+        let named: bool = x.ids.contains(s.id)
+        if named || !stay.contains(s.id) && (led.contains(s.id) || s.at < older) { out.push(s.id) }
+    }
+    (out, gone)
+}
+
+priv fn still_at(r: Ref) -> LedgerError { .Wrong { what: "snapshot ${r.snapshot} can't be expired, as ${if r.branch { "branch" } else { "tag" }} ${r.name} is at it" } }
+
+/// The same, but leaves a snapshot that an index hangs on where it is, if there is no other place for the index
+/// and nothing in the table has changed since. Every expiry would otherwise make another empty snapshot.
+priv fn plan_expired(o: Open, x: Expiry, now: i64) -> (Vec<i64>, Vec<str>) fails { LedgerError } {
+    let (gone, refs): (Vec<i64>, Vec<str>) = choose_expired(o, x, now)?
+    let (entries, free) = moved_entries(o, gone)?
+    if entries.len() <= free.len() { return (gone, refs) }
+    let ss: Vec<Snap> = o.snaps()?
+    for id in lineage(ss, snapshot_id(o) ?? -1) {
+        let holds: bool = false
+        for e in entries { if entry_snapshot(e) == id { holds = true } }
+        if holds && !x.ids.contains(id) { gone = [g for g in gone if g != id] }
+        if find_snap(ss, id) is .Some(s) { if !empty_change(s.summary) { break } }
+    }
+    (gone, refs)
+}
+
+/// Whether a snapshot has the files of the one before it.
+priv fn empty_change(summary: Doc) -> bool {
+    if summary.text("operation") != .Some("replace") { return false }
+    for k in ["added-data-files", "deleted-data-files", "added-delete-files", "removed-delete-files"] { if (summary.text(k) ?? "0") != "0" { return false } }
+    true
+}
+
+/// Whether an entry of `statistics` holds more than counts of distinct values, such as a search index. That is
+/// about data files and not about the snapshot that it hangs on, so it outlives the snapshot.
+fn lasts(entry: str) -> bool {
+    let d: Doc = Doc.parse(entry) catch { _ => return true }
+    for b in d.list("blob-metadata") catch { _ => return true } {
+        let t: str = (Doc.parse(b) catch { _ => return true }).text("type") ?? ""
+        if t != "apache-datasketches-theta-v1" { return true }
+    }
+    false
+}
+
+/// The entries of `statistics` that outlast snapshots `gone`, and the snapshots that can take them: each has
+/// room for one.
+fn moved_entries(o: Open, gone: Vec<i64>) -> (Vec<str>, Vec<i64>) fails { LedgerError } {
+    try {
+        let (out, taken): (Vec<str>, Vec<i64>) = ([], [])
+        for e in o.doc.list("statistics")? {
+            let s: i64 = entry_snapshot(e)
+            if gone.contains(s) { if lasts(e) { out.push(e.clone()) } } else { taken.push(s) }
+        }
+        let free: Vec<i64> = [s.id for s in snaps_in(o.doc)? if !gone.contains(s.id) && !taken.contains(s.id)]
+        // The newest will be there longest.
+        free.reverse()
+        (out, free)
+    } catch { _ => fail bad_metadata(o.table.location) }
+}
+
+/// Expires snapshots of `o` and removes their files.
+pub fn expire(mut o: Open, asked: Expiry, now: i64, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Expired needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    check_removable(o)?
+    let x = Expiry { older_than: asked.older_than, keep_last: asked.keep_last, ids: asked.ids.clone(), metadata: asked.metadata, files: asked.files }
+    make_room(mut o, mut x, now, mut cat, pool)?
+    let before: Open = o.clone()
+    let count: u64 = 0
+    change(mut o, mut cat, pool, |o: Open| -> Result<Vec<Update>, LedgerError> {
+        try {
+            check_removable(o)?
+            before = o.clone()
+            let (gone, refs) = plan_expired(o, x, now)?
+            count = gone.len()
+            let us: Vec<Update> = [Update.RemoveRef { name: r.clone() } for r in refs]
+            let (entries, free) = moved_entries(o, gone)?
+            if entries.len() > free.len() { fail .Conflict { name: o.name.clone() } }
+            for i in 0..entries.len() { us.push(.SetStats { entry: with_snapshot(entries[i], free[i])? }) }
+            if gone.len() > 0 { us.push(.RemoveSnapshots { ids: gone.clone() }) }
+            if x.metadata { for u in unused_parts(o, gone, pool)? { us.push(u.clone()) } }
+            us
+        }
+    })?
+    let out = Expired { snapshots: count }
+    if count == 0 || !x.files { return out }
+    let after: Open = o.again(mut cat, pool)?
+    clean_up(before, after, mut out, pool)?
+    out
+}
+
+/// Gives every entry that has to move a snapshot to move to, by adding empty ones.
+priv fn make_room(mut o: Open, mut x: Expiry, now: i64, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for _ in 0..CHANGE_TRIES {
+        let (entries, free) = moved_entries(o, plan_expired(o, x, now)?.0)?
+        if entries.len() <= free.len() { return }
+        commit_work(mut o, Work { operation: "replace" }, mut cat, pool)?
+        o = o.again(mut cat, pool)?
+        if snapshot_id(o) is .Some(id) { x.spare.push(id) }
+    }
+}
+
+priv fn with_snapshot(entry: str, id: i64) -> str fails { LedgerError } {
+    let d: Doc = Doc.parse(entry) catch { _ => fail bad_metadata("statistics") }
+    d.set("snapshot-id", "$id")
+    d.encode()
+}
+
+/// Forgets the schemas and specs that no snapshot but `gone` uses.
+priv fn unused_parts(o: Open, gone: Vec<i64>, pool: objstore.Pool) -> Vec<Update> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let schemas: Vec<i64> = [o.doc.long("current-schema-id") ?? 0]
+    let specs: Vec<i64> = [o.spec_id().to_i64()]
+    for s in o.snaps()? {
+        if gone.contains(s.id) { continue }
+        schemas.push(s.schema_id)
+        for m in manifests_at(o, s, pool)? { if !specs.contains(m.spec_id.to_i64()) { specs.push(m.spec_id.to_i64()) } }
+    }
+    let out: Vec<Update> = []
+    let a: Vec<i64> = unused_ids(o, "schemas", "schema-id", schemas)?
+    if a.len() > 0 { out.push(.RemoveSchemas { ids: a }) }
+    let b: Vec<i64> = unused_ids(o, "partition-specs", "spec-id", specs)?
+    if b.len() > 0 { out.push(.RemoveSpecs { ids: b }) }
+    out
+}
+
+priv fn unused_ids(o: Open, key: str, id: str, used: Vec<i64>) -> Vec<i64> fails { LedgerError } {
+    try { [x for x in [Doc.parse(s)?.long(id) ?? 0 for s in o.doc.list(key)?] if !used.contains(x)] } catch { _ => fail bad_metadata(o.table.location) }
+}
+
+/// The files that entries of `statistics` and `partition-statistics` name.
+fn statistics_files(d: Doc) -> Vec<str> fails { LedgerError } {
+    try {
+        let out: Vec<str> = []
+        for key in ["statistics", "partition-statistics"] { for e in d.list(key)? { if Doc.parse(e)?.text("statistics-path") is .Some(p) { out.push(p) } } }
+        out
+    } catch { _ => fail bad_metadata("statistics") }
+}
+
+/// The manifests of snapshots `ss`, each once.
+fn all_manifests(o: Open, ss: Vec<Snap>, pool: objstore.Pool) -> Vec<iceberg.ManifestRecord> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let out: Vec<iceberg.ManifestRecord> = []
+    let seen: Map<str, bool> = Map.new()
+    let lists: Vec<Snap> = []
+    for s in ss {
+        if s.list.len() > 0 { lists.push(s.clone()); continue }
+        for m in manifests_at(o, s, pool)? { if !seen.contains(m.url) { seen.insert(m.url.clone(), true); out.push(m.clone()) } }
+    }
+    let at: u64 = 0
+    while at < lists.len() {
+        let some: Vec<Snap> = lists[at..std.num.min(at + MANIFEST_BATCH, lists.len())].to_vec()
+        at += some.len()
+        let bodies: Vec<Vec<u8>> = pool.read_frozen([s.list.clone() for s in some]) catch { e => fail store_error(e) }
+        for i in 0..some.len() {
+            for m in iceberg.read_list(bodies[i]) catch { e => fail .Metadata { url: some[i].list.clone(), error: e.clone() } } {
+                if seen.contains(m.url) { continue }
+                seen.insert(m.url.clone(), true)
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Gives every live entry of manifests `ms` to `take`.
+fn each_live(o: Open, ms: Vec<iceberg.ManifestRecord>, pool: objstore.Pool, take: |iceberg.FileRecord| -> ()) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let at: u64 = 0
+    while at < ms.len() {
+        let some: Vec<iceberg.ManifestRecord> = ms[at..std.num.min(at + MANIFEST_BATCH, ms.len())].to_vec()
+        at += some.len()
+        for fs in read_all_records(o, some, pool)? { for f in fs { if f.status != .Deleted { take(f) } } }
+    }
+}
+
+/// Removes what `before` reached and `after` doesn't. Files are told apart by [[one_name]], as one snapshot may
+/// call a file `s3a://b/x` and another `s3://b/x`.
+priv fn clean_up(before: Open, after: Open, mut out: Expired, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let left: Vec<Snap> = after.snaps()?
+    let gone: Vec<Snap> = [s.clone() for s in before.snaps()? if find_snap(left, s.id) is .None]
+    let kept_manifests: Vec<iceberg.ManifestRecord> = all_manifests(after, left, pool)?
+    let used: Map<str, bool> = Map.new()
+    for m in kept_manifests { used.insert(one_name(m.url), true) }
+    let manifests: Vec<iceberg.ManifestRecord> = []
+    for m in all_manifests(before, gone, pool)? { if !used.contains(one_name(m.url)) { used.insert(one_name(m.url), true); manifests.push(m.clone()) } }
+    // What each file is, 0 data, 1 position deletes, 2 equality deletes, and what it is called.
+    let files: Map<str, (i64, str)> = Map.new()
+    each_live(before, manifests, pool, |f: iceberg.FileRecord| { files.insert(one_name(f.url), (match f.content { .Data => 0, .PositionDeletes => 1, .EqualityDeletes => 2 }, f.url.clone())) })?
+    if files.len() > 0 { each_live(after, kept_manifests, pool, |f: iceberg.FileRecord| { let _ = files.remove(one_name(f.url)) })? }
+    for s in left { used.insert(one_name(s.list), true) }
+    for u in statistics_files(after.doc)? { used.insert(one_name(u), true) }
+
+    let own: Vec<str> = before.own_places()
+    let urls: Vec<str> = []
+    for (n, (k, u)) in files.entries() {
+        if used.contains(n) { continue }
+        if !within(own, n) { out.outside += 1; continue }
+        urls.push(u.clone())
+        if k == 0 { out.data += 1 } else if k == 1 { out.positions += 1 } else { out.equalities += 1 }
+    }
+    for m in manifests { if within(own, one_name(m.url)) { urls.push(m.url.clone()); out.manifests += 1 } else { out.outside += 1 } }
+    for (us, list) in [([s.list.clone() for s in gone if s.list.len() > 0], true), (statistics_files(before.doc)?, false)] {
+        for u in us {
+            let n: str = one_name(u)
+            if used.contains(n) { continue }
+            used.insert(n.clone(), true)
+            if !within(own, n) { out.outside += 1; continue }
+            urls.push(u.clone())
+            if list { out.lists += 1 } else { out.statistics += 1 }
+        }
+    }
+    remove_files(urls, pool)?
+}
+
+fn remove_files(urls: Vec<str>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let at: u64 = 0
+    while at < urls.len() {
+        let to: u64 = std.num.min(at + REMOVE_BATCH, urls.len())
+        pool.remove_all(urls[at..to].to_vec()) catch { e => fail store_error(e) }
+        at = to
+    }
+}
+
+/// The directories that are the table's own, by [[one_name]]. A file that was added from elsewhere may be another
+/// table's.
+fn Open.own_places(o: Open) -> Vec<str> needs { std.sys.Fs } { [plain_place(d) for d in [o.table.location.clone(), o.data_dir(), o.metadata_dir()]] }
+
+/// Whether the file with [[one_name]] `name` is in one of `dirs`.
+fn within(dirs: Vec<str>, name: str) -> bool {
+    for d in dirs { if name.starts_with("$d/") { return true } }
+    false
+}
+
+/// What stands for all names of a file: links are followed, and schemes that mean the same are one.
+fn one_name(url: str) -> str needs { std.sys.Fs } {
+    if objstore.is_local(url) { real_path(objstore.local_path(url).clone()) } else { objstore.store_name(url) }
+}
+
+/// Where a path leads. What isn't there is looked for from the nearest directory that is.
+priv fn real_path(p: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(p)).ok() is .Some(q) { return q.replace("\\", "/") }
+    let cut: u64 = p.rfind("/") ?? return p.clone()
+    if cut == 0 { return p.clone() }
+    "${real_path(p[0..cut].clone())}${p[cut..p.len()]}"
+}
