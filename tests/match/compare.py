@@ -1,9 +1,10 @@
 """Random MATCH_RECOGNIZE queries on small tables, against two other opinions: DuckDB 2.1 (when this Python has it) and
 a plain backtracking matcher below, written from the standard's rules with no cleverness.
 
-usage: compare.py BINARY [SEED] [COUNT] [cores]
+usage: compare.py BINARY [SEED] [COUNT] [cores | runs]
 
-With "cores" each query is about one partition of 300,000 rows, and iceblood on one core has the other opinion."""
+With "cores" each query is about one partition of 300,000 rows, and iceblood on one core has the other opinion.
+With "runs" the rows change slowly, so that one variable holds for long, and iceblood without leaps has it."""
 import csv, io, os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -423,13 +424,70 @@ def on_cores(seed):
     return (alone.stdout, alone.returncode) == (together.stdout, together.returncode), sql
 
 
-def cores():
-    with ThreadPoolExecutor(2) as pool:
-        all = list(pool.map(on_cores, range(SEED * 1000000, SEED * 1000000 + COUNT)))
+def on_runs(seed):
+    """Whether leaps over long runs change nothing, for conditions that compare a row with the start of a match."""
+    r = random.Random(seed)
+    typ, step = r.choice([("BIGINT", 1), ("DOUBLE", 0.25), ("DECIMAL(12,2)", 0.5), ("TIMESTAMP", 1), ("DATE", 1)])
+    wave = r.choice(["i % {}", "abs(i % {} - 150)", "0 - i % {}", "i // 3 + i % {} // 100"]).format(r.choice([90, 300, 701]))
+    noise = r.choice(["0", "i * i % 5", "i * 7 % 11"])
+    value = {"TIMESTAMP": f"TIMESTAMP '2024-01-01' + ({wave} + {noise}) * INTERVAL 1 SECOND", "DATE": f"DATE '2024-01-01' + ({wave} + {noise})"}.get(typ, f"(({wave} + {noise}) * {step})::{typ}")
+    odd = r.choice(["WHEN false THEN NULL ", "WHEN false THEN NULL ", "WHEN i % 97 = 5 THEN NULL "] + ["WHEN i % 211 = 7 THEN 'inf'::DOUBLE WHEN i % 307 = 9 THEN 'nan'::DOUBLE "] * (typ == "DOUBLE"))
+    data = f"SELECT i // {r.choice([400, 1000, 1500])} AS p, i AS o, CASE {odd}ELSE {value} END AS x, i % {r.choice([2, 50, 333])} AS y FROM range(3000) s(i)"
+
+    def bound(names):
+        of = r.choice(names)
+        base = r.choice([f"{of}.x", f"FIRST({of}.x)", f"LAST({of}.x)", f"MIN({of}.x)", f"MAX({of}.x)", "FIRST(x)", f"PREV({of}.x, 1)"])
+        n = r.randint(-120, 120)
+        if typ == "TIMESTAMP":
+            return base + r.choice(["", f" + INTERVAL {abs(n)} SECOND", f" - INTERVAL {abs(n)} SECOND"])
+        if typ == "DATE":
+            return base + r.choice(["", f" + {n}"])
+        return base + r.choice(["", f" + {n}", f" - {n}", " * 1.05" if typ != "BIGINT" else " * 2", " * 0"])
+
+    def one(names):
+        kind = r.random()
+        op = r.choice(["<", "<=", ">", ">=", "<", ">", "=", "<>"])
+        if kind < 0.15:
+            return f"y <> {r.randint(0, 60)}"
+        if kind < 0.3 and typ not in ("TIMESTAMP", "DATE"):
+            return f"x {r.choice('+-*')} {r.choice(names)}.x {op} {r.randint(-50, 300)}"
+        if kind < 0.35:
+            return f"count({r.choice(names)}.*) {op} {r.randint(0, 200)}"
+        return f"x {op} {bound(names)}"
+
+    names = ["a", "a", "a", "b", "c", "u"]
+    tests = {v: r.choice([" AND ", " AND ", " AND ", " OR "]).join(one(names) for _ in range(r.randint(1, 2))) for v in r.choice(["b", "bc", "bc", "bcd"])}
+    tests["d" if "d" not in tests else "a"] = r.choice(["y = 1", "y < 25", "x IS NOT NULL"])
+    form = r.choice(["a b* c", "a b+ c", "a b* c d", "a b* c+ d", "a b* c?", "a (b+ c)+ d", "a b* (c | d)", "a b* (d | c)", "a b*? c", "a b{3,} c", "a (b | c)* d", "a b* c b* d", "b+ c", "a b* $", "^ a b* c"])
+    used = [v for v in "abcd" if v in form]
+    for v in "abcd":
+        if v not in used:
+            form += f" {v}{r.choice('?*')}"
+    rows = r.choice(["ONE ROW PER MATCH", "ALL ROWS PER MATCH"])
+    skip = r.choice(["TO NEXT ROW", "TO NEXT ROW", "PAST LAST ROW"])
+    sql = (
+        f"SELECT count(*), sum(hash(n, s, l, k) % 100000) FROM ({data}) t MATCH_RECOGNIZE (PARTITION BY p ORDER BY o MEASURES MATCH_NUMBER() AS n, FIRST(o) AS s, LAST(o) AS l, LAST(c.o) AS k "
+        f"{rows} AFTER MATCH SKIP {skip} PATTERN ({form}) SUBSET u = (a, b) DEFINE " + ", ".join(f"{v} AS {t}" for v, t in tests.items()) + ")"
+    )
+    try:
+        leaping, plain = (subprocess.run([BINARY, "--folder", HOME, *more, sql], capture_output=True, text=True, timeout=5) for more in ([], ["--without", "leaps"]))
+    except subprocess.TimeoutExpired:
+        return None, sql
+    answer = lambda p: (p.stdout.splitlines()[:2], p.returncode)
+    if leaping.returncode not in (0, 1):
+        return False, sql
+    if leaping.returncode:
+        return "error", sql + "\n" + leaping.stderr
+    return answer(leaping) == answer(plain), sql
+
+
+def cores(ask):
+    with ThreadPoolExecutor(3 if ask is on_runs else 2) as pool:
+        all = list(pool.map(ask, range(SEED * 1000000, SEED * 1000000 + COUNT)))
     for same, sql in all:
         if same is False:
             print("DIFFERENT", sql, "", sep="\n")
-    print(f"{COUNT} queries: {sum(s is False for s, _ in all)} differ by cores, {sum(s is None for s, _ in all)} took too long")
+    print(f"{COUNT} queries: {sum(s is False for s, _ in all)} differ, {sum(s is None for s, _ in all)} took too long, {sum(s == 'error' for s, _ in all)} refused")
     sys.exit(any(s is False for s, _ in all))
 
 
@@ -456,4 +514,4 @@ def main():
     sys.exit(wrong + other > 0)
 
 
-cores() if "cores" in sys.argv[4:] else main()
+{"cores": lambda: cores(on_cores), "runs": lambda: cores(on_runs)}.get(sys.argv[4] if len(sys.argv) > 4 else "", main)()

@@ -14,6 +14,16 @@ def words(t):
         cur+=ch.lower() if len(ch.lower())==1 else ch.lower()[0]
     if cur: out.append(cur)
     return out
+_made={}
+def stems(t,by):
+    """The words of t, or their stems by the stemmer `by` of the package snowballstemmer."""
+    if by is None: return words(t)
+    import snowballstemmer
+    c=_made.setdefault(by,(snowballstemmer.stemmer(by),{})); out=[]
+    for w in words(t):
+        if w not in c[1]: c[1][w]=c[0].stemWord(w)
+        out.append(c[1][w])
+    return out
 def has(t,q,mode):
     if t is None: return None
     a,b=words(t),words(q)

@@ -22,6 +22,7 @@ sql-compare/fuse.py 1 150
 scan-random/extremes.py 1 60
 sql-compare/joins.py 1 400
 syntax/queries.py 1 400
+syntax/samples.py
 sql-compare/words.py
 sql-compare/unions.py 1 200
 sql-compare/apart.py 1 100
@@ -31,6 +32,7 @@ sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/truths.py 1 100
 sql-compare/argmax.py 1 120
+sql-compare/firstgroups.py 1 150
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300

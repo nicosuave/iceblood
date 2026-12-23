@@ -35,6 +35,20 @@ SELECT count(*) FROM tickets WHERE NOT hasToken(body, 'disk');            -- sin
 - **Tokenization**: Case-insensitive alphanumeric runs separated by any non-alphanumeric character (`node-7` tokenizes as `node` and `7`). Han (CJK) characters and hiragana are each emitted as individual tokens.
 - **Constraints**: Query strings must be compile-time constants. `NULL` strings evaluate to `NULL` (neither matching nor non-matching).
 
+### Stemming
+
+An optional third argument compares word stems instead of exact tokens, in every predicate and in `bm25`:
+
+```sql
+SELECT id FROM tickets WHERE hasAllTokens(body, 'disk failure', 'english');       -- also finds "disks failures"
+SELECT id, bm25(body, 'failing disks', 'english') AS score FROM tickets ORDER BY score DESC, id LIMIT 10;
+SELECT stem('failures', 'english');                                               -- failur
+CREATE INDEX ON tickets USING text (body) WITH (stemmer = 'english');             -- tickets_body_english_idx
+```
+
+- **Stemmers**: `english` (Snowball 3.2 English, also known as Porter2). No stop words are removed.
+- **Matching index**: The query selects the stemmer, never the index. A text index stores either exact tokens or the stems of one stemmer, records which, and only serves queries that ask for the same. Other queries scan. A column can have one index of each kind.
+
 ### BM25 ranking
 
 `bm25(column, query)` scores rows using Lucene's BM25 formula ($k_1 = 1.2$, $b = 0.75$):
@@ -66,7 +80,7 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
-- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`. Stemming is not yet supported.
+- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`.
 
 ## Vector search
 
@@ -102,11 +116,25 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 
 - **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
 - **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances.
-- **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. They still take up candidate places, so recall drops where most rows are deleted, until the table is compacted and reindexed.
-- **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high.
+- **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
+- **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
 - **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance, or if the `ORDER BY` is above a join.
 - **Index options & storage**:
   - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
   - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
+
+## Index introspection
+
+`SHOW INDEXES FROM <table>` returns one row per text or IVF index:
+
+| Column | Description |
+|---|---|
+| `index_name`, `column_name` | Name of the index and of the indexed column |
+| `method`, `options` | `text` or `ivf`, and the options it was built with |
+| `parts`, `bytes` | Number of index parts and their total size |
+| `files`, `files_indexed` | Data files in the table, and how many of them the index covers |
+| `rows`, `rows_indexed` | The same in rows, including deleted rows that are still stored |
+
+If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.

@@ -1,0 +1,174 @@
+/// The sender. Statements hand their spans over and go on: when the collector is slow or gone, spans are dropped, and
+/// no statement waits or fails.
+namespace otlp
+
+pub struct Exporter {
+    pub settings: Settings,
+    priv version: str,
+    priv queue: std.sync.Channel<Trace>,
+    /// Spans in the queue.
+    priv waiting: std.sync.Atomic<u64>,
+    priv dropped: std.sync.Atomic<u64>,
+    /// When to give up on what is left, by the recorder's clock, once [[Exporter.finish]] was called.
+    priv until_ns: std.sync.Atomic<u64>,
+    priv done: std.sync.Atomic<bool>,
+}
+
+/// How long a sender that has nothing to do waits before it looks again.
+priv const LOOK_MS: u64 = 25
+
+pub fn Exporter.new(settings: Settings, version: str) -> Exporter {
+    Exporter {
+        settings: settings.clone(), version: version.clone(), queue: std.sync.Channel.unbounded<Trace>(), waiting: std.sync.Atomic.new(0u64), dropped: std.sync.Atomic.new(0u64),
+        until_ns: std.sync.Atomic.new(std.u64.MAX), done: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Exporter.close(move e: Exporter) {
+    let Exporter { queue, .. } = move e
+    std.sync.Channel.close_drain<Trace>(move queue) { move t => { let _ = t } }
+}
+
+/// Where a statement goes in a trace, or nothing if it isn't to be recorded. `from` is the span of the client's that it is part of.
+pub fn Exporter.place(e: Exporter, from: Option<trace.Remote>) -> Option<Place> needs { std.sys.Random } {
+    // Without random numbers traces would mix, so there is none.
+    let b: Vec<u8> = std.sys.Random.bytes(24) catch { _ => return .None }
+    let .Share { of, follow } = e.settings.sampler
+    let id: str = match from { .Some(r) => r.trace_id.clone(), .None => std.enc.hex_str(b[0..16]) }
+    let take: bool = if follow && from is .Some(r) { r.sampled } else { in_share(id, of) }
+    if !take { return .None }
+    let p = Place { trace_id: move id, base: std.bytes.load_u64_le(b, 16) }
+    if from is .Some(r) {
+        p.parent = r.span_id.clone()
+        p.state = r.state.clone()
+    }
+    .Some(move p)
+}
+
+/// By the trace's number, so that every program that asks decides the same.
+priv fn in_share(trace_id: str, of: f64) -> bool {
+    if of >= 1.0 { return true }
+    let x: u64 = 0
+    for c in std.bytes.of_str(trace_id[16..32]) { x = x << 4 | (std.enc.hex_nibble(c) ?? 0).to_u64() }
+    (x >> 1).to_f64() < of * 9223372036854775808.0
+}
+
+/// Queues the spans of `r` at `p`, or drops them if too many wait already.
+pub fn Exporter.send(e: Exporter, p: Place, r: trace.Recording) needs { std.sys.Clock } {
+    let n: u64 = r.spans.len()
+    let before: u64 = e.waiting.fetch_add(n, .AcqRel)
+    // One large trace alone may be more than the queue takes.
+    let fits: bool = before == 0 || before + n <= e.settings.queue
+    let wall: u64 = std.num.max(std.sys.Clock.wall().ns, 0).to_u64()
+    let t = Trace { place: p.clone(), spans: r.spans.clone(), epoch_ns: std.u64.saturating_sub(wall, std.perf.now_ns()), details: e.settings.sql == .Full }
+    if fits && std.sync.Channel.try_send(e.queue, move t) is .Ok(_) { return }
+    let _ = e.waiting.fetch_sub(n, .AcqRel)
+    let _ = e.dropped.fetch_add(n, .AcqRel)
+}
+
+/// Lets [[Exporter.run]] send what is left for at most `ms`, and end. Nothing can be sent any more.
+pub fn Exporter.finish(e: Exporter, ms: u64) {
+    e.until_ns.store(std.perf.now_ns() + ms * 1_000_000, .Release)
+    std.sync.Channel.close(e.queue)
+}
+
+/// Waits until [[Exporter.run]] has ended, or a little past the time that [[Exporter.finish]] gave it.
+pub fn Exporter.has_ended(e: Exporter) -> bool needs { std.sys.Clock } {
+    while !e.done.load(.Acquire) {
+        if std.perf.now_ns() > std.u64.saturating_add(e.until_ns.load(.Acquire), 100_000_000) { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    true
+}
+
+priv fn Exporter.late(e: Exporter) -> bool { std.perf.now_ns() > e.until_ns.load(.Acquire) }
+
+/// Sends what [[Exporter.send]] queues until [[Exporter.finish]], on a thread of its own. `complain` hears when that
+/// starts to fail.
+pub fn Exporter.run(e: Exporter, proxy: str, complain: |str| -> ()) needs { objstore.Host, std.sys.Fs } {
+    defer e.done.store(true, .Release)
+    let cfg = objstore.StoreConfig { proxy: proxy.clone() }
+    if e.settings.certificate.len() > 0 {
+        cfg.ca_pem = std.sys.Fs.read_text(e.settings.certificate) catch { _ => {
+            complain("can't read ${e.settings.certificate}, so no traces are sent")
+            return
+        } }
+    }
+    let l: objstore.Loop = objstore.Loop.open(cfg, 1) catch { x => {
+        complain("no traces are sent: ${objstore.error_text(x)}")
+        return
+    } }
+    let told: bool = false
+    let open: bool = true
+    while open && !e.late() {
+        let held: Vec<Trace> = []
+        open = e.gather(mut held)
+        let which: Vec<(u64, u64)> = []
+        for t in 0..held.len() { for i in 0..held[t].spans.len() { which.push((t, i)) } }
+        let from: u64 = 0
+        while from < which.len() {
+            let to: u64 = std.num.min(from + e.settings.batch, which.len())
+            let why: str = e.post(mut l, encode(held, which[from..to], e.settings.resource, e.version))
+            let _ = e.waiting.fetch_sub(to - from, .AcqRel)
+            if why.len() > 0 {
+                let _ = e.dropped.fetch_add(to - from, .AcqRel)
+                if !told { complain("can't send traces to ${trace.clean_url(e.settings.url)}: $why") }
+            }
+            told = why.len() > 0
+            from = to
+        }
+    }
+    l.close()
+}
+
+/// Waits for traces until there are enough for a batch, or the first has waited long enough. Returns whether more may come.
+priv fn Exporter.gather(e: Exporter, mut held: Vec<Trace>) -> bool {
+    let n: u64 = 0
+    let until: u64 = std.u64.MAX
+    while n < e.settings.batch {
+        let now: u64 = std.perf.now_ns()
+        if now >= until { return true }
+        let wait: u64 = if until == std.u64.MAX { 3_600_000_000_000 } else { until - now }
+        let got: Result<Trace, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(e.queue, wait)
+        let open: bool = got is .Ok(_) || got is .Err(.Timeout)
+        if !open { return false }
+        if move got is .Ok(t) {
+            n += t.spans.len()
+            held.push(move t)
+            if until == std.u64.MAX { until = std.perf.now_ns() + e.settings.delay_ms * 1_000_000 }
+        }
+    }
+    true
+}
+
+/// Sends one batch and says why it failed, or nothing.
+priv fn Exporter.post(e: Exporter, mut l: objstore.Loop, body: Vec<u8>) -> str needs { objstore.Host, std.sys.Fs } {
+    let until: u64 = std.perf.now_ns() + e.settings.timeout_ms * 1_000_000
+    let r = objstore.Request { method: "POST", url: e.settings.url.clone(), headers: [("Content-Type", "application/x-protobuf"), ("Accept", "application/x-protobuf"), ("User-Agent", "OTel-OTLP-Exporter-Blood/${e.version}")], wait_ms: e.settings.timeout_ms }
+    if e.settings.gzip {
+        r.headers.push(("Content-Encoding", "gzip"))
+        r.body = std.compress.gzip.compress(body)
+    } else { r.body = body.clone() }
+    for (k, v) in e.settings.headers {
+        r.headers = [h.clone() for h in r.headers if std.text.lower(h.0) != std.text.lower(k)]
+        r.headers.push((k.clone(), v.clone()))
+    }
+    let why: str = "no answer came in time"
+    try {
+        l.submit_call(0, r)?
+        while std.perf.now_ns() < until && !e.late() {
+            let .Some(f) = l.next(LOOK_MS)? else { continue }
+            why = if f.status >= 200 && f.status < 300 {
+                let bad: u64 = refused_spans(f.bytes)
+                if bad > 0 { "it refused $bad spans" } else { "" }
+            } else { objstore.fault_text(f.status) }
+            break
+        }
+    } catch {
+        objstore.StoreError.Http { status, .. } => { why = objstore.fault_text(status) }
+        // They may have secrets, so it doesn't say more.
+        _ => { why = "the address or a header can't be used" }
+    }
+    l.reset()
+    why
+}

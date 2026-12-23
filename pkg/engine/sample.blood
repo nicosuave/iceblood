@@ -1,0 +1,90 @@
+/// Which rows are kept of all that there are: `LIMIT`, `OFFSET` and samples.
+namespace engine
+
+/// `plan`, the body of `q`, with `q`'s limit and offset.
+priv fn limited(mut b: Binder, plan: Plan, q: sql.Query) -> Plan fails { exec.Error } {
+    if q.limit.len() + q.offset.len() == 0 { return plan.clone() }
+    let limit: exec.Ex = row_count(mut b, q.limit, "LIMIT")?
+    let offset: exec.Ex = row_count(mut b, q.offset, "OFFSET")?
+    // The sort is on top, maybe under the projection that hides its keys.
+    let (input, keys): (Plan, Vec<exec.SortKey>) = match plan {
+        .Sort { input, keys, limit: .None, offset: 0 } => (input.clone(), keys.clone()),
+        .Project { input: .Sort { input, keys, limit: .None, offset: 0 }, .. } => (input.clone(), keys.clone()),
+        _ => (plan.clone(), []),
+    }
+    let cut: Plan = settled_cut(input, keys, limit, offset, q.percent)?
+    if keys.len() > 0 && plan is .Project { items, .. } { Plan.Project { input: move cut, items: items.clone() } } else { cut }
+}
+
+priv fn row_count(mut b: Binder, e: Vec<sql.Expr>, clause: str) -> exec.Ex fails { exec.Error } {
+    if e.len() == 0 { return exec.Ex.null(.Int) }
+    let outside: Vec<Attach> = std.mem.replace(mut b.pending, [])
+    let x: exec.Ex = bind_expr(mut b, e[0])?
+    if b.pending.len() > 0 || x.column_list().len() > 0 { fail unsupported("a query in $clause that reads the query around it") }
+    b.pending = move outside
+    x
+}
+
+/// The rows of `input` from `offset` on and at most `limit` of them, as a sort if both are known.
+priv fn settled_cut(input: Plan, keys: Vec<exec.SortKey>, limit: exec.Ex, offset: exec.Ex, percent: bool) -> Plan fails { exec.Error } {
+    if percent && limit.op == .Const { let _ = percent_of(limit, 0)? }
+    if percent && limit.op != .Null || !(limit.op is .Const | .Null) || !(offset.op is .Const | .Null) {
+        return Plan.Cut { input: input.clone(), keys: keys.clone(), limit: limit.clone(), offset: offset.clone(), percent: percent }
+    }
+    let most: Option<u64> = known_count(limit, "LIMIT")?
+    let from: u64 = known_count(offset, "OFFSET")? ?? 0
+    if most is .None && from == 0 && keys.len() == 0 { return input.clone() }
+    Plan.Sort { input: input.clone(), keys: keys.clone(), limit: most, offset: from }
+}
+
+/// The number of rows that `x` is, or `.None` for a null.
+priv fn known_count(x: exec.Ex, clause: str) -> Option<u64> fails { exec.Error } {
+    if x.op == .Null { return .None }
+    let n: exec.Ex = cast(x.clone(), .Int)?
+    if n.op != .Const || n.v < 0 { fail wrong("$clause takes a whole number of rows") }
+    .Some(n.v.to_u64())
+}
+
+/// How many `limit` percent of `rows` are, rounded down like DuckDB's.
+priv fn percent_of(limit: exec.Ex, rows: u64) -> u64 fails { exec.Error } {
+    if limit.op == .Null { return rows }
+    let part: exec.Ex = cast(limit.clone(), .Double)?
+    let size: f64 = std.f64.from_bits(part.v.to_u64())
+    if part.op != .Const || !(size >= 0.0 && size <= 100.0) { fail wrong("LIMIT takes a percentage from 0 to 100") }
+    std.num.min((size / 100.0 * rows.to_f64()).to_u64(), rows)
+}
+
+/// A [[Plan.Cut]] for each of the groups that `d` tells apart.
+priv fn cut_each(mut b: Binder, input: Plan, keys: Vec<exec.SortKey>, limit: exec.Ex, offset: exec.Ex, percent: bool, d: Vec<u64>) -> Plan fails { exec.Error } {
+    let place: u64 = new_column(mut b, "", .Int)
+    let calls: Vec<exec.WindowCall> = [exec.WindowCall { id: place, kind: .RowNumber, args: [], partition: d.clone(), order: keys.clone(), from: .Start, to: .End }]
+    let most: exec.Ex = limit.clone()
+    if percent {
+        let size: u64 = new_column(mut b, "", .Int)
+        calls.push(exec.WindowCall { id: size, kind: .Aggregate(.Count), args: [], partition: d.clone(), order: [], from: .Start, to: .End })
+        most = in_sql(mut b, ["part", "size"], [limit.clone(), col(b, size)], "trunc(part::double / 100 * size)")?
+    }
+    let keep: exec.Ex = in_sql(mut b, ["place", "most", "start"], [col(b, place), move most, offset.clone()], "place > coalesce(start::bigint, 0) and (most is null or place <= coalesce(start::bigint, 0) + most::bigint)")?
+    let kept: Vec<(u64, exec.Ex)> = [(c, col(b, c)) for c in input.outputs()]
+    Plan.Project { input: Plan.Filter { input: Plan.Window { input: input.clone(), calls: move calls }, all: [move keep] }, items: move kept }
+}
+
+/// Some rows of `p`, drawn at random. As in DuckDB, a number of rows is exact and a percentage isn't, unless it asks for
+/// `RESERVOIR`. `SYSTEM` draws rows too, where DuckDB draws blocks of 2,048 of them.
+priv fn sampled(mut b: Binder, p: Plan, s: sql.Sample) -> Plan fails { exec.Error } {
+    let count: exec.Ex = bind_expr(mut b, s.count)?
+    if count.op != .Const { fail wrong("a sample takes a number") }
+    let part: exec.Ex = cast(count.clone(), .Double)?
+    let size: f64 = std.f64.from_bits(part.v.to_u64())
+    if s.percent && !(size >= 0.0 && size <= 100.0) { fail wrong("a sample takes a percentage from 0 to 100") }
+    let seed: i64 = s.seed ?? b.luck.two_words().to_i64()
+    let luck: exec.Ex = call_of(.Draw(.Real), .Double, [exec.Ex.int(seed), exec.Ex.int(b.now / 1000)])
+    if !s.exact { return Plan.Filter { input: p.clone(), all: [in_sql(mut b, ["luck", "part"], [luck, part], "luck < part / 100")?] } }
+    // The rows with the smallest of these numbers.
+    let place: u64 = new_column(mut b, "", .Double)
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
+    let all: Vec<(u64, exec.Ex)> = items.clone()
+    all.push((place, move luck))
+    let mixed: Plan = settled_cut(Plan.Project { input: p.clone(), items: move all }, [exec.SortKey { id: place, descending: false, nulls_first: false }], count, exec.Ex.null(.Int), s.percent)?
+    Plan.Project { input: move mixed, items: move items }
+}
