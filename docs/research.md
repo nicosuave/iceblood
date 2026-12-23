@@ -82,7 +82,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P11 | IN sets with far-apart values | | Built: `Members.far`, a sorted list for bounds, partitions and Bloom filters, and a hash table for rows. For join keys up to 65,536 rows |
 | P12 | Page index into row intervals (design 4) | Check it starts at row 0 (CH 114530) | Built and checked |
 | P13 | Strict bounds stepped before the transform (DI 1861) | | Built: ranges are inclusive |
-| P14 | Adaptive filter order (CH 136498) | Trial over 130K rows, keep at 3% cheaper, keep apart from the switch that turns filters off (3.07x slower otherwise) | **Missing** |
+| P14 | Adaptive filter order (CH 136498, D `AdaptiveFilter`) | Both try swaps and time them; we count what each filter keeps and compare pairs by cost, so nothing is tried or timed. A pair swaps at a tenth cheaper | Built (`scan/order.blood`) |
 | P15 | Remember blocks without a match, per file and filter (CH 124154) | Never for a filter that depends on another table (CH 119823) | **Missing** |
 
 ## Iceberg planning
@@ -198,7 +198,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C3 | Decoded columns (CH 124531) | File version and type in the key | **Missing** |
 | C4 | Decode short gaps and drop them (CH 131935, 128139) | 128 bytes of failing values at most, for values up to 8 bytes; never a page without survivors | **Missing** |
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
-| C6 | Dictionary filters by code (design 1, CH) | Codes never compare across chunks | Built |
+| C6 | Dictionary filters by code (design 1, CH, D `DictionaryDecoder::Filter`) | Codes never compare across chunks | Built, for ranges and join keys, when the dictionary is at most a quarter of the unit's rows and at most half of it passes |
 | C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
 | C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. **Differs:** a list or a map is read with all that it holds, so `l[1].a` also reads the other fields of the list's structs |
 | C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
