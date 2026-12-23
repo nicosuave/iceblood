@@ -129,8 +129,9 @@ same pull request.
 
 In SQL: anything but queries, and `ORDER BY` or `LIMIT` inside a recursive CTE.
 
-Of lists, maps and structs: `UNNEST`, writing one in a query (`[1, 2]`), slices, and ordering by one. They can be read,
-compared, grouped, joined on and taken apart (`l[1]`, `m['k']`, `s.a`, `len`, `list_contains`, `map_keys`, `map_values`).
+Of lists, maps and structs: writing one in a query (`[1, 2]`), slices, ordering by one, `UNNEST` of a struct, and `UNNEST`
+of a list from more than one query further out. They can be read, compared, grouped, joined on, unnested and taken apart
+(`l[1]`, `m['k']`, `s.a`, `len`, `list_contains`, `map_keys`, `map_values`).
 
 In tables: timestamps in nanoseconds. A query that names such a column, or `*` over a table with one, fails and says so.
 Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
