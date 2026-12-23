@@ -160,6 +160,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J20 | Test a small filter before hashing and before touching buckets (D 29738, 29768) | | **Differs:** the exact key set filters in the scan (J1), so few misses reach the join. Nothing is tested again inside it, which matters only above 65,536 scattered keys (J3) |
 | J21 | Pass filters over several joins, forward and back (RPT+, [paper](https://yimingqiao.github.io/files/rpt_plus.pdf)) | Drop those that don't pay | **Partly:** the keys of each finished input, and of each finished join, go to every later input with an equal column. No pass back to what has been read, and none is dropped (J9) |
 | J22 | Join order beside outer, semi and anti joins (CH 120110) | | Not compared with the source |
+| J23 | Grouping keys computed from one small table of a join (ours) | Only for expressions that can't fail, where that table has at most half the rows of the biggest | Built: `keys_below`. One row number then stands for all of that table's keys. Not compared with a source |
+| J24 | `HAVING` on whole numbers applied before groups become rows (ours) | The filter still runs. Not with grouping sets or distinct values | Built: `Agg.keep`. DuckDB filters the finished groups |
 
 ## Limits, order and aggregation
 
