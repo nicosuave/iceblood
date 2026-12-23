@@ -1,5 +1,5 @@
 # compare.py BINARY SEED N [text|...]: random calls of scalar functions through iceblood and DuckDB, answers, nulls and errors.
-import random,subprocess,sys,os,tempfile,duckdb,csv,io,collections
+import re,random,subprocess,sys,os,tempfile,duckdb,csv,io,collections
 from concurrent.futures import ThreadPoolExecutor
 csv.field_size_limit(10**9); LAKE=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/lake'
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); SETS=sys.argv[4].split(',') if len(sys.argv)>4 else ['text']
@@ -72,7 +72,35 @@ NUMBERS={
  'c':['trunc({C})','trunc({C},1)','trunc({C},0)','trunc({C},-1)','trunc({C},-3)','trunc({C},2)','trunc({C},9)','round_even({C},1)','round_even({C},0)','round_even({C},-1)','round_even({C},-2)','round_even({C},2)','roundbankers((n*5)::decimal(9,0),-1)','roundbankers((n*0.25)::decimal(9,2),1)','@ {C}','add({C},{C})','subtract({C},1)','multiply(2.5,{C})','typeof(trunc(12.345::decimal(5,3),1))','typeof(round_even(125::decimal(5,0),-1))'],
  'o':['signbit({W})','signbit(d)'],
 }
-KINDS={'text':TEXT,'dates':DATES,'numbers':NUMBERS}
+# FORMAT and PRINTF with every flag, mostly ones that go with the value.
+
+VALUES={'i':['n','m','w','-5','0','123456789','null::int',"2147483648"],'r':['d','e','0.5','-1234567.891','1e15','1e-7','0.1','5e-324','2e-20*d',"'inf'::double","'-inf'::double","'nan'::double",'d*1e9','100.0::double','2.5','d::decimal(12,3)'],'t':['s','t','l',"'abc'","'日本é'","''",'day','ts','u','null::varchar'],'o':['ok','true','false']}
+def spec(k,c):
+    r=lambda p,xs: R.choice(xs) if R.random()<p else ''
+    ty=r(.6,{'i':'dxXobBnc'if not c else 'dxXoic','r':'eEfFgGaA','t':'s','o':'ds'}[k] if R.random()<.93 else 'dxfsgepcAq')
+    width=r(.5,['1','5','12','20']); pr=('.'+R.choice(['0','1','3','10','17','25','60','']) if R.random()<(.5 if k=='r' else .15) else '')
+    if c: return ''.join(r(.15,[f]) for f in '-+ #0')+width+pr+r(.1,['l','ll','h'])+(ty or {'i':'d','r':'f','t':'s','o':'d'}[k])
+    return r(.35,['<','>','^','*<','x>','.^','é^','=','*='])+(r(.25,['+','-',' ']) if k!='t' or R.random()<.1 else '')+(r(.15,['#']) if k!='t' else '')+(r(.2,['0']) if k!='t' else '')+width+(r(.15,[',','_',"'",'t']) if k in 'ir' else '')+pr+r(.03,['n'])+ty
+def written(c):
+    ks=[R.choice('iirrrtto') for _ in range(R.randrange(1,4))]; args=[R.choice(VALUES[k]) for k in ks]; out=''
+    at=R.random()<.15
+    for j in (R.sample(range(len(ks)),len(ks)) if at else range(len(ks))):
+        z=spec(ks[j],c); z=z.replace('#','') if re.search(r'\.(0|\D|$)',z) else z; out+=R.choice(['','|',' a ','é']+(['%%'] if c else ['{{','}}']))
+        out+=('%'+(f'{j+1}$' if at else '')+z) if c else '{'+(str(j) if at else '')+(':'+z if z or R.random()<.1 else '')+'}'
+    if R.random()<.03: out+=R.choice(['{','}','{9}','%','%5'])
+    return ('printf(' if c else 'format(')+q(out)+','+','.join(args)+')'
+MARKS=['\u0301','\u0323','\u0300','\u0308','\u0327','\u0302','\u0345','\u0338','\u3099','\u0315','\u05b0','\u1dce']
+def accents(d=1): return q(''.join(R.choice(['a','e','E','o','U','ß','é','ü','Å','ậ','ø','한','각','ᄒ','ᅡ','ᆫ','が','は','ﬁ','²','Ω','\u212b','\u1e69','日',' ','ﾞ','क़','\U0001d15e','ẛ','ǖ']+MARKS*2) for _ in range(R.randrange(0,9)))) if R.random()<.8 else R.choice(['s','t','u','l'])
+def size(d=1): return q(R.choice(['','',' ','-'])+R.choice(['1','16','1.5','0.001','1e3','12.345','7','123456789','.5','','x'])+R.choice(['',' ','  '])+R.choice(['','B','b','KB','kb','k','MB','m','GB','g','TB','t','KiB','MiB','gib','TiB','PB','bytes','byte','kilobytes','q',' KB '])) if R.random()<.95 else 'null'
+def bits(d=1): return R.choice(['s','t','l','b','encode(s)','d','e','n::bigint','w','abs(n)','m','day','ts','tod','ok','tz','n is null','d::decimal(9,3)','d::decimal(18,2)','d::decimal(30,5)','1','-1','2.5',"'a'",'null','md5(s)::uuid','true','5000000000',"date '1950-02-03'"])
+def piece(d=1): return R.choice(['s','t',"'a'","'b/c'","'/x'","'..'","'../y'","'.'","''","'a/'","'//z'","'s3://b/k'","'file:/q'","'C:\\d'","'\\\\h\\s'","'a/../../b'","'http://h'","'x:'","'/'","null"])
+ODDS={
+ 't':['format(\'{:.0f} {:.1f}\',n/2,m/4)','printf(\'%.0f %.2f\',n/2,m/8)','{G}']*14+['{Q}']*14+['strip_accents({A})','nfc_normalize({A})','strip_accents(s||t)','nfc_normalize({A}||{A})','path_join({J},{J})','path_join({J},{J},{J})','path_join({J})','switch({k},map {1:\'a\',2:\'é\',3:{q}})','switch({k},map {1:\'ab\',2:\'b\'},{t})','switch(map {true:\'x\',false:\'y\'})','switch(s,map {{q}:1,\'41\':2})::varchar','case when n>1000 then error(\'x\') else s end','assert_true(id>=0)::varchar','assert_true(n>1000,s)::varchar'],
+ 'i':['hash({H})','hash({H})','hash({H},{H})','hash({H},{H},{H})','hash(s,n::bigint,d)','parse_formatted_bytes({Y})','parse_formatted_bytes({Y})','md5_number_lower({t})','md5_number_upper({t})','md5_number_lower({b})','uuid_extract_version(md5({t})::uuid)','hash(s)%16','hash(id)&7'],
+ 'w':['error(s)','uuid_extract_timestamp((\'018f8e1a-\'||lpad(abs(n)::varchar,4,\'0\')||\'-7000-8000-123456789abc\')::uuid)','uuid_extract_timestamp(md5(s)::uuid)','uuid_extract_timestamp(\'ffffffff-ffff-7000-8000-123456789abc\')'],
+ 'l':['equi_width_bins({E},{E},{N},{O})','equi_width_bins({E},{E},{N},{O})','equi_width_bins({K},{K},{N},{O})','equi_width_bins({K},{K},{N},{O})'],
+}
+KINDS={'text':TEXT,'dates':DATES,'numbers':NUMBERS,'odds':ODDS}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -85,7 +113,7 @@ def fill(tpl):
     out='';i=0
     while i<len(tpl):
         if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'B':big,'C':deci,'R':reading,'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
+            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'B':big,'C':deci,'R':reading,'G':lambda:written(False),'Q':lambda:written(True),'A':accents,'Y':size,'H':bits,'J':piece,'q':lambda:q(R.choice(WORDS)),'E':lambda:R.choice(['0.0','1.0','0.5','-3.7','123.456','1e6','1e-9','2','-1e300','1e300','1.0','99.9','12345.678']),'K':lambda:str(R.choice([0,1,10,-7,100,1234,99999,5000000000,-123456789,4611686018427387904,17,-4611686018427387904])),'N':lambda:R.choice(['1','2','3','5','10','7','100','0']),'O':lambda:R.choice(['true','false']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
         else: out+=tpl[i]; i+=1
     return out
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
@@ -105,7 +133,7 @@ with ThreadPoolExecutor(3) as ex:
         except Exception as e: d='ERR '+str(e)[:160].replace('\n',' ')
         if isinstance(o,str) and isinstance(d,str): errs[x[1]]+=1; continue
         # DuckDB refuses these lengths and offsets, some calls it can't choose a type for, and whole numbers that leave their 64 bits. We take them.
-        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or 'numbers' in SETS and ('Overflow' in d or 'No function matches' in d)): continue
+        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or 'INT32' in d and 'odds' in SETS or 'numbers' in SETS and ('Overflow' in d or 'No function matches' in d)): continue
         if same(x[0],o,d): ok[x[1]]+=1; continue
         bad+=1; seen[x[1]]+=1
         if seen[x[1]]==1 and len(seen)<25:
