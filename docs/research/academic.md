@@ -183,7 +183,14 @@ See [above](#remembered-filters). [Predicate Caching](https://www.db.in.tum.de/~
 
 Iceblood passes the keys of each finished input to every later one (J21). Past 65,536 scattered keys it passed only their range, which removes nothing, and then expected so few rows of the big table that it put that one in memory. Now such keys make a Bloom filter (J3), and only a filter lowers the estimate. The scan stops asking it where 90% of the rows pass (J9).
 
-@@TABLE@@
+Measured on a third of TPC-H SF10 (20 million rows of `lineitem`) with all keys hashed to 64 bits, local files, 4 threads, best of 10:
+
+| Query | Before | With the filter |
+|---|---|---|
+| `lineitem` joined with the 187,000 orders of one quarter | 982 ms | 115 ms |
+| TPC-H Q3 on those keys | 162 ms | 138 ms |
+
+DuckDB 2.0.1 takes 109 ms for the first one. TPC-H and TPC-DS themselves have dense keys and are neither faster nor slower.
 
 Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
 
