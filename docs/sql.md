@@ -9,8 +9,14 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`
 - Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
-- Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, and `VALUES`
-- Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`
+- Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
+- `SELECT DISTINCT ON (a, b) ...`: the first row in the `ORDER BY` for each `a` and `b`
+- `PIVOT t ON month USING sum(sales) GROUP BY region` and `UNPIVOT t ON jan, feb INTO NAME month VALUE sales`, both also after a table in `FROM` (`FROM t PIVOT (sum(sales) FOR month IN ('jan', 'feb'))`). Without a list of values, `PIVOT` first reads them from the table
+- Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
+- `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
+- Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. A column goes before a name
+- Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
+- `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
@@ -71,8 +77,8 @@ SELECT * FROM ticks MATCH_RECOGNIZE (
 | Clause | Supported syntax |
 |---|---|
 | `PATTERN` | Concatenation, `a \| b`, grouping, `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}`, `{n,m}`, reluctant quantifiers (`*?`), anchors (`^`, `$`), `PERMUTE(a, b)`, exclusion (`{- a -}`) |
-| `DEFINE`, `MEASURES` | `a.x`, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER()`, `MATCH_NUMBER()`, aggregates |
-| `MEASURES` only | `RUNNING`, `FINAL`, and aggregates such as `median` and `list` |
+| `DEFINE`, `MEASURES` | `a.x`, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER()`, `MATCH_NUMBER()`, `RUNNING`, aggregates |
+| `MEASURES` only | `FINAL` and aggregates such as `median` and `list` |
 | Output | `ONE ROW PER MATCH` (default), `ALL ROWS PER MATCH` with `SHOW EMPTY MATCHES` (default), `OMIT EMPTY MATCHES`, or `WITH UNMATCHED ROWS` |
 | `AFTER MATCH SKIP` | `PAST LAST ROW` (default), `TO NEXT ROW`, `TO FIRST a`, `TO LAST a` |
 | `SUBSET` | `u = (a, b)` |
@@ -96,14 +102,16 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 ## Unsupported SQL features
 
-- `ASOF` joins
-- `PIVOT` / `UNPIVOT`
-- `DISTINCT ON`
-- `UNION BY NAME`
-- `USING SAMPLE`
-- `SET`
+The most used first. `tests/syntax` tries each form in DuckDB's documentation.
+
+- `ASOF` and `POSITIONAL` joins, `LATERAL` before a subquery
+- `USING SAMPLE` and `TABLESAMPLE`
+- `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
+- `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows
+- `LIMIT` with a percentage or a subquery, `AT TIME ZONE`, `COLLATE`
 - Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
 - CSV file reader (`read_csv`)
+- `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
 - Subqueries inside lambdas and map-producing aggregate functions
 
 ## `VARIANT`
