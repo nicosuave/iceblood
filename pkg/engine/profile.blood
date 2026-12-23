@@ -12,32 +12,67 @@ pub struct Profile {
     /// What came over the network meanwhile.
     pub bytes: u64,
     pub requests: u64,
+    pub from_ns: u64 = 0,
+    /// Time of all workers together: waiting for the network, taking in what it brought, and reading and decoding
+    /// what a scan fetched or had.
+    pub wait_ns: u64 = 0,
+    pub receive_ns: u64 = 0,
+    pub decode_ns: u64 = 0,
+    /// Bytes held in tables when it was done.
+    pub held: u64 = 0,
+    /// Bytes that went to temporary files meanwhile, and that came back.
+    pub wrote: u64 = 0,
+    pub read: u64 = 0,
 }
 
-/// Where the clock and the network stood.
-@derive(Copy)
+/// Where the clock, the network and the temporary files stood.
 priv struct Since {
-    priv ns: u64,
-    priv bytes: u64,
-    priv requests: u64,
+    priv ns: u64 = 0,
+    priv net: objstore.TransportStats = objstore.TransportStats {},
+    /// Bytes written to those, and read back.
+    priv wrote: u64 = 0,
+    priv read: u64 = 0,
 }
 
-priv fn since(pool: objstore.Pool) -> Since {
-    let s: objstore.TransportStats = pool.stats()
-    Since { ns: std.perf.now_ns(), bytes: s.bytes, requests: s.requests }
+priv fn since(ctx: exec.Context, pool: objstore.Pool) -> Since {
+    let (wrote, read) = ctx.spilled()
+    Since { ns: std.perf.now_ns(), net: pool.stats(), wrote: wrote, read: read }
 }
 
 /// [[since]] when somebody asks.
-priv fn begun(r: Runner, pool: objstore.Pool) -> Since { if r.ctx.measure { since(pool) } else { Since { ns: 0, bytes: 0, requests: 0 } } }
+priv fn begun(r: Runner, pool: objstore.Pool) -> Since { if r.ctx.measure { since(r.ctx, pool) } else { Since {} } }
 
 /// Notes what ran since `from` and left `rows` rows.
 priv fn noted(mut r: Runner, what: str, from: Since, rows: u64, move scans: Vec<(u64, scan.ScanStats)>, pool: objstore.Pool) {
     if !r.ctx.measure { return }
-    let now: Since = since(pool)
+    let now: Since = since(r.ctx, pool)
     let stages: Vec<exec.Stage> = r.ctx.take_stages(rows)
-    for s in mut stages { s.what = r.named(s.what) }
-    r.profile.push(Profile { what: r.named(what), stages: move stages, scans: move scans, rows: rows, ns: now.ns - from.ns, bytes: now.bytes - from.bytes, requests: now.requests - from.requests })
+    for s in mut stages {
+        s.what = r.named(s.what)
+        s.plain = r.named(s.plain)
+    }
+    let (wait, receive): (u64, u64) = (now.net.wait_ns - from.net.wait_ns, now.net.receive_ns - from.net.receive_ns)
+    let held: u64 = r.ctx.held()
+    r.ctx.peak = std.num.max(r.ctx.peak, held)
+    r.profile.push(Profile {
+        what: r.named(what), rows: rows, ns: now.ns - from.ns, bytes: now.net.bytes - from.net.bytes, requests: now.net.requests - from.net.requests, from_ns: from.ns,
+        wait_ns: wait, receive_ns: receive, decode_ns: decoding(stages, scans, wait + receive), held: held, wrote: now.wrote - from.wrote, read: now.read - from.read, stages: move stages, scans: move scans,
+    })
 }
+
+/// What is left of the scanning workers' time once `net`, idling and the steps after the scan are taken off.
+priv fn decoding(stages: Vec<exec.Stage>, scans: Vec<(u64, scan.ScanStats)>, net: u64) -> u64 {
+    let (all, other): (u64, u64) = (0, net)
+    for (_, s) in scans {
+        all += s.worker_ns
+        other += s.idle_ns
+    }
+    for s in stages { if !s.is_alone() && !is_source(s) { other += s.busy_ns } }
+    std.u64.saturating_sub(all, other)
+}
+
+/// Whether a stage is a scan, whose time is that of fetching and decoding.
+priv fn is_source(s: exec.Stage) -> bool { s.plain == "scan" || s.plain.starts_with("scan ") }
 
 /// Notes that the last scan of `branch` is one of table `name`, of which `guess` rows were expected.
 priv fn expect_scan(mut r: Runner, branch: u64, name: str, guess: f64) {
@@ -46,6 +81,7 @@ priv fn expect_scan(mut r: Runner, branch: u64, name: str, guess: f64) {
     for i in 0..r.profile[p].stages.len() {
         if r.profile[p].stages[i].branch != branch || r.profile[p].stages[i].what != "scan" { continue }
         r.profile[p].stages[i].what = "scan $name"
+        r.profile[p].stages[i].plain = "scan $name"
         r.profile[p].stages[i].guess = .Some(guess)
         return
     }
@@ -142,8 +178,29 @@ priv fn scan_line(s: scan.ScanStats) -> str {
     out
 }
 
-/// The answer to `EXPLAIN ANALYZE`: a table of steps for each pipeline. `plan_ns` is what planning took.
-pub fn Answer.profile_text(a: Answer, plan_ns: u64) -> str {
+/// What the time went on before the first pipeline, from the recording.
+priv fn phases(log: trace.Recording) -> Vec<(str, u64)> { [(s.name.clone(), s.elapsed()) for s in log.spans if s.name is "parse" | "open tables" | "bind" | "optimize" | "read statistics"] }
+
+priv fn requests_in(log: trace.Recording) -> Vec<trace.Span> { [s.clone() for s in log.spans if s.kind == .Client] }
+
+/// How the workers' time in a pipeline's scans went.
+priv fn time_line(p: Profile) -> str {
+    if p.scans.len() == 0 { return "" }
+    let out: str = "   workers decoded for ${shown_time(p.decode_ns)}"
+    if p.requests > 0 { out.push(", waited for the network for ${shown_time(p.wait_ns)} and took in what came for ${shown_time(p.receive_ns)}") }
+    out
+}
+
+priv fn memory_line(a: Answer) -> str {
+    let out: str = "memory: ${shown_bytes(a.runner.ctx.peak)} at most in tables and groups"
+    let (wrote, read) = a.runner.ctx.spilled()
+    if wrote > 0 { out.push(", ${shown_bytes(wrote)} written to temporary files and ${shown_bytes(read)} read back") }
+    out
+}
+
+/// The answer to `EXPLAIN ANALYZE`: a table of steps for each pipeline. `plan_ns` is what planning took, and `log` what
+/// was recorded from its start.
+pub fn Answer.profile_text(a: Answer, plan_ns: u64, log: trace.Recording) -> str {
     let all: Vec<Profile> = a.runner.profile.clone()
     let ns: u64 = plan_ns
     let bytes: u64 = 0
@@ -156,11 +213,16 @@ pub fn Answer.profile_text(a: Answer, plan_ns: u64) -> str {
     let wide: u64 = 4
     for p in all { for s in p.stages { wide = std.num.max(wide, shorter(s.what).len()) } }
     let out: Vec<str> = ["${grouped(a.rows())} rows in ${shown_time(ns)}, of which planning ${shown_time(plan_ns)}${over_net(bytes, requests)}"]
+    out.push("before the first step: ${std.text.join(["$what ${shown_time(ns)}" for (what, ns) in phases(log)], ", ")}")
+    let sent: Vec<trace.Span> = requests_in(log)
+    if sent.len() > 0 { out.push("network: ${trace.requests_line(sent)}") }
+    out.push(memory_line(a))
     for k in 0..all.len() {
         let p: view Profile = all[k]
         out.push("")
         out.push("${k + 1}. ${shorter(p.what)}: ${grouped(p.rows)} rows in ${shown_time(p.ns)}${over_net(p.bytes, p.requests)}")
         for (b, s) in p.scans { out.push("   ${if p.scans.len() > 1 { "branch ${b + 1} " } else { "" }}${scan_line(s)}") }
+        if p.scans.len() > 0 { out.push(time_line(p)) }
         if p.stages.len() == 0 { continue }
         out.push("   step${std.text.repeat(" ", wide - 4)}${to_right("expected", 16)}${to_right("rows", 16)}${to_right("all workers", 14)}${to_right("elapsed", 14)}")
         for s in p.stages {
@@ -194,12 +256,69 @@ priv fn json_stage(s: exec.Stage) -> str {
 }
 
 /// [[Answer.profile_text]] as one JSON object.
-pub fn Answer.profile_json(a: Answer, plan_ns: u64) -> str {
+pub fn Answer.profile_json(a: Answer, plan_ns: u64, log: trace.Recording) -> str {
     let parts: Vec<str> = []
     for p in a.runner.profile {
         let scans: str = std.text.join([json_scan(b, s) for (b, s) in p.scans], ",")
         let stages: str = std.text.join([json_stage(s) for s in p.stages], ",")
-        parts.push("{\"what\":${std.json.encode<str>(p.what)},\"rows\":${p.rows},\"elapsed_ns\":${p.ns},\"bytes\":${p.bytes},\"requests\":${p.requests},\"scans\":[$scans],\"steps\":[$stages]}")
+        parts.push("{\"what\":${std.json.encode<str>(p.what)},\"rows\":${p.rows},\"elapsed_ns\":${p.ns},\"bytes\":${p.bytes},\"requests\":${p.requests},\"wait_ns\":${p.wait_ns},\"receive_ns\":${p.receive_ns},\"decode_ns\":${p.decode_ns},\"held_bytes\":${p.held},\"spill_written_bytes\":${p.wrote},\"spill_read_bytes\":${p.read},\"scans\":[$scans],\"steps\":[$stages]}")
     }
-    "{\"rows\":${a.rows()},\"planning_ns\":$plan_ns,\"pipelines\":[${std.text.join(parts, ",")}]}"
+    let (wrote, read) = a.runner.ctx.spilled()
+    let before: str = std.text.join(["{\"what\":\"$what\",\"elapsed_ns\":$ns}" for (what, ns) in phases(log)], ",")
+    "{\"rows\":${a.rows()},\"planning_ns\":$plan_ns,\"phases\":[$before],\"peak_bytes\":${a.runner.ctx.peak},\"spill_written_bytes\":$wrote,\"spill_read_bytes\":$read,\"pipelines\":[${std.text.join(parts, ",")}]}"
 }
+
+// ---- As spans ----
+
+/// Adds what `r` ran to the recording, within the span that is open.
+priv fn emit(r: Runner, from: Since, run: u64, pool: objstore.Pool) {
+    if run == 0 { return }
+    let net: objstore.TransportStats = pool.stats()
+    let (wrote, read) = r.ctx.spilled()
+    pool.trace.note(run, "iceblood.peak_bytes", trace.count(r.ctx.peak))
+    for (key, n) in [
+        ("iceblood.spill_written_bytes", wrote), ("iceblood.spill_read_bytes", read), ("iceblood.network_wait_ns", net.wait_ns - from.net.wait_ns), ("iceblood.network_receive_ns", net.receive_ns - from.net.receive_ns),
+        ("iceblood.retries", net.retries - from.net.retries), ("iceblood.throttled", net.throttles - from.net.throttles), ("iceblood.hedges", net.hedges - from.net.hedges),
+        ("iceblood.timeouts", net.timeouts - from.net.timeouts),
+    ] { if n > 0 { pool.trace.note(run, key, trace.count(n)) } }
+    for p in r.profile {
+        let id: u64 = pool.trace.add(pipeline_span(p))
+        for s in p.stages { if id > 0 && s.from_ns > 0 { let _ = pool.trace.add(step_span(s, id)) } }
+    }
+}
+
+priv fn pipeline_span(p: Profile) -> trace.Span {
+    let out = trace.Span { name: place_free(p.what), from_ns: p.from_ns, to_ns: p.from_ns + p.ns, attrs: [("iceblood.rows", trace.count(p.rows))] }
+    let all: scan.ScanStats = scan.ScanStats {}
+    for (_, s) in p.scans { all.add(s) }
+    for (key, n) in [
+        ("iceblood.decode_ns", p.decode_ns), ("iceblood.network_wait_ns", if p.requests > 0 { p.wait_ns } else { 0 }), ("iceblood.network_receive_ns", p.receive_ns), ("iceblood.held_bytes", p.held),
+        ("iceblood.spill_written_bytes", p.wrote), ("iceblood.spill_read_bytes", p.read), ("iceblood.files", all.files), ("iceblood.files_skipped", all.files_pruned),
+        ("iceblood.row_groups", all.groups), ("iceblood.row_groups_skipped", all.groups_pruned), ("iceblood.pages", all.cursors.pages), ("iceblood.pages_skipped", all.pages_pruned + all.cursors.pages_skipped),
+        ("iceblood.page_bytes", all.cursors.bytes_read), ("iceblood.cached_bytes", all.memory_bytes), ("iceblood.rows_read", all.rows_in),
+    ] { if n > 0 { out.set(key, trace.count(n)) } }
+    out
+}
+
+priv fn step_span(s: exec.Stage, within: u64) -> trace.Span {
+    let plain: str = place_free(s.plain)
+    let out = trace.Span { parent: within, name: step_name(plain), detail: if s.what == plain { "" } else { s.what.clone() }, from_ns: s.from_ns, to_ns: s.to_ns, attrs: [(trace.STEP, trace.text(plain))] }
+    if s.is_alone() { return out }
+    out.set("iceblood.rows", trace.count(s.rows))
+    if s.guess is .Some(g) { out.set("iceblood.expected_rows", trace.count(rounded(g))) }
+    out.set("iceblood.workers_ns", trace.count(s.busy_ns))
+    out
+}
+
+/// What kind of step it is, for programs that group spans by name.
+priv fn step_name(plain: str) -> str {
+    let words: Vec<str> = plain.split(" ")
+    if words.len() > 1 && words[1].starts_with("join") { return "join" }
+    if plain.starts_with("into groups") || plain.starts_with("into one group") { return "aggregate" }
+    if plain.starts_with("into the first") { return "top" }
+    if words[0] == "into" { return "collect" }
+    if words[0] is "scan" | "filter" | "compute" | "unnest" { words[0].clone() } else { plain.clone() }
+}
+
+/// `text` whose words that are addresses have lost what may let somebody in.
+priv fn place_free(text: str) -> str { if text.contains("://") { std.text.join([trace.clean_url(w) for w in text.split(" ")], " ") } else { text.clone() } }

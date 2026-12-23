@@ -28,6 +28,8 @@ pub struct Site {
     /// The engines that run the queries, if this server has any, and the secret they answer to.
     priv fleet: std.sync.Mutex<Fleet>,
     priv secret: str,
+    /// Where traces go, if anywhere.
+    priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }
 
 priv fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
@@ -44,6 +46,18 @@ priv struct Desk {
     priv poller: std.sys.Poller,
     priv head: std.bytes.Bytes,
     priv batches: Vec<Batch>,
+    /// What is recorded of the request at hand, if its spans have a place in a trace.
+    priv trace: trace.Recorder,
+    priv place: Option<otlp.Place>,
+}
+
+priv fn open_desk(move p: std.sys.Poller) -> Desk { Desk { poller: move p, head: std.bytes.Bytes.new(), batches: [], trace: trace.Recorder.new(), place: .None } }
+
+priv fn close_desk(move d: Desk) needs { std.sys.Poll } {
+    let Desk { poller, trace: log, head: _, batches: _, place: _ } = move d
+    log.close()
+    let p: std.sys.Poller = move poller
+    std.sys.Poll.close(mut p) ?? ()
 }
 
 priv struct Batch {
@@ -64,16 +78,30 @@ priv fn answer(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
         send_fault(mut c, mut d, fault(401, "28000", "the token is missing or wrong"), r.close || r.body_len > 0)?
         return !r.close && r.body_len == 0
     }
+    begin_request(mut d, s, r)
+    let status: u64 = 0
+    let got: Result<bool, Lost> = try answer_permitted(mut c, mut d, s, r, mut status)
+    end_request(mut d, s, r, status)
+    got?
+}
+
+/// `status` gets what the client is told.
+priv fn answer_permitted(mut c: Conn, mut d: Desk, s: Site, r: Request, mut status: u64) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
+{
     if r.expects && c.rx.len() < r.body_len { c.send(mut d.poller, "HTTP/1.1 100 Continue\r\n\r\n", "")? }
     c.fill(mut d.poller, r.body_len)?
     let body: Vec<u8> = c.rx.view_range(0, r.body_len).to_vec()
     c.rx.consume(r.body_len)
     let whole: bool = try {
-        route(mut c, mut d, s, r, body)?
+        let done: bool = route(mut c, mut d, s, r, body)?
+        status = if r.method is .Delete { 204 } else { 200 }
+        done
     } catch {
         Lost {} => fail Lost {},
         f => {
             send_fault(mut c, mut d, f, r.close)?
+            status = f.status
             true
         }
     }
@@ -107,8 +135,8 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         match p[1] {
             "server" => out.push_str("{\"name\":\"iceblood\",\"version\":\"$VERSION\",\"protocol\":1,\"codecs\":[\"lz4\",\"zstd\"],\"max_streams\":$MAX_STREAMS,\"parameters\":true}"),
-            "namespaces" => push_names(mut out, "namespaces", list(s, r.param("parent"), false)?),
-            "tables" => push_names(mut out, "tables", list(s, r.param("namespace"), true)?),
+            "namespaces" => push_names(mut out, "namespaces", list(d, s, r, r.param("parent"), false)?),
+            "tables" => push_names(mut out, "tables", list(d, s, r, r.param("namespace"), true)?),
             _ => fail fault(404, "08P01", "there is nothing here"),
         }
         send_json(mut c, mut d, 200, out, r.close)?
@@ -118,6 +146,7 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
     let id: str = p[2].clone()
     if p.len() == 4 {
         if !(r.method is .Get) { fail wrong_method() }
+        if p[3] == "profile" { return send_profile(mut c, mut d, s, r, id)? }
         let k: u64 = std.text.parse_u64(p[3]) catch { _ => fail fault(404, "02000", "there is no such stream") }
         return if s.fronts() { front_stream(mut c, mut d, s, r, id, k)? } else { stream(mut c, mut d, s, r, id, k)? }
     }
@@ -200,14 +229,16 @@ priv fn leave(s: Site, k: u64) {
     s.permits.release(1)
 }
 
-priv fn list(s: Site, name: str, tables: bool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Fault } {
+priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.Host } fails { Fault } {
     let space: Vec<str> = if name.len() > 0 { name.split("\u{1f}") } else { [] }
     let k: u64 = enter(s)?
     defer leave(s, k)
     s.slots[k].pool.resume()
+    let w: Watched = begin_watch(s, k, r, "", d)
     let got: Result<Vec<Vec<str>>, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<Vec<Vec<str>>, engine.Error> {
         try browse(mut l, space, tables, s.slots[k].pool)
     })
+    end_watch(s, k, w, if tables { "list tables" } else { "list namespaces" }, "", if got is .Err(e) { sqlstate(e) } else { "" }, .None)
     if got is .Err(e) { fail fault_of(e) }
     got.ok() ?? []
 }
@@ -227,18 +258,30 @@ priv fn codec_of(r: Request) -> arrow.IpcCompression {
 }
 
 /// Carries out a statement. Nothing else uses the slot meanwhile, so it can hold on to the lake.
-priv fn execute(s: Site, k: u64, text: str, values: Vec<engine.Value>) -> engine.Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Fault } {
+priv fn execute(d: Desk, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>) -> engine.Answer
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Fault }
+{
     let most = engine.Limits { scan: scan.ScanOptions { workers: s.cfg.workers }, memory: s.cfg.memory, dir: s.cfg.temp.clone() }
+    let w: Watched = begin_watch(s, k, r, id, d)
     let got: Result<engine.Answer, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.Answer, engine.Error> {
         try engine.execute(text, values, mut l, s.slots[k].pool, most)
     })
-    match move got { .Ok(a) => move a, .Err(e) => fail fault_of(e) }
+    match move got {
+        .Ok(a) => {
+            end_watch(s, k, w, "", text, "", .Some(a.rows()))
+            move a
+        }
+        .Err(e) => {
+            end_watch(s, k, w, "", text, sqlstate(e), .None)
+            fail fault_of(e)
+        }
+    }
 }
 
 priv fn schema(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> bool
-    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, objstore.Host } fails { Lost, Fault }
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, objstore.Host } fails { Lost, Fault }
 {
-    let (names, types, shapes) = plan_columns(s, text, values)?
+    let (names, types, shapes) = plan_columns(d, s, r, text, values)?
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     results.write_schema(mut out, results.schema(names, types, shapes), .None) catch { e => fail fault(500, "XX000", "$e") }
     arrow.write_end_of_stream(mut out)
@@ -246,13 +289,17 @@ priv fn schema(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values:
     true
 }
 
-priv fn plan_columns(s: Site, text: str, values: Vec<engine.Value>) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>) needs { std.tasks.Tasks, std.sys.Fs, objstore.Host } fails { Fault } {
+priv fn plan_columns(d: Desk, s: Site, r: Request, text: str, values: Vec<engine.Value>) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.Host } fails { Fault }
+{
     let k: u64 = enter(s)?
     defer leave(s, k)
     s.slots[k].pool.resume()
+    let w: Watched = begin_watch(s, k, r, "", d)
     let got: Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>), engine.Error> {
         try engine.columns_of(text, values, mut l, s.slots[k].pool)
     })
+    end_watch(s, k, w, "describe the result", text, if got is .Err(e) { sqlstate(e) } else { "" }, .None)
     match move got { .Ok(x) => move x, .Err(e) => fail fault_of(e) }
 }
 
@@ -268,7 +315,7 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
         let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
         fail if late { cancelled() } else { f.clone() }
     }
-    let rows: std.sync.Shared<Rows> = run(s, r, id, text, values) catch { f => {
+    let rows: std.sync.Shared<Rows> = run(d, s, r, id, text, values) catch { f => {
         let at: u64 = std.sys.Clock.now()
         s.queries.with(|mut q: Registry| { q.end(id, f, at) })
         fail f.clone()
@@ -284,7 +331,9 @@ priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str, values: 
 }
 
 /// Runs a query to its end.
-priv fn run(s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>) -> std.sync.Shared<Rows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault } {
+priv fn run(d: Desk, s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>) -> std.sync.Shared<Rows>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Fault }
+{
     let k: u64 = enter(s)?
     defer leave(s, k)
     defer s.queries.with(|mut q: Registry| { q.unslot(id) })
@@ -295,7 +344,7 @@ priv fn run(s: Site, r: Request, id: str, text: str, values: Vec<engine.Value>) 
     if !go { fail cancelled() }
     // An engine's `cache` is its own share. Giving memory back takes time, so a part of the next query's stays.
     defer if s.cfg.engine { objstore.Memory.give_back(std.u64.saturating_add(s.cfg.cache ?? 0, s.cfg.memory / 2)) }
-    let a: engine.Answer = execute(s, k, text, values)?
+    let a: engine.Answer = execute(d, s, k, r, id, text, values)?
     if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
     let shape: results.Shape = results.Shape.of(a)
     let streams: u64 = std.num.clamp(shape.batches(), 1, std.num.min(r.max_streams, MAX_STREAMS))
