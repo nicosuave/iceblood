@@ -7,7 +7,7 @@ iceblood follows DuckDB's dialect. This page lists what works, what doesn't and 
 
 - `select` with `where`, `group by` (also `all`, `rollup`, grouping sets), `having`, window functions with frames,
   `qualify`, `order by` (also `all`, `nulls first`), `limit`, `offset`, and `from` first: `from t select a`
-- inner, left, right, full and cross joins, `asof` joins, `using`
+- inner, left, right, full and cross joins, with `on` or `using`
 - subqueries anywhere, correlated ones included; `with`, also recursive
 - `union`, `intersect`, `except`, and `values`
 - `select * exclude (..)`, `replace (..)`, `rename (..)`
@@ -58,12 +58,12 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 ## Not supported
 
-`PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
+`ASOF` joins, `PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
 `SET`, transactions (`BEGIN`), table functions such as `range`, `generate_series`,
 `read_csv` and `read_json`, and reading older snapshots.
 
 **`ANTI JOIN` gives wrong answers:** `from a anti join b using (id)` reads `anti` as another name for `a` and runs an
-inner join. Use `where not exists (..)`.
+inner join. Use `where not exists (..)`. `asof join .. using` is misread the same way.
 
 ## Variants
 

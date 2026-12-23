@@ -21,9 +21,9 @@ Every statement is one snapshot: it happens whole or not at all.
 ## Making and changing
 
 ```sql
-create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
-  partitioned by (day(at), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
-insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
+create table sales.orders (id bigint not null, placed timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
+  partitioned by (day(placed), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
+insert into sales.orders (id, placed) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
 
@@ -49,7 +49,7 @@ A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists 
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
 
 ```sql
-update sales.orders set region = 'uk', at = default where id = 2;
+update sales.orders set region = 'uk', placed = default where id = 2;
 delete from sales.orders where id in (select id from returns);
 merge into sales.orders o using changes c on o.id = c.id
   when matched and c.gone then delete
@@ -78,7 +78,7 @@ they changed: as they are now, or as they were if they were deleted. For `merge`
 create or replace table sales.top partitioned by (region) as select region, count(*) n from sales.orders group by region;
 alter table sales.orders add column note varchar;
 alter table sales.orders add column items.element.price decimal(9, 2);
-alter table sales.orders rename column at to placed_at;
+alter table sales.orders rename column placed to placed_at;
 alter table sales.orders alter column note set not null;
 alter table sales.orders set partitioned by (month(placed_at));
 alter table sales.orders set ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
@@ -132,7 +132,7 @@ call system.rewrite_manifests('sales.orders');
 call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
 alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
 alter table sales.orders create branch if not exists dev;
-alter table sales.orders write ordered by region, at desc;
+alter table sales.orders write ordered by region, placed desc;
 ```
 
 | Procedure | What it does |
