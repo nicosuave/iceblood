@@ -1,2 +1,8 @@
 Read [docs/writing-blood.md](docs/writing-blood.md) before changing Blood code: habits, mistakes that compile, and ways around
 what the compiler refuses. Before building a technique that another engine has, read [docs/research.md](docs/research.md).
+
+Right before merging a pull request, join it with current main in a worktree and run `blood check` there (20 seconds). Two
+that are green and merge cleanly in git can still break each other: one adds a member to an enum, the other a `match` over it.
+
+    git fetch origin main <branch> && git worktree add --detach /tmp/join origin/main && cd /tmp/join
+    git merge --no-edit origin/<branch> && blood check
