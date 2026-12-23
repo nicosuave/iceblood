@@ -47,6 +47,9 @@ priv struct Unit {
     /// the ordering column, when those are known.
     priv places: (i64, i64),
     priv page_best: Vec<i64>,
+    /// The strings at those first places, when text orders the scan. Empty ones aren't known.
+    priv best_text: Vec<u8> = [],
+    priv page_text: Vec<Vec<u8>> = [],
     /// Whether it is a part of a row group's unit.
     priv split: bool = false,
 }
@@ -346,6 +349,7 @@ priv fn plan_units(
             hints: [],
             places: group_places(meta, g, cols, df, spec),
             page_best: [],
+            best_text: group_text(meta, g, cols, df, spec),
         }
         if df.keep.len() == 0 { parquet.sel_all(rows, mut u.live.slice_mut(0, u.live.len())) }
         for k in df.keep { if k >= base && k < first_row { u.live[(k - base) >> 6] |= 1u64 << ((k - base) & 63) } }
@@ -553,9 +557,10 @@ priv fn prune_pages(
             for i in 0..np {
                 let nulls: bool = leaf.repetition != .Required && !(i < ci.nulls.len() && ci.nulls[i] == 0)
                 let (first, _) = if ci.null_pages[i] { o.null_places() }
-                    else if plain { o.places(parquet.int_bound(ci.mins[i], pt), parquet.int_bound(ci.maxs[i], pt), nulls) }
+                    else if plain { o.places(order_bound(ci.mins[i], pt), order_bound(ci.maxs[i], pt), nulls) }
                     else { ANY_PLACE }
                 u.page_best.push(first)
+                if spec.columns[c].kind == .Str { u.page_text.push(if ci.null_pages[i] || !plain { [] } else { o.first_text(ci.mins[i], ci.maxs[i], nulls) }) }
             }
         }
         if !is_filtered(spec, c) { continue }
@@ -669,6 +674,9 @@ priv fn column_index(
     .Some(parquet.parse_column_index(bytes[p..p + n], pages)?)
 }
 
+/// A bound of the ordering column as [[ScanOrder]] counts. Cutting text short leaves it a bound.
+priv fn order_bound(b: [u8], pt: parquet.PhysicalType) -> Option<i64> { if pt == .ByteArray { .Some(iceberg.text_key(b)) } else { parquet.int_bound(b, pt) } }
+
 /// The first and last place in the scan's order of row group `g`'s rows.
 priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> (i64, i64) {
     let .Some(o) = spec.order else { return ANY_PLACE }
@@ -676,7 +684,11 @@ priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>,
         return match absent_value(df, o.col) {
             .Int(v) => o.places(.Some(v), .Some(v), false),
             .Null => o.null_places(),
-            .Text(_) | .Unread => ANY_PLACE,
+            .Text(x) => {
+                let v: i64 = iceberg.text_key(x)
+                o.places(.Some(v), .Some(v), false)
+            }
+            .Unread => ANY_PLACE,
         }
     }
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return ANY_PLACE }
@@ -684,14 +696,27 @@ priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>,
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return ANY_PLACE }
     let nulls: bool = leaf.repetition != .Required && st.null_count != .Some(0)
-    o.places(parquet.int_bound(st.min_value, cm.phys_type), parquet.int_bound(st.max_value, cm.phys_type), nulls)
+    o.places(order_bound(st.min_value, cm.phys_type), order_bound(st.max_value, cm.phys_type), nulls)
+}
+
+/// The first string of row group `g` in the scan's order, if text orders the scan and it is known.
+priv fn group_text(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> Vec<u8> {
+    let .Some(o) = spec.order else { return [] }
+    if spec.columns[o.col].kind != .Str { return [] }
+    let .Some(k) = cols[o.col] else { return if absent_value(df, o.col) is .Text(x) { x.clone() } else { [] } }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return [] }
+    let .Some(st) = cm.statistics else { return [] }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return [] }
+    o.first_text(st.min_value, st.max_value, leaf.repetition != .Required && st.null_count != .Some(0))
 }
 
 /// Clears the rows of `u` known to be past `bar` in the scan's order, and says whether any is left.
-priv fn within_bar(mut u: Unit, o: ScanOrder, bar: i64) -> bool {
-    if u.places.0 > bar { return false }
+/// `text` is the bar's string when text orders the scan.
+priv fn within_bar(mut u: Unit, o: ScanOrder, bar: i64, text: [u8]) -> bool {
+    if u.places.0 > bar || (u.places.0 == bar && o.past(u.best_text, text)) { return false }
     for i in 0..u.page_best.len() {
-        if u.page_best[i] <= bar { continue }
+        if u.page_best[i] < bar || (u.page_best[i] == bar && !(i < u.page_text.len() && o.past(u.page_text[i], text))) { continue }
         let (from, to) = page_rows(u.columns[o.col], i, u.rows)
         clear_rows(mut u.live, from, to)
     }
@@ -709,7 +734,11 @@ priv fn split_best(move u: Unit, o: ScanOrder, n: u64, want: u64) -> Vec<Unit> {
     }
     let k: u64 = std.num.max(if n == 0 { live.len() } else { live.len() * want / n }, 1)
     if k >= live.len() { return [move u] }
-    live.sort()
+    live.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering =>
+        let by: Ordering = a.0.cmp(b.0)
+        if by != .Equal { return by }
+        if u.page_text.len() > 0 { o.compare(u.page_text[a.1], u.page_text[b.1]) } else { a.1.cmp(b.1) }
+    }
     let rest: Unit = u.clone()
     let best: Unit = move u
     for j in 0..live.len() {
@@ -717,6 +746,7 @@ priv fn split_best(move u: Unit, o: ScanOrder, n: u64, want: u64) -> Vec<Unit> {
         if j < k { clear_rows(mut rest.live, from, to) } else { clear_rows(mut best.live, from, to) }
     }
     rest.places.0 = live[k].0
+    if live[k].1 < rest.page_text.len() { rest.best_text = rest.page_text[live[k].1].clone() }
     [move best, move rest]
 }
 
