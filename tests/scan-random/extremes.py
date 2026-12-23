@@ -1,4 +1,4 @@
-"""Random `min` and `max` over a table large enough that only what can hold them is opened, sorted columns and shuffled ones.
+"""Random `min`, `max`, `arg_max` and the like, and first rows of an order, over a table large enough that only what can hold them is opened, sorted columns and shuffled ones.
 
 usage: extremes.py ICEBLOOD SEED N
 Compares an Iceberg table, also after rows were deleted from it, and the plain Parquet files with DuckDB. Ends by checking that
@@ -35,7 +35,13 @@ def cond(): return R.choice([f'k<{R.choice([1,5,300])}',f'k={R.randrange(1200)}'
 def call(): return f"{R.choice(['min','max'])}({R.choice(cols)})"+(f' filter (where {cond()})' if R.random()<.2 else '')
 def ask():
     w=f' where {cond()}' if R.random()<.7 else ''; one=call()
-    k=R.randrange(5)
+    k=R.randrange(9)
+    if k>=5:
+        c,o=R.choice(cols),R.choice(cols); down=R.choice(['',' desc']); n=R.randint(1,4)
+        if k==5: return f"select {R.choice(['arg_min','arg_max'])}({c},id),{R.choice(['arg_min','arg_max'])}({o},id) from {{}}{w}"
+        if k==6: return f"select {R.choice(['first','last'])}({c} order by {o}{down},id)" + (f' filter (where {cond()})' if R.random()<.3 else '') + f" from {{}}{w}"
+        if k==7: return f"select list_sum({R.choice(['min','max'])}(id,{n})),list_sum({R.choice(['arg_min','arg_max'])}(k,id,{n})) from {{}}{w}"
+        return f"select max(id),min({c}),count({o}) from (select * from {{}}{w} order by {o}{down} nulls {R.choice(['first','last'])},id limit {n}) q"
     if k==0: return f'select {one},{call()} from {{}}{w}'
     if k==1: c=R.choice(cols); return f'select min({c}),max({c}),max({c}) from {{}}{w}'
     if k==2: c=R.choice(cols); return f"select {R.choice(['min','max'])}(x)" + f" from (select {c} x,k from {{}}{w}) q where k<900"

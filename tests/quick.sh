@@ -21,7 +21,11 @@ sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 scan-random/extremes.py 1 60
 sql-compare/joins.py 1 400
+syntax/queries.py 1 400
 sql-compare/words.py
+sql-compare/unions.py 1 200
+sql-compare/apart.py 1 100
+sql-compare/scattered.py 1 100
 sql-compare/texts.py 1 150
 sql-compare/truths.py 1 100
 sql-compare/late_cmp.py 1 60
@@ -35,6 +39,7 @@ writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
 remote/trips.py
+scan-random/no_nulls.py 1 150
 history/past.py
 history/metadata.py
 history/branches.py 1 30
