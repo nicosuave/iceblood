@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 480 of 564 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 487 of 564 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -44,6 +44,10 @@ and are [compared with it on random calls](../tests/functions).
 - `concat` and `concat_ws` don't take lists, and `repeat` takes texts and blobs only.
 - `bit_and`, `bit_or` and `bit_xor` take numbers of up to 64 bits and refuse longer ones. `geomean`, `wavg` and the `regr_` aggregates
   also take `FILTER`, and `wavg` works over windows.
+- A BIT value made from an INTEGER column has the 64 digits of a BIGINT, and one made from a FLOAT those of a DOUBLE. A BIT of 32 digits becomes a number
+  from 0 up, as it does for DuckDB's `::BIGINT`. BIT values have up to 100,000,000 digits, and are only for queries: tables, lists and structs
+  can't hold them, and `COPY` writes them as text. `bitstring_agg` needs the least and the greatest number, which DuckDB can also take from statistics.
+- `fill` of whole numbers gives the number where DuckDB leaves a null because it leaves the column's type. `lttb` always gives DOUBLE for y.
 - Moments that leave the range of a TIMESTAMP in `date_trunc`, `date_diff`, `date_sub` or `time_bucket` stay at its end, where DuckDB
   gives an error. That is past the year 294,000. It leaves these unable to fail.
 - JSON follows DuckDB's own extension, its order of keys, its repeated keys and its error messages included. Where we differ:
@@ -91,15 +95,13 @@ Missing: `age`, `normalized_interval`.
 
 ### Aggregates and windows
 
-Built: `any_value`, `arbitrary`, `arg_max`, `arg_min`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `favg`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `max`, `max_by`, `mean`, `min`, `min_by`, `nth_value`, `ntile`, `percent_rank`, `product`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
+Built: `any_value`, `arbitrary`, `arg_max`, `arg_min`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `favg`, `fill`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `max`, `max_by`, `mean`, `min`, `min_by`, `nth_value`, `ntile`, `percent_rank`, `product`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
 
-Missing: `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_last`, `bitstring_agg`, `entropy`, `fill`, `mad`, `median`, `mode`, `quantile`, `quantile_cont`, `quantile_disc`, `reservoir_quantile`.
+Missing: `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_last`, `entropy`, `mad`, `median`, `mode`, `quantile`, `quantile_cont`, `quantile_disc`, `reservoir_quantile`.
 
 ### Numbers
 
-Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `random`, `round`, `round_even`, `roundbankers`, `setseed`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
-
-Missing: `bit_position`, `bitstring`, `get_bit`, `set_bit`.
+Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `bit_position`, `bitstring`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `get_bit`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `random`, `round`, `round_even`, `roundbankers`, `set_bit`, `setseed`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
 
 ### Text and bytes
 
@@ -109,6 +111,6 @@ Missing: `md5_number`.
 
 ### Other
 
-Built: `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
+Built: `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `lttb`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
 
-Missing: `aggregate`, `lttb`.
+Missing: `aggregate`.
