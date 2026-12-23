@@ -18,4 +18,5 @@ There are two warehouses: `strict` hands out temporary keys, `sign` only signs r
 To pass iceblood other settings, add them as `ICEBERG_CATALOG_...=..` after the arguments of `cmp.py` or `changes.py`, and a token for DuckDB
 and PyIceberg as `TOK=..`. Lakekeeper's own check of the storage is off, because moto doesn't enforce the narrowed policies it tests for.
 
-@@STATE@@
+On 2026-12-23 all of it passed with main at 15ca2ba and #182. Without #182 one check fails: `remove_orphan_files` in `sign`, where the
+listing was sent without a signature.

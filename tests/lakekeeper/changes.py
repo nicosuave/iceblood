@@ -32,7 +32,6 @@ assert rows('t')==8 and rows('t',snapshot_id=int(second))==4
 # tables made from queries, renamed and dropped
 ice("create table @c as select b, count(*) n from @t group by b"); ice('alter table @c rename to d'); same('select * from @d order by b',['x,4','y,4']); assert rows('d')==2
 ice('drop table @d'); ice('select * from @d',True); assert [t[-1] for t in k.list_tables(N)]==['t']
-# Last, because of the known failure in README.md: with `sign` everything above has passed when this fails.
 ice("call system.remove_orphan_files(table => '@t', dry_run => true)")
 ice(f'drop schema {N}',True); ice(f'drop schema {N} cascade'); assert (N,) not in k.list_namespaces()
 print(W,'changes: all as expected')
