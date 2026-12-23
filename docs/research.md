@@ -7,6 +7,7 @@ Every technique from our research, with what the source engine really does, its 
 1. Before building something listed here, read the source's change and copy its safeguards, or say here why not.
 2. In the pull request, name the source and every deliberate difference.
 3. Change the row in that same pull request.
+4. A technique that skips work gets a name in `scan.SHORTCUTS`, so that `iceblood --without NAME` leaves it out. Its answers must be the same without it. A test in `pkg/engine` compares them.
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
