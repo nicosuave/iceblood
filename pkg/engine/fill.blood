@@ -41,25 +41,42 @@ priv fn codec_of(o: ledger.Open) -> pqwrite.Codec {
     }
 }
 
-/// Writes the rows of `a`, whose columns are `fields`, as data files of `o`. If it fails, none stay.
-priv fn write_rows(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64) -> Vec<iceberg.FileRecord>
+/// Which rows of an answer go into files, and what goes there besides its columns.
+priv struct Picked {
+    /// Where the table's columns start among the answer's.
+    priv base: u64 = 0,
+    /// The rows, or none for all of them.
+    priv rows: Vec<u32> = [],
+    /// What rows that move here had as their ids, for each row of the answer.
+    priv ids: Option<exec.Col> = .None,
+}
+
+/// The column in which a data file keeps the ids of rows that come from other files.
+priv fn row_id_field(name: str) -> iceberg.Field { iceberg.Field { id: ROW_ID, name: name.clone(), typ: .Long, required: false, initial: .Null, label: "long" } }
+
+priv const ROW_ID: i32 = 2147483540
+
+/// Writes the rows of `a` that `p` picks, whose columns are `fields`, as data files of `o`. If it fails, none stay.
+priv fn write_rows(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64) -> Vec<iceberg.FileRecord>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if a.rows() == 0 { return [] }
     let sent: Vec<str> = []
-    write_files(a, fields, o, pool, workers, mut sent) catch { e => {
+    write_files(a, p, fields, o, pool, workers, mut sent) catch { e => {
         pool.remove_all(sent) ?? ()
         fail e.clone()
     } }
 }
 
-priv fn write_files(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64, mut sent: Vec<str>) -> Vec<iceberg.FileRecord>
+priv fn write_files(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64, mut sent: Vec<str>) -> Vec<iceberg.FileRecord>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let s: pqwrite.Schema = pqwrite.Schema.new(fields) catch { e => fail write_error(e) }
+    let all: Vec<iceberg.Field> = fields.clone()
+    if p.ids is .Some(_) { all.push(row_id_field("_row_id")) }
+    let s: pqwrite.Schema = pqwrite.Schema.new(all) catch { e => fail write_error(e) }
     let opt = pqwrite.Options { codec: codec_of(o) }
     let target: u64 = (try std.text.parse_u64(o.prop("write.target-file-size-bytes", ""))).ok() ?? FILE_BYTES
-    let spread: Spread = spread_rows(a, fields, o)?
+    let spread: Spread = spread_rows(a, p, fields, o)?
     let batches: Vec<Batch> = []
     let at: u64 = 0
     for k in 0..spread.ends.len() {
@@ -77,7 +94,7 @@ priv fn write_files(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open, pool:
     while i < batches.len() {
         let wave: Vec<Batch> = batches[i..std.num.min(i + std.num.max(workers, 1) * 2, batches.len())].to_vec()
         let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map<Batch, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, |b: Batch| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
-            try encode_batch(a, s, spread.order, b, opt)
+            try encode_batch(a, p, s, spread.order, b, opt)
         })
         for k in 0..wave.len() {
             match made[k] {
@@ -109,13 +126,17 @@ priv fn padded(n: u64) -> str {
 }
 
 /// Encodes a row group, a chunk for each single value of each column.
-priv fn encode_batch(a: Answer, s: pqwrite.Schema, order: Vec<u32>, b: Batch, opt: pqwrite.Options) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
+priv fn encode_batch(a: Answer, p: Picked, s: pqwrite.Schema, order: Vec<u32>, b: Batch, opt: pqwrite.Options) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
     let out: Vec<pqwrite.Chunk> = []
     let sc: pqwrite.Scratch = pqwrite.Scratch.new()
     let none: parquet.StrTable = parquet.StrTable.new()
     for c in 0..s.fields.len() {
-        let x: view exec.Col = a.column(c)
-        let words: view parquet.StrTable = if a.types[c].is_bytes() { a.words(c) } else { none }
+        if s.fields[c].id == ROW_ID {
+            if p.ids is .Some(x) { out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), none, opt, mut sc)?) }
+            continue
+        }
+        let x: view exec.Col = a.column(p.base + c)
+        let words: view parquet.StrTable = if a.types[p.base + c].is_bytes() { a.words(p.base + c) } else { none }
         if s.fields[c].nested.len() == 0 {
             out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), words, opt, mut sc)?)
             continue
@@ -177,25 +198,25 @@ priv fn datum_at(x: exec.Col, words: parquet.StrTable, r: u64, t: iceberg.Type) 
 priv fn low_bytes(v: u64, n: u64) -> Vec<u8> { [((v >> (i * 8)) & 255).to_u8() for i in 0..n] }
 
 /// Sorts the rows of `a` by the partitions of `o`'s default spec, keeping their order within each.
-priv fn spread_rows(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open) -> Spread fails { Error } {
-    let n: u64 = a.rows()
+priv fn spread_rows(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.Open) -> Spread fails { Error } {
+    let n: u64 = if p.rows.len() > 0 { p.rows.len() } else { a.rows() }
     let .Some(spec) = o.table.spec(o.spec_id()) else { fail .Unsupported { what: "a table without its partition spec" } }
-    if spec.fields.len() == 0 { return Spread { order: [], ends: [n], parts: [[]] } }
+    if spec.fields.len() == 0 { return Spread { order: p.rows.clone(), ends: [n], parts: [[]] } }
     // The partitions so far, and each row's.
     let mine: Vec<u32> = Vec.filled<u32>(n, 0)
     let parts: Vec<Vec<iceberg.Datum>> = [[]]
-    for p in spec.fields {
-        if p.transform == .Unknown { fail .Unsupported { what: "writing to a table with a partition transform that this version doesn't know" } }
-        if p.transform == .Void {
+    for q in spec.fields {
+        if q.transform == .Unknown { fail .Unsupported { what: "writing to a table with a partition transform that this version doesn't know" } }
+        if q.transform == .Void {
             for i in 0..parts.len() { parts[i].push(.Null) }
             continue
         }
         let c: Option<u64> = .None
-        for i in 0..fields.len() { if fields[i].id == p.source_id { c = .Some(i) } }
+        for i in 0..fields.len() { if fields[i].id == q.source_id { c = .Some(i) } }
         let .Some(k) = c else { fail .Unsupported { what: "writing to a table partitioned by a field of a struct, or by a column that is gone" } }
         let none: parquet.StrTable = parquet.StrTable.new()
-        let words: view parquet.StrTable = if a.types[k].is_bytes() { a.words(k) } else { none }
-        let (codes, values) = part_codes(a.column(k), words, n, fields[k].typ, p.transform)
+        let words: view parquet.StrTable = if a.types[p.base + k].is_bytes() { a.words(p.base + k) } else { none }
+        let (codes, values) = part_codes(a.column(p.base + k), words, p.rows, n, fields[k].typ, q.transform)
         let seen: Map<u64, u32> = Map.new()
         let next: Vec<Vec<iceberg.Datum>> = []
         for r in 0..n {
@@ -226,21 +247,22 @@ priv fn spread_rows(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open) -> Sp
     let order: Vec<u32> = Vec.filled<u32>(n, 0)
     for r in 0..n {
         let g: u64 = mine[r].to_u64()
-        order[at[g]] = r.to_u32()
+        order[at[g]] = row_at(p.rows, r).to_u32()
         at[g] += 1
     }
     Spread { order: move order, ends: move ends, parts: move parts }
 }
 
-/// The distinct partition values that `tr` makes of `x`, and which of them each row has.
-priv fn part_codes(x: exec.Col, words: parquet.StrTable, n: u64, t: iceberg.Type, tr: iceberg.Transform) -> (Vec<u32>, Vec<iceberg.Datum>) {
+/// The distinct partition values that `tr` makes of the `n` rows of `x`, and which of them each has.
+priv fn part_codes(x: exec.Col, words: parquet.StrTable, rows: Vec<u32>, n: u64, t: iceberg.Type, tr: iceberg.Transform) -> (Vec<u32>, Vec<iceberg.Datum>) {
     let codes: Vec<u32> = []
     let values: Vec<iceberg.Datum> = []
     // Values are looked up as they are stored, and only new ones are transformed.
     let known: Map<i64, u32> = Map.new()
     let named: Map<str, u32> = Map.new()
     let wide: bool = x.high.len() > 0
-    for r in 0..n {
+    for i in 0..n {
+        let r: u64 = row_at(rows, i)
         let there: bool = x.has(r)
         if there && !wide && known.lookup(x.vals[r]) is .Some(c) {
             codes.push(c)
