@@ -45,6 +45,14 @@ vectorized reader takes differences from Iceberg 1.10 on and such text from 1.11
 
 The rows of one insert have to fit in memory.
 
+A table
+made elsewhere that asks for `snappy`, `lz4` or `brotli` gets `zstd`, which other engines read as well.
+
+A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
+floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
+
+`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
+
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
 delete from sales.orders where id in (select id from returns);
