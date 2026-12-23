@@ -102,7 +102,7 @@ try:
         'create view r.sales.v as select 1 as a', 'drop view r.sales.v', 'alter view r.sales.v rename to w', 'drop table T', 'drop table if exists T', 'alter table T rename to other', 'alter table T add column x int', 'alter table T drop column item',
         "alter table T set ('a' = 'b')", 'alter table T create branch b', 'alter table T create tag x', 'alter table T drop branch b', 'alter table T write ordered by id', 'insert into T values (9, \'x\')', 'insert into T select * from T returning id',
         'insert into T.branch_main values (9, \'x\')', 'with q as (select 1 as i) insert into T select i, \'x\' from q', 'delete from T', 'delete from T where id = 1', 'update T set item = \'x\'', 'truncate table T',
-        'merge into T using (select 1 as id) s on T.id = s.id when matched then delete', 'create index i on T using fts (item)', 'reindex T', 'drop index i on T', "copy T from 's3://lake/none.parquet'"]
+        'merge into T using (select 1 as id) s on T.id = s.id when matched then delete', 'create index i on T using fts (item)', 'drop index i on T', 'reindex T', "copy T from 's3://lake/none.parquet'"]
     for s in refused: same(ro + s.replace('T2', 'r.sales.new').replace('T.id', 'orders.id').replace('T', 'r.sales.orders'), '!the catalog r is attached READ_ONLY')
     for c, more in calls.items(): same(ro + f"call system.{c}(table => 'r.sales.orders'{more})", '!the catalog r is attached READ_ONLY')
     same(ro + "use r.sales; insert into orders values (9, 'x')", '!the catalog r is attached READ_ONLY'); same(ro + "use r.sales; call system.expire_snapshots('orders')", '!the catalog r is attached READ_ONLY')
