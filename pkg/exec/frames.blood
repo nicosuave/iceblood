@@ -1,0 +1,524 @@
+/// Window frames with parts left out, orders of their own or nulls passed over, and long frames of aggregates that can't
+/// take a value back.
+namespace exec
+
+/// Which rows around the current one a frame leaves out: itself, its peers with it, or only those.
+@derive(Copy, Eq, Show)
+pub enum Hole {
+    Nothing
+    Row
+    Group
+    Ties
+}
+
+/// What a call with an `ORDER BY` of its own says about the rows of the frame in that order.
+@derive(Copy, Eq, Show)
+pub enum InFrame {
+    RowNumber
+    Rank
+    PercentRank
+    CumeDist
+    Ntile
+    Lag
+    Lead
+    First
+    Last
+    Nth
+}
+
+/// The stretches of places that a frame is, in their order. Some may be empty.
+@derive(Copy, Eq)
+pub struct Parts {
+    priv first: (u64, u64),
+    priv second: (u64, u64),
+    priv third: (u64, u64),
+}
+
+pub fn Parts.each(p: Parts) -> [(u64, u64); 3] { [p.first, p.second, p.third] }
+
+pub fn Parts.size(p: Parts) -> u64 { p.first.1 - p.first.0 + (p.second.1 - p.second.0) + (p.third.1 - p.third.0) }
+
+/// [[frame]] without what the call leaves out.
+priv fn parts(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), lo: u64, i: u64) -> Parts {
+    let (from, to) = frame(l, c, near, lo, i)
+    if c.hole == .Nothing { return Parts { first: (from, to), second: (to, to), third: (to, to) } }
+    let (a, b): (u64, u64) = if c.hole == .Row { (i, i + 1) } else { (l.peer[i].to_u64(), l.peer_end[i].to_u64()) }
+    let own: (u64, u64) = if c.hole == .Ties && i >= from && i < to { (i, i + 1) } else { (from, from) }
+    Parts { first: (from, std.num.max(from, std.num.min(a, to))), second: own, third: (std.num.min(to, std.num.max(b, from)), to) }
+}
+
+/// Where frames start or end at places `lo..hi` that lie `by` runs of peers away.
+priv fn group_places(l: Lane, by: i64, end: bool, lo: u64, hi: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(hi - lo)
+    let starts: Vec<u32> = []
+    let mine: i64 = 0
+    for i in lo..hi {
+        if l.part[i].to_u64() == i {
+            starts.clear()
+            mine = 0
+            let p: u32 = l.part[i]
+            while p < l.part_end[i] {
+                starts.push(p)
+                p = l.peer_end[p.to_u64()]
+            }
+        } else if l.peer[i].to_u64() == i { mine += 1 }
+        let k: i64 = std.i64.saturating_add(mine, by)
+        out.push(if k < 0 { l.part[i] } else if k >= starts.len().to_i64() { l.part_end[i] } else if end { l.peer_end[starts[k.to_u64()].to_u64()] } else { starts[k.to_u64()] })
+    }
+    out
+}
+
+// ---- Counting and picking within a frame ----
+
+/// A wavelet matrix: how many numbers of any stretch are below another one, and which is its k-th, in a step for each bit.
+/// It answers what the merge sort trees of [Vogelsgesang et al.](https://doi.org/10.1145/3514221.3526184) do, in a bit for
+/// each number and level where they keep whole numbers.
+pub struct Wave {
+    priv levels: u64,
+    /// The words of one level.
+    priv words: u64,
+    priv bits: Vec<u64>,
+    /// How many bits are set before each word of its level.
+    priv ones: Vec<u32>,
+    /// How many numbers have no bit at each level.
+    priv zeros: Vec<u64>,
+}
+
+/// Over `values`, which are all below `top`.
+pub fn Wave.new(move values: Vec<u32>, top: u64) -> Wave {
+    let now: Vec<u32> = move values
+    let n: u64 = now.len()
+    let levels: u64 = if top < 2 { 0 } else { 64 - std.u64.leading_zeros(top - 1) }
+    let words: u64 = n / 64 + 1
+    let w = Wave { levels: levels, words: words, bits: Vec.filled<u64>(levels * words, 0), ones: Vec.filled<u32>(levels * words, 0), zeros: [] }
+    let high: Vec<u32> = Vec.with_capacity<u32>(n)
+    for t in 0..levels {
+        let shift: u32 = (levels - 1 - t).to_u32()
+        high.clear()
+        let low: u64 = 0
+        let set: u32 = 0
+        for i in 0..n {
+            if i % 64 == 0 { w.ones[t * words + i / 64] = set }
+            let x: u32 = now[i]
+            if (x >> shift) & 1 == 1 {
+                w.bits[t * words + i / 64] = w.bits[t * words + i / 64] | (1u64 << (i % 64))
+                set += 1
+                high.push(x)
+            } else {
+                now[low] = x
+                low += 1
+            }
+        }
+        if n % 64 == 0 { w.ones[t * words + n / 64] = set }
+        for k in 0..high.len() { now[low + k] = high[k] }
+        w.zeros.push(low)
+    }
+    w
+}
+
+@inline
+pub fn Wave.before(w: Wave, t: u64, i: u64) -> u64 { w.ones[t * w.words + i / 64].to_u64() + std.u64.popcount(w.bits[t * w.words + i / 64] & ((1u64 << (i % 64)) - 1)) }
+
+/// How many numbers at `p` are below `x`.
+pub fn Wave.below(w: Wave, p: Parts, x: u64) -> u64 {
+    if x >> w.levels > 0 { return p.size() }
+    let out: u64 = 0
+    for (from, to) in p.each() {
+        let (a, b): (u64, u64) = (from, to)
+        for t in 0..w.levels {
+            if a == b { break }
+            let (oa, ob): (u64, u64) = (w.before(t, a), w.before(t, b))
+            if (x >> (w.levels - 1 - t)) & 1 == 1 {
+                out += (b - ob) - (a - oa)
+                a = w.zeros[t] + oa
+                b = w.zeros[t] + ob
+            } else {
+                a -= oa
+                b -= ob
+            }
+        }
+    }
+    out
+}
+
+/// The number at `p` that `k` others there are below, if all differ.
+pub fn Wave.pick(w: Wave, p: Parts, k: u64) -> u64 {
+    let at: [(u64, u64); 3] = p.each()
+    let left: u64 = k
+    let out: u64 = 0
+    for t in 0..w.levels {
+        let low: u64 = 0
+        let ones: [(u64, u64); 3] = at
+        for j in 0..3 {
+            ones[j] = (w.before(t, at[j].0), w.before(t, at[j].1))
+            low += (at[j].1 - ones[j].1) - (at[j].0 - ones[j].0)
+        }
+        let up: bool = left >= low
+        if up { left -= low }
+        out = out * 2 + (if up { 1u64 } else { 0u64 })
+        for j in 0..3 { at[j] = if up { (w.zeros[t] + ones[j].0, w.zeros[t] + ones[j].1) } else { (at[j].0 - ones[j].0, at[j].1 - ones[j].1) } }
+    }
+    out
+}
+
+/// What a call of this kind looks for in its frame, if [[window_column]]'s own ways don't do.
+priv fn placing(c: WindowCall) -> Option<InFrame> {
+    if c.kind is .Ranked(k) { return .Some(k) }
+    if !c.skip && (c.hole == .Nothing || c.kind is .Lag | .Lead) { return .None }
+    match c.kind {
+        .FirstValue => .Some(.First),
+        .LastValue => .Some(.Last),
+        .NthValue => .Some(.Nth),
+        .Lag => .Some(.Lag),
+        .Lead => .Some(.Lead),
+        _ => .None,
+    }
+}
+
+/// The k-th place of `p` in its order.
+pub fn Parts.place(p: Parts, k: u64) -> u64 {
+    let left: u64 = k
+    for (a, b) in p.each() {
+        if left < b - a { return a + left }
+        left -= b - a
+    }
+    p.third.1
+}
+
+/// The row `by` after row `from`, or before it for a negative one, if `all` rows have such a one.
+priv fn stepped(from: u64, by: i64, all: u64) -> Option<u64> {
+    let k: i64 = std.i64.saturating_add(from.to_i64(), by)
+    if k < 0 || k >= all.to_i64() { .None } else { .Some(k.to_u64()) }
+}
+
+/// A call that looks for a row of its frame, by its place among those with a value where `c.skip` is set, or by the numbers
+/// `c.rank`, which say where each row is in an order of its own.
+priv fn placed_column(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), k: InFrame, args: Vec<u64>, lo: u64, hi: u64) -> Col fails { Error } {
+    let own: bool = c.kind is .Ranked(_)
+    // As in DuckDB, LAG and LEAD look past what a frame leaves out.
+    let framed: WindowCall = if k is .Lag | .Lead { WindowCall { hole: .Nothing, ..c.clone() } } else { c.clone() }
+    let finds: bool = k is .Lag | .Lead | .First | .Last | .Nth
+    if k == .Ntile && c.n < 1 { fail wrong("ntile needs a positive count") }
+    let out: Col = Col.new(if finds { r.cols[args[0]].typ } else if k is .PercentRank | .CumeDist { .Double } else { .Int }, if finds && r.cols[args[0]].typ.is_bytes() { r.cols[args[0]].dict } else { 0 })
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let last: u64 = args.len() - 1
+    // The rows that count, by place in the partition, and how many of them are before each place.
+    let full: Vec<u32> = []
+    let before: Vec<u32> = []
+    let whose: Vec<u32> = []
+    let s: u64 = lo
+    while s < hi {
+        let e: u64 = l.part_end[s].to_u64()
+        full.clear()
+        before.clear()
+        for i in s..e {
+            before.push(full.len().to_u32())
+            if !c.skip || r.cols[args[0]].has(l.order[i].to_u64()) { full.push(i.to_u32()) }
+        }
+        before.push(full.len().to_u32())
+        let wave: Wave = Wave.new([], 0)
+        if own {
+            // Numbers from 1 on, each of them once unless they are ranks, whose rows nobody looks for.
+            whose.clear()
+            for _ in s..e { whose.push(0) }
+            for p in full { whose[(r.cols[args[last]].vals[l.order[p.to_u64()].to_u64()] - 1).to_u64()] = p }
+            wave = Wave.new([(r.cols[args[last]].vals[l.order[p.to_u64()].to_u64()] - 1).to_u32() for p in full], e - s)
+        }
+        for i in s..e {
+            let row: u64 = l.order[i].to_u64()
+            let there: Parts = parts(l, framed, near, lo, i)
+            let p = Parts { first: counted_at(before, s, there.first), second: counted_at(before, s, there.second), third: counted_at(before, s, there.third) }
+            let all: u64 = p.size()
+            let mine: u64 = if own { (r.cols[args[last]].vals[row] - 1).to_u64() } else { 0 }
+            if !finds {
+                let low: u64 = wave.below(p, mine)
+                match k {
+                    .PercentRank => { out.vals[i - lo] = unreal(if all < 2 { 0.0 } else { low.to_f64() / (all - 1).to_f64() }) }
+                    .CumeDist => { out.vals[i - lo] = unreal(if all == 0 { 0.0 } else { wave.below(p, mine + 1).to_f64() / all.to_f64() }) }
+                    // A row outside its frame comes after the last one at most.
+                    .Ntile => { if all == 0 { out.put_null(i - lo) } else { out.vals[i - lo] = tile_of(std.num.min(low, all - 1), all, c.n.to_u64()) } }
+                    _ => { out.vals[i - lo] = low.to_i64() + 1 }
+                }
+                continue
+            }
+            // Which of the rows that count to take.
+            let which: Option<u64> = match k {
+                .First => if all > 0 { .Some(0) } else { .None },
+                .Last => if all > 0 { .Some(all - 1) } else { .None },
+                .Nth => if c.n >= 1 { stepped(0, c.n - 1, all) } else { .None },
+                _ => {
+                    let by: i64 = if k == .Lag { std.i64.saturating_sub(0, c.n) } else { c.n }
+                    if by == 0 {
+                        out.put_from(i - lo, r.cols[args[0]], row)
+                        continue
+                    }
+                    if own {
+                        // A row that doesn't count itself is between two that do.
+                        let counts: bool = before[i + 1 - s] > before[i - s] && i >= there.first.0 && i < there.third.1
+                        stepped(wave.below(p, mine), if by > 0 && !counts { by - 1 } else { by }, all)
+                    } else {
+                        // The frame doesn't matter, only what is before or after.
+                        stepped(if by < 0 { before[i - s].to_u64() } else { before[i + 1 - s].to_u64() }, if by < 0 { by } else { by - 1 }, full.len())
+                    }
+                }
+            }
+            if which is .Some(w) {
+                let place: u64 = if own { whose[wave.pick(p, w)].to_u64() } else if k is .Lag | .Lead { full[w].to_u64() } else { full[p.place(w)].to_u64() }
+                out.put_from(i - lo, r.cols[args[0]], l.order[place].to_u64())
+            } else if c.fallback.len() > 0 { out.put_from(i - lo, r.cols[args[c.args.len()]], row) } else { out.put_null(i - lo) }
+        }
+        s = e
+    }
+    out
+}
+
+/// A stretch of places as one of the rows that count.
+priv fn counted_at(before: Vec<u32>, s: u64, x: (u64, u64)) -> (u64, u64) { (before[x.0 - s].to_u64(), before[x.1 - s].to_u64()) }
+
+/// Which of `k` tiles row `at` of `n` is in. The first ones have one row more.
+priv fn tile_of(at: u64, n: u64, k: u64) -> i64 {
+    let size: u64 = n / k
+    let extra: u64 = n % k
+    let tile: u64 = if at < extra * (size + 1) { at / (size + 1) } else if size == 0 { extra } else { extra + (at - extra * (size + 1)) / size }
+    tile.to_i64() + 1
+}
+
+// ---- Aggregates ----
+
+/// Takes in what `o` has of later rows.
+@overflow(wrap)
+pub fn Running.join(mut a: Running, o: Running, kind: AggKind, col: Col, shared: Vec<parquet.StrTable>) {
+    if o.count == 0 { return }
+    if a.count == 0 {
+        a = o
+        return
+    }
+    let n: f64 = a.count.to_f64()
+    let m: f64 = o.count.to_f64()
+    match kind {
+        .Sum | .Avg => {
+            if a.total.add(o.total) is .Some(t) { a.total = t } else { a.over = true }
+            a.over = a.over || o.over
+            a.sum = a.sum + o.sum
+        }
+        .Min | .Max => {
+            let less: bool = if col.typ.is_bytes() { std.slice.cmp<u8>(shared[col.dict].at(o.best.lo), shared[col.dict].at(a.best.lo)) == .Less } else { o.best.cmp(a.best) == .Less }
+            if (kind == .Min) == less { a.best = o.best }
+        }
+        .StddevSamp | .VarSamp | .StddevPop | .VarPop => {
+            let d: f64 = o.mean - a.mean
+            a.square = a.square + o.square + d * d * n * m / (n + m)
+            a.mean = a.mean + d * m / (n + m)
+        }
+        .BitAnd => { a.kept = a.kept & o.kept }
+        .BitOr => { a.kept = a.kept | o.kept }
+        .BitXor => { a.kept = a.kept ^ o.kept }
+        .Product => { a.sum = a.sum * o.sum }
+        .CloseSum | .CloseAvg => {
+            let c = CloseSum { sum: a.sum, lost: real(a.kept) + real(o.kept) }
+            c.add(o.sum)
+            a.sum = c.sum
+            a.kept = unreal(c.lost)
+        }
+        .Skewness | .Kurtosis | .KurtosisPop => { a.spread.merge(o.spread) }
+        .CovarPop | .CovarSamp => { a.couple.merge(o.couple) }
+        _ => {}
+    }
+    a.over = a.over || o.over
+    a.count += o.count
+}
+
+/// How many nodes, or rows at the bottom, one node of a [[FrameTree]] covers.
+priv const FAN: u64 = 16
+
+/// Aggregates of stretches of a partition's places, each level's over [[FAN]] of those below it, as DuckDB's
+/// `WindowSegmentTree` has them. A frame is a few of those.
+pub struct FrameTree {
+    priv start: u64,
+    priv levels: Vec<Vec<Running>>,
+}
+
+pub fn FrameTree.new(l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, s: u64, e: u64) -> FrameTree {
+    let t = FrameTree { start: s, levels: [] }
+    let n: u64 = (e - s) / FAN
+    let first: Vec<Running> = []
+    for k in 0..n {
+        let a = Running {}
+        for i in s + k * FAN..s + (k + 1) * FAN { a.add(col, other, l.order[i].to_u64(), kind, shared) }
+        first.push(a)
+    }
+    t.levels.push(move first)
+    while n >= FAN {
+        n = n / FAN
+        let below: view Vec<Running> = t.levels[t.levels.len() - 1]
+        let next: Vec<Running> = []
+        for k in 0..n {
+            let a = Running {}
+            for j in k * FAN..(k + 1) * FAN { a.join(below[j], kind, col, shared) }
+            next.push(a)
+        }
+        t.levels.push(move next)
+    }
+    t
+}
+
+/// Adds places `from..to` to `a`.
+pub fn FrameTree.take(t: FrameTree, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, from: u64, to: u64, mut a: Running) {
+    let i: u64 = from - t.start
+    let end: u64 = to - t.start
+    while i < end {
+        // The largest node that starts here and ends in time.
+        let size: u64 = 1
+        let level: u64 = 0
+        while level < t.levels.len() && i % (size * FAN) == 0 && i + size * FAN <= end {
+            size *= FAN
+            level += 1
+        }
+        if level == 0 { a.add(col, other, l.order[t.start + i].to_u64(), kind, shared) } else { a.join(t.levels[level - 1][i / size], kind, col, shared) }
+        i += size
+    }
+}
+
+/// What every sixteenth place has from there to the end `e`, and last nothing at all.
+priv fn tails_of(l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, s: u64, e: u64) -> Vec<Running> {
+    let n: u64 = (e - s + FAN - 1) / FAN
+    let out: Vec<Running> = []
+    for _ in 0..n + 1 { out.push(Running {}) }
+    for b in 0..n {
+        let k: u64 = n - 1 - b
+        let a = Running {}
+        for i in s + k * FAN..std.num.min(s + (k + 1) * FAN, e) { a.add(col, other, l.order[i].to_u64(), kind, shared) }
+        a.join(out[k + 1], kind, col, shared)
+        out[k] = a
+    }
+    out
+}
+
+/// A sum or count of places `from..to`, which moves by adding and taking back.
+pub struct Slide {
+    priv a: Running,
+    priv from: u64,
+    priv to: u64,
+}
+
+pub fn Slide.move_to(mut s: Slide, l: Lane, col: Col, other: Col, kind: AggKind, shared: Vec<parquet.StrTable>, from: u64, to: u64) {
+    if from >= s.to || to <= s.from || from == to {
+        s.a = Running {}
+        s.from = from
+        s.to = from
+    }
+    while s.to < to {
+        s.a.add(col, other, l.order[s.to].to_u64(), kind, shared)
+        s.to += 1
+    }
+    while s.from > from {
+        s.from -= 1
+        s.a.add(col, other, l.order[s.from].to_u64(), kind, shared)
+    }
+    while s.to > to {
+        s.to -= 1
+        s.a.drop(col, l.order[s.to].to_u64(), kind)
+    }
+    while s.from < from {
+        s.a.drop(col, l.order[s.from].to_u64(), kind)
+        s.from += 1
+    }
+}
+
+/// Aggregates of frames that leave rows out. With `exact`, those rows are taken back from the whole frame.
+priv fn holed_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, other: Col, exact: bool, shared: Vec<parquet.StrTable>, lo: u64, hi: u64, mut out: Col) fails { Error } {
+    let s: u64 = lo
+    while s < hi {
+        let e: u64 = l.part_end[s].to_u64()
+        let whole = Slide { a: Running {}, from: s, to: s }
+        let hole = Slide { a: Running {}, from: s, to: s }
+        // What all frames start or end with is kept from row to row, so that only other pieces need the tree.
+        let (starts, ends): (bool, bool) = (!exact && c.from is .Start, !exact && c.to is .End)
+        let tree: FrameTree = if exact || starts && ends { FrameTree { start: s, levels: [] } } else { FrameTree.new(l, col, other, kind, shared, s, e) }
+        let tails: Vec<Running> = if ends { tails_of(l, col, other, kind, shared, s, e) } else { [] }
+        for i in s..e {
+            let p: Parts = parts(l, c, near, lo, i)
+            let a = Running {}
+            if exact {
+                whole.move_to(l, col, other, kind, shared, p.first.0, p.third.1)
+                hole.move_to(l, col, other, kind, shared, p.first.1, p.third.0)
+                a = whole.a
+                a.count -= hole.a.count
+                if a.total.sub(hole.a.total) is .Some(t) { a.total = t } else { a.over = true }
+                a.over = a.over || hole.a.over
+                if p.second.1 > p.second.0 { a.add(col, col, l.order[i].to_u64(), kind, shared) }
+            } else {
+                let after: u64 = p.first.0
+                if starts {
+                    whole.move_to(l, col, other, kind, shared, s, std.num.max(whole.to, p.first.1))
+                    // Only a frame that ends before what it leaves out can fall back.
+                    if whole.to == p.first.1 {
+                        a = whole.a
+                        after = p.first.1
+                    }
+                }
+                tree.take(l, col, other, kind, shared, after, p.first.1, mut a)
+                tree.take(l, col, other, kind, shared, p.second.0, p.second.1, mut a)
+                let from: u64 = p.third.0
+                if ends {
+                    let k: u64 = std.num.min((from - s + FAN - 1) / FAN, tails.len() - 1)
+                    let stop: u64 = std.num.min(s + k * FAN, e)
+                    for j in from..stop { a.add(col, other, l.order[j].to_u64(), kind, shared) }
+                    a.join(tails[k], kind, col, shared)
+                } else { tree.take(l, col, other, kind, shared, from, p.third.1, mut a) }
+            }
+            if a.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+        }
+        s = e
+    }
+}
+
+/// Aggregates of the different values of each frame. `number` tells values apart by numbers from 1 on. With `slides` a
+/// frame comes from the one before it, by how often it has each value; otherwise it is gone through anew.
+priv fn distinct_aggregate(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, other: Col, number: Col, slides: bool, shared: Vec<parquet.StrTable>, lo: u64, hi: u64, mut out: Col) fails { Error } {
+    let s: u64 = lo
+    let often: Vec<u32> = []
+    while s < hi {
+        let e: u64 = l.part_end[s].to_u64()
+        let most: i64 = 0
+        for i in s..e { most = std.num.max(most, number.vals[l.order[i].to_u64()]) }
+        often.clear()
+        for _ in 0..most + 1 { often.push(0) }
+        let a = Running {}
+        let (x, y): (u64, u64) = (s, s)
+        for i in s..e {
+            let p: Parts = parts(l, c, near, lo, i)
+            if slides {
+                let (from, to): (u64, u64) = p.first
+                while y < to {
+                    let row: u64 = l.order[y].to_u64()
+                    let v: u64 = number.vals[row].to_u64()
+                    if often[v] == 0 { a.add(col, other, row, kind, shared) }
+                    often[v] += 1
+                    y += 1
+                }
+                while x < from {
+                    let row: u64 = l.order[x].to_u64()
+                    let v: u64 = number.vals[row].to_u64()
+                    often[v] -= 1
+                    if often[v] == 0 { a.drop(col, row, kind) }
+                    x += 1
+                }
+            } else {
+                a = Running {}
+                let mark: u32 = (i - s + 1).to_u32()
+                for (from, to) in p.each() {
+                    for k in from..to {
+                        let row: u64 = l.order[k].to_u64()
+                        let v: u64 = number.vals[row].to_u64()
+                        if often[v] == mark { continue }
+                        often[v] = mark
+                        a.add(col, other, row, kind, shared)
+                    }
+                }
+            }
+            if a.value(kind, col.typ)? is .Some(v) { out.put(i - lo, v) } else { out.put_null(i - lo) }
+        }
+        s = e
+    }
+}
