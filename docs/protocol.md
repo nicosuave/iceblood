@@ -100,6 +100,7 @@ nobody has read a stream of it for 60 seconds.
 | timestamp | `Timestamp(MICROSECOND)`, or `NANOSECOND` for one in nanoseconds, without a time zone |
 | timestamptz | `Timestamp(MICROSECOND)`, or `NANOSECOND` for one in nanoseconds, with the time zone `UTC` |
 | text | `Utf8` |
+| interval | `Interval(MONTH_DAY_NANO)` |
 | list | `List` |
 | map | `Map`, keys not sorted |
 | struct | `Struct` |
