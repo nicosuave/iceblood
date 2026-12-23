@@ -1,0 +1,53 @@
+# Queries against DuckDB
+
+Random queries, whole suites and timings. Tables are kept in `$ICEBLOOD_TESTS`, or in `iceblood-tests` in the temporary
+directory (`place.py`). The scripts that compare answers end with an error when one differs. `BIN` below is the path of the iceblood binary, and `../requirements.txt` has what to install.
+
+```sh
+python3 tests/sql-compare/mk.py
+python3 tests/sql-compare/fuzz.py ./iceblood 1 300
+```
+
+## Random queries and suites
+
+- `mk.py` makes the lake, `fuzz.py BIN SEED N` compares random queries (`OPTS="--memory 1 --temp DIR"` adds options; without a memory limit huge cross joins can use all RAM). The queries that differ go to fuzz/out<SEED>.txt.
+- `q.py BIN` compares queries from stdin, `red.py` shrinks a query that fails, `redd.py` one with a wrong answer.
+- `text_mk.py`, `text_cmp.py BIN SEED N`: text filters over sorted and partitioned tables. `parts_cmp.py`: joins, unions and limits over a table with one manifest a partition.
+- `deletes_mk.py`, `deletes_cmp.py`: a table with position and equality deletes.
+- `many_files_mk.py`: 20,000 files (one is real) to time planning.
+- `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
+- late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
+- leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. An avg of decimals can differ in its last rounded digit (seed 1 has one).
+- onegroup.py (`BIN SEED N`): one big row group without a page index, in both page formats and without dictionaries. Makes its own table.
+
+- `vs3.py QDIR LAKE BIN [q1,q2]`: iceblood against DuckDB over the simulated S3, both cold: time, requests, bytes. Source simenv.sh first; `S3_DIR` is the folder that s3sim serves. Sets the store to 30 ms.
+- `abs3.py QDIR LAKE A B [N] [q1,q2]`: two iceblood builds over the simulated S3, and whether their answers are equal.
+- `logproxy.py`: proxy on port 9101 in front of the store that logs each request to reqs.txt; run with `AWS_ENDPOINT_URL=http://127.0.0.1:9101`.
+- `tl.py BIN LAKE QUERY.sql`: timeline of busy workers and the top functions.
+- `tpch_sf10_mk.py`: TPC-H at SF10 as Iceberg tables in lake/h10, a tenth at a time (2 minutes).
+- `suite_vs_duckdb.py QUERIES LAKE BIN`: times against DuckDB on the lake's own data files, 4 threads, best of 3, and where we are furthest behind.
+- `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py. A mismatch in the last digit of round(avg(..),4) can be a rounding tie.
+
+- `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
+- `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
+- `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
+- `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB.
+- `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
+
+## Large-data paths on small tables
+
+- `tiny.sh OUT`: builds iceblood as OUT from the working tree with tiny size limits, so that split merges, parallel sorts and packed keys run on the small random tables.
+- `sets.py BIN SEED N`: random chains of INTERSECT and EXCEPT. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
+
+## Speed and shared paths
+
+- `abn.py QDIR LAKE BIN...`: times of several builds, best of 9, taken in turns.
+- `cores.py BIN LAKE QDIR`: how many cores each query keeps busy. `profall.sh BIN LAKE QDIR [PERF]`: profiles all queries and adds the time up by function.
+- `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. Both against DuckDB, over the tables of mk.py.
+- For `texts.py`, build a copy with tiny limits, or small tables never take the new ways: `UNITE_ALONE` 2 and `SHARE` 8 in pkg/parquet/unite.blood, `SURE` 4 and `KNOWN_PART` 2 in pkg/parquet/strings.blood.
+- `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).
+- `simenv.sh`: environment for the simulated S3 on port 9100. Its keys are made up.
+- `rest_stub.py LAKE`: the smallest REST catalog that serves a lake, on port 8181.
+
+The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`
+or `load tpcds`.

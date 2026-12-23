@@ -1,0 +1,15 @@
+#!/bin/sh
+# tiny.sh OUT: builds iceblood from the working tree with small limits, so that small tables take the ways of large ones.
+set -e
+out=$(realpath "$1"); cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"; tree=$(mktemp -d)
+trap 'git worktree remove --force "$tree"' EXIT
+git worktree add -q --detach "$tree" HEAD
+for f in $(git diff --name-only HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
+cd "$tree"
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
+sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
+sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
+sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
+git diff --shortstat
+blood build iceblood.main -o "$out" --symbols 2>&1 | tail -1

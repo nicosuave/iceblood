@@ -7,11 +7,15 @@ folder. The unit tests are in the packages, in Blood (`blood test`).
 ```sh
 blood build iceblood.main --release -o iceblood
 python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
-.venv/bin/python tests/writes/dml_random.py ./iceblood 1 350
+PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 ```
+
+`quick.sh` runs the random checks with fixed seeds, in under a minute. The rest is in the folders:
 
 | Folder | What it checks |
 |---|---|
+| [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
