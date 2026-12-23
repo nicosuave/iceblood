@@ -24,7 +24,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | Maintenance | `CALL system.<procedure>(...)` |
-| Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX` |
+| Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
 See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 

@@ -110,3 +110,17 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
   - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
+
+## Index introspection
+
+`SHOW INDEXES FROM <table>` returns one row per text or IVF index:
+
+| Column | Description |
+|---|---|
+| `index_name`, `column_name` | Name of the index and of the indexed column |
+| `method`, `options` | `text` or `ivf`, and the options it was built with |
+| `parts`, `bytes` | Number of index parts and their total size |
+| `files`, `files_indexed` | Data files in the table, and how many of them the index covers |
+| `rows`, `rows_indexed` | The same in rows, including deleted rows that are still stored |
+
+If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.
