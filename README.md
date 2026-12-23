@@ -127,12 +127,12 @@ same pull request.
 
 ## Not supported yet
 
-In SQL: anything but queries, and `ORDER BY` or `LIMIT` inside a recursive CTE.
+In SQL: anything but queries.
 
-Of lists, maps and structs: a slice with a step, `UNNEST` of a struct, `UNNEST` of a list from more than one query further
-out, aggregates that make a list, and lambdas. They can be written (`[1, 2]`, `{'a': 1}`, `map {'k': 1}`), read, compared,
-sorted, grouped, joined on, unnested, sliced (`l[2:]`), put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`,
-`s.a`, `len`, `list_contains`, `map_keys`, `map_values`).
+Of lists, maps and structs: aggregates that make a list, and lambdas. They can be written (`[1, 2]`, `{'a': 1}`,
+`map {'k': 1}`), read, compared, sorted, grouped, joined on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`),
+put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`,
+`map_values`).
 
 In tables: columns of the types variant, geometry and geography. A query that names one, or `*` over a table with one, fails
 and says so. Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
