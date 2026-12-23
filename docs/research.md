@@ -53,7 +53,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R9 | Fetch later files' footers early, at low priority (CH 129495, SR 74239) | Only with spare slots | Built: up to 64, after units |
 | R10 | Concurrency grows with waiting, not CPU count (CH 138259) | | Built: up to 256 connections whatever the workers |
 | R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built. Reading the filter columns first costs a round trip, so it is weighed (`payload_later`). A filter on names or join keys may leave nothing, so units go that way once others keep a 10 Gbit/s link busy |
-| R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
+| R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit`. A row group without a page index is split too when the file is local: `walk_pages` finds the pages by their headers. **Differs** from D, which gives each row group to one thread |
 | R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
 | R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | Built: a scan ends when its sink is `full`, without waiting for what is in flight |
 | R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries (13 for 503 and 429), no quota per host. Pauses grow with each try only while most tries fail. A cut-off read goes on where it stopped, under `If-Match` |
