@@ -74,6 +74,20 @@ def main(s3):
     t = StaticTable.from_metadata(f"s3://bucket/{newest}", {"s3.endpoint": S3, "s3.access-key-id": "test", "s3.secret-access-key": "test", "s3.region": "us-east-1"})
     assert t.scan().to_arrow().num_rows == 8
     assert t.scan(snapshot_id=int(second)).to_arrow().num_rows == 4
+    # Earlier states, metadata, and changes to a branch.
+    ice("alter table t create branch side")
+    ice("insert into t.branch_side values (99, 'z')")
+    ice("call rewrite_data_files('t.branch_side', options => map('rewrite-all', 'true'))")
+    assert count() == "8" and ice("select count(*) from t.branch_side")[0] == "9"
+    assert ice("select sum(record_count) from t.data_files version as of 'side'")[0] == "9"
+    ice("delete from t.branch_side")
+    assert count() == "8" and ice("select count(*) from t.branch_side")[0] == "0"
+    assert ice(f"select count(*) from t version as of {second}")[0] == "4"
+    assert ice("select name from t.refs order by name") == ["dev", "keep", "main", "side"]
+    # Those that no branch or tag names have to be asked for.
+    ice("alter table t drop branch side")
+    ids = ice("select snapshot_id from t.snapshots where operation = 'delete'")
+    assert ids and ice(f"select count(*) from t version as of {ids[-1]}")[0] == "0"
     print("rest: all as expected")
 
 

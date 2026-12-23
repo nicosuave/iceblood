@@ -8,7 +8,8 @@
 | `pin.py LAKE_DIR` | Keeps the lake's files in memory, so no engine waits for the store's disk |
 | `fallback.py DIR` | Rewrites Parquet files so that dictionaries overflow. `bench make --rewriter` calls it for the `fallback` layout |
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by ratio to each other engine |
-| `concurrent.py ENGINE STREAMS` | Runs TPC-H in several streams at once and checks the answers |
+| `concurrent.py ENGINE STREAMS` | Runs TPC-H in several streams at once, checks the answers and counts what was read |
+| `memory.py` | Shows what `iceblood serve` holds in memory after each query |
 
 A full run at scale factor 10, on four cores with the store on the last one:
 

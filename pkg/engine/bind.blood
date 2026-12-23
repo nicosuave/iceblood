@@ -17,6 +17,8 @@ pub struct TableInfo {
     pub only: Option<Vec<iceberg.Entry>> = .None,
     /// None or one: what it stands for, if it is a view. `table` is empty then.
     pub view: Vec<ViewInfo> = [],
+    /// None or one: its rows, if they are here already.
+    pub held: Vec<Sheet> = [],
 }
 
 /// A view's query, with names for its columns if they aren't the query's own.
@@ -522,6 +524,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
     }
     match t {
         .Function { name, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: call_path(at, innermost(b)), alias: if alias.len() > 0 { alias.clone() } else { name.clone() }, columns: columns.clone(), at: at })?,
+        .Past { path, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: past_path(at, innermost(b)), alias: called(path, alias), columns: columns.clone(), at: at })?,
         .Table { path, alias, columns, at } => {
             let name: str = if alias.len() > 0 { alias.clone() } else if is_file(path) { file_alias(path[0]) } else { path[path.len() - 1].clone() }
             // What `*` doesn't give: fields of structs, and columns of types that can't be read.
@@ -590,7 +593,8 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     if columns.len() > 0 && !c.inside { fail wrong("$name can't have its columns renamed, as ${c.name} has the type ${c.unread}, which can't be read yet") }
                 }
                 let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in ids]
-                plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] }
+                if b.tables[k].held.len() > 0 { plan = Plan.Held { table: k, ids: move ids, fields: move fields } }
+                else { plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] } }
                 if row is .Some((id, place)) {
                     items = [(i, e.clone()) for (i, e) in items if i != place]
                     items.push((id, exec.Ex.call2(.Mod, .Int, col(b, place), exec.Ex.int(scan.ROWS_IN_PLACE))))
@@ -702,7 +706,9 @@ priv fn starts_with_unnest(t: sql.TableRef) -> bool {
 
 /// `left` with a row for each element of the lists that `t` names, which may be the columns `side`.
 priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, keep: bool) -> Plan fails { exec.Error } {
-    let .Unnest { args, ordinal, alias, columns, at } = t else { return left.clone() }
+    let .Unnest { args: written, ordinal, alias, columns, at } = t else { return left.clone() }
+    let rows: Option<sql.Call> = json_table(written)
+    let args: Vec<sql.Expr> = if rows is .Some(call) { [sql.Expr.Call { call: call.clone() }] } else { written.clone() }
     let waiting: u64 = b.pending.len()
     b.calls.push(new_calls("UNNEST"))
     let lists: Vec<exec.Ex> = bind_all(mut b, args)?
@@ -712,15 +718,34 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
     for c in b.scopes[top].columns {
         for e in lists { if c.unread.len() == 0 && !mine.contains(c.id) && e.touches([c.id]) { fail at_error(at, "UNNEST can only use tables on its own side of a join") } }
     }
-    let name: str = if alias.len() > 0 { alias.clone() } else { "unnest" }
+    let name: str = if alias.len() > 0 { alias.clone() } else if rows is .Some(call) { call.name.split(" ")[0].clone() } else { "unnest" }
     let made: Vec<Output> = []
     for e in lists {
         let typ: exec.Type = element_type(mut b, e)?
         made.push(Output { id: new_column(mut b, name, typ), name: name.clone() })
     }
     if ordinal { made.push(Output { id: new_column(mut b, "ordinality", .Int), name: "ordinality" }) }
+    let plan = Plan.Unnest { input: left.clone(), lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    if rows is .Some(_) {
+        // Each field of the row is a column, before the number of the row if that is asked for.
+        let row: exec.Ex = col(b, made[0].id)
+        let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in left.outputs()]
+        let fields: Vec<Output> = []
+        for f in row_fields() {
+            let x: exec.Ex = field_of(mut b, row, f, at)?
+            let id: u64 = new_column(mut b, f, x.typ)
+            items.push((id, move x))
+            fields.push(Output { id: id, name: f.clone() })
+        }
+        if ordinal {
+            items.push((made[1].id, col(b, made[1].id)))
+            fields.push(made[1].clone())
+        }
+        add_columns(mut b, name, fields, columns)?
+        return Plan.Project { input: move plan, items: move items }
+    }
     add_columns(mut b, name, made, columns)?
-    Plan.Unnest { input: left.clone(), lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    plan
 }
 
 /// The column that `unnest(e)` in a select list is. All of those there go side by side.
@@ -842,8 +867,14 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         all = [e.clone() for e in all if e != exec.Ex.truth(true)]
         if kind == .Left && all.len() > 0 {
             // Rows without an element that passes are kept, so the elements are joined on.
-            let .Unnest { lists, ids, place, .. } = p else { return p }
-            return Plan.Join { left: move l, right: Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }, join: JoinInfo { kind: .Left, on: move all, depend: true } }
+            let (spread, items): (Plan, Vec<(u64, exec.Ex)>) = match p {
+                .Project { input, items } => (input.clone(), items[side.len()..].to_vec()),
+                _ => (p.clone(), []),
+            }
+            let .Unnest { lists, ids, place, .. } = spread else { return p }
+            let over: Plan = Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }
+            if items.len() > 0 { over = Plan.Project { input: move over, items: move items } }
+            return Plan.Join { left: move l, right: move over, join: JoinInfo { kind: .Left, on: move all, depend: true } }
         }
         return if all.len() > 0 { Plan.Filter { input: move p, all: move all } } else { p }
     }

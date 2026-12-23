@@ -45,6 +45,11 @@ priv fn estimate(mut r: Runner, p: Plan) -> (f64, f64) {
             for id in ids { r.known.insert(id, ColumnStats { distinct: n, bounded: false, lo: 0, hi: 0 }) }
             (n, n)
         }
+        .Held { table, ids, .. } => {
+            let n: f64 = r.tables[table].held[0].n.to_f64()
+            for id in ids { r.known.insert(id, ColumnStats { distinct: n, bounded: false, lo: 0, hi: 0 }) }
+            (n, n)
+        }
         .Stored { table, .. } => (r.ctx.rows(table).to_f64(), r.ctx.rows(table).to_f64()),
         .Scan { table, ids, fields, filter, extra } => {
             let t: iceberg.Table = r.tables[table].table.clone()
@@ -374,7 +379,8 @@ priv fn units(r: Runner, w: Work, live: Vec<u64>) -> Vec<Unit> {
     for i in live {
         let x: view Input = w.inputs[i]
         let u = Unit { rows: std.num.max(x.rows, 1.0), raw: std.num.max(x.raw, 1.0), distinct: [], hung: false, kind: .Inner, needs: 0, share: 1.0, read: if x.table is .None && scans(x.plan) { x.raw } else { 0.0 } }
-        if x.table is .Some(_) { u.raw = u.rows }
+        // Joined inputs keep the combinations of keys that there were before their filters.
+        if x.table is .Some(_) && !(x.plan is .One) { u.raw = u.rows }
         for c in w.classes {
             let d: f64 = 0.0
             if x.join is .None { for id in c { if x.ids.contains(id) {
@@ -585,6 +591,80 @@ priv fn plain_kind(k: JoinType) -> exec.JoinKind {
     }
 }
 
+/// The order to join the inputs in, and which those are. As long as a build side has to be made first,
+/// it is, and then the rest is weighed again, now that its size is known. What is made counts as one input.
+priv fn settle_order(mut r: Runner, mut w: Work, pool: objstore.Pool) -> (Tree, Vec<u64>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let old: Option<Tree> = .None
+    loop {
+        let live: Vec<u64> = [i for i in 0..w.inputs.len() if !w.inputs[i].gone]
+        let edges: Vec<u64> = []
+        for (e, mask) in w.others {
+            if e.op != .Eq { continue }
+            let m: u64 = 0
+            for k in 0..live.len() { if (mask >> live[k]) & 1 == 1 { m = m | (1 << k) } }
+            edges.push(m)
+        }
+        let us: Vec<Unit> = units(r, w, live)
+        let t: Tree = if old is .Some(o) { better_order(us, edges, placed(o, live)) } else { order(us, edges) }
+        note_sizes(t, us, edges, live, mut w.sizes)
+        r.trace.push("join order ${tree_text(t, live)}")
+        let build: Option<Tree> = if live.len() > 2 && w.inputs.len() < 63 { first_build(t, w, live) } else { Option.None }
+        let .Some(b) = build else { return (move t, move live) }
+        let s: u64 = members_of(b, live)
+        // From here on by the numbers of the inputs, which stay the same.
+        old = .Some(by_input(t, live, s, w.inputs.len()))
+        let ids: Vec<u64> = wanted(w, s)
+        let p: Pipe = run_tree(mut r, mut w, b, live, pool)?
+        let bt: u64 = store(mut r, p, ids, pool)?
+        learn_all(mut r, mut w, bt, ids, s)?
+        merge_inputs(mut w, s, bt, ids, r.ctx.rows(bt).to_f64())
+    }
+}
+
+/// `t` with the inputs' own numbers, and one input `me` in place of the part that has those in `s`.
+priv fn by_input(t: Tree, live: Vec<u64>, s: u64, me: u64) -> Tree {
+    if members_of(t, live) == s { return .Leaf(me) }
+    match t {
+        .Leaf(k) => .Leaf(live[k]),
+        .Hang { left, unit } => .Hang { left: by_input(left, live, s, me), unit: live[unit] },
+        .Inner { probe, build } => .Inner { probe: by_input(probe, live, s, me), build: by_input(build, live, s, me) },
+    }
+}
+
+/// The other way around: `t` with the inputs' places in `live`.
+priv fn placed(t: Tree, live: Vec<u64>) -> Tree {
+    match t {
+        .Leaf(k) => .Leaf(live.index_of(k) ?? 0),
+        .Hang { left, unit } => .Hang { left: placed(left, live), unit: live.index_of(unit) ?? 0 },
+        .Inner { probe, build } => .Inner { probe: placed(probe, live), build: placed(build, live) },
+    }
+}
+
+/// The build side that running `t` would make first, if there is one. A hung input decides on its own
+/// what goes first.
+priv fn first_build(t: Tree, w: Work, live: Vec<u64>) -> Option<Tree> {
+    let .Inner { probe, build } = t else { return .None }
+    if build is .Leaf(k) { if w.inputs[live[k]].table is .Some(_) { return first_build(probe, w, live) } }
+    if first_build(build, w, live) is .Some(b) { return .Some(b) }
+    .Some(build.clone())
+}
+
+/// Makes one input of those in `s`, whose joined rows are in table `t`.
+priv fn merge_inputs(mut w: Work, s: u64, t: u64, ids: Vec<u64>, rows: f64) {
+    let me: u64 = w.inputs.len()
+    let raw: f64 = rows
+    for i in 0..me {
+        if (s >> i) & 1 == 0 { continue }
+        raw = std.num.max(raw, w.inputs[i].raw)
+        w.inputs[i].gone = true
+    }
+    w.inputs.push(Input { plan: .One, ids: ids.clone(), join: .None, table: .Some(t), rows: rows, raw: raw, gone: false })
+    // Conditions on these inputs alone have been applied.
+    w.others = [(e.clone(), if mask & s == 0 { mask } else { (mask & (s ^ std.u64.MAX)) | (1u64 << me) }) for (e, mask) in w.others if mask == 0 || mask & s != mask]
+}
+
 priv fn run_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
@@ -613,18 +693,7 @@ priv fn run_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.Poo
     for e in reg.all { if column_pair(e) is .None || e.touches(late) { w.others.push((e.clone(), reads(e, w.inputs))) } }
     if r.opt.takes(.Share) { note_twins(mut r, reg.parts, w.classes) }
     run_early(mut r, mut w, pool)?
-    let live: Vec<u64> = [i for i in 0..w.inputs.len() if !w.inputs[i].gone]
-    let edges: Vec<u64> = []
-    for (e, mask) in w.others {
-        if e.op != .Eq { continue }
-        let m: u64 = 0
-        for k in 0..live.len() { if (mask >> live[k]) & 1 == 1 { m = m | (1 << k) } }
-        edges.push(m)
-    }
-    let us: Vec<Unit> = units(r, w, live)
-    let t: Tree = order(us, edges)
-    note_sizes(t, us, edges, live, mut w.sizes)
-    r.trace.push("join order ${tree_text(t, live)}")
+    let (t, live): (Tree, Vec<u64>) = settle_order(mut r, mut w, pool)?
     let out: Pipe = run_tree(mut r, mut w, t, live, pool)?
     with_filter(mut out, [e.clone() for (e, mask) in w.others if mask == 0])
     if w.renamed.len() > 0 { out.steps.push(.Compute { items: w.renamed.clone() }) }

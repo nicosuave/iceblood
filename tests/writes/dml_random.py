@@ -1,14 +1,20 @@
 """Random INSERT, DELETE, UPDATE, MERGE and TRUNCATE through iceblood and through DuckDB, compared after each.
-dml_random.py ICEBLOOD SEED STEPS. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
+dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2]. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
 The tables go in a temporary directory, which stays, with its place printed, if anything was wrong.
+With --catalog they go in a namespace of their own in the REST catalog that ICEBERG_CATALOG_URI names, set up as for iceblood.
 Deliberate difference: rows matched several times count once, and MERGE refuses to update them."""
-import sys,random,subprocess,shutil,csv,io,tempfile,atexit,duckdb
+import os,re,sys,random,subprocess,shutil,csv,io,tempfile,atexit,duckdb
 bin,seed,steps=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
 R=random.Random(seed); W=tempfile.mkdtemp(prefix=f"dml{seed}-"); good=False
 atexit.register(lambda: shutil.rmtree(W) if good else print("tables kept in",W))
-D=duckdb.connect()
+D=duckdb.connect(); CAT="--catalog" in sys.argv; NS=f"dml{seed}_{os.getpid()}"
+if CAT:
+    from pyiceberg.catalog import load_catalog
+    C=load_catalog("c",type="rest",uri=os.environ["ICEBERG_CATALOG_URI"],**{k:os.environ[v] for k,v in (("warehouse","ICEBERG_CATALOG_WAREHOUSE"),("credential","ICEBERG_CATALOG_CREDENTIAL"),("token","ICEBERG_CATALOG_TOKEN")) if v in os.environ})
+    C.create_namespace(NS)
 def ice(q):
-    r=subprocess.run([bin,"--warehouse",W,q],capture_output=True,text=True)
+    if CAT: q=re.sub(r"\b(from|into|update|table|truncate|using) (t\d+)\b",rf"\1 {NS}.\2",q)
+    r=subprocess.run([bin,*([] if CAT else ["--warehouse",W]),q],capture_output=True,text=True)
     if r.returncode: return ("ERR",r.stderr.strip())
     return ("OK",[l for l in csv.reader(io.StringIO(r.stdout)) if not l or not l[0].startswith("time_us")][1:])
 def duck(q):
@@ -16,7 +22,7 @@ def duck(q):
     except Exception as e: return ("ERR",str(e).split("\n")[0])
 def both(q): return ice(q),duck(q)
 T=[]
-for v in (2,3):
+for v in (2,2) if "--v2" in sys.argv else (2,3): # rest_catalog.py takes no version 3
     for part in ("","partitioned by (g)","partitioned by (bucket(4, id), truncate(1, s))"):
         n=f"t{v}{len(T)}"; T.append(n)
         r=ice(f"create table {n} (id bigint, g int, x bigint, s varchar, d decimal(10,2), l int[]) {part} with ('format-version'='{v}')"); assert r[0]=="OK",r
@@ -70,11 +76,15 @@ from pyiceberg.table import StaticTable
 import duckdb_ext_dir as X
 E=X.connect()
 for t in T:
-    v=int(open(f"{W}/{t}/metadata/version-hint.text").read()); m=f"{W}/{t}/metadata/v{v}.metadata.json"
     want=D.execute(f"select id,g,x,s,d,l from {t} order by all").fetchall()
-    p=StaticTable.from_metadata(m).scan().to_arrow()
+    if CAT: s=C.load_table(f"{NS}.{t}"); m=s.metadata_location
+    else:
+        v=int(open(f"{W}/{t}/metadata/version-hint.text").read()); m=f"{W}/{t}/metadata/v{v}.metadata.json"
+        s=StaticTable.from_metadata(m)
+    p=s.scan().to_arrow()
     got=D.execute("select id,g,x,s,d,l from p order by all").fetchall()
     if got!=want: bad+=1; print("PYICEBERG",t,len(got),len(want))
+    if CAT: continue
     got=E.execute(f"select id,g,x,s,d,l from iceberg_scan('{m}') order by all").fetchall()
     if got!=want: bad+=1; print("DUCKDB",t,len(got),len(want))
 print("seed",seed,"done",done,"refused by both",errs,"bad",bad)
