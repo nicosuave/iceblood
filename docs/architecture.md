@@ -19,13 +19,14 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 |---|---|
 | `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`) |
 | `pkg/sql` | SQL lexer, parser, AST, and session statement parser |
-| `pkg/engine` | Binder, optimizer, adaptive join driver, session/catalog manager, and `read_json`/`read_parquet` planners |
+| `pkg/engine` | Binder, optimizer, adaptive join driver, session/catalog manager, and `read_csv`/`read_json`/`read_parquet` planners |
 | `pkg/exec` | Vectorized expression evaluator, joins, aggregations, sorts, windows, statistics, sketches, and spill operators |
 | `pkg/scan` | Table/file scan planner and executor: pruning, delete application, prefetching, late materialization, 4,096-row batches |
 | `pkg/parquet` | Parquet decoder: footers, page indexes, Bloom filters, and value encodings |
 | `pkg/pqwrite` | Parquet encoder: levels, adaptive encodings/dictionaries, page indexes, column bounds (pure, no I/O) |
 | `pkg/avro` | Avro data-file reader (transcodes into in-memory Parquet pages for the scan pipeline) |
 | `pkg/orc` | ORC reader (maps stripes/statistics to the Parquet scan model and decodes projected stripes into Parquet pages) |
+| `pkg/csv` | CSV dialect detection, row splitter, and quoting rules |
 | `pkg/json` | JSON/NDJSON parser, path evaluator, and serializer |
 | `pkg/variant` | Parquet/Iceberg `VARIANT` binary encoding/decoding and shredding (pure, no I/O) |
 | `pkg/wkb` | Well-Known Binary (`GEOMETRY`/`GEOGRAPHY`), WKT, GeoJSON, and bounding-box handling |

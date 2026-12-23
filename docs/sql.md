@@ -7,7 +7,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 ## Queries
 
 - `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`; `ASOF` joins of every kind, and `POSITIONAL` joins
 - Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
 - Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
 - `SELECT DISTINCT ON (a, b) ...`: the first row in the `ORDER BY` for each `a` and `b`
@@ -32,7 +32,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Maintenance | `CALL system.<procedure>(...)` |
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
-See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
 ## Data types
 
@@ -104,7 +104,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `ASOF` and `POSITIONAL` joins, `LATERAL` before a subquery
+- `LATERAL` before a subquery
 - `USING SAMPLE` and `TABLESAMPLE`
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
 - `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows

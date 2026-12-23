@@ -61,6 +61,7 @@ COPY sales.orders FROM 'orders.parquet';
 
 ### Write behavior and memory limits
 
+- **Format**: Without a `format` option, targets ending in `.parquet` are written as Parquet, `.json`/`.jsonl`/`.ndjson` as JSON, and everything else as [CSV](csv.md#writing-csv-and-json-files-copy), as in DuckDB. Directories of Parquet files therefore need `FORMAT parquet`.
 - **Target semantics & atomicity**: When `partition_by` or a multi-file option is specified, the target is treated as a directory; otherwise it is a single file (overwritten if present). Files are written atomically. On failure, newly created files are cleaned up, though previously overwritten files remain replaced. `overwrite` deletes old files last and refuses to target an Iceberg table directory.
 - **Ordering and types**: Output row order is only guaranteed when the query specifies `ORDER BY`. Pass-through columns retain their original types; computed integers are written as `BIGINT`, 64-bit unsigned values as `DECIMAL(20, 0)`, and >64-bit sums as `DECIMAL(38, 0)`.
 - **Large writes & multipart uploads**: Rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
@@ -69,4 +70,4 @@ COPY sales.orders FROM 'orders.parquet';
 ## Unsupported formats and codecs
 
 - **Parquet**: Pages compressed with Brotli, LZO, or legacy `LZ4` (distinct from `LZ4_RAW`), and Parquet Modular Encryption are not supported.
-- **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). CSV files (`read_csv`) are not supported.
+- **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). For CSV files, see [CSV files](csv.md).
