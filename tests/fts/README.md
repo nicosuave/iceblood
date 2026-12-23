@@ -14,6 +14,7 @@ files go in `fts` and `hn` in the temporary directory.
   and 200,000 made of the stemmer's own endings.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
   [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.
+- `pyiceberg_opens.py BIN` has PyIceberg open, read and add to a table with a text and a vector index, also one whose metadata an earlier build wrote.
 - `keys.py BIN LAKE TABLE N [URL]` adds an equality delete of N ids to a table, for timing. `inserts.py BIN PARQUET N` times searches after each of N
   small `INSERT`s.
 - `s3.py` copies that table to a bucket, and `s3time.py BIN S3SIM` times the same searches, and rankings, over simulated S3 with

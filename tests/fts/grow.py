@@ -12,7 +12,7 @@ def text(): return 'null' if R.random()<.06 else "'"+words(R.choice([0,1,3,8,30]
 def meta():
     m=D+'/t/metadata/'; v=max(int(f[1:-14]) for f in os.listdir(m) if f.startswith('v') and f.endswith('.metadata.json')); return json.load(open(f'{m}v{v}.metadata.json'))
 def parts():
-    all=[b['properties'] for s in meta().get('statistics',[]) for b in s['blob-metadata'] if b['type'].startswith('iceblood-text')]; ids=[p['id'] for p in all if 'id' in p]
+    all=[b['properties'] for k,v in meta()['properties'].items() if k.startswith('iceblood.blobs.') for b in json.loads(v) if b['type'].startswith('iceblood-text')]; ids=[p['id'] for p in all if 'id' in p]
     if len(ids)!=len(set(ids)): raise SystemExit(f'seed {S}: two parts have the same name')
     gone={x for p in all for x in p.get('replaces','').split()}; return len([p for p in all if p.get('id') not in gone])
 run('create table t (id int, s varchar, x varchar)'); last=0

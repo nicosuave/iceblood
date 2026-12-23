@@ -22,6 +22,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - onegroup.py (`BIN SEED N`): one big row group without a page index, in both page formats and without dictionaries. Makes its own table.
 
 - `vs3.py QDIR LAKE BIN [q1,q2]`: iceblood against DuckDB over the simulated S3, both cold: time, requests, bytes. Source simenv.sh first; `S3_DIR` is the folder that s3sim serves. Sets the store to 30 ms.
+- `text_speed.py BIN...`: time and memory of filters and totals over functions of 5 million texts, for each binary and DuckDB.
 - `abs3.py QDIR LAKE A B [N] [q1,q2]`: two iceblood builds over the simulated S3, and whether their answers are equal.
 - `logproxy.py`: proxy on port 9101 in front of the store that logs each request to reqs.txt; run with `AWS_ENDPOINT_URL=http://127.0.0.1:9101`.
 - `tl.py BIN LAKE QUERY.sql`: timeline of busy workers and the top functions.
