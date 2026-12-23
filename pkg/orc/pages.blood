@@ -1,0 +1,360 @@
+/// Reads a page of a column out of its streams and writes it as Parquet would have it.
+namespace orc
+
+/// What reads one of a column's steps.
+priv struct Reader {
+    priv present: Option<Bytes> = .None,
+    /// Only one of these three is what the step's kind needs.
+    priv bytes: Bytes,
+    priv ints: Ints,
+    priv raw: Source,
+    priv more: Ints,
+}
+
+/// What decoding reuses from page to page.
+pub struct Scratch {
+    priv room: Room,
+    priv page: parquet.PageMaker,
+    priv nums: Vec<i64> = [],
+    priv more: Vec<i64> = [],
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { room: Room.new(), page: parquet.PageMaker.new(0, 0) } }
+
+/// Rows of a page made at once, where the file has no row index and a page would be a whole stripe.
+priv const MOST_AT_ONCE: u64 = 10_240
+/// A page's size to stay near, far below what a page can be.
+priv const PAGE_BYTES: u64 = 8_388_608
+
+priv fn source(l: Leaf, at: u64, len: u64) -> Source { Source { codec: l.codec, block: l.block, at: at, end: at + len } }
+
+/// Goes to where mark `m` is in the unpacked chunk.
+pub fn Source.skip_to(mut s: Source, d: [u8], m: Mark, mut room: Room) fails { Error } { if m.skip > 0 { let _ = s.take(d, m.skip, mut room)? } }
+
+/// Takes the next of `at`, which tells where each of the page's ranges is in the bytes at hand.
+priv fn next_place(l: Leaf, i: u64, at: Vec<u64>, mut n: u64) -> (u64, u64) fails { Error } {
+    if n >= at.len() || n >= l.spans[i].len() { fail corrupt("a page's places") }
+    let (_, len): (u64, u64) = l.spans[i][n]
+    n += 1
+    (at[n - 1], len)
+}
+
+priv fn open_step(l: Leaf, s: Step, i: u64, d: [u8], at: Vec<u64>, mut n: u64, mut room: Room) -> Reader fails { Error } {
+    let nothing = Source { codec: .None, block: 0, at: 0, end: 0 }
+    let present: Option<Bytes> = .None
+    if s.present is .Some(b) {
+        let (from, len) = next_place(l, i, at, mut n)?
+        let bits = Bytes { s: source(l, from, len) }
+        let m: Mark = b.marks[i]
+        bits.s.skip_to(d, m, mut room)?
+        bits.go(d, m.run, m.bit, mut room)?
+        present = .Some(move bits)
+    }
+    let (from, len) = next_place(l, i, at, mut n)?
+    let data: Source = source(l, from, len)
+    let m: Mark = s.data.marks[i]
+    data.skip_to(d, m, mut room)?
+    let r = Reader {
+        present: move present, bytes: Bytes { s: nothing.clone() }, ints: Ints { s: nothing.clone(), second: s.second, signed: true }, raw: nothing.clone(),
+        more: Ints { s: nothing.clone(), second: s.second, signed: false },
+    }
+    match s.kind {
+        .Bool | .Byte => {
+            r.bytes.s = move data
+            r.bytes.go(d, m.run, m.bit, mut room)?
+        }
+        .Float | .Double | .Binary | .Decimal { .. } => { r.raw = move data }
+        .Text if s.words is .None => { r.raw = move data }
+        _ => {
+            r.ints.s = move data
+            r.ints.signed = s.kind is .Int | .Date | .Time { .. }
+            r.ints.go(d, m.run, mut room)?
+        }
+    }
+    if s.words is .None {
+        let (from, len) = next_place(l, i, at, mut n)?
+        let m: Mark = s.more.marks[i]
+        r.more.s = source(l, from, len)
+        r.more.signed = s.kind is .Decimal { .. }
+        r.more.s.skip_to(d, m, mut room)?
+        r.more.go(d, m.run, mut room)?
+    }
+    r
+}
+
+/// Appends the dictionary page to `out`, if the column has a dictionary. `at` is where [[Leaf.shared_ranges]]
+/// are in `d`.
+pub fn Leaf.write_dictionary(l: Leaf, d: [u8], at: Vec<u64>, mut s: Scratch, mut out: Vec<u8>) fails { Error } {
+    let step: view Step = l.steps[l.steps.len() - 1]
+    let .Some(w) = step.words else { return }
+    if step.distinct == 0 { return }
+    if at.len() != 2 || step.distinct > l.rows { fail corrupt("a dictionary") }
+    let text: Source = source(l, at[0], w.len)
+    let lens = Ints { s: source(l, at[1], step.more.len), second: step.second, signed: false }
+    let plain: Vec<u8> = []
+    s.nums.clear()
+    lens.read(d, step.distinct, mut s.room, mut s.nums)?
+    for n in s.nums { push_text(mut text, d, n, mut s.room, mut plain)? }
+    parquet.push_dictionary(step.distinct, plain, mut out) catch { e => fail .Parquet { error: e.clone() } }
+}
+
+/// Appends page `i` to `out`, maybe as several, and says in `pages` where. `at` is where
+/// [[Leaf.page_ranges]] are in `d`.
+pub fn Leaf.write_page(l: Leaf, i: u64, d: [u8], at: Vec<u64>, mut s: Scratch, mut out: Vec<u8>, mut pages: Vec<parquet.PageLocation>) fails { Error } {
+    let rs: Vec<Reader> = []
+    let n: u64 = 0
+    for x in l.steps { rs.push(open_step(l, x, i, d, at, mut n, mut s.room)?) }
+    let first: u64 = i * l.each
+    let end: u64 = std.num.min(first + l.each, l.rows)
+    let last: view Step = l.steps[l.steps.len() - 1]
+    s.page.most_def = l.levels
+    s.page.most_rep = l.repeats
+    s.page.dictionary = if last.words is .Some(_) && last.distinct > 0 { .Some(last.distinct) } else { .None }
+    let zone: Option<time.TimeZone> = .None
+    if l.zone != "" { zone = .Some(time.TimeZone.parse(l.rules) catch { _ => fail .Unsupported { what: "the time zone ${l.zone}" } }) }
+    // Long text is taken a few rows at a time, until it is known how long.
+    let k: u64 = if last.kind is .Text | .Binary && last.data.own(i) > PAGE_BYTES / 4 { 256 } else { MOST_AT_ONCE }
+    while first < end {
+        let take: u64 = std.num.min(k, end - first)
+        s.page.clear()
+        s.page.rows = take
+        l.read_rows(mut rs, d, take, zone, mut s)?
+        let from: u64 = out.len()
+        s.page.write(mut out) catch { e => fail .Parquet { error: e.clone() } }
+        pages.push(parquet.PageLocation { offset: from, len: out.len() - from, first_row: first })
+        first += take
+        let size: u64 = (out.len() - from) / take + 1
+        k = std.num.clamp(PAGE_BYTES / size, 1, MOST_AT_ONCE)
+    }
+}
+
+/// Reads the next `n` rows into the page, level by level: which entries are there, and how many items each
+/// of the lists has, down to the values.
+pub fn Leaf.read_rows(l: Leaf, mut rs: Vec<Reader>, d: [u8], n: u64, zone: Option<time.TimeZone>, mut s: Scratch) fails { Error } {
+    if l.steps.len() == 1 {
+        let there: u64 = n
+        if rs[0].present is .Some(_) { there = mark_there(mut rs[0], d, n, mut s.room, mut s.page.defs)? }
+        s.page.there = there
+        return read_values(l, l.steps[0], mut rs[0], d, there, zone, mut s)?
+    }
+    let defs: Vec<u32> = Vec.filled<u32>(n, 0)
+    let reps: Vec<u32> = if l.repeats > 0 { Vec.filled<u32>(n, 0) } else { [] }
+    // Entries with this level are still there, others ended above.
+    let level: u32 = 0
+    let rep: u32 = 0
+    for i in 0..l.steps.len() {
+        let there: u64 = go_down(mut rs[i], d, level, mut s.room, mut defs)?
+        level += 1
+        if l.steps[i].kind is .List | .Map {
+            rep += 1
+            s.nums.clear()
+            rs[i].ints.read(d, there, mut s.room, mut s.nums)?
+            expand(s.nums, level, rep, mut defs, mut reps)?
+            level += 1
+        } else if i + 1 == l.steps.len() {
+            s.page.there = there
+            read_values(l, l.steps[i], mut rs[i], d, there, zone, mut s)?
+        }
+    }
+    s.page.defs = move defs
+    s.page.reps = move reps
+}
+
+/// Reads which of `n` rows are there, and counts them.
+priv fn mark_there(mut r: Reader, d: [u8], n: u64, mut room: Room, mut defs: Vec<u32>) -> u64 fails { Error } {
+    let there: u64 = 0
+    let .Some(given) = std.mem.replace(mut r.present, .None) else { return n }
+    let bits: Bytes = move given
+    defs.reserve(n)
+    for _ in 0..n {
+        let x: u32 = if bits.bit(d, mut room)? { 1 } else { 0 }
+        defs.push(x)
+        there += x.to_u64()
+    }
+    r.present = .Some(move bits)
+    there
+}
+
+/// Raises the entries at `level` that aren't null by one, and counts them.
+priv fn go_down(mut r: Reader, d: [u8], level: u32, mut room: Room, mut defs: Vec<u32>) -> u64 fails { Error } {
+    let there: u64 = 0
+    let given: Option<Bytes> = std.mem.replace(mut r.present, .None)
+    if given is .None {
+        for x in mut defs { if x == level { x += 1; there += 1 } }
+        return there
+    }
+    let .Some(some) = move given else { return 0 }
+    let bits: Bytes = move some
+    for x in mut defs { if x == level && bits.bit(d, mut room)? { x += 1; there += 1 } }
+    r.present = .Some(move bits)
+    there
+}
+
+/// Puts the items of the lists at `level` in their places. A list without any keeps one entry.
+priv fn expand(counts: Vec<i64>, level: u32, rep: u32, mut defs: Vec<u32>, mut reps: Vec<u32>) fails { Error } {
+    let more: Vec<u32> = []
+    let repeats: Vec<u32> = []
+    let k: u64 = 0
+    for i in 0..defs.len() {
+        let (at, from): (u32, u32) = (defs[i], reps[i])
+        if at != level {
+            more.push(at)
+            repeats.push(from)
+            continue
+        }
+        let n: i64 = counts[k]
+        k += 1
+        if n < 0 || n.to_u64() > parquet.MAX_PAGE_VALUES || more.len() + n.to_u64() > parquet.MAX_PAGE_VALUES { fail corrupt("a list's length") }
+        if n == 0 {
+            more.push(at)
+            repeats.push(from)
+        }
+        for j in 0..n {
+            more.push(at + 1)
+            repeats.push(if j == 0 { from } else { rep })
+        }
+    }
+    defs = move more
+    reps = move repeats
+}
+
+@inline
+@overflow(wrap)
+priv fn put_number(mut out: Vec<u8>, v: i64) {
+    let x: u64 = v.to_u64()
+    out.push_bytes([(x & 255).to_u8(), ((x >> 8) & 255).to_u8(), ((x >> 16) & 255).to_u8(), ((x >> 24) & 255).to_u8(), ((x >> 32) & 255).to_u8(), ((x >> 40) & 255).to_u8(), ((x >> 48) & 255).to_u8(), (x >> 56).to_u8()])
+}
+
+/// Appends text of `n` bytes with its length before it.
+@inline
+@overflow(wrap)
+priv fn push_text(mut s: Source, d: [u8], n: i64, mut room: Room, mut out: Vec<u8>) fails { Error } {
+    if n < 0 || n.to_u64() > parquet.MAX_PAGE_BYTES { fail corrupt("a text's length") }
+    let k: u64 = n.to_u64()
+    let from: u64 = s.take(d, k, mut room)?
+    out.push_bytes([(k & 255).to_u8(), ((k >> 8) & 255).to_u8(), ((k >> 16) & 255).to_u8(), ((k >> 24) & 255).to_u8()])
+    out.push_bytes(s.buf[from..from + k])
+}
+
+/// Reads `n` values into the page.
+priv fn read_values(l: Leaf, x: Step, mut r: Reader, d: [u8], n: u64, zone: Option<time.TimeZone>, mut s: Scratch) fails { Error } {
+    s.nums.clear()
+    s.more.clear()
+    match x.kind {
+        .Bool => { for _ in 0..n { put_number(mut s.page.plain, if r.bytes.bit(d, mut s.room)? { 1 } else { 0 }) } }
+        .Byte => {
+            for _ in 0..n {
+                let b: i64 = r.bytes.next(d, mut s.room)?.to_i64()
+                put_number(mut s.page.plain, if b >= 128 { b - 256 } else { b })
+            }
+        }
+        .Int | .Date => {
+            r.ints.read(d, n, mut s.room, mut s.nums)?
+            s.page.plain.reserve(n * 8)
+            for v in s.nums { put_number(mut s.page.plain, v) }
+        }
+        .Float | .Double => {
+            let size: u64 = n * (if x.kind == .Float { 4 } else { 8 })
+            let from: u64 = r.raw.take(d, size, mut s.room)?
+            s.page.plain.push_bytes(r.raw.buf[from..from + size])
+        }
+        .Text if x.words is .Some(_) => {
+            r.ints.read(d, n, mut s.room, mut s.nums)?
+            for v in s.nums {
+                if v < 0 || v.to_u64() >= x.distinct { fail corrupt("a number in a dictionary") }
+                s.page.codes.push(v.to_u32())
+            }
+        }
+        .Text | .Binary => {
+            r.more.read(d, n, mut s.room, mut s.nums)?
+            for v in s.nums { push_text(mut r.raw, d, v, mut s.room, mut s.page.plain)? }
+        }
+        .Time { .. } => {
+            r.ints.read(d, n, mut s.room, mut s.nums)?
+            r.more.read(d, n, mut s.room, mut s.more)?
+            push_times(s.nums, s.more, zone, l.fine, mut s.page.plain)?
+        }
+        .Decimal { scale, wide } => {
+            r.more.read(d, n, mut s.room, mut s.more)?
+            for had in s.more { push_decimal(mut r.raw, d, had, scale, wide, mut s.room, mut s.page.plain)? }
+        }
+        .List | .Map | .Struct | .Other(_) => fail corrupt("a column of no values"),
+    }
+}
+
+/// 2015-01-01, from which seconds are counted.
+priv const EPOCH: i64 = 1_420_070_400
+
+@overflow(wrap)
+priv fn push_times(secs: Vec<i64>, fractions: Vec<i64>, zone: Option<time.TimeZone>, fine: bool, mut out: Vec<u8>) fails { Error } {
+    let base: i64 = EPOCH
+    if zone is .Some(z) { base = EPOCH - offset(z, EPOCH - offset(z, EPOCH)) }
+    let far: i64 = if fine { 9_223_372_035 } else { 9_223_372_036_853 }
+    for i in 0..secs.len() {
+        // The last three bits count the zeros that were left out, less one.
+        let raw: i64 = fractions[i]
+        let nanos: i64 = raw >> 3
+        if (raw & 7) != 0 { for _ in 0..(raw & 7) + 1 { nanos = nanos * 10 } }
+        // Arrow's writer leaves the fraction below 0 before 1970.
+        if nanos < -999_999_999 || nanos > 999_999_999 { fail corrupt("a time's fraction") }
+        let t: i64 = secs[i] + base
+        // Java cuts seconds before 1970 towards 1970, and puts that right only when it reads.
+        if t < 0 && nanos > 999_999 { t -= 1 }
+        if t < -far || t > far { fail .Unsupported { what: "a time this far away" } }
+        if zone is .Some(z) { t += offset(z, t) }
+        put_number(mut out, if fine { t * 1_000_000_000 + nanos } else { t * 1_000_000 + nanos / 1000 })
+    }
+}
+
+priv fn offset(z: time.TimeZone, at: i64) -> i64 { z.offset_at(at).offset_secs.to_i64() }
+
+/// Appends a decimal, which is a varint of up to 128 bits. `had` is its own scale.
+@overflow(wrap)
+priv fn push_decimal(mut s: Source, d: [u8], had: i64, scale: u64, wide: bool, mut room: Room, mut out: Vec<u8>) fails { Error } {
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b: u64 = s.byte(d, mut room)?.to_u64()
+        let v: u64 = b & 127
+        if shift < 64 {
+            lo |= v << shift
+            if shift > 57 { hi |= v >> (64 - shift) }
+        } else if shift < 128 { hi |= v << (shift - 64) } else { fail corrupt("a decimal") }
+        shift += 7
+        if b < 128 { break }
+    }
+    let minus: bool = (lo & 1) == 1
+    lo = (lo >> 1) | (hi << 63)
+    hi = hi >> 1
+    // A negative number is one further from zero than what is written.
+    if minus { lo += 1; if lo == 0 { hi += 1 } }
+    let want: i64 = scale.to_i64()
+    if had < 0 || had > 38 { fail corrupt("a decimal's scale") }
+    for _ in had..want {
+        if hi >= 0x0ccc_cccc_cccc_cccc { fail corrupt("a decimal with too many digits") }
+        times_ten(mut hi, mut lo, 0)
+    }
+    // Hive 0.11 kept every digit that a number came with. They are rounded, as Java does.
+    let half: bool = false
+    for _ in want..had { half = drop_digit(mut hi, mut lo) >= 5 }
+    if half { lo += 1; if lo == 0 { hi += 1 } }
+    if !wide && (hi != 0 || lo > std.i64.MAX.to_u64()) || hi > std.i64.MAX.to_u64() { fail corrupt("a decimal with too many digits") }
+    if minus { negate(mut hi, mut lo) }
+    if wide { parquet.push_wide(mut out, hi.to_i64(), lo.to_i64()) } else { put_number(mut out, lo.to_i64()) }
+}
+
+/// Divides by ten and gives the remainder.
+@overflow(wrap)
+priv fn drop_digit(mut hi: u64, mut lo: u64) -> u64 {
+    let rest: u64 = 0
+    let parts: [u64; 4] = [hi >> 32, hi & 0xffff_ffff, lo >> 32, lo & 0xffff_ffff]
+    for i in 0..4 {
+        let x: u64 = rest << 32 | parts[i]
+        parts[i] = x / 10
+        rest = x % 10
+    }
+    hi = parts[0] << 32 | parts[1]
+    lo = parts[2] << 32 | parts[3]
+    rest
+}

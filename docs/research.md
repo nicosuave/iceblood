@@ -255,6 +255,24 @@ None of the write-ups covers these. The source is Iceberg Java 1.10 with Avro 1.
 | Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
 | Unions of several types | Refused, except with null | Same, but only where the column is read |
 
+## Data and delete files in ORC
+
+None of the write-ups covers these either. The sources are ORC's specification, its Java library (1.9.7, which Iceberg Java 1.10 reads with) and its C++ library, which Arrow uses.
+
+| Technique | Source | Here |
+|---|---|---|
+| Skipping stripes | `RecordReaderImpl.SargApplier` checks a filter against each stripe's statistics | Built: a stripe is a row group to the scan, so filters, equality keys, join keys and top-N bars all skip stripes |
+| Skipping strides of rows | The row index has the statistics and positions of every 10,000 rows, and `RecordReaderUtils.planReadPartialDataStreams` reads only the chunks around the rows it wants | Built: a stride is a page to the scan. The stride's end is estimated as in `estimateRgEndOffset`, but never further than the second chunk known to start after it |
+| Which row indexes to read | Those of the columns read or filtered | **Differs:** the stripe's whole index section, in one request with its footer |
+| Bloom filters | Checked for `=` and `IN` | **Missing**: ORC's writer makes them only when asked, by column |
+| Statistics that can't be trusted | `OrcFile.WriterVersion`: text before HIVE_8732, times before ORC_135. Sums that are NaN | Same. Also short decimals from ORC_135 itself, whose bounds are wrong |
+| Files without row indexes | Java's writer then counts no values and no nulls, in the stripe's statistics and so in Iceberg's manifest too. Iceberg Java takes such a column to be all null | **Differs:** a count of no values without nulls says nothing, so no rows are lost |
+| Positions in runs | `RunLengthIntegerReaderV2.seek` goes on into the next run | Same, for integers and bytes |
+| Times | Written by the writer's clock. Java adds a second back below 1970, which can't be right for the last second before it | Same as Java, that second included. Zone rules are the system's (`/usr/share/zoneinfo`), and a dozen old names are known |
+| Decimals of Hive 0.11 | Java rounds them to the type's digits. Arrow reads them with the wrong number of digits | As Java |
+| Deletes, columns by field id | `iceberg.id` on each type, or the name mapping | Same code as for Parquet |
+| Decoding | Into column vectors | Into pages of Parquet, only for strides with a live row, and then the same way as Parquet |
+
 ## Full-text search
 
 The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
@@ -262,10 +280,10 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
-| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Partly: `pkg/puffin` writes files in pieces and reads footers, and `Table.statistics` lists our blobs of every snapshot. A blob's place is in its properties, so a search needs no footer. **Missing:** registering a file, matching data files |
-| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built in `pkg/fts`, not used yet: 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
-| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
-| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built in `pkg/fts`, not used yet: blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
+| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Built: `CREATE INDEX .. USING text`, `REINDEX`; `pkg/puffin`, `ledger.attach`, `scan/search.blood`. The new file has the blobs of the one before; over 16 MB of indexes stay where they are and an empty snapshot gives a free place. Files are matched by path and row count. An index file that is gone, or damaged, or made with other rules, counts as none |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built (`pkg/fts`): 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
+| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | Built (`scan/search.blood`): heads once, then a round for all words and parts, then one for the lists. A frequent word beside a rare one isn't read |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built (`pkg/fts`): blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
 | T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
 | T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
@@ -278,8 +296,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | **Missing** |
-| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | **Missing** |
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `exec/distance.blood`. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
+| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
 | N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
 | N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
 | N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |
