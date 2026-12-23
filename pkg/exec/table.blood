@@ -1,0 +1,236 @@
+/// Tables in memory, which pipelines read, build joins on and leave behind.
+namespace exec
+
+/// A column: a value a row, 0 where it is null.
+pub struct Col {
+    pub typ: Type,
+    pub vals: Vec<i64>,
+    pub nulls: bool = false,
+    /// A bit per row that has a value, when `nulls`.
+    pub valid: Vec<u64> = [],
+    /// Which of the context's dictionaries names a `Text` column's strings.
+    pub dict: u64 = 0,
+}
+
+pub struct Rows {
+    pub n: u64,
+    pub cols: Vec<Col>,
+}
+
+/// `ids[c]` names column `c` of store `store`.
+@derive(Eq)
+pub struct Table {
+    priv store: u64,
+    priv ids: Vec<u64>,
+}
+
+/// What a query has finished: its tables, their strings, and the indexes joins made over them.
+pub struct Context {
+    priv workers: u64,
+    priv stores: Vec<Rows>,
+    priv tables: Vec<Table>,
+    priv dicts: Vec<Dict>,
+    priv indexes: Vec<Index>,
+    /// The pipeline that is running.
+    priv prog: Prog,
+}
+
+pub fn Context.new(workers: u64) -> Context {
+    Context { workers: std.num.max(workers, 1), stores: [], tables: [], dicts: [], indexes: [], prog: Prog.empty() }
+}
+
+pub fn Context.add(mut cx: Context, move rows: Rows, ids: Vec<u64>) -> u64 requires rows.cols.len() == ids.len() {
+    cx.stores.push(move rows)
+    cx.tables.push(Table { store: cx.stores.len() - 1, ids: ids.clone() })
+    cx.tables.len() - 1
+}
+
+pub fn Context.add_dict(mut cx: Context, move d: Dict) -> u64 {
+    cx.dicts.push(move d)
+    cx.dicts.len() - 1
+}
+
+pub fn Context.rows(cx: Context, table: u64) -> u64 { cx.stores[cx.tables[table].store].n }
+
+/// The numbers of a table's columns.
+pub fn Context.ids(cx: Context, table: u64) -> [u64] from { cx } { cx.tables[table].ids }
+
+/// The same rows under other numbers: column `from[i]` as `to[i]`.
+pub fn Context.alias(mut cx: Context, table: u64, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    let t: Table = cx.tables[table].clone()
+    for c in 0..t.ids.len() {
+        let old: u64 = t.ids[c]
+        for i in 0..from.len() { if from[i] == old { t.ids[c] = to[i] } }
+    }
+    cx.tables.push(move t)
+    cx.tables.len() - 1
+}
+
+/// Where column `id` is in the table.
+pub fn Context.place(cx: Context, table: u64, id: u64) -> Option<u64> {
+    let ids: [u64] = cx.tables[table].ids
+    for c in 0..ids.len() { if ids[c] == id { return .Some(c) } }
+    .None
+}
+
+pub fn Context.column(cx: Context, table: u64, id: u64) -> u64 fails { Error } {
+    if cx.place(table, id) is .Some(c) { return c }
+    fail wrong("table $table has no column #$id")
+}
+
+@inline
+priv fn bit(words: [u64], i: u64) -> bool { ((words[i >> 6] >> (i & 63)) & 1) != 0 }
+
+@inline
+pub fn Col.has(c: Col, row: u64) -> bool { !c.nulls || bit(c.valid, row) }
+
+/// The value at a row, or `.None` for null. Text gives its number in the column's dictionary.
+pub fn Context.value(cx: Context, table: u64, row: u64, id: u64) -> Option<i64> {
+    let c: u64 = cx.place(table, id)?
+    let col: view Col = cx.stores[cx.tables[table].store].cols[c]
+    if col.has(row) { .Some(col.vals[row]) } else { .None }
+}
+
+/// The string at a row, empty for null.
+pub fn Context.text(cx: Context, table: u64, row: u64, id: u64) -> str {
+    let .Some(c) = cx.place(table, id) else { return "" }
+    let col: view Col = cx.stores[cx.tables[table].store].cols[c]
+    if col.typ != .Text || !col.has(row) { return "" }
+    std.text.from_utf8_lossy(cx.dicts[col.dict].at(col.vals[row].to_u64()))
+}
+
+/// How the value at a row prints.
+pub fn Context.show(cx: Context, table: u64, row: u64, id: u64) -> str {
+    let .Some(c) = cx.place(table, id) else { return "NULL" }
+    let col: view Col = cx.stores[cx.tables[table].store].cols[c]
+    if !col.has(row) { return "NULL" }
+    if col.typ == .Text { cx.text(table, row, id) } else { show_value(col.typ, col.vals[row]) }
+}
+
+pub fn Context.type_of(cx: Context, table: u64, id: u64) -> Type fails { Error } {
+    let c: u64 = cx.column(table, id)?
+    cx.stores[cx.tables[table].store].cols[c].typ
+}
+
+/// What the values of a join key are, to filter the other side's scan by.
+@derive(Eq)
+pub struct KeyFilter {
+    /// Bounds. `lo > hi` when no row has a key.
+    pub lo: i64,
+    pub hi: i64,
+    /// The exact set when it is dense enough: `v` is in it when bit `v - base` of the words is set.
+    pub bits: Option<(i64, Vec<u64>)>,
+}
+
+/// The most words a key set may take: 16 MiB.
+priv const MAX_SET_WORDS: u64 = 2_097_152
+
+/// The least and greatest values of a column that aren't null.
+@overflow(wrap)
+priv fn bounds(c: Col) -> (i64, i64) {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    if c.nulls {
+        for i in 0..c.vals.len() {
+            if !bit(c.valid, i) { continue }
+            lo = std.num.min(lo, c.vals[i])
+            hi = std.num.max(hi, c.vals[i])
+        }
+        return (lo, hi)
+    }
+    for v in c.vals {
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    (lo, hi)
+}
+
+@overflow(wrap)
+pub fn Context.key_filter(cx: Context, table: u64, id: u64) -> Option<KeyFilter> {
+    let at: u64 = cx.place(table, id)?
+    let c: view Col = cx.stores[cx.tables[table].store].cols[at]
+    if c.typ is .Text | .Double { return .None }
+    let (lo, hi) = bounds(c)
+    let out = KeyFilter { lo: lo, hi: hi, bits: .None }
+    if lo > hi { return .Some(move out) }
+    let words: u64 = (hi - lo).to_u64() / 64 + 1
+    // A sparse set costs more to build and carry than it saves.
+    if words > MAX_SET_WORDS || words > c.vals.len() * 4 + 1024 { return .Some(move out) }
+    let bits: Vec<u64> = Vec.filled<u64>(words, 0)
+    for i in 0..c.vals.len() {
+        if c.nulls && !bit(c.valid, i) { continue }
+        let v: u64 = (c.vals[i] - lo).to_u64()
+        bits[v >> 6] = bits[v >> 6] | (1u64 << (v & 63))
+    }
+    out.bits = .Some((lo, move bits))
+    .Some(move out)
+}
+
+// ---- Growing columns ----
+
+pub fn Col.new(t: Type, dict: u64) -> Col { Col { typ: t, vals: [], dict: dict } }
+
+/// Adds `n` rows. `valid` is their validity when `nulls`.
+@overflow(wrap)
+pub fn Col.append(mut c: Col, xs: [i64], nulls: bool, valid: [u64], n: u64) requires n <= xs.len() {
+    let from: u64 = c.vals.len()
+    append_slice(mut c.vals, xs[0..n])
+    if !nulls && !c.nulls { return }
+    let to: u64 = from + n
+    if !c.nulls {
+        c.nulls = true
+        c.valid = ones(from)
+    }
+    while c.valid.len() < (to + 63) / 64 { c.valid.push(0) }
+    if nulls { copy_bits(mut c.valid, from, valid, n) } else { set_bits(mut c.valid, from, n) }
+}
+
+priv fn append_slice(mut v: Vec<i64>, xs: [i64]) {
+    let at: u64 = v.len()
+    grow_to(mut v, at + xs.len())
+    let _ = std.slice.copy_from<i64>(mut v.slice_mut(at, at + xs.len()), xs)
+}
+
+/// Lengthens `v` to `n` zeros past what it holds, doubling its room so that repeated calls stay cheap.
+priv fn grow_to(mut v: Vec<i64>, n: u64) {
+    if n <= v.len() { return }
+    if n > v.cap() { v.reserve(std.num.max(n, v.cap() * 2) - v.len()) }
+    while v.len() < n { v.push(0) }
+}
+
+/// Bitmap words with the first `n` bits set.
+@overflow(wrap)
+priv fn ones(n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>((n + 63) / 64, std.u64.MAX)
+    if n & 63 != 0 { out[n >> 6] = (1u64 << (n & 63)) - 1 }
+    out
+}
+
+/// Sets `n` bits from `at` on. They were clear.
+@overflow(wrap)
+priv fn set_bits(mut out: Vec<u64>, at: u64, n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let p: u64 = at + i
+        let k: u64 = std.num.min(64 - (p & 63), n - i)
+        let m: u64 = if k == 64 { std.u64.MAX } else { (1u64 << k) - 1 }
+        out[p >> 6] = out[p >> 6] | (m << (p & 63))
+        i += k
+    }
+}
+
+/// Copies the first `n` bits of `from` to `at` on, where they were clear.
+@overflow(wrap)
+priv fn copy_bits(mut out: Vec<u64>, at: u64, from: [u64], n: u64) {
+    let i: u64 = 0
+    while i < n {
+        let k: u64 = std.num.min(64, n - i)
+        let x: u64 = from[i >> 6]
+        if k < 64 { x &= (1u64 << k) - 1 }
+        let p: u64 = at + i
+        let s: u64 = p & 63
+        out[p >> 6] = out[p >> 6] | (x << s)
+        if s != 0 && s + k > 64 { out[(p >> 6) + 1] = out[(p >> 6) + 1] | (x >> (64 - s)) }
+        i += k
+    }
+}
