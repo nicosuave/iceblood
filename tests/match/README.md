@@ -2,6 +2,7 @@
 
 ```sh
 python tests/match/compare.py ./iceblood [seed] [count]
+python tests/match/compare.py ./iceblood [seed] [count] cores
 python tests/match/speed.py ./iceblood [word ...]
 ```
 
@@ -16,6 +17,8 @@ tables with nulls. Two others answer them:
 
 It ends with 1 if iceblood differs from either. One difference from DuckDB is known and only counted: a repetition
 whose round takes no row, as in `(a? | b)*`, ends there, as in Perl and PostgreSQL's patch. DuckDB goes on to `b`.
+
+With `cores` it asks random patterns about one partition of 300,000 rows, on one core and on four.
 
 `speed.py` needs DuckDB 2.1. It times 12 patterns, and a sort alone, over 5 million rows in a Parquet file, and compares
 the answers too.

@@ -141,6 +141,36 @@ def made(nm,n,cols):
     if k==11: return f'select m[id%3]::varchar as v,count(*) as n from (select id,map([0,1],[{cn},{sub(cn)}]) as m from {nm} where {w}) group by 1 order by 2,1'
     if k==12: return f'select [id,null,id*2]=[{a},null,{2*a}] as v,count(*) as n,sum(list_append([id],2.5)[1]) as s from {nm} where {w} group by 1 order by 1'
     if k==13: return f'select id,unnest([id,id+1,null]) as u,{e}::varchar as v from {nm} where {w} order by id,u limit {lim}'
+def kept(nm,n,cols):
+    # stored values that are passed on, taken apart and read by lambdas
+    L=[x for c in cols for x in lists(c[0],c[1])]
+    if not L: return None
+    (e,t),(e2,t2)=rnd.choice(L),rnd.choice(L); cn,ct,_,_=rnd.choice(cols); a=rnd.randrange(n+1); w=rnd.choice(['1=1',f'id < {a}',f'id between {a} and {a+50}','id%7=3',f'id % 1000 = {a%1000}'])
+    num=pa.types.is_integer(t); lim=rnd.choice([5,1000,1000000]); x=rnd.choice(exprs('x',t) if pa.types.is_nested(t) else ['x::varchar','x is null',"coalesce(x::varchar,'-')||id"])
+    f=rnd.choice(['x is not null','i > 1','(i + id) % 2 = 0',f'x::varchar = {e}[1]::varchar',f'i < len({e2})']+(['x > 3','x % 3 = id % 3'] if num else []))
+    k=rnd.randrange(20)
+    if k==0: return f'select id,list_filter({e}, lambda x, i: {f})::varchar as v from {nm} where {w} order by id limit {lim}'
+    if k==1: return f'select id,list_transform({e}, lambda x, i: {x})::varchar as v from {nm} where {w} order by id limit {lim}'
+    if k==2: return f'select id,[{x} for x, i in {e} if {f}]::varchar as v from {nm} where {w} order by id limit {lim}'
+    if k==3 and num: return f'select id,list_reduce({e}, lambda s, x: coalesce(s,1) * 2 + coalesce(x,id) % 5, {rnd.choice(["0","id","len("+e2+")"])}) as v from {nm} where {w} order by id'
+    if k==4 and num: return f'select id,list_reduce({e}, lambda s, x, i: greatest(s,x) + i) as v from {nm} where {w} and len({e}) > 0 order by id'
+    if k==5: return f'select id,l[1]::varchar as v,len(l) as n,l::varchar as y from (select id,{e} as l from {nm} where {w}) where len(l) > {rnd.randrange(3)} order by id limit {lim}'
+    if k==6: return f'select a.id,a.{e}[1]::varchar as v,len(b.{e}) as n,a.{cn}::varchar as y from {nm} a join {nm} b on a.id=b.id+{rnd.randrange(3)} where a.id<{a} order by 1 limit {lim}' if '(' not in e else None
+    if k==7: return f'select id,{x} as v from {nm} {rnd.choice(["left join","join"])} unnest({e}) u(x) on {rnd.choice(["true","x is not null"])} where {w} order by id,v limit {lim}'
+    if k==8: return f'select id,(case when id%3=0 then {cn} when id%3=1 then null else {cn} end)::varchar as v,coalesce({e},{e})::varchar as y from {nm} where {w} order by id limit {lim}'
+    if k==9: return f'select len({e}) as g,{e2}[1]::varchar as h,count(*) as n,sum(id) as s from {nm} where {w} group by 1,2 order by 4,3,1,2'
+    if k==10: return f'select count(*) as n,sum(id) as s from {nm} where {w} and len({e}) = {rnd.randrange(4)} and {e2}[1] is not null'
+    if k==11: return f'select id,list_contains({e},{e}[2]) as v,{e} = {e} as y from {nm} where {w} order by id limit {lim}'
+    if k==12: return f'select id,count(x) as n,max(x::varchar) as v from {nm}, unnest({e}) u(x) where {w} group by id order by id'
+    if k==13: return f'select id,list_transform({e}, lambda x: list_transform({e2}, lambda y: x::varchar || y::varchar))::varchar as v from {nm} where {w} order by id limit 300'
+    # filters only look for what is true, so an unknown one has to count as false
+    # lists that are made and taken apart again
+    g=lambda:rnd.choice([e,e,f'{e}[{rnd.choice(["2:",":2","-2:","id%3:",":-2","2:id%5"])}]',f'({e} || {e})',f'list_filter({e}, lambda x, i: {f})',f'list_transform({e}, lambda x, i: x)']+([f'[id, {e}[1], null]',f'[{e}[2]]',f'list_transform({e}, lambda x, i: x + i)'] if num else []))
+    if k==16: return f'select id,len({g()}) as n,({g()})[2]::varchar as v,({g()})[-1]::varchar as y from {nm} where {w} order by id limit {lim}'
+    if k==17: return f'select id,list_zip({g()},{g()},{e2})[{rnd.choice([1,2,-1])}]::varchar as v,len(list_zip({g()},{g()},true)) as n from {nm} where {w} order by id limit {lim}'
+    if k==18: return f'select count(*) as n,sum(len(l)) as s,count(l[1]) as c from (select id,({g()} || {g()}) as l from {nm} where {w}) where len(l) > {rnd.randrange(4)} or l[1] is null'
+    if k==19: return f'select id,x::varchar as v from {nm}, unnest({g()}[{rnd.choice(["1:","2:",":3"])}]) u(x) where {w} order by id,v limit {lim}'
+    if k>=14: return f'select count(*) as n,sum(id) as s from {nm} where {rnd.choice(["","not "])}list_contains({e},{rnd.choice([e+"[1]",e+"[2]",e2+"[1]" if t2==t else e+"[-1]"])}) {rnd.choice(["and","or"])} {rnd.choice(["len("+e2+") = 1",e2+"[1] is null",cn+" is null","id%5=1"])}'
 both=0; bad=0; UN=os.environ.get('UN')
 for i in range(NQ):
     nm,n,cols,mode=rnd.choice(tabs); a=rnd.randrange(n+1); w=rnd.choice(['1=1',f'id < {a}',f'id >= {a}',f'id = {a}',f'id between {a} and {a+50}','id%7=3',f'id % 1000 = {a%1000}'])
@@ -158,7 +188,7 @@ for i in range(NQ):
     else: q=f"select count(*) as n,sum(a.id) as s from {nm} a join {nm} b on a.{cols[0][0]}=b.{cols[0][0]} and a.id=b.id where a.{w if w!='1=1' else 'id>=0'}"
     if UN:
         q=None
-        while q is None: nm,n,cols,mode=rnd.choice(tabs); q={'2':corr,'3':made}.get(UN,unq)(nm,n,cols)
+        while q is None: nm,n,cols,mode=rnd.choice(tabs); q={'2':corr,'3':made,'4':kept}.get(UN,unq)(nm,n,cols)
     r=ask(q)
     try: want=con.execute(q).fetchall()
     except Exception as e: want=str(e)

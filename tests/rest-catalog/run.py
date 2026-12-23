@@ -24,9 +24,9 @@ def one(m):
         for _ in range(100):
             try: socket.create_connection(('127.0.0.1',p)).close(); break
             except OSError: time.sleep(.1)
-        t=time.time(); r=subprocess.run([BIN,Q],env=env,capture_output=True,text=True,timeout=120); t=time.time()-t
+        t=time.time(); r=subprocess.run([BIN,Q+'; '+Q],env=env,capture_output=True,text=True,timeout=120); t=time.time()-t
     finally: srv.kill(); srv.wait()
-    log.seek(0); l=log.read(); f=f'{TESTS}/restcat.{p}'; n=json.load(open(f)) if os.path.exists(f) else {}; ok=WANT in r.stdout and 'BADSIG' not in l
+    log.seek(0); l=log.read(); f=f'{TESTS}/restcat.{p}'; n=json.load(open(f)) if os.path.exists(f) else {}; ok=r.stdout.count(WANT)==2 and (life>0 or n.get('unchanged')==1) and 'BADSIG' not in l
     return ok,f'{"ok  " if ok else "FAIL"} {mode} life={life} {tlife} slow={slow}: {t:.1f}s {n}'+('' if ok else '\n     '+(r.stdout+r.stderr)[:400]+'\n     '+'\n     '.join(re.findall(r'(?:ERR|BADSIG).*',l)[:3]))
 bad=0
 with ThreadPoolExecutor(4) as ex:

@@ -16,6 +16,12 @@ under `iceblood-functions` in the temporary directory.
 | `json_speed.py BINARY [REGEX]` | Times JSON functions over 300,000 documents of about 300 bytes. |
 | `json_files.py BINARY SEED N [REGEX]` | Random JSON files, broken and packed ones too, read by `read_json` and its kin with random options: columns, types, values and errors. `known` in it says where DuckDB is the odd one. `KEEP=DIR` keeps the files of calls that differ. |
 | `json_files_speed.py BINARY [REGEX]` | Times reading JSON files of 100 to 430 MB, which it makes with DuckDB. |
+| `csv_files.py BINARY SEED N [REGEX]` | Random CSV files read by `read_csv` with random options: columns, types, values and errors. About 2 in 100 calls on faulty files still differ, so it exits with 1 when one does. |
+| `csv_cases.py` | The CSV files of DuckDB's own tests, with the calls made of them there. Needs a checkout of DuckDB. |
+| `csv_files_speed.py BINARY [REGEX]` | Times reading CSV files of 100 to 550 MB. |
+| `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
+| `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
+| `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions-list.md`](../../docs/functions-list.md). Run it on main after functions have merged, not in the pull request that adds them. `groups.json` has the headings. |
 | `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
 | `accent_tables.py` | Writes the tables of letters and accents of `pkg/exec/accents_table.blood`, from Python 3.13's Unicode 15.1, which is what DuckDB has. |

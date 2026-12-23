@@ -78,13 +78,15 @@ class H(BaseHTTPRequestHandler):
         md=json.load(open(d+'v1.metadata.json')); c={}
         r={'metadata-location':md['location']+'/metadata/v1.metadata.json','metadata':md,'config':c}
         def key(pre): 
-            k='AK'+secrets.token_hex(6).upper(); KEYS[k]=(secrets.token_hex(12),'st/'+secrets.token_hex(9),pre,time.time()+LIFE if LIFE else 1e18); x=KEYS[k]; cnt('keys'); ex={'s3.session-token-expires-at-ms':str(int(x[3]*1000))} if LIFE and 'silent' not in M else {}
+            k='AK'+secrets.token_hex(6).upper(); KEYS[k]=(secrets.token_hex(12),'st/'+secrets.token_hex(9),pre,time.time()+(LIFE or 3600)); x=KEYS[k]; cnt('keys'); ex={'s3.session-token-expires-at-ms':str(int(x[3]*1000))} if 'silent' not in M else {}
             return {'s3.access-key-id':k,'s3.secret-access-key':x[0],'s3.session-token':x[1],'s3.endpoint':f'http://127.0.0.1:{PORT}','s3.region':'auto','s3.path-style-access':'true',**ex,**({'client.refresh-credentials-endpoint':'v1/namespaces/lake%1Fd/tables/'+n+'/credentials'} if 'endpoint' in M else {})}
         if s.headers.get('X-Iceberg-Access-Delegation')=='vended-credentials':
             if 'tablecfg' in M: c.update(key(n+'/'))
             if 'vended' in M: r['storage-credentials']=[{'prefix':md['location']+'/data','config':key(n+'/data')},{'prefix':md['location'],'config':key(n+'/')}]
-        if len(ps)==5: cnt('refresh'); r={'storage-credentials':r['storage-credentials']}
-        s.out(200,r)
+        if len(ps)==5: cnt('refresh'); return s.out(200,{'storage-credentials':r['storage-credentials']})
+        tag='"'+hashlib.sha256(json.dumps(md).encode()).hexdigest()+'"'
+        if s.headers.get('If-None-Match')==tag: cnt('unchanged'); s.send_response(304); s.send_header('ETag',tag); s.end_headers(); return
+        s.out(200,r,{'ETag':tag})
     def s3(s,u):
         m=re.search(r'Credential=([^/]+)/',s.headers.get('Authorization','')); k=KEYS.get(m[1]) if m else None
         p=unquote(u.path)

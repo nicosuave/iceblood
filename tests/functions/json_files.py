@@ -1,9 +1,9 @@
 # json_files.py BINARY SEED N [REGEX]: random JSON files read by iceblood and DuckDB: names and types of columns, values, nulls and errors.
 # Files differ in layout, packing and what is in them, and calls in their options. REGEX picks calls.
-import random,subprocess,sys,os,tempfile,duckdb,csv,io,collections,json,re,shutil,gzip
+import random,sys,os,tempfile,collections,json,re,shutil,gzip
 from concurrent.futures import ThreadPoolExecutor
 import zstandard
-csv.field_size_limit(10**9)
+from two_readers import Ours,duck
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); ONLY=sys.argv[4] if len(sys.argv)>4 else ''
 R=random.Random(SEED); w=tempfile.mkdtemp(prefix='iceblood-json-files-')
 KEYS=['a','b','c','id','name','a b','x.y','é','A','n\\m','q"q','']
@@ -83,26 +83,7 @@ def call(i):
     p="'%s'"%files[0] if len(files)==1 else '['+','.join("'%s'"%f for f in files)+']'
     if len(files)==1 and not o and R.random()<.3: return p
     return f"{fn}({', '.join([p]+o)})"
-def run(s):
-    p=subprocess.run([B,s],capture_output=True,timeout=60,cwd=w)
-    if p.returncode or not p.stdout: return 'ERR '+p.stderr.decode()[:300]
-    return [r or [''] for r in csv.reader(io.StringIO(p.stdout.decode(),newline=''))]
-def ident(c): return '"'+c.replace('"','""')+'"'
-def ask(c,names): return 'select '+', '.join(f"coalesce({ident(n)}::varchar, '<null>') as c{i}" for i,n in enumerate(names))+' from '+c
-def kind(c,names): return 'select '+', '.join(f"typeof({ident(n)}) as c{i}" for i,n in enumerate(names))+' from '+c+' limit 1'
-def ours(c):
-    h=run(f'select * from {c} limit 0')
-    if isinstance(h,str): return h
-    a=run(ask(c,h[0]))
-    if isinstance(a,str): return a
-    t=run(kind(c,h[0]))
-    return h[0],t[1] if len(t)>1 else [],sorted(a[1:])
-con=duckdb.connect(); con.execute("set timezone='UTC'"); os.chdir(w)
-def duck(c):
-    try:
-        names=[d[0] for d in con.execute(f'select * from {c} limit 0').description]
-        return names,[t for r in con.execute(kind(c,names)).fetchall() for t in r],sorted(map(list,con.execute(ask(c,names)).fetchall()))
-    except Exception as x: return 'ERR '+str(x)[:300].replace('\n',' ')
+ours=Ours(B,w).read; os.chdir(w)
 # What of a type is ours alone: whole numbers of both signs stay BIGINT where they fit, more is a decimal, and what is null throughout is JSON.
 def plain(t): return re.sub(r'\b(INTEGER|HUGEINT|DECIMAL\(38,0\))','BIGINT',t.replace('"NULL"','JSON').replace('"',''))
 DATE=re.compile(r'(\d\d)?\d\d-\d\d-\d\d')
