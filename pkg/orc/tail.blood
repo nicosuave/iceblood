@@ -1,0 +1,297 @@
+/// The end of a file: its schema, its stripes, and what is known of their values.
+namespace orc
+
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Bool
+    /// One byte, in runs of bytes.
+    Byte
+    Int
+    Float
+    Double
+    /// Text and bytes, which differ in what their statistics say.
+    Text
+    Binary
+    Date
+    /// Without a zone it is what a clock showed where the writer was.
+    Time { zoned: bool }
+    Decimal { scale: u64, wide: bool }
+    List
+    Map
+    Struct
+    Other(u64)
+}
+
+/// A column by its number in the file. The first is the row itself.
+@derive(Eq, Show)
+priv struct Column {
+    priv kind: Kind,
+    priv kids: Vec<u64> = [],
+    priv names: Vec<str> = [],
+    /// Iceberg's field id.
+    priv id: Option<i32> = .None,
+    /// Whether Iceberg keeps times of day in it.
+    priv clock: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stripe {
+    pub from: u64,
+    pub index: u64,
+    pub data: u64,
+    pub footer: u64,
+    pub rows: u64,
+}
+
+/// What a file's end says.
+@derive(Eq, Show)
+pub struct File {
+    priv codec: Codec,
+    priv block: u64,
+    /// Rows between entries of a row index, or 0 when there is none.
+    priv stride: u64,
+    pub stripes: Vec<Stripe>,
+    /// How many of the file's last bytes these are.
+    pub tail: u64,
+    priv columns: Vec<Column>,
+    /// By leaf, the columns from below the row down to it.
+    priv paths: Vec<Vec<u64>>,
+    priv schema: Vec<parquet.SchemaElement>,
+    /// Statistics of each stripe's columns, as messages.
+    priv stats: Vec<Vec<Vec<u8>>>,
+    priv trust: Trust,
+}
+
+/// Which statistics the writer got right.
+@derive(Copy, Eq, Show)
+priv struct Trust {
+    priv text: bool,
+    priv times: bool,
+    priv decimals: bool,
+}
+
+/// Writers since these fixes. Those of other implementations started after the first two.
+priv const TEXT_FIXED: u64 = 1
+priv const TIMES_FIXED: u64 = 6
+
+/// Parses the end of a file of `size` bytes from its last ones. `.Err(n)` means it takes the last `n`.
+pub fn File.read(b: [u8], size: u64) -> Result<File, u64> fails { Error } {
+    if size < 4 || b.len() == 0 { fail corrupt("a file too short for ORC") }
+    let n: u64 = b.len()
+    let post: u64 = b[n - 1].to_u64()
+    if post + 1 > n {
+        if n >= size { fail corrupt("the end of the file") }
+        return .Err(std.num.min(post + 1, size))
+    }
+    let ps: [u8] = b[n - 1 - post..n - 1]
+    let footer: u64 = 0
+    let meta: u64 = 0
+    let codec: Codec = .None
+    let block: u64 = 262_144
+    let version: u64 = 0
+    let format: Vec<u64> = []
+    let magic: bool = false
+    let at: u64 = 0
+    while next_field(ps, mut at)? is .Some(f) {
+        match f.id {
+            1 => { footer = f.val }
+            2 => { codec = match f.val { 0 => .None, 1 => .Zlib, 2 => .Snappy, 4 => .Lz4, 5 => .Zstd, x => .Unknown(x) } }
+            3 => { block = f.val }
+            4 => add_numbers(ps, f, mut format)?,
+            5 => { meta = f.val }
+            6 => { version = f.val }
+            8000 => { magic = std.slice.cmp(ps[f.from..f.to], "ORC") == .Equal }
+            _ => {}
+        }
+    }
+    if !magic { fail corrupt("no ORC file") }
+    // 0.11 and 0.12 are all there is. Tries at a 2.0, which call themselves 1.9999, have other encodings.
+    if format.len() > 0 && format[0] > 0 { fail .Unsupported { what: "version ${format[0]} of the format" } }
+    if block > MAX_BLOCK || footer > size || meta > size || footer + meta + post + 1 > size { fail corrupt("the postscript") }
+    let whole: u64 = footer + meta + post + 1
+    if whole > n { return .Err(whole) }
+    let room: Room = Room.new()
+    let end: u64 = n - 1 - post
+    let foot: Vec<u8> = unpack_all(codec, block, b[end - footer..end], mut room)?
+    let f = File { codec: codec, block: block, stride: 0, stripes: [], tail: whole, columns: [], paths: [], schema: [], stats: [], trust: Trust { text: true, times: true, decimals: true } }
+    let writer: u64 = 0
+    at = 0
+    while next_field(foot, mut at)? is .Some(x) {
+        match x.id {
+            3 => f.stripes.push(parse_stripe(foot[x.from..x.to], size)?),
+            4 => f.columns.push(parse_type(foot[x.from..x.to])?),
+            8 => { f.stride = x.val }
+            9 => { writer = x.val }
+            10 => fail .Unsupported { what: "an encrypted file" },
+            _ => {}
+        }
+    }
+    f.trust = Trust { text: writer != 0 || version >= TEXT_FIXED, times: writer != 0 || version >= TIMES_FIXED, decimals: writer != 0 || version != TIMES_FIXED }
+    let m: Vec<u8> = unpack_all(codec, block, b[end - footer - meta..end - footer], mut room)?
+    at = 0
+    while next_field(m, mut at)? is .Some(x) {
+        if x.id != 1 { continue }
+        let s: [u8] = m[x.from..x.to]
+        let all: Vec<Vec<u8>> = []
+        let k: u64 = 0
+        while next_field(s, mut k)? is .Some(c) { if c.id == 1 { all.push(s[c.from..c.to].to_vec()) } }
+        f.stats.push(move all)
+    }
+    f.lay_out()?
+    .Ok(move f)
+}
+
+priv fn parse_stripe(d: [u8], size: u64) -> Stripe fails { Error } {
+    let s = Stripe { from: 0, index: 0, data: 0, footer: 0, rows: 0 }
+    let at: u64 = 0
+    while next_field(d, mut at)? is .Some(f) {
+        match f.id {
+            1 => { s.from = f.val }
+            2 => { s.index = f.val }
+            3 => { s.data = f.val }
+            4 => { s.footer = f.val }
+            5 => { s.rows = f.val }
+            _ => {}
+        }
+    }
+    for n in [s.from, s.index, s.data, s.footer] { if n > size { fail corrupt("a stripe's place") } }
+    if s.from + s.index + s.data + s.footer > size || s.rows > MOST_ROWS { fail corrupt("a stripe's place") }
+    s
+}
+
+/// Rows of a stripe, for which much is set aside, and of which a stripe never has so many.
+priv const MOST_ROWS: u64 = 1_073_741_824
+
+priv fn parse_type(d: [u8]) -> Column fails { Error } {
+    let kind: u64 = 0
+    // Hive 0.11 wrote neither, and this is what Java then takes them to be.
+    let scale: u64 = 10
+    let precision: u64 = 38
+    let c = Column { kind: .Struct }
+    let at: u64 = 0
+    while next_field(d, mut at)? is .Some(f) {
+        match f.id {
+            1 => { kind = f.val }
+            2 => add_numbers(d, f, mut c.kids)?,
+            3 => c.names.push(text_of(d, f)),
+            5 => { precision = f.val }
+            6 => { scale = f.val }
+            7 => {
+                let (key, val): (str, str) = parse_pair(d[f.from..f.to])?
+                if key == "iceberg.id" {
+                    let n: i64 = std.text.parse_i64(val) catch { _ => fail corrupt("a field id") }
+                    c.id = .Some(n.to_i32())
+                }
+                if key == "iceberg.long-type" { c.clock = val == "TIME" }
+            }
+            _ => {}
+        }
+    }
+    if scale > 38 { fail corrupt("a decimal's scale") }
+    c.kind = match kind {
+        0 => .Bool,
+        1 => .Byte,
+        2 | 3 | 4 => .Int,
+        5 => .Float,
+        6 => .Double,
+        7 | 16 | 17 => .Text,
+        8 => .Binary,
+        9 => .Time { zoned: false },
+        10 => .List,
+        11 => .Map,
+        12 => .Struct,
+        14 => .Decimal { scale: scale, wide: precision == 0 || precision > 18 },
+        15 => .Date,
+        18 => .Time { zoned: true },
+        x => .Other(x),
+    }
+    c
+}
+
+priv fn parse_pair(d: [u8]) -> (str, str) fails { Error } {
+    let key: str = ""
+    let val: str = ""
+    let at: u64 = 0
+    while next_field(d, mut at)? is .Some(f) {
+        if f.id == 1 { key = text_of(d, f) }
+        if f.id == 2 { val = text_of(d, f) }
+    }
+    (move key, move val)
+}
+
+/// Makes the schema as Parquet would have it.
+pub fn File.lay_out(mut f: File) fails { Error } {
+    if f.columns.len() == 0 { fail corrupt("a file without a schema") }
+    if f.columns[0].kind != .Struct { fail .Unsupported { what: "rows that aren't structs" } }
+    if f.columns[0].kids.len() == 0 { fail .Unsupported { what: "rows without columns" } }
+    for i in 0..f.columns.len() {
+        // Every type comes after the one it is in, so none can contain itself.
+        for k in f.columns[i].kids { if k <= i || k >= f.columns.len() { fail corrupt("a type's parts") } }
+    }
+    let path: Vec<u64> = []
+    f.add_column(0, "root", .Required, mut path)?
+}
+
+pub fn File.add_column(mut f: File, i: u64, name: str, how: parquet.RepetitionType, mut path: Vec<u64>) fails { Error } {
+    let c: Column = f.columns[i].clone()
+    if f.schema.len() > 100_000 || path.len() > 64 { fail .Unsupported { what: "a schema this large" } }
+    if i > 0 { path.push(i) }
+    match c.kind {
+        .Struct if c.kids.len() > 0 => {
+            f.schema.push(parquet.schema_group(name, how, c.kids.len(), c.id))
+            for k in 0..c.kids.len() { f.add_column(c.kids[k], if k < c.names.len() { c.names[k].clone() } else { "_col$k" }, .Optional, mut path)? }
+        }
+        .List if c.kids.len() == 1 => {
+            f.schema.push(parquet.schema_group(name, how, 1, c.id))
+            f.schema.push(parquet.schema_group("list", .Repeated, 1, .None))
+            f.add_column(c.kids[0], "element", .Optional, mut path)?
+        }
+        .Map if c.kids.len() == 2 => {
+            f.schema.push(parquet.schema_group(name, how, 1, c.id))
+            f.schema.push(parquet.schema_group("key_value", .Repeated, 2, .None))
+            f.add_column(c.kids[0], "key", .Optional, mut path)?
+            f.add_column(c.kids[1], "value", .Optional, mut path)?
+        }
+        _ => {
+            let (pt, unit): (parquet.PhysicalType, parquet.TimeUnit) = match c.kind {
+                .Bool | .Byte => (.Int64, .None),
+                .Int => (.Int64, if c.clock { .Micros } else { .None }),
+                .Float => (.Float, .None),
+                .Double => (.Double, .None),
+                .Date => (.Int64, .Days),
+                .Time { .. } => (.Int64, .Micros),
+                .Decimal { wide, .. } => (if wide { .FixedLenByteArray } else { .Int64 }, .None),
+                .Text | .Binary | .List | .Map | .Struct | .Other(_) => (.ByteArray, .None),
+            }
+            f.schema.push(parquet.schema_leaf(name, how, pt, unit, c.id))
+            f.paths.push(path.clone())
+        }
+    }
+    if i > 0 { let _ = path.try_pop() }
+}
+
+/// The file's footer as Parquet would have it: a row group for each stripe, with its statistics. The
+/// times of the leaves in `fine` count nanoseconds, others microseconds.
+pub fn File.footer(f: File, fine: Vec<u64>) -> parquet.FileMetaData fails { Error } {
+    let m: parquet.FileMetaData = parquet.make_metadata(f.schema) catch { e => fail .Parquet { error: e.clone() } }
+    for k in fine { if m.leaves[k].unit == .Micros { m.leaves[k].unit = .Nanos } }
+    for g in 0..f.stripes.len() {
+        let rows: u64 = f.stripes[g].rows
+        let rg: parquet.RowGroup = parquet.make_group(m, rows)
+        m.num_rows += rows.to_i64()
+        if g < f.stats.len() {
+            for k in 0..f.paths.len() {
+                let col: u64 = f.paths[k][f.paths[k].len() - 1]
+                if col >= f.stats[g].len() { continue }
+                let s: Known = f.known(f.stats[g][col], k, m.leaves[k], rows)?
+                if rg.columns[k].meta_data is .Some(cm) {
+                    let c: parquet.ColumnMetaData = cm.clone()
+                    c.statistics = .Some(s.as_statistics())
+                    rg.columns[k].meta_data = .Some(move c)
+                }
+            }
+        }
+        m.row_groups.push(move rg)
+    }
+    m
+}
