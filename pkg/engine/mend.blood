@@ -1,0 +1,251 @@
+/// Delete files written again: many small ones become one for each data file, or its deletion vector in version 3
+/// of the format, and deletes by equality become deletes by position. Rows and data files stay as they are, save
+/// for data files without any rows left, which go.
+///
+/// After Iceberg's `RewritePositionDeleteFilesSparkAction` and its `ConvertEqualityDeleteFiles`. Unlike there, a
+/// partition's deletes by position are all merged once some are to be, so that no data file is left with several.
+namespace engine
+
+/// What to do with a table's deletes.
+priv struct Mending {
+    /// Whether deletes by equality are turned into others, rather than deletes by position merged.
+    priv equality: bool = false,
+    /// Sizes and counts as for data files.
+    priv by: ledger.Choice,
+    priv commits: u64 = 0,
+}
+
+/// What came of it. Bytes of a deletion vector are its own, not its file's.
+priv struct Mended {
+    priv files: i64 = 0,
+    priv made: i64 = 0,
+    priv bytes: i64 = 0,
+    priv new_bytes: i64 = 0,
+}
+
+/// Delete files to replace together, and the data files that they are about.
+priv struct Mend {
+    priv old: Vec<ledger.Held>,
+    priv data: Vec<ledger.Held>,
+}
+
+/// Iceberg's default for `write.delete.target-file-size-bytes`.
+priv const DELETE_BYTES: i64 = 67_108_864
+
+priv const MEND_OPTIONS: [str; 10] = [
+    "target-file-size-bytes", "min-file-size-bytes", "max-file-size-bytes", "min-input-files", "max-file-group-size-bytes", "rewrite-all",
+    "partial-progress.enabled", "partial-progress.max-commits", "max-concurrent-file-group-rewrites", "rewrite-job-order",
+]
+
+priv fn mending(g: CallArgs, o: ledger.Open, equality: bool) -> Mending fails { Error } {
+    let ps: Vec<(str, str)> = g.pairs("options")?
+    for (k, _) in ps { if !MEND_OPTIONS.to_vec().contains(k) { fail said("${g.call} has no option $k, only ${std.text.join(MEND_OPTIONS.to_vec(), ", ")}") } }
+    let target: i64 = std.text.parse_i64(o.prop("write.delete.target-file-size-bytes", "$DELETE_BYTES")) catch { _ => DELETE_BYTES }
+    let c = ledger.Choice { target: number_in(ps, "target-file-size-bytes", target)? }
+    c.least = number_in(ps, "min-file-size-bytes", c.target / 4 * 3)?
+    c.most = number_in(ps, "max-file-size-bytes", c.target / 5 * 9)?
+    c.min_files = number_in(ps, "min-input-files", c.min_files)?
+    c.all = on_in(ps, "rewrite-all", false)?
+    let commits: i64 = if on_in(ps, "partial-progress.enabled", false)? { number_in(ps, "partial-progress.max-commits", 10)? } else { 0 }
+    Mending { equality: equality, by: c, commits: std.num.max(commits, 0).to_u64() }
+}
+
+/// What there is to do, a partition at a time.
+priv fn plan_mending(o: ledger.Open, c: ledger.Contents, among: Option<Vec<str>>, m: Mending) -> Vec<Mend> {
+    let wide: Vec<i32> = o.wide_specs()
+    let some: Map<str, bool> = Map.new()
+    if among is .Some(us) { for u in us { some.insert(u.clone(), true) } }
+    let data: Map<str, Vec<ledger.Held>> = Map.new()
+    for f in c.data { ledger.put_under(mut data, ledger.partition_key(f), f) }
+    let out: Vec<Mend> = []
+    let groups: Map<str, Vec<ledger.Held>> = Map.new()
+    let names: Vec<str> = []
+    for d in c.deletes {
+        let mine: bool = d.file.content == (if m.equality { .EqualityDeletes } else { .PositionDeletes })
+        if !mine { continue }
+        // Deletes by equality with a spec without fields are about every partition.
+        let key: str = if m.equality && wide.contains(d.spec) { "" } else { ledger.partition_key(d) }
+        if !groups.contains(key) { names.push(key.clone()) }
+        ledger.put_under(mut groups, key, d)
+    }
+    for k in names {
+        let ds: Vec<ledger.Held> = groups.lookup(k) ?? []
+        if !m.equality && !m.by.all && !worth_merging(o, ds, m.by) { continue }
+        let near: Vec<ledger.Held> = if k == "" { c.data.clone() } else { data.lookup(k) ?? [] }
+        let about: Vec<ledger.Held> = []
+        for f in near {
+            if among is .Some(_) && !some.contains(f.file.url) { continue }
+            if ds.any(|d: ledger.Held| -> bool { ledger.may_apply(d, f, wide.contains(d.spec)) }) { about.push(f.clone()) }
+        }
+        out.push(Mend { old: ds, data: move about })
+    }
+    out
+}
+
+/// Whether merging the deletes by position `ds` of a partition makes reading it faster.
+priv fn worth_merging(o: ledger.Open, ds: Vec<ledger.Held>, by: ledger.Choice) -> bool {
+    let old: Vec<ledger.Held> = [d.clone() for d in ds if d.file.blob_at is .None]
+    // Version 3 wants vectors, and nothing new may be added to the files of version 2.
+    if o.table.version >= 3 { return old.len() > 0 }
+    let odd: Vec<ledger.Held> = [d.clone() for d in old if d.file.size < by.least || d.file.size > by.most]
+    // A data file reads all deletes of its partition, but of those about one file only its own.
+    let about: Map<str, i64> = Map.new()
+    let (shared, most): (i64, i64) = (0, 0)
+    for d in odd {
+        let .Some(u) = d.file.referenced else { shared += 1; continue }
+        let n: i64 = (about.lookup(u) ?? 0) + 1
+        about.insert(u.clone(), n)
+        most = std.num.max(most, n)
+    }
+    shared + most >= std.num.max(by.min_files, 2)
+}
+
+/// Carries out `rewrite_position_delete_files`, or with `equality` `convert_equality_deletes`.
+priv fn mend_table(j: Job, g: CallArgs, equality: bool, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Mended needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let m: Mending = mending(g, o, equality)?
+    let out = Mended {}
+    if ledger.snapshot_id(o) is .None { return out }
+    let where: Option<str> = g.text("where")?
+    for turn in 0..std.num.max(m.commits, 1) {
+        for n in 0..AMEND_TRIES {
+            let c: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+            let among: Option<Vec<str>> = if where is .Some(w) { .Some(files_matching(j, w, o, pool)?) } else { .None }
+            let all: Vec<Mend> = plan_mending(o, c, among, m)
+            if all.len() == 0 { return out }
+            // What is left, shared among the commits that are left.
+            let some: u64 = if m.commits == 0 { all.len() } else { (all.len() + m.commits - turn - 1) / (m.commits - turn) }
+            let went: Result<Mended, Error> = try mend_some(j, m, o, c, all[0..some].to_vec(), mut lake, pool)
+            match went {
+                .Ok(x) => {
+                    out = Mended { files: out.files + x.files, made: out.made + x.made, bytes: out.bytes + x.bytes, new_bytes: out.new_bytes + x.new_bytes }
+                    o = o.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+                    // With `where`, or for deletes that stay, asking again would find the same.
+                    if x.files == 0 { return out }
+                    break
+                }
+                .Err(.Ledger { error: .Conflict { .. } }) if n + 1 < AMEND_TRIES => {
+                    ledger.wait_turn(n) catch { e => fail ledger_error(e) }
+                    o = o.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+                }
+                .Err(e) => fail e.clone(),
+            }
+        }
+        if m.commits == 0 { break }
+    }
+    out
+}
+
+/// Replaces the deletes of `ms` in one commit.
+priv fn mend_some(j: Job, m: Mending, o: ledger.Open, c: ledger.Contents, ms: Vec<Mend>, mut lake: Lake, pool: objstore.Pool) -> Mended needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let wide: Vec<i32> = o.wide_specs()
+    let covered: Map<str, bool> = Map.new()
+    let files: Vec<(i32, iceberg.FileRecord)> = []
+    for x in ms { for f in x.data { if !covered.contains(f.file.url) { covered.insert(f.file.url.clone(), true); files.push((f.spec, f.file.clone())) } } }
+    let lost: Vec<Vec<u64>> = if m.equality { lost_rows(j, o, files, pool)? } else { erased_before(o, files, pool, j.limits)? }
+    let (some, gone): (Vec<(i32, iceberg.FileRecord)>, Vec<Gone>) = ([], [])
+    for i in 0..files.len() { if lost[i].len() > 0 { some.push(files[i].clone()); gone.push(Gone { url: files[i].1.url.clone(), rows: lost[i].clone() }) } }
+    // Deletes that nothing needs any more: those merged here, and what they were merged with.
+    let old: Vec<ledger.Held> = []
+    let seen: Map<str, bool> = Map.new()
+    for x in ms { for d in x.old { if stands_in(d, c, covered, wide) { old.push(d.clone()); seen.insert(ledger.removal_name(d.file), true) } } }
+    for d in c.deletes {
+        let about: bool = d.file.content == .PositionDeletes && d.file.referenced is .Some(u) && covered.contains(u)
+        if about && !seen.contains(ledger.removal_name(d.file)) { old.push(d.clone()) }
+    }
+    if old.len() == 0 { return Mended {} }
+    let made: Erased = write_deletes(o, some, [[] for _ in some], gone, [], pool)?
+    let sent: Vec<str> = [f.url.clone() for (_, f) in made.deletes]
+    let w = ledger.Work { operation: "replace", spec_id: o.spec_id(), deletes: made.deletes.clone(), removed: [ledger.removal_name(d.file) for d in old], pinned: true }
+    w.removed.append_cloned(made.removed)
+    let now: ledger.Open = o.clone()
+    for n in 0..AMEND_TRIES {
+        let went: Result<(), Error> = try { ledger.commit_work(mut now, w, mut lake.rest, pool) catch { e => fail ledger_error(e) } }
+        let .Err(e) = went else {
+            let out = Mended { files: old.len().to_i64(), made: made.deletes.len().to_i64() }
+            for d in old { out.bytes += own_bytes(d.file) }
+            for (_, f) in made.deletes { out.new_bytes += own_bytes(f) }
+            return out
+        }
+        if e is .Ledger { error: .Unsure { .. } } { fail e.clone() }
+        // Another writer came first. That is fine as long as it left these files alone.
+        let again: bool = e is .Ledger { error: .Conflict { .. } } && n + 1 < AMEND_TRIES && try_again(mut now, c, old, covered, wide, mut lake, pool)
+        if !again { pool.remove_all(sent) ?? (); fail e.clone() }
+        ledger.wait_turn(n) catch { e => { pool.remove_all(sent) ?? (); fail ledger_error(e) } }
+    }
+    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}
+
+priv fn own_bytes(f: iceberg.FileRecord) -> i64 { f.blob_len ?? f.size }
+
+/// Whether every data file of `c` that `d` may apply to is among `covered`.
+priv fn stands_in(d: ledger.Held, c: ledger.Contents, covered: Map<str, bool>, wide: Vec<i32>) -> bool {
+    if d.file.referenced is .Some(u) && covered.contains(u) { return true }
+    c.data.all(|f: ledger.Held| -> bool { covered.contains(f.file.url) || !ledger.may_apply(d, f, wide.contains(d.spec)) })
+}
+
+/// Opens the table's newest version as `now`, and tells whether what was worked out from `was` still holds there:
+/// the files are all there, no others need the deletes `old`, and none of the files got new vectors.
+priv fn try_again(mut now: ledger.Open, was: ledger.Contents, old: Vec<ledger.Held>, covered: Map<str, bool>, wide: Vec<i32>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } {
+    now = now.again(mut lake.rest, pool) catch { _ => return false }
+    let c: ledger.Contents = ledger.contents(now, pool) catch { _ => return false }
+    let there: Map<str, bool> = Map.new()
+    for f in c.data { there.insert(f.file.url.clone(), true) }
+    for (u, _) in covered.entries() { if !there.contains(u) { return false } }
+    let known: Map<str, bool> = Map.new()
+    for d in was.deletes { known.insert(ledger.removal_name(d.file), true) }
+    let left: Map<str, bool> = Map.new()
+    for d in c.deletes {
+        let name: str = ledger.removal_name(d.file)
+        left.insert(name.clone(), true)
+        if now.table.version >= 3 && !known.contains(name) && d.file.referenced is .Some(u) && covered.contains(u) { return false }
+    }
+    old.all(|d: ledger.Held| -> bool { left.contains(ledger.removal_name(d.file)) && stands_in(d, c, covered, wide) })
+}
+
+/// The rows of each of `files` that any delete takes out, ascending.
+priv fn lost_rows(j: Job, o: ledger.Open, files: Vec<(i32, iceberg.FileRecord)>, pool: objstore.Pool) -> Vec<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<Vec<u64>> = []
+    if files.len() == 0 { return out }
+    let q: sql.Query = sql.select_from([named_item(column_at(["t", PLACE_NAME]), "")], [target_ref("t")], [])
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: o.table.clone(), placed: true, only: .Some([entry_of(ledger.Held { spec: s, file: f.clone() }) for (s, f) in files]) }]
+    let s: Statement = optimize(bind(q, tables, []) catch { e => fail located("", e) })
+    let made: Option<u64> = place_id(s.plan)
+    // One bit for each row that is still there.
+    let at: Map<str, u64> = Map.new()
+    let there: Vec<Vec<u64>> = []
+    for (_, f) in files { at.insert(f.url.clone(), there.len()); there.push(Vec.filled<u64>(f.rows.to_u64() / 64 + 1, 0)) }
+    let a: Answer = Prepared { statement: move s, tables: move tables }.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+    let done: Result<(), Error> = try {
+        let known: Vec<u64> = [at.lookup(u) ?? 0 for u in if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }]
+        let here = Piece {}
+        while a.open_piece(mut here)? {
+            let c: view exec.Col = a.column(0)
+            for i in 0..a.rows() {
+                let (file, row) = scan.split_place(c.vals[i])
+                let k: u64 = known[file]
+                there[k][row >> 6] = there[k][row >> 6] | 1u64 << (row & 63)
+            }
+        }
+    }
+    a.close()
+    done?
+    for i in 0..files.len() { out.push([r for r in 0..files[i].1.rows.to_u64() if there[i][r >> 6] >> (r & 63) & 1 == 0]) }
+    out
+}
+
+/// Takes delete files out that no data file needs any more, and returns how many.
+priv fn drop_dangling(mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> i64 needs { std.sys.Fs, objstore.Host } fails { Error } {
+    for n in 0..AMEND_TRIES {
+        o = o.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+        let idle: Vec<str> = [ledger.removal_name(d.file) for d in ledger.dangling(o, ledger.contents(o, pool) catch { e => fail ledger_error(e) })]
+        if idle.len() == 0 { return 0 }
+        let w = ledger.Work { operation: "replace", spec_id: o.spec_id(), removed: idle.clone(), pinned: true }
+        let went: Result<(), Error> = try { ledger.commit_work(mut o, w, mut lake.rest, pool) catch { e => fail ledger_error(e) } }
+        match went {
+            .Ok(_) => return idle.len().to_i64(),
+            .Err(.Ledger { error: .Conflict { .. } }) => ledger.wait_turn(n) catch { e => fail ledger_error(e) },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}

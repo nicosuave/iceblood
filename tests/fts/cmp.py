@@ -1,16 +1,12 @@
 # cmp.py BIN SEED N [scan|index|words]: random word and phrase filters over the table of mk.py, against ref.py.
 # `index` makes an index with BIN first, `words` one without positions. The last line tells how many queries
 # it served: with an index, a run where that is none checks nothing, and fails.
-import sys,json,os,random,re,shutil,subprocess,tempfile,pyarrow.parquet as pq,bisect,itertools
-sys.path.insert(0,__file__.rsplit('/',1)[0]); import ref
+import sys,json,os,random,re,subprocess,tempfile,pyarrow.parquet as pq,bisect,itertools
+sys.path.insert(0,__file__.rsplit('/',1)[0]); import ref,index
 B,seed,n=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); how=sys.argv[4] if len(sys.argv)>4 else 'scan'
 D=os.path.join(tempfile.gettempdir(),'fts'); lake=D+'/lake'
 def stats(x): return [int(k) for k in re.findall(r'searched: (\d+)',x)]
-if how!='scan':
-    # A copy of the metadata gets the index, so that the table itself stays as it is.
-    lake=tempfile.mkdtemp(prefix='fts-'); shutil.copytree(D+'/lake/docs/metadata',lake+'/docs/metadata')
-    r=subprocess.run([B,'--warehouse',lake,'create index on docs using text (s)'+(' with (positions = false)' if how=='words' else '')],capture_output=True,text=True)
-    if r.returncode: sys.exit('no index: '+r.stderr)
+if how!='scan': lake,drop=index.over(B,D,how)
 R=random.Random(seed); rows=pq.read_table(D+'/docs.parquet').to_pylist(); V=json.load(open(D+'/vocab.json'))
 W={r['id']:(None if r['s'] is None else ref.words(r['s'])) for r in rows}
 S={r['id']:r['s'] or '' for r in rows}
@@ -59,9 +55,6 @@ for i in range(n):
     exp=[str(len(want))] if cols=='count' else [str(x) for x in sorted(want)]
     hits+=len(want); served+=sum(stats(r.stdout+r.stderr))>0
     if got!=exp: bad+=1; print('BAD',sql,'got',len(got),'want',len(exp),r.stderr[:300])
-if how!='scan':
-    v=open(lake+'/docs/metadata/v2.metadata.json').read()
-    for f in set(re.findall(r'"statistics-path":"file://([^"]+)"',v)): os.remove(f)
-    shutil.rmtree(lake)
+if how!='scan': drop()
 print(n,'queries',bad,'bad',hits,'rows matched',served,'served by the index')
 sys.exit(bad>0 or (how!='scan' and served==0))

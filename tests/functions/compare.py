@@ -90,15 +90,36 @@ def gflags(): return q(R.choice(['g','g','gi','gs','gl','i','g m']))
 def subject(d=1): return R.choice(['s','s','l','l','t','u',"s||','||t","s||chr(10)||l",text()])
 REGEX={
  'o':['{S} ~ {X}','{S} !~ {X}','{S} ~* {X}','{S} !~* {X}','{S} similar to {X}','{S} not similar to {X}','regexp_matches({S},{X})','regexp_matches({S},{X},{O})','regexp_full_match({S},{X})','regexp_full_match({S},{X},{O})','{S} ~~ \'%a%\''],
- 't':['regexp_replace({S},{X},{W})','regexp_replace({S},{X},{W},{G})','regexp_replace({S},{X},{W},{G})','regexp_replace({S},{X},{W},{O})','regexp_extract({S},{X})','regexp_extract({S},{X},{k})','regexp_extract({S},{X},{N})','regexp_extract({S},{X},{N},{O})','regexp_extract({S},{X},{O})'],
+ 't':['regexp_replace({S},{X},{Z})','regexp_replace({S},{X},{Z},{G})','regexp_replace({S},{X},{Z},{G})','regexp_replace({S},{X},{Z},{O})','regexp_extract({S},{X})','regexp_extract({S},{X},{k})','regexp_extract({S},{X},{N})','regexp_extract({S},{X},{N},{O})','regexp_extract({S},{X},{O})'],
  'l':['regexp_extract_all({S},{X})','regexp_extract_all({S},{X},{N})','regexp_extract_all({S},{X},{N},{O})','regexp_extract_all({S},{X},{k})','string_split_regex({S},{X})','regexp_split_to_array({S},{X})','string_split_regex({S},{X},{O})',"regexp_extract({S},{X},['a','B'])","regexp_extract({S},{X},['a'],{O})","regexp_extract_all({S},{X},['a'])","regexp_extract_all({S},{X},['a','b'],{O})"],
 }
-KINDS={'text':TEXT,'dates':DATES,'regex':REGEX}
+def deci(d=1): return R.choice(['d::decimal(9,3)','e::decimal(6,5)','d::decimal(12,1)','(w%1000000)::decimal(20,0)','2.5','-7.25','123.456','null::decimal(5,2)','-0.5','d::decimal(30,10)'])
+def big(d=1): return R.choice(['n::bigint','m::bigint','w','(w>>30)','n::bigint*1000','12::bigint','w%100','0::bigint','7::bigint'])
+def wild(d=1): return R.choice(['d','d','e','d/1000','d*1e10','1/nullif(d,0)','exp(d)','e*20','-e','n','w','2.5',"'0.25'",'1e300','-1e-300',"'inf'::double","'nan'::double",'0','1','-1','null'])
+# 'x' is a double of which the last digits may differ, as DuckDB's come from the system's C library.
+REALS='sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh ln log log2 log10 exp cbrt gamma lgamma sqrt degrees radians'.split()
+NUMBERS={
+ 'x':[f+'({W})' for f in REALS]+['atan2({W},{W})','atan2(d,e)','log({W},{W})','log(m,d)','pow({W},{W})','d**m','{W}^({W})','(1+e)**n','-d**2','2**-m','sin({W})*cos({W})+tan(d)','exp(ln(e))'],
+ 'd':['even({W})','even(d)','nextafter({W},{W})','nextafter(d,e)','fmod({W},{W})','fmod(d,m)','fdiv(d,{i})','fdiv(n,m)','trunc({W})','trunc(d,{i})','trunc({W},{i})','round_even(d,{i})','round_even({W},{k})','roundbankers(n/2,0)','roundbankers(d,1)','round_even(n*0.25::double,1)','@ {W}','pi()','pi()*d','add(d,{W})','subtract({W})','subtract(d,e)','multiply(d,{W})','@ d-5','round_even(m*10+n/4,m-1)'],
+ 'i':['sign({W})','sign({B})','sign({C})','factorial({k})','factorial(n+20)','factorial(m*8)','m!','(m*8)!','(m+4)!','binom({k},{k})','binom(n*n,m)','binom(m*20+9,abs(n)+m*8)','binom(m*20,m*5)','gcd({B},{B})','gcd({k},{k})','greatest_common_divisor(w,m)','lcm({B}%1000,{k})','lcm(n,m)','least_common_multiple(w>>32,m*7)','{B}&{B}','{B}|{B}','xor({B},{B})','~{B}','~n+1','~(~n)','{k}<<{k}','abs(w>>40)<<m','abs(n::bigint)<<{k}','{B}>>{k}','w>>{i}','{B}>>(m*20)','bit_count({B})',
+  'n::bigint&w|m','1|2&n','n+1&m*3','n&m+1','-n&3','w>>1+m','@ n','@ n-7','@ w','trunc({B})','trunc({B},{i})','trunc(w,-m*4)','round_even({B},{i})','round_even(w,-m-1)','round_even(n*5,-1)','roundbankers(w%1000,-2)','add({k},{k})','subtract(n,m)','subtract(n)','multiply(n,m)','add(n)','divide(n,{k})','divide({B},{i})','mod(n,m+1)','n%(m+1)','n%({k})','-n%3','n//(m+1)','n&null','2+3*n**0::int'],
+ 'c':['trunc({C})','trunc({C},1)','trunc({C},0)','trunc({C},-1)','trunc({C},-3)','trunc({C},2)','trunc({C},9)','round_even({C},1)','round_even({C},0)','round_even({C},-1)','round_even({C},-2)','round_even({C},2)','roundbankers((n*5)::decimal(9,0),-1)','roundbankers((n*0.25)::decimal(9,2),1)','@ {C}','add({C},{C})','subtract({C},1)','multiply(2.5,{C})','typeof(trunc(12.345::decimal(5,3),1))','typeof(round_even(125::decimal(5,0),-1))'],
+ 'o':['signbit({W})','signbit(d)'],
+}
+KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS}
+def near(a,b):
+    # As good as equal: the last digits of a double, and zeros of either sign.
+    a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
+    if a==b: return True
+    try: x,y=float(a),float(b)
+    except ValueError: return False
+    return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
+def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
 def fill(tpl):
     out='';i=0
     while i<len(tpl):
         if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'R':reading,'S':subject,'X':reg,'W':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
+            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
         else: out+=tpl[i]; i+=1
     return out
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
@@ -121,14 +142,14 @@ with ThreadPoolExecutor(3) as ex:
                 # A bug of DuckDB's, after which it takes no more queries.
                 broken.append((x[2],d)); con=connect(); continue
         if isinstance(o,str) and isinstance(d,str): errs[x[1]]+=1; continue
-        # DuckDB refuses these lengths and offsets, and some calls it can't choose a type for. We take them.
-        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d): continue
-        if o==d: ok[x[1]]+=1; continue
+        # DuckDB refuses these lengths and offsets, some calls it can't choose a type for, and whole numbers that leave their 64 bits. We take them.
+        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or 'numbers' in SETS and ('Overflow' in d or 'No function matches' in d)): continue
+        if same(x[0],o,d): ok[x[1]]+=1; continue
         bad+=1; seen[x[1]]+=1
         if seen[x[1]]==1 and len(seen)<25:
             if isinstance(o,str) or isinstance(d,str): print('BAD',x[2],'| ours',o if isinstance(o,str) else 'ok','| duck',d if isinstance(d,str) else 'ok')
             else:
-                i=next(i for i in range(len(d)) if i>=len(o) or o[i]!=d[i]); print('BAD',x[2],'| row',con.execute(f'select s,t,u,n,m,d,b from f where id={i}').fetchall()[0],'| ours',o[i] if i<len(o) else None,'| duck',d[i])
+                i=next(i for i in range(len(d)) if i>=len(o) or not same(x[0],[o[i]],[d[i]])); print('BAD',x[2],'| row',con.execute(f'select s,t,u,n,m,d,b from f where id={i}').fetchall()[0],'| ours',o[i] if i<len(o) else None,'| duck',d[i])
 if broken: print('DuckDB broke on',len(broken),'such as',broken[0])
 never=[t for k,t in ALL if errs[t] and not ok[t] and not seen[t]]
 print('calls',N,'bad',bad,'both fail',sum(errs.values()),'only ever failed:',never)

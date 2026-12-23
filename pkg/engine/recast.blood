@@ -1,0 +1,519 @@
+/// Compaction: data files written again, fewer, sorted, and without the rows that deletes took out. After
+/// Iceberg's `RewriteDataFilesSparkAction`.
+///
+/// New files count as old as the snapshot that was read, so equality deletes that arrive meanwhile still
+/// apply to them. Deletes by position that arrive meanwhile are carried over: every new row's old place is
+/// kept until the commit.
+namespace engine
+
+/// How to go about it, besides [[ledger.Choice]].
+priv struct Recasting {
+    priv by: ledger.Choice,
+    /// Commits to make, each of some of the batches. 0 for one of all.
+    priv commits: u64 = 0,
+    /// Whether delete files that nothing needs afterwards go too.
+    priv tidy: bool = false,
+    priv layout: Option<sql.Layout> = .None,
+    /// The table's sort order that the layout is, or 0.
+    priv order: i64 = 0,
+}
+
+/// What came of it.
+priv struct Recast {
+    priv files: i64 = 0,
+    priv made: i64 = 0,
+    priv bytes: i64 = 0,
+    priv failed: i64 = 0,
+    priv deletes: i64 = 0,
+}
+
+/// New files that take the place of a batch's.
+priv struct Rewrite {
+    priv old: Vec<ledger.Held>,
+    priv added: Vec<iceberg.FileRecord>,
+    priv places: Places,
+}
+
+/// Where rows were, in the order in which they are now: numbers of [[scan.place_of]] over files `urls`.
+///
+/// Past [[PLACES_HELD]] they go to files under `dir`, each with that many.
+priv struct Places {
+    priv urls: Vec<str>,
+    priv held: Vec<i64> = [],
+    priv dir: str = "",
+    priv files: Vec<str> = [],
+}
+
+/// 64 MiB of them.
+priv const PLACES_HELD: u64 = 8_388_608
+
+priv fn Places.add(mut p: Places, v: i64) needs { std.sys.Fs } fails { Error } {
+    p.held.push(v)
+    if p.held.len() < PLACES_HELD || p.dir.len() == 0 { return }
+    let (pid, nonce) = std.sys.Fs.temp_seed(p.dir)
+    let path: str = "${p.dir}/iceblood-$pid-$nonce-${p.files.len()}.places"
+    let b: Vec<u8> = Vec.with_capacity<u8>(p.held.len() * 8)
+    for x in p.held { b.append_copy(low_bytes(x.to_u64(), 8)) }
+    p.files.push(path.clone())
+    std.sys.Fs.write(path, b) catch { e => fail .Disk { what: "$e" } }
+    p.held.clear()
+}
+
+/// Part `k` of them.
+priv fn Places.part(p: Places, k: u64) -> Vec<i64> needs { std.sys.Fs } fails { Error } {
+    if k >= p.files.len() { return p.held.clone() }
+    let b: Vec<u8> = std.sys.Fs.read(p.files[k]) catch { e => fail .Disk { what: "$e" } }
+    [std.bytes.load_u64_le(b, i * 8).to_i64() for i in 0..b.len() / 8]
+}
+
+priv fn Places.drop(mut p: Places) needs { std.sys.Fs } {
+    for f in p.files { std.sys.Fs.remove(f) catch { _ => {} } }
+    p.files = []
+}
+
+/// Names for the columns that only version 3 has.
+priv const SEQ_NAME: str = " changed"
+/// Bytes in memory that a batch is read in, unless the query's limit is lower.
+priv const WINDOW_BYTES: u64 = 2_147_483_648
+
+priv const REWRITE_OPTIONS: [str; 14] = [
+    "target-file-size-bytes", "min-file-size-bytes", "max-file-size-bytes", "min-input-files", "max-file-group-size-bytes", "delete-file-threshold", "delete-ratio-threshold", "rewrite-all",
+    "partial-progress.enabled", "partial-progress.max-commits", "use-starting-sequence-number", "max-concurrent-file-group-rewrites", "rewrite-job-order", "remove-dangling-deletes",
+]
+
+/// Reads the options of `rewrite_data_files`.
+priv fn recasting(g: CallArgs, o: ledger.Open) -> Recasting fails { Error } {
+    let ps: Vec<(str, str)> = g.pairs("options")?
+    for (k, _) in ps { if !REWRITE_OPTIONS.to_vec().contains(k) { fail said("${g.call} has no option $k, only ${std.text.join(REWRITE_OPTIONS.to_vec(), ", ")}") } }
+    if on_in(ps, "use-starting-sequence-number", true)? == false { fail .Unsupported { what: "use-starting-sequence-number = false, with which deletes of other writers could get lost" } }
+    let c = ledger.Choice { target: number_in(ps, "target-file-size-bytes", target_bytes(o).to_i64())? }
+    c.least = number_in(ps, "min-file-size-bytes", c.target / 4 * 3)?
+    c.most = number_in(ps, "max-file-size-bytes", c.target / 5 * 9)?
+    c.min_files = number_in(ps, "min-input-files", c.min_files)?
+    c.group_bytes = number_in(ps, "max-file-group-size-bytes", c.group_bytes)?
+    c.delete_files = number_in(ps, "delete-file-threshold", c.delete_files)?
+    for (k, v) in ps { if k == "delete-ratio-threshold" { c.delete_ratio = std.num.parse_f64(v) catch { _ => fail said("$k should be a number, not $v") } } }
+    c.all = on_in(ps, "rewrite-all", false)?
+    if c.target < 1 || c.min_files < 1 || c.group_bytes < 1 { fail said("sizes and counts have to be above zero") }
+    if c.least < 0 || c.least > c.target || c.most < c.target { fail said("min-file-size-bytes, target-file-size-bytes and max-file-size-bytes have to go up in this order") }
+    let commits: i64 = if on_in(ps, "partial-progress.enabled", false)? { number_in(ps, "partial-progress.max-commits", 10)? } else { 0 }
+    Recasting { by: c, commits: std.num.max(commits, 0).to_u64(), tidy: on_in(ps, "remove-dangling-deletes", false)? }
+}
+
+priv fn number_in(ps: Vec<(str, str)>, key: str, other: i64) -> i64 fails { Error } {
+    for (k, v) in ps { if k == key { return std.text.parse_i64(v) catch { _ => fail said("$k should be a whole number, not $v") } } }
+    other
+}
+
+priv fn on_in(ps: Vec<(str, str)>, key: str, other: bool) -> bool fails { Error } {
+    for (k, v) in ps { if k == key { return match std.text.lower(v) { "true" => true, "false" => false, _ => fail said("$k should be true or false, not $v") } } }
+    other
+}
+
+/// Carries out `rewrite_data_files`.
+priv fn recast_table(j: Job, g: CallArgs, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Recast needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let r: Recasting = recasting(g, o)?
+    choose_layout(mut r, j, g, o)?
+    if r.layout is .Some(l) { let _ = layout_keys(j, o, l)? }
+    let out = Recast {}
+    if ledger.snapshot_id(o) is .None { return out }
+    for f in o.table.fields { if f.typ == .Unknown && !f.inside { fail .Unsupported { what: "rewriting files with ${f.name}, a column of type ${f.label}" } } }
+    let c: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+    let among: Option<Vec<str>> = if g.text("where")? is .Some(w) { .Some(files_matching(j, w, o, pool)?) } else { .None }
+    let all: Vec<ledger.Batch> = ledger.choose(o, c, among, r.by)
+    // How many batches go into a commit.
+    let each: u64 = if r.commits == 0 { std.num.max(all.len(), 1) } else { (all.len() + r.commits - 1) / r.commits }
+    let done: Vec<Rewrite> = []
+    for i in 0..all.len() {
+        let made: Result<Rewrite, Error> = try recast_batch(j, r, o, all[i], pool)
+        match move made {
+            .Ok(x) => done.push(move x),
+            .Err(e) => {
+                forget_files(done, pool)
+                for i in 0..done.len() { done[i].places.drop() }
+                fail e
+            }
+        }
+        if done.len() < each && i + 1 < all.len() { continue }
+        let some: Vec<Rewrite> = std.mem.take(mut done)
+        let went: Result<i64, Error> = try commit_recast(j, o, some, mut lake, pool)
+        for i in 0..some.len() { some[i].places.drop() }
+        match went {
+            .Ok(n) => {
+                out.deletes += n
+                for x in some {
+                    out.files += x.old.len().to_i64()
+                    out.made += x.added.len().to_i64()
+                    for f in x.old { out.bytes += f.file.size }
+                }
+            }
+            // Others changed the same files. What was committed before stays, and a later call does the rest.
+            .Err(.Ledger { error: .Conflict { .. } }) if r.commits > 0 => { for x in some { out.failed += x.old.len().to_i64() } }
+            .Err(e) => fail e.clone(),
+        }
+    }
+    if r.tidy { out.deletes += drop_dangling(mut o, mut lake, pool)? }
+    out
+}
+
+priv fn forget_files(xs: Vec<Rewrite>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let urls: Vec<str> = []
+    for x in xs { for f in x.added { urls.push(f.url.clone()) } }
+    pool.remove_all(urls) ?? ()
+}
+
+/// How the rows are to be ordered, from `strategy` and `sort_order`.
+priv fn choose_layout(mut r: Recasting, j: Job, g: CallArgs, o: ledger.Open) fails { Error } {
+    let text: Option<str> = g.text("sort_order")?
+    let way: str = std.text.lower(g.text("strategy")? ?? if text is .Some(_) { "sort" } else { "binpack" })
+    if way == "binpack" {
+        if text is .Some(_) { fail said("sort_order needs strategy sort") }
+        return
+    }
+    if way != "sort" { fail said("strategy should be binpack or sort, not $way") }
+    let (own, fields): (i64, Vec<ledger.SortField>) = o.sort_order() catch { e => fail ledger_error(e) }
+    if text is .Some(t) {
+        let l: sql.Layout = sql.parse_layout(t) catch { _ => fail said("sort_order can't be read: $t") }
+        if l is .Sorted { keys } { if sort_fields(j, o, keys)? == fields { r.order = own } }
+        r.layout = .Some(move l)
+        return
+    }
+    if fields.len() == 0 { fail said("the table has no sort order, so say one with sort_order, or give it one with ALTER TABLE .. WRITE ORDERED BY") }
+    let keys: Vec<sql.OrderKey> = []
+    for f in fields {
+        let .Some(c) = o.table.field_by_id(f.id) else { fail said("the table's sort order names a column that is gone") }
+        keys.push(sql.OrderKey { part: part_of(c.name, f.transform), descending: f.descending, nulls_first: f.nulls_first })
+    }
+    r.order = own
+    r.layout = .Some(.Sorted { keys: move keys })
+}
+
+/// The data files that may have rows for which `cond` holds.
+priv fn files_matching(j: Job, cond: str, o: ledger.Open, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let e: sql.Expr = sql.parse_condition(cond) catch { _ => fail said("where can't be read: $cond") }
+    let q: sql.Query = sql.select_from([named_item(sql.Expr.Number { text: "1" }, "")], [target_ref("t")], [move e])
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: o.table.clone() }]
+    let s: Statement = optimize(bind(q, tables, j.known) catch { e => fail located("", e) })
+    let st: Vec<TableStats> = read_stats(s, tables, pool) catch { e => fail located("", e) }
+    let ws: Vec<Wants> = [Wants { specs: [], ids: [] }]
+    note_scans(s.plan, tables, s.columns, mut ws)
+    let out: Vec<str> = []
+    for w in ws[0].specs { for f in scan.files_for(o.table, w, st[0].files) { if !out.contains(f.url) { out.push(f.url.clone()) } } }
+    out
+}
+
+/// A file as the scan knows it.
+priv fn entry_of(h: ledger.Held) -> iceberg.Entry {
+    let f: view iceberg.FileRecord = h.file
+    iceberg.Entry {
+        content: .Data, url: f.url.clone(), format: std.text.lower(f.format), spec_id: h.spec, partition: f.partition.clone(), rows: f.rows.to_u64(), size: f.size.to_u64(), seq: f.seq ?? 0,
+        bounds: [], equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0,
+    }
+}
+
+/// Writes the rows of `b` again.
+priv fn recast_batch(j: Job, r: Recasting, o: ledger.Open, b: ledger.Batch, pool: objstore.Pool) -> Rewrite needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let rows: bool = o.table.version >= 3
+    let p = Picked { base: if rows { 3 } else { 1 } }
+    if rows { p.ids = .Some(exec.Col { typ: .Int, vals: [] }); p.seqs = .Some(exec.Col { typ: .Int, vals: [] }) }
+    let fields: Vec<iceberg.Field> = columns_in(o)
+    let each: i64 = (b.rows + b.outputs - 1) / b.outputs
+    let shape = Layout { base: base_name(o)?, opt: options_of(o)?, most_bytes: r.by.most.to_u64(), most_rows: std.num.max(each, 1).to_u64(), order: r.order }
+    let k: FileSink = FileSink.new(shape, fields, p)?
+    let at = Places { urls: [], dir: j.limits.dir.clone() }
+    let done: Result<Vec<iceberg.FileRecord>, Error> = try {
+        // Files of another spec have rows of many partitions.
+        let moved: bool = b.spec != o.spec_id() && !o.wide_specs().contains(o.spec_id())
+        // Sorted rows come from all files at once. Otherwise some files at a time are enough.
+        for w in windows(b.files, fields.len(), j.limits, moved || r.layout is .Some(_)) { recast_window(j, r, o, w, moved, fields, mut k, mut at, pool)? }
+        k.finish(pool)?
+    }
+    match move done {
+        .Ok(fs) => {
+            let made: Vec<iceberg.FileRecord> = move fs
+            let seq: i64 = if o.table.snapshot is .Some(s) { s.seq } else { 0 }
+            for i in 0..made.len() { made[i].seq = .Some(seq) }
+            Rewrite { old: b.files.clone(), added: move made, places: move at }
+        }
+        .Err(e) => {
+            at.drop()
+            pool.remove_all(k.sent) ?? ()
+            fail e
+        }
+    }
+}
+
+/// Cuts files into runs that fit in memory, about.
+priv fn windows(fs: Vec<ledger.Held>, columns: u64, l: Limits, whole: bool) -> Vec<Vec<ledger.Held>> {
+    if whole { return [fs.clone()] }
+    let most: u64 = std.num.min(l.memory / 4, WINDOW_BYTES)
+    let out: Vec<Vec<ledger.Held>> = []
+    let held: u64 = 0
+    for f in fs {
+        let need: u64 = std.num.max(f.file.size.to_u64() * 4, f.file.rows.to_u64() * columns * 8)
+        if out.len() == 0 || held + need > most { out.push([]); held = 0 }
+        held += need
+        out[out.len() - 1].push(f.clone())
+    }
+    out
+}
+
+/// Reads the live rows of `fs`, in order, and hands them on. With `moved` they are sorted by partition first.
+priv fn recast_window(j: Job, r: Recasting, o: ledger.Open, fs: Vec<ledger.Held>, moved: bool, fields: Vec<iceberg.Field>, mut k: FileSink, mut at: Places, pool: objstore.Pool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let rows: bool = o.table.version >= 3
+    let t: iceberg.Table = o.table.clone()
+    if rows {
+        t.fields.push(row_id_field(ROW_NAME))
+        t.fields.push(row_seq_field(SEQ_NAME))
+        for i in t.fields.len() - 2..t.fields.len() { t.fields[i].inside = true }
+    }
+    let place: sql.Expr = column_at(["t", PLACE_NAME])
+    let items: Vec<sql.SelectItem> = [named_item(place, "")]
+    if rows { for n in [ROW_NAME, SEQ_NAME] { items.push(named_item(column_at(["t", n.clone()]), "")) } }
+    for f in fields { items.push(named_item(column_at(["t", f.name.clone()]), f.name)) }
+    let q: sql.Query = sql.select_from(move items, [target_ref("t")], [])
+    if moved { for x in partition_keys(o)? { q.order.push(x.clone()) } }
+    if r.layout is .Some(l) { for x in layout_keys(j, o, l)? { q.order.push(x.clone()) } } else { q.order.push(sql.OrderItem { expr: move place, descending: false, nulls_first: .None }) }
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: move t, placed: true, only: .Some([entry_of(f) for f in fs]) }]
+    let bound: Statement = bind(q, tables, []) catch { e => fail located("", e) }
+    if r.layout is .Some(.ZOrder { columns } | .Hilbert { columns }) && columns.len() > 1 {
+        let rows: i64 = 0
+        for f in fs { rows += f.file.rows }
+        bound.plan = with_cuts(bound.plan, cut_points(j, columns, tables, rows, pool)?, r.layout is .Some(.Hilbert { .. }))
+    }
+    let s: Statement = optimize(bound)
+    let made: Option<u64> = place_id(s.plan)
+    let a: Answer = Prepared { statement: move s, tables: move tables }.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+    let done: Result<(), Error> = try {
+        let urls: Vec<str> = if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
+        let base: u64 = at.urls.len()
+        at.urls.append_cloned(urls)
+        let from: Map<str, (i64, i64)> = Map.new()
+        for f in fs { from.insert(f.file.url.clone(), (f.file.first_row ?? -1, f.file.seq ?? 0)) }
+        let known: Vec<(i64, i64)> = [from.lookup(u) ?? (-1, 0) for u in urls]
+        let here = Piece {}
+        while a.open_piece(mut here)? {
+            if a.rows() == 0 { continue }
+            let p = Picked { base: if rows { 3 } else { 1 } }
+            if rows {
+                p.ids = .Some(kept_ids(a, known))
+                p.seqs = .Some(kept_seqs(a, known))
+            }
+            let spread: Spread = spread_rows(a, p, fields, o)?
+            k.add(a, p, spread, pool, j.limits.scan.workers)?
+            note_places(a, spread, base, mut at)?
+        }
+    }
+    a.close()
+    done?
+}
+
+priv fn note_places(a: Answer, spread: Spread, base: u64, mut at: Places) needs { std.sys.Fs } fails { Error } {
+    let c: view exec.Col = a.column(0)
+    for i in 0..a.rows() {
+        let (file, row) = scan.split_place(c.vals[row_at(spread.order, i)])
+        at.add(scan.place_of(base + file, row))?
+    }
+}
+
+/// The ids of rows: the one that its file has for it, or else its place counted from the file's first row.
+priv fn kept_ids(a: Answer, known: Vec<(i64, i64)>) -> exec.Col {
+    let (places, own): (view exec.Col, view exec.Col) = (a.column(0), a.column(1))
+    let n: u64 = a.rows()
+    let out = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 0), nulls: true, valid: Vec.filled<u64>((n + 63) / 64, 0) }
+    for i in 0..n {
+        let v: i64 = -1
+        if own.has(i) { v = own.vals[i] } else {
+            let (file, row) = scan.split_place(places.vals[i])
+            let first: i64 = known[file].0
+            if first >= 0 { v = first + row.to_i64() }
+        }
+        if v < 0 { continue }
+        out.vals[i] = v
+        out.valid[i >> 6] = out.valid[i >> 6] | 1u64 << (i & 63)
+    }
+    out
+}
+
+/// When rows last changed: what their file says, or else when the file came.
+priv fn kept_seqs(a: Answer, known: Vec<(i64, i64)>) -> exec.Col {
+    let (places, own): (view exec.Col, view exec.Col) = (a.column(0), a.column(2))
+    let n: u64 = a.rows()
+    let out = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 0) }
+    for i in 0..n { out.vals[i] = if own.has(i) { own.vals[i] } else { known[scan.split_place(places.vals[i]).0].1 } }
+    out
+}
+
+// ---- Orders ----
+
+priv fn sql_call(name: str, args: Vec<sql.Expr>) -> sql.Expr { sql.Expr.Call { call: sql.Call { name: name.clone(), args: args.clone(), at: 0 } } }
+
+/// The definition that gives transform `t` of a column.
+priv fn part_of(column: str, t: iceberg.Transform) -> sql.PartDef {
+    let (name, n): (str, u64) = match t {
+        .Bucket { n } => ("bucket", n.to_u64()),
+        .Truncate { width } => ("truncate", width.to_u64()),
+        _ => (t.text(), 0),
+    }
+    sql.PartDef { transform: name, amount: n, column: column.clone(), at: 0 }
+}
+
+/// An expression whose order is that of transform `t` of column `name`.
+priv fn part_key(name: str, t: iceberg.Transform, typ: iceberg.Type) -> sql.Expr fails { Error } {
+    let c: sql.Expr = column_at(["t", name.clone()])
+    match t {
+        .Bucket { n } => sql_call(BUCKET_NAME, [sql.Expr.Number { text: "$n" }, c]),
+        .Identity => c,
+        .Year | .Month | .Day | .Hour => sql_call("date_trunc", [sql.Expr.Text { value: t.text() }, c]),
+        .Truncate { width } if typ == .Text => sql_call("substring", [c, sql.Expr.Number { text: "1" }, sql.Expr.Number { text: "$width" }]),
+        .Truncate { width } if typ is .Int | .Long | .Decimal { .. } => {
+            // Of a decimal it is that many of its last digit.
+            let w: sql.Expr = sql.Expr.Number { text: if typ is .Decimal { scale, .. } { exec.Wide.of(width.to_i64()).show(scale) } else { "$width" } }
+            let part: sql.Expr = sql.Expr.Binary { op: .Mod, left: c.clone(), right: w.clone() }
+            let up: sql.Expr = sql.Expr.Binary { op: .Mod, left: sql.Expr.Binary { op: .Add, left: move part, right: w.clone() }, right: w }
+            sql.Expr.Binary { op: .Sub, left: c, right: move up }
+        }
+        _ => fail .Unsupported { what: "sorting by ${t.text()} of $name" },
+    }
+}
+
+/// What puts the rows of each of the table's partitions together.
+priv fn partition_keys(o: ledger.Open) -> Vec<sql.OrderItem> fails { Error } {
+    let out: Vec<sql.OrderItem> = []
+    let .Some(spec) = o.table.spec(o.spec_id()) else { return out }
+    for p in spec.fields {
+        if p.transform == .Void { continue }
+        let .Some(f) = o.table.field_by_id(p.source_id) else { fail .Unsupported { what: "writing to a table partitioned by a field of a struct, or by a column that is gone" } }
+        // Bytes in order are also in the order of their first ones.
+        let t: iceberg.Transform = if p.transform is .Truncate { .. } && f.typ == .Binary { .Identity } else { p.transform }
+        out.push(sql.OrderItem { expr: part_key(f.name, t, f.typ)?, descending: false, nulls_first: .None })
+    }
+    out
+}
+
+/// What to sort by for `l`.
+priv fn layout_keys(j: Job, o: ledger.Open, l: sql.Layout) -> Vec<sql.OrderItem> fails { Error } {
+    let keys: Vec<sql.OrderKey> = match l {
+        .Sorted { keys } => keys.clone(),
+        .ZOrder { columns } | .Hilbert { columns } => return curve_keys(o, columns)?,
+    }
+    let out: Vec<sql.OrderItem> = []
+    let parts: Vec<ledger.NewPart> = parts_of(j, [k.part.clone() for k in keys])?
+    for i in 0..keys.len() {
+        let .Some(f) = o.table.field(parts[i].column) else { fail said("there is no column ${parts[i].column}") }
+        out.push(sql.OrderItem { expr: part_key(f.name, parts[i].transform, f.typ)?, descending: keys[i].descending, nulls_first: .Some(keys[i].nulls_first) })
+    }
+    out
+}
+
+// ---- Commits ----
+
+/// Puts new files in the place of old ones, and returns how many delete files went with those.
+priv fn commit_recast(j: Job, start: ledger.Open, xs: Vec<Rewrite>, mut lake: Lake, pool: objstore.Pool) -> i64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let old: Vec<str> = []
+    for x in xs { for f in x.old { old.push(f.file.url.clone()) } }
+    if old.len() == 0 { return 0 }
+    let o: ledger.Open = start.clone()
+    for n in 0..AMEND_TRIES {
+        // Others may have changed the table while the files were written.
+        o = o.again(mut lake.rest, pool) catch { e => { forget_files(xs, pool); fail ledger_error(e) } }
+        let extra: Erased = Erased {}
+        let went: Result<i64, Error> = try {
+            let known: Vec<(i32, iceberg.FileRecord)> = ledger.records_of(o, old, pool) catch { e => fail ledger_error(e) }
+            let live: u64 = 0
+            for (_, f) in known { if f.content == .Data { live += 1 } }
+            if live != old.len() { fail .Ledger { error: .Conflict { name: o.name.clone() } } }
+            let w = ledger.Work { operation: "replace", spec_id: start.spec_id() }
+            for (_, f) in known { w.removed.push(ledger.removal_name(f)) }
+            for x in xs { w.added.append_cloned(x.added) }
+            if ledger.snapshot_id(o) != ledger.snapshot_id(start) { extra = carried_over(j, start, o, xs, pool)? }
+            w.deletes = extra.deletes.clone()
+            // A new file whose rows are all gone by now isn't needed.
+            w.added = [f.clone() for f in w.added if !extra.removed.contains(f.url)]
+            let gone: i64 = known.len().to_i64() - live.to_i64()
+            ledger.commit_work(mut o, w, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            gone
+        }
+        match went {
+            .Ok(gone) => {
+                pool.remove_all(extra.removed) ?? ()
+                return gone
+            }
+            .Err(e) => {
+                // The files may be in the table.
+                if e is .Ledger { error: .Unsure { .. } } { fail e.clone() }
+                pool.remove_all([f.url.clone() for (_, f) in extra.deletes]) ?? ()
+                let again: bool = e is .Ledger { error: .Conflict { .. } } && still_there(o, old, mut lake, pool)
+                if !again { forget_files(xs, pool); fail e.clone() }
+            }
+        }
+        ledger.wait_turn(n) catch { e => { forget_files(xs, pool); fail ledger_error(e) } }
+    }
+    forget_files(xs, pool)
+    fail .Ledger { error: .Conflict { name: start.name.clone() } }
+}
+
+/// Whether the newest version still has all of these data files.
+priv fn still_there(o: ledger.Open, urls: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } {
+    let now: ledger.Open = o.again(mut lake.rest, pool) catch { _ => return false }
+    let n: u64 = 0
+    for (_, f) in ledger.records_of(now, urls, pool) catch { _ => return false } { if f.content == .Data { n += 1 } }
+    n == urls.len()
+}
+
+/// Deletes for the new files of `xs` that do what deletes since `start` did to the old ones.
+priv fn carried_over(j: Job, start: ledger.Open, now: ledger.Open, xs: Vec<Rewrite>, pool: objstore.Pool) -> Erased needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let old: Vec<(i32, iceberg.FileRecord)> = []
+    for x in xs { for f in x.old { old.push((f.spec, f.file.clone())) } }
+    let before: Vec<Vec<u64>> = erased_before(start, old, pool, j.limits)?
+    let after: Vec<Vec<u64>> = erased_before(now, old, pool, j.limits)?
+    let fresh: Map<str, Vec<u64>> = Map.new()
+    for i in 0..old.len() {
+        let rows: Vec<u64> = without(after[i], before[i])
+        if rows.len() > 0 { fresh.insert(old[i].1.url.clone(), move rows) }
+    }
+    let gone: Vec<Gone> = []
+    let files: Vec<(i32, iceberg.FileRecord)> = []
+    if fresh.len() == 0 { return Erased {} }
+    for x in xs {
+        let marks: Vec<Vec<u64>> = [fresh.lookup(u) ?? [] for u in x.places.urls]
+        if marks.all(|m: Vec<u64>| -> bool { m.len() == 0 }) { continue }
+        let (k, at): (u64, u64) = (0, 0)
+        let part: Vec<i64> = x.places.part(0)?
+        for f in x.added {
+            let rows: Vec<u64> = []
+            for r in 0..f.rows.to_u64() {
+                if at == part.len() { k += 1; at = 0; part = x.places.part(k)? }
+                let (file, row) = scan.split_place(part[at])
+                at += 1
+                if marks[file].len() > 0 && has_sorted(marks[file], row) { rows.push(r) }
+            }
+            if rows.len() == 0 { continue }
+            gone.push(Gone { url: f.url.clone(), rows: move rows })
+            files.push((start.spec_id(), f.clone()))
+        }
+    }
+    write_deletes(now, files, [[] for _ in files], gone, [], pool)?
+}
+
+/// What ascending `a` has and `b` hasn't.
+priv fn without(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k: u64 = 0
+    for x in a {
+        while k < b.len() && b[k] < x { k += 1 }
+        if k == b.len() || b[k] != x { out.push(x) }
+    }
+    out
+}
+
+priv fn has_sorted(xs: Vec<u64>, x: u64) -> bool {
+    let (lo, hi): (u64, u64) = (0, xs.len())
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < xs.len() && xs[lo] == x
+}

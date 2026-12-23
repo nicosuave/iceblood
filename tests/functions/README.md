@@ -12,6 +12,7 @@ under `iceblood-functions` in the temporary directory.
 | `statistics.py BINARY SEED N` | The same for medians, quantiles, modes, histograms and the like over groups, windows and lists. The approximate ones are compared with exact answers. |
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line, such as `statistics.txt`. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions.md`](../../docs/functions.md). `groups.json` has the headings. |
+| `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
 | `ask.py < FILE` | Prints DuckDB's answer, types or error for each line of expressions. |
 
 A new function gets a line in `KINDS` in `compare.py`. One difference is known: `repeat(null, 2)` has another type.

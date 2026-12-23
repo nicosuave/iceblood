@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 408 of 558 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 454 of 564 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -18,11 +18,21 @@ and are [compared with it on random calls](../tests/functions).
 - An aggregate that is arithmetic on others is a line of SQL in [`pkg/engine/mixes.blood`](../pkg/engine/mixes.blood). One that needs
   something of its own per group is an `AggKind`, with what it keeps in [`pkg/exec/state.blood`](../pkg/exec/state.blood) and the
   same for windows in `Running`. Merging two states must give what one pass gives.
+- One that is arithmetic on up to three numbers is a [`Maths`](../pkg/exec/numbers.blood), which runs a batch at a time, with its names in
+  [`pkg/engine/numbers.blood`](../pkg/engine/numbers.blood). Sines, logarithms and the like are in [`pkg/reals`](../pkg/reals), whose tables
+  [`real_tables.py`](../tests/functions/real_tables.py) writes.
 - One of dates and times that is arithmetic on up to three numbers is a [`Moment`](../pkg/exec/moments.blood), which runs a batch at a time.
 
 ## Where we differ on purpose
 
-- Whole numbers are BIGINT throughout, so functions that take an INTEGER in DuckDB (`chr`, `lpad`, `to_base`) take a BIGINT column too.
+- Whole numbers are BIGINT throughout, so functions that take an INTEGER in DuckDB (`chr`, `lpad`, `to_base`) take a BIGINT column too, and
+  `typeof(1)` is `BIGINT`. Results that need more than 64 bits have up to 128, so `<<`, `lcm`, `gcd`, `@` and `round_even` give the number where
+  DuckDB reports that it doesn't fit a BIGINT. `bit_count` of a negative number counts 64 bits, whatever its size.
+- `sin`, `ln`, `exp`, `pow` and their kin give the double nearest to the true answer (all but `lgamma` and, about once in 5,000 times, `pow`, which
+  can be the one next to it). DuckDB gives what the system's C library does. With glibc that is the same for nearly all `sin`, `cos`,
+  `exp` and `ln`, and 3 to 5 units off in the last place for some `sinh`, `cbrt`, `gamma` and others.
+- There is one zero and one NaN: `-0.0` shows as `0.0`, `signbit(-0.0)` is false, and NaN never has a sign.
+- `trunc` and `round_even` of a decimal need a constant number of places.
 - `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
   be moved freely.
 - `concat` and `concat_ws` don't take lists, and `repeat` takes texts and blobs only.
@@ -73,9 +83,9 @@ Missing: `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_la
 
 ### Numbers
 
-Built: `abs`, `bit_length`, `ceil`, `ceiling`, `exp`, `floor`, `greatest`, `isfinite`, `isinf`, `isnan`, `least`, `mod`, `pow`, `power`, `round`, `sqrt`, `to_base`.
+Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `round`, `round_even`, `roundbankers`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
 
-Missing: `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `bit_count`, `bit_position`, `bitstring`, `cbrt`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `factorial`, `gamma`, `gcd`, `greatest_common_divisor`, `lcm`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `multiply`, `nextafter`, `pi`, `radians`, `random`, `round_even`, `roundbankers`, `set_bit`, `sign`, `signbit`, `sin`, `sinh`, `subtract`, `tan`, `tanh`, `trunc`, `xor`.
+Missing: `bit_position`, `bitstring`, `equi_width_bins`, `get_bit`, `random`, `set_bit`, `setseed`.
 
 ### Text and bytes
 
@@ -85,6 +95,6 @@ Missing: `format`, `hash`, `md5_number`, `md5_number_lower`, `md5_number_upper`,
 
 ### Other
 
-Built: `ago`, `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`.
+Built: `ago`, `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `typeof`, `version`.
 
-Missing: `aggregate`, `assert_true`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
+Missing: `aggregate`, `assert_true`, `error`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`.

@@ -18,17 +18,17 @@ Read on 23 December 2026. Iceberg's code was read at `d9be96706`, Delta's skippi
 
 | # | Operation | Who has it | Here |
 |---|---|---|---|
-| O1 | Compact small files, `rewrite_data_files` with `binpack` | Iceberg, Trino, StarRocks, DuckDB, Snowflake, Databricks, S3 Tables | Missing |
-| O2 | Compact and sort, by the table's order or a given one | Iceberg, Trino (`sorted_by`), S3 Tables | Missing |
-| O3 | Cluster by z-order | Iceberg, Databricks, S3 Tables | Missing |
-| O4 | Cluster by a Hilbert curve | Iceberg (new), Databricks | Missing |
-| O5 | Only the files that match a filter | Iceberg, Trino, StarRocks, Databricks | Missing |
-| O6 | Commit in parts and go on where it stopped | Iceberg (`partial-progress`) | Missing |
-| O7 | Apply deletes by rewriting the files that have many (`delete-file-threshold`, `delete-ratio-threshold`) | Iceberg, DuckDB, Snowflake | Missing |
-| O8 | Merge position delete files, `rewrite_position_delete_files` | Iceberg, DuckDB | Missing |
-| O9 | Turn position delete files into deletion vectors | Iceberg (on a v3 table), DuckDB (open) | Missing |
-| O10 | Turn equality deletes into deletion vectors or position deletes | Iceberg's Flink module; Spark's was closed | Missing |
-| O11 | Drop deletes that no longer apply to anything | Iceberg (`remove-dangling-deletes`) | Missing |
+| O1 | Compact small files, `rewrite_data_files` with `binpack` | Iceberg, Trino, StarRocks, DuckDB, Snowflake, Databricks, S3 Tables | Built |
+| O2 | Compact and sort, by the table's order or a given one | Iceberg, Trino (`sorted_by`), S3 Tables | Built |
+| O3 | Cluster by z-order | Iceberg, Databricks, S3 Tables | Built (`sort_order => 'zorder(a, b)'`) |
+| O4 | Cluster by a Hilbert curve | Iceberg (new), Databricks | Built (`hilbert(a, b)`) |
+| O5 | Only the files that match a filter | Iceberg, Trino, StarRocks, Databricks | Built (`where`) |
+| O6 | Commit in parts and go on where it stopped | Iceberg (`partial-progress`) | Built |
+| O7 | Apply deletes by rewriting the files that have many (`delete-file-threshold`, `delete-ratio-threshold`) | Iceberg, DuckDB, Snowflake | Built |
+| O8 | Merge position delete files, `rewrite_position_delete_files` | Iceberg, DuckDB | Built |
+| O9 | Turn position delete files into deletion vectors | Iceberg (on a v3 table), DuckDB (open) | Built, by the same call |
+| O10 | Turn equality deletes into deletion vectors or position deletes | Iceberg's Flink module; Spark's was closed | Built (`convert_equality_deletes`) |
+| O11 | Drop deletes that no longer apply to anything | Iceberg (`remove-dangling-deletes`) | Built |
 | O12 | `rewrite_manifests`, clustered by partition | Iceberg, Trino, StarRocks | Built |
 | O13 | `expire_snapshots` | Iceberg, Trino, StarRocks, DuckDB, S3 Tables | Built |
 | O14 | Remove unused schemas and partition specs | Iceberg, Trino (`clean_expired_metadata`) | Built (`clean_expired_metadata`) |
@@ -36,15 +36,15 @@ Read on 23 December 2026. Iceberg's code was read at `d9be96706`, Delta's skippi
 | O16 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Iceberg, Trino, StarRocks | Built |
 | O17 | `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Iceberg, StarRocks (first and last) | Built |
 | O18 | Create, replace and drop branches and tags, with retention | Iceberg, StarRocks, DuckDB (open) | Built |
-| O19 | `compute_table_stats`: distinct counts in Puffin | Iceberg, Trino (`ANALYZE`) | Missing |
-| O20 | `compute_partition_stats` | Iceberg | Missing |
+| O19 | `compute_table_stats`: distinct counts in Puffin | Iceberg, Trino (`ANALYZE`) | Built |
+| O20 | `compute_partition_stats` | Iceberg | Built |
 | O21 | Move to a newer format version | Iceberg (table property) | Missing |
-| O22 | Move old files to the current partition spec | Iceberg (`output-spec-id`, and compaction by default) | Missing |
-| O23 | `add_files`, `register_table`, `snapshot`, `migrate` | Iceberg; StarRocks has the first two | Missing |
+| O22 | Move old files to the current partition spec | Iceberg (`output-spec-id`, and compaction by default) | Built, by compaction; without `output-spec-id` |
+| O23 | `add_files`, `register_table`, `snapshot`, `migrate` | Iceberg; StarRocks has the first two | The first two built, for Parquet |
 | O24 | `ancestors_of` | Iceberg | Built |
 | O25 | `create_changelog_view` | Iceberg | Missing |
-| O26 | `rewrite_table_path` | Iceberg | Missing |
-| O27 | `repair_table`: manifests that name missing or repeated files | Iceberg (new) | Missing |
+| O26 | `rewrite_table_path` | Iceberg | Built, for versions 2 and 3 |
+| O27 | `repair_table`: entries whose sizes, counts or bounds aren't those of the file | Iceberg (new) | Built |
 | O28 | Report how much a table needs maintenance | LinkedIn's AutoComp, ClickHouse (proposed) | Missing |
 
 `snapshot` and `migrate` take over Hive tables in place and need Spark's catalog, so they have no meaning here.
