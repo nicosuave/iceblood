@@ -1,0 +1,207 @@
+/// Joins whose right side reads the left row, turned into ordinary ones. The different values of the columns it
+/// reads are joined into the right side, down to where they are read, so that it runs for all of them at once, and
+/// its rows are tied to the left ones by those values. This is `FlattenDependentJoin` in DuckDB, after Neumann and
+/// Kemper's "Unnesting Arbitrary Queries". The outermost joins go first: a query inside
+/// another's right side then reads what was joined into that. Unlike DuckDB, conditions that can simply be pulled
+/// out of a query are (`free` in subquery.blood), which needs no such values.
+namespace engine
+
+/// Values that a plan is to be run for: `outer`'s, which shared query `query` has as columns `from`.
+priv struct Given {
+    priv query: u64,
+    priv from: Vec<u64>,
+    priv outer: Vec<u64>,
+}
+
+/// `p`, which reads nothing around it, without joins that depend.
+priv fn independent(mut b: Binder, p: Plan) -> Plan fails { exec.Error } {
+    if p is .Join { left, right, join } && join.depend { return flatten(mut b, independent(mut b, left)?, right, join)? }
+    let below: Vec<Plan> = []
+    for i in p.inputs() { below.push(independent(mut b, i)?) }
+    p.over(below)
+}
+
+/// The join of `left`, which has no such joins, and `right`, which reads it.
+priv fn flatten(mut b: Binder, left: Plan, right: Plan, join: JoinInfo) -> Plan fails { exec.Error } {
+    let j: JoinInfo = join.clone()
+    j.depend = false
+    let outer: Vec<u64> = right.outer_columns()
+    if outer.len() == 0 { return Plan.Join { left: left.clone(), right: independent(mut b, right)?, join: move j } }
+    let ids: Vec<u64> = left.outputs()
+    let rows: u64 = share(mut b, left)
+    let mine: Vec<u64> = copies(mut b, outer)
+    let keys: Vec<(u64, exec.Ex)> = [(new_column(mut b, b.columns[c].name.clone(), b.columns[c].typ), col(b, c)) for c in mine]
+    let from: Vec<u64> = [id for (id, _) in keys]
+    let values: Plan = Plan.Aggregate { input: Plan.Shared { query: rows, ids: move mine, from: outer.clone() }, agg: AggInfo { keys: move keys, aggs: [] } }
+    let g = Given { query: share(mut b, values), from: move from, outer: outer.clone() }
+    let (made, at) = given(mut b, right, g)?
+    for i in 0..outer.len() { j.on.push(same(b, outer[i], at[i])) }
+    Plan.Join { left: Plan.Shared { query: rows, ids: ids.clone(), from: ids.clone() }, right: move made, join: move j }
+}
+
+priv fn share(mut b: Binder, p: Plan) -> u64 {
+    b.shared.push(SharedQuery { plan: p.clone(), output: [] })
+    b.shared.len() - 1
+}
+
+priv fn copies(mut b: Binder, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in ids {
+        let info: ColumnInfo = b.columns[c].clone()
+        out.push(new_column(mut b, info.name, info.typ))
+    }
+    out
+}
+
+priv fn same(b: Binder, x: u64, y: u64) -> exec.Ex { exec.Ex.call2(.Same, .Bool, col(b, x), col(b, y)) }
+
+/// The rows of `p` for each of `g`'s values, with the columns that say which those are.
+priv fn given(mut b: Binder, p: Plan, g: Given) -> (Plan, Vec<u64>) fails { exec.Error } {
+    if p.outer_columns().len() == 0 {
+        let d: Vec<u64> = copies(mut b, g.outer)
+        let source: Plan = Plan.Shared { query: g.query, ids: d.clone(), from: g.from.clone() }
+        if p is .One { return (move source, move d) }
+        return (Plan.Join { left: move source, right: independent(mut b, p)?, join: JoinInfo { kind: .Inner, on: [] } }, move d)
+    }
+    let below: Vec<Plan> = []
+    let d: Vec<u64> = []
+    match p {
+        .Filter { input, .. } | .Project { input, .. } | .Unnest { input, .. } | .Aggregate { input, .. } | .Sort { input, .. } | .Window { input, .. } => {
+            let (q, at) = given(mut b, input, g)?
+            below.push(move q)
+            d = move at
+        }
+        .Join { left, right, join } => { return given_join(mut b, left, right, join, g)? }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let (l, x) = given(mut b, left, g)?
+            let (r, y) = given(mut b, right, g)?
+            let (all, ls, rs): (Vec<u64>, Vec<u64>, Vec<u64>) = (ids.clone(), left_ids.clone(), right_ids.clone())
+            d = copies(mut b, g.outer)
+            all.append_copy(d)
+            ls.append_copy(x)
+            rs.append_copy(y)
+            return (Plan.Set { kind: kind, left: move l, right: move r, ids: move all, left_ids: move ls, right_ids: move rs }, move d)
+        }
+        _ => fail unsupported("a subquery that uses the outer row in this way"),
+    }
+    let q: Plan = mapped_here(p.over(below), [col(b, o) for o in g.outer], d)
+    match q {
+        .Project { input, items } => {
+            let all: Vec<(u64, exec.Ex)> = items.clone()
+            for c in d { all.push((c, col(b, c))) }
+            (Plan.Project { input: input.clone(), items: move all }, move d)
+        }
+        .Aggregate { input, agg } => given_groups(mut b, input, agg, d, g)?,
+        .Window { input, calls } => {
+            let all: Vec<exec.WindowCall> = calls.clone()
+            for i in 0..all.len() { all[i].partition.append_copy(d) }
+            (Plan.Window { input: input.clone(), calls: move all }, move d)
+        }
+        .Sort { input, keys, limit, offset } => {
+            if limit is .None && offset == 0 { return (input.clone(), move d) }
+            // So many rows of each.
+            let n: u64 = new_column(mut b, "", .Int)
+            let call = exec.WindowCall { id: n, kind: .RowNumber, args: [], partition: d.clone(), order: keys.clone(), from: .Start, to: .End }
+            let place: exec.Ex = exec.Ex.col(n, .Int)
+            let all: Vec<exec.Ex> = [compare(.Less, exec.Ex.int(offset.to_i64()), place.clone())?]
+            if limit is .Some(m) { all.push(compare(.LessEq, place, exec.Ex.int(std.u64.saturating_add(m, offset).to_i64()))?) }
+            let kept: Vec<(u64, exec.Ex)> = [(c, col(b, c)) for c in input.outputs()]
+            (Plan.Project { input: Plan.Filter { input: Plan.Window { input: input.clone(), calls: [move call] }, all: move all }, items: move kept }, move d)
+        }
+        _ => (move q, move d),
+    }
+}
+
+/// [[given]] for a join. Values go only to the sides that need them, but always to one whose rows are kept.
+priv fn given_join(mut b: Binder, left: Plan, right: Plan, join: JoinInfo, g: Given) -> (Plan, Vec<u64>) fails { exec.Error } {
+    let outer: Vec<exec.Ex> = [col(b, o) for o in g.outer]
+    let mine: Vec<u64> = left.outputs()
+    let j: JoinInfo = join.clone()
+    if join.depend {
+        // The right side then reads its values from the left one.
+        let (l, d) = given(mut b, left, g)?
+        j.on = [regroup(e, outer, d) for e in join.on]
+        return (flatten(mut b, l, mapped(right, outer, d), j)?, move d)
+    }
+    let reads: bool = right.outer_columns().len() > 0
+    let first: bool = !reads || join.kind != .Inner || left.outer_columns().len() > 0
+    let l: Plan = left.clone()
+    let r: Plan = right.clone()
+    let (d, e): (Vec<u64>, Vec<u64>) = ([], [])
+    if first {
+        let (q, at) = given(mut b, left, g)?
+        l = move q
+        d = move at
+    } else { l = independent(mut b, left)? }
+    if reads || join.kind == .Full {
+        let (q, at) = given(mut b, right, g)?
+        r = move q
+        e = move at
+    } else { r = independent(mut b, right)? }
+    if d.len() == 0 { d = e.clone() }
+    j.on = [regroup(x, outer, d) for x in join.on]
+    if first && e.len() > 0 { for i in 0..d.len() { j.on.push(same(b, d[i], e[i])) } }
+    let kind: JoinType = join.kind
+    let both: Plan = Plan.Join { left: move l, right: move r, join: move j }
+    if kind != .Full { return (move both, move d) }
+    // Either side may be missing.
+    let out: Vec<u64> = copies(mut b, g.outer)
+    let items: Vec<(u64, exec.Ex)> = [(c, col(b, c)) for c in mine]
+    for c in right.outputs() { items.push((c, col(b, c))) }
+    for i in 0..d.len() { items.push((out[i], choose_present(col(b, d[i]), col(b, e[i]))?)) }
+    (Plan.Project { input: move both, items: move items }, move out)
+}
+
+/// [[given]] for an aggregate over `input`, which has the values as `d`.
+priv fn given_groups(mut b: Binder, input: Plan, agg: AggInfo, d: Vec<u64>, g: Given) -> (Plan, Vec<u64>) fails { exec.Error } {
+    let a: AggInfo = agg.clone()
+    let keys: Vec<u64> = copies(mut b, d)
+    for i in 0..a.sets.len() {
+        if a.sets[i].len() == 0 { fail unsupported("a subquery that uses the outer row under a grouping of all its rows with others") }
+        for k in 0..d.len() { a.sets[i].push(agg.keys.len() + k) }
+    }
+    for i in 0..d.len() { a.keys.push((keys[i], col(b, d[i]))) }
+    if agg.keys.len() > 0 { return (Plan.Aggregate { input: input.clone(), agg: move a }, move keys) }
+    // Without keys there is a row even for values that nothing was found for.
+    let items: Vec<(u64, exec.Ex)> = []
+    for i in 0..a.aggs.len() {
+        let id: u64 = a.aggs[i].id
+        let info: ColumnInfo = b.columns[id].clone()
+        a.aggs[i].id = new_column(mut b, info.name, info.typ)
+        let x: exec.Ex = col(b, a.aggs[i].id)
+        items.push((id, if a.aggs[i].kind == .Count { coalesce([move x, exec.Ex.int(0)])? } else { x }))
+    }
+    let all: Vec<u64> = copies(mut b, d)
+    for c in all { items.push((c, col(b, c))) }
+    let on: Vec<exec.Ex> = [same(b, all[i], keys[i]) for i in 0..all.len()]
+    let source: Plan = Plan.Shared { query: g.query, ids: all.clone(), from: g.from.clone() }
+    let both: Plan = Plan.Join { left: move source, right: Plan.Aggregate { input: input.clone(), agg: move a }, join: JoinInfo { kind: .Left, on: move on } }
+    (Plan.Project { input: move both, items: move items }, move all)
+}
+
+/// `p` with columns `ids` in place of the expressions `from`.
+priv fn mapped(p: Plan, from: Vec<exec.Ex>, ids: Vec<u64>) -> Plan { mapped_here(p.over([mapped(i, from, ids) for i in p.inputs()]), from, ids) }
+
+/// The same for `p`'s own expressions.
+priv fn mapped_here(p: Plan, from: Vec<exec.Ex>, ids: Vec<u64>) -> Plan {
+    match p {
+        .Filter { input, all } => Plan.Filter { input: input.clone(), all: [regroup(e, from, ids) for e in all] },
+        .Project { input, items } => Plan.Project { input: input.clone(), items: [(id, regroup(e, from, ids)) for (id, e) in items] },
+        .Unnest { input, lists, ids: made, place, keep } => Plan.Unnest { input: input.clone(), lists: [regroup(e, from, ids) for e in lists], ids: made.clone(), place: place, keep: keep },
+        .Join { left, right, join } => {
+            let j: JoinInfo = join.clone()
+            j.on = [regroup(e, from, ids) for e in join.on]
+            Plan.Join { left: left.clone(), right: right.clone(), join: move j }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            for i in 0..a.keys.len() { a.keys[i].1 = regroup(agg.keys[i].1, from, ids) }
+            for i in 0..a.aggs.len() {
+                a.aggs[i].arg = [regroup(e, from, ids) for e in agg.aggs[i].arg]
+                a.aggs[i].filter = [regroup(e, from, ids) for e in agg.aggs[i].filter]
+            }
+            Plan.Aggregate { input: input.clone(), agg: move a }
+        }
+        _ => p.clone(),
+    }
+}
