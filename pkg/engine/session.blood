@@ -1,0 +1,171 @@
+/// From query text to a statement that is ready to run.
+namespace engine
+
+@derive(Eq, Show)
+pub enum Error {
+    /// `line` and `column` count from 1, and are 0 when the place isn't known.
+    Query { line: u64, column: u64, what: str }
+    Unsupported { what: str }
+    Scan { error: scan.ScanError }
+    Catalog { error: catalog.CatalogError }
+    Overflow { what: str }
+}
+
+priv fn located(text: str, e: exec.Error) -> Error {
+    match e {
+        .Query { at: .Some(at), what } => {
+            let (l, c) = sql.position(text, at)
+            .Query { line: l, column: c, what: what.clone() }
+        }
+        .Query { what, .. } => .Query { line: 0, column: 0, what: what.clone() },
+        .Unsupported { what } => .Unsupported { what: what.clone() },
+        .Scan { error } => .Scan { error: error.clone() },
+        .Overflow { what } => .Overflow { what: what.clone() },
+    }
+}
+
+/// Where table names are looked up.
+pub struct Lake {
+    /// A directory or URL with one directory for each table, and for each namespace.
+    priv root: str,
+    /// The namespace of names that don't give one, in a catalog.
+    priv space: Vec<str>,
+    /// The REST catalog to ask instead of `root`: none or one.
+    priv rest: Vec<catalog.Catalog>,
+}
+
+pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [] } }
+
+pub fn Lake.rest(move c: catalog.Catalog, space: Vec<str>) -> Lake { Lake { root: "", space: space.clone(), rest: [move c] } }
+
+/// Whether a name is itself a path or a URL, which stands for the table there.
+priv fn is_place(path: Vec<str>) -> bool { path.len() == 1 && (path[0].contains("/") || path[0].ends_with(".json")) }
+
+priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    scan.open_tables(urls, pool) catch { e => fail .Scan { error: e.clone() } }
+}
+
+/// Opens the tables called `names`, side by side.
+priv fn open_all(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let out: Vec<TableInfo> = []
+    let urls: Vec<str> = []
+    let placed: Vec<Vec<str>> = []
+    let full: Vec<Vec<str>> = []
+    let named: Vec<Vec<str>> = []
+    for n in names {
+        if is_place(n) || lake.rest.len() == 0 {
+            urls.push(if is_place(n) { n[0].clone() } else { "${lake.root}/${std.text.join(n, "/")}" })
+            placed.push(n.clone())
+            continue
+        }
+        let f: Vec<str> = if n.len() == 1 { lake.space.clone() } else { [] }
+        f.append_cloned(n)
+        full.push(move f)
+        named.push(n.clone())
+    }
+    if full.len() > 0 {
+        let found: Vec<iceberg.Table> = lake.rest[0].load_tables(full, pool) catch { e => fail .Catalog { error: e.clone() } }
+        for i in 0..named.len() { out.push(TableInfo { path: named[i].clone(), table: found[i].clone() }) }
+    }
+    let found: Vec<iceberg.Table> = open_places(urls, pool)?
+    for i in 0..placed.len() { out.push(TableInfo { path: placed[i].clone(), table: found[i].clone() }) }
+    out
+}
+
+/// A bound and rewritten statement with the tables it reads, each at one snapshot.
+pub struct Prepared {
+    pub statement: Statement,
+    pub tables: Vec<TableInfo>,
+}
+
+/// Parses `text`, opens its tables in `lake`, and plans it.
+pub fn prepare(text: str, mut lake: Lake, pool: objstore.Pool) -> Prepared needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let q: sql.Query = sql.parse(text) catch { sql.SyntaxError { at, what } => {
+        let (l, c) = sql.position(text, at)
+        fail .Query { line: l, column: c, what: what.clone() }
+    } }
+    let tables: Vec<TableInfo> = open_all(tables_in(q), mut lake, pool)?
+    let s: Statement = bind(q, tables) catch { e => fail located(text, e) }
+    Prepared { statement: optimize(s), tables: move tables }
+}
+
+/// The statement as text, a line for each operator.
+pub fn Prepared.explain(p: Prepared) -> str {
+    let out: Vec<str> = []
+    let s: view Statement = p.statement
+    for i in 0..s.params.len() {
+        out.push("value $$$i:")
+        s.params[i].plan.describe(1, mut out)
+    }
+    for i in 0..s.shared.len() {
+        out.push("shared $i:")
+        s.shared[i].describe(1, mut out)
+    }
+    s.plan.describe(0, mut out)
+    std.text.join(out, "\n")
+}
+
+/// A finished query. Rows are read by position.
+pub struct Answer {
+    pub names: Vec<str>,
+    pub types: Vec<exec.Type>,
+    priv runner: Runner,
+    priv table: u64,
+    priv ids: Vec<u64>,
+}
+
+pub fn Answer.rows(a: Answer) -> u64 { a.runner.ctx.rows(a.table) }
+
+/// A value as text, with `NULL` for null.
+pub fn Answer.show(a: Answer, row: u64, column: u64) -> str requires column < a.ids.len() { a.runner.ctx.show(a.table, row, a.ids[column]) }
+
+/// What each scan read, by table.
+pub fn Answer.scans(a: Answer) -> Vec<(str, scan.ScanStats)> { a.runner.scans.clone() }
+
+/// The steps the query took, with row counts.
+pub fn Answer.trace(a: Answer) -> Vec<str> { a.runner.trace.clone() }
+
+/// Runs a prepared statement.
+pub fn Prepared.run(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    run_statement(p, pool, opt) catch { e => fail located("", e) }
+}
+
+priv fn run_statement(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let s: view Statement = p.statement
+    let r = Runner {
+        ctx: exec.Context.new(opt.workers), opt: opt, tables: p.tables.clone(), scans: [], trace: [], stats: read_stats(p.tables, pool)?,
+        columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], known: Map.new(),
+    }
+    // A query used as a value only reads values and shared queries bound before it.
+    let values: Vec<exec.Ex> = []
+    for q in s.params {
+        let plan: Plan = q.plan.with_params(values)?
+        for i in 0..r.shared.len() { if r.made[i] is .None { r.shared[i] = r.shared[i].with_params(values)? } }
+        let w: Pipe = lower(mut r, plan, [], pool)?
+        let t: u64 = store(mut r, w, plan.outputs(), pool)?
+        values.push(value_of(r.ctx, t, q)?)
+        r.trace.push("value ${values.len() - 1} is ${values[values.len() - 1].describe()}")
+    }
+    for i in 0..r.shared.len() { if r.made[i] is .None { r.shared[i] = r.shared[i].with_params(values)? } }
+    let plan: Plan = s.plan.with_params(values)?
+    let ids: Vec<u64> = s.output.clone()
+    // Columns that only sort the rows are hidden by a projection, which would lose the order.
+    if plan is .Project { input: .Sort { input, keys, limit, offset }, items } {
+        for i in 0..ids.len() { for (id, e) in items { if id == s.output[i] && e.op == .Col { ids[i] = e.v.to_u64() } } }
+        plan = Plan.Sort { input: input.clone(), keys: keys.clone(), limit: limit, offset: offset }
+    }
+    let w: Pipe = lower(mut r, plan, [], pool)?
+    let t: u64 = store(mut r, w, ids, pool)?
+    let types: Vec<exec.Type> = [r.columns[id].typ for id in ids]
+    Answer { names: s.names.clone(), types: move types, runner: move r, table: t, ids: move ids }
+}
+
+/// The value of a subquery from its table.
+priv fn value_of(ctx: exec.Context, t: u64, q: Param) -> exec.Ex fails { exec.Error } {
+    let .Some(id) = q.id else { return exec.Ex.truth(ctx.rows(t) > 0) }
+    if ctx.rows(t) > 1 { fail wrong("a subquery used as a value gave ${ctx.rows(t)} rows") }
+    if ctx.rows(t) == 0 { return exec.Ex.null(q.typ) }
+    let v: Option<i64> = ctx.value(t, 0, id)
+    let .Some(x) = v else { return exec.Ex.null(q.typ) }
+    if q.typ == .Text { exec.Ex.text(ctx.text(t, 0, id)) } else { constant(q.typ, x) }
+}

@@ -1,0 +1,794 @@
+/// Runs a program's instructions over batches. Each worker has its own registers and its own share of
+/// the result.
+namespace exec
+
+/// What a text call returned for each string so far.
+pub struct Cache {
+    /// 0 for not asked yet, 1 for a value, 2 for null and 3 for a failure.
+    priv state: Vec<u8>,
+    priv vals: Vec<i64>,
+}
+
+/// Finished groups.
+pub struct Part {
+    priv n: u64,
+    priv keys: Vec<Vec<i64>>,
+    priv marks: Vec<u64>,
+    priv rows: Vec<i64>,
+    priv states: Vec<State>,
+}
+
+/// Room for one join that repeats rows.
+pub struct PairRoom {
+    /// Pairs waiting to be passed on: the row in the batch and the build row.
+    priv pair: Vec<i64>,
+    priv row: Vec<i64>,
+    /// The registers from before pairing, while the rest runs on pairs.
+    priv saved: Vec<Reg>,
+    priv hit: Vec<i64>,
+}
+
+pub struct Worker {
+    priv regs: Vec<Reg>,
+    priv own: Vec<parquet.StrTable>,
+    priv caches: Vec<Cache>,
+    priv rooms: Vec<PairRoom>,
+    priv idx: Vec<u32>,
+    priv codes: Vec<u64>,
+    priv gid: Vec<u32>,
+    priv buf: Vec<u8>,
+    /// Per build key or row: whether a probe touched it.
+    priv touched: Vec<u8>,
+    priv cols: Vec<Col>,
+    priv groups: Groups,
+    priv states: Vec<State>,
+    priv rows: Vec<i64>,
+    priv parts: Vec<Part>,
+    /// Groups at which the table is set aside and a new one started, and rows since the last time.
+    priv limit: u64,
+    priv fed: u64,
+    /// Where a `Top` can already turn rows away, by the first key.
+    priv bar: Option<i64>,
+    priv error: Option<Error>,
+    priv others: Vec<Worker>,
+    priv ready: bool,
+}
+
+/// More groups than this no longer fit the cache.
+priv const LOCAL_GROUPS: u64 = 65_536
+/// A direct table of this many bits still fits it.
+priv const LOCAL_BITS: u64 = 18
+
+pub fn Worker.new(cx: Context) -> Worker {
+    let p: view Prog = cx.prog
+    let w = Worker {
+        regs: [], own: [], caches: [], rooms: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
+        buf: [], touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.outs.len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
+        limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: true,
+    }
+    for _ in p.meta { w.regs.push(Reg.new()) }
+    for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
+    for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
+    for f in p.fixed {
+        let v: Option<i64> = f.v
+        if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(std.bytes.of_str(s)).to_i64()) }
+        w.regs[f.reg.to_u64()] = Reg.splat(v)
+    }
+    for _ in p.joins { w.rooms.push(PairRoom { pair: [], row: [], saved: [], hit: [] }) }
+    for i in p.ins {
+        if !(i.op is .Pairs(_)) { continue }
+        let .Pairs(k) = i.op else { continue }
+        for _ in i.live { w.rooms[k].saved.push(Reg.new()) }
+        w.rooms[k].hit = Vec.filled<i64>(BATCH, 0)
+    }
+    w.groups.slides = true
+    if p.sink is .Touch {
+        let j: view JoinRun = p.joins[p.joins.len() - 1]
+        let ix: view Index = cx.indexes[j.index]
+        w.touched = Vec.filled<u8>(if j.by_key { ix.groups.n } else { ix.rows }, 0)
+    }
+    if p.sink is .Group { for s in p.states { w.states.push(State.new(s)) } } else {
+        for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
+    }
+    w
+}
+
+priv fn too_big() -> Error { .Overflow { what: "a value is out of range for its type, or a division by zero" } }
+
+pub fn Worker.stop(mut w: Worker, move e: Error) { if w.error is .None { w.error = .Some(move e) } }
+
+/// Fails the query if a row that counts has a failed value in register `r`.
+@overflow(wrap)
+pub fn Worker.check(mut w: Worker, r: u32, n: u64) {
+    let x: view Reg = w.regs[r.to_u64()]
+    if !x.bad { return }
+    let any: u64 = 0
+    for k in 0..(n + 63) / 64 { any |= x.err[k] & low_mask(n - k * 64) }
+    if any != 0 { w.stop(too_big()) }
+}
+
+/// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
+/// is past the last. Returns how many rows are left.
+pub fn Worker.exec(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
+    let n: u64 = rows
+    let p: view Prog = cx.prog
+    let i: u64 = pc
+    while i < stop {
+        if n == 0 || w.error is .Some(_) { return 0 }
+        let x: view Ins = p.ins[i]
+        i += 1
+        match x.op {
+            .Filter => {
+                w.check(x.args[0], n)
+                n = w.drop_rows(x, n)
+            }
+            .Found => {
+                let k: u64 = picks_found(w.regs[x.args[0].to_u64()].vals, n, mut w.idx.slice_mut(0, BATCH))
+                n = w.squeeze_live(x, n, k)
+            }
+            .Probe(j) => { w.probe(cx, x, j, n) }
+            .Touch(j) => {
+                w.touch(cx, x, j, n)
+                return 0
+            }
+            .Pairs(j) => {
+                w.pair_up(cx, b, names, x, i, j, n, p.ins.len())
+                let kind: JoinKind = p.joins[j].kind
+                if !(kind is .Semi | .Anti | .Mark) { return 0 }
+                i = x.end
+            }
+            _ => { w.eval(cx, b, names, x, n) }
+        }
+    }
+    if stop == p.ins.len() && n > 0 && w.error is .None { w.take(cx, n) }
+    n
+}
+
+@overflow(wrap)
+priv fn picks_found(at: [i64], n: u64, mut out: [u32]) -> u64 requires n <= at.len() && n <= out.len() {
+    let k: u64 = 0
+    for i in 0..n {
+        out[k] = i.to_u32()
+        k += if at[i] >= 0 { 1u64 } else { 0u64 }
+    }
+    k
+}
+
+pub fn Worker.drop_rows(mut w: Worker, x: Ins, n: u64) -> u64 {
+    let k: u64 = picks(w.regs[x.args[0].to_u64()].vals, n, mut w.idx.slice_mut(0, BATCH))
+    w.squeeze_live(x, n, k)
+}
+
+pub fn Worker.squeeze_live(mut w: Worker, x: Ins, n: u64, k: u64) -> u64 {
+    if k < n && k > 0 { for r in x.live { w.regs[r.to_u64()].keep(w.idx, k) } }
+    k
+}
+
+pub fn Worker.probe(mut w: Worker, cx: Context, x: Ins, j: u64, n: u64) {
+    let run: view JoinRun = cx.prog.joins[j]
+    let ix: view Index = cx.indexes[run.index]
+    let d: Reg = std.mem.replace<Reg>(mut w.regs[x.dst.to_u64()], Reg.empty())
+    d.reset()
+    for r in run.keys { w.check(r, n) }
+    if run.keys.len() == 0 {
+        std.slice.fill<i64>(mut d.vals.slice_mut(0, n), if ix.rows > 0 { 0 } else { -1 })
+    } else {
+        ix.groups.find(w.regs, run.keys, n, mut w.codes, mut w.gid, mut d.vals)
+        if !ix.plain && !run.by_key { first_rows(ix.first, n, mut d.vals.slice_mut(0, n)) }
+    }
+    w.regs[x.dst.to_u64()] = move d
+}
+
+pub fn Worker.touch(mut w: Worker, cx: Context, x: Ins, j: u64, n: u64) {
+    let at: view Reg = w.regs[x.args[0].to_u64()]
+    if x.args.len() == 1 {
+        for i in 0..n { if at.vals[i] >= 0 { w.touched[at.vals[i].to_u64()] = 1 } }
+        return
+    }
+    let ok: view Reg = w.regs[x.args[1].to_u64()]
+    for i in 0..n { if at.vals[i] >= 0 && ok.vals[i] != 0 { w.touched[at.vals[i].to_u64()] = 1 } }
+    w.check(x.args[1], n)
+}
+
+/// How many pairs to gather before passing them on.
+priv const MAX_PAIRS: u64 = 65_536
+
+@overflow(wrap)
+pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
+    let run: view JoinRun = cx.prog.joins[j]
+    let ix: view Index = cx.indexes[run.index]
+    let exists: bool = !(run.kind is .Inner | .Left)
+    for r in run.keys { w.check(r, n) }
+    let room: PairRoom = std.mem.replace<PairRoom>(mut w.rooms[j], PairRoom { pair: [], row: [], saved: [], hit: [] })
+    room.pair.clear()
+    room.row.clear()
+    std.slice.fill<i64>(mut room.hit.slice_mut(0, n), 0)
+    let key: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    if run.keys.len() == 0 {
+        if ix.rows == 0 { std.slice.fill<i64>(mut key.slice_mut(0, n), -1) }
+    } else {
+        ix.groups.find(w.regs, run.keys, n, mut w.codes, mut w.gid, mut key)
+    }
+    let pr: u64 = run.pair.to_u64()
+    let rr: u64 = run.row.to_u64()
+    let k: u64 = 0
+    let i: u64 = 0
+    let next: u64 = 0
+    let last: u64 = 0
+    // Fills the pair registers, checks them, and keeps what passes.
+    while i < n || next < last {
+        while k < BATCH && (i < n || next < last) {
+            if next == last {
+                let g: i64 = key[i]
+                i += 1
+                if g < 0 { continue }
+                next = ix.starts[g.to_u64()].to_u64()
+                last = ix.starts[g.to_u64() + 1].to_u64()
+            }
+            let m: u64 = std.num.min(BATCH - k, last - next)
+            for t in 0..m {
+                w.regs[pr].vals[k + t] = (i - 1).to_i64()
+                w.regs[rr].vals[k + t] = ix.list[next + t].to_i64()
+            }
+            k += m
+            next += m
+        }
+        if k == 0 { break }
+        w.regs[pr].reset()
+        w.regs[rr].reset()
+        let cond: Option<u64> = .None
+        if x.cond is .Some(r) {
+            if w.exec(cx, b, names, pc, x.end, k) == 0 { break }
+            w.check(r, k)
+            cond = .Some(r.to_u64())
+        }
+        for t in 0..k {
+            if cond is .Some(r) && w.regs[r].vals[t] == 0 { continue }
+            let at: i64 = w.regs[pr].vals[t]
+            let row: i64 = w.regs[rr].vals[t]
+            if run.kind is .BuildSemi | .BuildAnti | .BuildMark {
+                w.touched[row.to_u64()] = 1
+                continue
+            }
+            if run.single && room.hit[at.to_u64()] != 0 { w.stop(wrong("a scalar subquery gave more than one row")) }
+            room.hit[at.to_u64()] = 1
+            if exists { continue }
+            room.pair.push(at)
+            room.row.push(row)
+        }
+        k = 0
+        if room.pair.len() >= MAX_PAIRS { w.pass_pairs(cx, b, names, x, mut room, pr, rr, end) }
+    }
+    if run.kind == .Left {
+        for t in 0..n {
+            if room.hit[t] != 0 { continue }
+            room.pair.push(t.to_i64())
+            room.row.push(-1)
+        }
+    }
+    if !exists { w.pass_pairs(cx, b, names, x, mut room, pr, rr, end) } else {
+        let d: Reg = std.mem.replace<Reg>(mut w.regs[x.dst.to_u64()], Reg.empty())
+        d.reset()
+        let _ = std.slice.copy_from<i64>(mut d.vals.slice_mut(0, n), room.hit[0..n])
+        w.regs[x.dst.to_u64()] = move d
+    }
+    w.rooms[j] = move room
+}
+
+/// Runs what follows the join over the pairs gathered so far.
+pub fn Worker.pass_pairs(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, mut room: PairRoom, pr: u64, rr: u64, end: u64) {
+    let live: view Vec<u32> = x.live
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    let from: u64 = 0
+    while from < room.pair.len() && w.error is .None {
+        let k: u64 = std.num.min(BATCH, room.pair.len() - from)
+        let _ = std.slice.copy_from<i64>(mut w.regs[pr].vals.slice_mut(0, k), room.pair[from..from + k])
+        let _ = std.slice.copy_from<i64>(mut w.regs[rr].vals.slice_mut(0, k), room.row[from..from + k])
+        w.regs[pr].reset()
+        w.regs[rr].reset()
+        for t in 0..live.len() {
+            let d: Reg = std.mem.replace<Reg>(mut w.regs[live[t].to_u64()], Reg.empty())
+            d.pick(room.saved[t], w.regs[pr], k)
+            w.regs[live[t].to_u64()] = move d
+        }
+        let _ = w.exec(cx, b, names, x.end, end, k)
+        from += k
+    }
+    for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
+    room.pair.clear()
+    room.row.clear()
+}
+
+/// Rows `at` of another register.
+pub fn Reg.pick(mut r: Reg, from: Reg, at: Reg, n: u64) {
+    r.reset()
+    gather(from.vals, at.vals, n, mut r.vals.slice_mut(0, n))
+    if from.nulls {
+        r.nulls = true
+        gather_bits(from.valid, at.vals, n, mut r.valid.slice_mut(0, WORDS))
+    }
+    if from.bad {
+        r.bad = true
+        gather_bits(from.err, at.vals, n, mut r.err.slice_mut(0, WORDS))
+    }
+}
+
+// ---- Values ----
+
+pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, n: u64) {
+    if x.op is .Text(t) { return w.eval_text(cx, names, x, t, n) }
+    let at: u64 = x.dst.to_u64()
+    let d: Reg = std.mem.replace<Reg>(mut w.regs[at], Reg.empty())
+    let regs: view Vec<Reg> = w.regs
+    let a: u64 = x.args[0].to_u64()
+    let z: u64 = if x.args.len() > 1 { x.args[1].to_u64() } else { a }
+    match x.op {
+        .Fetch { from, col, up } => match from {
+            .Batch => { fetch_batch(mut d, b, cx.prog.meta[at].typ, col, regs[a], n) }
+            .Store(s) => {
+                let c: view Col = cx.stores[s].cols[col]
+                d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
+            }
+            .Reg(r) => { d.pick(regs[r.to_u64()], regs[a], n) }
+            .Codes(k) => { d.fetch(cx.prog.codes[k].codes, false, [], regs[a], n, false) }
+        },
+        .Arith(op) => { d.arith(op, regs[a], regs[z], n) }
+        .Real(op) => { d.real_op(op, regs[a], regs[z], n) }
+        .IntDiv(rest) => { d.int_div(rest, regs[a], regs[z], n) }
+        .Cmp { op, reals } => { d.compare(op, reals, regs[a], regs[z], n) }
+        .Same => { d.same(regs[a], regs[z], n) }
+        .And | .Or => {
+            d.take_all(regs[a], n)
+            for k in 1..x.args.len() { d.also(regs[x.args[k].to_u64()], x.op == .Or, n) }
+        }
+        .Not => { d.negate(regs[a], n) }
+        .Truth => {
+            d.take_all(regs[a], n)
+            d.nulls = false
+        }
+        .IsNull => { d.is_null(regs[a], n) }
+        .Case => {
+            let k: u64 = x.args.len() - 1
+            d.take_all(regs[x.args[k].to_u64()], n)
+            while k > 0 {
+                d.choose(regs[x.args[k - 2].to_u64()], regs[x.args[k - 1].to_u64()], n)
+                k -= 2
+            }
+        }
+        .Coalesce => {
+            d.take_all(regs[a], n)
+            for k in 1..x.args.len() {
+                if !d.nulls { break }
+                d.fill_nulls(regs[x.args[k].to_u64()], n)
+            }
+        }
+        .InSet(s) => { d.in_set(regs[a], cx.prog.sets[s], n) }
+        .Conv(how) => { d.convert(how, regs[a], n) }
+        .Mask => {
+            d.take_all(regs[a], n)
+            for i in 0..n { if regs[z].vals[i] == 0 { d.set_null(i) } }
+            d.blame(regs[z])
+        }
+        .Hit(j) => { hits(mut d, regs[a], regs, cx, j, n) }
+        .Unmatch => {
+            d.reset()
+            d.blame(regs[z])
+            for i in 0..n { d.vals[i] = if regs[z].vals[i] != 0 { regs[a].vals[i] } else { -1 } }
+        }
+        _ => {}
+    }
+    w.regs[at] = move d
+}
+
+/// Whether a probe found a row. By `IN`'s rules a miss is unknown when a null was involved.
+priv fn hits(mut d: Reg, at: Reg, regs: Vec<Reg>, cx: Context, j: u64, n: u64) {
+    d.reset()
+    for i in 0..n { d.vals[i] = if at.vals[i] >= 0 { 1i64 } else { 0i64 } }
+    let run: view JoinRun = cx.prog.joins[j]
+    let ix: view Index = cx.indexes[run.index]
+    if !run.null_aware || ix.rows == 0 { return }
+    let key: view Reg = regs[run.keys[0].to_u64()]
+    if !ix.nulls && !key.nulls { return }
+    for i in 0..n {
+        if at.vals[i] < 0 && (ix.nulls || !bit(key.valid, i)) { d.set_null(i) }
+    }
+}
+
+@overflow(wrap)
+priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u64) {
+    if t != .Text {
+        d.fetch(b.ints[col], b.has_nulls[col], b.valid[col], at, n, true)
+        if t == .Double { tidy(mut d.vals.slice_mut(0, n), n) }
+        d.clean(n)
+        return
+    }
+    d.reset()
+    let ids: [u32] = b.ids[col]
+    let top: u32 = 0
+    for i in 0..n {
+        let id: u32 = ids[at.vals[i].to_u64()]
+        top = if id > top { id } else { top }
+        d.vals[i] = id.to_i64()
+    }
+    if top < parquet.NULL_ID { return }
+    for i in 0..n { if d.vals[i] >= parquet.NULL_ID.to_i64() { d.set_null(i) } }
+}
+
+pub fn Reg.fill_nulls(mut r: Reg, a: Reg, n: u64) {
+    let left: bool = false
+    for i in 0..n {
+        if bit(r.valid, i) { continue }
+        if a.nulls && !bit(a.valid, i) {
+            left = true
+            continue
+        }
+        r.vals[i] = a.vals[i]
+        r.valid[i >> 6] = r.valid[i >> 6] | (1u64 << (i & 63))
+        if a.bad && bit(a.err, i) { r.fail_row(i) }
+    }
+    r.nulls = left
+}
+
+@overflow(wrap)
+pub fn Reg.in_set(mut r: Reg, a: Reg, s: IntSet, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, a)
+    r.blame(a)
+    let xs: [i64] = s.vals
+    if xs.len() <= 8 {
+        let out: [i64] = r.vals.slice_mut(0, n)
+        std.slice.fill<i64>(mut out, 0)
+        for v in xs { for i in 0..n { out[i] = out[i] | (if a.vals[i] == v { 1i64 } else { 0i64 }) } }
+    } else {
+        for i in 0..n {
+            let v: i64 = a.vals[i]
+            let lo: u64 = 0
+            let hi: u64 = xs.len()
+            while lo < hi {
+                let m: u64 = (lo + hi) / 2
+                if xs[m] < v { lo = m + 1 } else { hi = m }
+            }
+            r.vals[i] = if lo < xs.len() && xs[lo] == v { 1 } else { 0 }
+        }
+    }
+    r.clean(n)
+    if s.unknown { for i in 0..n { if r.vals[i] == 0 { r.set_null(i) } } }
+}
+
+@overflow(wrap)
+pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, a)
+    r.blame(a)
+    let xs: [i64] = a.vals
+    match how {
+        .IntToReal(s) => {
+            let unit: f64 = pow10(std.num.min(s, 18)).to_f64()
+            let out: [i64] = r.vals.slice_mut(0, n)
+            for i in 0..n { out[i] = std.f64.to_bits(xs[i].to_f64() / unit).to_i64() }
+        }
+        .RealToInt(s) => { for i in 0..n { if real_to_int(real(xs[i]), s) is .Some(v) { r.vals[i] = v } else { r.fail_row(i) } } }
+        .Rescale { from, to } => { r.rescale_all(xs, from, to, n) }
+        .DateToTime => { for i in 0..n { r.vals[i] = xs[i] * DAY_MICROS } }
+        .TimeToDate => { for i in 0..n { r.vals[i] = std.i64.div_floor(xs[i], DAY_MICROS) } }
+        .ToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
+        .RealToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
+        .AddMonths { months, micros, time } => {
+            for i in 0..n {
+                let day: i64 = if time { std.i64.div_floor(xs[i], DAY_MICROS) } else { xs[i] }
+                let moved: i64 = if months == 0 { day } else { add_months(day, months) }
+                r.vals[i] = if time { moved * DAY_MICROS + (xs[i] - day * DAY_MICROS) + micros } else { moved + micros / DAY_MICROS }
+            }
+        }
+        .NegInt => { for i in 0..n { if xs[i] == std.i64.MIN { r.fail_row(i) } else { r.vals[i] = 0 - xs[i] } } }
+        .NegReal => { for i in 0..n { r.vals[i] = unreal(0.0 - real(xs[i])) } }
+        .AbsInt => { for i in 0..n { if xs[i] == std.i64.MIN { r.fail_row(i) } else { r.vals[i] = if xs[i] < 0 { 0 - xs[i] } else { xs[i] } } } }
+        .Real(f) => {
+            for i in 0..n {
+                let v: f64 = real(xs[i])
+                let y: f64 = match f {
+                    .Abs => v.abs(),
+                    .Round => v.round(),
+                    .Floor => v.floor(),
+                    .Ceil => v.ceil(),
+                    .Sqrt => v.sqrt(),
+                    .Ln => v.ln(),
+                    _ => v.exp(),
+                }
+                r.vals[i] = unreal(y)
+            }
+        }
+        .RoundInt { f, digits } => {
+            if digits > 18 {
+                std.slice.fill<i64>(mut r.vals.slice_mut(0, n), 0)
+                return
+            }
+            let d: i64 = pow10(digits)
+            for i in 0..n {
+                let q: i64 = match f {
+                    .Floor => std.i64.div_floor(xs[i], d),
+                    .Ceil => 0 - std.i64.div_floor(0 - xs[i], d),
+                    _ => rescale(xs[i], digits, 0) ?? 0,
+                }
+                r.vals[i] = q * d
+            }
+        }
+        .Part { f, time } => { for i in 0..n { r.vals[i] = date_part(f, xs[i], time) } }
+    }
+    r.clean(n)
+}
+
+@overflow(wrap)
+pub fn Reg.rescale_all(mut r: Reg, xs: [i64], from: u32, to: u32, n: u64) {
+    if to > from && to - from <= 18 {
+        let unit: i64 = pow10(to - from)
+        let bits: u64 = 128 - std.u64.leading_zeros(magnitude(xs, n)) - std.u64.leading_zeros(unit.to_u64())
+        if bits < 63 {
+            let out: [i64] = r.vals.slice_mut(0, n)
+            for i in 0..n { out[i] = xs[i] * unit }
+            return
+        }
+    }
+    for i in 0..n { if rescale(xs[i], from, to) is .Some(v) { r.vals[i] = v } else { r.fail_row(i) } }
+}
+
+@overflow(wrap)
+priv fn date_part(f: Func, v: i64, time: bool) -> i64 {
+    let day: i64 = if time { std.i64.div_floor(v, DAY_MICROS) } else { v }
+    let us: i64 = if time { v - day * DAY_MICROS } else { 0 }
+    match f {
+        .Hour => { return us / 3_600_000_000 }
+        .Minute => { return us / 60_000_000 % 60 }
+        .Second => { return us / 1_000_000 % 60 }
+        .Epoch => { return day * 86_400 + us / 1_000_000 }
+        .TruncDay => { return day }
+        // 1970-01-01 was a Thursday.
+        .Dow => { return std.i64.rem_floor(day + 4, 7) }
+        .TruncWeek => { return day - std.i64.rem_floor(day + 3, 7) }
+        _ => {}
+    }
+    let (y, m, d) = civil_from_days(day)
+    match f {
+        .Year => y,
+        .Month => m,
+        .Day => d,
+        .Quarter => (m + 2) / 3,
+        .TruncYear => days_from_civil(y, 1, 1),
+        .TruncQuarter => days_from_civil(y, (m - 1) / 3 * 3 + 1, 1),
+        _ => days_from_civil(y, m, 1),
+    }
+}
+
+// ---- Text ----
+
+priv fn string_of(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: [parquet.StrTable], from: Names, id: i64) -> [u8] from { own, shared, names } {
+    match from {
+        .Scan(c) => names[c].at(id.to_u64()),
+        .Shared(d) => shared[d].at(id.to_u64()),
+        .Own(d) => own[d].at(id.to_u64()),
+        .None => names[0].at(0),
+    }
+}
+
+priv fn known_strings(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: [parquet.StrTable], from: Names) -> u64 {
+    match from {
+        .Scan(c) => names[c].len(),
+        .Shared(d) => shared[d].len(),
+        .Own(d) => own[d].len(),
+        .None => 0,
+    }
+}
+
+pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x: Ins, t: u64, n: u64) {
+    let call: view TextCall = cx.prog.calls[t]
+    let at: u64 = x.dst.to_u64()
+    let d: Reg = std.mem.replace<Reg>(mut w.regs[at], Reg.empty())
+    d.reset()
+    for r in x.args {
+        let a: view Reg = w.regs[r.to_u64()]
+        d.blame(a)
+        if a.nulls { for i in 0..n { if !bit(a.valid, i) { d.set_null(i) } } }
+    }
+    if x.args.len() == 1 {
+        let only: u64 = 0
+        for i in 0..call.args.len() { if call.args[i].reg is .Some(_) { only = i } }
+        if call.args[only].typ == .Text {
+            w.eval_cached(cx, names, call, only, x.args[0].to_u64(), t, mut d, n)
+            w.regs[at] = move d
+            return
+        }
+    }
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) { continue }
+        let v: Outcome = w.call_row(cx, names, call, i)
+        w.settle(mut d, move v, call, i)
+    }
+    w.regs[at] = move d
+}
+
+pub fn Worker.settle(mut w: Worker, mut d: Reg, move v: Outcome, call: TextCall, i: u64) {
+    match v {
+        .Num(y) => { d.vals[i] = y }
+        .Null => { d.set_null(i) }
+        .Fail => { d.fail_row(i) }
+        .Text => { d.vals[i] = w.own[call.out].intern(w.buf).to_i64() }
+    }
+}
+
+/// Runs a call on row `i`'s arguments.
+pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, i: u64) -> Outcome {
+    let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.buf, [])
+    let none: [u8] = ""
+    let texts: [u64; 3] = [std.u64.MAX, std.u64.MAX, std.u64.MAX]
+    let nums: [i64; 2] = [0, 0]
+    let k: u64 = 0
+    let m: u64 = 0
+    for a in 0..call.args.len() {
+        let g: view TextArg = call.args[a]
+        if g.typ == .Text {
+            if k < 3 { texts[k] = a }
+            k += 1
+        } else {
+            let v: i64 = if g.reg is .Some(r) { w.regs[r.to_u64()].vals[i] } else { g.v }
+            if m < 2 { nums[m] = v }
+            m += 1
+        }
+    }
+    let a: [u8] = if texts[0] < call.args.len() { w.arg_text(cx, names, call.args[texts[0]], i) } else { none }
+    let b: [u8] = if texts[1] < call.args.len() { w.arg_text(cx, names, call.args[texts[1]], i) } else { none }
+    let c: [u8] = if texts[2] < call.args.len() { w.arg_text(cx, names, call.args[texts[2]], i) } else { none }
+    let v: Outcome = text_call(call, a, b, c, nums[0], nums[1], mut buf)
+    w.buf = move buf
+    v
+}
+
+pub fn Worker.arg_text(w: Worker, cx: Context, names: [parquet.StrTable], g: TextArg, i: u64) -> [u8] from { w, cx, names, g } {
+    if g.reg is .Some(r) { return string_of(w.own, cx.dicts, names, g.names, w.regs[r.to_u64()].vals[i]) }
+    g.s
+}
+
+/// Runs a call that depends on one string only, once per string.
+pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, mut d: Reg, n: u64) {
+    let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
+    let from: Names = call.args[only].names
+    let size: u64 = known_strings(w.own, cx.dicts, names, from)
+    // Strings that won't be seen again have nothing to gain from a cache.
+    let lasting: u64 = if from is .Scan(c) { names[c].stable() } else { size }
+    size = lasting
+    if cache.state.len() < size {
+        // Doubling, as the scan's tables grow batch by batch.
+        size = std.num.max(size, cache.state.len() * 2)
+        while cache.state.len() < size { cache.state.push(0) }
+        grow_to(mut cache.vals, size)
+    }
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) { continue }
+        let id: u64 = w.regs[r].vals[i].to_u64()
+        let once: bool = id >= lasting
+        if once || cache.state[id] == 0 {
+            let v: Outcome = match call.op {
+                .Copy => .Num(copy_string(mut w, cx, names, from, id, call.out)),
+                .Find(k) => .Num(if cx.dicts[k].find(string_of(w.own, cx.dicts, names, from, id.to_i64())) is .Some(y) { y.to_i64() } else { -1 }),
+                .Plain(_) => w.call_row(cx, names, call, i),
+            }
+            if once {
+                w.settle(mut d, move v, call, i)
+                continue
+            }
+            let (s, y) = match v {
+                .Num(q) => (1u8, q),
+                .Text => (1u8, w.own[call.out].intern(w.buf).to_i64()),
+                .Null => (2u8, 0i64),
+                .Fail => (3u8, 0i64),
+            }
+            cache.state[id] = s
+            cache.vals[id] = y
+        }
+        let s: u8 = cache.state[id]
+        d.vals[i] = cache.vals[id]
+        if s == 2 { d.set_null(i) } else if s == 3 { d.fail_row(i) }
+    }
+    w.caches[t] = move cache
+}
+
+priv fn copy_string(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, id: u64, out: u64) -> i64 {
+    let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[out], parquet.StrTable.new())
+    let r: i64 = into.intern(string_of(w.own, cx.dicts, names, from, id.to_i64())).to_i64()
+    w.own[out] = move into
+    r
+}
+
+// ---- The end of the pipeline ----
+
+pub fn Worker.take(mut w: Worker, cx: Context, rows: u64) {
+    let p: view Prog = cx.prog
+    let n: u64 = rows
+    for r in p.outs { w.check(r, n) }
+    for s in p.states { w.check(s.arg, n) }
+    if w.bar is .Some(bar) {
+        let k: u64 = w.pass_bar(p, bar, n)
+        if k == 0 { return }
+        if k < n {
+            let done: Vec<u32> = []
+            for r in p.outs {
+                if done.contains(r) { continue }
+                w.regs[r.to_u64()].keep(w.idx, k)
+                done.push(r)
+            }
+        }
+        n = k
+    }
+    match p.sink {
+        .Touch => {}
+        .Collect | .Top => {
+            for k in 0..p.outs.len() {
+                let r: view Reg = w.regs[p.outs[k].to_u64()]
+                w.cols[k].append(r.vals, r.nulls, r.valid, n)
+            }
+            // Without columns, the count is all there is.
+            w.fed += n
+            if p.sink is .Top { w.prune_top(cx, false) }
+        }
+        .Group => {
+            if !w.groups.assign(w.regs, p.outs, n, mut w.gid) {
+                w.finish_part(cx)
+                let _ = w.groups.assign(w.regs, p.outs, n, mut w.gid)
+            }
+            let groups: u64 = w.groups.n
+            for s in 0..w.states.len() {
+                let st: State = std.mem.replace<State>(mut w.states[s], State.blank())
+                st.update(w.regs, w.gid, n, groups, w.rows, w.own, cx.dicts)
+                w.states[s] = move st
+            }
+            grow_with(mut w.rows, groups, 0)
+            count_rows(w.gid, n, groups, mut w.rows.slice_mut(0, groups))
+            w.fed += n
+            if groups > w.limit { w.set_aside(cx) }
+        }
+    }
+}
+
+/// Starts a new table when this one has outgrown the cache, unless it is what keeps rows few.
+pub fn Worker.set_aside(mut w: Worker, cx: Context) {
+    if w.fed > w.groups.n * 4 {
+        w.limit *= 2
+        return
+    }
+    w.finish_part(cx)
+}
+
+pub fn Worker.finish_part(mut w: Worker, cx: Context) {
+    let n: u64 = w.groups.n
+    w.fed = 0
+    if n == 0 { return }
+    let part = Part { n: n, keys: [], marks: [], rows: [], states: [] }
+    part.keys = std.mem.replace<Vec<Vec<i64>>>(mut w.groups.keys, [])
+    for _ in 0..w.groups.nk { w.groups.keys.push([]) }
+    part.marks = std.mem.replace<Vec<u64>>(mut w.groups.marks, [])
+    part.rows = std.mem.replace<Vec<i64>>(mut w.rows, [])
+    part.states = std.mem.replace<Vec<State>>(mut w.states, [])
+    for s in cx.prog.states { w.states.push(State.new(s)) }
+    w.groups.clear(n)
+    w.parts.push(move part)
+}
+
+impl scan.Sink<Context> for Worker {
+    fn batch(mut s: Self, shared: Context, b: scan.Batch, names: [parquet.StrTable]) {
+        if s.error is .Some(_) { return }
+        if !s.ready { s = Worker.new(shared) }
+        let at: u64 = shared.prog.rows.to_u64()
+        s.regs[at].reset()
+        let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
+        let _ = s.exec(shared, b, names, 0, shared.prog.ins.len(), n)
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.others.push(move other) }
+    // It sets itself up at its first batch, when it sees the program.
+    fn fork(_s: Self) -> Self { Worker.blank() }
+}
+
+pub fn Worker.blank() -> Worker {
+    Worker {
+        regs: [], own: [], caches: [], rooms: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
+        rows: [], parts: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: false,
+    }
+}

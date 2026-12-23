@@ -46,8 +46,12 @@ pub fn open_tables(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> ne
         if dir.ends_with(".json") { continue }
         let v: str = std.text.from_utf8_lossy(found[next])
         next += 1
-        let n: u64 = std.text.parse_u64(v.trim()) catch { _ => fail bad_table(dir, "version hint $v") }
-        at[i] = "$dir/metadata/v$n.metadata.json"
+        let word: str = v.trim().clone()
+        if word.len() == 0 || word.contains("/") { fail bad_table(dir, "version hint $v") }
+        // Most writers count versions. DuckDB's hint is the rest of the file's name.
+        let number: Option<u64> = try std.text.parse_u64(word)
+        let counted: bool = number is .Some(_)
+        at[i] = if counted { "$dir/metadata/v$word.metadata.json" } else { "$dir/metadata/$word.metadata.json" }
     }
     let docs: Vec<Vec<u8>> = pool.read_all(at) catch { e => fail .Store { error: e.clone() } }
     let out: Vec<iceberg.Table> = []
@@ -78,13 +82,21 @@ priv fn bind(spec: ScanSpec, t: iceberg.Table) -> ScanSpec fails { ScanError } {
     out
 }
 
-priv fn predicates(spec: ScanSpec) -> Vec<iceberg.Pred> {
+/// The scan's filters as the table's metadata is checked against them: a range and any set within
+/// it, or strings.
+priv fn predicates(spec: ScanSpec, t: iceberg.Table) -> Vec<iceberg.Pred> {
     let out: Vec<iceberg.Pred> = []
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
-        if range_of(spec, c) is .Some(r) { out.push(iceberg.Pred { field_id: col.field_id, lo: r.lo, hi: r.hi, names: [] }) }
+        if range_of(spec, c) is .Some(r) {
+            let p = iceberg.Pred { field_id: col.field_id, lo: r.lo, hi: r.hi, names: [] }
+            // Sets on one column were merged into one.
+            for m in spec.members { if m.col == c { p.base = m.base; p.bits = m.bits.clone() } }
+            out.push(move p)
+        }
         if col.one_of.len() > 0 { out.push(iceberg.Pred { field_id: col.field_id, lo: 0, hi: 0, names: col.one_of.clone() }) }
     }
+    iceberg.prepare(t, mut out)
     out
 }
 
@@ -157,7 +169,7 @@ pub fn plan_table(t: iceberg.Table, want: ScanSpec, pool: objstore.Pool, opt: Sc
     let spec: ScanSpec = bind(want, t)?
     let .Some(snap) = t.snapshot else { return Plan.new([], spec, opt) }
     if snap.list.len() == 0 { fail unsupported(t.location, "a v1 table without a manifest list") }
-    let preds: Vec<iceberg.Pred> = predicates(spec)
+    let preds: Vec<iceberg.Pred> = predicates(spec, t)
     let stats = ScanStats {}
     let lists: Vec<Vec<u8>> = pool.read_frozen([snap.list.clone()]) catch { e => fail .Store { error: e.clone() } }
     let all: Vec<iceberg.Manifest> = iceberg.parse_manifest_list(lists[0]) catch { e => fail table_error(snap.list, e) }
@@ -222,7 +234,7 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
             continue
         }
         let e: view iceberg.Entry = data[i]
-        if d.seq < e.seq { continue }
+        if d.seq < e.seq || d.spec_id != e.spec_id || d.partition != e.partition { continue }
         target.push(i)
         urls.push(d.url.clone())
         ranges.push(objstore.Range { off: d.blob_at, len: d.blob_len })
@@ -244,22 +256,30 @@ priv struct Positions {
     priv pos: Vec<u64>,
 }
 
-/// Sequence numbers of the delete files and of the data files.
+/// Sequence numbers of the delete files and of the data files, and the partition each is in.
 priv struct Ages {
     priv deletes: Vec<i64>,
     priv data: Vec<i64>,
+    priv delete_parts: Vec<u32>,
+    priv data_parts: Vec<u32>,
 }
+
+priv const NO_PART: u32 = 0xffff_ffff
+
+/// A name for the partition a file is in, spec included.
+priv fn part_key(e: iceberg.Entry) -> str { "${e.spec_id} ${e.partition}" }
 
 impl Sink<Ages> for Positions {
     fn batch(mut s: Self, ages: Ages, b: Batch, _names: [parquet.StrTable]) {
         let seq: i64 = ages.deletes[b.file]
+        let part: u32 = ages.delete_parts[b.file]
         for w in 0..b.sel.len() {
             let bits: u64 = b.sel[w]
             while bits != 0 {
                 let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
                 bits = bits & (bits - 1)
                 let f: u32 = b.ids[0][i]
-                if seq < ages.data[f.to_u64()] || b.ints[1][i] < 0 { continue }
+                if seq < ages.data[f.to_u64()] || part != ages.data_parts[f.to_u64()] || b.ints[1][i] < 0 { continue }
                 s.file.push(f)
                 s.pos.push(b.ints[1][i].to_u64())
             }
@@ -277,9 +297,15 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
     let paths: Vec<str> = []
-    let ages = Ages { deletes: [], data: [] }
+    let ages = Ages { deletes: [], data: [], delete_parts: [], data_parts: [] }
+    let parts: Map<str, u32> = Map.new()
     for i in 0..data.len() {
         paths.push(data[i].url.clone())
+        let key: str = part_key(data[i])
+        let known: Option<u32> = parts.lookup(key)
+        let part: u32 = known ?? parts.len().to_u32()
+        if known is .None { parts.insert(key, part) }
+        ages.data_parts.push(part)
         // A deletion vector replaces every position delete of its file.
         ages.data.push(if p.files[i].vector { std.i64.MAX } else { data[i].seq })
     }
@@ -289,12 +315,15 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
     for d in deletes {
         if d.content != .PositionDeletes || d.format == "puffin" { continue }
         if d.format != "parquet" { fail unsupported(d.url, "delete files in ${d.format}") }
-        if !names_any(d, sorted) {
+        // A delete file covers its own partition only.
+        let part: u32 = parts.lookup(part_key(d)) ?? NO_PART
+        if part == NO_PART || !names_any(d, sorted) {
             p.stats.deletes_pruned += 1
             continue
         }
         files.push(DataFile { url: d.url.clone(), size: d.size, frozen: true })
         ages.deletes.push(d.seq)
+        ages.delete_parts.push(part)
     }
     if files.len() == 0 { return }
     p.stats.deletes += files.len()
@@ -403,7 +432,7 @@ impl Sink<KeyFiles> for Keys {
         let ids: Vec<Vec<i64>> = []
         for c in 0..n {
             let m: Vec<i64> = []
-            for t in theirs[c].names() { m.push(names[c].intern(t).to_i64()) }
+            for i in 0..theirs[c].len() { m.push(names[c].intern(theirs[c].at(i)).to_i64()) }
             ids.push(move m)
         }
         for g in 0..other.rows.len() {
@@ -445,9 +474,7 @@ priv fn apply_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, dele
             }
         }
         // Keys outside the query's own filter delete only rows the filter drops anyway.
-        let mine: Vec<iceberg.Pred> = []
-        for q in preds { if d.equality_ids.contains(q.field_id) { mine.push(q.clone()) } }
-        if hits && iceberg.bounds_match(t, d, mine) { left.push(d.clone()) } else { p.stats.deletes_pruned += 1 }
+        if hits && iceberg.bounds_match(t, d, preds, d.equality_ids) { left.push(d.clone()) } else { p.stats.deletes_pruned += 1 }
     }
     p.stats.deletes += left.len()
     while left.len() > 0 {
@@ -493,7 +520,7 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
     for i in 0..ids.len() {
         let c: Column = spec.columns[i].clone()
         c.output = false
-        for name in r.tables[i].names() { c.known.push(std.text.from_utf8_lossy(name)) }
+        for k in 0..r.tables[i].len() { c.known.push(std.text.from_utf8_lossy(r.tables[i].at(k))) }
         // No key has text here, but the table must still not grow.
         if c.kind == .Str && c.known.len() == 0 { c.known.push("") }
         cols.push(p.spec.columns.len())

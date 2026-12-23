@@ -1,0 +1,150 @@
+/// Set operations, and sorting a finished table.
+namespace exec
+
+/// Renumbers the strings of column `from` by the dictionary of column `to`, which gains those it
+/// lacks.
+@overflow(wrap)
+pub fn Context.share_strings(mut cx: Context, from_store: u64, from: u64, to_store: u64, to: u64) {
+    let a: view Col = cx.stores[from_store].cols[from]
+    let b: view Col = cx.stores[to_store].cols[to]
+    if a.typ != .Text || b.typ != .Text || a.dict == b.dict { return }
+    let old: u64 = a.dict
+    let new: u64 = b.dict
+    let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut cx.dicts[new], parquet.StrTable.new())
+    let map: Vec<i64> = Vec.filled<i64>(cx.dicts[old].len(), -1)
+    let vals: Vec<i64> = cx.stores[from_store].cols[from].vals.clone()
+    let col: view Col = cx.stores[from_store].cols[from]
+    for i in 0..vals.len() {
+        if !col.has(i) { continue }
+        let id: u64 = vals[i].to_u64()
+        if map[id] < 0 { map[id] = into.intern(cx.dicts[old].at(id)).to_i64() }
+        vals[i] = map[id]
+    }
+    cx.stores[from_store].cols[from].vals = move vals
+    cx.stores[from_store].cols[from].dict = new
+    cx.dicts[new] = move into
+}
+
+/// A table with only the columns it names, on its own.
+priv fn own_rows(cx: Context, table: u64) -> (Rows, Vec<u64>) {
+    let t: view Table = cx.tables[table]
+    let r: view Rows = cx.stores[t.store]
+    let out = Rows { n: r.n, cols: [] }
+    let ids: Vec<u64> = []
+    for c in 0..t.ids.len() {
+        if t.ids[c] == NO_NAME { continue }
+        ids.push(t.ids[c])
+        out.cols.push(r.cols[c].clone())
+    }
+    (move out, move ids)
+}
+
+/// Combines two tables column by column, by position. The result has the first one's numbers.
+@overflow(wrap)
+pub fn set_op(mut cx: Context, kind: SetKind, a: u64, b: u64) -> u64 fails { Error } {
+    let (left, ids) = own_rows(cx, a)
+    let (right, others) = own_rows(cx, b)
+    let width: u64 = ids.len()
+    if others.len() != width { fail wrong("the two sides of a set operation have $width and ${others.len()} columns") }
+    if width > MAX_KEYS && kind != .UnionAll { fail unsupported("comparing more than $MAX_KEYS columns") }
+    let na: u64 = left.n
+    let nb: u64 = right.n
+    // Copies, because the dictionaries they get may differ from what other tables need.
+    let sa: u64 = cx.stores.len()
+    cx.stores.push(move left)
+    cx.stores.push(move right)
+    for c in 0..width { cx.share_strings(sa + 1, c, sa, c) }
+    let bottom: Rows = std.mem.replace<Rows>(mut cx.stores[sa + 1], Rows { n: 0, cols: [] })
+    let _ = cx.stores.try_pop()
+    let top: Rows = std.mem.replace<Rows>(mut cx.stores[sa], Rows { n: 0, cols: [] })
+    let _ = cx.stores.try_pop()
+    for c in 0..width {
+        let up: Type = top.cols[c].typ
+        let low: Type = bottom.cols[c].typ
+        if up == .Null {
+            top.cols[c].typ = low
+            top.cols[c].dict = bottom.cols[c].dict
+        } else if (up == .Text) != (low == .Text) && low != .Null {
+            fail wrong("column ${c + 1} of a set operation is ${up.name()} on one side and ${low.name()} on the other")
+        }
+        top.cols[c].append(bottom.cols[c].vals, bottom.cols[c].nulls, bottom.cols[c].valid, nb)
+    }
+    top.n = na + nb
+    if kind == .UnionAll { return cx.add(move top, ids) }
+    let g: Groups = Groups.new(width, 16)
+    let regs: Vec<Reg> = []
+    let ks: Vec<u32> = []
+    for c in 0..width {
+        regs.push(Reg.new())
+        ks.push(c.to_u32())
+    }
+    let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let first: Vec<u32> = []
+    let mine: Vec<i64> = []
+    let theirs: Vec<i64> = []
+    let from: u64 = 0
+    while from < na + nb {
+        let n: u64 = std.num.min(BATCH, na + nb - from)
+        for c in 0..width { regs[c].load(top.cols[c], from, n) }
+        let _ = g.assign(regs, ks, n, mut gid)
+        for i in 0..n {
+            let e: u64 = gid[i].to_u64()
+            if e == first.len() {
+                first.push((from + i).to_u32())
+                mine.push(0)
+                theirs.push(0)
+            }
+            if from + i < na { mine[e] += 1 } else { theirs[e] += 1 }
+        }
+        from += n
+    }
+    let rows: Vec<u32> = []
+    for e in 0..first.len() {
+        let times: i64 = match kind {
+            .Intersect => if mine[e] > 0 && theirs[e] > 0 { 1 } else { 0 },
+            .IntersectAll => std.num.min(mine[e], theirs[e]),
+            .Except => if mine[e] > 0 && theirs[e] == 0 { 1 } else { 0 },
+            _ => mine[e] - theirs[e],
+        }
+        for _ in 0..times { rows.push(first[e]) }
+    }
+    cx.add(top.take_rows(rows), ids)
+}
+
+/// A table's rows in order, after leaving out `offset` of them and at most `limit`.
+pub fn sort(mut cx: Context, table: u64, keys: Vec<SortKey>, limit: Option<u64>, offset: u64) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    // A few first rows are found without sorting the rest.
+    if limit is .Some(few) && std.u64.saturating_add(few, offset) < cx.rows(table) / 8 {
+        let ids: Vec<u64> = [id for id in cx.tables[table].ids if id != NO_NAME]
+        return run_tables(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Top { ids: move ids, keys: keys.clone(), limit: few, offset: offset } })?
+    }
+    let store: u64 = cx.tables[table].store
+    let ids: Vec<u64> = []
+    for k in keys { ids.push(k.id) }
+    let at: Vec<u64> = places(cx, table, ids)?
+    let r: view Rows = cx.stores[store]
+    let order: Vec<u32> = cut(sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers), limit ?? std.u64.MAX, offset)
+    let out: Rows = r.take_wide(order)
+    let names: Vec<u64> = cx.tables[table].ids.clone()
+    while names.len() < out.cols.len() { names.push(NO_NAME) }
+    cx.add(move out, names)
+}
+
+/// The value of an expression that reads no columns, by the same rules as over rows.
+pub fn constant(e: Ex) -> Ex fails { Error } {
+    if e.is_const() || e.typ == .Interval { return e.clone() }
+    let cx: Context = Context.new(1)
+    let p = Pipeline { source: .One, steps: [.Compute { items: [(0, e.clone())] }], finish: .Collect { ids: [0] } }
+    cx.prog = compile(mut cx, p, 0, 1)?
+    let w: Worker = Worker.new(cx)
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    w.run_rows(cx, none, 0, 1)
+    if w.error is .Some(x) { fail x.clone() }
+    if !w.cols[0].has(0) { return Ex.null(e.typ) }
+    let v: i64 = w.cols[0].vals[0]
+    if e.typ == .Text {
+        let bytes: [u8] = name_of(w.own, cx.dicts, cx.prog.meta[cx.prog.outs[0].to_u64()].names, v.to_u64())
+        return Ex.text(std.text.from_utf8_lossy(bytes))
+    }
+    Ex { op: .Const, typ: e.typ, v: v }
+}

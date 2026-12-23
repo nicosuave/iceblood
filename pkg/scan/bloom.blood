@@ -1,0 +1,163 @@
+/// Bloom filters: which row groups they may rule out, and when asking them is worth the bytes.
+namespace scan
+
+/// The most values a filter on a column may allow and still be looked up in Bloom filters.
+priv const MAX_NEEDLES: u64 = 64
+
+/// What a request sent along with others costs, as bytes read instead. Parts of a filter closer
+/// than this are read as one.
+priv const REQUEST_COST: u64 = 65536
+
+/// A Bloom filter that could show that none of a column's wanted values is in a row group.
+priv struct Probe {
+    priv col: u64,
+    priv place: parquet.BloomPlace,
+    /// The wanted values that the group's statistics allow, hashed.
+    priv hashes: Vec<u64>,
+    /// How many values the filter was built from, at most.
+    priv values: u64,
+}
+
+/// For each integer column, the values its filter allows, if they are few.
+priv fn small_sets(spec: ScanSpec) -> Vec<Option<Vec<i64>>> {
+    let out: Vec<Option<Vec<i64>>> = []
+    for c in 0..spec.columns.len() { out.push(few_values(spec, c)) }
+    out
+}
+
+@overflow(wrap)
+priv fn few_values(spec: ScanSpec, c: u64) -> Option<Vec<i64>> {
+    let .Some(r) = range_of(spec, c) else { return .None }
+    if r.lo > r.hi { return .None }
+    let out: Vec<i64> = []
+    // A plan has at most one set a column, already clipped to the range.
+    for m in spec.members {
+        if m.col != c { continue }
+        for w in 0..m.bits.len() {
+            let left: u64 = m.bits[w]
+            while left != 0 {
+                if out.len() == MAX_NEEDLES { return .None }
+                out.push(m.base + (w * 64 + std.u64.trailing_zeros(left)).to_i64())
+                left = left & (left - 1)
+            }
+        }
+        return .Some(out)
+    }
+    let more: u64 = (r.hi - r.lo).to_u64()
+    if more >= MAX_NEEDLES { return .None }
+    for i in 0..more + 1 { out.push(r.lo + i.to_i64()) }
+    .Some(out)
+}
+
+/// The filters worth considering in row group `g`, which its statistics couldn't rule out. A chunk
+/// whose values are all in its dictionary is left alone: the dictionary is exact.
+priv fn group_probes(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, spec: ScanSpec, small: Vec<Option<Vec<i64>>>) -> Vec<Probe> {
+    let out: Vec<Probe> = []
+    for c in 0..cols.len() {
+        let .Some(k) = cols[c] else { continue }
+        let names: view Vec<str> = spec.columns[c].one_of
+        if small[c] is .None && (names.len() == 0 || names.len() > MAX_NEEDLES) { continue }
+        let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { continue }
+        if cm.dictionary_only || cm.num_values <= 0 { continue }
+        let .Some(place) = parquet.bloom_place(meta, g, k) else { continue }
+        let leaf: view parquet.LeafColumn = meta.leaves[k]
+        let hashes: Vec<u64> = []
+        if small[c] is .Some(xs) {
+            if leaf.is_unsigned || (cm.phys_type != .Int32 && cm.phys_type != .Int64) { continue }
+            let (lo, hi) = int_bounds(cm, leaf)
+            for x in xs { if x >= lo && x <= hi && parquet.bloom_hash_int(x, cm.phys_type) is .Some(h) { hashes.push(h) } }
+        } else {
+            if cm.phys_type != .ByteArray { continue }
+            for i in 0..names.len() { hashes.push(parquet.bloom_hash_bytes(std.bytes.of_str(names[i]))) }
+        }
+        out.push(Probe { col: c, place: place, hashes: move hashes, values: cm.num_values.to_u64() })
+    }
+    out
+}
+
+/// The bounds that a chunk's statistics give its integers.
+priv fn int_bounds(cm: parquet.ColumnMetaData, leaf: parquet.LeafColumn) -> (i64, i64) {
+    let all: (i64, i64) = (std.i64.MIN, std.i64.MAX)
+    let .Some(st) = cm.statistics else { return all }
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return all }
+    let .Some(lo) = parquet.int_bound(st.min_value, cm.phys_type) else { return all }
+    let .Some(hi) = parquet.int_bound(st.max_value, cm.phys_type) else { return all }
+    (lo, hi)
+}
+
+/// Adds the bytes the probe needs: the filter's header and one block per value.
+priv fn add_ranges(p: Probe, mut out: Vec<objstore.Range>) {
+    out.push(objstore.Range { off: p.place.offset, len: p.place.header })
+    for h in p.hashes { out.push(objstore.Range { off: p.place.block_at(h), len: parquet.BLOOM_BLOCK }) }
+}
+
+/// Whether the row group may hold one of the wanted values, or `.None` when the bytes to tell aren't
+/// all there.
+priv fn probe_answer(p: Probe, bytes: [u8], at: objstore.ReadPlan) -> Option<bool> {
+    let .Some(a) = at.locate(p.place.offset, p.place.header) else { return .None }
+    if !p.place.header_fits(bytes[a..a + p.place.header]) { return .Some(true) }
+    let known: bool = true
+    for h in p.hashes {
+        let .Some(b) = at.locate(p.place.block_at(h), parquet.BLOOM_BLOCK) else {
+            known = false
+            continue
+        }
+        if parquet.bloom_block_has(bytes[b..b + parquet.BLOOM_BLOCK], h) { return .Some(true) }
+    }
+    if known { .Some(false) } else { .None }
+}
+
+/// Asks the unit's filters whose bytes are there. True when one rules the row group out. Probes that
+/// had an answer are dropped.
+priv fn blooms_exclude(mut u: Unit, bytes: [u8], at: objstore.ReadPlan, mut stats: ScanStats) -> bool {
+    let left: Vec<Probe> = []
+    for p in u.probes {
+        let .Some(may) = probe_answer(p, bytes, at) else {
+            left.push(p.clone())
+            continue
+        }
+        stats.blooms += 1
+        if !may {
+            stats.bloom_pruned += 1
+            stats.groups_pruned += 1
+            return true
+        }
+    }
+    u.probes = move left
+    false
+}
+
+/// The bytes that asking is expected to save, less what it reads, when ruling the row group out saves
+/// `worth`. How often filters have ruled groups out so far says how often this one will, starting
+/// from even odds.
+priv fn probe_gain(p: Probe, worth: u64, stats: ScanStats) -> f64 {
+    let odds: f64 = (stats.bloom_pruned + 1).to_f64() / (stats.blooms + 2).to_f64()
+    let clean: f64 = std.f64.pow(1.0 - parquet.bloom_false_share(p.place.blocks, p.values), p.hashes.len().to_f64())
+    let rs: Vec<objstore.Range> = []
+    add_ranges(p, mut rs)
+    let read: objstore.ReadPlan = objstore.plan_reads(rs, REQUEST_COST, std.u64.MAX)
+    worth.to_f64() * odds * clean - (read.total + REQUEST_COST * read.offs.len()).to_f64()
+}
+
+/// The filters worth reading in the round trip that fetches a file's page indexes. Until those are
+/// known, a row group is worth the filter columns' chunks.
+priv fn blooms_with_index(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec, stats: ScanStats) -> Vec<objstore.Range> {
+    let cols: Vec<Option<u64>> = resolve_columns(meta, spec)
+    let small: Vec<Option<Vec<i64>>> = small_sets(spec)
+    let out: Vec<objstore.Range> = []
+    for g in 0..meta.row_groups.len() {
+        if group_pass_ppm(meta, g, cols, df, spec) is .None { continue }
+        let worth: u64 = 0
+        for c in 0..cols.len() {
+            if !is_filtered(spec, c) { continue }
+            let .Some(k) = cols[c] else { continue }
+            let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { continue }
+            worth += std.num.max(cm.total_compressed_size, 0).to_u64()
+        }
+        for p in group_probes(meta, g, cols, spec, small) {
+            let .Some(k) = cols[p.col] else { continue }
+            if !group_proves(meta, g, k, spec, p.col) && probe_gain(p, worth, stats) > 0.0 { add_ranges(p, mut out) }
+        }
+    }
+    out
+}

@@ -1,0 +1,490 @@
+/// Binding expressions: names, types, functions, aggregates and window calls.
+namespace engine
+
+priv fn same_name(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// What a name means, looking outward from the innermost query.
+priv fn bind_name(b: Binder, path: Vec<str>, at: u64) -> exec.Ex fails { exec.Error } {
+    let name: str = path[path.len() - 1].clone()
+    if name.starts_with("#") {
+        // Written by `expand_stars`.
+        let id: u64 = std.text.parse_u64(name[1..]) catch { _ => fail at_error(at, "there is no column $name") }
+        return col(b, id)
+    }
+    let table: str = if path.len() > 1 { path[path.len() - 2].clone() } else { "" }
+    for i in 0..b.scopes.len() {
+        let s: view Scope = b.scopes[b.scopes.len() - 1 - i]
+        let found: Option<u64> = .None
+        for c in s.columns {
+            if !same_name(c.name, name) { continue }
+            if path.len() > 1 { if !same_name(c.table, table) { continue } } else if c.merged { continue }
+            if found is .Some(_) { fail at_error(at, "$name could be a column of several tables") }
+            found = .Some(c.id)
+        }
+        if found is .Some(id) { return col(b, id) }
+        if path.len() > 1 { continue }
+        for (alias, e) in s.aliases { if same_name(alias, name) { return e.clone() } }
+    }
+    fail at_error(at, "there is no column ${path_text(path)}")
+}
+
+priv fn bind_number(text: str) -> exec.Ex fails { exec.Error } {
+    if !text.contains("e") && !text.contains("E") {
+        if exec.parse_decimal(text) is .Some((v, s)) {
+            if s == 0 && !text.contains(".") { return exec.Ex.int(v) }
+            return constant(.Decimal { precision: 18, scale: s }, v)
+        }
+    }
+    let x: f64 = std.num.parse_f64(text) catch { _ => fail wrong("$text isn't a number") }
+    double_const(x)
+}
+
+priv fn bind_all(mut b: Binder, es: Vec<sql.Expr>) -> Vec<exec.Ex> fails { exec.Error } {
+    let out: Vec<exec.Ex> = []
+    for e in es { out.push(bind_expr(mut b, e)?) }
+    out
+}
+
+priv fn truth(e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if e.typ == .Bool { return e.clone() }
+    if e.typ == .Null { return exec.Ex.null(.Bool) }
+    fail wrong("a ${e.typ.name()} isn't a condition")
+}
+
+priv fn is_null(e: exec.Ex) -> exec.Ex {
+    if e.op == .Null { return exec.Ex.truth(true) }
+    if e.op == .Const { return exec.Ex.truth(false) }
+    exec.Ex.call1(.IsNull, .Bool, e.clone())
+}
+
+priv fn bind_expr(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
+    match e {
+        .Column { path, at } => bind_name(b, path, at)?,
+        .Star { .. } => fail wrong("`*` can't be used here"),
+        .Number { text } => bind_number(text)?,
+        .Text { value } => exec.Ex.text(value),
+        .Bool(v) => exec.Ex.truth(v),
+        .Null => exec.Ex.null(.Null),
+        .Interval { amount, unit } => bind_interval(mut b, amount, unit)?,
+        .Not(.InQuery { arg, query, negated }) => bind_in_query(mut b, arg, query, !negated)?,
+        .Not(x) => negate(truth(bind_expr(mut b, x)?)?),
+        .Negate(x) => minus(bind_expr(mut b, x)?)?,
+        .Binary { op, left, right } => bind_binary(mut b, op, left, right)?,
+        .IsNull { arg, negated } => {
+            let x: exec.Ex = is_null(bind_expr(mut b, arg)?)
+            if negated { negate(move x) } else { x }
+        }
+        .Between { arg, lo, hi, negated } => {
+            let x: exec.Ex = bind_expr(mut b, arg)?
+            let from: exec.Ex = compare(.LessEq, bind_expr(mut b, lo)?, x.clone())?
+            let to: exec.Ex = compare(.LessEq, x, bind_expr(mut b, hi)?)?
+            if negated { either(negate(move from), negate(move to)) } else { both(move from, move to) }
+        }
+        .InList { arg, items, negated } => {
+            let x: exec.Ex = bind_in_list(mut b, arg, items)?
+            if negated { negate(move x) } else { x }
+        }
+        .InQuery { arg, query, negated } => bind_in_query(mut b, arg, query, negated)?,
+        .Exists { query } => bind_exists(mut b, query)?,
+        .Scalar { query } => bind_scalar(mut b, query)?,
+        .Like { arg, pattern, escape, fold, negated } => {
+            let x: exec.Ex = bind_expr(mut b, arg)?
+            let p: exec.Ex = bind_expr(mut b, pattern)?
+            if p.op != .Const || p.typ != .Text { fail unsupported("LIKE with a pattern that isn't constant") }
+            if x.typ != .Text && x.typ != .Null { fail wrong("LIKE needs text, not a ${x.typ.name()}") }
+            if escape.len() > 1 { fail wrong("ESCAPE takes one character") }
+            let esc: [u8] = escape
+            let out = exec.Ex {
+                op: .Like, typ: .Bool, args: [move x], s: p.s.clone(),
+                v: if esc.len() == 1 { esc[0].to_i64() } else { 0 }, w: if fold { 1 } else { 0 },
+            }
+            if negated { negate(move out) } else { out }
+        }
+        .Case { operand, whens, other } => {
+            let on: Vec<exec.Ex> = bind_all(mut b, operand)?
+            let args: Vec<exec.Ex> = []
+            for i in 0..whens.len() {
+                let x: exec.Ex = bind_expr(mut b, whens[i])?
+                if i % 2 == 1 { args.push(move x) }
+                else if on.len() > 0 { args.push(compare(.Eq, on[0].clone(), move x)?) }
+                else { args.push(truth(x)?) }
+            }
+            args.push(if other.len() > 0 { bind_expr(mut b, other[0])? } else { exec.Ex.null(.Null) })
+            choose(move args)?
+        }
+        .Cast { arg, to } => cast(bind_expr(mut b, arg)?, type_named(to)?)?,
+        .Call { call } => bind_call(mut b, call)?,
+        .Row { .. } => fail unsupported("a row value outside IN or ="),
+    }
+}
+
+priv fn type_named(t: sql.TypeName) -> exec.Type fails { exec.Error } {
+    match std.text.lower(t.name) {
+        "int" | "integer" | "bigint" | "smallint" | "tinyint" | "int2" | "int4" | "int8" | "long" => .Int,
+        "decimal" | "numeric" | "dec" => {
+            if t.params.len() == 0 { return .Decimal { precision: 18, scale: 3 } }
+            let s: u64 = if t.params.len() > 1 { t.params[1] } else { 0 }
+            if t.params[0] > 38 || s > 18 || s > t.params[0] { fail unsupported("DECIMAL(${t.params[0]},$s)") }
+            .Decimal { precision: t.params[0].to_u32(), scale: s.to_u32() }
+        }
+        "double" | "float" | "real" | "float4" | "float8" | "double precision" => .Double,
+        "varchar" | "char" | "text" | "string" | "bpchar" => .Text,
+        "date" => .Date,
+        "timestamp" | "datetime" => .Timestamp,
+        "bool" | "boolean" => .Bool,
+        other => fail unsupported("the type $other"),
+    }
+}
+
+priv fn bind_interval(mut b: Binder, amount: sql.Expr, unit: str) -> exec.Ex fails { exec.Error } {
+    let x: exec.Ex = cast(bind_expr(mut b, amount)?, .Int)?
+    if x.op != .Const { fail unsupported("an interval that isn't constant") }
+    let (months, micros): (i64, i64) = match unit {
+        "year" | "years" => (12, 0),
+        "quarter" | "quarters" => (3, 0),
+        "month" | "months" => (1, 0),
+        "week" | "weeks" => (0, 7 * exec.DAY_MICROS),
+        "day" | "days" => (0, exec.DAY_MICROS),
+        "hour" | "hours" => (0, 3_600_000_000),
+        "minute" | "minutes" => (0, 60_000_000),
+        "second" | "seconds" => (0, 1_000_000),
+        _ => fail wrong("$unit isn't a unit of time"),
+    }
+    exec.Ex { op: .Const, typ: .Interval, v: x.v * months, w: x.v * micros }
+}
+
+priv fn bind_binary(mut b: Binder, op: sql.BinaryOp, left: sql.Expr, right: sql.Expr) -> exec.Ex fails { exec.Error } {
+    if op == .Eq && left is .Row { items: ls } && right is .Row { items: rs } {
+        if ls.len() != rs.len() { fail wrong("the two rows have different lengths") }
+        let out: exec.Ex = exec.Ex.truth(true)
+        for i in 0..ls.len() { out = both(move out, compare(.Eq, bind_expr(mut b, ls[i])?, bind_expr(mut b, rs[i])?)?) }
+        return out
+    }
+    let x: exec.Ex = bind_expr(mut b, left)?
+    let y: exec.Ex = bind_expr(mut b, right)?
+    match op {
+        .Or => either(truth(x)?, truth(y)?),
+        .And => both(truth(x)?, truth(y)?),
+        .Eq => compare(.Eq, move x, move y)?,
+        .NotEq => compare(.NotEq, move x, move y)?,
+        .Less => compare(.Less, move x, move y)?,
+        .LessEq => compare(.LessEq, move x, move y)?,
+        .Greater => compare(.Less, move y, move x)?,
+        .GreaterEq => compare(.LessEq, move y, move x)?,
+        .Same => compare(.Same, move x, move y)?,
+        .Add => arithmetic(.Add, move x, move y)?,
+        .Sub => arithmetic(.Sub, move x, move y)?,
+        .Mul => arithmetic(.Mul, move x, move y)?,
+        .Div => arithmetic(.Div, move x, move y)?,
+        .IntDiv => arithmetic(.IntDiv, move x, move y)?,
+        .Mod => arithmetic(.Mod, move x, move y)?,
+        .Concat => exec.Ex.call2(.Concat, .Text, cast(move x, .Text)?, cast(move y, .Text)?),
+    }
+}
+
+priv fn bind_in_list(mut b: Binder, arg: sql.Expr, items: Vec<sql.Expr>) -> exec.Ex fails { exec.Error } {
+    if arg is .Row { .. } {
+        let out: exec.Ex = exec.Ex.truth(false)
+        for i in items { out = either(move out, bind_binary(mut b, .Eq, arg, i)?) }
+        return out
+    }
+    let x: exec.Ex = bind_expr(mut b, arg)?
+    let set: Vec<exec.Ex> = [x.clone()]
+    let rest: exec.Ex = exec.Ex.truth(false)
+    for i in items {
+        let y: exec.Ex = bind_expr(mut b, i)?
+        if y.op == .Null {
+            rest = either(move rest, exec.Ex.null(.Bool))
+            continue
+        }
+        if y.op == .Const && !x.is_const() {
+            let (l, r) = agree(x.clone(), y.clone())?
+            if l == x {
+                if !set.contains(r) { set.push(move r) }
+                continue
+            }
+        }
+        rest = either(move rest, compare(.Eq, x.clone(), move y)?)
+    }
+    if set.len() == 1 { return rest }
+    if set.len() == 2 { return either(compare(.Eq, set[0].clone(), set[1].clone())?, move rest) }
+    either(exec.Ex { op: .In, typ: .Bool, args: move set }, move rest)
+}
+
+// ---- Functions ----
+
+priv fn call_of(f: exec.Func, t: exec.Type, args: Vec<exec.Ex>) -> exec.Ex { exec.Ex { op: .Call(f), typ: t, args: args.clone() } }
+
+priv fn texts(name: str, args: Vec<exec.Ex>, n: u64) -> Vec<exec.Ex> fails { exec.Error } {
+    let out: Vec<exec.Ex> = args.clone()
+    for i in 0..std.num.min(n, out.len()) {
+        if out[i].typ == .Null { out[i] = exec.Ex.null(.Text) }
+        if out[i].typ != .Text { fail wrong("$name needs text, not a ${out[i].typ.name()}") }
+    }
+    out
+}
+
+priv fn date_part(part: str) -> exec.Func fails { exec.Error } {
+    match part {
+        "year" | "years" => .Year,
+        "month" | "months" => .Month,
+        "day" | "days" | "dayofmonth" => .Day,
+        "quarter" => .Quarter,
+        "dow" | "dayofweek" | "weekday" => .Dow,
+        "hour" => .Hour,
+        "minute" => .Minute,
+        "second" => .Second,
+        "epoch" => .Epoch,
+        _ => fail unsupported("the date part $part"),
+    }
+}
+
+priv fn date_function(f: exec.Func, move x: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if x.typ == .Text && x.op == .Const { x = cast(move x, .Timestamp)? }
+    if !(x.typ is .Date | .Timestamp) { fail wrong("a ${x.typ.name()} has no date parts") }
+    call_of(f, if f == .Epoch { .Double } else { .Int }, [x])
+}
+
+priv fn literal(name: str, args: Vec<exec.Ex>, i: u64) -> str fails { exec.Error } {
+    if args[i].op != .Const || args[i].typ != .Text { fail wrong("$name takes its unit as text") }
+    std.text.lower(args[i].s)
+}
+
+priv fn bind_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    if c.over.len() > 0 { return bind_window(mut b, c)? }
+    if aggregate_named(c.name) is .Some(kind) { return bind_aggregate(mut b, c, kind)? }
+    if c.name == "grouping" || c.name == "grouping_id" {
+        if c.args.len() != 1 { fail unsupported("GROUPING of several columns") }
+        let top: u64 = b.calls.len() - 1
+        if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "GROUPING can't be used in ${b.calls[top].refuse}") }
+        let e: exec.Ex = bind_expr(mut b, c.args[0])?
+        for (id, k) in b.calls[top].grouping { if k == e { return exec.Ex.col(id, .Int) } }
+        let id: u64 = new_column(mut b, "grouping", .Int)
+        b.calls[top].grouping.push((id, move e))
+        return exec.Ex.col(id, .Int)
+    }
+    let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    let (least, most): (u64, u64) = match c.name {
+        "coalesce" | "concat" | "greatest" | "least" => (1, 1000),
+        "nullif" | "ifnull" | "nvl" | "date_part" | "datepart" | "date_trunc" | "power" | "pow" | "starts_with" | "prefix" | "contains" | "ends_with" | "suffix" | "mod" => (2, 2),
+        "if" | "iff" | "replace" => (3, 3),
+        "round" => (1, 2),
+        "substring" | "substr" => (2, 3),
+        _ => (1, 1),
+    }
+    if args.len() < least || args.len() > most { fail at_error(c.at, "${c.name} doesn't take ${args.len()} arguments") }
+    let first: exec.Type = args[0].typ
+    match c.name {
+        "coalesce" | "ifnull" | "nvl" => coalesce(args)?,
+        "nullif" => choose([compare(.Eq, args[0].clone(), args[1].clone())?, exec.Ex.null(first), args[0].clone()])?,
+        "if" | "iff" => choose([truth(args[0])?, args[1].clone(), args[2].clone()])?,
+        "greatest" | "least" => {
+            let out: exec.Ex = args[0].clone()
+            for y in args[1..] {
+                let keep: exec.Ex = if c.name == "greatest" { compare(.LessEq, y.clone(), out.clone())? } else { compare(.LessEq, out.clone(), y.clone())? }
+                out = choose([either(is_null(y), move keep), out.clone(), y.clone()])?
+            }
+            out
+        }
+        "year" | "month" | "day" | "quarter" | "dayofweek" | "hour" | "minute" | "second" | "dayofmonth" | "epoch" => date_function(date_part(c.name)?, args[0].clone())?,
+        "date_part" | "datepart" => date_function(date_part(literal(c.name, args, 0)?)?, args[1].clone())?,
+        "date_trunc" => {
+            let f: exec.Func = match literal(c.name, args, 0)? {
+                "year" => .TruncYear,
+                "quarter" => .TruncQuarter,
+                "month" => .TruncMonth,
+                "week" => .TruncWeek,
+                "day" => .TruncDay,
+                u => fail unsupported("date_trunc to $u"),
+            }
+            if !(args[1].typ is .Date | .Timestamp) { fail wrong("date_trunc needs a date") }
+            call_of(f, args[1].typ, [args[1].clone()])
+        }
+        "abs" | "round" | "floor" | "ceil" | "ceiling" => {
+            if !first.is_number() && first != .Null { fail wrong("${c.name} needs a number, not a ${first.name()}") }
+            if c.name == "abs" { return call_of(.Abs, first, args) }
+            let places: i64 = 0
+            if args.len() == 2 {
+                if args[1].op != .Const || args[1].typ != .Int { fail unsupported("rounding to a number of places that isn't constant") }
+                places = args[1].v
+            }
+            let t: exec.Type = match first {
+                .Decimal { precision, scale } => .Decimal { precision: precision, scale: std.num.min(scale.to_i64(), std.num.max(places, 0)).to_u32() },
+                .Null => .Double,
+                t => t,
+            }
+            let f: exec.Func = if c.name == "round" { .Round } else if c.name == "floor" { .Floor } else { .Ceil }
+            if f == .Round { call_of(f, t, [args[0].clone(), exec.Ex.int(places)]) } else { call_of(f, t, args) }
+        }
+        "sqrt" => call_of(.Sqrt, .Double, [cast(args[0].clone(), .Double)?]),
+        "ln" => call_of(.Ln, .Double, [cast(args[0].clone(), .Double)?]),
+        "exp" => call_of(.Exp, .Double, [cast(args[0].clone(), .Double)?]),
+        "power" | "pow" => call_of(.Power, .Double, [cast(args[0].clone(), .Double)?, cast(args[1].clone(), .Double)?]),
+        "mod" => arithmetic(.Mod, args[0].clone(), args[1].clone())?,
+        "length" | "char_length" | "len" => call_of(.Length, .Int, texts(c.name, args, 1)?),
+        "upper" | "ucase" => call_of(.Upper, .Text, texts(c.name, args, 1)?),
+        "lower" | "lcase" => call_of(.Lower, .Text, texts(c.name, args, 1)?),
+        "trim" => call_of(.Trim, .Text, texts(c.name, args, 1)?),
+        "ltrim" => call_of(.LeftTrim, .Text, texts(c.name, args, 1)?),
+        "rtrim" => call_of(.RightTrim, .Text, texts(c.name, args, 1)?),
+        "substring" | "substr" => {
+            let all: Vec<exec.Ex> = texts(c.name, args, 1)?
+            for i in 1..all.len() { all[i] = cast(all[i].clone(), .Int)? }
+            call_of(.Substring, .Text, all)
+        }
+        "replace" => call_of(.Replace, .Text, texts(c.name, args, 3)?),
+        "starts_with" | "prefix" => call_of(.StartsWith, .Bool, texts(c.name, args, 2)?),
+        "contains" => call_of(.Contains, .Bool, texts(c.name, args, 2)?),
+        "ends_with" | "suffix" => call_of(.EndsWith, .Bool, texts(c.name, args, 2)?),
+        "concat" => {
+            // Unlike `||`, a null adds nothing.
+            let out: exec.Ex = exec.Ex.text("")
+            for i in 0..args.len() {
+                let t: exec.Ex = cast(args[i].clone(), .Text)?
+                let x: exec.Ex = if t.op == .Const { t } else { coalesce([t, exec.Ex.text("")])? }
+                out = if i == 0 { move x } else { exec.Ex.call2(.Concat, .Text, move out, move x) }
+            }
+            out
+        }
+        name => fail at_error(c.at, "there is no function $name"),
+    }
+}
+
+priv fn aggregate_named(name: str) -> Option<exec.AggKind> {
+    match name {
+        "count" => .Some(.Count),
+        "sum" => .Some(.Sum),
+        "min" => .Some(.Min),
+        "max" => .Some(.Max),
+        "avg" | "mean" => .Some(.Avg),
+        "stddev_samp" | "stddev" => .Some(.StddevSamp),
+        "var_samp" | "variance" => .Some(.VarSamp),
+        "any_value" | "first" | "arbitrary" => .Some(.Any),
+        _ => .None,
+    }
+}
+
+priv fn aggregate_type(kind: exec.AggKind, t: exec.Type) -> exec.Type fails { exec.Error } {
+    if kind is .Sum | .Avg | .StddevSamp | .VarSamp && !t.is_number() && t != .Null { fail wrong("$kind needs numbers, not a ${t.name()}") }
+    match kind {
+        .Count => .Int,
+        .Avg | .StddevSamp | .VarSamp => .Double,
+        .Sum => match t {
+            .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },
+            .Null => .Int,
+            _ => t,
+        },
+        _ => t,
+    }
+}
+
+/// Binds what an aggregate reads, where another aggregate has no meaning.
+priv fn bind_inner(mut b: Binder, es: Vec<sql.Expr>) -> Vec<exec.Ex> fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    b.calls[top].refuse = "an aggregate"
+    let out: Vec<exec.Ex> = bind_all(mut b, es)?
+    b.calls[top].refuse = ""
+    out
+}
+
+priv fn bind_aggregate(mut b: Binder, c: sql.Call, kind: exec.AggKind) -> exec.Ex fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
+    let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
+    let filter: Vec<exec.Ex> = []
+    for e in bind_inner(mut b, c.filter)? { truth(e)?.conjuncts(mut filter) }
+    if args.len() > 1 { fail unsupported("${c.name} of several columns") }
+    if args.len() == 0 && kind != .Count { fail at_error(c.at, "${c.name} needs an argument") }
+    let t: exec.Type = aggregate_type(kind, if args.len() > 0 { args[0].typ } else { .Int })?
+    // A count of something that can't be null counts rows.
+    if kind == .Count && args.len() > 0 && args[0].op == .Const && !c.distinct { args = [] }
+    if args.len() > 0 && args[0].typ == .Null { args[0] = exec.Ex.null(t) }
+    let distinct: bool = c.distinct && kind is .Count | .Sum | .Avg | .StddevSamp | .VarSamp
+    for a in b.calls[top].aggs {
+        if a.kind == kind && a.distinct == distinct && a.arg == args && a.filter == filter { return exec.Ex.col(a.id, t) }
+    }
+    let id: u64 = new_column(mut b, c.name, t)
+    b.calls[top].aggs.push(exec.Agg { id: id, kind: kind, arg: move args, distinct: distinct, filter: move filter })
+    exec.Ex.col(id, t)
+}
+
+/// `e` as a column that is computed before the windows are.
+priv fn window_input(mut b: Binder, e: exec.Ex) -> u64 {
+    let top: u64 = b.calls.len() - 1
+    for (id, x) in b.calls[top].inputs { if x == e { return id } }
+    let id: u64 = new_column(mut b, "", e.typ)
+    b.calls[top].inputs.push((id, e.clone()))
+    id
+}
+
+priv fn bind_window(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let top: u64 = b.calls.len() - 1
+    if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "a window call can't be used in ${b.calls[top].refuse}") }
+    if c.distinct || c.filter.len() > 0 { fail unsupported("DISTINCT or FILTER in a window call") }
+    let kind: exec.WindowKind = match c.name {
+        "row_number" => .RowNumber,
+        "rank" => .Rank,
+        "dense_rank" => .DenseRank,
+        "percent_rank" => .PercentRank,
+        "cume_dist" => .CumeDist,
+        "ntile" => .Ntile,
+        "lag" => .Lag,
+        "lead" => .Lead,
+        "first_value" => .FirstValue,
+        "last_value" => .LastValue,
+        _ => match aggregate_named(c.name) {
+            .Some(k) => .Aggregate(k),
+            .None => fail at_error(c.at, "there is no window function ${c.name}"),
+        },
+    }
+    let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    let n: i64 = 1
+    let fallback: Vec<u64> = []
+    if kind == .Ntile || (kind is .Lag | .Lead && args.len() > 1) {
+        let at: u64 = if kind == .Ntile { 0 } else { 1 }
+        if at >= args.len() || args[at].op != .Const || args[at].typ != .Int { fail at_error(c.at, "${c.name} needs a constant count") }
+        n = args[at].v
+    }
+    if kind is .Lag | .Lead && args.len() > 2 { fallback.push(window_input(mut b, cast(args[2].clone(), args[0].typ)?)) }
+    let t: exec.Type = match kind {
+        .RowNumber | .Rank | .DenseRank | .Ntile => .Int,
+        .PercentRank | .CumeDist => .Double,
+        .Aggregate(k) => aggregate_type(k, if args.len() > 0 { args[0].typ } else { .Int })?,
+        _ => if args.len() > 0 { args[0].typ } else { fail at_error(c.at, "${c.name} needs an argument") },
+    }
+    let reads: Vec<u64> = []
+    if kind is .Lag | .Lead | .FirstValue | .LastValue | .Aggregate(_) && args.len() > 0 { reads.push(window_input(mut b, args[0])) }
+    let w: view sql.Window = c.over[0]
+    let partition: Vec<u64> = []
+    for e in w.partition {
+        let x: exec.Ex = bind_expr(mut b, e)?
+        partition.push(window_input(mut b, x))
+    }
+    let order: Vec<exec.SortKey> = []
+    for o in w.order {
+        let x: exec.Ex = bind_expr(mut b, o.expr)?
+        order.push(sort_key(window_input(mut b, x), o))
+    }
+    let from: exec.FrameEdge = .Start
+    let to: exec.FrameEdge = if order.len() > 0 { .Peers } else { .End }
+    if w.frame.given {
+        from = frame_edge(w.frame.unit, w.frame.from)?
+        to = frame_edge(w.frame.unit, w.frame.to)?
+    }
+    let id: u64 = new_column(mut b, c.name, t)
+    b.calls[top].windows.push(exec.WindowCall {
+        id: id, kind: kind, args: move reads, n: n, fallback: move fallback,
+        partition: move partition, order: move order, from: from, to: to,
+    })
+    exec.Ex.col(id, t)
+}
+
+priv fn frame_edge(unit: sql.FrameUnit, e: sql.Edge) -> exec.FrameEdge fails { exec.Error } {
+    match e {
+        .Start => .Start,
+        .End => .End,
+        .Current => if unit == .Range { .Peers } else { .Row(0) },
+        .Preceding(n) => if unit == .Rows { .Row(0 - n) } else { fail unsupported("RANGE with an offset") },
+        .Following(n) => if unit == .Rows { .Row(n) } else { fail unsupported("RANGE with an offset") },
+    }
+}

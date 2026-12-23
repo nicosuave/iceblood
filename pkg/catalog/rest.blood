@@ -1,0 +1,174 @@
+/// The client: signs in, asks for tables, and hands the storage credentials it gets to the pool.
+namespace catalog
+
+/// An open catalog. Safe to keep for as long as the pool.
+pub struct Catalog {
+    priv cfg: Config,
+    /// `.../v1` or `.../v1/{prefix}`.
+    priv base: str,
+    /// What joins namespace levels in a URL, already encoded.
+    priv separator: str,
+    /// The catalog's own settings for every table.
+    priv props: Props,
+    priv expires_ns: u64,
+}
+
+/// Tokens are renewed this long before they run out.
+priv const RENEW_NS: u64 = 60_000_000_000
+priv const NEVER: u64 = 0xffff_ffff_ffff_ffff
+
+/// Signs in and asks the catalog how to use it.
+pub fn Catalog.open(cfg: Config, pool: objstore.Pool) -> Catalog needs { objstore.Host } fails { CatalogError } {
+    let c = Catalog { cfg: cfg.clone(), base: "", separator: "%1F", props: Props {}, expires_ns: NEVER }
+    let root: str = trim_slash(cfg.uri)
+    c.cfg.uri = root.clone()
+    if c.cfg.credential.len() > 0 && c.cfg.token.len() == 0 { c.sign_in(pool)? }
+    let ask: str = if cfg.warehouse.len() > 0 { "?warehouse=${objstore.encode_part(cfg.warehouse)}" } else { "" }
+    let url: str = "$root/v1/config$ask"
+    let r: objstore.Reply = c.get([url.clone()], pool)?[0]
+    check(url, r)?
+    let (defaults, overrides): (Props, Props) = read_config(r.body) catch { e => fail bad_json(url, e) }
+    // What the user set stands between the two.
+    let mine = Props {}
+    if cfg.warehouse.len() > 0 { mine.items.push(("warehouse", cfg.warehouse.clone())) }
+    c.props = over(over(defaults, mine), overrides)
+    // An override may send clients to another address.
+    if lookup(overrides, "uri") is .Some(u) { c.cfg.uri = trim_slash(u) }
+    if lookup(overrides, "token") is .Some(t) { c.cfg.token = t }
+    c.base = "${c.cfg.uri}/v1"
+    let prefix: str = first(c.props, ["prefix"])
+    if prefix.len() > 0 { c.base = "${c.base}/${encode_prefix(prefix)}" }
+    let sep: str = first(c.props, ["namespace-separator"])
+    if sep.len() > 0 { c.separator = if sep.contains("%") { sep } else { objstore.encode_part(sep) } }
+    c
+}
+
+/// Loads tables side by side. Each name is its namespace's levels, then the table. The metadata comes
+/// with the answer, so a scan's first read is already the manifest list. Storage credentials go to
+/// `pool`, for the objects of their own table only.
+pub fn Catalog.load_tables(mut c: Catalog, names: Vec<Vec<str>>, pool: objstore.Pool) -> Vec<iceberg.Table>
+    needs { objstore.Host, std.sys.Fs } fails { CatalogError }
+{
+    let urls: Vec<str> = []
+    for n in names {
+        if n.len() < 2 { fail .NoTable { name: n.clone() } }
+        // Snapshots no branch or tag names are left out, which are most of a busy table's metadata.
+        urls.push("${c.base}/namespaces/${c.levels(n[0..n.len() - 1])}/tables/${objstore.encode_part(n[n.len() - 1])}?snapshots=refs")
+    }
+    let rs: Vec<objstore.Reply> = c.get(urls, pool)?
+    let out: Vec<iceberg.Table> = []
+    for i in 0..names.len() {
+        if rs[i].status == 404 { fail .NoTable { name: names[i].clone() } }
+        check(urls[i], rs[i])?
+        let l: Loaded = read_loaded(rs[i].body, c.props, pool.cfg) catch {
+            std.json.Bad { at, .. } => fail .BadAnswer { url: urls[i].clone(), what: "byte $at of a table" }
+            iceberg.Error.Corrupt { what } => fail .Metadata { name: names[i].clone(), error: .Corrupt { what: what.clone() } }
+            iceberg.Error.Unsupported { what } => fail .Metadata { name: names[i].clone(), error: .Unsupported { what: what.clone() } }
+        }
+        for g in l.grants { pool.grant(g) }
+        out.push(l.table.clone())
+    }
+    out
+}
+
+/// The namespaces directly under `parent`, or the top ones.
+pub fn Catalog.namespaces(mut c: Catalog, parent: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host } fails { CatalogError } {
+    let ask: str = if parent.len() > 0 { "&parent=${c.levels(parent)}" } else { "" }
+    c.pages("${c.base}/namespaces", ask, "namespaces", pool)?
+}
+
+/// The tables of a namespace, each as the name [[Catalog.load_tables]] takes.
+pub fn Catalog.tables(mut c: Catalog, space: Vec<str>, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host } fails { CatalogError } {
+    c.pages("${c.base}/namespaces/${c.levels(space)}/tables", "", "identifiers", pool)?
+}
+
+priv fn Catalog.levels(c: Catalog, space: [str]) -> str {
+    let out: str = ""
+    for i in 0..space.len() { out = if i == 0 { objstore.encode_part(space[i]) } else { "$out${c.separator}${objstore.encode_part(space[i])}" } }
+    out
+}
+
+/// Follows a listing from page to page.
+priv fn Catalog.pages(mut c: Catalog, at: str, ask: str, field: str, pool: objstore.Pool) -> Vec<Vec<str>> needs { objstore.Host } fails { CatalogError } {
+    let out: Vec<Vec<str>> = []
+    let token: str = ""
+    loop {
+        let url: str = "$at?pageToken=$token$ask"
+        let r: objstore.Reply = c.get([url.clone()], pool)?[0]
+        check(url, r)?
+        let next: str = read_page(r.body, field, mut out) catch { e => fail bad_json(url, e) }
+        if next.len() == 0 { return out }
+        let coded: str = objstore.encode_part(next)
+        if coded == token { fail .BadAnswer { url: url.clone(), what: "a page that repeats" } }
+        token = coded
+    }
+}
+
+/// GETs side by side, renewing the token when it has run out.
+priv fn Catalog.get(mut c: Catalog, urls: Vec<str>, pool: objstore.Pool) -> Vec<objstore.Reply> needs { objstore.Host } fails { CatalogError } {
+    let own: bool = c.cfg.credential.len() > 0
+    if own && c.expires_ns != NEVER && std.sys.Clock.now() + RENEW_NS > c.expires_ns { c.sign_in(pool)? }
+    let rs: Vec<objstore.Reply> = c.send(urls, pool)?
+    let stale: bool = false
+    for r in rs { if r.status == 401 || r.status == 419 { stale = true } }
+    if !stale || !own { return rs }
+    c.sign_in(pool)?
+    c.send(urls, pool)?
+}
+
+priv fn Catalog.send(c: Catalog, urls: Vec<str>, pool: objstore.Pool) -> Vec<objstore.Reply> needs { objstore.Host } fails { CatalogError } {
+    let rs: Vec<objstore.Request> = []
+    for u in urls {
+        let hs: Vec<(str, str)> = [("X-Iceberg-Access-Delegation", "vended-credentials")]
+        if c.cfg.token.len() > 0 { hs.push(("Authorization", "Bearer ${c.cfg.token}")) }
+        for (k, v) in c.cfg.headers { hs.push((k.clone(), v.clone())) }
+        rs.push(objstore.Request { url: u.clone(), headers: hs, service: c.cfg.aws_service.clone(), region_name: c.cfg.aws_region.clone() })
+    }
+    pool.call(rs) catch { e => fail .Store { error: e.clone() } }
+}
+
+/// Trades the credential for a token.
+priv fn Catalog.sign_in(mut c: Catalog, pool: objstore.Pool) needs { objstore.Host } fails { CatalogError } {
+    let url: str = if c.cfg.oauth_uri.len() > 0 { c.cfg.oauth_uri.clone() } else { "${c.cfg.uri}/v1/oauth/tokens" }
+    let colon: Option<u64> = (try c.cfg.credential.find(":")).ok()
+    let form: str = "grant_type=client_credentials"
+    if colon is .Some(k) { form = "$form&client_id=${objstore.encode_part(c.cfg.credential[0..k])}" }
+    let from: u64 = match colon { .Some(k) => k + 1, .None => 0 }
+    form = "$form&client_secret=${objstore.encode_part(c.cfg.credential[from..c.cfg.credential.len()])}"
+    if c.cfg.scope.len() > 0 { form = "$form&scope=${objstore.encode_part(c.cfg.scope)}" }
+    let ask = objstore.Request {
+        method: "POST", url: url.clone(), headers: [("Content-Type", "application/x-www-form-urlencoded")], body: form_bytes(form),
+    }
+    let r: objstore.Reply = (pool.call([ask]) catch { e => fail .Store { error: e.clone() } })[0]
+    check(url, r)?
+    let (token, seconds): (str, i64) = read_token(r.body) catch { e => fail bad_json(url, e) }
+    c.cfg.token = token
+    c.expires_ns = if seconds > 0 { std.sys.Clock.now() + seconds.to_u64() * 1_000_000_000 } else { NEVER }
+}
+
+priv fn trim_slash(u: str) -> str { if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u.clone() } }
+
+/// Catalogs send a prefix the way it goes in a URL. Only what a URL can't hold is encoded.
+priv fn encode_prefix(p: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) != ' ' { continue }
+        out = "$out${p[from..i]}%20"
+        from = i + 1
+    }
+    "$out${p[from..p.len()]}"
+}
+
+priv fn check(url: str, r: objstore.Reply) fails { CatalogError } {
+    if r.status >= 200 && r.status < 300 { return }
+    fail .Refused { url: url.clone(), status: r.status, message: read_error(r.body) ?? "" }
+}
+
+priv fn bad_json(url: str, e: std.json.Bad) -> CatalogError { .BadAnswer { url: url.clone(), what: "byte ${e.at}" } }
+
+priv fn form_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(s)
+    out
+}
