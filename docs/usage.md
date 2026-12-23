@@ -132,6 +132,7 @@ that checks signatures and the ends of keys. It has yet to run against AWS itsel
 
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
+Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
 
 ## Vector search
 
