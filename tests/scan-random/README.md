@@ -1,0 +1,15 @@
+# Random filters over types that are easy to get wrong
+
+Each script writes tables with PyIceberg whose files, pages and partitions are laid out to invite wrong skipping, asks random queries
+and compares the answers with DuckDB's over the same rows. Needs `pip install -r ../requirements.txt`. Tables are made in
+`$ICEBLOOD_TESTS`, or `iceblood-tests` in the temporary directory. `BIN` is an iceblood binary, `N` the number of queries, and `SEED`
+makes a run repeatable. A script ends with an error when an answer differs.
+
+- `byt.py BIN N SEED`: strings, binaries, UUIDs and times, with statistics that writers cut short.
+- `bytpart.py BIN`: tables partitioned by those types, with every transform they allow.
+- `dec.py BIN N SEED`: decimals up to 38 digits, around the edges of 64 bits.
+- `decpart.py BIN`: tables partitioned by such decimals.
+- `eqbyt.py BIN`: equality deletes on UUIDs, binaries and times. Reads through the simulated store: build it with
+  `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
+- `nest.py BIN N`: fields of structs, with nulls at each level.
+- `tz.py BIN N SEED`: timestamps with and without a zone, and partitions by year, month, day and hour.

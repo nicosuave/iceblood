@@ -16,6 +16,11 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
+| [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
+| [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
+| [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
+| [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
+| [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
