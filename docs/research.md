@@ -73,7 +73,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P8 | Bloom filters last, only for equality, in merged reads (D 28199, 28095, 29105) | 32 MiB a column, an eighth of memory | Built, and only when they should save time. `REQUEST_COST` is a fixed 64 KiB |
 | P9 | Bloom filter before dictionary (CH 120907) | | Built. Skipping by the dictionary alone is missing (scanner has it in progress) |
 | P10 | Sort and hash an IN set once a query (CH 129502) | | Built: `sort_names`, `iceberg.prepare` |
-| P11 | IN sets with far-apart values | | **Missing:** past a span of 1,000,000 only the range prunes |
+| P11 | IN sets with far-apart values | | Built: `Members.far`, a sorted list for bounds, partitions and Bloom filters, and a hash table for rows. For join keys up to 65,536 rows |
 | P12 | Page index into row intervals (design 4) | Check it starts at row 0 (CH 114530) | Built and checked |
 | P13 | Strict bounds stepped before the transform (DI 1861) | | Built: ranges are inclusive |
 | P14 | Adaptive filter order (CH 136498) | Trial over 130K rows, keep at 3% cheaper, keep apart from the switch that turns filters off (3.07x slower otherwise) | **Missing** |
