@@ -115,9 +115,9 @@ type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits
 ## Making and filling tables
 
 ```sql
-create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
-  partitioned by (day(at), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
-insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
+create table sales.orders (id bigint not null, placed timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
+  partitioned by (day(placed), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
+insert into sales.orders (id, placed) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
 
@@ -143,7 +143,7 @@ A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists 
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
 
 ```sql
-update sales.orders set region = 'uk', at = default where id = 2;
+update sales.orders set region = 'uk', placed = default where id = 2;
 delete from sales.orders where id in (select id from returns);
 merge into sales.orders o using changes c on o.id = c.id
   when matched and c.gone then delete
@@ -231,7 +231,7 @@ call system.rewrite_manifests('sales.orders');
 call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
 alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
 alter table sales.orders create branch if not exists dev;
-alter table sales.orders write ordered by region, at desc;
+alter table sales.orders write ordered by region, placed desc;
 ```
 
 | Procedure | What it does |
@@ -498,4 +498,7 @@ by the queries that may run at once. Only the user who runs the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
-Each engine keeps its own share of `--cache-memory`. With `--disk-cache` they share what they read.
+On Linux the engines share what they read of tables: `--cache-memory` is one cache for all of them, in `/dev/shm`. It is
+gone when the server ends, also when it is killed. Where `/dev/shm` holds less than a third of `--cache-memory`, as in
+Docker without `--shm-size`, and on macOS and Windows, each engine keeps its own share of `--cache-memory` instead, and
+engines then fetch the same data again.

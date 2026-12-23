@@ -111,11 +111,26 @@ priv fn finish(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool) ->
 priv fn run_pipe(mut r: Runner, whole: Pipe, end: exec.Finish, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let p: Pipe = near_data(mut r, whole, end)
+    let (few, n): (Pipe, u64) = match prefiltered(mut r, whole, end, pool)? {
+        .Some((few, n)) => (few.clone(), n),
+        .None => (whole.clone(), std.u64.MAX),
+    }
+    let p: Pipe = near_data(mut r, few, end)
     let from: Since = begun(r, pool)
     let guess: f64 = if r.ctx.measure { if p.source is .Scan(d) { scan_guess(r, d) } else { 0.0 } } else { 0.0 }
     let ran: exec.Ran = exec.run(mut r.ctx, exec.Pipeline { source: source_of(r, p), steps: p.steps.clone(), finish: end.clone() }, pool, r.opt)?
     let rows: u64 = r.ctx.rows(ran.table)
+    // Of the rows that an index named, deletes may have left too few.
+    if is_short(p, end, ran.stats, rows, n) {
+        if p.source is .Scan(d) {
+            noted(mut r, "scan ${r.table_name(d)}, too few of the rows that an index named", from, rows, [(0, ran.stats)], pool)
+            told(mut r, d, ran.stats, p.steps.len(), ", $rows out, too few of those an index named")
+        }
+        from = begun(r, pool)
+        p = every_row(p)
+        ran = exec.run(mut r.ctx, exec.Pipeline { source: source_of(r, p), steps: p.steps.clone(), finish: end.clone() }, pool, r.opt)?
+        rows = r.ctx.rows(ran.table)
+    }
     if r.ctx.measure {
         if p.source is .Scan(d) {
             noted(mut r, "scan ${r.table_name(d)}", from, rows, [(0, ran.stats)], pool)
@@ -349,6 +364,17 @@ priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pip
         .One => Pipe { source: .One, steps: [] },
         .Stored { table, .. } => table_pipe(table),
         .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
+        .Held { table, ids, fields } => {
+            let from: view Sheet = r.tables[table].held[0]
+            let cols: Vec<exec.Col> = []
+            for i in 0..ids.len() {
+                let c: exec.Col = from.cols[fields[i]].clone()
+                c.typ = r.columns[ids[i]].typ
+                if from.words[fields[i]].len() > 0 { c.dict = r.ctx.add_dict(from.words[fields[i]].clone()) }
+                cols.push(move c)
+            }
+            table_pipe(r.ctx.add(exec.Rows.of(from.n, move cols), ids))
+        }
         .Scan { table, ids, fields, filter, extra } => {
             let rest: Vec<exec.Ex> = []
             let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
@@ -390,6 +416,7 @@ priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pip
             if limit is .Some(n) && r.opt.takes(.JoinedWinners) { if joined_winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
             let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
             let ids: Vec<u64> = input.outputs()
+            if limit is .Some(n) && keys.len() == 0 && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, n, offset, pool)?) }
             // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
             if limit is .Some(n) && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish(mut r, from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
             let t: u64 = store(mut r, from, ids, pool)?
@@ -499,6 +526,7 @@ priv fn literal_rows(mut r: Runner, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, pool
 priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if r.opt.takes(.TextIndex) { if known_totals(mut r, input, agg, pool)? is .Some(t) { return t } }
     if r.opt.takes(.EarlyGroups) { if grouped_early(mut r, input, agg) is .Some((below, rest)) { return aggregate(mut r, below, rest, ks, pool)? } }
     if r.opt.takes(.EarlyGroups) { if keys_below(mut r, input, agg) is .Some((below, rest)) { return aggregate(mut r, below, rest, ks, pool)? } }
     let ids: Vec<u64> = []
@@ -602,6 +630,17 @@ priv fn built_by(p: Pipe) -> u64 {
     0
 }
 
+/// `x IS NOT DISTINCT FROM y` as two equalities, which a join can use as keys: of the values, with one that stands
+/// for null, and of whether they are null. Any other condition stays as it is.
+priv fn key_parts(e: exec.Ex) -> Vec<exec.Ex> fails { exec.Error } {
+    if e.op != .Same || e.args[0].typ != e.args[1].typ || e.args[0].column_list().len() == 0 || e.args[1].column_list().len() == 0 { return [e.clone()] }
+    let t: exec.Type = e.args[0].typ
+    if t is .Nested(_) | .Interval || t == .Null || t.is_bytes() && t != .Text { return [e.clone()] }
+    let zero: exec.Ex = if t == .Text { exec.Ex.text("") } else { exec.Ex { op: .Const, typ: t } }
+    let (x, y): (exec.Ex, exec.Ex) = (e.args[0].clone(), e.args[1].clone())
+    [exec.Ex.eq(coalesce([x.clone(), zero.clone()])?, coalesce([y.clone(), zero])?), exec.Ex.eq(is_null(x), is_null(y))]
+}
+
 /// `probe` joined to the rows of `build`, whose columns are `ids`. What of `on` isn't an equality
 /// between the sides is checked for each pair.
 priv fn joined(mut r: Runner, probe: Pipe, build: Pipe, ids: Vec<u64>, kind: exec.JoinKind, info: JoinInfo, pool: objstore.Pool) -> Pipe
@@ -612,7 +651,9 @@ priv fn joined(mut r: Runner, probe: Pipe, build: Pipe, ids: Vec<u64>, kind: exe
     let residual: Vec<exec.Ex> = []
     let new: Vec<(u64, exec.Ex)> = []
     let early: Vec<(u64, exec.Ex)> = []
-    for e in info.on {
+    let on: Vec<exec.Ex> = []
+    for e in info.on { on.append_move(key_parts(e)?) }
+    for e in on {
         // What reads only the probing rows is worked out once for each, not once for each pair.
         if e.op != .Col && e.column_list().len() > 0 && !e.touches(ids) && !can_fail(e) {
             let id: u64 = new_id(mut r, .Bool)

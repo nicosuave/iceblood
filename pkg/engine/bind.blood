@@ -17,6 +17,8 @@ pub struct TableInfo {
     pub only: Option<Vec<iceberg.Entry>> = .None,
     /// None or one: what it stands for, if it is a view. `table` is empty then.
     pub view: Vec<ViewInfo> = [],
+    /// None or one: its rows, if they are here already.
+    pub held: Vec<Sheet> = [],
 }
 
 /// A view's query, with names for its columns if they aren't the query's own.
@@ -131,6 +133,10 @@ priv struct Binder {
     priv bases: Vec<(u64, u64, u64)> = [],
     /// When the statement started, in microseconds since 1970.
     priv now: i64 = 0,
+    /// Where the seeds of random calls come from.
+    priv luck: exec.Luck = exec.Luck.seeded(0),
+    /// The seeds of this SELECT's own, by where they are in the text: an alias in `GROUP BY` stands for the same call.
+    priv seeds: Vec<(u64, i64)> = [],
 }
 
 priv fn new_column(mut b: Binder, name: str, t: exec.Type) -> u64 {
@@ -146,15 +152,15 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters. `now` is the time in
 /// microseconds since 1970.
-pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0) -> Statement fails { exec.Error } {
-    let b: Binder = new_binder(tables, values, now)
+pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0)) -> Statement fails { exec.Error } {
+    let b: Binder = new_binder(tables, values, now, luck)
     let (bound, output) = bind_query(mut b, q)?
     let plan: Plan = independent(mut b, bound)?
     finished(b, move plan, output)
 }
 
-priv fn new_binder(tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0) -> Binder {
-    Binder { tables: tables.clone(), columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [], before: .One, repeating: false, loose: false, values: values.clone(), now: now }
+priv fn new_binder(tables: Vec<TableInfo>, values: Vec<exec.Ex>, now: i64 = 0, luck: exec.Luck = exec.Luck.seeded(0)) -> Binder {
+    Binder { tables: tables.clone(), columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [], before: .One, repeating: false, loose: false, values: values.clone(), now: now, luck: luck }
 }
 
 /// The statement that `plan` makes, with everything it needs from `b`.
@@ -524,6 +530,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
     }
     match t {
         .Function { name, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: call_path(at, innermost(b)), alias: if alias.len() > 0 { alias.clone() } else { name.clone() }, columns: columns.clone(), at: at })?,
+        .Past { path, alias, columns, at, .. } => bind_table_ref(mut b, .Table { path: past_path(at, innermost(b)), alias: called(path, alias), columns: columns.clone(), at: at })?,
         .Table { path, alias, columns, at } => {
             let name: str = if alias.len() > 0 { alias.clone() } else if is_file(path) { file_alias(path[0]) } else { path[path.len() - 1].clone() }
             // What `*` doesn't give: fields of structs, and columns of types that can't be read.
@@ -592,7 +599,8 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
                     if columns.len() > 0 && !c.inside { fail wrong("$name can't have its columns renamed, as ${c.name} has the type ${c.unread}, which can't be read yet") }
                 }
                 let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in ids]
-                plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] }
+                if b.tables[k].held.len() > 0 { plan = Plan.Held { table: k, ids: move ids, fields: move fields } }
+                else { plan = Plan.Scan { table: k, ids: move ids, fields: move fields, filter: [], extra: [] } }
                 if row is .Some((id, place)) {
                     items = [(i, e.clone()) for (i, e) in items if i != place]
                     items.push((id, exec.Ex.call2(.Mod, .Int, col(b, place), exec.Ex.int(scan.ROWS_IN_PLACE))))
@@ -613,7 +621,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
             add_columns(mut b, alias, out, columns)?
             numbered_or_not(mut b, plan, alone)
         }
-        .Join { kind, left, right, on, using } => bind_join(mut b, kind, left, right, on, using)?,
+        .Join { kind, left, right, on, using, natural } => bind_join(mut b, kind, left, right, on, using, natural)?,
         .Unnest { .. } => {
             let left: Plan = std.mem.replace<Plan>(mut b.before, .One)
             let side: Vec<u64> = left.outputs()
@@ -704,7 +712,9 @@ priv fn starts_with_unnest(t: sql.TableRef) -> bool {
 
 /// `left` with a row for each element of the lists that `t` names, which may be the columns `side`.
 priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, keep: bool) -> Plan fails { exec.Error } {
-    let .Unnest { args, ordinal, alias, columns, at } = t else { return left.clone() }
+    let .Unnest { args: written, ordinal, alias, columns, at } = t else { return left.clone() }
+    let rows: Option<sql.Call> = json_table(written)
+    let args: Vec<sql.Expr> = if rows is .Some(call) { [sql.Expr.Call { call: call.clone() }] } else { written.clone() }
     let waiting: u64 = b.pending.len()
     b.calls.push(new_calls("UNNEST"))
     let lists: Vec<exec.Ex> = bind_all(mut b, args)?
@@ -714,16 +724,40 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
     for c in b.scopes[top].columns {
         for e in lists { if c.unread.len() == 0 && !mine.contains(c.id) && e.touches([c.id]) { fail at_error(at, "UNNEST can only use tables on its own side of a join") } }
     }
-    let name: str = if alias.len() > 0 { alias.clone() } else { "unnest" }
+    let name: str = if alias.len() > 0 { alias.clone() } else if rows is .Some(call) { call.name.split(" ")[0].clone() } else { "unnest" }
     let made: Vec<Output> = []
     for e in lists {
         let typ: exec.Type = element_type(mut b, e)?
         made.push(Output { id: new_column(mut b, name, typ), name: name.clone() })
     }
     if ordinal { made.push(Output { id: new_column(mut b, "ordinality", .Int), name: "ordinality" }) }
+    if left is .One && !keep && !ordinal && lists.len() == 1 {
+        if long_series(mut b, lists[0], made[0].id)? is .Some(p) {
+            add_columns(mut b, name, made, columns)?
+            return p
+        }
+    }
+    let plan = Plan.Unnest { input: left.clone(), lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    if rows is .Some(_) {
+        // Each field of the row is a column, before the number of the row if that is asked for.
+        let row: exec.Ex = col(b, made[0].id)
+        let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in left.outputs()]
+        let fields: Vec<Output> = []
+        for f in row_fields() {
+            let x: exec.Ex = field_of(mut b, row, f, at)?
+            let id: u64 = new_column(mut b, f, x.typ)
+            items.push((id, move x))
+            fields.push(Output { id: id, name: f.clone() })
+        }
+        if ordinal {
+            items.push((made[1].id, col(b, made[1].id)))
+            fields.push(made[1].clone())
+        }
+        add_columns(mut b, name, fields, columns)?
+        return Plan.Project { input: move plan, items: move items }
+    }
     add_columns(mut b, name, made, columns)?
-    if left is .One && !keep && !ordinal && lists.len() == 1 { if long_series(mut b, lists[0], made[0].id)? is .Some(p) { return p } }
-    Plan.Unnest { input: left.clone(), lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    plan
 }
 
 /// The column that `unnest(e)` in a select list is. All of those there go side by side.
@@ -752,9 +786,9 @@ priv fn unnest_depth(mut b: Binder, c: sql.Call) -> u64 fails { exec.Error } {
     let depth: u64 = 1
     for (name, value) in c.named {
         let x: exec.Ex = bind_expr(mut b, value)?
-        if name == "recursive" && x.op == .Const && x.typ == .Bool {
+        if same_name(name, "recursive") && x.op == .Const && x.typ == .Bool {
             if x.v != 0 { depth = std.u64.MAX }
-        } else if name == "max_depth" && x.op == .Const && x.typ == .Int && x.v > 0 {
+        } else if same_name(name, "max_depth") && x.op == .Const && x.typ == .Int && x.v > 0 {
             depth = x.v.to_u64()
         } else { fail at_error(c.at, "UNNEST takes `recursive := true` or `max_depth := n`, with n above 0") }
     }
@@ -786,7 +820,7 @@ priv fn unnest_fields(mut b: Binder, i: sql.SelectItem) -> Option<Vec<sql.Select
     let depth: u64 = unnest_depth(mut b, call)?
     let levels: u64 = list_levels(b, .Nested(k))
     let parts: Vec<iceberg.Part> = b.shapes[k.to_u64()].clone()
-    if levels >= depth || parts[levels].form != .Struct { return .None }
+    if levels >= depth || parts[levels].form != .Struct || iceberg.is_union(parts, levels) { return .None }
     let out: Vec<sql.SelectItem> = []
     take_apart(parts, levels, if levels > 0 { i.expr.clone() } else { call.args[0].clone() }, depth - levels, mut out)
     .Some(move out)
@@ -795,10 +829,14 @@ priv fn unnest_fields(mut b: Binder, i: sql.SelectItem) -> Option<Vec<sql.Select
 /// An item for each field of struct `e`, whose type is part `at` of `parts`, and for those of structs in it down
 /// to `depth` levels.
 priv fn take_apart(parts: Vec<iceberg.Part>, at: u64, e: sql.Expr, depth: u64, mut out: Vec<sql.SelectItem>) {
-    for f in iceberg.parts_of(parts, at) {
-        let name: str = parts[f].name.clone()
-        let x: sql.Expr = sql.Expr.Call { call: sql.Call { name: "struct_extract", args: [e.clone(), sql.Expr.Text { value: name.clone() }], at: 0 } }
-        if parts[f].form == .Struct && depth > 1 { take_apart(parts, f, x, depth - 1, mut out) } else { out.push(sql.SelectItem { expr: move x, alias: move name, text: "" }) }
+    let all: Vec<u64> = iceberg.parts_of(parts, at)
+    for i in 0..all.len() {
+        let f: u64 = all[i]
+        let bare: bool = parts[f].name.len() == 0
+        let name: str = if bare { "element${i + 1}" } else { parts[f].name.clone() }
+        let x: sql.Expr = if bare { sql.Expr.Call { call: sql.Call { name: "struct_extract_at", args: [e.clone(), sql.Expr.Number { text: "${i + 1}" }], at: 0 } } }
+            else { sql.Expr.Call { call: sql.Call { name: "struct_extract", args: [e.clone(), sql.Expr.Text { value: name.clone() }], at: 0 } } }
+        if parts[f].form == .Struct && depth > 1 && !iceberg.is_union(parts, f) { take_apart(parts, f, x, depth - 1, mut out) } else { out.push(sql.SelectItem { expr: move x, alias: move name, text: "" }) }
     }
 }
 
@@ -829,13 +867,13 @@ priv fn add_columns(mut b: Binder, table: str, made: Vec<Output>, names: Vec<str
     }
 }
 
-priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: sql.TableRef, on: Vec<sql.Expr>, using: Vec<str>) -> Plan fails { exec.Error } {
+priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: sql.TableRef, on: Vec<sql.Expr>, using: Vec<str>, natural: bool) -> Plan fails { exec.Error } {
     let top: u64 = b.scopes.len() - 1
     let start: u64 = b.scopes[top].columns.len()
     if starts_with_unnest(left) && b.before.outputs().len() > 0 && kind is .Right | .Full { fail unsupported("UNNEST in a join of this kind") }
     let l: Plan = bind_table_ref(mut b, left)?
     if right is .Unnest { .. } {
-        if kind is .Right | .Full || using.len() > 0 { fail unsupported("UNNEST in a join of this kind") }
+        if kind is .Right | .Full | .Semi | .Anti || using.len() > 0 || natural { fail unsupported("UNNEST in a join of this kind") }
         let side: Vec<u64> = l.outputs()
         let p: Plan = bind_unnest(mut b, l, side, right, kind == .Left)?
         let all: Vec<exec.Ex> = []
@@ -845,8 +883,14 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         all = [e.clone() for e in all if e != exec.Ex.truth(true)]
         if kind == .Left && all.len() > 0 {
             // Rows without an element that passes are kept, so the elements are joined on.
-            let .Unnest { lists, ids, place, .. } = p else { return p }
-            return Plan.Join { left: move l, right: Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }, join: JoinInfo { kind: .Left, on: move all, depend: true } }
+            let (spread, items): (Plan, Vec<(u64, exec.Ex)>) = match p {
+                .Project { input, items } => (input.clone(), items[side.len()..].to_vec()),
+                _ => (p.clone(), []),
+            }
+            let .Unnest { lists, ids, place, .. } = spread else { return p }
+            let over: Plan = Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }
+            if items.len() > 0 { over = Plan.Project { input: move over, items: move items } }
+            return Plan.Join { left: move l, right: move over, join: JoinInfo { kind: .Left, on: move all, depend: true } }
         }
         return if all.len() > 0 { Plan.Filter { input: move p, all: move all } } else { p }
     }
@@ -858,7 +902,7 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     // The condition sees only these two sides, not the tables before them.
     let before: Vec<ScopeColumn> = b.scopes[top].columns[0..start].to_vec()
     b.scopes[top].columns = b.scopes[top].columns[start..end].to_vec()
-    for name in using {
+    for name in if natural { in_both(b.scopes[top].columns, mid - start)? } else { using.clone() } {
         let a: Option<u64> = .None
         let z: Option<u64> = .None
         for i in 0..end - start {
@@ -871,11 +915,15 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         let lid: u64 = b.scopes[top].columns[x].id
         let rid: u64 = b.scopes[top].columns[y].id
         preds.push(compare_any(mut b, .Eq, col(b, lid), col(b, rid))?)
-        if kind == .Full {
-            // Either side may be missing, so the merged column is whichever is there.
-            let one: exec.Ex = choose_present(col(b, lid), col(b, rid))?
-            let id: u64 = new_column(mut b, name, one.typ)
-            merged.push((id, move one))
+        if kind is .Full | .Right {
+            // The merged column takes the left one's place. A right join always has the right one's value, and
+            // either may be missing from a full join.
+            let id: u64 = rid
+            if kind == .Full {
+                let one: exec.Ex = choose_present(col(b, lid), col(b, rid))?
+                id = new_column(mut b, name, one.typ)
+                merged.push((id, move one))
+            }
             b.scopes[top].columns[x].merged = true
             b.scopes[top].columns[y].merged = true
             let there: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, [])
@@ -886,18 +934,20 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
             end += 1
             continue
         }
-        // The side that is always there supplies the merged column.
-        b.scopes[top].columns[if kind == .Right { x } else { y }].merged = true
+        b.scopes[top].columns[y].merged = true
     }
     let waiting: u64 = b.pending.len()
     for e in on { condition(mut b, e)?.conjuncts(mut preds) }
     if b.pending.len() > waiting { fail unsupported("a subquery in a join condition") }
     let mine: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, move before)
+    if kind is .Semi | .Anti { mine = mine[0..mid - start].to_vec() }
     b.scopes[top].columns.append_move(move mine)
     let j = JoinInfo { kind: match kind {
         .Inner | .Cross => .Inner,
         .Left | .Right => .Left,
         .Full => .Full,
+        .Semi => .Semi,
+        .Anti => .Anti,
     }, on: move preds }
     if kind == .Right { return Plan.Join { left: move r, right: move l, join: move j } }
     let p: Plan = Plan.Join { left: move l, right: move r, join: move j }
@@ -905,6 +955,23 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
     items.append_move(move merged)
     Plan.Project { input: move p, items: move items }
+}
+
+/// The names of the columns that are on both sides of a join, the first `n` being the left's.
+priv fn in_both(columns: Vec<ScopeColumn>, n: u64) -> Vec<str> fails { exec.Error } {
+    let out: Vec<str> = []
+    for i in 0..n {
+        let a: view ScopeColumn = columns[i]
+        if a.merged || a.unread.len() > 0 || out.any(|x: str| -> bool { std.text.eq_ignore_ascii_case(x, a.name) }) { continue }
+        for k in n..columns.len() {
+            let z: view ScopeColumn = columns[k]
+            if z.merged || z.unread.len() > 0 || !std.text.eq_ignore_ascii_case(a.name, z.name) { continue }
+            out.push(a.name.clone())
+            break
+        }
+    }
+    if out.len() == 0 { fail wrong("the sides of this NATURAL JOIN have no column in common") }
+    out
 }
 
 priv fn choose_present(a: exec.Ex, z: exec.Ex) -> exec.Ex fails { exec.Error } {
@@ -1096,6 +1163,7 @@ priv fn check_grouped(b: Binder, e: exec.Ex, input: Vec<u64>) fails { exec.Error
 
 priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Plan, Vec<Output>) fails { exec.Error } {
     let outer_pending: Vec<Attach> = std.mem.replace(mut b.pending, [])
+    let outer_seeds: Vec<(u64, i64)> = std.mem.replace(mut b.seeds, [])
     b.scopes.push(empty_scope())
     let top: u64 = b.scopes.len() - 1
     let plan: Plan = Plan.One
@@ -1233,6 +1301,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     plan = spread(plan, late)
     b.scopes.truncate(top)
     b.pending = move outer_pending
+    b.seeds = move outer_seeds
     finish_select(mut b, plan, s.distinct, items, exprs, order, sort)?
 }
 

@@ -38,14 +38,14 @@ Read on 23 December 2026. Iceberg's code was read at `d9be96706`, Delta's skippi
 | O18 | Create, replace and drop branches and tags, with retention | Iceberg, StarRocks, DuckDB (open) | Built |
 | O19 | `compute_table_stats`: distinct counts in Puffin | Iceberg, Trino (`ANALYZE`) | Built |
 | O20 | `compute_partition_stats` | Iceberg | Built |
-| O21 | Move to a newer format version | Iceberg (table property) | Missing |
-| O22 | Move old files to the current partition spec | Iceberg (`output-spec-id`, and compaction by default) | Built, by compaction; without `output-spec-id` |
+| O21 | Move to a newer format version | Iceberg (table property) | Built (`ALTER TABLE .. SET ('format-version' = '3')`) |
+| O22 | Move old files to the current partition spec | Iceberg (`output-spec-id`, and compaction by default) | Built, by compaction, with `output-spec-id` |
 | O23 | `add_files`, `register_table`, `snapshot`, `migrate` | Iceberg; StarRocks has the first two | The first two built, for Parquet |
 | O24 | `ancestors_of` | Iceberg | Built |
-| O25 | `create_changelog_view` | Iceberg | Missing |
+| O25 | `create_changelog_view` | Iceberg | Built, also as a function, `table_changes` |
 | O26 | `rewrite_table_path` | Iceberg | Built, for versions 2 and 3 |
 | O27 | `repair_table`: entries whose sizes, counts or bounds aren't those of the file | Iceberg (new) | Built |
-| O28 | Report how much a table needs maintenance | LinkedIn's AutoComp, ClickHouse (proposed) | Missing |
+| O28 | Report how much a table needs maintenance | LinkedIn's AutoComp, ClickHouse (proposed) | Built |
 
 `snapshot` and `migrate` take over Hive tables in place and need Spark's catalog, so they have no meaning here.
 

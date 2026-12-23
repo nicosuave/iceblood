@@ -25,10 +25,12 @@ priv fn procedure(name: str) -> Option<Procedure> {
         "remove_orphan_files" => (["table", "older_than", "location", "dry_run", "max_concurrent_deletes", "file_list_view", "equal_schemes", "equal_authorities", "prefix_mismatch_mode", "prefix_listing", "stream_results"], [("orphan_file_location", .Text)]),
         "rewrite_data_files" => (["table", "strategy", "sort_order", "options", "where", "branch"],
             number_columns(["rewritten_data_files_count", "added_data_files_count", "rewritten_bytes_count", "failed_data_files_count", "removed_delete_files_count"])),
-        "rewrite_position_delete_files" | "convert_equality_deletes" => (["table", "options", "where"], number_columns(["rewritten_delete_files_count", "added_delete_files_count", "rewritten_bytes_count", "added_bytes_count"])),
-        "rewrite_manifests" => (["table", "use_caching", "spec_id", "sort_by"], number_columns(["rewritten_manifests_count", "added_manifests_count"])),
+        "rewrite_position_delete_files" | "convert_equality_deletes" => (["table", "options", "where", "branch"], number_columns(["rewritten_delete_files_count", "added_delete_files_count", "rewritten_bytes_count", "added_bytes_count"])),
+        "rewrite_manifests" => (["table", "use_caching", "spec_id", "sort_by", "branch"], number_columns(["rewritten_manifests_count", "added_manifests_count"])),
         "compute_table_stats" => (["table", "snapshot_id", "columns"], [("statistics_file", .Text)]),
         "compute_partition_stats" => (["table", "snapshot_id"], [("partition_statistics_file", .Text)]),
+        "maintenance_report" => (["table"], [("step", .Text), ("partition", .Text), ("files", .Int), ("files_after", .Int), ("rewritten_bytes", .Int), ("score", .Double), ("why", .Text), ("call", .Text)]),
+        "create_changelog_view" => (["table", "changelog_view", "options", "compute_updates", "identifier_columns", "net_changes"], [("changelog_view", .Text)]),
         "add_files" => (["table", "source_table", "partition_filter", "check_duplicate_files", "parallelism"], number_columns(["added_files_count", "changed_partition_count"])),
         "register_table" => (["table", "metadata_file"], number_columns(["current_snapshot_id", "total_records_count", "total_data_files_count"])),
         "repair_table" => (["table", "dry_run", "repair_column_metrics"], number_columns(["repaired_manifests_count", "repaired_entries_count"])),
@@ -148,7 +150,7 @@ priv fn text_cell(s: str) -> str { "'${s.replace("'", "''")}'" }
 
 priv fn rows_answer(j: Job, p: Procedure, rows: Vec<Vec<str>>, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let names: str = std.text.join(["\"$n\"" for (n, _) in p.gives], ", ")
-    let cells: Vec<Vec<str>> = if rows.len() > 0 { rows.clone() } else { [[if t is .Text { "''" } else { "CAST(0 AS BIGINT)" } for (_, t) in p.gives]] }
+    let cells: Vec<Vec<str>> = if rows.len() > 0 { rows.clone() } else { [[match t { .Text => "''", .Double => "CAST(0 AS DOUBLE)", _ => "CAST(0 AS BIGINT)" } for (_, t) in p.gives]] }
     let lines: Vec<str> = ["(${std.text.join(r, ", ")})" for r in cells]
     answer_to(j, "SELECT * FROM (VALUES ${std.text.join(lines, ", ")}) t($names)${if rows.len() == 0 { " LIMIT 0" } else { "" }}", pool)?
 }
@@ -195,10 +197,27 @@ priv fn sort_fields(j: Job, o: ledger.Open, keys: Vec<sql.OrderKey>) -> Vec<ledg
     out
 }
 
+/// The table that a call is about, or the branch of it, as in `t.branch_dev` or `branch => 'dev'`.
+priv fn open_kept(p: Procedure, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let name: Vec<str> = sql.parse_name(g.text("table")? ?? "")
+    let branch: str = if p.takes.contains("branch") && p.name != "fast_forward" { g.text("branch")? ?? "" } else { "" }
+    if by_suffix(name) is .Some((plain, .Branch { name: b })) && found_table(name, mut lake, pool)? is .None {
+        if !p.takes.contains("branch") { fail said("${p.name} is about a whole table, not a branch") }
+        if branch.len() > 0 { fail g.bad("branch", "left out, as the table's name has one") }
+        let o: ledger.Open = open_whole(plain, mut lake, pool)?
+        return o.on(b) catch { e => fail ledger_error(e) }
+    }
+    let o: ledger.Open = open_whole(name, mut lake, pool)?
+    if branch.len() == 0 { return o }
+    o.on(branch) catch { e => fail ledger_error(e) }
+}
+
 priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     // The only one whose table isn't there yet.
     if p.name == "register_table" { return register_table(j, g, mut lake, pool)? }
-    let o: ledger.Open = open_whole(sql.parse_name(g.text("table")? ?? ""), mut lake, pool)?
+    // This one may be about any version of a table, which its view opens.
+    if p.name == "create_changelog_view" { return changelog_view(j, g, mut lake, pool)? }
+    let o: ledger.Open = open_kept(p, g, mut lake, pool)?
     match p.name {
         "rollback_to_snapshot" => moved_rows(mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
         "rollback_to_timestamp" => {
@@ -238,7 +257,11 @@ priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objst
             [[number_cell(n.to_i64()) for n in [e.data, e.positions, e.equalities, e.manifests, e.lists, e.statistics]]]
         }
         "rewrite_data_files" => {
-            if (g.text("branch")? ?? "main") != "main" { fail .Unsupported { what: "rewriting the files of a branch" } }
+            for (k, v) in g.pairs("options")? {
+                if k != "output-spec-id" { continue }
+                let id: i64 = std.text.parse_i64(v) catch { _ => fail said("$k should be a whole number, not $v") }
+                o = o.with_spec(id.to_i32()) catch { e => fail ledger_error(e) }
+            }
             let r: Recast = recast_table(j, g, mut o, mut lake, pool)?
             [[number_cell(n) for n in [r.files, r.made, r.bytes, r.failed, r.deletes]]]
         }
@@ -258,6 +281,7 @@ priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objst
             let (files, parts) = add_files(j, g, mut o, mut lake, pool)?
             [[number_cell(files), number_cell(parts)]]
         }
+        "maintenance_report" => maintenance_report(g, o, pool)?,
         "repair_table" => {
             let (manifests, entries) = repair_table(g, mut o, mut lake, pool)?
             [[number_cell(manifests), number_cell(entries)]]

@@ -1,7 +1,7 @@
 # Getting started
 
-This page takes you from nothing to queries on a local table, on object storage and through an Iceberg REST catalog.
-iceblood is early work, so try it on data you can afford to lose.
+This page takes you from nothing to queries through an Iceberg REST catalog, which is how Iceberg tables are usually
+kept, and then on Parquet files. iceblood is early work, so try it on data you can afford to lose.
 
 ## Build
 
@@ -19,75 +19,84 @@ blood build iceblood.main --release -o iceblood
 
 The result is one program. `./iceblood --help` lists its options.
 
-## A first table
+## Connect to a catalog
 
-No data is needed. With no catalog set, a table is a directory under the current one, so `sales.orders` is
-`sales/orders`:
-
-```sh
-./iceblood "create table sales.orders (id bigint not null, placed_at timestamp, region varchar default 'eu', total decimal(12,2))
-            partitioned by (month(placed_at))"
-
-./iceblood "insert into sales.orders (id, placed_at, total) values
-              (1, '2026-01-05 10:00:00', 40.00), (2, '2026-02-03 11:00:00', 12.50), (3, '2026-02-09 09:30:00', 99.00)"
-
-./iceblood "select region, count(*), sum(total) from sales.orders where placed_at >= '2026-02-01' group by region"
-```
-
-Results are CSV:
-
-```
-region,count,sum
-eu,2,111.50
-time_us=3052
-```
-
-The last line is the time the query took, in microseconds. It goes to standard error, so redirecting the output keeps
-only the CSV. What is on disk is an ordinary Iceberg table, which other engines can read.
-
-Longer SQL can live in a file: `./iceblood --file query.sql`. One run takes one statement.
-
-## Parquet files you already have
-
-A path or pattern that ends in `.parquet` is a table:
-
-```sh
-./iceblood "copy sales.orders to 'orders.parquet'"
-./iceblood "select region, sum(total) from 'orders.parquet' group by region"
-```
-
-See [Parquet files](parquet.md).
-
-## Object storage
-
-Set the variables that your store's own tools use, then name a warehouse, a table or files by URL:
-
-```sh
-export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=us-east-1
-
-./iceblood --warehouse s3://bucket/warehouse "create table sales.orders (id bigint, total decimal(12,2))"
-./iceblood --warehouse s3://bucket/warehouse "insert into sales.orders values (1, 10), (2, 20)"
-./iceblood --warehouse s3://bucket/warehouse "select count(*), sum(total) from sales.orders"
-./iceblood "select * from 's3://bucket/logs/*.parquet'"
-```
-
-For R2 and other S3-compatible stores also set `AWS_ENDPOINT_URL`. Google Cloud Storage and Azure work the same way
-with `gs://` and `abfss://` URLs. [Storage and catalogs](storage.md) says where credentials are looked for.
-
-## An Iceberg REST catalog
-
-Most existing tables are in a catalog. Give its address and names:
+Give iceblood your Iceberg REST catalog's address, the warehouse in it and a way to sign in:
 
 ```sh
 export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
 export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret
-
-./iceblood tables              # namespaces
-./iceblood tables shop         # tables in one
-./iceblood "select * from shop.items limit 10"
-./iceblood --namespace shop "select count(*) from items"
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
 ```
+
+`ICEBERG_CATALOG_WAREHOUSE` is the name that the catalog knows a warehouse by. A catalog with only one may not need
+it. For AWS Glue and S3 Tables the settings differ a little, see [catalogs](storage.md#iceberg-rest-catalogs).
+
+The catalog usually hands out keys for each table's files, or signs the requests for them. If yours does neither, set
+your store's own variables too, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`
+([storage](storage.md#stores)).
+
+## Query
+
+A table is `namespace.name`:
+
+```sh
+./iceblood tables                                  # namespaces
+./iceblood tables shop                             # tables in one
+./iceblood "select * from shop.orders limit 10"
+./iceblood --namespace shop "select count(*) from orders"
+```
+
+## Make a table
+
+With the right to write to the catalog:
+
+```sh
+./iceblood "create schema demo"
+./iceblood "create table demo.orders (id bigint not null, placed_at timestamp, region varchar, total decimal(12,2))
+            partitioned by (month(placed_at))"
+./iceblood "insert into demo.orders values
+              (1, '2026-01-05 10:00:00', 'eu', 40.00), (2, '2026-02-03 11:00:00', 'us', 12.50),
+              (3, '2026-02-09 09:30:00', 'eu', 99.00)"
+./iceblood "select region, count(*), sum(total) from demo.orders where placed_at >= '2026-02-01' group by region order by region"
+```
+
+```
+region,count,sum
+eu,1,99.00
+us,1,12.50
+time_us=57589
+```
+
+The last line is the time the query took, in microseconds. It goes to standard error, so redirecting the output keeps
+only the CSV. Longer SQL can live in a file: `./iceblood --file query.sql`. One run takes one statement.
+
+## Parquet files
+
+Files that no table knows need no catalog. A path, URL or pattern that ends in `.parquet` is a table:
+
+```sh
+./iceblood "select * from 's3://bucket/logs/*.parquet' limit 10"
+./iceblood "copy demo.orders to 'orders.parquet'"
+./iceblood "select region, sum(total) from 'orders.parquet' group by region"
+```
+
+Set your store's variables for these. See [Parquet files](parquet.md).
+
+## Without a catalog
+
+iceblood can also keep Iceberg tables in plain folders, with no catalog server. That is handy for trying it out, since
+there is nothing to set up. Leave `ICEBERG_CATALOG_URI` unset, and a table's name is its folder: `demo.orders` is
+`demo/orders` under the current one. The statements above work as they are.
+
+`--warehouse` names another folder to look in, on disk or in a store:
+
+```sh
+./iceblood --warehouse s3://bucket/tables "select count(*) from demo.orders"   # reads s3://bucket/tables/demo/orders
+```
+
+It has nothing to do with `ICEBERG_CATALOG_WAREHOUSE`, and if you give it, the catalog isn't asked. Tables that a
+catalog manages can't be changed this way.
 
 ## Where to go next
 

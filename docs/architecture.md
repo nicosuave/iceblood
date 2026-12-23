@@ -27,7 +27,8 @@ A filter is part of a scan and not a step after it, because it decides which byt
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
-| `pkg/vector` | Vector search: distances |
+| `pkg/regex` | Regular expressions |
+| `pkg/vector` | Vector search: distances, clusters, 1-bit codes, index parts. No I/O |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
 | `pkg/results` | A result's rows as Arrow record batches |

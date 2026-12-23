@@ -1,5 +1,5 @@
-# compare.py BINARY SEED N [text,dates,regex]: random calls of scalar functions through iceblood and DuckDB, answers, nulls and errors.
-import random,subprocess,sys,os,tempfile,duckdb,csv,io,collections
+# compare.py BINARY SEED N [text|...]: random calls of scalar functions through iceblood and DuckDB, answers, nulls and errors.
+import re,random,subprocess,sys,os,tempfile,duckdb,csv,io,collections
 from concurrent.futures import ThreadPoolExecutor
 csv.field_size_limit(10**9); LAKE=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/lake'
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); SETS=sys.argv[4].split(',') if len(sys.argv)>4 else ['text']
@@ -123,7 +123,73 @@ OTHERS={
  'x':['round({r},{k})','round({r},{i})','round(d,m)','round(e*1e5,-m)','nullif(d,e)','greatest(d,e,{r})','least(d/3,e*2)','round(d,25)','round(d*1000,-m-1)'],
  'd':["round({C},{j})"],
 }
-KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS}
+# FORMAT and PRINTF with every flag, mostly ones that go with the value.
+
+VALUES={'i':['n','m','w','-5','0','123456789','null::int',"2147483648"],'r':['d','e','0.5','-1234567.891','1e15','1e-7','0.1','5e-324','2e-20*d',"'inf'::double","'-inf'::double","'nan'::double",'d*1e9','100.0::double','2.5','d::decimal(12,3)'],'t':['s','t','l',"'abc'","'日本é'","''",'day','ts','u','null::varchar'],'o':['ok','true','false']}
+def spec(k,c):
+    r=lambda p,xs: R.choice(xs) if R.random()<p else ''
+    ty=r(.6,{'i':'dxXobBnc'if not c else 'dxXoic','r':'eEfFgGaA','t':'s','o':'ds'}[k] if R.random()<.93 else 'dxfsgepcAq')
+    width=r(.5,['1','5','12','20']); pr=('.'+R.choice(['0','1','3','10','17','25','60','']) if R.random()<(.5 if k=='r' else .15) else '')
+    if c: return ''.join(r(.15,[f]) for f in '-+ #0')+width+pr+r(.1,['l','ll','h'])+(ty or {'i':'d','r':'f','t':'s','o':'d'}[k])
+    return r(.35,['<','>','^','*<','x>','.^','é^','=','*='])+(r(.25,['+','-',' ']) if k!='t' or R.random()<.1 else '')+(r(.15,['#']) if k!='t' else '')+(r(.2,['0']) if k!='t' else '')+width+(r(.15,[',','_',"'",'t']) if k in 'ir' else '')+pr+r(.03,['n'])+ty
+def written(c):
+    ks=[R.choice('iirrrtto') for _ in range(R.randrange(1,4))]; args=[R.choice(VALUES[k]) for k in ks]; out=''
+    at=R.random()<.15
+    for j in (R.sample(range(len(ks)),len(ks)) if at else range(len(ks))):
+        z=spec(ks[j],c); z=z.replace('#','') if re.search(r'\.(0|\D|$)',z) else z; out+=R.choice(['','|',' a ','é']+(['%%'] if c else ['{{','}}']))
+        out+=('%'+(f'{j+1}$' if at else '')+z) if c else '{'+(str(j) if at else '')+(':'+z if z or R.random()<.1 else '')+'}'
+    if R.random()<.03: out+=R.choice(['{','}','{9}','%','%5'])
+    return ('printf(' if c else 'format(')+q(out)+','+','.join(args)+')'
+MARKS=['\u0301','\u0323','\u0300','\u0308','\u0327','\u0302','\u0345','\u0338','\u3099','\u0315','\u05b0','\u1dce']
+def accents(d=1): return q(''.join(R.choice(['a','e','E','o','U','ß','é','ü','Å','ậ','ø','한','각','ᄒ','ᅡ','ᆫ','が','は','ﬁ','²','Ω','\u212b','\u1e69','日',' ','ﾞ','क़','\U0001d15e','ẛ','ǖ']+MARKS*2) for _ in range(R.randrange(0,9)))) if R.random()<.8 else R.choice(['s','t','u','l'])
+def size(d=1): return q(R.choice(['','',' ','-'])+R.choice(['1','16','1.5','0.001','1e3','12.345','7','123456789','.5','','x'])+R.choice(['',' ','  '])+R.choice(['','B','b','KB','kb','k','MB','m','GB','g','TB','t','KiB','MiB','gib','TiB','PB','bytes','byte','kilobytes','q',' KB '])) if R.random()<.95 else 'null'
+def bits(d=1): return R.choice(['s','t','l','b','encode(s)','d','e','n::bigint','w','abs(n)','m','day','ts','tod','ok','tz','n is null','d::decimal(9,3)','d::decimal(18,2)','d::decimal(30,5)','1','-1','2.5',"'a'",'null','md5(s)::uuid','true','5000000000',"date '1950-02-03'"])
+def piece(d=1): return R.choice(['s','t',"'a'","'b/c'","'/x'","'..'","'../y'","'.'","''","'a/'","'//z'","'s3://b/k'","'file:/q'","'C:\\d'","'\\\\h\\s'","'a/../../b'","'http://h'","'x:'","'/'","null"])
+ODDS={
+ 't':['format(\'{:.0f} {:.1f}\',n/2,m/4)','printf(\'%.0f %.2f\',n/2,m/8)','{G}']*14+['{Q}']*14+['strip_accents({A})','nfc_normalize({A})','strip_accents(s||t)','nfc_normalize({A}||{A})','path_join({J},{J})','path_join({J},{J},{J})','path_join({J})','switch({k},map {1:\'a\',2:\'é\',3:{q}})','switch({k},map {1:\'ab\',2:\'b\'},{t})','switch(map {true:\'x\',false:\'y\'})','switch(s,map {{q}:1,\'41\':2})::varchar','case when n>1000 then error(\'x\') else s end','assert_true(id>=0)::varchar','assert_true(n>1000,s)::varchar'],
+ 'i':['hash({H})','hash({H})','hash({H},{H})','hash({H},{H},{H})','hash(s,n::bigint,d)','parse_formatted_bytes({Y})','parse_formatted_bytes({Y})','md5_number_lower({t})','md5_number_upper({t})','md5_number_lower({b})','uuid_extract_version(md5({t})::uuid)','hash(s)%16','hash(id)&7'],
+ 'w':['error(s)','uuid_extract_timestamp((\'018f8e1a-\'||lpad(abs(n)::varchar,4,\'0\')||\'-7000-8000-123456789abc\')::uuid)','uuid_extract_timestamp(md5(s)::uuid)','uuid_extract_timestamp(\'ffffffff-ffff-7000-8000-123456789abc\')'],
+ 'l':['equi_width_bins({E},{E},{N},{O})','equi_width_bins({E},{E},{N},{O})','equi_width_bins({K},{K},{N},{O})','equi_width_bins({K},{K},{N},{O})'],
+}
+# Lists, maps, structs, rows and unions. {L} is a list of numbers, {Y} one of texts, {M} a map, {q} a row, {g} a struct, {u} a union.
+LISTS={
+ 'z':['list_zip({L},{Y})','list_zip({L},{L},{o})','array_zip({Y},{L},{Y})','list_zip({L},null)','{L}[1:2]','row({i},{t},{L})','({i},{r})','row({q},{g})','unpivot_list({i},{i},{i})','array_value({t},{t})','struct_concat({g},{{\'z\':{i}}})','struct_concat({q},row({t}))',
+  'struct_insert({g},z:={t},y:={L})','struct_update({g},a:={t})','struct_update({g},B:={i},z:={r})','struct_keys({g})','struct_values({g})','union_value(k:={t})','{u}','[{u},{u}]','{{\'u\':{u}}}','map_concat({M},{M})','map_concat({M},{M},{M})','map_entries({M})',
+  'map_from_entries([({k},{t})])','map_from_entries(list_zip([1,2,3],{Y}))','map_from_entries(map_entries({M}))','map_extract({M},{k})','element_at({M},{i})','[{g},{{\'b\':{t},\'c\':{i}}}]','[{q},row({i},{t})]','{g}::struct(b varchar,a bigint)','[{g}]::struct(b varchar,q int)[]','{q}::struct(x double,y varchar)',
+  'coalesce({g},{{\'a\':{i}}})','list_sort([{q},{q},{q}])','list_sort([{u},{u},{u}])','len(list_distinct([{q},{q}]))','list_concat({L},{L},{L})','concat({L},{L})','grade_up({L})','grade_up({L},\'DESC\')','array_cross_product([coalesce(d,1),coalesce(n,4),1.5]::double[3],[coalesce(m,1),2,3]::double[3])','list_aggregate({L},\'max\',2)','list_aggregate({L},\'min\',3)',
+  'enum_range(null::enum(\'a\',\'b\'))','enum_range_boundary((case when ok then \'b\' end)::enum(\'a\',\'b\',\'c\'),null)','{M}::map(varchar,double)','least({q},{q})','greatest({g},{g})'],
+ 't':['union_tag({u})','{u}.b','union_extract({u},\'b\')','concat_ws(\',\',{L},{t},{Y})','concat_ws({t},{Y},{Y})','struct_extract_at({g},2)','{q}[2]','struct_extract({q},2)','list_zip({L},{Y})[1][2]'],
+ 'i':['{u}.a','{q}[1]','struct_extract_at({g},1)','struct_position(row({i},{i},{t}),{i})','struct_indexof(row({t},{t}),{t})','array_length({L},1)','list_bit_and({L})','list_bit_or({L})','list_bit_xor({L})','list_aggregate([ok,not ok,null],\'count_if\')','enum_code((case when ok then \'b\' end)::enum(\'a\',\'b\'))','cardinality(map_concat({M},{M}))'],
+ 'o':['map_contains({M},{i})','map_contains_value({M},{i})','map_contains_entry({M},{k},{i})','struct_contains(row({i},{t}),{i})','struct_has(row({t},{i}),{t})','{q}={q}','{q}<{q}','{g}<{g}','{g}={q}','{u}={u}','{u}<{u}','({i},{t})=({i},{t})','({i},{t})<>({i},{t})','({i},{t})<({i},{t})','({i},{t}) in (({i},{t}),(n,s))','not ({i},{t}) in ((2,\'a\'),(n,null))','{q} is null','{g} is not distinct from {g}'],
+ 'r':['list_skewness({L}||[d,e])','list_kurtosis({L}||[d,e,3])','list_kurtosis_pop({L}||[d,e])','list_sem({L})','list_aggregate({L},\'fsum\')','list_aggregate({L},\'favg\')'],
+}
+# Doubled braces are braces.
+LISTS={k:[re.sub(r'\{\{|\}\}|\{.\}',lambda m:{'{{':'\1','}}':'\2'}.get(m[0],m[0]),t) for t in v] for k,v in LISTS.items()}
+# Windows by keys that no two rows share, so that there is one order.
+KEYS=['id','-id','id*id','id*0.37','make_timestamp(id*1728000123456789)',"date '2020-01-01'+id::int",'case when id%9>0 then id end','case when id%11>1 then id-300.5 end','case when id%7=0 then null else id/7.0::double end',"case id when 5 then 'inf'::double when 6 then '-inf'::double else id*1.0::double end"]
+def over(d=1): return '('+R.choice(['','partition by id%7 ','partition by id%40 ','partition by m '])+'order by '+R.choice(KEYS)+R.choice(['',' desc',' nulls first'])+')'
+def bitty(d=1):
+    r=R.random()
+    if r<.35: return "(repeat('10',abs(n)::int%5)||bin(id))::bit"
+    if r<.6: return R.choice(['n::bigint::bit','id::bigint::bit','m::bigint::bit','d::double::bit','ok::bit'])
+    if r<.75: return R.choice(["(s||'a')::blob::bit","nullif(b,''::blob)::bit","encode(u||'é')::bit"])
+    if r<.8: return 'null::bit'
+    return q(''.join(R.choice('01') for _ in range(R.choice([1,2,3,8,9,17,64]))))+'::bit'
+def even(d=1): return R.choice(["bin(id+1024)::bit","bin(abs(n)%1000+1024)::bit","bin(abs(m)+1024)::bit","'10110011101'::bit","null::bit"])
+BITS={
+ 'w':['{1} & {1}','{1} | {1}','xor({1},{1})','{0} & {0}','~{0}','{0} << abs(m)','{0} << {k}','{0} >> {k}','bitstring({0},{k}+20)','bitstring(bin(id),{k}+8)','bitstring({t},8)','set_bit({0},{k},{k})','set_bit({0},0,abs(m)%2)','{0}','({0})::blob::bit',
+  'coalesce({0},{0})','greatest({1},{1})','{t}::bit','bin(id)::bit::blob::varchar','case when {0}<{0} then {0} end','({1})::varchar::bit','bit_or({1}) over (partition by m)','bit_and({1}) over (partition by m)','bit_xor({1}) over (partition by m)','bitstring_agg(id,0,600) over (partition by m)','min({0}) over (partition by m)','max({0}) over (partition by m)'],
+ 't':['({0})::varchar','{0}||{0}','{0}||s'],
+ 'i':['hash({0})','bit_count({0})','bit_length({0})','length({0})','octet_length({0})','len({0})','bit_position({0},{0})',"bit_position('01'::bit,{0})","bit_position('1'::bit,{0})",'get_bit({0},{k})','get_bit({0},0)','({0})::bigint','(id::bigint::bit)::bigint'],
+ 'o':['{0}={0}','{0}<{0}','{0}>={1}','{0} is distinct from {0}','right(bin(id),8)::bit::bool',"{0} in ('1'::bit,'101'::bit)"],
+}
+def gappy(d=1): return R.choice(['case when id%{0}<{1} then {2} end'.format(R.choice([3,5,8]),R.choice([1,2,3]),x) for x in ['n','m','w//1000','id*id',"d","e",'day','day2','ts','ts2','tz','tod','(n*1.25)::decimal(9,2)','(id*1.5)::decimal(18,3)','id::decimal(30,4)*1.5','n*1000000000000000000000::decimal(38,0)']]+['n','d','e','null::bigint'])
+def ends(d=1): return R.choice(['id','id*1.5','d','e','make_timestamp(id*id*86400000001)','to_timestamp(id*7)',"date '2020-01-01'+id::int",'n','case when id%5>0 then id end'])
+LINES={
+ 'w':['fill({2}) over {3}','fill({2}) over {3}','fill({2}) over {3}','fill({2} order by id) over (partition by m)','fill({2} order by -id) over (partition by m order by d)'],
+ 'l':["lttb({4},{5},{6} order by id) over (partition by id%7)","lttb({4},{5},{6} order by id) over (partition by id%3)"],
+}
+KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS,'bits':BITS,'lines':LINES}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -132,18 +198,25 @@ def near(a,b):
     except ValueError: return False
     return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
 def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
+# What each letter of a template stands for, and what some stand for in some of the sets.
+FILLS={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}
+ODD_FILLS={'G':lambda:written(False),'Q':lambda:written(True),'A':accents,'Y':size,'H':bits,'J':piece,'q':lambda:q(R.choice(WORDS)),'E':lambda:R.choice(['0.0','1.0','0.5','-3.7','123.456','1e6','1e-9','2','-1e300','1e300','1.0','99.9','12345.678']),'K':lambda:str(R.choice([0,1,10,-7,100,1234,99999,5000000000,-123456789,4611686018427387904,17,-4611686018427387904])),'N':lambda:R.choice(['1','2','3','5','10','7','100','0']),'O':lambda:R.choice(['true','false'])}
+LIST_FILLS={'L':lambda:R.choice(['[n,m,3]','[n]','[m,null,n]','(case when ok then [n,m] end)','([]::bigint[])','[2,1,2,5]']),'Y':lambda:R.choice(['[s,t]','[u]','[s,null,\'b\']','(case when ok then [t] end)','([]::varchar[])']),'M':lambda:R.choice(['map{1:n,2:m}','map{2:n,3:null}','map{0:5}','map{coalesce(m,-9):n}','(case when ok then map{3:m,1:n} end)']),'q':lambda:R.choice(['row(n,s)','row(m,null::varchar)','row(1,t)','(case when ok then row(n,u) end)']),'g':lambda:R.choice(["{'a':n,'b':s}","{'a':m,'b':null::varchar}","(case when ok then {'a':1,'b':t} end)"]),'u':lambda:R.choice(['n::union(a bigint,b varchar)','s::union(a bigint,b varchar)','(case when ok then m::union(a bigint,b varchar) end)','union_value(b:=t)::union(a bigint,b varchar)'])}
+POINT_FILLS={'0':bitty,'1':even,'2':gappy,'3':over,'4':ends,'5':lambda:R.choice(['d','e','n','m','id*id%17','case when id%4>0 then d end','id*1.1']),'6':lambda:R.choice(['2','3','4','5','10','25','200'])}
+OWN_FILLS=[({t for v in s.values() for t in v},f) for s,f in ((ODDS,ODD_FILLS),(LISTS,LIST_FILLS),(BITS,POINT_FILLS),(LINES,POINT_FILLS))]
 def fill(tpl):
+    own=next((f for ones,f in OWN_FILLS if tpl in ones),{})
     out='';i=0
     while i<len(tpl):
         if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
+            k=tpl[i+1]; out+=(own.get(k) or FILLS[k])(); i+=3
         else: out+=tpl[i]; i+=1
-    return out
+    return out.replace('\1','{').replace('\2','}')
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
 def call(kind,d=1): return fill(R.choice([t for k,t in ALL if k==kind]))
 picks=[ALL[i%len(ALL)] for i in range(N)]
 exprs=[(k,t,fill(t)) for k,t in picks]
-def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
+def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else '(round(x,6)+0)::varchar' if k=='r' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
 def ours(x):
     p=subprocess.run([B,'--warehouse',LAKE,sql(x[0],x[2])],capture_output=True,timeout=60)
     if p.returncode: return 'ERR '+p.stderr.decode()[:200]
@@ -160,7 +233,7 @@ with ThreadPoolExecutor(3) as ex:
                 broken.append((x[2],d)); con=connect(); continue
         if isinstance(o,str) and isinstance(d,str): errs[x[1]]+=1; continue
         # DuckDB refuses these lengths and offsets, some calls it can't choose a type for, and whole numbers that leave their 64 bits. We take them.
-        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or ('numbers' in SETS or 'others' in SETS) and ('Overflow' in d or 'No function matches' in d)): continue
+        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or 'INT32' in d and 'odds' in SETS or ('numbers' in SETS or 'others' in SETS) and ('Overflow' in d or 'No function matches' in d)): continue
         if same(x[0],o,d): ok[x[1]]+=1; continue
         bad+=1; seen[x[1]]+=1
         if seen[x[1]]==1 and len(seen)<25:

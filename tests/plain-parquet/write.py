@@ -65,8 +65,8 @@ class Bench:
         self.con = duckdb.connect()
         self.con.execute("set timezone = 'UTC'; set threads = 1")
 
-    def ours(self, q):
-        p = subprocess.run([self.binary, q], capture_output=True, text=True, timeout=60)
+    def ours(self, q, *options):
+        p = subprocess.run([self.binary, *options, q], capture_output=True, text=True, timeout=60)
         return None if p.returncode == 0 else p.stderr.strip().split("\n")[0]
 
     def rows(self, q):
@@ -137,6 +137,31 @@ def shapes(b, sim):
                 b.check("%s in big, %s" % (w, o), b.rows(want % ("big where " + w)), b.rows(want % ("%s where %s" % (many, w))))
 
 
+def little(b, sim):
+    """With so little memory that the rows wait on disk and are read back in pieces."""
+    big, temp = "'%s/big.parquet'" % b.tmp, b.tmp + "/temp"
+    # The last column only needs more than 64 bits far into the rows.
+    b.con.execute("create table wide as select *, a::hugeint * a * a * a as w from big")
+    whole = b.rows("select count(*), sum(hash(columns(*)::varchar)) from wide")
+    options = ["compression snappy", "compression zstd, row_group_size 7000", "file_size_bytes '2MB', row_group_size 20000", "per_thread_output", "partition_by (flag), write_partition_columns", "partition_by (steps), write_partition_columns, row_groups_per_file 1"]
+    for i, o in enumerate(options):
+        for place, disk in [(b.tmp, b.tmp)] + ([("s3://bucket", b.tmp + "/bucket")] if sim else []):
+            for order in ["", " order by a"]:
+                name = "/little%d%s" % (i, order.replace(" ", "_"))
+                err = b.ours("copy (select *, a * a * a * a as w from %s%s) to '%s' (format parquet, %s)" % (big, order, place + name, o), "--memory", "8", "--temp", temp)
+                b.check("little memory, %s%s, %s" % (o, order, place), None, err)
+                if err:
+                    continue
+                at = disk + name
+                files = [at] if os.path.isfile(at) else sorted(glob.glob(at + "/**/*.parquet", recursive=True), key=lambda f: (os.path.dirname(f), int(re.search(r"(\d+)\.parquet", f)[1])))
+                many = "read_parquet(%s, hive_partitioning = false)" % files
+                b.check("rows with little memory, %s%s, %s" % (o, order, place), whole, b.rows("select count(*), sum(hash(columns(*)::varchar)) from " + many))
+                if order:
+                    b.check("order with little memory, %s, %s" % (o, place), [("true",)], b.rows("select bool_and(a > coalesce(before, -1)) from (select a, lag(a) over (partition by %s order by file_index, file_row_number) as before from read_parquet(%s, hive_partitioning = false, file_row_number = true))" % ("file_index" if "partition" in o else "1", files)))
+                b.check("nothing else is left there", [], [f for f in glob.glob(at + "*/**", recursive=True, include_hidden=True) + glob.glob(os.path.dirname(at) + "/.little*") if os.path.isfile(f) and not f.endswith(".parquet") and f != at])
+    b.check("no temporary files are left", [], glob.glob(temp + "/**/*", recursive=True) and [f for f in glob.glob(temp + "/**/*", recursive=True) if os.path.isfile(f)])
+
+
 def runs(b, sim):
     b.con.execute("copy (%s) to '%s/small.parquet'" % (SMALL, b.tmp))
     t = "'%s/small.parquet'" % b.tmp
@@ -185,6 +210,7 @@ def main():
             types(b, root)
             runs(b, sim)
             shapes(b, sim)
+            little(b, sim)
         finally:
             if sim:
                 sim.p.terminate()
