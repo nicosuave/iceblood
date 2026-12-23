@@ -258,6 +258,7 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | Q8 | Measures as windows over the matches (D 25255) | | **Differs on purpose**: only aggregates such as `median` and `list`. Navigation and simple aggregates are computed while matches are written |
 | Q9 | One long partition searched on several cores, each from a guessed start (as speculative parallel automata do) | A guess counts only from where the real search tries the same row | Built, `search_long` in `pkg/exec/match.blood`, from 262,144 rows. Not when conditions read the match number |
 | Q10 | Long runs of one variable gone through 64 rows at a time by their least and greatest values, as zone maps do for scans (ours) | Only for bounds that stay the same in the run; whatever isn't certain is looked at row by row | Built, `--without leaps`, `pkg/exec/leap.blood` |
+| Q11 | Row patterns in windows: the frame is the match that begins at the row (SQL:2016 R020, PostgreSQL's patch, Trino) | Skipped rows and rows without a match have an empty frame | Built on the same matcher, `window_match` in `pkg/engine/match.blood`. No `SEEK`, like the patch. **Differs** from Trino: `PREV` and `NEXT` see past the frame, as in the patch |
 
 ## Spilling to disk
 
