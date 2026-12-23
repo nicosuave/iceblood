@@ -13,7 +13,7 @@ Needs Blood 0.0.19.
 ```sh
 blood build icesql.main -o icesql
 blood build iceblood.main -o iceblood
-blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls
+blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/client pkg/adbc
 ```
 
 ## Use
@@ -57,6 +57,15 @@ for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` 
 hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
 new ones.
 
+### From Python and other clients
+
+Any [ADBC](https://arrow.apache.org/adbc/) client can query an iceblood server and get Arrow data, through
+the driver in [pkg/adbc](pkg/adbc/README.md):
+
+```sh
+blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+```
+
 ## Layout
 
 | Package | What it does |
@@ -71,6 +80,8 @@ new ones.
 | `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
 | `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads in TLS |
 | `pkg/tpch` | TPC-H queries written straight on the scan |
+| `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
+| `pkg/adbc` | The ADBC driver, a shared library with a C interface |
 | `apps/sql` | `icesql`, the SQL command line |
 | `apps/iceblood` | Fixed scans and catalog listing |
 

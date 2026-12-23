@@ -1,0 +1,528 @@
+/// A client and the queries it runs.
+namespace client
+
+/// Buffer compression to ask the server for.
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    /// By distance: nothing on this machine, LZ4 in the same network, Zstd farther away.
+    Auto
+    None
+    Lz4
+    Zstd
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub url: str,
+    /// Sent as a bearer token when it isn't empty.
+    pub token: str = "",
+    /// PEM certificates to trust instead of the system's.
+    pub ca_pem: str = "",
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueryOptions {
+    /// Connections a result may be read from.
+    pub max_streams: u64 = 8,
+    pub codec: Codec = .Auto,
+}
+
+/// What the server says about itself.
+@derive(Eq, Show)
+pub struct ServerInfo {
+    pub name: str,
+    pub version: str,
+    pub protocol: i64,
+    pub max_streams: u64,
+}
+
+pub struct Client {
+    priv server: Server,
+    priv token: str,
+    priv poller: std.sys.Poller,
+    /// Open connections with nothing to do.
+    priv idle: Vec<Link>,
+    priv scratch: Scratch,
+}
+
+/// One small request.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str,
+    /// Below the server's base, starting with `/v1/`.
+    pub path: str,
+    pub body: str = "",
+}
+
+@derive(Eq, Show)
+pub struct Answer {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+priv const ARROW_STREAM: str = "application/vnd.apache.arrow.stream"
+/// Requests sent side by side when there are many.
+priv const MAX_CALLS: u64 = 16
+/// Idle connections kept for later.
+priv const MAX_IDLE: u64 = 16
+priv const CALL_NS: u64 = 60_000_000_000
+/// How long a dropped result may hold up its caller.
+priv const FAREWELL_NS: u64 = 2_000_000_000
+priv const MAX_ANSWER: u64 = 1_073_741_824
+/// Bytes of messages kept for one stream while another's turn lasts.
+priv const WINDOW: u64 = 33_554_432
+
+priv fn open_poller() -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    std.sys.Poll.open() catch { _ => fail io("the system has no room for another poller") }
+}
+
+/// Connects to a server and makes sure it speaks the protocol.
+pub fn Client.connect(cfg: Config) -> (Client, ServerInfo) needs { client.Host } fails { Error } {
+    for i in 0..cfg.token.len() {
+        if cfg.token.byte(i) <= ' ' || cfg.token.byte(i) >= 127 { fail Error.new(.Invalid, "the token has a blank or a character that isn't ASCII") }
+    }
+    let server: Server = resolve(cfg.url, cfg.ca_pem)?
+    let c = Client { server: server, token: cfg.token.clone(), poller: open_poller()?, idle: [], scratch: Scratch.new() }
+    let info: Result<ServerInfo, Error> = try { c.info()? }
+    match info {
+        .Ok(i) => (move c, i)
+        .Err(e) => {
+            c.close()
+            fail e
+        }
+    }
+}
+
+priv fn Client.info(mut c: Client) -> ServerInfo needs { client.Host } fails { Error } {
+    let a: Answer = c.call(Request { method: "GET", path: "/v1/server" })?
+    let info: Option<ServerInfo> = try {
+        let j: std.json.Cursor = std.json.Cursor.new(a.body)
+        .Some(ServerInfo {
+            name: j.field("name")?.as_str()?, version: j.field("version")?.as_str()?, protocol: j.field("protocol")?.as_i64()?,
+            max_streams: std.num.max(j.i64_or("max_streams", 1)?, 1).to_u64(),
+        })
+    } catch { _ => .None }
+    let .Some(i) = info else { fail protocol("${authority(c.server.address)} isn't an iceblood server") }
+    if i.protocol != 1 { fail Error.new(.Unsupported, "the server speaks version ${i.protocol} of the protocol, and this client only version 1") }
+    i
+}
+
+/// Another client of the same server, with connections of its own. Nothing is sent.
+pub fn Client.twin(c: Client) -> Client needs { std.sys.Poll } fails { Error } {
+    Client { server: c.server.clone(), token: c.token.clone(), poller: open_poller()?, idle: [], scratch: Scratch.new() }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { poller, idle, .. } = move c
+    for l in move idle { drop_link(mut poller, move l) }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn drop_link(mut p: std.sys.Poller, move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    l.unwatch(mut p)
+    let Link { wire, .. } = move l
+    drop_wire(move wire)
+}
+
+/// `n` connections, idle ones first.
+priv fn Client.links(mut c: Client, n: u64) -> Vec<Link> needs { client.Host } fails { Error } {
+    let have: u64 = std.num.min(n, c.idle.len())
+    let out: Vec<Link> = if n > have { c.server.open(mut c.poller, n - have)? } else { [] }
+    for _ in 0..have {
+        if c.idle.try_pop() is .Some(l) { out.push(move l) }
+    }
+    out
+}
+
+/// Keeps a connection for later if it is fit for that.
+priv fn Client.keep(mut c: Client, move l: Link) needs { std.sys.Net, std.sys.Poll } {
+    if !l.reusable() || c.idle.len() >= MAX_IDLE { return drop_link(mut c.poller, move l) }
+    l.unwatch(mut c.poller)
+    l.reused = true
+    c.idle.push(move l)
+}
+
+priv fn Client.request(c: Client, r: Request, extra: str) -> str {
+    let a: view Address = c.server.address
+    let head: str = "${r.method} ${a.base}${r.path} HTTP/1.1\r\nHost: ${authority(a)}\r\nUser-Agent: iceblood\r\n$extra"
+    if c.token.len() > 0 { head = "${head}Authorization: Bearer ${c.token}\r\n" }
+    if r.method == "POST" { head = "${head}Content-Type: application/sql; charset=utf-8\r\nContent-Length: ${r.body.len()}\r\n" }
+    "$head\r\n${r.body}"
+}
+
+/// Sends one small request. An answer of 400 or more is an error.
+pub fn Client.call(mut c: Client, r: Request) -> Answer needs { client.Host } fails { Error } {
+    let all: Vec<Answer> = c.call_all([r.clone()])?
+    let .Some(a) = all.try_pop() else { fail protocol("no answer came") }
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+    a
+}
+
+/// Sends many small requests side by side and returns their answers in order, whatever their status.
+pub fn Client.call_all(mut c: Client, rs: Vec<Request>) -> Vec<Answer> needs { client.Host } fails { Error } {
+    c.call_within(rs, CALL_NS)?
+}
+
+priv fn Client.call_within(mut c: Client, rs: Vec<Request>, limit_ns: u64) -> Vec<Answer> needs { client.Host } fails { Error } {
+    if rs.len() == 0 { return [] }
+    let links: Vec<Link> = c.links(std.num.min(rs.len(), MAX_CALLS))?
+    let out: Result<Vec<Answer>, Error> = try { exchange_all(mut c, mut links, rs, limit_ns)? }
+    for l in move links { c.keep(move l) }
+    match out {
+        .Ok(a) => a
+        .Err(e) => fail e
+    }
+}
+
+/// Runs `rs` over `links`. On a failure some links are left in the middle of an answer, which
+/// makes them unfit for reuse.
+priv fn exchange_all(mut c: Client, mut links: Vec<Link>, rs: Vec<Request>, limit_ns: u64) -> Vec<Answer> needs { client.Host } fails { Error } {
+    let out: Vec<Answer> = [Answer { status: 0, body: [] } for _ in rs]
+    let job: Vec<u64> = []
+    let next: u64 = 0
+    for i in 0..links.len() {
+        job.push(next)
+        next += 1
+        start_call(mut c, mut links[i], i, rs[job[i]])?
+    }
+    let left: u64 = rs.len()
+    let last: u64 = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+    while left > 0 {
+        let now: u64 = std.sys.Clock.now()
+        if now - last > limit_ns { fail Error { kind: .Timeout, message: "the server didn't answer in time", sqlstate: "08006" } }
+        let _ = std.sys.Poll.wait(mut c.poller, mut events, .Some(last + limit_ns - now + 1)) catch { _ => 0 }
+        for e in events {
+            let i: u64 = e.token.raw
+            if i >= links.len() || job[i] >= rs.len() { continue }
+            loop {
+                let got: Got = links[i].receive(mut c.poller, mut c.scratch)
+                if got is .Blocked { break }
+                last = std.sys.Clock.now()
+                if got is .Ended {
+                    if links[i].body.framing == .Close && links[i].head is .Some(_) { links[i].body.phase = .Done } else {
+                        redial(mut c, mut links[i])?
+                        start_call(mut c, mut links[i], i, rs[job[i]])?
+                        break
+                    }
+                } else if links[i].take_head(mut c.scratch)? {
+                    let at: u64 = 0
+                    while links[i].body.next(c.scratch.plain.view_of(), mut at)? is .Some((from, to)) {
+                        out[job[i]].body.push_bytes(c.scratch.plain.view_range(from, to))
+                    }
+                    if out[job[i]].body.len() > MAX_ANSWER { fail protocol("the answer is too long") }
+                }
+                if links[i].finished() {
+                    if links[i].head is .Some(h) { out[job[i]].status = h.status }
+                    left -= 1
+                    job[i] = next
+                    if next < rs.len() {
+                        next += 1
+                        if !links[i].reusable() { replace_link(mut c, mut links[i])? }
+                        links[i].reused = true
+                        start_call(mut c, mut links[i], i, rs[job[i]])?
+                    }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn start_call(mut c: Client, mut l: Link, token: u64, r: Request) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let text: str = c.request(r, "Accept: application/json, $ARROW_STREAM\r\n")
+    l.watch(mut c.poller, token)?
+    l.send(mut c.poller, text)
+}
+
+/// Replaces a connection that ended before its answer did. A server may close an idle connection just
+/// as a request leaves, which says nothing about the request, so that is tried again. Once.
+priv fn redial(mut c: Client, mut l: Link) needs { client.Host } fails { Error } {
+    if !l.reused || l.heard { fail io("the connection to ${authority(c.server.address)} was lost") }
+    replace_link(mut c, mut l)?
+}
+
+priv fn replace_link(mut c: Client, mut l: Link) needs { client.Host } fails { Error } {
+    // The poller must only know connections whose events are expected while others are opened.
+    let p: std.sys.Poller = open_poller()?
+    let opened: Result<Vec<Link>, Error> = try { c.server.open(mut p, 1)? }
+    std.sys.Poll.close(mut p) ?? ()
+    match move opened {
+        .Err(e) => fail e
+        .Ok(links) => {
+            for fresh in move links {
+                let old: Link = std.mem.replace<Link>(mut l, move fresh)
+                drop_link(mut c.poller, move old)
+            }
+        }
+    }
+}
+
+/// One of a result's streams.
+pub struct Stream {
+    priv link: Link,
+    priv framer: Framer,
+    priv ready: Vec<Message>,
+    /// The next of `ready` to hand out.
+    priv at: u64,
+    priv held: u64,
+    priv over: bool,
+    /// The body of an answer that isn't a result.
+    priv refusal: std.bytes.Bytes,
+}
+
+/// A running query, whose messages come in the result's order.
+pub struct Query {
+    pub id: str,
+    /// Rows in the whole result, if the server knew at the start.
+    pub rows: Option<i64>,
+    priv streams: Vec<Stream>,
+    priv turn: u64,
+    priv poller: std.sys.Poller,
+    priv events: Vec<std.sys.PollEvent>,
+    priv scratch: Scratch,
+    priv done: bool,
+}
+
+/// An id that can't be guessed.
+pub fn new_query_id() -> str needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16) catch { _ => fail io("the system gave no random numbers") }
+    let b = std.bytes.Bytes.new()
+    for x in raw { b.push_hex(x.to_u64(), 2, .Lower) }
+    b.to_str() ?? ""
+}
+
+/// The `Accept` header for `codec`.
+priv fn accept(codec: Codec, rtt_ns: u64) -> str {
+    let best: Codec = if codec != .Auto { codec } else if rtt_ns < 150_000 { .None } else if rtt_ns < 5_000_000 { .Lz4 } else { .Zstd }
+    match best {
+        .Auto | .None => "Accept: $ARROW_STREAM\r\n"
+        .Lz4 => "Accept: $ARROW_STREAM; codecs=\"lz4, zstd\"\r\n"
+        .Zstd => "Accept: $ARROW_STREAM; codecs=\"zstd, lz4\"\r\n"
+    }
+}
+
+/// Runs `sql` and waits until the result's schema is here. `id` comes from [[new_query_id]].
+pub fn Client.query(mut c: Client, sql: str, id: str, o: QueryOptions) -> Query needs { client.Host } fails { Error } {
+    let extra: str = "${accept(o.codec, c.server.rtt_ns)}Iceblood-Query-Id: $id\r\nIceblood-Max-Streams: ${std.num.max(o.max_streams, 1)}\r\n"
+    let text: str = c.request(Request { method: "POST", path: "/v1/query", body: sql.clone() }, extra)
+    let q = Query { id: id.clone(), rows: .None, streams: [], turn: 0, poller: open_poller()?, events: [], scratch: Scratch.new(), done: false }
+    let r: Result<(), Error> = try { start_query(mut c, mut q, text)? }
+    if r is .Err(e) {
+        // The server has forgotten a query it refused. One that broke off may still be running.
+        let gone: bool = e.status > 0
+        let why: Error = if e.sqlstate == CUT { c.why(id, e) } else { e.clone() }
+        c.finish_with(move q, gone)
+        fail why
+    }
+    q
+}
+
+priv fn start_query(mut c: Client, mut q: Query, text: str) needs { client.Host } fails { Error } {
+    let first: Vec<Link> = c.links(1)?
+    for l in move first { q.add(move l) }
+    q.ask(0, text)?
+    q.await_head(mut c, text)?
+    let l: view Link = q.streams[0].link
+    if l.header("content-type") is .Some(t) {
+        if !lower(t).starts_with(ARROW_STREAM) { fail protocol("the server answered with $t instead of Arrow data") }
+    }
+    let n: u64 = std.text.parse_u64(l.header("iceblood-streams") ?? "1") catch { _ => fail protocol("the server sent a bad number of streams") }
+    if n == 0 || n > 4096 { fail protocol("the server sent a bad number of streams") }
+    if l.header("iceblood-rows") is .Some(r) { q.rows = (try std.text.parse_i64(r)).ok() }
+    if n > 1 {
+        let rest: Vec<Link> = c.links(n - 1)?
+        for more in move rest { q.add(move more) }
+        for k in 1..n { q.ask(k, c.request(Request { method: "GET", path: "/v1/query/${q.id}/$k" }, "Accept: $ARROW_STREAM\r\n"))? }
+    }
+    // The schema comes first, so that a query that fails at once fails here.
+    while q.streams[0].ready.len() == 0 {
+        if q.streams[0].over { fail protocol("the result has no schema") }
+        q.pump()?
+    }
+    if q.streams[0].ready[0].kind != .Schema { fail protocol("the result doesn't start with its schema") }
+}
+
+pub fn Query.add(mut q: Query, move l: Link) {
+    q.streams.push(Stream { link: move l, framer: new_framer(), ready: [], at: 0, held: 0, over: false, refusal: std.bytes.Bytes.new() })
+}
+
+/// Sends stream `i`'s request.
+pub fn Query.ask(mut q: Query, i: u64, request: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    q.streams[i].link.watch(mut q.poller, i)?
+    q.streams[i].link.send(mut q.poller, request)
+}
+
+/// Waits for the answer to the query itself.
+pub fn Query.await_head(mut q: Query, mut c: Client, text: str) needs { client.Host } fails { Error } {
+    loop {
+        if q.streams[0].link.head is .Some(_) { return }
+        let _ = std.sys.Poll.wait(mut q.poller, mut q.events, .None) catch { _ => 0 }
+        if q.events.len() == 0 { continue }
+        let got: Got = q.streams[0].link.receive(mut q.poller, mut q.scratch)
+        if got is .Blocked { continue }
+        if got is .Ended {
+            if !q.streams[0].link.reused || q.streams[0].link.heard { fail io("the connection to ${authority(c.server.address)} was lost") }
+            // It was closed while idle. The poller forgets it as it closes.
+            q.streams[0].link.unwatch(mut q.poller)
+            replace_link(mut c, mut q.streams[0].link)?
+            q.streams[0].link.watch(mut q.poller, 0)?
+            q.streams[0].link.send(mut q.poller, text)
+            continue
+        }
+        if q.streams[0].link.take_head(mut q.scratch)? { q.take(0)? }
+    }
+}
+
+/// Decodes what `scratch` holds for stream `i`, whose head is known.
+pub fn Query.take(mut q: Query, i: u64) fails { Error } {
+    let .Some(h) = q.streams[i].link.head else { return }
+    let at: u64 = 0
+    let had: u64 = q.streams[i].ready.len()
+    while q.streams[i].link.body.next(q.scratch.plain.view_of(), mut at)? is .Some((from, to)) {
+        let bytes: [u8] = q.scratch.plain.view_range(from, to)
+        if h.status == 200 { feed(mut q.streams[i].framer, bytes, i, mut q.streams[i].ready)? } else {
+            q.streams[i].refusal.push_bytes(bytes)
+            if q.streams[i].refusal.len() > MAX_ANSWER { fail protocol("the answer is too long") }
+        }
+    }
+    for k in had..q.streams[i].ready.len() { q.streams[i].held += q.streams[i].ready[k].bytes.len() }
+    if q.streams[i].link.body.phase == .Done { q.end(i)? }
+}
+
+/// Acts on the end of a stream's answer.
+pub fn Query.end(mut q: Query, i: u64) fails { Error } {
+    let status: u32 = match q.streams[i].link.head { .Some(h) => h.status, .None => 0 }
+    if status != 200 { fail read_error(status, q.streams[i].refusal.view_of()) }
+    if q.streams[i].framer.stage != .Ended { fail cut_short() }
+    q.streams[i].over = true
+}
+
+priv fn cut_short() -> Error { Error { kind: .Io, message: "the result broke off before its end", sqlstate: CUT } }
+
+/// Marks the failures that the server can explain.
+priv const CUT: str = "08007"
+
+/// Moves the network along until something arrives.
+pub fn Query.pump(mut q: Query) needs { client.Host } fails { Error } {
+    let _ = std.sys.Poll.wait(mut q.poller, mut q.events, .None) catch { _ => 0 }
+    for k in 0..q.events.len() {
+        let i: u64 = q.events[k].token.raw
+        if i >= q.streams.len() || q.streams[i].over { continue }
+        loop {
+            let got: Got = q.streams[i].link.receive(mut q.poller, mut q.scratch)
+            if got is .Blocked { break }
+            if got is .Ended {
+                // Only an answer of unstated length may end like this.
+                if q.streams[i].link.body.framing != .Close || q.streams[i].link.head is .None { fail cut_short() }
+                q.end(i)?
+                q.streams[i].link.unwatch(mut q.poller)
+                break
+            }
+            if q.streams[i].link.take_head(mut q.scratch)? { q.take(i)? }
+            // A connection with nothing more to say stays quiet. One whose data nobody has asked for yet waits.
+            if q.streams[i].over || q.full(i) {
+                q.streams[i].link.unwatch(mut q.poller)
+                break
+            }
+            if got is .Some { more: false } { break }
+        }
+    }
+}
+
+/// Whether stream `i` holds enough until its messages are taken.
+pub fn Query.full(q: Query, i: u64) -> bool { q.streams[i].held >= WINDOW && q.streams[i].ready.len() > q.streams[i].at }
+
+/// The next message, or `.None` after the last. The first one is the schema. The other streams' schemas,
+/// which say the same, are left out.
+pub fn Query.next(mut q: Query, mut c: Client) -> Option<Message> needs { client.Host } fails { Error } {
+    if q.done { return .None }
+    let r: Result<Option<Message>, Error> = try { q.step()? }
+    match move r {
+        .Ok(m) => move m
+        .Err(e) => {
+            q.done = true
+            fail if e.sqlstate == CUT { c.why(q.id, e) } else { e.clone() }
+        }
+    }
+}
+
+pub fn Query.step(mut q: Query) -> Option<Message> needs { client.Host } fails { Error } {
+    loop {
+        let i: u64 = q.turn
+        if q.streams[i].ready.len() > q.streams[i].at {
+            let m: Message = q.shift(i)?
+            match m.kind {
+                .Schema => {
+                    if i > 0 { continue }
+                }
+                .Dictionary => ()
+                .Batch => { q.turn = (i + 1) % q.streams.len() }
+            }
+            return .Some(move m)
+        }
+        if q.streams[i].over {
+            // Batches are dealt out in turn, so no stream has any after the first that ends.
+            q.done = true
+            return .None
+        }
+        q.pump()?
+    }
+}
+
+pub fn Query.shift(mut q: Query, i: u64) -> Message needs { client.Host } fails { Error } {
+    let empty = Message { kind: .Schema, bytes: std.bytes.Bytes.new(), stream: i }
+    let at: u64 = q.streams[i].at
+    let m: Message = std.mem.replace(mut q.streams[i].ready[at], move empty)
+    q.streams[i].at = at + 1
+    q.streams[i].held -= m.bytes.len()
+    if q.streams[i].at == q.streams[i].ready.len() {
+        q.streams[i].ready.clear()
+        q.streams[i].at = 0
+    }
+    if !q.streams[i].over && !q.full(i) { q.streams[i].link.watch(mut q.poller, i)? }
+    m
+}
+
+/// Asks the server why a result broke off.
+priv fn Client.why(mut c: Client, id: str, e: Error) -> Error needs { client.Host } {
+    try {
+        let all: Vec<Answer> = c.call_within([Request { method: "GET", path: "/v1/query/$id" }], FAREWELL_NS)?
+        if all.len() == 0 || all[0].status != 200 { return e.clone() }
+        let j: std.json.Cursor = std.json.Cursor.new(all[0].body)
+        let f: std.json.Cursor = j.field("error")?
+        let sqlstate: str = f.str_or("sqlstate", "")?
+        Error { kind: kind_of(500, sqlstate), message: f.field("message")?.as_str()?, sqlstate: sqlstate, status: 500 }
+    } catch { _ => e.clone() }
+}
+
+/// Lets go of a query. One that wasn't read to its end is cancelled.
+pub fn Client.finish(mut c: Client, move q: Query) needs { client.Host } {
+    let read: bool = q.done
+    c.finish_with(move q, read)
+}
+
+/// `gone` says that the server has nothing left to free.
+priv fn Client.finish_with(mut c: Client, move q: Query, gone: bool) needs { client.Host } {
+    // After the last batch, all that other streams have left is their end.
+    let whole: bool = gone
+    for i in 0..q.streams.len() {
+        if !q.streams[i].over { whole = false }
+    }
+    let Query { id, streams, poller, .. } = move q
+    for s in move streams {
+        let Stream { link, .. } = move s
+        link.unwatch(mut poller)
+        c.keep(move link)
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    if !whole && !gone { let _ = c.cancel(id) ?? false }
+}
+
+/// Stops a query, from any connection. Returns whether the server knew it: one that has ended may be
+/// forgotten, and one that has only just been sent may still be on its way.
+pub fn Client.cancel(mut c: Client, id: str) -> bool needs { client.Host } fails { Error } {
+    let all: Vec<Answer> = c.call_within([Request { method: "DELETE", path: "/v1/query/$id" }], FAREWELL_NS)?
+    all.len() > 0 && all[0].status < 300
+}
