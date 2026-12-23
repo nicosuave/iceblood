@@ -331,6 +331,10 @@ Nothing on main writes data files yet. These hold for what will.
 |---|---|---|---|
 | W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | Built: a page of `pkg/pqwrite` ends at 16,384 rows, or before that at 1 MB of text, and every file has page indexes with exact bounds |
 | W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | Built: `INSERT` writes the query's rows in their order, partition by partition, each file from one stretch of them (`pkg/engine/fill.blood`). Workers encode row groups, never files |
+| W3 | One delete file a data file, not one a partition (Iceberg's `write.delete.granularity`, DuckDB's Iceberg writer) | A scan then reads only the deletes of files that it reads; compaction has to join them | Built: `pkg/engine/erase.blood`, with whole paths as bounds. Files whose last row goes are removed instead |
+| W4 | A new deletion vector takes in all earlier position deletes of its file (Iceberg v3) | Readers skip a file's position deletes once it has a vector | Built: earlier vectors and position deletes are read through the scan's own planning and joined; the old vector is removed in the same snapshot |
+| W5 | Updated rows keep `_row_id` (Iceberg v3) | A row's id is its file's first id plus its position unless the file has the column | Built: `row_ids` in `pkg/engine/amend.blood` |
+| W6 | Row changes conflict with any commit in between (Iceberg's serializable isolation) | Iceberg fails and leaves the retry to the engine | **Differs:** the statement runs again from the new snapshot, up to 30 times |
 
 ## Bugs the sources fixed, as fixtures
 

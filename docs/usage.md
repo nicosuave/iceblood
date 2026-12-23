@@ -39,6 +39,24 @@ writing only if there is no object yet, as S3 does. A directory that a catalog m
 
 The rows of one insert have to fit in memory.
 
+```sql
+update sales.orders set region = 'uk', at = default where id = 2;
+delete from sales.orders where id in (select id from returns);
+merge into sales.orders o using changes c on o.id = c.id
+  when matched and c.gone then delete
+  when matched then update set region = c.region
+  when not matched then insert (id, region) values (id, region);
+truncate sales.orders;
+```
+
+These leave data files as they are and write down which of their rows are gone: position delete files in version 2,
+deletion vectors in version 3. Changed rows go into new files, where version 3 keeps their row ids. A file with no rows
+left goes away whole. If another writer changes the table meanwhile, the statement runs again from the new state.
+
+`merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
+`by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
+`update .. from` or `delete .. using` meets several times counts once.
+
 ## Geometries
 
 Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
