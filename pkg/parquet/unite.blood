@@ -1,0 +1,215 @@
+/// Several tables of strings as one, on all workers. Each worker of a scan numbers the strings it meets by
+/// itself, and what they gathered needs one number for each string. A worker finds the strings that repeat
+/// among those with certain bits in their hash, so none waits for another, as when groups are merged.
+namespace parquet
+
+/// Fewer strings than this are put together by one worker.
+priv const UNITE_ALONE: u64 = 8_192
+
+/// How many strings a share of the hashes has, about, so that its slots stay in the cache. And the most shares.
+priv const SHARE: u64 = 16_384
+priv const MOST_SHARES: u64 = 64
+
+/// The strings of one table: their hashes, and their numbers ordered by share. Those of share `p` are in
+/// `order` from `starts[p]` on.
+priv struct Hashed {
+    priv codes: Vec<u64>,
+    priv order: Vec<u32>,
+    priv starts: Vec<u64>,
+}
+
+/// What a worker found in one share.
+priv struct Found {
+    /// The share's stretch of the slots, with places among all strings instead of numbers.
+    priv slots: Vec<u64>,
+    /// Strings that found no room before the end of the stretch.
+    priv over: Vec<u64>,
+    /// Strings that repeat an earlier one, and which.
+    priv again: Vec<(u64, u64)>,
+}
+
+/// One table with the strings of `given`, and what the numbers in each of those became, in which an empty
+/// list says that they are as they were. The strings are in the order of the tables and of those within.
+pub fn StrTable.unite(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) needs { std.tasks.Tasks } {
+    let ts: Vec<StrTable> = move given
+    if ts.len() == 0 { return (StrTable.new(), []) }
+    // String `i` of table `k` is number `from[k] + i` of them all.
+    let from: Vec<u64> = [0]
+    for t in ts { from.push(from[from.len() - 1] + t.len()) }
+    let n: u64 = from[ts.len()]
+    if !ts[0].repeats && n - ts[0].len() < UNITE_ALONE { return unite_alone(move ts) }
+    let size: u64 = 16
+    while size < n * 2 { size = size * 2 }
+    let shares: u64 = 1
+    while shares < MOST_SHARES && shares * SHARE < n && shares < size { shares = shares * 2 }
+    let stretch: u64 = size / shares
+    let every: Vec<u64> = [k for k in 0..ts.len()]
+    let hashed: Vec<Hashed> = std.tasks.par_map<u64, Hashed>(every, |k: u64| -> Hashed { hashed_of(ts[k], size, stretch) })
+    let parts: Vec<u64> = [p for p in 0..shares]
+    let found: Vec<Found> = std.tasks.par_map<u64, Found>(parts, |p: u64| -> Found { find_share(ts, hashed, from, size, stretch, p) })
+    let some: bool = found.any(|f: Found| -> bool { f.again.len() > 0 })
+    // For a string that repeats another, which. Then the number that each got.
+    let now: Vec<u64> = if some { Vec.filled<u64>(n, FREE) } else { [] }
+    for f in found { for (i, first) in f.again { now[i] = first } }
+    let out: StrTable = StrTable.new()
+    let first_stays: bool = !(some && now[0..from[1]].any(|x: u64| -> bool { x != FREE }))
+    if first_stays { out = std.mem.replace<StrTable>(mut ts[0], StrTable.gone()) }
+    for k in 0..ts.len() {
+        if k == 0 && first_stays { continue }
+        if some { out.append_new(ts[k], now[from[k]..from[k + 1]]) } else { out.append_all(ts[k]) }
+    }
+    if some { number_all(mut now) }
+    let maps: Vec<Vec<i64>> = []
+    for k in 0..ts.len() {
+        maps.push(if k == 0 && first_stays { [] } else if some { [x.to_i64() for x in now[from[k]..from[k + 1]]] } else { [i.to_i64() for i in from[k]..from[k + 1]] })
+    }
+    out.kept = out.ends.len()
+    out.repeats = false
+    out.slots = Vec.filled<u64>(size, FREE)
+    std.tasks.par_for_chunks_mut<u64>(mut out.slots.slice_mut(0, size), stretch, |p: u64, mut to: [u64]| { put_share(found[p].slots, now, mut to) })
+    for f in found { for i in f.over { put_code(mut out.slots, code_at(hashed, from, i), if some { now[i] } else { i }) } }
+    (move out, move maps)
+}
+
+priv fn unite_alone(move given: Vec<StrTable>) -> (StrTable, Vec<Vec<i64>>) {
+    let ts: Vec<StrTable> = move given
+    let out: StrTable = std.mem.replace<StrTable>(mut ts[0], StrTable.gone())
+    let maps: Vec<Vec<i64>> = [[]]
+    for k in 1..ts.len() {
+        let m: Vec<i64> = []
+        let every: Vec<u64> = [i for i in 0..ts[k].len()]
+        out.intern_from(ts[k], every, mut m)
+        maps.push(move m)
+    }
+    (move out, move maps)
+}
+
+/// The share that hash `h` is in: which stretch of the slots it starts looking in.
+@inline
+@overflow(wrap)
+priv fn share_of(h: u64, size: u64, bits: u64) -> u64 { ((h >> 32) & (size - 1)) >> bits }
+
+@overflow(wrap)
+priv fn hashed_of(t: StrTable, size: u64, stretch: u64) -> Hashed {
+    let n: u64 = t.len()
+    let bits: u64 = std.u64.trailing_zeros(stretch)
+    let codes: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { codes.push(hash_string(t.at(i))) }
+    let starts: Vec<u64> = Vec.filled<u64>(size / stretch + 1, 0)
+    for h in codes { starts[share_of(h, size, bits) + 1] += 1 }
+    for p in 1..starts.len() { starts[p] += starts[p - 1] }
+    let at: Vec<u64> = starts.clone()
+    let order: Vec<u32> = Vec.filled<u32>(n, 0)
+    for i in 0..n {
+        let p: u64 = share_of(codes[i], size, bits)
+        let to: u64 = at[p]
+        order[to] = i.to_u32()
+        at[p] = to + 1
+    }
+    Hashed { codes: move codes, order: move order, starts: move starts }
+}
+
+/// The table that has string `i` of them all.
+priv fn table_with(from: Vec<u64>, i: u64) -> u64 {
+    let k: u64 = 0
+    while from[k + 1] <= i { k += 1 }
+    k
+}
+
+priv fn code_at(hashed: Vec<Hashed>, from: Vec<u64>, i: u64) -> u64 {
+    let k: u64 = table_with(from, i)
+    hashed[k].codes[i - from[k]]
+}
+
+priv fn string_at(ts: Vec<StrTable>, from: Vec<u64>, i: u64) -> [u8] from { ts } {
+    let k: u64 = table_with(from, i)
+    ts[k].at(i - from[k])
+}
+
+/// Looks for each string of share `p` among those before it.
+@overflow(wrap)
+priv fn find_share(ts: Vec<StrTable>, hashed: Vec<Hashed>, from: Vec<u64>, size: u64, stretch: u64, p: u64) -> Found {
+    let f = Found { slots: Vec.filled<u64>(stretch, FREE), over: [], again: [] }
+    for k in 0..ts.len() {
+        let x: view Hashed = hashed[k]
+        for o in x.starts[p]..x.starts[p + 1] {
+            let i: u64 = x.order[o].to_u64()
+            let h: u64 = x.codes[i]
+            let s: [u8] = ts[k].at(i)
+            let at: u64 = (h >> 32) & (stretch - 1)
+            let first: Option<u64> = .None
+            while at < stretch && f.slots[at] != FREE {
+                let e: u64 = f.slots[at]
+                if (e ^ h) >> 32 == 0 && std.slice.eq<u8>(string_at(ts, from, e & 0xffff_ffff), s) {
+                    first = .Some(e & 0xffff_ffff)
+                    break
+                }
+                at += 1
+            }
+            if first is .None && at < stretch {
+                f.slots[at] = (h & 0xffff_ffff_0000_0000) | (from[k] + i)
+                continue
+            }
+            if first is .None { for e in f.over { if std.slice.eq<u8>(string_at(ts, from, e), s) { first = .Some(e) } } }
+            if first is .Some(e) { f.again.push((from[k] + i, e)) } else { f.over.push(from[k] + i) }
+        }
+    }
+    f
+}
+
+/// Turns the place of what each string repeats, or `FREE`, into the string's number.
+@overflow(wrap)
+priv fn number_all(mut now: Vec<u64>) {
+    let next: u64 = 0
+    for i in 0..now.len() {
+        let first: u64 = now[i]
+        if first == FREE {
+            now[i] = next
+            next += 1
+        } else { now[i] = now[first] }
+    }
+}
+
+@overflow(wrap)
+priv fn put_share(slots: Vec<u64>, now: Vec<u64>, mut to: [u64]) {
+    if now.len() == 0 { for i in 0..std.num.min(to.len(), slots.len()) { to[i] = slots[i] } } else {
+        for i in 0..std.num.min(to.len(), slots.len()) {
+            let e: u64 = slots[i]
+            if e != FREE { to[i] = (e & 0xffff_ffff_0000_0000) | now[e & 0xffff_ffff] }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn put_code(mut slots: Vec<u64>, h: u64, id: u64) {
+    let mask: u64 = slots.len() - 1
+    let at: u64 = (h >> 32) & mask
+    while slots[at] != FREE { at = (at + 1) & mask }
+    slots[at] = (h & 0xffff_ffff_0000_0000) | id
+}
+
+@overflow(wrap)
+priv fn StrTable.append_all(mut out: StrTable, t: StrTable) {
+    let shift: u64 = out.bytes.len()
+    out.bytes.push_bytes(t.bytes)
+    for e in t.ends { out.ends.push(e + shift) }
+}
+
+/// Adds the strings of `t` that repeat none, for which `as_one` has `FREE`.
+@overflow(wrap)
+priv fn StrTable.append_new(mut out: StrTable, t: StrTable, as_one: [u64]) {
+    // Stretches of new strings are copied in one go.
+    let i: u64 = 0
+    while i < as_one.len() {
+        if as_one[i] != FREE {
+            i += 1
+            continue
+        }
+        let first: u64 = i
+        while i < as_one.len() && as_one[i] == FREE { i += 1 }
+        let start: u64 = t.start(first)
+        let shift: u64 = out.bytes.len() - start
+        out.bytes.push_bytes(t.bytes[start..t.ends[i - 1]])
+        for j in first..i { out.ends.push(t.ends[j] + shift) }
+    }
+}
