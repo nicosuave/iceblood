@@ -1,0 +1,264 @@
+/// Results: Arrow streams that a client reads batch by batch.
+namespace adbc
+
+/// A query under way, with the client it has to itself.
+pub struct Live {
+    k: client.Client,
+    q: client.Query,
+    d: Decoder,
+}
+
+pub struct Reader {
+    /// One while there is more to read from the network, else none.
+    live: Vec<Live>,
+    /// Batches that were ready at once, last first.
+    ready: Vec<Column>,
+    shape: Shape,
+    connection: u64,
+    statement: u64,
+    /// The query's id, or empty.
+    id: str,
+    failure: Option<client.Error>,
+    /// The failure's text and its `AdbcError`, in C's memory.
+    text: u64,
+    record: u64,
+}
+
+/// Hands a reader over to C as the stream at `out`.
+priv fn publish(move r: Reader, out: u64) needs { client.Host, Callbacks, std.Unsafe } fails { client.Error } {
+    match std.hot.try_box_new_shared<Reader>(move r) {
+        .Ok(h) => at<ArrowArrayStream>(out).write(ArrowArrayStream {
+            get_schema: Callbacks.get_schema().raw(), get_next: Callbacks.get_next().raw(), get_last_error: Callbacks.get_last_error().raw(),
+            release: Callbacks.stream_release().raw(), private_data: h,
+        })
+        .Err(back) => {
+            end_query(mut back)
+            let Reader { live, .. } = move back
+            for l in move live { drop_live(move l) }
+            fail client.Error.new(.Internal, "too many results are open")
+        }
+    }
+}
+
+priv fn drop_live(move l: Live) needs { client.Host } {
+    let Live { k, q, .. } = move l
+    k.finish(move q)
+    k.close()
+}
+
+/// A finished answer as a stream.
+priv fn publish_ready(move shape: Shape, move batch: Column, out: u64) needs { client.Host, Callbacks, std.Unsafe } fails { client.Error } {
+    publish(Reader { live: [], ready: [batch], shape: shape, connection: 0, statement: 0, id: "", failure: .None, text: 0, record: 0 }, out)?
+}
+
+/// Lets go of the network once there is nothing more to read.
+priv fn end_query(mut r: Reader) needs { client.Host } {
+    if r.live.try_pop() is .Some(l) {
+        let Live { k, q, .. } = move l
+        k.finish(move q)
+        return_client(r.connection, move k, r.id)
+        forget_query(r.statement, r.id)
+    }
+}
+
+/// Runs statement `h` and returns its result, whose schema has arrived, and its number of rows if known.
+priv fn run_statement(h: u64) -> (Reader, i64) needs { client.Host } fails { client.Error } {
+    let id: str = client.new_query_id()?
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let sql: str = s.sql.clone()
+    let connection: u64 = s.connection
+    let o = client.QueryOptions { max_streams: s.settings.max_streams, codec: s.settings.codec }
+    if sql.len() > 0 {
+        s.running = id.clone()
+        s.cancelled = false
+    }
+    std.hot.box_restore(move lease, move s)
+    if sql.len() == 0 { fail not_now("the statement has no query") }
+    let k: client.Client = borrow_client(connection) catch { e => {
+        forget_query(h, id)
+        fail e
+    } }
+    note_running(connection, id)
+    let got: Result<client.Query, client.Error> = try { k.query(sql, id, o)? }
+    match move got {
+        .Err(e) => {
+            return_client(connection, move k, id)
+            forget_query(h, id)
+            fail e
+        }
+        .Ok(q) => {
+            let start: Result<Decoder, client.Error> = try {
+                if was_cancelled(h, id)? { fail client.Error { kind: .Cancelled, message: "the query was cancelled", sqlstate: "57014" } }
+                let .Some(m) = q.next(mut k)? else { fail corrupt("the result has no schema") }
+                Decoder.start(m.bytes.view_of())?
+            }
+            match move start {
+                .Err(e) => {
+                    k.finish(move q)
+                    return_client(connection, move k, id)
+                    forget_query(h, id)
+                    fail e
+                }
+                .Ok(d) => {
+                    let rows: i64 = q.rows ?? -1
+                    let shape: Shape = d.shape()
+                    (Reader { live: [Live { k: move k, q: move q, d: move d }], ready: [], shape: shape, connection: connection, statement: h, id: id, failure: .None, text: 0, record: 0 }, rows)
+                }
+            }
+        }
+    }
+}
+
+priv fn note_running(h: u64, id: str) needs { std.sys.Clock } {
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    if move held is .Ok(pair) {
+        let (lease, c) = move pair
+        c.running.push(id.clone())
+        std.hot.box_restore(move lease, move c)
+    }
+}
+
+priv fn was_cancelled(h: u64, id: str) -> bool needs { std.sys.Clock } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let yes: bool = s.cancelled && s.running == id
+    std.hot.box_restore(move lease, move s)
+    yes
+}
+
+/// The statement may be released already.
+priv fn forget_query(h: u64, id: str) needs { std.sys.Clock } {
+    let held: Result<(std.hot.BoxLease<Statement>, Statement), client.Error> = try hold<Statement>(h, "statement")
+    if move held is .Ok(pair) {
+        let (lease, s) = move pair
+        if s.running == id { s.running = "" }
+        std.hot.box_restore(move lease, move s)
+    }
+}
+
+/// Writes the next batch to `out`, or a released array after the last.
+priv fn read_next(mut r: Reader, out: u64) needs { client.Host, C, Callbacks, std.Unsafe } fails { client.Error } {
+    at<ArrowArray>(out).write(ArrowArray {})
+    if r.failure is .Some(e) { fail e.clone() }
+    if r.ready.try_pop() is .Some(b) { return export_column(b, "", [], out)? }
+    if r.live.len() == 0 { return }
+    if !r.live[0].next(out)? { end_query(mut r) }
+}
+
+/// Writes the next batch to `out`. Returns whether there was one.
+priv fn Live.next(mut l: Live, out: u64) -> bool needs { client.Host, C, Callbacks, std.Unsafe } fails { client.Error } {
+    while l.q.next(mut l.k)? is .Some(m) {
+        match m.kind {
+            .Schema => ()
+            .Dictionary => l.d.dictionary(m.bytes.view_of(), m.stream)?
+            .Batch => {
+                let c: Column = l.d.batch(m.bytes.view_of(), m.stream)?
+                export_column(c, m.bytes.view_of(), l.d.dicts, out)?
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Reads and drops all batches, for a client that only wants the query to have run.
+priv fn drain(mut r: Reader) needs { client.Host } fails { client.Error } {
+    if r.live.len() == 0 { return }
+    while r.live[0].skip()? {}
+}
+
+priv fn Live.skip(mut l: Live) -> bool needs { client.Host } fails { client.Error } { l.q.next(mut l.k)? is .Some(_) }
+
+priv fn fail_reader(mut r: Reader, e: client.Error) needs { client.Host, C, Callbacks, std.Unsafe } {
+    release_failure(mut r)
+    r.failure = .Some(e.clone())
+    r.text = c_string(e.message) ?? 0
+    r.record = allocate(64) ?? 0
+    if r.record != 0 {
+        for i in 0..8 { at<u64>(r.record + i * 8).write(0) }
+        write_error(e, r.record)
+    }
+    end_query(mut r)
+}
+
+priv fn release_failure(mut r: Reader) needs { C, Callbacks, std.Unsafe } {
+    if r.record != 0 {
+        clear_error(r.record)
+        release_memory(r.record)
+    }
+    release_memory(r.text)
+    r.text = 0
+    r.record = 0
+    r.failure = .None
+}
+
+/// Runs `step` on the reader behind the stream at `stream`. Returns an errno.
+priv fn stream_schema(stream: u64, out: u64) -> u32 needs { client.Host, C, Callbacks, std.Unsafe } {
+    let held: Result<(std.hot.BoxLease<Reader>, Reader), client.Error> = try hold<Reader>(at<ArrowArrayStream>(stream).read().private_data, "result")
+    match move held {
+        .Err(_) => EINVAL
+        .Ok(pair) => {
+            let (lease, r) = move pair
+            let done: Result<(), client.Error> = try { export_shape(r.shape, out)? }
+            let code: u32 = settle(mut r, done)
+            std.hot.box_restore(move lease, move r)
+            code
+        }
+    }
+}
+
+priv fn stream_next(stream: u64, out: u64) -> u32 needs { client.Host, C, Callbacks, std.Unsafe } {
+    let held: Result<(std.hot.BoxLease<Reader>, Reader), client.Error> = try hold<Reader>(at<ArrowArrayStream>(stream).read().private_data, "result")
+    match move held {
+        .Err(_) => EINVAL
+        .Ok(pair) => {
+            let (lease, r) = move pair
+            let done: Result<(), client.Error> = try { read_next(mut r, out)? }
+            let code: u32 = settle(mut r, done)
+            std.hot.box_restore(move lease, move r)
+            code
+        }
+    }
+}
+
+priv fn settle(mut r: Reader, done: Result<(), client.Error>) -> u32 needs { client.Host, C, Callbacks, std.Unsafe } {
+    match done {
+        .Ok(_) => OK
+        .Err(e) => {
+            fail_reader(mut r, e)
+            if e.kind == .Cancelled { ECANCELED } else { EIO }
+        }
+    }
+}
+
+@c_fn("iceblood_adbc_get_last_error")
+pub fn on_get_last_error(p: std.ffi.MutPtr<ArrowArrayStream>) -> u64 {
+    provide { std.Unsafe } { std.hot.try_with_box<Reader, u64>(p.read().private_data) { r => r.text } ?? 0 }
+}
+
+@c_fn("iceblood_adbc_error_from_stream")
+pub fn on_error_from_stream(p: std.ffi.MutPtr<ArrowArrayStream>, status: std.ffi.MutPtr<u8>) -> u64 {
+    provide { Callbacks, std.Unsafe } {
+        let s: ArrowArrayStream = p.read()
+        if s.release != Callbacks.stream_release().raw() { return 0 }
+        let (code, record): (u32, u64) = std.hot.try_with_box<Reader, (u32, u64)>(s.private_data) { r => match r.failure { .Some(e) => (status_of(e.kind), r.record), .None => (0u32, 0u64) } } ?? (0, 0)
+        if record != 0 && status.raw() != 0 { status.write(code.to_u8()) }
+        record
+    }
+}
+
+@c_fn("iceblood_adbc_stream_release")
+pub fn on_stream_release(p: std.ffi.MutPtr<ArrowArrayStream>) {
+    provide { client.Host, C, Callbacks, std.Unsafe } {
+        let s: ArrowArrayStream = p.read()
+        p.write(ArrowArrayStream {})
+        let held: Result<(std.hot.BoxLease<Reader>, Reader), client.Error> = try hold<Reader>(s.private_data, "result")
+        if move held is .Ok(pair) {
+            let (lease, r) = move pair
+            std.hot.box_retire(move lease)
+            release_failure(mut r)
+            end_query(mut r)
+            let Reader { live, .. } = move r
+            for l in move live { drop_live(move l) }
+        }
+    }
+}
