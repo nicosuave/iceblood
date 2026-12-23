@@ -1,0 +1,461 @@
+/// Intervals: months, days and microseconds, which are kept apart since months and days differ in length. Columns and
+/// registers have one in a single number of 128 bits, `months * 2^96 + days * 2^64 + microseconds`, so one of less than
+/// a day needs no second word. They compare as DuckDB's do (`interval_t::Normalize`): a month is 30 days and a day 24 hours.
+namespace exec
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub months: i64,
+    pub days: i64,
+    pub micros: i64,
+}
+
+/// A function of intervals. Moments and dates among its arguments are in microseconds, but for [[SpanOp.ShiftNanos]].
+@derive(Copy, Eq, Show, Hash)
+pub enum SpanOp {
+    /// Of months, days and microseconds.
+    Make
+    Months
+    Days
+    Micros
+    /// All of it in microseconds, by which intervals sort.
+    Total
+    /// The one that stands for all that equal it, with days below 30 and microseconds below a day: `NORMALIZED_INTERVAL`.
+    Plain
+    Add
+    Sub
+    Neg
+    /// By a whole number, by a double, and over a double.
+    Times
+    TimesReal
+    Over
+    /// A moment or a time of day and an interval, whose sum it is.
+    ShiftMoment
+    ShiftNanos
+    ShiftClock
+    /// The days and microseconds from the second moment to the first, and what `AGE` makes of the two.
+    Between
+    Age
+    /// `EXTRACT` and `DATE_TRUNC`.
+    Part(Unit)
+    Start(Unit)
+    /// In seconds, as a double. A year is a quarter of a day longer than twelve months.
+    Epoch
+}
+
+priv const DAY_WIDE: Wide = Wide { hi: 0, lo: 86_400_000_000 }
+
+/// Why `m` may refuse its arguments, or nothing if it takes them all.
+priv fn span_refusal(m: SpanOp) -> str {
+    match m {
+        .Months | .Days | .Micros | .Total | .Plain | .Epoch | .ShiftClock | .Start(_) | .Age => "",
+        .ShiftMoment | .ShiftNanos => "a moment past what its type reaches",
+        .Over => "an interval over zero, or one past what an INTERVAL reaches",
+        .Part(_) => "an interval past what 64 bits reach",
+        _ => "an INTERVAL of more months, days or microseconds than fit",
+    }
+}
+
+pub fn SpanOp.fails(m: SpanOp) -> bool { span_refusal(m).len() > 0 }
+
+priv fn is_short(v: i64) -> bool { v >= -2_147_483_648 && v <= 2_147_483_647 }
+
+/// The number that columns have for `s`, whose months and days fit in 32 bits.
+@overflow(wrap)
+pub fn Span.wide(s: Span) -> Wide { Wide { hi: (s.months << 32) + s.days + (s.micros >> 63), lo: s.micros.to_u64() } }
+
+@overflow(wrap)
+pub fn Span.of(w: Wide) -> Span {
+    let micros: i64 = w.lo.to_i64()
+    let hi: i64 = w.hi - (micros >> 63)
+    let days: i64 = hi << 32 >> 32
+    Span { months: (hi - days) >> 32, days: days, micros: micros }
+}
+
+/// The three of them, if they fit.
+priv fn span_from(months: i64, days: i64, micros: i64) -> Option<Wide> {
+    if is_short(months) && is_short(days) { .Some(Span { months: months, days: days, micros: micros }.wide()) } else { .None }
+}
+
+/// All of `s` in microseconds, which is far from filling 128 bits.
+priv fn total_of(s: Span) -> Wide { plus(Wide.of(s.months * 30 + s.days).mul(DAY_WIDE) ?? Wide.of(0), Wide.of(s.micros)) }
+
+/// Months, days and nanoseconds, as Arrow counts them. Nothing when they don't fit.
+pub fn span_parts(w: Wide) -> Option<(i32, i32, i64)> {
+    let s: Span = Span.of(w)
+    let most: i64 = 9_223_372_036_854_775
+    // Whole days leave the time only where it has too many of them.
+    if s.micros > most || s.micros < -most {
+        let days: i64 = s.micros / DAY_MICROS
+        s = Span { months: s.months, days: s.days + days, micros: s.micros - days * DAY_MICROS }
+    }
+    if s.days > 2_147_483_647 || s.days < -2_147_483_648 { return .None }
+    .Some((s.months.to_i32(), s.days.to_i32(), s.micros * 1000))
+}
+
+/// What equals `s` with days below 30 and microseconds below a day. Months that don't fit stay days, and days time.
+priv fn plain_span(s: Span) -> Wide {
+    let over: i64 = std.i64.div_floor(s.micros, DAY_MICROS)
+    let more: i64 = std.i64.div_floor(s.days + over, 30)
+    let months: i64 = std.num.clamp(s.months + more, -2_147_483_648, 2_147_483_647)
+    let days: i64 = s.days + over + (s.months - months) * 30
+    let fit: i64 = std.num.clamp(days, -2_147_483_648, 2_147_483_647)
+    let rest: i64 = s.micros - over * DAY_MICROS
+    if days != fit { rest = std.i64.saturating_add(std.i64.saturating_mul(days - fit, DAY_MICROS), rest) }
+    Span { months: months, days: fit, micros: rest }.wide()
+}
+
+/// The interval without more than it takes that is as long as [[total_of]] says.
+priv fn span_of_total(t: Wide) -> Wide {
+    let .Some((q, r)) = t.div_rem(DAY_WIDE) else { return t }
+    let (days, micros): (i64, i64) = (q.lo.to_i64(), r.lo.to_i64())
+    let months: i64 = std.num.clamp(std.i64.div_floor(days, 30), -2_147_483_648, 2_147_483_647)
+    days -= months * 30
+    let fit: i64 = std.num.clamp(days, -2_147_483_648, 2_147_483_647)
+    plain_span(Span { months: months, days: fit, micros: std.i64.saturating_add(std.i64.saturating_mul(days - fit, DAY_MICROS), micros) })
+}
+
+/// `interval_mul` of Postgres, as DuckDB has it: parts of a month become days, and parts of a day seconds.
+priv fn times_real(s: Span, by: f64) -> Option<Wide> {
+    let (m, d): (f64, f64) = (s.months.to_f64() * by, s.days.to_f64() * by)
+    if !(m >= -2147483648.0 && m <= 2147483647.0 && d >= -2147483648.0 && d <= 2147483647.0) { return .None }
+    let (months, days): (i64, i64) = (m.trunc().to_i64(), d.trunc().to_i64())
+    let past: f64 = to_micros(fused(s.months.to_f64(), by, -months.to_f64()) * 30.0)
+    let more: i64 = past.trunc().to_i64()
+    let secs: f64 = to_micros((fused(s.days.to_f64(), by, -days.to_f64()) + past - more.to_f64()) * 86400.0)
+    if secs.abs() >= 86400.0 {
+        let extra: i64 = (secs / 86400.0).trunc().to_i64()
+        days += extra
+        secs -= extra.to_f64() * 86400.0
+    }
+    let us: f64 = nearest_even(fused(s.micros.to_f64(), by, secs * 1000000.0))
+    if !(us >= -9223372036854775808.0 && us < 9223372036854775808.0) { return .None }
+    span_from(months, days + more, us.to_i64())
+}
+
+/// `TSROUND` of Postgres.
+priv fn to_micros(x: f64) -> f64 { nearest_even(x * 1000000.0) / 1000000.0 }
+
+/// The sum of a moment in microseconds and `s`: first the months are added, which can shorten the day, then the rest.
+priv fn shift_moment(at: i64, s: Span) -> Option<i64> {
+    let day: i64 = std.i64.div_floor(at, DAY_MICROS)
+    let clock: i64 = at - day * DAY_MICROS
+    let to: i64 = (if s.months == 0 { day } else { add_months(day, s.months) }) + s.days
+    // Neither product nor sum fits for all of them.
+    plus(Wide.of(to).mul(DAY_WIDE)?, plus(Wide.of(clock), Wide.of(s.micros))).narrow()
+}
+
+/// `Interval::GetAge`: how many years, months and so on lie between, by the calendar.
+priv fn age_of(a: i64, z: i64) -> Span {
+    // From the earlier to the later one.
+    let (from, to, sign): (i64, i64, i64) = if a < z { (a, z, -1) } else { (z, a, 1) }
+    let (d1, d2): (i64, i64) = (std.i64.div_floor(from, DAY_MICROS), std.i64.div_floor(to, DAY_MICROS))
+    let ((y1, m1, k1), (y2, m2, k2)) = (civil_from_days(d1), civil_from_days(d2))
+    let micros: i64 = (to - d2 * DAY_MICROS) - (from - d1 * DAY_MICROS)
+    let (months, days): (i64, i64) = ((y2 - y1) * 12 + m2 - m1, k2 - k1)
+    if micros < 0 {
+        micros += DAY_MICROS
+        days -= 1
+    }
+    // A month that isn't over counts as long as the one of the second argument if that is the earlier, and else as the first's.
+    while days < 0 {
+        days += days_in_month(y1, m1)
+        months -= 1
+    }
+    Span { months: months * sign, days: days * sign, micros: micros * sign }
+}
+
+/// How many months units longer than a week have, or 0.
+priv fn months_in(u: Unit) -> i64 {
+    match u {
+        .Month => 1,
+        .Quarter => 3,
+        .Year | .IsoYear => 12,
+        .Decade => 120,
+        .Century => 1200,
+        .Millennium => 12000,
+        _ => 0,
+    }
+}
+
+priv fn micros_in(u: Unit) -> i64 {
+    match u {
+        .Hour => 3_600_000_000,
+        .Minute => 60_000_000,
+        .Second => 1_000_000,
+        .Milli => 1000,
+        _ => 1,
+    }
+}
+
+priv fn span_part(u: Unit, s: Span) -> Option<i64> {
+    match u {
+        .Month => .Some(s.months % 12),
+        .Quarter => .Some(s.months % 12 / 3 + 1),
+        .Year | .Decade | .Century | .Millennium => .Some(s.months / months_in(u)),
+        .Day => .Some(s.days),
+        .Hour => .Some(s.micros / micros_in(u)),
+        .Minute => .Some(s.micros % 3_600_000_000 / micros_in(u)),
+        .Second | .Milli | .Micro => .Some(s.micros % 60_000_000 / micros_in(u)),
+        .Nano => .Some(s.micros % 60_000_000 * 1000),
+        // DuckDB cuts off the last three digits before it adds.
+        .SinceMilli => plus(Wide.of((s.months * 30 + s.days) * 1000).mul(Wide.of(86400))?, Wide.of(s.micros / 1000)).narrow(),
+        .SinceMicro => total_of(s).narrow(),
+        .SinceNano => total_of(s).mul(Wide.of(1000))?.narrow(),
+        _ => .None,
+    }
+}
+
+priv fn span_start(u: Unit, s: Span) -> Span {
+    let long: i64 = months_in(u)
+    if long > 0 { return Span { months: s.months / long * long, days: 0, micros: 0 } }
+    match u {
+        .Week => Span { months: s.months, days: s.days / 7 * 7, micros: 0 },
+        .Day => Span { months: s.months, days: s.days, micros: 0 },
+        _ => Span { months: s.months, days: s.days, micros: s.micros / micros_in(u) * micros_in(u) },
+    }
+}
+
+/// Runs `m`. Gives nothing if it refuses its arguments. Doubles come and go as their bits.
+priv fn span_op(m: SpanOp, a: Wide, b: Wide, c: Wide) -> Option<Wide> {
+    let s: Span = Span.of(a)
+    match m {
+        .Make => span_from(a.narrow()?, b.narrow()?, c.narrow()?),
+        .Months => .Some(Wide.of(s.months)),
+        .Days => .Some(Wide.of(s.days)),
+        .Micros => .Some(Wide.of(s.micros)),
+        .Total => .Some(total_of(s)),
+        .Plain => .Some(plain_span(s)),
+        .Add | .Sub => {
+            let o: Span = Span.of(b)
+            let sign: i64 = if m == .Sub { -1 } else { 1 }
+            let us: i64 = (if m == .Sub { try std.i64.checked_sub(s.micros, o.micros) } else { try std.i64.checked_add(s.micros, o.micros) }).ok()?
+            span_from(s.months + o.months * sign, s.days + o.days * sign, us)
+        }
+        .Neg => if s.micros == std.i64.MIN { .None } else { span_from(0 - s.months, 0 - s.days, 0 - s.micros) },
+        .Times => {
+            let by: i64 = b.narrow()?
+            if !is_short(by) { return .None }
+            span_from(s.months * by, s.days * by, (try std.i64.checked_mul(s.micros, by)).ok()?)
+        }
+        .TimesReal => times_real(s, real(b.lo.to_i64())),
+        .Over => {
+            let by: f64 = real(b.lo.to_i64())
+            if by == 0.0 { .None } else { times_real(s, 1.0 / by) }
+        }
+        .ShiftMoment => .Some(Wide.of(shift_moment(a.narrow()?, Span.of(b))?)),
+        .ShiftNanos => {
+            let by: Span = Span.of(b)
+            let at: i64 = a.narrow()?
+            let us: i64 = std.i64.div_floor(at, 1000)
+            .Some(Wide.of(Wide.of(shift_moment(us, by)?).mul(Wide.of(1000))?.add(Wide.of(at - us * 1000))?.narrow()?))
+        }
+        .ShiftClock => .Some(Wide.of(std.i64.rem_floor((a.narrow()?) + Span.of(b).micros % DAY_MICROS, DAY_MICROS))),
+        .Between => {
+            let (q, r) = a.sub(b)?.div_rem(DAY_WIDE)?
+            span_from(0, q.narrow()?, r.narrow()?)
+        }
+        .Age => {
+            let r: Span = age_of(a.narrow()?, b.narrow()?)
+            .Some(r.wide())
+        }
+        .Part(u) => .Some(Wide.of(span_part(u, s)?)),
+        .Start(u) => .Some(span_start(u, s).wide()),
+        .Epoch => {
+            let years: i64 = s.months / 12
+            let secs: i64 = (365 * years + s.months % 12 * 30 + s.days) * 86400 + years * 21600
+            .Some(Wide.of(unreal(secs.to_f64() + s.micros.to_f64() / 1000000.0)))
+        }
+    }
+}
+
+/// Runs `m` on the `n` rows of its arguments. Those that it doesn't have are `a` again.
+pub fn Reg.spans(mut r: Reg, m: SpanOp, a: Reg, b: Reg, c: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, b)
+    if c.nulls {
+        for w in 0..WORDS { r.valid[w] = if r.nulls { r.valid[w] & c.valid[w] } else { c.valid[w] } }
+        r.nulls = true
+    }
+    r.blame(a)
+    r.blame(b)
+    r.blame(c)
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) { continue }
+        r.put(i, span_op(m, a.at(i), b.at(i), c.at(i)))
+    }
+    r.clean(n)
+}
+
+/// `e`, a [[SpanOp]] of constants, worked out. Gives nothing if it isn't one, or if it refuses them.
+pub fn fold_spans(e: Ex) -> Option<Ex> {
+    let .Call(.Spans(m)) = e.op else { return .None }
+    let x: [Wide; 3] = [Wide.of(0); 3]
+    for i in 0..std.num.min(e.args.len(), 3) {
+        let a: view Ex = e.args[i]
+        if a.op == .Null { return .Some(Ex.null(e.typ)) }
+        if a.op != .Const { return .None }
+        x[i] = a.value()
+    }
+    .Some(Ex.number(e.typ, span_op(m, x[0], x[1], x[2])?))
+}
+
+/// The interval that a constant is.
+pub fn Ex.span(e: Ex) -> Span { Span.of(e.value()) }
+
+// ---- Text ----
+
+priv fn push_unit(mut out: str, v: i64, name: str) {
+    if v == 0 { return }
+    if out.len() > 0 { out.push(" ") }
+    out.push("$v $name")
+    if v != 1 && v != -1 { out.push("s") }
+}
+
+/// How an interval prints: `1 year 2 months 3 days -04:05:06.7`.
+pub fn show_span(s: Span) -> str {
+    let out: str = ""
+    push_unit(mut out, s.months / 12, "year")
+    push_unit(mut out, s.months % 12, "month")
+    push_unit(mut out, s.days, "day")
+    if s.micros == 0 { return if out.len() == 0 { "00:00:00" } else { out } }
+    if out.len() > 0 { out.push(" ") }
+    if s.micros < 0 { out.push("-") }
+    // The least one has no negative.
+    let size: u64 = s.micros.unsigned_abs()
+    let hours: u64 = size / 3_600_000_000
+    if hours < 10 { out.push("0") }
+    out.push("$hours")
+    // What is left prints like a time of day, without its hours.
+    out.push(show_time((size % 3_600_000_000).to_i64())[2..])
+    out
+}
+
+/// Where the digits, letters or blanks from `at` on end.
+priv fn run_end(b: [u8], at: u64, letters: bool) -> u64 {
+    let i: u64 = at
+    while i < b.len() && (if letters { (b[i] | 32) >= 97 && (b[i] | 32) <= 122 } else { is_digit(b[i]) }) { i += 1 }
+    i
+}
+
+priv fn is_gap(c: u8) -> bool { c == 32 || c == 9 || c == 10 }
+
+/// `n` and `part` of a unit that is `each` of something, or nothing past 64 bits.
+priv fn scaled_by(n: i64, part: f64, each: i64) -> Option<i64> {
+    let v: i64 = (try std.i64.checked_mul(n, each)).ok()?
+    if part.abs() > 1e-10 { (try std.i64.checked_add(v, (part * each.to_f64()).round().to_i64())).ok() } else { .Some(v) }
+}
+
+/// Reads what `Interval::FromCString` does: `1 year 2.5 days`, `3 hours ago`, `1 day 02:03:04`, and a number of seconds.
+pub fn parse_span(b: [u8]) -> Option<Span> {
+    let s: Span = Span { months: 0, days: 0, micros: 0 }
+    let i: u64 = if b.len() > 0 && b[0] == 64 { 1 } else { 0 }
+    let any: bool = false
+    loop {
+        while i < b.len() && is_gap(b[i]) { i += 1 }
+        if i == b.len() { return if any { .Some(s) } else { .None } }
+        if b[i] | 32 == 97 {
+            // Only `ago` starts like this, and it is the end.
+            if !any || std.text.lower(std.text.from_utf8_lossy(b[i..]).trim()) != "ago" || s.micros == std.i64.MIN { return .None }
+            return .Some(Span { months: 0 - s.months, days: 0 - s.days, micros: 0 - s.micros })
+        }
+        let minus: bool = b[i] == 45
+        if minus { i += 1 }
+        let from: u64 = i
+        i = run_end(b, i, false)
+        if i == from { return .None }
+        if i < b.len() && b[i] == 58 {
+            // A time of day ends it.
+            let us: i64 = parse_hours(b, from)?
+            s.micros = (try std.i64.checked_add(s.micros, if minus { 0 - us } else { us })).ok()?
+            return .Some(s)
+        }
+        let n: i64 = (try std.text.parse_i64(std.text.from_utf8_lossy(b[from..i]))).ok()?
+        let part: f64 = 0.0
+        if i < b.len() && b[i] == 46 {
+            let end: u64 = run_end(b, i + 1, false)
+            if end > i + 1 { part = (try std.num.parse_f64("0${std.text.from_utf8_lossy(b[i..end])}")).ok()? }
+            i = end
+        }
+        if minus {
+            n = 0 - n
+            part = 0.0 - part
+        }
+        while i < b.len() && is_gap(b[i]) { i += 1 }
+        let word: u64 = i
+        i = run_end(b, i, true)
+        let u: Unit = if i == word {
+            // A number on its own.
+            if any || i < b.len() { return .None }
+            .Second
+        } else { unit_named(std.text.lower(std.text.from_utf8_lossy(b[word..i])))? }
+        any = true
+        let long: i64 = if u == .IsoYear { 0 } else { months_in(u) }
+        if u is .Year | .Decade | .Century | .Millennium { s.months += scaled_by(n, part, long)? }
+        else if u is .Month | .Quarter | .Week | .Day {
+            // What is left of a month is days, and what is left of a day is time.
+            let (whole, rest): (f64, f64) = if u == .Quarter { ((part * 3.0).trunc(), 30.0) } else if u == .Month { ((part * 30.0).trunc(), 0.0) } else if u == .Week { ((part * 7.0).trunc(), 0.0) } else { (0.0, 0.0) }
+            if long > 0 { s.months += scaled_by(n, 0.0, long)? } else { s.days += scaled_by(n, 0.0, if u == .Week { 7 } else { 1 })? }
+            if u == .Quarter {
+                s.months += whole.to_i64()
+                s.days += scaled_by(0, part * 3.0 - whole, rest.to_i64())?
+            } else {
+                s.days += whole.to_i64()
+                let left: f64 = part * (if u == .Month { 30.0 } else if u == .Week { 7.0 } else { 1.0 }) - whole
+                s.micros = (try std.i64.checked_add(s.micros, scaled_by(0, left, DAY_MICROS)?)).ok()?
+            }
+        } else if u is .Hour | .Minute | .Second | .Milli | .Micro {
+            s.micros = (try std.i64.checked_add(s.micros, scaled_by(n, if u == .Micro { 0.0 } else { part }, micros_in(u))?)).ok()?
+        } else { return .None }
+        if !is_short(s.months) || !is_short(s.days) { return .None }
+    }
+}
+
+/// The microseconds of `h:mm:ss.ffffff` from `at` on, with up to ten digits for the hours. What follows doesn't matter.
+priv fn parse_hours(b: [u8], at: u64) -> Option<i64> {
+    let end: u64 = run_end(b, at, false)
+    if end - at > 10 { return .None }
+    let us: i64 = (try std.text.parse_i64(std.text.from_utf8_lossy(b[at..end]))).ok()? * 3_600_000_000
+    let i: u64 = end
+    for unit in [60_000_000i64, 1_000_000i64] {
+        if i == b.len() { return .Some(us) }
+        if b[i] != 58 { return .None }
+        i += 1
+        if i == b.len() { return .Some(us) }
+        let stop: u64 = std.num.min(run_end(b, i, false), i + 2)
+        if stop == i { return .None }
+        let n: i64 = 0
+        for c in b[i..stop] { n = n * 10 + (c - 48).to_i64() }
+        if n > 59 { return .None }
+        us += n * unit
+        i = stop
+    }
+    if i < b.len() && b[i] == 46 {
+        let unit: i64 = 100_000
+        for c in b[i + 1..run_end(b, i + 1, false)] {
+            us += (c - 48).to_i64() * unit
+            unit = unit / 10
+        }
+    }
+    .Some(us)
+}
+
+// ---- Order ----
+
+/// Bytes that sort as intervals do, and from which each comes back as it was: its length, then its months and days.
+priv fn order_span(w: Wide, mut out: Vec<u8>) {
+    let s: Span = Span.of(w)
+    let t: Wide = total_of(s)
+    push_ordered(mut out, t.hi)
+    push_ordered(mut out, t.lo.to_i64() ^ std.i64.MIN)
+    push_ordered(mut out, s.months)
+    push_ordered(mut out, s.days)
+}
+
+@overflow(wrap)
+priv fn span_from_order(b: [u8]) -> Wide {
+    let (months, days): (i64, i64) = (ordered_at(b, 16), ordered_at(b, 24))
+    // The microseconds are what the others leave, whose first word is of no interest.
+    let rest: i64 = (ordered_at(b, 8) ^ std.i64.MIN) - (months * 30 + days) * DAY_MICROS
+    Span { months: months, days: days, micros: rest }.wide()
+}
