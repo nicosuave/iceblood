@@ -170,8 +170,8 @@ vector. An index is being built.
 
 ## Memory
 
-`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
+`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in the
+system's temporary directory or the one that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
 scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
 Joins without an equality and windows without `PARTITION BY` still need their input in memory.
 
