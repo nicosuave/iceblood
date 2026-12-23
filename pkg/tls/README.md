@@ -2,7 +2,9 @@
 
 > [!WARNING]
 > **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
-> See [audit onboarding](tls-audit-onboarding.md).
+
+A copy of `pkg/tls` from Blood 0.0.19, with faster bulk reads and RS256 signatures added. The constant-time,
+Wycheproof and certificate-path checks that Blood runs are run on its original, not on this copy.
 
 Caller supplies incoming bytes, verification time and 32 fresh random bytes per handshake.
 `step` consumes complete records from `rx` and appends outgoing records to `tx`. Pure Blood over
@@ -77,96 +79,9 @@ blood map pkg/tls
 blood test pkg/tls/
 ```
 
-## Rules
-
-- One namespace: free `priv fn` items share its one-owner rule; use clear names or file-local `priv fn Type.helper`. A test title matching a definition's (`test "be16"`) is `duplicate_definition`.
-- Secrets use `std.crypto` constant-time helpers for compares, selects and copies, never bare `==`, `if` or table indexes; public values may take any time.
-- Docs and tests cite the RFC section; it decides, both fixed in one commit.
-
 ## Record protection
 
 Plain Blood with no C sources and no secret-indexed memory table
 lookups. Both AES-GCM and ChaCha20-Poly1305 check the whole 16-byte tag in constant time with `ct_eq16` (stitched SIMD
 `chacha20_poly1305_open` writes into `out`'s spare tail then calls `Bytes.truncate_zeroize` on tag
 mismatch before returning).
-
-## Using another TLS library
-
-Only `http.HttpStream` and its helpers use the `http.Tls` service and can swap libraries via
-another layer. Other HTTP clients/servers and `pkg/pg` call `pkg/tls` directly:
-`http.ClientFetch`, `http.Client.Reactor`, `http.H2Socket`, `http.accept_tls`.
-
-## CI verification coverage
-
-These automated checks are not an independent audit. The push and pull request workflows do not run
-for `compiler/**` changes, and they build with the pinned seed compiler. `compiler-release.yml` runs
-`tools/binsec`, `tools/ctgrind`, `tools/wycheproof`, and `tools/tls-limbo` against the compiler
-being released (all four are required gates for `release` and `publish`).
-
-The automated cryptography workflows cover `std.crypto` and `pkg/tls` together (repo-wide counts,
-not `pkg/tls`-only):
-
-- **`tools/binsec`** (`.github/workflows/crypto-binsec.yml` and `.github/workflows/compiler-release.yml`):
-  every target in `tools/binsec/targets.tsv` (`secure` checks covering `pkg/tls` and `std.crypto`,
-  including secret erasure, plus `insecure` negative controls), run with BINSEC/Rel on the Linux baseline `x86-64` (SSE2) software
-  path (6-way sharded in `compiler-release.yml`) with
-  `BLOOD_LTO=off` in automated CI (`thin`/`full` are manual `workflow_dispatch` only). CPUID
-  latches pin off AES-NI, PCLMULQDQ, and SHA-NI, and results hold only for the fixed public lengths tested.
-  `x86-64-v3` (AVX2/BMI2) is outside `tools/binsec`.
-- **`tools/ctgrind`** (`.github/workflows/crypto-ctgrind.yml` and `.github/workflows/compiler-release.yml`):
-  33 fail-closed Valgrind Memcheck suites (covering `std.crypto` and `pkg/tls`; in those suites,
-  only key setup and `*_seal` paths run with poisoned secrets, while `aes_gcm_open`,
-  `chacha20_poly1305_open`, and `HalfConn.open` run with unpoisoned keys for functional round-trip
-  and tampered-tag checks only; poisoned-secret `HalfConn.open` runs only inside the tracked capped
-  `tls-record-open` suite below), 2 negative
-  controls (branch and address taint), and a fail-closed zero-`div`/`idiv` `objdump` gate on Linux
-  `x86-64` (plus `udiv`/`sdiv` on `aarch64-unknown-linux-gnu` via `--arm64-div`, and
-  `// ctgrind:allow(...)` anchor resolution for `rsa_sign.blood`). Push and PR runs execute
-  `x86-64-v3` with `BLOOD_LTO=off` (`generic` and `thin`/`full` LTO are manual `workflow_dispatch`
-  only); automated `generic` coverage and `BLOOD_LTO=thin`/`full` run in the release workflow's
-  `x86-64-v3`/`generic` × `off`/`thin`/`full` matrix. `tools/ctgrind` does not latch `__blood_cpuid_*`,
-  so it executes whichever AES-NI, PCLMULQDQ, or SHA-NI path Valgrind and the runner CPU expose
-  (`x86-64-v3` itself does not statically enable those instructions). It is dynamic taint analysis
-  over executed inputs for secret-dependent branches and memory addresses, not an exhaustive proof.
-  Both workflows also pass `--include-known-leaks` to run 4 tracked `pkg/tls` known-leak audit
-  suites (`tls-ec-mul`, `tls-ecdsa-sign`, `tls-rsa-pss` — which exercises `rsa_pss_sign` /
-  `rsa_pss_sign_message` and therefore `rsa_crt_sign` — and `tls-record-open`; see `tools/ctgrind/`
-  for per-suite caps and baseline sites). Findings within their documented sites and error/context
-  caps emit warnings and do not block; exceeding a cap, introducing an unexpected error, missing
-  the completion marker, or crashing still fails the run.
-- **`tools/wycheproof`** (`.github/workflows/crypto-wycheproof.yml` and `.github/workflows/compiler-release.yml`): 52 pinned C2SP Wycheproof
-  files (38 calling `pkg/tls` verification/ECDH entry points directly — 12,735 executed, 299
-  skipped, 13,034 total — and 14 targeting `std.crypto` primitives, with `ed25519` also verifying
-  `publicKeyDer` via `tls.Cert.parse`; 14,963 executed, 506 skipped for unsupported parameters,
-  15,469 total), plus the built-in BLAKE3 vector suite (105 checks; 15,068 executed across 53
-  suites).
-- **`tools/tls-limbo`** (`.github/workflows/crypto-limbo.yml` and `.github/workflows/compiler-release.yml`): pinned C2SP `x509-limbo` X.509
-  path-validation suite (9,810 total, 9,762 run, 9,740 passing, 9 `skips.tsv` rules covering 48
-  non-goal cases). The 22 `xfail.tsv` entries are 21 `false_accept` cases, where `pkg/tls`
-  accepts a chain the suite rejects, and 1 `false_reject`. The file gives the reason for each.
-- **Not in CI:** the BoringSSL BoGo shim in `tools/tls-bogo` (200 `DisabledTests`, 20 `XFailTests`)
-  and 5 libFuzzer + ASan harnesses that aren't in the public repository yet. Argon2 is in none of
-  the suites above.
-- **Outside automated CI constant-time coverage:** hardware-accelerated `x86-64` paths are latched
-  off in `tools/binsec` (and not guaranteed to execute in `tools/ctgrind`), dynamic `arm64`
-  execution (including ARMv8 AES/PMULL) is not exercised by either constant-time gate (only the
-  static `udiv`/`sdiv` gate runs via `ctgrind --arm64-div`), `x86-64-v3` is outside
-  `tools/binsec`, `generic` and `thin`/`full` LTO in `tools/ctgrind` are release-only (not run on
-  push/PR), and `thin`/`full` LTO in `tools/binsec` are manual `workflow_dispatch` only.
-
-## Check the server against OpenSSL
-
-To verify a `pkg/tls` server against OpenSSL 3 on loopback, run a `pkg/tls/io` `Handshake.server` listener on `127.0.0.1:8443` with a certificate chain and key for `example.test` (serving one connection at a time and sending `close_notify` after each handshake), then probe it from another terminal (Linux, OpenSSL 3):
-
-```sh
-for suite in TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256; do
-  for group in X25519 P-256 P-384:P-256; do
-    timeout 5s openssl s_client -connect 127.0.0.1:8443 -tls1_3 \
-      -ciphersuites "$suite" -groups "$group" -alpn http/1.1 \
-      -servername example.test -verify_hostname example.test \
-      -CAfile root.pem -verify_return_error -brief -ign_eof </dev/null || exit 1
-  done
-done
-```
-
-`P-384:P-256` offers a first share the server cannot use, so it must request P-256.
