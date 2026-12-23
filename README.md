@@ -77,7 +77,7 @@ new ones.
 ## Not supported yet
 
 In SQL: anything but queries, recursive CTEs, `RANGE` frames with an offset, `FULL JOIN .. USING`, results
-over 64 bits, and spilling to disk. `//` and `%` by zero give null, where DuckDB fails.
+over 64 bits, and spilling to disk.
 
 In tables: nested columns, decimals over 18 digits, ORC and Avro data files, Iceberg v1 tables without manifest
 lists, storage other than S3, and catalogs that only sign requests remotely.
