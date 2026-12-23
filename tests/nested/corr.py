@@ -68,7 +68,7 @@ for _ in range(N):
     Q.append((f'select {", ".join(its)} from {f}{w}').replace(' group by all',''))
 db=duckdb.connect(); db.execute('set threads=1')
 def ask(s):
-    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--warehouse',TESTS,s],env={},capture_output=True,text=True,timeout=60)
+    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--folder',TESTS,s],env={},capture_output=True,text=True,timeout=60)
     except subprocess.TimeoutExpired: return s,'TIMEOUT'
     return s,('ERR '+r.stderr.strip()[:300] if r.returncode else list(csv.reader(io.StringIO(r.stdout)))[1:])
 bad=ref=err=0

@@ -14,6 +14,8 @@ under `iceblood-functions` in the temporary directory.
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line, such as `statistics.txt` and `intervals.txt`. |
 | `json_random.py BINARY SEED N [REGEX]` | The same for JSON: random documents, broken ones too, through every JSON function, operator and cast, the aggregates, `json_each` and `json_tree`. It makes its own table. `known` counts the calls where DuckDB is the odd one, listed in `known()` in the script. |
 | `json_speed.py BINARY [REGEX]` | Times JSON functions over 300,000 documents of about 300 bytes. |
+| `json_files.py BINARY SEED N [REGEX]` | Random JSON files, broken and packed ones too, read by `read_json` and its kin with random options: columns, types, values and errors. `known` in it says where DuckDB is the odd one. `KEEP=DIR` keeps the files of calls that differ. |
+| `json_files_speed.py BINARY [REGEX]` | Times reading JSON files of 100 to 430 MB, which it makes with DuckDB. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions.md`](../../docs/functions.md). `groups.json` has the headings. |
 | `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
 | `accent_tables.py` | Writes the tables of letters and accents of `pkg/exec/accents_table.blood`, from Python 3.13's Unicode 15.1, which is what DuckDB has. |

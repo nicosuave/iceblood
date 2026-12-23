@@ -66,6 +66,7 @@ at first:
 |---|---|
 | `--workers N` | Threads that decode and compute. 4 unless told otherwise, so raise it on a larger machine |
 | `--cache-memory MB` | What is kept of data files for the next read |
+| `--disk-cache DIR`, `--disk-cache-size MB` | Keeps it in files too, see [below](#cache) |
 | `--memory MB`, `--temp DIR` | When to move work to disk, and where |
 | `--fetch-memory N` | Fetched bytes each scan may hold at once |
 | `--payload early\|late` | Overrides when unfiltered columns are read. The default, `auto`, decides from the store's measured speed |
@@ -77,6 +78,23 @@ at first:
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
+
+`--disk-cache DIR` keeps what is read of tables, their manifests and footers included, in files there too. They last
+longer than the process, and all processes that name the same directory share them, on one machine. They take at most
+`--disk-cache-size MB`, 10,000 by default. What was read once and longest ago goes first. Everything read back is checked
+against a checksum, and queries go on without the directory when it is full or damaged.
+
+It is off unless asked for, because it doesn't always help. Many connections to an object store together often send more
+than an SSD does, above all a network volume or one that other programs use too, and everything read has to be written
+once. It pays on a fast local disk, when the same data is read again by a new process, or when requests and traffic cost
+money. iceblood measures the disk and reads from the store while that is faster, trying the disk again from time to time,
+so a slow one costs little but gains nothing. A disk limited to 125 MB/s took five queries of TPC-H from 5.1 to 5.3
+seconds, and to 11.2 without that check.
+
+- Only the user who runs the queries can read the files, but they aren't encrypted, and whoever can read them needs no
+  credentials for the store.
+- A file that a table's metadata names is taken to never change, as Iceberg demands. Empty the directory after replacing
+  such files in place.
 
 ## Memory
 

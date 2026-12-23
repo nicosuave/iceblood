@@ -20,7 +20,7 @@ for i in range(int(sys.argv[3])):
     p=r.sample([f'k={r.randrange(1000)}',f'k<{r.randrange(1000)}',f'x>{r.randrange(-10**12,10**12)}',f"few in ('f{r.randrange(50)}','f3')",f"s like 's{r.randrange(100)}%'",'x is null','s is not null',f'id%{r.randrange(2,9)}=1',f'id between {r.randrange(n)} and {r.randrange(n)}','d<0.01'],r.randrange(0,3))
     g=r.choice(['','','few','k']); q=f"select {g+', ' if g else ''}{', '.join(a)} from {t}{' where '+' and '.join(p) if p else ''}{' group by '+g if g else ''}"
     f=lambda rows: sorted([['NULL' if v is None else str(v) for v in x] for x in rows])
-    o=subprocess.run([B,'--warehouse',w,q],capture_output=True,text=True); got=f(list(csv.reader(io.StringIO(o.stdout)))[1:]); want=f(c.execute(q).fetchall())
+    o=subprocess.run([B,'--folder',w,q],capture_output=True,text=True); got=f(list(csv.reader(io.StringIO(o.stdout)))[1:]); want=f(c.execute(q).fetchall())
     if got==want: ok+=1
     else: bad+=1; print('BAD',q,got[:2],want[:2],o.stderr[:200])
 print('ok',ok,'bad',bad)

@@ -72,7 +72,7 @@ def make():
     return k,say(e),say(right(e,True))
 work=[make() for _ in range(N)]
 def ours(w):
-    p=subprocess.run([B,'--warehouse',LAKE,w[1]],capture_output=True,timeout=120)
+    p=subprocess.run([B,'--folder',LAKE,w[1]],capture_output=True,timeout=120)
     return 'ERR '+p.stderr.decode()[:200] if p.returncode else list(csv.reader(io.StringIO(p.stdout.decode(),newline='')))[1:]
 def shown(v): return 'NULL' if v is None else str(v).lower() if isinstance(v,bool) else str(v)
 def same(a,b):

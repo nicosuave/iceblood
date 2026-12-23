@@ -134,7 +134,7 @@ def norm(v):
         if len(v)>19 and v[4:5]=='-' and v[10]==' ': v=v.rstrip('0').rstrip('.') if '.' in v else v
         return ('t',v)
 def ours(q):
-    try: p=subprocess.run([BIN,'--warehouse',f'{TESTS}/fuzz/lake',*__import__('os').environ.get('OPTS','').split(),q],capture_output=True,text=True,timeout=12)
+    try: p=subprocess.run([BIN,'--folder',f'{TESTS}/fuzz/lake',*__import__('os').environ.get('OPTS','').split(),q],capture_output=True,text=True,timeout=12)
     except subprocess.TimeoutExpired: return 'TIMEOUT',None
     if p.returncode: return 'ERR '+p.stderr.strip()[-200:],None
     return 'ok',[r or [''] for r in csv.reader(io.StringIO(p.stdout))][1:]

@@ -3,8 +3,8 @@
 `iceblood serve` answers SQL over HTTP with Apache Arrow streams, which any Arrow library reads:
 
 ```sh
-iceblood serve --listen 127.0.0.1:8123 --warehouse s3://bucket/warehouse
-curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
+iceblood serve
+curl -s --data 'select count(*) from orders' http://127.0.0.1:8123/v1/query > result.arrows
 ```
 
 A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
@@ -12,7 +12,8 @@ Values for `?` or `$1` in a query travel beside it as Arrow, never as part of it
 [The HTTP protocol](protocol.md) describes it all. It only reads, unless it is started with
 `--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
-Queries can name only the tables of its warehouse or catalog. `--allow-paths` lets them name any path or URL that the
+It serves every catalog that [`~/.iceblood/init.sql`](storage.md#iceberg-rest-catalogs) attaches, or the file that `--init` names.
+Queries can name only the tables in them. `--allow-paths` lets them name any path or URL that the
 server itself can read, [Parquet files](parquet.md) included. `COPY .. TO` needs both options.
 A result is held in memory until it is read.
 

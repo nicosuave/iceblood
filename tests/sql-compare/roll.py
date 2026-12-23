@@ -27,7 +27,7 @@ for i in range(N):
     w=R.choice(['','',' where q.g > 1',' where q.id < 0'])
     q=f"select {', '.join(ks+ag+gr)} from {f}{w} group by {g}"
     e=collections.Counter(tuple(nm(v) for v in r) for r in c.execute(q).fetchall())
-    p=subprocess.run([B,'--warehouse',f'{TESTS}/fuzz/lake',*os.environ.get('OPTS','').split(),q],capture_output=True,text=True,timeout=60)
+    p=subprocess.run([B,'--folder',f'{TESTS}/fuzz/lake',*os.environ.get('OPTS','').split(),q],capture_output=True,text=True,timeout=60)
     if p.returncode: n['err']+=1; print('ERR',q,p.stderr[-200:]); continue
     o=collections.Counter(tuple(nm(v) for v in (r or [''])) for r in list(csv.reader(io.StringIO(p.stdout)))[1:])
     if o==e: n['same']+=1

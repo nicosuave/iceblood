@@ -8,7 +8,7 @@ Q=b'select k, comment, count(*) n, sum(price) p from s.lineitem group by 1,2 ord
 def tree(): return sorted((p,oct(os.stat(p).st_mode)[-3:]) for p in glob.glob(T+'/*'))+[len(glob.glob(T+'/*/*/*'))]
 def eng(): return [int(x) for x in subprocess.run(['pgrep','-f','--',f'^{B} serve --as-engine'],capture_output=True,text=True).stdout.split()]
 def start(*a):
-    p=subprocess.Popen([B,'serve','--warehouse',os.environ.get('ICEBLOOD_TEST_WAREHOUSE','/tmp/iceblood-test-warehouse'),*a]); time.sleep(1); return p
+    p=subprocess.Popen([B,'serve','--folder',os.environ.get('ICEBLOOD_TEST_WAREHOUSE','/tmp/iceblood-test-warehouse'),*a]); time.sleep(1); return p
 def bg(q=Q):
     o={}; t=threading.Thread(target=lambda:o.update(r=m(q))); t.start(); 
     for _ in range(400):

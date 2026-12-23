@@ -20,7 +20,7 @@ for ty,sqlt in (('timestamp','timestamp'),('timestamp_ns','timestamp_ns')):
     con.register('w',pa.concat_tables(al)); con.execute(f'create table {n} as select id,d::{sqlt} d,l::{sqlt}[] l, null u from w')
     for q in ("count(*),min(d)::varchar,max(d)::varchar from T","id,d::varchar,l::varchar from T order by id limit 50","count(*) from T where d>timestamp '1985-03-01 12:00:00'","count(*) from T where d=timestamp '1965-03-01'","count(*) from T where d<timestamp '1961-01-01' or d is null","id,u from T order by id limit 3","count(u) from T"):
         q='select '+q.replace('T',n) if 0 else 'select '+q.replace(' T',' '+n)
-        want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]; r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',q],capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout)))[1:]
+        want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]; r=subprocess.run([sys.argv[1],'--folder',W+'/d',q],capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout)))[1:]
         if got!=want: bad+=1; print('BAD',q,r.stderr[:200],want[:3],got[:3])
 print('bad',bad)
 sys.exit(bool(bad))

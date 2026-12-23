@@ -6,7 +6,7 @@ from it, so an answer that changes points there.
 
     repeat.py ICEBLOOD WAREHOUSE QUERIES [--runs 4] [--cache-memory MB] [--only q01,q02]
 
-WAREHOUSE is what `iceblood --warehouse` takes, with the storage's settings in the environment. QUERIES is a
+WAREHOUSE is what `iceblood --folder` takes, with the storage's settings in the environment. QUERIES is a
 directory of .sql files. It prints the milliseconds of each run, their sums, and ends with an error when an
 answer changed. An order that the query leaves open doesn't count, nor do the last digits of doubles.
 """
@@ -44,7 +44,7 @@ def main():
         port = s.getsockname()[1]
     changed, sums = [], [0.0] * a.runs
     with tempfile.TemporaryDirectory() as temp:
-        command = [a.iceblood, "serve", "--listen", f"127.0.0.1:{port}", "--warehouse", a.warehouse, "--temp", temp]
+        command = [a.iceblood, "serve", "--listen", f"127.0.0.1:{port}", "--folder", a.warehouse, "--temp", temp]
         server = subprocess.Popen(command + (["--cache-memory", a.cache_memory] if a.cache_memory else []))
         try:
             for _ in range(100):

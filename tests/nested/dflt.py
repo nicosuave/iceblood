@@ -28,7 +28,7 @@ for n,_,_,t,l in F:
 bad=0
 for q in Q:
     q=q.replace("::BLOB::BLOB","::BLOB")
-    r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',q],env={},capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout)))[1:]
+    r=subprocess.run([sys.argv[1],'--folder',W+'/d',q],env={},capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout)))[1:]
     w=[['NULL' if x is None else x for x in y] for y in con.execute(f'select columns(*)::varchar from ({q})').fetchall()]
     if got!=w: bad+=1; print('BAD',q,r.stderr[:200] if r.returncode else [(a,b) for g,h in zip(got,w) for a,b in zip(g,h) if a!=b][:4]) if bad<12 else 0
 print(len(Q),'queries',bad,'wrong')

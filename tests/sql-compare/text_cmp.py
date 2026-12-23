@@ -22,7 +22,7 @@ def cond(d=2):
     return f"not ({cond(d-1)})"
 qs=[f"select count(*), count(s), sum(id), min(t) from {R.choice(['u1','u2','u3'])} where {cond()}" for _ in range(N)]
 def ours(q):
-    p=subprocess.run([B,'--warehouse',f'{TESTS}/tx/lake','--stats',q],capture_output=True,text=True,timeout=30); return p.stdout.rstrip('\n').split('\n')[1:],p.stderr
+    p=subprocess.run([B,'--folder',f'{TESTS}/tx/lake','--stats',q],capture_output=True,text=True,timeout=30); return p.stdout.rstrip('\n').split('\n')[1:],p.stderr
 bad=0;skipped=0
 with ThreadPoolExecutor(3) as ex:
     for q,(o,e) in zip(qs,ex.map(ours,qs)):
