@@ -373,6 +373,24 @@ Read at 65f45fb.
 - PR 18416, closed, and issue 18297: a `vector(E, D)` type for version 4, stored as a fixed-size vector in Parquet.
 - A proposal on the developers' list describes index blobs in Puffin with namespaced types, per file, and what compaction does with them.
 
+## What the built index does
+
+The same 1 million vectors, from SQL: `CREATE INDEX` with 2,048 lists, then 100 queries for 10 rows each, on 4 cores and a
+local disk. An exact search takes 1,300 ms. Making the index takes 110 s and 3.3 GB, of which 0.2 GB are codes.
+
+| Lists looked at | Recall@10 | Worst query | Median | 95th percentile |
+|---|---|---|---|---|
+| 16 | .936 | .5 | 34 ms | 44 ms |
+| 32, the default | .974 | .7 | 39 ms | 53 ms |
+| 64 | .990 | .7 | 49 ms | 68 ms |
+| 128 | .998 | .8 | 71 ms | 99 ms |
+| all | 1.000 | 1.0 | 535 ms | 682 ms |
+
+This is what the measurements above predicted for second copies and 1-bit codes together (.973 with 32 lists). With all lists
+nothing is lost, so 100 candidates are enough for 10 rows on this data. On simulated S3 with 30 ms before each answer and
+90 MB/s a connection, one such search takes 0.39 s and 12.8 MB, and an exact one 3.7 s and 2,865 MB. Queries come from the
+same model as the data; ones unlike it are not measured yet.
+
 ## Build order
 
 Each step works from SQL and lands on its own.
@@ -390,7 +408,7 @@ The test that matters most: with every list probed and every candidate ranked ag
 
 ## What was not checked
 
-- SOAR copies together with 1-bit codes, data other than the Cohere set, k other than 10, more than 1 million rows, and queries unlike the data.
+- Data other than the Cohere set, k other than 10, more than 1 million rows, and queries unlike the data.
 - Milvus' own source. LanceDB's article on RaBitQ and SOAR's own experiments were cut short when we fetched them.
 - Quickwit: we found nothing about vector search. Amazon's S3 Vectors, DARTH and QASP: only search results were seen.
 - arXiv 2210.11934 on fusing text and vector results: found, not read.

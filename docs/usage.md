@@ -168,8 +168,10 @@ The third argument is how many of the index's lists are looked at, 32 without it
 found are ranked by their exact distances, which are also what the function gives. Rows of data files that the index doesn't
 cover are all looked at, and deleted rows never show up. Without an index for the metric, or with a `WHERE`, the answer is
 exact. `WITH (lists = 1000)` sets how many clusters there are; otherwise there are twice the square root of the rows, or one
-for 200 rows if that is fewer. An index takes about 220 bytes for a vector of 768 floats, in a Puffin file beside the
-table's metadata.
+for 200 rows if that is fewer. An index keeps a copy of the vectors, so that a search reads the few hundred
+it needs and not the pages of the table that they are in. For 768 floats that is 3.3 KB a row; `WITH (vectors = false)`
+leaves them out, which makes it 0.2 KB. Columns of doubles are never copied. All of it is in Puffin files beside the table's
+metadata. Making an index holds up to half of the memory limit; a large table gets several files.
 
 ## Memory
 

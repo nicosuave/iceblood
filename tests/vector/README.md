@@ -9,6 +9,7 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 |---|---|
 | `mix.py BIN LAKE SEED N` | Makes a table from `SEED`, of files written in many ways (pages that cut rows, both page versions, dictionaries, split bytes, with and without indexes, deletes), with nulls and vectors of other lengths, and compares `N` random queries. Needs no data. The table stays if something differs |
 | `mk.py DATA LAKE [ROWS]` | Makes the tables `small` (random, 3,000 rows) and `emb` (100,000 real vectors, or `ROWS`) |
+| `mk_s3.py DATA ROOT [ROWS]` | Makes `emb` as `s3://lake/emb` below `ROOT`, to be served by `s3sim ROOT` |
 | `cmp.py BIN LAKE SEED N` | Compares `N` random queries over `small` |
 | `large.py BIN LAKE DATA` | Compares and times top-k and filter queries over `emb`; make it with 200,000 rows |
 | `approx.py BIN LAKE SEED N` | Fills, indexes, adds to, deletes from and reindexes a random table, and compares `N` searches through its indexes with exact ones. Needs no data |

@@ -28,7 +28,7 @@ def insert():
 run(f'create table {T} (id bigint, v {typ}[])'); insert(); run(f'insert into {T} values (-1, {text([1.0] * D)})')
 if R.random() < .5: insert()
 have = R.sample(['l2', 'cosine', 'ip'], R.randint(1, 3))
-for m in have: run(f"create index on {T} using ivf (v) with (metric = '{m}'" + R.choice(['', f', lists = {R.randint(1, 60)}']) + ')')
+for m in have: run(f"create index on {T} using ivf (v) with (metric = '{m}'" + R.choice(['', f', lists = {R.randint(1, 60)}']) + R.choice(['', ', vectors = false']) + ')')
 F = [('list_distance', ''), ('list_cosine_distance', ''), ('list_cosine_similarity', 'desc'), ('list_inner_product', 'desc'), ('list_negative_inner_product', '')]
 def same(a, b): return a == b or (a is not None and b is not None and a != a and b != b)
 bad = 0; full = 0; hit = [0, 0]
