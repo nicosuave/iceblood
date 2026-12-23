@@ -16,7 +16,7 @@ Blood. No C, C++ or Rust libraries.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
-- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`.
+- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).

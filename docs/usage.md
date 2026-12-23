@@ -56,6 +56,40 @@ The options are:
 Without `union_by_name` the first file says which columns there are. A later one that lacks a column of the query, or has
 another type for it, is an error. If a file is replaced while a query reads it, the query fails rather than mix the two.
 
+## Writing Parquet files
+
+`COPY` writes a table or the rows of a query as Parquet files, to disk or to any [store](#storage), as in DuckDB:
+
+```sql
+copy sales.orders to 'orders.parquet';
+copy (select * from 'big/*.parquet' order by id) to 's3://bucket/sorted.parquet' (compression zstd, row_group_size 500000);
+copy sales.orders to 'gs://bucket/orders' (format parquet, partition_by (year, month), overwrite_or_ignore);
+copy sales.orders from 'orders.parquet';
+```
+
+| Option | |
+|---|---|
+| `compression`, `codec` | `snappy`, which is the default, `zstd`, `gzip`, `lz4_raw` or `uncompressed` |
+| `row_group_size` | rows in a row group, 122,880 at most by default |
+| `partition_by` | columns that make directories such as `year=2026`. They are left out of the files, unless `write_partition_columns` is given |
+| `file_size_bytes`, `row_groups_per_file`, `per_thread_output` | when to start another file: past a size (`'500MB'`), after so many row groups, or so that each worker has one |
+| `overwrite`, `overwrite_or_ignore`, `append` | what to do if the directory isn't empty, which otherwise is an error: replace **everything** in it, replace files of the same names, or add files under new names |
+| `filename_pattern`, `file_extension`, `hive_file_pattern` | names of files: `{i}` counts and `{uuid}` is new each time. `hive_file_pattern false` makes no directories |
+| `kv_metadata` | adds to the footer, as in `{source: 'crm'}` |
+| `return_files` | answers with the names of the files too |
+| `write_empty_file` | `false` writes no file if there are no rows |
+
+With `partition_by` or an option for several files, the target is a directory. Otherwise it is a file, which is
+replaced if it is there. Files appear whole or not at all. If `COPY` fails midway, the files that it added are removed;
+those that it had replaced already stay replaced. `overwrite` removes the old files last, and refuses a directory with
+an Iceberg table in it.
+
+Only `order by` in the query gives the rows an order. Columns that come from a table or a file as they are keep their
+type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits `DECIMAL(20, 0)`, and sums past 64 bits
+`DECIMAL(38, 0)`. The rows have to fit in memory.
+
+`COPY .. FROM` fills a table's columns by place, like `insert into .. from read_parquet(..)`, which has more options.
+
 ## Making and filling tables
 
 ```sql

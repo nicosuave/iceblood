@@ -275,7 +275,7 @@ None of the write-ups covers these either. The sources are ORC's specification, 
 
 ## Plain Parquet files
 
-Compared with DuckDB 2.0.1 and its httpfs extension by [tests/plain-parquet](../tests/plain-parquet), whose queries give the same answers.
+Compared with DuckDB 2.0.1 and its httpfs extension by [tests/plain-parquet](../tests/plain-parquet), whose queries give the same answers, and whose files DuckDB and pyarrow read back.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
@@ -285,6 +285,8 @@ Compared with DuckDB 2.0.1 and its httpfs extension by [tests/plain-parquet](../
 | F4 | Footers first, on every worker, for row counts, nulls and bounds (D reads the first footer, and all of them for `union_by_name`) | | Built, and more than D: up to 64 files that pass the filters have their footers read before the query is planned (`file_stats`), which gives joins real sizes and leaves files out. With more, each is opened as the scan gets to it |
 | F5 | One version of a file throughout (httpfs checks the ETag at each open) | A weak ETag proves nothing | Built: requests carry `If-Match`, and what is kept in memory is kept under the name and the ETag together (`objstore.pinned`). Without an ETag nothing is kept from one query to the next |
 | F6 | Size and footer in one request, by asking for the end of a file (Arrow, Polars) | Azure doesn't answer such requests | Built: `Pool.ends`; Azure is asked for the size first |
+| F7 | `COPY .. TO` and its options (D `bind_copy.cpp`, `physical_copy_to_file.cpp`, `filename_pattern.cpp`) | A directory with files in it is refused; what a failed statement created is removed; a value that is the name for nulls is escaped | Built: `engine/copy.blood`; the names of directories and files are D's. **Differs:** `OVERWRITE` works in stores too, removes the old files after the new ones are there and not before, and refuses a directory with an Iceberg table; missing directories are made; rows are in no order without `ORDER BY`; sums past 64 bits stay exact as `DECIMAL(38, 0)`, where D writes doubles. **Missing:** `RETURN_STATS`, `ROW_GROUP_SIZE_BYTES`, `COMPRESSION_LEVEL`, `FIELD_IDS`, `PARTITION_PATH`, `ORDER_BY`, limits on dictionaries, Bloom filters, Brotli, and results larger than memory |
+| F8 | Snappy as Google's `snappy.cc` compresses | Steps get longer where nothing repeats | Built: `pqwrite/snappy.blood`, for one page at a time |
 
 ## Full-text search
 
