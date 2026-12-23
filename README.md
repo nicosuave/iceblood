@@ -46,6 +46,8 @@ curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > 
 ```
 
 A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
+Values
+for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
 [docs/protocol.md](docs/protocol.md) describes it all. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 A result is held in memory until it is read.
