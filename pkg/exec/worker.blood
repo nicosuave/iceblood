@@ -47,6 +47,8 @@ pub struct Worker {
     priv codes: Vec<u64>,
     priv gid: Vec<u32>,
     priv buf: Vec<u8>,
+    /// What the last function that refused its arguments has to say about it.
+    priv why: str = "",
     /// Per build key or row: whether a probe touched it.
     priv touched: Vec<u8>,
     priv cols: Vec<Col>,
@@ -151,7 +153,7 @@ pub fn Worker.check(mut w: Worker, r: u32, n: u64) {
     if !x.bad { return }
     let any: u64 = 0
     for k in 0..(n + 63) / 64 { any |= x.err[k] & low_mask(n - k * 64) }
-    if any != 0 { w.stop(too_big()) }
+    if any != 0 { w.stop(if w.why.len() > 0 { .Overflow { what: w.why.clone() } } else { too_big() }) }
 }
 
 /// [[Worker.check]] for a key of a group or a join, which must fit in 64 bits. [[Context.run_words]]
@@ -213,6 +215,7 @@ pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
                 w.each(cx, halt, b, names, x, i, n)
                 i = x.end
             }
+            .Pack { .. } => { w.pack(cx, names, x, n) }
             _ => { w.eval(cx, b, names, x, n) }
         }
     }
@@ -732,12 +735,14 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
     let at: u64 = x.dst.to_u64()
     let d: Reg = std.mem.replace<Reg>(mut w.regs[at], Reg.empty())
     d.reset()
+    // A null in what is joined only leaves that out.
+    let joins: bool = call.op == .Plain(.Call(.JoinTexts))
     for r in x.args {
         let a: view Reg = w.regs[r.to_u64()]
         d.blame(a)
-        if a.nulls { for i in 0..n { if !bit(a.valid, i) { d.set_null(i) } } }
+        if a.nulls && (!joins || call.args[0].reg == .Some(r)) { for i in 0..n { if !bit(a.valid, i) { d.set_null(i) } } }
     }
-    if x.args.len() == 1 {
+    if x.args.len() == 1 && !(joins && w.regs[x.args[0].to_u64()].nulls) {
         let only: u64 = 0
         for i in 0..call.args.len() { if call.args[i].reg is .Some(_) { only = i } }
         if call.args[only].typ.is_bytes() {
@@ -769,7 +774,12 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
     let buf: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.buf, [])
     let none: [u8] = ""
     let texts: [u64; 3] = [std.u64.MAX, std.u64.MAX, std.u64.MAX]
-    let nums: [i64; 2] = [0, 0]
+    let nums: [i64; 4] = [0; 4]
+    if call.op == .Plain(.Call(.JoinTexts)) {
+        w.join_row(cx, names, call, i, mut buf)
+        w.buf = move buf
+        return .Text
+    }
     if call.op is .Plain(.Cast) && call.args[0].reg is .Some(r) && w.regs[r.to_u64()].wide {
         buf.clear()
         buf.push_bytes(std.bytes.of_str(show_wide(call.args[0].typ, w.regs[r.to_u64()].at(i))))
@@ -784,6 +794,8 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
     }
     let k: u64 = 0
     let m: u64 = 0
+    // Whether a number is too large for the function.
+    let past: bool = false
     for a in 0..call.args.len() {
         let g: view TextArg = call.args[a]
         if g.typ.is_bytes() {
@@ -791,16 +803,51 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
             k += 1
         } else {
             let v: i64 = if g.reg is .Some(r) { w.regs[r.to_u64()].vals[i] } else { g.v }
-            if m < 2 { nums[m] = v }
+            if m < 4 { nums[m] = v }
+            if m == 0 { nums[3] = v >> 63 }
+            if g.reg is .Some(r) {
+                if w.regs[r.to_u64()].wide {
+                    let high: i64 = w.regs[r.to_u64()].high[i]
+                    if m == 0 { nums[3] = high }
+                    if high != v >> 63 && !(call.op is .Plain(.Call(.Word(.HexNumber))) | .Plain(.Call(.Word(.BitsNumber)))) { past = true }
+                }
+            }
             m += 1
         }
     }
     let a: [u8] = if texts[0] < call.args.len() { w.arg_text(cx, names, call.args[texts[0]], i) } else { none }
     let b: [u8] = if texts[1] < call.args.len() { w.arg_text(cx, names, call.args[texts[1]], i) } else { none }
     let c: [u8] = if texts[2] < call.args.len() { w.arg_text(cx, names, call.args[texts[2]], i) } else { none }
-    let v: Outcome = text_call(call, a, b, c, nums[0], nums[1], mut buf)
+    let v: Outcome = if past { .Fail } else if call.op is .Plain(.Call(.Word(f))) {
+        buf.clear()
+        word_call(f, a, b, c, nums, call.args.len(), mut buf)
+    } else { text_call(call, a, b, c, nums[0], nums[1], mut buf) }
+    if v is .Fail && call.op is .Plain(.Call(.Word(f))) { w.why = refusal(f) }
     w.buf = move buf
     v
+}
+
+/// Puts the arguments of a [[Func.JoinTexts]] together for row `i`.
+priv fn Worker.join_row(w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, i: u64, mut out: Vec<u8>) {
+    out.clear()
+    let sep: [u8] = w.arg_text(cx, names, call.args[0], i)
+    let some: bool = false
+    for g in call.args[1..] {
+        if g.reg is .Some(r) {
+            let x: view Reg = w.regs[r.to_u64()]
+            if x.nulls && !bit(x.valid, i) { continue }
+        }
+        if some { out.push_bytes(sep) }
+        some = true
+        if g.typ == .Text { out.push_bytes(w.arg_text(cx, names, g, i)) }
+        else if g.typ.is_bytes() { out.push_bytes(std.bytes.of_str(show_bytes(g.typ, w.arg_text(cx, names, g, i)))) }
+        else if g.reg is .Some(r) {
+            let x: view Reg = w.regs[r.to_u64()]
+            if x.wide { out.push_bytes(std.bytes.of_str(show_wide(g.typ, x.at(i)))) }
+            else if g.typ == .Int { out.push_i64(x.vals[i]) }
+            else { out.push_bytes(std.bytes.of_str(show_value(g.typ, x.vals[i]))) }
+        } else { out.push_bytes(std.bytes.of_str(show_value(g.typ, g.v))) }
+    }
 }
 
 pub fn Worker.arg_text(w: Worker, cx: Context, names: [parquet.StrTable], g: TextArg, i: u64) -> [u8] from { w, cx, names, g } {
