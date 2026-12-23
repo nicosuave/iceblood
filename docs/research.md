@@ -24,7 +24,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | `LIMIT 5` | 5 | 72 | |
 | `ORDER BY l_shipdate DESC LIMIT 10` | 0.06 | 0.06 | |
 | `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **260** | 182 | L4 |
-| `COUNT(*)` | **1.6** | 0.008 | M1 |
+| `COUNT(*)` | 0.004 (SF1) | 0.008 | |
 | `date_trunc('month', l_shipdate) = …` | 0.7 | 0.7 | |
 | `year(l_shipdate) = 1994` | 7.2 | 7.4 | |
 | `CAST(l_shipdate AS TIMESTAMP) = …` | 0.7 | 0.7 | |
@@ -39,7 +39,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| R1 | Read through gaps shorter than first-byte time × bandwidth (D 23003, CH 138293) | CH: the least first-byte time, slowly forgotten; 64 KiB floor. D: smoothed by half, 4 KiB to 32 MiB | **Differs.** `gap_now` also divides by the most requests ever in flight, and stops at 1 MiB. The division is on purpose, because parallel requests share the link, but it should use the requests in flight now. Gaps were about 2 MB of Q12's bytes. Needs a benchmark |
+| R1 | Read through gaps shorter than first-byte time × bandwidth (D 23003, CH 138293) | CH: the least first-byte time, slowly forgotten; 64 KiB floor. D: smoothed by half, 4 KiB to 32 MiB | **Differs on purpose.** While connections are free, a second request waits beside the first and costs no trip, so only gaps up to 64 KiB (CH's floor) are read through. When a unit needs more requests than there are free connections, gaps up to a round trip's bytes are, at most 1 MiB. Measured on a table with equality deletes: 16 to 25 MB less read for Q1, Q6 and Q12, at 10 to 50 more requests and equal or slightly better times |
 | R2 | Register a range only after the pruning that could drop it (CH 126187) | | Built: `want_column` runs on pruned units |
 | R3 | Size the footer read by the file (D: size / 1000, 16 to 256 KiB; SR: fixed 48 KB) | | Built: `objstore.first_read` |
 | R4 | Read a small file whole (D 26096) | | Built, stricter than D: only when it takes no longer than another trip shared by the files read beside it. D reads whole files that need few columns |
@@ -53,11 +53,12 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
 | R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
 | R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | Built: a scan ends when its sink is `full`, without waiting for what is in flight |
-| R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries, no quota |
+| R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries (13 for 503 and 429), no quota per host. Pauses grow with each try only while most tries fail. A cut-off read goes on where it stopped, under `If-Match` |
 | R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
-| R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4 |
+| R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4. A 503 that stands alone takes an eighth, not half |
 | R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
 | R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Missing; comes with the data cache |
+| R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree |
 | R20 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 
 ## Pruning by predicates
@@ -72,7 +73,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | **Missing:** a scan takes no filter on a double |
 | P7 | Skip filters that statistics prove, with their columns (CH 137090) | Nulls | Built: `drop_proven`. See B7 |
 | P8 | Bloom filters last, only for equality, in merged reads (D 28199, 28095, 29105) | 32 MiB a column, an eighth of memory | Built, and only when they should save time. `REQUEST_COST` is a fixed 64 KiB |
-| P9 | Bloom filter before dictionary (CH 120907) | | Built. Skipping by the dictionary alone is missing (scanner has it in progress) |
+| P9 | Bloom filter before dictionary (CH 120907) | | Built. The dictionary decides only after the filter column is read, because page headers alone prove that it holds every value; a footer's word for it gave wrong counts in a test with false footers |
 | P10 | Sort and hash an IN set once a query (CH 129502) | | Built: `sort_names`, `iceberg.prepare` |
 | P11 | IN sets with far-apart values | | Built: `Members.far`, a sorted list for bounds, partitions and Bloom filters, and a hash table for rows. For join keys up to 65,536 rows |
 | P12 | Page index into row intervals (design 4) | Check it starts at row 0 (CH 114530) | Built and checked |
@@ -173,7 +174,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | **Missing** (scanner has it in progress) |
+| M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | Built. **Differs:** position deletes are read and subtracted, which is exact too. A filter counts as passed by all rows only when identity partition values or column bounds without nulls prove it, each filter on its own, so SR's case doesn't arise. A file that an equality delete can reach is read |
 | M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | **Missing** |
 | M3 | MIN and MAX (CH 124583) | Bounds may be loose or cut short: trust exact ones only | **Missing**. On purpose for Iceberg's bounds, until a file's own statistics say they are exact |
 | M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | **Missing** |
