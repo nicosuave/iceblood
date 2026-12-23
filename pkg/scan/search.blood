@@ -94,18 +94,17 @@ priv fn find_rows(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, po
             // All sides of an OR must say, and each AND can only take rows away.
             let any: Vec<u32> = []
             let (known, sure): (bool, bool) = (true, true)
-            for leaf in found[g] {
-                match leaf[i] {
+            for l in 0..found[g].len() {
+                match std.mem.replace(mut found[g][l][i], .None) {
                     .Some((rows, s)) => {
-                        any = if any.len() == 0 { rows.clone() } else { either(any, rows) }
+                        any = if any.len() == 0 { move rows } else { either(any, rows) }
                         sure = sure && s
                     }
                     .None => { known = false }
                 }
             }
             if !known { continue }
-            let f = Found { rows: any.clone(), sure: [false for _ in found] }
-            if out[i] is .Some(before) { f = Found { rows: both(before.rows, any), sure: before.sure.clone() } }
+            let f: Found = if out[i] is .Some(before) { Found { rows: both(before.rows, any), sure: before.sure.clone() } } else { Found { rows: move any, sure: [false for _ in found] } }
             f.sure[g] = sure
             out[i] = .Some(move f)
         }
@@ -297,7 +296,7 @@ priv fn list_rows(asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: obj
                 bytes = std.mem.take(mut got[next])
                 next += 1
             }
-            let r: Result<Vec<u32>, fts.Damaged> = try e.rows(s.part, bytes)
+            let r: Result<Vec<u32>, fts.Damaged> = try e.all_rows(s.part, bytes)
             match move r {
                 .Ok(xs) => { l.rows = if i == 0 { move xs } else if f.mode == .Any { either(l.rows, xs) } else { both(l.rows, xs) } }
                 .Err(_) => { l.bad = true }
@@ -318,15 +317,23 @@ priv fn list_rows(asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: obj
         let k: u64 = 0
         for f in 0..s.files.len() {
             let from: u64 = k
-            while k < rows.len() && rows[k].to_u64() < s.bases[f + 1] { k += 1 }
-            let base: u32 = s.bases[f].to_u32()
-            if s.files[f] is .Some(d) { found[a.group][a.leaf][d] = .Some(([x - base for x in rows[from..k]], all[i].sure)) }
+            let end: u64 = s.bases[f + 1]
+            k += std.slice.partition_point<u32>(rows[from..rows.len()], |x: u32| -> bool { x.to_u64() < end })
+            if s.files[f] is .Some(d) { found[a.group][a.leaf][d] = .Some((less(rows[from..k], s.bases[f].to_u32()), all[i].sure)) }
         }
     }
 }
 
 priv fn read_spans(wanted: Vec<(u64, fts.Span)>, shelves: Vec<Shelf>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     pool.read_many_ranges([shelves[s].url.clone() for (s, _) in wanted], [objstore.Range { off: shelves[s].at + x.from, len: x.to - x.from } for (s, x) in wanted]) catch { e => fail .Store { error: e.clone() } }
+}
+
+/// `xs`, none of which is below `base`, counted from there.
+@overflow(wrap)
+priv fn less(xs: [u32], base: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(xs.len(), 0)
+    for i in 0..xs.len() { out[i] = xs[i] - base }
+    out
 }
 
 /// Whether the positions of a phrase's words are worth reading: they save the text, and are shorter.
@@ -439,6 +446,7 @@ pub struct TextIndex {
     pub places: bool,
     /// The data files it covers.
     pub covered: Map<str, bool>,
+    pub parts: Vec<IndexPart>,
 }
 
 /// The text indexes that `t` has, one for each column.
@@ -450,8 +458,9 @@ pub fn text_indexes(t: iceberg.Table, pool: objstore.Pool) -> Vec<TextIndex> nee
         let .Ok(.Some(p)) = try fts.read_part(heads[k]) else { continue }
         let i: u64 = out.len()
         for x in 0..out.len() { if out[x].field == p.field { i = x } }
-        if i == out.len() { out.push(TextIndex { field: p.field, name: blobs[k].prop("name") ?? "", places: p.places, covered: Map.new() }) }
+        if i == out.len() { out.push(TextIndex { field: p.field, name: blobs[k].prop("name") ?? "", places: p.places, covered: Map.new(), parts: [] }) }
         for f in p.files { out[i].covered.insert(f.path.clone(), true) }
+        out[i].parts.push(IndexPart { id: blobs[k].prop(puffin.ID) ?? "", files: [vector.Covered { path: f.path.clone(), rows: f.rows } for f in p.files] })
     }
     out
 }
@@ -462,10 +471,45 @@ pub fn data_files(t: iceberg.Table, pool: objstore.Pool) -> Vec<iceberg.Entry> n
     data_in(t, all, pool)?
 }
 
-/// Every data file of `t`, or `.None` if some have deletes.
-priv fn undeleted(t: iceberg.Table, pool: objstore.Pool) -> Option<Vec<iceberg.Entry>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+/// The data files of a table, and which of their rows are deleted, ascending: a list for each file.
+priv struct WholeTable {
+    priv data: Vec<iceberg.Entry>,
+    priv gone: Vec<Vec<u64>>,
+}
+
+/// Those of `t`, or `.None` if it has equality deletes: which rows these hit only their values tell.
+priv fn whole_table(t: iceberg.Table, pool: objstore.Pool, opt: ScanOptions) -> Option<WholeTable> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
     let all: Vec<iceberg.Manifest> = manifests_of(t, pool)?
-    if all.any(|m: iceberg.Manifest| -> bool { m.deletes }) { .None } else { .Some(data_in(t, all, pool)?) }
+    let data: Vec<iceberg.Entry> = data_in(t, all, pool)?
+    let deletes: Vec<iceberg.Entry> = []
+    for r in read_manifests(t, [m.clone() for m in all if m.deletes], [], [], pool) {
+        match r {
+            .Err(e) => fail e.clone(),
+            .Ok(part) => { for e in part.entries { if e.content == .EqualityDeletes { return .None }; deletes.push(e.clone()) } }
+        }
+    }
+    let out = WholeTable { gone: [[] for _ in data], data: move data }
+    if deletes.len() == 0 || out.data.len() == 0 { return .Some(move out) }
+    // Without a part to scan with, the deletes wouldn't be read.
+    if opt.part == 0 { return .None }
+    let p: Plan = Plan.new([DataFile { url: e.url.clone(), size: e.size, seq: e.seq } for e in out.data], ScanSpec { columns: [], ranges: [] }, opt)
+    apply_vectors(mut p, out.data, deletes, pool)?
+    apply_positions(mut p, out.data, deletes, pool, opt)?
+    for i in 0..out.data.len() { out.gone[i] = [x for x in p.files[i].deleted if x < out.data[i].rows] }
+    .Some(move out)
+}
+
+/// The deleted rows of each part, ascending, by the part's own numbers. All rows of files that aren't in the table
+/// any more, or that another part has too, are deleted.
+priv fn gone_by_part(shelves: Vec<Shelf>, gone: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in shelves]
+    for s in 0..shelves.len() {
+        for f in 0..shelves[s].files.len() {
+            let base: u64 = shelves[s].bases[f]
+            if shelves[s].files[f] is .Some(d) { for x in gone[d] { out[s].push(base + x) } } else { for x in base..shelves[s].bases[f + 1] { out[s].push(x) } }
+        }
+    }
+    out
 }
 
 priv fn manifests_of(t: iceberg.Table, pool: objstore.Pool) -> Vec<iceberg.Manifest> needs { std.sys.Fs, objstore.Host } fails { ScanError } {

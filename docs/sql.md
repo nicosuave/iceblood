@@ -24,7 +24,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | Maintenance | `CALL system.<procedure>(...)` |
-| Search indexes | `CREATE INDEX`, `REINDEX` |
+| Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX` |
 
 See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
@@ -53,8 +53,41 @@ SELECT unnest([1, 2]), '[1, 2]'::INT[], '{a: 1}'::STRUCT(a INT);
 
 Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. Subqueries inside lambda expressions are not supported.
 
+## Row pattern matching
+
+`MATCH_RECOGNIZE` (SQL:2016) matches a regular expression over ordered rows. This query finds V-shaped price movements:
+
+```sql
+SELECT * FROM ticks MATCH_RECOGNIZE (
+  PARTITION BY symbol ORDER BY ts
+  MEASURES first(ts) AS start_ts, last(down.price) AS low, last(up.price) AS high, count(*) AS n
+  ONE ROW PER MATCH
+  AFTER MATCH SKIP PAST LAST ROW
+  PATTERN (top down+ up+)
+  DEFINE down AS price < PREV(price), up AS price > PREV(price)
+);
+```
+
+| Clause | Supported syntax |
+|---|---|
+| `PATTERN` | Concatenation, `a \| b`, grouping, `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}`, `{n,m}`, reluctant quantifiers (`*?`), anchors (`^`, `$`), `PERMUTE(a, b)`, exclusion (`{- a -}`) |
+| `DEFINE`, `MEASURES` | `a.x`, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER()`, `MATCH_NUMBER()`, aggregates |
+| `MEASURES` only | `RUNNING`, `FINAL`, and aggregates such as `median` and `list` |
+| Output | `ONE ROW PER MATCH` (default), `ALL ROWS PER MATCH` with `SHOW EMPTY MATCHES` (default), `OMIT EMPTY MATCHES`, or `WITH UNMATCHED ROWS` |
+| `AFTER MATCH SKIP` | `PAST LAST ROW` (default), `TO NEXT ROW`, `TO FIRST a`, `TO LAST a` |
+| `SUBSET` | `u = (a, b)` |
+
+Notes:
+- Variables without a `DEFINE` condition match any row.
+- `MEASURES` expressions require `AS`.
+- Patterns are limited to 64 variables, and `PERMUTE` to 7 elements.
+- Subqueries in `DEFINE` and row patterns in window functions are not supported.
+
+See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
+
 ## Differences from DuckDB
 
+- **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **Integer arithmetic**: Computed integers are `BIGINT` and automatically widen to 128-bit arithmetic instead of overflowing at 64 bits (for example, `9223372036854775807 + 1` evaluates to `9223372036854775808`).
 - **Intervals**: `INTERVAL` values work in queries and expressions, but cannot be stored as table or Parquet column types.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
