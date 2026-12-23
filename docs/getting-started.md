@@ -1,12 +1,13 @@
 # Getting started
 
-This page takes you from nothing to queries through an Iceberg REST catalog, which is how Iceberg tables are usually
-kept, and then on Parquet files. iceblood is early work, so try it on data you can afford to lose.
+This guide walks through building iceblood, connecting to an Iceberg REST catalog, querying standalone Parquet files, and running against local or object-store table directories without a catalog.
 
-## Build
+> [!NOTE]
+> iceblood is early-stage software. Test it on data you can afford to lose.
 
-You need Linux on x86-64, macOS on Apple Silicon or Windows on x86-64, and [Blood](https://github.com/anomalyco/blood)
-0.0.19 (on Linux it needs Clang 16 or newer).
+## Build from source
+
+Supported platforms: Linux (x86-64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -17,93 +18,111 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-The result is one program. `./iceblood --help` lists its options.
+This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all CLI flags.
 
-## Connect to a catalog
+## Connect to an Iceberg REST catalog
 
-Before everything else iceblood runs `~/.iceblood/init.sql`, if it is there. Attach your Iceberg REST catalog in it, and
-that is all there is to set up:
+Create `~/.iceblood/init.sql` to attach your catalog(s) automatically on every invocation:
 
 ```sql
--- ~/.iceblood/init.sql
-CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
-ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+CREATE SECRET (
+    TYPE iceberg,
+    CLIENT_ID 'your-client-id',
+    CLIENT_SECRET 'your-client-secret'
+);
+
+ATTACH 'sales' AS prod (
+    TYPE iceberg,
+    URI 'https://catalog.example.com/api/catalog'
+);
+
 USE prod.shop;
 ```
 
-`'sales'` is the warehouse, the name that the catalog knows a set of tables by. A catalog with only one may take `''`.
-`prod` is what you call the catalog, and `USE` says where names without a namespace are looked up. A secret can also be
-a `TOKEN`. For AWS Glue, S3 Tables and others see [catalogs](storage.md#iceberg-rest-catalogs).
+- The string after `ATTACH` (`'sales'`) is the warehouse identifier expected by the catalog (pass `''` if the catalog has a single default warehouse).
+- For bearer tokens, pass `TOKEN 'your-token'` or `TOKEN getenv('MY_TOKEN')` instead of client credentials.
+- For AWS Glue and S3 Tables, or configuring a catalog via environment variables (`ICEBERG_CATALOG_URI`, etc.), see [Storage and catalogs](storage.md).
+- Most REST catalogs vend temporary storage credentials or provide remote signing. If your catalog does neither, configure your cloud store credentials (for example, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`; see [Object stores](storage.md#object-stores)).
 
-No catalog is contacted until a query needs it.
+## Query tables
 
-The catalog usually hands out keys for each table's files, or signs the requests for them. If yours does neither, set
-your store's own variables too, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`
-([storage](storage.md#stores)).
-
-## Query
+Tables can be referenced as `table` (in the current catalog and namespace), `namespace.table`, or `catalog.namespace.table`:
 
 ```sh
-./iceblood "show schemas"
-./iceblood "show tables"
-./iceblood "select * from orders limit 10"                  # prod.shop.orders
-./iceblood "select count(*) from returns.items"             # another namespace: prod.returns.items
-./iceblood "from dev.shop.orders"                           # another catalog, if you attached one as dev
+./iceblood tables                                        # list namespaces in the current catalog
+./iceblood tables shop                                   # list tables in the shop namespace
+./iceblood "SELECT * FROM orders LIMIT 10"               # uses current namespace from USE
+./iceblood --namespace shop "SELECT count(*) FROM orders"
+./iceblood "SELECT * FROM prod.shop.orders LIMIT 10"
 ```
 
-## Make a table
+## Create and query a table
 
-With the right to write to the catalog:
+With write permissions on the catalog, run one or more semicolon-separated statements:
 
 ```sh
-./iceblood "create schema demo"
-./iceblood "create table demo.orders (id bigint not null, placed_at timestamp, region varchar, total decimal(12,2))
-            partitioned by (month(placed_at))"
-./iceblood "insert into demo.orders values
-              (1, '2026-01-05 10:00:00', 'eu', 40.00), (2, '2026-02-03 11:00:00', 'us', 12.50),
-              (3, '2026-02-09 09:30:00', 'eu', 99.00)"
-./iceblood "select region, count(*), sum(total) from demo.orders where placed_at >= '2026-02-01' group by region order by region"
+./iceblood "
+  CREATE SCHEMA demo;
+  CREATE TABLE demo.orders (
+    id BIGINT NOT NULL,
+    placed_at TIMESTAMP,
+    region VARCHAR,
+    total DECIMAL(12, 2)
+  ) PARTITIONED BY (month(placed_at));
+
+  INSERT INTO demo.orders VALUES
+    (1, '2026-01-05 10:00:00', 'eu', 40.00),
+    (2, '2026-02-03 11:00:00', 'us', 12.50),
+    (3, '2026-02-09 09:30:00', 'eu', 99.00);
+"
+
+./iceblood "SELECT region, count(*), sum(total) FROM demo.orders WHERE placed_at >= '2026-02-01' GROUP BY region ORDER BY region"
 ```
 
-```
+Output:
+
+```text
 region,count,sum
 eu,1,99.00
 us,1,12.50
 time_us=57589
 ```
 
-The last line is the time the query took, in microseconds. It goes to standard error, so redirecting the output keeps
-only the CSV. Longer SQL can live in a file: `./iceblood --file query.sql`.
-Statements have semicolons between them.
+Query results are written to `stdout` as CSV. The `time_us=...` timing line is written to `stderr`, so redirecting `stdout` produces clean CSV. For longer scripts, pass `--file query.sql`.
 
-## Parquet files
+## Query standalone Parquet files
 
-Files that no table knows need no catalog. A path, URL or pattern that ends in `.parquet` is a table:
+Paths, URLs, and glob patterns ending in `.parquet` require no catalog:
 
 ```sh
-./iceblood "select * from 's3://bucket/logs/*.parquet' limit 10"
-./iceblood "copy demo.orders to 'orders.parquet'"
-./iceblood "select region, sum(total) from 'orders.parquet' group by region"
+./iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
+./iceblood "COPY demo.orders TO 'orders.parquet'"
+./iceblood "SELECT region, sum(total) FROM 'orders.parquet' GROUP BY region"
 ```
 
-Set your store's variables for these. See [Parquet files](parquet.md).
+Configure object-store credentials as needed for remote buckets. See [Parquet files](parquet.md) for `read_parquet`, Hive partitioning, and `COPY` options.
 
-## Without a catalog
+## Directory-backed tables (no catalog)
 
-iceblood can also keep Iceberg tables in plain folders, with no catalog server, which is handy for trying it out. Say
-which folder, on disk or in a store, and a table's name is its folder in it:
+To test Iceberg tables without setting up a REST catalog server, pass `--folder` pointing to a local directory or object-store prefix:
 
 ```sh
-./iceblood --folder . "create table demo.orders (id bigint)"                # makes ./demo/orders
-./iceblood --folder s3://bucket/tables "select count(*) from demo.orders"   # reads s3://bucket/tables/demo/orders
+./iceblood --folder ./warehouse "
+  CREATE TABLE demo.orders (id BIGINT, total DECIMAL(12, 2));
+  INSERT INTO demo.orders VALUES (1, 40.00), (2, 12.50);
+  SELECT sum(total) FROM demo.orders;
+"
 ```
 
-Attached catalogs stay in reach as `catalog.namespace.table`, so this also copies tables into one. Tables that a catalog
-manages can't be changed by their folder.
+In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `s3://bucket/tables/demo/orders` with `--folder s3://bucket/tables`).
 
-## Where to go next
+- Without an attached catalog or `--folder`, bare table names return an error (only standalone Parquet paths and catalog-less queries like `SELECT 1` work).
+- `--folder` overrides catalog lookup for unqualified names. You cannot modify catalog-managed tables directly via `--folder`.
 
-- [SQL](sql.md): what works, and where it differs from DuckDB
-- [Writing and maintaining tables](tables.md)
-- [Server](server.md): query over HTTP, or from Python through ADBC
-- [Performance](performance.md): why a query is slow (`EXPLAIN ANALYZE`), and what to change
+## Next steps
+
+- [SQL reference](sql.md) — dialect details, types, and differences from DuckDB
+- [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
+- [Tables and maintenance](tables.md) — `UPDATE`, `DELETE`, `MERGE`, time travel, branches, and compaction
+- [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
+- [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
