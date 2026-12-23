@@ -69,7 +69,7 @@ select st_geomfromgeojson('{{"type":"GeometryCollection","geometries":[{{"type":
 select any_value(g) from @W where id=98'''.split('\n')]
 E=["select 'POINT(1)'::geometry","select 'POINT(1 2 3)'::geometry","select 'CIRCLE(1 2)'::geometry","select 'POLYGON(EMPTY)'::geometry","select 'POINT(1 2) x'::geometry","select 1::geometry","select 'POINT(1 2)'::geometry::int","select upper('POINT(1 2)'::geometry)","select 'POINT(1 2)'::geometry + 1","select 'POINT(1 2)'::geometry('OGC:CRS84')='POINT(1 2)'::geometry('OGC:CRS83')","select s::geometry from (values ('POINT(1 2)'),('x')) t(s)","select 'abc'::blob::geometry","select st_geomfromgeojson('{\"type\":\"Point\"}')","select st_geomfromgeojson('{')","select vertex_extract('POINT(1 2)'::geometry,'q')","select sum(g) from (select 'POINT(1 2)'::geometry g)","select [1]::geometry","select ['x']::geometry[]","select st_nothing(1)"]
 def ask(q):
-    r=subprocess.run([sys.argv[1],'--warehouse',tempfile.gettempdir(),q],env={},capture_output=True,text=True); return q,(r.stderr.strip()[:250] if r.returncode else list(csv.reader(io.StringIO(r.stdout,newline='')))[1:])
+    r=subprocess.run([sys.argv[1],'--folder',tempfile.gettempdir(),q],env={},capture_output=True,text=True); return q,(r.stderr.strip()[:250] if r.returncode else list(csv.reader(io.StringIO(r.stdout,newline='')))[1:])
 def fill(q):
     for k,v in (('@V',V),('@W',W)):
         q=q.replace(k+'a',v.replace(' t(',' a(')).replace(k+'b',v.replace(' t(',' b(')).replace(k,v)

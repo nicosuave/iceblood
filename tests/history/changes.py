@@ -11,7 +11,7 @@ Counter = collections.Counter
 
 
 def ice(q, ok=True):
-    r = subprocess.run([BIN, "--warehouse", ROOT, q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", ROOT, q], capture_output=True, text=True)
     if (r.returncode == 0) != ok:
         raise SystemExit(f"seed {SEED} {'FAILED' if ok else 'DID NOT FAIL'} {q}\n{r.stderr}{r.stdout}")
     return [tuple(x) for x in csv.reader(io.StringIO(r.stdout))][1:] if ok else r.stderr

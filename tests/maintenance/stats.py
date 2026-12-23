@@ -18,7 +18,7 @@ ROWS = f"(select a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d n from {D
 
 
 def ice(q, ok=True, memory=None):
-    r = subprocess.run([BIN, "--warehouse", WAREHOUSE] + (["--memory", str(memory)] if memory else []) + [q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", WAREHOUSE] + (["--memory", str(memory)] if memory else []) + [q], capture_output=True, text=True)
     if (r.returncode == 0) != ok:
         raise SystemExit(f"{'FAILED' if ok else 'DID NOT FAIL'} {q}\n{r.stderr}{r.stdout}")
     return r.stdout if ok else r.stderr

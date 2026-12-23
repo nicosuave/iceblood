@@ -3,7 +3,7 @@ from place import TESTS
 import sys,subprocess,csv,io,duckdb,concurrent.futures as cf
 c=duckdb.connect(); c.execute("set timezone='UTC'"); c.execute("set threads=1")
 def ask(q):
-    try: r=subprocess.run([sys.argv[1],*sys.argv[2:],'--warehouse',f'{TESTS}/wh',q.lstrip('!')],env={},capture_output=True,text=True,timeout=60)
+    try: r=subprocess.run([sys.argv[1],*sys.argv[2:],'--folder',f'{TESTS}/wh',q.lstrip('!')],env={},capture_output=True,text=True,timeout=60)
     except subprocess.TimeoutExpired: return q,'TIMEOUT',None
     if r.returncode: return q,'ERR '+r.stderr.strip()[:600],None
     t=list(csv.reader(io.StringIO(r.stdout,newline=''))); return q,t[1:],t[0]

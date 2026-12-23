@@ -13,7 +13,7 @@ ROOT = tempfile.mkdtemp(prefix="iceblood-move-")
 
 
 def ice(q, warehouse="old", ok=True):
-    r = subprocess.run([BIN, "--warehouse", f"{ROOT}/{warehouse}", q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", f"{ROOT}/{warehouse}", q], capture_output=True, text=True)
     if (r.returncode == 0) != ok:
         raise SystemExit(f"{'FAILED' if ok else 'DID NOT FAIL'} {q}\n{r.stderr}{r.stdout}")
     return [line for line in r.stdout.split("\n") if line][1:] if ok else r.stderr

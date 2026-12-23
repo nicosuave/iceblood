@@ -3,7 +3,7 @@ import sys,subprocess,time,urllib.request,glob,re,random,duckdb,pyarrow as pa,py
 import adbc_driver_manager.dbapi as db
 port=8199; wrong=0
 for seed in sys.argv[2:]:
-    W=f'{TESTS}/nests{seed}'; s=subprocess.Popen([sys.argv[1],'serve','--listen',f'127.0.0.1:{port}','--warehouse',W+'/d'],env={'PATH':'/usr/bin'},stderr=subprocess.DEVNULL,stdout=subprocess.DEVNULL); time.sleep(.7); bad=n=0
+    W=f'{TESTS}/nests{seed}'; s=subprocess.Popen([sys.argv[1],'serve','--listen',f'127.0.0.1:{port}','--folder',W+'/d'],env={'PATH':'/usr/bin'},stderr=subprocess.DEVNULL,stdout=subprocess.DEVNULL); time.sleep(.7); bad=n=0
     try:
         conn=db.connect(driver=ADBC,db_kwargs={'uri':f'http://127.0.0.1:{port}'},autocommit=True)
         for d in sorted(glob.glob(W+'/d/t*')):

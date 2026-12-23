@@ -40,7 +40,7 @@ def query():
     if k==4: return f"select count(*) from {t} where {w}"
     return f"select sum({pick(c['num'])}), count(distinct {pick(c['key'])}) from {t} where {w} and {c['key'][0]} in (select {c['key'][0]} from {t} where {where(t)})"
 def run(q,*off):
-    p=subprocess.run([b,'--warehouse',lake,'--stats',*opts,*off,q],capture_output=True,text=True,timeout=120)
+    p=subprocess.run([b,'--folder',lake,'--stats',*opts,*off,q],capture_output=True,text=True,timeout=120)
     if p.returncode or 'time_us' not in p.stderr: raise Exception(p.stderr.strip()[-300:] or f'rc {p.returncode}')
     n=sum(int(x) for l in p.stderr.split('\n') if 'TransportStats' in l for x in re.findall(r'[ {]bytes: (\d+)',l))
     return [r for r in csv.reader(io.StringIO(p.stdout))][1:],n

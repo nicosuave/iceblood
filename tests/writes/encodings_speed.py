@@ -38,7 +38,7 @@ WAYS = {
 
 def run(home, sql):
     start = time.perf_counter()
-    p = subprocess.run([ICE, "--warehouse", home, sql], capture_output=True, text=True)
+    p = subprocess.run([ICE, "--folder", home, sql], capture_output=True, text=True)
     if p.returncode:
         sys.exit(f"{sql[:300]}\n{p.stderr}")
     return p.stdout, time.perf_counter() - start

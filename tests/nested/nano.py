@@ -69,7 +69,7 @@ def q():
     if r<.9: return f"select cast({ex(k)} as varchar), hour(n), cast(n as time), cast(cast(n as varchar) as timestamp_ns) from {t} where {w} order by id limit 20"
     return f"select id, {rnd.choice(['lag','lead','max','min'])}({k}) over (order by n, id) from {t} where {w} order by id limit 30"
 def run(s):
-    r=subprocess.run([BIN,'--warehouse',W+'/d']+(['--memory','1'] if rnd.random()<.1 else [])+[s],capture_output=True,text=True); return r
+    r=subprocess.run([BIN,'--folder',W+'/d']+(['--memory','1'] if rnd.random()<.1 else [])+[s],capture_output=True,text=True); return r
 qs=[q() for _ in range(N)]
 with ThreadPoolExecutor(4) as ex_: outs=list(ex_.map(run,qs))
 def fmt(x):

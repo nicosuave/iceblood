@@ -4,7 +4,7 @@ import subprocess,sys,random,os
 from concurrent.futures import ThreadPoolExecutor
 BIN,W,KINDS,OPT=sys.argv[1],sys.argv[2],sys.argv[3].split(','),sys.argv[4:]
 def ask(q):
-    r=subprocess.run([BIN,*OPT,'--workers','3','--warehouse',W,q],env={**{k:v for k,v in os.environ.items() if k.startswith('AWS')},'PATH':'/usr/bin'},capture_output=True,text=True)
+    r=subprocess.run([BIN,*OPT,'--workers','3','--folder',W,q],env={**{k:v for k,v in os.environ.items() if k.startswith('AWS')},'PATH':'/usr/bin'},capture_output=True,text=True)
     return r.stdout if r.returncode==0 else 'ERR '+r.stderr.strip()
 FLAT='id b i f d s low dt tm ts tz u fx bin d9 d18 d38 seq grow nul one'.split(); NEST='st li ls m mm'.split()
 EVO=[{'s':'words'}.get(c,c) for c in FLAT if c!='b']+['fresh']

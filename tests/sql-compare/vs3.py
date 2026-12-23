@@ -15,7 +15,7 @@ def duck(q):
     for n,f in used: c.execute(f"create view {n} as from read_parquet({f!r})")
     c.execute(q).fetchall(); return time.time()-t
 def ours(f):
-    sim('reset',b''); t=time.time(); r=subprocess.run([B,'--warehouse','s3://'+lake,'--file',f],capture_output=True,text=True); assert r.returncode==0,r.stderr[-300:]; return time.time()-t
+    sim('reset',b''); t=time.time(); r=subprocess.run([B,'--folder','s3://'+lake,'--file',f],capture_output=True,text=True); assert r.returncode==0,r.stderr[-300:]; return time.time()-t
 rows=[]; only=sys.argv[4].split(',') if len(sys.argv)>4 else None
 for f in sorted(glob.glob(qd+'/*.sql')):
     n=os.path.basename(f)[:-4]
