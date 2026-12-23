@@ -148,9 +148,10 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
-| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built |
+| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built. **Differs from D**, which joins and then groups the result: each side drops its duplicates on every core first, unless it is grouped already. The sides then meet on one |
 | L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
 | L10 | Fill hash tables denser before spilling (CH 134419, DuckDB 2.0.1 `EXTERNAL_LOAD_FACTOR`) | CH fills to 90% only with Robin Hood hashing, and only when a limit is near; D fills to two thirds with linear probing | Built for joins as D does it, since we probe linearly. **Differs:** decided before the table is built, from its row count |
+| L11 | Windows on every core (D `PhysicalWindow`: rows are hashed into partitions, and threads take blocks of them) | | Built for tables with a `PARTITION BY`. **Differs:** all rows are sorted once, by every core, and cut only between partitions, so a single large partition is still one worker's |
 
 ## Spilling to disk
 
