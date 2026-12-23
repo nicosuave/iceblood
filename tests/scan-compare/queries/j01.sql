@@ -1,0 +1,1 @@
+select o.k, l.l_partkey, l.l_quantity from (select o_orderkey k from orders where o_orderdate = date '1995-03-15' and o_custkey < 20000) o left join lineitem l on l.l_orderkey = o.k and l.l_quantity > 49 order by 1,2,3
