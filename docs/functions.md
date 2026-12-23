@@ -1,0 +1,74 @@
+# Functions
+
+Which of DuckDB 2.0.1's functions iceblood has: 228 of 558 names, aliases included. Left out are collations, DuckDB's
+settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
+counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
+and are [compared with it on random calls](../tests/functions).
+
+## Adding one
+
+- A function of one row whose types are fixed is a line in [`pkg/engine/functions.blood`](../pkg/engine/functions.blood): its names, a
+  letter per argument, its result and what runs it.
+- If it works on strings it is a `Word` in [`pkg/exec/functions.blood`](../pkg/exec/functions.blood), with a case in `word_call`.
+  Calls with one varying string run once per distinct string.
+- `Func.traits` says whether it is null for a null, whether it can fail, and whether it is a few instructions on numbers or a call
+  of a routine. The planner asks it before it moves a filter past a join, since a function that fails must not see rows that
+  the query would have dropped. The rest is there so that compiled code can use the same table later ([X1](research.md)).
+- A function that is a mix of others becomes that mix in `bind_call`.
+
+## Where we differ on purpose
+
+- Whole numbers are BIGINT throughout, so functions that take an INTEGER in DuckDB (`chr`, `lpad`, `to_base`) take a BIGINT column too.
+- `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
+  be moved freely.
+- `concat` and `concat_ws` don't take lists, and `repeat` takes texts and blobs only.
+
+## The list
+
+### Lists, maps and structs
+
+Built: `apply`, `array_agg`, `array_append`, `array_apply`, `array_cat`, `array_concat`, `array_contains`, `array_cosine_distance`, `array_cosine_similarity`, `array_distance`, `array_dot_product`, `array_extract`, `array_filter`, `array_has`, `array_inner_product`, `array_length`, `array_negative_dot_product`, `array_negative_inner_product`, `array_prepend`, `array_push_back`, `array_push_front`, `array_reduce`, `array_reverse`, `array_slice`, `array_transform`, `cardinality`, `contains`, `element_at`, `filter`, `flatten`, `len`, `list`, `list_append`, `list_apply`, `list_cat`, `list_concat`, `list_contains`, `list_cosine_distance`, `list_cosine_similarity`, `list_distance`, `list_dot_product`, `list_element`, `list_extract`, `list_filter`, `list_has`, `list_inner_product`, `list_negative_dot_product`, `list_negative_inner_product`, `list_pack`, `list_prepend`, `list_reduce`, `list_reverse`, `list_slice`, `list_transform`, `list_value`, `listagg`, `map`, `map_extract_value`, `map_keys`, `map_values`, `reduce`, `struct_extract`, `struct_pack`, `unnest`.
+
+Missing: `array_aggr`, `array_aggregate`, `array_cross_product`, `array_distinct`, `array_grade_up`, `array_has_all`, `array_has_any`, `array_indexof`, `array_intersect`, `array_pop_back`, `array_pop_front`, `array_position`, `array_resize`, `array_reverse_sort`, `array_select`, `array_sort`, `array_to_json`, `array_to_string`, `array_unique`, `array_value`, `array_where`, `array_zip`, `generate_series`, `generate_subscripts`, `grade_up`, `histogram`, `histogram_exact`, `list_aggr`, `list_aggregate`, `list_any_value`, `list_approx_count_distinct`, `list_avg`, `list_bit_and`, `list_bit_or`, `list_bit_xor`, `list_bool_and`, `list_bool_or`, `list_count`, `list_distinct`, `list_entropy`, `list_first`, `list_grade_up`, `list_has_all`, `list_has_any`, `list_histogram`, `list_indexof`, `list_intersect`, `list_kurtosis`, `list_kurtosis_pop`, `list_last`, `list_mad`, `list_max`, `list_median`, `list_min`, `list_mode`, `list_position`, `list_product`, `list_resize`, `list_reverse_sort`, `list_select`, `list_sem`, `list_skewness`, `list_sort`, `list_stddev_pop`, `list_stddev_samp`, `list_string_agg`, `list_sum`, `list_unique`, `list_var_pop`, `list_var_samp`, `list_where`, `list_zip`, `map_concat`, `map_contains`, `map_contains_entry`, `map_contains_value`, `map_entries`, `map_extract`, `map_from_entries`, `range`, `row`, `row_to_json`, `struct_concat`, `struct_contains`, `struct_extract_at`, `struct_has`, `struct_indexof`, `struct_insert`, `struct_keys`, `struct_position`, `struct_update`, `struct_values`, `union_extract`, `union_tag`, `union_value`, `unpivot_list`.
+
+### JSON and variants
+
+Built: `to_json`, `variant_array_length`, `variant_contains`, `variant_exists`, `variant_extract`, `variant_extract_string`, `variant_group_array`, `variant_group_object`, `variant_keys`, `variant_to_parquet_variant`, `variant_type`.
+
+Missing: `from_json`, `from_json_strict`, `json`, `json_array`, `json_array_length`, `json_contains`, `json_deep_merge`, `json_each`, `json_exists`, `json_extract`, `json_extract_path`, `json_extract_path_text`, `json_extract_string`, `json_group_array`, `json_group_object`, `json_group_structure`, `json_insert`, `json_keys`, `json_merge_patch`, `json_merge_patch_diff`, `json_normalize`, `json_object`, `json_pretty`, `json_quote`, `json_remove`, `json_replace`, `json_set`, `json_strip_nulls`, `json_structure`, `json_transform`, `json_transform_strict`, `json_tree`, `json_type`, `json_valid`, `json_value`.
+
+### Regular expressions
+
+Built: `regexp_escape`.
+
+Missing: `ilike_escape`, `like_escape`, `not_ilike_escape`, `not_like_escape`, `regexp_extract`, `regexp_extract_all`, `regexp_full_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table`, `str_split_regex`, `string_split_regex`.
+
+### Dates and times
+
+Built: `date_part`, `date_trunc`, `datepart`, `day`, `dayofmonth`, `dayofweek`, `epoch`, `hour`, `minute`, `month`, `quarter`, `second`, `year`.
+
+Missing: `age`, `century`, `current_date`, `current_localtime`, `current_localtimestamp`, `date_add`, `date_diff`, `date_sub`, `datediff`, `datesub`, `datetrunc`, `dayname`, `dayofyear`, `days_in_month`, `decade`, `epoch_ms`, `epoch_ns`, `epoch_us`, `era`, `isodow`, `isoyear`, `julian`, `last_day`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `make_timestamptz`, `microsecond`, `millennium`, `millisecond`, `monthname`, `nanosecond`, `normalized_interval`, `now`, `strftime`, `strptime`, `time_bucket`, `timezone`, `timezone_hour`, `timezone_minute`, `to_centuries`, `to_days`, `to_decades`, `to_hours`, `to_microseconds`, `to_millennia`, `to_milliseconds`, `to_minutes`, `to_months`, `to_quarters`, `to_seconds`, `to_timestamp`, `to_weeks`, `to_years`, `today`, `transaction_timestamp`, `try_strptime`, `week`, `weekday`, `weekofyear`, `yearweek`.
+
+### Aggregates and windows
+
+Built: `any_value`, `arbitrary`, `arg_max`, `arg_min`, `argmax`, `argmin`, `avg`, `count`, `cume_dist`, `dense_rank`, `first`, `first_value`, `group_concat`, `lag`, `last`, `last_value`, `lead`, `max`, `max_by`, `mean`, `min`, `min_by`, `ntile`, `percent_rank`, `rank`, `row_number`, `stddev`, `stddev_samp`, `string_agg`, `sum`, `var_samp`, `variance`.
+
+Missing: `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_last`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `entropy`, `favg`, `fill`, `fsum`, `geomean`, `geometric_mean`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `mad`, `median`, `mode`, `nth_value`, `product`, `quantile`, `quantile_cont`, `quantile_disc`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `reservoir_quantile`, `sem`, `skewness`, `stddev_pop`, `sumkahan`, `var_pop`, `wavg`, `weighted_avg`.
+
+### Numbers
+
+Built: `abs`, `bit_length`, `ceil`, `ceiling`, `exp`, `floor`, `greatest`, `isfinite`, `isinf`, `isnan`, `least`, `mod`, `pow`, `power`, `round`, `sqrt`, `to_base`.
+
+Missing: `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `bit_count`, `bit_position`, `bitstring`, `cbrt`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `factorial`, `gamma`, `gcd`, `greatest_common_divisor`, `lcm`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `multiply`, `nextafter`, `pi`, `radians`, `random`, `round_even`, `roundbankers`, `set_bit`, `sign`, `signbit`, `sin`, `sinh`, `subtract`, `tan`, `tanh`, `trunc`, `xor`.
+
+### Text and bytes
+
+Built: `ascii`, `bar`, `base64`, `bin`, `char_length`, `character_length`, `concat`, `concat_ws`, `damerau_levenshtein`, `decode`, `editdist3`, `encode`, `ends_with`, `formatReadableDecimalSize`, `formatReadableSize`, `format_bytes`, `from_base64`, `from_binary`, `from_hex`, `hamming`, `hex`, `instr`, `jaccard`, `jaro_similarity`, `jaro_winkler_similarity`, `lcase`, `left`, `left_grapheme`, `length`, `length_grapheme`, `levenshtein`, `lower`, `lpad`, `ltrim`, `md5`, `mismatches`, `octet_length`, `ord`, `overlay`, `parse_dirname`, `parse_dirpath`, `parse_filename`, `parse_path`, `position`, `prefix`, `repeat`, `replace`, `reverse`, `right`, `right_grapheme`, `rpad`, `rtrim`, `sha1`, `sha256`, `split`, `split_part`, `starts_with`, `str_split`, `string_split`, `string_to_array`, `strlen`, `strpos`, `substr`, `substring`, `substring_grapheme`, `suffix`, `to_base64`, `to_binary`, `to_hex`, `translate`, `trim`, `ucase`, `unbin`, `unhex`, `unicode`, `upper`, `url_decode`, `url_encode`.
+
+Missing: `format`, `hash`, `md5_number`, `md5_number_lower`, `md5_number_upper`, `nfc_normalize`, `parse_formatted_bytes`, `printf`, `strip_accents`.
+
+### Other
+
+Built: `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`.
+
+Missing: `aggregate`, `ago`, `assert_true`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.

@@ -195,6 +195,8 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | X2 | Loops compiled ahead for common chains of steps (Redshift FastCompose) | Falls back to one loop per step | **Missing.** One tried by hand was as fast as generated AVX2 code |
 | X3 | Year and month from a date without divisions (Neri and Schneider) | Valid only in a range of days | **Missing.** Tried: 5 times faster on `sum(year * month)`, right for years 0 to 9999 |
 | X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
+| X5 | Edit distance with a word of bits per character of the shorter text ([Myers](https://doi.org/10.1145/316542.316550), Hyyrö) | Patterns up to a word long, else the plain table | Built for ASCII up to 64 characters (`levenshtein`), else the plain table, which is what DuckDB always does. 20 times faster than DuckDB over 3 million texts |
+| X6 | One table with each function's types, null handling and whether it can fail (DuckDB's `FunctionNullHandling` and `SetFallible`) | A function that may fail isn't run on rows the query would drop | Built: `pkg/engine/functions.blood` and `Func.traits`. [What is built and missing](functions.md) |
 
 ## Spilling to disk
 
