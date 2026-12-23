@@ -8,7 +8,7 @@ def run(c):
     n=c['case_number']
     if 'parquet_file' not in c: return
     t=f'c{n}'; table(f'{W}/{t}',F,[D+c['parquet_file']])
-    p=subprocess.run([B,'--warehouse',W,'--file','/dev/stdin'],input=f'select id,var,variant_typeof(var) from {t} order by id;',capture_output=True,text=True)
+    p=subprocess.run([B,'--folder',W,'--file','/dev/stdin'],input=f'select id,var,variant_typeof(var) from {t} order by id;',capture_output=True,text=True)
     return c,p
 bad=0
 with cf.ThreadPoolExecutor(4) as x:

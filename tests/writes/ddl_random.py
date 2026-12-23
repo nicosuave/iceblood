@@ -24,7 +24,7 @@ serial = 0
 
 
 def run_ice(sql):
-    p = subprocess.run([ice, *([] if catalog else ["--warehouse", root]), sql], capture_output=True, text=True)
+    p = subprocess.run([ice, *([] if catalog else ["--folder", root]), sql], capture_output=True, text=True)
     if p.returncode:
         return p.stderr.strip() or "failed"
     # A line of nothing is a row of one empty text.
@@ -186,8 +186,9 @@ if catalog:
     env = os.environ
     # A catalog that hands out storage keys needs none from us.
     s3 = {} if "AWS_ENDPOINT_URL" not in env else {"s3.endpoint": env["AWS_ENDPOINT_URL"], "s3.access-key-id": env["AWS_ACCESS_KEY_ID"], "s3.secret-access-key": env["AWS_SECRET_ACCESS_KEY"], "s3.region": env["AWS_REGION"]}
-    if "ICEBERG_CATALOG_WAREHOUSE" in env:
-        s3["warehouse"] = env["ICEBERG_CATALOG_WAREHOUSE"]
+    for key in ("warehouse", "credential", "token", "scope"):
+        if f"ICEBERG_CATALOG_{key.upper()}" in env:
+            s3[key] = env[f"ICEBERG_CATALOG_{key.upper()}"]
     held = load_catalog("c", uri=env["ICEBERG_CATALOG_URI"], **s3)
 for name, (version, columns, _) in tables.items():
     items = ", ".join(columns)

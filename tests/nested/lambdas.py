@@ -95,7 +95,7 @@ def query():
     return f'select t.k, o.k from {f} join (values (1::bigint),(2)) o(k) on {B(sc+[("o.k","I")],2)} where t.k < 50'
 Q=[query() for _ in range(N)]
 def ask(s):
-    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--warehouse',f'{TESTS}/fuzz/lake',s],env={},capture_output=True,text=True,timeout=60)
+    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--folder',f'{TESTS}/fuzz/lake',s],env={},capture_output=True,text=True,timeout=60)
     except subprocess.TimeoutExpired: return s,'TIMEOUT'
     return s,('ERR '+r.stderr.strip()[:300] if r.returncode else list(csv.reader(io.StringIO(r.stdout)))[1:])
 import collections,threading

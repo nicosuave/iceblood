@@ -62,7 +62,7 @@ def check(i):
             if not ours:
                 said.append(boto3_uses(address, e))
                 continue
-            got = run(a.iceblood, e, "--warehouse", "s3://lake/wh", 'select count(*) from "t x"')
+            got = run(a.iceblood, e, "--folder", "s3://lake/wh", 'select count(*) from "t x"')
             whose = [k[len("s3 "):] for k in s.counts() if k.startswith("s3 ")]
             said.append(whose[0] if str(ROWS) in got and len(whose) == 1 else f"!{one_line(got)}")
     shutil.rmtree(home)

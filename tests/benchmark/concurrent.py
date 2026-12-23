@@ -139,7 +139,7 @@ def post(url, text):
 if a.engine == "iceblood":
     import pyarrow.ipc
 
-    start([a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--warehouse", f"s3://{a.lake}", "--workers", str(a.threads),
+    start([a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--folder", f"s3://{a.lake}", "--workers", str(a.threads),
            "--queries", str(a.at_once or a.streams), "--cache-memory", str(a.cache_mb),
            "--memory", str((a.memory_mb - a.cache_mb) // (a.at_once or a.streams))], "http://127.0.0.1:8123/")
 

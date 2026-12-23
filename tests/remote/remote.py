@@ -24,7 +24,7 @@ def run(b,f,k=''):
         if r.returncode: print(r.stderr[-300:]); return None
         o,w=map(float,r.stdout.split()[-2:]); OPEN[0]+=o; OPEN[1]+=1
     else:
-        r=subprocess.run(['taskset','-c','0-2',b,'--warehouse','s3://'+lake,'--file',f],env={**({'GLIBC_TUNABLES':os.environ['T_'+k]} if 'T_'+k in os.environ else {}),'PATH':'/usr/bin','AWS_ENDPOINT_URL':'https://localhost:9443','AWS_CA_BUNDLE':TLS+'/ca.pem','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'},capture_output=True,text=True); w=time.time()-t
+        r=subprocess.run(['taskset','-c','0-2',b,'--folder','s3://'+lake,'--file',f],env={**({'GLIBC_TUNABLES':os.environ['T_'+k]} if 'T_'+k in os.environ else {}),'PATH':'/usr/bin','AWS_ENDPOINT_URL':'https://localhost:9443','AWS_CA_BUNDLE':TLS+'/ca.pem','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'},capture_output=True,text=True); w=time.time()-t
         if r.returncode: print(f,r.stderr[-300:]); return None
         a='\n'.join(l for l in r.stdout.split('\n') if not l.startswith('time_us'))
         if ANS.setdefault(f,a)!=a: print('ANSWERS DIFFER',f)
