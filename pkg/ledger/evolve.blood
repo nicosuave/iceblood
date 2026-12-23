@@ -1,0 +1,268 @@
+/// Changes to a table's columns, partitions and properties. None of them touches a data file: columns go by
+/// their ids, so a renamed one keeps its values and a dropped one never comes back.
+namespace ledger
+
+/// One change. A column inside another is named with it, as `a.b`; `element`, `key` and `value` name what
+/// lists and maps are made of.
+@derive(Eq, Show)
+pub enum Edit {
+    /// The column's name says which struct it goes into, if any.
+    Add { column: NewColumn }
+    Drop { name: str }
+    /// `to` is the new last part of the name.
+    Rename { name: str, to: str }
+    /// `typ` as metadata names it.
+    Retype { name: str, typ: str }
+    /// Whoever asks for a value in every row must know that all have one.
+    Require { name: str, required: bool }
+    /// What new rows get that don't say, as JSON, or empty for null.
+    Default { name: str, value: str }
+    SetProps { items: Vec<(str, str)> }
+    RemoveProps { keys: Vec<str> }
+    Upgrade { version: i64 }
+    Partition { parts: Vec<NewPart> }
+}
+
+/// Makes the change on top of the newest version, again if other writers get in between. With `pinned` it only
+/// holds for the snapshot that `o` has, and is a conflict otherwise.
+pub fn evolve(mut o: Open, e: Edit, pinned: bool, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let was: Option<i64> = snapshot_id(o)
+    for k in 0..COMMIT_TRIES {
+        if k > 0 {
+            wait_turn(k)?
+            o = o.again(mut cat, pool)?
+            if pinned && snapshot_id(o) != was { fail .Conflict { name: o.name.clone() } }
+        }
+        let (needs_, us) = edit_table(o, e)?
+        if us.len() == 0 { return }
+        if pinned { needs_.push(.Main { snapshot: was }) }
+        let done: Result<(), LedgerError> = try commit(mut o, needs_, us, mut cat, pool)
+        match done {
+            .Ok(_) => return,
+            .Err(.Conflict { .. }) => {}
+            .Err(x) => fail x.clone(),
+        }
+    }
+    fail .Conflict { name: o.name.clone() }
+}
+
+/// What the change needs and does. Nothing, if the table is like that already.
+pub fn edit_table(o: Open, e: Edit) -> (Vec<Need>, Vec<Update>) fails { LedgerError } {
+    editing(o, e) catch {
+        std.json.Bad { .. } => fail bad_metadata(o.table.location)
+        x => fail x.clone()
+    }
+}
+
+priv fn editing(o: Open, e: Edit) -> (Vec<Need>, Vec<Update>) fails { LedgerError, std.json.Bad } {
+    match e {
+        .SetProps { items } => return ([], [.SetProps { items: items.clone() }]),
+        .RemoveProps { keys } => {
+            let ps: Doc = o.doc.object("properties")?
+            let there: Vec<str> = [k.clone() for k in keys if ps.get(k) is .Some(_)]
+            return ([], if there.len() > 0 { [.RemoveProps { keys: there }] } else { [] })
+        }
+        .Upgrade { version } => {
+            if version < o.table.version { fail wrong("a table of format version ${o.table.version} can't go back to $version") }
+            if version > 3 { fail .Unsupported { what: "format version $version" } }
+            return ([], if version > o.table.version { [.Upgrade { version: version }] } else { [] })
+        }
+        .Partition { parts } => {
+            if o.table.version < 2 { fail .Unsupported { what: "changing the partitions of a table of format version 1; ALTER TABLE .. SET ('format-version' = '2') makes that possible" } }
+            let (spec, known) = pick_spec(o.doc, parts, o.table.fields)?
+            let now: i64 = o.doc.long("default-spec-id") ?? 0
+            if known && spec.1 == now { return ([], []) }
+            let us: Vec<Update> = if known { [] } else { [.AddSpec { spec: spec.0.clone() }] }
+            us.push(.SetSpec { id: spec.1 })
+            return ([.Spec { id: now }, .LastPart { id: o.doc.long("last-partition-id") ?? 999 }, .Schema { id: o.doc.long("current-schema-id") ?? 0 }], us)
+        }
+        _ => {}
+    }
+    if o.table.version < 2 { fail .Unsupported { what: "changing the columns of a table of format version 1; ALTER TABLE .. SET ('format-version' = '2') makes that possible" } }
+    let now: i64 = o.doc.long("current-schema-id") ?? 0
+    let s = Doc {}
+    let found: bool = false
+    for t in o.doc.list("schemas")? {
+        let d: Doc = Doc.parse(t)?
+        if (d.long("schema-id") ?? 0) == now { s = move d; found = true }
+    }
+    if !found { fail bad_metadata(o.table.location) }
+    let last: i32 = (o.doc.long("last-column-id") ?? 0).to_i32()
+    let path: Vec<str> = path_of(s, match e { .Add { column } => column.name.clone(), .Drop { name } | .Rename { name, .. } | .Retype { name, .. } | .Require { name, .. } | .Default { name, .. } => name.clone(), _ => "" }, e is .Add { .. })?
+    let x = Editor { o: o.clone(), e: e.clone(), next: last + 1 }
+    let made: str = x.in_struct(s, path)?
+    if made == s.encode() { return ([], []) }
+    let d: Doc = Doc.parse(made)?
+    let id: i64 = next_id(o.doc, "schemas", "schema-id")?
+    d.set("schema-id", "$id")
+    ([.Schema { id: now }, .LastField { id: last.to_i64() }], [.AddSchema { schema: d.encode(), last_id: x.next - 1 }, .SetSchema { id: id }])
+}
+
+priv fn wrong(what: str) -> LedgerError { .Wrong { what: what.clone() } }
+
+/// The parts of `name`. A name with dots in it may also be that of one column.
+priv fn path_of(s: Doc, name: str, new: bool) -> Vec<str> fails { std.json.Bad } {
+    if find_in(s.list("fields")?, name)? is .Some(_) { return [name.clone()] }
+    let ps: Vec<str> = [x.clone() for x in name.split(".")]
+    // A new column goes into a struct only if there is one.
+    if new && ps.len() > 1 && find_in(s.list("fields")?, ps[0])? is .None { return [name.clone()] }
+    ps
+}
+
+/// Which of `fields` is called `name`: exactly, or else but for case.
+priv fn find_in(fields: Vec<str>, name: str) -> Option<u64> fails { std.json.Bad } {
+    let names: Vec<str> = [Doc.parse(f)?.text("name") ?? "" for f in fields]
+    for i in 0..names.len() { if names[i] == name { return .Some(i) } }
+    for i in 0..names.len() { if std.text.lower(names[i]) == std.text.lower(name) { return .Some(i) } }
+    .None
+}
+
+struct Editor {
+    o: Open,
+    e: Edit,
+    /// The next free field id.
+    next: i32,
+}
+
+/// `s`, a struct or the whole schema, with the change made at `path`.
+fn Editor.in_struct(mut x: Editor, s: Doc, path: Vec<str>) -> str fails { LedgerError, std.json.Bad } {
+    let fields: Vec<str> = s.list("fields")?
+    let out: Doc = s.clone()
+    let at: Option<u64> = find_in(fields, path[0])?
+    if path.len() == 1 && x.e is .Add { column } {
+        if at is .Some(_) { fail wrong("there is a column ${path[0]} already") }
+        x.free_name(path[0])?
+        let c: NewColumn = column.clone()
+        c.name = path[0].clone()
+        if c.required && c.initial.len() == 0 && x.o.table.snapshot is .Some(_) { fail wrong("rows that are there already would have no value in ${c.name}, so it needs a DEFAULT to be NOT NULL") }
+        if (c.initial.len() > 0 || c.write.len() > 0) && x.o.table.version < 3 { fail wrong("defaults need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
+        let id: i32 = x.next
+        x.next += 1
+        let next: i32 = x.next
+        fields.push(column_json(c, id, mut next))
+        x.next = next
+        out.set("fields", "[${std.text.join(fields, ",")}]")
+        return out.encode()
+    }
+    let .Some(i) = at else { fail wrong("there is no column ${path[0]}") }
+    let f: Doc = Doc.parse(fields[i])?
+    if path.len() > 1 {
+        let inner: str = x.in_type(f.get("type") ?? "\"\"", path[1..path.len()].to_vec())?
+        f.set("type", inner)
+    } else if x.e is .Drop { .. } {
+        if fields.len() == 1 { fail wrong("${path[0]} is the only column") }
+        x.unused(f)?
+        let left: Vec<str> = [fields[k].clone() for k in 0..fields.len() if k != i]
+        out.set("fields", "[${std.text.join(left, ",")}]")
+        return out.encode()
+    } else {
+        if x.e is .Rename { to, .. } {
+            if find_in(fields, to)? is .Some(k) { if k != i { fail wrong("there is a column $to already") } }
+            x.free_name(to)?
+        }
+        x.change_field(mut f)?
+    }
+    fields[i] = f.encode()
+    out.set("fields", "[${std.text.join(fields, ",")}]")
+    out.encode()
+}
+
+/// Type `t`, as JSON, with the change made at `path` inside it.
+priv fn Editor.in_type(mut x: Editor, t: str, path: Vec<str>) -> str fails { LedgerError, std.json.Bad } {
+    if !t.trim().starts_with("{") { fail wrong("there is no ${path[0]} in a column of a single value") }
+    let d: Doc = Doc.parse(t)?
+    let form: str = d.text("type") ?? ""
+    if form == "struct" { return x.in_struct(d, path)? }
+    let part: str = std.text.lower(path[0])
+    if !(form == "list" && part == "element") && !(form == "map" && (part == "value" || part == "key")) { fail wrong("a $form has no ${path[0]}, only ${if form == "list" { "element" } else { "key and value" }}") }
+    if part == "key" { fail wrong("the keys of a map can't be changed") }
+    if path.len() > 1 {
+        d.set(part, x.in_type(d.get(part) ?? "\"\"", path[1..path.len()].to_vec())?)
+        return d.encode()
+    }
+    // A list and a map have the same facts about what is in them under other names.
+    let f = Doc {}
+    f.set("id", d.get("$part-id") ?? "0")
+    f.set("required", d.get("$part-required") ?? "false")
+    f.set("type", d.get(part) ?? "\"\"")
+    if !(x.e is .Retype { .. } | .Require { .. }) { fail wrong("$part of a $form can't be added, dropped or renamed, or have a default") }
+    x.change_field(mut f)?
+    d.set(part, f.get("type") ?? "\"\"")
+    d.set("$part-required", f.get("required") ?? "false")
+    d.encode()
+}
+
+/// Changes a field that stays.
+priv fn Editor.change_field(x: Editor, mut f: Doc) fails { LedgerError, std.json.Bad } {
+    match x.e {
+        .Rename { to, .. } => f.set_text("name", to),
+        .Retype { typ, .. } => {
+            let old: str = f.text("type") ?? ""
+            if old == typ { return }
+            if !can_become(old, typ, x.o.table.version) {
+                let from: str = if old.len() > 0 { old } else { "nested" }
+                fail wrong("Iceberg can't turn a column of type $from into $typ: it widens int to long, float to double and decimals to more digits, and from format version 3 on a date to a timestamp. Add another column and UPDATE it instead")
+            }
+            if old == "date" { x.unused(f)? }
+            f.set_text("type", typ)
+        }
+        .Require { required, .. } => f.set("required", "$required"),
+        .Default { value, .. } => {
+            if x.o.table.version < 3 { fail wrong("defaults need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
+            if value.len() == 0 { f.remove("write-default") } else { f.set("write-default", value) }
+        }
+        _ => {}
+    }
+}
+
+/// Whether readers can take values of type `a` for type `b`.
+priv fn can_become(a: str, b: str, version: i64) -> bool {
+    if a == "int" && b == "long" || a == "float" && b == "double" { return true }
+    if a == "date" && version >= 3 && (b == "timestamp" || b == "timestamp_ns") { return true }
+    let (.Decimal { precision: p, scale: s }, .Decimal { precision: q, scale: r }) = (iceberg.type_from(a), iceberg.type_from(b)) else { return false }
+    q > p && r == s
+}
+
+/// Refuses a change of field `f`, or of one it is made of, that the table's partitions, order or keys depend on.
+priv fn Editor.unused(x: Editor, f: Doc) fails { LedgerError, std.json.Bad } {
+    let ids: Vec<i64> = []
+    ids_in(f, mut ids)?
+    let name: str = f.text("name") ?? ""
+    for p in x.now("partition-specs", "spec-id", "default-spec-id")? { if ids.contains(p.long("source-id") ?? 0) && p.text("transform") != .Some("void") { fail wrong("the table is partitioned by $name; ALTER TABLE .. SET PARTITIONED BY or RESET PARTITIONED BY changes that") } }
+    for p in x.now("sort-orders", "order-id", "default-sort-order-id")? { if ids.contains(p.long("source-id") ?? 0) { fail wrong("the table is sorted by $name") } }
+    let now: i64 = x.o.doc.long("current-schema-id") ?? 0
+    for s in x.o.doc.list("schemas")? {
+        let d: Doc = Doc.parse(s)?
+        if (d.long("schema-id") ?? 0) != now || d.get("identifier-field-ids") is .None { continue }
+        for i in d.list("identifier-field-ids")? { if ids.contains((try std.text.parse_i64(i)).ok() ?? 0) { fail wrong("$name tells the table's rows apart") } }
+    }
+}
+
+/// The fields of the spec or the order that the table has now.
+priv fn Editor.now(x: Editor, list: str, id: str, current: str) -> Vec<Doc> fails { std.json.Bad } {
+    let k: i64 = x.o.doc.long(current) ?? 0
+    let out: Vec<Doc> = []
+    if x.o.doc.get(list) is .None { return out }
+    for s in x.o.doc.list(list)? {
+        let d: Doc = Doc.parse(s)?
+        if (d.long(id) ?? 0) == k { for f in d.list("fields")? { out.push(Doc.parse(f)?) } }
+    }
+    out
+}
+
+/// A column can't have the name of a partition field that is more than the column itself.
+priv fn Editor.free_name(x: Editor, name: str) fails { LedgerError, std.json.Bad } {
+    for p in x.now("partition-specs", "spec-id", "default-spec-id")? {
+        if p.text("name") == .Some(name.clone()) && p.text("transform") != .Some("identity") { fail wrong("a partition field is called $name") }
+    }
+}
+
+/// The ids of a field and of everything inside it.
+priv fn ids_in(f: Doc, mut out: Vec<i64>) fails { std.json.Bad } {
+    for k in ["id", "element-id", "key-id", "value-id"] { if f.long(k) is .Some(i) { out.push(i) } }
+    for k in ["type", "element", "key", "value"] {
+        let t: str = f.get(k) ?? ""
+        if t.trim().starts_with("{") { ids_in(Doc.parse(t)?, mut out)? }
+    }
+    if f.get("fields") is .Some(_) { for g in f.list("fields")? { ids_in(Doc.parse(g)?, mut out)? } }
+}

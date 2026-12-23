@@ -335,6 +335,9 @@ Nothing on main writes data files yet. These hold for what will.
 | W4 | A new deletion vector takes in all earlier position deletes of its file (Iceberg v3) | Readers skip a file's position deletes once it has a vector | Built: earlier vectors and position deletes are read through the scan's own planning and joined; the old vector is removed in the same snapshot |
 | W5 | Updated rows keep `_row_id` (Iceberg v3) | A row's id is its file's first id plus its position unless the file has the column | Built: `row_ids` in `pkg/engine/amend.blood` |
 | W6 | Row changes conflict with any commit in between (Iceberg's serializable isolation) | Iceberg fails and leaves the retry to the engine | **Differs:** the statement runs again from the new snapshot, up to 30 times |
+| W7 | A table made from a query comes to be with its first snapshot (Iceberg's staged create, `assert-create`) | Nobody sees it empty, and a failed query leaves nothing | Built: `pkg/engine/create.blood`, `new_named` in `pkg/ledger/schema.blood`. A directory's first metadata file already has the snapshot |
+| W8 | Replacing a table keeps its history and never reuses column ids (Iceberg's replace transaction) | An old snapshot read with new columns of the same ids would show wrong values | Built: `replacing` in `pkg/ledger/schema.blood`. **Differs:** Iceberg keeps the ids of columns whose names stay; all are new here |
+| W9 | Columns are changed by their ids, and only widened (Iceberg's schema evolution) | Data files stay as they are | Built: `pkg/ledger/evolve.blood`. A column that the partitions, the order or the row's identity depend on can't be dropped. `SET NOT NULL` checks the rows first, and holds only for the snapshot that it checked |
 
 ## Bugs the sources fixed, as fixtures
 

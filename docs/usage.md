@@ -23,7 +23,7 @@ file in it counts, which in a store takes a listing.
 
 ```sql
 create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
-  partitioned by (day(at), bucket(16, id)) with ('write.parquet.compression-codec' = 'zstd');
+  partitioned by (day(at), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
 insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
@@ -56,6 +56,30 @@ left goes away whole. If another writer changes the table meanwhile, the stateme
 `merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
 `by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
 `update .. from` or `delete .. using` meets several times counts once.
+
+```sql
+create or replace table sales.top partitioned by (region) as select region, count(*) n from sales.orders group by region;
+alter table sales.orders add column note varchar;
+alter table sales.orders add column items.element.price decimal(9, 2);
+alter table sales.orders rename column at to placed_at;
+alter table sales.orders alter column note set not null;
+alter table sales.orders set partitioned by (month(placed_at));
+alter table sales.orders set ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
+drop table if exists sales.top;
+create schema archive;
+drop schema archive cascade;
+```
+
+A table made from a query gets its columns' types from it: every whole number is stored as a `bigint`, and every fraction
+that isn't a decimal as a `double`. The table is there with its rows or not at all. A replaced table keeps its history, so
+its older snapshots stay readable, but its columns are new ones.
+
+`alter table` writes only metadata. A column can become wider (`int` to `bigint`, `float` to `double`, more digits before a
+decimal's point, and in version 3 `date` to `timestamp`), and nothing else. Data that is there keeps its partitions when
+those of the table change. A default for a new column, which older rows then have too, takes version 3.
+
+`drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
+Outside a catalog tables can't be renamed, and those in a store can't be dropped yet.
 
 ## Geometries
 
