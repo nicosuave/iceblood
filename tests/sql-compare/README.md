@@ -44,7 +44,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `abn.py QDIR LAKE BIN...`: times of several builds, best of 9, taken in turns.
 - `cores.py BIN LAKE QDIR`: how many cores each query keeps busy. `profall.sh BIN LAKE QDIR [PERF]`: profiles all queries and adds the time up by function.
 - `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. Both against DuckDB, over the tables of mk.py.
-- For `texts.py`, build a copy with tiny limits, or small tables never take the new ways: `UNITE_ALONE` 2 and `SHARE` 8 in pkg/parquet/unite.blood, `SURE` 4 and `KNOWN_PART` 2 in pkg/parquet/strings.blood.
+- `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).
 - `simenv.sh`: environment for the simulated S3 on port 9100. Its keys are made up.
 - `rest_stub.py LAKE`: the smallest REST catalog that serves a lake, on port 8181.
