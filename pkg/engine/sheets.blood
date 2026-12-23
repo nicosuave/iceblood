@@ -13,7 +13,10 @@ pub struct Sheet {
 }
 
 /// The kinds, by the names that follow the table's.
-priv const SHEETS: Vec<str> = ["entries", "files", "data_files", "delete_files", "history", "metadata_log_entries", "snapshots", "refs", "manifests", "partitions", "all_data_files", "all_delete_files", "all_files", "all_manifests", "all_entries"]
+priv const SHEETS: Vec<str> = ["entries", "files", "data_files", "delete_files", "history", "metadata_log_entries", "snapshots", "refs", "manifests", "partitions", "all_data_files", "all_delete_files", "all_files", "all_manifests", "all_entries", DELETED_ROWS]
+
+/// The one that is a scan of files, not rows made here: see [[deleted_rows]].
+priv const DELETED_ROWS: str = "position_deletes"
 
 /// The table and the kind that `n` names: `t.files` as in Spark, or `t$files` as in Trino.
 priv fn sheet_name(n: Vec<str>) -> Option<(Vec<str>, str)> {
@@ -131,7 +134,77 @@ priv fn sheet_table(path: Vec<str>, move s: Sheet) -> TableInfo {
 
 // ---- The tables ----
 
-/// The metadata table of `o` that is called `kind`.
+/// The metadata table of `o` that is called `kind`, as `path`. What it reads itself goes to `out`.
+priv fn open_sheet(path: Vec<str>, o: ledger.Open, kind: str, pool: objstore.Pool, mut out: Vec<TableInfo>) -> TableInfo needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if kind == DELETED_ROWS { return deleted_rows(path, o, pool, mut out)? }
+    sheet_table(path, sheet_of(o, kind, pool)?)
+}
+
+/// Every row that a delete file or a deletion vector marks by its position. Files are read as the query runs, in one
+/// scan whose other columns have one value in each. Vectors, which are small, are opened here.
+priv fn deleted_rows(path: Vec<str>, o: ledger.Open, pool: objstore.Pool, mut out: Vec<TableInfo>) -> TableInfo needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let cs: Vec<PartColumn> = part_columns(o)?
+    let ds: Vec<ledger.Held> = if snap_now(o)? is .None { [] } else { [d.clone() for d in (ledger.contents(o, pool) catch { e => fail ledger_error(e) }).deletes if d.file.content == .PositionDeletes] }
+    // The columns that aren't in the files.
+    let told: Vec<(str, iceberg.Type)> = [("_part$i", cs[i].typ) for i in 0..cs.len()]
+    for (name, t) in [("spec_id", iceberg.Type.Long), ("delete_file_path", .Text), ("content_offset", .Long), ("content_size_in_bytes", .Long)] { told.push((name.clone(), t)) }
+    let fields: Vec<iceberg.Field> = delete_fields()
+    let ids: Vec<i32> = []
+    for i in 0..told.len() {
+        ids.push(FIRST_CONSTANT - i.to_i32())
+        fields.push(iceberg.Field { id: ids[i], name: told[i].0.clone(), typ: told[i].1, required: false, initial: .Null })
+    }
+    let shapes: Vec<Vec<iceberg.Part>> = [single(f.name, f.typ) for f in fields]
+    let marked = Sheet.new(shapes)
+    let files: Vec<iceberg.Entry> = []
+    let vectors: Vec<ledger.Held> = []
+    for d in ds {
+        if std.text.eq_ignore_ascii_case(d.file.format, "puffin") { vectors.push(d.clone()); continue }
+        let e: iceberg.Entry = entry_of(d)
+        e.spec_id = 0
+        e.partition = told_of(o, d, cs)
+        files.push(move e)
+    }
+    for d in vectors { if d.file.blob_at is .None || d.file.blob_len is .None { fail said("the deletion vector in ${d.file.url} has no place in its file") } }
+    let ranges: Vec<objstore.Range> = [objstore.Range { off: (d.file.blob_at ?? 0).to_u64(), len: (d.file.blob_len ?? 0).to_u64() } for d in vectors]
+    let blobs: Vec<Vec<u8>> = pool.read_frozen_ranges([d.file.url.clone() for d in vectors], ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    for i in 0..vectors.len() {
+        let same: Vec<Vec<u8>> = []
+        let values: Vec<iceberg.Datum> = told_of(o, vectors[i], cs)
+        for k in 0..told.len() { same.push(datum_cell(told[k].1, values[k])) }
+        for at in iceberg.parse_deletion_vector(blobs[i]) catch { e => fail said("the deletion vector in ${vectors[i].file.url} can't be read: $e") } {
+            let row: Vec<Vec<u8>> = [maybe_text(vectors[i].file.referenced), long_cell(at.to_i64())]
+            row.append_cloned(same)
+            marked.push(row)
+        }
+    }
+    let version: str = if o.table.snapshot is .Some(s) { "${s.id}" } else { "" }
+    let sides: Vec<str> = []
+    for (name, scanned) in [("files", true), ("vectors", false)] {
+        let at: Vec<str> = ["\0deletes", o.table.location.clone(), version.clone(), name.clone()]
+        if scanned && files.len() == 0 { continue }
+        if !out.any(|t: TableInfo| -> bool { t.path == at }) {
+            out.push(if scanned { TableInfo { path: at.clone(), table: scan.plain_table(name, fields, [], ids, false), files: files.clone() } } else { sheet_table(at, marked.clone()) })
+        }
+        let parts: str = std.text.join(["${text_cell(cs[i].name)}: _part$i" for i in 0..cs.len()], ", ")
+        let partition: str = if cs.len() > 0 { "{$parts} AS partition, " } else { "" }
+        let place: str = if o.table.version > 2 { ", content_offset, content_size_in_bytes" } else { "" }
+        sides.push("SELECT file_path, pos, ${partition}spec_id, delete_file_path$place FROM ${name_text(at)}")
+    }
+    let q: sql.Query = sql.parse(all_of(sides)) catch { sql.SyntaxError { what, .. } => fail said("$DELETED_ROWS: $what") }
+    TableInfo { path: path.clone(), table: scan.plain_table(DELETED_ROWS, [], [], [], false), instead: [move q] }
+}
+
+/// What [[deleted_rows]] has besides the rows of `d`.
+priv fn told_of(o: ledger.Open, d: ledger.Held, cs: Vec<PartColumn>) -> Vec<iceberg.Datum> {
+    let out: Vec<iceberg.Datum> = unified(o, d, cs)
+    out.push(.Int(d.spec.to_i64()))
+    out.push(.Text(std.bytes.of_str(d.file.url)))
+    for x in [d.file.blob_at, d.file.blob_len] { out.push(if x is .Some(v) { iceberg.Datum.Int(v) } else { .Null }) }
+    out
+}
+
+/// The metadata table of `o` that is called `kind`, whose rows are made here.
 priv fn sheet_of(o: ledger.Open, kind: str, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
     try {
         match kind {

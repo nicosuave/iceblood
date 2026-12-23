@@ -1,6 +1,7 @@
 # Search
 
-Full-text search over text columns, with an optional index, and exact nearest-neighbour search over vectors.
+Full-text search over text columns, with an optional index, and nearest-neighbour search over vectors,
+exact or through an index.
 
 ## A small example
 
@@ -82,5 +83,27 @@ SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
 | `array_negative_inner_product`, `array_negative_dot_product` | | least for the best match, so it can be sorted by |
 
 All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
-null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Answers are always exact, by reading every
-vector. There is no vector index yet.
+null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Their answers are always exact, by reading
+every vector.
+
+An index finds the nearest rows without that, and may miss some of them. It is used only where a query allows it, by `approx_`
+in front of a function's name, and only for `ORDER BY` one such distance from a constant, nearest first, with a `LIMIT`:
+
+```sql
+CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');          -- or l2, which is the default, or ip
+SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) LIMIT 10;
+SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33], 64) LIMIT 10;
+REINDEX docs;                                                                 -- after new data came in
+```
+
+The third argument is how many of the index's lists are looked at, 32 without it: more find more and take longer. The rows
+found are ranked by their exact distances, which are also what the function gives. Rows of data files that the index doesn't
+cover are all looked at, and deleted rows never show up. With a `WHERE`, the rows that pass are found first and the index
+chooses among those, looking at more lists the fewer they are. The answer is exact without an index for the metric, with a
+filter on the vectors or their distance, and above a join.
+
+`WITH (lists = 1000)` sets how many clusters there are; otherwise there are twice the square root of the rows, or one for 200
+rows if that is fewer. An index keeps a copy of the vectors, so that a search reads the few hundred it needs and not the pages
+of the table that they are in. For 768 floats that is 3.3 KB a row; `WITH (vectors = false)`
+leaves them out, which makes it 0.2 KB. Columns of doubles are never copied. All of it is in Puffin files beside the table's
+metadata. Making an index holds up to half of the memory limit; a large table gets several files.
