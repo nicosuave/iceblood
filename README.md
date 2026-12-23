@@ -86,8 +86,8 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 ## Not supported yet
 
 In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV or JSON files. Subqueries in a lambda and
-aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [functions](docs/functions.md)
-lists the few of DuckDB's that aren't there.
+aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [the list of functions](docs/functions-list.md)
+has the few of DuckDB's that aren't there.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
@@ -96,7 +96,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 [All pages](docs/README.md). The ones to start with:
 
 - [Getting started](docs/getting-started.md)
-- [SQL](docs/sql.md) and [functions](docs/functions.md)
+- [SQL](docs/sql.md) and [the list of functions](docs/functions-list.md)
 - [Storage and catalogs](docs/storage.md)
 - [Writing and maintaining tables](docs/tables.md)
 - [Search](docs/search.md)
