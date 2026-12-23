@@ -1,0 +1,445 @@
+/// Reading JSON text without making anything of it: whether it is well formed, where a value in it ends and
+/// what it is. DuckDB reads JSON with yyjson, and this takes what that takes with DuckDB's flags: a comma
+/// after the last element, and `NaN` and `Infinity` in any case. Numbers that no 64 bits hold stay as they are
+/// written.
+namespace json
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Null
+    False
+    True
+    /// A whole number from 0 to 2^64 - 1, and one below 0 of 64 bits.
+    Count
+    Whole
+    Real
+    /// A number too large for those, `NaN` or `Infinity`.
+    Vast
+    Text
+    Array
+    Object
+}
+
+pub fn Kind.is_number(k: Kind) -> bool { k is .Count | .Whole | .Real | .Vast }
+
+/// Why text isn't JSON, and where.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    None
+    Empty { at: u64 }
+    Ended { at: u64 }
+    Unexpected { at: u64 }
+    /// Something after the value.
+    More { at: u64 }
+    BadText { at: u64 }
+    BadNumber { at: u64 }
+    /// More levels than what looks at the whole of it can go down.
+    Deep { at: u64 }
+}
+
+pub fn Fault.is_none(f: Fault) -> bool { f is .None }
+
+pub fn Fault.show(f: Fault, b: [u8]) -> str {
+    let (at, what): (u64, str) = match f {
+        .None => return "",
+        .Empty { at } => (at, "input data is empty"),
+        .Ended { at } => (at, "unexpected end of data"),
+        .Unexpected { at } => (at, "unexpected character"),
+        .More { at } => (at, "unexpected content after document"),
+        .BadText { at } => (at, "a string that isn't one"),
+        .BadNumber { at } => (at, "a number that isn't one"),
+        .Deep { at } => (at, "more than $DEEPEST levels"),
+    }
+    let said: str = if b.len() > 50 { "${std.text.from_utf8_lossy(b[..47])}..." } else { std.text.from_utf8_lossy(b) }
+    "Malformed JSON at byte $at of input: $what. Input: \"${said.replace("\r", "\\r")}\""
+}
+
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The byte at `i`, or 0 past the end.
+@inline
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0 } }
+
+/// The first byte from `i` on that isn't blank.
+@inline
+@overflow(wrap)
+priv fn past_blank(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    i
+}
+
+/// The first quote, backslash or control character from `i` on, or the end.
+@overflow(wrap)
+priv fn text_stop(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    let low = std.simd.u8x32.splat(32)
+    while i + 32 <= b.len() {
+        let x = std.simd.u8x32.load(b, i)
+        let hit: u32 = (x == quote).bitmask() | (x == slash).bitmask() | (x < low).bitmask()
+        if hit != 0 { return i + std.u64.trailing_zeros(hit.to_u64()) }
+        i += 32
+    }
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == '"' || c == '\\' || c < 32 { return i }
+        i += 1
+    }
+    i
+}
+
+/// Where the closing quote of the text from `from` on is, in JSON that is known to be well formed, and whether
+/// there is no escape before it.
+@overflow(wrap)
+priv fn text_end(b: [u8], from: u64) -> (u64, bool) {
+    let i: u64 = text_stop(b, from)
+    if at(b, i) == '"' { return (i, true) }
+    while i < b.len() && b[i] != '"' { i = text_stop(b, i + (if b[i] == '\\' { 2 } else { 1 })) }
+    (i, false)
+}
+
+priv fn hex(c: u8) -> u32 {
+    if is_digit(c) { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    1 << 16
+}
+
+/// The four hexadecimal digits at `i` as a number, which is 65536 or more if they aren't that.
+priv fn hex4(b: [u8], i: u64) -> u32 {
+    let out: u32 = 0
+    for k in 0..4 {
+        let d: u32 = hex(at(b, i + k))
+        if d > 15 { return 1 << 16 }
+        out = (out << 4) | d
+    }
+    out
+}
+
+/// The character that `\u` at `i` begins, and where it ends. `.None` for half of a pair.
+priv fn escaped_char(b: [u8], i: u64) -> Option<(u32, u64)> {
+    let c: u32 = hex4(b, i + 2)
+    if c > 0xffff || c >= 0xdc00 && c < 0xe000 { return .None }
+    if c < 0xd800 || c >= 0xe000 { return .Some((c, i + 6)) }
+    if at(b, i + 6) != '\\' || at(b, i + 7) != 'u' { return .None }
+    let d: u32 = hex4(b, i + 8)
+    if d < 0xdc00 || d >= 0xe000 { return .None }
+    .Some((0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00), i + 12))
+}
+
+/// The same as [[text_end]] for text that may be wrong, which gives `.None`, with the place in `i`.
+priv fn checked_text(b: [u8], mut i: u64) -> Option<bool> {
+    let plain: bool = true
+    loop {
+        i = text_stop(b, i)
+        let c: u8 = at(b, i)
+        if c == '"' { return .Some(plain) }
+        if c != '\\' { return .None }
+        plain = false
+        match at(b, i + 1) {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => { i += 2 }
+            'u' => { i = escaped_char(b, i)?.1 }
+            _ => return .None,
+        }
+    }
+}
+
+/// Whether the word `w`, in lower case, is at `i` in any case.
+priv fn word_at(b: [u8], i: u64, w: [u8]) -> bool {
+    if i + w.len() > b.len() { return false }
+    for k in 0..w.len() { if b[i + k] | 32 != w[k] { return false } }
+    true
+}
+
+/// The end of `inf`, `infinity` or `nan` at `i`, or `i`.
+priv fn endless(b: [u8], i: u64) -> u64 {
+    if word_at(b, i, "infinity") { i + 8 } else if word_at(b, i, "inf") || word_at(b, i, "nan") { i + 3 } else { i }
+}
+
+@inline
+@overflow(wrap)
+priv fn past_digits(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    i
+}
+
+/// What the number from `from` to `to` is, whose digits before the point end at `whole`.
+priv fn number_kind(b: [u8], from: u64, whole: u64, to: u64) -> Kind {
+    let minus: bool = b[from] == '-'
+    let first: u64 = if minus { from + 1 } else { from }
+    if to > whole {
+        // Only one with an exponent or very many digits can be endless.
+        let large: bool = whole - first > 300
+        for i in whole..to { if b[i] | 32 == 'e' { large = true } }
+        return if large && !is_finite(b[from..to]) { .Vast } else { .Real }
+    }
+    let digits: [u8] = b[first..to]
+    if minus { return if digits.len() < 19 || digits.len() == 19 && !above(digits, "9223372036854775808") { .Whole } else { .Vast } }
+    if digits.len() < 20 || digits.len() == 20 && !above(digits, "18446744073709551615") { .Count } else { .Vast }
+}
+
+priv fn above(a: [u8], most: [u8]) -> bool { std.slice.cmp(a, most) == .Greater }
+
+priv fn is_finite(b: [u8]) -> bool {
+    let x: f64 = real_of(b)
+    x - x == 0.0
+}
+
+/// The number that `b` says, which is known to be one.
+pub fn real_of(b: [u8]) -> f64 {
+    let s: str = std.bytes.to_str_ascii(b) catch { _ => return 0.0 }
+    std.num.parse_f64(s) catch { _ => 0.0 }
+}
+
+/// The number at `i`, which moves to its end, or `.None` if there is none, with `i` where it goes wrong.
+@overflow(wrap)
+priv fn checked_number(b: [u8], mut i: u64) -> Option<Kind> {
+    let from: u64 = i
+    if at(b, i) == '-' { i += 1 }
+    let c: u8 = at(b, i)
+    if !is_digit(c) {
+        let end: u64 = endless(b, i)
+        if end == i { return .None }
+        i = end
+        return .Some(.Vast)
+    }
+    i = past_digits(b, i + 1)
+    if c == '0' && i > from + 1 + (if b[from] == '-' { 1 } else { 0 }) { return .None }
+    let whole: u64 = i
+    if at(b, i) == '.' {
+        i += 1
+        if !is_digit(at(b, i)) { return .None }
+        i = past_digits(b, i)
+    }
+    if at(b, i) | 32 == 'e' {
+        i += 1
+        if at(b, i) == '+' || at(b, i) == '-' { i += 1 }
+        if !is_digit(at(b, i)) { return .None }
+        i = past_digits(b, i)
+    }
+    .Some(number_kind(b, from, whole, i))
+}
+
+/// The end of the number, or of the word, at `from` in well formed JSON.
+@inline
+@overflow(wrap)
+priv fn plain_end(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len() {
+        let c: u8 = b[i]
+        if c == ',' || c == ']' || c == '}' || is_blank(c) { return i }
+        i += 1
+    }
+    i
+}
+
+/// The end of the value at `from` in well formed JSON.
+@overflow(wrap)
+priv fn skip(b: [u8], from: u64) -> u64 {
+    let c: u8 = at(b, from)
+    if c == '"' { return text_end(b, from + 1).0 + 1 }
+    if c != '{' && c != '[' { return plain_end(b, from) }
+    // Brackets and quotes are looked for 32 places at a time.
+    let depth: u64 = 0
+    let i: u64 = from
+    let quote = std.simd.u8x32.splat('"')
+    let fold = std.simd.u8x32.splat(32)
+    let open = std.simd.u8x32.splat('{')
+    let close = std.simd.u8x32.splat('}')
+    while i < b.len() {
+        while i + 32 <= b.len() {
+            let x = std.simd.u8x32.load(b, i)
+            let y = x | fold
+            let hit: u32 = (x == quote).bitmask() | (y == open).bitmask() | (y == close).bitmask()
+            if hit != 0 {
+                i += std.u64.trailing_zeros(hit.to_u64())
+                break
+            }
+            i += 32
+        }
+        if i >= b.len() { break }
+        let c: u8 = b[i]
+        if c == '"' { i = text_end(b, i + 1).0 }
+        else if c | 32 == '{' { depth += 1 }
+        else if c | 32 == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    b.len()
+}
+
+/// What the value from `from` to `to` is, in well formed JSON.
+pub fn kind_of(b: [u8], from: u64, to: u64) -> Kind {
+    match at(b, from) {
+        '"' => .Text,
+        '{' => .Object,
+        '[' => .Array,
+        't' => .True,
+        'f' => .False,
+        'n' if at(b, from + 1) == 'u' => .Null,
+        c => {
+            let i: u64 = if c == '-' { from + 1 } else { from }
+            if !is_digit(at(b, i)) { return .Vast }
+            number_kind(b, from, past_digits(b, i), to)
+        }
+    }
+}
+
+/// Where a value is, in the text that it is part of.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64,
+    pub to: u64,
+}
+
+pub fn Span.kind(s: Span, b: [u8]) -> Kind { kind_of(b, s.from, s.to) }
+
+/// All of `b`, which is well formed.
+pub fn whole(b: [u8]) -> Span {
+    let from: u64 = past_blank(b, 0)
+    let to: u64 = b.len()
+    while to > from && is_blank(b[to - 1]) { to -= 1 }
+    Span { from: from, to: to }
+}
+
+/// Goes over the entries of an array or an object in well formed JSON.
+@derive(Copy)
+pub struct Walk {
+    priv i: u64,
+    priv keyed: bool,
+    /// The key of the last entry, without its quotes, and whether it is as written.
+    pub key: Span,
+    pub plain: bool,
+    pub value: Span,
+}
+
+/// `s` must be an array or an object.
+pub fn walk(b: [u8], s: Span) -> Walk {
+    let none = Span { from: 0, to: 0 }
+    Walk { i: past_blank(b, s.from + 1), keyed: at(b, s.from) == '{', key: none, plain: true, value: none }
+}
+
+/// Moves to the next entry, if there is one.
+@inline
+pub fn Walk.next(mut w: Walk, b: [u8]) -> bool {
+    if !w.next_key(b) { return false }
+    w.take(b)
+    true
+}
+
+/// The first half of [[Walk.next]], after which the key is known and where the value begins.
+@overflow(wrap)
+priv fn Walk.next_key(mut w: Walk, b: [u8]) -> bool {
+    let i: u64 = w.i
+    let c: u8 = at(b, i)
+    if c == ']' || c == '}' || c == 0 { return false }
+    if w.keyed {
+        let (end, plain) = text_end(b, i + 1)
+        w.key = Span { from: i + 1, to: end }
+        w.plain = plain
+        i = past_blank(b, past_blank(b, end + 1) + 1)
+    }
+    w.i = i
+    true
+}
+
+/// The second half: the value.
+@overflow(wrap)
+priv fn Walk.take(mut w: Walk, b: [u8]) {
+    let end: u64 = skip(b, w.i)
+    w.value = Span { from: w.i, to: end }
+    let i: u64 = past_blank(b, end)
+    if at(b, i) == ',' { i = past_blank(b, i + 1) }
+    w.i = i
+}
+
+/// Whether the key of the last entry is `name`.
+pub fn Walk.is_named(w: Walk, b: [u8], name: [u8]) -> bool { same_text(b[w.key.from..w.key.to], w.plain, name) }
+
+/// Whether the text `raw`, as written between quotes, says `s`.
+priv fn same_text(raw: [u8], plain: bool, s: [u8]) -> bool {
+    if plain { return raw.len() == s.len() && std.slice.eq<u8>(raw, s) }
+    let said: Vec<u8> = []
+    unescape(raw, mut said)
+    said.len() == s.len() && std.slice.eq<u8>(said, s)
+}
+
+/// The value of the first key of object `s` that is `name`.
+priv fn entry_named(b: [u8], s: Span, name: [u8]) -> Option<Span> {
+    let w: Walk = walk(b, s)
+    while w.next_key(b) {
+        if w.is_named(b, name) {
+            w.take(b)
+            return .Some(w.value)
+        }
+        w.take(b)
+    }
+    .None
+}
+
+/// Element `i` of array `s`.
+priv fn entry_at(b: [u8], s: Span, i: u64) -> Option<Span> {
+    let w: Walk = walk(b, s)
+    let k: u64 = 0
+    while w.next(b) {
+        if k == i { return .Some(w.value) }
+        k += 1
+    }
+    .None
+}
+
+/// How many entries the array or object `s` has.
+pub fn count(b: [u8], s: Span) -> u64 {
+    let w: Walk = walk(b, s)
+    let n: u64 = 0
+    while w.next(b) { n += 1 }
+    n
+}
+
+/// Adds what the text `raw`, as written between quotes, says.
+pub fn unescape(raw: [u8], mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let end: u64 = i
+        while end < raw.len() && raw[end] != '\\' { end += 1 }
+        out.push_bytes(raw[i..end])
+        i = end
+        if i + 1 >= raw.len() { return }
+        let c: u8 = raw[i + 1]
+        if c == 'u' {
+            let .Some((x, next)) = escaped_char(raw, i) else { return }
+            push_char(mut out, x)
+            i = next
+            continue
+        }
+        out.push(match c { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, _ => c })
+        i += 2
+    }
+}
+
+/// Character `c` in UTF-8.
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) }
+    else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
