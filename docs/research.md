@@ -146,7 +146,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
 | D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
 | D11 | Of a shared position-delete file, only the rows for this scan's files (DI 1869) | | Built |
-| D12 | A change that covers whole files drops them without listing their rows (DI 1260, 1990) | Bounds and partition must prove the filter for every live row | **Partly:** the files are dropped, but their rows are listed first. Without a filter only metadata is read |
+| D12 | A change that covers whole files drops them without listing their rows (DI 1260, 1990) | Bounds and partition must prove the filter for every live row | A `DELETE` whose filter metadata proves for all of a file drops it unread, and takes the count from the manifest less the rows deleted before: half of 10 million rows in 295 ms, not 840, with 24 MB of memory, not 380 (`tests/remote/delete_files.py`). An `UPDATE` reads the rows anyway, as it writes them again. **Built** |
 
 ## Joins and runtime filters
 

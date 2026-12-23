@@ -1,6 +1,7 @@
 """keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
 together or far apart, dates and texts, with nulls. Compares random queries, filters on the keys among them, with DuckDB over the rows
-that are left. The answers of a second run in the same process must be the same."""
+that are left. The answers of a second run in the same process must be the same.
+At the end rows are deleted by random filters, of whole files among them, and the rest is compared."""
 from fx import *
 import datetime,duckdb
 from pyiceberg.schema import Schema
@@ -51,5 +52,11 @@ for k in range(TABLES):
         got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:])]
         want=sorted(','.join(map(text,x)) for x in con.execute(s).fetchall()); asked+=1
         if r.returncode or got!=[want,want]: wrong+=1; print(name,s,r.stderr[:300],[sorted(set(g)^set(want))[:4] for g in got])
+    con.execute('CREATE OR REPLACE TABLE U AS FROM T')
+    for _ in range(3):
+        c=rnd.choice(cols); a=lit(c,TYPES[c][2](n)); test=rnd.choice([f'{c} < {a}',f'{c} >= {a}',f'id < {rnd.randrange(made+1)}',f'id >= {rnd.randrange(made+1)}','p = 1','p = 0 AND id > 50',f'{c} IS NOT NULL'])
+        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',f'DELETE FROM {name} WHERE {test}; SELECT id FROM {name}'],env=S3,capture_output=True,text=True)
+        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; want=[str(con.execute(f'DELETE FROM U WHERE {test}').fetchone()[0])]+sorted(str(x[0]) for x in con.execute('SELECT id FROM U').fetchall()); asked+=1
+        if r.returncode or got[1:2]+sorted(got[3:])!=want: wrong+=1; print(name,'DELETE',test,r.stderr[:300],got[1:2],want[:1],len(got)-3,len(want)-1); break
     con.unregister('T'); shutil.rmtree(R+'wh/'+name)
 print(asked,'questions,',wrong,'wrong'); sys.exit(wrong>0)
