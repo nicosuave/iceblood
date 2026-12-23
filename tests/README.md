@@ -29,7 +29,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
-| [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
+| [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. Needs Java |
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, and keys that run out during a query |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
@@ -40,6 +40,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
+| [spark](spark/README.md) | Spark and iceblood changing the same tables in turn through a REST catalog. Needs Java and Maven |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,

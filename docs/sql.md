@@ -86,7 +86,13 @@ from whatever columns each file has for it. A query that takes only fields of it
 only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
 In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
 
-A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+A variant column is shredded when the table has the property `write.parquet.shred-variants` = `true`. Iceberg leaves that
+off by default. `CREATE TABLE` turns it on for a table with a variant column unless the statement sets the property itself,
+since queries of single fields are much faster then. It also sets `read.parquet.vectorization.enabled` = `false`, because
+the default Parquet reader of Iceberg's Spark (1.12) fails on any column of a file with a shredded variant, Spark's own
+files included. For a table that Spark reads more than iceblood does, set the first to `false`.
+
+Shredding goes by what the rows hold, chosen anew for each insert: a field that a tenth of
 the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
 manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
 widest. Variants inside lists and structs are written whole.

@@ -99,10 +99,8 @@ def check_partitions(t, version):
     assert got == want, f"{t}\n{got}\n{want}"
     order = [tuple((v is not None, v) for v in r["partition"].values()) for r in rows]
     assert order == sorted(order)
-    if all(r["total_record_count"] is not None for r in rows):
-        assert sum(r["total_record_count"] for r in rows) == table.scan().to_arrow().num_rows
-    else:
-        assert version == 2
+    # Iceberg's own writer would carry it over to later statistics without counting again.
+    assert all(r["total_record_count"] is None for r in rows)
     return len(rows)
 
 
