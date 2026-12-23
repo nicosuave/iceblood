@@ -7,13 +7,14 @@ under `iceblood-functions` in the temporary directory.
 | Script | What it does |
 |---|---|
 | `make_tables.py [ROWS]` | Makes the table of random values that the next two read, 300 rows unless told otherwise. Run it first. |
-| `compare.py BINARY SEED N [SETS]` | Runs `N` random calls, nested ones included, through both and compares every row, nulls and errors too. `SETS` names groups in `KINDS`, such as `text`. Prints `BAD` with the first row that differs for each kind of call, then a count, and the calls that never worked in either. |
+| `compare.py BINARY SEED N [SETS]` | Runs `N` random calls, nested ones included, through both and compares every row, nulls and errors too. `SETS` names groups in `KINDS`, such as `text`, `dates`, `numbers` and `odds`. Prints `BAD` with the first row that differs for each kind of call, then a count, and the calls that never worked in either. |
 | `aggregates.py BINARY SEED N [big]` | The same for aggregates and windows: random groups, filters, `DISTINCT` and frames. `big` reads the 3 million rows of `speed.py`, which has to have run, so that workers merge their groups, half of the time with 60 MB of memory so that they go to disk. |
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line. |
 | `json_random.py BINARY SEED N [REGEX]` | The same for JSON: random documents, broken ones too, through every JSON function, operator and cast, the aggregates, `json_each` and `json_tree`. It makes its own table. `known` counts the calls where DuckDB is the odd one, listed in `known()` in the script. |
 | `json_speed.py BINARY [REGEX]` | Times JSON functions over 300,000 documents of about 300 bytes. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions.md`](../../docs/functions.md). `groups.json` has the headings. |
 | `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
+| `accent_tables.py` | Writes the tables of letters and accents of `pkg/exec/accents_table.blood`, from Python 3.13's Unicode 15.1, which is what DuckDB has. |
 | `ask.py < FILE` | Prints DuckDB's answer, types or error for each line of expressions. |
 
 A new function gets a line in `KINDS` in `compare.py`. One difference is known: `repeat(null, 2)` has another type.

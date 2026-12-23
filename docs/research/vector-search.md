@@ -373,6 +373,51 @@ Read at 65f45fb.
 - PR 18416, closed, and issue 18297: a `vector(E, D)` type for version 4, stored as a fixed-size vector in Parquet.
 - A proposal on the developers' list describes index blobs in Puffin with namespaced types, per file, and what compaction does with them.
 
+## What the built index does
+
+The same 1 million vectors, from SQL: `CREATE INDEX` with 2,048 lists, then 100 queries for 10 rows each, on 4 cores and a
+local disk. An exact search takes 1,300 ms. Making the index takes 110 s and 3.3 GB, of which 0.2 GB are codes.
+
+| Lists looked at | Recall@10 | Worst query | Median | 95th percentile |
+|---|---|---|---|---|
+| 16 | .936 | .5 | 34 ms | 44 ms |
+| 32, the default | .974 | .7 | 39 ms | 53 ms |
+| 64 | .990 | .7 | 49 ms | 68 ms |
+| 128 | .998 | .8 | 71 ms | 99 ms |
+| all | 1.000 | 1.0 | 535 ms | 682 ms |
+
+This is what the measurements above predicted for second copies and 1-bit codes together (.973 with 32 lists). With all lists
+nothing is lost, so 100 candidates are enough for 10 rows on this data. On simulated S3 with 30 ms before each answer and
+90 MB/s a connection, one such search takes 0.39 s and 12.8 MB, and an exact one 3.7 s and 2,865 MB. These
+queries come from the same model as the data.
+
+With a filter, for 60 of the queries, from the default of 32 lists:
+
+| Filter | Rows left | Recall@10 | Worst query | Median | Exact, median |
+|---|---|---|---|---|---|
+| `id % 2 = 0` | 50% | .992 | .9 | 71 ms | 1,153 ms |
+| `id % 10 = 3` | 10% | .983 | .9 | 62 ms | 1,167 ms |
+| `id < 100000` | 10%, side by side | .985 | .8 | 34 ms | 398 ms |
+| `id % 100 = 7` | 1% | .980 | .8 | 80 ms | 1,260 ms |
+| `id % 1000 = 7` | 0.1% | 1.000 | 1.0 | 44 ms | 1,227 ms |
+
+More lists are looked at the fewer rows are left. Without that, the 10% and 3% filters found .940 and .910 (50 queries).
+
+A second set, 500,000 OpenAI vectors of 1,536 floats, also with 100 queries: 32 lists find .989 in 39 ms, 128 find .996 in
+69 ms, and an exact search takes 1,139 ms. With `id % 10 = 3`, 32 lists find .986 in 63 ms (50 queries).
+
+Queries unlike the first set's data are harder, as the literature says. Of 100 each:
+
+| Queries | 32 lists | 128 lists | 512 lists |
+|---|---|---|---|
+| Two real ones added | .922 | .994 | .999 |
+| A real one plus a random direction of the same length | .883 | .935 | .950 |
+| A random direction | .195 | .287 | .325 |
+
+For the last two even all lists find only .953 and .312: the right rows are looked at, but aren't among the 100 whose exact
+distance is measured. RaBitQ's answer, which we lack, is to measure every row whose bound allows it to be among the nearest. From a random
+direction all rows are about equally far, so that its nearest mean little.
+
 ## Build order
 
 Each step works from SQL and lands on its own.
@@ -390,7 +435,7 @@ The test that matters most: with every list probed and every candidate ranked ag
 
 ## What was not checked
 
-- SOAR copies together with 1-bit codes, data other than the Cohere set, k other than 10, more than 1 million rows, and queries unlike the data.
+- k other than 10, more than 1 million rows, and real queries of another kind than the data, such as text against images.
 - Milvus' own source. LanceDB's article on RaBitQ and SOAR's own experiments were cut short when we fetched them.
 - Quickwit: we found nothing about vector search. Amazon's S3 Vectors, DARTH and QASP: only search results were seen.
 - arXiv 2210.11934 on fusing text and vector results: found, not read.

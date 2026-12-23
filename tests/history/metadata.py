@@ -70,6 +70,25 @@ for version in (2, 3):
     for e in p.metadata.snapshot_log[::2]:
         for name in ("entries", "files", "partitions"):
             cells += compare(name, getattr(i, name)(snapshot_id=e.snapshot_id), f"{t}.{name} version as of {e.snapshot_id}")
+    # PyIceberg has no `position_deletes`: rows of the files without those it names have to be the table's.
+    u = f"u{version}"
+    ice(f"create table {u} (a int, x decimal(20, 2), s text) partitioned by (truncate(5, x), s) with ('format-version' = {version}, 'write.delete.mode' = 'merge-on-read')")
+    ice(f"insert into {u} select a.a * 10 + b.a, b.a % 2 * 7.5, case when b.a > 2 then 'it''s' end from {t} a, {t} b where a.a < 10 and b.a < 10")
+    for k in (3, 5):
+        ice(f"delete from {u} where a % {k} = 1")
+        con = duckdb.connect()
+        gone = ice(f"select file_path, pos, spec_id, partition.x_trunc, partition.s, delete_file_path from {u}.position_deletes")[1:]
+        assert len(gone) == len({(f, n) for f, n, *_ in gone}) > 5 and {r[2] for r in gone} == {"0"} and {r[5] for r in gone} == {r[0] for r in ice(f"select file_path from {u}.delete_files")[1:]}
+        left = []
+        for f, trunc, part in ice(f"select file_path, partition.x_trunc, partition.s from {u}.data_files")[1:]:
+            mine = [r for r in gone if r[0] == f]
+            assert all(r[3:5] == [trunc, part] for r in mine), (trunc, part, mine)
+            rows = con.execute("select a from read_parquet(?) order by file_row_number", [f]).fetchall()
+            left += [str(a) for n, (a,) in enumerate(rows) if str(n) not in {r[1] for r in mine}]
+        assert sorted(left) == sorted(r[0] for r in ice(f"select a from {u}")[1:])
+        cells += 6 * len(gone)
+    assert ice(f"select count(*) from {u}.position_deletes p join {u}.position_deletes q using (file_path, pos)")[1] == [str(len(gone))]
+    assert int(ice(f"select count(*) from {u}.position_deletes version as of (select min_by(snapshot_id, committed_at) from {u}.snapshots)")[1][0]) == 0
     # Other ways to write it, and in the middle of a statement.
     n = ice(f"select count(*) from {t}.files")
     assert ice(f'select count(*) from "{t}$files"') == n
