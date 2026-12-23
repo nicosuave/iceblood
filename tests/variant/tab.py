@@ -1,6 +1,6 @@
 # An Iceberg v3 table over Parquet files that exist: table(dir, fields, files). `fields` are Iceberg's JSON.
 # Without field ids in the files a name mapping goes along.
-import json,os,shutil
+import json,os,shutil,subprocess,sys
 from pyiceberg.manifest import write_manifest,write_manifest_list,DataFile,DataFileContent,FileFormat,ManifestEntry,ManifestEntryStatus
 from pyiceberg.partitioning import UNPARTITIONED_PARTITION_SPEC
 from pyiceberg.schema import Schema
@@ -33,3 +33,19 @@ def table(d,fields,files,bounds=None,rows=None,at=None):
       'properties':{'schema.name-mapping.default':json.dumps(names(fields))},'current-snapshot-id':1,'refs':{'main':{'type':'branch','snapshot-id':1}},
       'snapshots':[{'snapshot-id':1,'sequence-number':1,'timestamp-ms':1,'manifest-list':at+'/metadata/snap.avro','schema-id':0,'summary':{'operation':'append'}}]},open(d+'/metadata/v1.metadata.json','w'))
     open(d+'/metadata/version-hint.text','w').write('1')
+# The rows of table `t` in warehouse `w` written by iceblood itself, as a table `t` of `cols` in a warehouse beside it, a file
+# for each `step` ids. DuckDB has to read the same from the files, down to the type of each value. Returns the new warehouse.
+def written(b,w,cols,total,step,c,part=''):
+    o=w+'/ours'; shutil.rmtree(o,ignore_errors=True); os.makedirs(o)
+    def run(x):
+        p=subprocess.run([b,'--warehouse',w,'--file','/dev/stdin'],input=x,capture_output=True,text=True)
+        if p.returncode: sys.exit('DIFF '+x[:200]+'\n'+p.stderr[:500])
+    run(f'create table "{o}/t" ({cols}){part}')
+    for i in range(0,total,step): run(f'insert into "{o}/t" select * from t where id>={i} and id<{i+step} order by id')
+    read=f"(from read_parquet('{o}/t/data/**/*.parquet'))"; bad=0
+    tidy=lambda e: f"regexp_replace({e},'(^|[^0-9.])\\.([0-9])','\\10.\\2','g')" # DuckDB prints 0.25 as .25 when its type has only two digits, and has whole numbers without a sign that Parquet hasn't. Those of several sizes share the widest in a column, and how many digits a decimal could have isn't kept.
+    for x in [k.strip().split()[0] for k in cols.split(',') if k.strip().split()[0] in ('id','v','s','l')]:
+        for e in ([f'{x}::varchar']+([f'{x}::json::varchar',"regexp_replace(regexp_replace(variant_typeof(v),'^U?INT[0-9]*','INT'),'[(][0-9]+,','(')"] if x=='v' else [])):
+            n=c.sql(f"select count(*),min(id) from (select id,{tidy(e)} e from t) a full join (select id,{tidy(e)} e from {read}) b using(id) where a.e is distinct from b.e").fetchall()[0]
+            if n[0]: bad+=1; print('DIFF written',e,n,c.sql(f"select (select {e} from t where id={n[1]}),(select {e} from {read} where id={n[1]})").fetchall())
+    return o,bad
