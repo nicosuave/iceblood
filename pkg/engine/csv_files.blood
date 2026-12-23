@@ -1,0 +1,556 @@
+/// CSV files that a query names itself: `FROM 'data/*.csv'`, and `read_csv` with options. Options, rules and names follow
+/// DuckDB (execution/operator/csv_scanner and function/table/read_csv.cpp). How a file is written and what its columns
+/// are is found in csv_shape.blood.
+///
+/// The scan gives each column as its type, as far as values are written the usual way, and beside it the text of the
+/// others (pkg/scan/csv.blood). What stands for the files in a query is itself a query over that, which casts the rest.
+namespace engine
+
+/// Whether a table's name is that of a CSV file.
+priv fn is_csv_file(path: str) -> bool {
+    let low: str = low_name(path)
+    for end in [".gz", ".zst"] { if low.ends_with(end) { low = low[..low.len() - end.len()].clone() } }
+    low.ends_with(".csv") || low.ends_with(".tsv")
+}
+
+/// What `read_csv` can be told.
+priv struct CsvOptions {
+    priv files: FileOptions = FileOptions {},
+    priv told: CsvTold = CsvTold { types: usual_types() },
+    priv packing: Option<scan.Packing> = .None,
+    priv encoding: scan.Encoding = .Utf8,
+    /// The names and types of all columns, if given, or names for the first ones.
+    priv columns: Vec<(str, str)> = [],
+    priv names: Vec<str> = [],
+    /// Types for some columns, by name or for the first ones in order.
+    priv typed: Vec<(str, str)> = [],
+    priv in_order: Vec<str> = [],
+    priv all_text: bool = false,
+    priv most_files: u64 = 10,
+    priv never_null: Vec<str> = [],
+    /// Whether files may be read in parts.
+    priv parallel: bool = true,
+}
+
+priv const CSV_OPTIONS: str = "delim, sep, quote, escape, comment, new_line, header, skip, nullstr, columns, names, types, all_varchar, auto_detect, auto_type_candidates, sample_size, files_to_sniff, dateformat, timestampformat, decimal_separator, thousands, null_padding, ignore_errors, strict_mode, max_line_size, buffer_size, parallel, force_not_null, allow_quoted_nulls, normalize_names, compression, encoding, filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name and allow_empty"
+
+priv fn is_csv_reader(name: str) -> bool { name is "read_csv" | "read_csv_auto" | "sniff_csv" }
+
+priv fn open_csv_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+    let o = CsvOptions {}
+    for (key, e) in named { o.set(mut b, key, e, name, at)? }
+    let patterns: Vec<str> = paths_of(mut b, args[0], name, at)?
+    if name == "sniff_csv" { return show_csv_look(path, patterns, o, pool, mut out)? }
+    open_csv(path, patterns, o, pool, mut out)?
+}
+
+/// The one byte that the text of option `key` is, or 0 if it is empty.
+priv fn option_byte(x: exec.Ex, key: str, name: str, at: u64) -> u8 fails { exec.Error } {
+    let s: str = option_text(x, key, name, at)?
+    if s.len() > 1 { fail at_error(at, "$key of $name is one byte, or empty for none") }
+    if s.len() == 0 { 0 } else { s.byte(0) }
+}
+
+/// The strings that a list has, or the only one.
+priv fn option_list(mut b: Binder, e: sql.Expr, key: str, name: str, at: u64) -> Vec<str> fails { exec.Error } {
+    let items: Vec<sql.Expr> = [e.clone()]
+    if e is .Call { call } { if call.name == "list_value" || call.name == "array_value" { items = [a.clone() for a in call.args] } }
+    [option_text(option_value(mut b, i)?, key, name, at)? for i in items]
+}
+
+/// The names and values of a struct whose values are strings.
+priv fn option_struct(e: sql.Expr, key: str, name: str, at: u64) -> Vec<(str, str)> fails { exec.Error } {
+    let wrong: str = "$key of $name takes a struct of types, such as {'id': 'BIGINT', 'name': 'VARCHAR'}"
+    let .Call { call } = e else { fail at_error(at, wrong) }
+    if call.name != "struct_pack" || call.args.len() == 0 { fail at_error(at, wrong) }
+    let out: Vec<(str, str)> = []
+    for i in 0..call.args.len() / 2 {
+        let .Text { value: k } = call.args[2 * i] else { fail at_error(at, wrong) }
+        let .Text { value: v } = call.args[2 * i + 1] else { fail at_error(at, wrong) }
+        out.push((k.clone(), v.clone()))
+    }
+    out
+}
+
+priv fn CsvOptions.set(mut o: CsvOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+    match key {
+        "filename" | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "union_by_name" | "allow_empty" => return set_file_option(mut o.files, mut b, key, e, name, at)?,
+        "columns" => { o.columns = option_struct(e, key, name, at)?; return }
+        "types" | "dtypes" | "column_types" => {
+            if e is .Call { call } { if call.name == "struct_pack" { o.typed = option_struct(e, key, name, at)?; return } }
+            o.in_order = option_list(mut b, e, key, name, at)?
+            return
+        }
+        "names" | "column_names" => {
+            o.names = option_list(mut b, e, key, name, at)?
+            for i in 0..o.names.len() {
+                if o.names[i].trim().len() == 0 { fail at_error(at, "$key of $name can't have an empty name") }
+                for j in 0..i { if std.text.eq_ignore_ascii_case(o.names[i], o.names[j]) { fail at_error(at, "$key of $name has ${o.names[i]} twice") } }
+            }
+            return
+        }
+        "nullstr" | "null" => {
+            o.told.nulls = option_list(mut b, e, key, name, at)?
+            if o.told.nulls.len() == 0 { fail at_error(at, "$key of $name has to have at least one string") }
+            return
+        }
+        "force_not_null" => { o.never_null = option_list(mut b, e, key, name, at)?; return }
+        "auto_type_candidates" => {
+            let all: Vec<CsvType> = [.Text, .Nothing]
+            for t in option_list(mut b, e, key, name, at)? {
+                let .Some(x) = csv_type_called(t) else { fail at_error(at, "$key of $name can't have the type $t") }
+                all.push(x)
+            }
+            o.told.types = [t for (t, _) in CSV_TYPES if all.contains(t)]
+            return
+        }
+        "file_row_number" => fail at_error(at, "$name has no option file_row_number: only Parquet files have it"),
+        "store_rejects" | "rejects_table" | "rejects_scan" | "rejects_limit" | "rejects_line_size_limit" => fail at_error(at, "$name can't keep a table of rejected rows. ignore_errors = true leaves them out"),
+        _ => {}
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    match key {
+        "delim" | "sep" | "delimiter" | "separator" => {
+            if o.told.given.delim is .Some(_) { fail at_error(at, "$name takes only one of delim and sep") }
+            let s: str = option_text(x, key, name, at)?.replace("\\t", "\t")
+            if s.len() > 4 { fail at_error(at, "$key of $name has at most four bytes") }
+            o.told.given.delim = .Some(std.bytes.of_str(s).clone())
+        }
+        "quote" => { o.told.given.quote = .Some(option_byte(x, key, name, at)?) }
+        "escape" => { o.told.given.escape = .Some(option_byte(x, key, name, at)?) }
+        "comment" => { o.told.given.comment = .Some(option_byte(x, key, name, at)?) }
+        "new_line" => {
+            o.told.given.newline = .Some(match option_text(x, key, name, at)? {
+                "\\n" | "\n" => .Lf,
+                "\\r" | "\r" => .Cr,
+                "\\r\\n" | "\r\n" => .CrLf,
+                _ => fail at_error(at, "new_line of $name is '\\n', '\\r' or '\\r\\n'"),
+            })
+        }
+        "skip" => {
+            let n: i64 = option_whole(x, key, name, at)?
+            if n < 0 { fail at_error(at, "skip of $name can't be negative") }
+            o.told.given.skip = .Some(n.to_u64())
+        }
+        "sample_size" => {
+            let n: u64 = option_count(x, key, name, at)?
+            if n == 0 { fail at_error(at, "sample_size of $name is positive, or -1 for all rows") }
+            o.told.given.chunks = if n == std.u64.MAX { n } else { (n - 1) / csv.CHUNK + 1 }
+        }
+        "files_to_sniff" => {
+            o.most_files = option_count(x, key, name, at)?
+            if o.most_files == 0 { fail at_error(at, "files_to_sniff of $name is positive, or -1 for all files") }
+        }
+        "max_line_size" | "maximum_line_size" | "buffer_size" => {
+            let n: i64 = option_whole(x, key, name, at)?
+            if n < 0 || n == 0 && key == "buffer_size" { fail at_error(at, "$key of $name can't be negative") }
+            // Here no row has to fit into a buffer.
+            if key != "buffer_size" { o.told.given.longest = n.to_u64() }
+        }
+        "compression" => {
+            o.packing = match std.text.lower(option_text(x, key, name, at)?) {
+                "auto" | "auto_detect" | "infer" => .None,
+                "none" | "uncompressed" => .Some(.None),
+                "gzip" => .Some(.Gzip),
+                "zstd" => .Some(.Zstd),
+                other => fail at_error(at, "$name can't unpack $other. compression is none, gzip, zstd or auto"),
+            }
+        }
+        "encoding" => {
+            o.encoding = match std.text.lower(option_text(x, key, name, at)?) {
+                "utf-8" | "utf8" => .Utf8,
+                "latin-1" | "latin1" | "iso-8859-1" | "iso8859-1" => .Latin1,
+                "utf-16" | "utf16" => .Utf16,
+                other => fail at_error(at, "$name can't read the encoding $other. It is utf-8, utf-16 or latin-1"),
+            }
+        }
+        "dateformat" | "date_format" => {
+            let f: str = option_text(x, key, name, at)?
+            if std.text.lower(f) != "auto" {
+                o.told.typing.date.now = option_form(f, key, at)?
+                o.told.typing.date.given = true
+            }
+        }
+        "timestampformat" | "timestamp_format" => {
+            let f: str = option_text(x, key, name, at)?
+            if std.text.lower(f) != "auto" {
+                o.told.typing.time.now = option_form(f, key, at)?
+                o.told.typing.time.given = true
+            }
+        }
+        "decimal_separator" => {
+            let c: u8 = option_byte(x, key, name, at)?
+            if c != '.' && c != ',' { fail at_error(at, "decimal_separator of $name is '.' or ','") }
+            o.told.typing.point = c
+        }
+        "thousands" => { o.told.typing.thousands = option_byte(x, key, name, at)? }
+        "header" | "auto_detect" | "all_varchar" | "null_padding" | "ignore_errors" | "strict_mode" | "parallel" | "allow_quoted_nulls" | "normalize_names" => {
+            let v: exec.Ex = cast(x, .Bool)?
+            if v.op != .Const { fail at_error(at, "$key of $name has to be true or false") }
+            let on: bool = v.v != 0
+            match key {
+                "header" => { o.told.header = .Some(on) }
+                "auto_detect" => { o.told.look = on }
+                "all_varchar" => { o.all_text = on }
+                "null_padding" => { o.told.given.pad = on }
+                "ignore_errors" => { o.told.given.lax = on }
+                "strict_mode" => { o.told.given.strict = on }
+                "parallel" => { o.parallel = on }
+                "allow_quoted_nulls" => { o.told.quoted_nulls = on }
+                _ => { o.told.normal = on }
+            }
+        }
+        _ => fail at_error(at, "$name has no option $key. It has $CSV_OPTIONS"),
+    }
+}
+
+// ---- Looking into files ----
+
+/// How much of a file is read first, for one whose types matter and for another.
+priv const FIRST_CSV: u64 = 1_048_576
+priv const SHORT_CSV: u64 = 65_536
+
+priv fn packing_named(f: scan.PlainFile, said: Option<scan.Packing>) -> scan.Packing {
+    let low: str = low_name(f.name)
+    said ?? (if low.ends_with(".gz") { .Gzip } else if low.ends_with(".zst") { .Zstd } else { .None })
+}
+
+/// Looks into file `f`, on worker `k`, with as many of its first bytes as that takes.
+priv fn look_into_csv(f: scan.PlainFile, k: u64, o: CsvOptions, told: CsvTold, first: u64, pool: objstore.Pool) -> CsvLook needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let pack: scan.Packing = packing_named(f, o.packing)
+    let all: bool = pack != .None || o.encoding != .Utf8 || told.given.chunks == std.u64.MAX
+    let want: u64 = if all { std.u64.MAX } else { first }
+    loop {
+        let b: Vec<u8> = scan.read_head(k, f, want, pool)?
+        // A file may have become shorter since it was listed.
+        let whole: bool = b.len() < want || b.len() >= f.size
+        if scan.csv_text(f.url, pack, o.encoding, b)? is .Some(text) { b = text.clone() }
+        if look_at_csv(f.url, b, whole, told)? is .Some(l) { return l.clone() }
+        want = std.u64.saturating_mul(want, 8)
+    }
+}
+
+/// Looks into the files from `from` to `to`, on every worker, by what `told` says.
+priv fn look_into_csvs(files: Vec<scan.PlainFile>, from: u64, to: u64, o: CsvOptions, told: CsvTold, first: u64, pool: objstore.Pool) -> Vec<Result<CsvLook, scan.ScanError>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let n: u64 = to - from
+    let workers: u64 = std.num.min(pool.workers(), n)
+    if workers == 0 { return [] }
+    let parts: Vec<Vec<Result<CsvLook, scan.ScanError>>> = std.tasks.run_workers<Vec<Result<CsvLook, scan.ScanError>>>(workers, |k: u64| -> Vec<Result<CsvLook, scan.ScanError>> {
+        let mine: Vec<Result<CsvLook, scan.ScanError>> = []
+        for i in n * k / workers..n * (k + 1) / workers { mine.push(try look_into_csv(files[from + i], k, o, told, first, pool)) }
+        mine
+    })
+    let out: Vec<Result<CsvLook, scan.ScanError>> = []
+    for p in move parts { for r in move p { out.push(move r) } }
+    out
+}
+
+// ---- The table ----
+
+/// A column of the files.
+priv struct CsvColumn {
+    priv name: str,
+    /// What it was found to be, and the type that it has in the query.
+    priv found: CsvType,
+    priv typ: str,
+}
+
+priv fn csv_columns(l: CsvLook) -> Vec<CsvColumn> { [CsvColumn { name: l.names[i].clone(), found: l.types[i], typ: "" } for i in 0..l.names.len()] }
+
+/// Where `l` has a column of the name.
+priv fn csv_place(l: CsvLook, name: str) -> Option<u64> {
+    for i in 0..l.names.len() { if l.names[i] == name { return .Some(i) } }
+    for i in 0..l.names.len() { if std.text.eq_ignore_ascii_case(l.names[i], name) { return .Some(i) } }
+    .None
+}
+
+/// Gives the columns the names that the query has for the first ones.
+priv fn CsvOptions.rename(o: CsvOptions, mut l: CsvLook, several: bool) fails { exec.Error } {
+    if o.names.len() > l.names.len() {
+        if o.told.given.pad && !several {
+            for i in l.names.len()..o.names.len() { l.names.push(o.names[i].clone()); l.types.push(.Text) }
+        } else if !several { fail wrong("the option names has ${o.names.len()} names, and the file has ${l.names.len()} column${if l.names.len() == 1 { "" } else { "s" }}") }
+    }
+    for i in 0..std.num.min(o.names.len(), l.names.len()) { l.names[i] = o.names[i].clone() }
+}
+
+/// Whether `l` has all of `columns`, with values that can be read as those.
+priv fn csv_matches(l: CsvLook, columns: Vec<CsvColumn>) -> bool { columns.all(|c: CsvColumn| -> bool { if csv_place(l, c.name) is .Some(i) { l.types[i].can_be(c.found) } else { false } }) }
+
+priv fn csv_mismatch(columns: Vec<CsvColumn>, l: CsvLook, first: str, other: str) -> exec.Error {
+    for c in columns {
+        let what: str = if csv_place(l, c.name) is .Some(i) {
+            if l.types[i].can_be(c.found) { continue }
+            "${c.name} is ${l.types[i].name()} instead of ${c.found.name()}"
+        } else { "there is no column ${c.name}" }
+        return wrong("$other differs from $first: $what. union_by_name = true puts files with other columns together, and files_to_sniff = -1 looks into all of them for the types")
+    }
+    wrong("$other differs from $first")
+}
+
+/// The columns of the files that were looked into.
+priv fn merged_columns(looks: Vec<CsvLook>, by_name: bool, pad: bool) -> Vec<CsvColumn> {
+    let out: Vec<CsvColumn> = []
+    let any: bool = false
+    for l in looks {
+        if by_name {
+            for i in 0..l.names.len() {
+                let hit: bool = false
+                for c in mut out {
+                    if !std.text.eq_ignore_ascii_case(c.name, l.names[i]) { continue }
+                    c.found = c.found.with(l.types[i])
+                    hit = true
+                }
+                if !hit { out.push(CsvColumn { name: l.names[i].clone(), found: l.types[i], typ: "" }) }
+            }
+            continue
+        }
+        // One without rows says little.
+        if out.len() == 0 || !any { out = csv_columns(l) } else if !l.is_bare() {
+            for i in 0..std.num.min(out.len(), l.types.len()) { out[i].found = out[i].found.with(l.types[i]) }
+            if pad { for i in out.len()..l.names.len() { out.push(CsvColumn { name: l.names[i].clone(), found: l.types[i], typ: "" }) } }
+        }
+        if !l.is_bare() { any = true }
+    }
+    if !any { for c in mut out { c.found = .Text } }
+    for c in mut out { if c.found == .Nothing { c.found = .Text } }
+    out
+}
+
+/// What the scan reads a column of type `typ` as. `.Raw` leaves it as text that the query casts.
+priv fn csv_read_as(typ: str, y: CsvTyping) -> scan.JsonAs {
+    let plain: bool = y.thousands == 0
+    match std.text.lower(typ) {
+        "varchar" | "text" | "string" => .Text,
+        "bigint" | "int8" | "long" | "integer" | "int" | "int4" | "smallint" | "int2" | "tinyint" | "int1" if plain => .Whole,
+        "double" | "float8" | "float" | "real" | "float4" if plain && y.point == '.' => .Double,
+        "boolean" | "bool" => .Bool,
+        "date" => .Date,
+        "timestamp" | "datetime" => .Timestamp,
+        _ => .Raw,
+    }
+}
+
+priv fn csv_call(name: str, args: Vec<sql.Expr>) -> sql.Expr { .Call { call: sql.Call { name: name.clone(), args: args.clone(), at: 0 } } }
+
+/// The value of a column of type `c.typ`: `typed`, where the scan could read it, and else the text `left`. With `lax` what
+/// can't be cast is null.
+priv fn csv_value(c: CsvColumn, typed: Option<sql.Expr>, left: sql.Expr, y: CsvTyping, date: str, time: str, lax: bool) -> sql.Expr fails { exec.Error } {
+    let to: sql.TypeName = type_of_text(c.typ)?
+    let low: str = std.text.lower(c.typ)
+    let form: str = match csv_type_called(low) { .Some(.Day) => date.clone(), .Some(.Moment) | .Some(.Zoned) => time.clone(), _ => "" }
+    let rest: sql.Expr = left.clone()
+    if form.len() > 0 { rest = csv_call(if lax { "try_strptime" } else { "strptime" }, [rest, .Text { value: form.clone() }]) }
+    let number: bool = csv_type_called(low.split("(")[0]) is .Some(.Double) | .Some(.Float) | .Some(.Decimal) | .Some(.Bignum) | .Some(.Huge) | .Some(.Long) | .Some(.Int) | .Some(.Small) | .Some(.Tiny)
+        || low is "utinyint" | "usmallint" | "uinteger" | "ubigint" | "uhugeint"
+    if number {
+        if y.thousands != 0 { rest = csv_call("replace", [rest, .Text { value: std.text.from_utf8_lossy([y.thousands]) }, .Text { value: "" }]) }
+        // A point has no meaning then, and makes it no number.
+        if y.point == ',' { rest = csv_call("replace", [csv_call("replace", [rest, .Text { value: "." }, .Text { value: "!" }]), .Text { value: "," }, .Text { value: "." }]) }
+    }
+    rest = csv_cast(rest, to, lax)
+    let .Some(x) = typed else { return rest }
+    let first: sql.Expr = x.clone()
+    // The scan has only the widest numbers.
+    if number && !(low is "bigint" | "int8" | "long" | "double" | "float8") { first = csv_cast(first, to, lax) }
+    csv_call("coalesce", [first, rest])
+}
+
+priv fn csv_cast(e: sql.Expr, to: sql.TypeName, lax: bool) -> sql.Expr {
+    let c: sql.Expr = .Cast { arg: e.clone(), to: to.clone() }
+    if lax { csv_call("try_cast", [c]) } else { c }
+}
+
+/// Finds the files of `patterns` and looks into them: the files, how each is written, and their columns.
+priv fn look_at_csvs(patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool) -> (Vec<scan.PlainFile>, Vec<CsvLook>, Vec<CsvColumn>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".csv", o.files.allow_empty, pool) catch { e => fail file_error(e) }
+    let told: CsvTold = o.told.clone()
+    if o.columns.len() > 0 {
+        told.given.columns = .Some(o.columns.len())
+        for (name, typ) in o.columns {
+            told.names.push(name.clone())
+            told.columns.push(csv_type_called(typ) ?? .Text)
+        }
+    } else if !told.look { fail wrong("with auto_detect = false, read_csv needs its columns in the option columns") }
+    let several: bool = files.len() > 1
+    let looks: Vec<CsvLook> = []
+    // First some files with all of the sample, until there are enough rows, and the others only to see that they are
+    // like those.
+    let most: u64 = if o.files.by_name { files.len() } else { std.num.min(o.most_files, files.len()) }
+    let enough: u64 = std.u64.saturating_mul(told.given.chunks, csv.CHUNK)
+    let rows: u64 = 0
+    while looks.len() < most && (rows < enough || o.files.by_name) {
+        let to: u64 = if looks.len() == 0 && !o.files.by_name { 1 } else { most }
+        for r in look_into_csvs(files, looks.len(), to, o, told, FIRST_CSV, pool) {
+            match r {
+                .Ok(l) => {
+                    rows += l.rows
+                    let x: CsvLook = l.clone()
+                    o.rename(mut x, several)?
+                    looks.push(move x)
+                }
+                .Err(e) => fail file_error(e),
+            }
+        }
+    }
+    let columns: Vec<CsvColumn> = merged_columns(looks, o.files.by_name, told.given.pad)
+    let left: u64 = looks.len()
+    if left < files.len() {
+        // The dialect of the first file is likely that of all.
+        let d: csv.Dialect = looks[0].dialect.clone()
+        let like: CsvTold = told.clone()
+        like.given.delim = .Some(d.delim.clone())
+        like.given.quote = .Some(d.quote)
+        like.given.escape = .Some(d.escape)
+        like.given.comment = .Some(d.comment)
+        like.given.newline = .Some(d.newline)
+        like.given.chunks = 1
+        let more: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, left, files.len(), o, like, SHORT_CSV, pool)
+        for i in 0..more.len() {
+            let good: bool = false
+            if more[i] is .Ok(l) {
+                let x: CsvLook = l.clone()
+                o.rename(mut x, several)?
+                // The only row of a file is taken for one of the others unless it has the names.
+                if o.columns.len() == 0 && x.rows == 1 && o.told.header is .None && !csv_matches(x, columns) && x.header && columns.len() == x.names.len() {
+                    x.header = false
+                    x.from = 0
+                }
+                good = o.columns.len() > 0 || csv_matches(x, columns)
+                if good { looks.push(move x) }
+            }
+            if good { continue }
+            let all: Vec<Result<CsvLook, scan.ScanError>> = look_into_csvs(files, left + i, left + i + 1, o, told, FIRST_CSV, pool)
+            match all[0] {
+                .Ok(l) => {
+                    let x: CsvLook = l.clone()
+                    o.rename(mut x, several)?
+                    looks.push(move x)
+                }
+                .Err(e) => fail file_error(e),
+            }
+        }
+    }
+    if o.columns.len() == 0 && !o.files.by_name && !told.given.lax {
+        for i in 0..looks.len() { if !csv_matches(looks[i], columns) && looks[i].rows > 0 { fail csv_mismatch(columns, looks[i], files[0].name, files[i].name) } }
+    }
+    (files, looks, columns)
+}
+
+/// Settles the types of `columns`, and of the options that name some.
+priv fn CsvOptions.settle(o: CsvOptions, mut columns: Vec<CsvColumn>) fails { exec.Error } {
+    if o.columns.len() > 0 {
+        columns.clear()
+        for (name, typ) in o.columns { columns.push(CsvColumn { name: name.clone(), found: csv_type_called(typ) ?? .Text, typ: typ.clone() }) }
+        return
+    }
+    for c in mut columns { c.typ = if o.all_text { "VARCHAR" } else { c.found.in_sql() } }
+    for (name, typ) in o.typed {
+        let hit: bool = false
+        for c in mut columns { if std.text.eq_ignore_ascii_case(c.name, name) { c.typ = typ.clone(); hit = true } }
+        if !hit && !o.files.by_name { fail wrong("the option types has a type for $name, and there is no such column. There is ${std.text.join([c.name.clone() for c in columns], ", ")}") }
+    }
+    if o.in_order.len() > columns.len() { fail wrong("the option types has ${o.in_order.len()} types, and there are only ${columns.len()} columns") }
+    for i in 0..o.in_order.len() { columns[i].typ = o.in_order[i].clone() }
+}
+
+/// Adds the table that `patterns` name to `out`, as `path`. The one that the scan reads goes before it.
+priv fn open_csv(path: Vec<str>, patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (files, looks, found) = look_at_csvs(patterns, o, pool)?
+    let columns: Vec<CsvColumn> = found.clone()
+    o.settle(mut columns)?
+    let lax: bool = o.told.given.lax
+    let forced: Vec<u64> = []
+    for name in o.never_null {
+        let hit: bool = false
+        for i in 0..columns.len() { if std.text.eq_ignore_ascii_case(columns[i].name, name) { forced.push(i); hit = true } }
+        if !hit { fail wrong("the option force_not_null names $name, and there is no such column") }
+    }
+    let more: Vec<Constant> = file_constants(files, [c.name.clone() for c in columns], o.files)?
+    let (date, time): (str, str) = if looks.len() > 0 { (looks[0].date.clone(), looks[0].time.clone()) } else { ("", "") }
+    for l in looks {
+        if date.len() == 0 { date = l.date.clone() }
+        if time.len() == 0 { time = l.time.clone() }
+    }
+    let fields: Vec<iceberg.Field> = []
+    let items: Vec<sql.SelectItem> = []
+    let wanted: Vec<sql.Expr> = []
+    for i in 0..columns.len() {
+        let c: view CsvColumn = columns[i]
+        let a: scan.JsonAs = csv_read_as(c.typ, o.told.typing)
+        let e: sql.Expr = csv_field(mut fields, i, if a == .Raw { .Written } else { a })
+        if a != .Text {
+            let typed: Option<sql.Expr> = if a == .Raw { .None } else { .Some(e.clone()) }
+            let left: sql.Expr = if a == .Raw { e.clone() } else { csv_field(mut fields, i, .Written) }
+            e = csv_value(c, typed, left, o.told.typing, date, time, lax)?
+            // A row with a value that isn't of its type is as wrong as one with too few.
+            if lax {
+                wanted.push(.Binary { op: .Or, left: .IsNull { arg: left.clone(), negated: false }, right: .IsNull { arg: csv_value(c, .None, left, o.told.typing, date, time, true)?, negated: true } })
+            }
+        }
+        items.push(sql.SelectItem { expr: move e, alias: c.name.clone(), text: "" })
+    }
+    for i in 0..more.len() {
+        fields.push(constant_field(more[i], i, more[i].name))
+        items.push(sql.SelectItem { expr: .Column { path: [more[i].name.clone()], at: 0 }, alias: more[i].name.clone(), text: "" })
+    }
+    let entries: Vec<iceberg.Entry> = []
+    for i in 0..files.len() {
+        let l: view CsvLook = looks[i]
+        let places: Vec<u64> = if o.columns.len() > 0 { [] } else { [csv_place(l, c.name) ?? std.u64.MAX for c in columns] }
+        let same: bool = true
+        for k in 0..places.len() { if places[k] != k { same = false } }
+        let form = scan.CsvForm {
+            rows: o.told.form(l.dialect, if o.columns.len() > 0 { o.columns.len() } else { l.names.len() }), packing: packing_named(files[i], o.packing), encoding: o.encoding, whole: !o.parallel,
+            from: l.from, places: if same { [] } else { move places }, never_null: forced.clone(), date: l.date.clone(), time: l.time.clone(), width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 100 },
+        }
+        entries.push(files[i].entry_as(form.name(), [c.values[i].clone() for c in more]))
+    }
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
+    let place: str = std.text.join(patterns, ", ")
+    let at: Vec<str> = path.clone()
+    at.push("\0rows")
+    let q: sql.Query = sql.select_from(move items, [.Table { path: at.clone(), alias: "t", columns: [], at: 0 }], move wanted)
+    out.push(TableInfo { path: move at, table: scan.plain_table(place, fields, [], ids, false), files: move entries })
+    out.push(TableInfo { path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [move q], hidden: [c.name.clone() for c in more if c.hidden] })
+}
+
+/// Adds the field of column `i` as `a` to `fields`.
+priv fn csv_field(mut fields: Vec<iceberg.Field>, i: u64, a: scan.JsonAs) -> sql.Expr {
+    let name: str = scan.csv_column(i, a)
+    fields.push(iceberg.Field { id: iceberg.PLAIN_ID - fields.len().to_i32(), name: name.clone(), typ: a.typ(), required: false, initial: .Null })
+    .Column { path: [move name], at: 0 }
+}
+
+priv fn shown_mark(c: u8) -> sql.Expr { .Text { value: if c == 0 { "(empty)" } else { std.text.from_utf8_lossy([c]) } } }
+
+/// Adds the table of `sniff_csv` to `out`: one row with what was found out about a file.
+priv fn show_csv_look(path: Vec<str>, patterns: Vec<str>, o: CsvOptions, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (files, looks, found) = look_at_csvs(patterns, o, pool)?
+    if files.len() != 1 { fail wrong("sniff_csv takes one file, and ${patterns[0]} stands for ${files.len()}") }
+    let columns: Vec<CsvColumn> = found.clone()
+    o.settle(mut columns)?
+    let l: view CsvLook = looks[0]
+    let days: bool = columns.any(|c: CsvColumn| -> bool { c.typ == "DATE" })
+    let moments: bool = columns.any(|c: CsvColumn| -> bool { c.typ == "TIMESTAMP" })
+    let pairs: Vec<sql.Expr> = [csv_call("struct_pack", [.Text { value: "name" }, .Text { value: c.name.clone() }, .Text { value: "type" }, .Text { value: c.typ.clone() }]) for c in columns]
+    let values: Vec<(str, sql.Expr)> = [
+        ("Delimiter", .Text { value: if l.dialect.delim.len() == 0 { "(empty)" } else { std.text.from_utf8_lossy(l.dialect.delim) } }),
+        ("Quote", shown_mark(l.dialect.quote)), ("Escape", shown_mark(l.dialect.escape)),
+        ("NewLineDelimiter", .Text { value: match l.dialect.newline { .Lf => "\\n", .Cr => "\\r", .CrLf => "\\r\\n" } }),
+        ("Comment", shown_mark(l.dialect.comment)), ("SkipRows", .Number { text: "${l.skip}" }), ("HasHeader", .Bool(l.header)),
+        ("Columns", csv_call("list_value", pairs)),
+        ("DateFormat", if days && l.date.len() > 0 { .Text { value: l.date.clone() } } else { .Cast { arg: .Null, to: type_of_text("VARCHAR")? } }),
+        ("TimestampFormat", if moments && l.time.len() > 0 { .Text { value: l.time.clone() } } else { .Cast { arg: .Null, to: type_of_text("VARCHAR")? } }),
+    ]
+    let items: Vec<sql.SelectItem> = [sql.SelectItem { expr: e.clone(), alias: name.clone(), text: "" } for (name, e) in values]
+    out.push(TableInfo { path: path.clone(), table: scan.plain_table(patterns[0], [], [], [], false), instead: [sql.select_from(move items, [], [])] })
+}

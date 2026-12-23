@@ -1,0 +1,478 @@
+/// CSV files. Of each row the values that are asked for become columns, a window of rows at a time in pages of Parquet as
+/// for JSON. A column with a type has the values that are written the usual way, and one beside it the text of the
+/// others, which the query turns into the type itself.
+///
+/// A file is cut anywhere. Whether a part begins within quotes can only be guessed (as in Ge et al., "Speculative
+/// Distributed CSV Data Parsing for Big Data Analytics", SIGMOD 2019), so where each part ended is held against where
+/// the next one began, and the query fails if they don't meet. DuckDB does the same (csv_validator.cpp).
+namespace scan
+
+priv const CSV_FORMAT: str = "csv\0"
+
+/// How the characters of a text file are written.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    Utf8
+    Latin1
+    Utf16
+}
+
+/// How to read a CSV file.
+@derive(Eq, Show)
+pub struct CsvForm {
+    pub rows: csv.Form = csv.Form {},
+    pub packing: Packing = .None,
+    pub encoding: Encoding = .Utf8,
+    /// Whether the file has to be read from its start to its end.
+    pub whole: bool = false,
+    /// Where the first row after the header starts, once the file is unpacked.
+    pub from: u64 = 0,
+    /// Which value of a row each column of the table is, if not the one with its own number. `std.u64.MAX` is none.
+    pub places: Vec<u64> = [],
+    /// Columns of the table in which what stands for null is empty text.
+    pub never_null: Vec<u64> = [],
+    /// How dates and timestamps are written, with the parts of STRPTIME, if it isn't the usual way.
+    pub date: str = "",
+    pub time: str = "",
+    /// About how many bytes a row takes.
+    pub width: u64 = 100,
+}
+
+/// What the name of every column begins with.
+pub const CSV_COLUMN: str = "\0csv"
+
+/// The name of column `i` of the table as `a`: `.Written` for the values that its other kind hasn't got.
+pub fn csv_column(i: u64, a: JsonAs) -> str { "$CSV_COLUMN$i${letter_of(a)}" }
+
+priv fn hexed(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for c in b {
+        out.push(std.enc.hex_digit_lower((c >> 4).to_u64()))
+        out.push(std.enc.hex_digit_lower((c & 15).to_u64()))
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn unhexed(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() / 2 { out.push(((std.enc.hex_nibble(s.byte(2 * i)) ?? 0) << 4) + (std.enc.hex_nibble(s.byte(2 * i + 1)) ?? 0)) }
+    out
+}
+
+priv fn listed(v: Vec<u64>) -> str { std.text.join(["$x" for x in v], ",") }
+
+priv fn unlisted(s: str) -> Vec<u64> { if s.len() == 0 { [] } else { [std.text.parse_u64(x) ?? 0 for x in s.split(",")] } }
+
+/// The form as the format of an [[iceberg.Entry]].
+pub fn CsvForm.name(f: CsvForm) -> str {
+    let r: view csv.Form = f.rows
+    let d: view csv.Dialect = r.dialect
+    let pack: str = match f.packing { .None => "", .Gzip => "gzip", .Zstd => "zstd" }
+    let chars: str = match f.encoding { .Utf8 => "", .Latin1 => "latin", .Utf16 => "utf16" }
+    let line: str = match d.newline { .Lf => "", .Cr => "r", .CrLf => "rn" }
+    let flags: str = "${if d.strict { "s" } else { "" }}${if r.pad { "p" } else { "" }}${if r.lax { "l" } else { "" }}${if r.quoted_nulls { "q" } else { "" }}${if f.whole { "w" } else { "" }}"
+    let nulls: str = std.text.join([hexed(std.bytes.of_str(n)) for n in r.nulls], ",")
+    let parts: Vec<str> = [
+        "csv", move pack, move chars, hexed(d.delim), "${d.quote}", "${d.escape}", "${d.comment}", move line, move flags, "${r.columns}", move nulls, "${r.longest}",
+        "${f.from}", listed(f.places), listed(f.never_null), hexed(std.bytes.of_str(f.date)), hexed(std.bytes.of_str(f.time)), "${f.width}",
+    ]
+    std.text.join(parts, "\0")
+}
+
+priv fn number_at(p: Vec<str>, i: u64) -> u64 { std.text.parse_u64(p[i]) ?? 0 }
+
+priv fn csv_form(name: str) -> CsvForm {
+    let p: Vec<str> = name.split("\0")
+    if p.len() < 18 { return CsvForm {} }
+    let d = csv.Dialect {
+        delim: unhexed(p[3]), quote: (number_at(p, 4) & 255).to_u8(), escape: (number_at(p, 5) & 255).to_u8(), comment: (number_at(p, 6) & 255).to_u8(),
+        newline: match p[7] { "r" => .Cr, "rn" => .CrLf, _ => .Lf }, strict: p[8].contains("s"),
+    }
+    CsvForm {
+        rows: csv.Form {
+            dialect: move d, columns: number_at(p, 9), pad: p[8].contains("p"), lax: p[8].contains("l"), quoted_nulls: p[8].contains("q"),
+            nulls: [std.text.from_utf8_lossy(unhexed(n)) for n in p[10].split(",")], longest: number_at(p, 11),
+        },
+        packing: match p[1] { "gzip" => .Gzip, "zstd" => .Zstd, _ => .None },
+        encoding: match p[2] { "latin" => .Latin1, "utf16" => .Utf16, _ => .Utf8 },
+        whole: p[8].contains("w"), from: number_at(p, 12), places: unlisted(p[13]), never_null: unlisted(p[14]),
+        date: std.text.from_utf8_lossy(unhexed(p[15])), time: std.text.from_utf8_lossy(unhexed(p[16])), width: number_at(p, 17),
+    }
+}
+
+/// What is in the file `b`, unpacked and in UTF-8. Its bytes themselves stay where they are if that is what they are.
+pub fn csv_text(url: str, pack: Packing, chars: Encoding, b: [u8]) -> Option<Vec<u8>> fails { ScanError } {
+    if pack == .None && chars == .Utf8 { return .None }
+    let plain: Vec<u8> = unpack_file(url, pack, b)?
+    match chars {
+        .Utf8 => .Some(move plain),
+        .Latin1 => {
+            let out: Vec<u8> = []
+            for c in plain {
+                if c < 128 { out.push(c) } else {
+                    out.push(192 + (c >> 6))
+                    out.push(128 + (c & 63))
+                }
+            }
+            .Some(move out)
+        }
+        .Utf16 => {
+            // A mark may say that the high byte is first.
+            let high: bool = plain.len() >= 2 && plain[0] == 0xfe && plain[1] == 0xff
+            let marked: bool = high || plain.len() >= 2 && plain[0] == 0xff && plain[1] == 0xfe
+            let units: Vec<u16> = []
+            for i in (if marked { 1u64 } else { 0 })..plain.len() / 2 {
+                let (x, y): (u16, u16) = (plain[2 * i].to_u16(), plain[2 * i + 1].to_u16())
+                units.push(if high { (x << 8) | y } else { (y << 8) | x })
+            }
+            let s: str = std.utf16.utf16_to_utf8_strict(units) catch { _ => fail .Csv { url: objstore.plain_url(url), line: 0, what: "it isn't UTF-16" } }
+            .Some(std.bytes.of_str(s).clone())
+        }
+    }
+}
+
+priv fn start_csv(lock: std.sync.Mutex<State>, plan: Plan, i: u64) {
+    let f: view DataFile = plan.files[i]
+    queue_text(lock, plan, i, f.csv.whole || f.csv.packing != .None || f.csv.encoding != .Utf8 || asks_places(f, plan.spec))
+}
+
+// ---- Values ----
+
+/// A date or timestamp in `s` that has the form `f`, one of STRPTIME: days from 1970 on, or microseconds. What isn't
+/// one, or has a part that this doesn't know, is `.None`.
+@overflow(wrap)
+priv fn read_formed(s: [u8], f: [u8], day_only: bool) -> Option<i64> {
+    let (y, m, d): (i64, i64, i64) = (1900, 1, 1)
+    let (h, min, sec, micros): (i64, i64, i64, i64) = (0, 0, 0, 0)
+    let half: u8 = 0
+    let at: u64 = 0
+    while at < s.len() && is_gap(s[at]) { at += 1 }
+    let i: u64 = 0
+    while i < f.len() {
+        let c: u8 = f[i]
+        i += 1
+        if c != '%' {
+            if at >= s.len() { return .None }
+            if is_gap(c) {
+                if !is_gap(s[at]) { return .None }
+                while at < s.len() && is_gap(s[at]) { at += 1 }
+                while i < f.len() && is_gap(f[i]) { i += 1 }
+                continue
+            }
+            if s[at] != c { return .None }
+            at += 1
+            continue
+        }
+        if i >= f.len() { return .None }
+        let k: u8 = f[i]
+        i += 1
+        if k == 'p' {
+            if at + 2 > s.len() || (s[at + 1] | 32) != 'm' { return .None }
+            half = s[at] | 32
+            if half != 'a' && half != 'p' { return .None }
+            at += 2
+            continue
+        }
+        let most: u64 = match k { 'd' | 'm' | 'y' | 'H' | 'I' | 'M' | 'S' => 2, 'Y' => 4, 'f' => 6, _ => return .None }
+        let (v, from): (i64, u64) = (0, at)
+        while at < s.len() && at - from < most && s[at] >= '0' && s[at] <= '9' {
+            v = v * 10 + (s[at] - '0').to_i64()
+            at += 1
+        }
+        if at == from { return .None }
+        match k {
+            'd' => { d = v }
+            'm' => { m = v }
+            'Y' => { y = v }
+            'y' => { y = if v >= 69 { 1900 + v } else { 2000 + v } }
+            'H' => { h = v }
+            'I' => {
+                if v < 1 || v > 12 { return .None }
+                h = v
+            }
+            'M' => { min = v }
+            'S' => { sec = v }
+            _ => {
+                micros = v
+                for _ in at - from..6 { micros = micros * 10 }
+            }
+        }
+    }
+    while at < s.len() && is_gap(s[at]) { at += 1 }
+    if at < s.len() || h > 23 || min > 59 || sec > 59 || m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    if half != 0 {
+        if h > 12 { return .None }
+        h = h % 12 + (if half == 'p' { 12i64 } else { 0 })
+    }
+    let day: i64 = iceberg.day_of(y, m, d)
+    if day_only { return .Some(day) }
+    .Some(((day * 24 + h) * 60 + min) * 60_000_000 + sec * 1_000_000 + micros)
+}
+
+@inline
+priv fn is_gap(c: u8) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+/// A number that is written as in JSON, apart from zeros before it.
+@overflow(wrap)
+priv fn bare_double(v: [u8]) -> Option<f64> {
+    let from: u64 = if v.len() > 0 && v[0] == '-' { 1 } else { 0 }
+    let (points, digits, i): (u64, u64, u64) = (0, 0, from)
+    while i < v.len() {
+        let c: u8 = v[i]
+        if c >= '0' && c <= '9' { digits += 1 } else if c == '.' && digits > 0 && points == 0 { points += 1 } else { break }
+        i += 1
+    }
+    if digits == 0 { return .None }
+    if i < v.len() {
+        if v[i] != 'e' && v[i] != 'E' || v[i - 1] == '.' { return .None }
+        i += 1
+        if i < v.len() && (v[i] == '-' || v[i] == '+') { i += 1 }
+        if i == v.len() { return .None }
+        while i < v.len() {
+            if v[i] < '0' || v[i] > '9' { return .None }
+            i += 1
+        }
+    } else if v[i - 1] == '.' && digits > 15 { return .None }
+    plain_double(v)
+}
+
+/// `true` or `false`, in any case.
+priv fn bare_bool(v: [u8]) -> Option<bool> {
+    let word: str = if v.len() == 4 { "true" } else if v.len() == 5 { "false" } else { return .None }
+    let w: [u8] = std.bytes.of_str(word)
+    for i in 0..v.len() { if (v[i] | 32) != w[i] { return .None } }
+    .Some(v.len() == 4)
+}
+
+/// Adds the value `v` to `p` as `a`. False if it isn't written the usual way.
+@overflow(wrap)
+priv fn put_bare(mut p: parquet.PageMaker, a: JsonAs, v: [u8], f: CsvForm) -> bool {
+    match a {
+        .Whole => {
+            let .Some(x) = plain_whole(v) else { return false }
+            push_long(mut p.plain, x)
+        }
+        .Double => {
+            let .Some(x) = bare_double(v) else { return false }
+            push_long(mut p.plain, std.f64.to_bits(x).to_i64())
+        }
+        .Bool => {
+            let .Some(x) = bare_bool(v) else { return false }
+            put_bit(mut p, x)
+        }
+        .Date => {
+            let read: Option<i64> = if f.date.len() > 0 { read_formed(v, std.bytes.of_str(f.date), true) } else if v.len() == 10 { plain_day(v) } else { .None }
+            let .Some(x) = read else { return false }
+            p.plain.push_u32_le((x & 0xffff_ffff).to_u32())
+        }
+        .Timestamp => {
+            let .Some(x) = (if f.time.len() > 0 { read_formed(v, std.bytes.of_str(f.time), false) } else { plain_moment(v) }) else { return false }
+            push_long(mut p.plain, x)
+        }
+        _ => put_text(mut p, v),
+    }
+    p.defs.push(1)
+    p.there += 1
+    true
+}
+
+// ---- Rows ----
+
+/// A value of a row that is asked for, and the pages that get it: `typed` as its type, and `text` as text what that
+/// hasn't got, or all.
+priv struct CsvSought {
+    /// `NOWHERE` if rows haven't got it.
+    priv place: u64,
+    priv typed: Option<(JsonAs, u64)> = .None,
+    priv text: Option<u64> = .None,
+    priv never_null: bool,
+}
+
+/// Rows of CSV gathered as columns.
+priv struct CsvRows {
+    priv sought: Vec<CsvSought>,
+    priv to: Gathered,
+    /// Whether the text has bytes that are no characters.
+    priv odd: bool = false,
+    priv said: Vec<u8> = [],
+}
+
+priv fn CsvRows.new(spec: ScanSpec, form: CsvForm) -> CsvRows fails { parquet.Error } {
+    let schema: Vec<parquet.SchemaElement> = [json_element("root", .None, .None)]
+    let sought: Vec<CsvSought> = []
+    let numbers: Vec<u64> = []
+    for c in spec.columns {
+        if !c.name.starts_with(CSV_COLUMN) || schema.any(|e: parquet.SchemaElement| -> bool { e.name == c.name }) { continue }
+        let end: u64 = c.name.len() - 1
+        let a: JsonAs = json_as(c.name[end..].clone())
+        let i: u64 = std.text.parse_u64(c.name[CSV_COLUMN.len()..end]) ?? 0
+        let k: u64 = 0
+        while k < numbers.len() && numbers[k] != i { k += 1 }
+        if k == numbers.len() {
+            numbers.push(i)
+            sought.push(CsvSought { place: if form.places.len() == 0 { i } else if i < form.places.len() { form.places[i] } else { NOWHERE }, never_null: form.never_null.contains(i) })
+        }
+        let page: u64 = schema.len() - 1
+        if a is .Text | .Written { sought[k].text = .Some(page) } else { sought[k].typed = .Some((a, page)) }
+        schema.push(element_as(a, c.name))
+    }
+    CsvRows { sought: move sought, to: Gathered.new(move schema)? }
+}
+
+/// Takes in the row that `r` is at. False if it has text that isn't UTF-8, and then nothing is taken in.
+priv fn CsvRows.add(mut t: CsvRows, mut r: csv.Reader, b: [u8], f: CsvForm) -> bool {
+    if t.odd {
+        for s in t.sought {
+            if s.text is .None || s.place == NOWHERE { continue }
+            let c: csv.Cell = r.rows.cells[s.place]
+            if c.from < c.to && !std.bytes.is_valid_utf8(b[c.from..c.to]) { return false }
+        }
+    }
+    t.to.count += 1
+    for k in 0..t.sought.len() {
+        let s: CsvSought = CsvSought { place: t.sought[k].place, typed: t.sought[k].typed, text: t.sought[k].text, never_null: t.sought[k].never_null }
+        let c: csv.Cell = if s.place < r.rows.cells.len() { r.rows.cells[s.place] } else { csv.NOTHING }
+        let none: bool = r.is_null(b, c)
+        // A column that is never null has empty text for it, which only text can be.
+        let v: [u8] = if none { "" } else if c.escaped {
+            t.said.clear()
+            csv.unescape(r.machine.dialect, b[c.from..c.to], mut t.said)
+            t.said
+        } else { b[c.from..c.to] }
+        let there: bool = !none || s.never_null && s.place != NOWHERE
+        let taken: bool = !there
+        if s.typed is .Some((a, page)) {
+            if there && put_bare(mut t.to.pages[page], a, v, f) { taken = true } else { t.to.pages[page].defs.push(0) }
+        }
+        if s.text is .Some(page) {
+            if taken { t.to.pages[page].defs.push(0) } else {
+                let _ = put_bare(mut t.to.pages[page], .Text, v, f)
+                t.to.size = std.num.max(t.to.size, t.to.pages[page].plain.len())
+            }
+        }
+    }
+    true
+}
+
+/// Runs a part, of which `at` lays out the bytes. Says whether that was all of it, as [[run_json]] does.
+priv fn run_csv<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let url: str = plan.src[i].at.clone()
+    let f: view DataFile = plan.files[i]
+    let form: CsvForm = f.csv.clone()
+    let r: objstore.Range = avro_range(p, f.size)
+    let .Some(k) = at.locate(r.off, r.len) else { fail .Csv { url: objstore.plain_url(url), line: 0, what: "it is shorter than it was" } }
+    if csv_text(url, form.packing, form.encoding, bytes[k..k + r.len])? is .Some(b) {
+        p.to = b.len()
+        return run_csv_part(mut w, shared, plan, i, mut p, form, b, true, b)?
+    }
+    let before: [u8] = if at.locate(0, r.off + r.len) is .Some(from) { bytes[from..from + r.off + r.len] } else { "" }
+    run_csv_part(mut w, shared, plan, i, mut p, form, bytes[k..k + r.len], r.off + r.len >= f.size, before)?
+}
+
+/// The same once the bytes are at hand, which are as in [[run_json_part]].
+priv fn run_csv_part<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, form: CsvForm, b: [u8], whole: bool, all: [u8]) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let url: str = plan.src[i].at.clone()
+    let m: csv.Machine = csv.Machine.new(form.rows.dialect)
+    let cut: bool = p.cut
+    // The first line, and the first row, that the part has: a cut may be among empty lines.
+    let mark = Cut { file: i, home: p.home, to: p.to, line: if p.first is .Some(x) { x } else { NOWHERE }, row: NOWHERE, end: NOWHERE, none: false }
+    let from: u64 = 0
+    if form.from > p.to { return true }
+    if form.from > p.from || !cut && p.first is .None {
+        from = std.u64.saturating_sub(form.from, p.from)
+        cut = false
+    } else if cut {
+        let start: u64 = csv.part_start(m, form.rows, b, whole) ?? b.len()
+        // Its only line may have begun in the part before, and then it belongs to that.
+        if start >= b.len() || p.from + start > p.to {
+            mark.none = true
+            w.cuts.push(mark)
+            return true
+        }
+        from = start
+    }
+    if p.first is .None { mark.line = p.from + from }
+    let r: csv.Reader = csv.Reader.new(m, form.rows, from)
+    let made: CsvRows = CsvRows.new(plan.spec, form) catch { e => fail parquet_error(url, e) }
+    made.odd = !std.bytes.is_valid_utf8(b)
+    let base: u64 = p.row
+    if p.first is .Some(_) { mark.row = p.first_row }
+    loop {
+        if plan.spec.brief && w.sink.full(shared) { return true }
+        let more: bool = p.from + r.rows.at <= p.to
+        if more { match r.next(b, whole) {
+            .Row => {
+                if mark.row == NOWHERE { mark.row = p.from + r.start }
+                if p.from + r.start > p.to {
+                    more = false
+                    mark.end = p.from + r.start
+                } else if !made.add(mut r, b, form) {
+                    if form.rows.lax { r.dropped += 1 } else { fail csv_error(url, all, b, r.start, cut, "it has text that isn't UTF-8. encoding = 'latin-1' or 'utf-16' may fit") }
+                }
+            }
+            .Bad(fault) => {
+                if p.from + r.start > p.to { more = false; mark.end = p.from + r.start } else { fail csv_error(url, all, b, r.start, cut, fault.show(form.rows.columns)) }
+            }
+            .Short => {
+                let _ = run_gathered(mut w, shared, plan, i, mut made.to, base)?
+                p.first = .Some(mark.line)
+                p.first_row = mark.row
+                p.from += r.rows.at
+                p.cut = false
+                p.slack = std.num.max(p.slack, 1) * 8
+                p.row = 0
+                return false
+            }
+            .End => { more = false }
+        } } else { mark.end = p.from + r.rows.at }
+        if !more || made.to.is_full() { base += run_gathered(mut w, shared, plan, i, mut made.to, base)? }
+        if !more {
+            w.cuts.push(mark)
+            return true
+        }
+    }
+}
+
+/// Where a part of a file began and ended.
+@derive(Copy)
+priv struct Cut {
+    priv file: u64,
+    priv home: u64,
+    priv to: u64,
+    /// The first line and the first row that start in it, and the first after it. The end of the file is `NOWHERE`.
+    priv line: u64,
+    priv row: u64,
+    priv end: u64,
+    /// Whether no line starts in it.
+    priv none: bool,
+}
+
+/// Fails if a part of a file began elsewhere than the one before it ended.
+priv fn check_cuts(mut all: Vec<Cut>, plan: Plan) fails { ScanError } {
+    if all.len() < 2 { return }
+    all.sort_by(|a: Cut, b: Cut| -> std.Ordering { if a.file == b.file { a.home.cmp(b.home) } else { a.file.cmp(b.file) } })
+    let end: u64 = all[0].end
+    for k in 1..all.len() {
+        let (was, c): (Cut, Cut) = (all[k - 1], all[k])
+        // Parts that weren't read to their end, as with LIMIT, say nothing.
+        if was.file != c.file || was.to != c.home { end = c.end; continue }
+        if c.none { if end > c.to { continue } } else if end == c.line || end == c.row { end = c.end; continue }
+        fail .Csv { url: plan.src[c.file].at.clone(), line: 0, what: "its values have line breaks and quotes in them that make it impossible to tell in the middle of it where rows begin. The option parallel = false reads it from start to end" }
+    }
+}
+
+/// What is wrong with the row at `at` of `b`. `all` is the file up to the end of `b`, or empty if that isn't at hand, and
+/// `guessed` whether it was guessed where rows begin.
+pub fn csv_error(url: str, all: [u8], b: [u8], at: u64, guessed: bool, what: str) -> ScanError {
+    let line: u64 = 0
+    if all.len() >= b.len() {
+        line = 1
+        let text: [u8] = all[..all.len() - b.len() + at]
+        for i in 0..text.len() { if text[i] == '\n' || text[i] == '\r' && !(i + 1 < text.len() && text[i + 1] == '\n') { line += 1 } }
+    }
+    let more: str = if guessed { ". If values in quotes have line breaks in them, parallel = false may help" } else { "" }
+    .Csv { url: objstore.plain_url(url), line: line, what: "$what$more" }
+}
+
+/// A message for an error of CSV files.
+pub fn csv_error_text(url: str, line: u64, what: str) -> str { "CSV in $url${if line > 0 { " in line $line" } else { "" }}: $what" }
