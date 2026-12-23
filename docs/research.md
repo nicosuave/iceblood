@@ -120,7 +120,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | J1 | Prune by the exact key set: manifests, partitions, files, groups, pages (DI 1600, CH 128145, 129717, 130906) | The set must be complete; count distinct values, not rows (D 28106) | Built: `Members` |
 | J2 | Wait for a tiny build side (D 28768) | | Built, always: small inputs finish first |
-| J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, otherwise the range alone. No Bloom filter for scattered keys |
+| J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, and a list for scattered ones of up to 65,536 rows. Past that the range alone, with no Bloom filter |
 | J4 | Sparse bitmap for clustered keys (CH 143320) | | **Missing** |
 | J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
 | J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
@@ -157,14 +157,14 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 | # | Technique | Safeguards in the source | Status |
 |---|---|---|---|
-| M1 | Split both sides of a join by key and join piece by piece | Sizes are measured, not estimated; a piece that is still too large is split again, unless it has 80% of the rows, where splitting gains nothing | Built, with both. A piece of mostly one key is joined whole, as in D |
-| M2 | Join the pieces that fit while the other side is still being read | | **Differs:** the whole probe side is written first. Costs writes when a join is only just too large |
-| M3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it |
-| M4 | Keep join filters when the build side spills | Built from every build row, not only from the pieces in memory | Built: bounds are kept with the files, and the exact key set is read back from the key column alone |
-| M5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
-| M6 | Windows and set operations in pieces | As M1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
-| M7 | One memory budget for the query | D shares it among operators and with its cache of pages; at most 90% of the free disk is used | **Partly:** covers tables, strings and hash tables, not the scan's buffers (R8) or the answer. No cap on disk use |
-| M8 | Keep only the strings that top rows and least or greatest values refer to | D rebuilds a top-N's strings once it holds enough rows too many (`TopNHeap::Reduce`), and copies a string only when it wins (`BaseMinMaxStringState`) | Built: `drop_strings`, also without a limit. **Differs:** a string is copied before it is compared, and losers are dropped once a worker holds 1 MB of them |
+| S1 | Split both sides of a join by key and join piece by piece | Sizes are measured, not estimated; a piece that is still too large is split again, unless it has 80% of the rows, where splitting gains nothing | Built, with both. A piece of mostly one key is joined whole, as in D |
+| S2 | Join the pieces that fit while the other side is still being read | | **Differs:** the whole probe side is written first. Costs writes when a join is only just too large |
+| S3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it |
+| S4 | Keep join filters when the build side spills | Built from every build row, not only from the pieces in memory | Built: bounds are kept with the files, and the exact key set is read back from the key column alone |
+| S5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
+| S6 | Windows and set operations in pieces | As S1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
+| S7 | One memory budget for the query | D shares it among operators and with its cache of pages; at most 90% of the free disk is used | **Partly:** covers tables, strings and hash tables, not the scan's buffers (R8) or the answer. No cap on disk use |
+| S8 | Keep only the strings that top rows and least or greatest values refer to | D rebuilds a top-N's strings once it holds enough rows too many (`TopNHeap::Reduce`), and copies a string only when it wins (`BaseMinMaxStringState`) | Built: `drop_strings`, also without a limit. **Differs:** a string is copied before it is compared, and losers are dropped once a worker holds 1 MB of them |
 
 ## Answers from metadata
 
