@@ -37,6 +37,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
+| [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
