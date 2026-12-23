@@ -1,0 +1,146 @@
+/// Merging the groups of ROLLUP, CUBE and GROUPING SETS.
+namespace exec
+
+/// A grouping set: its place among the query's, and its keys, a bit each.
+priv struct Level {
+    priv set: u64,
+    priv keys: u64,
+}
+
+/// Final groups on their way to being columns.
+priv struct Ready {
+    priv set: u64,
+    priv part: Part,
+    priv share: Share,
+}
+
+/// The sets, those with most keys first.
+priv fn levels_of(sets: Vec<Vec<u64>>) -> Vec<Level> {
+    let out: Vec<Level> = []
+    let most: u64 = 0
+    for s in sets { most = std.num.max(most, s.len()) }
+    for left in 0..most + 1 {
+        for i in 0..sets.len() {
+            if sets[i].len() != most - left { continue }
+            let keys: u64 = 0
+            for k in sets[i] { keys |= 1u64 << k }
+            out.push(Level { set: i, keys: keys })
+        }
+    }
+    out
+}
+
+/// Rows looked at to see how evenly a set's keys split.
+priv const SPLIT_SAMPLE: u64 = 8_192
+
+/// How many of a sample of groups go to the fullest of `pieces` when they are split by the keys `by`.
+@overflow(wrap)
+priv fn fullest(parts: Vec<Part>, total: u64, pieces: u64, by: u64) -> u64 {
+    let met: Vec<u64> = Vec.filled<u64>(pieces, 0)
+    let step: u64 = std.num.max(total / SPLIT_SAMPLE, 1)
+    let most: u64 = 0
+    for x in parts {
+        let e: u64 = 0
+        while e < x.n {
+            let h: u64 = 0
+            for k in 0..x.keys.len() { if (by >> k) & 1 != 0 { h = mix(h, x.keys[k][e]) } }
+            let at: u64 = (h * PRIME) >> 48 & (pieces - 1)
+            met[at] = met[at] + 1
+            most = std.num.max(most, met[at])
+            e += step
+        }
+    }
+    most
+}
+
+/// The fewest keys by which the groups still split evenly. Every set that has them can then be finished
+/// within a piece.
+priv fn split_keys(parts: Vec<Part>, total: u64, pieces: u64, nk: u64, levels: Vec<Level>) -> u64 {
+    let even: u64 = std.num.min(total, SPLIT_SAMPLE) / pieces
+    for i in 0..levels.len() {
+        let by: u64 = levels[levels.len() - 1 - i].keys
+        if by != 0 && fullest(parts, total, pieces, by) <= even * 2 { return by }
+    }
+    low_mask(nk)
+}
+
+/// Merges piece `piece` of every part into the groups of each set. A set starts from the smallest one
+/// made before that has all of its keys.
+priv fn merge_levels(parts: Vec<Part>, piece: u64, levels: Vec<Level>, sets: Vec<Vec<u64>>, specs: Vec<StateSpec>, nk: u64, packing: Option<Packing>, shared: Vec<parquet.StrTable>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for i in 0..levels.len() {
+        let best: Option<u64> = .None
+        for j in 0..i {
+            if levels[j].keys & levels[i].keys != levels[i].keys { continue }
+            if best is .Some(b) { if out[b].n <= out[j].n { continue } }
+            best = .Some(j)
+        }
+        let from: [Part] = if best is .Some(j) { out[j..j + 1] } else { parts[0..parts.len()] }
+        let at: u64 = if best is .Some(_) { 0 } else { piece }
+        let made: Part = if packing is .Some(g) {
+            merge_parts(from, at, specs, 1, g.mask(levels[i].keys), .None, [], shared, false, 0, 1)
+        } else { merge_parts(from, at, specs, nk, -1, .Some(sets[levels[i].set]), [], shared, false, 0, 1) }
+        out.push(move made)
+    }
+    out
+}
+
+priv fn no_groups() -> Part { Part { n: 0, keys: [], marks: [], rows: [], states: [] } }
+
+/// Merges the workers' groups by all keys into those of every set, on every core. ClickHouse makes the
+/// sets of a ROLLUP from one another too, but with whole tables (`RollupTransform`). Here the groups are
+/// split by keys that most sets have, so that a piece makes those by itself. The rest are few by then,
+/// or get split once more.
+pub fn Context.merge_sets(cx: Context, p: Prog, mut parts: Vec<Part>, specs: Vec<StateSpec>, total: u64, place: Vec<u64>) -> Vec<Share> needs { std.tasks.Tasks } {
+    let nk: u64 = p.outs.len()
+    let sets: view Vec<Vec<u64>> = p.sets_of
+    let levels: Vec<Level> = levels_of(sets)
+    let pieces: u64 = pieces_for(total, cx.workers)
+    let packing: Option<Packing> = find_packing(parts, nk)
+    let by: u64 = split_keys(parts, total, pieces, nk, levels)
+    std.tasks.par_for_chunks_mut<Part>(mut parts.slice_mut(0, parts.len()), 1, |_k: u64, mut some: [Part]| { split_part(mut some[0], pieces, .None, packing, by) })
+    let jobs: Vec<u64> = [k for k in 0..pieces]
+    let made: Vec<Vec<Part>> = std.tasks.par_map_dynamic<u64, Vec<Part>>(jobs, 1, |k: u64| -> Vec<Part> { merge_levels(parts, k, levels, sets, specs, nk, packing, cx.dicts) })
+    parts.clear()
+    let ready: Vec<Ready> = []
+    for i in 0..levels.len() {
+        let mine: Vec<Part> = []
+        let n: u64 = 0
+        for k in 0..pieces {
+            let x: Part = std.mem.replace<Part>(mut made[k][i], no_groups())
+            n += x.n
+            if x.n > 0 { mine.push(move x) }
+        }
+        if levels[i].keys & by != by { mine = merge_again(mut mine, n, specs, if packing is .Some(_) { 1 } else { nk }, cx.workers, cx.dicts) }
+        // The set without keys has a row even when there was none to read.
+        if mine.len() == 0 && levels[i].keys == 0 { mine.push(empty_group(specs, nk)) }
+        for x in move mine { ready.push(Ready { set: levels[i].set, part: move x, share: Share { n: 0, cols: [], error: .None } }) }
+    }
+    std.tasks.par_for_chunks_mut<Ready>(mut ready.slice_mut(0, ready.len()), 1, |_k: u64, mut some: [Ready]| { ready_share(cx, p, mut some[0], packing, place) })
+    let out: Vec<Share> = []
+    for x in move ready { out.push(std.mem.replace<Share>(mut x.share, Share { n: 0, cols: [], error: .None })) }
+    out
+}
+
+priv fn ready_share(cx: Context, p: Prog, mut r: Ready, packing: Option<Packing>, place: Vec<u64>) {
+    let x: Part = std.mem.replace<Part>(mut r.part, no_groups())
+    if packing is .Some(g) { g.unpack_keys(mut x) }
+    r.share = cx.share(p, mut x, .Some(p.sets_of[r.set]), place)
+}
+
+/// Merges `n` groups of one set that pieces made on their own.
+priv fn merge_again(mut mine: Vec<Part>, n: u64, specs: Vec<StateSpec>, nk: u64, workers: u64, shared: Vec<parquet.StrTable>) -> Vec<Part> needs { std.tasks.Tasks } {
+    if mine.len() <= 1 { return std.mem.replace<Vec<Part>>(mut mine, []) }
+    if n <= SPLIT_GROUPS { return [merge_parts(mine, 0, specs, nk, -1, .None, [], shared, false, 0, 1)] }
+    let pieces: u64 = pieces_for(n, workers)
+    std.tasks.par_for_chunks_mut<Part>(mut mine.slice_mut(0, mine.len()), 1, |_k: u64, mut some: [Part]| { split_part(mut some[0], pieces, .None, .None, std.u64.MAX) })
+    let jobs: Vec<u64> = [k for k in 0..pieces]
+    std.tasks.par_map_dynamic<u64, Part>(jobs, 1, |k: u64| -> Part { merge_parts(mine, k, specs, nk, -1, .None, [], shared, false, 0, 1) })
+}
+
+/// Into how many pieces to split `n` groups.
+priv fn pieces_for(n: u64, workers: u64) -> u64 {
+    let out: u64 = 1
+    while out < 128 && (out < workers * 4 || out * PIECE_GROUPS < n) { out *= 2 }
+    out
+}
