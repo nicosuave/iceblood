@@ -193,7 +193,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
 | C6 | Dictionary filters by code (design 1, CH) | Codes never compare across chunks | Built |
 | C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
-| C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Not needed yet: nested columns aren't read |
+| C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. Lists and maps aren't read |
 
 ## Bugs the sources fixed, as fixtures
 
