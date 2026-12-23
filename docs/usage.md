@@ -347,7 +347,20 @@ A word is a run of letters and digits, whatever their case. Everything else part
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
 constant. A null text is neither found nor not found.
 
-A search reads the text of every row, unless the column has an index:
+`bm25` ranks. It takes a text column of a table and the words to look for, and gives more to texts that have
+them often, are short, or have the rarer ones:
+
+```sql
+select id, bm25(body, 'disk failure') as score from tickets where hasAnyTokens(body, 'disk failure')
+order by score desc, id limit 10
+```
+
+The formula is Lucene's, with k1 = 1.2 and b = 0.75. How rare a word is, and how long texts are on average, is
+taken from the whole table, whatever else the query asks for. A text without the words has 0, a null has null.
+Without an index it reads every text of the table for that. With one it reads the index, and the texts only of files
+that the index doesn't cover.
+
+A search or a ranking reads the text of every row, unless the column has an index:
 
 ```sql
 create index on tickets using text (body)                              -- `with (positions = false)` makes it smaller
@@ -357,8 +370,8 @@ reindex tickets                                                        -- after 
 An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
 its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. A text
 that is only searched, and not shown, isn't read at all where the index can tell. `not` still reads the text.
-On 4 million comments of Hacker News (586 MB compressed) an index took 18 seconds and 1.8 GB of memory to make
-with 4 cores, and is 712 MB.
+On 4 million comments of Hacker News (586 MB compressed) an index took 12 seconds and 1.5 GB of memory to make
+with 4 cores, and is 521 MB, of which positions are 280.
 
 ## Iceberg REST catalogs
 
