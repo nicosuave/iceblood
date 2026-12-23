@@ -64,6 +64,14 @@ left goes away whole. If another writer changes the table meanwhile, the stateme
 `update .. from` or `delete .. using` meets several times counts once.
 
 ```sql
+with old as (select id from archive.orders) delete from sales.orders o using old where o.id = old.id;
+update sales.orders set region = 'us' where id = 3 returning id, upper(region) as region;
+```
+
+`insert`, `update`, `delete` and `merge` can have queries named before them, and `returning` answers with the rows that
+they changed: as they are now, or as they were if they were deleted. For `merge`, `merge_action` says which it was.
+
+```sql
 create or replace table sales.top partitioned by (region) as select region, count(*) n from sales.orders group by region;
 alter table sales.orders add column note varchar;
 alter table sales.orders add column items.element.price decimal(9, 2);
