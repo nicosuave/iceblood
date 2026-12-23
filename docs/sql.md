@@ -34,7 +34,8 @@ See [writing tables](tables.md), [Parquet files](parquet.md) and [search](search
 `boolean`, `integer`, `bigint`, `float`, `double`, `decimal(p, s)` up to 38 digits, `varchar`, `blob`, `uuid`, `date`,
 `time`, `timestamp`, `timestamptz`, `timestamp_ns`, lists (`int[]`), structs (`struct(a int)`) and maps
 (`map(varchar, int)`). `tinyint` and `smallint` become `integer`. `hugeint`, unsigned types, `interval` and `json`
-can't be column types. Variants and geometries are read but can't be made into columns yet.
+can't be column types. `variant`,
+`geometry` and `geography` can.
 
 `timestamptz` is always shown in UTC, and the time zone can't be set.
 
@@ -53,7 +54,6 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 - Computed whole numbers are `BIGINT`, and go to 128 bits where DuckDB reports an overflow:
   `9223372036854775807 + 1` is `9223372036854775808`.
 - Intervals are constants only: `interval 1 hour * id` is an error.
-- `^` and `**` aren't operators. Use `pow`.
 - `update .. from` and `delete .. using` count a row once; `merge` refuses to update a row twice.
 
 ## Not supported
@@ -82,8 +82,13 @@ There are `variant_extract`, `variant_extract_string`, `variant_exists`, `varian
 
 Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
 from whatever columns each file has for it. A query that takes only fields of it (`v.a`, `v.b.c::date`, `v.l[1].x`) reads
-only the columns those are in, and a filter on such a field skips what the bounds of its column rule out. In Arrow they are the extension type `arrow.parquet.variant`: a struct of
-`metadata` and `value`.
+only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
+In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
+
+A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
+manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
+widest. Variants inside lists and structs are written whole.
 
 ## Geometries
 
@@ -92,5 +97,10 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 `st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
 `st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
 (`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+In `CREATE TABLE` the types are `geometry`, `geometry('EPSG:3857')`, `geography` and `geography('OGC:CRS84', 'karney')`,
+the last saying how edges run. Without a reference system they have Iceberg's own, longitude and latitude. Files and
+manifests get the box around all geometries; for geographies only when they are points, since an edge on the globe can
+leave the box around its ends. `&&` with a constant skips files and row groups by those boxes.
 
 Geometric computation, such as distances and areas, isn't there.

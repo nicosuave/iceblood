@@ -19,9 +19,9 @@ Blood. No C, C++ or Rust libraries.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
 - **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
-  snapshot expiry, orphan file removal, rollback, tags and branches.
+  compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
 - **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
-- **Search**: full-text search with optional indexes, and exact nearest-neighbour search over vectors.
+- **Search**: full-text search with BM25 ranking and optional indexes, and exact nearest-neighbour search over vectors.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/performance.md#memory).
 - **A CLI and a server**: one binary, `iceblood`. The server streams Apache Arrow over HTTP, and there is an
   ADBC driver for Python and other languages.
@@ -96,7 +96,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
 [Functions](docs/functions.md) that DuckDB has and iceblood lacks include medians and quantiles, regular expressions,
-JSON, `range` and most math.
+JSON and `range`.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
