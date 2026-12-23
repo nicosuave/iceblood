@@ -44,6 +44,9 @@ priv struct Part {
     priv off: u64,
     priv len: u64,
     priv at: u64,
+    /// How many of its first bytes the buffer already holds, from a try that was cut off. Only bytes
+    /// of the version that the group's tag names count: see [[Loop]]'s `tags`.
+    priv skip: u64,
     priv tries: u32,
     /// Not before this time, after a failure.
     priv not_before: u64,
@@ -93,6 +96,8 @@ priv struct Conn {
     priv rx: std.bytes.Bytes,
     priv head: Option<Head>,
     priv got: u64,
+    /// Whether the response carries its group's tag, so that another one can continue it.
+    priv tagged: bool,
     priv sent_ns: u64,
     priv first_ns: u64,
     /// The last time bytes moved.
@@ -120,6 +125,10 @@ pub struct Loop {
     priv groups: Vec<Option<Group>>,
     /// Each group's bytes. See [[put_at]] for how they fill up.
     priv bufs: Vec<std.bytes.Bytes>,
+    /// The strong ETag of each group's object, from the first response that had one, or empty. A read
+    /// that was cut off continues where it stopped only under `If-Match` with this tag, so its two
+    /// halves are of one version. Without a tag, or once it no longer matches, it starts over.
+    priv tags: Vec<str>,
     /// Ciphertext and plaintext on their way to a group. All connections share them, so they stay
     /// in cache.
     priv cipher: std.bytes.Bytes,
@@ -161,7 +170,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
         cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], bufs: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
+        queue_at: 0, groups: [], bufs: [], tags: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
 }
 
@@ -196,20 +205,20 @@ pub fn Loop.in_flight(l: Loop) -> u64 { l.open + l.done.len() }
 pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, plan.offs.len(), plan.total)?
     for i in 0..plan.offs.len() {
-        l.queue.push(Part { group: g, want: .Range, off: plan.offs[i], len: plan.lens[i], at: plan.ats[i], tries: 0, not_before: 0 })
+        l.queue.push(Part { group: g, want: .Range, off: plan.offs[i], len: plan.lens[i], at: plan.ats[i], skip: 0, tries: 0, not_before: 0 })
     }
 }
 
 /// Reads the whole object.
 pub fn Loop.submit_whole(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 0)?
-    l.queue.push(Part { group: g, want: .Whole, off: 0, len: 0, at: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Whole, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
 }
 
 /// Asks for the object's length, delivered as eight little-endian bytes.
 pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8)?
-    l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
 }
 
 /// Sends `r`. Its answer's `status` is the HTTP status, or a fault if none came.
@@ -224,7 +233,7 @@ pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } 
     made.grant = .None
     made.call = .Some(r.clone())
     l.groups[g] = .Some(move made)
-    l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
 }
 
 priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64 needs { std.sys.Dns } fails { StoreError } {
@@ -247,10 +256,12 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64
     if l.free.try_pop() is .Some(k) {
         l.groups[k] = .Some(move g)
         l.bufs[k] = room_for(total)
+        l.tags[k] = ""
         return k
     }
     l.groups.push(.Some(move g))
     l.bufs.push(room_for(total))
+    l.tags.push("")
     l.groups.len() - 1
 }
 
@@ -309,6 +320,7 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     l.queue_at = 0
     l.groups.clear()
     l.bufs.clear()
+    l.tags.clear()
     l.free.clear()
     l.done.clear()
 }
@@ -360,7 +372,7 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
             let c: u64 = gone ?? l.conns.len()
             if c == l.conns.len() {
                 l.conns.push(Conn {
-                    link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0,
+                    link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
                     sent_ns: 0, first_ns: 0, alive_ns: 0, served: 0, writing: false,
                 })
             }
@@ -536,9 +548,10 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         body = r.body.clone()
     } else {
         let verb: str = if p.want == .Length { "HEAD" } else { "GET" }
-        let range: str = if p.want == .Range { "bytes=${p.off}-${p.off + p.len - 1}" } else { "" }
+        let range: str = if p.want == .Range { "bytes=${p.off + p.skip}-${p.off + p.len - 1}" } else { "" }
         text = "$verb ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n"
         if range.len() > 0 { text = "${text}Range: $range\r\n" }
+        if p.skip > 0 { text = "${text}If-Match: ${l.tags[p.group]}\r\n" }
         if g.grant is .Some(k) && l.grants[k].cfg.key.len() > 0 {
             text = "$text${sign_v4(l.grants[k].cfg, g.rg, "s3", verb, host, path, query, range, EMPTY_SHA, std.sys.Clock.wall())}"
         }
@@ -551,6 +564,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     l.conns[c].rx.clear()
     l.conns[c].head = .None
     l.conns[c].got = 0
+    l.conns[c].tagged = false
     l.conns[c].sent_ns = now
     l.conns[c].alive_ns = now
     l.conns[c].first_ns = 0
@@ -708,7 +722,7 @@ priv fn landing(l: Loop, c: u64) -> Option<(u64, u64)> {
     if (p.want != .Range && p.want != .Whole) || l.conns[c].rx.len() > 0 { return .None }
     let b: view std.bytes.Bytes = l.bufs[p.group]
     let left: u64 = h.length - l.conns[c].got
-    if left == 0 || b.len() != p.at + l.conns[c].got || b.cap() < b.len() + left + RECORD_ROOM { return .None }
+    if left == 0 || b.len() != p.at + p.skip + l.conns[c].got || b.cap() < b.len() + left + RECORD_ROOM { return .None }
     .Some((p.group, left))
 }
 
@@ -797,24 +811,36 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
             l.conns[c].head = .Some(head)
             return digest_call(mut l, c, head)
         }
+        // The object is no longer the one the first bytes came from.
+        if head.status == 412 && p.skip > 0 {
+            start_over(mut l, c)
+            return false
+        }
         if head.status >= 300 {
             if !follow(mut l, c, head) { refused(mut l, c, head.status, pause) }
             return false
         }
         let bad: bool = match p.want {
-            .Range => head.length != p.len || (head.status != 206 && head.status != 200)
+            .Range => head.length != p.len - p.skip || (head.status != 206 && head.status != 200)
             .Whole => head.length == NO_LENGTH
             .Length => head.length == NO_LENGTH
             .Call => false
         }
         if bad {
-            broken(mut l, c, FAULT_PROTOCOL)
+            if p.skip > 0 { start_over(mut l, c) } else { broken(mut l, c, FAULT_PROTOCOL) }
             return false
         }
         // Servers that ignore Range answer 200 with the whole object; a full-length read is the same.
         if p.want == .Range && head.status == 200 && p.off > 0 {
             finish_part(mut l, c, FAULT_PROTOCOL)
             hang_up(mut l, c)
+            return false
+        }
+        let tag: str = strong_tag(header_value(l.conns[c].rx.view_of()[0..head.size], "etag") ?? "")
+        if l.tags[p.group].len() == 0 { l.tags[p.group] = tag.clone() }
+        l.conns[c].tagged = tag.len() > 0 && tag == l.tags[p.group]
+        if p.skip > 0 && !l.conns[c].tagged {
+            start_over(mut l, c)
             return false
         }
         if l.groups[p.group] is .Some(_) { size_group(mut l, p, head) }
@@ -829,7 +855,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
         return false
     }
     if n > 0 {
-        if direct < n { put_at(mut l.bufs[p.group], p.at + l.conns[c].got + direct, l.conns[c].rx.view_of()[from..l.conns[c].rx.len()]) }
+        if direct < n { put_at(mut l.bufs[p.group], p.at + p.skip + l.conns[c].got + direct, l.conns[c].rx.view_of()[from..l.conns[c].rx.len()]) }
         l.conns[c].got += n
         l.stats.bytes += n
     }
@@ -1003,6 +1029,22 @@ priv fn retry_after(value: str) -> u64 {
     std.num.min(s * 1_000_000_000, MAX_PAUSE_NS)
 }
 
+/// The tag if it promises that equal tags mean equal bytes and can go back in a header, or "".
+priv fn strong_tag(tag: str) -> str {
+    if tag.len() < 2 || tag.len() > 256 || !tag.starts_with("\"") || !tag.ends_with("\"") { return "" }
+    for b in std.bytes.of_str(tag) { if b <= ' ' || b == 127 { return "" } }
+    tag.clone()
+}
+
+/// Asks again for all of a read whose first bytes are of no more use.
+priv fn start_over(mut l: Loop, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(p) = l.conns[c].job else { return }
+    let q: Part = p
+    q.skip = 0
+    l.conns[c].job = .Some(q)
+    broken(mut l, c, FAULT_PROTOCOL)
+}
+
 /// Closes the connection and queues its request again, unless it has failed too often.
 priv fn broken(mut l: Loop, c: u64, why: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } { try_again(mut l, c, why, 0) }
 
@@ -1011,14 +1053,23 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
     let reused: bool = l.conns[c].served > 0 && l.conns[c].first_ns == 0
     hang_up(mut l, c)
     let .Some(p) = l.conns[c].job else { return }
-    // A server may close an idle connection just as a request leaves, which says nothing about it.
-    let tries: u32 = if reused { p.tries } else { p.tries + 1 }
+    let q: Part = p
+    // What arrived needn't be asked for again.
+    let kept: u64 = if p.want == .Range && l.conns[c].tagged { l.conns[c].got } else { 0 }
+    q.skip += kept
+    if kept > 0 {
+        l.stats.resumes += 1
+        l.stats.resumed_bytes += kept
+    }
+    // A server may close an idle connection just as a request leaves, which says nothing about it. Nor
+    // is it a failed try if a good share of the bytes came, and that can't go on forever.
+    let gained: bool = kept > 0 && kept >= (p.len - p.skip) / 4
+    let tries: u32 = if reused || gained { p.tries } else { p.tries + 1 }
     let most: u32 = if p.want == .Call { CALL_TRIES } else if l.servers[l.conns[c].server].reached { MAX_TRIES } else { REACH_TRIES }
     if tries >= most { return finish_part(mut l, c, why) }
     l.conns[c].job = .None
     l.busy -= 1
     l.stats.retries += 1
-    let q: Part = p
     q.tries = tries
     let now: u64 = std.sys.Clock.now()
     let pause: u64 = if tries == 0 { 0 } else { std.num.min(20_000_000u64 << tries.to_u64(), MAX_PAUSE_NS) }
