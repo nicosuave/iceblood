@@ -342,7 +342,7 @@ class Case:
         self.skip = r.choice(["past", "past", "past", "next", "next", (r.choice(["FIRST", "LAST"]), r.choice(VARIABLES + ["u"]))])
         small = lambda: None if r.random() < 0.1 else r.randint(0, 6)
         self.data = [dict(p=p, o=o, x=small(), y=small()) for p in range(r.randint(1, 3)) for o in range(r.randint(1, 9))]
-        self.long = duckdb and r.random() < 0.02
+        self.long = r.random() < 0.02 and duckdb
         mixed = r.sample(self.data, len(self.data))
         values = ", ".join("(%d, %d, %s, %s)" % (d["p"], d["o"], *(f"{d[c]}::INT" if d[c] is not None else "NULL::INT" for c in "xy")) for d in mixed)
         rows = {"one": "ONE ROW PER MATCH", "all": "ALL ROWS PER MATCH OMIT EMPTY MATCHES", "empty": "ALL ROWS PER MATCH SHOW EMPTY MATCHES", "unmatched": "ALL ROWS PER MATCH WITH UNMATCHED ROWS"}[self.rows]
@@ -350,7 +350,7 @@ class Case:
         table = f"SELECT * FROM (VALUES {values}) v(p, o, x, y)"
         if self.long:
             # Rows for several batches, only for DuckDB to compare.
-            n, cut, k = r.choice([5000, 20000]), r.choice([50, 700, 100000]), r.randint(1, 1000)
+            (n, cut), k = r.choice([(5000, 100000), (20000, 50), (20000, 700), (100000, 200)]), r.randint(1, 1000)
             table = f"SELECT i // {cut} AS p, i AS o, CASE WHEN i % 13 <> 5 THEN (i * i * 31 + i * {k}) % 11 % 7 END AS x, (i * 5 + i * i * {k}) % 17 % 7 AS y FROM range({n}) s(i)"
         self.sql = (
             f"SELECT * FROM ({table}) t MATCH_RECOGNIZE (PARTITION BY p ORDER BY o MEASURES "
@@ -378,8 +378,8 @@ def shown(rows):
     return sorted(["NULL" if x is None else str(x) for x in row] for row in rows)
 
 
-def iceblood(sql):
-    p = subprocess.run([BINARY, "--folder", HOME, sql], capture_output=True, text=True, timeout=60)
+def iceblood(sql, *more):
+    p = subprocess.run([BINARY, "--folder", HOME, *more, sql], capture_output=True, text=True, timeout=60)
     if p.returncode not in (0, 1):
         return f"crash {p.returncode} {p.stderr[:300]}"
     if p.returncode:
@@ -398,6 +398,8 @@ def one(seed):
     case = Case(seed)
     mine, plain = iceblood(case.sql), case.plainly()
     theirs = of_duckdb(case.sql) if duckdb else None
+    if case.long and (other := iceblood(case.sql, "--without", "parts")) != mine:
+        mine = f"changes without its shortcut: {str(mine)[:200]} {str(other)[:200]}"
     same = lambda l, r: l == r or isinstance(l, str) and isinstance(r, str) and l.startswith("error") and r.startswith("error")
     return case, mine, plain, theirs, plain is None or same(mine, plain), theirs is None or same(mine, theirs)
 

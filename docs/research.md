@@ -11,7 +11,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -218,6 +218,21 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | X11 | Quantiles from a small sample: a full buffer is sorted and every other value goes on with twice the weight ([KLL](https://arxiv.org/abs/1603.05346)). DuckDB keeps a t-digest | The least and greatest are kept exactly; from a million rows on only a part is looked at | Built: `Sample` in `pkg/exec/sketch.blood`. KLL for its proven bound, which a t-digest lacks. Between values it goes as a t-digest does, so few rows give DuckDB's answers |
 | X12 | Medians and quantiles by partitioning around the wanted places and not sorting (quickselect, DuckDB's `QuantileState` with `nth_element`) | Several shares are taken in order, each within what the last left | Built: `pkg/exec/statistics.blood`. Windows gather each frame afresh; DuckDB's sorted trees for moving frames are **missing** |
 | X13 | `mode`, `entropy` and `histogram` as a count per value and then an aggregate over the counts (DuckDB's `FrequencyAggregateRewrite`) | Only where every aggregate of the query allows it | Built: `pkg/engine/counts.blood`. 10 to 25 times faster where few values repeat, and level with DuckDB; 1.5 to 2 times its time where nearly all differ. **Differs**: DuckDB computes the query's other aggregates apart and joins them, here those that can be taken in two steps (counts, sums, extremes) are, and with others beside them, FILTER or DISTINCT nothing changes. Equal counts keep the first of the values where rows have an order |
+
+## Row patterns
+
+`MATCH_RECOGNIZE`. The whole write-up: [research/match-recognize.md](research/match-recognize.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| Q1 | Conditions that don't depend on the match are evaluated once for every row, in vectors (D 25255, DataFusion) | Those that do are told apart by what they read | Built, `Context.mask_rows` in `pkg/exec/match.blood`. **Goes further**: `AND` is split, so only the dependent part waits |
+| Q2 | One pass from the back finds where a match can still be completed, and the pass from the front never goes back (Frisch and Cardelli), with automaton states made when first met (RE2) | Perl's preference is kept; a round that takes no row ends a repetition | Built, `Ahead` in `pkg/exec/pattern.blood`. **Differs on purpose** from D, which remembers failures by place and row, and DataFusion, which carries all ways along |
+| Q3 | Failures remembered, so that no way is tried twice (D 25255) | Only as long as the conditions allow; otherwise a limit on states | Built for conditions that depend on the match, `pkg/exec/retrace.blood`. **Goes further**: keyed by what later conditions can see, and given up while it doesn't help. No limit on states |
+| Q4 | Partitions without a row that every match needs are dropped before the sort (DataFusion) | Not with unmatched rows or patterns that may be empty | Built, `--without parts`, when under one in 64 rows meets the condition |
+| Q5 | Joins of up to three variables find the stretches that can match ([joins](https://www.vldb.org/pvldb/vol16/p1181-zhu.pdf)) | Chosen by cost; at worst 1.3 times slower | **Missing.** Q1 and Q2 leave less to save |
+| Q6 | The partitions of Q4 filter the scan of the other columns | | **Missing** |
+| Q7 | A start is absorbed by an earlier one that must do as well (PostgreSQL's patch) | Only for patterns and conditions where that is certain | **Missing.** Q2 does it when no condition depends on the match |
+| Q8 | Measures as windows over the matches (D 25255) | | **Differs on purpose**: only aggregates such as `median` and `list`. Navigation and simple aggregates are computed while matches are written |
 
 ## Spilling to disk
 

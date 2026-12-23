@@ -50,6 +50,31 @@ select unnest([1, 2]), '[1, 2]'::int[], '{a: 1}'::struct(a int);
 
 They can be compared, sorted, grouped, joined on and unnested. A lambda can't hold a subquery.
 
+## Row patterns
+
+`match_recognize` finds rows that match a pattern, in the order given. Here, prices that fall and then rise:
+
+```sql
+select * from ticks match_recognize (
+  partition by symbol order by ts
+  measures first(ts) as start, last(down.price) as low, last(up.price) as high, count(*) as n
+  one row per match
+  after match skip past last row
+  pattern (top down+ up+)
+  define down as price < prev(price), up as price > prev(price)
+)
+```
+
+- **Patterns:** `a b`, `a | b`, `( )`, `*`, `+`, `?`, `{2}`, `{2,}`, `{,3}`, `{2,3}`, each with a `?` after it to take as few as possible, `^`, `$`,
+  `permute(a, b)`, and `{- a -}` for rows that are matched but not shown. A variable without a condition fits any row.
+- **Conditions and measures:** `a.x`, `prev`, `next`, `first`, `last`, `classifier()`, `match_number()` and aggregates. In measures
+  any aggregate works, and `final` and `running` say whether they see the whole match. `subset u = (a, b)` names several variables.
+- **Rows:** `one row per match`, or `all rows per match` with `show empty matches`, `omit empty matches` or `with unmatched rows`.
+- **Next match:** `after match skip` with `past last row`, `to next row`, `to first a` or `to last a`.
+
+Measures need `as`. A pattern can have 64 variables. Conditions can't hold subqueries. A repetition ends with a round that takes no row, so `(a? | b)*`
+stops at the first `b`, where DuckDB 2.1 goes on. [How it works](research/match-recognize.md).
+
 ## Differences from DuckDB
 
 - Computed whole numbers are `BIGINT`, and go to 128 bits where DuckDB reports an overflow:

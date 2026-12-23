@@ -17,6 +17,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
+| [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
 | [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
