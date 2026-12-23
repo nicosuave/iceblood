@@ -177,7 +177,8 @@ select file_path, readable_metrics.at.lower_bound from orders.files where record
 select * from orders.partitions version as of 5781947118336215154;
 ```
 
-If there is a table that is really called `orders.files`, that is what the name means. `position_deletes` isn't there yet.
+If there is a table that is really called `orders.files`, that is what the name means. `orders.position_deletes` has
+every row that is marked as deleted by its place in a file.
 
 ## Looking after tables
 
