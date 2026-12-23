@@ -147,7 +147,8 @@ body that ends early as a failure, never as a short result. `GET /v1/query/ID` t
 {"id":"q1","state":"failed","error":{"message":"...","sqlstate":"58030"}}
 ```
 
-`state` is `running`, `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end.
+`state` is `running`, `ready`, `done`, `failed` or `cancelled`. It is kept for 60 seconds after the end,
+or less on a busy server, which forgets the queries that ended longest ago once it knows 1,024.
 
 ## Versions
 
