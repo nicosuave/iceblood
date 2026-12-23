@@ -18,6 +18,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
 - leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. Seed 1 has the known difference below.
+- anymatch.py (`BIN SEED N`): groups with two or three left joins, one of which has to have a match, over the tables of mk.py. Best on a build of tiny.sh.
 - onegroup.py (`BIN SEED N`): one big row group without a page index, in both page formats and without dictionaries. Makes its own table.
 
 - `vs3.py QDIR LAKE BIN [q1,q2]`: iceblood against DuckDB over the simulated S3, both cold: time, requests, bytes. Source simenv.sh first; `S3_DIR` is the folder that s3sim serves. Sets the store to 30 ms.

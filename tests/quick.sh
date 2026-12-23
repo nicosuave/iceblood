@@ -11,6 +11,7 @@ sql-compare/fuzz.py 1 600
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
+sql-compare/anymatch.py 1 150
 sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
 sql-compare/windows.py 1 100
