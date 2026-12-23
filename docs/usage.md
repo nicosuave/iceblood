@@ -12,8 +12,8 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 
 ## Tables
 
-With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
-Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
+With `ICEBERG_CATALOG_URI` set and no `--folder`, names are looked up in that [catalog](#iceberg-rest-catalogs).
+Otherwise a table is a directory under `--folder` (the current directory by default): `orders`, or
 `sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
 [Parquet files](#parquet-files).
 
@@ -471,7 +471,7 @@ answers as DuckDB.
 `iceblood serve` answers SQL over HTTP with Apache Arrow streams, which any Arrow library reads:
 
 ```sh
-iceblood serve --listen 127.0.0.1:8123 --warehouse s3://bucket/warehouse
+iceblood serve --listen 127.0.0.1:8123 --folder s3://bucket/warehouse
 curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
 ```
 

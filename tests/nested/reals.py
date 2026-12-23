@@ -64,7 +64,7 @@ for i in range(NQ):
     q=f"select count(*) as n,sum(id) as s,min(d) as a,max(f) as b from t{rnd.randrange(NT)} where {pred()}"
     if i%5==0: q=f"select count(*) as n from t{rnd.randrange(NT)} where {pred()}"
     n+=1; want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]
-    r=subprocess.run([BIN,'--warehouse',W+'/d','--stats',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
+    r=subprocess.run([BIN,'--folder',W+'/d','--stats',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
     got=list(csv.reader(io.StringIO(r.stdout)))[1:]
     P+=sum(map(int,re.findall(r"pages_pruned: (\d+)",r.stderr)))
     for k in tot:

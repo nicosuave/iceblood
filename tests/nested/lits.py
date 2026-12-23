@@ -56,7 +56,7 @@ select id from @V order by x limit 2 offset 1
 select s, count(distinct x) from @V group by s order by s'''.split('\n')]
 E=['select map{\'a\':1,\'a\':2}','select map([null],[1])',"select map(['a'],[1,2])","select [1,'a']","select {'a':1}||[1]","select [1][1:2:3]","select 5[1]","select [1","select {'a' 1}","select [{'a':1},[1]]"]
 def ask(q):
-    r=subprocess.run([sys.argv[1],*sys.argv[2:],'--warehouse',f'{TESTS}/dflt/d',q],env={},capture_output=True,text=True); return q,(r.stderr.strip()[:250] if r.returncode else list(csv.reader(io.StringIO(r.stdout,newline='')))[1:])
+    r=subprocess.run([sys.argv[1],*sys.argv[2:],'--folder',f'{TESTS}/dflt/d',q],env={},capture_output=True,text=True); return q,(r.stderr.strip()[:250] if r.returncode else list(csv.reader(io.StringIO(r.stdout,newline='')))[1:])
 bad=0
 with cf.ThreadPoolExecutor(3) as ex:
     for q,g in ex.map(ask,[q.replace('@V b',V.replace(' t(',' b(')).replace('@V a',V.replace(' t(',' a(')).replace('@V',V).replace('@S',VS) for q in Q]):

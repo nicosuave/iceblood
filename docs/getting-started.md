@@ -21,16 +21,21 @@ The result is one program. `./iceblood --help` lists its options.
 
 ## Connect to a catalog
 
-Give iceblood your Iceberg REST catalog's address, the warehouse in it and a way to sign in:
+Before everything else iceblood runs `~/.iceblood/init.sql`, if it is there. Attach your Iceberg REST catalog in it, and
+that is all there is to set up:
 
-```sh
-export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
+```sql
+-- ~/.iceblood/init.sql
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+USE prod.shop;
 ```
 
-`ICEBERG_CATALOG_WAREHOUSE` is the name that the catalog knows a warehouse by. A catalog with only one may not need
-it. For AWS Glue and S3 Tables the settings differ a little, see [catalogs](storage.md#iceberg-rest-catalogs).
+`'sales'` is the warehouse, the name that the catalog knows a set of tables by. A catalog with only one may take `''`.
+`prod` is what you call the catalog, and `USE` says where names without a namespace are looked up. A secret can also be
+a `TOKEN`. For AWS Glue, S3 Tables and others see [catalogs](storage.md#iceberg-rest-catalogs).
+
+No catalog is contacted until a query needs it.
 
 The catalog usually hands out keys for each table's files, or signs the requests for them. If yours does neither, set
 your store's own variables too, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`
@@ -38,13 +43,12 @@ your store's own variables too, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_
 
 ## Query
 
-A table is `namespace.name`:
-
 ```sh
-./iceblood tables                                  # namespaces
-./iceblood tables shop                             # tables in one
-./iceblood "select * from shop.orders limit 10"
-./iceblood --namespace shop "select count(*) from orders"
+./iceblood "show schemas"
+./iceblood "show tables"
+./iceblood "select * from orders limit 10"                  # prod.shop.orders
+./iceblood "select count(*) from returns.items"             # another namespace: prod.returns.items
+./iceblood "from dev.shop.orders"                           # another catalog, if you attached one as dev
 ```
 
 ## Make a table
@@ -69,7 +73,8 @@ time_us=57589
 ```
 
 The last line is the time the query took, in microseconds. It goes to standard error, so redirecting the output keeps
-only the CSV. Longer SQL can live in a file: `./iceblood --file query.sql`. One run takes one statement.
+only the CSV. Longer SQL can live in a file: `./iceblood --file query.sql`.
+Statements have semicolons between them.
 
 ## Parquet files
 
@@ -85,18 +90,16 @@ Set your store's variables for these. See [Parquet files](parquet.md).
 
 ## Without a catalog
 
-iceblood can also keep Iceberg tables in plain folders, with no catalog server. That is handy for trying it out, since
-there is nothing to set up. Leave `ICEBERG_CATALOG_URI` unset, and a table's name is its folder: `demo.orders` is
-`demo/orders` under the current one. The statements above work as they are.
-
-`--warehouse` names another folder to look in, on disk or in a store:
+iceblood can also keep Iceberg tables in plain folders, with no catalog server, which is handy for trying it out. Say
+which folder, on disk or in a store, and a table's name is its folder in it:
 
 ```sh
-./iceblood --warehouse s3://bucket/tables "select count(*) from demo.orders"   # reads s3://bucket/tables/demo/orders
+./iceblood --folder . "create table demo.orders (id bigint)"                # makes ./demo/orders
+./iceblood --folder s3://bucket/tables "select count(*) from demo.orders"   # reads s3://bucket/tables/demo/orders
 ```
 
-It has nothing to do with `ICEBERG_CATALOG_WAREHOUSE`, and if you give it, the catalog isn't asked. Tables that a
-catalog manages can't be changed this way.
+Attached catalogs stay in reach as `catalog.namespace.table`, so this also copies tables into one. Tables that a catalog
+manages can't be changed by their folder.
 
 ## Where to go next
 

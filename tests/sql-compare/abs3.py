@@ -6,7 +6,7 @@ def sim(p,d=None): return op.open(urllib.request.Request('http://127.0.0.1:9100/
 sim('set?latency-us=30000&jitter-us=10000&conn-mbps=90&total-mbps=600',b'')
 k=lambda s,*n: next((s[x] for x in n if x in s),0)
 def run(b,f):
-    sim('reset',b''); t=time.time(); r=subprocess.run([b,'--warehouse','s3://'+lake,'--file',f],capture_output=True); assert r.returncode==0,r.stderr[-300:]
+    sim('reset',b''); t=time.time(); r=subprocess.run([b,'--folder','s3://'+lake,'--file',f],capture_output=True); assert r.returncode==0,r.stderr[-300:]
     t=time.time()-t; s=json.loads(sim('stats')); return t*1e3,k(s,'reads','gets','requests'),k(s,'read_bytes','bytes','bytes_sent')/1e6,r.stdout
 rows=[]
 for f in sorted(glob.glob(qd+'/*.sql')):

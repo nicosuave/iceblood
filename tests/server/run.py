@@ -20,9 +20,9 @@ for name in wanted:
     print(f"== {name}", flush=True)
     servers = []
     if name != "spill":  # which starts its own
-        servers.append(subprocess.Popen([binary, "serve", "--warehouse", warehouse]))
+        servers.append(subprocess.Popen([binary, "serve", "--folder", warehouse]))
     if name == "hard":
-        servers.append(subprocess.Popen([binary, "serve", "--warehouse", warehouse, "--listen", "127.0.0.1:8443", "--cert", cert, "--key", key],
+        servers.append(subprocess.Popen([binary, "serve", "--folder", warehouse, "--listen", "127.0.0.1:8443", "--cert", cert, "--key", key],
                                         env={**os.environ, "ICEBLOOD_TOKEN": "sesame"}))
     time.sleep(1.5)
     try:

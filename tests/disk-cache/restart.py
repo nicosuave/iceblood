@@ -82,7 +82,7 @@ def main():
                 continue
             # With a limit, one directory for all queries, so that it overflows.
             where = os.path.join(top, "all" if size else name)
-            base = [binary, "--warehouse", warehouse, "--stats", "--file", os.path.join(queries, name)]
+            base = [binary, "--folder", warehouse, "--stats", "--file", os.path.join(queries, name)]
             disk = base + ["--disk-cache", where] + (["--disk-cache-size", str(size)] if size else [])
             plain, t0, _ = run(base)
             first, t1, io1 = run(disk)

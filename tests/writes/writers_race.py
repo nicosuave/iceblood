@@ -10,7 +10,7 @@ then counts it as either.
 import subprocess, sys, tempfile, uuid
 
 ice, writers, more = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
-where = [] if "--catalog" in more else ["--warehouse", tempfile.mkdtemp(prefix="iceblood-concurrent-")]
+where = [] if "--catalog" in more else ["--folder", tempfile.mkdtemp(prefix="iceblood-concurrent-")]
 more = [m for m in more if m != "--catalog"]
 
 

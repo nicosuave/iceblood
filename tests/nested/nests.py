@@ -51,8 +51,8 @@ if S3:
                 p=dp+'/'+f; b=open(p,'rb').read(); x=b.replace(f'file://{W}'.encode(),b'file://'+W.encode()); assert b'file://' not in b; open(p,'wb').write(b.replace(W.encode(),f's3://nests{SEED}'.encode()))
     sim=subprocess.Popen([S3SIM,'--port',str(PORT),'--latency-us','2000','--conn-mbps','800','--total-mbps','4000',B],stdout=subprocess.DEVNULL); import time,atexit; time.sleep(.5); atexit.register(sim.kill)
 def ask(q):
-    if S3: return subprocess.run([BIN,*sys.argv[5:],'--warehouse',f's3://nests{SEED}/d',q],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{PORT}'},capture_output=True,text=True)
-    r=subprocess.run([BIN,*sys.argv[5:],'--warehouse',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
+    if S3: return subprocess.run([BIN,*sys.argv[5:],'--folder',f's3://nests{SEED}/d',q],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{PORT}'},capture_output=True,text=True)
+    r=subprocess.run([BIN,*sys.argv[5:],'--folder',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
     return r
 def exprs(e,t):
     out=[f'{e}::varchar',f'{e} is null']
