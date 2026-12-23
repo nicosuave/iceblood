@@ -32,6 +32,8 @@ and ends with an error when more differ than the known ones below.
 - `reals.py BIN SEED N`: filters on doubles and floats with NaN, infinities, both zeros and nulls.
 - `known.py BIN SEED N`: columns with one value in a file, and counts from metadata.
 - `nc.py`: which row groups and pages filters on doubles skip, by who wrote the file. Prints them, compares nothing.
+- `keydel.py BIN SEED TABLES`: random tables whose data and equality deletes come in turns, against DuckDB over the rows that are left.
+- `key_deletes.py NAME=BIN..`: repeated queries of tables with keys deleted by equality, which it makes. Runs over the store that `tests/remote/up.sh` starts.
 - `eqwide.py BIN SEED`: equality deletes on wide decimals, over the simulated store.
 - `dns.py BIN`: a store that moves to another address while the server runs. It changes `/etc/hosts` for the run, so it needs root; use a container.
 - `fx.py`: helpers that write tables with delete files, for `nestdel.py` and `eqwide.py`. `mapio.py` maps `s3://wh` to a folder.
