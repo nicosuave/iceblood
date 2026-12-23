@@ -33,22 +33,73 @@ priv fn create_ivf(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore
     }
     let files: Vec<iceberg.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
     let .Some(m) = find_clusters(j, o, f, metric, lists, files, pool)? else { fail said("column ${f.name} has no vectors yet, and an index is made from those that there are") }
-    attach_vectors(j, mut o, f, index_name(make, f), m, whole, files, mut lake, pool)?
+    attach_vectors(j, mut o, f, index_name(make, f), m, Making { whole: whole, lists: if lists == 0 { .None } else { .Some(lists) }, replaces: [] }, files, mut lake, pool)?
 }
 
 priv fn is_vectors(f: iceberg.Field) -> bool { f.nested.len() == 2 && f.nested[0].form == .List && f.nested[1].typ is .Float | .Double }
 
-/// Adds the data files that vector indexes don't cover. They go in the clusters that there are.
+/// How parts of an index are to be made.
+priv struct Making {
+    /// Whether they have the vectors too.
+    priv whole: bool,
+    /// How many clusters the index was asked to have, if it was.
+    priv lists: Option<u64>,
+    /// The parts that aren't needed once these are there.
+    priv replaces: Vec<str>,
+}
+
+/// Adds the data files that vector indexes don't cover, joined with the parts that aren't much larger. So an index
+/// that grows bit by bit has few parts, and a row is written again only as often as its part doubles. They go in the
+/// clusters that there are, unless no part is left: then they get new ones, as many as suit the rows there are now.
 priv fn more_vectors(j: Job, mut o: ledger.Open, files: Vec<iceberg.Entry>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     for x in move scan.vector_indexes(o.table, pool) catch { e => fail scan_error(e) } {
         let .Some(f) = o.table.field_by_id(x.field) else { continue }
         let more: Vec<iceberg.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
         if more.len() == 0 { continue }
-        let (whole, name): (bool, str) = (x.whole, x.name.clone())
+        let (whole, name, lists): (bool, str, Option<u64>) = (x.whole, x.name.clone(), x.lists)
+        let (joined, old) = parts_to_join(x.parts, files, more)
+        let all: bool = old.len() == x.parts.len()
         let m: vector.Model = move x.model
         m.ready()
-        attach_vectors(j, mut o, f, name, m, whole, more, mut lake, pool)?
+        let how = Making { whole: whole, lists: lists, replaces: move old }
+        if all { if find_clusters(j, o, f, m.metric, lists ?? 0, joined, pool)? is .Some(fresh) {
+            attach_vectors(j, mut o, f, name, fresh, how, joined, mut lake, pool)?
+            continue
+        } }
+        attach_vectors(j, mut o, f, name, m, how, joined, mut lake, pool)?
     }
+}
+
+/// `more` with the files of those of `parts` that are worth joining with them, and the names of these parts. A part
+/// that has mostly rows of files that are gone from the table is, whatever its size.
+priv fn parts_to_join(parts: Vec<scan.IndexPart>, files: Vec<iceberg.Entry>, more: Vec<iceberg.Entry>) -> (Vec<iceberg.Entry>, Vec<str>) {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..files.len() { at.insert(files[i].url.clone(), i) }
+    let (rows, taken): (u64, Map<str, bool>) = (0, Map.new())
+    for e in more { rows += e.rows }
+    // Each with the rows it has of files that are there, and of all.
+    let sizes: Vec<(u64, u64, u64)> = []
+    for i in 0..parts.len() {
+        let (live, all): (u64, u64) = (0, 0)
+        for f in parts[i].files {
+            all += f.rows
+            if at.contains(f.path) { live += f.rows }
+        }
+        sizes.push((live, i, all))
+    }
+    sizes.sort()
+    let (out, old): (Vec<iceberg.Entry>, Vec<str>) = (more.clone(), [])
+    for (live, i, all) in sizes {
+        if parts[i].id.len() == 0 || (live > 2 * rows && live > all / 2) { continue }
+        rows += live
+        old.push(parts[i].id.clone())
+        for f in parts[i].files {
+            if taken.contains(f.path) { continue }
+            taken.insert(f.path.clone(), true)
+            if at.lookup(f.path) is .Some(k) { out.push(files[k].clone()) }
+        }
+    }
+    (move out, move old)
 }
 
 /// Finds clusters for column `f`, or none if it has no vectors. `lists` 0 means as many as suit the rows.
@@ -85,13 +136,13 @@ priv fn find_clusters(j: Job, o: ledger.Open, f: iceberg.Field, metric: vector.M
 priv fn files_of(o: ledger.Open, files: Vec<iceberg.Entry>) -> scan.Relation { .Listed { table: o.table.clone(), files: files.clone(), seen: files.len() } }
 
 /// Makes index parts for column `f` of data files `files`, and adds each to the table as soon as it is made.
-/// They have the vectors too if they should be `whole`, unless those are doubles: distances from these
+/// They have the vectors too if they should, unless those are doubles: distances from these
 /// rounded to floats wouldn't be exact.
 @overflow(wrap)
-priv fn attach_vectors(j: Job, mut o: ledger.Open, f: iceberg.Field, name: str, m: vector.Model, whole: bool, files: Vec<iceberg.Entry>, mut lake: Lake, pool: objstore.Pool)
+priv fn attach_vectors(j: Job, mut o: ledger.Open, f: iceberg.Field, name: str, m: vector.Model, how: Making, files: Vec<iceberg.Entry>, mut lake: Lake, pool: objstore.Pool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let keep: bool = whole && f.nested[1].typ == .Float
+    let keep: bool = how.whole && f.nested[1].typ == .Float
     let d: u64 = m.centroids.dims
     // A part is made in memory: twice a code and its factors for each row, and all of it again when it is put in order
     // and in a file. The same goes for the vectors.
@@ -113,7 +164,10 @@ priv fn attach_vectors(j: Job, mut o: ledger.Open, f: iceberg.Field, name: str, 
         if r.urls != [e.url.clone() for e in mine] { fail said("the table's data files were listed twice") }
         let made: vector.Built = r.sink.builder.finish(m, f.id, [vector.Covered { path: e.url.clone(), rows: e.rows } for e in mine])
         let blob = puffin.Blob { typ: vector.PART_TYPE, fields: [f.id], props: [(vector.HEAD, "${made.head.len()}"), ("name", name.clone()), ("metric", m.metric.name())] }
-        if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
+        if how.lists is .Some(n) { blob.props.push(("lists", "$n")) }
+        // Once the last one is there, everything that the old ones cover is covered again.
+        if from == files.len() && how.replaces.len() > 0 { blob.props.push((puffin.REPLACES, std.text.join(how.replaces, " "))) }
+        if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.props.push((puffin.ID, "${s.id}-${std.hash.crc32c(made.head)}")); blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
         let bytes: Vec<Vec<u8>> = [std.mem.take(mut made.lists)]
         for x in move made.vectors { bytes.push(move x) }
         bytes.push(std.mem.take(mut made.head))

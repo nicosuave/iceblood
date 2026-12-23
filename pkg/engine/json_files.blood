@@ -1,0 +1,436 @@
+/// JSON files that a query names itself: `FROM 'events/*.json'`, `read_json` with options, and its kin. Options,
+/// rules and names follow DuckDB (extension/json/json_scan.cpp and json_functions/read_json.cpp).
+///
+/// The scan gives each key as a column of JSON text (pkg/scan/json.blood). What stands for the file in a query is
+/// itself a query over that, which turns the text into the types that the options give or a sample shows.
+namespace engine
+
+/// `path` in lower case, without what follows the name in a web address. Elsewhere a `?` belongs to a pattern.
+priv fn low_name(path: str) -> str {
+    let low: str = std.text.lower(path)
+    if low.starts_with("http://") || low.starts_with("https://") { low.split("?")[0].clone() } else { low }
+}
+
+/// Whether a table's name is that of a JSON file. `.metadata.json` is a table's own.
+priv fn is_json_file(path: str) -> bool {
+    let low: str = low_name(path)
+    for end in [".gz", ".zst"] { if low.ends_with(end) { low = low[..low.len() - end.len()].clone() } }
+    if low.ends_with(".metadata.json") { return false }
+    low.ends_with(".json") || low.ends_with(".jsonl") || low.ends_with(".ndjson") || is_geojson(low)
+}
+
+priv fn is_geojson(low: str) -> bool { low.ends_with(".geojson") || low.ends_with(".geojsonl") }
+
+priv fn is_json_reader(name: str) -> bool {
+    name is "read_json" | "read_json_auto" | "read_ndjson" | "read_ndjson_auto" | "read_json_objects" | "read_json_objects_auto" | "read_ndjson_objects"
+}
+
+/// What a row is taken for.
+@derive(Copy, Eq)
+priv enum Records { Auto, Yes, No }
+
+/// What `read_json` can be told.
+priv struct JsonOptions {
+    priv files: FileOptions = FileOptions {},
+    /// Whether each row stays as it is.
+    priv objects: bool = false,
+    priv layout: json.Layout = .Auto,
+    priv packing: Option<scan.Packing> = .None,
+    priv lax: bool = false,
+    /// Names and types of the columns, if given, and otherwise whether they are looked for.
+    priv columns: Vec<(str, str)> = [],
+    priv look: bool = true,
+    /// Rows of each file that are looked at, and how many files.
+    priv rows: u64 = 20_480,
+    priv most_files: u64 = 32,
+    priv records: Records = .Auto,
+    priv date: str = "",
+    priv time: str = "",
+    priv geo: bool = false,
+    priv guess: Guessing = Guessing {},
+}
+
+priv const JSON_OPTIONS: str = "filename, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty, ignore_errors, format, array, compression, maximum_object_size, columns, auto_detect, sample_size, maximum_sample_files, records, dateformat, timestampformat, maximum_depth, field_appearance_threshold, map_inference_threshold, convert_strings_to_integers and case_insensitive_keys"
+
+priv fn open_json_call(mut b: Binder, name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, path: Vec<str>, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+    let o = JsonOptions { objects: name.contains("_objects"), layout: if name.starts_with("read_ndjson") { .Lines } else { .Auto } }
+    for (key, e) in named { o.set(mut b, key, e, name, at)? }
+    open_json(path, paths_of(mut b, args[0], name, at)?, o, pool, mut out)?
+}
+
+priv fn JsonOptions.set(mut o: JsonOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+    if key is "filename" | "hive_partitioning" | "hive_types" | "hive_types_autocast" | "union_by_name" | "allow_empty" { return set_file_option(mut o.files, mut b, key, e, name, at)? }
+    if key == "columns" { return o.set_columns(e, name, at)? }
+    if key == "file_row_number" { fail at_error(at, "$name has no option file_row_number: only Parquet files have it") }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    let only_objects: bool = o.objects && !(key is "ignore_errors" | "format" | "compression" | "maximum_object_size")
+    if only_objects || !(JSON_OPTIONS.replace(" and ", ", ").split(", ").contains(key) || key is "date_format" | "timestamp_format" | "geojson") {
+        fail at_error(at, "$name has no option $key. It has ${if o.objects { "filename, hive_partitioning, hive_types, union_by_name, allow_empty, ignore_errors, format, compression and maximum_object_size" } else { JSON_OPTIONS }}")
+    }
+    match key {
+        "format" => {
+            o.layout = match std.text.lower(option_text(x, key, name, at)?) {
+                "auto" => .Auto,
+                "unstructured" => .Values,
+                "newline_delimited" | "nd" => .Lines,
+                "array" => .Array,
+                _ => fail at_error(at, "format of $name is auto, newline_delimited, nd, array or unstructured"),
+            }
+        }
+        "compression" => {
+            o.packing = match std.text.lower(option_text(x, key, name, at)?) {
+                "auto" | "auto_detect" | "infer" => .None,
+                "none" | "uncompressed" => .Some(.None),
+                "gzip" => .Some(.Gzip),
+                "zstd" => .Some(.Zstd),
+                other => fail at_error(at, "$name can't unpack $other. compression is none, gzip, zstd or auto"),
+            }
+        }
+        "dateformat" | "date_format" => {
+            let f: str = option_text(x, key, name, at)?
+            o.date = option_form(if std.text.lower(f) == "iso" { "%Y-%m-%d" } else { f }, key, at)?
+        }
+        "timestampformat" | "timestamp_format" => {
+            let f: str = option_text(x, key, name, at)?
+            o.time = option_form(if std.text.lower(f) == "iso" { "%Y-%m-%dT%H:%M:%S.%fZ" } else { f }, key, at)?
+        }
+        "records" => {
+            let word: str = if x.typ == .Bool { if x.v != 0 { "true" } else { "false" } } else { option_text(x, key, name, at)? }
+            o.records = match word { "auto" => .Auto, "true" => .Yes, "false" => .No, _ => fail at_error(at, "records of $name is 'auto', 'true' or 'false'") }
+        }
+        // A row may be as long as it is.
+        "maximum_object_size" => { let _ = option_whole(x, key, name, at)? }
+        "sample_size" => {
+            o.rows = option_count(x, key, name, at)?
+            if o.rows == 0 { fail at_error(at, "sample_size of $name is positive, or -1 for all rows") }
+        }
+        "maximum_sample_files" => {
+            o.most_files = option_count(x, key, name, at)?
+            if o.most_files == 0 { fail at_error(at, "maximum_sample_files of $name is positive, or -1 for all files") }
+        }
+        "maximum_depth" => { o.guess.depth = option_count(x, key, name, at)? }
+        "map_inference_threshold" => {
+            let n: u64 = option_count(x, key, name, at)?
+            o.guess.many = if n == std.u64.MAX { .None } else { .Some(n) }
+        }
+        "field_appearance_threshold" => {
+            let v: exec.Ex = cast(x.clone(), .Double)?
+            if v.op != .Const { fail at_error(at, "$key of $name has to be a number") }
+            o.guess.rare = std.f64.from_bits(v.v.to_u64())
+            if !(o.guess.rare >= 0.0 && o.guess.rare <= 1.0) { fail at_error(at, "$key of $name is between 0 and 1") }
+        }
+        _ => {
+            let v: exec.Ex = cast(x, .Bool)?
+            if v.op != .Const { fail at_error(at, "$key of $name has to be true or false") }
+            let on: bool = v.v != 0
+            match key {
+                "ignore_errors" => { o.lax = on }
+                "array" => { o.layout = if on { .Array } else { .Lines } }
+                "auto_detect" => { o.look = on }
+                "convert_strings_to_integers" => { o.guess.integers = on }
+                "case_insensitive_keys" => { o.guess.any_case = on }
+                _ => { o.geo = on }
+            }
+        }
+    }
+}
+
+priv fn option_text(x: exec.Ex, key: str, name: str, at: u64) -> str fails { exec.Error } {
+    if x.typ != .Text || x.op != .Const { fail at_error(at, "$key of $name has to be text") }
+    x.s.clone()
+}
+
+priv fn option_whole(x: exec.Ex, key: str, name: str, at: u64) -> i64 fails { exec.Error } {
+    let v: exec.Ex = cast(x.clone(), .Int)?
+    if v.op != .Const { fail at_error(at, "$key of $name has to be a number") }
+    v.v
+}
+
+/// A number of things, of which -1 stands for all.
+priv fn option_count(x: exec.Ex, key: str, name: str, at: u64) -> u64 fails { exec.Error } {
+    let v: i64 = option_whole(x, key, name, at)?
+    if v < -1 { fail at_error(at, "$key of $name is a number, or -1 for no limit") }
+    if v == -1 { std.u64.MAX } else { v.to_u64() }
+}
+
+priv fn option_form(f: str, key: str, at: u64) -> str fails { exec.Error } {
+    match exec.plain_format(f, true) {
+        .Err(what) => fail at_error(at, "$key: $what"),
+        .Ok(out) => out,
+    }
+}
+
+priv fn JsonOptions.set_columns(mut o: JsonOptions, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+    if o.objects { fail at_error(at, "$name has no option columns") }
+    let wrong: str = "columns of $name takes a struct of types, such as {'id': 'BIGINT', 'name': 'VARCHAR'}"
+    let .Call { call } = e else { fail at_error(at, wrong) }
+    if call.name != "struct_pack" || call.args.len() == 0 { fail at_error(at, wrong) }
+    for i in 0..call.args.len() / 2 {
+        let .Text { value: key } = call.args[2 * i] else { fail at_error(at, wrong) }
+        let .Text { value: typ } = call.args[2 * i + 1] else { fail at_error(at, wrong) }
+        o.columns.push((key.clone(), typ.clone()))
+    }
+}
+
+/// The type that `text` is, as the statement of a query.
+priv fn type_of_text(text: str) -> sql.TypeName fails { exec.Error } {
+    let q: sql.Query = sql.parse("SELECT CAST(NULL AS $text)") catch { _ => fail wrong("there is no type $text") }
+    if q.body is .Select { select } {
+        if select.items.len() == 1 && select.from.len() == 0 && select.filter.len() == 0 {
+            if select.items[0].expr is .Cast { arg: .Null, to } { return to.clone() }
+        }
+    }
+    fail wrong("there is no type $text")
+}
+
+// ---- Looking into files ----
+
+/// What looking into some files gave.
+priv struct Looked {
+    /// The place of each among the files, and how it has its rows.
+    priv layouts: Vec<(u64, json.Layout)> = [],
+    priv shape: Sampled = Sampled {},
+    priv rows: u64 = 0,
+    priv bytes: u64 = 0,
+}
+
+/// How much of a file is read first.
+priv const FIRST_LOOK: u64 = 1_048_576
+
+priv fn packing_of(f: scan.PlainFile, o: JsonOptions) -> scan.Packing {
+    let low: str = low_name(f.name)
+    o.packing ?? (if low.ends_with(".gz") { .Gzip } else if low.ends_with(".zst") { .Zstd } else { .None })
+}
+
+/// Looks into file `i`: how it has its rows, and with `deep` what is in the first of them.
+priv fn Looked.take(mut l: Looked, files: Vec<scan.PlainFile>, i: u64, k: u64, o: JsonOptions, deep: bool, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let f: view scan.PlainFile = files[i]
+    let pack: scan.Packing = packing_of(f, o)
+    let want: u64 = if pack != .None || o.rows == std.u64.MAX && deep { std.u64.MAX } else { FIRST_LOOK }
+    loop {
+        let b: Vec<u8> = scan.read_head(k, f, want, pool)?
+        let whole: bool = b.len() >= f.size
+        if pack != .None { b = scan.unpack_file(f.url, pack, b)? }
+        let found: Option<json.Layout> = if o.layout == .Auto { json.layout_of(b, whole) } else { .Some(o.layout) }
+        if found is .Some(layout) {
+            let shape = Sampled {}
+            let (n, end): (u64, Option<u64>) = if deep { look_at(f.url, b, whole, layout, o, mut shape)? } else { (0, .Some(0)) }
+            if end is .Some(e) {
+                l.layouts.push((i, layout))
+                join_samples(mut l.shape, shape, o.guess)
+                l.rows += n
+                l.bytes += e
+                return
+            }
+        }
+        want = std.u64.saturating_mul(want, 8)
+    }
+}
+
+/// Takes in the first rows of `b`, and says how many those are and where they end. That is `.None` if there have to
+/// be more bytes for it.
+priv fn look_at(url: str, b: [u8], whole: bool, layout: json.Layout, o: JsonOptions, mut shape: Sampled) -> (u64, Option<u64>) fails { scan.ScanError } {
+    let d: json.Doc = json.Doc.new()
+    let tree: json.Doc = json.Doc.new()
+    let rows: json.Rows = json.Rows.new(layout, json.text_start(b), true)
+    let n: u64 = 0
+    while n < o.rows {
+        match rows.next(b, whole, mut d) {
+            .Value(s) => {
+                n += 1
+                let row: [u8] = b[s.from..s.to]
+                if !tree.read(row) { fail scan.json_error(url, layout, b, b, s.from, n, 0, tree.fault.said().1) }
+                take_sample(mut shape, tree, row, 0, o.guess)
+            }
+            .Wrong(s) => {
+                n += 1
+                if o.lax && layout == .Lines { continue }
+                let (place, what) = d.fault.said()
+                fail scan.json_error(url, layout, b, b, s.from, n, place + 1, "$what${if o.lax { ". Errors can only be ignored in files with a row on each line" } else { "" }}")
+            }
+            .Short => { return (0, .None) }
+            .End => { return (n, .Some(b.len())) }
+        }
+    }
+    (n, .Some(rows.at))
+}
+
+/// Looks into the first `most` of `files`, on every worker.
+priv fn look_into(files: Vec<scan.PlainFile>, most: u64, o: JsonOptions, deep: bool, pool: objstore.Pool) -> Looked needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let out = Looked {}
+    let n: u64 = std.num.min(most, files.len())
+    let workers: u64 = std.num.min(pool.workers(), n)
+    if workers == 0 { return out }
+    let parts: Vec<Result<Looked, scan.ScanError>> = std.tasks.run_workers<Result<Looked, scan.ScanError>>(workers, |k: u64| -> Result<Looked, scan.ScanError> {
+        try look_share(files, n, k, workers, o, deep, pool)
+    })
+    // Keys come in the order in which the files have them, however many workers there are.
+    for r in move parts { match move r {
+        .Ok(l) => {
+            join_samples(mut out.shape, l.shape, o.guess)
+            out.layouts.append_copy(l.layouts)
+            out.rows += l.rows
+            out.bytes += l.bytes
+        }
+        .Err(e) => fail file_error(e),
+    } }
+    out
+}
+
+/// The files of worker `k`, which lie together.
+priv fn look_share(files: Vec<scan.PlainFile>, n: u64, k: u64, workers: u64, o: JsonOptions, deep: bool, pool: objstore.Pool) -> Looked needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } requires workers > 0 {
+    let l = Looked {}
+    for i in n * k / workers..n * (k + 1) / workers { l.take(files, i, k, o, deep, pool)? }
+    l
+}
+
+// ---- The table ----
+
+/// A column of the files.
+priv struct JsonColumn {
+    priv key: str,
+    priv name: str,
+    priv typ: str,
+    /// What each date and timestamp in it is read by, where its type was found from a sample.
+    priv forms: Vec<str> = [],
+}
+
+/// `names` with a number after each that an earlier one is too, in any case.
+priv fn numbered_names(mut all: Vec<JsonColumn>) {
+    let seen: Map<str, u64> = Map.new()
+    for c in mut all {
+        let name: str = c.name.clone()
+        while seen.lookup(std.text.lower(name)) is .Some(n) {
+            seen.insert(std.text.lower(name), n + 1)
+            name = "${name}_${n + 1}"
+        }
+        seen.insert(std.text.lower(name), 0)
+        c.name = name
+    }
+}
+
+/// What the dates and timestamps of `c` are read by, as `take_moment` has it: what the query says, or what the sample
+/// was found to be written in.
+priv fn forms_text(o: JsonOptions, c: JsonColumn, look: bool) -> str {
+    if look { return if c.forms.len() == 0 { "" } else { "\u{3}${std.text.join(c.forms, "\u{1}")}" } }
+    if o.date.len() + o.time.len() == 0 { "" } else { "${o.date}\u{1}${o.time}" }
+}
+
+priv fn guessed_column(key: str, name: str, t: Guess, lax: bool) -> JsonColumn fails { exec.Error } {
+    let out = JsonColumn { key: key.clone(), name: name.clone(), typ: "" }
+    out.typ = guess_text(t, lax, mut out.forms)?
+    out
+}
+
+/// What the scan reads a column of type `typ` as. Dates and timestamps can only be read there if the usual way of writing
+/// them is among `forms`, or there are none.
+priv fn scanned_as(typ: str, forms: str, written: bool) -> scan.JsonAs {
+    let usual: bool = forms == "" || forms.starts_with("\u{3}\u{2}")
+    match std.text.lower(typ) {
+        "varchar" | "text" | "string" => if written { .Written } else { .Text },
+        "json" => .Json,
+        "bigint" | "int8" | "long" => .Whole,
+        "double" | "float8" => .Double,
+        "boolean" | "bool" => .Bool,
+        "date" if usual => .Date,
+        "timestamp" | "datetime" if usual => .Timestamp,
+        _ => .Raw,
+    }
+}
+
+/// Adds the field of column `i` as `a` to `fields`, for the key or for all of a row.
+priv fn json_field(mut fields: Vec<iceberg.Field>, i: u64, key: Option<str>, a: scan.JsonAs) -> sql.Expr {
+    let name: str = match key { .Some(k) => scan.json_column(i, a, k), .None => scan.json_row(a) }
+    fields.push(iceberg.Field { id: iceberg.PLAIN_ID - fields.len().to_i32(), name: name.clone(), typ: a.typ(), required: false, initial: .Null })
+    .Column { path: [move name], at: 0 }
+}
+
+/// Adds the table that `patterns` name to `out`, as `path`. The one that the scan reads goes before it.
+priv fn open_json(path: Vec<str>, patterns: Vec<str>, given: JsonOptions, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let o: JsonOptions = given.clone()
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".json", o.files.allow_empty, pool) catch { e => fail file_error(e) }
+    if o.geo || files.len() > 0 && is_geojson(std.text.lower(files[0].name)) { fail unsupported("GeoJSON files. read_json reads one with another ending as JSON, and st_geomfromgeojson makes a geometry of text, but the reading of features as columns") }
+    let look: bool = o.look && o.columns.len() == 0 && !o.objects
+    if !look && !o.objects && o.columns.len() == 0 { fail wrong("with auto_detect = false, read_json needs its columns in the option columns") }
+    if o.columns.len() > 1 {
+        if o.records == .No { fail wrong("read_json can only have one column with records = false") }
+        o.records = .Yes
+    }
+    o.guess.own_times = o.time.len() > 0
+    o.guess.dates = if o.date.len() > 0 { [o.date.clone()] } else { usual_forms(DATE_FORMS[..])? }
+    o.guess.times = if o.time.len() > 0 { [o.time.clone()] } else { usual_forms(TIME_FORMS[..])? }
+    // The columns of files that are matched by name may be in any of them.
+    let most: u64 = if o.files.by_name { std.u64.MAX } else { o.most_files }
+    let deep: bool = look || !o.objects && o.records == .Auto
+    let l: Looked = if deep || o.layout == .Auto { look_into(files, most, o, deep, pool)? } else { Looked {} }
+    let columns: Vec<JsonColumn> = []
+    let records: bool = o.records == .Yes
+    if deep {
+        let t: Guess = type_of_sample(l.shape, 0, o.guess)?
+        if o.records == .Auto { records = t.name == "STRUCT" }
+        if look && records {
+            if t.name != "STRUCT" { fail wrong("the files don't have an object in each row, which records = true needs. records = 'auto' or 'false' reads them as one column") }
+            for i in 0..t.keys.len() { columns.push(guessed_column(t.keys[i], t.keys[i], t.inner[i], o.lax)?) }
+        } else if look { columns.push(guessed_column("", "json", t, o.lax)?) }
+    }
+    for (name, typ) in o.columns { columns.push(JsonColumn { key: name.clone(), name: name.clone(), typ: typ.clone() }) }
+    if o.objects { columns.push(JsonColumn { key: "", name: "json", typ: "" }) }
+    if look { numbered_names(mut columns) }
+    let how: i64 = exec.FROM_FILE
+    if !o.lax { how += exec.FILE_STRICT + (if look && files.len() == 1 { exec.FILE_KEYS } else { 0 }) }
+    // DuckDB reads all numbers as text once it needs the digits of one.
+    if o.columns.any(|c: (str, str)| -> bool { let t: str = std.text.lower(c.1); t.contains("decimal") || t.contains("numeric") }) { how += exec.FILE_RAW }
+    // As in DuckDB, a file on its own may have no keys that its sample hasn't, but one of several may.
+    let known: Vec<str> = if look && records && !o.lax && files.len() == 1 { [c.key.clone() for c in columns] } else { [] }
+    // Keys with a zero byte in them can't be told apart in a list of names.
+    if known.any(|k: str| -> bool { k.contains("\0") }) { known = [] }
+    let form = scan.JsonForm { layout: o.layout, lax: o.lax, any_case: o.guess.any_case, records: records, known: known, width: if l.rows > 0 { l.bytes / l.rows + 1 } else { 200 } }
+    let more: Vec<Constant> = file_constants(files, [c.name.clone() for c in columns], o.files)?
+    let fields: Vec<iceberg.Field> = []
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..columns.len() {
+        let c: view JsonColumn = columns[i]
+        let forms: str = forms_text(o, c, look)
+        let as_is: scan.JsonAs = if o.objects { .Raw } else { scanned_as(c.typ, forms, how & exec.FILE_RAW != 0) }
+        let e: sql.Expr = json_field(mut fields, i, if records { .Some(c.key.clone()) } else { .None }, as_is)
+        if !o.objects && !(as_is != .Raw && as_is.takes_all()) {
+            // The scan reads most values, and the function what is left.
+            let left: sql.Expr = if as_is == .Raw { e.clone() } else { json_field(mut fields, i, if records { .Some(c.key.clone()) } else { .None }, .Raw) }
+            let to: sql.TypeName = type_of_text(c.typ)?
+            left = .Call { call: sql.Call { name: "iceblood_json_file", args: [move left, .Number { text: "$how" }, .Text { value: move forms }, .Cast { arg: .Null, to: move to }], at: 0 } }
+            e = if as_is == .Raw { move left } else { .Call { call: sql.Call { name: "coalesce", args: [move e, move left], at: 0 } } }
+        }
+        items.push(sql.SelectItem { expr: move e, alias: c.name.clone(), text: "" })
+    }
+    for i in 0..more.len() {
+        fields.push(constant_field(more[i], i, more[i].name))
+        items.push(sql.SelectItem { expr: .Column { path: [more[i].name.clone()], at: 0 }, alias: more[i].name.clone(), text: "" })
+    }
+    let entries: Vec<iceberg.Entry> = []
+    for i in 0..files.len() {
+        let mine: scan.JsonForm = form.clone()
+        mine.packing = packing_of(files[i], o)
+        for (k, layout) in l.layouts { if k == i { mine.layout = layout } }
+        entries.push(files[i].entry_as(mine.name(), [c.values[i].clone() for c in more]))
+    }
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
+    let place: str = std.text.join(patterns, ", ")
+    let at: Vec<str> = path.clone()
+    at.push("\0rows")
+    let q: sql.Query = sql.select_from(move items, [.Table { path: at.clone(), alias: "t", columns: [], at: 0 }], [])
+    out.push(TableInfo { path: move at, table: scan.plain_table(place, fields, [], ids, false), files: move entries })
+    out.push(TableInfo { path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [move q], hidden: [c.name.clone() for c in more if c.hidden] })
+}
+
+/// `forms` in the order in which they are tried.
+priv fn usual_forms(forms: [str]) -> Vec<str> fails { exec.Error } {
+    let out: Vec<str> = [option_form(f, "a format", 0)? for f in forms]
+    out.reverse()
+    out
+}
