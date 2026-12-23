@@ -121,7 +121,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, otherwise the range alone. No Bloom filter for scattered keys |
 | J4 | Sparse bitmap for clustered keys (CH 143320) | | **Missing** |
 | J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
-| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | **Missing** |
+| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
 | J7 | Text join keys tested on the dictionary once (SR's limit) | | **Missing** for join keys, built for constants |
 | J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | **Missing** |
 | J9 | Turn off a filter that removes nothing (D 29476) | Count rows, not dictionary entries | **Missing** |
