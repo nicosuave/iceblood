@@ -1,0 +1,103 @@
+/// The first rows of a big table in some order, with their other columns read last. A scan of what
+/// orders and filters the rows finds which ones win, and a second one reads those rows alone.
+/// Follows DuckDB's `LateMaterialization` and StarRocks #70412.
+namespace engine
+
+/// The most rows worth finding first. Many more have rows in most pages, which are then read anyway.
+priv const MOST_WINNERS: u64 = 1024
+
+/// The scan under `p`, if there is nothing in between but filters and projections.
+priv fn lone_scan(p: Plan) -> Option<Plan> {
+    match p {
+        .Scan { .. } => .Some(p.clone()),
+        .Filter { input, .. } | .Project { input, .. } => lone_scan(input),
+        .Region { inner } => if inner.parts.len() == 1 && inner.hung.len() == 0 { lone_scan(inner.parts[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `p` over `leaf` in place of its [[lone_scan]].
+priv fn over_leaf(p: Plan, leaf: Plan) -> Plan { if p is .Scan { .. } { leaf.clone() } else { p.over([over_leaf(i, leaf) for i in p.inputs()]) } }
+
+/// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` when
+/// finding them first saves nothing.
+priv fn winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if keys.len() == 0 || limit > MOST_WINNERS { return .None }
+    let .Some(.Scan { table, ids, fields, filter, .. }) = lone_scan(input) else { return .None }
+    let shared: Vec<Vec<u64>> = []
+    let thin: Plan = prune(input, [k.id for k in keys], mut shared)
+    let .Some(.Scan { ids: few, fields: few_fields, extra, .. }) = lone_scan(thin) else { return .None }
+    // What the filters read is kept too if it is asked for. `later` is the rest.
+    let first: Vec<u64> = few.clone()
+    let first_fields: Vec<u64> = few_fields.clone()
+    let unasked: Vec<(u64, u64)> = []
+    for (id, f) in extra {
+        if !ids.contains(id) { unasked.push((id, f)); continue }
+        first.push(id)
+        first_fields.push(f)
+    }
+    let later: Vec<u64> = [i for i in 0..ids.len() if !first.contains(ids[i])]
+    if later.len() == 0 { return .None }
+    // One more round trip than reading everything at once, which few rows don't repay.
+    let (rows, _) = estimate(mut r, thin)
+    if rows < SMALL { return .None }
+
+    let from: Pipe = lower(mut r, over_leaf(thin, .Scan { table: table, ids: first.clone(), fields: move first_fields, filter: filter.clone(), extra: move unasked }), [], pool)?
+    let (place, again): (u64, u64) = (new_id(mut r, .Int), new_id(mut r, .Int))
+    if !add_place(mut from, place) { return .None }
+    let kept: Vec<u64> = first.clone()
+    kept.push(place)
+    let t: u64 = finish(mut r, from, .Top { ids: kept.clone(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
+    r.ctx.load(t)?
+
+    let late: Vec<u64> = [ids[i] for i in later]
+    let rest: Pipe = lower(mut r, .Scan { table: table, ids: late.clone(), fields: [fields[i] for i in later], filter: [], extra: [] }, [], pool)?
+    if !add_place(mut rest, again) { return .None }
+    if rest.source is .Scan(d) {
+        let only: ScanDraft = d.clone()
+        only.spec.only = .Some(rows_by_file(r.ctx, t, place))
+        rest.source = .Scan(move only)
+    }
+    late.push(again)
+    // Collected rather than cut off, so that the scan needn't be careful how much it starts.
+    let u: u64 = finish(mut r, rest, .Collect { ids: late.clone() }, pool)?
+    let both = Region {
+        parts: [Plan.Stored { table: t, ids: kept.clone() }, Plan.Stored { table: u, ids: late.clone() }], hung: [],
+        all: [exec.Ex.eq(exec.Ex.col(place, .Int), exec.Ex.col(again, .Int))], ids: ids.clone(),
+    }
+    // The filters above the scan hold for these rows and are cheap to run again.
+    let whole: Pipe = lower(mut r, over_leaf(input, .Region { inner: move both }), [], pool)?
+    let v: u64 = finish(mut r, whole, .Collect { ids: input.outputs() }, pool)?
+    .Some(exec.sort(mut r.ctx, v, keys, .None, 0)?)
+}
+
+/// Has the scan that `p` starts with give each row's place as column `id`.
+priv fn add_place(mut p: Pipe, id: u64) -> bool {
+    let .Scan(d) = p.source else { return false }
+    let e: ScanDraft = d.clone()
+    e.spec.place = .Some(d.ids.len())
+    e.spec.columns.push(scan.Column { field_id: -1, name: "", kind: .Int })
+    e.ids.push(id)
+    e.types.push(.Int)
+    p.source = .Scan(move e)
+    true
+}
+
+/// The rows that column `place` of table `t` names, by file.
+priv fn rows_by_file(cx: exec.Context, t: u64, place: u64) -> Vec<scan.FileRows> {
+    let at: Vec<i64> = []
+    for i in 0..cx.rows(t) { if cx.value(t, i, place) is .Some(v) { at.push(v) } }
+    at.sort()
+    let out: Vec<scan.FileRows> = []
+    let last: Option<u64> = .None
+    for v in at {
+        let (file, row) = scan.split_place(v)
+        if last != .Some(file) { out.push(scan.FileRows { url: cx.urls[file].clone(), file: file, rows: [] }) }
+        last = .Some(file)
+        let k: u64 = out.len() - 1
+        out[k].rows.push(row)
+    }
+    out
+}
