@@ -42,8 +42,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R2 | Register a range only after the pruning that could drop it (CH 126187) | | Built: `want_column` runs on pruned units |
 | R3 | Size the footer read by the file (D: size / 1000, 16 to 256 KiB; SR: fixed 48 KB) | | Built: `objstore.first_read` |
 | R4 | Read a small file whole (D 26096) | | Built, stricter than D: only when it takes no longer than another trip shared by the files read beside it. D reads whole files that need few columns |
-| R5 | When the footer guess is short, read only the rest | | **Differs, not on purpose:** the second read starts over and adds up to 256 KiB |
-| R6 | Keep the bytes that came with the footer (CH 138139) | | **Partly.** Page indexes and Bloom filters are reused. Column data is reused only when it covers all the file needs |
+| R5 | When the footer guess is short, read only the rest | | Built, for the footer and for page indexes. The rest comes with up to as much again of what precedes it, at most 256 KiB, as the indexes are there: on a file of 200 columns that saved a trip for 6% more bytes |
+| R6 | Keep the bytes that came with the footer (CH 138139) | | Different on purpose: page indexes and Bloom filters are reused, and column data when it covers all the file needs. Otherwise it is read again, at most a thousandth of the file |
 | R7 | No HEAD requests (CH 127099) | | Built: 0 in every run |
 | R8 | Fetch ahead while decoding, under a memory budget (CH 126368, D 25183) | An eighth of memory; given back when the scan runs dry (D 28687) | Built with a fixed 512 MB. **Missing:** a share of real memory |
 | R9 | Fetch later files' footers early, at low priority (CH 129495, SR 74239) | Only with spare slots | Built: up to 64, after units |
