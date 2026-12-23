@@ -10,13 +10,35 @@ python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
 PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 ```
 
-`quick.sh` runs the random checks with fixed seeds, in under a minute. The rest is in the folders:
+`quick.sh` runs the random checks with fixed seeds, in under a minute. It runs on every pull request too
+(`.github/workflows/compare.yml`). The rest is in the folders:
 
 | Folder | What it checks |
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
+| [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
+| [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
+| [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
+| [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |
+| [fts](fts/README.md) | Full-text search with and without its index, against a second writing of the word rules |
+| [vector](vector/README.md) | Vector search against DuckDB, and what its design was measured on |
+| [exec](exec/README.md) | Times of two builds taking turns |
+| [page-cache](page-cache/README.md) | Repeated queries on one server give the first answer again |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
+| [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
+| [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
+| [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
+| [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
+| [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, and keys that run out during a query |
+| [lakekeeper](lakekeeper/README.md) | The same tables through a real Lakekeeper, by hand |
+| [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
+| [academic](academic/README.md) | What the ideas from papers would save, before building them |
+| [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
+| [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
+| [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
+| [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
 with a line in its folder's README. A script takes the binary as an argument, keeps its files in a temporary

@@ -1,0 +1,36 @@
+# Lists, structs, maps, lambdas and correlated subqueries
+
+These scripts compare iceblood with DuckDB 2.0.1, or with what PyIceberg reads. Needs
+`pip install -r ../requirements.txt`. `BIN` is an iceblood binary, `SEED` makes a run repeatable, and tables are made in
+`$ICEBLOOD_TESTS`, or `iceblood-tests` in the temporary directory. The scripts that read through a store start the simulated one:
+build it with `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`. Options after the listed arguments, such as `--memory 1`, go to iceblood where
+it says `[options]`. Each prints the queries that differ, and a count at the end,
+and ends with an error when more differ than the known ones below.
+
+## Queries
+
+- `lambdas.py BIN N SEED [options]`: random lambdas, list functions and comprehensions, nested and with captures. Reads the tables that `../sql-compare/mk.py` makes.
+- `gathers.py BIN N SEED [options]`: random aggregates and windows that put values together (`list`, `string_agg`, `arg_max`, `max(x, n)`). Same tables.
+- `corr.py BIN N SEED [options]`: random correlated subqueries, up to three levels deep. Needs no tables.
+- `ask.py BIN < lists.sql`: queries written by hand, one a line, on slices, lambdas, list aggregates and list functions. 13 of the 225 lines differ, all known: `list(DISTINCT x)` is sorted here and in hash order in DuckDB, `list_distinct` of variants tells `1::INT` from `1::BIGINT` in DuckDB only, and constant errors in a lambda fail even over an empty list. The rest are things one of the two refuses.
+- `speed.py BIN LAKE LINEITEM.parquet`: times of queries that build lists, over TPC-H.
+- `lits.py BIN [options]`: list, struct and map literals, slices, and their order. Two lines differ, both from how DuckDB prints.
+- `u.py`, `hand.py BIN`: UNNEST by hand. `u.py` prints DuckDB's answers, `hand.py` compares the same queries. Both use `nf.py`, which makes a small table with a list `l`, a map `m` and a struct `s`. Four differ, all known: two lists in one UNNEST, which DuckDB refuses; `WITH ORDINALITY` without an order; a null in a list, which Python prints as `None`; and `LATERAL (SELECT ...)`, which iceblood does not have.
+
+## Tables
+
+- `nests.py BIN TABLES QUERIES SEED [options]`: random tables of nested columns, and queries on them. `UN=3` in the environment asks for more UNNEST, `S3=1` reads through a store.
+- `nestarrow.py BIN SEED..`: the tables of `nests.py` with those seeds, read through the server and the ADBC driver. Run `nests.py` with them first. `$ICEBLOOD_ADBC` names the driver, built with `blood build pkg/adbc --emit cdylib`.
+- `arrowlits.py BIN`: nested literals as Arrow from the server. Run `dflt.py` first.
+- `nestdel.py BIN`: nested columns with delete files.
+- `evo.py BIN SEED`: nested types whose schema changed between files, against PyIceberg.
+- `dflt.py BIN`: default values of columns added later.
+- `promo.py BIN`: dates promoted to timestamps.
+- `nano.py BIN N SEED`: timestamps in nanoseconds.
+- `units.py BIN SEED N`: files whose times are in other units than the table's.
+- `reals.py BIN SEED N`: filters on doubles and floats with NaN, infinities, both zeros and nulls.
+- `known.py BIN SEED N`: columns with one value in a file, and counts from metadata.
+- `nc.py`: which row groups and pages filters on doubles skip, by who wrote the file. Prints them, compares nothing.
+- `eqwide.py BIN SEED`: equality deletes on wide decimals, over the simulated store.
+- `dns.py BIN`: a store that moves to another address while the server runs. It changes `/etc/hosts` for the run, so it needs root; use a container.
+- `fx.py`: helpers that write tables with delete files, for `nestdel.py` and `eqwide.py`. `mapio.py` maps `s3://wh` to a folder.

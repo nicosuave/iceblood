@@ -1,4 +1,4 @@
-# speed.py BINARY [REGEX] [FILE]: seconds for one function over 3 million texts, iceblood against DuckDB, 4 threads each, best of 3. FILE has more expressions, one a line.
+# speed.py BINARY [REGEX] [FILE]: seconds for one function over 3 million texts, iceblood against DuckDB, 4 threads each, best of 3. FILE has other expressions to time, one a line.
 import subprocess,sys,os,tempfile,glob,time,shutil,re,duckdb,pyarrow as pa,pyarrow.parquet as pq,random
 B=sys.argv[1]; only=sys.argv[2] if len(sys.argv)>2 else ''
 w=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/big'
@@ -12,7 +12,7 @@ if not os.path.exists(w+'/t/metadata/version-hint.text'):
     ice=cat.create_table('m.t',a.schema,location=f'file://{w}/t'); ice.append(a)
     md=ice.metadata_location.replace('file://',''); shutil.copy(md,f'{w}/t/metadata/v1.metadata.json'); open(f'{w}/t/metadata/version-hint.text','w').write('1')
 con=duckdb.connect(); con.execute("set threads=4"); con.execute(f"create view t as from read_parquet('{w}/t/data/*.parquet')")
-Q=["count(s)","max(left(s,n::int))","max(right(s,5))","max(reverse(s))","max(lpad(s,70,'*'))","max(split_part(s,' ',2))","max(split_part(s,',',-1))","sum(strpos(s,'99'))","max(translate(s,'abc','xyz'))","max(trim(s,'0123456789'))","max(repeat(t,2))","max(concat_ws('-',t,s,id))","sum(levenshtein(s,'d41d8cd98f00b204e9800998ecf8427e'))","sum(levenshtein(t,'name 1234'))","max(jaro_winkler_similarity(s,'d41d8cd98f00b204e9800998ecf8427e'))","max(md5(s))","max(sha256(s))","max(hex(w))","max(to_base64(encode(s)))","max(chr((n+65)::int))","sum(ascii(s))","max(upper(s))","max(left(t,3))","sum(damerau_levenshtein(t,'name 1234'))","max(format_bytes(w))","max(url_encode(s))","sum(jaccard(s,'abc123'))"]
+Q=[] if len(sys.argv)>3 else ["count(s)","max(left(s,n::int))","max(right(s,5))","max(reverse(s))","max(lpad(s,70,'*'))","max(split_part(s,' ',2))","max(split_part(s,',',-1))","sum(strpos(s,'99'))","max(translate(s,'abc','xyz'))","max(trim(s,'0123456789'))","max(repeat(t,2))","max(concat_ws('-',t,s,id))","sum(levenshtein(s,'d41d8cd98f00b204e9800998ecf8427e'))","sum(levenshtein(t,'name 1234'))","max(jaro_winkler_similarity(s,'d41d8cd98f00b204e9800998ecf8427e'))","max(md5(s))","max(sha256(s))","max(hex(w))","max(to_base64(encode(s)))","max(chr((n+65)::int))","sum(ascii(s))","max(upper(s))","max(left(t,3))","sum(damerau_levenshtein(t,'name 1234'))","max(format_bytes(w))","max(url_encode(s))","sum(jaccard(s,'abc123'))"]
 Q+=[l.strip() for l in open(sys.argv[3])] if len(sys.argv)>3 else []
 for e in Q:
     if only and not re.search(only,e): continue

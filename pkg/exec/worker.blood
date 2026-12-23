@@ -38,6 +38,8 @@ pub struct Worker {
     priv branch: u64,
     priv regs: Vec<Reg>,
     priv own: Vec<parquet.StrTable>,
+    /// How each of those is filled.
+    priv storing: Vec<Storing> = [],
     priv caches: Vec<Cache>,
     /// One for each join, then one for each `Unnest`.
     priv rooms: Vec<PairRoom>,
@@ -71,6 +73,11 @@ pub struct Worker {
     priv fed: u64,
     /// How many more rows to take as groups of their own, since looking for equal keys found few.
     priv loose: u64 = 0,
+    /// The groups in all tables set aside so far, how many tables that were, and a sketch of their keys,
+    /// by which a worker sees that keys come back once their table is gone.
+    priv kept: u64 = 0,
+    priv tables: u64 = 0,
+    priv sketch: Vec<u8> = [],
     /// How many bytes of strings to gather before looking for ones to drop.
     priv strings: u64,
     /// Where a `Top` can already turn rows away, by the first key.
@@ -88,6 +95,8 @@ pub struct Worker {
 priv const LOCAL_GROUPS: u64 = 65_536
 /// Rows to take without looking keys up before trying again, as many as in DuckDB.
 priv const LOOSE_ROWS: u64 = 1_048_576
+/// The most groups that a worker's own table grows to for keys that come back.
+priv const MOST_GROUPS: u64 = 4_194_304
 /// A direct table of this many bits still fits it.
 priv const LOCAL_BITS: u64 = 18
 
@@ -101,6 +110,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     }
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
+    w.storing = storing(p)
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
     w.fix(cx)
     for _ in p.joins { w.rooms.push(PairRoom { pair: [], row: [], saved: [], hit: [] }) }
@@ -142,8 +152,6 @@ pub fn Worker.fix(mut w: Worker, cx: Context) {
     }
 }
 
-priv fn too_big() -> Error { .Overflow { what: "a value is out of range for its type or can't become it, a division by zero, a step of 0, an empty list to reduce, or a map whose keys are null, repeated or not as many as its values, or a vector that has a null in it or another length than it must" } }
-
 pub fn Worker.stop(mut w: Worker, move e: Error) { if w.error is .None { w.error = .Some(move e) } }
 
 /// Fails the query if a row that counts has a failed value in register `r`.
@@ -153,7 +161,7 @@ pub fn Worker.check(mut w: Worker, r: u32, n: u64) {
     if !x.bad { return }
     let any: u64 = 0
     for k in 0..(n + 63) / 64 { any |= x.err[k] & low_mask(n - k * 64) }
-    if any != 0 { w.stop(if w.why.len() > 0 { .Overflow { what: w.why.clone() } } else { too_big() }) }
+    if any != 0 { w.stop(failure_of(x.why, w.why)) }
 }
 
 /// [[Worker.check]] for a key of a group or a join, which must fit in 64 bits. [[Context.run_words]]
@@ -399,6 +407,7 @@ pub fn Reg.pick(mut r: Reg, from: Reg, at: Reg, n: u64) {
     }
     if from.bad {
         r.bad = true
+        r.why = from.why
         gather_bits(from.err, at.vals, n, mut r.err.slice_mut(0, WORDS))
     }
 }
@@ -412,6 +421,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
     let regs: view Vec<Reg> = w.regs
     let a: u64 = x.args[0].to_u64()
     let z: u64 = if x.args.len() > 1 { x.args[1].to_u64() } else { a }
+    let why: str = ""
     match x.op {
         .Fetch { from, col, up } => match from {
             .Batch => { fetch_batch(mut d, b, cx.progs[w.branch].meta[at].typ, col, regs[a], n) }
@@ -472,6 +482,11 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             // A cast to an integer promises one of 64 bits.
             if how is .RealToInt(_) | .Rescale { .. } && cx.progs[w.branch].meta[at].typ is .Int | .TimestampNs | .TimestampTzNs { d.only_narrow(n) }
         }
+        .Moment { f, days } => {
+            let y: u64 = if x.args.len() > 2 { x.args[2].to_u64() } else { a }
+            d.moments(f, regs[a], regs[z], regs[y], days, n)
+            if d.said() && !regs[a].said() && !regs[z].said() && !regs[y].said() { why = moment_refusal(f) }
+        }
         .Mask => {
             d.take_all(regs[a], n)
             d.only_where(regs[z], n)
@@ -491,6 +506,7 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         _ => {}
     }
     w.regs[at] = move d
+    if why.len() > 0 { w.why = move why }
 }
 
 /// Whether a probe found a row. By `IN`'s rules a miss is unknown when a null was involved.
@@ -536,7 +552,7 @@ pub fn Reg.fill_nulls(mut r: Reg, a: Reg, n: u64) {
         }
         r.put(i, .Some(a.at(i)))
         r.valid[i >> 6] = r.valid[i >> 6] | (1u64 << (i & 63))
-        if a.bad && bit(a.err, i) { r.fail_row(i) }
+        if a.bad && bit(a.err, i) { r.fail_for(i, a.why) }
     }
     r.nulls = left
 }
@@ -579,12 +595,8 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
         .IntToReal(s) => {
             let unit: f64 = unit_of(s)
             let out: [i64] = r.vals.slice_mut(0, n)
-            let large: bool = false
-            for i in 0..n {
-                out[i] = std.f64.to_bits(xs[i].to_f64() / unit).to_i64()
-                large = large || xs[i] > EXACT || xs[i] < 0 - EXACT
-            }
-            if large && s > 0 { for i in 0..n { if xs[i] > EXACT || xs[i] < 0 - EXACT { r.vals[i] = unreal(Wide.of(xs[i]).exactly(s)) } } }
+            for i in 0..n { out[i] = std.f64.to_bits(xs[i].to_f64() / unit).to_i64() }
+            if s > 0 && magnitude(xs, n) > EXACT.to_u64() { for i in 0..n { if xs[i] > EXACT || xs[i] < 0 - EXACT { r.vals[i] = unreal(Wide.of(xs[i]).exactly(s)) } } }
         }
         .RealToInt(t) => { for i in 0..n { r.put(i, Wide.nearest(real(xs[i]), t)) } }
         .Rescale { from, to } => { r.rescale_all(xs, from, to, n) }
@@ -645,7 +657,11 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
                 if (try std.i64.checked_mul(q, d)) is .Err(_) { r.put(i, round_to(a.at(i), f, digits)) }
             }
         }
-        .Part { f, time } => { for i in 0..n { r.vals[i] = date_part(f, xs[i], time) } }
+        .Part { f, time } => {
+            let out: [i64] = r.vals.slice_mut(0, n)
+            for i in 0..n { out[i] = if time { std.i64.div_floor(xs[i], DAY_MICROS) } else { xs[i] } }
+            if !parts_fast(f, mut out) { for i in 0..n { out[i] = date_part(f, xs[i], time) } }
+        }
     }
     r.clean(n)
 }
@@ -673,7 +689,6 @@ pub fn date_part(f: Func, v: i64, time: bool) -> i64 {
         .Hour => { return us / 3_600_000_000 }
         .Minute => { return us / 60_000_000 % 60 }
         .Second => { return us / 1_000_000 % 60 }
-        .Epoch => { return day * 86_400 + us / 1_000_000 }
         .TruncDay => { return day }
         // 1970-01-01 was a Thursday.
         .Dow => { return std.i64.rem_floor(day + 4, 7) }
@@ -755,6 +770,11 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
             w.regs[at] = move d
             return
         }
+        if call.op is .Plain(.Call(.Word(_))) && call.typ.is_bytes() && !w.regs[x.args[0].to_u64()].wide {
+            w.eval_recent(cx, names, call, x.args[0].to_u64(), t, mut d, n)
+            w.regs[at] = move d
+            return
+        }
     }
     for i in 0..n {
         if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
@@ -769,8 +789,8 @@ pub fn Worker.settle(mut w: Worker, mut d: Reg, move v: Outcome, call: TextCall,
         .Num(y) => { d.vals[i] = y }
         .Big(y) => { d.put(i, .Some(y)) }
         .Null => { d.set_null(i) }
-        .Fail => { d.fail_row(i) }
-        .Text => { d.vals[i] = w.own[call.out].intern(w.buf).to_i64() }
+        .Fail => { d.fail_as(i, why_of(call)) }
+        .Text => { d.vals[i] = w.store_made(call.out) }
     }
 }
 
@@ -883,6 +903,36 @@ priv fn all_known_exactly(ids: [i64], n: u64, state: [u8], lasting: u64) -> bool
 }
 
 /// Runs a call that depends on one string only, once per string.
+/// How many numbers [[Worker.eval_recent]] remembers the strings of. A power of 2.
+priv const RECENT: u64 = 4096
+
+/// Runs a call that makes a string of one number, which is in register `r`. The strings of numbers seen lately are kept,
+/// since there are few of them for days and for names of months.
+@overflow(wrap)
+priv fn Worker.eval_recent(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, r: u64, t: u64, mut d: Reg, n: u64) {
+    // The numbers are in the first half of `vals` and their strings in the second.
+    let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
+    if cache.state.len() == 0 { cache = Cache { state: Vec.filled<u8>(RECENT, 0), vals: Vec.filled<i64>(2 * RECENT, 0) } }
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+        let x: i64 = w.regs[r].vals[i]
+        let k: u64 = (x.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 52
+        if cache.state[k] == 1 && cache.vals[k] == x {
+            d.vals[i] = cache.vals[RECENT + k]
+            continue
+        }
+        let v: Outcome = w.call_row(cx, names, call, i)
+        let text: bool = v is .Text
+        w.settle(mut d, move v, call, i)
+        if text {
+            cache.state[k] = 1
+            cache.vals[k] = x
+            cache.vals[RECENT + k] = d.vals[i]
+        }
+    }
+    w.caches[t] = move cache
+}
+
 pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, mut d: Reg, n: u64) {
     let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
     let from: Names = call.args[only].names
@@ -930,7 +980,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             }
             let (s, y) = match v {
                 .Num(q) => (1u8, q),
-                .Text => (1u8, w.own[call.out].intern(w.buf).to_i64()),
+                .Text => (1u8, w.store_made(call.out)),
                 .Null => (2u8, 0i64),
                 _ => (3u8, 0i64),
             }
@@ -940,7 +990,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         let s: u8 = cache.state[id]
         d.vals[i] = cache.vals[id]
         if d.wide { d.high[i] = cache.vals[id] >> 63 }
-        if s == 2 { d.set_null(i) } else if s == 3 { d.fail_row(i) }
+        if s == 2 { d.set_null(i) } else if s == 3 { d.fail_as(i, why_of(call)) }
     }
     w.caches[t] = move cache
 }
@@ -959,10 +1009,11 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
     }
     let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[out], parquet.StrTable.gone())
     let new: Vec<i64> = Vec.with_capacity<i64>(ids.len())
+    let how: Storing = w.storing[out]
     match from {
-        .Scan(c) => into.intern_from(names[c], ids, mut new),
-        .Shared(k) => into.intern_from(cx.dicts[k], ids, mut new),
-        .Own(k) => into.intern_from(w.own[k], ids, mut new),
+        .Scan(c) => store_all(how, mut into, names[c], ids, mut new),
+        .Shared(k) => store_all(how, mut into, cx.dicts[k], ids, mut new),
+        .Own(k) => store_all(how, mut into, w.own[k], ids, mut new),
         .None => into.intern_from(names[0], Vec.filled<u64>(ids.len(), 0), mut new),
     }
     w.own[out] = move into
@@ -992,7 +1043,10 @@ pub fn Worker.take(mut w: Worker, cx: Context, rows: u64) {
         if n == 0 { return }
     }
     for r in p.outs { if p.sink is .Group { w.check_key(r, n) } else { w.check(r, n) } }
-    for s in p.states { if s.distinct && !s.two { w.check_key(s.arg, n) } else { w.check(s.arg, n) } }
+    for s in p.states {
+        if s.distinct && !s.two { w.check_key(s.arg, n) } else { w.check(s.arg, n) }
+        if s.other is .Some(x) { w.check(x, n) }
+    }
     if w.error is .Some(_) { return }
     if w.bar is .Some(_) || w.text_bar is .Some(_) {
         let k: u64 = if w.bar is .Some(bar) { w.pass_bar(p, bar, n) } else { w.pass_text_bar(cx, n) }
@@ -1051,8 +1105,62 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
     let n: u64 = w.groups.n
     let few: bool = (w.fed - n) * 20 < w.fed
     let was: u64 = w.loose
+    w.sketch_keys()
     w.finish_part(cx)
+    let more: u64 = w.better_limit(cx.progs[w.branch])
+    if more > 0 {
+        w.limit = more
+        w.loose = 0
+        w.groups.widen(bits_for(more) + 2)
+        return
+    }
     if was > 0 { w.loose = std.u64.saturating_sub(was, n) } else if few && w.groups.nk > 0 && !cx.progs[w.branch].states.any({ (s: StateSpec) -> bool => s.distinct }) { w.loose = LOOSE_ROWS }
+}
+
+/// How many groups the next table should have room for so that keys that come back find theirs, or 0
+/// to leave it as it is. DuckDB's `RadixHTAdaptivity::TryGrow`: the groups that a table for all keys
+/// would have spared must take eight times its size (four in DuckDB, by which TPC-H Q13 grows just
+/// before its rows end), it has to fit the memory left, and a worker that
+/// writes to disk doesn't grow.
+@overflow(wrap)
+priv fn Worker.better_limit(w: Worker, p: Prog) -> u64 {
+    if w.sketch.len() == 0 || w.limit >= MOST_GROUPS || w.saved.len() > 0 { return 0 }
+    let known: u64 = sketched(w.sketch, w.kept)
+    let limit: u64 = known + known / 4
+    if limit <= w.limit || limit > MOST_GROUPS { return 0 }
+    let table: u64 = (1u64 << bits_for(limit * 2)) * 8
+    let group: u64 = w.parted / w.kept
+    if (w.kept - known) * group < table * 8 { return 0 }
+    if p.room != std.u64.MAX && w.gathered(p) + table + limit * group > p.room { return 0 }
+    limit
+}
+
+/// Adds this table's keys to the sketch.
+@overflow(wrap)
+priv fn Worker.sketch_keys(mut w: Worker) {
+    if w.groups.nk == 0 || w.limit >= MOST_GROUPS || w.saved.len() > 0 { return }
+    if w.sketch.len() == 0 { w.sketch = Vec.filled<u8>(SKETCH, 0) }
+    w.groups.sketch(w.tables, mut w.sketch.slice_mut(0, SKETCH))
+    w.tables += 1
+    w.kept += w.groups.n
+}
+
+/// About how many different keys there are among `kept`, of which the sketch saw every fourth.
+@overflow(wrap)
+priv fn sketched(most: Vec<u8>, kept: u64) -> u64 {
+    let sum: f64 = 0.0
+    for m in most { sum += 1.0 / (1u64 << std.num.min(m.to_u64(), 60)).to_f64() }
+    let m: f64 = SKETCH.to_f64()
+    let seen: f64 = 0.7213 / (1.0 + 1.079 / m) * m * m / sum
+    // A key that was kept `kept / all` times was seen with a chance that grows with that.
+    let rows: f64 = kept.to_f64()
+    let low: f64 = std.num.min(seen, rows)
+    let high: f64 = rows
+    for _ in 0..20u64 {
+        let all: f64 = (low + high) / 2.0
+        if all * (1.0 - std.f64.pow(1.0 - 1.0 / SAMPLED.to_f64(), rows / all)) < seen { low = all } else { high = all }
+    }
+    high.to_u64()
 }
 
 pub fn Worker.finish_part(mut w: Worker, cx: Context) {
