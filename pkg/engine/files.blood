@@ -1,0 +1,492 @@
+/// Parquet files that a query names itself: `FROM 's3://bucket/2024/*.parquet'`, or `read_parquet` with options.
+/// Everything here follows DuckDB 2.0, whose names, options and rules these are.
+namespace engine
+
+/// Virtual columns of files, which only their names bring up.
+priv const FILE_NAME: str = "filename"
+priv const FILE_INDEX: str = "file_index"
+priv const ROW_NUMBER: str = "file_row_number"
+
+/// The ids of columns that no file has: the row number, and then those with one value in each file.
+priv const ROW_FIELD: i32 = -9
+priv const FIRST_CONSTANT: i32 = -10
+
+/// The directory of a partition whose value is null.
+priv const NO_VALUE: str = "__HIVE_DEFAULT_PARTITION__"
+
+/// Whether a table's name is that of Parquet files.
+priv fn is_file(path: Vec<str>) -> bool {
+    if path.len() != 1 { return false }
+    let low: str = std.text.lower(path[0])
+    low.ends_with(".parquet") || low.contains(".parquet?")
+}
+
+/// The name that a query may call the columns of file `path` by: that of the file without its ending.
+priv fn file_alias(path: str) -> str {
+    if objstore.has_pattern(path) { return path.clone() }
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    let own: str = path[from..path.len()].clone()
+    let end: u64 = own.len()
+    for i in 0..own.len() { if own.byte(i) == '.' { end = i } }
+    own[0..end].clone()
+}
+
+/// Where [[bind]] finds what the function at `at` made.
+priv fn call_path(at: u64) -> Vec<str> { ["\0function", "$at"] }
+
+/// What `read_parquet` can be told.
+priv struct FileOptions {
+    /// The name of a column with the file's name.
+    priv filename: Option<str> = .None,
+    priv row_number: bool = false,
+    /// Whether names of directories such as `year=2024` make columns. `.None` leaves it to the names.
+    priv hive: Option<bool> = .None,
+    priv hive_types: Vec<(str, iceberg.Type)> = [],
+    priv hive_guess: bool = true,
+    /// Whether columns are found by name in every file, and those that some lack are null there.
+    priv by_name: bool = false,
+    priv allow_empty: bool = false,
+    priv text: bool = false,
+}
+
+/// Opens the files that `names` have, and answers its functions.
+priv fn open_files(names: Names, text: str, known: Vec<exec.Ex>, lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<TableInfo> = []
+    for p in names.paths {
+        if !is_file(p) { continue }
+        may_open(lake)?
+        open_set(p, [p[0].clone()], FileOptions {}, names.numbered, pool, mut out) catch { e => fail located(text, e) }
+    }
+    for c in names.calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        may_open(lake)?
+        open_call(name, args, named, at, names.numbered, known, pool, mut out) catch { e => fail located(text, e) }
+    }
+    out
+}
+
+priv fn may_open(lake: Lake) fails { Error } { if !lake.open { fail .Query { line: 0, column: 0, what: "statements can name only tables here, not files. `iceblood serve --allow-paths` allows it" } } }
+
+priv fn file_error(e: scan.ScanError) -> exec.Error { .Scan { error: e.clone() } }
+
+priv fn open_call(name: str, args: Vec<sql.Expr>, named: Vec<(str, sql.Expr)>, at: u64, numbered: bool, known: Vec<exec.Ex>, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let b: Binder = new_binder([], known)
+    if name == "glob" {
+        if args.len() != 1 || named.len() > 0 { fail at_error(at, "glob takes a pattern, or a list of them") }
+        let found: Vec<str> = []
+        for p in paths_of(mut b, args[0], name, at)? { for f in pool.glob(p) catch { e => fail store_error(e) } { found.push(f.url.clone()) } }
+        return out.push(TableInfo { path: call_path(at), table: scan.plain_table(name, [], [], [], false), instead: [one_column("file", found)] })
+    }
+    if !(name == "read_parquet" || name == "parquet_scan") { fail at_error(at, "there is no table function $name") }
+    if args.len() != 1 { fail at_error(at, "$name takes a path, or a list of them, and options with names") }
+    let o = FileOptions {}
+    for (key, e) in named { o.set(mut b, key, e, name, at)? }
+    open_set(call_path(at), paths_of(mut b, args[0], name, at)?, o, numbered, pool, mut out)?
+}
+
+/// A query for a column of these strings.
+priv fn one_column(name: str, values: Vec<str>) -> sql.Query {
+    let s: sql.TypeName = sql.TypeName { name: "varchar", params: [] }
+    let rows: Vec<Vec<sql.Expr>> = [[sql.Expr.Text { value: v.clone() }] for v in values]
+    let none: bool = rows.len() == 0
+    if none { rows.push([sql.Expr.Cast { arg: .Null, to: move s }]) }
+    let q = sql.Query { with: [], body: .Values { rows: move rows }, order: [], limit: [], offset: [] }
+    let column = sql.SelectItem { expr: .Column { path: ["x"], at: 0 }, alias: name.clone(), text: "" }
+    sql.select_from([move column], [.Derived { query: move q, alias: "v", columns: ["x"] }], if none { [.Bool(false)] } else { [] })
+}
+
+/// The strings that `e` is, one or a list.
+priv fn paths_of(mut b: Binder, e: sql.Expr, name: str, at: u64) -> Vec<str> fails { exec.Error } {
+    let items: Vec<sql.Expr> = [e.clone()]
+    if e is .Call { call } { if call.name == "list_value" || call.name == "array_value" { items = [a.clone() for a in call.args] } }
+    if items.len() == 0 { fail at_error(at, "$name needs at least one file to read") }
+    let out: Vec<str> = []
+    for i in items {
+        let x: exec.Ex = option_value(mut b, i)?
+        if x.typ != .Text || x.op != .Const { fail at_error(at, "$name takes a path as text, or a list of them") }
+        out.push(x.s.clone())
+    }
+    out
+}
+
+priv fn option_value(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
+    b.calls.push(new_calls("an argument of a table function"))
+    let x: exec.Ex = bind_expr(mut b, e)?
+    b.calls.truncate(b.calls.len() - 1)
+    if b.params.len() > 0 || b.pending.len() > 0 { fail wrong("a table function's arguments can't have a query in them") }
+    x
+}
+
+/// Takes in option `key`.
+priv fn FileOptions.set(mut o: FileOptions, mut b: Binder, key: str, e: sql.Expr, name: str, at: u64) fails { exec.Error } {
+    if key == "hive_types" {
+        let .Call { call } = e else { fail at_error(at, "hive_types takes a struct such as {'year': INTEGER}") }
+        if call.name != "struct_pack" { fail at_error(at, "hive_types takes a struct such as {'year': INTEGER}") }
+        for i in 0..call.args.len() / 2 {
+            let .Text { value: k } = call.args[2 * i] else { continue }
+            let t: str = match call.args[2 * i + 1] {
+                .Text { value } => value.clone(),
+                .Column { path, .. } => std.text.join(path, "."),
+                _ => "",
+            }
+            let .Some(typ) = type_called(t) else { fail at_error(at, "hive_types: $k can't have the type $t") }
+            o.hive_types.push((k.clone(), typ))
+        }
+        return
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op == .Null { fail at_error(at, "$key of $name can't be NULL") }
+    if key == "filename" && x.typ == .Text && x.op == .Const {
+        let word: str = std.text.lower(x.s)
+        if word != "true" && word != "false" { o.filename = .Some(x.s.clone()); return }
+    }
+    // What only says something that the files say too.
+    if key == "compression" || key == "explicit_cardinality" { return }
+    if !(key is "filename" | "file_row_number" | "hive_partitioning" | "hive_types_autocast" | "union_by_name" | "allow_empty" | "binary_as_string") {
+        fail at_error(at, "$name has no option $key. It has filename, file_row_number, hive_partitioning, hive_types, hive_types_autocast, union_by_name, allow_empty and binary_as_string")
+    }
+    let v: exec.Ex = cast(x, .Bool)?
+    if v.op != .Const { fail at_error(at, "$key of $name has to be true or false") }
+    let on: bool = v.v != 0
+    match key {
+        "filename" => { o.filename = if on { .Some(FILE_NAME) } else { .None } }
+        "file_row_number" => { o.row_number = on }
+        "hive_partitioning" => { o.hive = .Some(on) }
+        "hive_types_autocast" => { o.hive_guess = on }
+        "union_by_name" => { o.by_name = on }
+        "allow_empty" => { o.allow_empty = on }
+        _ => { o.text = on }
+    }
+}
+
+/// The types that a partition's value can be read as.
+priv fn type_called(name: str) -> Option<iceberg.Type> {
+    match std.text.lower(name) {
+        "tinyint" | "smallint" | "int" | "integer" | "int2" | "int4" => .Some(.Int),
+        "bigint" | "int8" | "long" => .Some(.Long),
+        "varchar" | "text" | "string" => .Some(.Text),
+        "date" => .Some(.Date),
+        "timestamp" | "datetime" => .Some(.Timestamp),
+        "timestamptz" => .Some(.TimestampTz),
+        "bool" | "boolean" => .Some(.Bool),
+        _ => .None,
+    }
+}
+
+// ---- A set of files as a table ----
+
+/// A column with one value in each file.
+priv struct Constant {
+    priv name: str,
+    priv typ: iceberg.Type,
+    priv hidden: bool,
+    priv values: Vec<iceberg.Datum>,
+}
+
+/// Adds the table that `patterns` name to `out`, as `path`. Several more go before it if some files need their
+/// columns cast.
+priv fn open_set(path: Vec<str>, patterns: Vec<str>, o: FileOptions, numbered: bool, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, o.allow_empty, pool) catch { e => fail file_error(e) }
+    let heads: Vec<scan.PlainFile> = []
+    for f in files { if heads.len() == 0 || o.by_name { heads.push(scan.PlainFile { name: f.name.clone(), url: f.url.clone(), size: f.size, end: f.end.clone() }) } }
+    let metas: Vec<parquet.FileMetaData> = scan.read_footers(heads, pool) catch { e => fail file_error(e) }
+    let s = FileSchema { fields: [], aliases: [], next: iceberg.PLAIN_ID, own: [] }
+    for m in metas { s.take(m, o.text)? }
+    let more: Vec<Constant> = []
+    if o.filename is .Some(name) {
+        if s.fields.any(|f: iceberg.Field| -> bool { std.text.eq_ignore_ascii_case(f.name, name) }) { fail wrong("the option filename adds a column $name, and the files have one already. `filename = 'another'` gives it another name") }
+        more.push(Constant { name: name.clone(), typ: .Text, hidden: false, values: file_names(files) })
+    }
+    for c in hive_columns(files, o)? { more.push(Constant { name: c.name.clone(), typ: c.typ, hidden: false, values: c.values.clone() }) }
+    let shown: Vec<str> = [std.text.lower(c.name) for c in more]
+    for f in s.fields { shown.push(std.text.lower(f.name)) }
+    if !shown.contains(FILE_NAME) { more.push(Constant { name: FILE_NAME, typ: .Text, hidden: true, values: file_names(files) }) }
+    if !shown.contains(FILE_INDEX) { more.push(Constant { name: FILE_INDEX, typ: .Long, hidden: true, values: [.Int(i.to_i64()) for i in 0..files.len()] }) }
+    let rows: bool = (o.row_number || numbered) && !shown.contains(ROW_NUMBER)
+    let place: str = std.text.join(patterns, ", ")
+    let ids: Vec<i32> = [FIRST_CONSTANT - c.to_i32() for c in 0..more.len()]
+    let entries: Vec<iceberg.Entry> = []
+    for i in 0..files.len() { entries.push(files[i].entry([c.values[i].clone() for c in more])) }
+    let groups: Vec<(str, Vec<u64>)> = s.groups()
+    let all: Vec<iceberg.Field> = with_constants(s.fields, more, rows, !o.row_number)
+    if groups.len() < 2 {
+        let t: iceberg.Table = scan.plain_table(place, all, s.aliases, ids, !o.by_name)
+        for i in 0..metas.len() { scan.measure(t, metas[i], mut entries[i]) }
+        return out.push(TableInfo { path: path.clone(), table: move t, files: move entries })
+    }
+    let parts: Vec<sql.Body> = []
+    for (_, which) in groups {
+        let own: Vec<iceberg.Field> = with_constants(s.fields_of(which[0]), more, rows, !o.row_number)
+        let t: iceberg.Table = scan.plain_table(place, own, s.aliases, ids, false)
+        let mine: Vec<iceberg.Entry> = []
+        for i in which {
+            let e: iceberg.Entry = entries[i].clone()
+            scan.measure(t, metas[i], mut e)
+            mine.push(move e)
+        }
+        let at: Vec<str> = path.clone()
+        at.push("\0${parts.len()}")
+        parts.push(cast_all(at, own, all)?)
+        out.push(TableInfo { path: move at, table: move t, files: move mine })
+    }
+    let whole: sql.Body = parts[0].clone()
+    for i in 1..parts.len() { whole = .Set { op: .Union, all: true, left: move whole, right: parts[i].clone() } }
+    out.push(TableInfo {
+        path: path.clone(), table: scan.plain_table(place, [], [], [], false), instead: [sql.Query { with: [], body: move whole, order: [], limit: [], offset: [] }],
+        hidden: [f.name.clone() for f in all if f.hidden],
+    })
+}
+
+priv fn file_names(files: Vec<scan.PlainFile>) -> Vec<iceberg.Datum> { [.Text(std.bytes.of_str(f.name)) for f in files] }
+
+/// `fields`, those of the files, with the constants. One that a file has too takes its place there. The row
+/// number comes right after the files' own, as in DuckDB.
+priv fn with_constants(fields: Vec<iceberg.Field>, more: Vec<Constant>, rows: bool, hide_rows: bool) -> Vec<iceberg.Field> {
+    let out: Vec<iceberg.Field> = []
+    let used: Vec<bool> = [false for _ in more]
+    let within: str = ""
+    for f in fields {
+        // The fields inside a struct that is replaced go with it.
+        if f.inside && within.len() > 0 && f.name.starts_with(within) { continue }
+        within = ""
+        let put: Option<u64> = .None
+        for c in 0..more.len() { if !f.inside && std.text.eq_ignore_ascii_case(more[c].name, f.name) { put = .Some(c) } }
+        if put is .Some(c) {
+            used[c] = true
+            within = "${f.name}."
+            out.push(constant_field(more[c], c, f.name))
+        } else { out.push(f.clone()) }
+    }
+    if rows { out.push(iceberg.Field { id: ROW_FIELD, name: ROW_NUMBER, typ: .Long, required: false, initial: .Null, hidden: hide_rows }) }
+    for c in 0..more.len() { if !used[c] { out.push(constant_field(more[c], c, more[c].name)) } }
+    out
+}
+
+priv fn constant_field(c: Constant, i: u64, name: str) -> iceberg.Field {
+    iceberg.Field { id: FIRST_CONSTANT - i.to_i32(), name: name.clone(), typ: c.typ, required: false, initial: .Null, hidden: c.hidden }
+}
+
+/// Everything that the table at `path` has, as columns of the types that `want` says.
+priv fn cast_all(path: Vec<str>, own: Vec<iceberg.Field>, want: Vec<iceberg.Field>) -> sql.Body fails { exec.Error } {
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..want.len() {
+        if want[i].inside { continue }
+        let e: sql.Expr = .Column { path: [own[i].name.clone()], at: 0 }
+        if own[i].typ != want[i].typ && exec.type_of(own[i].typ) != exec.type_of(want[i].typ) { e = .Cast { arg: move e, to: name_of_type(want[i].typ)? } }
+        items.push(sql.SelectItem { expr: move e, alias: want[i].name.clone(), text: "" })
+    }
+    sql.select_from(move items, [.Table { path: path.clone(), alias: "t", columns: [], at: 0 }], []).body.clone()
+}
+
+priv fn name_of_type(t: iceberg.Type) -> sql.TypeName fails { exec.Error } {
+    let (name, params): (str, Vec<u64>) = match t {
+        .Int | .Long => ("bigint", []),
+        .Bool => ("boolean", []),
+        .Date => ("date", []),
+        .Time => ("time", []),
+        .Timestamp => ("timestamp", []),
+        .TimestampTz => ("timestamptz", []),
+        .TimestampNs => ("timestamp_ns", []),
+        .TimestampTzNs => ("timestamptz_ns", []),
+        .Decimal { precision, scale } => ("decimal", [precision.to_u64(), scale.to_u64()]),
+        .Float | .Double => ("double", []),
+        .Text => ("varchar", []),
+        .Uuid => ("uuid", []),
+        .Binary => ("blob", []),
+        _ => fail unsupported("files that differ in the type of a column of type $t"),
+    }
+    sql.TypeName { name: move name, params: move params }
+}
+
+/// What the files that were looked into have between them.
+priv struct FileSchema {
+    priv fields: Vec<iceberg.Field>,
+    priv aliases: Vec<(i32, Vec<str>)>,
+    /// The first id that is free.
+    priv next: i32,
+    /// The type of each of `fields` in each file, or `.None` where it hasn't got it. Those of fields that came
+    /// later are left out.
+    priv own: Vec<Vec<Option<iceberg.Type>>>,
+}
+
+/// Adds the columns of one more file.
+priv fn FileSchema.take(mut s: FileSchema, m: parquet.FileMetaData, text: bool) fails { exec.Error } {
+    let (fields, aliases) = scan.plain_fields(m, s.next, text)
+    let own: Vec<Option<iceberg.Type>> = [.None for _ in s.fields]
+    // Whether what comes next is inside a column that was there before.
+    let known: bool = false
+    let fresh: bool = false
+    for f in fields {
+        if f.inside {
+            if !known { s.fields.push(f.clone()); own.push(.Some(f.typ)) }
+            continue
+        }
+        known = false
+        for i in 0..s.fields.len() {
+            if s.fields[i].inside || !std.text.eq_ignore_ascii_case(s.fields[i].name, f.name) { continue }
+            known = true
+            let t: iceberg.Type = s.fields[i].typ
+            if (f.nested.len() > 0) != (s.fields[i].nested.len() > 0) { fail unsupported("files that differ in the type of column ${f.name}, which is ${f.label} in one and ${s.fields[i].label} in another,") }
+            if f.nested.len() > 0 { own[i] = .Some(t); continue }
+            own[i] = .Some(f.typ)
+            s.fields[i].typ = wider(t, f.typ)
+        }
+        if !known {
+            fresh = true
+            s.fields.push(f.clone())
+            own.push(.Some(f.typ))
+        }
+    }
+    if !fresh { return s.own.push(move own) }
+    s.next -= m.schema.len().to_i32()
+    s.aliases.append_cloned(aliases)
+    s.own.push(move own)
+}
+
+/// The type for a column that is `a` in one file and `b` in another.
+priv fn wider(a: iceberg.Type, b: iceberg.Type) -> iceberg.Type {
+    if a == b || b == .Unknown { return a }
+    if a == .Unknown { return b }
+    if (a is .Float | .Double) && (digits_of(b) is .Some(_) || b is .Float | .Double) || (b is .Float | .Double) && digits_of(a) is .Some(_) { return .Double }
+    if digits_of(a) is .Some((x, s)) { if digits_of(b) is .Some((y, r)) {
+        if !(a is .Decimal { .. }) && !(b is .Decimal { .. }) { return if x >= y { a } else { b } }
+        let scale: u32 = std.num.max(s, r)
+        return .Decimal { precision: std.num.min(std.num.max(x - s, y - r) + scale, 38), scale: scale }
+    } }
+    if a is .Date && is_time_point(b) { return b }
+    if b is .Date && is_time_point(a) { return a }
+    if is_time_point(a) && is_time_point(b) {
+        let zoned: bool = a is .TimestampTz | .TimestampTzNs || b is .TimestampTz | .TimestampTzNs
+        return if a.is_nanos() || b.is_nanos() { if zoned { .TimestampTzNs } else { .TimestampNs } } else { .TimestampTz }
+    }
+    .Text
+}
+
+priv fn is_time_point(t: iceberg.Type) -> bool { t is .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs }
+
+/// The digits of a number that isn't a double, and how many of them are after the point.
+priv fn digits_of(t: iceberg.Type) -> Option<(u32, u32)> {
+    match t {
+        .Bool => .Some((1, 0)),
+        .Int => .Some((10, 0)),
+        .Long => .Some((19, 0)),
+        .Decimal { precision, scale } => .Some((precision, scale)),
+        _ => .None,
+    }
+}
+
+/// The files that were looked into, together where one scan can read them. The key is what they need cast.
+priv fn FileSchema.groups(s: FileSchema) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    for i in 0..s.own.len() {
+        let key: str = ""
+        for c in 0..s.own[i].len() { if s.own[i][c] is .Some(t) && !scan.reads_as(t, s.fields[c].typ) { key.push("$c $t,") } }
+        let hit: bool = false
+        for k in 0..out.len() { if out[k].0 == key { out[k].1.push(i); hit = true } }
+        if !hit { out.push((move key, [i])) }
+    }
+    out
+}
+
+/// The columns with the types that file `i` has them in, where it can't be read as if it had the common ones.
+priv fn FileSchema.fields_of(s: FileSchema, i: u64) -> Vec<iceberg.Field> {
+    let out: Vec<iceberg.Field> = s.fields.clone()
+    for c in 0..s.own[i].len() { if s.own[i][c] is .Some(t) && !scan.reads_as(t, s.fields[c].typ) { out[c].typ = t } }
+    out
+}
+
+// ---- Hive partitions ----
+
+/// The `key=value` directories in `name`.
+priv fn hive_parts(name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts: Vec<str> = name.split("/")
+    for i in 0..parts.len() - 1 {
+        let at: u64 = parts[i].find("=") catch { _ => continue }
+        if at > 0 { out.push((parts[i][0..at].clone(), parts[i][at + 1..parts[i].len()].clone())) }
+    }
+    out
+}
+
+/// The columns that the directories make.
+priv fn hive_columns(files: Vec<scan.PlainFile>, o: FileOptions) -> Vec<Constant> fails { exec.Error } {
+    let out: Vec<Constant> = []
+    let asked: bool = o.hive == .Some(true) || (o.hive is .None && o.hive_types.len() > 0)
+    if o.hive == .Some(false) || files.len() == 0 { return out }
+    let keys: Vec<str> = []
+    for (k, _) in hive_parts(files[0].name) { if !keys.contains(k) { keys.push(k.clone()) } }
+    keys.sort()
+    let values: Vec<Vec<str>> = [[] for _ in keys]
+    for f in files {
+        let mine: Vec<(str, str)> = hive_parts(f.name)
+        let same: bool = mine.all(|p: (str, str)| -> bool { keys.contains(p.0) })
+        for k in 0..keys.len() {
+            let v: Option<str> = .None
+            for (key, x) in mine { if key == keys[k] { v = .Some(x.clone()) } }
+            if v is .Some(x) { values[k].push(x.clone()) } else { same = false }
+        }
+        if !same {
+            if asked { fail wrong("Hive partitions differ between ${files[0].name} and ${f.name}. `hive_partitioning = false` reads the files without them") }
+            return out
+        }
+    }
+    for (name, _) in o.hive_types { if !keys.contains(name) { fail wrong("hive_types names $name, which is no partition of ${files[0].name}") } }
+    for k in 0..keys.len() {
+        let given: Option<iceberg.Type> = .None
+        for (name, t) in o.hive_types { if name == keys[k] { given = .Some(t) } }
+        let t: iceberg.Type = given ?? (if o.hive_guess { guess_type(values[k]) } else { .Text })
+        let c = Constant { name: keys[k].clone(), typ: t, hidden: false, values: [] }
+        for v in values[k] {
+            let .Some(d) = hive_value(v, t) else { fail wrong("the partition ${keys[k]}=$v isn't of the type $t") }
+            c.values.push(move d)
+        }
+        out.push(move c)
+    }
+    out
+}
+
+priv fn is_no_value(v: str, t: iceberg.Type) -> bool { v == NO_VALUE || (t != .Text && (v.len() == 0 || std.text.eq_ignore_ascii_case(v, "null"))) }
+
+/// The first of DATE, TIMESTAMP and BIGINT that all values are, or else VARCHAR.
+priv fn guess_type(values: Vec<str>) -> iceberg.Type {
+    for t in [iceberg.Type.Date, .Timestamp, .Long] {
+        let any: bool = false
+        let fits: bool = true
+        for v in values {
+            if is_no_value(v, t) { continue }
+            any = true
+            if hive_value(v, t) is .None || !is_plain(objstore.decode_part(v), t) { fits = false; break }
+        }
+        if any && fits { return t }
+    }
+    .Text
+}
+
+/// Whether `v` is how SQL writes a value of type `t`, so that nothing is lost by taking it for one: `01` may be
+/// more than a number.
+priv fn is_plain(v: str, t: iceberg.Type) -> bool {
+    if t == .Long {
+        let from: u64 = if v.starts_with("-") { 1 } else { 0 }
+        return v.len() > from && v.byte(from) >= '0' && v.byte(from) <= '9' && (v == "0" || v.byte(from) != '0')
+    }
+    let day: bool = v.len() >= 10 && v.byte(4) == '-' && v.byte(7) == '-'
+    day && (t == .Timestamp || v.len() == 10)
+}
+
+priv fn hive_value(raw: str, t: iceberg.Type) -> Option<iceberg.Datum> {
+    if is_no_value(raw, t) { return .Some(.Null) }
+    let v: str = objstore.decode_part(raw)
+    match t {
+        .Text => .Some(.Text(std.bytes.of_str(v))),
+        .Date => .Some(.Int(exec.parse_date(v)?)),
+        .Timestamp => .Some(.Int(exec.parse_timestamp(v, false)?)),
+        .TimestampTz => .Some(.Int(exec.parse_timestamp(v, true)?)),
+        .Bool => match std.text.lower(v) { "true" | "t" | "1" => .Some(.Int(1)), "false" | "f" | "0" => .Some(.Int(0)), _ => .None },
+        _ => .Some(.Int((try std.text.parse_i64(v)).ok()?)),
+    }
+}

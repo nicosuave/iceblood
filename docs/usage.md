@@ -14,10 +14,81 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 
 With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
 Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
-`sales.orders` for `sales/orders`. In double quotes a name can also be a path or a URL.
+`sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
+[Parquet files](#parquet-files).
 
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
+
+## Parquet files
+
+Files that no table knows can be queried where they are, on disk, in any [store](#storage) or on a web server, as in
+DuckDB:
+
+```sql
+from 'orders.parquet';
+select year, sum(total) from 's3://bucket/orders/*/*.parquet' where year = 2026 group by year;
+select * from read_parquet(['a.parquet', 'gs://bucket/b/**/*.parquet'], union_by_name = true, filename = true);
+select * from ['a.parquet', 'gs://bucket/b/**/*.parquet'] (union_by_name = true, filename = true);
+select * from glob('data/*');
+```
+
+In a pattern `*` stands for any part of a name, `?` for one character, `[a-z]` and `[!a-z]` for one of these or none of
+them, and `**` for any number of directories. A web server can't list its files, so patterns don't work there. A
+directory stands for every `.parquet` file in it. Directories such as `year=2026` become columns, and a filter on one
+leaves out its files before they are opened.
+
+A path stands anywhere a table can, and reads as `read_parquet` does. A list of paths, and options in parentheses after
+either, can also follow `FROM` directly, as in the fourth query. DuckDB has only `read_parquet` for those two.
+
+The options are:
+
+| Option | |
+|---|---|
+| `filename` | adds a column with each row's file. `filename = 'source'` names it. The column can also just be asked for by name, like `file_row_number` and `file_index` |
+| `file_row_number` | adds the row's number in its file |
+| `union_by_name` | reads files with different columns: what a file lacks is null, and types that differ meet in a wider one. It opens every file first |
+| `hive_partitioning` | whether directories make columns. Without it, they do if all files have the same |
+| `hive_types`, `hive_types_autocast` | their types, as in `{'year': INTEGER}`, and whether to guess those of the others |
+| `binary_as_string` | takes bytes for text where the file doesn't say what they are |
+| `allow_empty` | gives no rows where no file matches, which otherwise is an error |
+
+Without `union_by_name` the first file says which columns there are. A later one that lacks a column of the query, or has
+another type for it, is an error. If a file is replaced while a query reads it, the query fails rather than mix the two.
+
+## Writing Parquet files
+
+`COPY` writes a table or the rows of a query as Parquet files, to disk or to any [store](#storage), as in DuckDB:
+
+```sql
+copy sales.orders to 'orders.parquet';
+copy (select * from 'big/*.parquet' order by id) to 's3://bucket/sorted.parquet' (compression zstd, row_group_size 500000);
+copy sales.orders to 'gs://bucket/orders' (format parquet, partition_by (year, month), overwrite_or_ignore);
+copy sales.orders from 'orders.parquet';
+```
+
+| Option | |
+|---|---|
+| `compression`, `codec` | `snappy`, which is the default, `zstd`, `gzip`, `lz4_raw` or `uncompressed` |
+| `row_group_size` | rows in a row group, 122,880 at most by default |
+| `partition_by` | columns that make directories such as `year=2026`. They are left out of the files, unless `write_partition_columns` is given |
+| `file_size_bytes`, `row_groups_per_file`, `per_thread_output` | when to start another file: past a size (`'500MB'`), after so many row groups, or so that each worker has one |
+| `overwrite`, `overwrite_or_ignore`, `append` | what to do if the directory isn't empty, which otherwise is an error: replace **everything** in it, replace files of the same names, or add files under new names |
+| `filename_pattern`, `file_extension`, `hive_file_pattern` | names of files: `{i}` counts and `{uuid}` is new each time. `hive_file_pattern false` makes no directories |
+| `kv_metadata` | adds to the footer, as in `{source: 'crm'}` |
+| `return_files` | answers with the names of the files too |
+| `write_empty_file` | `false` writes no file if there are no rows |
+
+With `partition_by` or an option for several files, the target is a directory. Otherwise it is a file, which is
+replaced if it is there. Files appear whole or not at all. If `COPY` fails midway, the files that it added are removed;
+those that it had replaced already stay replaced. `overwrite` removes the old files last, and refuses a directory with
+an Iceberg table in it.
+
+Only `order by` in the query gives the rows an order. Columns that come from a table or a file as they are keep their
+type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits `DECIMAL(20, 0)`, and sums past 64 bits
+`DECIMAL(38, 0)`. The rows have to fit in memory.
+
+`COPY .. FROM` fills a table's columns by place, like `insert into .. from read_parquet(..)`, which has more options.
 
 ## Making and filling tables
 
@@ -39,6 +110,14 @@ writing only if there is no object yet, as S3, Google Cloud Storage and Azure do
 
 The rows of one insert have to fit in memory.
 
+Files are compressed with `zstd`, or with `gzip` or not at all if `write.parquet.compression-codec` says so. A table
+made elsewhere that asks for `snappy`, `lz4` or `brotli` gets `zstd`, which other engines read as well.
+
+A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
+floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
+
+`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
+
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
 delete from sales.orders where id in (select id from returns);
@@ -56,6 +135,32 @@ left goes away whole. If another writer changes the table meanwhile, the stateme
 `merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
 `by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
 `update .. from` or `delete .. using` meets several times counts once.
+
+## Looking after tables
+
+Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
+
+```sql
+call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
+call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+call system.rewrite_manifests('sales.orders');
+call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
+alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
+alter table sales.orders create branch if not exists dev;
+alter table sales.orders write ordered by region, at desc;
+```
+
+| Procedure | What it does |
+|---|---|
+| `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
+| `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
+| `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
+| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
+| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
+| `ancestors_of` | Lists the snapshots that the current one came from |
+
+Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
+`gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
 
 ## Geometries
 
@@ -187,9 +292,10 @@ reindex tickets                                                        -- after 
 ```
 
 An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
-its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. It serves
-filters whose words are in an eighth of the rows or fewer. Making one takes about eight times as much memory
-as the 128 MB of compressed text that go in a part of it at once.
+its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. A text
+that is only searched, and not shown, isn't read at all where the index can tell. `not` still reads the text.
+On 4 million comments of Hacker News (586 MB compressed) an index took 18 seconds and 1.8 GB of memory to make
+with 4 cores, and is 712 MB.
 
 ## Iceberg REST catalogs
 
@@ -224,6 +330,8 @@ Values for `?` or `$1` in a query travel beside it as Arrow, never as part of it
 [protocol.md](protocol.md) describes it all. It only reads, unless it is started with
 `--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
+Queries can name only the tables of its warehouse or catalog. `--allow-paths` lets them name any path or URL that the
+server itself can read, [Parquet files](#parquet-files) included. `COPY .. TO` needs both options.
 A result is held in memory until it is read.
 
 Queries run in engine processes, which the server starts from its own program as it needs them, at most

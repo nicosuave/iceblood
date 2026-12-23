@@ -16,6 +16,7 @@ Blood. No C, C++ or Rust libraries.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
+- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
@@ -81,7 +82,7 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, `ALTER`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
+In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -110,11 +111,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-<<<<<<< HEAD
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
-=======
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
->>>>>>> origin/main
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -123,6 +120,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
+| `pkg/vector` | Vector search: distances |
 | `pkg/regex` | Regular expressions |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
@@ -134,6 +132,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/time` | Time zone rules, from Blood's repository. ORC needs them for the zone a file was written in |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
 | `pkg/pqwrite` | Encodes Parquet: levels, dictionaries, page indexes, bounds. No I/O |
+| `pkg/variant` | Reads and writes variants, as Parquet and Iceberg have them. No I/O |
 | `pkg/ledger` | Changes tables: new metadata, snapshots and commits, in directories and through catalogs |
 | `pkg/catalog` | Iceberg REST catalogs |
 | `pkg/objstore` | HTTP, S3, Google Cloud Storage and Azure: one non-blocking network loop per worker, request merging, retries, signing |
