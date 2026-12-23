@@ -144,7 +144,21 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
 | L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built |
 | L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
-| L10 | Spill, or fill tables denser first (CH 134419) | | **Missing** |
+| L10 | Fill hash tables denser before spilling (CH 134419, DuckDB 2.0.1 `EXTERNAL_LOAD_FACTOR`) | CH fills to 90% only with Robin Hood hashing, and only when a limit is near; D fills to two thirds with linear probing | Built for joins as D does it, since we probe linearly. **Differs:** decided before the table is built, from its row count |
+
+## Spilling to disk
+
+The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `radix_partitioned_hashtable.cpp`) and the paper behind it, [Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf).
+
+| # | Technique | Safeguards in the source | Status |
+|---|---|---|---|
+| M1 | Split both sides of a join by key and join piece by piece | Sizes are measured, not estimated; a piece that is still too large is split again, unless it has 80% of the rows, where splitting gains nothing | Built, with both. A piece of mostly one key is joined whole, as in D |
+| M2 | Join the pieces that fit while the other side is still being read | | **Differs:** the whole probe side is written first. Costs writes when a join is only just too large |
+| M3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it |
+| M4 | Keep join filters when the build side spills | Built from every build row, not only from the pieces in memory | Built: bounds are kept with the files, and the exact key set is read back from the key column alone |
+| M5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
+| M6 | Windows and set operations in pieces | As M1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
+| M7 | One memory budget for the query | D shares it among operators and with its cache of pages; at most 90% of the free disk is used | **Partly:** covers tables, strings and hash tables, not the scan's buffers (R8) or the answer. No cap on disk use |
 
 ## Answers from metadata
 
