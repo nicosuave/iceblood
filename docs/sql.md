@@ -9,9 +9,12 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`
 - Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
+- `FROM t, LATERAL (SELECT ... WHERE x = t.x ORDER BY y LIMIT 3)`: subqueries in `FROM` can read the tables before them, with or without `LATERAL`
 - Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
 - `SELECT DISTINCT ON (a, b) ...`: the first row in the `ORDER BY` for each `a` and `b`
 - `PIVOT t ON month USING sum(sales) GROUP BY region` and `UNPIVOT t ON jan, feb INTO NAME month VALUE sales`, both also after a table in `FROM` (`FROM t PIVOT (sum(sales) FOR month IN ('jan', 'feb'))`). Without a list of values, `PIVOT` first reads them from the table
+- Samples: `FROM t TABLESAMPLE 10%` for one table, `USING SAMPLE 1000 ROWS` at the end of a `SELECT` for all of `FROM`. Percentages draw each row on its own (`BERNOULLI`); `RESERVOIR` and numbers of rows are exact. `REPEATABLE (42)` sets the seed
+- `LIMIT 10%`, `LIMIT (SELECT ...)`, and `OFFSET (SELECT ...)`
 - Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
 - `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
 - Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. A column goes before a name
@@ -96,6 +99,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
 - **Integer arithmetic**: Computed integers are `BIGINT` and automatically widen to 128-bit arithmetic instead of overflowing at 64 bits (for example, `9223372036854775807 + 1` evaluates to `9223372036854775808`).
 - **Intervals**: `INTERVAL` values work in queries and expressions, but cannot be stored as table or Parquet column types.
+- **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
 
 See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
@@ -104,11 +108,10 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `ASOF` and `POSITIONAL` joins, `LATERAL` before a subquery
-- `USING SAMPLE` and `TABLESAMPLE`
+- `ASOF` and `POSITIONAL` joins
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
 - `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows
-- `LIMIT` with a percentage or a subquery, `AT TIME ZONE`, `COLLATE`
+- `AT TIME ZONE`, `COLLATE`
 - Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
 - CSV file reader (`read_csv`)
 - `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
