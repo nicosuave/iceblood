@@ -1,0 +1,386 @@
+/// Inputs large enough for every worker: tables set aside, zones, wide sorts and early turned away
+/// rows.
+namespace exec
+
+/// Rows whose first column is clustered in one of a few ways, as sorted or partitioned files are.
+priv fn clustered_table(mut cx: Context, mut r: std.rand.Rng, n: u64, shape: u64, nulls: bool) -> u64 {
+    let key: Col = Col.new(.Int, 0)
+    let val: Col = Col.new(.Int, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+    for i in 0..n {
+        // Shape 1 has its stretches out of order, 2 has no order at all, and 3 leaves wide gaps.
+        let k: u64 = match shape {
+            0 => i / 4 + r.below(3),
+            1 => (i / 50_000 * 7 % 13) * 12_500 + i % 50_000 / 4,
+            2 => r.below(n / 3),
+            _ => i / 3 * 1000,
+        }
+        let null: bool = nulls && r.below(50) == 0
+        if null { valid[i >> 6] = valid[i >> 6] ^ (1u64 << (i & 63)) }
+        key.vals.push(if null { 0 } else { k.to_i64() - 5 })
+        val.vals.push(r.below(1_000_000).to_i64() - 500_000)
+    }
+    if nulls {
+        key.nulls = true
+        key.valid = move valid
+    }
+    cx.add(Rows { n: n, cols: [move key, move val] }, [1, 3])
+}
+
+test "large groupings match a plain loop" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 300)
+        for shape in 0..4 {
+            let cx: Context = Context.new(4)
+            let n: u64 = 600_000 + r.below(5000)
+            let nulls: bool = (seed + shape) % 2 == 0
+            let t: u64 = clustered_table(mut cx, mut r, n, shape, nulls)
+            let unit: i64 = if shape == 3 { 1000 } else { 1 }
+            let rows: Vec<i64> = Vec.filled<i64>(n, 0)
+            let sums: Vec<i64> = Vec.filled<i64>(n, 0)
+            let least: Vec<i64> = Vec.filled<i64>(n, std.i64.MAX)
+            for i in 0..n {
+                let k: u64 = if cx.value(t, i, 1) is .Some(v) { ((v + 5) / unit).to_u64() } else { n - 1 }
+                let v: i64 = cx.value(t, i, 3) ?? 0
+                rows[k] = rows[k] + 1
+                sums[k] = sums[k] + v
+                least[k] = std.num.min(least[k], v)
+            }
+            let want: u64 = 0
+            for x in rows { if x > 0 { want += 1 } }
+            let aggs: Vec<Agg> = [
+                Agg { id: 21, kind: .Count, arg: [] },
+                Agg { id: 23, kind: .Sum, arg: [Ex.col(3, .Int)] },
+                Agg { id: 25, kind: .Min, arg: [Ex.col(3, .Int)] },
+            ]
+            // The first of these needs its groups on disk.
+            if shape == seed % 4 { cx.limit_memory(8_000_000, "/spill") }
+            let g: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Aggregate { keys: [1], aggs: move aggs, sets: [], grouping: [] } })?
+            assert cx.rows(g) == want
+            cx.load(g)?
+            for i in 0..want {
+                let k: u64 = if cx.value(g, i, 1) is .Some(v) { ((v + 5) / unit).to_u64() } else { n - 1 }
+                assert cx.value(g, i, 21) == .Some(rows[k])
+                assert cx.value(g, i, 23) == .Some(sums[k])
+                assert cx.value(g, i, 25) == .Some(least[k])
+                // Each key once.
+                rows[k] = -1
+            }
+            cx.close()
+        }
+    }
+}
+
+test "large sorts are in order, and top rows are the first of them" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 400)
+        for shape in 0..4 {
+            let cx: Context = Context.new(4)
+            let n: u64 = 200_000 + r.below(5000)
+            let t: u64 = clustered_table(mut cx, mut r, n, shape, (seed + shape) % 2 == 1)
+            let keys: Vec<SortKey> = [
+                SortKey { id: 1, descending: r.below(2) == 0, nulls_first: r.below(2) == 0 },
+                SortKey { id: 3, descending: r.below(2) == 0, nulls_first: false },
+            ]
+            if r.below(2) == 0 { keys.reverse() }
+            let t1: u64 = strain(mut cx, if shape % 2 == 0 { 0 } else { 2 }, t)?
+            let s: u64 = sort(mut cx, t1, keys, .None, 0)?
+            for x in [s, t] { cx.load(x)? }
+            assert cx.rows(s) == n
+            let sum: i64 = 0
+            for i in 0..n {
+                sum += (cx.value(s, i, 3) ?? 0) - (cx.value(t, i, 3) ?? 0)
+                assert i == 0 || before(cx, s, keys, i - 1, i) != .Greater
+            }
+            assert sum == 0
+            let few: u64 = 1 + r.below(300)
+            let skip: u64 = r.below(100)
+            let top: u64 = sort(mut cx, t1, keys, .Some(few), skip)?
+            for x in [top, s] { cx.load(x)? }
+            assert cx.rows(top) == few
+            for i in 0..few {
+                assert cx.value(top, i, 1) == cx.value(s, i + skip, 1)
+                assert cx.value(top, i, 3) == cx.value(s, i + skip, 3)
+            }
+            cx.close()
+        }
+    }
+}
+
+test "workers that share a bar turn away no row that is needed" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed + 500)
+    for down in [false, true] {
+        let cx: Context = Context.new(1)
+        let t: u64 = cx.add(Rows { n: 0, cols: [Col.new(.Int, 0)] }, [1])
+        let keys: Vec<SortKey> = [SortKey { id: 1, descending: down, nulls_first: false }]
+        let want: u64 = 1 + r.below(400)
+        cx.prog = compile(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Top { ids: [1], keys: keys, limit: want, offset: 0 } }, 0, 0)?
+        let rows: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let bar: std.sync.Atomic<i64> = std.sync.Atomic.new(std.i64.MAX)
+        let ws: Vec<Worker> = []
+        for _ in 0..3 {
+            ws.push(Worker.blank())
+            ws[ws.len() - 1].cols.push(Col.new(.Int, 0))
+        }
+        // Few distinct values, so that many rows are level with the last one wanted.
+        let all: Vec<i64> = []
+        for _ in 0..600 {
+            let k: u64 = r.below(3)
+            for _ in 0..40 {
+                let v: i64 = r.below(60).to_i64()
+                all.push(place_of(v, false, down))
+                if place_of(v, false, down) <= (ws[k].bar ?? std.i64.MAX) { ws[k].cols[0].vals.push(v) }
+            }
+            ws[k].prune_top(cx, false)
+            ws[k].share_goal(cx.prog, rows, bar, 40)
+        }
+        let kept: Vec<i64> = []
+        for w in ws { for v in w.cols[0].vals { kept.push(place_of(v, false, down)) } }
+        all.sort()
+        kept.sort()
+        all.truncate(want)
+        kept.truncate(want)
+        assert kept == all
+    }
+}
+
+test "null text keys meet whichever worker saw them" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 500)
+        let cx: Context = Context.new(4)
+        let n: u64 = 400_000
+        let key: Col = Col.new(.Int, 0)
+        let val: Col = Col.new(.Int, 0)
+        key.nulls = true
+        key.valid = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+        for i in 0..n {
+            key.vals.push(r.below(5).to_i64())
+            val.vals.push(r.below(30_000).to_i64())
+            if r.below(4) == 0 { key.put_null(i) }
+        }
+        let t: u64 = cx.add(Rows { n: n, cols: [move key, move val] }, [1, 3])
+        // Each worker numbers the strings by itself.
+        let steps: Vec<Step> = [.Compute { items: [(5, Ex.call1(.Cast, .Text, Ex.col(1, .Int)))] }]
+        let made: Vec<u64> = []
+        for k in [1u64, 5] { made.push(run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: steps.clone(), finish: .Aggregate { keys: [k, 3], aggs: [], sets: [], grouping: [] } })?) }
+        assert cx.rows(made[0]) > 100_000
+        assert cx.rows(made[1]) == cx.rows(made[0])
+    }
+}
+
+test "strings that nothing needs any more are dropped, and the rest stay right" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 800)
+        let cx: Context = Context.new(4)
+        let n: u64 = 400_000
+        let key: Col = Col.new(.Int, 0)
+        let val: Col = Col.new(.Int, 0)
+        val.nulls = true
+        val.valid = Vec.filled<u64>(n / 64 + 1, std.u64.MAX)
+        let least: Vec<i64> = Vec.filled<i64>(5, std.i64.MAX)
+        let most: Vec<i64> = Vec.filled<i64>(5, -1)
+        let all: Vec<i64> = []
+        for i in 0..n {
+            let k: u64 = r.below(5)
+            // As many digits each, so that their text sorts as they do.
+            let v: i64 = r.below(900_000_000).to_i64() + 100_000_000
+            key.vals.push(k.to_i64())
+            val.vals.push(v)
+            if r.below(9) == 0 {
+                val.put_null(i)
+                continue
+            }
+            all.push(v)
+            least[k] = std.num.min(least[k], v)
+            most[k] = std.num.max(most[k], v)
+        }
+        all.sort()
+        let t: u64 = cx.add(Rows { n: n, cols: [move key, move val] }, [1, 3])
+        // Every worker sees far more strings than it may hold on to.
+        let text: Ex = Ex.call1(.Cast, .Text, Ex.col(3, .Int))
+        let steps: Vec<Step> = [.Compute { items: [(6, text.clone()), (8, Ex.call2(.Concat, .Text, text, Ex.text("!")))] }]
+        let aggs: Vec<Agg> = [Agg { id: 20, kind: .Min, arg: [Ex.col(6, .Text)] }, Agg { id: 22, kind: .Max, arg: [Ex.col(8, .Text)] }]
+        let g: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: steps.clone(), finish: .Aggregate { keys: [1], aggs: move aggs, sets: [], grouping: [] } })?
+        assert cx.rows(g) == 5
+        for i in 0..5 {
+            let k: u64 = (cx.value(g, i, 1) ?? 0).to_u64()
+            assert cx.text(g, i, 20) == "${least[k]}" && cx.text(g, i, 22) == "${most[k]}!"
+        }
+        for by in [3u64, 6] {
+            let keys: Vec<SortKey> = [SortKey { id: by, descending: true, nulls_first: false }]
+            let top: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: steps.clone(), finish: .Top { ids: [by, 8], keys: move keys, limit: 1000, offset: 3 } })?
+            assert cx.rows(top) == 1000
+            for i in 0..1000 { assert cx.text(top, i, 8) == "${all[all.len() - 4 - i]}!" }
+        }
+    }
+}
+
+test "a limit without an order gives that many of the rows" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 600)
+        let cx: Context = Context.new(3)
+        let n: u64 = 300_000
+        let t: u64 = clustered_table(mut cx, mut r, n, 0, false)
+        for (limit, offset, want) in [(1u64, 0u64, 1u64), (0, 0, 0), (5000, 70_000, 5000), (n, n - 7, 7), (std.u64.MAX, 0, n)] {
+            let some: Vec<u64> = [1, 3]
+            let none: Vec<u64> = []
+            for ids in [some, none] {
+                let top: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Top { ids: ids.clone(), keys: [], limit: limit, offset: offset } })?
+                assert cx.rows(top) == want
+            }
+        }
+    }
+}
+
+test "tables on disk give the same key sets, and split again where keys pile up" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 700)
+        let cx: Context = Context.new(4)
+        let n: u64 = 200_000
+        let key: Col = Col.new(.Int, 0)
+        let val: Col = Col.new(.Int, 0)
+        for i in 0..n {
+            // One key has half of the rows, and some have none.
+            key.vals.push(if r.below(2) == 0 { 7 } else { r.below(5000).to_i64() * 3 })
+            val.vals.push(i.to_i64())
+        }
+        for i in 0..n { if r.below(40) == 0 { key.put_null(i) } }
+        let t: u64 = cx.add(Rows { n: n, cols: [move key, move val] }, [1, 3])
+        let few: Col = Col.new(.Int, 0)
+        for i in 0..5000 { few.vals.push(i.to_i64()) }
+        let small: u64 = cx.add(Rows { n: 5000, cols: [move few] }, [2])
+        let want: Option<KeyFilter> = cx.key_filter(t, 1, 0)?
+        let rows: Vec<u64> = []
+        let sorted: Vec<u64> = []
+        for bytes in [std.u64.MAX, 2_000_000] {
+            if bytes != std.u64.MAX {
+                cx.limit_memory(bytes, "/spill")
+                cx.evict(t)?
+                let got: Option<KeyFilter> = cx.key_filter(t, 1, 0)?
+                assert want is .Some(a) && got is .Some(b) && a.lo == b.lo && a.hi == b.hi && a.bits == b.bits
+            }
+            let j = Join { kind: .Inner, build: t, probe: [Ex.col(2, .Int)], built: [1], residual: [], mark: 99 }
+            let out: u64 = run_tables(mut cx, Pipeline { source: .Table { table: small }, steps: [.Join { join: move j }], finish: .Collect { ids: [2, 3] } })?
+            rows.push(cx.rows(out))
+            // Half of the rows are alike by the first key, so the second has to split them.
+            let s: u64 = sort(mut cx, t, [SortKey { id: 1, descending: false, nulls_first: true }, SortKey { id: 3, descending: true, nulls_first: false }], .None, 0)?
+            cx.load(s)?
+            let h: u64 = 0
+            for i in 0..n { h = h * 31 % 1_000_003 + (cx.value(s, i, 3) ?? 0).to_u64() }
+            sorted.push(h)
+        }
+        assert rows[0] == rows[1]
+        assert sorted[0] == sorted[1]
+        cx.close()
+    }
+}
+
+test "an index that every worker builds is the one a single worker builds" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 900)
+        // How many different values a column draws from, and how far apart they are.
+        for (kinds, gap) in [(150_000u64, 1i64), (90_000, 1), (100_000, 1_000_003), (300, 1), (7, 1_000_000_007), (std.i64.MAX.to_u64(), 1)] {
+            let n: u64 = 100_000 + r.below(9000)
+            let nulls: bool = r.below(2) == 0
+            let rows = Rows { n: n, cols: [Col.new(.Int, 0), Col.new(.Int, 0)] }
+            for i in 0..n {
+                rows.cols[0].vals.push(if kinds == 150_000 { (i * 7 % n).to_i64() } else { r.below(kinds).to_i64() * gap })
+                rows.cols[1].vals.push(r.below(3).to_i64())
+            }
+            if nulls {
+                for c in 0..2 {
+                    rows.cols[c].nulls = true
+                    rows.cols[c].valid = ones(n)
+                    for i in 0..n { if r.below(20) == 0 { rows.cols[c].put_null(i) } }
+                }
+            }
+            for dense in [false, true] {
+                let cx: Context = Context.new(1 + r.below(7))
+                if dense { cx.limit_memory(1_000_000, "/spill") }
+                let t: u64 = cx.add(rows.clone(), [1, 3])
+                let one: Vec<u64> = [1]
+                let two: Vec<u64> = [1, 3]
+                for built in [one, two] {
+                    let probe: Vec<Ex> = [Ex.col(5, .Int) for _ in built]
+                    let j = Join { kind: .Inner, build: t, probe: move probe, built: built.clone(), residual: [] }
+                    cx.workers = std.num.max(cx.workers, 2)
+                    cx.index_wide(Pipeline { source: .One, steps: [.Join { join: move j }], finish: .Collect { ids: [] } }, 0, 1)?
+                    let a: view Index = cx.indexes[cx.indexes.len() - 1]
+                    let b: Index = build_index(rows, a.store, a.cols, dense)
+                    assert a.plain == b.plain && a.unique == b.unique && a.nulls == b.nulls && a.rows == b.rows
+                    assert a.first == b.first && a.starts == b.starts && a.list == b.list
+                    assert a.groups.n == b.groups.n && a.groups.direct == b.groups.direct && a.groups.keys == b.groups.keys && a.groups.marks == b.groups.marks
+                    // Each finds the same number for every row, and for keys that may not be there.
+                    let regs: Vec<Reg> = [Reg.new() for _ in built]
+                    let ks: Vec<u32> = [k.to_u32() for k in 0..built.len()]
+                    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+                    let guess: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+                    let x: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+                    let y: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+                    let from: u64 = 0
+                    while from + BATCH <= n {
+                        for c in 0..built.len() {
+                            regs[c].load(rows.cols[c], from, BATCH)
+                            if from % 8192 == 0 { for i in 0..BATCH { if i % 3 == 0 { regs[c].vals[i] = std.i64.wrapping_add(regs[c].vals[i], 1) } } }
+                        }
+                        a.groups.find(regs, ks, BATCH, mut codes, mut guess, mut x)
+                        b.groups.find(regs, ks, BATCH, mut codes, mut guess, mut y)
+                        assert x == y
+                        from += BATCH
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "windows over many partitions match a plain loop, and leave the table as it was" (seed: u64) {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let r: std.rand.Rng = std.rand.seeded(seed + 1000)
+        let cx: Context = Context.new(4)
+        let n: u64 = 150_000 + r.below(5000)
+        let parts: u64 = if seed % 2 == 0 { 9 } else { 20_000 }
+        let key: Col = Col.new(.Int, 0)
+        let val: Col = Col.new(.Int, 0)
+        for _ in 0..n {
+            key.vals.push(r.below(parts).to_i64())
+            val.vals.push(r.below(1000).to_i64())
+        }
+        for i in 0..n { if r.below(30) == 0 { val.put_null(i) } }
+        let t: u64 = cx.add(Rows { n: n, cols: [move key, move val] }, [1, 3])
+        // Nulls come first here, so they are as good as -1.
+        let seen: Vec<Vec<i64>> = [[] for _ in 0..parts]
+        for i in 0..n { seen[(cx.value(t, i, 1) ?? 0).to_u64()].push(cx.value(t, i, 3) ?? -1) }
+        for k in 0..parts { seen[k].sort() }
+        let by: Vec<SortKey> = [SortKey { id: 3, descending: false, nulls_first: true }]
+        let calls: Vec<WindowCall> = [
+            WindowCall { id: 11, kind: .Rank, args: [], partition: [1], order: by.clone(), from: .Start, to: .Peers },
+            WindowCall { id: 13, kind: .Aggregate(.Count), args: [3], partition: [1], order: by.clone(), from: .Start, to: .Peers },
+            WindowCall { id: 15, kind: .Aggregate(.Max), args: [3], partition: [1], order: by, from: .Start, to: .Peers },
+        ]
+        let w: u64 = window(mut cx, t, calls)?
+        assert cx.rows(w) == n
+        for i in 0..n {
+            let mine: view Vec<i64> = seen[(cx.value(w, i, 1) ?? 0).to_u64()]
+            let v: i64 = cx.value(w, i, 3) ?? -1
+            let less: u64 = 0
+            let upto: u64 = mine.len()
+            while less < upto { let m: u64 = (less + upto) / 2; if mine[m] < v { less = m + 1 } else { upto = m } }
+            assert cx.value(w, i, 11) == .Some(less.to_i64() + 1)
+            assert (cx.value(w, i, 15) ?? -1) == v
+            if parts == 9 { continue }
+            let live: i64 = 0
+            for k in 0..mine.len() { live += if mine[k] >= 0 && mine[k] <= v { 1i64 } else { 0i64 } }
+            assert cx.value(w, i, 13) == .Some(live)
+        }
+        // On disk the rows have columns that the first table doesn't know of.
+        cx.limit_memory(4_000_000, "/spill")
+        cx.evict(w)?
+        let sum: u64 = run_tables(mut cx, Pipeline { source: .Table { table: t }, steps: [], finish: .Aggregate { keys: [1], aggs: [Agg { id: 21, kind: .Count, arg: [] }], sets: [], grouping: [] } })?
+        cx.load(sum)?
+        let all: i64 = 0
+        for i in 0..cx.rows(sum) { all += cx.value(sum, i, 21) ?? 0 }
+        assert all == n.to_i64()
+        cx.close()
+    }
+}

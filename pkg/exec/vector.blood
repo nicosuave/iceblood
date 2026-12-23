@@ -1,0 +1,571 @@
+/// Batches of values and the loops over them. A null's value is 0 and doubles have one NaN and one
+/// zero, so equal values always have equal bits.
+namespace exec
+
+/// Rows a batch holds at most.
+pub const BATCH: u64 = 4096
+priv const WORDS: u64 = 64
+
+/// One column of a batch: 64 bits a value, whatever the type.
+pub struct Reg {
+    priv vals: Vec<i64>,
+    /// Whether `valid` matters. When not, no value is null.
+    priv nulls: bool,
+    priv valid: Vec<u64>,
+    /// Second words for numbers that don't fit in 64 bits, once `wide`.
+    priv wide: bool,
+    priv high: Vec<i64>,
+    /// Whether computing any row's value failed, and which. A failure counts only if the value is
+    /// used, so `CASE` can guard against it.
+    priv bad: bool,
+    priv err: Vec<u64>,
+}
+
+pub fn Reg.empty() -> Reg { Reg { vals: [], nulls: false, valid: [], wide: false, high: [], bad: false, err: [] } }
+
+pub fn Reg.new() -> Reg {
+    Reg {
+        vals: Vec.filled<i64>(BATCH, 0), nulls: false, valid: Vec.filled<u64>(WORDS, 0), wide: false, high: [], bad: false,
+        err: Vec.filled<u64>(WORDS, 0),
+    }
+}
+
+/// Clears what an earlier batch left.
+pub fn Reg.reset(mut r: Reg) {
+    r.nulls = false
+    r.wide = false
+    r.bad = false
+}
+
+/// `v` in every row, or null.
+pub fn Reg.splat(v: Option<i64>) -> Reg {
+    let r: Reg = Reg.new()
+    if v is .Some(x) { std.slice.fill<i64>(mut r.vals.slice_mut(0, BATCH), x) } else { r.nulls = true }
+    r
+}
+
+@inline
+@overflow(wrap)
+priv fn low_mask(n: u64) -> u64 { if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 } }
+
+/// `out = a & b`, where a side without nulls counts as all ones.
+priv fn and_valid(mut out: [u64], a: Reg, b: Reg) -> bool requires out.len() >= WORDS && a.valid.len() >= WORDS && b.valid.len() >= WORDS {
+    if !a.nulls && !b.nulls { return false }
+    if !b.nulls {
+        for w in 0..WORDS { out[w] = a.valid[w] }
+    } else if !a.nulls {
+        for w in 0..WORDS { out[w] = b.valid[w] }
+    } else {
+        for w in 0..WORDS { out[w] = a.valid[w] & b.valid[w] }
+    }
+    true
+}
+
+/// Adds `a`'s failed rows to `r`'s.
+pub fn Reg.blame(mut r: Reg, a: Reg) requires r.err.len() >= WORDS && a.err.len() >= WORDS {
+    if !a.bad { return }
+    if !r.bad { for w in 0..WORDS { r.err[w] = 0 } }
+    r.bad = true
+    for w in 0..WORDS { r.err[w] = r.err[w] | a.err[w] }
+}
+
+@overflow(wrap)
+pub fn Reg.fail_row(mut r: Reg, i: u64) {
+    if !r.bad { std.slice.fill<u64>(mut r.err.slice_mut(0, WORDS), 0) }
+    r.bad = true
+    r.err[i >> 6] = r.err[i >> 6] | (1u64 << (i & 63))
+    r.vals[i] = 0
+    if r.wide { r.high[i] = 0 }
+}
+
+@overflow(wrap)
+pub fn Reg.set_null(mut r: Reg, i: u64) {
+    if !r.nulls {
+        std.slice.fill<u64>(mut r.valid.slice_mut(0, WORDS), std.u64.MAX)
+        r.nulls = true
+    }
+    r.valid[i >> 6] = r.valid[i >> 6] & ((1u64 << (i & 63)) ^ std.u64.MAX)
+    r.vals[i] = 0
+    if r.wide { r.high[i] = 0 }
+}
+
+/// Zeroes the values of null rows.
+@overflow(wrap)
+priv fn zero_nulls(mut xs: [i64], valid: [u64], n: u64) requires n <= xs.len() && n <= valid.len() * 64 {
+    for i in 0..n { xs[i] = xs[i] & (0i64 - ((valid[i >> 6] >> (i & 63)) & 1).to_i64()) }
+}
+
+pub fn Reg.clean(mut r: Reg, n: u64) {
+    if !r.nulls { return }
+    zero_nulls(mut r.vals.slice_mut(0, n), r.valid, n)
+    if r.wide { zero_nulls(mut r.high.slice_mut(0, n), r.valid, n) }
+}
+
+// ---- Rows by number ----
+
+/// The numbers of the rows below `n` where `xs` isn't 0, and how many there are.
+@overflow(wrap)
+priv fn picks(xs: [i64], n: u64, mut out: [u32]) -> u64 requires n <= xs.len() && n <= out.len() {
+    let k: u64 = 0
+    for i in 0..n {
+        // `k <= i`, so the store is in bounds and a miss is overwritten by the next row.
+        out[k] = i.to_u32()
+        k += if xs[i] != 0 { 1u64 } else { 0u64 }
+    }
+    k
+}
+
+/// The numbers of the set bits below `n`.
+@overflow(wrap)
+priv fn picks_bits(sel: [u64], n: u64, mut out: [i64]) -> u64 {
+    let k: u64 = 0
+    for w in 0..(n + 63) / 64 {
+        let bits: u64 = sel[w] & low_mask(n - w * 64)
+        let base: u64 = w * 64
+        if bits == std.u64.MAX {
+            fill_run(mut out[k..k + 64], base)
+            k += 64
+            continue
+        }
+        while bits != 0 {
+            out[k] = (base + std.u64.trailing_zeros(bits)).to_i64()
+            k += 1
+            bits &= bits - 1
+        }
+    }
+    k
+}
+
+/// Moves row `idx[j]` to `j` for each `j < k`, in place: rows only move down.
+@overflow(wrap)
+priv fn squeeze(mut xs: [i64], idx: [u32], k: u64) requires k <= idx.len() && k <= xs.len() {
+    for j in 0..k { xs[j] = xs[idx[j].to_u64()] }
+}
+
+@overflow(wrap)
+priv fn squeeze_bits(mut bits: [u64], idx: [u32], k: u64) requires k <= idx.len() {
+    let j: u64 = 0
+    while j < k {
+        let m: u64 = std.num.min(64, k - j)
+        let x: u64 = 0
+        for t in 0..m {
+            let i: u64 = idx[j + t].to_u64()
+            x |= ((bits[i >> 6] >> (i & 63)) & 1) << t
+        }
+        // Every row still to be read is at `j + 64` or later, or in this word and already read.
+        bits[j >> 6] = x
+        j += 64
+    }
+}
+
+pub fn Reg.keep(mut r: Reg, idx: [u32], k: u64) {
+    squeeze(mut r.vals.slice_mut(0, BATCH), idx, k)
+    if r.wide { squeeze(mut r.high.slice_mut(0, BATCH), idx, k) }
+    if r.nulls { squeeze_bits(mut r.valid.slice_mut(0, WORDS), idx, k) }
+    if r.bad { squeeze_bits(mut r.err.slice_mut(0, WORDS), idx, k) }
+}
+
+@overflow(wrap)
+priv fn gather(xs: [i64], at: [i64], n: u64, mut out: [i64]) requires n <= at.len() && n <= out.len() {
+    for i in 0..n { out[i] = xs[at[i].to_u64()] }
+}
+
+@overflow(wrap)
+priv fn gather_bits(bits: [u64], at: [i64], n: u64, mut out: [u64]) requires n <= at.len() {
+    let j: u64 = 0
+    while j < n {
+        let m: u64 = std.num.min(64, n - j)
+        let x: u64 = 0
+        for t in 0..m {
+            let i: u64 = at[j + t].to_u64()
+            x |= ((bits[i >> 6] >> (i & 63)) & 1) << t
+        }
+        out[j >> 6] = x
+        j += 64
+    }
+}
+
+/// Copies string numbers and returns the greatest.
+priv fn widen_ids(ids: [u32], mut out: [i64]) -> u32 requires ids.len() <= out.len() {
+    let top: u32 = 0
+    for i in 0..ids.len() {
+        let id: u32 = ids[i]
+        top = if id > top { id } else { top }
+        out[i] = id.to_i64()
+    }
+    top
+}
+
+/// The same for the ones at `at`.
+@overflow(wrap)
+priv fn gather_ids(ids: [u32], at: [i64], n: u64, mut out: [i64]) -> u32 requires n <= at.len() && n <= out.len() {
+    let top: u32 = 0
+    for i in 0..n {
+        let id: u32 = ids[at[i].to_u64()]
+        top = if id > top { id } else { top }
+        out[i] = id.to_i64()
+    }
+    top
+}
+
+/// Whether any row number is negative, which stands for no row.
+@overflow(wrap)
+priv fn any_negative(at: [i64], n: u64) -> bool requires n <= at.len() {
+    let m: i64 = 0
+    for i in 0..n { m |= at[i] }
+    m < 0
+}
+
+/// Whether `at` counts up by one.
+@overflow(wrap)
+priv fn is_run(at: [i64], n: u64) -> bool requires n <= at.len() && n > 0 {
+    let from: i64 = at[0]
+    if at[n - 1] - from != (n - 1).to_i64() { return false }
+    // A join repeats rows and leaves others out, and the two can cancel between the ends.
+    let off: i64 = 0
+    for i in 0..n { off |= at[i] - from - i.to_i64() }
+    off == 0
+}
+
+/// Reads rows `at` of a stored column into `r`. `ascending` promises that `at` goes up.
+pub fn Reg.fetch(mut r: Reg, xs: [i64], nulls: bool, valid: [u64], at: Reg, n: u64, ascending: bool) {
+    r.reset()
+    if n == 0 { return }
+    if any_negative(at.vals, n) {
+        for i in 0..n {
+            let p: i64 = at.vals[i]
+            if p < 0 || (nulls && !bit(valid, p.to_u64())) { r.set_null(i) } else { r.vals[i] = xs[p.to_u64()] }
+        }
+        return
+    }
+    if ascending && is_run(at.vals, n) {
+        let from: u64 = at.vals[0].to_u64()
+        let _ = std.slice.copy_from<i64>(mut r.vals.slice_mut(0, n), xs[from..from + n])
+    } else {
+        gather(xs, at.vals, n, mut r.vals.slice_mut(0, n))
+    }
+    if nulls {
+        r.nulls = true
+        gather_bits(valid, at.vals, n, mut r.valid.slice_mut(0, WORDS))
+    }
+}
+
+// ---- Doubles ----
+
+@inline
+priv fn real(v: i64) -> f64 { std.f64.from_bits(v.to_u64()) }
+
+/// A double's bits, with one NaN and one zero.
+@inline
+priv fn unreal(x: f64) -> i64 {
+    // Adding 0 turns -0 into 0 and leaves the rest.
+    let y: f64 = x + 0.0
+    if y == y { std.f64.to_bits(y).to_i64() } else { 0x7ff8_0000_0000_0000 }
+}
+
+/// An integer that orders as the double does, with NaN last.
+@inline
+@overflow(wrap)
+priv fn order_bits(v: i64) -> i64 { v ^ ((v >> 63) & 0x7fff_ffff_ffff_ffff) }
+
+@overflow(wrap)
+priv fn tidy(mut xs: [i64], n: u64) requires n <= xs.len() {
+    for i in 0..n { xs[i] = unreal(real(xs[i])) }
+}
+
+// ---- Arithmetic ----
+
+@derive(Copy, Eq)
+pub enum Arith { Add, Sub, Mul }
+
+/// The OR of the values' magnitudes: below a power of two only if all of them are.
+@overflow(wrap)
+priv fn magnitude(xs: [i64], n: u64) -> u64 requires n <= xs.len() {
+    let m: u64 = 0
+    for i in 0..n { m |= (xs[i] ^ (xs[i] >> 63)).to_u64() }
+    m
+}
+
+/// Computes wrapping results, and whether any may have overflowed.
+@overflow(wrap)
+priv fn arith_wrap(op: Arith, a: [i64], b: [i64], n: u64, mut out: [i64]) -> bool requires n <= a.len() && n <= b.len() && n <= out.len() {
+    let over: i64 = 0
+    match op {
+        .Add => {
+            for i in 0..n {
+                let r: i64 = a[i] + b[i]
+                over |= (a[i] ^ r) & (b[i] ^ r)
+                out[i] = r
+            }
+        }
+        .Sub => {
+            for i in 0..n {
+                let r: i64 = a[i] - b[i]
+                over |= (a[i] ^ b[i]) & (a[i] ^ r)
+                out[i] = r
+            }
+        }
+        .Mul => {
+            let bits: u64 = 128 - std.u64.leading_zeros(magnitude(a, n)) - std.u64.leading_zeros(magnitude(b, n))
+            // Magnitudes below 2^p and 2^q multiply to at most 2^(p+q).
+            if bits >= 63 { over = -1 }
+            for i in 0..n { out[i] = a[i] * b[i] }
+        }
+    }
+    over < 0
+}
+
+priv fn arith_checked(op: Arith, a: i64, b: i64) -> Option<i64> {
+    match op {
+        .Add => (try std.i64.checked_add(a, b)).ok(),
+        .Sub => (try std.i64.checked_sub(a, b)).ok(),
+        .Mul => (try std.i64.checked_mul(a, b)).ok(),
+    }
+}
+
+pub fn Reg.arith(mut r: Reg, op: Arith, a: Reg, b: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, b)
+    r.blame(a)
+    r.blame(b)
+    let wide: bool = a.wide || b.wide
+    if wide || arith_wrap(op, a.vals, b.vals, n, mut r.vals.slice_mut(0, n)) {
+        for i in 0..n {
+            if r.nulls && !bit(r.valid, i) { continue }
+            if wide || arith_checked(op, a.vals[i], b.vals[i]) is .None { r.put(i, arith_wide(op, a.at(i), b.at(i))) }
+        }
+    }
+    r.clean(n)
+}
+
+@derive(Copy, Eq)
+pub enum RealOp {
+    Add
+    Sub
+    Mul
+    Div
+    /// Division where a zero divisor is an error, as `//` has it.
+    StrictDiv
+    Mod
+    Pow
+}
+
+@overflow(wrap)
+priv fn real_loop(op: RealOp, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n <= a.len() && n <= b.len() && n <= out.len() {
+    match op {
+        .Add => { for i in 0..n { out[i] = unreal(real(a[i]) + real(b[i])) } }
+        .Sub => { for i in 0..n { out[i] = unreal(real(a[i]) - real(b[i])) } }
+        .Mul => { for i in 0..n { out[i] = unreal(real(a[i]) * real(b[i])) } }
+        .Div | .StrictDiv => { for i in 0..n { out[i] = unreal(real(a[i]) / real(b[i])) } }
+        .Mod => { for i in 0..n { let q: f64 = real(a[i]) / real(b[i]); out[i] = unreal(real(a[i]) - q.trunc() * real(b[i])) } }
+        .Pow => { for i in 0..n { out[i] = unreal(std.f64.pow(real(a[i]), real(b[i]))) } }
+    }
+}
+
+pub fn Reg.real_op(mut r: Reg, op: RealOp, a: Reg, b: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, b)
+    r.blame(a)
+    r.blame(b)
+    real_loop(op, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    if op == .StrictDiv { for i in 0..n { if real(b.vals[i]) == 0.0 && (!r.nulls || bit(r.valid, i)) { r.fail_row(i) } } }
+    r.clean(n)
+}
+
+/// Integer division or remainder. A zero divisor is an error.
+@overflow(wrap)
+pub fn Reg.int_div(mut r: Reg, rest: bool, a: Reg, b: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, b)
+    r.blame(a)
+    r.blame(b)
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) { continue }
+        let d: i64 = b.vals[i]
+        if a.wide || b.wide || (d == -1 && a.vals[i] == std.i64.MIN) {
+            r.put(i, if a.at(i).div_rem(b.at(i)) is .Some((q, m)) { .Some(if rest { m } else { q }) } else { .None })
+        } else if d == 0 {
+            r.fail_row(i)
+        } else if d == -1 {
+            r.vals[i] = if rest { 0 } else { 0 - a.vals[i] }
+        } else {
+            r.vals[i] = if rest { a.vals[i] % d } else { a.vals[i] / d }
+        }
+    }
+    r.clean(n)
+}
+
+// ---- Comparisons ----
+
+@derive(Copy, Eq)
+pub enum Cmp { Eq, NotEq, Less, LessEq }
+
+@overflow(wrap)
+priv fn cmp_loop(op: Cmp, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n <= a.len() && n <= b.len() && n <= out.len() {
+    match op {
+        .Eq => { for i in 0..n { out[i] = if a[i] == b[i] { 1i64 } else { 0i64 } } }
+        .NotEq => { for i in 0..n { out[i] = if a[i] != b[i] { 1i64 } else { 0i64 } } }
+        .Less => { for i in 0..n { out[i] = if a[i] < b[i] { 1i64 } else { 0i64 } } }
+        .LessEq => { for i in 0..n { out[i] = if a[i] <= b[i] { 1i64 } else { 0i64 } } }
+    }
+}
+
+@overflow(wrap)
+priv fn cmp_real(or_equal: bool, a: [i64], b: [i64], n: u64, mut out: [i64]) requires n <= a.len() && n <= b.len() && n <= out.len() {
+    if or_equal {
+        for i in 0..n { out[i] = if order_bits(a[i]) <= order_bits(b[i]) { 1i64 } else { 0i64 } }
+    } else {
+        for i in 0..n { out[i] = if order_bits(a[i]) < order_bits(b[i]) { 1i64 } else { 0i64 } }
+    }
+}
+
+pub fn Reg.compare(mut r: Reg, op: Cmp, reals: bool, a: Reg, b: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, b)
+    r.blame(a)
+    r.blame(b)
+    if a.wide || b.wide {
+        for i in 0..n { r.vals[i] = holds(op, a.at(i).cmp(b.at(i))) }
+    } else if reals && (op == .Less || op == .LessEq) {
+        cmp_real(op == .LessEq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    } else {
+        cmp_loop(op, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    }
+    r.clean(n)
+}
+
+/// Equality where null equals null. It is never null itself.
+pub fn Reg.same(mut r: Reg, a: Reg, b: Reg, n: u64) {
+    r.reset()
+    r.blame(a)
+    r.blame(b)
+    cmp_loop(.Eq, a.vals, b.vals, n, mut r.vals.slice_mut(0, n))
+    if a.wide || b.wide { for i in 0..n { r.vals[i] = holds(.Eq, a.at(i).cmp(b.at(i))) } }
+    if !a.nulls && !b.nulls { return }
+    for i in 0..n {
+        let x: bool = !a.nulls || bit(a.valid, i)
+        let y: bool = !b.nulls || bit(b.valid, i)
+        if x != y { r.vals[i] = 0 }
+    }
+}
+
+// ---- Truth values ----
+
+/// A bit per row that isn't 0.
+@overflow(wrap)
+priv fn truth_bits(xs: [i64], n: u64, mut out: [u64]) requires n <= xs.len() && out.len() >= WORDS {
+    for w in 0..WORDS {
+        let m: u64 = 0
+        let from: u64 = w * 64
+        if from < n { for j in 0..std.num.min(64u64, n - from) { m |= (xs[from + j] & 1).to_u64() << j } }
+        out[w] = m
+    }
+}
+
+@overflow(wrap)
+priv fn from_bits(bits: [u64], n: u64, mut out: [i64]) requires n <= out.len() && n <= bits.len() * 64 {
+    for i in 0..n { out[i] = ((bits[i >> 6] >> (i & 63)) & 1).to_i64() }
+}
+
+/// Folds `a` into a three-valued AND, or an OR with `flip`. `r` starts true, or false with `flip`.
+/// A side that decides the outcome hides the other's failures.
+pub fn Reg.also(mut r: Reg, a: Reg, flip: bool, n: u64) {
+    if !r.nulls && !a.nulls && !r.bad && !a.bad {
+        let out: [i64] = r.vals.slice_mut(0, n)
+        also_loop(mut out, a.vals, flip, n)
+        return
+    }
+    let x: [u64; 64] = [0u64; 64]
+    let y: [u64; 64] = [0u64; 64]
+    truth_bits(r.vals, n, mut x[0..64])
+    truth_bits(a.vals, n, mut y[0..64])
+    for w in 0..WORDS {
+        let rv: u64 = if r.nulls { r.valid[w] } else { std.u64.MAX }
+        let av: u64 = if a.nulls { a.valid[w] } else { std.u64.MAX }
+        let re: u64 = if r.bad { r.err[w] } else { 0 }
+        let ae: u64 = if a.bad { a.err[w] } else { 0 }
+        let rt: u64 = if flip { x[w] ^ std.u64.MAX } else { x[w] }
+        let at: u64 = if flip { y[w] ^ std.u64.MAX } else { y[w] }
+        // Rows some side decides: false for AND, true for OR.
+        let done: u64 = (rv & (rt ^ std.u64.MAX) & (re ^ std.u64.MAX)) | (av & (at ^ std.u64.MAX) & (ae ^ std.u64.MAX))
+        let valid: u64 = done | (rv & av)
+        r.valid[w] = valid
+        r.err[w] = (re | ae) & (done ^ std.u64.MAX)
+        let yes: u64 = if flip { done } else { valid & (done ^ std.u64.MAX) }
+        x[w] = yes
+    }
+    r.nulls = r.nulls || a.nulls
+    r.bad = r.bad || a.bad
+    from_bits(x[0..64], n, mut r.vals.slice_mut(0, n))
+}
+
+priv fn also_loop(mut out: [i64], a: [i64], flip: bool, n: u64) requires n <= out.len() && n <= a.len() {
+    if flip { for i in 0..n { out[i] = out[i] | a[i] } } else { for i in 0..n { out[i] = out[i] & a[i] } }
+}
+
+@overflow(wrap)
+pub fn Reg.negate(mut r: Reg, a: Reg, n: u64) {
+    r.reset()
+    r.nulls = and_valid(mut r.valid.slice_mut(0, WORDS), a, a)
+    r.blame(a)
+    for i in 0..n { r.vals[i] = a.vals[i] ^ 1 }
+    r.clean(n)
+}
+
+pub fn Reg.is_null(mut r: Reg, a: Reg, n: u64) {
+    r.reset()
+    r.blame(a)
+    if !a.nulls {
+        std.slice.fill<i64>(mut r.vals.slice_mut(0, n), 0)
+        return
+    }
+    from_bits(a.valid, n, mut r.vals.slice_mut(0, n))
+    for i in 0..n { r.vals[i] = r.vals[i] ^ 1 }
+}
+
+/// Puts `a` in the rows where `c` is true.
+@overflow(wrap)
+pub fn Reg.choose(mut r: Reg, c: Reg, a: Reg, n: u64) {
+    if r.wide || a.wide {
+        r.widen()
+        for i in 0..n { if c.vals[i] != 0 { r.high[i] = a.at(i).hi } }
+    }
+    choose_loop(mut r.vals.slice_mut(0, n), c.vals, a.vals, n)
+    if !r.nulls && !a.nulls && !r.bad && !a.bad && !c.bad { return }
+    let t: [u64; 64] = [0u64; 64]
+    truth_bits(c.vals, n, mut t[0..64])
+    for w in 0..WORDS {
+        let no: u64 = t[w] ^ std.u64.MAX
+        let rv: u64 = if r.nulls { r.valid[w] } else { std.u64.MAX }
+        let av: u64 = if a.nulls { a.valid[w] } else { std.u64.MAX }
+        let re: u64 = if r.bad { r.err[w] } else { 0 }
+        let ae: u64 = if a.bad { a.err[w] } else { 0 }
+        let ce: u64 = if c.bad { c.err[w] } else { 0 }
+        r.valid[w] = (rv & no) | (av & t[w])
+        r.err[w] = (re & no) | (ae & t[w]) | ce
+    }
+    r.nulls = r.nulls || a.nulls
+    r.bad = r.bad || a.bad || c.bad
+}
+
+@overflow(wrap)
+priv fn choose_loop(mut out: [i64], c: [i64], a: [i64], n: u64) requires n <= out.len() && n <= c.len() && n <= a.len() {
+    for i in 0..n { out[i] = if c[i] != 0 { a[i] } else { out[i] } }
+}
+
+pub fn Reg.take_all(mut r: Reg, a: Reg, n: u64) {
+    r.reset()
+    let _ = std.slice.copy_from<i64>(mut r.vals.slice_mut(0, n), a.vals[0..n])
+    if a.wide {
+        r.widen()
+        let _ = std.slice.copy_from<i64>(mut r.high.slice_mut(0, n), a.high[0..n])
+    }
+    if a.nulls {
+        r.nulls = true
+        let _ = std.slice.copy_from<u64>(mut r.valid.slice_mut(0, WORDS), a.valid)
+    }
+    r.blame(a)
+}
+
+@overflow(wrap)
+priv fn fill_run(mut out: [i64], base: u64) { for j in 0..out.len() { out[j] = (base + j).to_i64() } }

@@ -91,10 +91,13 @@ priv fn predicates(spec: ScanSpec, t: iceberg.Table) -> Vec<iceberg.Pred> {
         if range_of(spec, c) is .Some(r) {
             let p = iceberg.Pred { field_id: col.field_id, lo: r.lo, hi: r.hi, names: [] }
             // Sets on one column were merged into one.
-            for m in spec.members { if m.col == c { p.base = m.base; p.bits = m.bits.clone() } }
+            for m in spec.members { if m.col == c { p.base = m.base; p.bits = m.bits.clone(); p.far = m.far.clone() } }
             out.push(move p)
         }
         if col.one_of.len() > 0 { out.push(iceberg.Pred { field_id: col.field_id, lo: 0, hi: 0, names: col.one_of.clone() }) }
+    }
+    for lists in spec.either {
+        out.push(iceberg.Pred.either([[iceberg.Pred { field_id: spec.columns[r.col].field_id, lo: r.lo, hi: r.hi, names: [] } for r in rs] for rs in lists]))
     }
     iceberg.prepare(t, mut out)
     out
@@ -130,7 +133,7 @@ priv struct Listed {
 
 /// Reads manifests on every worker, each over its own connections. A manifest is mostly compressed
 /// file bounds, so a large table's take real time to decode.
-priv fn read_manifests(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, pool: objstore.Pool) -> Vec<Result<Listed, ScanError>>
+priv fn read_manifests(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, also: Option<i32>, pool: objstore.Pool) -> Vec<Result<Listed, ScanError>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } requires pool.workers() > 0
 {
     let n: u64 = std.num.min(pool.workers(), std.num.max(ms.len(), 1))
@@ -138,10 +141,10 @@ priv fn read_manifests(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<i
     // the bounds of every column when there are deletes.
     let deletes: bool = false
     for m in ms { if m.deletes { deletes = true } }
-    std.tasks.run_workers<Result<Listed, ScanError>>(n, |k: u64| -> Result<Listed, ScanError> { try read_share(t, ms, preds, pool, k, n, deletes) })
+    std.tasks.run_workers<Result<Listed, ScanError>>(n, |k: u64| -> Result<Listed, ScanError> { try read_share(t, ms, preds, also, pool, k, n, deletes) })
 }
 
-priv fn read_share(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, pool: objstore.Pool, k: u64, n: u64, all: bool) -> Listed
+priv fn read_share(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, also: Option<i32>, pool: objstore.Pool, k: u64, n: u64, all: bool) -> Listed
     needs { std.sys.Fs, objstore.Host } fails { ScanError }
 {
     let mine: Vec<iceberg.Manifest> = []
@@ -155,9 +158,16 @@ priv fn read_share(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<icebe
     let out = Listed { entries: [], stats: iceberg.PruneStats {} }
     for i in 0..mine.len() {
         let m: view iceberg.Manifest = mine[i]
-        iceberg.read_manifest(bodies[i], t, m, preds, all, mut out.stats, mut out.entries) catch { e => fail table_error(m.url, e) }
+        iceberg.read_manifest(bodies[i], t, m, preds, also, all, mut out.stats, mut out.entries) catch { e => fail table_error(m.url, e) }
     }
     out
+}
+
+/// The first and last place in the scan's order that a row of `e` can have. A file that doesn't say
+/// comes first, because it has to be read whatever the others hold.
+priv fn entry_places(t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec, o: ScanOrder) -> (i64, i64) {
+    let (lo, hi, nulls) = iceberg.int_extent(t, e, spec.columns[o.col].field_id)
+    o.places(lo, hi, nulls)
 }
 
 /// Plans a scan of `t`: manifest list, then every manifest that can matter, then the deletes that
@@ -184,9 +194,10 @@ pub fn plan_table(t: iceberg.Table, want: ScanSpec, pool: objstore.Pool, opt: Sc
     }
     for m in later { ms.push(m.clone()) }
     stats.manifests = ms.len()
+    let ordering: Option<i32> = if spec.order is .Some(o) { .Some(spec.columns[o.col].field_id) } else { .None }
     let ps = iceberg.PruneStats {}
     let entries: Vec<iceberg.Entry> = []
-    for r in read_manifests(t, ms, preds, pool) {
+    for r in read_manifests(t, ms, preds, ordering, pool) {
         match r {
             .Err(e) => fail e.clone(),
             .Ok(part) => {
@@ -199,14 +210,17 @@ pub fn plan_table(t: iceberg.Table, want: ScanSpec, pool: objstore.Pool, opt: Sc
     let data: Vec<iceberg.Entry> = []
     let deletes: Vec<iceberg.Entry> = []
     let files: Vec<DataFile> = []
-    for e in entries {
-        if e.content != .Data {
-            deletes.push(e.clone())
-            continue
-        }
+    for e in entries { if e.content == .Data { data.push(e.clone()) } else { deletes.push(e.clone()) } }
+    if spec.order is .Some(o) { data.sort_by { (a: iceberg.Entry, b: iceberg.Entry) -> Ordering => entry_places(t, a, spec, o).0.cmp(entry_places(t, b, spec, o).0) } }
+    for e in data {
         if e.format != "parquet" { fail unsupported(e.url, "data files in ${e.format}") }
-        files.push(DataFile { url: e.url.clone(), size: e.size, frozen: true, absent: absent_values(e, t, spec)?, seq: e.seq })
-        data.push(e.clone())
+        let f = DataFile { url: e.url.clone(), size: e.size, frozen: true, absent: absent_values(e, t, spec)?, seq: e.seq }
+        if spec.order is .Some(o) {
+            let (best, worst) = entry_places(t, e, spec, o)
+            f.best = best
+            f.worst = worst
+        }
+        files.push(move f)
     }
     let p: Plan = Plan.new(move files, spec, opt)
     p.stats = stats
@@ -363,7 +377,8 @@ priv fn names_any(d: iceberg.Entry, sorted: Vec<str>) -> bool {
             if b.lo is .Some(x) { lo = x.clone() }
             if b.hi is .Some(x) { hi = x.clone() }
         }
-        if lo.len() == 0 || hi.len() == 0 { return true }
+        // Bounds the wrong way round say nothing, and skipping the file would bring rows back.
+        if lo.len() == 0 || hi.len() == 0 || std.slice.cmp(lo, hi) == .Greater { return true }
     }
     // The first path not below `lo` must not be above `hi`.
     let a: u64 = 0
@@ -432,7 +447,7 @@ impl Sink<KeyFiles> for Keys {
         let ids: Vec<Vec<i64>> = []
         for c in 0..n {
             let m: Vec<i64> = []
-            for t in theirs[c].names() { m.push(names[c].intern(t).to_i64()) }
+            for i in 0..theirs[c].len() { m.push(names[c].intern(theirs[c].at(i)).to_i64()) }
             ids.push(move m)
         }
         for g in 0..other.rows.len() {
@@ -520,7 +535,7 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
     for i in 0..ids.len() {
         let c: Column = spec.columns[i].clone()
         c.output = false
-        for name in r.tables[i].names() { c.known.push(std.text.from_utf8_lossy(name)) }
+        for k in 0..r.tables[i].len() { c.known.push(std.text.from_utf8_lossy(r.tables[i].at(k))) }
         // No key has text here, but the table must still not grow.
         if c.kind == .Str && c.known.len() == 0 { c.known.push("") }
         cols.push(p.spec.columns.len())

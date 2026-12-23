@@ -1,0 +1,285 @@
+/// What is behind the three handles of ADBC, and their options.
+///
+/// Handles are held only for moments, never while the network is awaited. So a query can be cancelled
+/// from another thread, and statements of one connection can run side by side.
+namespace adbc
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub url: str = "",
+    pub token: str = "",
+    pub ca_file: str = "",
+    pub max_streams: u64 = 8,
+    pub codec: client.Codec = .Auto,
+}
+
+pub struct Database { settings: Settings }
+
+pub struct Connection {
+    settings: Settings,
+    /// Clients with nothing to do. A query has one to itself while it runs. Empty before
+    /// the connection is opened.
+    pool: Vec<client.Client>,
+    server: Option<client.ServerInfo>,
+    /// The ids of queries under way.
+    running: Vec<str>,
+}
+
+pub struct Statement {
+    connection: u64,
+    settings: Settings,
+    sql: str,
+    /// One row of values for the query's parameters, as an Arrow stream, or empty.
+    parameters: Vec<u8>,
+    /// The id of its query while that is under way, or empty.
+    running: str,
+    cancelled: bool,
+}
+
+/// The most clients a connection keeps when they aren't used.
+priv const MAX_POOL: u64 = 8
+
+/// Takes a handle's state out. It must be put back at once.
+priv fn hold<T: std.Storable + ?Discard>(raw: u64, what: str) -> (std.hot.BoxLease<T>, T) needs { std.sys.Clock } fails { client.Error } {
+    let key: std.hot.BoxKey<T> = std.hot.box_key<T>()
+    let tries: u64 = 0
+    loop {
+        match std.hot.try_box_lease<T>(raw, key) {
+            .Claimed { value: held } => return move held
+            .Invalid => fail not_now("the $what isn't open")
+            .Busy => {
+                tries += 1
+                if tries > 100_000 { fail not_now("the $what is in use by another thread") }
+                std.sys.Clock.sleep(std.time.nanos(20_000))
+            }
+        }
+    }
+}
+
+priv fn database(h: u64) -> Settings needs { std.sys.Clock } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
+    let s: Settings = d.settings.clone()
+    std.hot.box_restore(move lease, move d)
+    s
+}
+
+/// A client for one query or a few small calls. Give it back with [[return_client]].
+priv fn borrow_client(h: u64) -> client.Client needs { std.sys.Clock, std.sys.Poll } fails { client.Error } {
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    // The last one stays, so that there is one to copy.
+    let got: Result<client.Client, client.Error> = if c.pool.len() == 0 { .Err(not_now("the connection isn't initialized")) } else if c.pool.len() == 1 { try { c.pool[0].twin()? } } else {
+        match c.pool.try_pop() {
+            .Some(k) => .Ok(move k)
+            .None => .Err(not_now("the connection isn't initialized"))
+        }
+    }
+    std.hot.box_restore(move lease, move c)
+    match move got {
+        .Ok(k) => move k
+        .Err(e) => fail e
+    }
+}
+
+/// Gives a client back, and forgets the query `id` that it ran.
+priv fn return_client(h: u64, move k: client.Client, id: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    match move held {
+        .Err(_) => k.close()
+        .Ok(pair) => {
+            let (lease, c) = move pair
+            c.running.retain { r => r != id }
+            if c.pool.len() < MAX_POOL { c.pool.push(move k) } else { k.close() }
+            std.hot.box_restore(move lease, move c)
+        }
+    }
+}
+
+priv fn parse_flag(v: str) -> bool fails { client.Error } {
+    match v { "true" => true, "false" => false, _ => fail wrong("\"$v\" is neither true nor false") }
+}
+
+/// Changes one of the options that databases, connections and statements share. Returns whether `key` is one.
+pub fn Settings.set(mut s: Settings, key: str, value: str) -> bool fails { client.Error } {
+    match key {
+        "adbc.iceblood.max_streams" => {
+            let n: u64 = std.text.parse_u64(value) catch { _ => fail wrong("$key must be a number from 1 to 64") }
+            if n == 0 || n > 64 { fail wrong("$key must be a number from 1 to 64") }
+            s.max_streams = n
+        }
+        "adbc.iceblood.compression" => {
+            s.codec = match value {
+                "auto" => .Auto, "none" => .None, "lz4" => .Lz4, "zstd" => .Zstd
+                _ => fail wrong("$key must be auto, none, lz4 or zstd")
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn Settings.get(s: Settings, key: str) -> Option<str> {
+    match key {
+        "uri" => .Some(s.url.clone())
+        "adbc.iceblood.ca_file" => .Some(s.ca_file.clone())
+        "adbc.iceblood.max_streams" => .Some("${s.max_streams}")
+        "adbc.iceblood.compression" => .Some(match s.codec { .Auto => "auto", .None => "none", .Lz4 => "lz4", .Zstd => "zstd" })
+        _ => .None
+    }
+}
+
+priv fn no_option(key: str) -> client.Error { client.Error.new(.Unsupported, "there is no option $key") }
+
+priv fn set_database_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
+    let (lease, d): (std.hot.BoxLease<Database>, Database) = hold<Database>(h, "database")?
+    let r: Result<(), client.Error> = try {
+        match key {
+            "uri" => { d.settings.url = value.clone() }
+            "adbc.iceblood.token" => { d.settings.token = value.clone() }
+            "adbc.iceblood.ca_file" => { d.settings.ca_file = value.clone() }
+            _ => { if !d.settings.set(key, value)? { fail no_option(key) } }
+        }
+    }
+    std.hot.box_restore(move lease, move d)
+    r?
+}
+
+priv fn set_connection_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
+    match key {
+        "adbc.connection.autocommit" => {
+            if !parse_flag(value)? { fail unsupported("iceblood has no transactions, so autocommit can't be turned off") }
+            return
+        }
+        "adbc.connection.readonly" => {
+            if !parse_flag(value)? { fail unsupported("iceblood only reads") }
+            return
+        }
+        _ => ()
+    }
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    let r: Result<bool, client.Error> = try { c.settings.set(key, value)? }
+    std.hot.box_restore(move lease, move c)
+    if !r? { fail no_option(key) }
+}
+
+priv fn set_statement_option(h: u64, key: str, value: str) needs { std.sys.Clock } fails { client.Error } {
+    if key == "adbc.statement.bind_by_name" {
+        if parse_flag(value)? { fail unsupported("parameters have no names; use ? or $$1 and bind them in order") }
+        return
+    }
+    if key.starts_with("adbc.ingest.") { fail unsupported("iceblood only reads, so it can't take in data") }
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let r: Result<bool, client.Error> = try { s.settings.set(key, value)? }
+    std.hot.box_restore(move lease, move s)
+    if !r? { fail no_option(key) }
+}
+
+priv fn connection_settings(h: u64) -> Settings needs { std.sys.Clock } fails { client.Error } {
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    let s: Settings = c.settings.clone()
+    std.hot.box_restore(move lease, move c)
+    s
+}
+
+priv fn statement_settings(h: u64) -> Settings needs { std.sys.Clock } fails { client.Error } {
+    let (lease, t): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let s: Settings = t.settings.clone()
+    std.hot.box_restore(move lease, move t)
+    s
+}
+
+/// Opens connection `h` to the server that `s` names.
+priv fn open_connection(h: u64, s: Settings) needs { client.Host, std.sys.Fs } fails { client.Error } {
+    if s.url.len() == 0 { fail wrong("the uri option isn't set; it is the server's address, such as http://localhost:8123") }
+    let pem: str = if s.ca_file.len() == 0 { "" } else {
+        std.sys.Fs.read_text(s.ca_file) catch { _ => fail wrong("the CA file ${s.ca_file} can't be read") }
+    }
+    let (k, info): (client.Client, client.ServerInfo) = client.Client.connect(client.Config { url: s.url.clone(), token: s.token.clone(), ca_pem: pem })?
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    match move held {
+        .Err(e) => {
+            k.close()
+            fail e
+        }
+        .Ok(pair) => {
+            let (lease, c) = move pair
+            // Options that were set on the connection before it opened win over the database's.
+            let own: Settings = c.settings.clone()
+            let plain = Settings {}
+            c.settings = s.clone()
+            if own.max_streams != plain.max_streams { c.settings.max_streams = own.max_streams }
+            if own.codec != plain.codec { c.settings.codec = own.codec }
+            c.server = .Some(info)
+            c.pool.push(move k)
+            std.hot.box_restore(move lease, move c)
+        }
+    }
+}
+
+priv fn close_connection(h: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { client.Error } {
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    std.hot.box_retire(move lease)
+    let Connection { pool, .. } = move c
+    for k in move pool { k.close() }
+}
+
+/// Stops the queries `ids` of connection `h`.
+priv fn cancel_all(h: u64, ids: Vec<str>) needs { client.Host } fails { client.Error } {
+    if ids.len() == 0 { fail not_now("nothing is running") }
+    let k: client.Client = borrow_client(h)?
+    let r: Result<(), client.Error> = try {
+        for id in ids {
+            // It may have been sent only just now, on another connection, and not be known yet.
+            for _ in 0..20 {
+                if k.cancel(id)? || !is_running(h, id) { break }
+                std.sys.Clock.sleep(std.time.nanos(25_000_000))
+            }
+        }
+    }
+    return_client(h, move k, "")
+    r?
+}
+
+priv fn is_running(h: u64, id: str) -> bool needs { std.sys.Clock } {
+    let held: Result<(std.hot.BoxLease<Connection>, Connection), client.Error> = try hold<Connection>(h, "connection")
+    match move held {
+        .Err(_) => false
+        .Ok(pair) => {
+            let (lease, c) = move pair
+            let yes: bool = c.running.contains(id)
+            std.hot.box_restore(move lease, move c)
+            yes
+        }
+    }
+}
+
+priv fn running_queries(h: u64) -> Vec<str> needs { std.sys.Clock } fails { client.Error } {
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    let ids: Vec<str> = c.running.clone()
+    std.hot.box_restore(move lease, move c)
+    ids
+}
+
+priv fn cancel_statement(h: u64) needs { client.Host } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let connection: u64 = s.connection
+    let id: str = s.running.clone()
+    if id.len() > 0 { s.cancelled = true }
+    std.hot.box_restore(move lease, move s)
+    cancel_all(connection, if id.len() == 0 { [] } else { [id] })?
+}
+
+/// A statement's connection, and what it asks of the server.
+priv fn statement_query(h: u64) -> (u64, client.Request) needs { std.sys.Clock } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    let out: (u64, client.Request) = (s.connection, client.Request { method: "POST", path: "/v1/schema", body: s.sql.clone(), parameters: s.parameters.clone() })
+    std.hot.box_restore(move lease, move s)
+    out
+}
+
+priv fn server_info(h: u64) -> client.ServerInfo needs { std.sys.Clock } fails { client.Error } {
+    let (lease, c): (std.hot.BoxLease<Connection>, Connection) = hold<Connection>(h, "connection")?
+    let i: Option<client.ServerInfo> = c.server.clone()
+    std.hot.box_restore(move lease, move c)
+    let .Some(info) = i else { fail not_now("the connection isn't initialized") }
+    info
+}

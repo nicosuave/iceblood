@@ -1,0 +1,281 @@
+/// Building the index of a large join side with every worker. The hash or direct table is split into
+/// ranges of places, and each worker puts in the rows whose keys start in its range, so none of them
+/// waits for another. DuckDB (`JoinHashTable::InsertHashes`) lets its threads insert anywhere, with
+/// compare-and-swap. Ranges need no atomic operations and keep each worker to pages of its own.
+namespace exec
+
+/// With fewer rows, a single worker builds the index.
+priv const WIDE_BUILD: u64 = 65_536
+
+/// Rows hashed at a time.
+priv const HASHED: u64 = 16_384
+
+/// Rows that a range couldn't settle itself.
+priv struct Leftover {
+    /// How many rows have the key of an earlier one.
+    priv same: u64,
+    /// Rows for which the rest of the range was full.
+    priv late: Vec<u32>,
+}
+
+priv fn hand_in(all: std.sync.Mutex<Vec<Leftover>>, mut one: Leftover) {
+    all.with(|mut list: Vec<Leftover>| { list.push(std.mem.replace<Leftover>(mut one, Leftover { same: 0, late: [] })) })
+}
+
+/// Each row's nulls among the key columns, a bit a column, as [[mark_nulls]] has them.
+@overflow(wrap)
+priv fn stored_marks(rows: Rows, cols: Vec<u64>, from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(n, 0)
+    for k in 0..cols.len() {
+        let c: view Col = rows.cols[cols[k]]
+        if c.nulls { for i in 0..n { if !c.has(from + i) { out[i] = out[i] | (1u64 << k) } } }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn same_key(rows: Rows, cols: Vec<u64>, a: u64, b: u64) -> bool {
+    for c in cols {
+        let x: view Col = rows.cols[c]
+        if x.vals[a] != x.vals[b] || (x.nulls && x.has(a) != x.has(b)) { return false }
+    }
+    true
+}
+
+/// The hash of each row's key, or its place in the direct table, for the rows from `from` on.
+@overflow(wrap)
+priv fn code_rows(g: Groups, rows: Rows, cols: Vec<u64>, nulls: bool, from: u64, mut out: [u64]) {
+    let n: u64 = out.len()
+    if !g.direct {
+        for k in 0..cols.len() { hash_column(rows.cols[cols[k]].vals[from..from + n], n, k == 0, mut out) }
+        if nulls {
+            let marks: Vec<u64> = stored_marks(rows, cols, from, n)
+            for i in 0..n { out[i] = out[i] ^ (marks[i] * PRIME) }
+        }
+        return
+    }
+    let shift: u64 = 0
+    for k in 0..cols.len() {
+        let c: view Col = rows.cols[cols[k]]
+        let base: i64 = g.base[k]
+        if c.nulls {
+            for i in 0..n {
+                let d: u64 = if c.has(from + i) { (c.vals[from + i] - base).to_u64() + 1 } else { 0 }
+                out[i] = (if k == 0 { 0 } else { out[i] }) + (d << shift)
+            }
+        } else { let _ = pack(c.vals[from..from + n], base, shift, n, k == 0, mut out) }
+        shift += g.width[k]
+    }
+}
+
+/// Lists the rows whose places are in range `r` of ranges of `1 << bits` places.
+@overflow(wrap)
+priv fn rows_in(codes: [u64], from: u64, n: u64, mask: u64, bits: u64, r: u64, mut out: Vec<u32>) -> u64 {
+    let m: u64 = 0
+    for i in 0..n {
+        out[m] = (from + i).to_u32()
+        m += if (codes[from + i] & mask) >> bits == r { 1u64 } else { 0u64 }
+    }
+    m
+}
+
+/// Puts rows in range `r` of the hash table.
+@overflow(wrap)
+priv fn fill_slots(rows: Rows, cols: Vec<u64>, codes: Vec<u64>, mask: u64, bits: u64, r: u64, mut slots: [u64], mut out: Leftover) {
+    std.slice.fill<u64>(mut slots, FREE)
+    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+    let start: u64 = r << bits
+    let from: u64 = 0
+    while from < codes.len() {
+        let n: u64 = std.num.min(BATCH, codes.len() - from)
+        let m: u64 = rows_in(codes, from, n, mask, bits, r, mut mine)
+        for j in 0..m {
+            let i: u64 = mine[j].to_u64()
+            let h: u64 = codes[i]
+            let at: u64 = (h & mask) - start
+            loop {
+                if at == slots.len() {
+                    out.late.push(i.to_u32())
+                    break
+                }
+                let e: u64 = slots[at]
+                if e == FREE {
+                    slots[at] = (h & 0xffff_ffff_0000_0000) | i
+                    break
+                }
+                if (e ^ h) >> 32 == 0 && same_key(rows, cols, e & 0xffff_ffff, i) {
+                    out.same += 1
+                    break
+                }
+                at += 1
+            }
+        }
+        from += n
+    }
+}
+
+/// Puts rows in range `r` of the direct table.
+@overflow(wrap)
+priv fn fill_direct(codes: Vec<u64>, bits: u64, r: u64, mut table: [u32], mut out: Leftover) {
+    std.slice.fill<u32>(mut table, NONE)
+    let mine: Vec<u32> = Vec.filled<u32>(BATCH + 1, 0)
+    let start: u64 = r << bits
+    let from: u64 = 0
+    while from < codes.len() {
+        let n: u64 = std.num.min(BATCH, codes.len() - from)
+        let m: u64 = rows_in(codes, from, n, std.u64.MAX, bits, r, mut mine)
+        for j in 0..m {
+            let i: u32 = mine[j]
+            let at: u64 = codes[i.to_u64()] - start
+            let e: u32 = table[at]
+            if e == NONE { table[at] = i } else { out.same += 1 }
+        }
+        from += n
+    }
+}
+
+/// The first row with the key of each row from `from` on, from tables that hold those.
+@overflow(wrap)
+priv fn first_of(g: Groups, rows: Rows, cols: Vec<u64>, codes: Vec<u64>, from: u64, mut out: [u32]) {
+    let n: u64 = out.len()
+    if g.direct {
+        let _ = look_up(g.table, codes[from..from + n], n, mut out)
+        return
+    }
+    let mask: u64 = g.slots.len() - 1
+    first_guess(g.slots, codes[from..from + n], n, mut out)
+    for i in 0..n {
+        if out[i] != NONE && same_key(rows, cols, out[i].to_u64(), from + i) { continue }
+        let h: u64 = codes[from + i]
+        let at: u64 = h & mask
+        loop {
+            let e: u64 = g.slots[at]
+            if (e ^ h) >> 32 == 0 && same_key(rows, cols, e & 0xffff_ffff, from + i) {
+                out[i] = (e & 0xffff_ffff).to_u32()
+                break
+            }
+            at = (at + 1) & mask
+        }
+    }
+}
+
+/// Fills `g`, whose layout is set, with the keys of all rows, and returns each row's key number, or
+/// nothing when every row has a key of its own and that is its own number.
+@overflow(wrap)
+pub fn Groups.fill_wide(mut g: Groups, rows: Rows, cols: Vec<u64>, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let nulls: bool = false
+    for c in cols { nulls = nulls || rows.cols[c].nulls }
+    // Untouched pages, so that whoever fills a range also has its memory.
+    let size: u64 = 0
+    if g.direct {
+        size = 1
+        for w in g.width { size <<= w }
+        g.table = Vec.filled<u32>(size, 0)
+    } else {
+        size = g.slots_for(n)
+        g.slots = Vec.filled<u64>(size, 0)
+    }
+    let codes: Vec<u64> = Vec.filled<u64>(n, 0)
+    let shape: view Groups = g
+    std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
+    let bits: u64 = std.u64.trailing_zeros(size)
+    let split: u64 = std.num.min(bits_for(workers - 1), std.u64.saturating_sub(bits, 10))
+    bits -= split
+    let left: std.sync.Mutex<Vec<Leftover>> = std.sync.Mutex.new([])
+    if g.direct {
+        let table: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.table, [])
+        std.tasks.par_for_chunks_mut<u32>(mut table.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u32]| {
+            let mine = Leftover { same: 0, late: [] }
+            fill_direct(codes, bits, r, mut out, mut mine)
+            hand_in(left, mut mine)
+        })
+        g.table = move table
+    } else {
+        let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
+        std.tasks.par_for_chunks_mut<u64>(mut slots.slice_mut(0, size), 1u64 << bits, |r: u64, mut out: [u64]| {
+            let mine = Leftover { same: 0, late: [] }
+            fill_slots(rows, cols, codes, size - 1, bits, r, mut out, mut mine)
+            hand_in(left, mut mine)
+        })
+        g.slots = move slots
+    }
+    let rest: Vec<Leftover> = std.sync.Mutex.into_inner(move left)
+    // A row goes on from where its range ended. In order, so that the first row of a key is the one kept.
+    let late: Vec<u32> = []
+    let same: u64 = 0
+    for x in rest {
+        late.append_copy(x.late)
+        same += x.same
+    }
+    late.sort()
+    for i in late {
+        let h: u64 = codes[i.to_u64()]
+        let at: u64 = ((((h & (size - 1)) >> bits) + 1) << bits) & (size - 1)
+        loop {
+            let e: u64 = g.slots[at]
+            if e == FREE {
+                g.slots[at] = (h & 0xffff_ffff_0000_0000) | i.to_u64()
+                break
+            }
+            if (e ^ h) >> 32 == 0 && same_key(rows, cols, e & 0xffff_ffff, i.to_u64()) {
+                same += 1
+                break
+            }
+            at = (at + 1) & (size - 1)
+        }
+    }
+    if same == 0 {
+        g.n = n
+        g.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> { rows.cols[c].vals.clone() })
+        if nulls {
+            let marks: Vec<u64> = stored_marks(rows, cols, 0, n)
+            for m in marks {
+                if m == 0 { continue }
+                g.marks = move marks
+                break
+            }
+        }
+        return []
+    }
+    // The table has the first row of each key. Those are numbered in order.
+    let filled: view Groups = g
+    let gid: Vec<u32> = Vec.filled<u32>(n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut gid.slice_mut(0, n), HASHED, |k: u64, mut out: [u32]| { first_of(filled, rows, cols, codes, k * HASHED, mut out) })
+    let parts: Vec<u64> = [k for k in 0..(n + HASHED - 1) / HASHED]
+    let firsts: Vec<Vec<u32>> = std.tasks.par_map<u64, Vec<u32>>(parts, |k: u64| -> Vec<u32> {
+        [i.to_u32() for i in k * HASHED..std.num.min(n, (k + 1) * HASHED) if gid[i].to_u64() == i]
+    })
+    let first: Vec<u32> = []
+    let starts: Vec<u64> = []
+    for x in firsts {
+        starts.push(first.len())
+        first.append_copy(x)
+    }
+    let number: Vec<u32> = Vec.filled<u32>(n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut number.slice_mut(0, n), HASHED, |k: u64, mut out: [u32]| {
+        for i in 0..firsts[k].len() { out[firsts[k][i].to_u64() - k * HASHED] = (starts[k] + i).to_u32() }
+    })
+    std.tasks.par_for_chunks_mut<u32>(mut gid.slice_mut(0, n), HASHED, |_k: u64, mut out: [u32]| { for i in 0..out.len() { out[i] = number[out[i].to_u64()] } })
+    g.n = first.len()
+    g.keys = std.tasks.par_map<u64, Vec<i64>>(cols, |c: u64| -> Vec<i64> {
+        let xs: [i64] = rows.cols[c].vals
+        [xs[i.to_u64()] for i in first]
+    })
+    if nulls {
+        let marks: Vec<u64> = stored_marks(rows, cols, 0, n)
+        let any: bool = false
+        for m in marks { any = any || m != 0 }
+        if any { g.marks = [marks[i.to_u64()] for i in first] }
+    }
+    if g.direct {
+        std.tasks.par_for_chunks_mut<u32>(mut g.table.slice_mut(0, size), 1u64 << bits, |_r: u64, mut out: [u32]| {
+            for i in 0..out.len() { if out[i] != NONE { out[i] = number[out[i].to_u64()] } }
+        })
+    } else {
+        std.tasks.par_for_chunks_mut<u64>(mut g.slots.slice_mut(0, size), 1u64 << bits, |_r: u64, mut out: [u64]| {
+            for i in 0..out.len() { if out[i] != FREE { out[i] = (out[i] & 0xffff_ffff_0000_0000) | number[out[i] & 0xffff_ffff].to_u64() } }
+        })
+    }
+    gid
+}
