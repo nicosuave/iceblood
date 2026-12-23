@@ -15,6 +15,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `make_tables.py` | Makes the two Iceberg tables with PyIceberg |
 | `check.py` | Every type, over 1, 3 and 8 streams with each codec, against the Parquet file, read by pyarrow, Polars and DuckDB. Errors |
 | `wide.py` | Numbers past 64 bits |
+| `intervals.py` | Intervals alone and in lists, structs and maps |
 | `params.py` | Query parameters of every type, wrong ones, and 300 requests with one bit flipped |
 | `many_queries.py` | 9,800 small queries in a row and side by side, none refused |
 | `cancel_joins.py` | Cancelling in the middle of large joins, within a second |

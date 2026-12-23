@@ -22,7 +22,7 @@ One run takes one statement.
 | Tables | `create [or replace] table [as]`, `alter table`, `drop table`, `truncate` |
 | Rows | `insert`, `update`, `delete`, `merge`, with `returning` |
 | Views and schemas | `create`, `alter` and `drop view`, `create` and `drop schema` |
-| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `explain [analyze]` (of queries) |
+| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `summarize`, `explain [analyze]` (of queries) |
 | Files | `copy .. to`, `copy .. from` |
 | [Earlier states and changes](tables.md#earlier-states-of-a-table) | `version as of`, `timestamp as of`, `at (..)`, `table_changes('t')`, metadata tables such as `t.files` |
 | Upkeep | `call system.<procedure>(..)` |
@@ -45,7 +45,7 @@ column types.
 ```sql
 select [1, 2, 3][2:], {'a': 1}.a, map {'k': 1}['k'];
 select [x * 2 for x in [1, 2, 3] if x > 1], list_transform([1, 2], lambda x: x + 1);
-select unnest([1, 2]);
+select unnest([1, 2]), '[1, 2]'::int[], '{a: 1}'::struct(a int);
 ```
 
 They can be compared, sorted, grouped, joined on and unnested. A lambda can't hold a subquery.
@@ -54,12 +54,12 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 - Computed whole numbers are `BIGINT`, and go to 128 bits where DuckDB reports an overflow:
   `9223372036854775807 + 1` is `9223372036854775808`.
-- Intervals are constants only: `interval 1 hour * id` is an error.
+- Intervals can't be columns of a table or a Parquet file.
 - `update .. from` and `delete .. using` count a row once; `merge` refuses to update a row twice.
 
 ## Not supported
 
-`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
+`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`,
 `SET`, transactions (`BEGIN`), and the table function `read_csv`.
 
 ## Variants
@@ -82,7 +82,13 @@ from whatever columns each file has for it. A query that takes only fields of it
 only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
 In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
 
-A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+A variant column is shredded when the table has the property `write.parquet.shred-variants` = `true`. Iceberg leaves that
+off by default. `CREATE TABLE` turns it on for a table with a variant column unless the statement sets the property itself,
+since queries of single fields are much faster then. It also sets `read.parquet.vectorization.enabled` = `false`, because
+the default Parquet reader of Iceberg's Spark (1.12) fails on any column of a file with a shredded variant, Spark's own
+files included. For a table that Spark reads more than iceblood does, set the first to `false`.
+
+Shredding goes by what the rows hold, chosen anew for each insert: a field that a tenth of
 the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
 manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
 widest. Variants inside lists and structs are written whole.

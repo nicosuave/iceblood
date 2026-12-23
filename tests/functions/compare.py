@@ -189,7 +189,39 @@ LINES={
  'w':['fill({2}) over {3}','fill({2}) over {3}','fill({2}) over {3}','fill({2} order by id) over (partition by m)','fill({2} order by -id) over (partition by m order by d)'],
  'l':["lttb({4},{5},{6} order by id) over (partition by id%7)","lttb({4},{5},{6} order by id) over (partition by id%3)"],
 }
-KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS,'bits':BITS,'lines':LINES}
+# Text cast to nested types: what the type looks like as text, with some of it broken.
+def shape(d=2):
+    r=R.random()
+    if d==0 or r<.45: return R.choice(['int','varchar','varchar','double','date','boolean'])
+    if r<.7: return shape(d-1)+'[]'
+    if r<.88: return 'struct('+','.join(n+' '+shape(d-1) for n in R.sample(['a','b','"c d"'],R.randrange(1,4)))+')'
+    return f"map({R.choice(['int','varchar'])},{shape(d-1)})"
+def blank(): return R.choice(['','','',' ','  '])
+def looks(t):
+    if R.random()<.08: return R.choice(['null','NULL','"null"','x','','[]','{}','()'])
+    if t.endswith('[]'): return '['+','.join(blank()+looks(t[:-2])+blank() for _ in range(R.randrange(0,4)))+']'
+    if t.startswith('struct('):
+        fs=[];d=0;one=''
+        for c in t[7:-1]+',':
+            if c==',' and d==0: fs.append(one); one=''; continue
+            d+={'(':1,')':-1}.get(c,0); one+=c
+        fs=[(f[:5],f[6:]) if f[0]=='"' else (f[0],f[2:]) for f in fs]
+        if R.random()<.2: return '('+','.join(blank()+looks(k) for n,k in fs)+R.choice(['','',','])+')'
+        if R.random()<.3: R.shuffle(fs)
+        if R.random()<.1: fs.pop()
+        return '{'+','.join(blank()+R.choice([n,n,n.strip('"'),"'"+n.strip('"')+"'"])+blank()+':'+blank()+looks(k)+blank() for n,k in fs)+'}'
+    if t.startswith('map('):
+        k,v=t[4:-1].split(',',1); return '{'+','.join(blank()+looks(k)+blank()+'='+blank()+looks(v)+blank() for _ in range(R.randrange(0,3)))+'}'
+    return {'int':lambda:str(R.randrange(-5,99)),'double':lambda:R.choice(['1.5','-2','1e3']),'date':lambda:R.choice(['2024-02-29','"2020-01-01 "']),'boolean':lambda:R.choice(['true','f','1']),
+        'varchar':lambda:R.choice(['a','b c','"a,b"',"'x y'",r'"q\"r"','é日',r'a\b',r'"\\"','{x}','[y, z]','(p)','"[u"',r"it\'s",'a"b"c','k=v','m:n',"''",r'\"'])}[t]()
+def cast(d=1):
+    t=shape(); s=looks(t)
+    if R.random()<.3 and s: i=R.randrange(len(s)); s=s[:i]+R.choice(['','[',']','{','}','(',')',',',':','=','"',"'",'\\',' '])+s[i+R.randrange(2):]
+    e=q(s)
+    if R.random()<.3 and 'a' in s: e=f"replace({e},'a',coalesce({R.choice(['s','t','n::varchar'])},'a'))"
+    return f"try_cast({e} as {t})" if R.random()<.6 else f"({e})::{t}"
+CASTS={'z':['{!}'],'t':['({!})::varchar']}
+KINDS={'casts':CASTS,'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS,'bits':BITS,'lines':LINES}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -199,7 +231,7 @@ def near(a,b):
     return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
 def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
 # What each letter of a template stands for, and what some stand for in some of the sets.
-FILLS={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}
+FILLS={'!':cast,'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}
 ODD_FILLS={'G':lambda:written(False),'Q':lambda:written(True),'A':accents,'Y':size,'H':bits,'J':piece,'q':lambda:q(R.choice(WORDS)),'E':lambda:R.choice(['0.0','1.0','0.5','-3.7','123.456','1e6','1e-9','2','-1e300','1e300','1.0','99.9','12345.678']),'K':lambda:str(R.choice([0,1,10,-7,100,1234,99999,5000000000,-123456789,4611686018427387904,17,-4611686018427387904])),'N':lambda:R.choice(['1','2','3','5','10','7','100','0']),'O':lambda:R.choice(['true','false'])}
 LIST_FILLS={'L':lambda:R.choice(['[n,m,3]','[n]','[m,null,n]','(case when ok then [n,m] end)','([]::bigint[])','[2,1,2,5]']),'Y':lambda:R.choice(['[s,t]','[u]','[s,null,\'b\']','(case when ok then [t] end)','([]::varchar[])']),'M':lambda:R.choice(['map{1:n,2:m}','map{2:n,3:null}','map{0:5}','map{coalesce(m,-9):n}','(case when ok then map{3:m,1:n} end)']),'q':lambda:R.choice(['row(n,s)','row(m,null::varchar)','row(1,t)','(case when ok then row(n,u) end)']),'g':lambda:R.choice(["{'a':n,'b':s}","{'a':m,'b':null::varchar}","(case when ok then {'a':1,'b':t} end)"]),'u':lambda:R.choice(['n::union(a bigint,b varchar)','s::union(a bigint,b varchar)','(case when ok then m::union(a bigint,b varchar) end)','union_value(b:=t)::union(a bigint,b varchar)'])}
 POINT_FILLS={'0':bitty,'1':even,'2':gappy,'3':over,'4':ends,'5':lambda:R.choice(['d','e','n','m','id*id%17','case when id%4>0 then d end','id*1.1']),'6':lambda:R.choice(['2','3','4','5','10','25','200'])}
