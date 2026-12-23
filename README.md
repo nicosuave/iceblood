@@ -81,7 +81,7 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, `ALTER`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
+In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -108,7 +108,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -127,6 +127,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/time` | Time zone rules, from Blood's repository. ORC needs them for the zone a file was written in |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
 | `pkg/pqwrite` | Encodes Parquet: levels, dictionaries, page indexes, bounds. No I/O |
+| `pkg/variant` | Reads and writes variants, as Parquet and Iceberg have them. No I/O |
 | `pkg/ledger` | Changes tables: new metadata, snapshots and commits, in directories and through catalogs |
 | `pkg/catalog` | Iceberg REST catalogs |
 | `pkg/objstore` | HTTP, S3, Google Cloud Storage and Azure: one non-blocking network loop per worker, request merging, retries, signing |

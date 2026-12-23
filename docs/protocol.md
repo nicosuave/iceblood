@@ -127,7 +127,9 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `42000` | The SQL is wrong |
 | 400 | `08P01` | The request is wrong |
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
+| 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 401 | `28000` | The token is missing or wrong |
+| 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |

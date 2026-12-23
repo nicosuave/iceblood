@@ -39,6 +39,14 @@ writing only if there is no object yet, as S3, Google Cloud Storage and Azure do
 
 The rows of one insert have to fit in memory.
 
+Files are compressed with `zstd`, or with `gzip` or not at all if `write.parquet.compression-codec` says so. A table
+made elsewhere that asks for `snappy`, `lz4` or `brotli` gets `zstd`, which other engines read as well.
+
+A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
+floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
+
+`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
+
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
 delete from sales.orders where id in (select id from returns);
@@ -56,6 +64,32 @@ left goes away whole. If another writer changes the table meanwhile, the stateme
 `merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
 `by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
 `update .. from` or `delete .. using` meets several times counts once.
+
+## Looking after tables
+
+Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
+
+```sql
+call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
+call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+call system.rewrite_manifests('sales.orders');
+call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
+alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
+alter table sales.orders create branch if not exists dev;
+alter table sales.orders write ordered by region, at desc;
+```
+
+| Procedure | What it does |
+|---|---|
+| `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
+| `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
+| `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
+| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
+| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
+| `ancestors_of` | Lists the snapshots that the current one came from |
+
+Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
+`gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
 
 ## Geometries
 

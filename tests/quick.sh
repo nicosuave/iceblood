@@ -22,6 +22,7 @@ sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
+reals/check.py 1 60
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
