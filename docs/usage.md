@@ -73,6 +73,26 @@ identity federation (`external_account` files) isn't supported.
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
+## Vector search
+
+Vectors are columns of `list<float>` or `list<double>`. The nearest ones are found by sorting:
+
+```sql
+SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
+```
+
+| Function | Operator | |
+|---|---|---|
+| `array_distance` | `<->` | straight-line distance |
+| `array_cosine_distance` | `<=>` | 1 less the cosine of the angle |
+| `array_cosine_similarity` | | the cosine |
+| `array_inner_product`, `array_dot_product` | | |
+| `array_negative_inner_product`, `array_negative_dot_product` | | least for the best match, so it can be sorted by |
+
+All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
+null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Answers are always exact, by reading every
+vector. An index is being built.
+
 ## Memory
 
 `--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
