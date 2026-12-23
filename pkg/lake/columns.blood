@@ -1,0 +1,171 @@
+/// Columns and their bounds, from Parquet footers.
+namespace lake
+
+@derive(Eq, Show)
+pub enum LakeError {
+    Io { path: str }
+    /// A footer that doesn't parse, or holds something this writer can't describe.
+    File { path: str, why: str }
+}
+
+/// How a value is kept, as far as comparing bounds and converting them to Iceberg's form goes.
+@derive(Copy, Eq, Show)
+priv enum Kind {
+    Bool
+    /// Any integer, date or timestamp: Parquet and Iceberg store the same bytes.
+    Int
+    /// Iceberg wants the unscaled value big-endian in as few bytes as it needs.
+    Decimal
+    Text
+    /// No bounds are written.
+    Other
+}
+
+@derive(Eq, Show)
+pub struct Column {
+    pub id: i32,
+    pub name: str,
+    pub required: bool,
+    /// The type as Iceberg's metadata names it.
+    pub type_name: str,
+    priv kind: Kind,
+}
+
+/// One column's totals over a file.
+@derive(Eq, Show)
+pub struct Summary {
+    pub bytes: i64,
+    pub values: i64,
+    pub nulls: Option<i64>,
+    /// In Iceberg's single-value form.
+    pub lo: Option<Vec<u8>>,
+    pub hi: Option<Vec<u8>>,
+}
+
+pub struct FileInfo {
+    pub columns: Vec<Column>,
+    pub rows: i64,
+    pub size: u64,
+    pub summaries: Vec<Summary>,
+    pub splits: Vec<i64>,
+}
+
+/// Text bounds are cut to this many bytes, as Iceberg's own writers do by default.
+priv const TEXT_BOUND: u64 = 16
+
+priv fn column_of(e: parquet.SchemaElement, id: i32) -> Option<Column> {
+    let .Some(p) = e.phys_type else { return .None }
+    let c: i32 = e.converted_type ?? -1
+    let decimal: str = "decimal(${e.precision ?? 0}, ${e.scale ?? 0})"
+    let (name, kind): (str, Kind) = match p {
+        .Boolean => ("boolean", .Bool)
+        .Int32 => if c == 6 { ("date", .Int) } else if c == 5 { (move decimal, .Decimal) } else { ("int", .Int) }
+        .Int64 => if c == 5 { (move decimal, .Decimal) } else if c == 10 { ("timestamp", .Int) } else { ("long", .Int) }
+        .Float => ("float", .Other)
+        .Double => ("double", .Other)
+        .ByteArray => ("string", .Text)
+        .FixedLenByteArray => if c == 5 { (move decimal, .Other) } else { return .None }
+        _ => return .None
+    }
+    .Some(Column { id: e.field_id ?? id, name: e.name.clone(), required: e.repetition == .Some(parquet.RepetitionType.Required), type_name: move name, kind: kind })
+}
+
+priv fn load_int(b: [u8]) -> Option<i64> {
+    if b.len() == 4 { .Some(std.bytes.load_i32_le(b, 0).to_i64()) } else if b.len() == 8 { .Some(std.bytes.load_i64_le(b, 0)) } else { .None }
+}
+
+/// The big-endian two's complement form of `v` without needless sign bytes.
+@overflow(wrap)
+pub fn shortest_be(v: i64) -> Vec<u8> {
+    let n: i64 = 1
+    while n < 8 && (v >> (n * 8 - 1)) != 0 && (v >> (n * 8 - 1)) != -1 { n += 1 }
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(((v >> ((n - 1 - i) * 8)) & 255).to_u8()) }
+    out
+}
+
+/// Whether `a` comes before `b` in `kind`'s order. Both are in Parquet's form.
+priv fn before(kind: Kind, a: [u8], b: [u8]) -> bool {
+    match kind {
+        .Int | .Decimal => match (load_int(a), load_int(b)) { (.Some(x), .Some(y)) => x < y, _ => false }
+        _ => {
+            let n: u64 = std.num.min(a.len(), b.len())
+            for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+            a.len() < b.len()
+        }
+    }
+}
+
+/// Cuts a text bound to whole characters. An upper bound has its last character raised, and is
+/// dropped when that can't be done simply.
+priv fn cut_text(b: [u8], upper: bool) -> Option<Vec<u8>> {
+    if b.len() <= TEXT_BOUND { return .Some(b.to_vec()) }
+    let n: u64 = TEXT_BOUND
+    while n > 0 && (b[n] & 0xc0) == 0x80 { n -= 1 }
+    let out: Vec<u8> = b[0..n].to_vec()
+    if !upper { return .Some(move out) }
+    while out.len() > 0 && out[out.len() - 1] >= 126 { out.truncate(out.len() - 1) }
+    if out.len() == 0 { return .None }
+    out[out.len() - 1] = out[out.len() - 1] + 1
+    .Some(move out)
+}
+
+priv fn to_single(kind: Kind, b: [u8], upper: bool) -> Option<Vec<u8>> {
+    match kind {
+        .Int | .Bool => .Some(b.to_vec())
+        .Decimal => match load_int(b) { .Some(v) => .Some(shortest_be(v)), .None => .None }
+        .Text => cut_text(b, upper)
+        .Other => .None
+    }
+}
+
+priv fn summarize(m: parquet.FileMetaData, at: u64, c: Column) -> Summary {
+    let s = Summary { bytes: 0, values: 0, nulls: .Some(0), lo: .None, hi: .None }
+    let known: bool = c.kind != .Other
+    let lo: Option<Vec<u8>> = .None
+    let hi: Option<Vec<u8>> = .None
+    for g in m.row_groups {
+        let .Some(cm) = g.columns[at].meta_data else { continue }
+        s.bytes += cm.total_compressed_size
+        s.values += cm.num_values
+        let .Some(st) = cm.statistics else { s.nulls = .None; known = false; continue }
+        s.nulls = match (s.nulls, st.null_count) { (.Some(a), .Some(b)) => .Some(a + b), _ => .None }
+        if st.null_count == .Some(cm.num_values) { continue }
+        if !st.has_min_value || !st.has_max_value { known = false; continue }
+        let lower: bool = match lo { .Some(x) => before(c.kind, st.min_value, x), .None => true }
+        if lower { lo = .Some(st.min_value.clone()) }
+        let higher: bool = match hi { .Some(x) => before(c.kind, x, st.max_value), .None => true }
+        if higher { hi = .Some(st.max_value.clone()) }
+    }
+    if known {
+        if lo is .Some(x) { s.lo = to_single(c.kind, x, false) }
+        if hi is .Some(x) { s.hi = to_single(c.kind, x, true) }
+    }
+    s
+}
+
+/// Reads what a manifest says about the flat Parquet file at `path`.
+pub fn inspect(path: str) -> FileInfo needs { std.sys.Fs } fails { LakeError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) catch { _ => fail .Io { path: path.clone() } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = std.sys.Fs.size(fd) catch { _ => fail .Io { path: path.clone() } }
+    if size < 12 { fail .File { path: path.clone(), why: "too short for Parquet" } }
+    let tail: Vec<u8> = std.sys.Fs.read_exact_at(fd, size - 8, 8) catch { _ => fail .Io { path: path.clone() } }
+    let footer: u64 = std.bytes.load_u32_le(tail, 0).to_u64()
+    if footer + 12 > size { fail .File { path: path.clone(), why: "bad footer length" } }
+    // The parser takes a whole file, and is content with its two ends.
+    let image: Vec<u8> = std.bytes.of_str("PAR1")
+    image.append_copy(std.sys.Fs.read_exact_at(fd, size - 8 - footer, footer + 8) catch { _ => fail .Io { path: path.clone() } })
+    let m: parquet.FileMetaData = parquet.read_metadata_slice(image) catch { e => fail .File { path: path.clone(), why: "$e" } }
+    let info = FileInfo { columns: [], rows: m.num_rows, size: size, summaries: [], splits: [] }
+    for i in 1..m.schema.len() {
+        let .Some(c) = column_of(m.schema[i], i.to_i32()) else { fail .File { path: path.clone(), why: "column ${m.schema[i].name} has a type this writer doesn't know" } }
+        info.summaries.push(summarize(m, i - 1, c))
+        info.columns.push(move c)
+    }
+    for g in m.row_groups {
+        let .Some(cm) = g.columns[0].meta_data else { continue }
+        info.splits.push(std.num.min(cm.dictionary_page_offset ?? cm.data_page_offset, cm.data_page_offset))
+    }
+    info
+}
