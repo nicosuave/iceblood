@@ -214,6 +214,7 @@ Read at 4cdf0da. Ordinary tables and SQL.
 - ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 280 MB are positions.
 - The best row is the same everywhere, and Tantivy's scores are ours times 2.2, the factor `k1 + 1` that Lucene left out. DuckDB's have that factor too and take the logarithm to base 10: turned into ours, they agree to within 0.01%. The counts of `the` differ by up to 0.02%, since words are split by ASCII there and by Unicode here.
 - The rankings are of a later build than the searches. They took 126, 519 and 340 ms before the index chose the best rows by itself (T9).
+- With every 50th row deleted the rankings take 36, 65 and 72 ms: the deleted rows are looked up in the index too, to take them off the statistics.
 - We are still behind Tantivy in ranking, most of all for rare words: we unpack the lengths of all texts near a row that is scored, and open the table and plan the query each time. We are also behind ClickHouse in handing over long lists of rows.
 
 ## Build order

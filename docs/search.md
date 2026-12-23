@@ -48,7 +48,7 @@ order by score desc, id limit 10
 The formula is Lucene's, with k1 = 1.2 and b = 0.75. How rare a word is, and how long texts are on average, is
 taken from the whole table, whatever else the query asks for. A text without the words has 0, a null has null.
 Without an index it reads every text of the table for that. With one it reads the index, and the texts only of files
-that the index doesn't cover.
+that the index doesn't cover. Deleted rows count for nothing, in the statistics either.
 
 A search or a ranking reads the text of every row, unless the column has an index:
 
