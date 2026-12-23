@@ -70,6 +70,9 @@ pub struct ChunkSpec {
     pub leveled: bool = false,
     pub repeats: u32 = 0,
     pub values: u64 = 0,
+    /// What a time counts in the file, and what the reader wants it to.
+    pub unit: TimeUnit = .None,
+    pub want: TimeUnit = .None,
 }
 
 /// A read position in one column chunk.
@@ -120,6 +123,8 @@ pub struct ColumnCursor {
     priv over: bool = false,
     priv dict_high: Vec<i64> = [],
     priv hit: Vec<u8>,
+    // Converted values are 64-bit words, whatever the file has.
+    priv change: UnitChange = .None,
     priv sc: QueryScratch,
     pub stats: CursorStats,
 }
@@ -137,6 +142,7 @@ pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Er
         levels: meta.leaves[col].levels,
         rows: meta.row_groups[rg].num_rows.to_u64(),
         type_length: if meta.leaves[col].type_length > 0 { meta.leaves[col].type_length.to_u64() } else { 0 },
+        unit: meta.leaves[col].unit,
     }
 }
 
@@ -156,6 +162,7 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { 
         leveled: true,
         repeats: leaf.repeats,
         values: cm.num_values.to_u64(),
+        unit: leaf.unit,
     }
 }
 
@@ -164,7 +171,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         codec: spec.codec,
         pt: spec.phys_type,
         optional: spec.optional,
-        width: match spec.phys_type { .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, _ => spec.type_length },
+        width: match spec.phys_type { .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, .Int96 => 12, _ => spec.type_length },
         raw: spec.raw && spec.phys_type == .FixedLenByteArray,
         leveled: spec.leveled,
         repeats: spec.repeats,
@@ -202,6 +209,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         stats: CursorStats {},
     }
     c.sc.levels = spec.levels
+    c.change = change_of(spec.unit, spec.want)
     c
 }
 
@@ -287,7 +295,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
     let .Some(dh) = c.dict_hdr else { fail .InvalidDictionary }
     let blen: u64 = dh.compressed_page_size.to_u64()
     let body: [u8] = file[c.dict_body..c.dict_body + blen]
-    if c.pt == .FixedLenByteArray || c.pt == .Double || c.pt == .Float {
+    if c.pt is .FixedLenByteArray | .Double | .Float | .Int96 {
         let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
         let raw: u64 = dh.uncompressed_page_size.to_u64()
         let n: u64 = d.num_values.to_u64()
@@ -308,12 +316,18 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
         if is_wide(c) {
             c.dict_high = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
             if !plain_be_words(c.sc.dict_buf[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
+        } else if c.change is .FromDays { nanos } {
+            times_of_days(c.sc.dict_buf, n, nanos, mut c.sc.dict_i64.slice_mut(0, n))?
         } else {
             plain_values(c.pt, w, c.sc.dict_buf, n, mut c.sc.dict_i64.slice_mut(0, n))?
         }
         c.dict_len = n
     } else {
         c.dict_len = load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)?
+        if c.change != .None {
+            if c.pt == .Int32 { c.sc.dict_i64 = Vec<i64> { items: [c.sc.dict_i32[i].to_i64() for i in 0..c.dict_len].items } }
+            convert_units(c.change, mut c.sc.dict_i64.slice_mut(0, c.dict_len))?
+        }
     }
     c.stats.bytes_read += blen
     c.dict_loaded = true
@@ -399,6 +413,18 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: [u8]) fails { Error } {
     } else {
         fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
     }
+    if c.change != .None && c.mode is .Plain | .Delta {
+        if c.mode == .Plain {
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file[c.val_at..c.val_end] }
+            c.sc.delta_vals = Vec<i64> { items: std.buf.filled<i64>(pp.non_null, 0) }
+            let out: [i64] = c.sc.delta_vals.slice_mut(0, pp.non_null)
+            if c.change is .FromDays { nanos } { times_of_days(src, pp.non_null, nanos, mut out)? } else { plain_values(c.pt, plain_width(c.pt, c.width)?, src, pp.non_null, mut out)? }
+            c.mode = .Delta
+            c.val_at = 0
+            c.val_end = pp.non_null
+        }
+        convert_units(c.change, mut c.sc.delta_vals.slice_mut(0, c.val_end))?
+    }
     if c.page_row > 0 {
         let r: u64 = c.page_row
         c.page_row = 0
@@ -456,11 +482,14 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: [u8], rows: u64) fails { E
     }
 }
 
+@inline
+priv fn dict_in_words(c: ColumnCursor) -> bool { c.pt != .Int32 || c.change != .None }
+
 /// The size of one value of a column that reads as 64-bit words: integers, decimals stored as
 /// fixed-length bytes, floats and booleans.
 priv fn plain_width(pt: PhysicalType, width: u64) -> u64 fails { Error } {
     let ok: bool = match pt {
-        .Int32 | .Int64 | .FixedLenByteArray | .Double | .Float | .Boolean => width > 0,
+        .Int32 | .Int64 | .FixedLenByteArray | .Double | .Float | .Boolean | .Int96 => width > 0,
         _ => false,
     }
     if !ok { fail .UnsupportedType { code: physical_type_code(pt) } }
@@ -587,7 +616,7 @@ priv fn cursor_ints(mut c: ColumnCursor, file: [u8], nn: u64, mut out: [i64]) fa
     match c.mode {
         .Dict => {
             cursor_codes(mut c, file, nn)?
-            if c.pt != .Int32 {
+            if dict_in_words(c) {
                 gather_i64(c.codes[0..nn], c.sc.dict_i64, mut out)
                 if c.dict_high.len() > 0 {
                     c.over = true
@@ -723,7 +752,7 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: [u8], n: u64, lo: i64, hi: i6
             if !c.lut_ready || c.lut_lo != lo || c.lut_hi != hi {
                 c.lut.clear()
                 for i in 0..c.dict_len {
-                    let v: i64 = if c.pt != .Int32 { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
+                    let v: i64 = if dict_in_words(c) { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
                     let far: bool = c.dict_high.len() > 0 && c.dict_high[i] != v >> 63
                     c.lut.push(if (if far { in_wide_range(c.dict_high[i], lo, hi) } else { v >= lo && v <= hi }) { 1 } else { 0 })
                 }
