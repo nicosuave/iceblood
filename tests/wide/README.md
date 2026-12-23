@@ -14,3 +14,5 @@ python tests/wide/without.py ./iceblood /tmp/wide/lake/tpch 1 /tmp/wide/subst/tp
 - `cmp.py` passes further options on to iceblood. A query without an answer that only one order allows counts as `tie`, if it is right without its LIMIT.
 - `without.py` runs each query with every shortcut (`iceblood --without NAME`) off by itself, with two random sets off and with all off. It ends with the number of queries that each switch changed: one that changed none wasn't tested.
 - `some_off.py` takes the place of the binary in the other scripts under `tests/`: `ICEBLOOD=./iceblood` tells it what to run.
+- `explain.py BIN LAKE FILES...` checks that `EXPLAIN ANALYZE` works for each query, also with little memory, and counts the rows that the query gives.
+- `filters.py BIN LAKE SEED COUNT [same] [OPTIONS]` makes random filters that aren't ranges, compares the answers with DuckDB's, and counts the bytes read with and without the shortcut `screen`. `same` compares with `--without screen` instead, for `s3://` paths and tables with deletes.
