@@ -421,8 +421,8 @@ A word is a run of letters and digits, whatever their case. Everything else part
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
 constant. A null text is neither found nor not found.
 
-`bm25` ranks. It takes a text column of a table and the words to look for, and gives more to texts that have
-them often, are short, or have the rarer ones:
+`bm25` ranks. It takes a text column of a table in the same `from`, not of a view or a subquery, and the words to
+look for, and gives more to texts that have them often, are short, or have the rarer ones:
 
 ```sql
 select id, bm25(body, 'disk failure') as score from tickets where hasAnyTokens(body, 'disk failure')

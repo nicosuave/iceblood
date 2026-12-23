@@ -12,3 +12,5 @@ files go in `fts` and `hn` in the temporary directory.
   [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.
 - `s3.py` copies that table to a bucket, and `s3time.py BIN S3SIM` times the same searches, and rankings, over simulated S3 with
   and without an index, each from nothing, with the bytes and requests that the store counted.
+- `engines.py ENGINE [BIN]` runs the same searches and rankings in iceblood, ClickHouse, DuckDB or Tantivy on a local disk.
+  It needs `pip install chdb duckdb==2.0.0 duckdb-extension-fts==2.0.0 tantivy pyarrow`.
