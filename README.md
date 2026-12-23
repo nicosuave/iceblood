@@ -85,8 +85,9 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
 
-In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC
-data files.
+In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
+
+In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
 
@@ -100,7 +101,7 @@ data files.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -115,6 +116,8 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/arrow`, `pkg/lz4` | Arrow and LZ4 from Blood 0.0.19, with a writer of batches straight from columns |
 | `pkg/parquet` | Decodes Parquet: footers, page indexes, Bloom filters, every value encoding |
 | `pkg/avro` | Takes the rows of Avro data files apart into Parquet pages in memory, which the scan then reads |
+| `pkg/orc` | Lays the stripes of ORC data files out as Parquet, with their statistics, and turns the parts that a query needs into Parquet pages in memory |
+| `pkg/time` | Time zone rules, from Blood's repository. ORC needs them for the zone a file was written in |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
 | `pkg/pqwrite` | Encodes Parquet: levels, dictionaries, page indexes, bounds. No I/O |
 | `pkg/ledger` | Changes tables: new metadata, snapshots and commits, in directories and through catalogs |

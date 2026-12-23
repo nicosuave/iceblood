@@ -1,0 +1,374 @@
+/// The streams of a stripe: unpacking them a chunk at a time, and the encodings of numbers in them.
+namespace orc
+
+@derive(Copy, Eq, Show)
+priv enum Codec {
+    None
+    Zlib
+    Snappy
+    Lz4
+    Zstd
+    Unknown(u64)
+}
+
+/// More than any writer's chunk unpacks to.
+priv const MAX_BLOCK: u64 = 67_108_864
+
+/// What unpacking needs beside the bytes.
+pub struct Room {
+    priv zstd: std.compress.zstd.DecompressScratch,
+    priv snappy: Vec<u8> = [],
+}
+
+pub fn Room.new() -> Room { Room { zstd: std.compress.zstd.DecompressScratch.new() } }
+
+/// Unpacks one chunk of up to `block` bytes onto the end of `out`.
+priv fn unpack(codec: Codec, block: u64, b: [u8], mut room: Room, mut out: Vec<u8>) fails { Error } {
+    match codec {
+        .None => out.push_bytes(b),
+        .Zlib => { let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: block, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("a zlib chunk") } }
+        .Snappy => parquet.unsnappy(b, block, mut room.snappy, mut out) catch { _ => fail corrupt("a Snappy chunk") },
+        .Lz4 => { let _ = lz4.decompress_block_into(b, block, mut out) catch { _ => fail corrupt("an LZ4 chunk") } }
+        .Zstd => { let _ = std.compress.zstd.decompress_with_scratch_into(b, block, mut room.zstd, mut out) catch { _ => fail corrupt("a Zstandard chunk") } }
+        .Unknown(n) => fail .Unsupported { what: if n == 3 { "LZO compression" } else if n == 6 { "Brotli compression" } else { "compression number $n" } },
+    }
+}
+
+/// The head of the chunk at `at`: whether it is stored as it is, and its length.
+@inline
+@overflow(wrap)
+priv fn chunk_head(d: [u8], at: u64) -> (bool, u64) requires at + 3 <= d.len() {
+    let v: u64 = d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16)
+    ((v & 1) == 1, v >> 1)
+}
+
+/// Unpacks all of a message.
+priv fn unpack_all(codec: Codec, block: u64, d: [u8], mut room: Room) -> Vec<u8> fails { Error } {
+    if codec == .None { return d.to_vec() }
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < d.len() {
+        if d.len() - at < 3 { fail .Short }
+        let (plain, n) = chunk_head(d, at)
+        at += 3
+        if n > d.len() - at { fail .Short }
+        unpack(if plain { .None } else { codec }, block, d[at..at + n], mut room, mut out)?
+        at += n
+    }
+    out
+}
+
+/// A stream that is unpacked as it is read. Its packed bytes are in `at..end` of what every call is given.
+pub struct Source {
+    priv codec: Codec,
+    priv block: u64,
+    priv at: u64,
+    priv end: u64,
+    priv buf: Vec<u8> = [],
+    priv pos: u64 = 0,
+}
+
+/// Without compression this much is taken at a time.
+priv const PIECE: u64 = 65_536
+
+/// Unpacks until there are `n` bytes from `pos` on, or no more.
+@inline
+pub fn Source.want(mut s: Source, d: [u8], n: u64, mut room: Room) fails { Error } {
+    if s.buf.len() - s.pos < n { s.fill(d, n, mut room)? }
+}
+
+pub fn Source.fill(mut s: Source, d: [u8], n: u64, mut room: Room) fails { Error } {
+    // What was read makes room once it is most of the buffer.
+    if s.pos > PIECE && s.pos * 2 > s.buf.len() {
+        s.buf = s.buf[s.pos..s.buf.len()].to_vec()
+        s.pos = 0
+    }
+    let last: u64 = std.num.min(s.end, d.len())
+    while s.buf.len() - s.pos < n && s.at < last {
+        if s.codec == .None {
+            let k: u64 = std.num.min(std.num.max(PIECE, n), last - s.at)
+            s.buf.push_bytes(d[s.at..s.at + k])
+            s.at += k
+            continue
+        }
+        // A chunk that isn't all there belongs to rows that aren't asked for.
+        if last - s.at < 3 { s.at = last; return }
+        let (plain, k) = chunk_head(d, s.at)
+        if k > last - s.at - 3 { s.at = last; return }
+        let from: u64 = s.at + 3
+        unpack(if plain { .None } else { s.codec }, s.block, d[from..from + k], mut room, mut s.buf)?
+        s.at = from + k
+    }
+}
+
+/// Passes over `n` bytes that must be there, and gives where they start in `buf`.
+@inline
+pub fn Source.take(mut s: Source, d: [u8], n: u64, mut room: Room) -> u64 fails { Error } {
+    s.want(d, n, mut room)?
+    if n > s.buf.len() - s.pos { fail .Short }
+    let from: u64 = s.pos
+    s.pos += n
+    from
+}
+
+@inline
+pub fn Source.byte(mut s: Source, d: [u8], mut room: Room) -> u8 fails { Error } {
+    let k: u64 = s.take(d, 1, mut room)?
+    s.buf[k]
+}
+
+/// Bytes in runs, and bits in those.
+pub struct Bytes {
+    priv s: Source,
+    priv vals: Vec<u8> = [],
+    priv at: u64 = 0,
+    /// The byte that bits are taken from, and how many it has left.
+    priv cur: u8 = 0,
+    priv left: u32 = 0,
+}
+
+pub fn Bytes.run(mut b: Bytes, d: [u8], mut room: Room) fails { Error } {
+    b.vals.clear()
+    b.at = 0
+    let c: u64 = b.s.byte(d, mut room)?.to_u64()
+    if c < 128 {
+        let v: u8 = b.s.byte(d, mut room)?
+        for _ in 0..c + 3 { b.vals.push(v) }
+        return
+    }
+    let n: u64 = 256 - c
+    let k: u64 = b.s.take(d, n, mut room)?
+    b.vals.push_bytes(b.s.buf[k..k + n])
+}
+
+@inline
+pub fn Bytes.next(mut b: Bytes, d: [u8], mut room: Room) -> u8 fails { Error } {
+    if b.at >= b.vals.len() { b.run(d, mut room)? }
+    let v: u8 = b.vals[b.at]
+    b.at += 1
+    v
+}
+
+/// Goes to a position in a run, and in one of its bytes.
+pub fn Bytes.go(mut b: Bytes, d: [u8], n: u64, bit: u64, mut room: Room) fails { Error } {
+    let left: u64 = n
+    // As in [[Ints.go]], the position may be past the first run.
+    while left > 0 {
+        b.run(d, mut room)?
+        b.at = std.num.min(left, b.vals.len())
+        left -= b.at
+    }
+    if bit == 0 { return }
+    if bit > 8 { fail corrupt("a position in a byte") }
+    b.cur = b.next(d, mut room)?
+    b.left = 8 - bit.to_u32()
+}
+
+@inline
+@overflow(wrap)
+pub fn Bytes.bit(mut b: Bytes, d: [u8], mut room: Room) -> bool fails { Error } {
+    if b.left == 0 {
+        b.cur = b.next(d, mut room)?
+        b.left = 8
+    }
+    b.left -= 1
+    (b.cur >> b.left.to_u8()) & 1 == 1
+}
+
+/// Integers in runs, of either version of the encoding.
+pub struct Ints {
+    priv s: Source,
+    priv second: bool,
+    priv signed: bool,
+    priv vals: Vec<i64> = [],
+    priv at: u64 = 0,
+}
+
+/// The longest run of either version takes less than this.
+priv const MOST_RUN: u64 = 5_200
+
+pub fn Ints.go(mut r: Ints, d: [u8], n: u64, mut room: Room) fails { Error } {
+    let left: u64 = n
+    while left > 0 {
+        r.run(d, mut room)?
+        // Java counts what it hasn't written yet, and may then write that as two runs.
+        r.at = std.num.min(left, r.vals.len())
+        left -= r.at
+    }
+}
+
+/// Appends `n` values to `out`.
+pub fn Ints.read(mut r: Ints, d: [u8], n: u64, mut room: Room, mut out: Vec<i64>) fails { Error } {
+    let left: u64 = n
+    while left > 0 {
+        if r.at >= r.vals.len() { r.run(d, mut room)? }
+        let k: u64 = std.num.min(left, r.vals.len() - r.at)
+        for v in r.vals[r.at..r.at + k] { out.push(v) }
+        r.at += k
+        left -= k
+    }
+}
+
+pub fn Ints.run(mut r: Ints, d: [u8], mut room: Room) fails { Error } {
+    r.vals.clear()
+    r.at = 0
+    r.s.want(d, MOST_RUN, mut room)?
+    let at: u64 = r.s.pos
+    if r.second { run_two(r.s.buf, mut at, r.signed, mut r.vals)? } else { run_one(r.s.buf, mut at, r.signed, mut r.vals)? }
+    r.s.pos = at
+}
+
+@inline
+priv fn signed_or(v: u64, signed: bool) -> i64 { if signed { unzigzag(v) } else { v.to_i64() } }
+
+@inline
+priv fn one_byte(b: [u8], mut at: u64) -> u64 fails { Error } {
+    if at >= b.len() { fail .Short }
+    let v: u64 = b[at].to_u64()
+    at += 1
+    v
+}
+
+/// A run of version 1: equally spaced numbers, or numbers one by one.
+@overflow(wrap)
+priv fn run_one(b: [u8], mut at: u64, signed: bool, mut out: Vec<i64>) fails { Error } {
+    let c: u64 = one_byte(b, mut at)?
+    if c >= 128 {
+        for _ in 0..256 - c { out.push(signed_or(read_varint(b, mut at)?, signed)) }
+        return
+    }
+    let step: u64 = one_byte(b, mut at)?
+    let by: i64 = if step >= 128 { step.to_i64() - 256 } else { step.to_i64() }
+    let v: i64 = signed_or(read_varint(b, mut at)?, signed)
+    for _ in 0..c + 3 {
+        out.push(v)
+        v += by
+    }
+}
+
+/// The width that a code of 5 bits stands for.
+@inline
+priv fn width_of(code: u64) -> u64 {
+    if code < 24 { return code + 1 }
+    match code {
+        24 => 26,
+        25 => 28,
+        26 => 30,
+        27 => 32,
+        28 => 40,
+        29 => 48,
+        30 => 56,
+        _ => 64,
+    }
+}
+
+/// The least of those widths that holds `n` bits.
+priv fn width_for(n: u64) -> u64 {
+    for code in 0..32 { if width_of(code) >= n { return width_of(code) } }
+    64
+}
+
+/// Appends `n` numbers of `w` bits each, packed with the high end first.
+@overflow(wrap)
+priv fn unpack_bits(b: [u8], mut at: u64, w: u64, n: u64, mut out: Vec<i64>) fails { Error } requires w > 0 && w <= 64 {
+    let size: u64 = (n * w + 7) / 8
+    if size > b.len() - at { fail .Short }
+    let part: [u8] = b[at..at + size]
+    at += size
+    let shift: u64 = 64 - w
+    let bit: u64 = 0
+    for _ in 0..n {
+        let p: u64 = bit >> 3
+        let skip: u64 = bit & 7
+        let word: u64 = if p + 8 <= part.len() { std.bytes.load_u64_be(part, p) } else { last_word(part, p) }
+        let v: u64 = (word << skip) >> shift
+        // The rest of a wide number is in the ninth byte.
+        if skip + w > 64 && p + 8 < part.len() { v |= part[p + 8].to_u64() >> (72 - skip - w) }
+        out.push(v.to_i64())
+        bit += w
+    }
+}
+
+/// The word at `p`, where fewer than 8 bytes are left, with zeros after them.
+@overflow(wrap)
+priv fn last_word(b: [u8], p: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v = (v << 8) | (if p + i < b.len() { b[p + i].to_u64() } else { 0 }) }
+    v
+}
+
+/// A number of `n` bytes, high end first.
+@overflow(wrap)
+priv fn big(b: [u8], mut at: u64, n: u64) -> u64 fails { Error } {
+    if n > b.len() - at { fail .Short }
+    let v: u64 = 0
+    for x in b[at..at + n] { v = (v << 8) | x.to_u64() }
+    at += n
+    v
+}
+
+/// A run of version 2.
+@overflow(wrap)
+priv fn run_two(b: [u8], mut at: u64, signed: bool, mut out: Vec<i64>) fails { Error } {
+    let first: u64 = one_byte(b, mut at)?
+    let kind: u64 = first >> 6
+    if kind == 0 {
+        let v: i64 = signed_or(big(b, mut at, ((first >> 3) & 7) + 1)?, signed)
+        for _ in 0..(first & 7) + 3 { out.push(v) }
+        return
+    }
+    let code: u64 = (first >> 1) & 31
+    let n: u64 = (((first & 1) << 8) | one_byte(b, mut at)?) + 1
+    if kind == 1 {
+        unpack_bits(b, mut at, width_of(code), n, mut out)?
+        if signed { for i in 0..out.len() { out[i] = unzigzag(out[i].to_u64()) } }
+        return
+    }
+    if kind == 2 { return patched(b, mut at, width_of(code), n, mut out)? }
+    let v: i64 = signed_or(read_varint(b, mut at)?, signed)
+    let step: i64 = unzigzag(read_varint(b, mut at)?)
+    out.push(v)
+    if code == 0 {
+        for _ in 1..n {
+            v += step
+            out.push(v)
+        }
+        return
+    }
+    if n < 2 { return }
+    v += step
+    out.push(v)
+    if n == 2 { return }
+    unpack_bits(b, mut at, width_of(code), n - 2, mut out)?
+    for i in 2..out.len() {
+        v = if step < 0 { v - out[i] } else { v + out[i] }
+        out[i] = v
+    }
+}
+
+/// Numbers above a base, of which a few have more bits than the others. Those bits come in a list after them.
+@overflow(wrap)
+priv fn patched(b: [u8], mut at: u64, w: u64, n: u64, mut out: Vec<i64>) fails { Error } {
+    let third: u64 = one_byte(b, mut at)?
+    let fourth: u64 = one_byte(b, mut at)?
+    let size: u64 = ((third >> 5) & 7) + 1
+    let bits: u64 = width_of(third & 31)
+    let gap: u64 = ((fourth >> 5) & 7) + 1
+    let patches: u64 = fourth & 31
+    // The base has its sign in its highest bit.
+    let raw: u64 = big(b, mut at, size)?
+    let top: u64 = 1u64 << (size * 8 - 1)
+    let base: i64 = if (raw & top) != 0 { 0 - (raw ^ top).to_i64() } else { raw.to_i64() }
+    unpack_bits(b, mut at, w, n, mut out)?
+    let list: Vec<i64> = []
+    if gap + bits > 64 { fail corrupt("a patch list") }
+    if patches > 0 { unpack_bits(b, mut at, width_for(gap + bits), patches, mut list)? }
+    let i: u64 = 0
+    for p in list {
+        i += if bits == 64 { 0 } else { p.to_u64() >> bits }
+        let more: u64 = if bits == 64 { p.to_u64() } else { p.to_u64() & ((1u64 << bits) - 1) }
+        if i >= out.len() { fail corrupt("a patch") }
+        if more != 0 && w < 64 { out[i] = (out[i].to_u64() | (more << w)).to_i64() }
+    }
+    for k in 0..out.len() { out[k] = out[k] + base }
+}
