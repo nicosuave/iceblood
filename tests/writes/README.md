@@ -12,6 +12,11 @@
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
+- `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
+  much and little memory, with every column compared with DuckDB. Inserts that fail in their last rows must leave no file.
+- `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
+  TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
+  bytes and requests, and compares what both wrote as both read it. `speed_catalog.sh` starts the catalog and the store.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.

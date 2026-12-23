@@ -18,4 +18,5 @@ MOTO=http://127.0.0.1:9210 run python3 ../lakekeeper/changes.py lake "$BIN" ICEB
 export ICEBERG_CATALOG_URI=$U ICEBERG_CATALOG_WAREHOUSE=lake ICEBERG_CATALOG_CREDENTIAL=root:s3cr3t ICEBERG_CATALOG_SCOPE=$S
 "$BIN" 'drop schema if exists default cascade' >/dev/null; "$BIN" 'create schema default' >/dev/null # left by an earlier run
 run python3 ../writes/dml_random.py "$BIN" 1 60 --catalog; run python3 ../writes/ddl_random.py "$BIN" 1 40 --catalog; run python3 ../writes/writers_race.py "$BIN" 20 --catalog
+python3 lossy.py 8291 http://127.0.0.1:8191 0 & P=$!; sleep 1; run python3 storm.py "$BIN"; kill $P
 exit $bad
