@@ -1,0 +1,166 @@
+/// Opening connections, several at once.
+namespace client
+
+priv enum Dial {
+    Connecting { fd: std.os.Fd }
+    Shaking { hs: tls.io.Handshake }
+    Open { wire: Wire }
+    Failed { why: Error }
+}
+
+/// A server and what it takes to connect to it.
+pub struct Server {
+    priv address: Address,
+    priv addrs: Vec<std.sys.SocketAddr>,
+    priv roots: Option<tls.TrustStore>,
+    /// How long the quickest TCP connection took, which is about a round trip.
+    priv rtt_ns: u64,
+}
+
+priv fn resolve(url: str, ca_pem: str) -> Server needs { client.Host } fails { Error } {
+    let a: Address = parse_address(url)?
+    let ips: Vec<str> = std.sys.Dns.resolve(a.host) catch { _ => fail Error { kind: .Io, message: "can't find the host ${a.host}", sqlstate: "08001" } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, a.port) catch { _ => fail bad_url("the host has no usable address") }
+    if addrs.len() == 0 { fail Error { kind: .Io, message: "can't find the host ${a.host}", sqlstate: "08001" } }
+    let roots: Option<tls.TrustStore> = if !a.secure { .None } else if ca_pem.len() == 0 {
+        .Some(tls.TrustStore.system() catch { _ => fail io("the system's certificate authorities can't be read") })
+    } else {
+        .Some(tls.TrustStore.from_pem(ca_pem) catch { _ => fail Error.new(.Invalid, "the CA file isn't a PEM certificate") })
+    }
+    Server { address: a, addrs: addrs, roots: roots, rtt_ns: std.u64.MAX }
+}
+
+/// Opens `n` connections side by side. Fails if any of them can't be opened.
+pub fn Server.open(mut s: Server, mut p: std.sys.Poller, n: u64) -> Vec<Link> needs { client.Host } fails { Error } {
+    let last: Error = io("can't connect")
+    // The next address is tried only when one fails.
+    for k in 0..s.addrs.len() {
+        let done: Result<Vec<Link>, Error> = try s.open_at(mut p, n, k)
+        match move done {
+            .Ok(links) => {
+                // The address that works goes first from now on.
+                if k > 0 { s.addrs.swap(0, k) }
+                return move links
+            }
+            .Err(e) => { last = e }
+        }
+    }
+    fail last
+}
+
+pub fn Server.open_at(mut s: Server, mut p: std.sys.Poller, n: u64, k: u64) -> Vec<Link> needs { client.Host } fails { Error } {
+    let started: u64 = std.sys.Clock.now()
+    let dials: Vec<Dial> = []
+    for i in 0..n { dials.push(s.start(mut p, i, s.addrs[k])) }
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let waiting: u64 = 0
+        let failed: Option<Error> = .None
+        for d in dials {
+            match d {
+                .Connecting { .. } | .Shaking { .. } => { waiting += 1 }
+                .Failed { why } => { failed = .Some(why.clone()) }
+                .Open { .. } => {}
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if failed is .None && waiting > 0 && now - started >= CONNECT_NS {
+            failed = .Some(Error { kind: .Timeout, message: "connecting to ${authority(s.address)} took too long", sqlstate: "08001" })
+        }
+        if failed is .Some(why) {
+            for d in move dials { drop_dial(mut p, move d) }
+            fail why
+        }
+        if waiting == 0 { break }
+        let _ = std.sys.Poll.wait(mut p, mut events, .Some(started + CONNECT_NS - now)) catch { _ => 0 }
+        for e in events {
+            let i: u64 = e.token.raw
+            if i >= dials.len() { continue }
+            let d: Dial = std.mem.replace<Dial>(mut dials[i], .Failed { why: io("") })
+            let next: Dial = s.step(mut p, i, move d, started)
+            drop_dial(mut p, std.mem.replace<Dial>(mut dials[i], move next))
+        }
+    }
+    let out: Vec<Link> = []
+    for d in move dials {
+        match move d {
+            .Open { wire } => out.push(new_link(move wire))
+            other => drop_dial(mut p, move other)
+        }
+    }
+    out
+}
+
+priv fn cannot(s: Server, why: str) -> Dial { Dial.Failed { why: Error { kind: .Io, message: "can't connect to ${authority(s.address)}: $why", sqlstate: "08001" } } }
+
+pub fn Server.start(s: Server, mut p: std.sys.Poller, i: u64, to: std.sys.SocketAddr) -> Dial needs { client.Host } {
+    let begun: std.os.TcpConnectStart = std.sys.Net.connect_start(to) catch { _ => return cannot(s, "the connection was refused") }
+    // Even a socket that is connected already goes through the poller, which finds it writable at once.
+    let fd: std.os.Fd = match move begun {
+        .Connected { fd } => move fd
+        .InProgress { fd } => move fd
+    }
+    if (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: i }, std.sys.Interest.of(.Writable))) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return cannot(s, "the socket can't be polled")
+    }
+    Dial.Connecting { fd: move fd }
+}
+
+/// Moves one connection along after the poller reported it.
+pub fn Server.step(mut s: Server, mut p: std.sys.Poller, i: u64, move d: Dial, started: u64) -> Dial needs { client.Host } {
+    match move d {
+        .Connecting { fd } => {
+            if (try std.sys.Net.connect_finish(fd)) is .Err(_) {
+                drop_dial(mut p, .Connecting { fd: move fd })
+                return cannot(s, "the connection was refused")
+            }
+            s.rtt_ns = std.num.min(s.rtt_ns, std.sys.Clock.now() - started)
+            let .Some(roots) = s.roots else {
+                std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? ()
+                return Dial.Open { wire: .Plain { fd: move fd } }
+            }
+            let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
+            let name: Option<tls.ServerName> = (try tls.ServerName.parse(s.address.host)).ok()
+            if name is .Some(host) {
+                if seed.len() == 32 {
+                    let cfg = tls.ClientConfig { server_name: host.clone(), roots: roots.clone(), alpn: ["http/1.1"] }
+                    return s.shake(mut p, i, tls.io.Handshake.client_manual(cfg, move fd, tls.array32(seed), std.sys.Clock.wall()))
+                }
+            }
+            drop_dial(mut p, .Connecting { fd: move fd })
+            cannot(s, "its name can't be verified")
+        }
+        .Shaking { hs } => s.shake(mut p, i, move hs)
+        other => move other
+    }
+}
+
+pub fn Server.shake(s: Server, mut p: std.sys.Poller, i: u64, move hs: tls.io.Handshake) -> Dial needs { client.Host } {
+    let next: tls.io.Drive = hs.advance() catch { e => return cannot(s, "the TLS handshake failed ($e)") }
+    match move next {
+        .Waiting { hs: again } => {
+            std.sys.Poll.modify_fd(mut p, again.borrow_fd(), std.sys.Token { raw: i }, interest(again.wants_write())) ?? ()
+            Dial.Shaking { hs: move again }
+        }
+        .Open { stream } => {
+            std.sys.Poll.deregister_fd(mut p, stream.borrow_fd()) ?? ()
+            Dial.Open { wire: .Tls { s: move stream } }
+        }
+    }
+}
+
+priv fn drop_dial(mut p: std.sys.Poller, move d: Dial) needs { std.sys.Net, std.sys.Poll } {
+    match move d {
+        .Connecting { fd } => {
+            std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? ()
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Shaking { hs } => {
+            std.sys.Poll.deregister_fd(mut p, hs.borrow_fd()) ?? ()
+            hs.close()
+        }
+        .Open { wire } => drop_wire(move wire)
+        .Failed { .. } => {}
+    }
+}
