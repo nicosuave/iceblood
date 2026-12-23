@@ -39,6 +39,14 @@ writing only if there is no object yet, as S3 does. A directory that a catalog m
 
 The rows of one insert have to fit in memory.
 
+Files are compressed with `zstd`, or with `gzip` or not at all if `write.parquet.compression-codec` says so. A table
+made elsewhere that asks for `snappy`, `lz4` or `brotli` gets `zstd`, which other engines read as well.
+
+A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
+floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
+
+`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
+
 ## Geometries
 
 Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
