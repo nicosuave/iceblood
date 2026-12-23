@@ -29,7 +29,7 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
 `--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. The scan's buffers, the cache and the answer come on top. Joins
+the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The scan's buffers, the cache and the answer come on top. Joins
 without an equality and windows without `PARTITION BY` still need their input in memory.
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
@@ -59,7 +59,8 @@ Queries run in engine processes, which the server starts from its own program as
 two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
 with it, and the unread results of any others that shared it, but not the server, which starts a new one.
 
-`--memory` and `--temp` work as for `iceblood`, for each query that runs. Only the user who runs the server
+`--memory` and `--temp` work as for `iceblood`, for each query that runs, and the default is shared
+by the queries that may run at once. Only the user who runs the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
