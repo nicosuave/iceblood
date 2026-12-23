@@ -391,6 +391,18 @@ nothing is lost, so 100 candidates are enough for 10 rows on this data. On simul
 90 MB/s a connection, one such search takes 0.39 s and 12.8 MB, and an exact one 3.7 s and 2,865 MB. Queries come from the
 same model as the data; ones unlike it are not measured yet.
 
+With a filter, for 60 of the queries, from the default of 32 lists:
+
+| Filter | Rows left | Recall@10 | Worst query | Median | Exact, median |
+|---|---|---|---|---|---|
+| `id % 2 = 0` | 50% | .992 | .9 | 71 ms | 1,153 ms |
+| `id % 10 = 3` | 10% | .983 | .9 | 62 ms | 1,167 ms |
+| `id < 100000` | 10%, side by side | .985 | .8 | 34 ms | 398 ms |
+| `id % 100 = 7` | 1% | .980 | .8 | 80 ms | 1,260 ms |
+| `id % 1000 = 7` | 0.1% | 1.000 | 1.0 | 44 ms | 1,227 ms |
+
+More lists are looked at the fewer rows are left. Without that, the 10% and 3% filters found .940 and .910 (50 queries).
+
 ## Build order
 
 Each step works from SQL and lands on its own.

@@ -13,7 +13,7 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 | `cmp.py BIN LAKE SEED N` | Compares `N` random queries over `small` |
 | `large.py BIN LAKE DATA` | Compares and times top-k and filter queries over `emb`; make it with 200,000 rows |
 | `approx.py BIN LAKE SEED N` | Fills, indexes, adds to, deletes from and reindexes a random table, and compares `N` searches through its indexes with exact ones. Needs no data |
-| `recall.py BIN LAKE TABLE DATA/q.npy [N] [K] [LISTS...]` | How many of the true nearest rows an index finds, and how fast. The table has `id` and `emb`, and an index for cosine |
+| `recall.py BIN LAKE TABLE DATA/q.npy [N] [K] [LISTS...]` | How many of the true nearest rows an index finds, and how fast. The table has `id` and `emb`, and an index for cosine. With a filter in the environment variable `WHERE`, compared with the exact search |
 | `prepare.py DATA` | Turns the download below into arrays |
 | `measure_lists.py`, `measure_codes.py`, `measure_centroids.py`, each with `DATA`, in this order | The measurements of the design. They need 16 GB of memory and some minutes each |
 
