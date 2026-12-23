@@ -4,7 +4,7 @@ import os,sys,random,collections
 files=sys.argv[4:]; seed=int(sys.argv[3]); combos=2
 sys.argv=[sys.argv[0],sys.argv[1],sys.argv[2],'/nonexistent']
 exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'cmp.py')).read())
-S='skip counts ahead keys bar winners joined-winners early-groups fuse semi share ranks text-index screen whole-windows parts'.split()
+S='skip counts ahead keys bar winners joined-winners early-groups fuse semi share ranks text-index screen whole-windows parts leaps'.split()
 rnd=random.Random(seed); runs=bad=0; moved=collections.Counter()
 def go(q,off):
     p=subprocess.run([b,'--folder',lake,'--stats',*(['--without',','.join(off)] if off else []),q],capture_output=True,text=True,timeout=120)
