@@ -1,0 +1,196 @@
+/// A table scan being planned: filters become ranges, sets and string lists that the scan applies
+/// itself, and so do the keys that finished join sides turn out to have.
+namespace engine
+
+/// The keys one side of a join has, for the other side's scan to filter by.
+priv struct Keys {
+    /// The column they are compared with.
+    priv id: u64,
+    priv lo: i64,
+    priv hi: i64,
+    /// Which values from the base up there are, a bit each, when that is known.
+    priv bits: Option<(i64, Vec<u64>)>,
+    priv count: f64,
+}
+
+priv struct ScanDraft {
+    priv table: u64,
+    priv spec: scan.ScanSpec,
+    /// The number and type of each of the spec's columns.
+    priv ids: Vec<u64>,
+    priv types: Vec<exec.Type>,
+}
+
+priv fn is_whole(t: exec.Type) -> bool { t is .Int | .Date | .Timestamp | .Bool | .Decimal { .. } }
+
+/// Drafts the scan of `ids` and `extra` from `t`. The filters it can't apply go to `rest`.
+priv fn draft_scan(t: iceberg.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>, extra: Vec<(u64, u64)>, filter: Vec<exec.Ex>, columns: Vec<ColumnInfo>, mut rest: Vec<exec.Ex>) -> ScanDraft {
+    let d = ScanDraft { table: table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: ids.clone(), types: [] }
+    let at: Vec<u64> = fields.clone()
+    for (id, f) in extra {
+        d.ids.push(id)
+        at.push(f)
+    }
+    for i in 0..d.ids.len() {
+        let typ: exec.Type = columns[d.ids[i]].typ
+        d.types.push(typ)
+        d.spec.columns.push(scan.Column {
+            field_id: t.fields[at[i]].id, name: t.fields[at[i]].name.clone(), kind: if typ == .Text { .Str } else if typ == .Double { .Float } else { .Int },
+            output: i < ids.len(), scale: typ.scale(),
+        })
+    }
+    for e in filter {
+        if apply(mut d, e) { continue }
+        rest.push(e.clone())
+        for c in e.column_list() { if d.at(c) is .Some(i) { d.spec.columns[i].output = true } }
+        hull(mut d, e)
+    }
+    d
+}
+
+priv fn ScanDraft.at(d: ScanDraft, id: u64) -> Option<u64> {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn narrow(mut d: ScanDraft, col: u64, lo: i64, hi: i64) {
+    for i in 0..d.spec.ranges.len() {
+        if d.spec.ranges[i].col != col { continue }
+        d.spec.ranges[i].lo = std.num.max(d.spec.ranges[i].lo, lo)
+        d.spec.ranges[i].hi = std.num.min(d.spec.ranges[i].hi, hi)
+        return
+    }
+    d.spec.ranges.push(scan.IntRange { col: col, lo: lo, hi: hi })
+}
+
+/// The values of column `c` for which a comparison with a constant holds.
+priv fn range_of(e: exec.Ex) -> Option<(u64, i64, i64)> {
+    if !(e.op is .Eq | .Less | .LessEq) || e.args.len() != 2 { return .None }
+    let (a, z): (view exec.Ex, view exec.Ex) = (e.args[0], e.args[1])
+    if a.op == .Col && z.op == .Const && is_whole(a.typ) && a.typ.scale() == z.typ.scale() && is_whole(z.typ) {
+        let id: u64 = a.v.to_u64()
+        return match e.op {
+            .Eq => .Some((id, z.v, z.v)),
+            .LessEq => .Some((id, std.i64.MIN, z.v)),
+            _ => if z.v == std.i64.MIN { .None } else { .Some((id, std.i64.MIN, z.v - 1)) },
+        }
+    }
+    if z.op == .Col && a.op == .Const && is_whole(z.typ) && a.typ.scale() == z.typ.scale() && is_whole(a.typ) {
+        let id: u64 = z.v.to_u64()
+        return match e.op {
+            .Eq => .Some((id, a.v, a.v)),
+            .LessEq => .Some((id, a.v, std.i64.MAX)),
+            _ => if a.v == std.i64.MAX { .None } else { .Some((id, a.v + 1, std.i64.MAX)) },
+        }
+    }
+    .None
+}
+
+/// Whether the scan now applies all of `e`.
+priv fn apply(mut d: ScanDraft, e: exec.Ex) -> bool {
+    if range_of(e) is .Some((id, lo, hi)) {
+        let .Some(c) = d.at(id) else { return false }
+        narrow(mut d, c, lo, hi)
+        return true
+    }
+    if !(e.op is .Eq | .In) || e.args[0].op != .Col { return false }
+    for v in e.args[1..] { if v.op != .Const { return false } }
+    let .Some(c) = d.at(e.args[0].v.to_u64()) else { return false }
+    if e.args[0].typ == .Text {
+        // A column has one list, so a second one stays a filter.
+        if d.spec.columns[c].one_of.len() > 0 { return false }
+        for v in e.args[1..] { d.spec.columns[c].one_of.push(v.s.clone()) }
+        return true
+    }
+    if !is_whole(e.args[0].typ) { return false }
+    let values: Vec<i64> = [v.v for v in e.args[1..]]
+    let (lo, hi): (i64, i64) = (values[0], values[0])
+    for v in values {
+        lo = std.num.min(lo, v)
+        hi = std.num.max(hi, v)
+    }
+    narrow(mut d, c, lo, hi)
+    // Values too far apart for a bitmap leave only their range to the scan.
+    if hi.to_f64() - lo.to_f64() > 1000000.0 { return false }
+    d.spec.members.push(scan.Members.of(c, values))
+    true
+}
+
+/// Gives the scan the range that an OR leaves each column, to skip data by.
+priv fn hull(mut d: ScanDraft, e: exec.Ex) {
+    if e.op != .Or { return }
+    for id in e.column_list() {
+        let lo: i64 = std.i64.MAX
+        let hi: i64 = std.i64.MIN
+        let all: bool = true
+        for branch in e.args {
+            let cs: Vec<exec.Ex> = []
+            branch.conjuncts(mut cs)
+            let (l, h): (i64, i64) = (std.i64.MIN, std.i64.MAX)
+            for c in cs {
+                let .Some((i, a, z)) = range_of(c) else { continue }
+                if i != id { continue }
+                l = std.num.max(l, a)
+                h = std.num.min(h, z)
+            }
+            if l == std.i64.MIN && h == std.i64.MAX { all = false }
+            lo = std.num.min(lo, l)
+            hi = std.num.max(hi, h)
+        }
+        if !all || lo > hi { continue }
+        if d.at(id) is .Some(c) { narrow(mut d, c, lo, hi) }
+    }
+}
+
+/// Filters the scan by `k`. A row it keeps surely has one of the keys when the result is true.
+priv fn apply_keys(mut d: ScanDraft, k: Keys) -> bool {
+    let .Some(c) = d.at(k.id) else { return false }
+    if !is_whole(d.types[c]) { return false }
+    let .Some((base, bits)) = k.bits else {
+        narrow(mut d, c, k.lo, k.hi)
+        return k.count >= k.hi.to_f64() - k.lo.to_f64() + 1.0
+    }
+    if k.count >= k.hi.to_f64() - k.lo.to_f64() + 1.0 {
+        // Every value between the ends is there.
+        narrow(mut d, c, k.lo, k.hi)
+        return true
+    }
+    d.spec.members.push(scan.Members { col: c, base: base, bits: bits.clone() })
+    true
+}
+
+/// The metadata form of the draft's filters.
+priv fn ScanDraft.predicates(d: ScanDraft) -> Vec<iceberg.Pred> {
+    let out: Vec<iceberg.Pred> = []
+    for r in d.spec.ranges { out.push(iceberg.Pred { field_id: d.spec.columns[r.col].field_id, lo: r.lo, hi: r.hi, names: [] }) }
+    for c in d.spec.columns { if c.one_of.len() > 0 { out.push(iceberg.Pred { field_id: c.field_id, lo: 0, hi: 0, names: c.one_of.clone() }) } }
+    out
+}
+
+/// About how many rows the scan delivers: file by file, how much of the file's range each filter
+/// covers.
+priv fn ScanDraft.rows(d: ScanDraft, t: iceberg.Table, st: TableStats, known: Map<u64, ColumnStats>) -> f64 {
+    let preds: Vec<iceberg.Pred> = d.predicates()
+    let out: f64 = 0.0
+    for f in st.files {
+        if !iceberg.bounds_match(t, f, preds) { continue }
+        let n: f64 = f.rows.to_f64()
+        for r in d.spec.ranges {
+            let .Some(field) = t.field_by_id(d.spec.columns[r.col].field_id) else { continue }
+            let .Some((lo, hi)) = file_bounds(f, field) else {
+                n = n * 0.33
+                continue
+            }
+            if lo >= r.lo && hi <= r.hi { continue }
+            n = n * overlap(lo, hi, r.lo, r.hi)
+        }
+        out += n
+    }
+    for c in d.spec.columns { if c.one_of.len() > 0 { out = out * std.num.min(c.one_of.len().to_f64() * 0.1, 0.9) } }
+    for m in d.spec.members {
+        let n: f64 = 0.0
+        for w in m.bits { n += std.u64.popcount(w).to_f64() }
+        if known.lookup(d.ids[m.col]) is .Some(s) { out = out * std.num.min(n / std.num.max(s.distinct, 1.0), 1.0) }
+    }
+    out
+}
