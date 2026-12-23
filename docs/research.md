@@ -21,14 +21,15 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | Q1, Q6, Q12 | 310, 43, 107 | 311, 43, 108 | |
 | Q12 with deletes | 107 | 108 | |
 | Q1, Q6, Q12 on small files | 431, 426, 393 | 1579, 1579, 1973 | |
-| `LIMIT 5` | **700** | 72 | L1 |
-| `ORDER BY l_shipdate DESC LIMIT 10` | **186** | 0.06 | L2, L3 |
-| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **1525** | 182 | L2, L4 |
+| `LIMIT 5` | 5 | 72 | |
+| `ORDER BY l_shipdate DESC LIMIT 10` | 0.06 | 0.06 | |
+| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **260** | 182 | L4 |
 | `COUNT(*)` | **1.6** | 0.008 | M1 |
 | `date_trunc('month', l_shipdate) = …` | **47** | 0.7 | P1 |
 | `year(l_shipdate) = 1994` | **47** | 7.4 | P1 |
 | `CAST(l_shipdate AS TIMESTAMP) = …` | **47** | 0.7 | P1 |
-| OR of two date ranges, each with another filter | **97** | 3.2 | P3 |
+| OR of two date ranges, each with another filter | 0.4 | 3.2 | |
+| OR of two key ranges, with an OR of two dates | 122 | 484 | |
 | `<>` with `NOT IN` | 231 | 233 | |
 | `l_orderkey = 12345`, every column | 186 | 475 | |
 | Join on one customer's orders | 278 | 668 | |
@@ -50,7 +51,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built |
 | R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
 | R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
-| R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | **Missing**, see L1 |
+| R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | Built: a scan ends when its sink is `full`, without waiting for what is in flight |
 | R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries, no quota |
 | R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
 | R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4 |
@@ -62,9 +63,9 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | **Missing** |
-| P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | **Missing** |
-| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | | **Partly.** An OR gives each column the hull of its branches; two far-apart branches prune nothing |
+| P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | Built for `year`, `date_trunc`, casts, date arithmetic and any other arithmetic on one column (`engine/span.blood`). **Differs:** no inverse for each function; the end of the range is found by trying values, which needs only that the function goes one way. A list gives one range from its least to its greatest value, not an OR of ranges. **Missing:** `date_format` (not in our SQL yet) and text prefixes. Timestamps with a zone count as UTC, so clock changes don't arise |
+| P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | Built the same way: within one year the month only goes up. Also quarter in a year, day in a month and hour in a day |
+| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | A branch that says nothing about any column lets all rows through; the filter still runs | Built for files, row groups and pages: `split_or`, `Pred.either`, `prune_either`. Up to 128 branches. Text in a branch is left to the filter. **Missing:** fetching a column only when a branch needs it |
 | P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | **Missing.** No loss in the run above, since it pays only when one value fills a file |
 | P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | **Missing:** text is pruned by equality and IN only |
 | P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | **Missing:** a scan takes no filter on a double |
@@ -121,24 +122,26 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, otherwise the range alone. No Bloom filter for scattered keys |
 | J4 | Sparse bitmap for clustered keys (CH 143320) | | **Missing** |
 | J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
-| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | **Missing** |
+| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
 | J7 | Text join keys tested on the dictionary once (SR's limit) | | **Missing** for join keys, built for constants |
 | J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | **Missing** |
 | J9 | Turn off a filter that removes nothing (D 29476) | Count rows, not dictionary entries | **Missing** |
 | J10 | Prefetching probes past L2 (CH 135959) | | **Missing** |
-| J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing**, see L4 |
+| J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing** past joins; see L4 for top-N |
 | J12 | Join order from real sizes (design 5) | Greedy past a budget | Built |
 | J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
+| J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
+| J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
 | J14 | Aggregate below joins (D 28790) | | **Missing** |
 
 ## Limits, order and aggregation
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | **Missing** |
-| L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | **Partly:** a bar for each worker, checked on rows after decoding |
-| L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | **Missing** |
-| L4 | Fetch other columns only for the winners (SR 70412) | | **Missing** |
+| L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | Built: `ScanSpec.brief`. The first pieces are small and grow with what is done, so little is read ahead of the limit. Only a LIMIT straight over a scan and its joins; not one above a sort, a grouping or a union |
+| L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | Built for numbers, dates and times: `ScanSpec.order`, `Sink.bar`, `within_bar`, `keep_places`. Unlike the sources, the scan also finds a bar itself from the ordering column alone, before other columns are read. Ties pass while there are further keys, nulls follow NULLS FIRST or LAST, unknown and inverted bounds leave a file in. No bar for text, nor for doubles, whose bounds may leave out NaN |
+| L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | Built: `entry_places`. Files without bounds come first and are always read |
+| L4 | Fetch other columns only for the winners (SR 70412) | | **Partly.** A row's other columns wait until every unit was looked at, then only pages with a row within the bar are fetched. That is not the winners alone: on a scattered key about 1.4 times DuckDB's bytes |
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
@@ -159,6 +162,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | M5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
 | M6 | Windows and set operations in pieces | As M1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
 | M7 | One memory budget for the query | D shares it among operators and with its cache of pages; at most 90% of the free disk is used | **Partly:** covers tables, strings and hash tables, not the scan's buffers (R8) or the answer. No cap on disk use |
+| M8 | Keep only the strings that top rows and least or greatest values refer to | D rebuilds a top-N's strings once it holds enough rows too many (`TopNHeap::Reduce`), and copies a string only when it wins (`BaseMinMaxStringState`) | Built: `drop_strings`, also without a limit. **Differs:** a string is copied before it is compared, and losers are dropped once a worker holds 1 MB of them |
 
 ## Answers from metadata
 

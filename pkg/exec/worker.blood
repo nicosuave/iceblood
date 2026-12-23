@@ -55,8 +55,12 @@ pub struct Worker {
     /// Groups at which the table is set aside and a new one started, and rows since the last time.
     priv limit: u64,
     priv fed: u64,
+    /// How many bytes of strings to gather before looking for ones to drop.
+    priv strings: u64,
     /// Where a `Top` can already turn rows away, by the first key.
     priv bar: Option<i64>,
+    /// How many rows a `Top` gathers before it looks for a lower bar.
+    priv room: u64,
     priv error: Option<Error>,
     priv others: Vec<Worker>,
     priv ready: bool,
@@ -72,7 +76,7 @@ pub fn Worker.new(cx: Context) -> Worker {
     let w = Worker {
         regs: [], own: [], caches: [], rooms: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
         buf: [], touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.outs.len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
-        parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: true,
+        parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
     }
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
@@ -138,6 +142,14 @@ priv fn large_key() -> Error { unsupported("grouping, joining or comparing rows 
 /// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
 /// is past the last. Returns how many rows are left.
 pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
+    let n: u64 = w.exec_only(cx, halt, b, names, pc, stop, rows)
+    if stop == cx.prog.ins.len() && n > 0 && w.error is .None { w.take(cx, n) }
+    n
+}
+
+/// Runs those instructions alone. A join's conditions may be the last ones there are, and the rows they
+/// look at aren't the pipeline's.
+pub fn Worker.exec_only(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
     let n: u64 = rows
     let p: view Prog = cx.prog
     let i: u64 = pc
@@ -168,7 +180,6 @@ pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: s
             _ => { w.eval(cx, b, names, x, n) }
         }
     }
-    if stop == p.ins.len() && n > 0 && w.error is .None { w.take(cx, n) }
     n
 }
 
@@ -269,7 +280,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
         w.regs[rr].reset()
         let cond: Option<u64> = .None
         if x.cond is .Some(r) {
-            if w.exec(cx, halt, b, names, pc, x.end, k) == 0 { break }
+            if w.exec_only(cx, halt, b, names, pc, x.end, k) == 0 { break }
             w.check(r, k)
             cond = .Some(r.to_u64())
         }
@@ -518,6 +529,10 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
         }
         .RealToInt(s) => { for i in 0..n { r.put(i, Wide.from_real(real(xs[i]), s)) } }
         .Rescale { from, to } => { r.rescale_all(xs, from, to, n) }
+        .Fits(digits) => {
+            r.take_all(a, n)
+            r.check_digits(digits, n)
+        }
         .DateToTime => { for i in 0..n { r.vals[i] = xs[i] * DAY_MICROS } }
         .TimeToDate => { for i in 0..n { r.vals[i] = std.i64.div_floor(xs[i], DAY_MICROS) } }
         .ToTruth => { for i in 0..n { r.vals[i] = if xs[i] != 0 { 1i64 } else { 0i64 } } }
@@ -580,8 +595,9 @@ pub fn Reg.rescale_all(mut r: Reg, xs: [i64], from: u32, to: u32, n: u64) {
     for i in 0..n { if rescale(xs[i], from, to) is .Some(v) { r.put(i, .Some(Wide.of(v))) } else { r.put(i, Wide.of(xs[i]).rescale(from, to)) } }
 }
 
+/// Part `f` of a date, or of a timestamp if `time`. The truncated ones are days.
 @overflow(wrap)
-priv fn date_part(f: Func, v: i64, time: bool) -> i64 {
+pub fn date_part(f: Func, v: i64, time: bool) -> i64 {
     let day: i64 = if time { std.i64.div_floor(v, DAY_MICROS) } else { v }
     let us: i64 = if time { v - day * DAY_MICROS } else { 0 }
     match f {
@@ -870,8 +886,16 @@ impl scan.Sink<Work> for Worker {
         let at: u64 = shared.cx.prog.rows.to_u64()
         s.regs[at].reset()
         let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
+        let before: u64 = s.fed
         let _ = s.exec(shared.cx, shared.halt, b, names, 0, shared.cx.prog.ins.len(), n)
+        if shared.cx.prog.sink is .Top { s.share_goal(shared.cx.prog, shared.rows, shared.bar, s.fed - before) }
         s.relieve(shared.cx)
+    }
+    fn full(_s: Self, shared: Work) -> bool {
+        has_enough(shared.cx.prog, shared.rows)
+    }
+    fn bar(_s: Self, shared: Work) -> Option<i64> {
+        known_bar(shared.bar)
     }
     fn due(mut s: Self) -> Option<scan.Write> { s.outbox.try_pop() }
     fn undone(mut s: Self, why: str) { s.stop(.Disk { what: why.clone() }) }
@@ -880,9 +904,33 @@ impl scan.Sink<Work> for Worker {
     fn fork(_s: Self) -> Self { Worker.blank() }
 }
 
+/// Whether `rows` are all that a `Top` without an order wants.
+priv fn has_enough(p: Prog, rows: std.sync.Atomic<u64>) -> bool { p.sink is .Top && p.order.len() == 0 && rows.load(.Relaxed) >= std.u64.saturating_add(p.limit, p.offset) }
+
+priv fn known_bar(bar: std.sync.Atomic<i64>) -> Option<i64> {
+    let b: i64 = bar.load(.Relaxed)
+    if b == std.i64.MAX { .None } else { .Some(b) }
+}
+
+/// Tells the other workers of a `Top` how far this one is, and takes over a lower bar of theirs.
+pub fn Worker.share_goal(mut w: Worker, p: Prog, gathered: std.sync.Atomic<u64>, bar: std.sync.Atomic<i64>, rows: u64) {
+    if p.order.len() == 0 {
+        let _ = gathered.fetch_add(rows, .Relaxed)
+        return
+    }
+    let known: i64 = bar.load(.Relaxed)
+    if w.bar is .Some(b) {
+        while b < known {
+            let (found, stored) = bar.compare_exchange(known, b, .Relaxed, .Relaxed)
+            known = if stored { b } else { found }
+        }
+    }
+    if known != std.i64.MAX { w.bar = .Some(known) }
+}
+
 pub fn Worker.blank() -> Worker {
     Worker {
         regs: [], own: [], caches: [], rooms: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
-        rows: [], parts: [], parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: false,
+        rows: [], parts: [], parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: false,
     }
 }
