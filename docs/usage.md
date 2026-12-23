@@ -95,6 +95,28 @@ as it is stored, and `partition_by` may give a directory several files.
 
 `COPY .. FROM` fills a table's columns by place, like `insert into .. from read_parquet(..)`, which has more options.
 
+## Where the time goes
+
+`EXPLAIN query` prints the plan. `EXPLAIN ANALYZE query` runs the query and prints what each step did instead of the answer:
+
+```
+7 rows in 131.79 ms, of which planning 41.68 ms, 2.14 MB in 9 requests
+
+2. scan lineitem: 7 rows in 48.35 ms, 2.09 MB in 7 requests
+   read 1,469,317 rows of 2 of 84 files, 2 of 2 row groups, 5 pages with 1.65 MB
+   step                                            expected            rows   all workers       elapsed
+   scan lineitem                                     46,730          46,068      74.35 ms
+   into groups by l_shipmode, aggregates: 1           1,000               7       0.42 ms
+   merge                                                                                        0.05 ms
+```
+
+- Parts are listed in the order they ran. Small inputs come first, and what they turn out to be decides the rest of the plan.
+- `rows` is what a step let through, and `expected` what the planner thought. For a scan that counts the scan's own filters, not the keys that earlier tables left for it, which often keep far less. A step without a number wasn't estimated.
+- `all workers` is the time that the workers spent in a step, added up, so it can be more than the part took. For a scan it includes waiting for the network. `elapsed` is for work before and after the workers run.
+- The bytes in a heading came over the network, those of pages are compressed and may come from memory.
+
+`EXPLAIN (ANALYZE, FORMAT JSON) query` gives the same as JSON. Over the server and ADBC the answer has DuckDB's columns `explain_key` and `explain_value`. Only queries can be explained so far.
+
 ## Making and filling tables
 
 ```sql
