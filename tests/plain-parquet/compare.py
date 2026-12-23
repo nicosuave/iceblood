@@ -97,6 +97,15 @@ QUERIES = [
     "select * from '{r}/empty/0.parquet'",
 ]
 
+# Lists and options right after FROM, which DuckDB only takes in read_parquet.
+SHORT = [
+    ("select * from ['{r}/wider/0.parquet', '{r}/wider/[12].parquet'] (union_by_name = true, filename = true)",
+     "select * from read_parquet(['{r}/wider/0.parquet', '{r}/wider/[12].parquet'], union_by_name = true, filename = true)"),
+    ("select * from '{r}/dup/[123].parquet' (union_by_name = true)", "select * from read_parquet('{r}/dup/[123].parquet', union_by_name = true)"),
+    ("select * from ['{r}/nulls/*.parquet', '{r}/nulls/*.parquet'] x where x.n is null", "select * from read_parquet(['{r}/nulls/*.parquet', '{r}/nulls/*.parquet']) x where x.n is null"),
+    ("select count(*) from ['{r}/types/arrow.parquet'] a join '{r}/types/arrow.parquet' b on a.id = b.id", "select count(*) from '{r}/types/arrow.parquet' a join '{r}/types/arrow.parquet' b on a.id = b.id"),
+]
+
 
 def duck(con, q):
     try:
@@ -149,12 +158,13 @@ def main():
         data.make(root)
         con = duckdb.connect()
         con.execute("set timezone = 'UTC'")
-        qs = [q.format(r=root) for q in QUERIES if only in q]
+        pairs = [(q.format(r=root), t.format(r=root)) for q, t in [(q, q) for q in QUERIES] + SHORT if only in q]
+        qs = [q for q, _ in pairs]
         with ThreadPoolExecutor(4) as pool:
             got = list(pool.map(lambda q: ours(binary, q), qs))
         bad = 0
-        for q, y in zip(qs, got):
-            why = differs(q, duck(con, q), y)
+        for (q, t), y in zip(pairs, got):
+            why = differs(q, duck(con, t), y)
             if why:
                 bad += 1
                 print("%s\n    %s" % (q.replace(root, "R"), why.replace(root, "R")))

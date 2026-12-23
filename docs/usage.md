@@ -29,6 +29,7 @@ DuckDB:
 from 'orders.parquet';
 select year, sum(total) from 's3://bucket/orders/*/*.parquet' where year = 2026 group by year;
 select * from read_parquet(['a.parquet', 'gs://bucket/b/**/*.parquet'], union_by_name = true, filename = true);
+select * from ['a.parquet', 'gs://bucket/b/**/*.parquet'] (union_by_name = true, filename = true);
 select * from glob('data/*');
 ```
 
@@ -37,7 +38,10 @@ them, and `**` for any number of directories. A web server can't list its files,
 directory stands for every `.parquet` file in it. Directories such as `year=2026` become columns, and a filter on one
 leaves out its files before they are opened.
 
-`read_parquet` takes these options:
+A path stands anywhere a table can, and reads as `read_parquet` does. A list of paths, and options in parentheses after
+either, can also follow `FROM` directly, as in the fourth query. DuckDB has only `read_parquet` for those two.
+
+The options are:
 
 | Option | |
 |---|---|
