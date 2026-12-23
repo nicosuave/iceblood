@@ -30,6 +30,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
+| [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only) |
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
@@ -150,6 +151,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
+- **`COMMIT` after an error**: Fails and rolls the transaction back. DuckDB rolls back without an error.
 
 See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
 
@@ -160,7 +162,7 @@ The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
 - `AT TIME ZONE`, `COLLATE`
 - `BIGNUM`
-- Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
+- `SAVEPOINT`, and transactions over HTTP or ADBC
 - CSV file reader (`read_csv`)
 - `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
 - Subqueries inside lambdas and map-producing aggregate functions

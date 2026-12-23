@@ -8,6 +8,9 @@ again and add one to a row that all share. One in seven is killed on the way. A 
 and only one that says it doesn't know may be either. Afterwards every file that the table names must be there. With
 STORE_DIR, the directory that the store serves, the files are made a week old, and then `remove_orphan_files` must
 remove all others: it leaves files of the last day alone.
+
+Then the writers move money between ten accounts, in transactions that change three tables: the accounts and two lists of what was
+moved. The lists must agree with each other and with the accounts, whatever happened to a COMMIT.
 """
 import json, os, random, re, subprocess, sys, tempfile, threading, time, urllib.request, uuid
 
@@ -26,7 +29,7 @@ def run(sql, killed_after=None):
     except subprocess.TimeoutExpired:
         p.kill(); p.communicate()
         return -9, [], f"killed, {UNSURE}"
-    return p.returncode, [x for x in out.splitlines()[1:] if "time_us" not in x], err.strip()
+    return p.returncode, [x for x in out.splitlines()[1:] if "time_us" not in x], "\n".join(x for x in err.splitlines() if "time_us" not in x)
 
 
 def must(sql):
@@ -114,6 +117,48 @@ for version in (2, 3):
     if left: bad.append(f"version {version}: {len(left)} files that nobody names stay")
     again = {int(a): (int(b), int(c)) for a, b, c in (r.split(",") for r in must(f"select id, count(*), count(distinct n) from {t} where id >= 0 group by id"))}
     if again != have: bad.append("removing orphans changed the table")
+accounts, one, two = (f"c.{space}.{x}" for x in ("accounts", "one", "two"))
+must(f"create table {accounts} as select i::int as id, 100 as n from range(10) r(i)")
+for t in (one, two): must(f"create table {t} (id bigint, a int, b int, n int)")
+before, sure, never, counts = lossy(0.35), set(), set(), {}
+
+
+def mover(w):
+    rnd = random.Random(f"{seed} moves {w}")
+    for k in range(steps):
+        key, (a, b), n = w * 1000 + k, rnd.sample(range(10), 2), rnd.randint(1, 9)
+        kind = rnd.choice(["move", "list", "list", "rollback"])
+        if kind == "list": n = 0  # Only adds rows, so it goes on top of whatever others did.
+        rows = [f"insert into {t} values ({key}, {a}, {b}, {n})" for t in (one, two)]
+        moves = [f"update {accounts} set n = n - {n} where id = {a}", f"update {accounts} set n = n + {n} where id = {b}"] if kind == "move" else []
+        sql = "; ".join(["begin", *moves, *rows, "rollback" if kind == "rollback" else "commit"])
+        code, _, err = run(sql, rnd.uniform(0.01, 1.0) if rnd.random() < 0.15 else None)
+        how = "ok" if code == 0 else "unsure" if UNSURE in err else "failed"
+        with lock:
+            counts[f"{kind} {how}"] = counts.get(f"{kind} {how}", 0) + 1
+            if how == "failed": log.append(f"{kind}: {err[-200:]}")
+            if kind == "rollback" or how == "failed": never.add(key)
+            elif how == "ok": sure.add(key)
+
+
+ts = [threading.Thread(target=mover, args=(w,)) for w in range(writers)]
+[x.start() for x in ts]; [x.join() for x in ts]
+after = lossy(0)
+print(f"transactions: {dict(sorted(counts.items()))}, spoiled {sum(after.values()) - sum(before.values())}")
+lists = [sorted(must(f"select id, a, b, n from {t}")) for t in (one, two)]
+if lists[0] != lists[1]: bad.append(f"the two lists differ: {set(lists[0]) ^ set(lists[1])}")
+ids = [int(r.split(",")[0]) for r in lists[0]]
+if len(ids) != len(set(ids)): bad.append("a transaction was made twice")
+if sure - set(ids): bad.append(f"committed and gone: {sure - set(ids)}")
+if never & set(ids): bad.append(f"not committed, but there: {never & set(ids)}")
+want = {i: 100 for i in range(10)}
+for r in lists[0]: _, a, b, n = map(int, r.split(",")); want[a] -= n; want[b] += n
+have = {int(a): int(b) for a, b in (r.split(",") for r in must(f"select id, n from {accounts}"))}
+if have != want: bad.append(f"accounts are {have}, not {want}")
+for t in (accounts, one, two):
+    named = {r.split("/lake/")[1] for r in must(f"select file_path from {t}.all_files")}
+    gone = named - set(objects(min(named).split("/data/")[0] + "/"))
+    if gone: bad.append(f"{t}: {len(gone)} files are named and gone")
 for l in sorted(set(log))[:8]: print("  failed:", l)
 for b in bad: print("WRONG", b)
 sys.exit(len(bad) > 0)
