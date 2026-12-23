@@ -32,7 +32,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Maintenance | `CALL system.<procedure>(...)` |
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX` |
 
-See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
 ## Data types
 
