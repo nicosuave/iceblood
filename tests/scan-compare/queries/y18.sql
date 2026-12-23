@@ -1,0 +1,1 @@
+select c_mktsegment, c_nationkey, count(*) * (case when c_nationkey = 0 then (select count(*) from orders) else 0 end) n, max(case when c_nationkey = 0 then (select max(o_orderdate) from orders) end) d from customer group by 1,2 order by 1,2

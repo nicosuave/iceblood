@@ -25,7 +25,7 @@ Every engine gets the same SQL text. iceblood parses and plans it like any other
 - **Threads**: iceblood gets `--threads`, one for each core. DuckDB and ClickHouse get `--other-threads`, about four for each core, because theirs wait on reads and both are mostly faster that way.
 - **Engines ending in `-nocache`** keep file metadata between runs but not file contents. Compare them with each other when warm.
 - **Cache memory**: iceblood and ClickHouse each get `--cache-mb` for file contents. DuckDB can't limit its cache alone, so it keeps its default, which is more: up to 80% of the machine's memory, shared with its queries.
-- ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. It runs with settings that make outer joins, rollups, `UNION`, casts of NULL and aliases mean what SQL says. It still differs on TPC-H Q8, where its decimal division keeps four digits. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.
+- ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. It runs with settings that make outer joins, rollups, `UNION` and casts of NULL mean what SQL says. It refuses TPC-DS Q47, Q49, Q57, Q66 and Q75. It still differs on TPC-H Q8, where its decimal division keeps four digits. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.
 - **Reference answers** come from DuckDB's own tables, not from the Iceberg ones. Numbers may differ by rounding in the last printed digit or by one part in 10^9.
 
 Rounds visit the engines in a new random order each time. Pin the engines with `--cpus` and run `s3sim` on another core with `taskset`, or the store takes time from the engine being measured.
@@ -50,3 +50,6 @@ Real stores are read over TLS, and decryption is a large part of a fast scan, so
 | `dated` | Lineitem and orders partitioned by month and sorted by date |
 | `deletes` | `dated` with position deletes for 1% of lineitem and equality deletes for a few orders |
 | `small` | One row group of 60,000 rows in each file |
+| `snappy` | `plain` compressed with Snappy |
+| `fallback` | `plain` rewritten by [fallback.py](../../tests/benchmark/fallback.py): columns start with dictionary codes and go on with plain values once the dictionary is full |
+| `skewed` | `plain` with 4 in 10 orders from ten customers and 4 in 10 lineitems of ten parts (TPC-H only) |

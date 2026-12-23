@@ -1,0 +1,308 @@
+diff --git a/pkg/objstore/memo.blood b/pkg/objstore/memo.blood
+new file mode 100644
+index 0000000..8fc603e
+--- /dev/null
++++ b/pkg/objstore/memo.blood
+@@ -0,0 +1,63 @@
++/// Which rows of a file passed a filter, kept for the next scan with the same filter. Files that an
++/// Iceberg table names never change, so what was true of a row stays true.
++///
++/// After Redshift's predicate cache (Schmidt et al., SIGMOD 2024), which keeps ranges or blocks that had a
++/// match. Here every row has a bit, so a scan that finds its filter needn't read the filter's columns.
++namespace objstore
++
++/// Of one row group: the rows a filter was asked about, and those of them that passed.
++@derive(Eq)
++pub struct Passed {
++    pub asked: Vec<u64>,
++    pub passed: Vec<u64>,
++}
++
++priv struct Notes {
++    priv groups: Map<str, Passed>,
++    priv bytes: u64,
++}
++
++pub struct Memo {
++    priv state: std.sync.Mutex<Notes>,
++    priv cap: u64,
++}
++
++pub fn Memo.new(cap: u64) -> Memo { Memo { state: std.sync.Mutex.new<Notes>(Notes { groups: Map.new(), bytes: 0 }), cap: cap } }
++
++pub fn Memo.close(move m: Memo) {
++    let Memo { state, cap: _ } = move m
++    let _ = state.into_inner()
++}
++
++/// Adds what was found of the rows of `key`. Starts over when there is no room left.
++pub fn Memo.add(m: Memo, key: str, p: Passed) {
++    m.state.with(|mut n: Notes| {
++        if n.groups.lookup(key) is .Some(old) {
++            let sum: Passed = old.clone()
++            for i in 0..std.num.min(sum.asked.len(), p.asked.len()) {
++                sum.asked[i] = sum.asked[i] | p.asked[i]
++                sum.passed[i] = sum.passed[i] | p.passed[i]
++            }
++            n.groups.insert(key.clone(), move sum)
++            return
++        }
++        let size: u64 = p.asked.len() * 16
++        if n.bytes + size > m.cap {
++            n.groups = Map.new()
++            n.bytes = 0
++        }
++        n.bytes += size
++        n.groups.insert(key.clone(), p.clone())
++    })
++}
++
++/// Narrows `live` to the rows that passed, if the filter was asked about all of them.
++pub fn Memo.narrow(m: Memo, key: str, mut live: Vec<u64>) -> bool {
++    m.state.with(|mut n: Notes| -> bool {
++        let .Some(p) = n.groups.lookup(key) else { return false }
++        if p.asked.len() != live.len() { return false }
++        for i in 0..live.len() { if (live[i] & (p.asked[i] ^ std.u64.MAX)) != 0 { return false } }
++        for i in 0..live.len() { live[i] = live[i] & p.passed[i] }
++        true
++    })
++}
+diff --git a/pkg/objstore/pool.blood b/pkg/objstore/pool.blood
+index f3a6dc8..c2f9fe7 100644
+--- a/pkg/objstore/pool.blood
++++ b/pkg/objstore/pool.blood
+@@ -7,6 +7,8 @@ pub struct Pool {
+     pub cache: Cache,
+     /// What was read of data files.
+     pub data: Cache,
++    /// Which rows passed which filter.
++    pub memo: Memo,
+     priv loops: Vec<std.sync.Mutex<Loop>>,
+     /// Set to make the scan that uses the pool give up.
+     priv halt: std.sync.Atomic<bool>,
+@@ -16,7 +18,7 @@ priv const CACHE_BYTES: u64 = 268_435_456
+ 
+ /// A pool for `workers` workers. Call [[Pool.close]] when done.
+ pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Net, std.sys.Poll } fails { StoreError } requires workers > 0 {
+-    let p = Pool { cfg: cfg.clone(), cache: Cache.new(CACHE_BYTES), data: Cache.new(cfg.cache_bytes), loops: [], halt: std.sync.Atomic.new(false) }
++    let p = Pool { cfg: cfg.clone(), cache: Cache.new(CACHE_BYTES), data: Cache.new(cfg.cache_bytes), memo: Memo.new(CACHE_BYTES), loops: [], halt: std.sync.Atomic.new(false) }
+     let board: Shared<Mutex<Board>> = Shared.new_mutex<Board>(Board { posts: [] })
+     defer drop_board(move board)
+     for _ in 0..workers {
+@@ -33,9 +35,10 @@ pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Net, st
+ }
+ 
+ pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+-    let Pool { loops, cache, data, cfg: _, halt: _ } = move p
++    let Pool { loops, cache, data, memo, cfg: _, halt: _ } = move p
+     cache.close()
+     data.close()
++    memo.close()
+     for m in move loops { m.into_inner().close() }
+ }
+ 
+diff --git a/pkg/scan/exec.blood b/pkg/scan/exec.blood
+index bf4a74c..25ef9b0 100644
+--- a/pkg/scan/exec.blood
++++ b/pkg/scan/exec.blood
+@@ -17,6 +17,8 @@ priv struct Worker<S> {
+     priv words: Vec<Vec<u8>>,
+     priv bar_text: Vec<u8>,
+     priv stats: ScanStats,
++    /// Which rows passed the filters, by unit.
++    priv found: Vec<Found> = [],
+     priv rates: FilterRates = FilterRates { seen: [], kept: [] },
+ }
+ 
+@@ -187,6 +189,7 @@ priv fn run_unit<C, S: Sink<C>>(
+                 if any { continue }
+             } else if dictionary_meets(mut cur[k], early, spec, c) { continue }
+             w.stats.dict_pruned += 1
++            w.found.push(Found { file: u.file, first: u.first, rows: objstore.Passed { asked: u.live.clone(), passed: Vec.filled<u64>(u.live.len(), 0) } })
+             clear_rows(mut u.live, 0, u.rows)
+             for x in cur { w.stats.cursors.add(x.stats) }
+             return
+@@ -194,6 +197,9 @@ priv fn run_unit<C, S: Sink<C>>(
+     }
+     let order: Vec<u64> = [c for c in 0..nc if u.columns[c].filter && is_filtered(spec, c)]
+     let prices: Vec<u64> = [row_price(if slot[c] == NO_CURSOR { 0 } else { parquet.cursor_lookup_size(cur[slot[c]]) }) for c in 0..nc]
++    let noting: bool = order.len() > 0 && (pass is .Whole | .Filter) && !u.recalled
++    let asked: Vec<u64> = if noting { Vec.filled<u64>(u.live.len(), 0) } else { [] }
++    let passed: Vec<u64> = if noting { Vec.filled<u64>(u.live.len(), 0) } else { [] }
+     let turn: u64 = 0
+     w.rates.fade(nc)
+     // The batch, by the row after it, whose values of a key column are in `w.batch`.
+@@ -210,6 +216,7 @@ priv fn run_unit<C, S: Sink<C>>(
+         if any && pass != .Deliver {
+             let left: u64 = count_bits(w.batch.sel)
+             w.stats.rows_in += left
++            if noting { for i in 0..std.num.min(parquet.BATCH_WORDS, u.live.len() - w0) { asked[w0 + i] = w.batch.sel[i] } }
+             if turn % REORDER_EVERY == 0 { w.rates.sort(prices, mut order) }
+             turn += 1
+             for c in order {
+@@ -220,6 +227,7 @@ priv fn run_unit<C, S: Sink<C>>(
+                 w.rates.note(c, left, kept)
+                 left = kept
+             }
++            if noting { for i in 0..std.num.min(parquet.BATCH_WORDS, u.live.len() - w0) { passed[w0 + i] = w.batch.sel[i] } }
+             any = left > 0
+         }
+         if any && pass != .Deliver && spec.order is .Some(o) && (pass == .Whole || bar is .Some(_) || o.want > 0) {
+@@ -286,6 +294,7 @@ priv fn run_unit<C, S: Sink<C>>(
+         for c in 0..nc { lag[c] += n }
+         for j in 0..nests.len() { nests[j].owed += n }
+     }
++    if noting { w.found.push(Found { file: u.file, first: u.first, rows: objstore.Passed { asked: move asked, passed: move passed } }) }
+     for c in cur { w.stats.cursors.add(c.stats) }
+     for j in nests { for l in j.leaves { w.stats.cursors.add(l.stats()) } }
+ }
+diff --git a/pkg/scan/memo.blood b/pkg/scan/memo.blood
+new file mode 100644
+index 0000000..afe542d
+--- /dev/null
++++ b/pkg/scan/memo.blood
+@@ -0,0 +1,90 @@
++/// Scans that remember which rows passed their filters. See pkg/objstore/memo.blood.
++namespace scan
++
++/// What one run of a unit found of its rows.
++priv struct Found {
++    priv file: u64,
++    priv first: i64,
++    priv rows: objstore.Passed,
++}
++
++@inline
++@overflow(wrap)
++priv fn stir(h: u64, v: u64) -> u64 {
++    let x: u64 = (h ^ v) * 0x9e37_79b9_7f4a_7c15
++    x ^ (x >> 32)
++}
++
++/// Two hashes of everything that decides whether a row passes, or "" without a filter.
++@overflow(wrap)
++priv fn filter_mark(spec: ScanSpec) -> str {
++    let any: bool = false
++    let a: u64 = 1
++    let b: u64 = 0x1234_5678_9abc_def1
++    let words: Vec<u64> = []
++    for c in 0..spec.columns.len() {
++        if !is_filtered(spec, c) { continue }
++        any = true
++        let col: view Column = spec.columns[c]
++        words.push(col.field_id.to_i64().to_u64())
++        words.push(col.scale.to_u64())
++        words.push(if col.wide { 1 } else { 0 })
++        words.push(col.name.len())
++        for x in std.bytes.of_str(col.name) { words.push(x.to_u64()) }
++        for s in col.one_of {
++            words.push(s.len() + 77)
++            for x in s { words.push(x.to_u64()) }
++        }
++        for r in spec.ranges { if r.col == c {
++            words.push(1)
++            words.push(r.lo.to_u64())
++            words.push(r.hi.to_u64())
++        } }
++        for m in spec.members { if m.col == c {
++            words.push(2)
++            words.push(m.base.to_u64())
++            words.push(m.bits.len())
++            for x in m.bits { words.push(x) }
++            words.push(m.far.len())
++            for x in m.far { words.push(x.to_u64()) }
++        } }
++    }
++    if !any { return "" }
++    for x in words {
++        a = stir(a, x)
++        b = stir(b ^ 0x5555_5555_5555_5555, x * 3 + 1)
++    }
++    "$a-$b"
++}
++
++priv fn memo_key(url: str, mark: str, first: i64) -> str { "$url#$mark#${split_place(first).1}" }
++
++/// Leaves of `units` the rows that an earlier scan saw pass the same filters, which then needn't be asked.
++priv fn recall_filters(memo: objstore.Memo, plan: Plan, i: u64, move units: Vec<Unit>, mut stats: ScanStats) -> Vec<Unit> {
++    if plan.mark == "" || !plan.files[i].frozen { return units }
++    let left: Vec<Unit> = []
++    for given in move units {
++        let u: Unit = move given
++        if u.orc.len() == 0 && u.avro is .None && memo.narrow(memo_key(plan.files[i].url, plan.mark, u.first), mut u.live) {
++            stats.proven += 1
++            if !any_live(u.live, 0, u.rows) { continue }
++            if plan.spec.order is .None {
++                for c in 0..u.columns.len() {
++                    if !u.columns[c].filter { continue }
++                    u.columns[c].filter = false
++                    u.columns[c].used = plan.spec.columns[c].output || is_key(plan.sets, u.keyed, c)
++                }
++                u.recalled = true
++                u.probes = []
++                u.hints = []
++            }
++        }
++        left.push(move u)
++    }
++    move left
++}
++
++priv fn remember(memo: objstore.Memo, plan: Plan, found: Vec<Found>) {
++    if plan.mark == "" { return }
++    for f in found { if plan.files[f.file].frozen { memo.add(memo_key(plan.files[f.file].url, plan.mark, f.first), f.rows) } }
++}
+diff --git a/pkg/scan/sched.blood b/pkg/scan/sched.blood
+index bb30e94..67e8c28 100644
+--- a/pkg/scan/sched.blood
++++ b/pkg/scan/sched.blood
+@@ -135,6 +135,8 @@ pub struct Plan {
+     /// Files whose footers this scan reads for the one that follows it.
+     priv ahead: Vec<Coming>,
+     priv lent: bool,
++    /// What tells its filters from others.
++    priv mark: str = "",
+ }
+ 
+ /// Has `other`, a scan of this one's deletes, fetch this one's footers on the side. That saves a
+@@ -171,7 +173,8 @@ pub fn Plan.new(move files: Vec<DataFile>, spec: ScanSpec, opt: ScanOptions) ->
+     }
+     let full: ScanSpec = with_member_ranges(spec)
+     for c in 0..full.columns.len() { full.columns[c].sort_names() }
+-    Plan { files: move read, spec: move full, sets: [], opt: opt, stats: ScanStats {}, src: move src, ahead: [], lent: false }
++    let mark: str = filter_mark(full)
++    Plan { mark: move mark, files: move read, spec: move full, sets: [], opt: opt, stats: ScanStats {}, src: move src, ahead: [], lent: false }
+ }
+ 
+ /// Those of `files` that `only` names rows of, with the rows.
+@@ -254,6 +257,7 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
+                 if locks[i].with(|mut s: State| -> bool { s.error is .Some(_) }) { break }
+             }
+         })
++        for i in 0..plans.len() { remember(pool.memo, plans[i], mine[i].found) }
+         mine
+     })
+     let ends: Vec<State> = []
+@@ -789,7 +793,8 @@ priv fn plan_file<C, S: Sink<C>>(
+     let from: view Source = plan.src[i]
+     let f: view DataFile = plan.files[i]
+     check_kinds(meta, f, plan.spec)?
+-    let units: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(from.at, e) }
++    let planned: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(from.at, e) }
++    let units: Vec<Unit> = recall_filters(pool.memo, plan, i, move planned, mut w.stats)
+     if from.local || have_all(units, at) { return queue_units(mut w, shared, lock, plan, i, move units, bytes, at, true)? }
+     let wanted: Vec<objstore.Range> = blooms_to_read(io, lock, pool, from.at, mut units, plan.opt, w.stats)
+     if wanted.len() == 0 { return queue_units(mut w, shared, lock, plan, i, move units, bytes, at, true)? }
+diff --git a/pkg/scan/unit.blood b/pkg/scan/unit.blood
+index a63139b..80c79dc 100644
+--- a/pkg/scan/unit.blood
++++ b/pkg/scan/unit.blood
+@@ -38,6 +38,8 @@ priv struct Unit {
+     /// Whether those are asked only once the filters are done, so that their columns are read for
+     /// survivors alone.
+     priv keys_last: bool = false,
++    /// Whether an earlier scan says which rows pass, so that no filter is asked.
++    priv recalled: bool = false,
+     priv seq: i64,
+     /// Bloom filters that could still rule the row group out.
+     priv probes: Vec<Probe>,

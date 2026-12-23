@@ -1,0 +1,1 @@
+select c_custkey, count(case when o_orderkey is null then 1 end), sum(case when o_totalprice > 1000 then 1 else 0 end) from customer left join orders on c_custkey = o_custkey group by c_custkey order by 1 limit 100
