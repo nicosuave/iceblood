@@ -151,7 +151,21 @@ ODDS={
  'w':['error(s)','uuid_extract_timestamp((\'018f8e1a-\'||lpad(abs(n)::varchar,4,\'0\')||\'-7000-8000-123456789abc\')::uuid)','uuid_extract_timestamp(md5(s)::uuid)','uuid_extract_timestamp(\'ffffffff-ffff-7000-8000-123456789abc\')'],
  'l':['equi_width_bins({E},{E},{N},{O})','equi_width_bins({E},{E},{N},{O})','equi_width_bins({K},{K},{N},{O})','equi_width_bins({K},{K},{N},{O})'],
 }
-KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS}
+# Lists, maps, structs, rows and unions. {L} is a list of numbers, {Y} one of texts, {M} a map, {q} a row, {g} a struct, {u} a union.
+LISTS={
+ 'z':['list_zip({L},{Y})','list_zip({L},{L},{o})','array_zip({Y},{L},{Y})','list_zip({L},null)','{L}[1:2]','row({i},{t},{L})','({i},{r})','row({q},{g})','unpivot_list({i},{i},{i})','array_value({t},{t})','struct_concat({g},{{\'z\':{i}}})','struct_concat({q},row({t}))',
+  'struct_insert({g},z:={t},y:={L})','struct_update({g},a:={t})','struct_update({g},B:={i},z:={r})','struct_keys({g})','struct_values({g})','union_value(k:={t})','{u}','[{u},{u}]','{{\'u\':{u}}}','map_concat({M},{M})','map_concat({M},{M},{M})','map_entries({M})',
+  'map_from_entries([({k},{t})])','map_from_entries(list_zip([1,2,3],{Y}))','map_from_entries(map_entries({M}))','map_extract({M},{k})','element_at({M},{i})','[{g},{{\'b\':{t},\'c\':{i}}}]','[{q},row({i},{t})]','{g}::struct(b varchar,a bigint)','[{g}]::struct(b varchar,q int)[]','{q}::struct(x double,y varchar)',
+  'coalesce({g},{{\'a\':{i}}})','list_sort([{q},{q},{q}])','list_sort([{u},{u},{u}])','len(list_distinct([{q},{q}]))','list_concat({L},{L},{L})','concat({L},{L})','grade_up({L})','grade_up({L},\'DESC\')','array_cross_product([coalesce(d,1),coalesce(n,4),1.5]::double[3],[coalesce(m,1),2,3]::double[3])','list_aggregate({L},\'max\',2)','list_aggregate({L},\'min\',3)',
+  'enum_range(null::enum(\'a\',\'b\'))','enum_range_boundary((case when ok then \'b\' end)::enum(\'a\',\'b\',\'c\'),null)','{M}::map(varchar,double)','least({q},{q})','greatest({g},{g})'],
+ 't':['union_tag({u})','{u}.b','union_extract({u},\'b\')','concat_ws(\',\',{L},{t},{Y})','concat_ws({t},{Y},{Y})','struct_extract_at({g},2)','{q}[2]','struct_extract({q},2)','list_zip({L},{Y})[1][2]'],
+ 'i':['{u}.a','{q}[1]','struct_extract_at({g},1)','struct_position(row({i},{i},{t}),{i})','struct_indexof(row({t},{t}),{t})','array_length({L},1)','list_bit_and({L})','list_bit_or({L})','list_bit_xor({L})','list_aggregate([ok,not ok,null],\'count_if\')','enum_code((case when ok then \'b\' end)::enum(\'a\',\'b\'))','cardinality(map_concat({M},{M}))'],
+ 'o':['map_contains({M},{i})','map_contains_value({M},{i})','map_contains_entry({M},{k},{i})','struct_contains(row({i},{t}),{i})','struct_has(row({t},{i}),{t})','{q}={q}','{q}<{q}','{g}<{g}','{g}={q}','{u}={u}','{u}<{u}','({i},{t})=({i},{t})','({i},{t})<>({i},{t})','({i},{t})<({i},{t})','({i},{t}) in (({i},{t}),(n,s))','not ({i},{t}) in ((2,\'a\'),(n,null))','{q} is null','{g} is not distinct from {g}'],
+ 'r':['list_skewness({L}||[d,e])','list_kurtosis({L}||[d,e,3])','list_kurtosis_pop({L}||[d,e])','list_sem({L})','list_aggregate({L},\'fsum\')','list_aggregate({L},\'favg\')'],
+}
+# Doubled braces are braces.
+LISTS={k:[re.sub(r'\{\{|\}\}|\{.\}',lambda m:{'{{':'\1','}}':'\2'}.get(m[0],m[0]),t) for t in v] for k,v in LISTS.items()}
+KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -160,23 +174,24 @@ def near(a,b):
     except ValueError: return False
     return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
 def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
-# What each letter of a template stands for, and what some stand for in ODDS.
+# What each letter of a template stands for, and what some stand for in ODDS and LISTS.
 FILLS={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}
-ODD_ONES={x for v in ODDS.values() for x in v}
 ODD_FILLS={'G':lambda:written(False),'Q':lambda:written(True),'A':accents,'Y':size,'H':bits,'J':piece,'q':lambda:q(R.choice(WORDS)),'E':lambda:R.choice(['0.0','1.0','0.5','-3.7','123.456','1e6','1e-9','2','-1e300','1e300','1.0','99.9','12345.678']),'K':lambda:str(R.choice([0,1,10,-7,100,1234,99999,5000000000,-123456789,4611686018427387904,17,-4611686018427387904])),'N':lambda:R.choice(['1','2','3','5','10','7','100','0']),'O':lambda:R.choice(['true','false'])}
+LIST_FILLS={'L':lambda:R.choice(['[n,m,3]','[n]','[m,null,n]','(case when ok then [n,m] end)','([]::bigint[])','[2,1,2,5]']),'Y':lambda:R.choice(['[s,t]','[u]','[s,null,\'b\']','(case when ok then [t] end)','([]::varchar[])']),'M':lambda:R.choice(['map{1:n,2:m}','map{2:n,3:null}','map{0:5}','map{coalesce(m,-9):n}','(case when ok then map{3:m,1:n} end)']),'q':lambda:R.choice(['row(n,s)','row(m,null::varchar)','row(1,t)','(case when ok then row(n,u) end)']),'g':lambda:R.choice(["{'a':n,'b':s}","{'a':m,'b':null::varchar}","(case when ok then {'a':1,'b':t} end)"]),'u':lambda:R.choice(['n::union(a bigint,b varchar)','s::union(a bigint,b varchar)','(case when ok then m::union(a bigint,b varchar) end)','union_value(b:=t)::union(a bigint,b varchar)'])}
+OWN_FILLS=[({t for v in s.values() for t in v},f) for s,f in ((ODDS,ODD_FILLS),(LISTS,LIST_FILLS))]
 def fill(tpl):
-    odds=tpl in ODD_ONES
+    own=next((f for ones,f in OWN_FILLS if tpl in ones),{})
     out='';i=0
     while i<len(tpl):
         if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+=(ODD_FILLS[k] if odds and k in ODD_FILLS else FILLS[k])(); i+=3
+            k=tpl[i+1]; out+=(own.get(k) or FILLS[k])(); i+=3
         else: out+=tpl[i]; i+=1
-    return out
+    return out.replace('\1','{').replace('\2','}')
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
 def call(kind,d=1): return fill(R.choice([t for k,t in ALL if k==kind]))
 picks=[ALL[i%len(ALL)] for i in range(N)]
 exprs=[(k,t,fill(t)) for k,t in picks]
-def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
+def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else '(round(x,6)+0)::varchar' if k=='r' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
 def ours(x):
     p=subprocess.run([B,'--warehouse',LAKE,sql(x[0],x[2])],capture_output=True,timeout=60)
     if p.returncode: return 'ERR '+p.stderr.decode()[:200]
