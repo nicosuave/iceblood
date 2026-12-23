@@ -62,10 +62,15 @@ priv fn json_form(name: str) -> JsonForm {
 
 /// About how many rows a file that nothing is known about has, if its format says that.
 pub fn rows_guessed(e: iceberg.Entry) -> Option<u64> {
-    if !e.format.starts_with(JSON_FORMAT) { return .None }
-    let f: JsonForm = json_form(e.format)
+    let (packing, width): (Packing, u64) = if e.format.starts_with(JSON_FORMAT) {
+        let f: JsonForm = json_form(e.format)
+        (f.packing, f.width)
+    } else if e.format.starts_with(CSV_FORMAT) {
+        let f: CsvForm = csv_form(e.format)
+        (f.packing, f.width)
+    } else { return .None }
     // Text packs to about a sixth.
-    .Some((if f.packing == .None { e.size } else { std.u64.saturating_mul(e.size, 6) }) / std.num.max(f.width, 1) + 1)
+    .Some((if packing == .None { e.size } else { std.u64.saturating_mul(e.size, 6) }) / std.num.max(width, 1) + 1)
 }
 
 /// More than a sane file unpacks to.
@@ -79,22 +84,27 @@ pub fn unpack_file(url: str, how: Packing, b: [u8]) -> Vec<u8> fails { ScanError
         .Gzip => (try std.compress.gzip.decompress_into(b, MOST_UNPACKED, mut out)) is .Ok(_),
         .Zstd => (try std.compress.zstd.decompress_into(b, MOST_UNPACKED, mut out)) is .Ok(_),
     }
-    if !ok { fail .Json { url: objstore.plain_url(url), line: 0, row: 0, at: 0, what: "it isn't packed with ${if how == .Gzip { "gzip" } else { "Zstandard" }}, or is damaged" } }
+    if !ok { fail .Packed { url: objstore.plain_url(url), what: "it isn't packed with ${if how == .Gzip { "gzip" } else { "Zstandard" }}, or is damaged" } }
     out
 }
 
 /// The parts of file `i`.
 priv fn start_json(lock: std.sync.Mutex<State>, plan: Plan, i: u64) {
     let f: view DataFile = plan.files[i]
+    queue_text(lock, plan, i, f.form.layout != .Lines || f.form.packing != .None || asks_places(f, plan.spec))
+}
+
+/// The parts of a file of text, which is read as one if `whole`.
+priv fn queue_text(lock: std.sync.Mutex<State>, plan: Plan, i: u64, whole: bool) {
+    let f: view DataFile = plan.files[i]
     if f.size == 0 { return queue_parts(lock, []) }
     let out: Vec<Unit> = []
-    let whole: bool = f.form.layout != .Lines || f.form.packing != .None || asks_places(f, plan.spec)
     let each: u64 = plan.opt.part
-    if plan.src[i].local { each = std.num.clamp(f.size / (plan.opt.workers * 4 / std.num.max(plan.files.len(), 1) + 1), 1_048_576, each) }
+    if plan.src[i].local { each = std.num.clamp(f.size / (plan.opt.workers * 4 / std.num.max(plan.files.len(), 1) + 1) + 1, 1_048_576, each) }
     let n: u64 = if whole { 1 } else { (f.size - 1) / each + 1 }
     for k in 0..n {
         let to: u64 = if k + 1 == n { f.size } else { (k + 1) * each }
-        out.push(avro_unit(i, f, AvroPart { from: k * each, to: to, cut: k > 0, slack: if to == f.size { 0 } else { JSON_SLACK }, row: 0 }))
+        out.push(avro_unit(i, f, AvroPart { from: k * each, to: to, cut: k > 0, home: k * each, slack: if to == f.size { 0 } else { JSON_SLACK }, row: 0 }))
     }
     queue_parts(lock, move out)
 }
@@ -109,7 +119,41 @@ priv struct Sought {
     priv kinds: Vec<(JsonAs, u64)> = [],
 }
 
-/// Rows gathered as columns.
+/// Rows of a text file as columns, which are run a window at a time.
+pub struct Gathered {
+    priv pages: Vec<parquet.PageMaker>,
+    priv meta: parquet.FileMetaData,
+    priv count: u64 = 0,
+    /// The bytes of the largest page.
+    priv size: u64 = 0,
+}
+
+/// For the columns after the first of `schema`, which is the root.
+pub fn Gathered.new(move schema: Vec<parquet.SchemaElement>) -> Gathered fails { parquet.Error } {
+    let n: u64 = schema.len() - 1
+    schema[0].num_children = .Some(n.to_i32())
+    Gathered { pages: [parquet.PageMaker.new(1, 0) for _ in 0..n], meta: parquet.make_metadata(schema)? }
+}
+
+pub fn Gathered.is_full(g: Gathered) -> bool { g.count >= WINDOW_ROWS || g.size >= WINDOW_BYTES }
+
+/// Runs the rows gathered so far, the first of which is number `base`, and forgets them. Says how many they were.
+priv fn run_gathered<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut r: Gathered, base: u64) -> u64 needs { std.sys.Fs } fails { ScanError } {
+    let n: u64 = r.count
+    if n == 0 { return 0 }
+    let url: str = plan.src[i].at.clone()
+    let meta: parquet.FileMetaData = r.meta.clone()
+    let g: parquet.RowGroup = parquet.make_group(meta, n)
+    let out: Vec<u8> = write_pages(mut r.pages, n, mut g) catch { e => fail parquet_error(url, e) }
+    meta.num_rows = n.to_i64()
+    meta.row_groups = [move g]
+    r.count = 0
+    r.size = 0
+    run_made(mut w, shared, plan, i, n, base, meta, out)?
+    n
+}
+
+/// Rows of JSON gathered as columns.
 priv struct JsonRows {
     priv sought: Vec<Sought>,
     /// First the keys of `sought`, and then others that rows have. `strict` if these are all that they may have.
@@ -117,10 +161,7 @@ priv struct JsonRows {
     priv strict: bool,
     /// Which of `sought` is all of the row.
     priv row: Option<u64>,
-    priv pages: Vec<parquet.PageMaker>,
-    priv meta: parquet.FileMetaData,
-    priv count: u64 = 0,
-    priv size: u64 = 0,
+    priv to: Gathered,
     /// Which of `keys` the last row had at each place, since the next most likely has the same.
     priv guess: Vec<u64> = [],
     /// Where the row at hand has each of them.
@@ -161,10 +202,8 @@ priv fn JsonRows.new(spec: ScanSpec, form: JsonForm) -> JsonRows fails { parquet
     }
     let keys: Vec<Vec<u8>> = [x.key.clone() for x in sought]
     for k in form.known { if !sought.any(|x: Sought| -> bool { std.bytes.eq(x.key, k) }) { keys.push(std.bytes.of_str(k).clone()) } }
-    let n: u64 = schema.len() - 1
-    schema[0].num_children = .Some(n.to_i32())
     JsonRows {
-        row: row, pages: [parquet.PageMaker.new(1, 0) for _ in 0..n], meta: parquet.make_metadata(schema)?, spans: [json.Span { from: 0, to: 0 } for _ in sought],
+        row: row, to: Gathered.new(move schema)?, spans: [json.Span { from: 0, to: 0 } for _ in sought],
         keys: move keys, strict: form.known.len() > 0, sought: move sought,
     }
 }
@@ -183,8 +222,8 @@ priv fn find_key(e: json.Entry, b: [u8], names: Vec<Vec<u8>>, any_case: bool, k:
 }
 
 priv fn JsonRows.absent(mut r: JsonRows) {
-    r.count += 1
-    for p in mut r.pages { p.defs.push(0) }
+    r.to.count += 1
+    for p in mut r.to.pages { p.defs.push(0) }
 }
 
 /// Adds the value `v` of `b` as what is sought under `k`. `.None` is a null.
@@ -192,29 +231,29 @@ priv fn JsonRows.put(mut r: JsonRows, k: u64, b: [u8], v: Option<json.Span>) {
     let taken: bool = false
     for (a, page) in r.sought[k].kinds {
         if v is .Some(s) {
-            if b[s.from] != 'n' && put_as(mut r.pages[page], a, b, s) {
+            if b[s.from] != 'n' && put_as(mut r.to.pages[page], a, b, s) {
                 taken = true
-                r.size = std.num.max(r.size, r.pages[page].plain.len())
+                r.to.size = std.num.max(r.to.size, r.to.pages[page].plain.len())
                 continue
             }
         }
-        r.pages[page].defs.push(0)
+        r.to.pages[page].defs.push(0)
     }
     let .Some(page) = r.sought[k].raw else { return }
     if v is .Some(s) {
         if !taken {
-            let _ = put_as(mut r.pages[page], .Raw, b, s)
-            r.size = std.num.max(r.size, r.pages[page].plain.len())
+            let _ = put_as(mut r.to.pages[page], .Raw, b, s)
+            r.to.size = std.num.max(r.to.size, r.to.pages[page].plain.len())
             return
         }
     }
-    r.pages[page].defs.push(0)
+    r.to.pages[page].defs.push(0)
 }
 
 /// Takes in the row at `s`, whose entries are in `d`. What comes back is what is wrong with it.
 priv fn JsonRows.add(mut r: JsonRows, b: [u8], s: json.Span, d: json.Doc, form: JsonForm) -> str {
     if !form.records {
-        r.count += 1
+        r.to.count += 1
         for k in 0..r.sought.len() { r.put(k, b, if r.row == .Some(k) { .Some(s) } else { .None }) }
         return ""
     }
@@ -240,7 +279,7 @@ priv fn JsonRows.add(mut r: JsonRows, b: [u8], s: json.Span, d: json.Doc, form: 
         }
         i += 1
     } }
-    r.count += 1
+    r.to.count += 1
     for k in 0..r.spans.len() {
         let v: json.Span = r.spans[k]
         r.put(k, b, if v.to == 0 || b[v.from] == 'n' { .None } else { .Some(v) })
@@ -278,21 +317,6 @@ priv fn write_pages(mut pages: Vec<parquet.PageMaker>, n: u64, mut g: parquet.Ro
     }
     g.columns = move chunks
     out
-}
-
-/// Runs the rows gathered so far, the first of which is number `base`, and forgets them.
-priv fn run_json_window<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut r: JsonRows, base: u64) needs { std.sys.Fs } fails { ScanError } {
-    if r.count == 0 { return }
-    let n: u64 = r.count
-    let url: str = plan.src[i].at.clone()
-    let meta: parquet.FileMetaData = r.meta.clone()
-    let g: parquet.RowGroup = parquet.make_group(meta, n)
-    let out: Vec<u8> = write_pages(mut r.pages, n, mut g) catch { e => fail parquet_error(url, e) }
-    meta.num_rows = n.to_i64()
-    meta.row_groups = [move g]
-    r.count = 0
-    r.size = 0
-    run_made(mut w, shared, plan, i, n, base, meta, out)?
 }
 
 /// Runs a part, of which `at` lays out the bytes. Says whether that was all of it: where its last row goes on past
@@ -351,7 +375,7 @@ priv fn run_json_part<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i:
                 }
             }
             .Short => {
-                run_json_window(mut w, shared, plan, i, mut made, base)?
+                let _ = run_gathered(mut w, shared, plan, i, mut made.to, base)?
                 p.from += rows.at
                 p.cut = false
                 p.slack = std.num.max(p.slack, 1) * 8
@@ -360,10 +384,8 @@ priv fn run_json_part<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i:
             }
             .End => { more = false }
         } }
-        if !more || made.count >= WINDOW_ROWS || made.size >= WINDOW_BYTES {
-            let n: u64 = made.count
-            run_json_window(mut w, shared, plan, i, mut made, base)?
-            base += n
+        if !more || made.to.is_full() {
+            base += run_gathered(mut w, shared, plan, i, mut made.to, base)?
         }
         if !more { return true }
     }

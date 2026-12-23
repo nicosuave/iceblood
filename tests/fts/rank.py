@@ -19,6 +19,13 @@ def words():
     if R.random()<.1: q.append('zzzznever')
     if R.random()<.03: q=['']
     return ' '.join(q)
+# The table itself, or what passes its rows on: scores must be the same.
+def run(*o): return subprocess.run([B,'--folder',lake,*o],capture_output=True,text=True)
+subprocess.run([B,'--folder',lake,'create or replace view docs_v as select g, s as body, id as num from docs'],check=True,capture_output=True)
+WAYS=['docs','docs','docs','(select * from docs) docs','(select id, t as s, g from (select id, g, s as t from docs) x) docs','(with d as (select s, g, id from docs) select * from d) docs',
+    '(select num as id, g, body as s from docs_v) docs','docs_v docs (g, s, id)','(with d as (select * from docs) select a.id, b.g, a.s from d a join d b on a.id = b.id) docs',
+    '(select * from docs where g < 5 union all select * from docs where g >= 5) docs']
+def over(q): return q.replace('from docs','from '+R.choice(WAYS))
 bad=0; found=0; served=0; quick=0; short=0; told=0; chose=0
 for _ in range(n):
     text=words(); q=ref.words(text); k=R.choice([1,10,100,3000]); skip=R.choice([0,0,0,1,7,2500]); form=R.choice(['top','top','g','any','all']); by=1 if form=='all' else R.choice([1,1,1,2.5])
@@ -29,7 +36,7 @@ for _ in range(n):
     if by!=1: f=f'{by} * {f}'
     sql=f"select id, {f} as r from docs where {where} order by "+('id' if form=='all' else f'r desc nulls last, id limit {k} offset {skip}')
     if form=='all': want.sort(key=lambda x:x[1])
-    r=subprocess.run([B,'--folder',lake,'--stats',sql],capture_output=True,text=True)
+    sql=over(sql); r=run('--stats',sql)
     got=[(int(x[0]),float(x[1])) for x in list(csv.reader(io.StringIO(r.stdout)))[1:]] if r.returncode==0 else []
     # The last digits may differ, so rows that close may change places.
     ok=r.returncode==0 and len(got)==len(want) and all(abs(g[1]+w[0])<1e-9 and abs(by*score(g[0],q)-g[1])<1e-9 for g,w in zip(got,want)) and len({g[0] for g in got})==len(got)
@@ -44,10 +51,11 @@ for _ in range(n):
            (f"select count(*), sum({f}), sum(length(s)), sum(bm25(s, '{t2}')) from docs where s like '%{bit}%'",[(len(S),sum(score(r['id'],q) for r in S),sum(len(r['s']) for r in S),sum(score(r['id'],q2) for r in S))]),
            (f"select g, max({f}), max(s) from docs where hasAnyTokens(s, '{text} {t2}') group by g order by g",
             [(g,max(score(r['id'],q) for r in rs),max((r['s'] for r in rs),key=str.encode)) for g in range(10) for rs in [[r for r in rows if r['s'] is not None and r['g']==g and any(docs[r['id']][w] for w in q+q2)]] if rs])]
-    sql2,want2=R.choice(extra); r2=subprocess.run([B,'--folder',lake,sql2],capture_output=True,text=True)
+    sql2,want2=R.choice(extra); sql2=over(sql2); r2=run(sql2)
     got2=list(csv.reader(io.StringIO(r2.stdout,newline='')))[1:]
     def same(a,b): return a==b if isinstance(b,str) else abs(float(a)-b)<=1e-9*max(1,abs(b))
     if r2.returncode or len(got2)!=len(want2) or not all(len(a)==len(b) and all(map(same,a,b)) for a,b in zip(got2,want2)): ok=False; print('ALSO',sql2,str(got2)[:300],str(want2)[:300],r2.stderr[:200])
     if not ok: bad+=1; print('BAD',sql,got[:3],want[:3],r.stderr[:300])
+run('drop view docs_v')
 if how!='scan': drop()
 print(n,'searches',bad,'bad',found,'rows',served,'ranked by the index,',told,'with its totals,',chose,'with rows it chose,',quick,'tops found among the rows with a word,',short,'not'); sys.exit(bad>0 or (how!='scan' and served==0))

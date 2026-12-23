@@ -1,7 +1,9 @@
 """A small Iceberg REST catalog for tests that write, over any S3. Its metadata comes from pyiceberg, so a commit
 that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
-FLAKY=N in the environment: every Nth commit is made but answered with 500."""
-import sys,json,os,threading,uuid
+FLAKY=N in the environment: every Nth commit is made but answered with 500.
+Tables have ETags. ETAG=weak makes them weak ones, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
+KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. GET /v1/stats counts tables sent, and those that hadn't changed."""
+import sys,json,os,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import unquote,urlsplit
 import boto3
@@ -13,20 +15,31 @@ from pyiceberg.table.update import update_table_metadata
 from pyiceberg.table import CommitTableRequest
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
-FLAKY=int(os.environ.get('FLAKY','0'))
+FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0}; MORE=int(os.environ.get('SNAPSHOTS','0'))
 L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
     p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=m.model_dump_json().encode()); return u
 CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
 class H(BaseHTTPRequestHandler):
-    protocol_version='HTTP/1.1'
+    protocol_version='HTTP/1.1'; wbufsize=-1
     def log_message(s,*a): pass
-    def out(s,code,obj=None):
+    def out(s,code,obj=None,tag=''):
         b=b'' if obj is None else (obj if isinstance(obj,bytes) else json.dumps(obj).encode())
-        s.send_response(code); s.send_header('Content-Type','application/json'); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)
+        s.send_response(code); s.send_header('Content-Type','application/json'); s.send_header('Content-Length',str(len(b)))
+        if tag: s.send_header('ETag',tag)
+        s.end_headers(); s.wfile.write(b)
     def err(s,code,typ,msg): print('ERR',code,typ,msg,flush=True); s.out(code,{'error':{'message':msg,'type':typ,'code':code}})
-    def table(s,k): u,m=T[k]; s.out(200,json.dumps({'metadata-location':u,'metadata':json.loads(m.model_dump_json()),'config':CFG}).encode())
+    def table(s,k):
+        u,m=T[k]; tag='' if ETAG=='none' else ('W/' if ETAG=='weak' else '')+f'"{u}"'; c=dict(CFG)
+        if KEYS: c['s3.session-token']='t'
+        if KEYS and KEYS!='silent': c['s3.session-token-expires-at-ms']=str(int((time.time()+float(KEYS))*1000))
+        if s.command=='GET' and tag and s.headers.get('If-None-Match')==tag: SENT['unchanged']+=1; return s.out(304,tag=tag)
+        SENT['sent']+=1
+        if MORE and (k,tag) in BODY: return s.out(200,BODY[k,tag],tag)
+        d=json.loads(m.model_dump_json())
+        d['snapshots']=[x|{'snapshot-id':x['snapshot-id']-i} for x in d.get('snapshots') or [] for i in range(MORE+1)]
+        BODY[k,tag]=json.dumps({'metadata-location':u,'metadata':d,'config':c}).encode(); s.out(200,BODY[k,tag],tag)
     def do(s):
         n=int(s.headers.get('Content-Length') or 0); body=json.loads(s.rfile.read(n) or b'{}'); p=[unquote(x) for x in urlsplit(s.path).path.strip('/').split('/')]
         with L:
@@ -34,6 +47,7 @@ class H(BaseHTTPRequestHandler):
             except Exception as e: import traceback; traceback.print_exc(); s.err(400,'BadRequestException',repr(e)[:500])
     do_GET=do_POST=do_DELETE=do_HEAD=do
     def go(s,m,p,b):
+        if p==['stats']: return s.out(200,SENT)
         if p==['config']: return s.out(200,{'defaults':{},'overrides':{}})
         if p==['tables','rename'] or p==['views','rename']:
             S=T if p[0]=='tables' else V
