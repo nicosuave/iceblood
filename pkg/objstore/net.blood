@@ -54,7 +54,6 @@ priv struct Group {
     priv host: u64,
     priv target: str,
     priv url: str,
-    priv bytes: Vec<u8>,
     priv left: u64,
     priv status: i64,
     /// Which of the loop's grants signs it, if any.
@@ -112,6 +111,12 @@ pub struct Loop {
     priv queue: Vec<Part>,
     priv queue_at: u64,
     priv groups: Vec<Option<Group>>,
+    /// Each group's bytes. See [[put_at]] for how they fill up.
+    priv bufs: Vec<std.bytes.Bytes>,
+    /// Ciphertext and plaintext on their way to a group. All connections share them, so they stay
+    /// in cache.
+    priv cipher: std.bytes.Bytes,
+    priv bounce: std.bytes.Bytes,
     priv free: Vec<u64>,
     priv done: Vec<Fetched>,
     priv open: u64,
@@ -129,7 +134,14 @@ priv const STALL_NS: u64 = 15_000_000_000
 /// A catalog may think for a while before it answers.
 priv const CALL_STALL_NS: u64 = 60_000_000_000
 priv const CALL_TRIES: u32 = 5
+/// Bytes asked of a socket at once: small enough that ciphertext and plaintext fit the L2 cache.
 priv const READ_CHUNK: u64 = 262_144
+/// Bytes asked for when they land where they stay.
+priv const PLAIN_CHUNK: u64 = 1_048_576
+/// A group at least this long gets `RECORD_ROOM` spare bytes, so that TLS can decrypt into it: a
+/// record's padding, type and tag spill past its data.
+priv const DIRECT_BYTES: u64 = 262_144
+priv const RECORD_ROOM: u64 = 33_792
 /// Bytes one connection may deliver before others get a turn.
 priv const TURN_BYTES: u64 = 2_097_152
 
@@ -138,7 +150,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
         cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, stats: TransportStats {},
+        queue_at: 0, groups: [], bufs: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, stats: TransportStats {},
     }
 }
 
@@ -211,15 +223,17 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64
     let target: str = a.target.clone()
     let host: u64 = server_for(mut l, move a)?
     let g = Group {
-        id: id, host: host, target: move target, url: url.clone(), bytes: Vec<u8> { items: std.buf.filled<u8>(total, 0) }, left: parts, status: 0,
+        id: id, host: host, target: move target, url: url.clone(), left: parts, status: 0,
         grant: grant, call: .None,
     }
     l.open += 1
     if l.free.try_pop() is .Some(k) {
         l.groups[k] = .Some(move g)
+        l.bufs[k] = room_for(total)
         return k
     }
     l.groups.push(.Some(move g))
+    l.bufs.push(room_for(total))
     l.groups.len() - 1
 }
 
@@ -276,6 +290,7 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     l.queue.clear()
     l.queue_at = 0
     l.groups.clear()
+    l.bufs.clear()
     l.free.clear()
     l.done.clear()
 }
@@ -315,7 +330,7 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
         if idle is .Some(c) {
             l.conns[c].job = .Some(p)
             send_request(mut l, c)
-            drive(mut l, c)?
+            flush_plain(mut l, c)
         } else {
             let c: u64 = gone ?? l.conns.len()
             if c == l.conns.len() {
@@ -401,9 +416,16 @@ priv fn connected(mut l: Loop, c: u64, move fd: std.os.Fd) needs { objstore.Host
     shake(mut l, c, move fd)
 }
 
+/// The authorities a server's certificate must lead to. Text that isn't PEM trusts nobody, so
+/// connections fail rather than fall back to the system's.
+priv fn trusted(ca_pem: str) -> Option<tls.TrustStore> needs { std.sys.TlsRoots } {
+    if ca_pem.len() == 0 { return (try tls.TrustStore.system()).ok() }
+    (try tls.TrustStore.from_pem(ca_pem)).ok()
+}
+
 priv fn shake(mut l: Loop, c: u64, move fd: std.os.Fd) needs { objstore.Host } {
     let h: u64 = l.conns[c].server
-    if l.servers[h].roots is .None { l.servers[h].roots = (try tls.TrustStore.system()).ok() }
+    if l.servers[h].roots is .None { l.servers[h].roots = trusted(l.cfg.ca_pem) }
     let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
     let name: Option<tls.ServerName> = (try tls.ServerName.parse(l.servers[h].address.host)).ok()
     let hs: Option<tls.io.Handshake> = match (l.servers[h].roots, name) {
@@ -587,18 +609,27 @@ priv fn drive(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreError } 
         flush_plain(mut l, c)
         flush_tls(mut l, c)
     }
+    // Whatever arrives passes through the shared buffer unless the connection already holds
+    // the start of something.
+    if l.conns[c].rx.len() == 0 && l.conns[c].rx.cap() < l.bounce.cap() { std.mem.swap(mut l.conns[c].rx, mut l.bounce) }
+    let r: Result<(), StoreError> = try read_turn(mut l, c)
+    if l.conns[c].rx.len() == 0 && l.conns[c].rx.cap() > l.bounce.cap() { std.mem.swap(mut l.conns[c].rx, mut l.bounce) }
+    r?
+}
+
+/// Reads one connection until it has no more, its job is done or its turn is over.
+priv fn read_turn(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreError } {
     let turn: u64 = 0
     while turn < TURN_BYTES {
-        let before: u64 = l.conns[c].rx.len()
-        let got: Got = receive(mut l, c)
-        let n: u64 = l.conns[c].rx.len() - before
-        turn += n
-        if n > 0 {
+        let r: Received = receive(mut l, c)
+        if r.got == .Some {
+            // Even a turn of nothing but unfinished records must end.
+            turn += r.n + 1
             let now: u64 = std.sys.Clock.now()
             l.conns[c].alive_ns = now
-            if l.conns[c].first_ns == 0 { l.conns[c].first_ns = now }
+            if r.n > 0 && l.conns[c].first_ns == 0 { l.conns[c].first_ns = now }
         }
-        match got {
+        match r.got {
             .Blocked => return
             .Failed => return broken(mut l, c, FAULT_IO)
             .Ended => {
@@ -609,55 +640,88 @@ priv fn drive(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreError } 
                 return broken(mut l, c, FAULT_IO)
             }
             .Some => {
-                if !digest(mut l, c)? { return }
+                if r.n > 0 && !digest(mut l, c, r.direct)? { return }
+                if !r.more { return }
             }
         }
     }
 }
 
-priv fn receive(mut l: Loop, c: u64) -> Got needs { objstore.Host } {
+/// `n` bytes of the peer's data, and whether the socket may hold more. `direct` of them are already
+/// in the group's buffer and the rest are in `rx`.
+@derive(Copy)
+priv struct Received {
+    priv got: Got,
+    priv n: u64,
+    priv direct: u64,
+    priv more: bool,
+}
+
+/// Where a body can be read straight to: the group whose buffer ends where the next byte belongs,
+/// and how many bytes are still to come.
+priv fn landing(l: Loop, c: u64) -> Option<(u64, u64)> {
+    let .Some(p) = l.conns[c].job else { return .None }
+    let .Some(h) = l.conns[c].head else { return .None }
+    if (p.want != .Range && p.want != .Whole) || l.conns[c].rx.len() > 0 { return .None }
+    let b: view std.bytes.Bytes = l.bufs[p.group]
+    let left: u64 = h.length - l.conns[c].got
+    if left == 0 || b.len() != p.at + l.conns[c].got || b.cap() < b.len() + left + RECORD_ROOM { return .None }
+    .Some((p.group, left))
+}
+
+priv fn receive(mut l: Loop, c: u64) -> Received needs { objstore.Host } {
+    let to: Option<(u64, u64)> = landing(l, c)
     let k: Link = take_link(mut l, c)
     match move k {
         .Tls { s } => {
-            let (t, flow): (tls.io.Stream, tls.io.Flow) = s.read(mut l.conns[c].rx)
-            put_link(mut l, c, Link.Tls { s: move t })
-            match flow {
-                .Moved { .. } => .Some
-                .Blocked => .Blocked
-                .Ended => .Ended
-                .Failed { .. } => .Failed
+            let b: tls.io.Bulk = if to is .Some((g, _)) { s.read_bulk(mut l.cipher, mut l.bufs[g], READ_CHUNK) }
+                else { s.read_bulk(mut l.cipher, mut l.conns[c].rx, READ_CHUNK) }
+            rewatch(mut l, c, s.borrow_fd(), s.wants_write() || l.conns[c].tx.len() > 0)
+            put_link(mut l, c, Link.Tls { s: move s })
+            let n: u64 = if b.flow is .Moved { n } { n } else { 0 }
+            Received {
+                got: match b.flow { .Moved { .. } => .Some, .Blocked => .Blocked, .Ended => .Ended, .Failed { .. } => .Failed },
+                n: n, direct: if to is .Some(_) { n } else { 0 }, more: b.more,
             }
         }
         .Plain { fd } => {
-            let r: Got = recv_plain(fd, mut l.conns[c].rx)
+            let r: Received = if to is .Some((g, left)) {
+                let x: Received = recv_plain(fd, mut l.bufs[g], std.num.min(left, PLAIN_CHUNK))
+                x.direct = x.n
+                x
+            } else { recv_plain(fd, mut l.conns[c].rx, READ_CHUNK) }
             put_link(mut l, c, Link.Plain { fd: move fd })
             r
         }
         .Tunnel { fd } => {
-            let r: Got = recv_plain(fd, mut l.conns[c].rx)
+            let r: Received = recv_plain(fd, mut l.conns[c].rx, READ_CHUNK)
             put_link(mut l, c, Link.Tunnel { fd: move fd })
             r
         }
         other => {
             put_link(mut l, c, move other)
-            .Blocked
+            Received { got: .Blocked, n: 0, direct: 0, more: false }
         }
     }
 }
 
-priv fn recv_plain(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Got needs { std.sys.Net } {
+priv fn recv_plain(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Received needs { std.sys.Net } {
     try {
-        if std.sys.Net.recv_upto(fd, mut rx, READ_CHUNK)? == 0 { .Ended } else { .Some }
-    } catch { e => if e.kind is .WouldBlock { .Blocked } else { .Failed } }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut into, max)?
+        Received { got: if n == 0 { .Ended } else { .Some }, n: n, direct: 0, more: n == max }
+    } catch { e => Received { got: if e.kind is .WouldBlock { .Blocked } else { .Failed }, n: 0, direct: 0, more: false } }
 }
 
-/// Consumes what `rx` holds. Returns false once the connection has nothing more to read for now.
-priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { StoreError } {
+/// Consumes what `rx` holds, after `direct` bytes that went straight to the group. Returns false
+/// once the connection has nothing more to read for now.
+priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host } fails { StoreError } {
     // An idle connection has no business sending anything.
     let .Some(p) = l.conns[c].job else {
         broken(mut l, c, FAULT_PROTOCOL)
         return false
     }
+    // Where the body starts in `rx`.
+    let from: u64 = 0
     if l.conns[c].head is .None {
         let h: Option<Head> = parse_head(l.conns[c].rx.view_of()) catch {
             _ => {
@@ -666,11 +730,19 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
             }
         }
         let .Some(head) = h else { return true }
-        l.conns[c].rx.consume(head.size)
-        if take_tunnel(mut l, c, head) { return false }
+        if l.conns[c].link is .Tunnel { .. } {
+            l.conns[c].rx.clear()
+            let _: bool = take_tunnel(mut l, c, head)
+            return false
+        }
         // Informational responses precede the real one.
-        if head.status >= 100 && head.status < 200 { return digest(mut l, c)? }
+        if head.status >= 100 && head.status < 200 {
+            l.conns[c].rx.consume(head.size)
+            return if l.conns[c].rx.len() > 0 { digest(mut l, c, 0)? } else { true }
+        }
+        from = head.size
         if p.want == .Call {
+            l.conns[c].rx.consume(head.size)
             if head.status == 408 || head.status == 429 || (head.status >= 502 && head.status <= 504) {
                 broken(mut l, c, head.status.to_i64())
                 return false
@@ -705,17 +777,17 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
     let .Some(head) = l.conns[c].head else { return true }
     if p.want == .Call { return digest_call(mut l, c, head) }
     let want: u64 = if p.want == .Length { 0 } else { head.length }
-    let n: u64 = l.conns[c].rx.len()
+    let n: u64 = direct + (l.conns[c].rx.len() - from)
     if n > want - l.conns[c].got {
         broken(mut l, c, FAULT_PROTOCOL)
         return false
     }
     if n > 0 {
-        put_body(mut l.groups[p.group], p.at + l.conns[c].got, l.conns[c].rx)
+        if direct < n { put_at(mut l.bufs[p.group], p.at + l.conns[c].got + direct, l.conns[c].rx.view_of()[from..l.conns[c].rx.len()]) }
         l.conns[c].got += n
-        l.conns[c].rx.clear()
         l.stats.bytes += n
     }
+    l.conns[c].rx.clear()
     if l.conns[c].got < want { return true }
     let now: u64 = std.sys.Clock.now()
     let wait: u64 = l.conns[c].first_ns - l.conns[c].sent_ns
@@ -771,10 +843,7 @@ priv fn answer_call(mut l: Loop, c: u64, head: Head, body: Vec<u8>) needs { objs
         } catch { _ => false }
         if !ok { return broken(mut l, c, FAULT_PROTOCOL) }
     } else { out.push_bytes(body) }
-    let .Some(g) = std.mem.replace(mut l.groups[p.group], .None) else { return }
-    let h: Group = move g
-    h.bytes = move out
-    l.groups[p.group] = .Some(move h)
+    l.bufs[p.group] = std.bytes.Bytes.from_vec(move out)
     l.stats.bytes += body.len()
     l.conns[c].rx.clear()
     l.conns[c].served += 1
@@ -805,20 +874,23 @@ priv fn take_tunnel(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Ho
 }
 
 priv fn size_group(mut l: Loop, p: Part, head: Head) {
-    let .Some(g) = std.mem.replace(mut l.groups[p.group], .None) else { return }
-    let h: Group = move g
-    if p.want == .Whole { h.bytes = Vec<u8> { items: std.buf.filled<u8>(head.length, 0) } }
+    if p.want == .Whole { l.bufs[p.group] = room_for(head.length) }
     if p.want == .Length {
-        for i in 0..8 { h.bytes[i] = ((head.length >> (i * 8)) & 255).to_u8() }
+        l.bufs[p.group].clear()
+        l.bufs[p.group].push_u64_le(head.length)
     }
-    l.groups[p.group] = .Some(move h)
 }
 
-priv fn put_body(mut slot: Option<Group>, at: u64, from: std.bytes.Bytes) {
-    let .Some(g) = std.mem.replace(mut slot, .None) else { return }
-    let h: Group = move g
-    h.bytes.copy_from_slice(at, from.view_of(), 0, from.len())
-    slot = .Some(move h)
+/// An empty buffer that `n` bytes fit without growing.
+priv fn room_for(n: u64) -> std.bytes.Bytes { std.bytes.Bytes.with_capacity(if n >= DIRECT_BYTES { n + RECORD_ROOM } else { n }) }
+
+/// Writes `from` at `at`. A buffer holds bytes only up to the furthest one written: most groups fill
+/// front to back and are never cleared first, and bytes that arrive early zero the gap before them.
+priv fn put_at(mut b: std.bytes.Bytes, at: u64, from: [u8]) {
+    if b.len() < at { b.resize(at, 0) }
+    let over: u64 = std.num.min(b.len() - at, from.len)
+    if over > 0 { b.copy_from_slice(at, from, 0, over) }
+    if over < from.len { b.push_bytes(from[over..from.len]) }
 }
 
 /// The store said no. Overload is worth retrying; a missing object or a refused key is not.
@@ -871,7 +943,8 @@ priv fn finish_part(mut l: Loop, c: u64, status: i64) {
     }
     l.free.push(p.group)
     l.open -= 1
-    l.done.push(Fetched { id: h.id, status: h.status, bytes: move h.bytes })
+    let bytes: std.bytes.Bytes = std.mem.replace(mut l.bufs[p.group], std.bytes.Bytes.new())
+    l.done.push(Fetched { id: h.id, status: h.status, bytes: bytes.into_vec() })
 }
 
 /// Closes a connection's socket, leaving its slot free.
