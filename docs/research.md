@@ -132,6 +132,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
 | J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
 | J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
+| J17 | Parts of a plan that are the same run once (D `CommonSubplanOptimizer`, 2.0) | D only does it where it judges that keeping the rows pays | **Partly:** scans with filters alone that are kept as a table anyway, so that sharing one costs nothing. A scan narrowed by join keys isn't shared, and neither are joins or groupings |
 | J14 | Aggregate below joins (D 28790) | | **Missing** |
 
 ## Limits, order and aggregation
