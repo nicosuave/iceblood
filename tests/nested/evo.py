@@ -37,8 +37,11 @@ for v in range(6):
     m=c.load_table(f'd.t{v}').metadata_location; open(os.path.dirname(m)+'/version-hint.text','w').write(os.path.basename(m)[:-len('.metadata.json')])
     w=c.load_table(f'd.t{v}').scan().to_arrow(); con.register(f't{v}',w)
     xs=['s::varchar','l::varchar','m::varchar','li::varchar','l[1]::varchar',"m['a']::varchar",'li[1]+1','len(l)']+[f's.{f.name}::varchar' for f in w.schema.field('s').type]+[f'l[1].{f.name}::varchar' for f in w.schema.field('l').type.value_type]
-    for x in xs:
-        for wh in('1=1','id%5=1'):
+    # Filters on what is in lists and maps, which files may lack, or have of another type.
+    leaves=[f'l[{i}].{f.name}' for f in w.schema.field('l').type.value_type for i in(1,2) if not pa.types.is_nested(f.type)]+[f"m['a'].{f.name}" for f in w.schema.field('m').type.item_type if not pa.types.is_nested(f.type)]+['li[1]','li[-1]']
+    lit=lambda e:(lambda y:'null' if y is None else "'"+y.replace("'","''")+"'" if isinstance(y,str) else repr(y))(con.execute(f'select {e} from t{v} order by {e} is null, hash(id+{rnd.randrange(99)}) limit 1').fetchone()[0])
+    pairs=[(x,wh) for x in xs for wh in('1=1','id%5=1')]+[('len(l)',f'{e} {rnd.choice(["=","=","<",">=","<>"])} {lit(e)}') for e in leaves for _ in range(3)]+[('len(l)',f'list_contains(li,{lit("li[1]")})')]
+    for x,wh in pairs:
             q=f'select id,{x} as x from t{v} where {wh} order by id'; n+=1
             r=subprocess.run([BIN,'--folder',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True); want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]
             got=list(csv.reader(io.StringIO(r.stdout,newline='')))[1:]
