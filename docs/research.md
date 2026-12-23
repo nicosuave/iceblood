@@ -62,8 +62,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | **Missing** |
-| P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | **Missing** |
+| P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | Built for `year`, `date_trunc`, casts, date arithmetic and any other arithmetic on one column (`engine/span.blood`). **Differs:** no inverse for each function; the end of the range is found by trying values, which needs only that the function goes one way. A list gives one range from its least to its greatest value, not an OR of ranges. **Missing:** `date_format` (not in our SQL yet) and text prefixes. Timestamps with a zone count as UTC, so clock changes don't arise |
+| P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | Built the same way: within one year the month only goes up. Also quarter in a year, day in a month and hour in a day |
 | P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | | **Partly.** An OR gives each column the hull of its branches; two far-apart branches prune nothing |
 | P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | **Missing.** No loss in the run above, since it pays only when one value fills a file |
 | P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | **Missing:** text is pruned by equality and IN only |
