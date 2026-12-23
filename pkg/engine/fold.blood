@@ -1,0 +1,310 @@
+/// Expressions with their types worked out, and constants folded as they are built, so that a filter
+/// such as `d < date '1994-01-01' + interval '1' year` reaches the scan as a plain bound.
+namespace engine
+
+priv fn wrong(what: str) -> exec.Error { .Query { at: .None, what: what.clone() } }
+
+priv fn unsupported(what: str) -> exec.Error { .Unsupported { what: what.clone() } }
+
+priv fn constant(t: exec.Type, v: i64) -> exec.Ex { exec.Ex { op: .Const, typ: t, v: v } }
+
+priv fn double_of(e: exec.Ex) -> Option<f64> {
+    if e.op != .Const { return .None }
+    match e.typ {
+        .Double => .Some(std.f64.from_bits(e.v.to_u64())),
+        .Int => .Some(e.v.to_f64()),
+        .Decimal { scale, .. } => .Some(e.v.to_f64() / exec.pow10(std.num.min(scale, 18)).to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn double_const(x: f64) -> exec.Ex { constant(.Double, x.to_bits().to_i64()) }
+
+/// The type both sides of an operation can become, or `.None`.
+priv fn common_type(a: exec.Type, b: exec.Type) -> Option<exec.Type> {
+    if a == b || b == .Null { return .Some(a) }
+    if a == .Null { return .Some(b) }
+    if a.is_number() && b.is_number() {
+        if a == .Double || b == .Double { return .Some(.Double) }
+        let s: u32 = std.num.max(a.scale(), b.scale())
+        let whole: u32 = std.num.max(whole_digits(a), whole_digits(b))
+        return .Some(.Decimal { precision: std.num.min(whole + s, 38), scale: s })
+    }
+    if (a == .Date && b == .Timestamp) || (a == .Timestamp && b == .Date) { return .Some(.Timestamp) }
+    .None
+}
+
+priv fn whole_digits(t: exec.Type) -> u32 {
+    match t {
+        .Decimal { precision, scale } => precision - std.num.min(scale, precision),
+        _ => 19,
+    }
+}
+
+/// Whether values of `a` and `b` are the same integers.
+priv fn same_form(a: exec.Type, b: exec.Type) -> bool {
+    if a == b { return true }
+    (a is .Int | .Decimal { .. }) && (b is .Int | .Decimal { .. }) && a.scale() == b.scale()
+}
+
+/// `e` as type `t`.
+pub fn cast(move e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    if e.typ == t { return e }
+    if e.op == .Null { return exec.Ex.null(t) }
+    if same_form(e.typ, t) {
+        // The same integers under another name.
+        let out: exec.Ex = move e
+        out.typ = t
+        return out
+    }
+    if e.op == .Const { return cast_const(e, t)? }
+    let ok: bool = match e.typ {
+        .Int | .Decimal { .. } | .Double => t.is_number() || t is .Text | .Bool,
+        .Bool => t is .Int | .Text,
+        .Date => t is .Timestamp | .Text,
+        .Timestamp => t is .Date | .Text,
+        .Text => t != .Interval && t != .Null,
+        .Null | .Interval => false,
+    }
+    if !ok { fail wrong("${e.typ.name()} can't become ${t.name()}") }
+    exec.Ex.call1(.Cast, t, move e)
+}
+
+priv fn cast_const(e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    let bad: exec.Error = wrong("${e.describe()} isn't a ${t.name()}")
+    if e.typ == .Text {
+        let s: str = e.s.trim()
+        let v: Option<i64> = match t {
+            .Date => exec.parse_date(s),
+            .Timestamp => exec.parse_timestamp(s),
+            .Int => (try std.text.parse_i64(s)).ok(),
+            .Decimal { scale, .. } => match exec.parse_decimal(s) {
+                .Some((x, from)) => exec.rescale(x, from, scale),
+                .None => .None,
+            },
+            .Double => match (try std.num.parse_f64(s)).ok() {
+                .Some(x) => .Some(x.to_bits().to_i64()),
+                .None => .None,
+            },
+            .Bool => if s == "true" || s == "t" { .Some(1) } else if s == "false" || s == "f" { .Some(0) } else { .None },
+            _ => .None,
+        }
+        let .Some(x) = v else { fail bad }
+        return constant(t, x)
+    }
+    if t == .Text { return exec.Ex.text(exec.show_value(e.typ, e.v)) }
+    if t == .Timestamp && e.typ == .Date { return constant(t, e.v * exec.DAY_MICROS) }
+    if t == .Date && e.typ == .Timestamp { return constant(t, std.i64.div_floor(e.v, exec.DAY_MICROS)) }
+    if t == .Bool && e.typ == .Int { return exec.Ex.truth(e.v != 0) }
+    if t == .Int && e.typ == .Bool { return exec.Ex.int(e.v) }
+    if t == .Double {
+        let .Some(x) = double_of(e) else { fail bad }
+        return double_const(x)
+    }
+    if t is .Int | .Decimal { .. } {
+        if e.typ == .Double {
+            let x: f64 = std.f64.from_bits(e.v.to_u64()) * exec.pow10(std.num.min(t.scale(), 18)).to_f64()
+            return constant(t, (if x >= 0.0 { x + 0.5 } else { x - 0.5 }).to_i64())
+        }
+        if e.typ is .Int | .Decimal { .. } {
+            let .Some(x) = exec.rescale(e.v, e.typ.scale(), t.scale()) else { fail .Overflow { what: e.describe() } }
+            return constant(t, x)
+        }
+    }
+    fail bad
+}
+
+/// Both as one type, for comparing or choosing between them.
+priv fn agree(move a: exec.Ex, move b: exec.Ex) -> (exec.Ex, exec.Ex) fails { exec.Error } {
+    // Text written in the query takes the other side's type.
+    if a.typ == .Text && a.op == .Const && b.typ != .Text && b.typ != .Null { a = cast(move a, b.typ)? }
+    if b.typ == .Text && b.op == .Const && a.typ != .Text && a.typ != .Null { b = cast(move b, a.typ)? }
+    // A midnight timestamp against a date is a date, which keeps the column bare.
+    if a.typ == .Date && b.typ == .Timestamp && b.op == .Const && b.v % exec.DAY_MICROS == 0 { b = cast(move b, .Date)? }
+    if b.typ == .Date && a.typ == .Timestamp && a.op == .Const && a.v % exec.DAY_MICROS == 0 { a = cast(move a, .Date)? }
+    let .Some(t) = common_type(a.typ, b.typ) else { fail wrong("${a.typ.name()} and ${b.typ.name()} don't go together") }
+    if same_form(a.typ, b.typ) { return (move a, move b) }
+    (cast(move a, t)?, cast(move b, t)?)
+}
+
+/// A comparison. `op` is `Eq`, `NotEq`, `Less`, `LessEq` or `Same`.
+pub fn compare(op: exec.Op, move a: exec.Ex, move b: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let (x, y) = agree(move a, move b)?
+    if op != .Same && (x.op == .Null || y.op == .Null) { return exec.Ex.null(.Bool) }
+    if x.op == .Const && y.op == .Const {
+        let o: std.Ordering = if x.typ == .Text { std.text.cmp(x.s, y.s) }
+            else if x.typ == .Double { compare_doubles(std.f64.from_bits(x.v.to_u64()), std.f64.from_bits(y.v.to_u64())) }
+            else { x.v.cmp(y.v) }
+        return exec.Ex.truth(match op {
+            .NotEq => o != .Equal,
+            .Less => o == .Less,
+            .LessEq => o != .Greater,
+            _ => o == .Equal,
+        })
+    }
+    exec.Ex.call2(op, .Bool, move x, move y)
+}
+
+priv fn compare_doubles(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+pub fn negate(move e: exec.Ex) -> exec.Ex {
+    if e.op == .Null { return exec.Ex.null(.Bool) }
+    if e.op == .Const { return exec.Ex.truth(e.v == 0) }
+    if e.op == .Not { return e.args[0].clone() }
+    if e.op == .Eq || e.op == .NotEq {
+        let out: exec.Ex = move e
+        out.op = if out.op == .Eq { .NotEq } else { .Eq }
+        return out
+    }
+    if e.op == .Less || e.op == .LessEq {
+        return exec.Ex.call2(if e.op == .Less { .LessEq } else { .Less }, .Bool, e.args[1].clone(), e.args[0].clone())
+    }
+    exec.Ex.not(move e)
+}
+
+pub fn both(move a: exec.Ex, move b: exec.Ex) -> exec.Ex {
+    if a.is_true() { return b }
+    if b.is_true() { return a }
+    if a.op == .Const || b.op == .Const { return exec.Ex.truth(false) }
+    let parts: Vec<exec.Ex> = []
+    a.conjuncts(mut parts)
+    b.conjuncts(mut parts)
+    exec.Ex.all(move parts)
+}
+
+pub fn either(move a: exec.Ex, move b: exec.Ex) -> exec.Ex {
+    if a.is_true() || b.is_true() { return exec.Ex.truth(true) }
+    if a.op == .Const { return b }
+    if b.op == .Const { return a }
+    let parts: Vec<exec.Ex> = []
+    for e in [move a, move b] {
+        if e.op == .Or { for x in e.args { parts.push(x.clone()) } } else { parts.push(e.clone()) }
+    }
+    exec.Ex { op: .Or, typ: .Bool, args: move parts }
+}
+
+/// `date + interval` and its kin.
+priv fn shift_time(move a: exec.Ex, move by: exec.Ex, sign: i64) -> exec.Ex fails { exec.Error } {
+    if by.op != .Const { fail unsupported("an interval that isn't constant") }
+    if a.typ == .Text && a.op == .Const { a = cast(move a, .Date)? }
+    if !(a.typ is .Date | .Timestamp) { fail wrong("an interval can't be added to a ${a.typ.name()}") }
+    let e: exec.Ex = cast(move a, .Timestamp)?
+    let months: i64 = by.v * sign
+    let micros: i64 = by.w * sign
+    if e.op == .Const {
+        let day: i64 = std.i64.div_floor(e.v, exec.DAY_MICROS)
+        return constant(.Timestamp, exec.add_months(day, months) * exec.DAY_MICROS + (e.v - day * exec.DAY_MICROS) + micros)
+    }
+    if months != 0 { fail unsupported("adding months to a column") }
+    exec.Ex.call2(.Add, .Timestamp, move e, constant(.Timestamp, micros))
+}
+
+pub fn arithmetic(op: exec.Op, move a: exec.Ex, move b: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if b.typ == .Interval && op is .Add | .Sub { return shift_time(move a, move b, if op == .Add { 1 } else { -1 })? }
+    if a.typ == .Interval && op == .Add { return shift_time(move b, move a, 1)? }
+    // Days move a date, and two dates differ by days.
+    if a.typ == .Date && b.typ == .Int && op is .Add | .Sub {
+        if a.op == .Const && b.op == .Const { return constant(.Date, if op == .Add { a.v + b.v } else { a.v - b.v }) }
+        return exec.Ex.call2(op, .Date, move a, move b)
+    }
+    if a.typ == .Date && b.typ == .Date && op == .Sub {
+        if a.op == .Const && b.op == .Const { return exec.Ex.int(a.v - b.v) }
+        return exec.Ex.call2(op, .Int, move a, move b)
+    }
+    if a.typ == .Text && a.op == .Const { a = cast(move a, .Double)? }
+    if b.typ == .Text && b.op == .Const { b = cast(move b, .Double)? }
+    if !(a.typ.is_number() || a.typ == .Null) || !(b.typ.is_number() || b.typ == .Null) {
+        fail wrong("${a.typ.name()} and ${b.typ.name()} can't be combined with arithmetic")
+    }
+    let t: exec.Type = result_type(op, a.typ, b.typ)
+    if a.op == .Null || b.op == .Null { return exec.Ex.null(t) }
+    // A product takes its factors as they are: their scales add up.
+    if !(op == .Mul && t != .Double) {
+        a = cast(move a, t)?
+        b = cast(move b, t)?
+    }
+    if a.op == .Const && b.op == .Const { return fold_arithmetic(op, t, a, b)? }
+    exec.Ex.call2(op, t, move a, move b)
+}
+
+priv fn result_type(op: exec.Op, a: exec.Type, b: exec.Type) -> exec.Type {
+    if op == .Div { return .Double }
+    let t: exec.Type = common_type(a, b) ?? .Double
+    if op == .Mul && t is .Decimal { .. } {
+        let s: u32 = a.scale() + b.scale()
+        if s > 18 { return .Double }
+        return .Decimal { precision: std.num.min(whole_digits(a) + whole_digits(b) + s, 38), scale: s }
+    }
+    if t is .Decimal { precision, scale } && op is .Add | .Sub { return .Decimal { precision: std.num.min(precision + 1, 38), scale: scale } }
+    t
+}
+
+priv fn fold_arithmetic(op: exec.Op, t: exec.Type, a: exec.Ex, b: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if t == .Double {
+        let x: f64 = std.f64.from_bits(a.v.to_u64())
+        let y: f64 = std.f64.from_bits(b.v.to_u64())
+        if op is .Div | .IntDiv | .Mod && y == 0.0 { return exec.Ex.null(t) }
+        return double_const(match op {
+            .Add => x + y,
+            .Sub => x - y,
+            .Mul => x * y,
+            .Mod => x - y * (x / y).trunc(),
+            .IntDiv => (x / y).trunc(),
+            _ => x / y,
+        })
+    }
+    if op is .IntDiv | .Mod && b.v == 0 { return exec.Ex.null(t) }
+    let r: Result<i64, std.Overflow> = match op {
+        .Add => try std.i64.checked_add(a.v, b.v),
+        .Sub => try std.i64.checked_sub(a.v, b.v),
+        .Mul => try std.i64.checked_mul(a.v, b.v),
+        .Mod => .Ok(if b.v == -1 { 0 } else { a.v % b.v }),
+        _ => if b.v == -1 { try std.i64.checked_sub(0, a.v) } else { .Ok(a.v / b.v) },
+    }
+    let .Ok(v) = r else { fail .Overflow { what: "${a.describe()} $op ${b.describe()}" } }
+    // Dividing equal scales leaves a whole number.
+    if op == .IntDiv && t.scale() > 0 { return cast(exec.Ex.int(v), t)? }
+    constant(t, v)
+}
+
+pub fn minus(move e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if e.op == .Const {
+        if e.typ == .Double { return double_const(0.0 - std.f64.from_bits(e.v.to_u64())) }
+        if e.typ is .Int | .Decimal { .. } | .Interval && e.v != std.i64.MIN {
+            let out: exec.Ex = move e
+            out.v = 0 - out.v
+            out.w = 0 - out.w
+            return out
+        }
+    }
+    if !(e.typ.is_number() || e.typ == .Null) { fail wrong("${e.typ.name()} has no negative") }
+    let t: exec.Type = e.typ
+    exec.Ex.call1(.Neg, t, move e)
+}
+
+/// `CASE` over conditions and results in turn, then the last result.
+pub fn choose(move args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    let t: exec.Type = .Null
+    for i in 0..args.len() {
+        if i % 2 == 0 && i + 1 < args.len() { continue }
+        let .Some(both) = common_type(t, args[i].typ) else { fail wrong("CASE gives both ${t.name()} and ${args[i].typ.name()}") }
+        t = both
+    }
+    let out: Vec<exec.Ex> = []
+    for i in 0..args.len() {
+        if i % 2 == 0 && i + 1 < args.len() { out.push(args[i].clone()) } else { out.push(cast(args[i].clone(), t)?) }
+    }
+    exec.Ex { op: .Case, typ: t, args: move out }
+}
+
+/// The first argument that isn't null.
+pub fn coalesce(args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    let t: exec.Type = .Null
+    for a in args {
+        let .Some(both) = common_type(t, a.typ) else { fail wrong("COALESCE has both ${t.name()} and ${a.typ.name()}") }
+        t = both
+    }
+    let out: Vec<exec.Ex> = []
+    for a in args { out.push(cast(a.clone(), t)?) }
+    exec.Ex { op: .Coalesce, typ: t, args: move out }
+}
