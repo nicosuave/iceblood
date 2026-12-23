@@ -1,0 +1,243 @@
+/// AWS keys that a loop holds, and their renewal while it runs.
+///
+/// The schedule is that of every other lease. What differs is that a renewal takes several requests, and that
+/// only one loop of a pool does it: an SSO token can be renewed only once, and a `credential_process` may be slow or
+/// ask somebody something. The others go on with the old keys, or wait for the new ones on the [[Board]].
+namespace objstore
+
+priv struct AwsHeld {
+    priv keys: AwsKeys = AwsKeys {},
+    priv run: AwsRun = AwsRun {},
+    /// The answer to the last request.
+    priv heard: Option<(i64, Vec<u8>)> = .None,
+    /// Whether this loop is the one that asks, or waits for another that does.
+    priv mine: bool = false,
+    priv theirs: bool = false,
+    /// Why the last try failed.
+    priv why: str = "",
+}
+
+/// How long one loop may keep the others from asking. It may be busy with something else.
+priv const CLAIM_MS: u64 = 20_000
+/// How often a loop that waits for another looks at the board.
+priv const PEEK_NS: u64 = 5_000_000
+
+priv fn way_of(ask: Request) -> Option<AwsWay> { match ask.proof.clone() { .Some(.Aws { way }) => .Some(way), _ => .None } }
+
+/// Puts the keys that `x` holds into `cfg`. A region that came with them replaces the usual one only.
+priv fn fill_keys(x: Lease, mut cfg: StoreConfig) {
+    let .Some(h) = x.aws else { return }
+    if h.keys.key.len() == 0 { return }
+    cfg.key = h.keys.key.clone()
+    cfg.secret = h.keys.secret.clone()
+    cfg.token = h.keys.token.clone()
+    cfg.until_ms = h.keys.until_ms
+    if h.keys.region_name.len() > 0 && cfg.region_name == USUAL_REGION { cfg.region_name = h.keys.region_name.clone() }
+}
+
+/// Takes keys that were got at `at`, for all who use lease `k`.
+priv fn take_keys(mut l: Loop, k: u64, body: [u8], at: u64) -> bool {
+    let got: Option<AwsKeys> = try { .Some(read_keys(body)?) } catch { _ => .None }
+    let .Some(keys) = got else { return false }
+    let until: u64 = keys.until_ms
+    let h: AwsHeld = l.leases[k].aws.clone() ?? AwsHeld {}
+    h.keys = keys
+    h.why = ""
+    l.leases[k].aws = .Some(h)
+    hold(mut l.leases[k], "", until, at)
+    let x: Lease = l.leases[k].clone()
+    for i in 0..l.grants.len() { if l.leased[i] == .Some(k) { fill_keys(x, mut l.grants[i].cfg) } }
+    if l.leased[0] == .Some(k) { fill_keys(x, mut l.cfg) }
+    true
+}
+
+/// Whether requests under lease `k` may leave now. Starts to renew its keys when it is time.
+priv fn aws_may_go(mut l: Loop, k: u64) -> bool needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreError } {
+    if is_due(l.leases[k], l.wall_ms) {
+        take_post(mut l, k)
+        if is_due(l.leases[k], l.wall_ms) {
+            let h: AwsHeld = l.leases[k].aws.clone() ?? AwsHeld {}
+            h.mine = claim_ask(l, l.leases[k].ask)
+            h.theirs = !h.mine
+            h.run = AwsRun {}
+            h.heard = .None
+            let mine: bool = h.mine
+            l.leases[k].aws = .Some(h)
+            l.leases[k].busy = true
+            l.leases[k].asked_ms = l.wall_ms
+            if mine { aws_move(mut l, k) } else { l.soonest_ns = std.sys.Clock.now() + PEEK_NS }
+        }
+    }
+    let x: view Lease = l.leases[k]
+    if x.busy { return !is_late(x, l.wall_ms) }
+    // The old keys do until they run out. Without any, those who need none may still get through.
+    if x.failed != 0 && x.until_ms > 0 && l.wall_ms >= x.until_ms && !x.ask.optional { fail .Credentials { what: failed_text(x) } }
+    true
+}
+
+priv fn failed_text(x: Lease) -> str {
+    let what: str = match way_of(x.ask) { .Some(w) => w.what.clone(), .None => "" }
+    let why: str = match x.aws { .Some(h) => h.why.clone(), .None => "" }
+    "no AWS keys from $what: $why"
+}
+
+/// Goes on with a renewal of lease `k` that got an answer, or looks whether another loop's is done.
+priv fn tend_aws(mut l: Loop, k: u64, now: u64) needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreError } {
+    let h: AwsHeld = l.leases[k].aws.clone() ?? { return }
+    if h.theirs {
+        let before: u64 = l.leases[k].version
+        take_post(mut l, k)
+        let (going, why): (bool, str) = others_ask(l, l.leases[k].ask, l.leases[k].asked_ms)
+        if l.leases[k].version == before && going {
+            l.soonest_ns = std.num.min(l.soonest_ns, now + PEEK_NS)
+            return
+        }
+        let mine: AwsHeld = l.leases[k].aws.clone() ?? AwsHeld {}
+        mine.theirs = false
+        if l.leases[k].version == before {
+            // Either it failed for the other one too, or that one is gone and this one may try.
+            if why.len() > 0 { l.leases[k].failed = FAULT_TOKEN } else { l.leases[k].asked_ms = 0 }
+            mine.why = why
+        }
+        l.leases[k].aws = .Some(mine)
+        l.leases[k].busy = false
+        let_go(mut l)
+        return
+    }
+    let .Some((status, body)) = h.heard else { return }
+    let .Some(way) = way_of(l.leases[k].ask) else { return }
+    h.heard = .None
+    let again: Result<bool, StoreError> = try aws_hear(way, mut h.run, status, body, l.wall_ms)
+    let pause: u64 = if again == .Ok(true) { 100_000_000 << h.run.tries.to_u64() } else { 0 }
+    l.leases[k].aws = .Some(h)
+    if again is .Err(e) { return aws_failed(mut l, k, error_text(e)) }
+    aws_move(mut l, k)
+    if pause > 0 && l.queue.len() > 0 { l.queue[l.queue.len() - 1].not_before = now + pause }
+}
+
+/// Sends the next request for lease `k`, or takes the keys if there is none.
+priv fn aws_move(mut l: Loop, k: u64) needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(way) = way_of(l.leases[k].ask) else { return }
+    let h: AwsHeld = l.leases[k].aws.clone() ?? AwsHeld {}
+    let from: u64 = std.sys.Clock.now()
+    let next: Result<Option<Request>, StoreError> = try aws_next(way, mut h.run, l.wall_ms)
+    // While a process ran, nothing else could be late.
+    l.away_ns += std.sys.Clock.now() - from
+    let done: AwsKeys = h.run.keys.clone()
+    if done.region_name.len() == 0 { done.region_name = h.run.region_name.clone() }
+    l.leases[k].aws = .Some(h)
+    match next {
+        .Err(e) => aws_failed(mut l, k, error_text(e)),
+        .Ok(.None) => {
+            // Keys that have run out already are as good as none.
+            if done.until_ms > 0 && done.until_ms <= l.wall_ms { return aws_failed(mut l, k, "the keys that came had already run out") }
+            aws_end(mut l, k)
+            take_renewed(mut l, k, 200, keys_text(done))
+        },
+        .Ok(.Some(r)) => {
+            let made: Result<u64, StoreError> = try submit_group(mut l, 0, r)
+            match made {
+                .Err(e) => aws_failed(mut l, k, error_text(e)),
+                .Ok(g) => if std.mem.replace(mut l.groups[g], .None) is .Some(old) {
+                    let ours: Group = move old
+                    ours.renews = .Some(k)
+                    l.groups[g] = .Some(move ours)
+                },
+            }
+        },
+    }
+}
+
+/// This loop asks no more for lease `k`.
+priv fn aws_end(mut l: Loop, k: u64) {
+    let h: AwsHeld = l.leases[k].aws.clone() ?? { return }
+    h.mine = false
+    h.theirs = false
+    h.heard = .None
+    l.leases[k].aws = .Some(h)
+}
+
+priv fn aws_failed(mut l: Loop, k: u64, why: str) {
+    let h: AwsHeld = l.leases[k].aws.clone() ?? AwsHeld {}
+    let mine: bool = h.mine
+    h.why = why.clone()
+    l.leases[k].aws = .Some(h)
+    aws_end(mut l, k)
+    l.leases[k].busy = false
+    l.leases[k].failed = FAULT_TOKEN
+    if mine { end_claim(l, l.leases[k].ask, why) }
+    let_go(mut l)
+}
+
+/// Lets the requests go that waited for a key.
+priv fn let_go(mut l: Loop) {
+    for p in l.waiting { l.queue.push(p) }
+    l.waiting.clear()
+}
+
+/// Forgets a renewal whose requests were dropped.
+priv fn stop_lease(mut l: Loop, k: u64) {
+    if l.leases[k].aws is .Some(h) && l.leases[k].busy {
+        let mine: bool = h.mine
+        l.leases[k].asked_ms = 0
+        aws_end(mut l, k)
+        if mine { end_claim(l, l.leases[k].ask, "") }
+    }
+    l.leases[k].busy = false
+}
+
+/// Whether this loop may send `ask`: no other one is at it.
+priv fn claim_ask(l: Loop, ask: Request) -> bool {
+    let now: u64 = l.wall_ms
+    Shared.with_mutex<Board, bool>(l.board, |mut b: Board| -> bool {
+        for i in 0..b.posts.len() {
+            if b.posts[i].ask != ask { continue }
+            if b.posts[i].claim_ms + CLAIM_MS > now { return false }
+            b.posts[i].claim_ms = now
+            b.posts[i].why = ""
+            return true
+        }
+        b.posts.push(Post { ask: ask.clone(), body: [], at_ms: 0, claim_ms: now })
+        true
+    })
+}
+
+/// Tells the others that this loop is done with `ask`, and why it failed.
+priv fn end_claim(l: Loop, ask: Request, why: str) {
+    let now: u64 = l.wall_ms
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for i in 0..b.posts.len() {
+            if b.posts[i].ask != ask { continue }
+            b.posts[i].claim_ms = 0
+            b.posts[i].why = why.clone()
+            b.posts[i].why_ms = now
+        }
+    })
+}
+
+/// Whether another loop is still at `ask`, and why it failed if it did since `from`.
+priv fn others_ask(l: Loop, ask: Request, from: u64) -> (bool, str) {
+    let now: u64 = l.wall_ms
+    Shared.with_mutex<Board, (bool, str)>(l.board, |mut b: Board| -> (bool, str) {
+        for p in b.posts { if p.ask == ask { return (p.claim_ms + CLAIM_MS > now, if p.why_ms >= from { p.why.clone() } else { "" }) } }
+        (false, "")
+    })
+}
+
+/// What to say when a store refused `url` with `status`. If there were no keys to show it, that is likely why.
+priv fn refusal(l: Loop, url: str, status: i64) -> StoreError {
+    let plain = StoreError.Http { url: url.clone(), status: status }
+    if (status != 401 && status != 403) || store_of(store_name(url)) != .S3 { return plain }
+    let g: u64 = grant_for(l, url) ?? { return plain }
+    let why: str = keyless(l, g)
+    if why.len() == 0 { return plain }
+    .Credentials { what: "${error_text(plain)}, and $why" }
+}
+
+/// That grant `g` has no keys for AWS, and where they were looked for. Empty when it has some, or another signer.
+priv fn keyless(l: Loop, g: u64) -> str {
+    let cfg: view StoreConfig = l.grants[g].cfg
+    if cfg.key.len() > 0 || l.grants[g].signer is .Some(_) || cfg.tried.len() == 0 { return "" }
+    let also: str = match l.leased[g] { .Some(k) => match l.leases[k].aws { .Some(h) => if h.why.len() > 0 { "; and ${h.why}" } else { "" }, .None => "" }, .None => "" }
+    "no AWS credentials were found: ${cfg.tried}$also"
+}
