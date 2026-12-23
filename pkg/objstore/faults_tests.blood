@@ -1,0 +1,411 @@
+/// The network loop against a store that misbehaves, on Blood's simulated network. Time is simulated
+/// too: it passes only while the loop waits, so a stall of seconds takes no time and each run is the same.
+namespace objstore
+
+priv const PORT: u16 = 9000
+priv const PLACE: str = "s3://bucket/key"
+/// The connections last forever unless a [[Deed]] says otherwise.
+priv const NEVER: u64 = std.u64.MAX
+
+/// What the store does with one request.
+@derive(Copy)
+priv enum Deed {
+    Serve
+    /// Closes the connection after so many bytes of the body.
+    Cut { after: u64 }
+    /// Sends so many bytes of the body and then nothing more, with the connection open.
+    Stall { after: u64 }
+    /// Resets the connection without an answer.
+    Reset
+    /// Answers with an error, and asks to wait so many seconds if that isn't 0.
+    Refuse { status: u32, wait: u64 }
+    /// Replaces the object, then serves the new one.
+    Replace
+}
+
+priv struct Ask {
+    priv from: u64,
+    priv to: u64,
+    /// The version that the request insists on, or empty.
+    priv only: str,
+    priv at_ns: u64,
+}
+
+priv struct Peer {
+    priv fd: i32,
+    priv got: Vec<u8>,
+    priv out: Vec<u8>,
+    /// How many bytes of `out` to send before closing, or before nothing more happens.
+    priv end: u64,
+    priv closes: bool,
+    priv sent: u64,
+}
+
+/// A store with one object, driven by the test in turns with the loop.
+priv struct Fake {
+    priv door: i32,
+    priv peers: Vec<Peer>,
+    /// What to do with the next requests, and with those after them.
+    priv deeds: Vec<Deed>,
+    priv then: Deed = .Serve,
+    priv next: u64 = 0,
+    priv version: u64 = 0,
+    priv tags: bool = true,
+    /// The one key that it takes, or empty for any, and how often new keys were asked for.
+    priv key: str = "",
+    priv renewals: u64 = 0,
+    /// The key that takes its place once a connection was cut.
+    priv next_key: str = "",
+    /// Bytes a millisecond over all connections, and how many may leave now.
+    priv rate: u64 = NEVER,
+    priv room: u64 = NEVER,
+    priv at_ns: u64 = 0,
+    /// Whose turn it is to send first.
+    priv first: u64 = 0,
+    priv asks: Vec<Ask>,
+}
+
+priv fn byte_of(version: u64, i: u64) -> u8 { ((i * 31 + (i >> 8) * 7 + version * 101) & 255).to_u8() }
+
+priv fn holds(bytes: [u8], from: u64, version: u64) -> bool {
+    for i in 0..bytes.len() { if bytes[i] != byte_of(version, from + i) { return false } }
+    true
+}
+
+priv fn open_store(deeds: Vec<Deed>) -> Fake needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    Fake { door: std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions { backlog: 64 })?, peers: [], deeds: deeds.clone(), asks: [] }
+}
+
+/// Lets the store do all that it can without waiting.
+priv fn Fake.turn(mut s: Fake) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    while (try std.sim.NetCtrl.accept(s.door, true, now, false)) is .Ok(fd) {
+        s.peers.push(Peer { fd: fd, got: [], out: [], end: NEVER, closes: false, sent: 0 })
+    }
+    if s.rate != NEVER {
+        s.room = std.num.min(s.room, s.rate) + s.rate * ((now - s.at_ns) / 1_000_000)
+        s.at_ns = now
+        s.first += 1
+        // Connections share the link by turns.
+        if s.peers.len() > 0 { for k in 0..s.peers.len() { s.send((s.first + k) % s.peers.len(), now) } }
+    }
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if s.serve(i, now) { i += 1; continue }
+        std.sim.NetCtrl.close(s.peers[i].fd, now) ?? ()
+        s.peers[i] = s.peers[s.peers.len() - 1].clone()
+        s.peers.truncate(s.peers.len() - 1)
+    }
+}
+
+/// Reads and answers on connection `i`. Returns whether it stays open.
+priv fn Fake.serve(mut s: Fake, i: u64, now: u64) -> bool needs { std.sim.NetCtrl } {
+    loop {
+        match (try std.sim.NetCtrl.recv_chunk(s.peers[i].fd, 65536, now, std.sim.NetDecision {})) {
+            .Ok(b) => {
+                if b.len() == 0 { return false }
+                s.peers[i].got.append_copy(b)
+            }
+            .Err(e) => { if e.kind is .WouldBlock { break } else { return false } }
+        }
+    }
+    let text: str = std.bytes.to_str(s.peers[i].got) ?? ""
+    if text.ends_with("\r\n\r\n") {
+        s.peers[i].got.clear()
+        if !s.answer(i, text, now) { return false }
+    }
+    s.send(i, now)
+    let p: view Peer = s.peers[i]
+    !(p.closes && p.sent == std.num.min(p.end, p.out.len()))
+}
+
+/// Sends what the connection and the link have room for.
+priv fn Fake.send(mut s: Fake, i: u64, now: u64) needs { std.sim.NetCtrl } {
+    let p: view Peer = s.peers[i]
+    let end: u64 = std.num.min(std.num.min(p.end, p.out.len()), p.sent + std.num.min(s.room, 65536))
+    if p.sent >= end { return }
+    // A client that is gone shows when its connection is read next.
+    let n: u64 = std.sim.NetCtrl.send_chunk(p.fd, p.out[p.sent..end].to_vec(), now, std.sim.NetDecision {}) catch { _ => return }
+    s.peers[i].sent += n
+    if s.room != NEVER { s.room -= n }
+}
+
+priv fn Fake.answer(mut s: Fake, i: u64, text: str, now: u64) -> bool needs { std.sim.NetCtrl } {
+    if text.starts_with("GET /keys ") {
+        s.renewals += 1
+        let keys: str = "{\"config\":${sent_keys(s.key)}}"
+        s.reply(i, std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${keys.len()}\r\n\r\n$keys"))
+        return true
+    }
+    if s.key.len() > 0 && !text.contains("Credential=${s.key}/") {
+        s.reply(i, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"))
+        return true
+    }
+    let deed: Deed = if s.next < s.deeds.len() { s.deeds[s.next] } else { s.then }
+    s.next += 1
+    if deed is .Replace { s.version += 1 }
+    let head: [u8] = std.bytes.of_str(text)
+    let (from, to): (u64, u64) = asked_range(header_value(head, "range") ?? "")
+    let only: str = header_value(head, "if-match") ?? ""
+    s.asks.push(Ask { from: from, to: to, only: only.clone(), at_ns: now })
+    if deed is .Reset {
+        std.sim.NetCtrl.reset_socket(s.peers[i].fd) ?? ()
+        return false
+    }
+    let tag: str = "\"v${s.version}\""
+    let (status, wait): (u32, u64) = if deed is .Refuse { status, wait } { (status, wait) } else if only.len() > 0 && only != tag { (412, 0) } else { (206, 0) }
+    let body: Vec<u8> = if status == 206 { [byte_of(s.version, k) for k in from..to] } else { [] }
+    let h: str = "HTTP/1.1 $status Whatever\r\nContent-Length: ${body.len()}\r\n"
+    if s.tags { h.push("ETag: $tag\r\n") }
+    if wait > 0 { h.push("Retry-After: $wait\r\n") }
+    if status == 206 { h.push("Content-Range: bytes $from-${to - 1}/1000000\r\n") }
+    h.push("\r\n")
+    let out: Vec<u8> = std.bytes.of_str(h)
+    let start: u64 = out.len()
+    out.append_copy(body)
+    s.reply(i, out)
+    s.peers[i].end = match deed { .Cut { after } | .Stall { after } => start + after, _ => NEVER }
+    s.peers[i].closes = deed is .Cut { .. }
+    if deed is .Cut { .. } && s.next_key.len() > 0 { s.key = std.mem.replace(mut s.next_key, "") }
+    true
+}
+
+priv fn Fake.reply(mut s: Fake, i: u64, out: Vec<u8>) {
+    s.peers[i].out = out.clone()
+    s.peers[i].end = NEVER
+    s.peers[i].closes = false
+    s.peers[i].sent = 0
+}
+
+/// `bytes=5-9` as 5 and 10.
+priv fn asked_range(text: str) -> (u64, u64) {
+    let dash: u64 = text.find("-") ?? return (0, 0)
+    ((std.num.parse_u64(text[6..dash]) ?? 0), (std.num.parse_u64(text[dash + 1..text.len()]) ?? 0) + 1)
+}
+
+/// The next finished read. The store and the loop take turns.
+priv fn finish(mut l: Loop, mut s: Fake) -> Fetched needs { objstore.Host, std.sys.Fs, std.sim.NetCtrl, std.sim.ClockCtrl } fails { StoreError } {
+    for _ in 0..1_000_000 {
+        s.turn()
+        if l.next(1)? is .Some(f) { return f }
+    }
+    fail .Http { url: "", status: FAULT_TIMEOUT }
+}
+
+priv fn start(at: u64) -> StoreConfig needs { std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.DnsTable } {
+    std.sim.Env.seed(at)
+    // The loop takes times near 0 for "never" or "just now".
+    std.sim.Env.advance(std.time.seconds(3600))
+    std.sys.DnsTable.set("store", ["127.0.0.1"])
+    StoreConfig { endpoint: "http://store:$PORT" }
+}
+
+priv bundle Pretend = { std.sim.NetEnv, std.sim.SimRandom, std.sys.TlsRoots.Live, std.sys.SystemProcess, std.sys.SystemFs }
+
+priv fn one_read(n: u64) -> ReadPlan { plan_reads([Range { off: 1000, len: n }], 0, n) }
+
+test "a read that is cut off continues where it stopped, if the object is the same" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Cut { after: 40_000 }])?
+        l.submit(7, PLACE, one_read(100_000))?
+        let f: Fetched = finish(mut l, mut s)?
+        assert f.id == 7 && f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 0)
+        assert s.asks.len() == 2 && s.asks[0].only == ""
+        assert s.asks[1].from == 41_000 && s.asks[1].to == 101_000 && s.asks[1].only == "\"v0\""
+        assert l.stats.resumes == 1 && l.stats.resumed_bytes == 40_000
+    }
+}
+
+test "a read of an object that was replaced meanwhile starts over" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Cut { after: 40_000 }, .Replace])?
+        l.submit(1, PLACE, one_read(100_000))?
+        let f: Fetched = finish(mut l, mut s)?
+        // The second request insists on the old version and is refused, and the third takes any.
+        assert f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 1)
+        assert s.asks.len() == 3 && s.asks[2].from == 1000 && s.asks[2].only == ""
+    }
+}
+
+test "a read of one version fails once the object is another" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Cut { after: 40_000 }, .Replace])?
+        l.submit(1, pinned(PLACE, "\"v0\"", 0), one_read(100_000))?
+        assert finish(mut l, mut s)?.status == FAULT_CHANGED
+        l.submit(2, pinned(PLACE, "\"v1\"", 0), one_read(100_000))?
+        let f: Fetched = finish(mut l, mut s)?
+        assert f.status == 0 && holds(f.bytes, 1000, 1)
+    }
+}
+
+test "without a tag nothing is continued" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Cut { after: 40_000 }])?
+        s.tags = false
+        l.submit(1, PLACE, one_read(100_000))?
+        let f: Fetched = finish(mut l, mut s)?
+        assert f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 0)
+        assert l.stats.resumes == 0 && s.asks.len() == 2 && s.asks[1].from == 1000 && s.asks[1].only == ""
+    }
+}
+
+test "a store that asks for time gets it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Refuse { status: 503, wait: 2 }])?
+        l.submit(1, PLACE, one_read(1000))?
+        let f: Fetched = finish(mut l, mut s)?
+        assert f.status == 0 && holds(f.bytes, 1000, 0) && l.stats.throttles == 1
+        let waited: u64 = s.asks[1].at_ns - s.asks[0].at_ns
+        assert waited >= 2_000_000_000 && waited < 3_000_000_000
+    }
+}
+
+test "a store that only fails is given up on" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([])?
+        s.then = .Refuse { status: 500, wait: 0 }
+        l.submit(1, PLACE, one_read(1000))?
+        assert finish(mut l, mut s)?.status == 500 && s.asks.len() == MAX_TRIES.to_u64()
+        // What is refused for good isn't asked for again.
+        s.then = .Refuse { status: 404, wait: 0 }
+        let before: u64 = s.asks.len()
+        l.submit(2, PLACE, one_read(1000))?
+        assert finish(mut l, mut s)?.status == 404 && s.asks.len() == before + 1
+    }
+}
+
+test "a stalled read is overtaken by a second request for the rest of it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Serve, .Serve, .Serve, .Serve, .Stall { after: 60_000 }])?
+        for k in 0..4 {
+            l.submit(k, PLACE, one_read(100_000))?
+            assert finish(mut l, mut s)?.status == 0
+        }
+        l.submit(9, PLACE, one_read(100_000))?
+        let from: u64 = std.sys.Clock.now()
+        let f: Fetched = finish(mut l, mut s)?
+        assert f.id == 9 && f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 0)
+        assert l.stats.hedges == 1 && l.stats.hedge_wins == 1 && l.stats.timeouts == 0
+        assert s.asks[5].from == 61_000 && std.sys.Clock.now() - from < STALL_NS
+    }
+}
+
+test "a read goes on with new keys when its own run out in the middle" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let cfg: StoreConfig = start(1)
+        let old = StoreConfig { endpoint: cfg.endpoint.clone(), key: "K0", secret: "s", token: "t" }
+        cfg.others.push(Grant { prefix: "s3://bucket/", cfg: move old, renew: .Some(Request { url: "http://store:$PORT/keys" }) })
+        let l: Loop = Loop.open(cfg, 4)?
+        defer (move l).close()
+        let s: Fake = open_store([.Cut { after: 40_000 }])?
+        s.key = "K0"
+        s.next_key = "K1"
+        for k in 0..3 { l.submit(k, PLACE, one_read(100_000))? }
+        for _ in 0..3 {
+            let f: Fetched = finish(mut l, mut s)?
+            assert f.status == 0 && f.bytes.len() == 100_000 && holds(f.bytes, 1000, 0)
+        }
+        // One request for keys serves all, and what had come is kept.
+        assert s.renewals == 1 && l.stats.resumes == 1
+    }
+}
+
+test "reads that are all late because they share a slow link aren't sent twice" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 16)?
+        defer (move l).close()
+        let s: Fake = open_store([])?
+        for k in 0..8 {
+            l.submit(k, PLACE, one_read(100_000))?
+            assert finish(mut l, mut s)?.status == 0
+        }
+        // From here on 2 MB a second for all, so that 16 reads take eight seconds.
+        s.rate = 2_000
+        s.room = 0
+        s.at_ns = std.sys.Clock.now()
+        for k in 0..16 { l.submit(k, PLACE, one_read(1_000_000))? }
+        for _ in 0..16 {
+            let f: Fetched = finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        }
+        assert l.stats.hedges == 0 && l.stats.timeouts == 0 && l.stats.retries == 0
+    }
+}
+
+test "whatever breaks, a read ends with the right bytes or an error" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // Each run differs from the others and is the same every time.
+        let sum: Sum = Sum {}
+        for seed in 0..RUNS {
+            let l: Loop = Loop.open(start(seed), 1 + seed % 6)?
+            defer (move l).close()
+            breaks(mut l, seed, mut sum)?
+        }
+        // Most reads outlast what happens to them, or this would test little.
+        assert sum.good > 3 * sum.failed && sum.resumes > 20 && sum.hedges > 0
+    }
+}
+
+priv const RUNS: u64 = 100
+
+priv struct Sum { priv good: u64 = 0, priv failed: u64 = 0, priv resumes: u64 = 0, priv hedges: u64 = 0 }
+
+priv fn breaks(mut l: Loop, seed: u64, mut sum: Sum)
+    needs { objstore.Host, std.sys.Fs, std.sim.ClockCtrl, std.sim.NetCtrl } fails { StoreError, std.sys.IoError }
+{
+    let random: std.Tape = std.tape.fresh(seed)
+    let deeds: Vec<Deed> = []
+    for _ in 0..random.pick(30) {
+        let after: u64 = random.pick(60_000)
+        deeds.push(match random.pick(9) {
+            0 | 1 | 2 => .Serve,
+            3 | 4 => .Cut { after: after },
+            5 => .Stall { after: after },
+            6 => .Reset,
+            7 => .Refuse { status: [408u32, 429, 500, 503][random.pick(4)], wait: random.pick(3) },
+            _ => .Replace,
+        })
+    }
+    let s: Fake = open_store(deeds)?
+    s.tags = random.pick(4) > 0
+    std.sim.Env.set_net_faults(std.sim.NetFaults { short_io: random.pick(2) == 1, eagain_one_in: random.pick(2) * 5, reset_one_in: random.pick(2) * 40, connect_timeout_one_in: random.pick(2) * 10 })
+    let pin: bool = s.tags && random.pick(3) == 0
+    let url: str = if pin { pinned(PLACE, "\"v0\"", 0) } else { PLACE.clone() }
+    let plans: Vec<ReadPlan> = []
+    for id in 0..1 + random.pick(4) {
+        let p: ReadPlan = plan_reads([Range { off: random.pick(5000), len: 1 + random.pick(150_000) }], 0, 50_000)
+        l.submit(id, url, p)?
+        plans.push(move p)
+    }
+    let seen: Vec<bool> = [false for _ in plans]
+    for _ in 0..plans.len() {
+        let f: Fetched = finish(mut l, mut s)?
+        assert !seen[f.id]
+        seen[f.id] = true
+        if f.status != 0 { sum.failed += 1; continue }
+        sum.good += 1
+        let p: view ReadPlan = plans[f.id]
+        assert f.bytes.len() == p.total
+        for k in 0..p.offs.len() {
+            let part: [u8] = f.bytes[p.ats[k]..p.ats[k] + p.lens[k]]
+            if pin { assert holds(part, p.offs[k], 0) } else { assert [v for v in 0..s.version + 1 if holds(part, p.offs[k], v)].len() > 0 }
+        }
+    }
+    sum.resumes += l.stats.resumes
+    sum.hedges += l.stats.hedge_wins
+    assert l.in_flight() == 0
+}
