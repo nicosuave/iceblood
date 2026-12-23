@@ -121,6 +121,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I21 | Histograms for skewed columns (SR 87301) | Rows divided by distinct values was up to 1,000 times too low | **Missing** |
 | I22 | A table's own distinct counts only when newer than the engine's (SR 87248) | | Not needed: we keep none of our own |
 | I23 | Skip manifests without live files (DI 1769) | | Built |
+| I24 | Overlap the waits for metadata file, manifest list and manifests (ours; not compared with what DI and CH do) | A guess is only ever a read ahead; what the metadata names is what counts | Built: a table's metadata directory is listed along with its version hint. Its newest manifest list, and its manifests when a query has at most 48 and a table at most 2 MB of them, are read with the metadata file (`scan/table.blood`), so data comes in the third round trip instead of the fifth. From a catalog, the first manifest of a commit that wrote all files is read with the list, going by the names that Java and PyIceberg give them. Costs one listing a table and process, and manifests that turn out not to be needed. [tests/remote/trips.py](../tests/remote/trips.py) counts the waits |
 
 ## Deletes
 
