@@ -90,7 +90,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: dates, statistics, regular expressions, JSON and more.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
 
 In tables: writing columns of the types variant, geometry and geography. They are read.
 

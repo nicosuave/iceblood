@@ -14,9 +14,9 @@ win=[r[0] for r in con.execute("select distinct function_name from duckdb_functi
 for n in win: kinds.setdefault(n,set()).add('window')
 extra=['coalesce','nullif','cast','try_cast','extract','ifnull','if','greatest','least','unnest']
 def has(n):
-    for call in (f'{n}(1)',f'{n}([1])',f'{n}([1],1)',f'{n}([1],1,1)',f'{n}(1,1,1)',f'{n}(1) over ()'):
+    for call in (f'{n}(1)',f'{n}([1])',f'{n}([1],1)',f'{n}([1],1,1)',f'{n}(1,1,1)',f'{n}(1) over ()',f'{n}()',n):
         r=subprocess.run([B,'--warehouse',LAKE,'select '+call],capture_output=True,text=True)
-        if not re.search(r'there is no function|not a window function|no window function',r.stderr): return True
+        if not re.search(r'there is no function|there is no column|not a window function|no window function',r.stderr): return True
     return False
 names=sorted(kinds)
 with ThreadPoolExecutor(4) as ex: ok=dict(zip(names,ex.map(has,names)))

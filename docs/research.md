@@ -198,6 +198,7 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
 | X5 | Edit distance with a word of bits per character of the shorter text ([Myers](https://doi.org/10.1145/316542.316550), Hyyrö) | Patterns up to a word long, else the plain table | Built for ASCII up to 64 characters (`levenshtein`), else the plain table, which is what DuckDB always does. 20 times faster than DuckDB over 3 million texts |
 | X6 | One table with each function's types, null handling and whether it can fail (DuckDB's `FunctionNullHandling` and `SetFallible`) | A function that may fail isn't run on rows the query would drop | Built: `pkg/engine/functions.blood` and `Func.traits`. [What is built and missing](functions.md) |
+| X7 | Variances, covariances and correlations as running means that merge, and sums with the error carried along (DuckDB, after [Welford](https://doi.org/10.1080/00401706.1962.10490022), Chan and Kahan) | Shares of several workers give what one pass gives | Built: `pkg/exec/spread.blood`. `fsum` and `favg` carry the error in Neumaier's form, which also holds when a term is larger than the sum |
 
 ## Spilling to disk
 
