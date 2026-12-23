@@ -10,7 +10,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md) and [vector search](research/vector-search.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md) and [JIT and SQL functions](research/jit.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -185,6 +185,17 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
 
+## Expressions and functions
+
+From the [JIT assessment](research/jit.md), which also lists the functions we lack, most used first.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| X1 | Compile hot expressions, sums and sort keys to machine code (CH `compile_expressions`, Umbra, LingoDB) | CH only after 3 uses; a normal version of every function stays | **Missing, on purpose:** number and date expressions take 0.6% of CPU on TPC-H and 1.9% on TPC-DS. Look again when they take 20% to 30% in real queries |
+| X2 | Loops compiled ahead for common chains of steps (Redshift FastCompose) | Falls back to one loop per step | **Missing.** One tried by hand was as fast as generated AVX2 code |
+| X3 | Year and month from a date without divisions (Neri and Schneider) | Valid only in a range of days | **Missing.** Tried: 5 times faster on `sum(year * month)`, right for years 0 to 9999 |
+| X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
+
 ## Spilling to disk
 
 The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `radix_partitioned_hashtable.cpp`) and the paper behind it, [Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf).
@@ -332,3 +343,27 @@ Nothing on main writes data files yet. These hold for what will.
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Table maintenance
+
+The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G16 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| U1 | Files to rewrite chosen by size and deletes, in groups by partition (Iceberg `SizeBasedFileRewritePlanner`) | The last file is spread over the others when it would be small; a file of an old spec counts as unpartitioned (G13) | **Missing** |
+| U2 | Replaced files' successors keep the sequence number the rewrite started from (Iceberg) | G2 | **Missing** |
+| U3 | Deletes that land on a replaced file during the rewrite are carried over to the new one (Commutative Compaction) | G1; Iceberg fails instead | **Missing** |
+| U4 | Each group is planned on the newest snapshot and commits by itself (Iceberg's mailing list, `partial-progress`) | At most 10 commits; what is done stays done | **Missing** |
+| U5 | Sorted rewrites (Iceberg, Trino) | `sort_order_id` only for the table's own order (G16) | **Missing** |
+| U6 | Values ranked by quantiles, then mixed by z-order or Hilbert (Delta) | One column is sorted plainly | **Missing** |
+| U7 | Files of a large finished cluster are left alone (Databricks) | A changed set of keys starts over | **Missing** |
+| U8 | Row ids and their sequence numbers kept through a rewrite (Iceberg v3) | G11 | **Missing** |
+| U9 | Position deletes merged, and turned into deletion vectors in v3 (Iceberg, DI 1871) | Positions of files that are gone are dropped | **Missing** |
+| U10 | Equality deletes turned into deletion vectors or position deletes (Iceberg's Flink module) | Only rows with a lower sequence number | **Missing** |
+| U11 | Deletes that no longer apply dropped (Iceberg 17205) | G14 | **Missing** |
+| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | **Missing** |
+| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Missing** |
+| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Missing** |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | **Missing** |
+| U16 | Table and partition statistics written (Iceberg) | Entries of other blobs in the same snapshot are kept (G9) | **Missing** |
+| U17 | Tables and partitions ranked by what a rewrite would save (AutoComp, [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite | **Missing** |
