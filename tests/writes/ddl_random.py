@@ -73,13 +73,10 @@ def create():
         items = R.sample(list(tables[source][1].items()), R.randint(1, len(tables[source][1])))
         columns = {(c if R.random() < 0.7 else fresh("c")): t for c, t in items}
         query = "select " + ", ".join(f"{old} as {new}" for (old, _), new in zip(items, columns)) + f" from {source}" + R.choice(["", " where false", ""])
-        # An int column of a query is a bigint here, and a float a double.
-        stored = {c: {"int": "bigint", "float": "double", "int[]": "int[]"}.get(t, t) for c, t in columns.items()}
-        casts = "select " + ", ".join(f"cast({old} as {t}) as {new}" for (old, _), (new, t) in zip(items, stored.items())) + query[query.rindex(" from "):]
-        col, part = part_for(stored) if R.random() < 0.4 else (None, None)
+        col, part = part_for(columns) if R.random() < 0.4 else (None, None)
         if name in tables:
             version = max(version, tables[name][0])
-        return name, f"{verb} {name}{options(version, part)} as {query}", f"{verb} {name} as {casts}", [version, stored, col]
+        return name, f"{verb} {name}{options(version, part)} as {query}", f"{verb} {name} as {query}", [version, columns, col]
     columns = {fresh("c"): R.choice(list(TYPES)) for _ in range(R.randint(1, 5))}
     col, part = part_for(columns) if R.random() < 0.4 else (None, None)
     body = f"({', '.join(f'{c} {t}' for c, t in columns.items())})"

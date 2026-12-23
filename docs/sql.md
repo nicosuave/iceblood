@@ -1,103 +1,110 @@
-# SQL
+# SQL reference
 
-iceblood follows DuckDB's dialect. This page lists what works, what doesn't and where answers differ.
-[Functions](functions.md) has every function by name.
+iceblood implements a DuckDB-compatible SQL dialect. This page summarizes supported statements, data types, semi-structured and spatial types, differences from DuckDB, and unsupported features. See the [function list](functions-list.md) for all built-in functions and [Functions](functions.md) for behavioral differences.
+
+Multiple semicolon-separated statements can be passed in a single CLI invocation or `--file` script.
 
 ## Queries
 
-- `select` with `where`, `group by` (also `all`, `rollup`, grouping sets), `having`, window functions with frames,
-  `qualify`, `order by` (also `all`, `nulls first`), `limit`, `offset`, and `from` first: `from t select a`
-- inner, left, right, full, cross, semi, anti and natural joins, with `on` or `using`
-- subqueries anywhere, correlated ones included; `with`, also recursive
-- `union`, `intersect`, `except`, and `values`
-- `select * exclude (..)`, `replace (..)`, `rename (..)`
-- `?` and `$1` parameters, through the server
-
-One run takes one statement.
+- `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
+- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`
+- Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
+- Set operations: `UNION [ALL]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, and `VALUES`
+- Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`
+- Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
 
-| | |
+| Category | Statements |
 |---|---|
-| Tables | `create [or replace] table [as]`, `alter table`, `drop table`, `truncate` |
-| Rows | `insert`, `update`, `delete`, `merge`, with `returning` |
-| Views and schemas | `create`, `alter` and `drop view`, `create` and `drop schema` |
-| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `summarize`, `explain [analyze]` (of queries) |
-| Files | `copy .. to`, `copy .. from` |
-| [Earlier states and changes](tables.md#earlier-states-of-a-table) | `version as of`, `timestamp as of`, `at (..)`, `table_changes('t')`, metadata tables such as `t.files` |
-| Upkeep | `call system.<procedure>(..)` |
-| Search | `create index`, `reindex` |
+| Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
+| DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
+| DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
+| Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only) |
+| Import / export | `COPY ... TO`, `COPY ... FROM` |
+| [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
+| Maintenance | `CALL system.<procedure>(...)` |
+| Search indexes | `CREATE INDEX`, `REINDEX` |
 
-See [writing tables](tables.md), [Parquet files](parquet.md) and [search](search.md).
+See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
-## Types
+## Data types
 
-`boolean`, `integer`, `bigint`, `float`, `double`, `decimal(p, s)` up to 38 digits, `varchar`, `blob`, `uuid`, `date`,
-`time`, `timestamp`, `timestamptz`, `timestamp_ns`, lists (`int[]`), structs (`struct(a int)`) and maps
-(`map(varchar, int)`). `tinyint` and `smallint` become `integer`. `variant`, `geometry` and
-`geography` work too. A `json` column is stored as `varchar`. `hugeint`, unsigned types and `interval` can't be
-column types.
+| Category | Supported types |
+|---|---|
+| Primitives | `BOOLEAN`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)` (up to precision 38), `VARCHAR`, `BLOB`, `UUID` |
+| Temporal | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` |
+| Nested | Lists (`INT[]`), fixed-length vector lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) |
+| Semi-structured & spatial | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` |
 
-`timestamptz` is always shown in UTC, and the time zone can't be set.
+Notes:
+- `TINYINT` and `SMALLINT` are mapped to `INTEGER` in table schemas.
+- `JSON` columns are stored as `VARCHAR`.
+- `HUGEINT`, unsigned integer types, and `INTERVAL` cannot be used as table column types.
+- `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC.
 
-## Lists, maps and structs
+## Nested types and lambdas
 
 ```sql
-select [1, 2, 3][2:], {'a': 1}.a, map {'k': 1}['k'];
-select [x * 2 for x in [1, 2, 3] if x > 1], list_transform([1, 2], lambda x: x + 1);
-select unnest([1, 2]);
+SELECT [1, 2, 3][2:], {'a': 1}.a, MAP {'k': 1}['k'];
+SELECT [x * 2 FOR x IN [1, 2, 3] IF x > 1], list_transform([1, 2], lambda x: x + 1);
+SELECT unnest([1, 2]), '[1, 2]'::INT[], '{a: 1}'::STRUCT(a INT);
 ```
 
-They can be compared, sorted, grouped, joined on and unnested. A lambda can't hold a subquery.
+Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. Subqueries inside lambda expressions are not supported.
 
 ## Differences from DuckDB
 
-- Computed whole numbers are `BIGINT`, and go to 128 bits where DuckDB reports an overflow:
-  `9223372036854775807 + 1` is `9223372036854775808`.
-- Intervals are constants only: `interval 1 hour * id` is an error.
-- `update .. from` and `delete .. using` count a row once; `merge` refuses to update a row twice.
+- **Integer arithmetic**: Computed integers are `BIGINT` and automatically widen to 128-bit arithmetic instead of overflowing at 64 bits (for example, `9223372036854775807 + 1` evaluates to `9223372036854775808`).
+- **Intervals**: `INTERVAL` values work in queries and expressions, but cannot be stored as table or Parquet column types.
+- **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
 
-## Not supported
+See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
 
-`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`,
-`SET`, transactions (`BEGIN`), and the table function `read_csv`.
+## Unsupported SQL features
 
-## Variants
+- `ASOF` joins
+- `PIVOT` / `UNPIVOT`
+- `DISTINCT ON`
+- `UNION BY NAME`
+- `USING SAMPLE`
+- `SET`
+- Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
+- CSV file reader (`read_csv`)
+- Subqueries inside lambdas and map-producing aggregate functions
 
-A variant holds a value of any type, and is written as in Parquet and Iceberg. It comes from a cast of anything
-(`{'a': 1}::variant`) or from JSON (`'{"a": 1}'::json::variant`, `parse_json(..)`), and is taken apart by field (`v.a.b`,
-`v['a']`, in the case that the data has) and by element (`v[1]`). What isn't there is null. A cast gives a value back as a
-type: `v.a::bigint`, `v.l::varchar[]`. `v::json` and `to_json(v)` write JSON.
+## `VARIANT`
 
-Variants of different kinds are never equal, and sort by kind: truth values, whole numbers with decimals, doubles, text,
-bytes, UUIDs, moments, times, arrays and objects. `GROUP BY` and `DISTINCT` show equal values in their shortest form, so
-`1.50` as `1.5`. Beside a number in a calculation, a variant is taken as that number's type, and `sum` takes whole numbers,
-all as in DuckDB: write the cast where it matters.
+The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Iceberg Variant binary encoding.
 
-There are `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`,
-`variant_array_length`, `variant_type` and `variant_typeof`.
+### Constructing and querying variants
 
-Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
-from whatever columns each file has for it. A query that takes only fields of it (`v.a`, `v.b.c::date`, `v.l[1].x`) reads
-only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
-In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
+- **Create**: cast any value (`{'a': 1}::VARIANT`) or parse JSON (`'{"a": 1}'::JSON::VARIANT`, `parse_json(...)`).
+- **Extract**: access object fields (`v.a.b`, `v['a']` — case-sensitive) and 1-based array elements (`v[1]`). Missing fields or out-of-bounds indices evaluate to `NULL`.
+- **Cast back**: cast extracted values to concrete SQL types (`v.a::BIGINT`, `v.l::VARCHAR[]`), or serialize to JSON (`v::JSON`, `to_json(v)`).
+- **Functions**: `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`, `variant_array_length`, `variant_type`, `variant_typeof`.
 
-A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
-the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
-manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
-widest. Variants inside lists and structs are written whole.
+### Comparison, ordering, and coercion
 
-## Geometries
+- Variants of different underlying types are never equal.
+- Ordering groups values by type in this order: booleans, integers and decimals, doubles, strings, binary, UUIDs, timestamps, times, arrays, objects.
+- `GROUP BY` and `DISTINCT` normalize equal values to their canonical shortest representation (for example, `1.50` becomes `1.5`).
+- In binary arithmetic with a typed number, a variant is coerced to that number's type; `sum()` coerces variants to integers (matching DuckDB). Use explicit casts when specific types are required.
 
-Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
-bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
-`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
-`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
-(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+### Storage, shredding, and Arrow
 
-In `CREATE TABLE` the types are `geometry`, `geometry('EPSG:3857')`, `geography` and `geography('OGC:CRS84', 'karney')`,
-the last saying how edges run. Without a reference system they have Iceberg's own, longitude and latitude. Files and
-manifests get the box around all geometries; for geographies only when they are points, since an edge on the globe can
-leave the box around its ends. `&&` with a constant skips files and row groups by those boxes.
+- **Reading**: Supported in Parquet, ORC, and Avro, including inside structs, lists, and maps. Shredded variant columns are reconstructed across heterogeneous file schemas. Field-only projections (`v.a`, `v.b.c::DATE`, `v.l[1].x`) read only the relevant shredded sub-columns, and predicates on shredded fields prune files and row groups using column min/max bounds.
+- **Writing & Spark interop**: Variant shredding is controlled by the table property `write.parquet.shred-variants = 'true'` (off by default in Iceberg). When creating a table with a `VARIANT` column, `CREATE TABLE` automatically sets `write.parquet.shred-variants = 'true'` (unless overridden) for fast field projections, and sets `read.parquet.vectorization.enabled = 'false'` so Spark (Iceberg 1.12's vectorized reader currently fails on files containing shredded variants) can still read the table. If Spark is the primary reader, set `write.parquet.shred-variants = 'false'` instead.
+- **Shredding layout**: When enabled, top-level `VARIANT` columns are shredded per insert: any object field present in at least 10% of rows is promoted to a typed sub-column using its dominant type (up to 300 shredded columns), with min/max bounds written to Parquet and (when all values match the shredded type) Iceberg manifests. Mixed integer widths in a shredded field are widened to the largest integer type present. Variants nested inside lists or structs are written unshredded.
+- **Arrow**: Exposed as the `arrow.parquet.variant` extension type (a struct of `metadata` and `value` binary fields).
 
-Geometric computation, such as distances and areas, isn't there.
+## `GEOMETRY` and `GEOGRAPHY`
+
+`GEOMETRY` and `GEOGRAPHY` columns store Well-Known Binary (WKB) geometries.
+
+- **Formatting & casts**: Printed as Well-Known Text (`POINT (1 2)`), castable to and from WKT (`VARCHAR`) and WKB (`BLOB`), and comparable/sortable/groupable/joinable by WKB bytes (matching DuckDB).
+- **DDL**: `GEOMETRY`, `GEOMETRY('EPSG:3857')`, `GEOGRAPHY`, and `GEOGRAPHY('OGC:CRS84', 'karney')` (specifying the CRS and edge interpolation algorithm). When omitted, the default CRS is Iceberg's default (longitude/latitude, `OGC:CRS84`).
+- **Functions & operators**: `st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x`–`st_m`, `st_xmin`–`st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract`, and bounding-box intersection `&&` (`st_intersects_extent`).
+- **Pruning**: Parquet footers and Iceberg manifests record bounding boxes for `GEOMETRY` columns (and for point-only `GEOGRAPHY` columns, since spherical edges can extend outside endpoint bounding boxes). Filtering with `&&` against a constant prunes files and row groups.
+- **Arrow**: Exposed as GeoArrow `geoarrow.wkb` with CRS metadata.
+- **Limitation**: Geometric computations (such as distance, area, buffer, or exact topological predicates) are not implemented.

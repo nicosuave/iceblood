@@ -17,6 +17,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `ib.sh BIN BUCKET args`: one run.
 - `many_manifests.py BUCKETS SOURCE TABLE NEW MANIFESTS FILES`: a table that lists the files of another one many times, to time planning. Needs
   `pyiceberg`. `$ICEBLOOD_TESTS/buckets h10 lineitem many 100 500` makes 50,000 files. Its counts are those of the copies.
+- `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
 - `tl.py BIN BUCKET FILE..`: cores in use and MB/s, every 50 ms.
 - `prof.sh BIN BUCKET FILE..`: `perf` over several queries. `PERF` names the program.
