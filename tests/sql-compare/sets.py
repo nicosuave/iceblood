@@ -1,4 +1,4 @@
-"""random INTERSECT/EXCEPT chains vs duckdb"""
+"""random INTERSECT, EXCEPT and UNION chains vs duckdb"""
 from place import TESTS
 import sys,random,subprocess,duckdb,csv,io,collections,os
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect()
@@ -26,7 +26,7 @@ for i in range(N):
     ts=[R.choice(list(C)) for _ in range(R.choice([1,1,2,2,3]))]
     q=side(ts)
     for _ in range(R.choice([1,1,2,3])):
-        op=R.choice(['intersect','except','except','intersect','intersect all','except all'])
+        op=R.choice(['intersect','except','union','union','union all','intersect all','except all'])
         q=f"({q}) {op} ({side(ts)})"
     if R.random()<.3: q=f"select count(*), count(c0) from ({q}) u({', '.join(f'c{k}' for k in range(len(ts)))})"
     e=collections.Counter(tuple(nm(v) for v in r) for r in c.execute(q).fetchall())
