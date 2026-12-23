@@ -159,6 +159,19 @@ Queries rewritten by hand in SQL, so that the fact table is grouped by its join 
 
 It pays with very many rows a key (inventory by item) and loses with few (sales by customer). That agrees with what J14 records at SF1.
 
+### Sparse batches
+
+[Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) merges batches that filters and joins have left nearly empty, which gave DuckDB 6.1% on TPC-DS. We counted how many rows each instruction of a pipeline sees, over all 99 queries at SF10:
+
+| Rows | Runs of an instruction |
+|---|---:|
+| under 16 | 1.18 million |
+| 16 to 63 | 0.96 million |
+| 64 to 255 | 0.84 million |
+| 256 to 4,096 | 3.25 million |
+
+One run costs about 50 ns however few its rows, measured with 200 more instructions on batches of one or two rows. So all runs under 64 rows cost 0.1 of 60 seconds of CPU time. A join already gathers its pairs into full batches (`pass_pairs`). There is nothing to win.
+
 ## The papers
 
 ### 1. Encoding and codec chosen per column
@@ -271,7 +284,7 @@ See [above](#totals-before-the-join). [Partial Partial Aggregates](https://arxiv
 | [Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf) | Joins that degrade gently past memory | Our spilling follows DuckDB, where this comes from |
 | [CrocSort](https://www.vldb.org/pvldb/vol19/p2978-otaki.pdf), [F5](https://arif-arman.github.io/papers/F5_icde_26.pdf) | External sort; 226 million keys a second with AVX-512 | Sorting isn't a leading cost in our profiles |
 | [Selective late materialization](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/slm-vldb25.pdf) | Chosen per column, 10.9% on TPC-DS | Partly there (R11, C10). Next in line after the ranking, with J11 |
-| [Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) | Merge sparse batches, 6.1% on TPC-DS | Next in line; first measure how sparse ours get |
+| [Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) | Merge sparse batches, 6.1% on TPC-DS | Measured, see [sparse batches](#sparse-batches): nothing to win |
 | [LIKE matching](https://arxiv.org/abs/2608.23307), token tables for strings | Faster wildcards | C9 already searches whole columns; passed to the search work |
 | [Automatic liquid clustering](https://www.vldb.org/pvldb/vol19/p4023-liang.pdf) | Chooses clustering keys from 30 days of scans; half of 10,000 tables improved, 3% got worse | Needs a service that watches queries. Relevant to U5 and U6 |
 
