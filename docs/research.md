@@ -134,6 +134,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
 | J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
 | J17 | Parts of a plan that are the same run once (D `CommonSubplanOptimizer`, 2.0) | D only does it where it judges that keeping the rows pays | **Partly:** scans with filters alone that are kept as a table anyway, so that sharing one costs nothing. A scan narrowed by join keys isn't shared, and neither are joins or groupings |
+| J18 | Build a join's hash table on every core (D `JoinHashTable::InsertHashes`) | D inserts with compare-and-swap, so equal keys need care | Built: `build.blood`. **Differs:** each worker owns a range of places, so nothing is shared. Listing the rows of keys that repeat is still done by one worker |
 | J14 | Aggregate below joins (D 28790) | | **Missing** |
 
 ## Limits, order and aggregation

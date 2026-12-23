@@ -27,6 +27,38 @@ priv fn direct_bits(rows: u64) -> u64 { std.num.min(std.num.max(bits_for(rows * 
 /// The memory it takes.
 pub fn Index.size(ix: Index) -> u64 { ix.groups.size() + (ix.first.len() + ix.starts.len() + ix.list.len()) * 4 }
 
+/// Has every worker help with the indexes that the joins of `p` from step `from` up to `to` need, if
+/// their tables are large. [[Context.index]] finds them later.
+pub fn Context.index_wide(mut cx: Context, p: Pipeline, from: u64, to: u64) needs { std.tasks.Tasks } fails { Error } {
+    if cx.workers <= 1 { return }
+    for i in from..to {
+        let .Join { join } = p.steps[i] else { continue }
+        let store: u64 = cx.tables[join.build].store
+        let rows: view Rows = cx.stores[store]
+        if rows.n < WIDE_BUILD || rows.cols.len() == 0 || join.built.len() == 0 || join.built.len() > MAX_KEYS { continue }
+        let cols: Vec<u64> = []
+        for id in join.built { cols.push(cx.column(join.build, id)?) }
+        let done: bool = false
+        for x in cx.indexes { done = done || (x.store == store && x.cols == cols) }
+        for c in cols { done = done || rows.cols[c].high.len() > 0 }
+        if done { continue }
+        let ix: Index = blank_index(store, cols, rows.n)
+        ix.groups.dense = rows.n * 32 > cx.disk.memory / 4
+        ix.groups.expect(rows, cols, false)
+        for c in cols { ix.nulls = ix.nulls || rows.cols[c].nulls }
+        let gid: Vec<u32> = ix.groups.fill_wide(rows, cols, cx.workers)
+        if gid.len() > 0 { ix.list_rows(gid) }
+        cx.indexes.push(move ix)
+    }
+}
+
+priv fn blank_index(store: u64, cols: Vec<u64>, n: u64) -> Index {
+    Index {
+        store: store, cols: cols.clone(), groups: Groups.new(cols.len(), direct_bits(n)), plain: true, unique: true, first: [], starts: [], list: [],
+        nulls: false, rows: n,
+    }
+}
+
 /// Makes the index over columns `cols` of a store, or finds the one an earlier join made.
 @overflow(wrap)
 pub fn Context.index(mut cx: Context, store: u64, cols: Vec<u64>) -> u64 {
@@ -42,10 +74,7 @@ pub fn Context.index(mut cx: Context, store: u64, cols: Vec<u64>) -> u64 {
 @overflow(wrap)
 priv fn build_index(rows: Rows, store: u64, cols: Vec<u64>, dense: bool) -> Index {
     let n: u64 = rows.n
-    let ix = Index {
-        store: store, cols: cols.clone(), groups: Groups.new(cols.len(), direct_bits(n)), plain: true, unique: true, first: [], starts: [], list: [],
-        nulls: false, rows: n,
-    }
+    let ix: Index = blank_index(store, cols, n)
     ix.groups.dense = dense
     if cols.len() == 0 {
         ix.groups.n = std.num.min(n, 1)
@@ -59,7 +88,7 @@ priv fn build_index(rows: Rows, store: u64, cols: Vec<u64>, dense: bool) -> Inde
         return ix
     }
     // Learning the whole range first saves widening the table batch by batch.
-    ix.groups.expect(rows, cols)
+    ix.groups.expect(rows, cols, true)
     let regs: Vec<Reg> = []
     let ks: Vec<u32> = []
     for c in 0..cols.len() {
@@ -77,27 +106,51 @@ priv fn build_index(rows: Rows, store: u64, cols: Vec<u64>, dense: bool) -> Inde
         for i in 0..k { all.push(gid[i]) }
         from += k
     }
+    if ix.groups.n < n { ix.list_rows(all) }
+    ix
+}
+
+/// Lists each key's rows, given every row's key.
+@overflow(wrap)
+pub fn Index.list_rows(mut ix: Index, all: Vec<u32>) {
+    let n: u64 = all.len()
     let keys: u64 = ix.groups.n
-    if keys == n { return ix }
     ix.plain = false
     ix.unique = false
-    // Keys with a null keep their numbers, though no probe finds them.
-    ix.starts = Vec.filled<u32>(keys + 1, 0)
-    for i in 0..n {
-        let g: u64 = all[i].to_u64() + 1
-        ix.starts[g] = ix.starts[g] + 1
+    // Keys with a null keep their numbers, though no probe finds them. While rows are placed, a key's
+    // start is one place on, and it moves up to the next key's.
+    ix.starts = Vec.filled<u32>(keys + 2, 0)
+    let sorted: bool = count_keys(all, mut ix.starts.slice_mut(0, keys + 2))
+    for g in 0..keys { ix.starts[g + 2] = ix.starts[g + 2] + ix.starts[g + 1] }
+    if sorted {
+        ix.list = Vec.with_capacity<u32>(n)
+        for i in 0..n { ix.list.push(i.to_u32()) }
+        for g in 0..keys { ix.starts[g] = ix.starts[g + 1] }
+        ix.starts[keys] = n.to_u32()
+    } else {
+        ix.list = Vec.filled<u32>(n, 0)
+        for i in 0..n {
+            let g: u64 = all[i].to_u64() + 1
+            ix.list[ix.starts[g].to_u64()] = i.to_u32()
+            ix.starts[g] = ix.starts[g] + 1
+        }
     }
-    for g in 0..keys { ix.starts[g + 1] = ix.starts[g + 1] + ix.starts[g] }
-    let next: Vec<u32> = ix.starts.clone()
-    ix.list = Vec.filled<u32>(n, 0)
-    for i in 0..n {
-        let g: u64 = all[i].to_u64()
-        ix.list[next[g].to_u64()] = i.to_u32()
-        next[g] = next[g] + 1
-    }
+    ix.starts.truncate(keys + 1)
     ix.first = Vec.with_capacity<u32>(keys)
     for g in 0..keys { ix.first.push(ix.list[ix.starts[g].to_u64()]) }
-    ix
+}
+
+/// Counts each key's rows two places past it, and returns whether the rows are in the order of their keys.
+@overflow(wrap)
+priv fn count_keys(all: [u32], mut counts: [u32]) -> bool {
+    let back: u32 = 0
+    let last: u32 = 0
+    for g in all {
+        counts[g.to_u64() + 2] += 1
+        back |= if g < last { 1u32 } else { 0u32 }
+        last = g
+    }
+    back == 0
 }
 
 /// Reads rows `from..from + n` of a stored column.
@@ -124,9 +177,10 @@ priv fn load_bits(bits: [u64], from: u64, n: u64, mut out: [u64]) {
     }
 }
 
-/// Sizes the direct table for whole columns, or starts hashing with room for them.
+/// Sizes the direct table for whole columns, or starts hashing with room for them. Without `fill` it
+/// only decides which, and the ranges.
 @overflow(wrap)
-pub fn Groups.expect(mut g: Groups, rows: Rows, cols: Vec<u64>) {
+pub fn Groups.expect(mut g: Groups, rows: Rows, cols: Vec<u64>, fill: bool) {
     let total: u64 = 0
     for c in cols {
         let (lo, hi) = bounds(rows.cols[c])
@@ -140,8 +194,12 @@ pub fn Groups.expect(mut g: Groups, rows: Rows, cols: Vec<u64>) {
         g.width.push(w)
         total += w
     }
-    if total > g.max_bits { return g.start_hashing(rows.n) }
-    g.table = Vec.filled<u32>(1u64 << total, NONE)
+    if total > g.max_bits {
+        g.direct = false
+        if fill { g.rehash(rows.n) }
+        return
+    }
+    if fill { g.table = Vec.filled<u32>(1u64 << total, NONE) }
 }
 
 /// Turns key numbers into first rows, keeping -1.
