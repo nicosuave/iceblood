@@ -78,7 +78,7 @@ Rows are addressed as a file's number in the list and the row's position in that
 
 Two deliberate differences from the sources:
 
-- Exact document lengths, stored with the postings. Lucene, ClickHouse and Doris keep one rounded byte per document in an array of its own, which costs another read and makes many scores equal.
+- Exact document lengths, stored with the postings (built so at first, then moved to one array for each part: beside the postings they were 27% of an index). Lucene, ClickHouse and Doris keep one rounded byte per document in an array of its own, which costs another read and makes many scores equal.
 - One index may cover many data files. ClickHouse, Doris and Pinot have one per part, segment or file, which multiplies requests on a lake of small files.
 
 ## Safeguards

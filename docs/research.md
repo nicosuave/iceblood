@@ -308,7 +308,7 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 | T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built (`pkg/fts`): blocks of 128 rows, and the few large numbers of a block apart, as in PFOR, where that is shorter. Rows are checked to be as many as, and to end where, the directory says |
 | T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | Built (`scan/search.blood`): a column that only searches read isn't opened where the index is sure, and `count(*)` opens no file without deletes. `NOT` is left to the scan (F9), and files with deletes are still masked (F11). **Differs** from CH: a list is read for a word in over an eighth of the rows only if that saves reading the column |
 | T7 | Positions apart, read for candidates only (CH 125630, Doris) | | Built (`scan/search.blood`): positions are read in a third round, only for files that have candidates and only where that should be shorter than their text; else the candidates' text is read. A word's positions are read whole, not only the blocks with candidates |
-| T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
+| T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | Built (`engine/score.blood`): `bm25(text, 'words')`, Lucene's formula with exact lengths, by scanning or from the index (`engine/tally.blood`, `scan/tally.blood`), which gives each row's counts and length in place of its text. The statistics are of all live rows with a text, from the snapshot that is scored (F14). Ties are the query's to order (F5). Every row is scored: nothing is skipped by a bound yet (T9) |
 | T9 | Block-max MAXSCORE by windows (Lucene, turbopuffer) | F1, F2, F3 | **Missing** |
 | T10 | Merging postings by renumbering rows (CH, Doris) | Doris rebuilds when settings differ | **Missing** |
 
@@ -338,8 +338,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
 | N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
 | N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
-| T11 | A document's exact length beside each posting (ParadeDB) | F3 | Built in `pkg/fts`, not used yet: exact lengths beside the counts, as differences from the shortest in the block |
-| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | Built in `pkg/fts`, not used yet: a block of rows is a bitmap where that is shorter |
+| T11 | A document's exact length beside each posting (ParadeDB) | F3 | **Differs:** exact lengths, but once for each row, in pieces of 65,536 rows, as Lucene's norms lie. Beside each posting they took 190 of 712 MB for 4 million comments of 60 words, against 4 MB so, which one request for each piece reads. Scores use them |
+| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | Built in `pkg/fts`: a block of rows is a bitmap where that is shorter |
 | T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
 | T14 | A filter for absent terms, read in blocks (Doris) | CH dropped its own, so measure first | **Missing** |
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
