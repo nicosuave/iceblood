@@ -79,7 +79,7 @@ def query():
     if r<.35:
         s,k=path(); return f'select {s} x, count(*) n from t where {w} group by 1 order by n desc, min(id) limit 20'
     if r<.45: return f'select id, x from (select id, v.o x, v.a y from t where {w}) where x.a is not null or y is null order by id limit 40'
-    if r<.55: return f'select id, x.b, x.a from (select id, v x from t where id<{N} union all select id, v.o from t where {w}) order by id, x.b limit 40'
+    if r<.55: return f'select id, x.b, x.a from (select id, v x from t where id<{N} union all select id, v.o from t where {w}) order by id, x.b, x.a limit 40'
     return f"select id, {', '.join(item() for _ in range(R.randint(1,3)))} from t where {w} order by id limit 60"
 Q=[query() for _ in range(M)]
 def run(x):
@@ -96,7 +96,7 @@ for x,(o,st) in zip(Q,ours):
     if isinstance(o,str) or isinstance(w,str):
         errs+=1
         # Which casts are tried depends on what is skipped and on the order of the filters, so only one side may fail.
-        if isinstance(o,str) and not isinstance(w,str) and not ('cast(' in x and 'out of range' in o): bad+=1; print('DIFF',x,'\n   duckdb',str(w)[:200],'\n   ours  ',str(o)[:300])
+        if isinstance(o,str) and not isinstance(w,str) and not ('cast(' in x and "can't become" in o): bad+=1; print('DIFF',x,'\n   duckdb',str(w)[:200],'\n   ours  ',str(o)[:300])
         continue
     if 'group by' in x: o,w=([tuple(re.sub(r'\.?0+$','',v) if '.' in (v or '') else v or '' for v in r) for r in z] for z in (o,w)) # grouping shows the plain form
     if tidy(o)!=tidy(w):
