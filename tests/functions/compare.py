@@ -1,9 +1,12 @@
-# compare.py BINARY SEED N [text|...]: random calls of scalar functions through iceblood and DuckDB, answers, nulls and errors.
+# compare.py BINARY SEED N [text,dates,regex]: random calls of scalar functions through iceblood and DuckDB, answers, nulls and errors.
 import random,subprocess,sys,os,tempfile,duckdb,csv,io,collections
 from concurrent.futures import ThreadPoolExecutor
 csv.field_size_limit(10**9); LAKE=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/lake'
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); SETS=sys.argv[4].split(',') if len(sys.argv)>4 else ['text']
-R=random.Random(SEED); con=duckdb.connect(); con.execute("set threads=1; set timezone='UTC'"); con.execute(f"create table f as from '{LAKE}/f.parquet'")
+R=random.Random(SEED); broken=[]
+def connect():
+    c=duckdb.connect(); c.execute("set threads=1; set timezone='UTC'"); c.execute(f"create table f as from '{LAKE}/f.parquet'"); return c
+con=connect()
 def q(s): return "'"+s.replace("'","''")+"'"
 WORDS=['a','ab','b',',',' ','','é','日','abcab','a,b,c','/a/b.c','xyz','e\u0301','👨‍👩‍👧','\u00a0','aé','  a ','a%20b+c','41','6g','0110','YWJj','YWI=','YQ==']
 def text(d=1):
@@ -59,12 +62,81 @@ DATES={
   'date_add({w},{s})','{w}+{s}','{w}-{s}','day+n','{w}+to_days(3)','{w}+to_hours(5)','{w}-to_months(7)','{w}+to_seconds(1.5)','{R}','{R}','{R}'],
  't':["strftime({w},'{F}')","strftime({w},'{F}')","strftime('{F}',{w})",'dayname({w})','monthname({w})'],
 }
-KINDS={'text':TEXT,'dates':DATES}
+ATOMS=['a','b','c','x','é','日',',','/',' ','.','.','\\d','\\w','\\s','\\W','\\D','[a-c]','[^a]','[^,/]','[[:alpha:]]','[[:^digit:]]','\\pL','\\p{Greek}','\\PL','[é-日]','[\\d,]','\\.','\\/','\\x61','\\x{e9}','ab','abc','[a-cx-z0-9]','(?:)','\\pM','[^\\pL\\d]']
+EDGES=['^','$','\\b','\\B','\\A','\\z']
+def pattern(d=3):
+    r=R.random()
+    if d==0 or r<.35: return R.choice(ATOMS) if R.random()<.9 else R.choice(EDGES)
+    if r<.6: return pattern(d-1)+pattern(d-1)
+    if r<.72: return '('+pattern(d-1)+')'
+    if r<.80: return '('+pattern(d-1)+'|'+pattern(d-1)+')'
+    if r<.83: return '(?'+R.choice(['i','s','m','U','is','-s','i-m'])+R.choice([':',')'] )+pattern(d-1)
+    if r<.85: return '(?P<g'+str(R.randrange(9))+'>'+pattern(d-1)+')'
+    q=R.choice(['*','+','?','*','+','?','{2}','{1,2}','{0,1}','{2,}','{0}'])+R.choice(['','','?'])
+    x=pattern(d-1)
+    return (x if len(x)==1 or x[0]=='[' and x[-1]==']' else R.choice(['(','(?:'])+x+')')+q
+def reg():
+    r=R.random()
+    if r<.03: return R.choice(['u','t'])
+    if r<.05: return 'null'
+    if r<.08: return q(R.choice(['(','[','a**','+a','\\8','a{3,2}','(?z)a','[b-a]','a)','(?<x','\\']))
+    if r<.2: return q(R.choice(['^','','(?i)','.*'])+R.choice(['ab','a','é','/a','a.b','a\\.b','x_y','%'])+R.choice(['$','','.*','']))
+    p=pattern()
+    while p.count('(?')and p.count('(')!=p.count(')'): p=p+')' if p.count('(')>p.count(')') else pattern()
+    return q(p)
+def rewrite(): return R.choice(["'<\\0>'","'<\\1>'","'\\2\\1'","'-'","''","'\\\\'","'é'","s","u","null","'\\'","'\\x'"][:R.choice([5,8,12])])
+def flags(): return q(R.choice(['i','c','s','m','l','si','g','n p','is l','k','','z']))
+def gflags(): return q(R.choice(['g','g','gi','gs','gl','i','g m']))
+def subject(d=1): return R.choice(['s','s','l','l','t','u',"s||','||t","s||chr(10)||l",text()])
+REGEX={
+ 'o':['{S} ~ {X}','{S} !~ {X}','{S} ~* {X}','{S} !~* {X}','{S} similar to {X}','{S} not similar to {X}','regexp_matches({S},{X})','regexp_matches({S},{X},{O})','regexp_full_match({S},{X})','regexp_full_match({S},{X},{O})','{S} ~~ \'%a%\''],
+ 't':['regexp_replace({S},{X},{Z})','regexp_replace({S},{X},{Z},{G})','regexp_replace({S},{X},{Z},{G})','regexp_replace({S},{X},{Z},{O})','regexp_extract({S},{X})','regexp_extract({S},{X},{k})','regexp_extract({S},{X},{N})','regexp_extract({S},{X},{N},{O})','regexp_extract({S},{X},{O})'],
+ 'l':['regexp_extract_all({S},{X})','regexp_extract_all({S},{X},{N})','regexp_extract_all({S},{X},{N},{O})','regexp_extract_all({S},{X},{k})','string_split_regex({S},{X})','regexp_split_to_array({S},{X})','string_split_regex({S},{X},{O})',"regexp_extract({S},{X},['a','B'])","regexp_extract({S},{X},['a'],{O})","regexp_extract_all({S},{X},['a'])","regexp_extract_all({S},{X},['a','b'],{O})"],
+}
+def deci(d=1): return R.choice(['d::decimal(9,3)','e::decimal(6,5)','d::decimal(12,1)','(w%1000000)::decimal(20,0)','2.5','-7.25','123.456','null::decimal(5,2)','-0.5','d::decimal(30,10)'])
+def big(d=1): return R.choice(['n::bigint','m::bigint','w','(w>>30)','n::bigint*1000','12::bigint','w%100','0::bigint','7::bigint'])
+def wild(d=1): return R.choice(['d','d','e','d/1000','d*1e10','1/nullif(d,0)','exp(d)','e*20','-e','n','w','2.5',"'0.25'",'1e300','-1e-300',"'inf'::double","'nan'::double",'0','1','-1','null'])
+# 'x' is a double of which the last digits may differ, as DuckDB's come from the system's C library.
+REALS='sin cos tan cot asin acos atan sinh cosh tanh asinh acosh atanh ln log log2 log10 exp cbrt gamma lgamma sqrt degrees radians'.split()
+NUMBERS={
+ 'x':[f+'({W})' for f in REALS]+['atan2({W},{W})','atan2(d,e)','log({W},{W})','log(m,d)','pow({W},{W})','d**m','{W}^({W})','(1+e)**n','-d**2','2**-m','sin({W})*cos({W})+tan(d)','exp(ln(e))'],
+ 'd':['even({W})','even(d)','nextafter({W},{W})','nextafter(d,e)','fmod({W},{W})','fmod(d,m)','fdiv(d,{i})','fdiv(n,m)','trunc({W})','trunc(d,{i})','trunc({W},{i})','round_even(d,{i})','round_even({W},{k})','roundbankers(n/2,0)','roundbankers(d,1)','round_even(n*0.25::double,1)','@ {W}','pi()','pi()*d','add(d,{W})','subtract({W})','subtract(d,e)','multiply(d,{W})','@ d-5','round_even(m*10+n/4,m-1)'],
+ 'i':['sign({W})','sign({B})','sign({C})','factorial({k})','factorial(n+20)','factorial(m*8)','m!','(m*8)!','(m+4)!','binom({k},{k})','binom(n*n,m)','binom(m*20+9,abs(n)+m*8)','binom(m*20,m*5)','gcd({B},{B})','gcd({k},{k})','greatest_common_divisor(w,m)','lcm({B}%1000,{k})','lcm(n,m)','least_common_multiple(w>>32,m*7)','{B}&{B}','{B}|{B}','xor({B},{B})','~{B}','~n+1','~(~n)','{k}<<{k}','abs(w>>40)<<m','abs(n::bigint)<<{k}','{B}>>{k}','w>>{i}','{B}>>(m*20)','bit_count({B})',
+  'n::bigint&w|m','1|2&n','n+1&m*3','n&m+1','-n&3','w>>1+m','@ n','@ n-7','@ w','trunc({B})','trunc({B},{i})','trunc(w,-m*4)','round_even({B},{i})','round_even(w,-m-1)','round_even(n*5,-1)','roundbankers(w%1000,-2)','add({k},{k})','subtract(n,m)','subtract(n)','multiply(n,m)','add(n)','divide(n,{k})','divide({B},{i})','mod(n,m+1)','n%(m+1)','n%({k})','-n%3','n//(m+1)','n&null','2+3*n**0::int'],
+ 'c':['trunc({C})','trunc({C},1)','trunc({C},0)','trunc({C},-1)','trunc({C},-3)','trunc({C},2)','trunc({C},9)','round_even({C},1)','round_even({C},0)','round_even({C},-1)','round_even({C},-2)','round_even({C},2)','roundbankers((n*5)::decimal(9,0),-1)','roundbankers((n*0.25)::decimal(9,2),1)','@ {C}','add({C},{C})','subtract({C},1)','multiply(2.5,{C})','typeof(trunc(12.345::decimal(5,3),1))','typeof(round_even(125::decimal(5,0),-1))'],
+ 'o':['signbit({W})','signbit(d)'],
+}
+TYPES=['int','bigint','smallint','tinyint','double','decimal(9,2)','decimal(4,1)','date','timestamp','boolean','varchar','uuid','time']
+def named(): return R.choice(TYPES)
+def odd(d=1): return R.choice(['s','s','l',"n::varchar","d::varchar","day::varchar","left(ts::varchar,19)","ok::varchar","'12.5'","' 7 '","'1e3'","'2024-02-30'","'true'","'-0'","''","'300'","'99999999999'","id::varchar||'.5'","'12:30:00'","n||'x'"])
+def number(d=2):
+    r=R.random()
+    if d==0 or r<.4: return R.choice(['n','m','w','n+1','m*2','d::int','5','null::int'])
+    a,b=number(d-1),number(d-1)
+    return R.choice([f'nullif({a},{b})',f'greatest({a},{b})',f'least({a},{b},{number(d-1)})',f'({a}%1000+{b}%1000)',f'case when {a}>{b} then {a} else {b} end',f'coalesce({a},{b})'])
+def step(): return R.choice(['1','2','-1','3','-2','0','m','null','n'])
+def pace(): return "interval '"+R.choice(['1 day','36 hours','1 month','-1 month','3 months','-1 day','1 year','0 days','90 minutes'])+"'"
+OTHERS={
+ 't':['try_cast({Q} as {T})::varchar','try_cast({Q} as {T})::varchar','try_cast({r} as {T})::varchar','try_cast(d as decimal(5,2))::varchar','nullif({t},{t})','greatest({t},{t})','least({t},{t},{t})','greatest(left({t},1),{t})','try(cast({Q} as bigint)+1)::varchar'],
+ 'l':['range({A}%20)','range({A}%9,{A}%9)','range({A}%9,{A}%9,{E})','generate_series({A}%9,{A}%9,{E})','generate_series({A}%20)','range(day,day+m,interval 1 day)','generate_series(day,(day+m*20),{H})','range(ts,ts+to_days(40),{H})','generate_series(ts,ts-to_days(40),{H})',"try_cast([{Q},{Q}] as int[])","try_cast([{Q},'x'] as decimal(6,2)[])",'list_transform([1,2,null],lambda x: nullif(x+{A}%7,3))','list_transform([m,2],lambda x: greatest(x*2,{A}%9,x+n%5))'],
+ 'i':['{A}','{A}','{A}','round({A},{k})','round(w,-m)','round({A},-2)','len(range({A}%50,{A}%70,3))','nullif({A}+1,{A})'],
+ 'x':['round({r},{k})','round({r},{i})','round(d,m)','round(e*1e5,-m)','nullif(d,e)','greatest(d,e,{r})','least(d/3,e*2)','round(d,25)','round(d*1000,-m-1)'],
+ 'd':["round({C},{j})"],
+}
+KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS}
+def near(a,b):
+    # As good as equal: the last digits of a double, and zeros of either sign.
+    a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
+    if a==b: return True
+    try: x,y=float(a),float(b)
+    except ValueError: return False
+    return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
+def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
 def fill(tpl):
     out='';i=0
     while i<len(tpl):
         if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'R':reading,'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
+            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
         else: out+=tpl[i]; i+=1
     return out
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
@@ -81,15 +153,20 @@ bad=0;errs=collections.Counter();ok=collections.Counter();seen=collections.Count
 with ThreadPoolExecutor(3) as ex:
     for x,o in zip(exprs,ex.map(ours,exprs)):
         try: d=[r[1] for r in con.execute(sql(x[0],x[2])).fetchall()]
-        except Exception as e: d='ERR '+str(e)[:160].replace('\n',' ')
+        except Exception as e:
+            d='ERR '+str(e)[:160].replace('\n',' ')
+            if 'INTERNAL' in d or 'FATAL' in d:
+                # A bug of DuckDB's, after which it takes no more queries.
+                broken.append((x[2],d)); con=connect(); continue
         if isinstance(o,str) and isinstance(d,str): errs[x[1]]+=1; continue
-        # DuckDB refuses these lengths and offsets, and some calls it can't choose a type for. We take them.
-        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d): continue
-        if o==d: ok[x[1]]+=1; continue
+        # DuckDB refuses these lengths and offsets, some calls it can't choose a type for, and whole numbers that leave their 64 bits. We take them.
+        if isinstance(d,str) and ('outside of supported range' in d or 'best candidate' in d or ('numbers' in SETS or 'others' in SETS) and ('Overflow' in d or 'No function matches' in d)): continue
+        if same(x[0],o,d): ok[x[1]]+=1; continue
         bad+=1; seen[x[1]]+=1
         if seen[x[1]]==1 and len(seen)<25:
             if isinstance(o,str) or isinstance(d,str): print('BAD',x[2],'| ours',o if isinstance(o,str) else 'ok','| duck',d if isinstance(d,str) else 'ok')
             else:
-                i=next(i for i in range(len(d)) if i>=len(o) or o[i]!=d[i]); print('BAD',x[2],'| row',con.execute(f'select s,t,u,n,m,d,b from f where id={i}').fetchall()[0],'| ours',o[i] if i<len(o) else None,'| duck',d[i])
+                i=next(i for i in range(len(d)) if i>=len(o) or not same(x[0],[o[i]],[d[i]])); print('BAD',x[2],'| row',con.execute(f'select s,t,u,n,m,d,b from f where id={i}').fetchall()[0],'| ours',o[i] if i<len(o) else None,'| duck',d[i])
+if broken: print('DuckDB broke on',len(broken),'such as',broken[0])
 never=[t for k,t in ALL if errs[t] and not ok[t] and not seen[t]]
 print('calls',N,'bad',bad,'both fail',sum(errs.values()),'only ever failed:',never)

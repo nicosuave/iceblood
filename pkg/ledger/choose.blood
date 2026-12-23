@@ -1,0 +1,209 @@
+/// Which data files to rewrite, and which of them together. Follows Iceberg's `SizeBasedFileRewritePlanner`
+/// and `BinPackRewriteFilePlanner`.
+namespace ledger
+
+/// A live file with the partition spec of its manifest.
+pub struct Held {
+    pub spec: i32,
+    pub file: iceberg.FileRecord,
+}
+
+/// A table's live files in one version.
+pub struct Contents {
+    pub data: Vec<Held> = [],
+    pub deletes: Vec<Held> = [],
+}
+
+/// Every live file of `o`.
+pub fn contents(o: Open, pool: objstore.Pool) -> Contents needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let out = Contents {}
+    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_of(o, pool)? if m.added + m.existing > 0]
+    let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, ms, pool)?
+    for i in 0..ms.len() {
+        for f in files[i] {
+            if f.status == .Deleted { continue }
+            let h = Held { spec: ms[i].spec_id, file: f.clone() }
+            if f.content == .Data { out.data.push(move h) } else { out.deletes.push(move h) }
+        }
+    }
+    out
+}
+
+/// Whether delete file `d` may take rows out of data file `f`. `everywhere` says that `d` has a spec without fields.
+pub fn may_apply(d: Held, f: Held, everywhere: bool) -> bool {
+    let (dq, fq): (i64, i64) = (d.file.seq ?? 0, f.file.seq ?? 0)
+    if d.file.referenced is .Some(u) { return u == f.file.url && dq >= fq }
+    let here: bool = d.spec == f.spec && d.file.partition == f.file.partition
+    if d.file.content == .EqualityDeletes { return dq > fq && (here || everywhere) }
+    if !here || dq < fq { return false }
+    // Positions name the file, so the bounds of the names tell some of them apart.
+    let name: Vec<u8> = std.bytes.of_str(f.file.url)
+    for (id, b) in d.file.lows { if id == iceberg.DELETE_PATH_ID && std.slice.cmp(name, b) == .Less { return false } }
+    for (id, b) in d.file.highs { if id == iceberg.DELETE_PATH_ID && std.slice.cmp(name, b) == .Greater && !starts(name, b) { return false } }
+    true
+}
+
+/// A bound may have been cut short.
+priv fn starts(whole: [u8], part: [u8]) -> bool { whole.len() >= part.len() && std.slice.cmp(whole[0..part.len()], part) == .Equal }
+
+/// What to rewrite, by Iceberg's names and with its defaults.
+@derive(Copy, Eq, Show)
+pub struct Choice {
+    /// Bytes to aim for, and between which a file is left alone.
+    pub target: i64 = 536_870_912,
+    pub least: i64 = 402_653_184,
+    pub most: i64 = 966_367_641,
+    pub min_files: i64 = 5,
+    pub group_bytes: i64 = 107_374_182_400,
+    /// Delete files, and the share of rows that they take out, from which on a file is rewritten.
+    pub delete_files: i64 = 2147483647,
+    pub delete_ratio: f64 = 0.3,
+    pub all: bool = false,
+}
+
+/// Files to rewrite together. They have one partition, unless their spec isn't the current one.
+pub struct Batch {
+    pub spec: i32,
+    pub partition: Vec<iceberg.Datum>,
+    pub files: Vec<Held>,
+    pub bytes: i64 = 0,
+    pub rows: i64 = 0,
+    /// How many files to make of them.
+    pub outputs: i64 = 1,
+}
+
+/// How far the delete files `ds` have worn `f` out.
+priv fn worn(f: Held, ds: Vec<Held>, wide: Vec<i32>, c: Choice) -> bool {
+    let (n, gone): (i64, i64) = (0, 0)
+    for d in ds {
+        if !may_apply(d, f, wide.contains(d.spec)) { continue }
+        n += 1
+        // Only of files about this one alone is it known how many rows they take from it.
+        if d.file.referenced is .Some(_) { gone += d.file.rows }
+    }
+    n >= c.delete_files || n > 0 && f.file.rows > 0 && std.num.min(gone, f.file.rows).to_f64() / f.file.rows.to_f64() >= c.delete_ratio
+}
+
+/// Delete files by what they can be found with: the file that they are about, or their partition.
+priv struct DeleteIndex {
+    priv about: Map<str, Vec<Held>>,
+    priv within: Map<str, Vec<Held>>,
+    priv everywhere: Vec<Held>,
+}
+
+priv fn index_deletes(ds: Vec<Held>, wide: Vec<i32>) -> DeleteIndex {
+    let x = DeleteIndex { about: Map.new(), within: Map.new(), everywhere: [] }
+    for d in ds {
+        if d.file.referenced is .Some(u) { put_under(mut x.about, u, d) } else if wide.contains(d.spec) { x.everywhere.push(d.clone()) } else { put_under(mut x.within, partition_key(d), d) }
+    }
+    x
+}
+
+pub fn put_under(mut m: Map<str, Vec<Held>>, key: str, d: Held) {
+    let all: Vec<Held> = m.lookup(key) ?? []
+    all.push(d.clone())
+    m.insert(key.clone(), move all)
+}
+
+pub fn partition_key(h: Held) -> str { "${h.spec}:${h.file.partition}" }
+
+fn DeleteIndex.of(x: DeleteIndex, f: Held) -> Vec<Held> {
+    let out: Vec<Held> = x.everywhere.clone()
+    if x.about.lookup(f.file.url) is .Some(a) { out.append_cloned(a) }
+    if x.within.lookup(partition_key(f)) is .Some(a) { out.append_cloned(a) }
+    out
+}
+
+/// The partition specs of `o` without a partition: those without fields, and those whose fields are all void.
+pub fn Open.wide_specs(o: Open) -> Vec<i32> { [s.id for s in o.table.specs if s.fields.all(|p: iceberg.PartField| -> bool { p.transform == .Void })] }
+
+/// What to rewrite of the files `c`. `among` limits it to files that a filter may match.
+pub fn choose(o: Open, c: Contents, among: Option<Vec<str>>, by: Choice) -> Vec<Batch> {
+    let wide: Vec<i32> = o.wide_specs()
+    let x: DeleteIndex = index_deletes(c.deletes, wide)
+    let some: Map<str, bool> = Map.new()
+    if among is .Some(us) { for u in us { some.insert(u.clone(), true) } }
+    let now: i32 = o.spec_id()
+    // Files of one partition, in the order they were written in.
+    let names: Vec<str> = []
+    let at: Map<str, u64> = Map.new()
+    let sorted: Vec<Held> = c.data.clone()
+    sorted.sort_by(|a: Held, b: Held| -> std.Ordering {
+        let k: std.Ordering = (a.file.seq ?? 0).cmp(b.file.seq ?? 0)
+        if k != .Equal { return k }
+        let k: std.Ordering = (a.file.first_row ?? 0).cmp(b.file.first_row ?? 0)
+        if k != .Equal { k } else { a.file.url.cmp(b.file.url) }
+    })
+    let by_part: Vec<Vec<Held>> = []
+    for f in sorted {
+        if among is .Some(_) && !some.contains(f.file.url) { continue }
+        let name: str = if f.spec == now { partition_key(f) } else { "" }
+        let k: u64 = at.lookup(name) ?? by_part.len()
+        if k == by_part.len() { at.insert(name.clone(), k); by_part.push([]); names.push(name) }
+        by_part[k].push(f.clone())
+    }
+    let out: Vec<Batch> = []
+    for fs in by_part {
+        let mine: Vec<Held> = [f.clone() for f in fs if by.all || f.file.size < by.least || f.file.size > by.most || worn(f, x.of(f), wide, by)]
+        for b in packed(mine, now, by) {
+            if by.all || worth(b, x, wide, by) { out.push(b.clone()) }
+        }
+    }
+    out
+}
+
+/// Files in turn, in batches of at most `group_bytes`.
+priv fn packed(fs: Vec<Held>, now: i32, by: Choice) -> Vec<Batch> {
+    let out: Vec<Batch> = []
+    for f in fs {
+        if out.len() == 0 || out[out.len() - 1].bytes + f.file.size > by.group_bytes {
+            out.push(Batch { spec: f.spec, partition: if f.spec == now { f.file.partition.clone() } else { [] }, files: [] })
+        }
+        let k: u64 = out.len() - 1
+        out[k].bytes += f.file.size
+        out[k].rows += f.file.rows
+        out[k].files.push(f.clone())
+    }
+    for i in 0..out.len() { out[i].outputs = outputs(out[i].bytes, by) }
+    out
+}
+
+/// Whether rewriting `b` makes anything better.
+priv fn worth(b: Batch, x: DeleteIndex, wide: Vec<i32>, by: Choice) -> bool {
+    let several: bool = b.files.len() > 1
+    if several && b.files.len().to_i64() >= by.min_files || several && b.bytes > by.target || b.bytes > by.most { return true }
+    b.files.any(|f: Held| -> bool { worn(f, x.of(f), wide, by) })
+}
+
+/// How many files to make of `bytes`. A last file that would be small is spread over the others, if they stay
+/// within bounds.
+priv fn outputs(bytes: i64, by: Choice) -> i64 {
+    if bytes < by.target { return 1 }
+    let whole: i64 = bytes / by.target
+    if bytes % by.target > by.least { return whole + 1 }
+    let each: i64 = bytes / whole
+    if each < std.num.min(by.target + by.target / 10, by.target + (by.most - by.target) / 2) { whole } else { whole + 1 }
+}
+
+/// The delete files that no data file needs: what they are about is gone, or everything in their partition is newer.
+pub fn dangling(o: Open, c: Contents) -> Vec<Held> {
+    let wide: Vec<i32> = o.wide_specs()
+    let seqs: Map<str, i64> = Map.new()
+    // The oldest data in each partition, and at all.
+    let first: Map<str, i64> = Map.new()
+    let ever: i64 = std.i64.MAX
+    for f in c.data {
+        let q: i64 = f.file.seq ?? 0
+        seqs.insert(f.file.url.clone(), q)
+        let k: str = partition_key(f)
+        first.insert(k.clone(), std.num.min(first.lookup(k) ?? std.i64.MAX, q))
+        ever = std.num.min(ever, q)
+    }
+    let out: Vec<Held> = []
+    for d in c.deletes {
+        let q: i64 = d.file.seq ?? 0
+        let oldest: i64 = if d.file.referenced is .Some(u) { seqs.lookup(u) ?? std.i64.MAX } else if d.file.content == .EqualityDeletes && wide.contains(d.spec) { ever } else { first.lookup(partition_key(d)) ?? std.i64.MAX }
+        if if d.file.content == .EqualityDeletes { q <= oldest } else { q < oldest } { out.push(d.clone()) }
+    }
+    out
+}

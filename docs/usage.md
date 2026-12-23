@@ -99,7 +99,7 @@ insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
 
-A table gets format version 2, or 3 if it has defaults or times in nanoseconds; `with ('format-version' = 3)` chooses.
+A table gets format version 2, or 3 if it has defaults, times in nanoseconds, variants or geometries; `with ('format-version' = 3)` chooses.
 `location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
 table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
 
@@ -119,8 +119,6 @@ The rows of one insert have to fit in memory.
 
 A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
-
-`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
 
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
@@ -201,6 +199,10 @@ its average, deviation and quartiles, and how many rows and nulls there are. Dif
 Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
 
 ```sql
+call system.rewrite_data_files('sales.orders');
+call system.rewrite_data_files(table => 'sales.orders', sort_order => 'hilbert(region, customer)', where => 'day >= ''2026-12-01''',
+    options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true'));
+call system.rewrite_position_delete_files('sales.orders');
 call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
 call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
 call system.rewrite_manifests('sales.orders');
@@ -212,15 +214,46 @@ alter table sales.orders write ordered by region, at desc;
 
 | Procedure | What it does |
 |---|---|
+| `rewrite_data_files` | Compaction: joins small files, splits large ones, and leaves deleted rows out. See [below](#compaction) |
+| `rewrite_position_delete_files` | Merges the delete files of a partition into one for each data file, or on version 3 into deletion vectors |
+| `convert_equality_deletes` | Turns deletes by equality into deletes by position, so that reads needn't compare keys. Not one of Spark's |
 | `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
 | `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
 | `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
 | `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
+| `compute_table_stats` | Counts about how many different values each column has, or each of `columns`, for the planner here and in other engines. For the newest snapshot, or `snapshot_id` |
+| `compute_partition_stats` | Writes how many rows, files and deletes each partition has, and when it last changed |
+| `add_files` | Makes Parquet files part of the table where they lie: one file, or all in a directory, `source_table => '`parquet`.`s3://bucket/dir`'`. Partition values come from directories called `day=2026-12-01`, or else from the footers. Columns are matched by field id, or by name in files without ids |
+| `register_table` | Gives a table that is there already, by its metadata file, a name in the catalog |
+| `repair_table` | Corrects sizes and numbers of rows that aren't what the files have, and with `repair_column_metrics` counts and bounds of columns. `dry_run` only counts them |
+| `rewrite_table_path` | Prepares a move: writes the metadata again with `target_prefix` for `source_prefix`, and a list of files to copy, one `from,to` on each line. The table stays as it is. After the copy, `register_table` gives the new one its name. With `start_version`, the name of a metadata file, only what came after it. Search indexes need a `REINDEX` afterwards |
 | `ancestors_of` | Lists the snapshots that the current one came from |
 
 Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
 `gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
+
+### Compaction
+
+Without `strategy` or `sort_order`, rows keep the order they are in (`binpack`). `strategy => 'sort'` sorts by the table's
+own order, set with `ALTER TABLE .. WRITE ORDERED BY`. `sort_order` says another:
+
+| `sort_order` | Good for |
+|---|---|
+| `a, day(b) desc nulls last` | Filters on the first column |
+| `hilbert(a, b)` | Filters on either column or both. Any number up to 16, though each more makes the others weaker |
+| `zorder(a, b)` | The same, a little less close |
+
+Which files are rewritten, and how large the new ones are, follows Iceberg's options and defaults:
+`target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`,
+`delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, and
+`partial-progress.enabled` with `partial-progress.max-commits`, which commits part by part so that a run that stops keeps
+what it did. `where` limits it to files that may have matching rows. Files of an older partition spec move to the newest.
+
+Others can go on writing meanwhile. Rows that they delete from a file being rewritten are deleted from its successor. If
+they replace such a file themselves, the call gives way and leaves nothing behind. Row ids stay as they are.
+
+Not there yet: a branch other than `main`, and `output-spec-id`.
 
 ## Geometries
 
@@ -229,6 +262,11 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 `st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
 `st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
 (`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+In `CREATE TABLE` the types are `geometry`, `geometry('EPSG:3857')`, `geography` and `geography('OGC:CRS84', 'karney')`,
+the last saying how edges run. Without a reference system they have Iceberg's own, longitude and latitude. Files and
+manifests get the box around all geometries; for geographies only when they are points, since an edge on the globe can
+leave the box around its ends. `&&` with a constant skips files and row groups by those boxes.
 
 Geometric computation, such as distances and areas, isn't there.
 
@@ -249,8 +287,13 @@ There are `variant_extract`, `variant_extract_string`, `variant_exists`, `varian
 
 Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
 from whatever columns each file has for it. A query that takes only fields of it (`v.a`, `v.b.c::date`, `v.l[1].x`) reads
-only the columns those are in, and a filter on such a field skips what the bounds of its column rule out. In Arrow they are the extension type `arrow.parquet.variant`: a struct of
-`metadata` and `value`.
+only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
+In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
+
+A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
+manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
+widest. Variants inside lists and structs are written whole.
 
 ## Storage
 
@@ -344,7 +387,20 @@ A word is a run of letters and digits, whatever their case. Everything else part
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
 constant. A null text is neither found nor not found.
 
-A search reads the text of every row, unless the column has an index:
+`bm25` ranks. It takes a text column of a table and the words to look for, and gives more to texts that have
+them often, are short, or have the rarer ones:
+
+```sql
+select id, bm25(body, 'disk failure') as score from tickets where hasAnyTokens(body, 'disk failure')
+order by score desc, id limit 10
+```
+
+The formula is Lucene's, with k1 = 1.2 and b = 0.75. How rare a word is, and how long texts are on average, is
+taken from the whole table, whatever else the query asks for. A text without the words has 0, a null has null.
+Without an index it reads every text of the table for that. With one it reads the index, and the texts only of files
+that the index doesn't cover.
+
+A search or a ranking reads the text of every row, unless the column has an index:
 
 ```sql
 create index on tickets using text (body)                              -- `with (positions = false)` makes it smaller
@@ -354,8 +410,8 @@ reindex tickets                                                        -- after 
 An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
 its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. A text
 that is only searched, and not shown, isn't read at all where the index can tell. `not` still reads the text.
-On 4 million comments of Hacker News (586 MB compressed) an index took 18 seconds and 1.8 GB of memory to make
-with 4 cores, and is 712 MB.
+On 4 million comments of Hacker News (586 MB compressed) an index took 12 seconds and 1.5 GB of memory to make
+with 4 cores, and is 521 MB, of which positions are 280.
 
 ## Iceberg REST catalogs
 

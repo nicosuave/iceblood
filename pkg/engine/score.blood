@@ -1,0 +1,88 @@
+/// `bm25(text, 'words')`: how well a text fits a search, higher being better.
+///
+/// For each word, with `n` of the table's `N` texts having it, `tf` times in this one of `len` words, where
+/// texts have `avg` on average:
+///
+///     weight = ln(1 + (N - n + 0.5) / (n + 0.5))
+///     norm   = k1 * (1 - b + b * len / avg)
+///     score  = weight - weight / (1 + tf / norm)
+///
+/// That is Lucene's form (`BM25Similarity`), with its k1 = 1.2 and b = 0.75. It has no factor `k1 + 1`, which
+/// changes no order, and it can't fall as `tf` grows, whatever the rounding. A word that is given twice
+/// counts twice, as there. Lucene rounds lengths to a byte; here they are exact.
+///
+/// `N`, `n` and `avg` are of all rows of the table that aren't deleted, whatever else the query asks for, so a
+/// row's score doesn't depend on its neighbours. They are queries by themselves over the same snapshot,
+/// which [[fuse_all]] reads together. Rows without a text have no score and aren't counted.
+///
+/// All that is asked of a text is how often words are in it, which an index can tell: see [[count_apart]].
+/// Whether it does or the text is read, everything from there on is the same, and so are the scores.
+namespace engine
+
+priv const K1: f64 = 1.2
+priv const B: f64 = 0.75
+
+priv fn bm25(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    if args.len() != 2 { fail at_error(c.at, "bm25 takes a column and the words to look for") }
+    if args[1].op == .Null { return exec.Ex.null(.Double) }
+    if args[1].op != .Const || args[1].typ != .Text { fail unsupported("bm25 with words that aren't constant") }
+    let base: Option<(u64, u64)> = .None
+    if args[0].op == .Col && args[0].typ == .Text { for (id, t, f) in b.bases { if id == args[0].v.to_u64() { base = .Some((t, f)) } } }
+    let .Some((table, field)) = base else { fail at_error(c.at, "bm25 needs a text column of a table, whose texts it compares") }
+    outside_lambdas(b, "bm25")?
+    let words: Vec<str> = [std.text.from_utf8_lossy(w) for w in fts.words_of(args[1].s)]
+    let texts: exec.Ex = total_of(mut b, table, field, .Texts)?
+    let all: exec.Ex = total_of(mut b, table, field, .Words)?
+    // `norm` as a constant and a factor of the length. Where all texts are empty no word is found either.
+    let slope: exec.Ex = arithmetic(.Div, arithmetic(.Mul, double_const(K1 * B), cast(texts.clone(), .Double)?)?, cast(all, .Double)?)?
+    let len: exec.Ex = call_of(.CountWords, .Int, [args[0].clone()])
+    let norm: exec.Ex = arithmetic(.Add, double_const(K1 * (1.0 - B)), arithmetic(.Mul, cast(len, .Double)?, move slope)?)?
+    // What a text without any of the words has: 0, or null if there is no text.
+    let sum: exec.Ex = choose([is_null(args[0]), exec.Ex.null(.Double), double_const(0.0)])?
+    for w in words {
+        let having: exec.Ex = total_of(mut b, table, field, .Having(w.clone()))?
+        let without: exec.Ex = arithmetic(.Sub, texts.clone(), having.clone())?
+        let odds: exec.Ex = arithmetic(.Div, arithmetic(.Add, cast(without, .Double)?, double_const(0.5))?, arithmetic(.Add, cast(having, .Double)?, double_const(0.5))?)?
+        let weight: exec.Ex = call_of(.Ln, .Double, [arithmetic(.Add, double_const(1.0), move odds)?])
+        let tf: exec.Ex = call_of(.CountWords, .Int, [args[0].clone(), exec.Ex.text(w)])
+        let share: exec.Ex = arithmetic(.Add, double_const(1.0), arithmetic(.Div, cast(tf.clone(), .Double)?, norm.clone())?)?
+        let score: exec.Ex = arithmetic(.Sub, weight.clone(), arithmetic(.Div, weight.clone(), move share)?)?
+        sum = arithmetic(.Add, move sum, choose([compare(.Eq, tf, exec.Ex.int(0))?, double_const(0.0), move score])?)?
+    }
+    sum
+}
+
+/// What of a whole column of texts is asked.
+priv enum Total {
+    Texts
+    Words
+    /// How many texts have a word.
+    Having(str)
+}
+
+/// `select total from t where words(c) >= 0`, for column `c`: `count(words(c))`, `sum(words(c))` or `count(case
+/// when words(c, word) > 0 then 1 end)`. The filter drops nulls, which none of them counts, and that all have one
+/// lets [[fuse_all]] read them together.
+priv fn total_of(mut b: Binder, table: u64, field: u64, total: Total) -> exec.Ex fails { exec.Error } {
+    let c: sql.Expr = .Column { path: [b.tables[table].table.fields[field].name.clone()], at: 0 }
+    let some: sql.Expr = .Binary { op: .GreaterEq, left: call("#words", [c.clone()]), right: .Number { text: "0" } }
+    let value: sql.Expr = match total {
+        .Texts => call("count", [call("#words", [move c])]),
+        .Words => call("sum", [call("#words", [move c])]),
+        .Having(w) => {
+            let has: sql.Expr = .Binary { op: .Greater, left: call("#words", [move c, .Text { value: w.clone() }]), right: .Number { text: "0" } }
+            call("count", [.Case { operand: [], whens: [move has, .Number { text: "1" }], other: [] }])
+        }
+    }
+    let item = sql.SelectItem { expr: move value, alias: "", text: "" }
+    let from: sql.TableRef = .Table { path: b.tables[table].path.clone(), alias: "", columns: [], at: 0 }
+    let s = sql.Select { distinct: false, items: [move item], from: [move from], filter: [move some], group: [], having: [], qualify: [] }
+    let q = sql.Query { with: [], body: .Select { select: move s }, order: [], limit: [], offset: [] }
+    // Nothing around it may be seen, such as a `WITH` of the table's name.
+    let scopes: Vec<Scope> = std.mem.replace(mut b.scopes, [empty_scope()])
+    let x: exec.Ex = bind_scalar(mut b, q)?
+    b.scopes = move scopes
+    x
+}
+
+priv fn call(name: str, args: Vec<sql.Expr>) -> sql.Expr { .Call { call: sql.Call { name: name.clone(), args: args.clone(), at: 0 } } }
