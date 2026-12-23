@@ -21,6 +21,7 @@ Every engine gets the same SQL text. iceblood parses and plans it like any other
 - **Warm**: the same query again in one process, after its first run.
 - **Process**: a whole cold process by the harness's own clock, so with starting up, loading extensions and printing.
 - **Requests and MB**: what the store counted, for each engine alike. The last command above simulates a slower link, where reading more than a query needs costs the most.
+- **Exit status**: 1 when iceblood fails a query, answers it differently, or reads over 10% more than the thriftier DuckDB when cold. `--read-limit` changes the 10%.
 - **Threads**: iceblood gets `--threads`, one for each core. DuckDB and ClickHouse get `--other-threads`, about four for each core, because theirs wait on reads and both are mostly faster that way.
 - **Engines ending in `-nocache`** keep file metadata between runs but not file contents. iceblood has no cache of file contents, so compare it with these when warm.
 - ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.

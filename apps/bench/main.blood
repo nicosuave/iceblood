@@ -30,6 +30,7 @@ run only:
   --ca FILE          the authority behind its certificate
   --latency-us N, --jitter-us N, --conn-mbps N, --total-mbps N
                      the network to simulate (default 20000, 0, 100, 1500)
+  --read-limit N     the most a cold iceblood run may read, as a percentage of DuckDB's (default 110, 0 for no limit)
   --timeout N        seconds a process may take (default 300)
   --out FILE         append every measurement to FILE as CSV
 "
@@ -49,6 +50,7 @@ priv struct Args {
     priv jitter_us: u64 = 0,
     priv conn_mbps: u64 = 100,
     priv total_mbps: u64 = 1500,
+    priv read_limit: u64 = 110,
     priv out: str = "",
 }
 
@@ -93,6 +95,7 @@ priv fn parse(xs: Vec<str>) -> Args fails { BadArg } {
         else if x == "--jitter-us" { a.jitter_us = number(v, x)? }
         else if x == "--conn-mbps" { a.conn_mbps = number(v, x)? }
         else if x == "--total-mbps" { a.total_mbps = number(v, x)? }
+        else if x == "--read-limit" { a.read_limit = number(v, x)? }
         else if x == "--queries" {
             a.queries = []
             if v == "all" { continue }
@@ -144,6 +147,7 @@ priv struct Row {
     /// Of the whole warm process, its first run included.
     priv warm_traffic: s3sim.Stats,
     priv verdict: str,
+    priv failed: bool,
 }
 
 priv fn ms(us: u64) -> str { "${(us + 500) / 1000}" }
@@ -155,11 +159,30 @@ priv fn record(a: Args, line: str) needs { std.sys.Fs } {
     std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) ?? ()
 }
 
-priv fn measure(a: Args, l: bench.Layout) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { bench.RunError } {
+/// What is wrong with iceblood's row beside DuckDB's: a failure, a different answer, or reading too much.
+priv fn complaint(rows: Vec<Row>, limit: u64) -> Option<str> {
+    let theirs: u64 = 0
+    for r in rows {
+        let duck: bool = r.engine == .Duck || r.engine == .DuckBare
+        if duck && r.cold.len() > 0 && (theirs == 0 || r.traffic.bytes < theirs) { theirs = r.traffic.bytes }
+    }
+    for r in rows {
+        if r.engine != .Iceblood { continue }
+        if r.verdict != "matches" { return .Some(r.verdict.clone()) }
+        if theirs > 0 && bench.over_reads(r.traffic.bytes, theirs, limit) {
+            return .Some("read ${r.traffic.bytes / 1_000_000} MB, DuckDB ${theirs / 1_000_000} MB")
+        }
+    }
+    .None
+}
+
+/// Returns what was wrong with iceblood's runs.
+priv fn measure(a: Args, l: bench.Layout) -> Vec<str> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { bench.RunError } {
     let s: bench.Setup = bench.Setup { lake: "${a.bucket}/${lake_name(a)}-${l.label()}", ..a.setup.clone() }
     let _: str = bench.ask(s.store, "POST", "/_sim/set?latency-us=${a.latency_us}&jitter-us=${a.jitter_us}&conn-mbps=${a.conn_mbps}&total-mbps=${a.total_mbps}&fail-every=0")?
     std.sys.Stdio.write_out("\n### ${s.lake}\n\n| Query | Engine | Cold ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |\n|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---|\n") ?? ()
     let seed: u64 = std.sys.Clock.now() | 1
+    let wrong: Vec<str> = []
     for q in a.queries {
         let name: str = "q$q"
         let printed: str = bench.duck(s, "", "${bench.duck_prelude(s)}SELECT query FROM ${a.setup.suite.label()}_queries() WHERE query_nr = $q;")?
@@ -168,7 +191,7 @@ priv fn measure(a: Args, l: bench.Layout) needs { std.sys.Process, std.sys.Fs, s
         let want: Vec<Vec<str>> = []
         for line in bench.duck(s, db_path(a), "${l.mask(lake_name(a))}\n$sql;")?.lines() { if line.len() > 0 { want.push(bench.fields(line, ',')) } }
         let rows: Vec<Row> = []
-        for e in a.engines { rows.push(Row { engine: e, cold: [], warm: [], process: [], traffic: s3sim.Stats {}, warm_traffic: s3sim.Stats {}, verdict: "" }) }
+        for e in a.engines { rows.push(Row { engine: e, cold: [], warm: [], process: [], traffic: s3sim.Stats {}, warm_traffic: s3sim.Stats {}, verdict: "", failed: false }) }
         // Every round visits the engines in a new order, so drift in the machine hits all alike.
         // The last round is the warm one.
         for round in 0..a.rounds + 1 {
@@ -186,13 +209,15 @@ priv fn measure(a: Args, l: bench.Layout) needs { std.sys.Process, std.sys.Fs, s
             let warm: bool = round == a.rounds
             if warm && a.again == 0 { break }
             for k in order {
-                if rows[k].verdict.len() > 0 && rows[k].verdict != "matches" { continue }
+                // An engine that can't run it isn't asked again. One that answers differently is still timed.
+                if rows[k].failed { continue }
                 let e: bench.Engine = rows[k].engine
                 let _: str = bench.ask(s.store, "POST", "/_sim/reset")?
                 let r: Result<bench.Trial, bench.RunError> = try bench.run(e, s, sql, if warm { a.again } else { 0 })
                 let net: s3sim.Stats = bench.traffic(s.store)?
                 match move r {
                     .Err(err) => {
+                        rows[k].failed = true
                         rows[k].verdict = match err { .TimedOut => "timed out", .Failed { why } => "failed: $why" }
                         record(a, "${s.lake},$name,${e.label()},$round,failed,0,0,0,0")
                     }
@@ -224,7 +249,9 @@ priv fn measure(a: Args, l: bench.Layout) needs { std.sys.Process, std.sys.Fs, s
             let more_mb: u64 = beyond(r.warm_traffic.bytes, r.traffic.bytes) / runs / 1_000_000
             std.sys.Stdio.write_out("| Q$q | ${r.engine.label()} | $cold | $warm | $process | ${requests(r.traffic)} | ${r.traffic.bytes / 1_000_000} | $more | $more_mb | ${r.verdict} |\n") ?? ()
         }
+        if complaint(rows, a.read_limit) is .Some(what) { wrong.push("${s.lake} Q$q: $what") }
     }
+    wrong
 }
 
 priv fn requests(s: s3sim.Stats) -> u64 { s.gets + s.heads + s.lists }
@@ -257,8 +284,14 @@ pub fn main() -> u8 {
                 let .Some(l) = bench.Layout.of(a.words[i]) else { fail BadArg { msg: "unknown layout ${a.words[i]}" } }
                 layouts.push(l)
             }
-            if a.words[0] == "make" { make(a, layouts)? } else { for l in layouts { measure(a, l)? } }
-            0
+            if a.words[0] == "make" {
+                make(a, layouts)?
+                return 0
+            }
+            let wrong: Vec<str> = []
+            for l in layouts { wrong.append_move(measure(a, l)?) }
+            for w in wrong { say("bench: iceblood on $w") }
+            if wrong.len() > 0 { 1 } else { 0 }
         } catch {
             BadArg { msg } => { say("bench: $msg"); 2 }
             bench.MakeError.Sql { error } => { say("bench: ${why(error)}"); 1 }
