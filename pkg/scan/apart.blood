@@ -1,0 +1,236 @@
+/// Nested columns as columns of their parts, for a sink that asks for them so: see [[Column.apart]]. Nothing is copied
+/// per value but numbers, where [[join_rows]] writes each row's bytes. DuckDB (`ListVector`, `StructVector`) and Arrow lay
+/// them out alike.
+namespace scan
+
+/// One part of a nested column, for every slot it has in a batch. The whole has a slot for each row. The fields of a
+/// struct have those of the struct, and what is inside a list or a map has one for each element.
+pub struct Slots {
+    pub n: u64 = 0,
+    /// A number or its first word, the number of a text in the table of the part's own column, or the first element of a
+    /// list or a map.
+    pub vals: Vec<i64> = [],
+    /// The second words, when any is needed.
+    pub high: Vec<i64> = [],
+    /// How many elements a list or a map has.
+    pub lens: Vec<i64> = [],
+    /// Whether some are null, and then a bit for each that isn't. What is in a null is null.
+    pub nulls: bool = false,
+    pub valid: Vec<u64> = [],
+}
+
+priv fn Slots.clear(mut s: Slots) {
+    s.n = 0
+    s.vals.clear()
+    s.high.clear()
+    s.lens.clear()
+    s.nulls = false
+    s.valid.clear()
+}
+
+/// Which entries of a leaf start a slot: those that repeat at `rep` or less and are defined from `item` on. `near` is the
+/// level from which what is around the slot isn't null.
+@derive(Copy)
+priv struct Around {
+    priv rep: u32,
+    priv item: u32,
+    priv near: u32,
+}
+
+/// What a [[parquet.RowCursor]] has for some rows.
+priv struct Entries {
+    priv reps: Vec<u32> = [],
+    priv defs: Vec<u32> = [],
+    priv words: Vec<i64> = [],
+    priv high: Vec<i64> = [],
+}
+
+/// The entries of `c` in the rows of `sel`, and one that says nothing for each other row.
+@overflow(wrap)
+priv fn Entries.keep(mut e: Entries, c: parquet.RowCursor, sel: [u64]) {
+    e.reps.clear()
+    e.defs.clear()
+    e.words.clear()
+    e.high.clear()
+    let row: u64 = 0
+    let wanted: bool = false
+    for i in c.at..c.end {
+        let first: bool = c.reps[i] == 0
+        if first {
+            wanted = (sel[row >> 6] >> (row & 63)) & 1 == 1
+            row += 1
+        }
+        if !wanted && !first { continue }
+        e.reps.push(c.reps[i])
+        e.defs.push(if wanted { c.defs[i] } else { 0 })
+        e.words.push(if wanted { c.words[i] } else { 0 })
+        if c.high.len() > 0 { e.high.push(if wanted { c.high[i] } else { 0 }) }
+    }
+}
+
+/// Reads the next `n` rows of nested column `j` into `out`, by part. What it has for rows that aren't in `sel` means nothing: pages
+/// that only have such rows may not have been read, and a row is in different pages of each leaf.
+@overflow(wrap)
+priv fn part_rows(mut j: Joiner, spec: ScanSpec, absent: [Const], bytes: parquet.Source, n: u64, sel: [u64], mut names: Vec<parquet.StrTable>, mut out: Vec<Slots>) fails { parquet.Error } {
+    for k in 0..singles_of(j.nest) {
+        if j.owed > 0 { j.leaves[k].skip(bytes, j.owed, mut names[j.nest.from + k])? }
+        j.leaves[k].read(bytes, n, mut names[j.nest.from + k])?
+    }
+    j.owed = 0
+    let all: bool = true
+    for i in 0..n >> 6 { all = all && sel[i] == std.u64.MAX }
+    if n & 63 != 0 { all = all && sel[n >> 6] == (1u64 << (n & 63)) - 1 }
+    if !all {
+        while j.kept.len() < j.leaves.len() { j.kept.push(Entries {}) }
+        for k in 0..singles_of(j.nest) { j.kept[k].keep(j.leaves[k], sel) }
+    }
+    let parts: view Vec<iceberg.Part> = spec.columns[j.nest.col].nested
+    while out.len() < parts.len() { out.push(Slots {}) }
+    j.fill(parts, absent, !all, 0, Around { rep: 0, item: 0, near: 0 }, mut names, mut out)?
+    if out[0].n != n { fail .InvalidPage }
+    for l in mut j.leaves { l.at = l.end }
+}
+
+/// Fills part `i` and those in it, from `kept` if `some`.
+priv fn Joiner.fill(j: Joiner, parts: Vec<iceberg.Part>, absent: [Const], some: bool, i: u64, a: Around, mut names: Vec<parquet.StrTable>, mut out: Vec<Slots>) fails { parquet.Error } {
+    let p: view iceberg.Part = parts[i]
+    let l: Place = j.nest.places[i]
+    let k: u64 = j.nest.before[i]
+    let c: view parquet.RowCursor = j.leaves[k]
+    let reps: [u32] = if some { j.kept[k].reps } else { c.reps[c.at..c.end] }
+    let defs: [u32] = if some { j.kept[k].defs } else { c.defs[c.at..c.end] }
+    let words: [i64] = if some { j.kept[k].words } else { c.words[c.at..c.end] }
+    let high: [i64] = if some { j.kept[k].high } else if c.high.len() > 0 { c.high[c.at..c.end] } else { c.high[0..0] }
+    let s: Slots = std.mem.replace<Slots>(mut out[i], Slots {})
+    s.clear()
+    // Whether every entry is a slot with a value, as nearly always.
+    let plain: bool = l.there && all_from(defs, l.def) && all_to(reps, a.rep)
+    match p.form {
+        .Value if !l.there => { fill_absent(absent[j.nest.from + k], reps, defs, a, mut names[j.nest.from + k], mut s) }
+        .Value => {
+            if plain {
+                put_words(mut s.vals, words)
+                put_words(mut s.high, high)
+                s.n = s.vals.len()
+            } else {
+                fill_values(words, reps, defs, a, l.def, mut s)
+                if high.len() > 0 { pick_high(high, reps, defs, a, mut s.high) }
+            }
+        }
+        .Struct => { if plain { s.n = reps.len() } else { fill_struct(reps, defs, a, if l.there { l.def } else { NEVER }, mut s) } }
+        .List | .Map => { fill_lists(reps, defs, a, if l.there { l.def } else { NEVER }, l.item, l.rep, mut s) }
+    }
+    if p.form == .Value {
+        out[i] = move s
+        return
+    }
+    let within: Around = if p.form == .Struct { Around { rep: a.rep, item: a.item, near: if l.there { l.def } else { NEVER } } }
+        else if l.there { Around { rep: l.rep, item: l.item, near: l.item } }
+        else { Around { rep: 0, item: NEVER, near: NEVER } }
+    let want: u64 = if p.form == .Struct { s.n } else if s.n == 0 { 0 } else { (s.vals[s.n - 1] + s.lens[s.n - 1]).to_u64() }
+    out[i] = move s
+    for q in iceberg.parts_of(parts, i) {
+        j.fill(parts, absent, some, q, within, mut names, mut out)?
+        // Leaves that disagree on the number of entries can't be from one table.
+        if out[q].n != want { fail .InvalidPage }
+    }
+}
+
+priv fn put_words(mut to: Vec<i64>, xs: [i64]) {
+    let at: u64 = to.len()
+    if at + xs.len() > to.cap() { to.reserve(xs.len()) }
+    to.items.copy_from_slice(at, xs, 0, xs.len())
+}
+
+/// More than any level is.
+priv const NEVER: u32 = std.u32.MAX
+
+@overflow(wrap)
+priv fn all_from(xs: [u32], least: u32) -> bool {
+    let low: u32 = std.u32.MAX
+    for x in xs { low = std.num.min(low, x) }
+    low >= least
+}
+
+@overflow(wrap)
+priv fn all_to(xs: [u32], most: u32) -> bool {
+    let top: u32 = 0
+    for x in xs { top = std.num.max(top, x) }
+    top <= most
+}
+
+/// Adds whether the next slot has something in it.
+@inline
+@overflow(wrap)
+priv fn Slots.note(mut s: Slots, there: bool) {
+    if s.n & 63 == 0 { s.valid.push(0) }
+    if there { s.valid[s.n >> 6] = s.valid[s.n >> 6] | (1u64 << (s.n & 63)) } else { s.nulls = true }
+    s.n += 1
+}
+
+@overflow(wrap)
+priv fn fill_values(words: [i64], reps: [u32], defs: [u32], a: Around, def: u32, mut s: Slots) requires words.len() == reps.len() && defs.len() == reps.len() {
+    for e in 0..reps.len() {
+        if reps[e] > a.rep || defs[e] < a.item { continue }
+        s.vals.push(if defs[e] >= def { words[e] } else { 0 })
+        s.note(defs[e] >= def)
+    }
+}
+
+@overflow(wrap)
+priv fn pick_high(high: [i64], reps: [u32], defs: [u32], a: Around, mut out: Vec<i64>) requires high.len() == reps.len() && defs.len() == reps.len() {
+    for e in 0..reps.len() { if reps[e] <= a.rep && defs[e] >= a.item { out.push(high[e]) } }
+}
+
+@overflow(wrap)
+priv fn fill_struct(reps: [u32], defs: [u32], a: Around, def: u32, mut s: Slots) requires defs.len() == reps.len() {
+    for e in 0..reps.len() { if reps[e] <= a.rep && defs[e] >= a.item { s.note(defs[e] >= def) } }
+}
+
+@overflow(wrap)
+priv fn fill_lists(reps: [u32], defs: [u32], a: Around, def: u32, item: u32, rep: u32, mut s: Slots) requires defs.len() == reps.len() {
+    let from: i64 = 0
+    let to: i64 = 0
+    for e in 0..reps.len() {
+        if reps[e] <= a.rep && defs[e] >= a.item {
+            if s.n > 0 { s.lens.push(to - from) }
+            from = to
+            s.vals.push(from)
+            s.note(defs[e] >= def)
+        }
+        if def != NEVER && reps[e] <= rep && defs[e] >= item { to += 1 }
+    }
+    if s.n > 0 { s.lens.push(to - from) }
+}
+
+/// A field added since reads as its default where the struct is there.
+priv fn fill_absent(v: Const, reps: [u32], defs: [u32], a: Around, mut names: parquet.StrTable, mut s: Slots) requires defs.len() == reps.len() {
+    let (word, high): (Option<i64>, i64) = match v {
+        .Int(x) => (.Some(x), x >> 63),
+        .Long(high, low) => (.Some(low), high),
+        .Text(x) => (.Some(names.intern(x).to_i64()), 0),
+        .Null | .Unread => (.None, 0),
+    }
+    for e in 0..reps.len() {
+        if reps[e] > a.rep || defs[e] < a.item { continue }
+        s.vals.push(word ?? 0)
+        if v is .Long(_, _) { s.high.push(high) }
+        s.note(word is .Some(_) && defs[e] >= a.near)
+    }
+}
+
+/// Makes `n` rows of which nothing is known but which are null, as `ids` says.
+priv fn blank_rows(parts: [iceberg.Part], ids: [u32], n: u64, mut out: Vec<Slots>) requires n <= ids.len() {
+    while out.len() < parts.len() { out.push(Slots {}) }
+    for i in 0..parts.len() { out[i].clear() }
+    blank_part(parts, 0, ids, n, mut out)
+}
+
+priv fn blank_part(parts: [iceberg.Part], i: u64, ids: [u32], n: u64, mut out: Vec<Slots>) requires i < parts.len() {
+    for e in 0..n {
+        out[i].vals.push(0)
+        if parts[i].form is .List | .Map { out[i].lens.push(0) }
+        out[i].note(i == 0 && ids[e] < parquet.NULL_ID)
+    }
+    if parts[i].form == .Struct { for q in iceberg.parts_of(parts, i) { blank_part(parts, q, ids, n, mut out) } }
+}
