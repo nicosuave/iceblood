@@ -1,0 +1,10 @@
+# Checks of full-text search
+
+They need `pip install duckdb "pyiceberg[sql-sqlite,pyarrow]" pyiceberg-core`. `BIN` is the built `iceblood`. All
+files go in `fts` and `hn` in the temporary directory.
+
+- `mk.py [ROWS_PER_FILE]` makes a table of eight files, with common and rare words, nulls, and position and
+  equality deletes. `cmp.py BIN SEED N [scan|index|words]` then compares N random filters with `ref.py`, a second
+  writing of the word rules: by scanning, with an index, or with an index without positions.
+- `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
+  [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.

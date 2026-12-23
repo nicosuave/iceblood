@@ -163,9 +163,10 @@ reindex tickets                                                        -- after 
 ```
 
 An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
-its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. It serves
-filters whose words are in an eighth of the rows or fewer. Making one takes about eight times as much memory
-as the 128 MB of compressed text that go in a part of it at once.
+its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. A text
+that is only searched, and not shown, isn't read at all where the index can tell. `not` still reads the text.
+On 4 million comments of Hacker News (586 MB compressed) an index took 18 seconds and 1.8 GB of memory to make
+with 4 cores, and is 712 MB.
 
 ## Iceberg REST catalogs
 
