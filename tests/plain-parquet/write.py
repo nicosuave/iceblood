@@ -148,7 +148,7 @@ def little(b, sim):
         for place, disk in [(b.tmp, b.tmp)] + ([("s3://bucket", b.tmp + "/bucket")] if sim else []):
             for order in ["", " order by a"]:
                 name = "/little%d%s" % (i, order.replace(" ", "_"))
-                err = b.ours("copy (select *, a * a * a * a as w from %s%s) to '%s' (format parquet, %s)" % (big, order, place + name, o), "--memory", "8", "--temp", temp)
+                err = b.ours("copy (select *, a::hugeint * a * a * a as w from %s%s) to '%s' (format parquet, %s)" % (big, order, place + name, o), "--memory", "8", "--temp", temp)
                 b.check("little memory, %s%s, %s" % (o, order, place), None, err)
                 if err:
                     continue
