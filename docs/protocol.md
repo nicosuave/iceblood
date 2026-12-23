@@ -23,7 +23,7 @@ where they say something.
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
-| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16}` |
+| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
 REST catalogs, and each part is percent-encoded. A table's own schema is that of
@@ -37,6 +37,30 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
+
+### Parameters
+
+A query can have parameters, written `?` or `$1`, whose values travel beside the SQL and are never part of
+its text. They follow the SQL in the body of `POST /v1/query` or `POST /v1/schema`:
+
+| Header | Meaning |
+|---|---|
+| `Iceblood-Sql-Length: N` | The body's first `N` bytes are the SQL, and the rest is an Arrow IPC stream. Without it, the whole body is SQL |
+
+The stream has one row, and its column `k` is parameter `k`, whatever the column is called. The types are:
+
+| Arrow type | Becomes |
+|---|---|
+| Null, and a null of any type below | NULL |
+| Bool, Utf8, LargeUtf8 | The same |
+| Int8 to Int64, UInt8 to UInt64 | A whole number |
+| Decimal128 with a scale of 0 or more | A decimal of that precision and scale |
+| Float32, Float64 | A double |
+| Date32, Date64 | A date. A Date64 with a time of day is an error (`22003`) |
+| Timestamp without a time zone, in any unit | A timestamp in microseconds. One that would lose digits is an error (`22003`) |
+
+Any other type is refused with 501 `0A000`. `"parameters":true` in `/v1/server` says that the server takes
+parameters.
 
 ## Results
 
@@ -100,6 +124,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `08P01` | The request is wrong |
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 401 | `28000` | The token is missing or wrong |
+| 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
 | 405 | `08P01` | The address takes another method |

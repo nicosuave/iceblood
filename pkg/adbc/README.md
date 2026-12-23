@@ -38,7 +38,21 @@ the query's order.
 There is one catalog, without a name. A nested namespace is a schema with dots in its name, and tables in no
 namespace are in a schema without a name.
 
-Not there yet: parameters, partitioned results and statistics. iceblood only reads, so there is no
+## Parameters
+
+A query can have parameters, `?` or `$1`, `$2` and so on. Their values travel beside the SQL as typed Arrow
+data and never become part of its text:
+
+```python
+cur.execute("select count(*) from lineitem where l_shipmode = ? and l_shipdate < ?", ["AIR", date(1995, 1, 1)])
+```
+
+A query runs with one row of values. They can be numbers, decimals of 128 bits, booleans, text, dates,
+timestamps and nulls. Binding by name isn't supported.
+
+## Limits
+
+Not there yet: partitioned results and statistics. iceblood only reads, so there is no
 ingestion, and there are no transactions: autocommit can't be turned off.
 
 ## Inside

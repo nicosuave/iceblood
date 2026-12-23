@@ -1,0 +1,189 @@
+/// From the C data interface to Blood: the values that a client binds to a query's parameters.
+///
+/// Only the one row that a query takes is copied. What the client's pointers lead to is trusted, as the
+/// interface demands: it carries no buffer lengths to check.
+namespace adbc
+
+/// Calls to functions that came with a client's structs.
+pub extern service Foreign {
+    @indirect fn release(call: u64, it: u64);
+    @indirect fn get(call: u64, stream: u64, out: u64) -> i32;
+    @indirect fn last_error(call: u64, stream: u64) -> u64;
+}
+
+priv const NO_ROW: str = "bind one row of parameters: each query runs with one set of values"
+
+/// Takes the values in the record batch at `array` as those of statement `h`, and releases it. After a
+/// failure the batch is still the client's.
+priv fn bind_row(h: u64, array: u64, schema: u64) needs { std.sys.Clock, C, Foreign, std.Unsafe } fails { client.Error } {
+    if array == 0 || schema == 0 { fail wrong("the values are NULL") }
+    let a: ArrowArray = at<ArrowArray>(array).read()
+    if a.length != 1 { fail unsupported(NO_ROW) }
+    keep_parameters(h, read_row(a, schema)?)?
+    release_foreign(at<u64>(array + 64).read(), array)
+    release_foreign(at<u64>(schema + 56).read(), schema)
+}
+
+priv fn release_foreign(call: u64, it: u64) needs { Foreign } { if call != 0 { Foreign.release(call, it) } }
+
+/// Takes the values from a stream that holds one row, in any number of batches.
+priv fn bind_stream(h: u64, stream: u64) needs { std.sys.Clock, C, Foreign, std.Unsafe } fails { client.Error } {
+    if stream == 0 { fail wrong("the values are NULL") }
+    let s: ArrowArrayStream = at<ArrowArrayStream>(stream).read()
+    // Room for a schema and an array.
+    let room: u64 = allocate(72 + 80)?
+    at<ArrowSchema>(room).write(ArrowSchema {})
+    at<ArrowArray>(room + 72).write(ArrowArray {})
+    let r: Result<(), client.Error> = try {
+        if Foreign.get(s.get_schema, stream, room) != 0 { fail stream_failure(s, stream)? }
+        let found: Option<Vec<u8>> = .None
+        loop {
+            if Foreign.get(s.get_next, stream, room + 72) != 0 { fail stream_failure(s, stream)? }
+            let a: ArrowArray = at<ArrowArray>(room + 72).read()
+            if a.release == 0 { break }
+            let row: Result<Vec<u8>, client.Error> = if a.length == 0 { .Ok([]) } else if a.length > 1 || found is .Some(_) { .Err(unsupported(NO_ROW)) } else { try { read_row(a, room)? } }
+            release_foreign(a.release, room + 72)
+            let bytes: Vec<u8> = row?
+            if a.length == 1 { found = .Some(bytes) }
+        }
+        let .Some(bytes) = found else { fail unsupported(NO_ROW) }
+        keep_parameters(h, bytes)?
+    }
+    release_foreign(at<u64>(room + 56).read(), room)
+    release_memory(room)
+    r?
+    release_foreign(s.release, stream)
+}
+
+priv fn stream_failure(s: ArrowArrayStream, stream: u64) -> client.Error needs { C, Foreign, std.Unsafe } fails { client.Error } {
+    let why: str = read_text(Foreign.last_error(s.get_last_error, stream))? ?? "no reason given"
+    wrong("the stream of values failed: $why")
+}
+
+priv fn keep_parameters(h: u64, bytes: Vec<u8>) needs { std.sys.Clock } fails { client.Error } {
+    let (lease, s): (std.hot.BoxLease<Statement>, Statement) = hold<Statement>(h, "statement")?
+    s.parameters = bytes.clone()
+    std.hot.box_restore(move lease, move s)
+}
+
+/// The first row of a struct array as an Arrow stream.
+priv fn read_row(a: ArrowArray, schema: u64) -> Vec<u8> needs { C, std.Unsafe } fails { client.Error } {
+    let s: ArrowSchema = at<ArrowSchema>(schema).read()
+    if read_text(s.format)? != .Some("+s") || s.n_children != a.n_children { fail wrong("the values aren't a record batch") }
+    // Without columns there is nothing to send.
+    if a.n_children == 0 { return [] }
+    let fields: Vec<arrow.Field> = []
+    let columns: Vec<arrow.Array> = []
+    for i in 0..a.n_children.to_u64() {
+        let kid: u64 = at<u64>(a.children + i * 8).read()
+        let kind: u64 = at<u64>(s.children + i * 8).read()
+        let v: arrow.Array = read_value(at<ArrowArray>(kid).read(), kind, a.offset.to_u64(), i + 1)?
+        fields.push(arrow.Field.new("${i + 1}", v.data_type(), true))
+        columns.push(move v)
+    }
+    let schema = arrow.Schema.new(fields)
+    let whole: Result<std.bytes.Bytes, arrow.Error> = try { arrow.write_stream(schema, [arrow.RecordBatch.new(schema.clone(), move columns)?])? }
+    match whole {
+        .Ok(b) => b.view_of().to_vec()
+        .Err(e) => fail wrong("the values can't be sent: $e")
+    }
+}
+
+/// Value `row` of a column, whose type is at `schema`, as a column of one. `place` counts parameters from 1.
+priv fn read_value(a: ArrowArray, schema: u64, row: u64, place: u64) -> arrow.Array needs { C, std.Unsafe } fails { client.Error } {
+    let s: ArrowSchema = at<ArrowSchema>(schema).read()
+    let format: str = need_text(s.format, "a type")?
+    let i: u64 = a.offset.to_u64() + row
+    if format == "n" { return arrow.Array.Null(arrow.NullArray.new(1)) }
+    let valid: u64 = if a.n_buffers > 0 { at<u64>(a.buffers).read() } else { 0 }
+    let null: bool = a.null_count != 0 && valid != 0 && (at<u8>(valid + i / 8).read() >> (i % 8).to_u8()) & 1 == 0
+    if s.dictionary != 0 {
+        // The value itself is sent, and a null as one of the value's type.
+        let k: u64 = if null { 0 } else { read_key(format, at<u64>(a.buffers + 8).read(), i, place)? }
+        let values: ArrowArray = at<ArrowArray>(a.dictionary).read()
+        if null || k >= values.length.to_u64() { return arrow.Array.Null(arrow.NullArray.new(1)) }
+        return read_value(values, s.dictionary, k, place)?
+    }
+    let made: Result<arrow.Array, arrow.Error> = match format {
+        "u" | "U" | "vu" => {
+            let b: arrow.StringBuilder = arrow.StringBuilder.new()
+            let text: str = if null { "" } else { std.text.from_utf8(read_string(a, format, i)) catch { _ => fail wrong("parameter $place isn't UTF-8") } }
+            try {
+                if null { b.append_null() } else { b.append(text)? }
+                b.finish()
+            }
+        }
+        "b" => {
+            let bit: u8 = if null { 0 } else { (at<u8>(at<u64>(a.buffers + 8).read() + i / 8).read() >> (i % 8).to_u8()) & 1 }
+            try { arrow.Array.Boolean(arrow.BooleanArray.from_parts(arrow.Buffer.from_slice([bit]), one_null(null), 0, 1)?) }
+        }
+        _ => {
+            let (kind, width): (arrow.DataType, u64) = fixed_type(format, place)?
+            let raw: Vec<u8> = if null { Vec.filled<u8>(width, 0) } else { read_bytes(at<u64>(a.buffers + 8).read() + i * width, width) }
+            try { arrow.Array.Primitive(arrow.PrimitiveArray.from_parts(kind, arrow.Buffer.from_slice(raw), one_null(null), 0, 1)?) }
+        }
+    }
+    match move made {
+        .Ok(v) => move v
+        .Err(e) => fail wrong("parameter $place can't be sent: $e")
+    }
+}
+
+priv fn one_null(null: bool) -> arrow.NullBuffer { if null { arrow.NullBuffer.new_null(1) } else { arrow.NullBuffer.none(1) } }
+
+priv fn read_string(a: ArrowArray, format: str, i: u64) -> Vec<u8> needs { C, std.Unsafe } {
+    let first: u64 = at<u64>(a.buffers + 8).read()
+    match format {
+        "u" => {
+            let from: u64 = at<u32>(first + i * 4).read().to_u64()
+            read_bytes(at<u64>(a.buffers + 16).read() + from, at<u32>(first + i * 4 + 4).read().to_u64() - from)
+        }
+        "U" => {
+            let from: u64 = at<u64>(first + i * 8).read()
+            read_bytes(at<u64>(a.buffers + 16).read() + from, at<u64>(first + i * 8 + 8).read() - from)
+        }
+        _ => {
+            // A view: short text is in the view itself, longer text in one of the buffers that follow.
+            let view_at: u64 = first + i * 16
+            let len: u64 = at<u32>(view_at).read().to_u64()
+            if len <= 12 { return read_bytes(view_at + 4, len) }
+            let buffer: u64 = at<u64>(a.buffers + 16 + at<u32>(view_at + 8).read().to_u64() * 8).read()
+            read_bytes(buffer + at<u32>(view_at + 12).read().to_u64(), len)
+        }
+    }
+}
+
+priv fn read_key(format: str, from: u64, i: u64, place: u64) -> u64 needs { std.Unsafe } fails { client.Error } {
+    match format {
+        "c" | "C" => at<u8>(from + i).read().to_u64()
+        "s" | "S" => at<u16>(from + i * 2).read().to_u64()
+        "i" | "I" => at<u32>(from + i * 4).read().to_u64()
+        "l" | "L" => at<u64>(from + i * 8).read()
+        _ => fail wrong("parameter $place has a bad dictionary")
+    }
+}
+
+/// A type of fixed width and that width.
+priv fn fixed_type(format: str, place: u64) -> (arrow.DataType, u64) fails { client.Error } {
+    let t: arrow.DataType = match format {
+        "c" => .Int8, "C" => .UInt8, "s" => .Int16, "S" => .UInt16, "i" => .Int32, "I" => .UInt32, "l" => .Int64, "L" => .UInt64,
+        "f" => .Float32, "g" => .Float64, "tdD" => .Date32, "tdm" => .Date64
+        f => {
+            let no: client.Error = unsupported("parameter $place has a type that iceblood can't take: Arrow format $f")
+            if f.starts_with("ts") && f.len() >= 4 {
+                let unit: arrow.TimeUnit = match f.byte(2) { 's' => .Second, 'm' => .Millisecond, 'u' => .Microsecond, 'n' => .Nanosecond, _ => fail no }
+                arrow.DataType.Timestamp { unit: unit, timezone: if f.len() == 4 { .None } else { .Some(f[4..f.len()].clone()) } }
+            } else if f.starts_with("d:") {
+                let parts: Vec<str> = [p.clone() for p in f[2..f.len()].clone().split(",")]
+                // A third part gives a width other than 128 bits.
+                if parts.len() != 2 && !(parts.len() == 3 && parts[2] == "128") { fail no }
+                let precision: u64 = std.text.parse_u64(parts[0]) catch { _ => fail no }
+                let scale: i64 = std.text.parse_i64(parts[1]) catch { _ => fail no }
+                if precision > 38 || scale < -38 || scale > 38 { fail no }
+                arrow.DataType.Decimal128 { precision: precision.to_u8(), scale: scale.to_i8() }
+            } else { fail no }
+        }
+    }
+    let .Some(width) = t.primitive_byte_width() else { fail unsupported("parameter $place has a type that iceblood can't take") }
+    (t, width)
+}

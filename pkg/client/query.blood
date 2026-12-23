@@ -34,11 +34,14 @@ pub struct ServerInfo {
     pub version: str,
     pub protocol: i64,
     pub max_streams: u64,
+    /// Whether queries may have parameters.
+    pub parameters: bool,
 }
 
 pub struct Client {
     priv server: Server,
     priv token: str,
+    priv parameters: bool,
     priv poller: std.sys.Poller,
     /// Open connections with nothing to do.
     priv idle: Vec<Link>,
@@ -52,6 +55,8 @@ pub struct Request {
     /// Below the server's base, starting with `/v1/`.
     pub path: str,
     pub body: str = "",
+    /// The values of the parameters in a body of SQL: an Arrow stream of one row. Empty when there are none.
+    pub parameters: Vec<u8> = [],
 }
 
 @derive(Eq, Show)
@@ -82,10 +87,13 @@ pub fn Client.connect(cfg: Config) -> (Client, ServerInfo) needs { client.Host }
         if cfg.token.byte(i) <= ' ' || cfg.token.byte(i) >= 127 { fail Error.new(.Invalid, "the token has a blank or a character that isn't ASCII") }
     }
     let server: Server = resolve(cfg.url, cfg.ca_pem)?
-    let c = Client { server: server, token: cfg.token.clone(), poller: open_poller()?, idle: [], scratch: Scratch.new() }
+    let c = Client { server: server, token: cfg.token.clone(), parameters: false, poller: open_poller()?, idle: [], scratch: Scratch.new() }
     let info: Result<ServerInfo, Error> = try { c.info()? }
     match info {
-        .Ok(i) => (move c, i)
+        .Ok(i) => {
+            c.parameters = i.parameters
+            (move c, i)
+        }
         .Err(e) => {
             c.close()
             fail e
@@ -100,6 +108,7 @@ priv fn Client.info(mut c: Client) -> ServerInfo needs { client.Host } fails { E
         .Some(ServerInfo {
             name: j.field("name")?.as_str()?, version: j.field("version")?.as_str()?, protocol: j.field("protocol")?.as_i64()?,
             max_streams: std.num.max(j.i64_or("max_streams", 1)?, 1).to_u64(),
+            parameters: j.bool_or("parameters", false)?,
         })
     } catch { _ => .None }
     let .Some(i) = info else { fail protocol("${authority(c.server.address)} isn't an iceblood server") }
@@ -109,7 +118,7 @@ priv fn Client.info(mut c: Client) -> ServerInfo needs { client.Host } fails { E
 
 /// Another client of the same server, with connections of its own. Nothing is sent.
 pub fn Client.twin(c: Client) -> Client needs { std.sys.Poll } fails { Error } {
-    Client { server: c.server.clone(), token: c.token.clone(), poller: open_poller()?, idle: [], scratch: Scratch.new() }
+    Client { server: c.server.clone(), token: c.token.clone(), parameters: c.parameters, poller: open_poller()?, idle: [], scratch: Scratch.new() }
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
@@ -142,16 +151,25 @@ priv fn Client.keep(mut c: Client, move l: Link) needs { std.sys.Net, std.sys.Po
     c.idle.push(move l)
 }
 
-priv fn Client.request(c: Client, r: Request, extra: str) -> str {
+priv fn Client.request(c: Client, r: Request, extra: str) -> std.bytes.Bytes {
     let a: view Address = c.server.address
     let head: str = "${r.method} ${a.base}${r.path} HTTP/1.1\r\nHost: ${authority(a)}\r\nUser-Agent: iceblood\r\n$extra"
     if c.token.len() > 0 { head = "${head}Authorization: Bearer ${c.token}\r\n" }
-    if r.method == "POST" { head = "${head}Content-Type: application/sql; charset=utf-8\r\nContent-Length: ${r.body.len()}\r\n" }
-    "$head\r\n${r.body}"
+    if r.method == "POST" { head = "${head}Content-Type: application/sql; charset=utf-8\r\nContent-Length: ${r.body.len() + r.parameters.len()}\r\n" }
+    if r.parameters.len() > 0 { head = "${head}Iceblood-Sql-Length: ${r.body.len()}\r\n" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$head\r\n${r.body}")
+    out.push_bytes(r.parameters)
+    out
+}
+
+priv fn Client.want_parameters(c: Client) fails { Error } {
+    if !c.parameters { fail Error { kind: .Unsupported, message: "this iceblood server is too old for queries with parameters", sqlstate: "0A000" } }
 }
 
 /// Sends one small request. An answer of 400 or more is an error.
 pub fn Client.call(mut c: Client, r: Request) -> Answer needs { client.Host } fails { Error } {
+    if r.parameters.len() > 0 { c.want_parameters()? }
     let all: Vec<Answer> = c.call_all([r.clone()])?
     let .Some(a) = all.try_pop() else { fail protocol("no answer came") }
     if a.status >= 400 { fail read_error(a.status, a.body) }
@@ -231,9 +249,9 @@ priv fn exchange_all(mut c: Client, mut links: Vec<Link>, rs: Vec<Request>, limi
 }
 
 priv fn start_call(mut c: Client, mut l: Link, token: u64, r: Request) needs { std.sys.Net, std.sys.Poll } fails { Error } {
-    let text: str = c.request(r, "Accept: application/json, $ARROW_STREAM\r\n")
+    let request: std.bytes.Bytes = c.request(r, "Accept: application/json, $ARROW_STREAM\r\n")
     l.watch(mut c.poller, token)?
-    l.send(mut c.poller, text)
+    l.send(mut c.poller, request.view_of())
 }
 
 /// Replaces a connection that ended before its answer did. A server may close an idle connection just
@@ -303,10 +321,12 @@ priv fn accept(codec: Codec, rtt_ns: u64) -> str {
     }
 }
 
-/// Runs `sql` and waits until the result's schema is here. `id` comes from [[new_query_id]].
-pub fn Client.query(mut c: Client, sql: str, id: str, o: QueryOptions) -> Query needs { client.Host } fails { Error } {
+/// Runs `sql` and waits until the result's schema is here. `id` comes from [[new_query_id]], and
+/// `parameters` is what [[Request]] says.
+pub fn Client.query(mut c: Client, sql: str, parameters: Vec<u8>, id: str, o: QueryOptions) -> Query needs { client.Host } fails { Error } {
+    if parameters.len() > 0 { c.want_parameters()? }
     let extra: str = "${accept(o.codec, c.server.rtt_ns)}Iceblood-Query-Id: $id\r\nIceblood-Max-Streams: ${std.num.max(o.max_streams, 1)}\r\n"
-    let text: str = c.request(Request { method: "POST", path: "/v1/query", body: sql.clone() }, extra)
+    let text: std.bytes.Bytes = c.request(Request { method: "POST", path: "/v1/query", body: sql.clone(), parameters: parameters.clone() }, extra)
     let q = Query { id: id.clone(), rows: .None, streams: [], turn: 0, poller: open_poller()?, events: [], scratch: Scratch.new(), done: false }
     let r: Result<(), Error> = try { start_query(mut c, mut q, text)? }
     if r is .Err(e) {
@@ -319,7 +339,7 @@ pub fn Client.query(mut c: Client, sql: str, id: str, o: QueryOptions) -> Query 
     q
 }
 
-priv fn start_query(mut c: Client, mut q: Query, text: str) needs { client.Host } fails { Error } {
+priv fn start_query(mut c: Client, mut q: Query, text: std.bytes.Bytes) needs { client.Host } fails { Error } {
     let first: Vec<Link> = c.links(1)?
     for l in move first { q.add(move l) }
     q.ask(0, text)?
@@ -349,13 +369,13 @@ pub fn Query.add(mut q: Query, move l: Link) {
 }
 
 /// Sends stream `i`'s request.
-pub fn Query.ask(mut q: Query, i: u64, request: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+pub fn Query.ask(mut q: Query, i: u64, request: std.bytes.Bytes) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     q.streams[i].link.watch(mut q.poller, i)?
-    q.streams[i].link.send(mut q.poller, request)
+    q.streams[i].link.send(mut q.poller, request.view_of())
 }
 
 /// Waits for the answer to the query itself.
-pub fn Query.await_head(mut q: Query, mut c: Client, text: str) needs { client.Host } fails { Error } {
+pub fn Query.await_head(mut q: Query, mut c: Client, text: std.bytes.Bytes) needs { client.Host } fails { Error } {
     loop {
         if q.streams[0].link.head is .Some(_) { return }
         let _ = std.sys.Poll.wait(mut q.poller, mut q.events, .None) catch { _ => 0 }
@@ -368,7 +388,7 @@ pub fn Query.await_head(mut q: Query, mut c: Client, text: str) needs { client.H
             q.streams[0].link.unwatch(mut q.poller)
             replace_link(mut c, mut q.streams[0].link)?
             q.streams[0].link.watch(mut q.poller, 0)?
-            q.streams[0].link.send(mut q.poller, text)
+            q.streams[0].link.send(mut q.poller, text.view_of())
             continue
         }
         if q.streams[0].link.take_head(mut q.scratch)? { q.take(0)? }
