@@ -1,0 +1,263 @@
+/// `CALL` of the procedures that keep a table in shape. Their names, arguments and answers are those of
+/// Iceberg's for Spark, so that calls written for it work here.
+namespace engine
+
+/// A procedure: what it takes, in order, and what it answers.
+priv struct Procedure {
+    priv name: str,
+    priv takes: Vec<str>,
+    priv gives: Vec<(str, exec.Type)>,
+}
+
+priv fn number_columns(names: Vec<str>) -> Vec<(str, exec.Type)> { [(n.clone(), exec.Type.Int) for n in names] }
+
+priv fn procedure(name: str) -> Option<Procedure> {
+    let (takes, gives): (Vec<str>, Vec<(str, exec.Type)>) = match name {
+        "rollback_to_snapshot" => (["table", "snapshot_id"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
+        "rollback_to_timestamp" => (["table", "timestamp"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
+        "set_current_snapshot" => (["table", "snapshot_id", "ref"], number_columns(["previous_snapshot_id", "current_snapshot_id"])),
+        "cherrypick_snapshot" => (["table", "snapshot_id"], number_columns(["source_snapshot_id", "current_snapshot_id"])),
+        "publish_changes" => (["table", "wap_id"], number_columns(["source_snapshot_id", "current_snapshot_id"])),
+        "fast_forward" => (["table", "branch", "to"], [("branch_updated", .Text), ("previous_ref", .Int), ("updated_ref", .Int)]),
+        "ancestors_of" => (["table", "snapshot_id"], number_columns(["snapshot_id", "timestamp"])),
+        "expire_snapshots" => (["table", "older_than", "retain_last", "max_concurrent_deletes", "stream_results", "snapshot_ids", "clean_expired_metadata"],
+            number_columns(["deleted_data_files_count", "deleted_position_delete_files_count", "deleted_equality_delete_files_count", "deleted_manifest_files_count", "deleted_manifest_lists_count", "deleted_statistics_files_count"])),
+        "remove_orphan_files" => (["table", "older_than", "location", "dry_run", "max_concurrent_deletes", "file_list_view", "equal_schemes", "equal_authorities", "prefix_mismatch_mode", "prefix_listing", "stream_results"], [("orphan_file_location", .Text)]),
+        "rewrite_manifests" => (["table", "use_caching", "spec_id", "sort_by"], number_columns(["rewritten_manifests_count", "added_manifests_count"])),
+        _ => return .None,
+    }
+    .Some(Procedure { name: name.clone(), takes: takes, gives: move gives })
+}
+
+/// The names and types that a maintenance statement answers with.
+priv fn upkeep_columns(t: sql.Upkeep) -> (Vec<str>, Vec<exec.Type>) fails { Error } {
+    let .Call { call } = t else { return (["Success"], [.Bool]) }
+    let p: Procedure = procedure(call.name) ?? fail said("there is no procedure ${call.name}")
+    ([n.clone() for (n, _) in p.gives], [t for (_, t) in p.gives])
+}
+
+/// The arguments of a call by name.
+priv struct CallArgs {
+    priv call: str,
+    priv args: Vec<(str, sql.ArgValue)>,
+}
+
+priv fn args_of(j: Job, c: sql.ProcCall, p: Procedure) -> CallArgs fails { Error } {
+    let g = CallArgs { call: c.name.clone(), args: [] }
+    for i in 0..c.args.len() {
+        let a: view sql.ProcArg = c.args[i]
+        if a.name.len() == 0 && i >= p.takes.len() { fail located(j.text, at_error(a.at, "${c.name} takes at most ${p.takes.len()} arguments")) }
+        let name: str = if a.name.len() > 0 { a.name.clone() } else { p.takes[i].clone() }
+        if !p.takes.contains(name) { fail located(j.text, at_error(a.at, "${c.name} takes no argument $name, only ${std.text.join(p.takes, ", ")}")) }
+        if g.has(name) { fail located(j.text, at_error(a.at, "$name is there twice")) }
+        if a.value != .Null { g.args.push((name, a.value.clone())) }
+    }
+    if !g.has("table") { fail located(j.text, at_error(c.at, "${c.name} needs to know the table")) }
+    g
+}
+
+fn CallArgs.get(g: CallArgs, name: str) -> Option<sql.ArgValue> {
+    for (n, v) in g.args { if n == name { return .Some(v.clone()) } }
+    .None
+}
+
+fn CallArgs.has(g: CallArgs, name: str) -> bool { g.get(name) is .Some(_) }
+
+fn CallArgs.bad(g: CallArgs, name: str, what: str) -> Error { said("${g.call}: $name should be $what") }
+
+fn CallArgs.text(g: CallArgs, name: str) -> Option<str> fails { Error } {
+    match g.get(name) {
+        .None => .None,
+        .Some(.Text { text }) => .Some(text.clone()),
+        .Some(_) => fail g.bad(name, "text"),
+    }
+}
+
+fn CallArgs.number(g: CallArgs, name: str) -> Option<i64> fails { Error } {
+    match g.get(name) {
+        .None => .None,
+        // Snapshot ids are often passed on as text.
+        .Some(.Number { text }) | .Some(.Text { text }) => .Some(std.text.parse_i64(text) catch { _ => fail g.bad(name, "a whole number") }),
+        .Some(_) => fail g.bad(name, "a whole number"),
+    }
+}
+
+fn CallArgs.flag(g: CallArgs, name: str) -> bool fails { Error } {
+    match g.get(name) {
+        .None => false,
+        .Some(.Flag { on }) => on,
+        .Some(_) => fail g.bad(name, "true or false"),
+    }
+}
+
+fn CallArgs.list(g: CallArgs, name: str) -> Vec<str> fails { Error } {
+    match g.get(name) {
+        .None => [],
+        .Some(.List { items }) => items.clone(),
+        .Some(_) => fail g.bad(name, "an array"),
+    }
+}
+
+fn CallArgs.pairs(g: CallArgs, name: str) -> Vec<(str, str)> fails { Error } {
+    match g.get(name) {
+        .None => [],
+        .Some(.Pairs { items }) => items.clone(),
+        .Some(_) => fail g.bad(name, "a map"),
+    }
+}
+
+/// A time in milliseconds since 1970, given as such or as a timestamp in UTC.
+fn CallArgs.time(g: CallArgs, name: str, j: Job, pool: objstore.Pool) -> Option<i64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match g.get(name) {
+        .None => .None,
+        .Some(.Number { .. }) => g.number(name)?,
+        .Some(.Text { text }) => {
+            let a: Answer = answer_to(j, "SELECT CAST('${text.replace("'", "''")}' AS TIMESTAMP)", pool)?
+            if a.rows() != 1 || !a.column(0).has(0) { fail g.bad(name, "a time") }
+            .Some(a.column(0).vals[0] / 1000)
+        }
+        .Some(_) => fail g.bad(name, "a time"),
+    }
+}
+
+/// Opens the table that a call is about, with every snapshot.
+priv fn open_whole(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(name, lake) { return ledger.open_whole(full_name(name, lake), mut lake.rest[0], pool) catch { e => fail ledger_error(e) } }
+    let dir: str = folder_of(name, lake)?
+    ledger.open_folder(name, dir, pool) catch { e => fail ledger_error(e) }
+}
+
+// ---- Answers ----
+
+/// A cell of an answer, as SQL.
+priv fn number_cell(n: i64) -> str { "CAST('$n' AS BIGINT)" }
+
+priv fn maybe_cell(n: Option<i64>) -> str { if n is .Some(x) { number_cell(x) } else { "CAST(NULL AS BIGINT)" } }
+
+priv fn text_cell(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+priv fn rows_answer(j: Job, p: Procedure, rows: Vec<Vec<str>>, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let names: str = std.text.join(["\"$n\"" for (n, _) in p.gives], ", ")
+    let cells: Vec<Vec<str>> = if rows.len() > 0 { rows.clone() } else { [[if t is .Text { "''" } else { "CAST(0 AS BIGINT)" } for (_, t) in p.gives]] }
+    let lines: Vec<str> = ["(${std.text.join(r, ", ")})" for r in cells]
+    answer_to(j, "SELECT * FROM (VALUES ${std.text.join(lines, ", ")}) t($names)${if rows.len() == 0 { " LIMIT 0" } else { "" }}", pool)?
+}
+
+// ---- Carrying out ----
+
+priv fn maintain(j: Job, t: sql.Upkeep, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match t {
+        .Call { call } => {
+            let p: Procedure = procedure(call.name) ?? fail located(j.text, at_error(call.at, "there is no procedure ${call.name}"))
+            let g: CallArgs = args_of(j, call, p)?
+            let rows: Vec<Vec<str>> = carry_out(j, p, g, mut lake, pool)?
+            rows_answer(j, p, rows, pool)?
+        }
+        .MakeRef { make } => {
+            let o: ledger.Open = open_whole(make.name, mut lake, pool)?
+            let r = ledger.Ref { name: make.ref.clone(), branch: make.branch, snapshot: make.snapshot ?? -1, keep_count: make.keep_count, keep_age: make.keep_age, ref_age: make.ref_age }
+            ledger.make_ref(mut o, ledger.NewRef { ref: move r, placed: make.snapshot is .Some(_), create: make.create, replace: make.replace, absent: make.absent }, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            nothing(j, pool)?
+        }
+        .DropRef { name, branch, ref, absent } => {
+            let o: ledger.Open = open_whole(name, mut lake, pool)?
+            ledger.drop_ref(mut o, ref, branch, absent, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            nothing(j, pool)?
+        }
+        .Order { name, keys } => {
+            let o: ledger.Open = open_whole(name, mut lake, pool)?
+            let fs: Vec<ledger.SortField> = sort_fields(j, o, keys)?
+            ledger.set_order(mut o, fs, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            nothing(j, pool)?
+        }
+    }
+}
+
+/// The columns of `o` that `keys` name.
+priv fn sort_fields(j: Job, o: ledger.Open, keys: Vec<sql.OrderKey>) -> Vec<ledger.SortField> fails { Error } {
+    let parts: Vec<ledger.NewPart> = parts_of(j, [k.part.clone() for k in keys])?
+    let out: Vec<ledger.SortField> = []
+    for i in 0..keys.len() {
+        let .Some(f) = o.table.field(parts[i].column) else { fail said("there is no column ${parts[i].column}") }
+        if !parts[i].transform.takes(f.typ) { fail said("rows can't be sorted by ${parts[i].transform.text()} of ${f.name}") }
+        out.push(ledger.SortField { id: f.id, transform: parts[i].transform, descending: keys[i].descending, nulls_first: keys[i].nulls_first })
+    }
+    out
+}
+
+priv fn carry_out(j: Job, p: Procedure, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let o: ledger.Open = open_whole(sql.parse_name(g.text("table")? ?? ""), mut lake, pool)?
+    match p.name {
+        "rollback_to_snapshot" => moved_rows(mut o, .Ancestor { id: g.wanted_number("snapshot_id")? }, mut lake, pool)?,
+        "rollback_to_timestamp" => {
+            let .Some(at) = g.time("timestamp", j, pool)? else { fail g.bad("timestamp", "given") }
+            moved_rows(mut o, .Before { at: at }, mut lake, pool)?
+        }
+        "set_current_snapshot" => {
+            if g.has("snapshot_id") == g.has("ref") { fail said("set_current_snapshot takes either snapshot_id or ref") }
+            let to: ledger.Target = if g.text("ref")? is .Some(r) { ledger.Target.Named { ref: r } } else { ledger.Target.Snapshot { id: g.wanted_number("snapshot_id")? } }
+            moved_rows(mut o, to, mut lake, pool)?
+        }
+        "cherrypick_snapshot" | "publish_changes" => {
+            let wap: str = if p.name == "publish_changes" { g.wanted_text("wap_id")? } else { "" }
+            let id: i64 = if wap.len() == 0 { g.wanted_number("snapshot_id")? } else { ledger.staged_as(o, wap) catch { e => fail ledger_error(e) } }
+            let now: i64 = ledger.cherry_pick(mut o, id, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            [[number_cell(id), number_cell(now)]]
+        }
+        "fast_forward" => {
+            let branch: str = g.wanted_text("branch")?
+            let to: str = g.wanted_text("to")?
+            let (was, now) = ledger.fast_forward(mut o, branch, to, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            [[text_cell(branch), maybe_cell(was), number_cell(now)]]
+        }
+        "ancestors_of" => {
+            let ss: Vec<ledger.Snap> = o.snaps() catch { e => fail ledger_error(e) }
+            let from: i64 = g.number("snapshot_id")? ?? ledger.snapshot_id(o) ?? -1
+            if g.has("snapshot_id") && ledger.find_snap(ss, from) is .None { fail said("there is no snapshot $from") }
+            let out: Vec<Vec<str>> = []
+            for id in ledger.lineage(ss, from) { if ledger.find_snap(ss, id) is .Some(s) { out.push([number_cell(id), number_cell(s.at)]) } }
+            out
+        }
+        "expire_snapshots" => {
+            let ids: Vec<i64> = []
+            for s in g.list("snapshot_ids")? { ids.push(std.text.parse_i64(s) catch { _ => fail g.bad("snapshot_ids", "whole numbers") }) }
+            let x = ledger.Expiry { older_than: g.time("older_than", j, pool)?, keep_last: g.number("retain_last")?, ids: ids, metadata: g.flag("clean_expired_metadata")? }
+            // Naming snapshots doesn't mean that others should go by age as well.
+            if x.ids.len() > 0 && x.older_than is .None { x.older_than = .Some(std.i64.MIN) }
+            let e: ledger.Expired = ledger.expire(mut o, x, objstore.wall_ms().to_i64(), mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            [[number_cell(n.to_i64()) for n in [e.data, e.positions, e.equalities, e.manifests, e.lists, e.statistics]]]
+        }
+        "rewrite_manifests" => {
+            let spec: Option<i32> = if g.number("spec_id")? is .Some(n) { .Some(n.to_i32()) } else { .None }
+            let by: Vec<str> = g.list("sort_by")?
+            let r: ledger.Rewritten = ledger.rewrite_manifests(mut o, spec, by, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+            [[number_cell(r.before.to_i64()), number_cell(r.after.to_i64())]]
+        }
+        "remove_orphan_files" => orphans(j, g, o, mut lake, pool)?,
+        _ => fail .Unsupported { what: "the procedure ${p.name}" },
+    }
+}
+
+fn CallArgs.wanted_number(g: CallArgs, name: str) -> i64 fails { Error } { if g.number(name)? is .Some(n) { n } else { fail g.bad(name, "given") } }
+
+fn CallArgs.wanted_text(g: CallArgs, name: str) -> str fails { Error } { if g.text(name)? is .Some(s) { s } else { fail g.bad(name, "given") } }
+
+priv fn moved_rows(mut o: ledger.Open, to: ledger.Target, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (was, now) = ledger.set_current(mut o, to, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    [[maybe_cell(was), number_cell(now)]]
+}
+
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn orphans(j: Job, g: CallArgs, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if g.has("file_list_view") { fail .Unsupported { what: "file_list_view" } }
+    let now: i64 = objstore.wall_ms().to_i64()
+    let dry: bool = g.flag("dry_run")?
+    let older: i64 = g.time("older_than", j, pool)? ?? now - 3 * DAY_MS
+    // Unlike Iceberg, a dry run may look at newer files too, as it removes nothing.
+    if older > now - DAY_MS && !dry { fail said("files that changed less than 24 hours ago may belong to a statement that is still running, so they can't be removed; older_than has to be earlier") }
+    let h = ledger.OrphanHunt { older_than: older, location: g.text("location")? ?? "", dry_run: dry, schemes: g.pairs("equal_schemes")?, hosts: g.pairs("equal_authorities")? }
+    h.mismatch = match std.text.lower(g.text("prefix_mismatch_mode")? ?? "error") { "error" => .Refuse, "ignore" => .Keep, "delete" => .Remove, _ => fail g.bad("prefix_mismatch_mode", "ERROR, IGNORE or DELETE") }
+    let urls: Vec<str> = ledger.remove_orphans(o, h, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+    [[text_cell(u)] for u in urls]
+}

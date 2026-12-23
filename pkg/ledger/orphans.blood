@@ -1,0 +1,131 @@
+/// Finding files in a table's directory that nothing in the table names. Follows Iceberg's
+/// `DeleteOrphanFilesSparkAction`.
+///
+/// A writer's files belong to no snapshot until it commits, so only old ones count. The directory is
+/// listed before the metadata is read: what is committed in between is then known to be in use.
+namespace ledger
+
+pub struct OrphanHunt {
+    /// Only files that changed before this time, in milliseconds since 1970.
+    pub older_than: i64,
+    /// Where to look, or the table's own directory.
+    pub location: str = "",
+    pub dry_run: bool = false,
+    /// Schemes and hosts that mean the same, each with the one to take for it.
+    pub schemes: Vec<(str, str)> = [],
+    pub hosts: Vec<(str, str)> = [],
+    pub mismatch: Mismatch = .Refuse,
+}
+
+/// What to do with a file that the table names with another scheme or host.
+@derive(Copy, Eq, Show)
+pub enum Mismatch {
+    Refuse
+    Keep
+    Remove
+}
+
+/// A file's name in parts.
+@derive(Eq, Show)
+priv struct Place {
+    priv scheme: str,
+    priv host: str,
+    priv path: str,
+}
+
+priv fn place_of(url: str, h: OrphanHunt) -> Place {
+    if objstore.is_local(url) { return Place { scheme: "", host: "", path: objstore.local_path(url).clone() } }
+    let u: str = one_name(url)
+    let a: u64 = u.find("://") ?? return Place { scheme: "", host: "", path: u.clone() }
+    let rest: str = u[a + 3..u.len()].clone()
+    let b: u64 = rest.find("/") ?? rest.len()
+    Place { scheme: meant(u[0..a].clone(), h.schemes), host: meant(rest[0..b].clone(), h.hosts), path: rest[b..rest.len()].clone() }
+}
+
+priv fn meant(s: str, same: Vec<(str, str)>) -> str {
+    // One entry may list several, separated by commas.
+    for (from, to) in same { for f in from.split(",") { if f.trim() == s { return to.clone() } } }
+    s.clone()
+}
+
+/// Finds the orphans of table `name`, and removes them unless it is a dry run. `open` opens the table at its
+/// newest version with every snapshot.
+pub fn remove_orphans(first: Open, h: OrphanHunt, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    check_removable(first)?
+    let dir: str = trimmed(if h.location.len() > 0 { h.location } else { first.table.location })
+    if !inside(first, "$dir/x") { fail .Wrong { what: "$dir isn't one of the table's own directories, and other files there may be in use" } }
+    let found: Vec<objstore.Found> = pool.list_tree(dir) catch { e => fail store_error(e) }
+    let o: Open = first.again(mut cat, pool)?
+    if !same_place(o.table.location, first.table.location) { fail .Conflict { name: o.name.clone() } }
+    check_removable(o)?
+    if o.url.len() == 0 { fail .Unsupported { what: "removing orphan files when the catalog doesn't say which metadata file is the newest" } }
+    let out: Vec<str> = orphans_among(o, dir, found, everything_named(o, pool)?, h)?
+    if !h.dry_run { remove_files(out, pool)? }
+    out
+}
+
+/// Every file that the table's metadata names, whichever snapshot it belongs to.
+fn everything_named(o: Open, pool: objstore.Pool) -> Vec<str> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let out: Vec<str> = statistics_files(o.doc)?
+    out.push("${trimmed(o.table.location)}/metadata/version-hint.text")
+    out.push("${o.metadata_dir()}/version-hint.text")
+    if o.url.len() > 0 { out.push(o.url.clone()) }
+    let log: Vec<str> = o.doc.list("metadata-log") catch { _ => fail bad_metadata(o.table.location) }
+    for l in log {
+        let d: Doc = Doc.parse(l) catch { _ => fail bad_metadata(o.table.location) }
+        if d.text("metadata-file") is .Some(u) { out.push(u) }
+    }
+    let ss: Vec<Snap> = o.snaps()?
+    for s in ss { if s.list.len() > 0 { out.push(s.list.clone()) } }
+    let ms: Vec<iceberg.ManifestRecord> = all_manifests(o, ss, pool)?
+    for m in ms { out.push(m.url.clone()) }
+    each_live(o, ms, pool, |f: iceberg.FileRecord| { out.push(f.url.clone()) })?
+    out
+}
+
+/// Those of `found` that aren't in `named`.
+fn orphans_among(o: Open, dir: str, found: Vec<objstore.Found>, named: Vec<str>, h: OrphanHunt) -> Vec<str> fails { LedgerError } {
+    // By path, what else is in the names.
+    let used: Map<str, Vec<(str, str)>> = Map.new()
+    for u in named {
+        let p: Place = place_of(u, h)
+        let all: Vec<(str, str)> = used.lookup(p.path) ?? []
+        let w: (str, str) = (p.scheme.clone(), p.host.clone())
+        if !all.contains(w) { all.push(move w); used.insert(p.path.clone(), all) }
+    }
+    let own: str = one_name("${o.metadata_dir()}/")
+    let out: Vec<str> = []
+    for f in found {
+        let below: str = f.url[dir.len() + 1..f.url.len()].clone()
+        // Another table inside this one's directory has files that this one knows nothing about.
+        if below.contains("metadata/") && below.contains(".metadata.json") && !one_name(f.url).starts_with(own) {
+            fail .Wrong { what: "there is another table inside this one's directory, with metadata at ${f.url}, so orphans can't be told apart" }
+        }
+        // Without a time there is no telling whether a writer is about to commit it.
+        if (f.changed ?? std.i64.MAX) >= h.older_than || hidden(o, below) { continue }
+        let p: Place = place_of(f.url, h)
+        if used.lookup(p.path) is .Some(all) {
+            if all.contains((p.scheme.clone(), p.host.clone())) { continue }
+            match h.mismatch {
+                .Keep => continue,
+                .Remove => {}
+                .Refuse => fail .Wrong { what: "the table names ${f.url} as ${all[0].0}://${all[0].1}${p.path}; say with equal_schemes or equal_authorities that these are the same, or choose another prefix_mismatch_mode" },
+            }
+        }
+        out.push(f.url.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Whether a file is hidden, by itself or in a hidden directory, as temporary files of writers are. The
+/// directories of a partition column may begin with an underscore too.
+priv fn hidden(o: Open, below: str) -> bool {
+    for p in below.split("/") {
+        if p.starts_with(".") { return true }
+        if !p.starts_with("_") { continue }
+        let column: str = p[0..p.find("=") ?? p.len()].clone()
+        if !p.contains("=") || !(o.doc.get("partition-specs") ?? "").contains(quoted(column)) { return true }
+    }
+    false
+}
