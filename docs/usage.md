@@ -64,6 +64,10 @@ all as in DuckDB: write the cast where it matters.
 There are `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`,
 `variant_array_length`, `variant_type` and `variant_typeof`.
 
+Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
+from whatever columns each file has for it. In Arrow they are the extension type `arrow.parquet.variant`: a struct of
+`metadata` and `value`.
+
 ## Storage
 
 Tables can be in any of these stores, and are read in the same way from each:

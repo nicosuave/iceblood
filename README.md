@@ -85,7 +85,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
 
-In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
+In tables: writing columns of the types variant, geometry and geography. They are read.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
