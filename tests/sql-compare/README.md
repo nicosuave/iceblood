@@ -44,6 +44,10 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
+- `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
+- `positional.py BIN SEED N`: POSITIONAL joins of tables, ordered queries, WITH queries and lists.
+- `asof_speed.py BIN LAKE`: large ASOF and POSITIONAL joins over a TPC-H lake, beside DuckDB.
+- `plain_queries.py QDIR LAKE OUT` and `plain_vs_duckdb.py QDIR PLAIN LAKE BIN`: the suites over a lake's Parquet files, named in a WITH, and their times beside DuckDB's.
 - `words.py BIN`: every word of DuckDB's grammar in every place where a name may stand. Fails when we read a query that DuckDB refuses, or read it differently.
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
 
