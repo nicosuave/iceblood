@@ -1,0 +1,281 @@
+/// Functions that run an expression on each element of a list. The elements of a batch of lists become batches of
+/// their own, on which the expression runs like any other: columns from outside are fetched through the row an element
+/// belongs to. DuckDB does the same (`ExecuteExpression` in `list_transform`), except that it copies those columns.
+namespace exec
+
+/// How the engine runs one `MapList` or `FoldList`.
+pub struct Lambda {
+    /// Which [[Spread]] takes the elements out. Its last column is what a fold has so far, by row.
+    priv spread: u64,
+    priv fold: bool,
+    priv body: u32,
+    priv cond: Option<u32>,
+    /// What a fold starts with, instead of the first element.
+    priv first: Option<u32>,
+    /// The type of what the body gives.
+    priv typ: Type,
+    /// Whether that is a variant or a geometry, which has its length before it in a list.
+    priv rich: bool,
+    /// The worker's dictionary for the results.
+    priv into: u64,
+}
+
+/// A lambda's parameters are bound as columns with numbers from here on.
+priv const PARAMETERS: u64 = 0xffff_ffff
+
+pub fn Compiler.lambda(mut c: Compiler, e: Ex) -> u32 fails { Error } {
+    let fold: bool = e.op == .FoldList
+    let r: u32 = c.expr(e.args[0])?
+    if c.typ(r) == .Null { return c.fixed(e.typ, .None, .None) }
+    let shape: Vec<iceberg.Part> = c.shape(c.typ(r))
+    let item: Type = e.args[1].typ
+    let first: u64 = PARAMETERS + e.args[1].v.to_u64()
+    let body: view Ex = e.args[2]
+    let s = Spread {
+        lists: [(r, c.p.meta[r.to_u64()].names, move shape)], types: [item, .Int], into: [c.p.owns, 0], pair: c.reg(.Int, .None), row: c.reg(.Int, .None), keep: false, place: true,
+    }
+    c.p.owns += 1
+    let l = Lambda { spread: c.p.spreads.len(), fold: fold, body: 0, cond: .None, first: .None, typ: body.typ, rich: body.typ is .Nested(_) && c.shape(body.typ)[0].form == .Value, into: s.into[0] }
+    let args: Vec<u32> = [r]
+    if !fold || e.args.len() > 3 {
+        l.into = c.p.owns
+        c.p.owns += 1
+    }
+    if fold {
+        s.types.push(e.typ)
+        s.into.push(l.into)
+        if e.args.len() > 3 {
+            let start: u32 = c.expr(e.args[3])?
+            if e.typ.is_bytes() { start = c.renumber(start, l.into) }
+            l.first = .Some(start)
+            args.push(start)
+        }
+    }
+    let dst: u32 = c.reg(e.typ, if e.typ.is_bytes() { .Own(l.into) } else { .None })
+    let at: u64 = c.step(.Each(c.p.lambdas.len()), args, dst)
+    c.p.lambdas.push(l.clone())
+    let k: u64 = c.p.lambdas.len() - 1
+    c.p.spreads.push(s.clone())
+    let binds: Vec<Bind> = c.binds.clone()
+    let known: Vec<u64> = std.mem.replace<Vec<u64>>(mut c.known, [])
+    c.through(s.pair)
+    for i in 0..s.types.len() {
+        let names: Names = if s.types[i].is_bytes() { .Own(s.into[i]) } else { .None }
+        c.binds.push(Bind { id: first + i, typ: s.types[i], names: names, reg: .None, from: .Spread(l.spread), col: i, at: if i == 2 { s.pair } else { s.row }, up: false, loose: false })
+    }
+    if !fold && e.args.len() > 3 { l.cond = .Some(c.truth(e.args[3])?) }
+    l.body = c.convert(c.expr(body)?, body.typ)?
+    if fold && e.typ.is_bytes() { l.body = c.renumber(l.body, l.into) }
+    c.p.lambdas[k] = move l
+    c.binds = move binds
+    c.known = move known
+    c.p.ins[at].end = c.p.ins.len()
+    dst
+}
+
+/// Reads every column through the row that register `pair` names, from here on.
+pub fn Compiler.through(mut c: Compiler, pair: u32) {
+    for i in 0..c.binds.len() {
+        let b: Bind = c.binds[i]
+        let via: u32 = b.reg ?? b.at
+        if c.fixed_of(via) is .Some(_) { continue }
+        c.binds[i] = if b.reg is .Some(r) {
+            Bind { reg: .None, from: .Reg(r), col: 0, at: pair, up: false, loose: false, ..b }
+        } else {
+            // Emitted when first needed, so do it by hand here.
+            let moved: u32 = c.emit(.Fetch { from: .Reg(b.at), col: 0, up: false }, [pair], .Int, .None)
+            Bind { at: moved, up: false, ..b }
+        }
+    }
+}
+
+/// What a worker keeps while it goes through a batch of lists.
+priv struct Going {
+    /// The row of each element taken out so far, and the first element of each of the rows from `lo` on.
+    priv pair: Vec<i64>,
+    priv lo: u64,
+    priv starts: Vec<u64>,
+    /// The list being made, for row `at`.
+    priv at: u64,
+    priv many: u64,
+    priv out: Vec<u8>,
+}
+
+/// Runs `x`, a `MapList` or a `FoldList`, whose instructions start at `pc`.
+pub fn Worker.each(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, n: u64) {
+    let .Each(k) = x.op else { return }
+    let l: view Lambda = cx.progs[w.branch].lambdas[k]
+    let s: view Spread = cx.progs[w.branch].spreads[l.spread]
+    let (r, from, shape) = s.lists[0].clone()
+    let d: Reg = std.mem.replace<Reg>(mut w.regs[x.dst.to_u64()], Reg.empty())
+    d.reset()
+    for a in x.args {
+        let y: view Reg = w.regs[a.to_u64()]
+        d.blame(y)
+        // A fold may well start with a null.
+        if a == r && y.nulls { for i in 0..n { if !bit(y.valid, i) { d.set_null(i) } } }
+    }
+    let g = Going { pair: [], lo: 0, starts: [], at: 0, many: 0, out: [0, 0, 0, 0] }
+    let whole: Vec<u8> = []
+    w.clear_spread(s, l.spread)
+    for i in 0..n {
+        g.starts.push(g.pair.len())
+        if !d.nulls || bit(d.valid, i) {
+            whole.clear()
+            whole.push_bytes(string_of(w.own, cx.dicts, names, from, w.regs[r.to_u64()].vals[i]))
+            let have: u64 = count_at(whole, 0)
+            w.spread_list(s, l.spread, 0, shape, whole, have)
+            for e in 0..have {
+                w.spreads[l.spread][1].add_one(.Some(e.to_i64() + 1))
+                g.pair.push(i.to_i64())
+            }
+        }
+        if g.pair.len() < MAX_PAIRS && i + 1 < n { continue }
+        g.starts.push(g.pair.len())
+        w.spreads[l.spread][0].settle_high()
+        if l.fold { w.fold_lists(cx, halt, b, names, x, pc, l, s, mut g, mut d) } else { w.map_lists(cx, halt, b, names, x, pc, l, s, mut g, mut d) }
+        if w.error is .Some(_) { break }
+        w.clear_spread(s, l.spread)
+        g.pair.clear()
+        g.starts.clear()
+        g.lo = i + 1
+    }
+    if !l.fold { while g.at < n { w.end_list(l, mut g, mut d) } }
+    w.regs[x.dst.to_u64()] = move d
+}
+
+/// Runs the body on the first `m` of the elements that the registers name.
+priv fn Worker.body(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, s: Spread, m: u64) -> bool {
+    w.regs[s.pair.to_u64()].reset()
+    w.regs[s.row.to_u64()].reset()
+    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+    w.exec_only(cx, halt, b, names, pc, x.end, m) == m && w.error is .None
+}
+
+priv fn Worker.map_lists(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, l: Lambda, s: Spread, mut g: Going, mut d: Reg) {
+    let from: u64 = 0
+    while from < g.pair.len() {
+        let m: u64 = std.num.min(BATCH, g.pair.len() - from)
+        for t in 0..m {
+            w.regs[s.pair.to_u64()].vals[t] = g.pair[from + t]
+            w.regs[s.row.to_u64()].vals[t] = (from + t).to_i64()
+        }
+        if !w.body(cx, halt, b, names, x, pc, s, m) { return }
+        for t in 0..m {
+            let i: u64 = g.pair[from + t].to_u64()
+            while g.at < i { w.end_list(l, mut g, mut d) }
+            if l.cond is .Some(c) {
+                let y: view Reg = w.regs[c.to_u64()]
+                if y.bad && bit(y.err, t) { d.fail_row(i) }
+                if y.vals[t] == 0 || y.nulls && !bit(y.valid, t) { continue }
+            }
+            g.many += 1
+            if !w.push_reg(cx, names, l, t, mut g.out) { d.fail_row(i) }
+        }
+        from += m
+    }
+}
+
+/// Ends the list of row `g.at`.
+priv fn Worker.end_list(mut w: Worker, l: Lambda, mut g: Going, mut d: Reg) {
+    if !d.nulls || bit(d.valid, g.at) {
+        set_count(mut g.out, 0, g.many)
+        d.vals[g.at] = w.own[l.into].intern(g.out).to_i64()
+    }
+    g.out.truncate(4)
+    g.many = 0
+    g.at += 1
+}
+
+/// Adds what the body gave for element `t` to a list. False if it failed or has no room.
+priv fn Worker.push_reg(w: Worker, cx: Context, names: [parquet.StrTable], l: Lambda, t: u64, mut out: Vec<u8>) -> bool {
+    let y: view Reg = w.regs[l.body.to_u64()]
+    if y.bad && bit(y.err, t) { return false }
+    if l.typ == .Null || y.nulls && !bit(y.valid, t) {
+        out.push(0)
+        return true
+    }
+    out.push(1)
+    if l.typ.is_bytes() {
+        let v: [u8] = string_of(w.own, cx.dicts, names, cx.progs[w.branch].meta[l.body.to_u64()].names, y.vals[t])
+        if l.rich || !(l.typ is .Nested(_)) { push_count(mut out, v.len()) }
+        out.push_bytes(v)
+        return true
+    }
+    let v: Wide = y.at(t)
+    if is_wide_type(l.typ) {
+        push_word(mut out, v.lo.to_i64())
+        push_word(mut out, v.hi)
+        return true
+    }
+    push_word(mut out, y.vals[t])
+    v.narrow() is .Some(_)
+}
+
+/// Goes through all lists side by side, so that a batch has the elements at one place in each.
+priv fn Worker.fold_lists(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, l: Lambda, s: Spread, mut g: Going, mut d: Reg) {
+    let n: u64 = g.lo + g.starts.len() - 1
+    let wide: bool = is_wide_type(s.types[2])
+    let far: Col = Col.new(s.types[2], 0)
+    far.vals = Vec.filled<i64>(n, 0)
+    if wide { far.high = Vec.filled<i64>(n, 0) }
+    let left: Vec<u64> = []
+    let skip: u64 = if l.first is .Some(_) { 0 } else { 1 }
+    for i in g.lo..n {
+        let from: u64 = g.starts[i - g.lo]
+        let have: u64 = g.starts[i - g.lo + 1] - from
+        if d.nulls && !bit(d.valid, i) { continue }
+        if l.first is .Some(r) { far.store(i, w.regs[r.to_u64()], i, wide) }
+        else if have == 0 {
+            d.fail_row(i)
+            continue
+        } else { far.copy_one(i, w.spreads[l.spread][0], from, wide) }
+        if have > skip { left.push(i) }
+    }
+    let k: u64 = skip
+    w.spreads[l.spread][2] = move far
+    while left.len() > 0 {
+        let from: u64 = 0
+        while from < left.len() {
+            let m: u64 = std.num.min(BATCH, left.len() - from)
+            for t in 0..m {
+                let i: u64 = left[from + t]
+                w.regs[s.pair.to_u64()].vals[t] = i.to_i64()
+                w.regs[s.row.to_u64()].vals[t] = (g.starts[i - g.lo] + k).to_i64()
+            }
+            if !w.body(cx, halt, b, names, x, pc, s, m) { return }
+            let y: view Reg = w.regs[l.body.to_u64()]
+            for t in 0..m {
+                let i: u64 = left[from + t]
+                if y.bad && bit(y.err, t) || !wide && y.at(t).narrow() is .None { d.fail_row(i) }
+                w.spreads[l.spread][2].store(i, y, t, wide)
+            }
+            from += m
+        }
+        k += 1
+        left = [i for i in left if g.starts[i - g.lo + 1] - g.starts[i - g.lo] > k]
+    }
+    for i in g.lo..n {
+        if d.nulls && !bit(d.valid, i) { continue }
+        let c: view Col = w.spreads[l.spread][2]
+        if c.has(i) { d.put(i, .Some(c.at(i))) } else { d.set_null(i) }
+    }
+}
+
+/// Sets row `i` to what `r` has for `t`.
+priv fn Col.store(mut c: Col, i: u64, r: Reg, t: u64, wide: bool) {
+    c.vals[i] = r.vals[t]
+    if wide { c.high[i] = r.at(t).hi }
+    c.set_known(i, !r.nulls || bit(r.valid, t))
+}
+
+priv fn Col.copy_one(mut c: Col, i: u64, from: Col, t: u64, wide: bool) {
+    c.vals[i] = from.vals[t]
+    if wide { c.high[i] = from.at(t).hi }
+    c.set_known(i, from.has(t))
+}
+
+priv fn Col.set_known(mut c: Col, i: u64, known: bool) {
+    if !known { return c.put_null(i) }
+    if c.nulls { c.valid[i >> 6] = c.valid[i >> 6] | (1u64 << (i & 63)) }
+}
