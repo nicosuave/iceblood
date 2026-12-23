@@ -1,0 +1,126 @@
+/// Skipping by the fields of variants. A field that a file keeps in a column of its own has bounds there. They hold for
+/// all its values in the row groups where the `value` beside it is always null ("Data Skipping" in Parquet's
+/// VariantShredding.md), as long as the filter compares what the column holds and not something it is cast to.
+namespace scan
+
+/// The spec's filters on fields of variants as ones on the columns of a unit of one file.
+pub struct Inside {
+    /// The scan's columns, without their own filters, and then those that its variants are read from.
+    priv spec: ScanSpec,
+    /// The leaf of each such column.
+    priv cols: Vec<Option<u64>>,
+    /// For each list in `spec.either`, and for each column, the leaves that have to be null all through a row group.
+    priv nulls: Vec<Vec<u64>>,
+    priv beside: Vec<Option<u64>>,
+}
+
+/// The double that [[iceberg.real_key]] gives `k` for, which isn't NaN.
+priv fn real_at(k: i64) -> f64 { if k >= 0 { std.f64.from_bits(k.to_u64()) } else if k == std.i64.MIN { -std.f64.INFINITY } else { -std.f64.from_bits((-k).to_u64()) } }
+
+/// The whole number at or, with `up`, after `x * 10^scale`, or one a little to the safe side of it.
+priv fn whole_near(x: f64, scale: u32, up: bool) -> i64 {
+    let y: f64 = x
+    for _ in 0..scale { y = y * 10.0 }
+    if scale > 0 || std.f64.abs(y) > 4503599627370496.0 { y = if up { y - std.f64.abs(y) * 0.000000000001 } else { y + std.f64.abs(y) * 0.000000000001 } }
+    if y <= -9223372036854774784.0 { return std.i64.MIN }
+    if y >= 9223372036854774784.0 { return std.i64.MAX }
+    (if up { std.f64.ceil(y) } else { std.f64.floor(y) }).to_i64()
+}
+
+/// The values that a column of `kept` can have where a filter takes them as a `kind` and wants `lo..=hi`. `.None` where
+/// its order says nothing about that.
+priv fn kept_range(kept: Kept, kind: FieldKind, lo: i64, hi: i64) -> Option<(i64, i64)> {
+    match (kept, kind) {
+        (.Int(_), .Whole(0)) | (.Float | .Double, .Real | .Floating) | (.Date, .Moment(.Date)) => .Some((lo, hi)),
+        (.Int(_), .Whole(scale)) => {
+            let (a, b): (i64, i64) = (lo, hi)
+            for _ in 0..scale {
+                if lo != std.i64.MIN { a = std.i64.div_floor(a, 10) }
+                if hi != std.i64.MAX { b = std.i64.div_floor(b, 10) }
+            }
+            .Some((a, b))
+        }
+        (.Decimal(a, 4 | 8), .Whole(b)) => if a == b { .Some((lo, hi)) } else { .None },
+        (.Int(_), .Real | .Exact) => .Some((if lo == std.i64.MIN { lo } else { whole_near(real_at(lo), 0, true) }, if hi == iceberg.NAN_KEY { hi } else { whole_near(real_at(hi), 0, false) })),
+        (.Decimal(a, 4 | 8), .Real | .Exact) => .Some((if lo == std.i64.MIN { lo } else { whole_near(real_at(lo), a, true) }, if hi == iceberg.NAN_KEY { hi } else { whole_near(real_at(hi), a, false) })),
+        (.Moment(a), .Moment(b)) => if a == b { .Some((lo, hi)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Where a file keeps field `f` when it has a column of its own: what that holds, its column in a unit, and the leaf of
+/// the `value` beside it, if there is one.
+priv fn kept_field(nests: Vec<Nest>, spec: ScanSpec, f: Field) -> Option<(Kept, u64, Option<u64>)> {
+    for n in nests {
+        if n.col != f.col || spec.columns[n.col].nested.len() != 1 || n.roots.len() != 1 { continue }
+        let at: u64 = n.roots[0].1
+        for name in f.path {
+            let next: Option<u64> = .None
+            if n.pieces[at].typed == .Object { for k in n.pieces[at].kids { if n.pieces[k].name == name { next = .Some(k) } } }
+            at = next?
+        }
+        let p: view Piece = n.pieces[at]
+        let .Single(kept) = p.typed else { return .None }
+        return .Some((kept, n.more + p.leaf, if p.value is .Some((v, _)) { .Some(n.shreds[v].leaf) } else { .None }))
+    }
+    .None
+}
+
+/// The filters on fields that the bounds of this file's columns may say something about, if any.
+priv fn look_inside(cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec) -> Option<Inside> {
+    if spec.fields.len() == 0 || nests.len() == 0 { return .None }
+    let out = Inside { spec: ScanSpec { columns: [], ranges: [] }, cols: unit_leaves(cols, nests), nulls: [], beside: [] }
+    for _ in cols { out.spec.columns.push(Column { field_id: -1, name: "", kind: .Int }) }
+    for n in nests { for s in n.shreds { out.spec.columns.push(Column { field_id: -1, name: "", kind: if s.text { .Str } else { .Int }, unit: s.unit }) } }
+    out.beside = [.None for _ in out.spec.columns]
+    let found: Vec<Option<(Kept, u64, Option<u64>)>> = [kept_field(nests, spec, f) for f in spec.fields]
+    let any: bool = false
+    for i in 0..found.len() {
+        let .Some((kept, c, beside)) = found[i] else { continue }
+        if kept is .Float | .Double { out.spec.columns[c].kind = .Float }
+        if kept != .Text || spec.fields[i].kind != .Text || spec.fields[i].within.len() == 0 { continue }
+        out.spec.columns[c].within = spec.fields[i].within.clone()
+        out.spec.columns[c].within_or_null = spec.fields[i].within_or_null
+        out.beside[c] = beside
+        any = true
+    }
+    for lists in spec.inside {
+        let new: Vec<Vec<IntRange>> = []
+        let nulls: Vec<u64> = []
+        let all: bool = true
+        for rs in lists {
+            let to: Vec<IntRange> = []
+            for r in rs {
+                let .Some((kept, c, beside)) = found[r.col] else { continue }
+                let .Some((lo, hi)) = kept_range(kept, spec.fields[r.col].kind, r.lo, r.hi) else { continue }
+                to.push(IntRange { col: c, lo: lo, hi: hi })
+                if beside is .Some(k) { nulls.push(k) }
+            }
+            // One that says nothing here lets every row through.
+            if to.len() == 0 { all = false; break }
+            new.push(move to)
+        }
+        if !all { continue }
+        out.spec.either.push(move new)
+        out.nulls.push(move nulls)
+        any = true
+    }
+    if any { .Some(move out) } else { .None }
+}
+
+/// Whether leaf `k` is null all through row group `g`, by its statistics.
+priv fn is_all_null(meta: parquet.FileMetaData, g: u64, k: u64) -> bool {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    if !meta.counts_nulls { return false }
+    if st.null_count is .Some(n) { n >= cm.num_values } else { false }
+}
+
+/// The filters that hold for row group `g`.
+fn Inside.in_group(x: Inside, meta: parquet.FileMetaData, g: u64) -> ScanSpec {
+    let out: ScanSpec = x.spec.clone()
+    out.either = []
+    for i in 0..x.nulls.len() { if x.nulls[i].all(|k: u64| -> bool { is_all_null(meta, g, k) }) { out.either.push(x.spec.either[i].clone()) } }
+    for c in 0..x.beside.len() { if x.beside[c] is .Some(k) { if !is_all_null(meta, g, k) { out.columns[c].within = [] } } }
+    out
+}
