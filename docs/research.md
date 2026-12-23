@@ -101,7 +101,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
 | I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | Built: the `ndv` that a theta sketch's writer leaves in the metadata, for the very snapshot that is read, as D does. The Puffin file isn't opened. Estimates only |
 | I12 | Split offsets (CH 141711) | Check against the footer | **Missing** |
-| I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | **Missing** (our idea) |
+| I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | Built, for files of one row group: the sizes also tell where each column should lie, so a small file's columns are asked for together with its footer (`iceberg.likely_ranges`). At most a round trip's worth of bytes a table, never for a scan with a limit or an order. A wrong guess costs bytes only, because the footer decides what is used. No engine we read does this |
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
 | I15 | Changes between two snapshots (DI 1372) | | **Missing** |
 | I16 | V4 tables | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
