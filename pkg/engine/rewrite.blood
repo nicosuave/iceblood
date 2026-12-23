@@ -53,7 +53,7 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
             let r: Vec<exec.Ex> = []
             for id in right_ids { r.push(exec.Ex.col(id, columns[id].typ)) }
             Plan.Set {
-                kind: kind, left: rewrite(left, [e.replace(ids, l) for e in preds], columns), right: rewrite(right, [e.replace(ids, r) for e in preds], columns),
+                kind: kind, left: rewrite(left, [settled_filter(e.replace(ids, l)) for e in preds], columns), right: rewrite(right, [settled_filter(e.replace(ids, r)) for e in preds], columns),
                 ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
             }
         }
@@ -101,6 +101,13 @@ priv fn settle(mut g: Gather) {
     for i in 0..g.all.len() { g.all[i] = g.all[i].replace(g.from, g.to) }
     for i in 0..g.to.len() { g.to[i] = g.to[i].replace(g.from, g.to) }
     for i in 0..g.hung.len() { for k in 0..g.hung[i].join.on.len() { g.hung[i].join.on[k] = g.hung[i].join.on[k].replace(g.from, g.to) } }
+}
+
+/// A filter in which columns may have become constants, folded and tidied.
+priv fn settled_filter(e: exec.Ex) -> exec.Ex {
+    // One that can't be folded, say because it overflows, fails when it runs.
+    let x: exec.Ex = refold(e) catch { _ => e.clone() }
+    tidy(x)
 }
 
 /// `a = 1 or a = 2` as `a in (1, 2)`, which the scan can apply.
@@ -184,7 +191,8 @@ priv fn gathered(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan
     }
     let g = Gather { parts: [], hung: [], all: [], from: [], to: [] }
     gather(mut g, p)
-    for e in preds { tidy(e.replace(g.from, g.to)).conjuncts(mut g.all) }
+    for e in preds { settled_filter(e.replace(g.from, g.to)).conjuncts(mut g.all) }
+    for e in g.all { if e.op == .Null || (e.op == .Const && e.v == 0) { return Plan.Rows { ids: move wanted, rows: [] } } }
     promote(mut g)
     let outs: Vec<Vec<u64>> = [q.outputs() for q in g.parts]
     // What a semi join asks of its left side alone is an ordinary filter.
@@ -359,6 +367,15 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
 
 // ---- The whole statement ----
 
+/// How many places read each shared query.
+priv fn uses_of(s: Statement) -> Vec<u64> {
+    let uses: Vec<u64> = [0 for _ in s.shared]
+    count_uses(s.plan, mut uses)
+    for q in s.params { count_uses(q.plan, mut uses) }
+    for q in s.shared { count_uses(q, mut uses) }
+    uses
+}
+
 priv fn count_uses(p: Plan, mut uses: Vec<u64>) {
     if p is .Shared { query, .. } { uses[query] += 1 }
     // The rows a step reads are no query to put in its place.
@@ -379,13 +396,89 @@ priv fn inline(p: Plan, uses: Vec<u64>, shared: Vec<Plan>, columns: Vec<ColumnIn
     }
 }
 
+/// The filters of everything in `p` that reads shared query `q`, in the query's own columns. A reader
+/// without one adds what is always true.
+priv fn filters_on(p: Plan, q: u64, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>, mut out: Vec<exec.Ex>) {
+    match p {
+        .Filter { input, all: mine } => filters_on(input, q, mine, columns, mut out),
+        .Shared { query, ids, from } => {
+            if query != q { return }
+            let to: Vec<exec.Ex> = [exec.Ex.col(f, columns[f].typ) for f in from]
+            // A subquery's value may not be known yet when the shared query runs.
+            let usable: Vec<exec.Ex> = [e.clone() for e in all if e.within(ids) && !has_any_param(e)]
+            // One left out may be what keeps another from failing, `d <> 0 and n // d > 2`.
+            let some: bool = usable.len() < all.len()
+            out.push(exec.Ex.all([e.replace(ids, to) for e in usable if !(some && can_fail(e))]))
+        }
+        _ => { for i in p.inputs() { filters_on(i, q, [], columns, mut out) } }
+    }
+}
+
+/// Whether `e` can end the query with an error for some values of its columns.
+priv fn can_fail(e: exec.Ex) -> bool {
+    for a in e.args { if can_fail(a) { return true } }
+    match e.op {
+        .Add | .Sub | .Mul | .Neg => e.typ != .Double,
+        .IntDiv | .Mod => true,
+        .Cast => e.typ != .Text && e.args[0].typ != e.typ,
+        .Call(.Abs) | .Call(.Round) | .Call(.Sqrt) | .Call(.Ln) | .Call(.Exp) | .Call(.Power) => true,
+        _ => false,
+    }
+}
+
+/// Whether anything computed for `p`, shared queries included, can fail like that.
+priv fn plan_can_fail(p: Plan, shared: Vec<Plan>) -> bool {
+    let mine: Vec<exec.Ex> = []
+    match p {
+        .Rows { rows, .. } => { for r in rows { mine.append_cloned(r) } }
+        .Scan { filter, .. } => mine.append_cloned(filter),
+        .Filter { all, .. } => mine.append_cloned(all),
+        .Project { items, .. } => { for (_, e) in items { mine.push(e.clone()) } }
+        .Join { join, .. } => mine.append_cloned(join.on),
+        .Region { inner } => {
+            mine.append_cloned(inner.all)
+            for h in inner.hung { mine.append_cloned(h.join.on) }
+        }
+        .Aggregate { agg, .. } => {
+            for (_, e) in agg.keys { mine.push(e.clone()) }
+            for a in agg.aggs {
+                mine.append_cloned(a.arg)
+                mine.append_cloned(a.filter)
+            }
+        }
+        .Shared { query, .. } => { if plan_can_fail(shared[query], shared) { return true } }
+        // Its step reads itself, and counting on it costs more than it is worth.
+        .Recurse { .. } => { return true }
+        _ => {}
+    }
+    for e in mine { if can_fail(e) { return true } }
+    for i in p.inputs() { if plan_can_fail(i, shared) { return true } }
+    false
+}
+
+priv fn has_any_param(e: exec.Ex) -> bool {
+    if e.op == .Param { return true }
+    for a in e.args { if has_any_param(a) { return true } }
+    false
+}
+
+/// What some reader of shared query `q` wants: rows that none does needn't be made.
+priv fn asked_of(s: Statement, q: u64) -> Vec<exec.Ex> {
+    let any: Vec<exec.Ex> = []
+    filters_on(s.plan, q, [], s.columns, mut any)
+    for p in s.params { filters_on(p.plan, q, [], s.columns, mut any) }
+    for i in q + 1..s.shared.len() { filters_on(s.shared[i], q, [], s.columns, mut any) }
+    if any.len() == 0 { return [] }
+    for e in any { if e.is_true() { return [] } }
+    let out: Vec<exec.Ex> = []
+    tidy(exec.factor(exec.Ex { op: .Or, typ: .Bool, args: move any })).conjuncts(mut out)
+    out
+}
+
 /// Rewrites every query of the statement.
 pub fn optimize(s: Statement) -> Statement {
     let out: Statement = s.clone()
-    let uses: Vec<u64> = [0 for _ in s.shared]
-    count_uses(s.plan, mut uses)
-    for q in s.params { count_uses(q.plan, mut uses) }
-    for q in s.shared { count_uses(q, mut uses) }
+    let uses: Vec<u64> = uses_of(s)
     out.plan = rewrite(inline(s.plan, uses, s.shared, s.columns), [], s.columns)
     let read: Vec<Vec<u64>> = [[] for _ in s.shared]
     out.plan = prune(out.plan, s.output, mut read)
@@ -399,9 +492,10 @@ pub fn optimize(s: Statement) -> Statement {
     for k in 0..s.shared.len() {
         let i: u64 = s.shared.len() - 1 - k
         if uses[i] < 2 { continue }
-        out.shared[i] = rewrite(inline(s.shared[i], uses, s.shared, s.columns), [], s.columns)
+        out.shared[i] = rewrite(inline(s.shared[i], uses, s.shared, s.columns), asked_of(out, i), s.columns)
         let need: Vec<u64> = read[i].clone()
         out.shared[i] = prune(out.shared[i], need, mut read)
     }
+    thin_all(mut out)
     out
 }
