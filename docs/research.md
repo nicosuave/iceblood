@@ -1,6 +1,6 @@
 # What the fastest engines do, and what iceblood does
 
-Every technique from our four research documents, with what the source engine really does, its safeguards, and where we stand. It exists because we once copied ClickHouse's bandwidth formula without the guard that makes it safe, and read up to four times what DuckDB did.
+Every technique from our research, with what the source engine really does, its safeguards, and where we stand. It exists because we once copied ClickHouse's bandwidth formula without the guard that makes it safe, and read up to four times what DuckDB did.
 
 **Using it**
 
@@ -10,7 +10,7 @@ Every technique from our four research documents, with what the source engine re
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the design (`iceberg_engine.md`, in the project's files), [ClickHouse](https://claude.ai/artifact/69tNXaUjp9BccL9ZXv1MNN), [StarRocks](https://claude.ai/artifact/H1DwviezwAqvQ3bj1hnFYE) and [DuckDB](https://claude.ai/artifact/H3Lhb6CWXKjPxQrf9FULFe). Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md) and [JIT and SQL functions](research/jit.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -62,8 +62,11 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4. A 503 that stands alone takes an eighth, not half |
 | R18 | Refresh DNS (D httpfs 441, 5 s) | | Built, 5 s. **Differs:** each worker looks up for itself, when it opens a connection, and takes all addresses in turn. If the lookup fails, the old addresses stay |
 | R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Built, more strictly: what is in memory is never read again to save a request, except inside a gap that a request reads through anyway. Where the filters are in memory the other columns are read after them, since that costs no extra round trip |
-| R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
+| R20 | A second request for a read that is far later than usual | | Built, ours: not in the research. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
+| R22 | Manifest work of each query in its own lane, and cached metadata on its own CPU pool, so that a light query doesn't wait for heavy ones (SR 85402, 85611) | | Different by design: on a server each running query has an engine process of its own, with its own workers and connections. Not measured under load |
+| R23 | Reuse connections (D httpfs 343) | | Built |
+| R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
 
 ## Pruning by predicates
 
@@ -71,12 +74,12 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | Built for `year`, `date_trunc`, casts, date arithmetic and any other arithmetic on one column (`engine/span.blood`). **Differs:** no inverse for each function; the end of the range is found by trying values, which needs only that the function goes one way. A list gives one range from its least to its greatest value, not an OR of ranges. Text has ranges of its own (`engine/text_span.blood`): `LIKE 'ab%'`, `starts_with`, `substring(s, 1, n)`, comparisons, and ORs of them on one column, against file, partition, row group and page bounds. **Missing:** `date_format` (not in our SQL yet). Timestamps with a zone count as UTC, so clock changes don't arise |
 | P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | Built the same way: within one year the month only goes up. Also quarter in a year, day in a month and hour in a day |
-| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | A branch that says nothing about any column lets all rows through; the filter still runs | Built for files, row groups and pages: `split_or`, `Pred.either`, `prune_either`. Up to 128 branches. What an OR above a grouping or a window says of its keys alone goes below it (`weaker`), under D's conditions for whole filters (`PushdownAggregate`: never with grouping sets or without keys). Text in a branch is left to the filter. **Missing:** fetching a column only when a branch needs it |
+| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | A branch that says nothing about any column lets all rows through; the filter still runs | Built for files, row groups and pages: `split_or`, `Pred.either`, `prune_either`. Up to 128 branches. What an OR above a grouping or a window says of its keys alone goes below it (`weaker`), under D's conditions for whole filters (`PushdownAggregate`: never with grouping sets or without keys). Text in a branch is left to the filter. Ranges of one column become a set of values that the scan drops rows by, on dictionary codes where it can (`keep_ranges`). **Missing:** fetching a column only when a branch needs it |
 | P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | Built: numbers, dates and times become the gaps between the values (`exclude`, `ScanSpec.either`), and text the ranges around them (`outside`, `Column.within`), checked by partition, file, row group and page. `NOT LIKE 'x%'` and `IS DISTINCT FROM` a text work the same way, the latter keeping what may hold nulls. Doubles are P6. `NOT (a OR b)` is taken apart first. Not done: `IS DISTINCT FROM` a number, and a column that is cast for the comparison |
 | P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | Built for files, row groups and pages: `Column.within`, `text_span.blood`. Bounds that were cut short still count as bounds |
 | P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | Built: a comparison, `IN`, `<>` or OR on a double becomes ranges of `iceberg.real_key`, which skip partitions, files, row groups and pages (`real_ranges`, `ScanSpec.either`). The filter itself still runs. Where NaN matches, as in `x > 5`, bounds count only if the file, row group or page says it has no NaN: Iceberg's `nan_value_counts` and `contains_nan`, Parquet's `nan_count`. D checks the bounds and NaN apart in the same way, but takes a Parquet file without a count for one without NaN (`parquet_can_have_nan`), which can lose rows |
 | P7 | Skip filters that statistics prove, with their columns (CH 137090) | Nulls | Built: `drop_proven`. See B7 |
-| P8 | Bloom filters last, only for equality, in merged reads (D 28199, 28095, 29105) | 32 MiB a column, an eighth of memory | Built, and only when they should save time. `REQUEST_COST` is a fixed 64 KiB |
+| P8 | Bloom filters last, only for equality, in merged reads (D 28199, 28095, 29105, 29135) | 32 MiB a column, an eighth of memory | Built, and only when they should save time. `REQUEST_COST` is a fixed 64 KiB |
 | P9 | Bloom filter before dictionary (CH 120907) | | Built. The dictionary decides only after the filter column is read, because page headers alone prove that it holds every value; a footer's word for it gave wrong counts in a test with false footers |
 | P10 | Sort and hash an IN set once a query (CH 129502) | | Built: `sort_names`, `iceberg.prepare` |
 | P11 | IN sets with far-apart values | | Built: `Members.far`, a sorted list for bounds, partitions and Bloom filters, and a hash table for rows. For join keys up to 65,536 rows |
@@ -84,18 +87,19 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P13 | Strict bounds stepped before the transform (DI 1861) | | Built: ranges are inclusive |
 | P14 | Adaptive filter order (CH 136498, D `AdaptiveFilter`) | Both try swaps and time them; we count what each filter keeps and compare pairs by cost, so nothing is tried or timed. A pair swaps at a tenth cheaper | Built (`scan/order.blood`) |
 | P15 | Remember blocks without a match, per file and filter (CH 124154) | Never for a filter that depends on another table (CH 119823) | **Missing** |
+| P16 | Bloom filters through casts that keep the value (D 28550) | | Built where a column was widened after files were written: the value is hashed as the file stores it (`bloom_hash_int`). A cast in the query is missing |
 
 ## Iceberg planning
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| I1 | Read and decode manifests in parallel (CH 127100, DI 1755) | Up to 64 at once | Built: every worker, for all tables of a query at once (`scan/listing.blood`) |
+| I1 | Read and decode manifests in parallel (CH 127100, DI 1755, 1304) | Up to 64 at once | Built: every worker, for all tables of a query at once (`scan/listing.blood`) |
 | I2 | One pass over manifests for statistics and files (design 3) | | Built: the files read for statistics are handed to the scans, with the bounds of the query's columns only. A manifest that no scan in the query can want isn't read; the list gives its rows. A scan that wants more than was read reads its manifests itself |
 | I3 | Prune while decoding, before building entries (CH 139477) | | **Partly:** an entry is built and then dropped; only the filters' bounds are kept |
-| I4 | Cache decoded manifests column by column (SR 82139, DI 1741) | About 25 bytes a column and file; 100 columns at most; `first_row_id` in the key (SR 83903) | **Missing:** only their bytes are cached |
-| I5 | Typed statistics (CH 138394) | | **Partly:** bounds stay bytes until compared |
+| I4 | Cache decoded manifests column by column (SR 82139, DI 1741, SR 82294) | About 25 bytes a column and file; 100 columns at most; `first_row_id` in the key (SR 83903) | **Missing:** only their bytes are cached |
+| I5 | Typed statistics (CH 138394, 139244) | | **Partly:** bounds stay bytes until compared |
 | I6 | Build a pruner once a spec (CH 133243) | | Built: `iceberg.prepare` |
-| I7 | Metadata from the REST catalog's answer (CH 139175) | | Built |
+| I7 | Metadata from the REST catalog's answer (CH 139175, 128354) | | Built. Asks for the snapshots that branches and tags name, not the whole history (`snapshots=refs`) |
 | I8 | Load a query's tables together (DI 1646) | | Built |
 | I9 | Keep metadata apart from credentials (DI 1739) | | Built: credentials live in the pool |
 | I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
@@ -104,7 +108,14 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | Built, for files of one row group: the sizes also tell where each column should lie, so a small file's columns are asked for together with its footer (`iceberg.likely_ranges`). At most a round trip's worth of bytes a table, never for a scan with a limit or an order. A wrong guess costs bytes only, because the footer decides what is used. No engine we read does this |
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
 | I15 | Changes between two snapshots (DI 1372) | | **Missing** |
-| I16 | V4 tables | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
+| I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
+| I17 | Start scans while manifests are still being read (SR 73851) | | **Missing:** a query's manifests are all read before its first scan starts |
+| I18 | Never poll for planning's results (SR 81855) | | Built: planning waits for its reads. The scan's own scheduler sleeps 50 µs at one place when it has nothing to do |
+| I19 | Estimate a scan by the rows left after pruning (D 28793) | | Built: from the files that the filter leaves (`stats.blood`) |
+| I20 | Key ranges, not only distinct counts, once an earlier join has cut a dimension down (CH 137422) | | Different by design: such a join has run by then and its real size counts (J12). Inputs still to come are estimated by bounds and distinct counts |
+| I21 | Histograms for skewed columns (SR 87301) | Rows divided by distinct values was up to 1,000 times too low | **Missing** |
+| I22 | A table's own distinct counts only when newer than the engine's (SR 87248) | | Not needed: we keep none of our own |
+| I23 | Skip manifests without live files (DI 1769) | | Built |
 
 ## Deletes
 
@@ -113,35 +124,41 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
 | D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
 | D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone. A numeric key that the query reads anyway, and doesn't filter, is read once for both (`delivered`). A decimal over 18 digits takes two words of the key; floats and doubles as keys are refused, as the spec forbids them |
-| D4 | Position deletes by `file_path` bounds (DI 1752, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
+| D4 | Position deletes by `file_path` bounds (DI 1752, 1754, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
-| D7 | Walk deleted positions, not rows (CH 113437) | | Built: cleared once a row group |
-| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737) | Only position deletes and vectors can be shared; key by object, offset and size | **Missing** |
+| D7 | Walk deleted positions, not rows (CH 113437, DI 1840) | | Built: cleared once a row group |
+| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | **Missing** |
+| D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
+| D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
+| D11 | Of a shared position-delete file, only the rows for this scan's files (DI 1869) | | Built |
 
 ## Joins and runtime filters
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| J1 | Prune by the exact key set: manifests, partitions, files, groups, pages (DI 1600, CH 128145, 129717, 130906) | The set must be complete; count distinct values, not rows (D 28106) | Built: `Members` |
+| J1 | Prune by the exact key set: manifests, partitions, files, groups, pages (DI 1600, CH 128145, 129717, 130906, SR 82491, 85145, 77467, DI 1804) | The set must be complete; count distinct values, not rows (D 28106) | Built: `Members` |
 | J2 | Wait for a tiny build side (D 28768) | | Built, always: small inputs finish first |
-| J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, and a list for scattered ones of up to 65,536 rows. Past that the range alone, with no Bloom filter |
+| J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934), with one hash and one 32-byte block a row (CH 136580) | Size a Bloom filter by the finished build side; one of fixed size fills up just when it matters (CH 138719) | **Partly:** a bitmap for close keys, and a list for scattered ones of up to 65,536 rows. Past that the range alone, with no Bloom filter |
 | J4 | Sparse bitmap for clustered keys (CH 143320) | | **Missing** |
-| J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
-| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
+| J5 | One filter a key column (D 28726, 28789) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
+| J6 | Join filters through casts that keep the value (D 28689, 28717, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
 | J7 | Text join keys tested on the dictionary once (SR's limit) | | **Missing** for join keys, built for constants |
-| J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | Built where the kept side is the smaller one: `hang` runs it first, and its keys filter the other side's scan, for left, right, anti and mark joins (D 28791). Not for NOT IN, where a null on the other side counts. **Missing:** dropping rows of the kept side that surely have a match (D 30402), which pays when most do and the scan reads further columns |
-| J9 | Turn off a filter that removes nothing (D 29476) | Count rows, not dictionary entries | **Missing** |
-| J10 | Prefetching probes past L2 (CH 135959) | | **Missing** |
+| J8 | Filters for anti and right joins (D 28791, 30402, 29591) | An anti join needs exact evidence | Built where the kept side is the smaller one: `hang` runs it first, and its keys filter the other side's scan, for left, right, anti and mark joins (D 28791). Not for NOT IN, where a null on the other side counts. **Missing:** dropping rows of the kept side that surely have a match (D 30402), which pays when most do and the scan reads further columns |
+| J9 | Turn off a filter that removes nothing (D 29476, 28515) | Count rows, not dictionary entries | **Missing** |
+| J10 | Prefetching probes past L2 (CH 135959) | | **Partly:** the first slot of every row in a batch is read before any key is compared, so that cache misses overlap (`first_guess`). No prefetch instructions, and later slots wait one by one |
 | J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing** past joins; see L4 for top-N |
 | J12 | Join order from real sizes (design 5) | Greedy past a budget | Built |
 | J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
 | J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
 | J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
-| J17 | Parts of a plan that are the same run once (D `CommonSubplanOptimizer`, 2.0) | D only does it where it judges that keeping the rows pays | **Partly:** scans with filters alone that are kept as a table anyway, so that sharing one costs nothing. Scans narrowed by join keys are shared between a grouping and the rows compared with it, when the keys leave at most a tenth of the table (`twins.blood`). **Goes further** than D there: the columns may differ, and keys that only one has are applied to the kept rows. Joins and groupings aren't shared |
+| J17 | Parts of a plan that are the same run once (D `CommonSubplanOptimizer`, 2.0) | D only does it where it judges that keeping the rows pays | **Partly:** scans with filters alone that are kept as a table anyway, so that sharing one costs nothing. Scans narrowed by join keys are shared between a grouping and the rows compared with it, when the keys leave at most a tenth of the table (`twins.blood`). **Goes further** than D there: the columns may differ, and keys that only one has are applied to the kept rows. Totals over the same joins that differ in their filters are read once (`fuse.blood`), after Bruno et al. (PVLDB 20). **Differs** from them: totals without groups only, and only where the filters are on the same columns, instead of a cost estimate, as others got up to 3 times slower. Joins and groupings aren't shared |
 | J18 | Build a join's hash table on every core (D `JoinHashTable::InsertHashes`) | D inserts with compare-and-swap, so equal keys need care | Built: `build.blood`. **Differs:** each worker owns a range of places, so nothing is shared. Listing the rows of keys that repeat is still done by one worker |
 | J19 | Correlated subqueries as joins on the distinct outer values (D `FlattenDependentJoin`, after Neumann and Kemper) | An aggregate without keys gives a row, so a count of 0, where nothing matches; nulls among the values match nulls | Built: `depend.blood`. **Differs:** a condition that can simply be pulled out of the subquery is, without a join on the values, which keeps the TPC plans as they were |
 | J14 | Aggregate below joins (D `PartialAggregatePushdown`, 28790; also StarRocks, Snowflake) | D: no DISTINCT, FILTER or ORDER BY; arguments from one side only; nothing that can throw below a join that drops rows (28573), sums of 38 digits included; at least 4 rows a key. Snowflake turns it off while running when it doesn't pay | Built for one shape, `grouped_early`: count, sum, min and max over the right side of a left join (Q13), which D leaves out. A row without a match reads nulls, so arguments must be null when their columns are, and counts become `coalesce(n, 0)`, or 1 for `count(*)`. **Differs:** from 2 rows a key, since that side would otherwise be a hash table of all its rows. **Missing:** avg, rollups, turning it off while running. **Tried:** inner joins, with D's limits (4 rows a key, 0.7 of the rows kept, one extra key). At SF1 it gained 14% on a sum by item and nothing on three other queries, and made TPC-DS Q11, Q23 and Q74 slower: joining is cheap here with texts as numbers, and the scan of the customers could no longer be shared between the branches |
+| J20 | Test a small filter before hashing and before touching buckets (D 29738, 29768) | | **Differs:** the exact key set filters in the scan (J1), so few misses reach the join. Nothing is tested again inside it, which matters only above 65,536 scattered keys (J3) |
+| J21 | Pass filters over several joins, forward and back (RPT+, [paper](https://yimingqiao.github.io/files/rpt_plus.pdf)) | Drop those that don't pay | **Partly:** the keys of each finished input, and of each finished join, go to every later input with an equal column. No pass back to what has been read, and none is dropped (J9) |
+| J22 | Join order beside outer, semi and anti joins (CH 120110) | | Not compared with the source |
 
 ## Limits, order and aggregation
 
@@ -149,12 +166,12 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | Built: `ScanSpec.brief`. The first pieces are small and grow with what is done, so little is read ahead of the limit. Only a LIMIT straight over a scan and its joins; not one above a sort, a grouping or a union |
 | L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | Built for numbers, dates and times: `ScanSpec.order`, `Sink.bar`, `within_bar`, `keep_places`. Unlike the sources, the scan also finds a bar itself from the ordering column alone, before other columns are read. Within a file the most promising pages are read first, a few at a time until there is a bar (`split_best`, `first_piece`), and workers pool what they found to agree on it (`share_bar`). Where every page ties on its best value, as with `l_quantity`, that order can't help. Ties pass while there are further keys, nulls follow NULLS FIRST or LAST, unknown and inverted bounds leave a file in. For text the first eight bytes serve as the number (`iceberg.text_key`) and whole strings are compared where those tie (`ScanOrder.past`), but only while the sink keeps every row it is given; rows past a text bar are turned away before they are stored (`pass_text_bar`), with the first key only and a bar for each worker, where DuckDB compares every key with one bar for all (`TopNBoundaryValue`); the scan is not told of it. None for doubles, whose bounds may leave out NaN |
-| L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | Built: `entry_places`. Files without bounds come first and are always read |
+| L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779, SR 74911) | As L2; files without bounds are read | Built: `entry_places`. Files without bounds come first and are always read |
 | L4 | Fetch other columns only for the winners (SR 70412, D `LateMaterialization`) | D: up to 50 rows, only over filters and projections, never with a volatile expression; sorts again at the end | Built: `winners`, which finds the rows from the columns that order and filter them, then reads the others for those rows alone, by file and row number (`ScanSpec.place`, `ScanSpec.only`). **Differs:** up to 1,024 rows; the second scan doesn't read the first one's columns again, nor any deletes; not when the filters leave under 100,000 rows. Above joins and one aggregate, only for texts (`joined_winners`): groups go by the key alone, and since Iceberg promises no unique keys, the first and last place in each group show whether that was right. If it wasn't, the query runs again as written |
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
-| L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
-| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built. **Differs from D**, which joins and then groups the result: each side drops its duplicates on every core first, unless it is grouped already. The sides then meet on one |
+| L7 | ROLLUP levels merged in parallel (CH 132919 by key hash; `RollupTransform` makes each level from the one before) | D groups the rows for every set on its own | Built: `merge_sets`, for any grouping sets. The groups are split by the fewest keys that still spread them evenly (a sample decides), so each piece makes every set with those keys by itself, always from the smallest set at hand that has all its keys. The other sets are merged once more. Below 32,768 groups, and with DISTINCT, each set is still merged whole on one core. While spilling each set goes on its own (S3) |
+| L8 | INTERSECT and EXCEPT by hash (CH 129089; D `PlanSetOperation` makes them semi and anti joins where nulls are equal) | D numbers the copies of a row for the ALL forms | Built as D has it: `set_join`, a semi or anti join with `same_nulls`, on every core and without a table between chained ones. **Differs:** D joins and then groups; here each side drops its duplicates first, so a row is looked up once however often it is there. The ALL forms, and sides whose types differ, still meet on one core |
 | L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
 | L10 | Fill hash tables denser before spilling (CH 134419, DuckDB 2.0.1 `EXTERNAL_LOAD_FACTOR`) | CH fills to 90% only with Robin Hood hashing, and only when a limit is near; D fills to two thirds with linear probing | Built for joins as D does it, since we probe linearly. **Differs:** decided before the table is built, from its row count |
 | L11 | Windows on every core (D `PhysicalWindow`: rows are hashed into partitions, and threads take blocks of them) | | Built for tables with a `PARTITION BY`. **Differs:** all rows are sorted once, by every core, and cut only between partitions, so a single large partition is still one worker's. Where a row's whole key fits a word beside its number, the sorted words also tell where partitions and peers end (`sort_marks`) |
@@ -163,6 +180,21 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L14 | Workers stop looking group keys up where few repeat, and leave it to the merge (D `RadixHTAdaptivity`, 2.0) | Never when spilling; tried again after a million rows | Built: `Worker.set_aside`, with D's 5% and its million rows. Not beside DISTINCT aggregates. While spilling it stays on, since what is written out is merged in any case. **Missing:** D's growing of a worker's table by a HyperLogLog of its keys; ours grows only while rows outnumber groups four to one |
 | L15 | Merge groups in pieces whose hash table fits the cache (D's radix partitions) | | Built: about 32,768 groups a piece, up to 128 pieces, and each worker's groups are laid out piece by piece first (`split_part`). With DISTINCT, four pieces a worker |
 | L16 | Sums skip the rows without a value, a word of them at a time (D `AggregateExecutor::UnaryFlatLoop`) | We add them as zeros when over a third of the rows have a value, since that runs without branches | Built, for whole numbers and decimals (`State.add_few`) |
+| L17 | Group and join by keys packed into fewer bytes (CH `keys128`, `packFixed`; D `CompressedMaterialization`, which stores a number less its smallest value) | CH packs by the types' sizes, up to 256 bits, with bits for nulls; D goes by statistics and leaves alone what has none | Built for large joins (`Groups.expect`) and for merging groups in pieces (`Packing`): each key less its smallest value, one after the other in one word. **Differs:** the ranges are measured from the rows in hand, not taken from statistics, so they can't be wrong; 0 stands for null; keys that need 64 bits or more together stay in their columns. **Missing:** the workers' own tables |
+| L18 | Aggregate only the keys that are needed (D 28579) | | **Partly:** what a filter says of the keys goes below a grouping. Whether join keys do in every shape isn't checked |
+| L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
+| L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
+
+## Expressions and functions
+
+From the [JIT assessment](research/jit.md), which also lists the functions we lack, most used first.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| X1 | Compile hot expressions, sums and sort keys to machine code (CH `compile_expressions`, Umbra, LingoDB) | CH only after 3 uses; a normal version of every function stays | **Missing, on purpose:** number and date expressions take 0.6% of CPU on TPC-H and 1.9% on TPC-DS. Look again when they take 20% to 30% in real queries |
+| X2 | Loops compiled ahead for common chains of steps (Redshift FastCompose) | Falls back to one loop per step | **Missing.** One tried by hand was as fast as generated AVX2 code |
+| X3 | Year and month from a date without divisions (Neri and Schneider) | Valid only in a range of days | **Missing.** Tried: 5 times faster on `sum(year * month)`, right for years 0 to 9999 |
+| X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
 
 ## Spilling to disk
 
@@ -195,16 +227,92 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache drops what was used longest ago, and what was read once before what was read again |
-| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | Built, a quarter of memory by default (`--cache-memory`). On purpose: no check of ETag or age, since only files that an Iceberg table names are kept and those never change; pieces count only with gaps between them, and only for row groups that aren't split, because our parts of one would each read the chunk; dropping follows ClickHouse's SLRU, so one large scan can't empty it. Not done: spilling it to disk, waiting for a range that another query is fetching, one cache for all of a server's engines |
-| C3 | Decoded columns (CH 124531) | File version and type in the key | **Missing** |
+| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | Built, a quarter of memory by default (`--cache-memory`). On purpose: no check of ETag or age, since only files that an Iceberg table names are kept and those never change; pieces count only with gaps between them, and only for row groups that aren't split, because our parts of one would each read the chunk; dropping follows ClickHouse's SLRU, so one large scan can't empty it. Not done: spilling it to disk (D 24062) or sharing it between processes there (D 30464), waiting for a range that another query is fetching, one cache for all of a server's engines |
+| C3 | Decoded columns (CH 124531, 133600) | File version and type in the key | **Missing** |
 | C4 | Decode short gaps and drop them (CH 131935, 128139) | 128 bytes of failing values at most, for values up to 8 bytes; never a page without survivors | **Missing** |
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
 | C6 | Dictionary filters by code (design 1, CH, D `DictionaryDecoder::Filter`) | Codes never compare across chunks | Built, for ranges and join keys, when the dictionary is at most a quarter of the unit's rows and at most half of it passes |
-| C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
+| C7 | Dictionary text kept through joins (D 23360, 23447) | | Built: text is ids until output |
 | C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. **Differs:** a list or a map is read with all that it holds, so `l[1].a` also reads the other fields of the list's structs |
 | C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
 | C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a sixth of a batch is left | Built |
 | C11 | Null levels and dictionary codes in short runs (D `RleBpDecoder::GetBatch` takes them run by run) | Ours: a null here and there makes runs of about 8, so runs with one-byte headers are decoded in one loop, null levels without branches; nulls are spread by copying what is between them | Built |
+| C12 | Check a dictionary's text once (D 30112) | | **Differs:** text isn't checked at all. A file with text that isn't UTF-8 passes it on as it is |
+| C13 | Decode delta-packed values around skipped rows (D 30072) | | **Missing:** the whole page is decoded first |
+| C14 | Pass runs on as dictionary vectors (D 29075) | D did it for its own format | **Missing** |
+| C15 | Unpack bits with shuffles (D 29515) | | Built, since Blood has no 64-bit integer lanes or gathers: `kernels.blood` |
+
+## Data and delete files in Avro
+
+None of the write-ups covers these. The source is Iceberg Java 1.10 with Avro 1.12.
+
+| Technique | Source | Here |
+|---|---|---|
+| Splitting | `AvroIterable` seeks to a sync marker (`DataFileReader.sync`) and stops at the first block past the split's end | Same: a block belongs to the part its marker starts in. A part reads 1 MB past its end for its last block, and more if that isn't enough |
+| Row positions | `AvroIO.findStartingRowPos` walks the block heads from the start of the file | Same in local files. A remote file whose row positions matter is read whole, as one part |
+| Columns | Each row is decoded into an object, unread fields are skipped | Rows are taken apart into a page of Parquet per wanted column, 65,536 rows at a time, and then go the same way as Parquet: filters, deletes, orders |
+| Skipping | None within a file | Same. Whole files are still skipped by the bounds in manifests |
+| Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
+| Unions of several types | Refused, except with null | Same, but only where the column is read |
+
+## Full-text search
+
+The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
+| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Partly: `pkg/puffin` writes files in pieces and reads footers, and `Table.statistics` lists our blobs of every snapshot. A blob's place is in its properties, so a search needs no footer. **Missing:** registering a file, matching data files |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built in `pkg/fts`, not used yet: 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
+| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built in `pkg/fts`, not used yet: blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
+| T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
+| T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
+| T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
+| T9 | Block-max MAXSCORE by windows (Lucene, turbopuffer) | F1, F2, F3 | **Missing** |
+| T10 | Merging postings by renumbering rows (CH, Doris) | Doris rebuilds when settings differ | **Missing** |
+
+## Vector search
+
+The whole write-up, with our own measurements on 1 million embeddings: [research/vector-search.md](research/vector-search.md). V1 to V15 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | **Missing** |
+| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | **Missing** |
+| N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
+| N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
+| N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |
+| N6 | Codes of a list in one request; raw vectors apart, at a fixed stride (Lance 12147) | V15 | **Missing** |
+| N7 | Separate `approx_*` functions, so that an index never changes an exact answer (SR) | V3, V11 | **Missing** |
+| N8 | Uncovered files scanned and merged with what the index finds (turbopuffer, Lance) | V8, V13 | **Missing** |
+| N9 | Filter first, and an exact search when few rows are left (SR, SIEVE, Lance 12696) | V4 | **Missing** |
+| N10 | More lists probed for narrow filters, until k are found (Lance, DuckIR) | V4 | **Missing** |
+| N11 | Small indexes with shared centroids for appends, joined later (ours; Lance is the nearest) | V9 | **Missing** |
+| N12 | Lists probed until a recall estimate is met (Quake, Lance) | V14; calibrated by metric and k | **Missing** |
+| N13 | Lists without a match for the filter skipped, by an index of the filter's column by list (turbopuffer, Curator) | None named in what we read | **Missing** |
+| N14 | Lists split, merged and rows reassigned as data changes (SPFresh, Quake) | Quake keeps a change only if it pays: recall fell from 90.5 to 66.2% without that; SPFresh numbers row versions | **Missing** |
+| N15 | 8-bit centroids, kept whole in memory (Elasticsearch, which also has a tree of up to two levels) | Ours at 4 bits lost 3 to 8 points of recall | **Missing** |
+| N16 | Joining text and vector results: rank fusion, weighted sums, exact re-ranking (arXiv 2508.01405) | Fusion can fall below its better input | **Missing** as a function; plain SQL can express it |
+| N17 | Graphs: HNSW, DiskANN (CH, SR, Lucene, DuckDB vss) | V4, V5 | **Missing**, not planned: 7 to 43 rounds that wait for each other |
+| N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
+| N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
+| N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
+| T11 | A document's exact length beside each posting (ParadeDB) | F3 | Built in `pkg/fts`, not used yet: exact lengths beside the counts, as differences from the shortest in the block |
+| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | Built in `pkg/fts`, not used yet: a block of rows is a bitmap where that is shorter |
+| T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
+| T14 | A filter for absent terms, read in blocks (Doris) | CH dropped its own, so measure first | **Missing** |
+| T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
+| T16 | A layer above the indexes that says which of them have a rare term (design 6) | A missing entry means unknown, unless coverage is whole (F6) | **Missing** |
+
+## Writing files
+
+Nothing on main writes data files yet. These hold for what will.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | **Missing** |
+| W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | **Missing** |
 
 ## Bugs the sources fixed, as fixtures
 
@@ -230,5 +338,32 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | B18 | Manifest without a content header (DI 1892) | The list's value | Right |
 | B19 | Delete files without field ids (DI 1896) | Name mapping | Not checked |
 | B20 | Row ids (DI 1765, SR 83903) | | Not supported yet |
+| B21 | Doubles as join keys: NaN, 0.0 and -0.0 (CH 119720) | The filter's equality is the join's | Right, checked with a join: doubles have one NaN and one zero from the moment they are read. So a stored -0.0 is shown as 0.0, where D shows -0.0 |
+| B22 | Scan and join pick different parts of a partitioned filter (SR 77467) | One function for both | Doesn't arise: filters aren't partitioned |
+| B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Table maintenance
+
+The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G16 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| U1 | Files to rewrite chosen by size and deletes, in groups by partition (Iceberg `SizeBasedFileRewritePlanner`) | The last file is spread over the others when it would be small; a file of an old spec counts as unpartitioned (G13) | **Missing** |
+| U2 | Replaced files' successors keep the sequence number the rewrite started from (Iceberg) | G2 | **Missing** |
+| U3 | Deletes that land on a replaced file during the rewrite are carried over to the new one (Commutative Compaction) | G1; Iceberg fails instead | **Missing** |
+| U4 | Each group is planned on the newest snapshot and commits by itself (Iceberg's mailing list, `partial-progress`) | At most 10 commits; what is done stays done | **Missing** |
+| U5 | Sorted rewrites (Iceberg, Trino) | `sort_order_id` only for the table's own order (G16) | **Missing** |
+| U6 | Values ranked by quantiles, then mixed by z-order or Hilbert (Delta) | One column is sorted plainly | **Missing** |
+| U7 | Files of a large finished cluster are left alone (Databricks) | A changed set of keys starts over | **Missing** |
+| U8 | Row ids and their sequence numbers kept through a rewrite (Iceberg v3) | G11 | **Missing** |
+| U9 | Position deletes merged, and turned into deletion vectors in v3 (Iceberg, DI 1871) | Positions of files that are gone are dropped | **Missing** |
+| U10 | Equality deletes turned into deletion vectors or position deletes (Iceberg's Flink module) | Only rows with a lower sequence number | **Missing** |
+| U11 | Deletes that no longer apply dropped (Iceberg 17205) | G14 | **Missing** |
+| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | **Missing** |
+| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Missing** |
+| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Missing** |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | **Missing** |
+| U16 | Table and partition statistics written (Iceberg) | Entries of other blobs in the same snapshot are kept (G9) | **Missing** |
+| U17 | Tables and partitions ranked by what a rewrite would save (AutoComp, [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite | **Missing** |
