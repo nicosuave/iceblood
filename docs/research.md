@@ -52,7 +52,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R8 | Fetch ahead while decoding, under a memory budget (CH 126368, D 25183) | An eighth of memory; given back when the scan runs dry (D 28687) | Built with a fixed 512 MB. **Missing:** a share of real memory |
 | R9 | Fetch later files' footers early, at low priority (CH 129495, SR 74239) | Only with spare slots | Built: up to 64, after units |
 | R10 | Concurrency grows with waiting, not CPU count (CH 138259) | | Built: up to 256 connections whatever the workers |
-| R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built |
+| R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built. Reading the filter columns first costs a round trip, so it is weighed (`payload_later`). A filter on names or join keys may leave nothing, so units go that way once others keep a 10 Gbit/s link busy |
 | R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
 | R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
 | R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | Built: a scan ends when its sink is `full`, without waiting for what is in flight |
@@ -111,7 +111,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
 | D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
-| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns |
+| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone |
 | D4 | Position deletes by `file_path` bounds (DI 1752, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
