@@ -98,6 +98,9 @@ def run(x):
 run("create table g (id int, g geometry, h geography('OGC:CRS84','karney'), e geometry('EPSG:3857'))")
 q=lambda x:'null' if x is None else f"'{x}'"
 run('insert into g values '+', '.join(f'({i},{q(a)},{q(b)},{q(a)})' for i,a,b in rows))
+# A table made from it has the same types and values.
+run('create table made as select * from g')
+if len({subprocess.run([B,'--warehouse',O,f'select g, h, e from {t} order by id'],capture_output=True,text=True).stdout for t in ('g','made')})!=1: print('DIFF the table made from a query'); bad+=1
 df=files(O+'/g')[0]; got=c.sql(f"select id,g::varchar,h::varchar,e::varchar from read_parquet('{df.file_path}') order by id").fetchall()
 want=c.sql('select * from (values '+', '.join(f'({i},{q(a)}::geometry::varchar,{q(b)}::geometry::varchar,{q(a)}::geometry::varchar)' for i,a,b in rows)+') order by 1').fetchall()
 if got!=want: print('DIFF geometries',[z for z in zip(got,want) if z[0]!=z[1]][:2]); bad+=1
