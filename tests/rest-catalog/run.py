@@ -10,7 +10,6 @@ WANT=','.join(map(str,duckdb.sql(Q.replace('lake.d.lineitem',f"read_parquet('{DA
 MODES=[(m,0,0,0) for m in ('vended','tablecfg','oauth+vended','token+vended','sigv4+vended','oauth+vended+prefix','oauth+vended+expire',
  'vended+chunked','vended+gzip','vended+close','oauth+vended+chunked+gzip+prefix','sigv4+tablecfg+chunked+prefix')]+[
  ('oauth+vended',8,0,4),('oauth+vended+endpoint',8,0,4),('oauth+tablecfg',8,8,4),('oauth+vended+silent',8,0,4)]
-KNOWN={'oauth+vended+silent'} # fails today: keys that end without notice aren't renewed. See README.md
 if len(sys.argv)>2: MODES=[(sys.argv[2],*map(float,(sys.argv[3:]+['0']*3)[:3]))]
 def port():
     with socket.socket() as s: s.bind(('127.0.0.1',0)); return s.getsockname()[1]
@@ -31,5 +30,5 @@ def one(m):
     return ok,f'{"ok  " if ok else "FAIL"} {mode} life={life} {tlife} slow={slow}: {t:.1f}s {n}'+('' if ok else '\n     '+(r.stdout+r.stderr)[:400]+'\n     '+'\n     '.join(re.findall(r'(?:ERR|BADSIG).*',l)[:3]))
 bad=0
 with ThreadPoolExecutor(4) as ex:
-    for ok,line in ex.map(one,MODES): bad+=not ok and not(len(MODES)>1 and set(line.split()[1:2])&KNOWN); print(line,flush=True)
+    for ok,line in ex.map(one,MODES): bad+=not ok; print(line,flush=True)
 print(len(MODES),'modes',bad,'wrong'); sys.exit(bool(bad))
