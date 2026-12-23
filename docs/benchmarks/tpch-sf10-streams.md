@@ -12,12 +12,24 @@ own order. [tests/benchmark/concurrent.py](../../tests/benchmark/README.md) runs
   before pass 1, which favours them. Each pass was timed once, so treat gaps under 10% as noise.
 - The runs with one stream are from an hour earlier and an iceblood from before #179.
 
-These runs are from before the engines of a server shared a cache (#181), so what is said of that no longer holds on Linux.
+**iceblood is ahead of both with one, four and eight streams.** With eight it took 163 and 164 s against DuckDB's 195 and
+187, and both read about as little.
 
-**iceblood is ahead with one stream and with four, and level with DuckDB with eight.** Its engine processes don't
-share a cache: each gets a tenth of the 4 GB with four streams and an eighteenth with eight, less than the queries
-read. So it reads everything again, up to 59 GB in a pass, where DuckDB reads 1.5 GB once. On real S3 that costs
-bandwidth and requests as well.
+## With a shared cache
+
+iceblood at a81b905, whose engine processes share one cache (#181, Linux only), and DuckDB beside it:
+
+| Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| iceblood | 8 | 1 | 163.2 | 3882 | 6.00 | 18.95 | 1.7 | 0 |
+| iceblood | 8 | 2 | 164.3 | 3857 | 6.08 | 19.58 | 0.0 | 0 |
+| duckdb | 8 | 1 | 194.6 | 3256 | 6.95 | 19.45 | 1.5 | 0 |
+| duckdb | 8 | 2 | 186.5 | 3397 | 6.03 | 20.48 | 0.0 | 0 |
+
+## Before that
+
+Each engine process had a cache of its own, a tenth of the 4 GB with four streams and an eighteenth with eight. That is
+less than the queries read, so iceblood read everything again and was only level with DuckDB with eight streams.
 
 | Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
