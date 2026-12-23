@@ -101,7 +101,6 @@ blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
 | `pkg/objstore` | HTTP and S3: one non-blocking network loop per worker, request merging, retries, signing |
 | `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
 | `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads in TLS |
-| `pkg/tpch` | TPC-H queries written straight on the scan |
 | `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |
 | `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
