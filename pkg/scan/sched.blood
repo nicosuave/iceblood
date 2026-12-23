@@ -22,10 +22,11 @@ priv struct Local {
 
 /// What to do when a fetch lands.
 priv enum Then {
-    Footer { file: u64 }
+    /// `had` is the end of the file, when the read before this one got too little of it.
+    Footer { file: u64, had: Loaded }
     /// A footer another scan will want.
     Keep { url: str, size: u64 }
-    Index { file: u64, meta: parquet.FileMetaData }
+    Index { file: u64, meta: parquet.FileMetaData, had: Loaded }
     /// Bloom filters that may rule out some of `units`.
     Blooms { file: u64, units: Vec<Unit> }
     Work { run: Run }
@@ -136,6 +137,7 @@ priv fn check_filters(spec: ScanSpec) fails { ScanError } {
     let cols: Vec<u64> = []
     for r in spec.ranges { cols.push(r.col) }
     for m in spec.members { cols.push(m.col) }
+    for lists in spec.either { for rs in lists { for r in rs { cols.push(r.col) } } }
     for k in cols {
         if k >= spec.columns.len() { fail .Column { name: "", why: "a filter on a column the scan doesn't have" } }
         let c: view Column = spec.columns[k]
@@ -429,12 +431,15 @@ priv fn resume<C, S: Sink<C>>(
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let l: Loaded = move p.into
     match move p.then {
-        .Footer { file } => { footer_landed(mut w, shared, mut io, mut net, lock, plan, cache, file, l)? }
+        .Footer { file, had } => { footer_landed(mut w, shared, mut io, mut net, lock, plan, cache, file, joined(l, had))? }
         .Keep { url, size } => {
             if (parquet.read_metadata_tail(l.bytes, size) catch { e => fail parquet_error(url, e) }) is .Ok(meta) { keep_footer(cache, url, size, meta, l.bytes) }
             done_ahead(lock)
         }
-        .Index { file, meta } => { plan_file(mut w, shared, mut io, mut net, lock, plan, file, plan.files[file].size, meta, l.bytes, l.at)? }
+        .Index { file, meta, had } => {
+            let all: Loaded = joined(l, had)
+            plan_file(mut w, shared, mut io, mut net, lock, plan, file, plan.files[file].size, meta, all.bytes, all.at)?
+        }
         .Blooms { file, units } => {
             w.stats.bloom_bytes += l.at.total
             let kept: Vec<Unit> = []
@@ -457,6 +462,15 @@ priv fn empty_plan() -> objstore.ReadPlan { objstore.ReadPlan { offs: [], lens: 
 priv fn nothing() -> Loaded { Loaded { bytes: [], at: empty_plan() } }
 
 /// A place for bytes that are still to come.
+/// `first` and then `later`, whose bytes all come after it in the file.
+priv fn joined(move first: Loaded, move later: Loaded) -> Loaded {
+    if later.bytes.len() == 0 { return first }
+    let out: Loaded = move first
+    out.at = out.at.followed_by(later.at)
+    for x in later.bytes { out.bytes.push(x) }
+    out
+}
+
 priv fn load(at: objstore.ReadPlan) -> Loaded {
     Loaded { bytes: [], at: at.clone() }
 }
@@ -476,7 +490,7 @@ priv fn start_file<C, S: Sink<C>>(
     }
     let n: u64 = tail_length(io, size, plan.files.len() + plan.ahead.len(), plan.opt)
     let at = objstore.plan_reads([objstore.Range { off: size - n, len: n }], 0, MAX_REQUEST)
-    fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i } })?
+    fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing() } })?
 }
 
 priv fn parquet_error(url: str, e: parquet.Error) -> ScanError { .Parquet { url: url.clone(), error: e.clone() } }
@@ -492,10 +506,10 @@ priv fn footer_landed<C, S: Sink<C>>(
     match move read {
         .Err(n) => {
             // The footer is longer than the guess. The page indexes sit just before it, so the
-            // second read asks for some of what precedes it too.
-            let want: u64 = std.num.min(size, n + plan.opt.tail)
-            let more: Loaded = load(objstore.plan_reads([objstore.Range { off: size - want, len: want }], 0, MAX_REQUEST))
-            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i } })?
+            // second read asks for as much again of what precedes it too.
+            let want: u64 = std.num.min(size, n + std.num.min(n, plan.opt.tail))
+            let more: Loaded = load(objstore.plan_reads([objstore.Range { off: size - want, len: want - l.bytes.len() }], 0, MAX_REQUEST))
+            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i, had: l.clone() } })?
         }
         .Ok(meta) => {
             if f.frozen { keep_footer(cache, from.at, size, meta, l.bytes) }
@@ -507,16 +521,16 @@ priv fn footer_landed<C, S: Sink<C>>(
                 }
             }
             if missing.len() == 0 { return plan_file(mut w, shared, mut io, mut net, lock, plan, i, size, meta, l.bytes, l.at)? }
-            // One read from the first missing index on: indexes are small and lie together.
-            let first: u64 = missing[0].off
-            for r in missing { first = std.num.min(first, r.off) }
-            let rest = objstore.Range { off: first, len: size - first }
+            // Only what lies before the bytes at hand. Indexes of the columns in between are left out
+            // where that is worth a request.
+            let from_end: u64 = size - l.bytes.len()
+            let index: u64 = objstore.plan_reads(objstore.ranges_before(missing, from_end), REQUEST_COST, MAX_REQUEST).total
             // Bloom filters come along, since this round trip is made anyway.
             let wanted: Vec<objstore.Range> = blooms_with_index(meta, f, plan.spec, w.stats)
-            wanted.push(rest)
-            let more: Loaded = load(objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST))
-            w.stats.bloom_bytes += more.at.total - rest.len
-            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Index { file: i, meta: move meta } })?
+            for r in missing { wanted.push(r) }
+            let more: Loaded = load(objstore.plan_reads(objstore.ranges_before(wanted, from_end), REQUEST_COST, MAX_REQUEST))
+            w.stats.bloom_bytes += more.at.total - index
+            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Index { file: i, meta: move meta, had: l.clone() } })?
         }
     }
 }
