@@ -14,7 +14,7 @@ def same(a,b):
     return x is not None and y is not None and abs(x-y)<=1e-9*max(1,abs(x),abs(y))
 def duck(q): return [[txt(v) for v in r] for r in con.execute(q).fetchall()]
 def ice(q):
-    p=subprocess.run([b,'--warehouse',lake,*opts,q],capture_output=True,text=True,timeout=120)
+    p=subprocess.run([b,'--folder',lake,*opts,q],capture_output=True,text=True,timeout=120)
     if p.returncode or 'time_us' not in p.stderr: raise Exception(p.stderr.strip()[-300:] or f'rc {p.returncode}')
     return [r for r in csv.reader(io.StringIO(p.stdout))][1:]
 def eq(a,b): return len(a)==len(b) and all(len(x)==len(y) and all(map(same,x,y)) for x,y in zip(a,b))

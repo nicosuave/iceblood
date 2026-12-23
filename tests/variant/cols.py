@@ -79,7 +79,7 @@ select a.id,b.id from t a join t b on a.v.b=b.v.b and a.id<100 and b.id<100 orde
 select id,v from t order by v,id limit 50
 select id,v.a from t order by v.a desc,id limit 20'''.split('\n')
 def run(x):
-    p=subprocess.run([B,'--warehouse',W,'--file','/dev/stdin'],input=x+';',capture_output=True,text=True)
+    p=subprocess.run([B,'--folder',W,'--file','/dev/stdin'],input=x+';',capture_output=True,text=True)
     if p.returncode: return 'ERR '+p.stderr[:300]
     r=list(csv.reader(io.StringIO(p.stdout)))[1:]; return [tuple(y) for y in r]
 def d(v): return 'NULL' if v is None else v

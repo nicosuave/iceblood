@@ -30,7 +30,8 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
-| [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, and keys that run out during a query |
+| [polaris](polaris/README.md) | A real Apache Polaris: `init.sql`, views, maintenance and random changes |
+| [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |

@@ -8,7 +8,7 @@ D = R.choice([1, 3, 8, 37, 64, 100, 200]); few = R.random() < .3; typ = R.choice
 centers = [[R.gauss(0, 4) for _ in range(D)] for _ in range(R.choice([1, 5, 30]))]
 def run(q, may=False):
     with open(f'{L}/{T}.sql', 'w') as f: f.write(q)
-    p = subprocess.run([B, '--warehouse', L, '--file', f'{L}/{T}.sql'], capture_output=True, text=True)
+    p = subprocess.run([B, '--folder', L, '--file', f'{L}/{T}.sql'], capture_output=True, text=True)
     if p.returncode:
         if may and 'not supported yet' in p.stderr: return None
         print('FAILED', q[:300], p.stderr[-300:]); sys.exit(1)

@@ -10,6 +10,7 @@ Start with [Getting started](getting-started.md).
 | [The list of functions](functions-list.md) | Which of DuckDB's functions there are |
 | [Storage and catalogs](storage.md) | S3, Google Cloud Storage, Azure, web servers, credentials, REST catalogs, errors |
 | [Parquet files](parquet.md) | Querying and writing files without a table |
+| [JSON files](json.md) | Querying JSON files: options, how columns and types are found |
 | [Writing and maintaining tables](tables.md) | Inserts to merges, views, `ALTER`, branches, earlier states, changes between snapshots, compaction, expiry and rollback |
 | [Search](search.md) | Full-text and vector search |
 | [Server and clients](server.md) | `iceblood serve`, Arrow over HTTP, ADBC |

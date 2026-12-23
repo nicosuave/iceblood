@@ -2,7 +2,7 @@
 import json,re,subprocess,sys,csv,io
 b,lake=sys.argv[1:3]; bad=0
 def run(q,*o):
-    p=subprocess.run([b,'--warehouse',lake,*o,q],capture_output=True,text=True,timeout=120)
+    p=subprocess.run([b,'--folder',lake,*o,q],capture_output=True,text=True,timeout=120)
     if p.returncode: raise Exception(p.stderr.strip()[-200:])
     return p.stdout
 for f in sys.argv[3:]:

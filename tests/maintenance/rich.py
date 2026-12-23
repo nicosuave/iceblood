@@ -6,7 +6,7 @@ ROOT = tempfile.mkdtemp(prefix="iceblood-rich-")
 
 
 def ice(q):
-    r = subprocess.run([BIN, "--warehouse", ROOT, q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", ROOT, q], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"FAILED {q}\n{r.stderr}{r.stdout}")
     return r.stdout

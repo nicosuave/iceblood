@@ -27,7 +27,7 @@ def shared():
 
 
 def start(binary, warehouse, queries):
-    p = subprocess.Popen([binary, "serve", "--listen", "127.0.0.1:8129", "--warehouse", warehouse, "--queries", str(queries)],
+    p = subprocess.Popen([binary, "serve", "--listen", "127.0.0.1:8129", "--folder", warehouse, "--queries", str(queries)],
                          stderr=subprocess.PIPE, text=True, start_new_session=True)
     line = p.stderr.readline()
     if "listening" not in line:
