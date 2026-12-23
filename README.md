@@ -79,23 +79,15 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 - On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is much the same. The exception is TPC-H Q9 where
   a few customers and parts have 40% of the rows: warm, both are faster than iceblood.
 - With [several streams at once](docs/benchmarks/tpch-sf10-streams.md) it is ahead of both with four, and level with DuckDB
-  with eight. In both cases it reads far more than they do, because its processes don't share a cache yet.
+  with eight. Those runs are from before the server's processes shared a cache, so it read far more than the others did.
 - It is developed against this simulator, and the other engines were not tuned for it.
   [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `SUMMARIZE`, `PIVOT`, time travel, and reading CSV or JSON files.
-
-Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
-`{'a': 1}`, `(1, 'a')`, `map {'k': 1}`, `1::UNION(n INT, s TEXT)`), cast (`x::STRUCT(a INT, b TEXT)[]`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
-on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
-`m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) gone through with lambdas (`list_transform`,
-`list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
-`list_intersect`, `list_has_any`, `list_select`, `list_resize`), put side by side and changed (`list_zip`,
-`map_concat`, `struct_insert`, `struct_update`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
-
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: JSON, functions of maps and structs, UUIDs and more.
+In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV or JSON files. Subqueries in a lambda and
+aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [functions](docs/functions.md)
+lists the few of DuckDB's that aren't there.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
