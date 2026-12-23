@@ -1,0 +1,122 @@
+/// Counting how often each value comes before `mode`, `entropy`, `histogram` and their kin look at the values
+/// (DuckDB's `FrequencyAggregateRewrite`): rows are grouped by the keys and the value, and only what is left of them
+/// is looked at: sums for the entropy, the value with the greatest count for the mode, and for the others two lists,
+/// of values and of counts. DuckDB computes the other aggregates of such a query apart and
+/// joins them; here they are taken in the same two steps, and where one can't be, nothing changes.
+namespace engine
+
+/// Whether statistic `s` needs no more than each value's count, which it takes as one more argument.
+priv fn takes_counts(s: exec.Statistic) -> bool { s is .Mode | .Entropy | .Histogram | .Bins | .ExactBins | .Top }
+
+/// Whether list `id` is in `e` only where its values are counted.
+priv fn only_counts(e: exec.Ex, id: u64) -> bool {
+    if e.op is .Call(.Statistic(s)) && takes_counts(s) && e.args[0].column_list() == [id] { return !e.args[1..e.args.len()].any(|x: exec.Ex| -> bool { x.touches([id]) }) }
+    if e.op == .Col { return e.v.to_u64() != id }
+    e.args.all(|x: exec.Ex| -> bool { only_counts(x, id) })
+}
+
+/// Whether `e` has one of the statistics `of` list `id`.
+priv fn has_statistic(e: exec.Ex, id: u64, of: Vec<exec.Statistic>) -> bool {
+    if e.op is .Call(.Statistic(s)) && of.contains(s) && e.args[0].touches([id]) { return true }
+    e.args.any(|x: exec.Ex| -> bool { has_statistic(x, id, of) })
+}
+
+/// `e` over the grouping `t`, where list `id` has different values and `t.counts` how many there are of each.
+priv fn with_counts(e: exec.Ex, id: u64, t: Tallied) -> exec.Ex {
+    let out: exec.Ex = e.clone()
+    if e.op is .Call(.Statistic(s)) && e.args[0].touches([id]) {
+        if s == .Entropy { return t.entropy.clone() }
+        if s == .Mode { return t.mode.clone() }
+        out.args.push(t.counts.clone())
+    } else { out.args = [with_counts(x, id, t) for x in e.args] }
+    out
+}
+
+/// What puts together the values that `kind` has for parts of a group.
+priv fn joining(kind: exec.AggKind) -> Option<exec.AggKind> {
+    match kind {
+        .Count | .Sum => .Some(.Sum),
+        .Min | .Max | .Any | .First | .BitAnd | .BitOr | .BitXor | .Product => .Some(kind),
+        _ => .None,
+    }
+}
+
+/// A grouping whose input has each value once in a group, with its count.
+priv struct Tallied {
+    priv plan: Plan,
+    priv gathers: Vec<GatherCall>,
+    /// The place of a value's first row, if rows have places.
+    priv place: Option<u64>,
+    /// What replaces aggregates after grouping.
+    priv named: Vec<(u64, exec.Ex)>,
+    /// The list of counts.
+    priv counts: exec.Ex,
+    /// From sums over the counts alone.
+    priv entropy: exec.Ex,
+    /// The value with the greatest count.
+    priv mode: exec.Ex,
+}
+
+/// `p`, the input of `agg`, grouped by values as well, and `agg` over that. `.None` where the only list is needed
+/// whole, as `uses`, the expressions after grouping, tell, or an aggregate can't be taken in two steps.
+priv fn tallied(mut b: Binder, p: Plan, mut agg: AggInfo, all: Vec<GatherCall>, place: Option<u64>, uses: Vec<exec.Ex>) -> Option<Tallied> fails { exec.Error } {
+    if all.len() != 1 || agg.sets.len() > 0 { return .None }
+    let g: GatherCall = all[0].clone()
+    if g.kind != .List || g.order.len() + g.keep.len() > 0 || g.distinct || g.value.is_const() || key_of(b, g.value) != g.value { return .None }
+    if !uses.all(|e: exec.Ex| -> bool { only_counts(e, g.id) }) { return .None }
+    if agg.aggs.any(|a: exec.Agg| -> bool { a.distinct || joining(a.kind) is .None }) { return .None }
+    let first = AggInfo { keys: [], aggs: [] }
+    for k in mut agg.keys {
+        let id: u64 = new_column(mut b, "", k.1.typ)
+        first.keys.push((id, k.1.clone()))
+        k.1 = col(b, id)
+    }
+    let value: u64 = new_column(mut b, "", g.value.typ)
+    first.keys.push((value, g.value.clone()))
+    let many: u64 = new_column(mut b, "", .Int)
+    first.aggs.push(exec.Agg { id: many, kind: .Count, arg: [] })
+    let at: Option<u64> = .None
+    if place is .Some(k) {
+        let id: u64 = new_column(mut b, "", .Int)
+        first.aggs.push(exec.Agg { id: id, kind: .Min, arg: [col(b, k)] })
+        at = .Some(id)
+    }
+    let named: Vec<(u64, exec.Ex)> = []
+    let after: Vec<exec.Agg> = []
+    for a in agg.aggs {
+        let .Some(kind) = joining(a.kind) else { fail wrong("an aggregate that can't be taken in steps") }
+        let typ: exec.Type = b.columns[a.id].typ
+        let part: u64 = new_column(mut b, "", typ)
+        first.aggs.push(exec.Agg { id: part, kind: a.kind, arg: a.arg.clone(), filter: a.filter.clone() })
+        // A count of no rows is 0, a sum isn't.
+        let id: u64 = if a.kind == .Count { new_column(mut b, "", typ) } else { a.id }
+        if a.kind == .Count { named.push((a.id, coalesce([col(b, id), exec.Ex.int(0)])?)) }
+        after.push(exec.Agg { id: id, kind: kind, arg: [col(b, part)] })
+    }
+    agg.aggs = move after
+    let some: Vec<exec.Ex> = [negate(is_null(col(b, value)))]
+    let out = Tallied { plan: Plan.Aggregate { input: p.clone(), agg: move first }, gathers: [], place: at, named: move named, counts: exec.Ex.null(.Null), entropy: exec.Ex.null(.Double), mode: exec.Ex.null(g.value.typ) }
+    if uses.any(|e: exec.Ex| -> bool { has_statistic(e, g.id, [.Entropy]) }) {
+        let share: exec.Ex = cast(col(b, many), .Double)?
+        let (total, bits): (u64, u64) = (new_column(mut b, "", .Int), new_column(mut b, "", .Double))
+        agg.aggs.push(exec.Agg { id: total, kind: .Sum, arg: [col(b, many)], filter: some.clone() })
+        agg.aggs.push(exec.Agg { id: bits, kind: .Sum, arg: [arithmetic(.Mul, share.clone(), call_of(.Maths(.Log2), .Double, [share]))?], filter: some.clone() })
+        let whole: exec.Ex = cast(col(b, total), .Double)?
+        out.entropy = arithmetic(.Sub, call_of(.Maths(.Log2), .Double, [whole.clone()]), arithmetic(.Div, col(b, bits), whole)?)?
+    }
+    if uses.any(|e: exec.Ex| -> bool { has_statistic(e, g.id, [.Mode]) }) {
+        let order: Vec<(exec.Ex, bool, bool)> = [(col(b, many), true, false)]
+        if at is .Some(k) { order.push((col(b, k), false, false)) }
+        let best: u64 = new_column(mut b, "", g.typ)
+        out.gathers.push(GatherCall { id: best, value: col(b, value), order: move order, keep: move some, most: 1, ..g.clone() })
+        out.mode = item_of(mut b, col(b, best), exec.Ex.int(1), 0)?
+    }
+    if uses.any(|e: exec.Ex| -> bool { has_statistic(e, g.id, [.Histogram, .Bins, .ExactBins, .Top]) }) {
+        let counts: exec.Type = list_type(mut b, .Int)?
+        let listed: u64 = new_column(mut b, "", counts)
+        out.gathers.push(GatherCall { value: col(b, value), ..g.clone() })
+        out.gathers.push(GatherCall { id: listed, value: col(b, many), typ: counts, ..g.clone() })
+        out.counts = col(b, listed)
+    }
+    .Some(move out)
+}
