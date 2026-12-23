@@ -1,7 +1,10 @@
 """Random INSERT, DELETE, UPDATE, MERGE and TRUNCATE through iceblood and through DuckDB, compared after each.
-dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2]. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
+dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2] [--turns]. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
 The tables go in a temporary directory, which stays, with its place printed, if anything was wrong.
 With --catalog they go in a namespace of their own in the REST catalog that ICEBERG_CATALOG_URI names, set up as for iceblood.
+With --turns each step is a transaction of up to six statements, of which some are rolled back, some fail and some never end. What
+it reads of all tables is compared after every statement, and at the end no file may be left that no table names. In a catalog
+it changes several tables, and otherwise one.
 Deliberate difference: rows matched several times count once, and MERGE refuses to update them."""
 import os,re,sys,random,subprocess,shutil,csv,io,tempfile,atexit,duckdb
 bin,seed,steps=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -60,8 +63,43 @@ def stmt():
             if not c: break
     if not w: w=["when matched then delete"]
     return t,f"merge into {t} a using {src(True)} u on {R.choice(['a.id = u.id','a.id = u.id','a.id = u.id and a.g = u.g'])} {' '.join(w)}"
-bad=0; done=0; errs=0
-for i in range(steps):
+bad=0; done=0; errs=0; turns={}
+def look(k,t): return f"select '@{k}' m, count(*) n, sum(id) i, sum(g) g, sum(x) x, count(s) s, sum(length(s)) z, sum(d) d, sum(len(l)) l from {t}"
+def marked(r): return [x for x in r if x and x[0].startswith("@")]
+def turn(i):
+    global bad
+    base,qs,k=R.choice(T),["begin"],0
+    for _ in range(R.randint(1,6)):
+        if R.random()<.05: qs.append("select nope from "+base); continue
+        t,q=stmt()
+        while not CAT and t!=base: t,q=stmt()
+        qs.append(q)
+        for u in {t,R.choice(T)}: qs.append(look(k,u)); k+=1
+    end=R.choice(["commit","commit","commit","rollback",None])
+    if end: qs.append(end)
+    a=ice("; ".join(qs)); D.execute("begin") ; b=("OK",[]); at=0
+    for q in qs[1:]:
+        if q in ("commit","rollback"): continue
+        r=duck(q)
+        if r[0]=="ERR": b=r; break
+        if q.startswith("select '@"): b[1].extend(r[1])
+    # What iceblood refuses and DuckDB doesn't, such as rows that MERGE matches twice, is rolled back by both.
+    kept=a[0]==b[0]=="OK" and end=="commit"; D.execute("commit" if kept else "rollback")
+    if a[0]=="OK" and b[0]=="OK" and marked(a[1])!=b[1] or a[0]=="OK" and b[0]=="ERR": bad+=1; print("TURN",i,"; ".join(qs),"\n  ice",a,"\n  duck",b)
+    what="failed" if a[0]!="OK" else end or "left"; turns[what]=turns.get(what,0)+1
+    if a[0]!=b[0]: turns["refused by iceblood alone"]=turns.get("refused by iceblood alone",0)+1; print("  alone:",a[1].splitlines()[-1][:200])
+    for t in T:
+        o=f"select id,g,x,s,d,l::varchar l from {t} order by 1,2,3,4,5,6"; x,y=both(o)
+        if x!=y: print("ROWS",i,t,"; ".join(qs),x[0],len(x[1]),len(y[1])); sys.exit(1)
+if "--turns" in sys.argv:
+    for i in range(steps): turn(i)
+    print("transactions:",turns)
+    for t in [] if CAT else T:
+        named={r[0].split("/")[-1] for r in ice(f"select file_path from {t}.all_files")[1]}; there=set(os.listdir(f"{W}/{t}/data")) if os.path.isdir(f"{W}/{t}/data") else set()
+        if there!=named: bad+=1; print("FILES",t,len(there-named),"left over",len(named-there),"gone")
+        lists={r[0].split("/")[-1] for r in ice(f"select manifest_list from {t}.snapshots")[1]}; there={f for f in os.listdir(f"{W}/{t}/metadata") if f.startswith("snap-")}
+        if there!=lists: bad+=1; print("LISTS",t,len(there-lists),"left over",len(lists-there),"gone")
+for i in range(0 if "--turns" in sys.argv else steps):
     t,q=stmt(); a,b=both(q)
     if a[0]!=b[0] or (a[0]=="OK" and a[1]!=b[1] and not (q.startswith("delete") and " using " in q)):
         bad+=1; print("ANSWER",i,q,"\n  ice",a,"\n  duck",b)

@@ -1,11 +1,12 @@
 # Statements that change tables
 
-- `dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2]`: random `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `TRUNCATE` over six
+- `dml_random.py ICEBLOOD SEED STEPS [--catalog] [--v2] [--turns]`: random `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `TRUNCATE` over six
   tables (format versions 2 and 3; unpartitioned, by a column, by `bucket` and `truncate`), run in DuckDB too. The
   table is compared after every statement, and at the end PyIceberg and DuckDB's Iceberg extension read all six.
   350 steps take about 8 seconds. The same seed gives the same statements.
   `--catalog` puts the tables in the REST catalog that `ICEBERG_CATALOG_URI` names, and only PyIceberg reads them at
-  the end. `--v2` leaves out version 3, which `rest_catalog.py` can't take.
+  the end. `--turns` makes each step a transaction of up to six statements, some of them rolled back, and looks for files that
+  are left over. `--v2` leaves out version 3, which `rest_catalog.py` can't take.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
