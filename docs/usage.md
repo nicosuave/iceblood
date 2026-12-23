@@ -14,16 +14,39 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 
 With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
 Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
-`sales.orders` for `sales/orders`. In double quotes a name can also be a path or an `s3://` or `http(s)://` URL.
+`sales.orders` for `sales/orders`. In double quotes a name can also be a path or a URL.
 
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
-file in it counts, which on S3 takes a listing.
+file in it counts, which in a store takes a listing.
 
-## S3 and compatible stores
+## Geometries
 
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION` work as usual.
-`AWS_ENDPOINT_URL` selects R2 or another S3-compatible store, and `AWS_CA_BUNDLE` another set of
-certificates.
+Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
+bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
+`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
+`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
+(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+Geometric computation, such as distances and areas, isn't there.
+
+## Storage
+
+Tables can be in any of these stores, and are read in the same way from each:
+
+| Store | URLs | Credentials, the first that is there |
+|---|---|---|
+| S3 and compatible stores | `s3://bucket/key` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, with `AWS_REGION` |
+| Google Cloud Storage | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; a service account's or gcloud user's file, named by `GOOGLE_APPLICATION_CREDENTIALS` or where gcloud keeps it; the machine's service account at Google |
+| Azure Blob Storage and Data Lake Storage Gen2 | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` with `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`; the machine's managed identity at Azure |
+| Any web server that serves ranges | `https://host/path` | none. Redirects are followed |
+
+Without credentials, public buckets and containers still work. `AWS_ENDPOINT_URL` selects R2 or another
+S3-compatible store, `STORAGE_EMULATOR_HOST` and `AZURE_STORAGE_ENDPOINT` select an emulator, and
+`AWS_CA_BUNDLE` another set of certificates, for every store. Tokens that run out are renewed during a scan.
+
+Google and Azure were run against the emulators fake-gcs-server and Azurite, and against a stand-in that checks
+signatures, tokens and their ends. They have yet to run against the real services. Google's workload
+identity federation (`external_account` files) isn't supported.
 
 ## Cache
 
@@ -36,6 +59,19 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
 scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
 Joins without an equality and windows without `PARTITION BY` still need their input in memory.
+
+## Searching text
+
+```sql
+select id, body from tickets where hasAllTokens(body, 'disk failure')   -- both words, anywhere
+select id, body from tickets where hasAnyTokens(body, 'disk ssd nvme')  -- one of them
+select id, body from tickets where hasPhrase(body, 'disk failure')      -- one right after the other
+select count(*) from tickets where not hasToken(body, 'disk')           -- takes a single word
+```
+
+A word is a run of letters and digits, whatever their case. Everything else parts words, so
+`node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
+constant. A null text is neither found nor not found. For now each search reads the text.
 
 ## Iceberg REST catalogs
 
@@ -50,8 +86,7 @@ iceblood tables
 `ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
 for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
 `ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
-hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
-new ones.
+hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they run out.
 
 A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
 round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
