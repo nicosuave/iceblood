@@ -29,18 +29,18 @@ if not a.azurite:
 def make_source():
     """The rows to insert, in a table on this machine."""
     source = f"{a.work}/source"
-    if "3000000" not in run(a.iceblood, {}, "--warehouse", source, "select count(*) from t"):
+    if "3000000" not in run(a.iceblood, {}, "--folder", source, "select count(*) from t"):
         shutil.rmtree(source, ignore_errors=True)
         with Server("aws_stores.py", a.work) as s:
             env = {"AWS_ACCESS_KEY_ID": "AKSTATICA", "AWS_SECRET_ACCESS_KEY": "secret/A+x", "AWS_REGION": "eu-west-1", "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{s.port}/s3"}
-            print(one_line(run(a.iceblood, env, "--warehouse", source, "create table t (id bigint, s varchar)")))
-            print(one_line(run(a.iceblood, env, "--warehouse", source, 'insert into t select id, s from "s3://lake/wh/t x"')))
+            print(one_line(run(a.iceblood, env, "--folder", source, "create table t (id bigint, s varchar)")))
+            print(one_line(run(a.iceblood, env, "--folder", source, 'insert into t select id, s from "s3://lake/wh/t x"')))
     return f"{source}/t"
 
 
 def check(name, env, warehouse, source):
     table = f"w{uuid.uuid4().hex[:12]}"
-    sql = lambda text: one_line(run(a.iceblood, env, "--warehouse", warehouse, text.replace("TABLE", table)))
+    sql = lambda text: one_line(run(a.iceblood, env, "--folder", warehouse, text.replace("TABLE", table)))
     said = [sql("create table TABLE (id bigint, s varchar)"), sql("create table TABLE (id bigint)"), sql(f'insert into TABLE select id, s from "{source}"')]
     with cf.ThreadPoolExecutor(8) as pool:
         writers = list(pool.map(lambda i: sql(f"insert into TABLE values ({-1 - i}, 'é {i}')"), range(8)))

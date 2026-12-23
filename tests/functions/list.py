@@ -15,7 +15,7 @@ for n in win: kinds.setdefault(n,set()).add('window')
 extra=['coalesce','nullif','cast','try_cast','extract','ifnull','if','greatest','least','unnest']
 def has(n):
     for call in (f'{n}(1)',f'{n}([1])',f'{n}([1],1)',f'{n}([1],1,1)',f'{n}(1,1,1)',f'{n}(1) over ()',f'{n}()',n,f'* from {n}(null::varchar)'):
-        r=subprocess.run([B,'--warehouse',LAKE,'select '+call],capture_output=True,text=True)
+        r=subprocess.run([B,'--folder',LAKE,'select '+call],capture_output=True,text=True)
         if not re.search(r'there is no function|there is no table|no table function|there is no column|not a window function|no window function',r.stderr): return True
     return False
 names=sorted(kinds)

@@ -44,7 +44,7 @@ STATEMENTS = [
 
 
 def ours(home, sql):
-    p = subprocess.run([ICE, "--warehouse", home, sql], capture_output=True, text=True)
+    p = subprocess.run([ICE, "--folder", home, sql], capture_output=True, text=True)
     if p.returncode:
         return "refused: " + p.stderr.strip()
     lines = [x for x in csv.reader(io.StringIO(p.stdout)) if not x or not x[0].startswith("time_us")]

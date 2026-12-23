@@ -3,7 +3,7 @@ from place import TESTS
 import sys,subprocess,re
 BIN,mark=sys.argv[1:3]; opts=sys.argv[3].split() if len(sys.argv)>3 else []
 def bad(q):
-    try: p=subprocess.run([BIN,'--warehouse',f'{TESTS}/fuzz/lake',*opts,q],capture_output=True,text=True,timeout=25)
+    try: p=subprocess.run([BIN,'--folder',f'{TESTS}/fuzz/lake',*opts,q],capture_output=True,text=True,timeout=25)
     except subprocess.TimeoutExpired: return False
     return p.returncode!=0 and (mark in p.stderr)
 q=sys.stdin.read().strip(); assert bad(q),'not failing'

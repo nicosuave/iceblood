@@ -9,11 +9,11 @@ def over(B,D,how):
     if how in ('fresh','holes'):
         # The same rows in a table that iceblood writes, which has no equality deletes: those turn off counting from metadata.
         for q in [f'create table docs as select * from "{D}/lake/docs"','create index on docs using text (s)']+(['delete from docs where '+HOLES] if how=='holes' else []):
-            r=subprocess.run([B,'--warehouse',lake,q],capture_output=True,text=True)
+            r=subprocess.run([B,'--folder',lake,q],capture_output=True,text=True)
             if r.returncode: sys.exit('no table: '+r.stderr)
         return lake,lambda: shutil.rmtree(lake)
     shutil.copytree(D+'/lake/docs/metadata',m)
-    r=subprocess.run([B,'--warehouse',lake,'create index on docs using text (s)'+(' with (positions = false)' if how=='words' else '')],capture_output=True,text=True)
+    r=subprocess.run([B,'--folder',lake,'create index on docs using text (s)'+(' with (positions = false)' if how=='words' else '')],capture_output=True,text=True)
     if r.returncode: sys.exit('no index: '+r.stderr)
     def drop():
         for f in set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read())): os.remove(f)

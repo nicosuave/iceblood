@@ -14,7 +14,7 @@ ROOT = f"s3://{BUCKET}/drop"
 
 
 def run(sql):
-    p = subprocess.run([ICE, "--warehouse", ROOT, sql], capture_output=True, text=True)
+    p = subprocess.run([ICE, "--folder", ROOT, sql], capture_output=True, text=True)
     return p.returncode, p.stdout, p.stderr.strip()
 
 

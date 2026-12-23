@@ -14,7 +14,7 @@ D = duckdb.connect()
 
 
 def ice(q, ok=True):
-    r = subprocess.run([BIN, "--warehouse", ROOT, q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", ROOT, q], capture_output=True, text=True)
     if (r.returncode == 0) != ok:
         raise SystemExit(f"seed {SEED} {'FAILED' if ok else 'DID NOT FAIL'} {q}\n{r.stderr}{r.stdout}")
     return list(csv.reader(io.StringIO(r.stdout))) if ok else r.stderr

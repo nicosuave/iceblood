@@ -60,7 +60,7 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 ## Not supported
 
 `ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`,
-`SET`, transactions (`BEGIN`), and the table functions `read_csv` and `read_json`.
+`SET`, transactions (`BEGIN`), and the table function `read_csv`.
 
 ## Variants
 
