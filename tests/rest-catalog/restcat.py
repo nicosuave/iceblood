@@ -1,6 +1,6 @@
 """A strict Iceberg REST catalog and an S3 store that checks signatures, over the tables of ../remote/lakemk.py in the bucket wh.
 restcat.py PORT MODE ; MODE is flags joined by '+':
-  oauth, token, sigv4: how a client signs in      chunked, gzip, close: how answers are sent
+  oauth, token, sigv4: the credentials it takes   chunked, gzip, close: how answers are sent
   tablecfg, vended: where a table's keys are      prefix: the catalog has a prefix with odd letters
   endpoint: keys have an address to renew them    silent: nobody says when keys and tokens run out
   expire: a token is good for two requests
@@ -50,7 +50,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(s):
         b=s.rfile.read(int(s.headers['Content-Length'])).decode(); f=parse_qs(b); print('POST',s.path,flush=True)
         if f.get('client_id')!=['me@x'] or f.get('client_secret')!=['p&w=1:2'] or f.get('scope')!=['PRINCIPAL_ROLE:ALL']: return s.out(401,{'error':'invalid_client','error_description':'no'})
-        t=secrets.token_hex(8); TOK[t]=2 if 'expire' in M else 10**9; TT[t]=time.time()+TLIFE if TLIFE else 1e18; cnt('signin'); s.out(200,{'access_token':t,'token_type':'bearer',**({} if 'silent' in M else {'expires_in':int(TLIFE) or 3600})})
+        t=secrets.token_hex(8); TOK[t]=2 if 'expire' in M else 10**9; TT[t]=time.time()+TLIFE if TLIFE else 1e18; cnt('tokens'); s.out(200,{'access_token':t,'token_type':'bearer',**({} if 'silent' in M else {'expires_in':int(TLIFE) or 3600})})
     def do_GET(s):
         u=urlsplit(s.path); q=dict(parse_qsl(u.query))
         if not u.path.startswith('/cat/'): return s.s3(u)

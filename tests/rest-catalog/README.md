@@ -1,7 +1,7 @@
 # REST catalogs
 
 `restcat.py` is a strict Iceberg REST catalog, together with a store that checks every signature and takes a table's keys only for that
-table. It knows the ways real catalogs differ: how a client signs in (OAuth, a token, AWS signatures), how answers are sent (chunked,
+table. It knows the ways real catalogs differ: the credentials they take (OAuth, a token, AWS signatures), how answers are sent (chunked,
 gzip, one a connection), where a table's keys stand, prefixes with odd letters, and keys and tokens that run out in the middle of a query.
 Its top lists the modes. All keys are made up.
 

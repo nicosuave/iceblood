@@ -6,7 +6,7 @@ BIN=sys.argv[1]; HERE=os.path.dirname(os.path.abspath(__file__))
 if not os.path.isdir(DATA+'wh/lineitem'): subprocess.run([sys.executable,HERE+'/../remote/lakemk.py','tpch:0.1','wh','200000'],check=True)
 Q='select count(*), sum(l_orderkey), sum(l_quantity), max(l_comment) from lake.d.lineitem'
 WANT=','.join(map(str,duckdb.sql(Q.replace('lake.d.lineitem',f"read_parquet('{DATA}wh/lineitem/data/*.parquet')")).fetchall()[0]))
-# Each way to sign in, to send answers and to hand out keys. Then keys (LIFE) and tokens (TLIFE) that run out while a query reads slowly.
+# Each kind of credentials, each way to send answers and to hand out keys. Then keys (LIFE) and tokens (TLIFE) that run out while a query reads slowly.
 MODES=[(m,0,0,0) for m in ('vended','tablecfg','oauth+vended','token+vended','sigv4+vended','oauth+vended+prefix','oauth+vended+expire',
  'vended+chunked','vended+gzip','vended+close','oauth+vended+chunked+gzip+prefix','sigv4+tablecfg+chunked+prefix')]+[
  ('oauth+vended',8,0,4),('oauth+vended+endpoint',8,0,4),('oauth+tablecfg',8,8,4),('oauth+vended+silent',8,0,4)]
