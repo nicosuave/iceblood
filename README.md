@@ -14,7 +14,7 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
 - **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
 - **Full DML, DDL, and maintenance**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), tables, views, schemas, `ALTER TABLE`, compaction (`binpack`, sort, Hilbert, Z-order), snapshot expiration, orphan file cleanup, and rollback.
-- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_json` / `read_ndjson` queries without a catalog, and `COPY TO` for Parquet.
+- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet.
 - **Built-in search**: Full-text search with BM25 ranking and optional Puffin inverted indexes, plus exact and IVF-indexed approximate vector nearest-neighbor search.
 - **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit (see [Memory](docs/performance.md#memory) for exceptions).
 - **Single binary + server + ADBC**: Run queries from the CLI (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
@@ -57,13 +57,14 @@ Then run queries or start the HTTP server:
 
 You can also configure a single catalog with environment variables (`ICEBERG_CATALOG_URI`, `ICEBERG_CATALOG_WAREHOUSE`, `ICEBERG_CATALOG_CREDENTIAL` or `ICEBERG_CATALOG_TOKEN`). See [Storage and catalogs](docs/storage.md) for AWS Glue, S3 Tables, and cloud credentials.
 
-### Query standalone Parquet and JSON files
+### Query standalone Parquet, CSV, and JSON files
 
-Parquet and JSON paths, URLs, and globs work without any catalog:
+Parquet, CSV, and JSON paths, URLs, and globs work without any catalog:
 
 ```sh
 ./iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
 ./iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
+./iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
 ```
 
 See [Getting started](docs/getting-started.md) for a walkthrough covering catalogs, standalone files, and local/object-store table folders (`--folder`).
@@ -94,7 +95,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
 - [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
-- [Parquet files](docs/parquet.md) & [JSON files](docs/json.md) — `read_parquet`, `read_json`, globs, Hive partitioning, and `COPY TO`
+- [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
 - [Tables and maintenance](docs/tables.md) — DDL, DML, views, time travel, changelogs, metadata tables, and compaction
 - [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Arrow over HTTP, auth/TLS, and ADBC clients

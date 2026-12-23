@@ -50,6 +50,10 @@ By default, iceblood inspects the beginning of the file to detect whether it is 
 - **Row order**: Multi-file and parallel large-file scans do not preserve input order unless `ORDER BY` is specified.
 - **GeoJSON**: `.geojson` files are not automatically unpacked into feature rows.
 
+## Writing JSON files
+
+`COPY ... TO 'x.json'` writes newline-delimited JSON, or an array with the `array` option, and `COPY table FROM 'x.json'` loads JSON files into a table. See [Writing CSV and JSON files](csv.md#writing-csv-and-json-files-copy).
+
 ## Performance notes
 
 - Uncompressed newline-delimited JSON files are split into chunks and parsed in parallel across worker threads. Compressed files (`.gz`, `.zst`) and array/unstructured JSON files are parsed on a single worker.
