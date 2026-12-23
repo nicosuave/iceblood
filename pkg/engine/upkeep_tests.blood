@@ -134,3 +134,228 @@ test "a table's order is kept in its metadata" {
         std.sys.Fs.remove_tree(d)?
     }
 }
+
+test "small files become one, without the rows that were deleted" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        for v in ["2", "3"] {
+            told_in(d, "create table t$v (a int, r varchar, l int[]) partitioned by (r) with ('format-version' = $v)")?
+            for i in 0..5 { told_in(d, "insert into t$v select x + $i * 10, case x % 2 when 0 then 'a' else 'b' end, [x] from (select unnest([1, 2, 3, 4]) x)")? }
+            told_in(d, "delete from t$v where a in (11, 22, 23)")?
+            told_in(d, "update t$v set l = [0] where a = 31")?
+            let before: Vec<str> = told_in(d, "select * from t$v order by a, r")?
+            let n: Vec<str> = told_in(d, "call rewrite_data_files('t$v')")?
+            assert n[0].starts_with("11|2|")
+            assert told_in(d, "select * from t$v order by a, r")? == before
+            assert told_in(d, "call rewrite_data_files('t$v')")? == ["0|0|0|0|0"]
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "deletes that come in during a compaction are kept" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 2)?
+        defer pool.close()
+        let lake: Lake = Lake.folder(d)
+        for v in ["2", "3"] {
+            told_in(d, "create table t$v (a int, b varchar) with ('format-version' = $v)")?
+            for i in 0..5 { told_in(d, "insert into t$v select x + $i * 100, 'v' from (select unnest([4, 3, 2, 1]) x)")? }
+            told_in(d, "delete from t$v where a = 1")?
+            let o: ledger.Open = open_whole(["t$v"], mut lake, pool)?
+            let r = Recasting { by: ledger.Choice {}, layout: .Some(sql.parse_layout("a desc")?) }
+            let j = Job { text: "", known: [], limits: Limits {} }
+            let b: Vec<ledger.Batch> = ledger.choose(o, ledger.contents(o, pool)?, .None, r.by)
+            assert b.len() == 1 && b[0].files.len() == 5
+            let x: Rewrite = recast_batch(j, r, o, b[0], pool)?
+            // Two rows go, one of a file that had lost one before, and one is changed. More rows arrive.
+            told_in(d, "delete from t$v where a in (2, 303)")?
+            told_in(d, "update t$v set b = 'new' where a = 104")?
+            told_in(d, "insert into t$v values (1000, 'late')")?
+            let before: Vec<str> = told_in(d, "select * from t$v order by a")?
+            assert before.len() == 18
+            commit_recast(j, o, [move x], mut lake, pool)?
+            assert told_in(d, "select * from t$v order by a")? == before
+            // One new file, and those of the update and of the insert.
+            assert ledger.contents(open_whole(["t$v"], mut lake, pool)?, pool)?.data.len() == 3
+            // Once somebody else has rewritten a file, there is no going on.
+            let o: ledger.Open = open_whole(["t$v"], mut lake, pool)?
+            let b: Vec<ledger.Batch> = ledger.choose(o, ledger.contents(o, pool)?, .None, ledger.Choice { all: true })
+            let x: Rewrite = recast_batch(j, r, o, b[0], pool)?
+            let url: str = x.added[0].url.clone()
+            told_in(d, "delete from t$v")?
+            assert (try commit_recast(j, o, [move x], mut lake, pool)) is .Err(.Ledger { error: .Conflict { .. } })
+            assert !std.sys.Fs.exists(url)?
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a compaction can sort" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a int, s varchar, at timestamp)")?
+        for i in 0..3 { told_in(d, "insert into t select (x * 7 + $i) % 10 - 5, substring('gcaebfd', x, 1) || 'z', cast('2024-01-0' || cast(x % 3 + 1 as varchar) || ' 0' || cast(x as varchar) || ':00:00' as timestamp) from (select unnest([1, 2, 3, 4, 5, 6]) x)")? }
+        assert refused(d, "call rewrite_data_files('t', strategy => 'sort')")?.contains("has no sort order")
+        for (way, keys) in [("a desc", "a desc"), ("truncate(5, a), s nulls first", "a - ((a % 5) + 5) % 5, s"), ("day(at), truncate(1, s) desc, a", "date_trunc('day', at), substring(s, 1, 1) desc, a")] {
+            let plain: str = keys.replace(" desc", "")
+            let want: Vec<str> = told_in(d, "select $plain from t order by $keys")?
+            assert told_in(d, "call rewrite_data_files('t', sort_order => '$way', options => map('rewrite-all', 'true'))")?.len() == 1
+            assert told_in(d, "select $plain from t")? == want
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a compaction can cluster by several columns" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a int, b double, s varchar)")?
+        let ten: str = "(select unnest([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]) d)"
+        told_in(d, "insert into t select x * 7919 % 4096, (x * 104729 % 4096) / 1000000.0, 'k' || cast(x % 5 as varchar) from (select a.d + 10 * b.d + 100 * c.d + 1000 * e.d x from $ten a, $ten b, $ten c, $ten e)")?
+        told_in(d, "insert into t values (null, 1.5, 'a'), (3, null, null), (null, null, 'z')")?
+        let all: Vec<str> = told_in(d, "select a, b, s from t order by a, b, s")?
+        for way in ["zorder(a, b)", "hilbert(a, b, s)", "hilbert(b)"] {
+            assert told_in(d, "call rewrite_data_files('t', sort_order => '$way', options => map('rewrite-all', 'true'))")?.len() == 1
+            assert told_in(d, "select a, b, s from t order by a, b, s")? == all
+        }
+        for (bad, why) in [("zorder(a, a)", "twice"), ("hilbert(a, nothing)", "no column")] { assert refused(d, "call rewrite_data_files('t', sort_order => '$bad')")?.contains(why) }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a compaction moves files to the newest partition spec" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a bigint, m decimal(9, 2), s varchar)")?
+        for i in 0..3 { told_in(d, "insert into t select x * 37 % 101 + $i, x * 1.25, 'k' || cast(x as varchar) from (select unnest([1, 2, 3, 4, 5, 6, 7, 8, 9]) x) union all select null, null, null")? }
+        let all: Vec<str> = told_in(d, "select * from t order by a, m, s")?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let spec: str = "{\"spec-id\":1,\"fields\":[{\"source-id\":1,\"field-id\":1000,\"name\":\"a_bucket\",\"transform\":\"bucket[3]\"},{\"source-id\":2,\"field-id\":1001,\"name\":\"m_trunc\",\"transform\":\"truncate[500]\"}]}"
+        let none: Vec<catalog.Catalog> = []
+        let first: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+        ledger.commit(mut first, [], [.AddSpec { spec: spec }, .SetSpec { id: 1 }], mut none, pool)?
+        assert told_in(d, "call rewrite_data_files('t', options => map('rewrite-all', 'true'))")?.len() == 1
+        assert told_in(d, "select * from t order by a, m, s")? == all
+        // One file for each partition.
+        let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+        let seen: Vec<str> = []
+        for f in ledger.contents(o, pool)?.data { assert f.spec == o.spec_id() && !seen.contains("${f.file.partition}"); seen.push("${f.file.partition}") }
+        assert seen.len() > 4
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "delete files are merged, and deletes by equality become deletes by position" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        for v in [2u64, 3] {
+            let d: str = new_dir()
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+            defer pool.close()
+            let none: Vec<catalog.Catalog> = []
+            told_in(d, "create table t (a int, s varchar) with ('format-version' = 2)")?
+            told_in(d, "create table keys (a int)")?
+            told_in(d, "insert into keys values (2), (5), (77)")?
+            for i in 0..3 { told_in(d, "insert into t select x + $i, 'r' || cast(x as varchar) from (select unnest([1, 2, 3, 4, 5, 6, 7, 8]) x)")? }
+            // Deletes as other writers leave them: positions in two data files, and keys.
+            let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+            let data: Vec<ledger.Held> = ledger.contents(o, pool)?.data
+            let w = ledger.Work { operation: "overwrite" }
+            for i in 0..2 {
+                let url: str = "$d/t/data/pos-$i.parquet"
+                let (r, bytes) = position_deletes(data[i].file.url, [0, 7 - i], url, pqwrite.Options {})?
+                let p: iceberg.FileRecord = move r
+                p.referenced = .None
+                w.deletes.push((0, move p))
+                pool.put_all([(move url, move bytes)])?
+            }
+            let u: ledger.Open = ledger.open_folder(["keys"], "$d/keys", pool)?
+            let k: iceberg.FileRecord = ledger.contents(u, pool)?.data[0].file.clone()
+            k.content = .EqualityDeletes
+            k.equality_ids = [1]
+            k.seq = .None
+            w.deletes.push((0, k.clone()))
+            ledger.commit_work(mut o, w, mut none, pool)?
+            // One more file that the keys aren't about.
+            told_in(d, "insert into t values (2, 'late'), (5, 'late')")?
+            if v == 3 { let up: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?; ledger.commit(mut up, [], [.Upgrade { version: 3 }], mut none, pool)? }
+            let all: Vec<str> = told_in(d, "select * from t order by a, s")?
+            assert all.contains("2|late") && !all.contains("2|r2")
+            assert told_in(d, "call rewrite_position_delete_files('t', options => map('min-input-files', '2'))")?[0].starts_with("2|2|")
+            assert told_in(d, "select * from t order by a, s")? == all
+            assert told_in(d, "call convert_equality_deletes('t')")?.len() == 1
+            assert told_in(d, "select * from t order by a, s")? == all
+            let now: ledger.Contents = ledger.contents(ledger.open_folder(["t"], "$d/t", pool)?, pool)?
+            assert now.data.len() == 4 && now.deletes.len() == 3
+            for x in now.deletes { assert x.file.content == .PositionDeletes && x.file.referenced is .Some(_) && x.file.blob_at is .Some(_) == (v == 3) }
+            // The keys come once more. A compaction carries them out, and then nothing needs them.
+            let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+            ledger.commit_work(mut o, ledger.Work { operation: "overwrite", deletes: [(0, k.clone())] }, mut none, pool)?
+            assert told_in(d, "select count(*) from t where a in (2, 5, 77)")? == ["0"]
+            all = told_in(d, "select * from t order by a, s")?
+            assert told_in(d, "call rewrite_data_files('t', options => map('rewrite-all', 'true', 'remove-dangling-deletes', 'true'))")?[0].ends_with("|0|4")
+            assert told_in(d, "select * from t order by a, s")? == all
+            assert ledger.contents(ledger.open_folder(["t"], "$d/t", pool)?, pool)?.deletes.len() == 0
+            // There is nothing left to do.
+            assert told_in(d, "call convert_equality_deletes('t')")? == ["0|0|0|0"]
+            assert told_in(d, "call rewrite_position_delete_files('t')")? == ["0|0|0|0"]
+            std.sys.Fs.remove_tree(d)?
+        }
+    }
+}
+
+test "statistics count values and partitions, and the planner reads them" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table t (a int, s varchar, p varchar) partitioned by (p)")?
+        assert told_in(d, "call compute_table_stats('t')")?.len() == 0
+        told_in(d, "insert into t values (1, 'x', 'n'), (2, 'x', 'n'), (2, '', 'm'), (null, 'y', null)")?
+        assert told_in(d, "call compute_table_stats('t')")?[0].ends_with(".puffin")
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+        // Empty text isn't counted.
+        assert o.table.distinct == [(1, 2), (2, 2), (3, 2)]
+        // Of one column again: the others keep theirs.
+        told_in(d, "call compute_table_stats(table => 't', columns => array('s'))")?
+        assert ledger.open_folder(["t"], "$d/t", pool)?.table.distinct.len() == 3
+        assert refused(d, "call compute_table_stats('t', columns => array('q'))")?.contains("no column q")
+        assert refused(d, "call compute_table_stats('t', 5)")?.contains("no snapshot 5")
+        assert told_in(d, "call compute_partition_stats('t')")?[0].ends_with(".parquet")
+        let c: ledger.Contents = ledger.contents(o, pool)?
+        let ps: Vec<PartTally> = tally_parts(o, c, part_columns(o)?, Map.new())
+        assert [(p.part[0].clone(), p.rows, p.files) for p in ps] == [(iceberg.Datum.Null, 1i64, 1i64), (iceberg.Datum.Text(std.bytes.of_str("m")), 1, 1), (iceberg.Datum.Text(std.bytes.of_str("n")), 2, 1)]
+        told_in(d, "create table u (a int)")?
+        assert refused(d, "call compute_partition_stats('u')")?.contains("isn't partitioned")
+    }
+}
+
+test "files are added, tables registered and moved" {
+    provide { objstore.Host, std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let d: str = new_dir()
+        told_in(d, "create table a (a int, p varchar)")?
+        told_in(d, "insert into a values (1, 'x'), (2, 'x')")?
+        told_in(d, "create table t (a int, p varchar) partitioned by (p)")?
+        // The footer says which partition it is.
+        told_in(d, "call add_files('t', '`parquet`.`$d/a/data`')")?
+        let rows: Vec<str> = told_in(d, "select a, p from t order by a")?
+        assert rows == ["1|x", "2|x"]
+        assert refused(d, "call add_files('t', '`parquet`.`$d/a/data`')")?.contains("is in the table already")
+        told_in(d, "delete from t where a = 1")?
+        let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig {}, 1)?
+        defer pool.close()
+        let o: ledger.Open = ledger.open_folder(["t"], "$d/t", pool)?
+        assert told_in(d, "call repair_table('t')")?.len() == 1
+        // Added files lie elsewhere.
+        assert refused(d, "call rewrite_table_path('t', '$d/t', '$d/v')")?.contains("isn't under")
+        assert told_in(d, "call rewrite_table_path('t', '$d', '$d/new', staging_location => '$d/staged')")?.len() == 1
+        assert std.text.from_utf8_lossy(pool.read_all(["$d/staged/file-list"])?[0]).contains("$d/new/t/")
+        // As it was.
+        assert ledger.open_folder(["t"], "$d/t", pool)?.url == o.url
+        assert told_in(d, "select a, p from t")? == ["2|x"]
+        told_in(d, "call register_table('r', '${o.url}')")?
+        assert told_in(d, "select a, p from r")? == ["2|x"]
+    }
+}
