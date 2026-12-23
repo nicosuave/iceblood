@@ -1,0 +1,550 @@
+/// Running a region: which inputs to read first, in what order to join, and which keys to pass on.
+namespace engine
+
+priv struct Input {
+    priv plan: Plan,
+    priv ids: Vec<u64>,
+    /// `.None` for a part, or how it is joined.
+    priv join: Option<JoinInfo>,
+    /// Where it is, once it has run.
+    priv table: Option<u64>,
+    priv rows: f64,
+    priv raw: f64,
+    /// Whether it no longer needs joining: its keys have done all it would do.
+    priv gone: bool,
+}
+
+priv struct Work {
+    priv inputs: Vec<Input>,
+    priv classes: Vec<Vec<u64>>,
+    /// The conditions other than equalities of plain columns, and the inputs each reads.
+    priv others: Vec<(exec.Ex, u64)>,
+    priv keys: Vec<Keys>,
+    priv ids: Vec<u64>,
+    /// Columns of dropped inputs as the equal columns that remain.
+    priv renamed: Vec<(u64, exec.Ex)>,
+}
+
+/// About how many rows `p` gives, noting what is known of its columns.
+priv fn estimate(mut r: Runner, p: Plan) -> (f64, f64) {
+    match p {
+        .One => (1.0, 1.0),
+        .Rows { rows, .. } => (rows.len().to_f64(), rows.len().to_f64()),
+        .Stored { table, .. } => (r.ctx.rows(table).to_f64(), r.ctx.rows(table).to_f64()),
+        .Scan { table, ids, fields, filter, extra } => {
+            let t: iceberg.Table = r.tables[table].table.clone()
+            for i in 0..ids.len() { r.known.insert(ids[i], column_stats(r.stats[table], t.fields[fields[i]])) }
+            for (id, f) in extra { r.known.insert(id, column_stats(r.stats[table], t.fields[f])) }
+            let rest: Vec<exec.Ex> = []
+            let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, r.columns, mut rest)
+            let n: f64 = draft_rows(d, t, r.stats[table], r.known)
+            for e in rest { n = n * share_by_shape(e, r.known) }
+            (std.num.max(n, 1.0), std.num.max(r.stats[table].rows, 1.0))
+        }
+        .Filter { input, all } => {
+            let (n, raw) = estimate(mut r, input)
+            for e in all { n = n * share_by_shape(e, r.known) }
+            (std.num.max(n, 1.0), raw)
+        }
+        .Project { input, items } => {
+            let (n, raw) = estimate(mut r, input)
+            for (id, e) in items { note(mut r, id, e, n) }
+            (n, raw)
+        }
+        .Aggregate { input, agg } => {
+            let (n, _) = estimate(mut r, input)
+            if agg.keys.len() == 0 { return (1.0, 1.0) }
+            let groups: f64 = 1.0
+            for (id, e) in agg.keys {
+                note(mut r, id, e, n)
+                if r.known.lookup(id) is .Some(c) { groups = groups * std.num.max(c.distinct, 1.0) }
+            }
+            let out: f64 = std.num.min(groups, n)
+            (out, out)
+        }
+        .Sort { input, limit, .. } => {
+            let (n, raw) = estimate(mut r, input)
+            if limit is .Some(k) { n = std.num.min(n, k.to_f64()) }
+            (n, raw)
+        }
+        .Window { input, .. } => estimate(mut r, input),
+        .Set { kind, left, right, ids, left_ids, .. } => {
+            let (a, _) = estimate(mut r, left)
+            let (b, _) = estimate(mut r, right)
+            let n: f64 = if kind == .UnionAll { a + b } else { a }
+            for i in 0..ids.len() { note(mut r, ids[i], exec.Ex.col(left_ids[i], .Int), n) }
+            (n, n)
+        }
+        .Shared { query, ids, .. } => {
+            if r.made[query] is .Some(t) { return (r.ctx.rows(t).to_f64(), r.ctx.rows(t).to_f64()) }
+            let q: Plan = r.shared[query].clone()
+            let _ = ids
+            estimate(mut r, q)
+        }
+        .Join { left, right, .. } => {
+            let (a, _) = estimate(mut r, left)
+            let (b, _) = estimate(mut r, right)
+            (std.num.max(a, b), std.num.max(a, b))
+        }
+        .Region { inner } => {
+            // Joins mostly keep the biggest input's rows, less what the filters on the others drop.
+            let most: f64 = 1.0
+            let share: f64 = 1.0
+            for q in inner.parts {
+                let (n, raw) = estimate(mut r, q)
+                most = std.num.max(most, raw)
+                share = share * (n / raw)
+            }
+            for h in inner.hung {
+                let _ = estimate(mut r, h.plan)
+                if h.join.kind is .Semi | .Anti { share = share * 0.5 }
+            }
+            (std.num.max(most * share, 1.0), most)
+        }
+    }
+}
+
+priv fn note(mut r: Runner, id: u64, e: exec.Ex, rows: f64) {
+    let c = ColumnStats { distinct: rows, bounded: false, lo: 0, hi: 0 }
+    if e.op == .Col {
+        let old: Option<ColumnStats> = r.known.lookup(e.v.to_u64())
+        if old is .Some(x) {
+            c = x
+            c.distinct = std.num.min(c.distinct, rows)
+        }
+    }
+    if e.op is .Call(.Year) { c.distinct = std.num.min(10.0, rows) }
+    r.known.insert(id, c)
+}
+
+/// Whether running `p` first costs nothing extra: it has to be finished before a join anyway.
+priv fn blocks(p: Plan) -> bool {
+    match p {
+        .Filter { input, .. } | .Project { input, .. } => blocks(input),
+        .Scan { .. } | .Region { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn class_of(w: Work, id: u64) -> Option<u64> {
+    for c in 0..w.classes.len() { if w.classes[c].contains(id) { return .Some(c) } }
+    .None
+}
+
+/// The inputs that `e` reads.
+priv fn reads(e: exec.Ex, inputs: Vec<Input>) -> u64 {
+    let out: u64 = 0
+    for i in 0..inputs.len() {
+        if e.touches(inputs[i].ids) { out = out | (1 << i) }
+        if inputs[i].join is .Some(j) { if j.kind == .Mark && e.touches([j.mark]) { out = out | (1 << i) } }
+    }
+    out
+}
+
+/// Notes the keys that table `t` has in column `id`, for every column that must equal it.
+priv fn learn(mut r: Runner, mut w: Work, t: u64, id: u64, same: Vec<u64>) {
+    let .Some(f) = r.ctx.key_filter(t, id) else { return }
+    let count: f64 = r.ctx.rows(t).to_f64()
+    if f.bits is .Some((_, bits)) {
+        count = 0.0
+        for b in bits { count += std.u64.popcount(b).to_f64() }
+    }
+    r.known.insert(id, ColumnStats { distinct: count, bounded: true, lo: f.lo, hi: f.hi })
+    for c in same {
+        if c == id { continue }
+        w.keys.push(Keys { id: c, lo: f.lo, hi: f.hi, bits: f.bits.clone(), count: count })
+        // Rows without one of the keys are as good as gone.
+        for i in 0..w.inputs.len() {
+            if w.inputs[i].table is .Some(_) || !w.inputs[i].ids.contains(c) { continue }
+            let old: Option<ColumnStats> = r.known.lookup(c)
+            let .Some(s) = old else { continue }
+            if s.distinct > count {
+                w.inputs[i].rows = std.num.max(w.inputs[i].rows * count / s.distinct, 1.0)
+                r.known.insert(c, ColumnStats { distinct: count, bounded: true, lo: f.lo, hi: f.hi })
+            }
+        }
+    }
+}
+
+/// The columns an equality in a hung input's condition ties to `id`, on the other side.
+priv fn tied(on: Vec<exec.Ex>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in on {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        if a == id { out.push(z) }
+        if z == id { out.push(a) }
+    }
+    out
+}
+
+/// Keys for a hung input, from the keys of the rows it will be joined to. An input whose nulls count
+/// must be read whole.
+priv fn hung_keys(w: Work, i: u64) -> Vec<Keys> {
+    let .Some(j) = w.inputs[i].join else { return [] }
+    if j.null_aware { return [] }
+    let out: Vec<Keys> = []
+    for k in w.keys {
+        for c in tied(j.on, k.id) {
+            let x: Keys = k.clone()
+            x.id = c
+            out.push(move x)
+        }
+    }
+    out
+}
+
+/// Runs input `i` now and learns its keys.
+priv fn run_input(mut r: Runner, mut w: Work, i: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let ks: Vec<Keys> = w.keys.clone()
+    ks.append_cloned(hung_keys(w, i))
+    let plan: Plan = w.inputs[i].plan.clone()
+    let ids: Vec<u64> = w.inputs[i].ids.clone()
+    let p: Pipe = lower(mut r, plan, ks, pool)?
+    let t: u64 = store(mut r, p, ids, pool)?
+    w.inputs[i].table = .Some(t)
+    w.inputs[i].rows = r.ctx.rows(t).to_f64()
+    let semi: Option<Vec<exec.Ex>> = .None
+    if w.inputs[i].join is .Some(j) {
+        if j.kind != .Semi { return }
+        semi = .Some(j.on.clone())
+    }
+    for id in ids {
+        let same: Vec<u64> = []
+        if semi is .Some(on) {
+            for a in tied(on, id) {
+                same.push(a)
+                if class_of(w, a) is .Some(c) { same.append_copy(w.classes[c]) }
+            }
+        } else if class_of(w, id) is .Some(c) { same = w.classes[c].clone() }
+        if same.len() > 0 { learn(mut r, mut w, t, id, same) }
+    }
+    drop_if_done(mut r, mut w, i, t)
+}
+
+/// Drops input `i` when a scan that is still to come will apply its keys exactly and nothing else of
+/// it is needed: the scan then does all the join would.
+priv fn drop_if_done(mut r: Runner, mut w: Work, i: u64, t: u64) {
+    let me: view Input = w.inputs[i]
+    let key: Option<u64> = .None
+    let other: Vec<u64> = []
+    if me.join is .Some(j) {
+        if j.on.len() != 1 { return }
+        let .Some((a, z)) = column_pair(j.on[0]) else { return }
+        key = .Some(if me.ids.contains(a) { a } else { z })
+        other = tied(j.on, key ?? 0)
+    } else {
+        for id in me.ids {
+            let c: Option<u64> = class_of(w, id)
+            if c is .None {
+                if w.ids.contains(id) { return }
+                continue
+            }
+            if key is .Some(_) { return }
+            key = .Some(id)
+            other = [x for x in w.classes[c ?? 0] if x != id]
+        }
+        for (_, mask) in w.others { if (mask >> i) & 1 == 1 { return } }
+        for h in w.inputs { if h.join is .Some(j) { for e in j.on { if e.touches(me.ids) { return } } } }
+    }
+    let .Some(id) = key else { return }
+    let .Some(f) = r.ctx.key_filter(t, id) else { return }
+    let distinct: u64 = 0
+    if f.bits is .Some((_, bits)) { for b in bits { distinct += std.u64.popcount(b) } } else { return }
+    // An inner join repeats rows when keys repeat.
+    if me.join is .None && distinct != r.ctx.rows(t) { return }
+    for x in w.inputs {
+        if x.table is .Some(_) || x.gone || x.join is .Some(_) { continue }
+        let .Scan { ids: have, .. } = x.plan else { continue }
+        for c in have {
+            if !other.contains(c) || !is_whole(r.columns[c].typ) { continue }
+            if w.ids.contains(id) { w.renamed.push((id, exec.Ex.col(c, r.columns[c].typ))) }
+            w.inputs[i].gone = true
+            if class_of(w, id) is .Some(k) { w.classes[k] = [y for y in w.classes[k] if y != id] }
+            r.trace.push("input $i is only a filter")
+            return
+        }
+    }
+}
+
+/// Runs the inputs that are small, or that have to be finished anyway, smallest first.
+priv fn run_early(mut r: Runner, mut w: Work, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    loop {
+        let most: f64 = 0.0
+        let left: u64 = 0
+        for x in w.inputs {
+            if x.join is .Some(_) { continue }
+            most = std.num.max(most, x.rows)
+            if x.table is .None { left += 1 }
+        }
+        let pick: Option<u64> = .None
+        for pass in 0..2u64 {
+            for i in 0..w.inputs.len() {
+                let x: view Input = w.inputs[i]
+                if x.table is .Some(_) { continue }
+                let semi: bool = false
+                if x.join is .Some(j) {
+                    if j.kind != .Semi { continue }
+                    semi = true
+                }
+                // The last part left is what the others are joined to.
+                if !semi && left < 2 && !blocks(x.plan) { continue }
+                let ready: bool = if pass == 0 { !blocks(x.plan) && x.rows <= std.num.max(SMALL, most / 10.0) && (x.rows < most || semi) } else { blocks(x.plan) }
+                if !ready { continue }
+                if pick is .Some(k) { if w.inputs[k].rows <= x.rows { continue } }
+                pick = .Some(i)
+            }
+            if pick is .Some(_) { break }
+        }
+        let .Some(i) = pick else { return }
+        run_input(mut r, mut w, i, pool)?
+    }
+}
+
+priv fn units(r: Runner, w: Work, live: Vec<u64>) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    for i in live {
+        let x: view Input = w.inputs[i]
+        let u = Unit { rows: std.num.max(x.rows, 1.0), raw: std.num.max(x.raw, 1.0), distinct: [], hung: false, kind: .Inner, needs: 0, share: 1.0 }
+        if x.table is .Some(_) { u.raw = u.rows }
+        for c in w.classes {
+            let d: f64 = 0.0
+            if x.join is .None { for id in c { if x.ids.contains(id) {
+                let known: Option<ColumnStats> = r.known.lookup(id)
+                d = std.num.max(if known is .Some(s) { s.distinct } else { u.rows }, 1.0)
+            } } }
+            u.distinct.push(d)
+        }
+        if x.join is .Some(j) {
+            u.hung = true
+            u.kind = j.kind
+            let match_share: f64 = 0.5
+            let fan: f64 = 1.0
+            for e in j.on {
+                for k in 0..live.len() { if live[k] != i && reads(e, w.inputs) >> live[k] & 1 == 1 { u.needs = u.needs | (1 << k) } }
+                let .Some((a, z)) = column_pair(e) else { continue }
+                let (mine, theirs): (u64, u64) = if x.ids.contains(a) { (a, z) } else { (z, a) }
+                let m: Option<ColumnStats> = r.known.lookup(mine)
+                let t: Option<ColumnStats> = r.known.lookup(theirs)
+                if m is .Some(ms) { if t is .Some(ts) {
+                    let d: f64 = std.num.max(std.num.min(ms.distinct, u.rows), 1.0)
+                    match_share = std.num.min(d / std.num.max(ts.distinct, 1.0), 1.0)
+                    fan = u.rows / d
+                } }
+            }
+            u.share = match j.kind {
+                .Semi => match_share,
+                .Anti => std.num.max(1.0 - match_share, 0.1),
+                .Left => std.num.max(fan * match_share, 1.0),
+                _ => 1.0,
+            }
+        }
+        out.push(move u)
+    }
+    out
+}
+
+/// The columns of the inputs in `s` that something outside of `s`, or past the region, reads.
+priv fn wanted(w: Work, s: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..w.inputs.len() {
+        if (s >> i) & 1 == 0 { continue }
+        let have: Vec<u64> = []
+        match w.inputs[i].join {
+            .None => { have = w.inputs[i].ids.clone() }
+            .Some(j) => {
+                if j.kind == .Left { have = w.inputs[i].ids.clone() }
+                if j.kind == .Mark { have.push(j.mark) }
+            }
+        }
+        for id in have {
+            let need: bool = w.ids.contains(id)
+            for (_, e) in w.renamed { if e.touches([id]) { need = true } }
+            for (e, mask) in w.others { if mask & s != mask && e.touches([id]) { need = true } }
+            if class_of(w, id) is .Some(c) {
+                for x in w.classes[c] { for k in 0..w.inputs.len() { if (s >> k) & 1 == 0 && !w.inputs[k].gone && w.inputs[k].ids.contains(x) { need = true } } }
+            }
+            for k in 0..w.inputs.len() {
+                if (s >> k) & 1 == 1 || w.inputs[k].gone { continue }
+                if w.inputs[k].join is .Some(j) { for e in j.on { if e.touches([id]) { need = true } } }
+            }
+            if need { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn members_of(t: Tree, live: Vec<u64>) -> u64 {
+    match t {
+        .Leaf(k) => 1u64 << live[k],
+        .Inner { probe, build } => members_of(probe, live) | members_of(build, live),
+        .Hang { left, unit } => members_of(left, live) | (1u64 << live[unit]),
+    }
+}
+
+priv fn input_pipe(mut r: Runner, w: Work, i: u64, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if w.inputs[i].table is .Some(t) { return table_pipe(t) }
+    let ks: Vec<Keys> = w.keys.clone()
+    ks.append_cloned(hung_keys(w, i))
+    let plan: Plan = w.inputs[i].plan.clone()
+    lower(mut r, plan, ks, pool)?
+}
+
+/// Lets later scans filter by the keys in table `t`, the result of joining the inputs in `s`.
+priv fn learn_all(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, s: u64) {
+    for id in ids {
+        let same: Vec<u64> = []
+        if class_of(w, id) is .Some(c) { same = w.classes[c].clone() }
+        for k in 0..w.inputs.len() {
+            if (s >> k) & 1 == 1 { continue }
+            if w.inputs[k].join is .Some(j) { if !j.null_aware { same.append_copy(tied(j.on, id)) } }
+        }
+        if same.len() > 0 { learn(mut r, mut w, t, id, same) }
+    }
+}
+
+priv fn run_tree(mut r: Runner, mut w: Work, t: Tree, live: Vec<u64>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match t {
+        .Leaf(k) => {
+            let out: Pipe = input_pipe(mut r, w, live[k], pool)?
+            with_filter(mut out, [e.clone() for (e, mask) in w.others if mask == 1u64 << live[k]])
+            out
+        }
+        .Inner { probe, build } => {
+            let ps: u64 = members_of(probe, live)
+            let bs: u64 = members_of(build, live)
+            let ids: Vec<u64> = wanted(w, bs)
+            let b: Pipe = run_tree(mut r, mut w, build, live, pool)?
+            let bt: u64 = store(mut r, b, ids, pool)?
+            if !(build is .Leaf(_)) || w.inputs[live[leaf_of(build)]].table is .None { learn_all(mut r, mut w, bt, ids, bs) }
+            let p: Pipe = run_tree(mut r, mut w, probe, live, pool)?
+            let info = JoinInfo { kind: .Inner, on: [] }
+            for c in w.classes {
+                let x: Option<u64> = first_in(w, c, ps)
+                let y: Option<u64> = first_in(w, c, bs)
+                if x is .Some(a) { if y is .Some(z) { info.on.push(exec.Ex.eq(exec.Ex.col(a, r.columns[a].typ), exec.Ex.col(z, r.columns[z].typ))) } }
+            }
+            let after: Vec<exec.Ex> = []
+            for (e, mask) in w.others {
+                if mask & (ps | bs) != mask || mask & ps == mask || mask & bs == mask { continue }
+                if e.op == .Eq { info.on.push(e.clone()) } else { after.push(e.clone()) }
+            }
+            let out: Pipe = joined(mut r, p, table_pipe(bt), ids, .Inner, info, pool)?
+            with_filter(mut out, after)
+            out
+        }
+        .Hang { left, unit } => {
+            let i: u64 = live[unit]
+            let ls: u64 = members_of(left, live)
+            let .Some(j) = w.inputs[i].join.clone() else { fail wrong("a join lost its kind") }
+            let info: JoinInfo = j.clone()
+            let out: Pipe = hang(mut r, mut w, left, i, info, ls, live, pool)?
+            let s: u64 = ls | (1 << i)
+            with_filter(mut out, [e.clone() for (e, mask) in w.others if mask & s == mask && mask & ls != mask])
+            out
+        }
+    }
+}
+
+priv fn leaf_of(t: Tree) -> u64 { if t is .Leaf(k) { k } else { 0 } }
+
+/// A column of class `c` that an input in `s` has.
+priv fn first_in(w: Work, c: Vec<u64>, s: u64) -> Option<u64> {
+    for i in 0..w.inputs.len() { if (s >> i) & 1 == 1 && w.inputs[i].join is .None { for id in c { if w.inputs[i].ids.contains(id) { return .Some(id) } } } }
+    .None
+}
+
+/// Joins hung input `i` to the inputs in `ls`.
+priv fn hang(mut r: Runner, mut w: Work, left: Tree, i: u64, j: JoinInfo, ls: u64, live: Vec<u64>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let ids: Vec<u64> = w.inputs[i].ids.clone()
+    let most: f64 = 1.0
+    for k in 0..w.inputs.len() { if (ls >> k) & 1 == 1 { most = std.num.max(most, w.inputs[k].rows) } }
+    // When the left side is the smaller one, running it first lets its keys filter the right side.
+    let first: bool = w.inputs[i].table is .None && most * 2.0 < w.inputs[i].rows && !j.null_aware
+    if !first {
+        if w.inputs[i].table is .None && j.kind == .Semi { run_input(mut r, mut w, i, pool)? }
+        let b: Pipe = input_pipe(mut r, w, i, pool)?
+        let t: u64 = store(mut r, b, ids, pool)?
+        let p: Pipe = run_tree(mut r, mut w, left, live, pool)?
+        return joined(mut r, p, table_pipe(t), ids, plain_kind(j.kind), j, pool)?
+    }
+    // The left side's columns, and those that only this join reads.
+    let li: Vec<u64> = wanted(w, ls)
+    let l: Pipe = run_tree(mut r, mut w, left, live, pool)?
+    let lt: u64 = store(mut r, l, li, pool)?
+    learn_all(mut r, mut w, lt, li, ls)
+    let b: Pipe = input_pipe(mut r, w, i, pool)?
+    let flip: Option<exec.JoinKind> = match j.kind {
+        .Semi => .Some(.BuildSemi),
+        .Anti => .Some(.BuildAnti),
+        .Mark => .Some(.BuildMark),
+        _ => .None,
+    }
+    let .Some(kind) = flip else { return joined(mut r, table_pipe(lt), b, ids, plain_kind(j.kind), j, pool)? }
+    // The pipeline of the right side ends in the left side's rows.
+    let p: Pipe = joined(mut r, b, table_pipe(lt), li, kind, j, pool)?
+    let s: u64 = ls | (1 << i)
+    table_pipe(finish(mut r, p, .Collect { ids: wanted(w, s) }, pool)?)
+}
+
+priv fn plain_kind(k: JoinType) -> exec.JoinKind {
+    match k {
+        .Semi => .Semi,
+        .Anti => .Anti,
+        .Mark => .Mark,
+        .Left | .Full => .Left,
+        .Inner => .Inner,
+    }
+}
+
+priv fn run_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let w = Work { inputs: [], classes: equal_columns(reg.all), others: [], keys: ks.clone(), ids: reg.ids.clone(), renamed: [] }
+    for p in reg.parts {
+        let (n, raw) = estimate(mut r, p)
+        w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: n, raw: raw, gone: false })
+    }
+    for h in reg.hung {
+        let (n, raw) = estimate(mut r, h.plan)
+        w.inputs.push(Input { plan: h.plan.clone(), ids: h.plan.outputs(), join: .Some(h.join.clone()), table: .None, rows: n, raw: raw, gone: false })
+    }
+    if w.inputs.len() > 60 { fail unsupported("joining more than 60 tables at once") }
+    // Keys from outside hold for every equal column.
+    for k in ks {
+        if class_of(w, k.id) is .Some(c) { for id in w.classes[c] { if id != k.id {
+            let x: Keys = k.clone()
+            x.id = id
+            w.keys.push(move x)
+        } } }
+    }
+    for e in reg.all { if column_pair(e) is .None { w.others.push((e.clone(), reads(e, w.inputs))) } }
+    run_early(mut r, mut w, pool)?
+    let live: Vec<u64> = [i for i in 0..w.inputs.len() if !w.inputs[i].gone]
+    let edges: Vec<u64> = []
+    for (e, mask) in w.others {
+        if e.op != .Eq { continue }
+        let m: u64 = 0
+        for k in 0..live.len() { if (mask >> live[k]) & 1 == 1 { m = m | (1 << k) } }
+        edges.push(m)
+    }
+    let t: Tree = order(units(r, w, live), edges)
+    r.trace.push("join order ${tree_text(t, live)}")
+    let out: Pipe = run_tree(mut r, mut w, t, live, pool)?
+    with_filter(mut out, [e.clone() for (e, mask) in w.others if mask == 0])
+    if w.renamed.len() > 0 { out.steps.push(.Compute { items: w.renamed.clone() }) }
+    out
+}
+
+priv fn tree_text(t: Tree, live: Vec<u64>) -> str {
+    match t {
+        .Leaf(k) => "${live[k]}",
+        .Inner { probe, build } => "(${tree_text(probe, live)} x ${tree_text(build, live)})",
+        .Hang { left, unit } => "(${tree_text(left, live)} + ${live[unit]})",
+    }
+}
