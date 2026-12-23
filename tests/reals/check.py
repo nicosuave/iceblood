@@ -9,7 +9,7 @@ import sys
 import duckdb
 
 VALUES = ["'nan'", "'inf'", "'-inf'", "0.0", "-0.0", "1.5", "5.0", "-2.0", "null"]
-ROUNDS, WIDTH = 60, 40
+WIDTH = 40
 
 
 def number(r, deep=True):
@@ -55,8 +55,9 @@ def ask(program, sql):
 
 def main():
     program, seed = sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    rounds = int(sys.argv[3]) if len(sys.argv) > 3 else 60
     r, db, wrong, asked = random.Random(seed), duckdb.connect(), 0, 0
-    for _ in range(ROUNDS):
+    for _ in range(rounds):
         row = [r.choice(VALUES) + "::double" for _ in range(3)]
         items = [question(r) for _ in range(WIDTH)]
         constants = f"(select {row[0]} x, {row[1]} y, {row[2]} z)"

@@ -1,0 +1,24 @@
+# Check scripts
+
+Scripts that compare iceblood with DuckDB and PyIceberg: random statements, whole suites, and the data they
+need. They are Python because those engines are; iceblood and its build are not, and use nothing in this
+folder. The unit tests are in the packages, in Blood (`blood test`).
+
+```sh
+blood build iceblood.main --release -o iceblood
+python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
+PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
+```
+
+`quick.sh` runs the random checks with fixed seeds, in under a minute. The rest is in the folders:
+
+| Folder | What it checks |
+|---|---|
+| [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
+| [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
+| [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
+
+A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
+with a line in its folder's README. A script takes the binary as an argument, keeps its files in a temporary
+directory, ends with an error when something differs, and holds no real credentials.

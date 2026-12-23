@@ -5,9 +5,7 @@
 constants, which are computed ahead, and of columns. It also checks that the command line's CSV can be read back.
 
 ```sh
-pip install duckdb==2.0.1
-blood build iceblood.main -o /tmp/iceblood
-python tests/reals/check.py /tmp/iceblood [seed]
+python tests/reals/check.py ./iceblood [seed] [rounds]
 ```
 
 It prints what differs and ends with 1 if anything does.
