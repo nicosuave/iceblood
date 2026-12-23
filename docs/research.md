@@ -261,7 +261,7 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | **Missing** |
+| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
 | T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | **Missing** |
 | T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | **Missing** |
 | T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
