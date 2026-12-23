@@ -24,6 +24,7 @@ One run takes one statement.
 | Views and schemas | `create`, `alter` and `drop view`, `create` and `drop schema` |
 | Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `explain [analyze]` (of queries) |
 | Files | `copy .. to`, `copy .. from` |
+| [Earlier states and changes](tables.md#earlier-states-of-a-table) | `version as of`, `timestamp as of`, `at (..)`, `table_changes('t')`, metadata tables such as `t.files` |
 | Upkeep | `call system.<procedure>(..)` |
 | Search | `create index`, `reindex` |
 
@@ -59,8 +60,8 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 ## Not supported
 
 `ASOF` joins, `PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
-`SET`, transactions (`BEGIN`), table functions such as `range`, `generate_series`,
-`read_csv` and `read_json`, and reading older snapshots.
+`SET`, transactions (`BEGIN`), and table functions such as `range`, `generate_series`,
+`read_csv` and `read_json`.
 
 **`ANTI JOIN` gives wrong answers:** `from a anti join b using (id)` reads `anti` as another name for `a` and runs an
 inner join. Use `where not exists (..)`. `asof join .. using` is misread the same way.
