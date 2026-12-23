@@ -1,0 +1,207 @@
+/// Arrow IPC from a query's columns. The engine keeps 64 bits a value whatever the type, so most
+/// columns are copied as they are and the rest are narrowed or widened on the way.
+namespace results
+
+/// Rows in every batch but the last, unless long strings call for fewer. A multiple of 64, so that
+/// validity bitmaps are copied by whole words.
+pub const BATCH_ROWS: u64 = 65_536
+
+/// The most bytes a batch's column of strings may come to. Arrow's offsets are 32 bits.
+priv const MAX_TEXT: u64 = 1_073_741_824
+
+/// How a result divides into batches.
+@derive(Copy, Eq, Show)
+pub struct Shape {
+    pub rows: u64,
+    pub batch_rows: u64,
+}
+
+pub fn Shape.of(a: engine.Answer) -> Shape {
+    let longest: u64 = 0
+    for c in 0..a.types.len() {
+        if a.types[c] != .Text { continue }
+        let d: view parquet.StrTable = a.words(c)
+        for i in 0..d.len() { longest = std.num.max(longest, d.at(i).len()) }
+    }
+    let n: u64 = BATCH_ROWS
+    while n > 64 && longest * n > MAX_TEXT { n = n / 2 }
+    Shape { rows: a.rows(), batch_rows: n }
+}
+
+pub fn Shape.batches(s: Shape) -> u64 { (s.rows + s.batch_rows - 1) / s.batch_rows }
+
+/// The rows `[from, to)` of batch `b`.
+pub fn Shape.span(s: Shape, b: u64) -> (u64, u64) { (std.num.min(s.rows, b * s.batch_rows), std.num.min(s.rows, (b + 1) * s.batch_rows)) }
+
+priv fn arrow_type(t: exec.Type) -> arrow.DataType {
+    match t {
+        .Null => .Null,
+        .Bool => .Boolean,
+        .Int | .Interval => .Int64,
+        .Decimal { precision, scale } => .Decimal128 { precision: std.num.clamp(precision, std.num.max(scale, 1), 38).to_u8(), scale: scale.to_i8() },
+        .Double => .Float64,
+        .Date => .Date32,
+        .Timestamp => .Timestamp { unit: .Microsecond, timezone: .None },
+        .Text => .Utf8,
+    }
+}
+
+/// The types that the result's columns turned out to have. Integers past 64 bits are decimals in Arrow,
+/// which has no wider integers, and a decimal's precision covers its values, as Arrow requires.
+pub fn types_of(a: engine.Answer) -> Vec<exec.Type> {
+    [match a.types[c] {
+        .Int if a.column(c).high.len() > 0 => exec.Type.Decimal { precision: 38, scale: 0 },
+        .Decimal { precision, scale } if exceeds(a.column(c), precision) => exec.Type.Decimal { precision: 38, scale: scale },
+        t => t,
+    } for c in 0..a.types.len()]
+}
+
+/// Whether some value has more than `precision` digits. The engine doesn't hold casts to theirs.
+priv fn exceeds(col: exec.Col, precision: u32) -> bool {
+    if col.high.len() > 0 { return true }
+    if precision > 18 { return false }
+    let end: i64 = exec.pow10(precision)
+    for v in col.vals { if v >= end || v <= -end { return true } }
+    false
+}
+
+/// A column with a number of more than 38 digits, which no Arrow decimal of 128 bits may have.
+pub fn too_wide(a: engine.Answer) -> Option<u64> {
+    for c in 0..a.types.len() {
+        let col: view exec.Col = a.column(c)
+        for i in 0..col.high.len() {
+            if col.has(i) && (col.at(i).abs() ?? LIMIT).cmp(LIMIT) != .Less { return .Some(c) }
+        }
+    }
+    .None
+}
+
+/// 10^38.
+priv const LIMIT: exec.Wide = exec.Wide { hi: 0x4b3b_4ca8_5a86_c47a, lo: 0x098a_2240_0000_0000 }
+
+pub fn schema(names: Vec<str>, types: Vec<exec.Type>) -> arrow.Schema requires names.len() == types.len() {
+    arrow.Schema.new([arrow.Field.new(names[i], arrow_type(types[i]), true) for i in 0..names.len()])
+}
+
+/// The message that starts a stream.
+pub fn write_schema(mut out: std.bytes.Bytes, s: arrow.Schema, compression: arrow.IpcCompression) fails { arrow.Error } {
+    let _ = arrow.write_schema_message(mut out, s, arrow.IpcWriteOptions { compression: compression })?
+}
+
+/// Encodes batch `b`: its message head is appended to `head`, and its body is `body.bytes()`.
+pub fn encode(a: engine.Answer, s: Shape, b: u64, mut body: arrow.BatchBody, mut head: std.bytes.Bytes) fails { arrow.Error } {
+    body.clear()
+    let (from, to) = s.span(b)
+    for c in 0..a.types.len() {
+        let col: view exec.Col = a.column(c)
+        if a.types[c] == .Null {
+            body.node(to - from, to - from)
+            continue
+        }
+        write_validity(mut body, col, from, to)
+        match a.types[c] {
+            .Text => write_text(mut body, col, a.words(c), from, to)?,
+            t => {
+                body.begin()
+                if col.high.len() > 0 { write_wide(mut body.out, col, from, to) } else { write_values(mut body.out, t, col.vals, from, to) }
+                body.end()
+            }
+        }
+    }
+    body.finish(to - from, mut head)?
+}
+
+/// Writes the column's node and validity buffer.
+@overflow(wrap)
+priv fn write_validity(mut body: arrow.BatchBody, col: exec.Col, from: u64, to: u64) {
+    let n: u64 = to - from
+    let set: u64 = n
+    if col.nulls {
+        set = 0
+        for i in 0..(n + 63) / 64 { set += std.u64.popcount(valid_word(col.valid, from, n, i)) }
+    }
+    body.node(n, n - set)
+    body.begin()
+    if set < n { for i in 0..(n + 63) / 64 { body.out.push_u64_le(valid_word(col.valid, from, n, i)) } }
+    // Arrow counts the bitmap's bytes, not its words.
+    if set < n { body.out.truncate(body.out.len() - (((n + 63) / 64) * 8 - (n + 7) / 8)) }
+    body.end()
+}
+
+/// The bits of rows `from + 64 * i` on, clear past the last of `n` rows. `from` is a multiple of 64.
+@inline
+@overflow(wrap)
+priv fn valid_word(valid: [u64], from: u64, n: u64, i: u64) -> u64 {
+    let left: u64 = n - i * 64
+    let w: u64 = valid[(from >> 6) + i]
+    if left >= 64 { w } else { w & ((1u64 << left) - 1) }
+}
+
+/// Grows `out` by `n` bytes and returns where they start.
+priv fn room(mut out: std.bytes.Bytes, n: u64) -> u64 {
+    let at: u64 = out.len()
+    out.resize(at + n, 0)
+    at
+}
+
+@overflow(wrap)
+priv fn write_values(mut out: std.bytes.Bytes, t: exec.Type, vals: [i64], from: u64, to: u64) {
+    let xs: [i64] = vals[from..to]
+    let n: u64 = xs.len()
+    match t {
+        .Bool => {
+            let at: u64 = room(mut out, (n + 7) / 8)
+            let dst: [u8] = out.slice_mut(at, at + (n + 7) / 8)
+            for i in 0..n { if xs[i] != 0 { dst[i >> 3] = dst[i >> 3] | (1u8 << (i & 7).to_u8()) } }
+        }
+        .Date => {
+            let at: u64 = room(mut out, n * 4)
+            let dst: [u8] = out.slice_mut(at, at + n * 4)
+            for i in 0..n { std.bytes.store_u32_le_slice(mut dst, i * 4, (xs[i].to_u64() & 0xffff_ffff).to_u32()) }
+        }
+        .Decimal { .. } => {
+            let at: u64 = room(mut out, n * 16)
+            let dst: [u8] = out.slice_mut(at, at + n * 16)
+            for i in 0..n {
+                std.bytes.store_u64_le_slice(mut dst, i * 16, xs[i].to_u64())
+                std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, (xs[i] >> 63).to_u64())
+            }
+        }
+        _ => {
+            let at: u64 = room(mut out, n * 8)
+            let dst: [u8] = out.slice_mut(at, at + n * 8)
+            for i in 0..n { std.bytes.store_u64_le_slice(mut dst, i * 8, xs[i].to_u64()) }
+        }
+    }
+}
+
+/// Values of 128 bits.
+@overflow(wrap)
+priv fn write_wide(mut out: std.bytes.Bytes, col: exec.Col, from: u64, to: u64) {
+    let n: u64 = to - from
+    let at: u64 = room(mut out, n * 16)
+    let dst: [u8] = out.slice_mut(at, at + n * 16)
+    for i in 0..n {
+        std.bytes.store_u64_le_slice(mut dst, i * 16, col.vals[from + i].to_u64())
+        std.bytes.store_u64_le_slice(mut dst, i * 16 + 8, col.high[from + i].to_u64())
+    }
+}
+
+@overflow(wrap)
+priv fn write_text(mut body: arrow.BatchBody, col: exec.Col, words: parquet.StrTable, from: u64, to: u64) fails { arrow.Error } {
+    let n: u64 = to - from
+    body.begin()
+    let at: u64 = room(mut body.out, n * 4 + 4)
+    let dst: [u8] = body.out.slice_mut(at, at + n * 4 + 4)
+    let end: u64 = 0
+    for i in 0..n {
+        if col.has(from + i) { end += words.at(col.vals[from + i].to_u64()).len() }
+        if end > 0x7fff_ffff { fail .SizeLimit }
+        std.bytes.store_u32_le_slice(mut dst, i * 4 + 4, end.to_u32())
+    }
+    body.end()
+    body.begin()
+    body.out.reserve(end)
+    for i in 0..n { if col.has(from + i) { body.out.push_bytes(words.at(col.vals[from + i].to_u64())) } }
+    body.end()
+}
