@@ -46,7 +46,7 @@ SELECT stem('failures', 'english');                                             
 CREATE INDEX ON tickets USING text (body) WITH (stemmer = 'english');             -- tickets_body_english_idx
 ```
 
-- **Stemmers**: `english` (Snowball 3.2 English, also known as Porter2). No stop words are removed.
+- **Stemmers**: `english` (also known as Porter2), `german`, `french`, `spanish`, `italian`, `portuguese`, `swedish`, `norwegian`, `danish`, and `russian`, all from Snowball 3.2. No stop words are removed.
 - **Matching index**: The query selects the stemmer, never the index. A text index stores either exact tokens or the stems of one stemmer, records which, and only serves queries that ask for the same. Other queries scan. A column can have one index of each kind.
 
 ### BM25 ranking
