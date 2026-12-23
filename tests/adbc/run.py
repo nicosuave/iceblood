@@ -82,7 +82,7 @@ def main():
             run("check_tls.py", f"https://localhost:{standin(certificate, key, STANDIN_TOKEN='sesame')}", ca)
 
             subprocess.run([sys.executable, HERE / "make_tables.py", folder], check=True)
-            serve = [os.path.abspath(chosen.iceblood), "serve", "--warehouse", folder / "warehouse", "--listen"]
+            serve = [os.path.abspath(chosen.iceblood), "serve", "--folder", folder / "warehouse", "--listen"]
             port = free_port()
             url = f"http://127.0.0.1:{start([*serve, f'127.0.0.1:{port}'], port)}"
             run("check_server.py", url, folder)

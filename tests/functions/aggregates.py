@@ -33,7 +33,7 @@ def make():
     return [g for g,_ in cs],f"select {keys+',' if keys else ''}{','.join(x for _,x in cs)} from f{where}{f' group by {keys}' if keys and not BIG else ' group by 1' if keys else ''}{' order by '+','.join(str(i+1) for i in range(keys.count(',')+1)) if keys else ''}"
 work=[(*make(),BIG and R.random()<.5) for _ in range(N)]
 def ours(x):
-    p=subprocess.run([B,'--warehouse',LAKE]+(['--memory','60'] if x[2] else [])+[x[1].replace(' from f',' from t') if BIG else x[1]],capture_output=True,timeout=300)
+    p=subprocess.run([B,'--folder',LAKE]+(['--memory','60'] if x[2] else [])+[x[1].replace(' from f',' from t') if BIG else x[1]],capture_output=True,timeout=300)
     if p.returncode: return 'ERR '+p.stderr.decode()[:200]
     return list(csv.reader(io.StringIO(p.stdout.decode(),newline='')))[1:]
 def same(o,d):

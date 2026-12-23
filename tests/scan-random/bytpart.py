@@ -23,7 +23,7 @@ def lit(k,z): return "'"+''.join('\\x%02X'%q for q in z)+"'::blob" if k in 'bx' 
 bad=0;N=0
 def run(nm,q):
     global bad,N; N+=1
-    r=subprocess.run([sys.argv[1],'--stats','--warehouse',W+'/d',q%nm],env={'PATH':'/usr/bin'},capture_output=True,text=True); w=','.join(str(z) for z in con.execute(q%'src').fetchall()[0]).replace('None','NULL')
+    r=subprocess.run([sys.argv[1],'--stats','--folder',W+'/d',q%nm],env={'PATH':'/usr/bin'},capture_output=True,text=True); w=','.join(str(z) for z in con.execute(q%'src').fetchall()[0]).replace('None','NULL')
     g=r.stdout.strip().split('\n')[-1]
     if g!=w: bad+=1; print('BAD',q%nm,g,w,r.stderr[:200])
     return r.stderr

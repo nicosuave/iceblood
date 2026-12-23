@@ -67,7 +67,7 @@ for _ in range(N):
     if c.execute(f'select count(*) from ({q}) z').fetchone()[0] > 200000:
         continue
     want = sorted([norm(v) for v in x] for x in c.execute(q).fetchall())
-    r = subprocess.run([B, *os.environ.get('OPTS', '').split(), '--warehouse', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
+    r = subprocess.run([B, *os.environ.get('OPTS', '').split(), '--folder', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
     got = sorted([norm(v) for v in x] for x in list(csv.reader(io.StringIO(r.stdout)))[1:])
     if r.returncode or got != want:
         bad += 1

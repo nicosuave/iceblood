@@ -126,8 +126,9 @@ pub fn Context.run_once(mut cx: Context, p: Pipeline, stop: u64, cut: Option<Cut
     cx.begin(p, stop, cut)?
     let ws: Vec<Worker> = match p.source {
         .Table { table } if cx.on_disk(table) => cx.run_disk(table, halt),
-        .Table { table } => cx.run_table(cx.rows(table), 0, halt),
-        _ => cx.run_table(1, 0, halt),
+        .Table { table } => cx.run_table(cx.rows(table), 0, [], halt),
+        .Missed { .. } => fail wrong("what a join missed is known only beside it"),
+        _ => cx.run_table(1, 0, [], halt),
     }
     check_all(ws)?
     cx.tally(ws)
@@ -307,8 +308,8 @@ priv fn end_stretch(mut cx: Context, p: Pipeline, from: u64, move ws: Vec<Worker
 /// The number of the column that says whether a build row matched, when the plan gave it none.
 priv const MARK_ID: u64 = 0x7fff_ffff_ffff_0000
 
-/// Runs program `branch` over `n` rows of an in-memory source.
-pub fn Context.run_table(cx: Context, n: u64, branch: u64, halt: std.sync.Atomic<bool>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+/// Runs program `branch` over the first `n` rows of an in-memory source, but those that one of `but` marks.
+pub fn Context.run_table(cx: Context, n: u64, branch: u64, but: Vec<Vec<u8>>, halt: std.sync.Atomic<bool>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     // A few rows can each have many matches, so a small table is cut finer, for the workers to end together.
     let some: u64 = std.num.clamp(n / (cx.workers * 4) / BATCH * BATCH, BATCH, MORSEL)
@@ -318,8 +319,8 @@ pub fn Context.run_table(cx: Context, n: u64, branch: u64, halt: std.sync.Atomic
     if workers <= 1 {
         let w: Worker = Worker.new(cx, branch)
         w.share = whole
-        w.run_rows(cx, halt, none, [], 0, n)
-        return cx.run_heavy([move w], branch, halt)
+        w.run_rows(cx, halt, none, [], but, 0, n)
+        return cx.run_heavy([move w], branch, but, halt)
     }
     let done: Vec<Worker> = std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
         let w: Worker = Worker.new(cx, branch)
@@ -327,16 +328,16 @@ pub fn Context.run_table(cx: Context, n: u64, branch: u64, halt: std.sync.Atomic
         loop {
             let from: u64 = next.fetch_add(some, .Relaxed)
             if from >= n { break }
-            w.run_rows(cx, halt, none, [], from, std.num.min(n, from + some))
+            w.run_rows(cx, halt, none, [], but, from, std.num.min(n, from + some))
         }
         w
     })
-    cx.run_heavy(move done, branch, halt)
+    cx.run_heavy(move done, branch, but, halt)
 }
 
 /// Runs the batches that were put off because their keys have very many rows on the build side. A key
 /// can have most of a table, so all workers take a share of each batch's pairs.
-priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, halt: std.sync.Atomic<bool>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, but: Vec<Vec<u8>>, halt: std.sync.Atomic<bool>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
     let ws: Vec<Worker> = move done
     let jobs: Vec<(u64, u64, u64)> = []
     for w in ws {
@@ -352,7 +353,7 @@ priv fn Context.run_heavy(cx: Context, move done: Vec<Worker>, branch: u64, halt
             if i >= jobs.len() { break }
             let (from, n, least) = jobs[i]
             some[0].share = .Some((least, least + SHARED_PAIRS))
-            some[0].run_rows(cx, halt, none, [], from, from + n)
+            some[0].run_rows(cx, halt, none, [], but, from, from + n)
         }
     })
     ws
@@ -379,7 +380,7 @@ pub fn Context.run_disk(cx: Context, table: u64, halt: std.sync.Atomic<bool>) ->
                     for k in 0..w.caches.len() {
                         for a in cx.progs[0].calls[k].args { if a.names is .Scan(_) { w.caches[k] = Cache { state: [], vals: [] } } }
                     }
-                    w.run_rows(cx, halt, none, names, 0, chunks[i].n)
+                    w.run_rows(cx, halt, none, names, [], 0, chunks[i].n)
                 }
                 .Err(e) => { w.stop(e) }
             }
@@ -388,27 +389,52 @@ pub fn Context.run_disk(cx: Context, table: u64, halt: std.sync.Atomic<bool>) ->
     })
 }
 
+/// Runs the program over rows `from` up to `to`, but those that one of `but` marks.
 @overflow(wrap)
-pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, none: scan.Batch, names: [parquet.StrTable], from: u64, to: u64) needs { std.sys.Fs } {
+pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, none: scan.Batch, names: [parquet.StrTable], but: Vec<Vec<u8>>, from: u64, to: u64) needs { std.sys.Fs } {
     let p: view Prog = cx.progs[w.branch]
     let at: u64 = p.rows.to_u64()
     let base: u64 = from
     while base < to && w.error is .None {
-        let n: u64 = std.num.min(BATCH, to - base)
+        let all: u64 = std.num.min(BATCH, to - base)
         w.regs[at].reset()
-        let out: [i64] = w.regs[at].vals.slice_mut(0, n)
-        for i in 0..n { out[i] = (base + i).to_i64() }
+        let out: [i64] = w.regs[at].vals.slice_mut(0, all)
+        let n: u64 = if but.len() == 0 { all } else { unmarked(but, base, mut out) }
+        if but.len() == 0 { for i in 0..n { out[i] = (base + i).to_i64() } }
+        if n == 0 {
+            base += all
+            continue
+        }
         if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
         w.turn = w.share
         if w.ticks.len() > 0 { w.tick(0, n) }
         let _ = w.exec(cx, halt, none, names, 0, p.ins.len(), n)
-        if w.heavy > 0 { w.put_off.push((base, n, w.heavy)) }
+        if w.heavy > 0 { w.put_off.push((base, all, w.heavy)) }
         w.heavy = 0
         w.relieve(cx)
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
         scan.write_due<Work, Worker>(mut w)
-        base += n
+        base += all
     }
+}
+
+/// Puts the numbers of the rows from `base` on that none of `marks` has a mark for in `out`, looking at as
+/// many as it has room for, and says how many there are.
+@overflow(wrap)
+priv fn unmarked(marks: Vec<Vec<u8>>, base: u64, mut out: [i64]) -> u64 {
+    let n: u64 = out.len()
+    std.slice.fill<i64>(mut out, 0)
+    for m in marks {
+        let some: [u8] = m[base..base + n]
+        for i in 0..n { out[i] |= some[i].to_i64() }
+    }
+    let k: u64 = 0
+    for i in 0..n {
+        let any: i64 = out[i]
+        out[k] = (base + i).to_i64()
+        k += (any ^ 1).to_u64()
+    }
+    k
 }
 
 pub fn Context.finish(mut cx: Context, move all: Vec<Worker>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {

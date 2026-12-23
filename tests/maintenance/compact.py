@@ -16,7 +16,7 @@ PARTS = ["", "bucket(3, a)", "s", "truncate(2, s)", "month(ts)", "bucket(2, s), 
 
 
 def ice(q, ok=True):
-    r = subprocess.run([BIN, "--warehouse", WAREHOUSE, q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", WAREHOUSE, q], capture_output=True, text=True)
     if r.returncode and ok:
         raise SystemExit(f"seed {SEED} FAILED {q}\n{r.stderr}{r.stdout}")
     return r.stdout if r.returncode == 0 else None

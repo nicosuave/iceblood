@@ -23,12 +23,12 @@ for k in range(0,len(rows),3000):
 open(W+'/p.avro','wb').write(o)
 for f in ('parquet','orc','avro'): tab.table(f'{W}/{f}_t',F,[f'{W}/p.{f}'],rows=20000)
 def run(q):
-    p=subprocess.run([B,'--warehouse',W,'--file','/dev/stdin'],input=q+';',capture_output=True,text=True); return p.stderr[:300] if p.returncode else [tuple(r) for r in csv.reader(io.StringIO(p.stdout))][1:]
+    p=subprocess.run([B,'--folder',W,'--file','/dev/stdin'],input=q+';',capture_output=True,text=True); return p.stderr[:300] if p.returncode else [tuple(r) for r in csv.reader(io.StringIO(p.stdout))][1:]
 for q in ('select id,v from T order by id','select id,v.a,v.c.d from T where id%77=1 order by id','select id,v from T where id between 7000 and 7010 order by id'):
     w=[tuple('NULL' if y is None else y for y in r) for r in c.sql(f"select columns(*)::varchar from ({q.replace('T','t')})").fetchall()]
     for f in ('parquet','orc','avro'):
         g=run(q.replace('T',f+'_t')); g=g if isinstance(g,str) else [tuple(y or 'NULL' for y in r) for r in g]; print(f,q,'same' if g==w else ('DIFF',str(g)[:300],str(w)[:200]))
-port=8197; s=subprocess.Popen([B,'serve','--listen',f'127.0.0.1:{port}','--warehouse',W2],stderr=subprocess.DEVNULL,stdout=subprocess.DEVNULL); time.sleep(.7)
+port=8197; s=subprocess.Popen([B,'serve','--listen',f'127.0.0.1:{port}','--folder',W2],stderr=subprocess.DEVNULL,stdout=subprocess.DEVNULL); time.sleep(.7)
 def plain(a):
     a=getattr(a,'storage',a)
     if pa.types.is_struct(a.type): return pa.StructArray.from_arrays([plain(a.field(i)) for i in range(a.type.num_fields)],fields=[pa.field(a.type.field(i).name,plain(a.field(i)).type) for i in range(a.type.num_fields)],mask=a.is_null())
@@ -41,7 +41,7 @@ try:
     r=urllib.request.Request(f'http://127.0.0.1:{port}/v1/query',data=b'select id,v from t order by id',headers={'Accept':'application/vnd.apache.arrow.stream'}); g=pa.ipc.open_stream(urllib.request.urlopen(r).read()).read_all().combine_chunks()
     # Back through a Parquet file and our own reader, which the vectors have checked: the bytes have to be a variant.
     pq.write_table(pa.table({'id':g['id'],'v':plain(g['v'].combine_chunks())}),W+'/a.parquet'); tab.table(W+'/arrow_t',F,[W+'/a.parquet'],rows=g.num_rows)
-    a=run('select id,v from arrow_t order by id'); p=subprocess.run([B,'--warehouse',W2,'--file','/dev/stdin'],input='select id,v from t order by id;',capture_output=True,text=True).stdout; b=[tuple(r) for r in csv.reader(io.StringIO(p))][1:]
+    a=run('select id,v from arrow_t order by id'); p=subprocess.run([B,'--folder',W2,'--file','/dev/stdin'],input='select id,v from t order by id;',capture_output=True,text=True).stdout; b=[tuple(r) for r in csv.reader(io.StringIO(p))][1:]
     print('arrow round trip','same' if a==b else ('DIFF',str(a)[:300],str(b)[:300]),len(b))
     try: print('duckdb on arrow',c.sql('select v from g limit 3').fetchall())
     except Exception as e: print('duckdb on arrow:',str(e)[:200])

@@ -50,7 +50,7 @@ def q():
     if r<.9: return f'select count(*),sum(b.id) from {t} a join {t} b on a.t=b.t where a.id<200'
     return f'select u.x,count(*) from {t}, unnest(l) u(x) where {w} group by 1 order by 1 limit 300'
 qs=[q() for _ in range(N)]
-with ThreadPoolExecutor(3) as e: outs=list(e.map(lambda s:subprocess.run([BIN,'--warehouse',W+'/d',s],capture_output=True,text=True),qs))
+with ThreadPoolExecutor(3) as e: outs=list(e.map(lambda s:subprocess.run([BIN,'--folder',W+'/d',s],capture_output=True,text=True),qs))
 bad=0
 for s,r in zip(qs,outs):
     want=[['NULL' if x is None else str(x) for x in y] for y in con.execute(f'select columns(*)::varchar from ({s})').fetchall()]; got=list(csv.reader(io.StringIO(r.stdout)))[1:]

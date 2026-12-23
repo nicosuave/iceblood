@@ -22,7 +22,7 @@ for q in sorted(glob.glob(qdir+'/*.sql')):
     try: exp=[["NULL" if v is None else ("true" if v is True else "false" if v is False else str(v)) for v in r] for r in con.execute(text).fetchall()]
     except Exception as e: print(n,'DUCK',str(e)[:150]); continue
     dt=time.time()-t
-    try: p=subprocess.run([binp,'--warehouse',lake,'--repeat','2','--file',q],capture_output=True,text=True,timeout=120)
+    try: p=subprocess.run([binp,'--folder',lake,'--repeat','2','--file',q],capture_output=True,text=True,timeout=120)
     except subprocess.TimeoutExpired: print(n,'TIMEOUT');bad.append(n);continue
     ms=[int(l[8:])/1000 for l in p.stderr.split('\n') if l.startswith('time_us=')]
     if p.returncode or not ms: print(n,'FAIL',p.stderr[-300:].strip()); bad.append(n); continue
