@@ -1,0 +1,281 @@
+/// Runs a plan. Planning and running alternate: small and filtered inputs are read first, so that
+/// their true sizes decide the join order and their keys filter the bigger scans, down to which files
+/// and pages of an Iceberg table are fetched at all.
+namespace engine
+
+/// Work that hasn't run yet: a source and what happens to each row.
+priv struct Pipe {
+    priv source: Draft,
+    priv steps: Vec<exec.Step>,
+}
+
+priv enum Draft {
+    One
+    Table(u64)
+    Scan(ScanDraft)
+}
+
+pub struct Runner {
+    pub ctx: exec.Context,
+    pub opt: scan.ScanOptions,
+    pub tables: Vec<TableInfo>,
+    /// What each scan did, in the order they ran.
+    pub scans: Vec<(str, scan.ScanStats)>,
+    /// The steps taken, with row counts, for `--stats`.
+    pub trace: Vec<str>,
+    priv stats: Vec<TableStats>,
+    priv columns: Vec<ColumnInfo>,
+    priv shared: Vec<Plan>,
+    /// The table each shared query was run into.
+    priv made: Vec<Option<u64>>,
+    priv known: Map<u64, ColumnStats>,
+}
+
+priv const SMALL: f64 = 100000.0
+
+priv fn new_id(mut r: Runner, t: exec.Type) -> u64 {
+    r.columns.push(ColumnInfo { name: "", typ: t })
+    r.columns.len() - 1
+}
+
+// ---- Pipelines ----
+
+/// Runs `p` to `finish`, and gives the number of the table it makes.
+priv fn finish(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let name: str = ""
+    let source: exec.Source = match p.source {
+        .One => .One,
+        .Table(t) => .Table { table: t },
+        .Scan(d) => {
+            name = std.text.join(r.tables[d.table].path, ".")
+            let ids: Vec<Option<u64>> = []
+            for i in 0..d.ids.len() { ids.push(if d.spec.columns[i].output { .Some(d.ids[i]) } else { .None }) }
+            .Scan { rel: .Table(r.tables[d.table].table.clone()), spec: d.spec.clone(), ids: move ids, types: d.types.clone() }
+        }
+    }
+    let ran: exec.Ran = exec.run(mut r.ctx, exec.Pipeline { source: move source, steps: p.steps.clone(), finish: end.clone() }, pool, r.opt)?
+    let rows: u64 = r.ctx.rows(ran.table)
+    if name.len() > 0 {
+        r.trace.push("scan $name: ${ran.stats.rows_in} rows read, ${ran.stats.rows_out} kept, ${p.steps.len()} steps, $rows out")
+        r.scans.push((move name, ran.stats))
+    } else { r.trace.push("table: ${p.steps.len()} steps, $rows out") }
+    ran.table
+}
+
+/// The rows of `p` as a table with at least the columns `ids`.
+priv fn store(mut r: Runner, p: Pipe, ids: Vec<u64>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if p.steps.len() == 0 { if p.source is .Table(t) { return t } }
+    finish(mut r, p, .Collect { ids: ids.clone() }, pool)?
+}
+
+priv fn table_pipe(t: u64) -> Pipe { Pipe { source: .Table(t), steps: [] } }
+
+priv fn with_filter(mut p: Pipe, all: Vec<exec.Ex>) { if all.len() > 0 { p.steps.push(.Filter { all: all.clone() }) } }
+
+/// Keys for the columns that a projection's items stand for.
+priv fn keys_through(ks: Vec<Keys>, ids: Vec<u64>, to: Vec<exec.Ex>) -> Vec<Keys> {
+    let out: Vec<Keys> = []
+    for k in ks {
+        for i in 0..ids.len() {
+            if ids[i] != k.id || to[i].op != .Col { continue }
+            let x: Keys = k.clone()
+            x.id = to[i].v.to_u64()
+            out.push(move x)
+        }
+    }
+    out
+}
+
+// ---- Plans ----
+
+/// Plans the work for `p`. `ks` are keys that rows must have to matter to whoever reads them.
+priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match p {
+        .One => Pipe { source: .One, steps: [] },
+        .Stored { table, .. } => table_pipe(table),
+        .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
+        .Scan { table, ids, fields, filter, extra } => {
+            let rest: Vec<exec.Ex> = []
+            let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
+            for k in ks { let _ = apply_keys(mut d, k) }
+            let out = Pipe { source: .Scan(move d), steps: [] }
+            with_filter(mut out, rest)
+            out
+        }
+        .Filter { input, all } => {
+            let out: Pipe = lower(mut r, input, ks, pool)?
+            with_filter(mut out, all)
+            out
+        }
+        .Project { input, items } => {
+            let ids: Vec<u64> = []
+            let to: Vec<exec.Ex> = []
+            let new: Vec<(u64, exec.Ex)> = []
+            for (id, e) in items {
+                ids.push(id)
+                to.push(e.clone())
+                if e.op != .Col || e.v.to_u64() != id { new.push((id, e.clone())) }
+            }
+            let out: Pipe = lower(mut r, input, keys_through(ks, ids, to), pool)?
+            if new.len() > 0 { out.steps.push(.Compute { items: move new }) }
+            out
+        }
+        .Join { left, right, join } => table_pipe(full_join(mut r, left, right, join, pool)?),
+        .Region { inner } => run_region(mut r, inner, ks, pool)?,
+        .Aggregate { input, agg } => table_pipe(aggregate(mut r, input, agg, ks, pool)?),
+        .Sort { input, keys, limit, offset } => {
+            let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
+            let ids: Vec<u64> = input.outputs()
+            if limit is .Some(n) && keys.len() > 0 { return table_pipe(finish(mut r, from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+            let t: u64 = store(mut r, from, ids, pool)?
+            table_pipe(exec.sort(mut r.ctx, t, keys, limit, offset)?)
+        }
+        .Window { input, calls } => {
+            let from: Pipe = lower(mut r, input, [], pool)?
+            let t: u64 = store(mut r, from, input.outputs(), pool)?
+            if calls.len() == 0 { return table_pipe(t) }
+            table_pipe(exec.window(mut r.ctx, t, calls)?)
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let kl: Vec<exec.Ex> = []
+            for id in left_ids { kl.push(exec.Ex.col(id, r.columns[id].typ)) }
+            let kr: Vec<exec.Ex> = []
+            for id in right_ids { kr.push(exec.Ex.col(id, r.columns[id].typ)) }
+            // The columns pair up by position, so both sides are collected in order.
+            let l: Pipe = lower(mut r, left, keys_through(ks, ids, kl), pool)?
+            let a: u64 = finish(mut r, l, .Collect { ids: left_ids.clone() }, pool)?
+            let rr: Pipe = lower(mut r, right, keys_through(ks, ids, kr), pool)?
+            let b: u64 = finish(mut r, rr, .Collect { ids: right_ids.clone() }, pool)?
+            let t: u64 = exec.set_op(mut r.ctx, kind, a, b)?
+            table_pipe(r.ctx.alias(t, left_ids, ids))
+        }
+        .Shared { query, ids, from } => {
+            let t: u64 = shared_table(mut r, query, pool)?
+            table_pipe(r.ctx.alias(t, from, ids))
+        }
+    }
+}
+
+priv fn shared_table(mut r: Runner, query: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if r.made[query] is .Some(t) { return t }
+    let q: Plan = r.shared[query].clone()
+    let p: Pipe = lower(mut r, q, [], pool)?
+    let t: u64 = store(mut r, p, q.outputs(), pool)?
+    r.made[query] = .Some(t)
+    t
+}
+
+priv fn literal_rows(mut r: Runner, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let out: Option<u64> = .None
+    for row in rows {
+        let items: Vec<(u64, exec.Ex)> = [(ids[i], row[i].clone()) for i in 0..ids.len()]
+        let t: u64 = finish(mut r, Pipe { source: .One, steps: [.Compute { items: move items }] }, .Collect { ids: ids.clone() }, pool)?
+        out = match out {
+            .Some(a) => .Some(exec.set_op(mut r.ctx, .UnionAll, a, t)?),
+            .None => .Some(t),
+        }
+    }
+    out ?? 0
+}
+
+priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let ids: Vec<u64> = []
+    let to: Vec<exec.Ex> = []
+    // A key that is a plain column keeps its number until the end, so that it needn't be copied.
+    let from: Vec<u64> = []
+    let new: Vec<(u64, exec.Ex)> = []
+    for (id, e) in agg.keys {
+        ids.push(id)
+        to.push(e.clone())
+        if e.op == .Col && !from.contains(e.v.to_u64()) { from.push(e.v.to_u64()) } else {
+            from.push(id)
+            new.push((id, e.clone()))
+        }
+    }
+    let p: Pipe = lower(mut r, input, if agg.sets.len() == 0 { keys_through(ks, ids, to) } else { [] }, pool)?
+    if new.len() > 0 { p.steps.push(.Compute { items: move new }) }
+    let t: u64 = finish(mut r, p, .Aggregate { keys: from.clone(), aggs: agg.aggs.clone(), sets: agg.sets.clone(), grouping: agg.grouping.clone() }, pool)?
+    if from == ids { t } else { r.ctx.alias(t, from, ids) }
+}
+
+/// A full join is the left join, and the right rows that matched nothing.
+priv fn full_join(mut r: Runner, left: Plan, right: Plan, join: JoinInfo, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let lp: Pipe = lower(mut r, left, [], pool)?
+    let rp: Pipe = lower(mut r, right, [], pool)?
+    let li: Vec<u64> = left.outputs()
+    let ri: Vec<u64> = right.outputs()
+    let ids: Vec<u64> = li.clone()
+    ids.append_copy(ri)
+    let l: u64 = store(mut r, lp, li, pool)?
+    let one: Pipe = joined(mut r, table_pipe(l), rp, ri, .Left, join, pool)?
+    // The right side is a table by now, whatever keys had to be added to it.
+    let b: u64 = built_by(one)
+    let a: u64 = finish(mut r, one, .Collect { ids: ids.clone() }, pool)?
+    let two: Pipe = joined(mut r, table_pipe(b), table_pipe(l), li, .Anti, join, pool)?
+    let nulls: Vec<(u64, exec.Ex)> = []
+    for id in li { nulls.push((id, exec.Ex.null(r.columns[id].typ))) }
+    two.steps.push(.Compute { items: move nulls })
+    let c: u64 = finish(mut r, two, .Collect { ids: ids }, pool)?
+    exec.set_op(mut r.ctx, .UnionAll, a, c)?
+}
+
+priv fn built_by(p: Pipe) -> u64 {
+    for s in p.steps { if s is .Join { join } { return join.build } }
+    0
+}
+
+/// `probe` joined to the rows of `build`, whose columns are `ids`. What of `on` isn't an equality
+/// between the sides is checked for each pair.
+priv fn joined(mut r: Runner, probe: Pipe, build: Pipe, ids: Vec<u64>, kind: exec.JoinKind, info: JoinInfo, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let mine: Vec<exec.Ex> = []
+    let theirs: Vec<u64> = []
+    let residual: Vec<exec.Ex> = []
+    let new: Vec<(u64, exec.Ex)> = []
+    for e in info.on {
+        let sides: Option<(exec.Ex, exec.Ex)> = .None
+        if e.op == .Eq && e.args[0].column_list().len() > 0 && e.args[1].column_list().len() > 0 {
+            if e.args[0].within(ids) && !e.args[1].touches(ids) { sides = .Some((e.args[1].clone(), e.args[0].clone())) }
+            if e.args[1].within(ids) && !e.args[0].touches(ids) { sides = .Some((e.args[0].clone(), e.args[1].clone())) }
+        }
+        let .Some((p, b)) = sides else {
+            residual.push(e.clone())
+            continue
+        }
+        mine.push(move p)
+        if b.op == .Col {
+            theirs.push(b.v.to_u64())
+            continue
+        }
+        let id: u64 = new_id(mut r, b.typ)
+        new.push((id, move b))
+        theirs.push(id)
+    }
+    let b: Pipe = build.clone()
+    let all: Vec<u64> = ids.clone()
+    if new.len() > 0 {
+        for (id, _) in new { all.push(id) }
+        b.steps.push(.Compute { items: move new })
+    }
+    let t: u64 = store(mut r, b, all, pool)?
+    let out: Pipe = probe.clone()
+    out.steps.push(.Join { join: exec.Join {
+        kind: kind, build: t, probe: move mine, built: move theirs, residual: move residual, mark: info.mark, null_aware: info.null_aware, single: info.single,
+    } })
+    out
+}

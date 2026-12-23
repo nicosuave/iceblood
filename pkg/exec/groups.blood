@@ -1,0 +1,543 @@
+/// Keys to small numbers. Keys whose columns span few values index an array directly; the rest go
+/// through a hash table. Grouping and joins both build on this.
+namespace exec
+
+priv const NONE: u32 = 0xffff_ffff
+/// At most this many key columns, because a row's nulls are a bit each.
+priv const MAX_KEYS: u64 = 63
+
+pub struct Groups {
+    priv nk: u64,
+    /// How many distinct keys there are. They are numbered in the order they came.
+    priv n: u64,
+    priv keys: Vec<Vec<i64>>,
+    /// A key's nulls, a bit a column. Empty while there are none.
+    priv marks: Vec<u64>,
+    /// While `direct`, a key's place in `table` packs `value - base + 1` of each column into `width`
+    /// bits, with 0 for null. The table holds numbers, or `NONE`.
+    priv direct: bool,
+    priv max_bits: u64,
+    priv base: Vec<i64>,
+    priv width: Vec<u64>,
+    priv table: Vec<u32>,
+    /// Afterwards, open addressing: the hash's upper half above a number, or `FREE`.
+    priv slots: Vec<u64>,
+    priv codes: Vec<u64>,
+    priv row_marks: Vec<u64>,
+    /// Whether [[Groups.assign]] may ask for a new start when keys leave the direct table's range.
+    priv slides: bool = false,
+    /// The first row of each run of equal keys, those rows' keys, their numbers and each row's run.
+    priv heads: Vec<Reg> = [],
+    priv head_ids: Vec<u32> = [],
+    priv run: Vec<u32> = [],
+}
+
+/// What a free place holds. Filling tables with a nonzero value also means that their pages are
+/// written before they are read, which spares the kernel mapping each one twice.
+priv const FREE: u64 = std.u64.MAX
+
+/// Fewer groups than this aren't worth a new start.
+priv const MIN_SLIDE: u64 = 8192
+
+pub fn Groups.new(nk: u64, max_bits: u64) -> Groups {
+    let g = Groups {
+        nk: nk, n: 0, keys: [], marks: [], direct: nk > 0, max_bits: max_bits, base: [], width: [], table: [], slots: [],
+        codes: Vec.filled<u64>(BATCH, 0), row_marks: Vec.filled<u64>(BATCH, 0),
+    }
+    for _ in 0..nk { g.keys.push([]) }
+    g
+}
+
+/// Starts over with room for `room` keys. The next ones may fit a direct table even if these didn't.
+pub fn Groups.clear(mut g: Groups, room: u64) {
+    g.n = 0
+    for k in 0..g.nk { g.keys[k] = Vec.with_capacity<i64>(room) }
+    g.marks = []
+    if g.direct {
+        std.slice.fill<u32>(mut g.table.slice_mut(0, g.table.len()), NONE)
+        return
+    }
+    g.direct = g.nk > 0
+    g.base = []
+    g.width = []
+}
+
+/// Each row's nulls among columns `ks`, a bit a column. Returns whether there are any.
+@overflow(wrap)
+priv fn mark_nulls(regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u64>) -> bool {
+    let any: bool = false
+    for k in 0..ks.len() {
+        let r: view Reg = regs[ks[k].to_u64()]
+        if !r.nulls { continue }
+        if !any { std.slice.fill<u64>(mut out.slice_mut(0, n), 0) }
+        any = true
+        let valid: [u64] = r.valid
+        for i in 0..n { out[i] = out[i] | ((((valid[i >> 6] >> (i & 63)) & 1) ^ 1) << k) }
+    }
+    any
+}
+
+/// Adds one column to the packed codes, and returns the OR of its offsets, by which the caller sees
+/// whether they all fit.
+@overflow(wrap)
+priv fn pack(xs: [i64], base: i64, shift: u64, n: u64, first: bool, mut codes: [u64]) -> u64 requires n <= xs.len() && n <= codes.len() {
+    let over: u64 = 0
+    if first {
+        for i in 0..n {
+            let d: u64 = (xs[i] - base).to_u64()
+            over |= d | (d + 1)
+            codes[i] = d + 1
+        }
+    } else {
+        for i in 0..n {
+            let d: u64 = (xs[i] - base).to_u64()
+            over |= d | (d + 1)
+            codes[i] = codes[i] + ((d + 1) << shift)
+        }
+    }
+    over
+}
+
+@overflow(wrap)
+priv fn pack_nulls(xs: [i64], valid: [u64], base: i64, shift: u64, n: u64, first: bool, mut codes: [u64]) -> u64 requires n <= xs.len() && n <= codes.len() && n <= valid.len() * 64 {
+    let over: u64 = 0
+    for i in 0..n {
+        let live: u64 = 0 - ((valid[i >> 6] >> (i & 63)) & 1)
+        let d: u64 = (xs[i] - base).to_u64()
+        over |= (d | (d + 1)) & live
+        let was: u64 = if first { 0 } else { codes[i] }
+        codes[i] = was + (((d + 1) & live) << shift)
+    }
+    over
+}
+
+/// Packs rows into `codes`, or returns false when some value is out of range.
+@overflow(wrap)
+pub fn Groups.encode(g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut codes: Vec<u64>) -> bool {
+    if g.width.len() == 0 { return false }
+    let shift: u64 = 0
+    for k in 0..g.nk {
+        let r: view Reg = regs[ks[k].to_u64()]
+        let out: [u64] = codes.slice_mut(0, n)
+        let over: u64 = if r.nulls {
+            pack_nulls(r.vals, r.valid, g.base[k], shift, n, k == 0, mut out)
+        } else {
+            pack(r.vals, g.base[k], shift, n, k == 0, mut out)
+        }
+        if over >> g.width[k] != 0 { return false }
+        shift += g.width[k]
+    }
+    true
+}
+
+priv fn bits_for(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
+
+/// The least and greatest of the values that aren't null.
+@overflow(wrap)
+priv fn reg_bounds(r: Reg, n: u64) -> (i64, i64) requires n <= r.vals.len() {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    if r.nulls {
+        for i in 0..n {
+            if !bit(r.valid, i) { continue }
+            lo = std.num.min(lo, r.vals[i])
+            hi = std.num.max(hi, r.vals[i])
+        }
+        return (lo, hi)
+    }
+    let xs: [i64] = r.vals
+    for i in 0..n {
+        lo = if xs[i] < lo { xs[i] } else { lo }
+        hi = if xs[i] > hi { xs[i] } else { hi }
+    }
+    (lo, hi)
+}
+
+/// Widens the direct table to hold these rows too, or gives it up for hashing.
+@overflow(wrap)
+pub fn Groups.refit(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64) {
+    let again: bool = g.width.len() > 0
+    let total: u64 = 0
+    for k in 0..g.nk {
+        let (lo, hi) = reg_bounds(regs[ks[k].to_u64()], n)
+        let spare: u64 = 0
+        if again {
+            for e in 0..g.n {
+                if g.marks.len() > 0 && ((g.marks[e] >> k) & 1) != 0 { continue }
+                lo = std.num.min(lo, g.keys[k][e])
+                hi = std.num.max(hi, g.keys[k][e])
+            }
+            spare = 1
+        }
+        if lo > hi {
+            lo = 0
+            hi = 0
+        }
+        let span: u64 = (hi - lo).to_u64()
+        let w: u64 = if span > 0xffff_ffff { 64 } else { bits_for(span + 2) + spare }
+        // Values mostly grow, as string numbers do, so the room goes above.
+        if again {
+            g.base[k] = lo
+            g.width[k] = w
+        } else {
+            g.base.push(lo)
+            g.width.push(w)
+        }
+        total += w
+    }
+    if total > g.max_bits { return g.start_hashing(n) }
+    if g.slides && again && total < g.max_bits {
+        // Keys that keep moving should find the most room there is.
+        let widest: u64 = 0
+        for k in 1..g.nk { if g.width[k] > g.width[widest] { widest = k } }
+        g.width[widest] = g.width[widest] + g.max_bits - total
+        total = g.max_bits
+    }
+    let size: u64 = 1u64 << total
+    if g.table.len() == size { std.slice.fill<u32>(mut g.table.slice_mut(0, size), NONE) } else { g.table = Vec.filled<u32>(size, NONE) }
+    for e in 0..g.n {
+        let code: u64 = 0
+        let shift: u64 = 0
+        for k in 0..g.nk {
+            let null: bool = g.marks.len() > 0 && ((g.marks[e] >> k) & 1) != 0
+            if !null { code += ((g.keys[k][e] - g.base[k]).to_u64() + 1) << shift }
+            shift += g.width[k]
+        }
+        g.table[code] = e.to_u32()
+    }
+}
+
+pub fn Groups.start_hashing(mut g: Groups, more: u64) {
+    g.direct = false
+    g.table = []
+    g.rehash(more)
+}
+
+@overflow(wrap)
+pub fn Groups.rehash(mut g: Groups, more: u64) {
+    let size: u64 = 16_384
+    while size < (g.n + more) * 4 { size *= 2 }
+    let slots: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.slots, [])
+    if slots.len() >= size {
+        size = slots.len()
+        std.slice.fill<u64>(mut slots.slice_mut(0, size), FREE)
+    } else { slots = Vec.filled<u64>(size, FREE) }
+    let mask: u64 = size - 1
+    for e in 0..g.n {
+        let h: u64 = 0
+        for k in 0..g.nk { h = mix(h, g.keys[k][e]) }
+        if g.marks.len() > 0 { h ^= g.marks[e] * PRIME }
+        let i: u64 = h & mask
+        while slots[i] != FREE { i = (i + 1) & mask }
+        slots[i] = (h & 0xffff_ffff_0000_0000) | e
+    }
+    g.slots = move slots
+}
+
+@inline
+@overflow(wrap)
+priv fn mix(h: u64, v: i64) -> u64 {
+    let x: u64 = (h ^ v.to_u64()) * PRIME
+    x ^ (x >> 32)
+}
+
+@overflow(wrap)
+priv fn hash_column(xs: [i64], n: u64, first: bool, mut out: [u64]) requires n <= xs.len() && n <= out.len() {
+    if first { for i in 0..n { out[i] = mix(0, xs[i]) } } else { for i in 0..n { out[i] = mix(out[i], xs[i]) } }
+}
+
+/// Hashes the rows' keys.
+@overflow(wrap)
+priv fn hash_rows(regs: Vec<Reg>, ks: Vec<u32>, n: u64, marks: Option<[u64]>, mut out: Vec<u64>) {
+    for k in 0..ks.len() { hash_column(regs[ks[k].to_u64()].vals, n, k == 0, mut out.slice_mut(0, n)) }
+    if marks is .Some(m) { for i in 0..n { out[i] = out[i] ^ (m[i] * PRIME) } }
+}
+
+@inline
+pub fn Groups.is_key(g: Groups, e: u64, regs: Vec<Reg>, ks: Vec<u32>, i: u64, mark: u64) -> bool {
+    for k in 0..g.nk { if g.keys[k][e] != regs[ks[k].to_u64()].vals[i] { return false } }
+    (if g.marks.len() > 0 { g.marks[e] } else { 0 }) == mark
+}
+
+/// Adds row `i`'s key.
+pub fn Groups.add(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, i: u64, mark: u64) -> u64 {
+    for k in 0..g.nk { g.keys[k].push(regs[ks[k].to_u64()].vals[i]) }
+    if mark != 0 && g.marks.len() == 0 { g.marks = Vec.filled<u64>(g.n, 0) }
+    if mark != 0 || g.marks.len() > 0 { g.marks.push(mark) }
+    g.n += 1
+    g.n - 1
+}
+
+/// Whether most neighbouring rows have equal keys, going by the first few.
+priv fn has_runs(regs: Vec<Reg>, ks: Vec<u32>, n: u64) -> bool {
+    let m: u64 = std.num.min(n, 128)
+    if m < 32 { return false }
+    let new: u64 = 0
+    for i in 1..m {
+        for k in ks {
+            let r: view Reg = regs[k.to_u64()]
+            if r.nulls { return false }
+            if r.vals[i] != r.vals[i - 1] {
+                new += 1
+                break
+            }
+        }
+    }
+    new * 2 <= m
+}
+
+/// The number of each row's key, adding those that are new. Returns false, having done nothing, when
+/// it `slides` and the keys have moved on: the caller should put the groups aside, clear and ask again.
+pub fn Groups.assign(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u32>) -> bool {
+    if g.nk == 0 || !has_runs(regs, ks, n) { return g.assign_rows(regs, ks, n, mut out) }
+    // Clustered rows: look up each run once.
+    if g.heads.len() == 0 {
+        for _ in 0..g.nk + 1 { g.heads.push(Reg.new()) }
+        g.head_ids = Vec.filled<u32>(BATCH, 0)
+        g.run = Vec.filled<u32>(BATCH, 0)
+    }
+    let heads: Vec<Reg> = std.mem.replace<Vec<Reg>>(mut g.heads, [])
+    let ids: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.head_ids, [])
+    let run: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.run, [])
+    std.slice.fill<u32>(mut run.slice_mut(0, n), 0)
+    let nulls: bool = false
+    for k in ks {
+        let r: view Reg = regs[k.to_u64()]
+        nulls = nulls || r.nulls
+        mark_changes(r.vals, n, mut run.slice_mut(0, n))
+    }
+    let ok: bool = true
+    if nulls { ok = g.assign_rows(regs, ks, n, mut out) } else {
+        let m: u64 = number_runs(mut run.slice_mut(0, n), mut heads[g.nk].vals.slice_mut(0, BATCH))
+        let own: Vec<u32> = []
+        for k in 0..g.nk {
+            let r: Reg = std.mem.replace<Reg>(mut heads[k], Reg.empty())
+            r.pick(regs[ks[k].to_u64()], heads[g.nk], m)
+            heads[k] = move r
+            own.push(k.to_u32())
+        }
+        ok = g.assign_rows(heads, own, m, mut ids)
+        if ok { spread(ids, run, n, mut out.slice_mut(0, n)) }
+    }
+    g.heads = move heads
+    g.head_ids = move ids
+    g.run = move run
+    ok
+}
+
+/// Sets `out[i]` to 1 where row `i` differs from the one before.
+@overflow(wrap)
+priv fn mark_changes(xs: [i64], n: u64, mut out: [u32]) requires n <= xs.len() && n <= out.len() {
+    for i in 1..n { out[i] = out[i] | (if xs[i] != xs[i - 1] { 1u32 } else { 0u32 }) }
+}
+
+/// Turns those marks into run numbers, and lists where runs start. Returns how many there are.
+@overflow(wrap)
+priv fn number_runs(mut run: [u32], mut heads: [i64]) -> u64 requires run.len() <= heads.len() && run.len() > 0 {
+    heads[0] = 0
+    let r: u32 = 0
+    for i in 0..run.len() {
+        r += run[i]
+        run[i] = r
+        heads[r.to_u64()] = i.to_i64()
+    }
+    // Each row wrote its own place, the last of a run being as good as the first.
+    r.to_u64() + 1
+}
+
+@overflow(wrap)
+priv fn spread(ids: [u32], run: [u32], n: u64, mut out: [u32]) requires n <= run.len() && n <= out.len() {
+    for i in 0..n { out[i] = ids[run[i].to_u64()] }
+}
+
+@overflow(wrap)
+pub fn Groups.assign_rows(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u32>) -> bool {
+    if n == 0 { return true }
+    if g.nk == 0 {
+        if g.n == 0 { g.n = 1 }
+        std.slice.fill<u32>(mut out.slice_mut(0, n), 0)
+        return true
+    }
+    let codes: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.codes, [])
+    let marks: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.row_marks, [])
+    let any: bool = mark_nulls(regs, ks, n, mut marks)
+    if g.direct && !g.encode(regs, ks, n, mut codes) {
+        if g.slides && g.n >= MIN_SLIDE {
+            g.codes = move codes
+            g.row_marks = move marks
+            return false
+        }
+        g.refit(regs, ks, n)
+        if g.direct { let _ = g.encode(regs, ks, n, mut codes) }
+    }
+    if g.direct {
+        let new: u32 = look_up(g.table, codes, n, mut out.slice_mut(0, n))
+        if new != 0 {
+            for i in 0..n {
+                if out[i] != NONE { continue }
+                let at: u64 = codes[i]
+                let e: u32 = g.table[at]
+                if e == NONE {
+                    e = g.add(regs, ks, i, if any { marks[i] } else { 0 }).to_u32()
+                    g.table[at] = e
+                }
+                out[i] = e
+            }
+        }
+    } else {
+        if (g.n + n) * 2 > g.slots.len() { g.rehash(n) }
+        hash_rows(regs, ks, n, if any { .Some(marks) } else { .None }, mut codes)
+        first_guess(g.slots, codes, n, mut out.slice_mut(0, n))
+        g.check_guesses(regs, ks, n, any, marks, mut out)
+        let mask: u64 = g.slots.len() - 1
+        for i in 0..n {
+            if out[i] != NONE { continue }
+            let h: u64 = codes[i]
+            let m: u64 = if any { marks[i] } else { 0 }
+            let at: u64 = h & mask
+            loop {
+                let e: u64 = g.slots[at]
+                if e == FREE {
+                    let id: u64 = g.add(regs, ks, i, m)
+                    g.slots[at] = (h & 0xffff_ffff_0000_0000) | id
+                    out[i] = id.to_u32()
+                    break
+                }
+                if (e ^ h) >> 32 == 0 {
+                    let id: u64 = e & 0xffff_ffff
+                    if g.is_key(id, regs, ks, i, m) {
+                        out[i] = id.to_u32()
+                        break
+                    }
+                }
+                at = (at + 1) & mask
+            }
+        }
+    }
+    g.codes = move codes
+    g.row_marks = move marks
+    true
+}
+
+/// Reads each code's number, `NONE` for a free place. Returns 0 when none was free.
+@overflow(wrap)
+priv fn look_up(table: [u32], codes: [u64], n: u64, mut out: [u32]) -> u32 requires n <= codes.len() && n <= out.len() {
+    let free: u32 = 0
+    for i in 0..n {
+        let e: u32 = table[codes[i]]
+        free |= if e == NONE { 1u32 } else { 0u32 }
+        out[i] = e
+    }
+    free
+}
+
+/// Reads the first slot of every row before looking at any key, so that cache misses overlap.
+@overflow(wrap)
+priv fn first_guess(slots: [u64], hashes: [u64], n: u64, mut out: [u32]) requires n <= hashes.len() && n <= out.len() && slots.len() > 0 {
+    let mask: u64 = slots.len() - 1
+    for i in 0..n {
+        let e: u64 = slots[hashes[i] & mask]
+        // A free slot's number is NONE.
+        out[i] = if (e ^ hashes[i]) >> 32 == 0 { (e & 0xffff_ffff).to_u32() } else { NONE }
+    }
+}
+
+/// Puts `NONE` where a guess names another key.
+@overflow(wrap)
+pub fn Groups.check_guesses(g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, any: bool, marks: Vec<u64>, mut out: Vec<u32>) {
+    if g.n == 0 {
+        std.slice.fill<u32>(mut out.slice_mut(0, n), NONE)
+        return
+    }
+    for k in 0..g.nk { check_column(g.keys[k], regs[ks[k].to_u64()].vals, n, mut out.slice_mut(0, n)) }
+    if any || g.marks.len() > 0 {
+        for i in 0..n {
+            if out[i] == NONE { continue }
+            let m: u64 = if g.marks.len() > 0 { g.marks[out[i].to_u64()] } else { 0 }
+            if m != (if any { marks[i] } else { 0 }) { out[i] = NONE }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn check_column(keys: [i64], xs: [i64], n: u64, mut out: [u32]) requires n <= xs.len() && n <= out.len() && keys.len() > 0 {
+    for i in 0..n {
+        let e: u64 = out[i].to_u64()
+        if e < keys.len() { out[i] = if keys[e] == xs[i] { out[i] } else { NONE } }
+    }
+}
+
+/// The number of each row's key, or -1 when it isn't there or any part of it is null, as joins want.
+@overflow(wrap)
+pub fn Groups.find(g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut codes: Vec<u64>, mut guess: Vec<u32>, mut out: Vec<i64>) {
+    if g.n == 0 {
+        std.slice.fill<i64>(mut out.slice_mut(0, n), -1)
+        return
+    }
+    if g.direct {
+        std.slice.fill<i64>(mut out.slice_mut(0, n), 0)
+        std.slice.fill<u64>(mut codes.slice_mut(0, n), 0)
+        let shift: u64 = 0
+        for k in 0..g.nk {
+            find_pack(regs[ks[k].to_u64()].vals, g.base[k], g.width[k], shift, n, mut codes.slice_mut(0, n), mut out.slice_mut(0, n))
+            shift += g.width[k]
+        }
+        find_direct(g.table, codes, n, mut out.slice_mut(0, n))
+    } else {
+        hash_rows(regs, ks, n, .None, mut codes)
+        first_guess(g.slots, codes, n, mut guess.slice_mut(0, n))
+        for k in 0..g.nk { check_column(g.keys[k], regs[ks[k].to_u64()].vals, n, mut guess.slice_mut(0, n)) }
+        let mask: u64 = g.slots.len() - 1
+        for i in 0..n {
+            if guess[i] != NONE && (g.marks.len() == 0 || g.marks[guess[i].to_u64()] == 0) {
+                out[i] = guess[i].to_i64()
+                continue
+            }
+            let h: u64 = codes[i]
+            let at: u64 = h & mask
+            out[i] = -1
+            loop {
+                let e: u64 = g.slots[at]
+                if e == FREE { break }
+                if (e ^ h) >> 32 == 0 {
+                    let id: u64 = e & 0xffff_ffff
+                    if g.is_key(id, regs, ks, i, 0) {
+                        out[i] = id.to_i64()
+                        break
+                    }
+                }
+                at = (at + 1) & mask
+            }
+        }
+    }
+    for k in ks {
+        let r: view Reg = regs[k.to_u64()]
+        if r.nulls { for i in 0..n { if !bit(r.valid, i) { out[i] = -1 } } }
+    }
+}
+
+/// Adds a column to the codes. `bad` gets -1 where the value is out of range.
+@overflow(wrap)
+priv fn find_pack(xs: [i64], base: i64, width: u64, shift: u64, n: u64, mut codes: [u64], mut bad: [i64])
+    requires n <= xs.len() && n <= codes.len() && n <= bad.len()
+{
+    let limit: u64 = (1u64 << width) - 1
+    for i in 0..n {
+        let d: u64 = (xs[i] - base).to_u64()
+        let fits: bool = d < limit
+        codes[i] = codes[i] + (if fits { (d + 1) << shift } else { 0u64 })
+        bad[i] = bad[i] | (if fits { 0i64 } else { -1i64 })
+    }
+}
+
+@overflow(wrap)
+priv fn find_direct(table: [u32], codes: [u64], n: u64, mut out: [i64]) requires n <= codes.len() && n <= out.len() {
+    for i in 0..n {
+        let e: u32 = table[codes[i]]
+        out[i] = (if e == NONE { -1i64 } else { e.to_i64() }) | out[i]
+    }
+}
+
+pub fn Groups.blank() -> Groups {
+    Groups { nk: 0, n: 0, keys: [], marks: [], direct: false, max_bits: 0, base: [], width: [], table: [], slots: [], codes: [], row_marks: [] }
+}

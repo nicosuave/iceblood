@@ -1,0 +1,193 @@
+/// Subqueries in expressions. One that reads nothing outside itself runs once, first. Any other becomes
+/// a join: the conditions that tie it to the outer row are pulled up out of it and joined on.
+namespace engine
+
+/// A subquery freed of its outer columns.
+priv struct Freed {
+    priv plan: Plan,
+    /// What ties its rows to the outer row, over the outer columns and `plan`'s.
+    priv on: Vec<exec.Ex>,
+    /// For an aggregate over everything: what each column is where nothing matches. SQL gives one row
+    /// there and the join gives none.
+    priv empty: Vec<(u64, exec.Ex)>,
+    /// Whether there is such an aggregate.
+    priv whole: bool,
+}
+
+priv fn freed(p: Plan) -> Freed { Freed { plan: p.clone(), on: [], empty: [], whole: false } }
+
+priv const TOO_CORRELATED: str = "a subquery that uses the outer row in this way"
+
+/// Takes the conditions on `outer` columns out of `p`.
+priv fn free(mut b: Binder, p: Plan, outer: Vec<u64>) -> Freed fails { exec.Error } {
+    if p.outer_columns().len() == 0 { return freed(p) }
+    match p {
+        .Filter { input, all } => {
+            let f: Freed = free(mut b, input, outer)?
+            let keep: Vec<exec.Ex> = []
+            for e in all { if e.touches(outer) { f.on.push(e.clone()) } else { keep.push(e.clone()) } }
+            if f.whole {
+                // A HAVING on no rows would have to be worked out here.
+                if f.on.len() > 0 && counts(f.empty) { fail unsupported(TOO_CORRELATED) }
+                f.empty = [(id, exec.Ex.null(e.typ)) for (id, e) in f.empty]
+            }
+            if keep.len() > 0 { f.plan = Plan.Filter { input: f.plan.clone(), all: move keep } }
+            f
+        }
+        .Project { input, items } => {
+            let f: Freed = free(mut b, input, outer)?
+            let out: Vec<(u64, exec.Ex)> = items.clone()
+            for (_, e) in items { if e.touches(outer) { fail unsupported(TOO_CORRELATED) } }
+            let from: Vec<u64> = []
+            let to: Vec<exec.Ex> = []
+            for (id, e) in f.empty {
+                from.push(id)
+                to.push(e.clone())
+            }
+            let empty: Vec<(u64, exec.Ex)> = []
+            for (id, e) in items { empty.push((id, e.replace(from, to))) }
+            keep_columns(b, f.on, f.plan.outputs(), mut out)
+            Freed { plan: Plan.Project { input: f.plan.clone(), items: move out }, on: f.on.clone(), empty: move empty, whole: f.whole }
+        }
+        .Join { left, right, join } => {
+            let l: Freed = free(mut b, left, outer)?
+            let r: Freed = if join.kind == .Inner { free(mut b, right, outer)? } else { freed(right) }
+            if join.kind != .Inner && right.outer_columns().len() > 0 || l.whole || r.whole || join.kind == .Full && l.on.len() > 0 { fail unsupported(TOO_CORRELATED) }
+            let j: JoinInfo = join.clone()
+            j.on = []
+            let on: Vec<exec.Ex> = l.on.clone()
+            for e in r.on { on.push(e.clone()) }
+            for e in join.on {
+                if !e.touches(outer) { j.on.push(e.clone()) }
+                else if join.kind == .Inner { on.push(e.clone()) }
+                else { fail unsupported(TOO_CORRELATED) }
+            }
+            Freed { plan: Plan.Join { left: l.plan.clone(), right: r.plan.clone(), join: move j }, on: move on, empty: [], whole: false }
+        }
+        .Aggregate { input, agg } => {
+            let f: Freed = free(mut b, input, outer)?
+            let a: AggInfo = agg.clone()
+            for e in own_expressions(p) { if e.touches(outer) { fail unsupported(TOO_CORRELATED) } }
+            if f.whole { fail unsupported(TOO_CORRELATED) }
+            let whole: bool = agg.keys.len() == 0
+            let on: Vec<exec.Ex> = []
+            for e in f.on {
+                // The inner side of an equality becomes a key: there is one group per outer value.
+                if !(e.op is .Eq | .Same) { fail unsupported(TOO_CORRELATED) }
+                let (mine, theirs): (exec.Ex, exec.Ex) = if e.args[0].touches(outer) { (e.args[1].clone(), e.args[0].clone()) } else { (e.args[0].clone(), e.args[1].clone()) }
+                if mine.touches(outer) || !theirs.within(outer) { fail unsupported(TOO_CORRELATED) }
+                let at: Option<u64> = .None
+                for (id, k) in a.keys { if k == mine { at = .Some(id) } }
+                let id: u64 = at ?? new_column(mut b, "", mine.typ)
+                if at is .None {
+                    for i in 0..a.sets.len() { a.sets[i].push(a.keys.len()) }
+                    a.keys.push((id, mine.clone()))
+                } else if a.sets.len() > 0 { fail unsupported(TOO_CORRELATED) }
+                on.push(exec.Ex.call2(e.op, .Bool, move theirs, exec.Ex.col(id, mine.typ)))
+            }
+            let empty: Vec<(u64, exec.Ex)> = []
+            if whole { for g in agg.aggs { empty.push((g.id, if g.kind == .Count { exec.Ex.int(0) } else { exec.Ex.null(b.columns[g.id].typ) })) } }
+            Freed { plan: Plan.Aggregate { input: f.plan.clone(), agg: move a }, on: move on, empty: move empty, whole: whole }
+        }
+        _ => fail unsupported(TOO_CORRELATED),
+    }
+}
+
+priv fn counts(empty: Vec<(u64, exec.Ex)>) -> bool {
+    for (_, e) in empty { if e.op != .Null { return true } }
+    false
+}
+
+/// Adds to `items` the columns of `from` that `on` reads.
+priv fn keep_columns(b: Binder, on: Vec<exec.Ex>, from: Vec<u64>, mut items: Vec<(u64, exec.Ex)>) {
+    for e in on {
+        for c in e.column_list() {
+            if !from.contains(c) { continue }
+            let have: bool = false
+            for (id, _) in items { if id == c { have = true } }
+            if !have { items.push((c, col(b, c))) }
+        }
+    }
+}
+
+priv fn bind_scalar(mut b: Binder, q: sql.Query) -> exec.Ex fails { exec.Error } {
+    let (sorted, out) = bind_query(mut b, q)?
+    let plan: Plan = unsorted(sorted)
+    if out.len() != 1 { fail wrong("a query used as a value must return one column, not ${out.len()}") }
+    let id: u64 = out[0].id
+    let t: exec.Type = b.columns[id].typ
+    let outer: Vec<u64> = plan.outer_columns()
+    if outer.len() == 0 {
+        b.params.push(Param { plan: move plan, id: .Some(id), typ: t })
+        return exec.Ex { op: .Param, typ: t, v: (b.params.len() - 1).to_i64() }
+    }
+    let f: Freed = free(mut b, plan, outer)?
+    b.pending.push(Attach { plan: f.plan.clone(), join: JoinInfo { kind: .Left, on: f.on.clone(), single: !f.whole } })
+    let value: exec.Ex = exec.Ex.col(id, t)
+    if !f.whole || f.on.len() == 0 { return value }
+    for (i, e) in f.empty {
+        if i != id || e.op == .Null || only_null(e) { continue }
+        // The key is null exactly where the join found nothing.
+        let keys: Vec<u64> = [c for c in f.on[0].column_list() if !outer.contains(c)]
+        return choose([is_null(col(b, keys[0])), e.clone(), move value])?
+    }
+    value
+}
+
+/// Whether arithmetic over nulls makes `e` null whatever else it reads.
+priv fn only_null(e: exec.Ex) -> bool {
+    if e.op == .Null { return true }
+    if !(e.op is .Add | .Sub | .Mul | .Div | .IntDiv | .Mod | .Neg | .Cast) { return false }
+    for a in e.args { if only_null(a) { return true } }
+    false
+}
+
+/// `p` without what can't change whether it has rows.
+priv fn existence(p: Plan) -> Plan {
+    match p {
+        .Project { input, .. } => existence(input),
+        .Sort { input, limit, offset: 0, .. } => if (limit ?? 1) > 0 { existence(input) } else { p.clone() },
+        .Aggregate { input, agg } => if agg.keys.len() > 0 && agg.sets.len() == 0 && agg.aggs.len() == 0 { existence(input) } else { p.clone() },
+        _ => p.clone(),
+    }
+}
+
+priv fn mark_join(mut b: Binder, plan: Plan, on: Vec<exec.Ex>, null_aware: bool) -> exec.Ex {
+    let mark: u64 = new_column(mut b, "", .Bool)
+    b.pending.push(Attach { plan: plan.clone(), join: JoinInfo { kind: .Mark, on: on.clone(), mark: mark, null_aware: null_aware } })
+    exec.Ex.col(mark, .Bool)
+}
+
+priv fn bind_exists(mut b: Binder, q: sql.Query) -> exec.Ex fails { exec.Error } {
+    let (bound, _) = bind_query(mut b, q)?
+    let plan: Plan = existence(bound)
+    let outer: Vec<u64> = plan.outer_columns()
+    if outer.len() == 0 {
+        b.params.push(Param { plan: move plan, id: .None, typ: .Bool })
+        return exec.Ex { op: .Param, typ: .Bool, v: (b.params.len() - 1).to_i64() }
+    }
+    let f: Freed = free(mut b, plan, outer)?
+    if f.whole { fail unsupported(TOO_CORRELATED) }
+    mark_join(mut b, f.plan, f.on, false)
+}
+
+priv fn bind_in_query(mut b: Binder, arg: sql.Expr, q: sql.Query, negated: bool) -> exec.Ex fails { exec.Error } {
+    let args: Vec<exec.Ex> = []
+    if arg is .Row { items } { args = bind_all(mut b, items)? } else { args.push(bind_expr(mut b, arg)?) }
+    let (sorted, out) = bind_query(mut b, q)?
+    let plan: Plan = unsorted(sorted)
+    if out.len() != args.len() { fail wrong("IN compares ${args.len()} values with ${out.len()} columns") }
+    let outer: Vec<u64> = plan.outer_columns()
+    let f: Freed = free(mut b, plan, outer)?
+    if f.whole { fail unsupported(TOO_CORRELATED) }
+    let aware: bool = f.on.len() == 0 && args.len() == 1
+    let on: Vec<exec.Ex> = f.on.clone()
+    for i in 0..args.len() {
+        let c: exec.Ex = col(b, out[i].id)
+        let same: exec.Ex = compare(.Eq, args[i].clone(), c.clone())?
+        // `NOT IN` is unknown, so not true, when a null is in the way.
+        on.push(if negated && !aware { either(either(move same, is_null(args[i])), is_null(c)) } else { same })
+    }
+    let mark: exec.Ex = mark_join(mut b, f.plan, on, aware)
+    if negated { exec.Ex.not(move mark) } else { mark }
+}

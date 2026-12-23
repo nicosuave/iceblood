@@ -1,0 +1,140 @@
+/// What table metadata says about sizes, before any data is read. Iceberg records every file's row
+/// count and column bounds, so counting the files a filter leaves is often close to exact.
+namespace engine
+
+/// The data files of a table's snapshot.
+priv struct TableStats {
+    priv rows: f64,
+    priv files: Vec<iceberg.Entry>,
+}
+
+/// What is known of one column: its bounds, and about how many distinct values it has.
+@derive(Copy, Show)
+priv struct ColumnStats {
+    priv distinct: f64,
+    /// Whether `lo` and `hi` are known.
+    priv bounded: bool,
+    priv lo: i64,
+    priv hi: i64,
+}
+
+priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Store { error: e.clone() } } }
+
+priv fn table_error(url: str, e: iceberg.Error) -> exec.Error { .Scan { error: .Table { url: url.clone(), error: e.clone() } } }
+
+/// Reads the manifests of every table at once. The scans that follow find them cached.
+priv fn read_stats(tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<TableStats> needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    let out: Vec<TableStats> = []
+    let lists: Vec<str> = []
+    let at: Vec<u64> = []
+    for i in 0..tables.len() {
+        out.push(TableStats { rows: 0.0, files: [] })
+        let .Some(s) = tables[i].table.snapshot else { continue }
+        if s.list.len() == 0 { continue }
+        lists.push(s.list.clone())
+        at.push(i)
+    }
+    let bodies: Vec<Vec<u8>> = pool.read_frozen(lists) catch { e => fail store_error(e) }
+    let manifests: Vec<iceberg.Manifest> = []
+    let urls: Vec<str> = []
+    let of: Vec<u64> = []
+    for i in 0..lists.len() {
+        let table: u64 = at[i]
+        for m in data_manifests(lists[i], bodies[i])? {
+            urls.push(m.url.clone())
+            manifests.push(m.clone())
+            of.push(table)
+        }
+    }
+    let found: Vec<Vec<u8>> = pool.read_frozen(urls) catch { e => fail store_error(e) }
+    for k in 0..out.len() {
+        let mine: Vec<iceberg.Entry> = []
+        for i in 0..manifests.len() {
+            if of[i] == k { add_files(tables[k].table, manifests[i], found[i], mut mine)? }
+        }
+        let rows: f64 = 0.0
+        for f in mine { rows += f.rows.to_f64() }
+        out[k] = TableStats { rows: rows, files: move mine }
+    }
+    out
+}
+
+priv fn data_manifests(url: str, body: Vec<u8>) -> Vec<iceberg.Manifest> fails { exec.Error } {
+    let all: Vec<iceberg.Manifest> = iceberg.parse_manifest_list(body) catch { e => fail table_error(url, e) }
+    [m.clone() for m in all if !m.deletes]
+}
+
+priv fn add_files(t: iceberg.Table, m: iceberg.Manifest, body: Vec<u8>, mut out: Vec<iceberg.Entry>) fails { exec.Error } {
+    let skipped = iceberg.PruneStats {}
+    iceberg.read_manifest(body, t, m, [], true, mut skipped, mut out) catch { e => fail table_error(m.url, e) }
+}
+
+/// A file's bounds of a field, when both are known and are integers.
+priv fn file_bounds(e: iceberg.Entry, f: iceberg.Field) -> Option<(i64, i64)> {
+    for b in e.bounds {
+        if b.field_id != f.id { continue }
+        let .Some(l) = b.lo else { return .None }
+        let .Some(h) = b.hi else { return .None }
+        if iceberg.decode_value(f.typ, l) is .Some(.Int(lo)) { if iceberg.decode_value(f.typ, h) is .Some(.Int(hi)) { return .Some((lo, hi)) } }
+        return .None
+    }
+    .None
+}
+
+priv fn column_stats(t: TableStats, f: iceberg.Field) -> ColumnStats {
+    let out = ColumnStats { distinct: t.rows, bounded: true, lo: std.i64.MAX, hi: std.i64.MIN }
+    if f.typ is .Text { return ColumnStats { distinct: std.num.min(t.rows, 1000.0), bounded: false, lo: 0, hi: 0 } }
+    for e in t.files {
+        let .Some((lo, hi)) = file_bounds(e, f) else { return ColumnStats { distinct: t.rows, bounded: false, lo: 0, hi: 0 } }
+        out.lo = std.num.min(out.lo, lo)
+        out.hi = std.num.max(out.hi, hi)
+    }
+    if t.files.len() == 0 { return ColumnStats { distinct: 1.0, bounded: false, lo: 0, hi: 0 } }
+    out.distinct = std.num.min(t.rows, out.hi.to_f64() - out.lo.to_f64() + 1.0)
+    out
+}
+
+/// The part of `lo..=hi` that `want_lo..=want_hi` covers.
+priv fn overlap(lo: i64, hi: i64, want_lo: i64, want_hi: i64) -> f64 {
+    let a: i64 = std.num.max(lo, want_lo)
+    let z: i64 = std.num.min(hi, want_hi)
+    if a > z { return 0.0 }
+    (z.to_f64() - a.to_f64() + 1.0) / (hi.to_f64() - lo.to_f64() + 1.0)
+}
+
+/// About what share of rows `e` keeps, where nothing better than its shape is known.
+priv fn share_by_shape(e: exec.Ex, known: Map<u64, ColumnStats>) -> f64 {
+    match e.op {
+        .Const => if e.is_false() { 0.0 } else { 1.0 },
+        .Null => 0.0,
+        .Eq | .In => {
+            let n: f64 = (e.args.len() - 1).to_f64()
+            let d: f64 = 10.0
+            if e.args[0].op == .Col { if known.lookup(e.args[0].v.to_u64()) is .Some(c) { d = if c.bounded { c.distinct } else { std.num.min(c.distinct, 10.0) } } }
+            std.num.min(n / std.num.max(d, 1.0), 1.0)
+        }
+        .Less | .LessEq => {
+            // Against a constant, by where it falls between the column's bounds.
+            let (c, v, below): (exec.Ex, exec.Ex, bool) = if e.args[0].op == .Col { (e.args[0].clone(), e.args[1].clone(), true) } else { (e.args[1].clone(), e.args[0].clone(), false) }
+            if c.op != .Col || v.op != .Const || c.typ is .Text | .Double { return 0.33 }
+            let .Some(s) = known.lookup(c.v.to_u64()) else { return 0.33 }
+            if !s.bounded { return 0.33 }
+            if below { overlap(s.lo, s.hi, s.lo, v.v) } else { overlap(s.lo, s.hi, v.v, s.hi) }
+        }
+        .Like => 0.1,
+        .IsNull => 0.05,
+        .Not => 1.0 - share_by_shape(e.args[0], known),
+        .NotEq => 0.9,
+        .And => {
+            let s: f64 = 1.0
+            for a in e.args { s = s * share_by_shape(a, known) }
+            s
+        }
+        .Or => {
+            let s: f64 = 0.0
+            for a in e.args { s += share_by_shape(a, known) }
+            std.num.min(s, 1.0)
+        }
+        _ => 0.33,
+    }
+}

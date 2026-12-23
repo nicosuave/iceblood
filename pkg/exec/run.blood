@@ -1,0 +1,144 @@
+/// Running pipelines.
+namespace exec
+
+pub struct Ran {
+    pub table: u64,
+    pub stats: scan.ScanStats,
+}
+
+/// Rows of an in-memory table that a worker takes at a time.
+priv const MORSEL: u64 = 65_536
+
+/// Runs a pipeline to its end, which leaves a table.
+pub fn run(mut cx: Context, p: Pipeline, pool: objstore.Pool, opt: scan.ScanOptions) -> Ran
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let .Scan { rel, spec, .. } = p.source else { return Ran { table: run_tables(mut cx, p)?, stats: scan.ScanStats {} } }
+    if pool.workers() == 0 || opt.part == 0 { fail wrong("a scan needs workers") }
+    let (from, stop) = stretch(p)?
+    cx.prog = compile(mut cx, p, 0, stop)?
+    let r = scan.run<Context, Worker>(rel, spec, pool, opt, cx, Worker.blank()) catch { e => fail .Scan { error: e.clone() } }
+    let ws: Vec<Worker> = []
+    gather_workers(move r.sink, mut ws)
+    Ran { table: end_stretch(mut cx, p, from, move ws)?, stats: r.stats }
+}
+
+/// Runs a pipeline that reads no files, and returns the table it leaves.
+pub fn run_tables(mut cx: Context, p: Pipeline) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let rows: u64 = match p.source {
+        .Table { table } => cx.rows(table),
+        .One => 1,
+        .Scan { .. } => { fail wrong("a scan needs a pool") }
+    }
+    let (from, stop) = stretch(p)?
+    cx.prog = compile(mut cx, p, 0, stop)?
+    let ws: Vec<Worker> = cx.run_table(rows)
+    end_stretch(mut cx, p, from, move ws)?
+}
+
+/// Joins that give the build side's rows end a stretch: what follows runs over those. Returns where
+/// the rest starts, or 0 when there is no such join, and where to stop at first.
+priv fn stretch(p: Pipeline) -> (u64, u64) fails { Error } {
+    let from: u64 = 0
+    for i in 0..p.steps.len() {
+        if !ends_in_touch(p.steps[i]) { continue }
+        if from > 0 { fail unsupported("two joins in one pipeline that keep the build side") }
+        from = i + 1
+    }
+    (from, if from > 0 { from } else { p.steps.len() })
+}
+
+priv fn end_stretch(mut cx: Context, p: Pipeline, from: u64, move ws: Vec<Worker>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    if from == 0 { return cx.finish(move ws)? }
+    let .Join { join } = p.steps[from - 1] else { fail wrong("a join was expected") }
+    let table: u64 = cx.matched(join, move ws)?
+    let steps: Vec<Step> = []
+    if join.kind is .BuildSemi | .BuildAnti {
+        let keep: Ex = Ex.col(MARK_ID, .Bool)
+        steps.push(.Filter { all: [if join.kind == .BuildSemi { move keep } else { Ex.not(move keep) }] })
+    }
+    for i in from..p.steps.len() { steps.push(p.steps[i].clone()) }
+    run_tables(mut cx, Pipeline { source: .Table { table: table }, steps: move steps, finish: p.finish.clone() })?
+}
+
+/// The number of the column that says whether a build row matched, when the plan gave it none.
+priv const MARK_ID: u64 = 0x7fff_ffff_ffff_0000
+
+/// Runs the current program over `n` rows of an in-memory source.
+pub fn Context.run_table(cx: Context, n: u64) -> Vec<Worker> needs { std.tasks.Tasks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let workers: u64 = std.num.min(cx.workers, (n + MORSEL - 1) / MORSEL)
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    if workers <= 1 {
+        let w: Worker = Worker.new(cx)
+        w.run_rows(cx, none, 0, n)
+        return [move w]
+    }
+    std.tasks.run_workers<Worker>(workers, |_k: u64| -> Worker {
+        let w: Worker = Worker.new(cx)
+        loop {
+            let from: u64 = next.fetch_add(MORSEL, .Relaxed)
+            if from >= n { break }
+            w.run_rows(cx, none, from, std.num.min(n, from + MORSEL))
+        }
+        w
+    })
+}
+
+@overflow(wrap)
+pub fn Worker.run_rows(mut w: Worker, cx: Context, none: scan.Batch, from: u64, to: u64) {
+    let at: u64 = cx.prog.rows.to_u64()
+    let base: u64 = from
+    while base < to && w.error is .None {
+        let n: u64 = std.num.min(BATCH, to - base)
+        w.regs[at].reset()
+        let out: [i64] = w.regs[at].vals.slice_mut(0, n)
+        for i in 0..n { out[i] = (base + i).to_i64() }
+        let _ = w.exec(cx, none, [], 0, cx.prog.ins.len(), n)
+        base += n
+    }
+}
+
+pub fn Context.finish(mut cx: Context, move all: Vec<Worker>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let ws: Vec<Worker> = move all
+    for w in ws { if w.error is .Some(e) { fail e.clone() } }
+    if cx.prog.sink is .Group { cx.finish_groups(move ws)? } else { cx.finish_rows(move ws) }
+}
+
+/// The build table of a join with a column that says which rows a probe matched.
+@overflow(wrap)
+pub fn Context.matched(mut cx: Context, j: Join, move all: Vec<Worker>) -> u64 fails { Error } {
+    let ws: Vec<Worker> = move all
+    for w in ws { if w.error is .Some(e) { fail e.clone() } }
+    let run: view JoinRun = cx.prog.joins[cx.prog.joins.len() - 1]
+    let ix: view Index = cx.indexes[run.index]
+    let n: u64 = ix.rows
+    let hit: Vec<i64> = Vec.filled<i64>(n, 0)
+    for w in ws {
+        if !run.by_key || ix.plain {
+            for i in 0..n { if w.touched[i] != 0 { hit[i] = 1 } }
+            continue
+        }
+        for g in 0..ix.groups.n {
+            if w.touched[g] == 0 { continue }
+            if ix.unique {
+                hit[ix.first[g].to_u64()] = 1
+                continue
+            }
+            for t in ix.starts[g]..ix.starts[g + 1] { hit[ix.list[t.to_u64()].to_u64()] = 1 }
+        }
+    }
+    let store: u64 = ix.store
+    let mark: u64 = if j.kind == .BuildMark { j.mark } else { MARK_ID }
+    let col = Col { typ: .Bool, vals: move hit }
+    // The rows gain a column of their own, which other tables over the same store don't name.
+    cx.stores[store].cols.push(move col)
+    let t: Table = cx.tables[j.build].clone()
+    while t.ids.len() < cx.stores[store].cols.len() - 1 { t.ids.push(NO_NAME) }
+    t.ids.push(mark)
+    cx.tables.push(move t)
+    cx.tables.len() - 1
+}
+
+/// Names a column that a table can't be asked for.
+priv const NO_NAME: u64 = std.u64.MAX
