@@ -1,0 +1,55 @@
+"""keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
+together or far apart, dates and texts, with nulls. Compares random queries, filters on the keys among them, with DuckDB over the rows
+that are left. The answers of a second run in the same process must be the same."""
+from fx import *
+import datetime,duckdb
+from pyiceberg.schema import Schema
+from pyiceberg.types import *
+BIN,SEED,TABLES=os.path.abspath(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3])
+rnd=random.Random(SEED); con=duckdb.connect(); S3=store()
+TYPES={'near':(LongType(),pa.int64(),lambda n:rnd.randrange(n)),'far':(LongType(),pa.int64(),lambda n:rnd.randrange(n)*(1<<44)-(1<<58)),
+       'day':(DateType(),pa.date32(),lambda n:datetime.date(2020,1,1)+datetime.timedelta(rnd.randrange(n))),'word':(StringType(),pa.string(),lambda n:'w%d'%rnd.randrange(n))}
+def lit(c,v): return 'NULL' if v is None else f"DATE '{v}'" if c=='day' else f"'{v}'" if c=='word' else str(v)
+def text(v): return 'NULL' if v is None else str(v)
+wrong=asked=0
+for k in range(TABLES):
+    name=f'kd{SEED}_{k}'; n=rnd.choice([5,60,3000,40000]); cols=list(TYPES); part=rnd.random()<.3
+    schema=pa.schema([('id',pa.int64()),('p',pa.int64())]+[(c,TYPES[c][1]) for c in cols])
+    shutil.rmtree(R+'wh/'+name,ignore_errors=True)
+    spec=PartitionSpec(PartitionField(2,1000,IdentityTransform(),'p')) if part else PartitionSpec()
+    tb=cat.create_table('d.'+name,schema=Schema(NestedField(1,'id',LongType()),NestedField(2,'p',LongType()),*[NestedField(3+i,c,TYPES[c][0]) for i,c in enumerate(cols)]),location='s3://wh/'+name,partition_spec=spec)
+    val=lambda c:None if rnd.random()<.03 else TYPES[c][2](n)
+    made=0
+    def rows(m,p):
+        global made
+        t=pa.table([pa.array(range(made,made+m),pa.int64()),pa.array([p]*m,pa.int64())]+[pa.array([val(c) for _ in range(m)],TYPES[c][1]) for c in cols],schema=schema); made+=m
+        return t
+    first=rows(rnd.randrange(1,3000),0); tb.append(first); tb=cat.load_table('d.'+name); w=Work(tb); left=[(0,first)]
+    for j in range(rnd.randrange(2,9)):
+        p=rnd.randrange(2)
+        if rnd.random()<.45:
+            t=rows(rnd.randrange(1,3000),p); q,sz=w.put(f'd{j}.parquet',t.cast(pa.schema([pa.field(f.name,f.type,metadata={'PARQUET:field_id':str(i+1)}) for i,f in enumerate(schema)])))
+            w.parent=w.sid; w.sid=random.getrandbits(62); w.seq+=1; w.ts+=1000
+            f=DataFile.from_args(2,content=DataFileContent.DATA,file_path=q,file_format=FileFormat.PARQUET,partition=Record(p) if part else Record(),record_count=t.num_rows,file_size_in_bytes=sz)
+            with ManifestWriterV2(w.t.spec(),w.t.schema(),w.t.io.new_output(w.path(f'metadata/data-{w.sid}.avro')),w.sid,'gzip') as mw: mw.add_entry(ManifestEntry.from_args(2,status=ManifestEntryStatus.ADDED,snapshot_id=w.sid,data_file=f))
+            w.man.append(mw.to_manifest_file()); w.write_list(); left.append((p,t)); continue
+        keys=rnd.sample(cols,rnd.choice([1,1,1,2])); m=rnd.randrange(1,max(2,n//2)) if rnd.random()<.8 else 1
+        own={tuple(r) for _,t in left for r in zip(*[t[c].to_pylist() for c in keys])}
+        gone=[rnd.choice(sorted(own,key=str)) if own and len(keys)>1 and rnd.random()<.5 else tuple(val(c) for c in keys) for _ in range(min(m,4000))]
+        d=pa.table([pa.array([g[i] for g in gone],TYPES[c][1]) for i,c in enumerate(keys)],schema=pa.schema([pa.field(c,TYPES[c][1],metadata={'PARQUET:field_id':str(3+cols.index(c))}) for c in keys]))
+        q,sz=w.put(f'e{j}.parquet',d); w.commit([w.dele(DataFileContent.EQUALITY_DELETES,q,sz,len(gone),Record(p) if part else Record(),equality_ids=[3+cols.index(c) for c in keys])])
+        gone=set(gone); left=[(o,t.filter(pa.array([tuple(r) not in gone for r in zip(*[t[c].to_pylist() for c in keys])],pa.bool_())) if t.num_rows and (o==p or not part) else t) for o,t in left]
+    w.finish(); con.register('T',pa.concat_tables([t for _,t in left]))
+    for _ in range(8):
+        tests=[]
+        for c in rnd.sample(cols,rnd.randrange(3)):
+            a,b=lit(c,TYPES[c][2](n)),lit(c,TYPES[c][2](n))
+            tests.append(rnd.choice([f'{c} = {a}',f'{c} < {a}',f'{c} BETWEEN {a} AND {b}',f'{c} IN ({a}, {b})',f'{c} IS NULL',f'({c} > {a} OR id < 100)',f'{c} IS NOT NULL']))
+        s=rnd.choice(['SELECT count(*), sum(id) FROM T','SELECT id FROM T','SELECT count(near), min(far), max(word) FROM T','SELECT p, count(*), sum(far) FROM T{} GROUP BY p','SELECT count(*) FROM T'])
+        where=' WHERE '+' AND '.join(tests) if tests else ''; s=s.format(where) if '{}' in s else s+where
+        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',';'.join([s.replace('FROM T',f'FROM {name}')]*2)],env=S3,capture_output=True,text=True)
+        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:])]
+        want=sorted(','.join(map(text,x)) for x in con.execute(s).fetchall()); asked+=1
+        if r.returncode or got!=[want,want]: wrong+=1; print(name,s,r.stderr[:300],[sorted(set(g)^set(want))[:4] for g in got])
+    con.unregister('T'); shutil.rmtree(R+'wh/'+name)
+print(asked,'questions,',wrong,'wrong'); sys.exit(wrong>0)

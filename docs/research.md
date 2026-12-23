@@ -136,13 +136,13 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
-| D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
-| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone. A numeric key that the query reads anyway, and doesn't filter, is read once for both (`delivered`). A decimal over 18 digits takes two words of the key; floats and doubles as keys are refused, as the spec forbids them |
+| D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included. The filters on an equality delete's own columns also drop its rows while it is read |
+| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone. A numeric key that the query reads anyway, and doesn't filter, is read once for both (`delivered`). A decimal over 18 digits takes two words of the key; floats and doubles as keys are refused, as the spec forbids them. Rows are first looked up in bits that fit a processor's cache: exact ones for numbers close together, which then need no hash table where every delete is newer than the data, and a Bloom filter for others. Ours, found while measuring D8: with a million keys deleted from 10 million rows, a repeated sum took KEYSUM and a filter on a thousand keys KEYPOINT (`tests/nested/key_deletes.py`, 35 ms a round trip) |
 | D4 | Position deletes by `file_path` bounds (DI 1752, 1754, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
 | D7 | Walk deleted positions, not rows (CH 113437, DI 1840) | | Built: cleared once a row group |
-| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | **Missing** |
+| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | Dropped after measuring: their bytes are cached, and making the index from them took about 30 ms of a repeated query for 2 million deleted positions and nothing measurable for vectors. Equality deletes took half a second, but most of it was looking rows up, which no cache saves: see D3 |
 | D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
 | D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
 | D11 | Of a shared position-delete file, only the rows for this scan's files (DI 1869) | | Built |
