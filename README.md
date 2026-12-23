@@ -67,17 +67,20 @@ curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > 
 
 ## Speed
 
-TPC-H at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
-answers checked against DuckDB:
+TPC-H and TPC-DS at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
+answers checked against DuckDB. How many times faster iceblood is, by geometric mean:
 
-| Compared with | Cold | Warm |
-|---|---|---|
-| DuckDB 2.0.1 | 1.4x faster | 1.9x faster |
-| ClickHouse 26.12.4 | 2.6x faster | 2.0x faster |
+| Compared with | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
+|---|---|---|---|---|
+| DuckDB 2.0.1 | 1.4x | 1.9x | 2.1x | 2.8x |
+| ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
-iceblood is faster on all 22 queries, by as little as 9% on Q15 cold. [All numbers](docs/benchmarks/tpch-sf10.md).
-It is developed against this simulator, and the other engines were not tuned for it.
-[The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
+- It is ahead on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and on all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md)
+  but one: ClickHouse is faster on Q51 warm. ClickHouse can't run five of the 99.
+- On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is the same, except that both are faster on
+  TPC-H Q9 when a few customers and parts have 40% of the rows.
+- It is developed against this simulator, and the other engines were not tuned for it.
+  [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
 
 ## Not supported yet
 
