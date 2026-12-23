@@ -39,6 +39,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
+| [lint](lint/README.md) | Blood's linter, against a list of what was there before |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
 with a line in its folder's README. A script takes the binary as an argument, keeps its files in a temporary
