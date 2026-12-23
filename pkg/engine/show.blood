@@ -1,0 +1,151 @@
+/// `SHOW` and `DESCRIBE`: what is in the lake, as rows. Their columns are DuckDB's.
+namespace engine
+
+/// What the lake as a whole is called where DuckDB has the name of a database.
+priv const DATABASE: str = "iceberg"
+
+/// Rows made by the engine itself.
+pub struct Listing {
+    priv names: Vec<str>,
+    priv types: Vec<exec.Type>,
+    priv rows: Vec<Vec<sql.Expr>>,
+}
+
+priv fn word(s: str) -> sql.Expr { sql.Expr.Text { value: s.clone() } }
+
+priv fn listing_of(s: sql.Statement) -> Listing {
+    match s {
+        .Describe { .. } => Listing { names: ["column_name", "column_type", "null", "key", "default", "extra"], types: [.Text, .Text, .Text, .Text, .Text, .Text], rows: [] },
+        .ShowTables { all, .. } if all => Listing { names: ["database", "schema", "name", "column_names", "column_types", "temporary"], types: [.Text, .Text, .Text, .Nested(0), .Nested(0), .Bool], rows: [] },
+        .ShowTables { .. } => Listing { names: ["name"], types: [.Text], rows: [] },
+        .ShowSchemas => Listing { names: ["database_name", "schema_name", "current"], types: [.Text, .Text, .Bool], rows: [] },
+        _ => Listing { names: ["database_name"], types: [.Text], rows: [] },
+    }
+}
+
+/// The names and types of what `s` shows, and what nested types are made of.
+priv fn shape_shown(s: sql.Statement) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>) {
+    let l: Listing = listing_of(s)
+    (l.names.clone(), l.types.clone(), [text_list()])
+}
+
+/// The type of a list of text.
+priv fn text_list() -> Vec<iceberg.Part> { [iceberg.Part { form: .List, size: 2 }, iceberg.Part { form: .Value, name: "element", typ: .Text }] }
+
+/// What `s` shows, or none if it is a statement of another kind.
+priv fn rows_shown(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Option<Listing> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let l: Listing = listing_of(s)
+    match s {
+        .Describe { query } => { l.rows = described(j, query, mut lake, pool)? }
+        .ShowTables { space, all } => {
+            if all { l.rows = all_tables(mut lake, pool)? } else {
+                let found: Vec<str> = [n[n.len() - 1].clone() for n in lake.tables(space, pool)?]
+                for v in lake.views(space, pool)? { found.push(v[v.len() - 1].clone()) }
+                found.sort()
+                l.rows = [[word(n)] for n in found]
+            }
+        }
+        .ShowSchemas => { l.rows = [[word(DATABASE), word(std.text.join(s, ".")), sql.Expr.Bool(s == lake.space && lake.rest.len() > 0)] for s in all_spaces([], mut lake, pool)?] }
+        .ShowDatabases => { l.rows = [[word(DATABASE)]] }
+        _ => return .None,
+    }
+    .Some(l)
+}
+
+/// Every schema under `parent`, each before those inside it.
+priv fn all_spaces(parent: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let out: Vec<Vec<str>> = []
+    for s in lake.namespaces(parent, pool)? {
+        out.push(s.clone())
+        out.append_cloned(all_spaces(s, mut lake, pool)?)
+    }
+    out
+}
+
+/// Every table and view with its columns. What can't be read has none.
+priv fn all_tables(mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<sql.Expr>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<Vec<sql.Expr>> = []
+    // Tables can be right in a warehouse of directories.
+    let spaces: Vec<Vec<str>> = if lake.rest.len() == 0 { [[]] } else { [] }
+    spaces.append_cloned(all_spaces([], mut lake, pool)?)
+    let none: Job = Job { text: "", known: [], limits: Limits {} }
+    for s in spaces {
+        let names: Vec<Vec<str>> = lake.tables(s, pool)?
+        names.append_cloned(lake.views(s, pool)?)
+        names.sort()
+        for n in names {
+            let rows: Vec<Vec<sql.Expr>> = described(none, whole_of(n), mut lake, pool) ?? []
+            out.push([word(DATABASE), word(std.text.join(s, ".")), word(n[n.len() - 1]), word_list(rows, 0), word_list(rows, 1), sql.Expr.Bool(false)])
+        }
+    }
+    out
+}
+
+/// Item `i` of each row, as a list.
+priv fn word_list(rows: Vec<Vec<sql.Expr>>, i: u64) -> sql.Expr {
+sql.Expr.Call { call: sql.Call { name: "list_value", args: [r[i].clone() for r in rows], at: 0 } }
+}
+
+priv fn whole_of(name: Vec<str>) -> sql.Query { sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [sql.TableRef.Table { path: name.clone(), alias: "", columns: [], at: 0 }], []) }
+
+/// The table that `q` reads whole, if that is all that it does.
+priv fn whole_table(q: sql.Query) -> Option<Vec<str>> {
+    let .Select { select: s } = q.body else { return .None }
+    if q.with.len() + q.order.len() + q.limit.len() + q.offset.len() + s.filter.len() + s.group.len() + s.having.len() + s.qualify.len() > 0 || s.distinct || s.items.len() != 1 || s.from.len() != 1 { return .None }
+    let .Star { drop, swap, rename, .. } = s.items[0].expr else { return .None }
+    if drop.len() + swap.len() + rename.len() > 0 { return .None }
+    if s.from[0] is .Table { path, columns, .. } && columns.len() == 0 { .Some(path.clone()) } else { .None }
+}
+
+/// A row for each column of `q`.
+priv fn described(j: Job, q: sql.Query, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<sql.Expr>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<Vec<sql.Expr>> = []
+    // Of a table more is known than of a query's columns.
+    if whole_table(q) is .Some(name) {
+        let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
+        if ts.len() == 1 && ts[0].view.len() == 0 {
+            // Only the whole metadata has the defaults, which start with version 3.
+            let whole: Option<ledger.Open> = if ts[0].table.version >= 3 { try open_target(name, mut lake, pool) } else { .None }
+            for f in ts[0].table.fields {
+                if f.inside { continue }
+                let other: sql.Expr = if whole is .Some(o) && default_of(o, f) is .Some(s) { word(if f.typ is .Int | .Long | .Float | .Double | .Decimal { .. } | .Bool { s } else { "'${s.replace("'", "''")}'" }) } else { sql.Expr.Null }
+                let typ: str = if f.nested.len() > 0 { column_type_text(f.nested, 0) } else { column_type_text([iceberg.Part { form: .Value, typ: f.typ }], 0) }
+                out.push([word(f.name), word(typ), word(if f.required { "NO" } else { "YES" }), sql.Expr.Null, move other, sql.Expr.Null])
+            }
+            return out
+        }
+    }
+    let (names, types, shapes) = prepare_query(q, j.text, j.known, mut lake, pool)?.columns()
+    for i in 0..names.len() {
+        let typ: str = if types[i] is .Nested(k) { exec.part_name(shapes[k.to_u64()], 0) } else { types[i].name() }
+        out.push([word(names[i]), word(typ), word("YES"), sql.Expr.Null, sql.Expr.Null, sql.Expr.Null])
+    }
+    out
+}
+
+/// How part `i` is written in SQL, with the widths that the table has.
+priv fn column_type_text(parts: Vec<iceberg.Part>, i: u64) -> str requires i < parts.len() {
+    let inner: Vec<u64> = iceberg.parts_of(parts, i)
+    match parts[i].form {
+        .Value => match parts[i].typ { .Int => "INTEGER", .Float => "FLOAT", _ => exec.part_name(parts, i) },
+        .List => "${column_type_text(parts, i + 1)}[]",
+        .Map => "MAP(${std.text.join([column_type_text(parts, k) for k in inner], ", ")})",
+        .Struct => "STRUCT(${std.text.join(["${parts[k].name} ${column_type_text(parts, k)}" for k in inner], ", ")})",
+    }
+}
+
+/// The query that answers with these rows.
+fn Listing.query(l: Listing) -> sql.Query {
+    let named: Vec<str> = ["c$i" for i in 0..l.names.len()]
+    // VALUES has at least one row, so for none there is one that LIMIT takes away.
+    let rows: Vec<Vec<sql.Expr>> = if l.rows.len() > 0 { l.rows.clone() } else { [[sql.Expr.Null for _ in l.names]] }
+    let items: Vec<sql.SelectItem> = []
+    for i in 0..l.names.len() {
+        let to: sql.TypeName = match l.types[i] { .Bool => sql.TypeName { name: "boolean", params: [] }, .Nested(_) => sql.TypeName { name: "varchar", params: [], lists: 1 }, _ => sql.TypeName { name: "varchar", params: [] } }
+        items.push(sql.SelectItem { expr: sql.Expr.Cast { arg: sql.Expr.Column { path: [named[i].clone()], at: 0 }, to: to }, alias: l.names[i].clone(), text: l.names[i].clone() })
+    }
+    let values: sql.Query = sql.Query { with: [], body: sql.Body.Values { rows: move rows }, order: [], limit: [], offset: [] }
+    let q: sql.Query = sql.select_from(move items, [sql.TableRef.Derived { query: move values, alias: "shown", columns: move named }], [])
+    if l.rows.len() == 0 { q.limit = [sql.Expr.Number { text: "0" }] }
+    q
+}
