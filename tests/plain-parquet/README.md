@@ -1,0 +1,12 @@
+# Checks for plain Parquet files
+
+They run the same queries in iceblood and in DuckDB 2.0.1 and compare the answers. Both make their own files in a
+temporary directory (`data.py`). They need Python with `duckdb==2.0.1` and `pyarrow`.
+
+```sh
+python3 compare.py path/to/iceblood                  # local files
+python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
+```
+
+`remote.py` runs them over `apps/s3sim`, our simulated S3, and shows how many requests and bytes each engine needed.
+A few queries are known to differ there; it says why. A last argument picks the queries that contain it.

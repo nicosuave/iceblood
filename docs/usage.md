@@ -14,10 +14,43 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 
 With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
 Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
-`sales.orders` for `sales/orders`. In double quotes a name can also be a path or a URL.
+`sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
+[Parquet files](#parquet-files).
 
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
+
+## Parquet files
+
+Files that no table knows can be queried where they are, on disk, in any [store](#storage) or on a web server, as in
+DuckDB:
+
+```sql
+from 'orders.parquet';
+select year, sum(total) from 's3://bucket/orders/*/*.parquet' where year = 2026 group by year;
+select * from read_parquet(['a.parquet', 'gs://bucket/b/**/*.parquet'], union_by_name = true, filename = true);
+select * from glob('data/*');
+```
+
+In a pattern `*` stands for any part of a name, `?` for one character, `[a-z]` and `[!a-z]` for one of these or none of
+them, and `**` for any number of directories. A web server can't list its files, so patterns don't work there. A
+directory stands for every `.parquet` file in it. Directories such as `year=2026` become columns, and a filter on one
+leaves out its files before they are opened.
+
+`read_parquet` takes these options:
+
+| Option | |
+|---|---|
+| `filename` | adds a column with each row's file. `filename = 'source'` names it. The column can also just be asked for by name, like `file_row_number` and `file_index` |
+| `file_row_number` | adds the row's number in its file |
+| `union_by_name` | reads files with different columns: what a file lacks is null, and types that differ meet in a wider one. It opens every file first |
+| `hive_partitioning` | whether directories make columns. Without it, they do if all files have the same |
+| `hive_types`, `hive_types_autocast` | their types, as in `{'year': INTEGER}`, and whether to guess those of the others |
+| `binary_as_string` | takes bytes for text where the file doesn't say what they are |
+| `allow_empty` | gives no rows where no file matches, which otherwise is an error |
+
+Without `union_by_name` the first file says which columns there are. A later one that lacks a column of the query, or has
+another type for it, is an error. If a file is replaced while a query reads it, the query fails rather than mix the two.
 
 ## Making and filling tables
 
@@ -200,6 +233,8 @@ Values for `?` or `$1` in a query travel beside it as Arrow, never as part of it
 [protocol.md](protocol.md) describes it all. It only reads, unless it is started with
 `--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
+Queries can name only the tables of its warehouse or catalog. `--allow-paths` lets them name any path or URL that the
+server itself can read, [Parquet files](#parquet-files) included.
 A result is held in memory until it is read.
 
 Queries run in engine processes, which the server starts from its own program as it needs them, at most

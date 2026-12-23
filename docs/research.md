@@ -273,6 +273,19 @@ None of the write-ups covers these either. The sources are ORC's specification, 
 | Deletes, columns by field id | `iceberg.id` on each type, or the name mapping | Same code as for Parquet |
 | Decoding | Into column vectors | Into pages of Parquet, only for strides with a live row, and then the same way as Parquet |
 
+## Plain Parquet files
+
+Compared with DuckDB 2.0.1 and its httpfs extension by [tests/plain-parquet](../tests/plain-parquet), whose queries give the same answers.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| F1 | Patterns, `read_parquet` and its options (D `multi_file_reader.cpp`, `glob`) | One `**`; links to directories aren't followed below it | Built: `objstore/glob.blood`, `engine/files.blood`. **Differs:** `?` works in a store too, where httpfs takes it for the start of settings; a directory works there as it does on disk; a name with `%` in it is found, whose files httpfs leaves out; a later file with another type for a column is an error that names `union_by_name`, where D casts it |
+| F2 | A flat listing first, then directory by directory where most names can't match (httpfs `S3FileSystem::Glob`) | Only when the first page is full | Built: `spreads` in `objstore/glob.blood` decides, 64 listings at a time |
+| F3 | Files left out by partition directories before they are opened (D `hive_partitioning.cpp`) | A directory's value is of a type only if all are; `01` stays text | Built: directories are identity partitions of a table made up for the files (`scan/plain.blood`), so everything that prunes an Iceberg table's files works on them |
+| F4 | Footers first, on every worker, for row counts, nulls and bounds (D reads the first footer, and all of them for `union_by_name`) | | Built, and more than D: up to 64 files that pass the filters have their footers read before the query is planned (`file_stats`), which gives joins real sizes and leaves files out. With more, each is opened as the scan gets to it |
+| F5 | One version of a file throughout (httpfs checks the ETag at each open) | A weak ETag proves nothing | Built: requests carry `If-Match`, and what is kept in memory is kept under the name and the ETag together (`objstore.pinned`). Without an ETag nothing is kept from one query to the next |
+| F6 | Size and footer in one request, by asking for the end of a file (Arrow, Polars) | Azure doesn't answer such requests | Built: `Pool.ends`; Azure is asked for the size first |
+
 ## Full-text search
 
 The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
