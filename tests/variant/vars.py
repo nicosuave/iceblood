@@ -73,7 +73,7 @@ select list_contains([1::variant,'a'::variant],'a'::variant),list_contains([1::v
 select '2020-01-01'::variant::date,date '2020-01-01'::variant::timestamp,timestamp '1969-12-31 23:00:00'::variant::date,timestamp '1969-12-31 23:00:00'::variant::time
 select 2.5::variant::int,true::variant::int,'12'::variant::int,1.255::variant::decimal(5,2),0.1::variant::double,3::variant::bool,0.0::variant::bool'''.split('\n')]
 def ours(s):
-    p=subprocess.run([sys.argv[1],'--warehouse',tempfile.gettempdir(),s],capture_output=True,text=True,timeout=60)
+    p=subprocess.run([sys.argv[1],'--folder',tempfile.gettempdir(),s],capture_output=True,text=True,timeout=60)
     if p.returncode: return 'ERR '+(p.stderr or p.stdout).strip()[:150]
     return [tuple(r) for r in csv.reader(io.StringIO(p.stdout,newline=''))][1:]
 W="(values "+','.join(f"({i},{x})" for i,x in enumerate(R.sample(H,35)))+",(99,null)) t(id,v)"

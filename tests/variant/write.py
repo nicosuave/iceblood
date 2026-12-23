@@ -93,14 +93,14 @@ def shape():
 alone=R.random()<.5
 rows=[(i,None if R.random()<.1 else shape(),None if R.random()<.1 else f'POINT ({pt()})' if alone else shape()) for i in range(300)]
 def run(x):
-    p=subprocess.run([B,'--warehouse',O,'--file','/dev/stdin'],input=x,capture_output=True,text=True)
+    p=subprocess.run([B,'--folder',O,'--file','/dev/stdin'],input=x,capture_output=True,text=True)
     if p.returncode: sys.exit('DIFF '+x[:200]+'\n'+p.stderr[:400])
 run("create table g (id int, g geometry, h geography('OGC:CRS84','karney'), e geometry('EPSG:3857'))")
 q=lambda x:'null' if x is None else f"'{x}'"
 run('insert into g values '+', '.join(f'({i},{q(a)},{q(b)},{q(a)})' for i,a,b in rows))
 # A table made from it has the same types and values.
 run('create table made as select * from g')
-if len({subprocess.run([B,'--warehouse',O,f'select g, h, e from {t} order by id'],capture_output=True,text=True).stdout for t in ('g','made')})!=1: print('DIFF the table made from a query'); bad+=1
+if len({subprocess.run([B,'--folder',O,f'select g, h, e from {t} order by id'],capture_output=True,text=True).stdout for t in ('g','made')})!=1: print('DIFF the table made from a query'); bad+=1
 df=files(O+'/g')[0]; got=c.sql(f"select id,g::varchar,h::varchar,e::varchar from read_parquet('{df.file_path}') order by id").fetchall()
 want=c.sql('select * from (values '+', '.join(f'({i},{q(a)}::geometry::varchar,{q(b)}::geometry::varchar,{q(a)}::geometry::varchar)' for i,a,b in rows)+') order by 1').fetchall()
 if got!=want: print('DIFF geometries',[z for z in zip(got,want) if z[0]!=z[1]][:2]); bad+=1
@@ -128,7 +128,7 @@ skipped=0
 for _ in range(25):
     x,y=R.randint(-5,250),R.randint(-3,14); w=R.choice([0,3,45]); e=R.choice([f'POINT ({x} {y})',f'LINESTRING ({x} {y}, {x+w} {y+3})','POINT EMPTY'])
     n=R.choice(['','not ']); g=R.choice([f"g && '{e}'::geometry",f"'{e}'::geometry && g"])
-    p=subprocess.run([B,'--warehouse',O,'--stats','--file','/dev/stdin'],input=f'select count(*), sum(id) from h where {n}({g})',capture_output=True,text=True); skipped+=int(re.search(r'files_pruned: (\d+)',p.stderr)[1])
+    p=subprocess.run([B,'--folder',O,'--stats','--file','/dev/stdin'],input=f'select count(*), sum(id) from h where {n}({g})',capture_output=True,text=True); skipped+=int(re.search(r'files_pruned: (\d+)',p.stderr)[1])
     want=c.sql(f"select count(*), sum(id) from (values {', '.join(f'({i},{q(a)}::geometry)' for i,a in near)}) h(id,g) where {n}({g})").fetchall()[0]
     if p.stdout.split('\n')[1].replace('NULL','')!=f"{want[0]},{'' if want[1] is None else want[1]}": print('DIFF',n,g,p.stdout,want); bad+=1
 if not skipped: print('DIFF nothing skipped'); bad+=1

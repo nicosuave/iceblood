@@ -2,7 +2,7 @@
 from place import TESTS
 import subprocess,sys,re
 b,l,f=sys.argv[1:]
-subprocess.run(['strace','-f','-ttt','-s','500','-e','trace=sendto,write,sendmsg,writev','-o',TESTS+'/strace.out','env','-i','PATH=/usr/bin','AWS_ACCESS_KEY_ID=x','AWS_SECRET_ACCESS_KEY=y','AWS_REGION=us-east-1','AWS_ENDPOINT_URL=http://127.0.0.1:9110',b,'--warehouse','s3://'+l,'--file',f],capture_output=True)
+subprocess.run(['strace','-f','-ttt','-s','500','-e','trace=sendto,write,sendmsg,writev','-o',TESTS+'/strace.out','env','-i','PATH=/usr/bin','AWS_ACCESS_KEY_ID=x','AWS_SECRET_ACCESS_KEY=y','AWS_REGION=us-east-1','AWS_ENDPOINT_URL=http://127.0.0.1:9110',b,'--folder','s3://'+l,'--file',f],capture_output=True)
 t0=None
 for x in open(TESTS+'/strace.out'):
     m=re.match(r'(\d+) +([\d.]+) .*?GET /[^/]+/(\S+) HTTP(?:.*?[Rr]ange: bytes=(\d+)-(\d+))?',x)

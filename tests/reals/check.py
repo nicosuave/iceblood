@@ -47,7 +47,7 @@ def cell(v):
 
 
 def ask(program, sql):
-    p = subprocess.run([program, "--warehouse", "/tmp", sql], capture_output=True, timeout=60)
+    p = subprocess.run([program, "--folder", "/tmp", sql], capture_output=True, timeout=60)
     if p.returncode:
         return p.stderr.decode().strip()
     return [row for row in csv.reader(io.StringIO(p.stdout.decode(), newline=""))][1:]

@@ -22,7 +22,7 @@ for q in ['select '+e+' from t' for e in Q]+W:
     if only and not re.search(only,q): continue
     a=b=9e9
     for _ in range(3):
-        t=time.time(); r=subprocess.run([B,'--warehouse',w,q],capture_output=True,text=True); a=min(a,time.time()-t)
+        t=time.time(); r=subprocess.run([B,'--folder',w,q],capture_output=True,text=True); a=min(a,time.time()-t)
         if a>8: break
     for _ in range(3): t=time.time(); x=con.execute(q).fetchall(); b=min(b,time.time()-t)
     y=(r.stdout.strip().split('\n') or [''])[-1].replace('"','')

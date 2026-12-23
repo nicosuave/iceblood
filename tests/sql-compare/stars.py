@@ -59,7 +59,7 @@ for _ in range(N):
     q = query()
     try: r = db.execute(q); names = [d[0] for d in r.description]; want = [[plain(v) for v in x] for x in r.fetchall()]
     except duckdb.Error as e: skipped += 1; print('skipped', q, str(e)[:120].replace('\n', ' ')); continue
-    p = subprocess.run([BIN, '--warehouse', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
+    p = subprocess.run([BIN, '--folder', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
     out = list(csv.reader(io.StringIO(p.stdout)))
     got = [[plain(v) for v in x] for x in out[1:]]
     got = [x or ['NULL'] for x in got]  # a lone empty value is an empty line

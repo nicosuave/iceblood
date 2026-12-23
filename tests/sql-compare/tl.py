@@ -2,7 +2,7 @@
 from place import TESTS
 import os,re,collections,subprocess,sys
 P=os.environ.get('PERF','perf'); b,lake,f=sys.argv[1:4]
-r=subprocess.run([P,'record','-e','cpu-clock','-F','5000','-o',f'{TESTS}/p6',b,'--repeat','5','--warehouse',lake,'--file',f],capture_output=True,text=True)
+r=subprocess.run([P,'record','-e','cpu-clock','-F','5000','-o',f'{TESTS}/p6',b,'--repeat','5','--folder',lake,'--file',f],capture_output=True,text=True)
 T=int(re.findall(r'time_us=(\d+)',r.stdout+r.stderr)[-1])/1e6
 L=[]
 for l in subprocess.run([P,'script','-i',f'{TESTS}/p6','-F','tid,time,ip,sym'],capture_output=True,text=True).stdout.split('\n'):

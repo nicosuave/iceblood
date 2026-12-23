@@ -62,7 +62,7 @@ P=9200+SEED%100; srv=subprocess.Popen([S3SIM,'--port',str(P),DATA],stdout=subpro
 norm=lambda y:['0.0' if g=='-0.0' else g.lower() if g in('True','False') else g for g in y]
 try:
     for i in range(NQ):
-        Q=q(); r=subprocess.run([BIN,'--warehouse','s3://wh','--stats',Q],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{P}'},capture_output=True,text=True); got=[norm(y) for y in [y or [''] for y in csv.reader(io.StringIO(r.stdout,newline=''))][1:]]
+        Q=q(); r=subprocess.run([BIN,'--folder','s3://wh','--stats',Q],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{P}'},capture_output=True,text=True); got=[norm(y) for y in [y or [''] for y in csv.reader(io.StringIO(r.stdout,newline=''))][1:]]
         counted+=sum(map(int,re.findall(r'counted: (\d+)',r.stderr))); files+=sum(map(int,re.findall(r'ScanStats . files: (\d+)',r.stderr)))
         want=[norm(['NULL' if z is None else str(z) for z in y]) for y in con.execute(Q).fetchall()]
         if (sorted(got)!=sorted(want)):

@@ -20,7 +20,7 @@ ps=[]
 def go(*a,**k): p=subprocess.Popen(a,stdout=subprocess.DEVNULL,**k); ps.append(p); return p
 try:
     point('127.0.0.2'); go(S3SIM,'--port','9310',DATA); one=go(sys.executable,'-c',RELAY,'127.0.0.2'); go(sys.executable,'-c',RELAY,'127.0.0.3'); time.sleep(.5)
-    go(sys.argv[1],'serve','--listen','127.0.0.1:8199','--warehouse','s3://wh',env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':'http://store.test:9300'},stderr=subprocess.DEVNULL); time.sleep(1)
+    go(sys.argv[1],'serve','--listen','127.0.0.1:8199','--folder','s3://wh',env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':'http://store.test:9300'},stderr=subprocess.DEVNULL); time.sleep(1)
     def ask(q):
         t=time.time()
         try: r=U.build_opener(U.ProxyHandler({})).open(U.Request('http://127.0.0.1:8199/v1/query',data=q.encode()),timeout=50); b=r.read(); print(q,r.status,len(b),f'{time.time()-t:.2f}s')

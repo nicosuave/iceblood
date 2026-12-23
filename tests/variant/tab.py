@@ -38,7 +38,7 @@ def table(d,fields,files,bounds=None,rows=None,at=None):
 def written(b,w,cols,total,step,c,part=''):
     o=w+'/ours'; shutil.rmtree(o,ignore_errors=True); os.makedirs(o)
     def run(x):
-        p=subprocess.run([b,'--warehouse',w,'--file','/dev/stdin'],input=x,capture_output=True,text=True)
+        p=subprocess.run([b,'--folder',w,'--file','/dev/stdin'],input=x,capture_output=True,text=True)
         if p.returncode: sys.exit('DIFF '+x[:200]+'\n'+p.stderr[:500])
     run(f'create table "{o}/t" ({cols}){part}')
     for i in range(0,total,step): run(f'insert into "{o}/t" select * from t where id>={i} and id<{i+step} order by id')

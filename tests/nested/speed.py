@@ -12,6 +12,6 @@ for q in ["select sum(len(list_filter([l_orderkey, l_partkey, l_suppkey], lambda
 "select max(len(l)) from (select l_partkey, list(l_shipmode order by l_shipdate) l from lineitem group by 1)"]:
     a=[];b=[]
     for _ in range(3):
-        t=time.time(); r=subprocess.run([sys.argv[1],'--warehouse',sys.argv[2],q],capture_output=True,text=True); a.append(time.time()-t)
+        t=time.time(); r=subprocess.run([sys.argv[1],'--folder',sys.argv[2],q],capture_output=True,text=True); a.append(time.time()-t)
         t=time.time(); w=con.execute(q).fetchall(); b.append(time.time()-t)
     print(f'{min(a):.2f} {min(b):.2f}',r.stdout.split('\n')[1:2],w,r.stderr[:100],q[:70])
