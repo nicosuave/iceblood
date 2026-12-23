@@ -1,0 +1,26 @@
+# Statements that change tables
+
+- `dml_random.py ICEBLOOD SEED STEPS`: random `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `TRUNCATE` over six
+  tables (format versions 2 and 3; unpartitioned, by a column, by `bucket` and `truncate`), run in DuckDB too. The
+  table is compared after every statement, and at the end PyIceberg and DuckDB's Iceberg extension read all six.
+  350 steps take about 8 seconds. The same seed gives the same statements.
+- `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
+- `large_table.py ICEBLOOD`: the same kinds of statements on 3 million rows, timed, with the results compared with
+  DuckDB's.
+- `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
+  so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
+  with an error, as when the answer is lost.
+- `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py`.
+
+Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
+update such a row is an error.
+
+Twenty writers through a catalog that loses answers, over moto's stand-in for S3:
+
+```sh
+export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1
+moto_server -H 127.0.0.1 -p 5555 &
+curl -X PUT http://127.0.0.1:5555/lake
+FLAKY=5 python3 tests/writes/rest_catalog.py 8181 http://127.0.0.1:5555 lake &
+ICEBERG_CATALOG_URI=http://127.0.0.1:8181 python3 tests/writes/writers_race.py ./iceblood 20 --catalog
+```

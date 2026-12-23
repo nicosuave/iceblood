@@ -1,0 +1,1 @@
+select n, count(*) from (select c_custkey, count(o_orderkey) n from customer left join orders on c_custkey = o_custkey and o_comment not like '%special%requests%' group by c_custkey) group by n order by 1
