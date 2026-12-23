@@ -20,7 +20,18 @@ priv const LENGTH: u32 = 0xffff_ffff
 /// some files.
 priv fn tally_files(t: iceberg.Table, data: Vec<iceberg.Entry>, hits: Map<str, Found>, spec: ScanSpec, pool: objstore.Pool) -> Map<str, Vec<Tally>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let out: Map<str, Vec<Tally>> = Map.new()
-    if data.len() == 0 || spec.only is .Some(_) { return out }
+    if data.len() == 0 { return out }
+    if spec.only is .Some(only) {
+        // What found these rows may have found their words with them.
+        for c in 0..spec.columns.len() {
+            for i in 0..std.num.min(only.len(), spec.columns[c].told.len()) {
+                let all: Vec<Tally> = out.lookup(only[i].url) ?? [Tally {} for _ in spec.columns]
+                all[c] = spec.columns[c].told[i].clone()
+                out.insert(only[i].url.clone(), move all)
+            }
+        }
+        return out
+    }
     for c in 0..spec.columns.len() {
         if spec.columns[c].tally.len() == 0 { continue }
         let r: Result<(), ScanError> = try tally_column(t, data, hits, spec, c, pool, mut out)
@@ -79,7 +90,7 @@ priv fn tally_column(t: iceberg.Table, data: Vec<iceberg.Entry>, hits: Map<str, 
             let url: str = data[d].url.clone()
             let rows: view Vec<u32> = m.of
             let part: [u32] = rows[shelves[s].bases[f]..shelves[s].bases[f + 1]]
-            let some: Vec<u32> = if hits.lookup(url) is .Some(h) { only_rows(part, h.rows) } else { part.to_vec() }
+            let some: Vec<u32> = if hits.get_view(url) is .Some(h) { only_rows(part, h.rows) } else { part.to_vec() }
             let .Some(tally) = written(m, move some, words) else { continue }
             let all: Vec<Tally> = out.lookup(url) ?? [Tally {} for _ in spec.columns]
             all[c] = move tally
@@ -120,12 +131,12 @@ pub struct WordTotals {
     pub having: Vec<u64> = [],
 }
 
-/// Those of column `field` for `words`, from the heads and dictionaries of its text index alone. `.None` if they
-/// don't tell: rows were deleted, a file isn't covered, a part covers files that are gone, or is damaged.
-pub fn word_totals(t: iceberg.Table, field: i32, words: Vec<Vec<u8>>, pool: objstore.Pool) -> Option<WordTotals> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+/// Those of column `field` for `words`, from its text index alone: the heads and dictionaries, and
+/// where rows were deleted also what those had. `.None` if it doesn't tell: there are equality deletes, a file isn't covered, or a part is damaged.
+pub fn word_totals(t: iceberg.Table, field: i32, words: Vec<Vec<u8>>, pool: objstore.Pool, opt: ScanOptions) -> Option<WordTotals> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
     if !has_text_index(t, field) { return .None }
-    let .Some(data) = undeleted(t, pool)? else { return .None }
-    let r: Result<Option<WordTotals>, ScanError> = try totals_of(t, field, data, words, pool)
+    let .Some(all) = whole_table(t, pool, opt)? else { return .None }
+    let r: Result<Option<WordTotals>, ScanError> = try totals_of(t, field, all, words, pool)
     match move r {
         .Ok(x) => move x,
         // An index file that is gone counts as none.
@@ -133,24 +144,50 @@ pub fn word_totals(t: iceberg.Table, field: i32, words: Vec<Vec<u8>>, pool: objs
     }
 }
 
-priv fn totals_of(t: iceberg.Table, field: i32, data: Vec<iceberg.Entry>, words: Vec<Vec<u8>>, pool: objstore.Pool) -> Option<WordTotals> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
-    let shelves: Vec<Shelf> = shelves_of(t, data, [field], pool)?
-    let covered: u64 = 0
+priv fn totals_of(t: iceberg.Table, field: i32, all: WholeTable, words: Vec<Vec<u8>>, pool: objstore.Pool) -> Option<WordTotals> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let .Some(shelves) = whole_shelves(t, field, all.data, words, pool)? else { return .None }
     let out = WordTotals { having: [0 for _ in words] }
     for s in shelves {
-        for w in words { if !s.part.knows(w) { return .None } }
-        for f in 0..s.files.len() {
-            if s.files[f] is .None { return .None }
-            covered += 1
-            out.texts += s.part.files[f].texts
-            out.words += s.part.files[f].words
+        for f in s.part.files {
+            out.texts += f.texts
+            out.words += f.words
         }
     }
-    if covered != data.len() { return .None }
     let (entries, bad) = find_words(shelves, words, pool)?
     if bad.contains(true) { return .None }
     for es in entries { for (w, e) in es { out.having[w] += e.n } }
+    let gone: Vec<Vec<u64>> = gone_by_part(shelves, all.gone)
+    if gone.all(|x: Vec<u64>| -> bool { x.len() == 0 }) { return .Some(move out) }
+    let .Some((walks, sizes)) = open_lists(shelves, entries, [x.len() > 0 for x in gone], pool)? else { return .None }
+    for s in 0..shelves.len() {
+        let r: Result<(), fts.Damaged> = try take_off(mut out, shelves[s].part, entries[s], walks[s], sizes[s], gone[s])
+        if r is .Err(_) { return .None }
+    }
     .Some(move out)
+}
+
+/// Takes what the rows `gone` of a part have off the totals.
+priv fn take_off(mut out: WordTotals, p: fts.Part, entries: Vec<(u64, fts.Entry)>, walks: Vec<fts.Walk>, sizes: Vec<Vec<u8>>, gone: Vec<u64>) fails { fts.Damaged } {
+    let rs: Vec<Reader> = [Reader { weight: 0.0 } for _ in entries]
+    let (piece, lengths): (u64, Vec<u32>) = (std.u64.MAX, [])
+    for row in gone {
+        if piece != row / fts.SIZES {
+            piece = row / fts.SIZES
+            lengths = p.sizes(piece, sizes[piece])?
+        }
+        // The length is one more, and 0 without a text.
+        let n: u64 = lengths[row % fts.SIZES].to_u64()
+        if n == 0 { continue }
+        if out.texts == 0 || out.words < n - 1 { fail fts.Damaged { what: "the totals of a file" } }
+        out.texts -= 1
+        out.words -= n - 1
+        for i in 0..rs.len() {
+            if count_at(mut rs[i], walks[i], row)? == 0 { continue }
+            let w: u64 = entries[i].0
+            if out.having[w] == 0 { fail fts.Damaged { what: "the number of rows with a word" } }
+            out.having[w] -= 1
+        }
+    }
 }
 
 priv fn pieces_of(p: fts.Part) -> u64 { (p.rows + fts.SIZES - 1) / fts.SIZES }

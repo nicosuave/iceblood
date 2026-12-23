@@ -35,11 +35,12 @@ USE prod.shop;
 - **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
+- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, make sure that only you can read the file. Errors, plans, and logs never show the values in a secret.
 - **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
 #### `ATTACH` and `CREATE SECRET` options
 
-Secrets must use `TYPE iceberg` (storage credentials come from the catalog or cloud provider credential chains). Named secrets can be referenced via `SECRET 'name'`; if a single unnamed/default secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
+Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
 
 | Option | Description |
 |---|---|
@@ -59,14 +60,17 @@ Secrets must use `TYPE iceberg` (storage credentials come from the catalog or cl
 | `EXTRA_HTTP_HEADERS` | Additional headers as `MAP {'Header': 'Value'}` or `{'Header': 'Value'}` |
 | `STAGE_CREATE_TABLES` | `true` or `false` — whether to stage table creation |
 | `PURGE_REQUESTED` | `true` or `false` — whether `DROP TABLE` requests file purge |
-| `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from |
+| `READ_ONLY` | Refuse every statement that would change the catalog |
+| `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
+
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. This guards against mistakes; to keep others from writing, give them credentials that can't.
 
 #### DuckDB Iceberg documentation compatibility
 
 Statements from DuckDB's Iceberg catalog guides generally run unchanged, with three notes:
 - `INSTALL` and `LOAD` for DuckDB's Iceberg and storage extensions are accepted as no-ops (all functionality is built in).
-- `CREATE SECRET (... TYPE s3 ...)` supports `PROVIDER credential_chain` (with optional `REGION`); static AWS keys should be configured via environment variables or AWS profiles (see [AWS credentials](#aws-credentials)).
-- DuckDB-internal settings (such as `SUPPORT_NESTED_NAMESPACES` or `MAX_TABLE_STALENESS`) are ignored; unsupported settings (such as `READ_ONLY`) fail with an error naming the setting.
+- Secrets last for the session, so `CREATE PERSISTENT SECRET` is refused; `init.sql` recreates them each time. A few storage settings are missing (see [Storage secrets](#storage-secrets)).
+- DuckDB-internal settings (such as `SUPPORT_NESTED_NAMESPACES` or `MAX_TABLE_STALENESS`) are ignored; unsupported settings fail with an error that gives their position.
 
 Example for AWS Glue and S3 Tables:
 
@@ -144,6 +148,47 @@ Additional storage settings:
 - **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores).
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
+
+A [storage secret](#storage-secrets) takes precedence over everything in this table.
+
+### Storage secrets
+
+Use a secret when a catalog doesn't vend credentials, or for tables and files without a catalog. Prefer the machine's or profile's own credentials (`PROVIDER credential_chain`), then `getenv()`, over keys written into the file:
+
+```sql
+CREATE SECRET (TYPE s3, PROVIDER credential_chain, PROFILE 'analytics');
+
+CREATE SECRET minio (
+    TYPE s3,
+    KEY_ID getenv('MINIO_KEY'),
+    SECRET getenv('MINIO_SECRET'),
+    ENDPOINT 'minio.example.com:9000',
+    URL_STYLE 'path',
+    SCOPE 's3://lake/'
+);
+
+CREATE SECRET r2 (
+    TYPE r2,
+    KEY_ID getenv('R2_KEY'),
+    SECRET getenv('R2_SECRET'),
+    ACCOUNT_ID 'your-account-id',
+    SCOPE 's3://bucket/'
+);
+
+CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
+```
+
+| `TYPE` | Default scope | Settings |
+|---|---|---|
+| `s3` | `s3://` | `KEY_ID`, `SECRET`, `SESSION_TOKEN`, `REGION`, `ENDPOINT`, `URL_STYLE` (`'vhost'` or `'path'`), `USE_SSL`; or `PROVIDER credential_chain` with an optional `PROFILE` |
+| `r2` | `r2://` | As for `s3`, with `ACCOUNT_ID` instead of `ENDPOINT` |
+| `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
+| `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
+
+- **Precedence**: Credentials vended by a catalog come first, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
+- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
+- **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
 
 ### AWS credentials
 

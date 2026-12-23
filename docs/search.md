@@ -51,20 +51,22 @@ LIMIT 10;
 - Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
 - Non-matching rows score `0`; `NULL` values return `NULL`.
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
+- With `ORDER BY` on the score and a `LIMIT`, a text index that covers every data file finds the best rows by itself, and only those rows are read from the table. Position deletes and deletion vectors are taken into account; with equality deletes, or filters that read the text itself, matching rows are scored one by one.
 
 ### Inverted text indexes
 
 ```sql
 CREATE INDEX ON tickets USING text (body);                          -- WITH (positions = false) omits phrase positions
 REINDEX tickets;                                                    -- update index after new writes or compaction
+DROP INDEX tickets_body_idx ON tickets;                             -- the default name is <table>_<column>_idx
 ```
 
 - **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
-- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction.
+- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction; it merges small index parts with the new data, so an index that grows bit by bit stays in few pieces.
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
-- **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results; re-create the index with `CREATE INDEX`.
-- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. Stemming and `DROP INDEX` are not yet supported.
+- **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
+- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`. Stemming is not yet supported.
 
 ## Vector search
 
@@ -95,6 +97,7 @@ CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');        -- m
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) LIMIT 10;
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33], 64) LIMIT 10;
 REINDEX docs;                                                               -- update after new writes or compaction
+DROP INDEX docs_embedding_idx ON docs;                                      -- drops all indexes of that name, whatever their metric
 ```
 
 - **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.

@@ -16,6 +16,8 @@ python writes.py ../../iceblood                      # create, insert 3 million 
 python writes.py ../../iceblood FAIL=5               # every fifth request is answered 503
 python writes.py ../../iceblood CUT=6                # every sixth write is done, but its answer is lost
 
+python keys_in_secrets.py ../../iceblood             # the keys in CREATE SECRET for every store, and that none is ever printed
+
 python copies.py ../../iceblood                      # COPY with little memory, so that files are sent in parts
 python copies.py ../../iceblood FAIL=5               # the settings of writes.py work here too
 
