@@ -1,52 +1,60 @@
 # JSON files
 
-Files of JSON can be queried where they are, on disk, in any [store](storage.md#stores) or on a web server, as in DuckDB:
+iceblood can query standalone JSON and newline-delimited JSON (NDJSON) files directly on local disk, in any [supported object store](storage.md#object-stores), or over HTTP/HTTPS—following DuckDB's `read_json` interface.
 
 ```sql
-from 'events.json';
-select user.name, count(*) from 's3://bucket/events/*/*.ndjson.gz' where year = 2026 group by all;
-select * from read_json('events.json', columns = {'id': 'BIGINT', 'at': 'TIMESTAMP', 'tags': 'VARCHAR[]'});
-select * from read_ndjson(['a.log', 'b.log'], ignore_errors = true);
-select json->>'$.user.name' from read_json_objects('events.json');
+FROM 'events.json';
+SELECT user.name, count(*) FROM 's3://bucket/events/*/*.ndjson.gz' WHERE year = 2026 GROUP BY ALL;
+SELECT * FROM read_json('events.json', columns = {'id': 'BIGINT', 'at': 'TIMESTAMP', 'tags': 'VARCHAR[]'});
+SELECT * FROM read_ndjson(['a.log', 'b.log'], ignore_errors = true);
+SELECT json->>'$.user.name' FROM read_json_objects('events.json');
 ```
 
-A path that ends in `.json`, `.jsonl` or `.ndjson`, or in one of these and `.gz` or `.zst`, stands anywhere a table can. Other
-names need a function: `read_json` (also `read_json_auto`), `read_ndjson` (`read_ndjson_auto`) for files with a row on each line, and
-`read_json_objects` and `read_ndjson_objects`, which give each row as one column `json`. Patterns, lists, and directories such as
-`year=2026` work as for [Parquet files](parquet.md#reading).
+## File detection and table functions
 
-A file has a row on each line, or an array of rows, or rows one after another. Which one is seen from its beginning. Columns are the
-keys of the objects in the first rows, and their types are what all values there have in common. Where they have nothing in common the
-type is `JSON`. If rows aren't objects there is one column, `json`.
+- **Direct paths in `FROM`**: Paths or globs ending in `.json`, `.jsonl`, or `.ndjson` (optionally followed by `.gz` or `.zst`) can be queried directly as tables.
+- **Explicit table functions**: Use `read_json` (`read_json_auto`) for auto-detected JSON files, `read_ndjson` (`read_ndjson_auto`) for newline-delimited JSON, and `read_json_objects` / `read_ndjson_objects` to return each record raw in a single `json` column.
+- **Globs, file lists, and Hive partitioning**: Wildcards, path lists, and Hive partition directories (`year=2026/...`) behave the same as in [Parquet files](parquet.md#reading-parquet-files).
 
-| Option | |
+## Format detection and schema inference
+
+By default, iceblood inspects the beginning of the file to detect whether it is newline-delimited JSON, a top-level JSON array, or concatenated JSON values.
+
+- When records are JSON objects, keys observed in the sample become columns whose types are the narrowest common supertype across sampled values (falling back to `JSON` when values have incompatible types).
+- When records are non-object JSON values, the result has a single `json` column.
+
+## Options
+
+| Option | Description |
 |---|---|
-| `columns` | names and types, which are then not looked for |
-| `format` | `'auto'`, `'newline_delimited'`, `'array'` or `'unstructured'` |
-| `records` | `'true'` if rows are objects whose keys are columns, `'false'` if each row is one value, `'auto'` |
-| `ignore_errors` | null for values that don't fit, and for lines that aren't JSON |
-| `compression` | `'none'`, `'gzip'`, `'zstd'` or `'auto'`, which goes by the name |
-| `sample_size`, `maximum_sample_files` | how many rows of each file are looked at, 20,480 at first and -1 for all, and how many files, 32 at first |
-| `maximum_depth` | how many levels get types. What is below is `JSON` |
-| `field_appearance_threshold`, `map_inference_threshold` | when an object becomes a `MAP`: if its keys are in fewer than this share of rows (0.1), or if it has this many alike (200) |
-| `dateformat`, `timestampformat` | how dates and timestamps are written, as for `strptime` |
-| `convert_strings_to_integers` | whether text such as `"12"` can be a `BIGINT` |
-| `case_insensitive_keys` | whether keys are the same in any case |
-| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty` | as for Parquet files |
+| `columns` | Explicit column name-to-type map (disables schema inference for those columns) |
+| `format` | `'auto'`, `'newline_delimited'`, `'array'`, or `'unstructured'` |
+| `records` | `'true'` (expand object keys into columns), `'false'` (single value column per record), or `'auto'` |
+| `ignore_errors` | Substitute `NULL` for type-conversion mismatches and skip malformed JSON lines |
+| `compression` | `'auto'` (detect from extension), `'none'`, `'gzip'`, or `'zstd'` |
+| `sample_size`, `maximum_sample_files` | Rows sampled per file (default: `20480`, `-1` for full scan) and maximum files sampled (default: `32`) |
+| `maximum_depth` | Maximum nesting depth for struct/list type inference; deeper subtrees remain `JSON` |
+| `field_appearance_threshold`, `map_inference_threshold` | Convert a struct to a `MAP` when keys appear in fewer than this fraction of rows (default: `0.1`) or when an object exceeds this key count (default: `200`) |
+| `dateformat`, `timestampformat` | Explicit `strptime` format strings for parsing dates and timestamps |
+| `convert_strings_to_integers` | Allow numeric strings like `"12"` to be inferred/parsed as `BIGINT` |
+| `case_insensitive_keys` | Match JSON object keys case-insensitively |
+| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty` | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
 
 ## Differences from DuckDB
 
-- A column with nothing but nulls in the sample is `JSON`. In DuckDB it has the type `"NULL"` and can't take what comes later.
-- A type of date or time has to fit every text of the sample, and values are read by the formats that did. DuckDB decides that anew for
-  every 2,048 rows, so that `01-02-2024` can be January in some and February in others.
-- Whole numbers are `BIGINT` as long as they fit, and `DECIMAL(38,0)` past that. DuckDB takes `HUGEINT` as soon as some are below 0 and some aren't.
-- Rows can be of any size: `maximum_object_size` is taken and has no effect.
-- Numbers, `true`, `false` and `null` can follow each other in a file without lines, and a byte order mark can stand before an array.
-- Rows of several files, and of large ones, come in no particular order without `ORDER BY`.
-- `.geojson` files aren't read as features.
+- **All-null columns**: Columns that contain only `null` in the sample are typed as `JSON` (rather than DuckDB's `"NULL"` type), allowing non-null values later in the file to be read cleanly.
+- **Consistent date/time inference**: Date and timestamp format strings must match all sampled strings in a column and are reused across the entire scan (DuckDB re-infers per 2,048-row chunk, which can flip ambiguous formats like `01-02-2024`).
+- **Integer widening**: Integers are inferred as `BIGINT` while in range and widen to `DECIMAL(38, 0)` beyond 64 bits (DuckDB widens to `HUGEINT` when signed and unsigned values mix).
+- **Object size limits**: Record size is unbounded; `maximum_object_size` is accepted for compatibility and ignored.
+- **Unstructured values & BOM**: Scalar JSON values (`numbers`, `true`, `false`, `null`) can be concatenated without newlines, and a UTF-8 BOM before a top-level array is accepted.
+- **Row order**: Multi-file and parallel large-file scans do not preserve input order unless `ORDER BY` is specified.
+- **GeoJSON**: `.geojson` files are not automatically unpacked into feature rows.
 
-## Speed
+## Writing JSON files
 
-A large file with a row on each line is read in parts by all workers. A packed file, or one whose rows aren't on lines, is read by one
-worker. Values that are written the usual way go straight into columns; only the keys that a query asks for are taken out, though every row is
-checked in full. Times against DuckDB are what `tests/functions/json_files_speed.py` measures.
+`COPY ... TO 'x.json'` writes newline-delimited JSON, or an array with the `array` option, and `COPY table FROM 'x.json'` loads JSON files into a table. See [Writing CSV and JSON files](csv.md#writing-csv-and-json-files-copy).
+
+## Performance notes
+
+- Uncompressed newline-delimited JSON files are split into chunks and parsed in parallel across worker threads. Compressed files (`.gz`, `.zst`) and array/unstructured JSON files are parsed on a single worker.
+- Scalar values with standard JSON formatting are decoded directly into typed columns, and only projected keys are extracted (while still validating full JSON syntax per row). Benchmarks against DuckDB live in [`tests/functions/json_files_speed.py`](../tests/functions/json_files_speed.py).

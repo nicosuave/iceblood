@@ -28,6 +28,10 @@ QUERIES = [
     "select count(*), sum(id) from '$D/days/year=2026/*.ndjson.gz'",
     "select count(*), sum(id) from ['$D/large one.json', '$D/days/year=2025/0.json'] (union_by_name = true)",
     "select count(*), min(json->>'name') from read_ndjson_objects('$D/days/year=2025/[0-1].json')",
+    "select count(*), sum(id), max(name), sum(w) from '$D/large one.csv'",
+    "select year, count(*), sum(id), min(name) from '$D/tables/**/*.csv*' group by 1 order by 1",
+    "select count(*), sum(id) from read_csv(['$D/large one.csv', '$D/tables/year=2025/0.csv'], union_by_name = true)",
+    "select count(*) from '$D/none/*.csv'",
     "select count(*) from '$D/none/*.json'",
 ]
 
@@ -44,7 +48,14 @@ def make(to):
             open(f"{to}/days/year={year}/{i}.json", "wb").write(rows(range(year * 1000 + i * 100, year * 1000 + i * 100 + 50)))
     with gzip.open(f"{to}/days/year=2026/more.ndjson.gz", "wb") as f:
         f.write(rows(range(20000)))
+    def table(ids): return ("id,name,w\n" + "".join(f'{i},"name, é {i}",{i % 7}\n' for i in ids)).encode()
+    for year in (2025, 2026):
+        os.makedirs(f"{to}/tables/year={year}")
+        open(f"{to}/tables/year={year}/0.csv", "wb").write(table(range(year, year + 50)))
+        with gzip.open(f"{to}/tables/year={year}/more.csv.gz", "wb") as f:
+            f.write(table(range(20000)))
     # Large enough to be read in parts.
+    open(f"{to}/large one.csv", "wb").write(table(range(400_000)))
     open(f"{to}/large one.json", "wb").write(rows(range(400_000)))
 
 

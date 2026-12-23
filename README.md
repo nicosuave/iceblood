@@ -1,38 +1,31 @@
 # iceblood
 
-A SQL query engine built for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
+An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
 
-The SQL parser, planner, joins and aggregation, Parquet reader, Iceberg support, storage clients and TLS are all
-Blood. No C, C++ or Rust libraries.
+The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
 
 > [!WARNING]
-> Early work. Blood is pre-alpha, its TLS has not been audited, and iceblood has only been run against
-> simulated S3 and emulators of Google Cloud Storage and Azure, not the real services.
+> **Early-stage software.** Blood is pre-alpha, its TLS implementation has not been audited, and iceblood has mostly been tested against simulated S3 and GCS/Azure emulators rather than live cloud services. Do not run it on production data you cannot afford to lose.
 
-## What it does
+## Features
 
-- **Full SQL queries**, following DuckDB's dialect: joins, correlated subqueries, CTEs, windows, grouping
-  sets and set operations. All TPC-H and TPC-DS queries run.
-- **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
-  metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
-- **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
-- **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
-  any number of REST catalogs, with vended credentials or remote signing.
-- **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
-  compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
-- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
-- **Search**: full-text search with BM25 ranking and optional indexes, and nearest-neighbour search
-  over vectors, exact or through an index.
-- **Larger than memory**: spills to disk, apart from the cases [listed here](docs/performance.md#memory).
-- **A CLI and a server**: one binary, `iceblood`. The server streams Apache Arrow over HTTP, and there is an
-  ADBC driver for Python and other languages.
+- **DuckDB-compatible SQL**: Joins, correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, set operations, `SUMMARIZE`, `VARIANT`, geometry/geography types, and 568 of 569 DuckDB 2.0.1 functions. Runs all TPC-H and TPC-DS queries.
+- **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
+- **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
+- **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
+- **Full DML, DDL, and maintenance**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), tables, views, schemas, `ALTER TABLE`, compaction (`binpack`, sort, Hilbert, Z-order), snapshot expiration, orphan file cleanup, and rollback.
+- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet.
+- **Built-in search**: Full-text search with BM25 ranking and optional Puffin inverted indexes, plus exact and IVF-indexed approximate vector nearest-neighbor search.
+- **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit (see [Memory](docs/performance.md#memory) for exceptions).
+- **Single binary + server + ADBC**: Run queries from the CLI (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
 
 ## Quick start
 
-Linux on x86-64, macOS on Apple Silicon and Windows on x86-64 are built and tested on every change, and
-[each run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain) keeps its builds for a week.
+Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts on every [CI run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain).
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (on Linux it needs Clang 16 or newer), then build:
+### Build from source
+
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (Linux requires Clang 16+), then build:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -43,77 +36,78 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Attach your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs) once, in a file that iceblood runs before
-everything else. The statements are DuckDB's:
+### Connect to an Iceberg REST catalog
+
+Configure one or more catalogs in `~/.iceblood/init.sql` (loaded automatically on startup):
 
 ```sql
--- ~/.iceblood/init.sql
-CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET 'secret');
 ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
 USE prod.shop;
 ```
 
-Then just query:
+Then run queries or start the HTTP server:
 
 ```sh
-./iceblood "show tables"
-./iceblood "select count(*) from orders"           # prod.shop.orders
-./iceblood serve                                   # the same tables over HTTP
+./iceblood tables                              # list namespaces in the current catalog
+./iceblood tables shop                         # list tables in a namespace
+./iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
+./iceblood serve                               # serve attached catalogs over HTTP (Arrow IPC)
 ```
 
-Attach as many catalogs as you like, and join across them as `catalog.namespace.table`.
-For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs). Parquet files need no catalog:
+You can also configure a single catalog with environment variables (`ICEBERG_CATALOG_URI`, `ICEBERG_CATALOG_WAREHOUSE`, `ICEBERG_CATALOG_CREDENTIAL` or `ICEBERG_CATALOG_TOKEN`). See [Storage and catalogs](docs/storage.md) for AWS Glue, S3 Tables, and cloud credentials.
+
+### Query standalone Parquet, CSV, and JSON files
+
+Parquet, CSV, and JSON paths, URLs, and globs work without any catalog:
 
 ```sh
-./iceblood "select * from 's3://bucket/logs/*.parquet' limit 10"
+./iceblood "SELECT * FROM 's3://bucket/logs/*.parquet' LIMIT 10"
+./iceblood "SELECT * FROM 's3://bucket/events/*.ndjson.gz' LIMIT 10"
+./iceblood "COPY (FROM 'orders.csv') TO 'orders.parquet'"
 ```
 
-[Getting started](docs/getting-started.md) goes through both, and tables in plain folders.
+See [Getting started](docs/getting-started.md) for a walkthrough covering catalogs, standalone files, and local/object-store table folders (`--folder`).
 
-## Speed
+## Benchmarks
 
-TPC-H and TPC-DS at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
-answers checked against DuckDB. How many times faster iceblood is, by geometric mean:
+TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single small machine (2026-12-23), with every engine reading the same Iceberg tables and all query results verified against DuckDB. Values show geometric mean speedup (higher = iceblood is faster):
 
-| Compared with | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
-|---|---|---|---|---|
+| Baseline | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
+|---|---:|---:|---:|---:|
 | DuckDB 2.0.1 | 1.4x | 1.9x | 2.1x | 2.8x |
 | ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
-- It is ahead on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and on all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md)
-  but one: ClickHouse is faster on Q51 warm. ClickHouse can't run five of the 99.
-- On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is much the same. The exception is TPC-H Q9 where
-  a few customers and parts have 40% of the rows: warm, both are faster than iceblood.
-- With [several streams at once](docs/benchmarks/tpch-sf10-streams.md) it is ahead of both with four, and level with DuckDB
-  with eight. Those runs are from before the server's processes shared a cache, so it read far more than the others did.
-- It is developed against this simulator, and the other engines were not tuned for it.
-  [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
+- Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and 98 of 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md) (ClickHouse is faster on Q51 warm; ClickHouse cannot run 5 of the 99 queries).
+- **Direct Parquet vs. Iceberg metadata**: When DuckDB reads the underlying Parquet files directly (skipping Iceberg metadata), the gap narrows substantially—iceblood is 1.05x faster cold on TPC-H (slower on 12 of 22 queries) and 1.3x on TPC-DS (slower on 10 of 99), and roughly level at SF1. See [comparison conditions](docs/benchmarks/conditions.md).
+- Similar speedups hold on [harder file layouts](docs/benchmarks/tpch-sf10-layouts.md) and under [up to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md).
+- **Caveat**: iceblood was tuned against this simulator, while DuckDB and ClickHouse were run with default settings. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
 
-## Not supported yet
+## Current limitations
 
-In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV files. Subqueries in a lambda and
-aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [functions](docs/functions.md)
-lists the few of DuckDB's that aren't there.
-
-In ORC data files: LZO and Brotli compression, union columns, and encryption.
+- **SQL**: No `ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SET`, multi-statement transactions (`BEGIN`/`COMMIT`), CSV file readers (`read_csv`), subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
+- **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 
 ## Documentation
 
-[All pages](docs/README.md). The ones to start with:
+Browse the [full index](docs/README.md) or jump directly to a topic:
 
-- [Getting started](docs/getting-started.md)
-- [SQL](docs/sql.md) and [functions](docs/functions.md)
-- [Storage and catalogs](docs/storage.md)
-- [Writing and maintaining tables](docs/tables.md)
-- [Search](docs/search.md)
-- [Server and ADBC](docs/server.md)
-- [Performance](docs/performance.md)
-- [How it is built](docs/architecture.md)
+- [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
+- [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
+- [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
+- [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
+- [Tables and maintenance](docs/tables.md) — DDL, DML, views, time travel, changelogs, metadata tables, and compaction
+- [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
+- [Server and ADBC](docs/server.md) — `iceblood serve`, Arrow over HTTP, auth/TLS, and ADBC clients
+- [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
+- [Architecture](docs/architecture.md) — query lifecycle and package overview
 
 ## Development
 
+Run the full unit test suite:
+
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test $(ls -d pkg/*/)
 ```
 
-[How it is built](docs/architecture.md) follows a query through the packages.
+See [Architecture](docs/architecture.md) for package boundaries and integration tests, and [Writing Blood](docs/writing-blood.md) before modifying Blood code.

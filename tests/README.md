@@ -17,6 +17,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
+| [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
 | [plain-parquet](plain-parquet/README.md) | Parquet files by path, URL and pattern, and writing them, against DuckDB |
@@ -29,7 +30,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
-| [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
+| [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. Needs Java |
 | [polaris](polaris/README.md) | A real Apache Polaris: `init.sql`, views, maintenance and random changes |
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
@@ -41,6 +42,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
+| [spark](spark/README.md) | Spark and iceblood changing the same tables in turn through a REST catalog. Needs Java and Maven |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,

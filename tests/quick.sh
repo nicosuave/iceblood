@@ -15,21 +15,25 @@ sql-compare/anymatch.py 1 150
 sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
 sql-compare/windows.py 1 100
+sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/joins.py 1 400
 sql-compare/words.py
 sql-compare/texts.py 1 150
+sql-compare/truths.py 1 100
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 reals/check.py 1 60
+match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
+remote/trips.py
 history/past.py
 history/metadata.py
 history/branches.py 1 30

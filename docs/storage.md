@@ -1,150 +1,229 @@
 # Storage and catalogs
 
-How iceblood finds a table, how it signs in to the store that holds it, and what to check when it can't.
+This page explains how iceblood connects to Iceberg REST catalogs, resolves table names, authenticates with cloud object stores, and troubleshoots common connection errors.
 
 ## Iceberg REST catalogs
 
-Catalogs are attached with SQL, in the syntax of DuckDB's Iceberg extension. Put the statements into
-`~/.iceblood/init.sql`, which runs before every command and when `iceblood serve` starts:
+### Configuring catalogs with `init.sql` and `ATTACH`
+
+iceblood uses DuckDB-compatible `CREATE SECRET`, `ATTACH`, `DETACH`, and `USE` statements to manage one or more Iceberg REST catalogs.
+
+Put your catalog definitions in `~/.iceblood/init.sql` (executed automatically by both the CLI and `iceblood serve`):
 
 ```sql
--- ~/.iceblood/init.sql
-CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
-ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+CREATE SECRET (
+    TYPE iceberg,
+    CLIENT_ID 'your-client-id',
+    CLIENT_SECRET 'your-client-secret'
+);
+
+ATTACH 'sales' AS prod (
+    TYPE iceberg,
+    URI 'https://catalog.example.com/api/catalog',
+    DEFAULT_SCHEMA 'shop'
+);
+
+ATTACH 'sandbox' AS dev (
+    TYPE iceberg,
+    URI 'https://dev-catalog.example.com/api/catalog',
+    TOKEN getenv('DEV_CATALOG_TOKEN')
+);
+
 USE prod.shop;
 ```
 
-Each `ATTACH` gives a catalog a name, and a query can read from and write to several:
+- **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, and `DROP SECRET` statements are permitted in `init.sql`.
+- **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
+- **Lazy connections**: Attached catalogs are not contacted until a query references them.
+- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, make sure that only you can read the file. Errors, plans, and logs never show the values in a secret.
+- **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
-```sql
-insert into dev.shop.orders select * from prod.shop.orders where placed_at >= '2026-12-01';
-```
+#### `ATTACH` and `CREATE SECRET` options
 
-- `USE catalog` or `USE catalog.namespace` chooses where other names are looked up. Without it, that is the first catalog attached.
-- `DETACH`, `DROP SECRET`, `SHOW DATABASES` and `SHOW SCHEMAS FROM catalog` do what they say.
-- Attaching contacts nobody. The first query that needs a catalog signs in, so one that is down is in nobody's way.
-- `getenv('NAME')` takes a value from a variable, to keep it out of the file. Otherwise see to it that only you can read the file.
-- `--init PATH` or `ICEBLOOD_INIT` names another file, and `--no-init` runs none. Only statements like these can be in it.
-- The statements also work in a query's text: `iceblood "attach ...; select ..."`. A server takes them only from its file,
-  and **its clients can read every catalog in there**.
+Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure`, see [Storage secrets](#storage-secrets). Named secrets can be referenced via `SECRET 'name'`; if a single or unnamed `TYPE iceberg` secret exists and `ATTACH` specifies no inline auth options, it is applied automatically.
 
-### Settings
-
-| In `ATTACH` or `CREATE SECRET` | |
+| Option | Description |
 |---|---|
-| `URI`, or `ENDPOINT` | The catalog's address, up to but not including `/v1` |
-| `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH2_SERVER_URI`, `OAUTH2_SCOPE` | Trades them for tokens (OAuth client credentials), at the catalog's own address by default. The scope is `catalog` unless you say another |
-| `TOKEN` | A bearer token |
-| `AUTHORIZATION_TYPE` | `oauth2`, `none`, or `sigv4` to sign requests with your [AWS credentials](#credentials-for-aws), with `SIGV4_SERVICE` and `SIGV4_REGION` |
-| `ENDPOINT_TYPE` | `glue` or `s3_tables`, instead of a `URI` |
-| `SECRET` | Which secret to use. Without it, that is the only one, or the one without a name |
-| `DEFAULT_SCHEMA` | The namespace that `USE catalog` chooses, `default` by default |
-| `ACCESS_DELEGATION_MODE` | `none` uses your own credentials for storage instead of keys from the catalog |
-| `EXTRA_HTTP_HEADERS` | `MAP {'name': 'value'}`, sent with each request |
-| `STAGE_CREATE_TABLES`, `PURGE_REQUESTED` | `false` for a catalog that can't make a table together with its first rows, and `true` to have the files of a dropped table removed |
+| `TYPE` | Must be `'iceberg'` |
+| `URI` (`ENDPOINT`) | Catalog base URL up to (not including) `/v1` (`https://` is prepended if omitted; `ENDPOINT` is supported for pre-DuckDB 2.0 compatibility) |
+| `CLIENT_ID`, `CLIENT_SECRET` | OAuth2 client credentials |
+| `TOKEN` | Static bearer token (supports `getenv('VAR')`) |
+| `OAUTH2_SERVER_URI` | Custom OAuth2 token endpoint |
+| `OAUTH2_SCOPE` | OAuth2 scope (default: `'catalog'`) |
+| `OAUTH2_GRANT_TYPE` | Only `'client_credentials'` is supported |
+| `AUTHORIZATION_TYPE` | `'oauth2'`, `'sigv4'`, or `'none'` |
+| `ENDPOINT_TYPE` | `'glue'` (AWS Glue Iceberg REST endpoint) or `'s3_tables'` (AWS S3 Tables; pass the table bucket ARN as the `ATTACH` path). Cannot be combined with `URI` |
+| `DEFAULT_REGION`, `SIGV4_REGION` | AWS region for SigV4 signing (falls back to `AWS_REGION` / `AWS_DEFAULT_REGION` for Glue) |
+| `SIGV4_SERVICE` | Override SigV4 service name (`glue` or `s3tables`) |
+| `ACCESS_DELEGATION_MODE` | `'vended_credentials'` (default) or `'none'` |
+| `DEFAULT_SCHEMA` | Default namespace when this catalog is active |
+| `EXTRA_HTTP_HEADERS` | Additional headers as `MAP {'Header': 'Value'}` or `{'Header': 'Value'}` |
+| `STAGE_CREATE_TABLES` | `true` or `false` — whether to stage table creation |
+| `PURGE_REQUESTED` | `true` or `false` — whether `DROP TABLE` requests file purge |
+| `READ_ONLY` | Refuse every statement that would change the catalog |
+| `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-### For each catalog
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. This guards against mistakes; to keep others from writing, give them credentials that can't.
+
+#### DuckDB Iceberg documentation compatibility
+
+Statements from DuckDB's Iceberg catalog guides generally run unchanged, with three notes:
+- `INSTALL` and `LOAD` for DuckDB's Iceberg and storage extensions are accepted as no-ops (all functionality is built in).
+- Secrets last for the session, so `CREATE PERSISTENT SECRET` is refused; `init.sql` recreates them each time. A few storage settings are missing (see [Storage secrets](#storage-secrets)).
+- DuckDB-internal settings (such as `SUPPORT_NESTED_NAMESPACES` or `MAX_TABLE_STALENESS`) are ignored; unsupported settings fail with an error that gives their position.
+
+Example for AWS Glue and S3 Tables:
 
 ```sql
--- Apache Polaris
-CREATE SECRET polaris (TYPE iceberg, CLIENT_ID '...', CLIENT_SECRET '...', OAUTH2_SCOPE 'PRINCIPAL_ROLE:ALL');
-ATTACH 'catalog_name' AS polaris (TYPE iceberg, URI 'https://host/api/catalog', SECRET polaris);
--- Lakekeeper
-CREATE SECRET lakekeeper (TYPE iceberg, CLIENT_ID '...', CLIENT_SECRET '...', OAUTH2_SCOPE 'lakekeeper', OAUTH2_SERVER_URI 'https://idp/token');
-ATTACH 'warehouse' AS lakekeeper (TYPE iceberg, URI 'https://host/catalog', SECRET lakekeeper);
--- AWS Glue and S3 Tables, with your AWS credentials
-ATTACH '123456789012' AS glue (TYPE iceberg, ENDPOINT_TYPE glue, DEFAULT_REGION 'us-east-1');
-ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/name' AS tables (TYPE iceberg, ENDPOINT_TYPE s3_tables);
--- Cloudflare R2 Data Catalog, with the address and warehouse that the bucket's settings show
-ATTACH 'account_bucket' AS r2 (TYPE iceberg, URI 'https://catalog.cloudflarestorage.com/account/bucket', TOKEN '...');
+ATTACH '123456789012' AS glue_cat (
+    TYPE iceberg,
+    ENDPOINT_TYPE 'glue',
+    DEFAULT_REGION 'us-east-1'
+);
+
+ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/analytics' AS s3t (
+    TYPE iceberg,
+    ENDPOINT_TYPE 's3_tables'
+);
 ```
 
-**Tested:** Apache Polaris 1.7.0 and Lakekeeper, both real servers over a stand-in for S3: reading, writing, views,
-branches, maintenance and writers that race ([tests/polaris](../tests/polaris), [tests/lakekeeper](../tests/lakekeeper)).
-**Not tested:** Glue, S3 Tables, R2, BigLake, Unity, Nessie and Gravitino. Those settings follow the services' documentation.
+### Configuring a catalog with environment variables
 
-### Variables
+For single-catalog workflows or CI scripts, you can configure a catalog using environment variables instead of `init.sql`:
 
-A catalog can also come from variables, for a container or a script: `ICEBERG_CATALOG_URI`, `_WAREHOUSE`, `_CREDENTIAL`
-(`id:secret`) or `_TOKEN`, `_SCOPE`, `_OAUTH2_SERVER_URI`, `_AWS_SERVICE` (`glue` or `s3tables`) and `_AWS_REGION`. It is
-called `iceberg` and is the current one, whatever `init.sql` says.
+```sh
+export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
+export ICEBERG_CATALOG_WAREHOUSE=sales
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
+iceblood "SELECT count(*) FROM sales.lineitem"
+iceblood tables
+```
 
-### Keys for storage
+| Environment variable | Description |
+|---|---|
+| `ICEBERG_CATALOG_URI` | Catalog REST endpoint URL (attaches a catalog named `iceberg` and sets it active) |
+| `ICEBERG_CATALOG_WAREHOUSE` | Warehouse identifier passed to the catalog |
+| `ICEBERG_CATALOG_TOKEN` | Bearer token |
+| `ICEBERG_CATALOG_CREDENTIAL` | OAuth2 credentials (`client_id:client_secret`) |
+| `ICEBERG_CATALOG_OAUTH2_SERVER_URI` | Custom OAuth2 token endpoint |
+| `ICEBERG_CATALOG_SCOPE` | OAuth2 scope (default: `catalog`) |
+| `ICEBERG_CATALOG_AWS_SERVICE` | Set to `glue` or `s3tables` for SigV4-authenticated AWS catalogs |
+| `ICEBERG_CATALOG_AWS_REGION` | Override `AWS_REGION` for catalog SigV4 signing |
 
-Keys that the catalog hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they
-run out. A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
-round trip to it. If yours does neither, your own [credentials](#stores) are used.
+### Credential vending and remote signing
 
-## How a name becomes a table
+- **Vended credentials**: Temporary S3, GCS, or Azure credentials returned by the catalog are scoped to that table's objects and automatically refreshed before expiration.
+- **Remote signing**: If a catalog does not vend storage credentials but supports remote signing, iceblood signs storage requests through the catalog (at the cost of an extra round trip per request).
+- **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
 
-- `orders` is in the current catalog and namespace, `shop.orders` in the current catalog, and `prod.shop.orders` in `prod`.
-- Namespaces can have levels: `a.b.orders`. If `a` is also the name of a catalog, the catalog is meant.
-- In quotes a name can also be a path or a URL, of a table's directory or of [Parquet files](parquet.md) that end in `.parquet`.
-- With `--folder PLACE`, `orders` and `shop.orders` are directories in that place, on disk or in a store, and no catalog
-  is involved. Attached catalogs are still there as `prod.shop.orders`.
+## Table name resolution and `--folder` mode
 
-In a folder, the directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
-file in it counts, which in a store takes a listing.
+Catalog sources apply in the following precedence order (later overrides earlier):
 
-## Stores
+1. `~/.iceblood/init.sql` (or `--init` / `ICEBLOOD_INIT`, unless `--no-init` is passed). The first attached catalog becomes active unless `USE` selects another.
+2. `ICEBERG_CATALOG_URI` (if set): attaches catalog `iceberg` and makes it active.
+3. `--folder PATH_OR_URL`: switches unqualified table lookups to a directory-backed warehouse (local filesystem or object-store prefix) with no catalog.
+4. `--namespace NAME`: overrides the active namespace when querying through a catalog.
 
-Tables can be in any of these stores. All but web servers can be written to:
+Name resolution rules:
+- **With an attached catalog**: `catalog.namespace.table`, `namespace.table` (in the active catalog), or `table` (in the active catalog and namespace).
+- **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file.
+- **Quoted paths and URLs**: Double-quoted or single-quoted paths/URLs can reference a directory-backed Iceberg table directly, or standalone [Parquet](parquet.md) and [JSON](json.md) files.
+- **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
-| Store | URLs | Credentials, the first that is there |
+## Object stores
+
+Tables and standalone files can reside in any of the following stores. All except plain HTTP/HTTPS web servers support writes:
+
+| Store | URL schemes | Credential resolution (first match wins) |
 |---|---|---|
-| S3 and compatible stores | `s3://bucket/key` | the ones that AWS's own tools would find, see [below](#credentials-for-aws) |
-| Google Cloud Storage | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; a service account's or gcloud user's file, named by `GOOGLE_APPLICATION_CREDENTIALS` or where gcloud keeps it; the machine's service account at Google |
-| Azure Blob Storage and Data Lake Storage Gen2 | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` with `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`; the machine's managed identity at Azure |
-| Any web server that serves ranges | `https://host/path` | none. Redirects are followed |
+| **Amazon S3 & S3-compatible** (R2, MinIO, etc.) | `s3://bucket/key` | Standard AWS credential chain (see [AWS credentials](#aws-credentials)) |
+| **Google Cloud Storage** | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; service account or `gcloud` user JSON key (`GOOGLE_APPLICATION_CREDENTIALS` or default `gcloud` path); GCE metadata server |
+| **Azure Blob Storage & ADLS Gen2** | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` + `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` + `AZURE_CLIENT_ID` + (`AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`); Azure Managed Identity |
+| **HTTP / HTTPS** | `https://host/path`, `http://host/path` | Anonymous (requires range-request support; redirects are followed) |
 
-Without credentials, public buckets and containers still work. `AWS_ENDPOINT_URL` selects R2 or another
-S3-compatible store, `STORAGE_EMULATOR_HOST` and `AZURE_STORAGE_ENDPOINT` select an emulator, and
-`AWS_CA_BUNDLE` another set of certificates, for every store. Tokens that run out are renewed during a scan.
+Additional storage settings:
+- **Public buckets**: Anonymous access works when no credentials are configured.
+- **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
+- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores).
+- **Token refresh**: Expiring credentials are refreshed automatically during long scans.
+- **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
 
-Google and Azure were run against the emulators fake-gcs-server (reads only, since it lacks the XML API's uploads) and Azurite, and against a stand-in that checks
-signatures, tokens and their ends, all in [tests/cloud-stores](../tests/cloud-stores). They have yet to run against the real services. Google's workload
-identity federation (`external_account` files) isn't supported.
+A [storage secret](#storage-secrets) takes precedence over everything in this table.
 
-### Credentials for AWS
+### Storage secrets
 
-They are looked for where the AWS CLI and boto3 look, in the same order. The first that is there is used, and if it
-fails, so does the query: nothing further down is tried, so a query never runs as somebody else.
+Use a secret when a catalog doesn't vend credentials, or for tables and files without a catalog. Prefer the machine's or profile's own credentials (`PROVIDER credential_chain`), then `getenv()`, over keys written into the file:
 
-1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`
-2. The profile's `role_arn` with `source_profile` or `credential_source`, also when that profile assumes a role itself
-3. A web identity, as on EKS: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, or the same in the profile
-4. The profile's SSO account and role, with the token that `aws sso login` left behind, which is refreshed as long as it can be
-5. Keys in `~/.aws/credentials`
-6. The profile's `credential_process`
-7. Keys in `~/.aws/config`
-8. A container's credentials, as on ECS and with EKS Pod Identity
-9. The role of the EC2 machine, by IMDSv2 only
+```sql
+CREATE SECRET (TYPE s3, PROVIDER credential_chain, PROFILE 'analytics');
 
-`AWS_PROFILE` chooses the profile, `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` the files. The region comes from
-`AWS_REGION`, `AWS_DEFAULT_REGION`, the profile or the EC2 machine, in this order, and a bucket elsewhere is still found.
-Addresses can be set as for AWS's tools, with `AWS_ENDPOINT_URL_S3`, `endpoint_url` or a `services` section. All of it
-goes for the catalogs of Glue and S3 Tables too. Credentials that end are renewed during a query, and an error
-says where they were looked for.
+CREATE SECRET minio (
+    TYPE s3,
+    KEY_ID getenv('MINIO_KEY'),
+    SECRET getenv('MINIO_SECRET'),
+    ENDPOINT 'minio.example.com:9000',
+    URL_STYLE 'path',
+    SCOPE 's3://lake/'
+);
 
-Profiles that ask for an MFA code, and those of `aws login`, need `credential_process = aws configure
-export-credentials --profile NAME` in a profile of their own.
+CREATE SECRET r2 (
+    TYPE r2,
+    KEY_ID getenv('R2_KEY'),
+    SECRET getenv('R2_SECRET'),
+    ACCOUNT_ID 'your-account-id',
+    SCOPE 's3://bucket/'
+);
 
-[tests/cloud-stores](../tests/cloud-stores) compares this with boto3 for over 1,000 mixtures of settings, against a
-stand-in for S3, STS, SSO, containers and EC2 that checks signatures and the ends of keys. It has yet to run against AWS itself.
+CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
+```
 
-## When it doesn't work
+| `TYPE` | Default scope | Settings |
+|---|---|---|
+| `s3` | `s3://` | `KEY_ID`, `SECRET`, `SESSION_TOKEN`, `REGION`, `ENDPOINT`, `URL_STYLE` (`'vhost'` or `'path'`), `USE_SSL`; or `PROVIDER credential_chain` with an optional `PROFILE` |
+| `r2` | `r2://` | As for `s3`, with `ACCOUNT_ID` instead of `ENDPOINT` |
+| `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
+| `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
 
-| Message | What to check |
+- **Precedence**: Credentials vended by a catalog come first, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
+- **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
+- **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
+
+### AWS credentials
+
+iceblood follows the standard AWS CLI / boto3 credential resolution order. Resolution stops at the first configured provider—if that provider fails, the query fails rather than silently falling back to another identity.
+
+1. Environment variables: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and optional `AWS_SESSION_TOKEN`
+2. Profile `role_arn` with `source_profile` or `credential_source` (including chained role assumption)
+3. Web identity (e.g., Amazon EKS): `AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` (or profile equivalents)
+4. AWS SSO profile cached token from `aws sso login` (refreshed automatically while refreshable)
+5. Static keys in `~/.aws/credentials`
+6. Profile `credential_process`
+7. Static keys in `~/.aws/config`
+8. Container credentials (ECS task role, EKS Pod Identity)
+9. EC2 Instance Metadata Service (IMDSv2 only)
+
+Configuration variables:
+- **Profile & files**: `AWS_PROFILE`, `AWS_CONFIG_FILE`, `AWS_SHARED_CREDENTIALS_FILE`
+- **Region**: Resolved from `AWS_REGION`, `AWS_DEFAULT_REGION`, profile config, or EC2 IMDS (cross-region buckets are automatically redirected).
+- **Endpoints**: `AWS_ENDPOINT_URL`, `AWS_ENDPOINT_URL_S3`, profile `endpoint_url`, or `[services]` sections.
+- **Applies to AWS catalogs**: The same chain signs requests to AWS Glue and S3 Tables.
+- **MFA & `aws login`**: Profiles requiring MFA prompts or `aws login` should use a profile configured with `credential_process = aws configure export-credentials --profile NAME`.
+
+This credential chain is verified against boto3 across 1,000+ configuration combinations using local mock servers for S3, STS, SSO, ECS, and IMDS in [tests/cloud-stores](../tests/cloud-stores), though it has not yet been tested against live AWS endpoints.
+
+## Troubleshooting
+
+| Error message | Likely cause and fix |
 |---|---|
-| `there is no table at ...` | The directory has no `metadata` directory. Check `--folder`. Files that no table knows need a path ending in `.parquet` or `read_parquet` |
-| `no catalog is attached` | There is no `~/.iceblood/init.sql` with an `ATTACH`. For tables in a folder give `--folder` |
-| `no files match ...` | The pattern matched nothing |
-| `status 403, and no AWS credentials were found: ...` | The rest of the message says each place that was looked in |
-| `status 403` | Credentials were found and refused, or don't cover this object. The first source that is there is used, so an old `AWS_ACCESS_KEY_ID` in the environment hides a good profile |
-| `status 400` | Often a session token missing or run out, or a region that doesn't match the endpoint |
-| `can't connect` | The address: the catalog's `URI`, `AWS_ENDPOINT_URL`, a proxy or a firewall |
+| `no catalog is attached` | No catalog is configured in `~/.iceblood/init.sql` or `ICEBERG_CATALOG_URI`, and `--folder` was not passed. Attach a catalog or pass `--folder`. |
+| `there is no table at ...` | Target directory has no `metadata/` folder. Verify `--folder` or catalog setup. For standalone files, use a `.parquet`/`.json` path or `read_parquet` / `read_json`. |
+| `no files match ...` | Glob pattern matched zero files. Pass `allow_empty = true` if empty matches should return zero rows. |
+| `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
+| `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
+| `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
+| `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
 
-Certificates that your system doesn't trust, as of a self-hosted store, go in `AWS_CA_BUNDLE`.
-
-Only public objects on Google Cloud Storage have been read from a real cloud service. Everything else has run against
-emulators and stand-ins, so a failure on a real service may well be a bug here.
+> [!NOTE]
+> Aside from public Google Cloud Storage objects, cloud backends have primarily been verified against emulators and simulators. Failures against live cloud services may indicate a bug in iceblood.
