@@ -80,6 +80,8 @@ So the work is linear for each match, whatever the pattern. DuckDB and DataFusio
 
 **Measures** are read from the found matches. Navigation and simple aggregates are computed while results are written. Any other aggregate, such as `median` or `list`, becomes a window over the matches, as in DuckDB. Filters on partition columns go below the match, and only columns that are needed are read.
 
+**Row patterns in windows** (`OVER (.. PATTERN ..)`, SQL:2016's other half) use the same matcher. It gives one row for each row of the input, with what the functions and measures say of the match that begins there, or nothing. So `sum(x) OVER w` is `sum(x)` over the whole match, `nth_value(x, 2)` is `FIRST(x, 1)`, and calls over the same window share one search. A frame that ends `n` rows on becomes the condition `count(*) <= n + 1` on every variable. The rules are those of the patch for PostgreSQL (its documentation as of 2026) and of Trino's manual. They differ in how far `PREV` and `NEXT` reach: we follow the patch, to the partition's ends. With `AFTER MATCH SKIP TO NEXT ROW` each match is added up by itself, so long overlapping matches cost their total length.
+
 **A JIT later:** conditions are ordinary programs of the engine, typed and self-contained, and the automaton's tables hold no pointers, so both could be compiled without other changes.
 
 ## Measured
@@ -131,7 +133,7 @@ Answers: 9,000 random queries (`tests/match/compare.py`) gave no wrong one again
 - **Joins before the matcher** (PVLDB 16). They pay when conditions are selective and a time window bounds the match. Our first pass already takes one lookup a row, so what is left to save is the sort and reading. A filter by partition gets part of that.
 - **Conditions pushed to the scan.** The partitions found by the rare condition could filter the scan of the other columns, as keys of a join do, and save reading them from a remote store.
 - **Long runs with aggregates over them.** `a+ b` with `a AS sum(x) < 1000` is still quadratic in the length of a run when nothing matches. Sums from the partition's start would let the leaps cover sums and counts of integers.
-- **Row patterns in windows** (`OVER (.. PATTERN ..)`), the standard's other half.
+- **`SEEK` in windows**, and aggregates such as `median` over them. PostgreSQL's patch has no `SEEK` either.
 
 ## Limits
 

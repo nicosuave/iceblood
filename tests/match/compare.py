@@ -1,9 +1,10 @@
 """Random MATCH_RECOGNIZE queries on small tables, against two other opinions: DuckDB 2.1 (when this Python has it) and
 a plain backtracking matcher below, written from the standard's rules with no cleverness.
 
-usage: compare.py BINARY [SEED] [COUNT] [cores | runs]
+usage: compare.py BINARY [SEED] [COUNT] [cores | runs | windows]
 
 With "cores" each query is about one partition of 300,000 rows, and iceblood on one core has the other opinion.
+With "windows" row patterns are in window functions, and only the plain matcher answers them too.
 With "runs" the rows change slowly, so that one variable holds for long, and iceblood without leaps has it."""
 import csv, io, os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -116,7 +117,7 @@ def ways(p, at, taken, hidden, m):
         raise TooHard
     match p:
         case ("row", v):
-            if at < len(m.rows):
+            if at < min(len(m.rows), m.start + m.reach):
                 now = taken + [(v, hidden)]
                 if m.holds(v, now):
                     yield now
@@ -277,6 +278,10 @@ def measure(r, one):
 class Matcher:
     def __init__(self, case, rows):
         self.case, self.rows, self.sets, self.steps = case, rows, case.sets, 0
+        # How many rows a match may have.
+        self.reach = getattr(case, "reach", None) or len(rows)
+        # The matches by their first rows.
+        self.found = {}
 
     def holds(self, v, taken):
         test = self.case.tests.get(v)
@@ -294,6 +299,7 @@ class Matcher:
                 self.start += 1
                 continue
             matched.update(range(s, s + len(taken)))
+            self.found[s] = View(self, s, taken, len(taken) - 1, None, self.number)
             if c.rows == "one":
                 out.append(self.line(s, View(self, s, taken, len(taken) - 1, None, self.number)))
             elif not taken:
@@ -377,6 +383,80 @@ class Case:
         except TooHard:
             return None
         return shown(out)
+
+
+def plain_pattern(r):
+    p = pattern(r, r.randint(1, 3))
+    return plain_pattern(r) if has_hidden(p) else p
+
+
+def drawn(make):
+    """What `make` draws, without the number of the match, which windows don't have, or what they can't compute."""
+    while True:
+        text, f = make()
+        if not any(x in text for x in ("MATCH_NUMBER", "string_agg", "DISTINCT")):
+            return text, f
+
+
+class WindowCase:
+    """Functions and measures over a window with a row pattern."""
+
+    def __init__(self, seed):
+        r = random.Random(seed)
+        self.rows = "one"
+        self.pattern = plain_pattern(r)
+        for v in VARIABLES:
+            if v not in variables(self.pattern):
+                self.pattern = ("seq", [self.pattern, ("many", ("row", v), 0, r.choice([None, 1]), False)])
+        self.sets = {"u": set(r.sample(VARIABLES, 2))}
+        chosen = {v: drawn(lambda: condition(r)) for v in VARIABLES if r.random() < 0.8} or {"a": drawn(lambda: condition(r))}
+        self.tests = {v: f for v, (_, f) in chosen.items()}
+        self.measures = [drawn(lambda: measure(r, True)) for _ in range(r.randint(1, 3))]
+        self.skip = r.choice(["past", "past", "next", "next", (r.choice(["FIRST", "LAST"]), r.choice(VARIABLES + ["u"]))])
+        end = r.choice([None, None, 0, 1, 2, 4])
+        self.reach = None if end is None else end + 1
+        small = lambda: None if r.random() < 0.1 else r.randint(0, 6)
+        self.data = [dict(p=p, o=o, x=small(), y=small()) for p in range(r.randint(1, 3)) for o in range(r.randint(1, 9))]
+        values = ", ".join("(%d, %d, %s, %s)" % (d["p"], d["o"], *(f"{d[c]}::INT" if d[c] is not None else "NULL::INT" for c in "xy")) for d in r.sample(self.data, len(self.data)))
+        skip = {"past": "PAST LAST ROW", "next": "TO NEXT ROW"}.get(self.skip) or f"TO {self.skip[0]} {self.skip[1]}"
+        x = lambda w: [w.value(i, 0, "x") for i in w.places(None, True)]
+        nth = lambda n: lambda w: x(w)[n] if -len(x(w)) <= n < len(x(w)) else None
+        # Each with what it is without a match.
+        known = [("sum(x)", lambda w: total("sum", x(w)), None), ("count(x)", lambda w: total("count", x(w)), 0), ("count(*)", lambda w: len(x(w)), 0), ("max(x)", lambda w: total("max", x(w)), None), ("first_value(x)", nth(0), None), ("last_value(x)", nth(-1), None), ("nth_value(x, 2)", nth(1), None)]
+        self.calls = r.sample(known, r.randint(1, 3)) + [(f"m{i}", f, None) for i, (_, f) in enumerate(self.measures)]
+        self.sql = (
+            "SELECT p, o, " + ", ".join(f"{text} OVER w" for text, _, _ in self.calls) + f", row_number() OVER w FROM (VALUES {values}) v(p, o, x, y) WINDOW w AS (PARTITION BY p ORDER BY o MEASURES "
+            + ", ".join(f"{text} AS m{i}" for i, (text, _) in enumerate(self.measures))
+            + f" ROWS BETWEEN CURRENT ROW AND {'UNBOUNDED' if end is None else end} FOLLOWING AFTER MATCH SKIP {skip} INITIAL PATTERN ({written(self.pattern)}) SUBSET u = ({', '.join(sorted(self.sets['u']))}) DEFINE "
+            + ", ".join(f"{v} AS {text}" for v, (text, _) in chosen.items())
+            + ")"
+        )
+
+    def plainly(self):
+        out = []
+        try:
+            for p in sorted({d["p"] for d in self.data}):
+                rows = [d for d in self.data if d["p"] == p]
+                m = Matcher(self, rows)
+                m.run()
+                for i, d in enumerate(rows):
+                    out.append([p, d["o"]] + [f(m.found[i]) if i in m.found else none for _, f, none in self.calls] + [i + 1])
+        except Refused:
+            return "error"
+        except TooHard:
+            return None
+        return shown(out)
+
+
+def on_windows(seed):
+    case = WindowCase(seed)
+    plain = case.plainly()
+    if plain is None:
+        return None, case.sql
+    mine = iceblood(case.sql)
+    if isinstance(mine, str) and mine.startswith("error") and plain == "error":
+        return "error", case.sql
+    return mine == plain, f"{case.sql}\nplain    {str(plain)[:600]}\niceblood {str(mine)[:600]}"
 
 
 def shown(rows):
@@ -482,7 +562,7 @@ def on_runs(seed):
 
 
 def cores(ask):
-    with ThreadPoolExecutor(3 if ask is on_runs else 2) as pool:
+    with ThreadPoolExecutor(2 if ask is on_cores else 3) as pool:
         all = list(pool.map(ask, range(SEED * 1000000, SEED * 1000000 + COUNT)))
     for same, sql in all:
         if same is False:
@@ -514,4 +594,4 @@ def main():
     sys.exit(wrong + other > 0)
 
 
-{"cores": lambda: cores(on_cores), "runs": lambda: cores(on_runs)}.get(sys.argv[4] if len(sys.argv) > 4 else "", main)()
+{"cores": lambda: cores(on_cores), "runs": lambda: cores(on_runs), "windows": lambda: cores(on_windows)}.get(sys.argv[4] if len(sys.argv) > 4 else "", main)()
