@@ -9,7 +9,41 @@ priv struct Worker<S> {
     priv scratch: Vec<i64>,
     /// An equality delete's key.
     priv key: Vec<i64>,
+    /// The first places seen in the scan's order, when their number is known, and the last one of
+    /// enough of them, by this worker or another.
+    priv firsts: Vec<i64>,
+    priv bar: Option<i64>,
     priv stats: ScanStats,
+}
+
+/// The lower of two bars.
+priv fn lower_bar(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+/// Notes the places of the batch's live rows. Rows level with the bar stay wanted: those it counts
+/// may not have been delivered yet.
+@overflow(wrap)
+priv fn note_places<S>(mut w: Worker<S>, o: ScanOrder) {
+    let limit: i64 = w.bar ?? std.i64.MAX
+    for i in 0..parquet.BATCH_WORDS {
+        let left: u64 = w.batch.sel[i] & if w.batch.has_nulls[o.col] { w.batch.valid[o.col][i] } else { std.u64.MAX }
+        while left != 0 {
+            let p: i64 = o.place(w.batch.ints[o.col][i * 64 + std.u64.trailing_zeros(left)])
+            left = left & (left - 1)
+            if p < limit { w.firsts.push(p) }
+        }
+    }
+    if w.firsts.len() >= std.num.max(o.want * 2, 128) { settle_bar(mut w, o) }
+}
+
+/// Keeps as many of the first places as are wanted; the last of them is a bar.
+priv fn settle_bar<S>(mut w: Worker<S>, o: ScanOrder) {
+    w.firsts.sort()
+    w.firsts.truncate(o.want)
+    w.bar = lower_bar(w.bar, .Some(w.firsts[o.want - 1]))
 }
 
 priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
@@ -24,6 +58,8 @@ priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
         batch: Batch.for_spec(spec),
         scratch: Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) },
         key: [],
+        firsts: [],
+        bar: .None,
         stats: ScanStats {},
     }
 }
@@ -35,6 +71,8 @@ priv enum Pass {
     Whole
     /// Only narrow the unit's live rows.
     Filter
+    /// The same again, because the bar is lower by now.
+    Again
     /// Deliver rows that were filtered already.
     Deliver
 }
@@ -71,7 +109,7 @@ priv fn run_unit<C, S: Sink<C>>(
         let col: view UnitColumn = u.columns[c]
         let used: bool = !col.missing && match pass {
             .Whole => col.used,
-            .Filter => col.filter,
+            .Filter | .Again => col.filter,
             .Deliver => spec.columns[c].output,
         }
         slot.push(if used { cur.len() } else { NO_CURSOR })
@@ -88,6 +126,7 @@ priv fn run_unit<C, S: Sink<C>>(
         copy_words(u.live, w0, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
         base += n
         let any: bool = parquet.sel_any(w.batch.sel)
+        let bar: Option<i64> = if spec.order is .None || pass == .Deliver { .None } else { lower_bar(w.bar, w.sink.bar(shared)) }
         if any && pass != .Deliver {
             w.stats.rows_in += count_bits(w.batch.sel)
             for c in 0..nc {
@@ -95,6 +134,17 @@ priv fn run_unit<C, S: Sink<C>>(
                 // Later filters needn't look at a batch the earlier ones emptied.
                 if !any { break }
                 filter_column(mut w, spec, c, mut cur, slot[c], early, mut lag[c], n, pass)?
+                any = parquet.sel_any(w.batch.sel)
+            }
+        }
+        if any && pass != .Deliver && spec.order is .Some(o) && (pass == .Whole || bar is .Some(_) || o.want > 0) {
+            // A filter on the column has read it by now.
+            if !is_filtered(spec, o.col) || !u.columns[o.col].filter {
+                read_column(mut w, .Int, o.col, u.columns[o.col].absent, mut cur, slot[o.col], early, mut lag[o.col], n)?
+            }
+            key_read[o.col] = base
+            if bar is .Some(b) {
+                keep_places(mut w.batch, o, b, n)
                 any = parquet.sel_any(w.batch.sel)
             }
         }
@@ -111,7 +161,9 @@ priv fn run_unit<C, S: Sink<C>>(
             }
             any = parquet.sel_any(w.batch.sel)
         }
-        if pass == .Filter {
+        // A row counts once, however often it is looked at.
+        if any && spec.order is .Some(o) && o.want > 0 && (pass == .Whole || pass == .Filter) { note_places(mut w, o) }
+        if pass == .Filter || pass == .Again {
             let k: u64 = std.num.min(parquet.BATCH_WORDS, u.live.len() - w0)
             copy_words(w.batch.sel, 0, mut u.live.slice_mut(w0, w0 + k))
         } else if any {
@@ -124,6 +176,7 @@ priv fn run_unit<C, S: Sink<C>>(
             w.sink.batch(shared, w.batch, w.tables)
             write_due<C, S>(mut w.sink)
             for c in 0..nc { w.tables[c].next_batch() }
+            if spec.brief && w.sink.full(shared) { break }
         }
         // Columns this batch didn't touch owe it a skip.
         for c in 0..nc { lag[c] += n }
@@ -168,7 +221,7 @@ priv fn filter_column<S>(
     }
     let .Some(r) = range_of(spec, c) else { return }
     let sets: bool = has_members(spec, c)
-    if sets || (pass == .Whole && spec.columns[c].output) {
+    if sets || is_ordering(spec, c) || (pass == .Whole && spec.columns[c].output) {
         let nulls: bool = parquet.cursor_read_i64(mut cur[k], bytes, n, mut w.batch.ints[c].slice_mut(0, n), mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))?
         w.batch.has_nulls[c] = nulls
         parquet.and_range_i64(w.batch.ints[c], n, r.lo, r.hi, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
@@ -176,6 +229,20 @@ priv fn filter_column<S>(
         if sets { for m in spec.members { if m.col == c { m.keep(w.batch.ints[c], n, mut w.batch.sel) } } }
     } else {
         parquet.cursor_and_range(mut cur[k], bytes, n, r.lo, r.hi, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))?
+    }
+}
+
+/// Clears the rows whose place in the order is past `bar`, and nulls unless they come first.
+@overflow(wrap)
+priv fn keep_places(mut b: Batch, o: ScanOrder, bar: i64, n: u64) {
+    let xs: [i64] = b.ints[o.col]
+    let keep: Vec<u64> = zero_words()
+    let (lo, hi): (i64, i64) = if o.descending { (o.place(bar), std.i64.MAX) } else { (std.i64.MIN, bar) }
+    parquet.sel_all(n, mut keep.slice_mut(0, parquet.BATCH_WORDS))
+    parquet.and_range_i64(xs, n, lo, hi, mut keep.slice_mut(0, parquet.BATCH_WORDS))
+    for w in 0..parquet.BATCH_WORDS {
+        let known: u64 = if b.has_nulls[o.col] { b.valid[o.col][w] } else { std.u64.MAX }
+        b.sel[w] = b.sel[w] & if o.nulls_first { keep[w] | ~known } else { keep[w] & known }
     }
 }
 
