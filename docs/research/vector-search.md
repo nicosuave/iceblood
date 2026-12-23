@@ -388,8 +388,8 @@ local disk. An exact search takes 1,300 ms. Making the index takes 110 s and 3.3
 
 This is what the measurements above predicted for second copies and 1-bit codes together (.973 with 32 lists). With all lists
 nothing is lost, so 100 candidates are enough for 10 rows on this data. On simulated S3 with 30 ms before each answer and
-90 MB/s a connection, one such search takes 0.39 s and 12.8 MB, and an exact one 3.7 s and 2,865 MB. Queries come from the
-same model as the data; ones unlike it are not measured yet.
+90 MB/s a connection, one such search takes 0.39 s and 12.8 MB, and an exact one 3.7 s and 2,865 MB. These
+queries come from the same model as the data.
 
 With a filter, for 60 of the queries, from the default of 32 lists:
 
@@ -402,6 +402,21 @@ With a filter, for 60 of the queries, from the default of 32 lists:
 | `id % 1000 = 7` | 0.1% | 1.000 | 1.0 | 44 ms | 1,227 ms |
 
 More lists are looked at the fewer rows are left. Without that, the 10% and 3% filters found .940 and .910 (50 queries).
+
+A second set, 500,000 OpenAI vectors of 1,536 floats, also with 100 queries: 32 lists find .989 in 39 ms, 128 find .996 in
+69 ms, and an exact search takes 1,139 ms. With `id % 10 = 3`, 32 lists find .986 in 63 ms (50 queries).
+
+Queries unlike the first set's data are harder, as the literature says. Of 100 each:
+
+| Queries | 32 lists | 128 lists | 512 lists |
+|---|---|---|---|
+| Two real ones added | .922 | .994 | .999 |
+| A real one plus a random direction of the same length | .883 | .935 | .950 |
+| A random direction | .195 | .287 | .325 |
+
+For the last two more lists don't help enough: the right rows are looked at, but aren't among the 100 whose exact distance is
+measured. RaBitQ's answer, which we lack, is to measure every row whose bound allows it to be among the nearest. From a random
+direction all rows are about equally far, so that its nearest mean little.
 
 ## Build order
 
@@ -420,7 +435,7 @@ The test that matters most: with every list probed and every candidate ranked ag
 
 ## What was not checked
 
-- Data other than the Cohere set, k other than 10, more than 1 million rows, and queries unlike the data.
+- k other than 10, more than 1 million rows, and real queries of another kind than the data, such as text against images.
 - Milvus' own source. LanceDB's article on RaBitQ and SOAR's own experiments were cut short when we fetched them.
 - Quickwit: we found nothing about vector search. Amazon's S3 Vectors, DARTH and QASP: only search results were seen.
 - arXiv 2210.11934 on fusing text and vector results: found, not read.

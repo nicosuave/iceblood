@@ -6,5 +6,9 @@ files go in `fts` and `hn` in the temporary directory.
 - `mk.py [ROWS_PER_FILE]` makes a table of eight files, with common and rare words, nulls, and position and
   equality deletes. `cmp.py BIN SEED N [scan|index|words]` then compares N random filters with `ref.py`, a second
   writing of the word rules: by scanning, with an index, or with an index without positions.
+- `rank.py BIN SEED N [scan|index]` compares the scores and the order of N random `bm25` searches over that table with the
+  formula in Python.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
   [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.
+- `s3.py` copies that table to a bucket, and `s3time.py BIN S3SIM` times the same searches, and rankings, over simulated S3 with
+  and without an index, each from nothing, with the bytes and requests that the store counted.

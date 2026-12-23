@@ -1,0 +1,182 @@
+/// Ranking from a text index: how often each word of a search is in a row's text, and how long the text is.
+///
+/// A column that is only asked for those ([[Column.tally]]) isn't read where an index has them. Each row reads
+/// as a text made up here ([[fts.counted_text]]), so that whoever counts its words finds what they would in the
+/// row's own. Rows alike in that share one text. Files that no index covers, or whose index is damaged, are read
+/// as ever.
+namespace scan
+
+/// The texts of a part's rows as they are made up: a text is one before it, with a word some times more.
+priv struct Made {
+    priv of: Vec<u32>,
+    /// For each text the one before it, the word added and how often. For the first ones, by length only, the
+    /// word is [[LENGTH]] and the number how many words there are in all.
+    priv texts: Vec<(u32, u32, u32)> = [],
+}
+
+priv const LENGTH: u32 = 0xffff_ffff
+
+/// Finds the tallies of `data`, by file, for all columns that want one. `hits` has the rows that are read of
+/// some files.
+priv fn tally_files(t: iceberg.Table, data: Vec<iceberg.Entry>, hits: Map<str, Found>, spec: ScanSpec, pool: objstore.Pool) -> Map<str, Vec<Tally>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Map<str, Vec<Tally>> = Map.new()
+    if data.len() == 0 || spec.only is .Some(_) { return out }
+    for c in 0..spec.columns.len() {
+        if spec.columns[c].tally.len() == 0 { continue }
+        let r: Result<(), ScanError> = try tally_column(t, data, hits, spec, c, pool, mut out)
+        // An index file that is gone counts as none.
+        if r is .Err(e) { if !is_gone(e) { fail e } }
+    }
+    out
+}
+
+/// Gives `f` what was found for it. Returns whether there was anything.
+priv fn take_tallies(mut all: Map<str, Vec<Tally>>, url: str, mut f: DataFile) -> bool {
+    let .Some(ts) = all.remove(url) else { return false }
+    for c in 0..ts.len() {
+        if ts[c].of.len() == 0 { continue }
+        f.same[c] = true
+        f.absent[c] = .Text([])
+    }
+    f.tallies = move ts
+    true
+}
+
+priv fn tally_column(t: iceberg.Table, data: Vec<iceberg.Entry>, hits: Map<str, Found>, spec: ScanSpec, c: u64, pool: objstore.Pool, mut out: Map<str, Vec<Tally>>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let words: Vec<Vec<u8>> = [w.clone() for w in spec.columns[c].tally if w.len() > 0]
+    let shelves: Vec<Shelf> = shelves_of(t, data, [spec.columns[c].field_id], pool)?
+    // A part that leaves out one of the words, for its length, can't tell.
+    for s in shelves { for w in words { if !s.part.knows(w) { return } } }
+    if shelves.len() == 0 { return }
+    let blocks: Vec<(u64, fts.Span)> = []
+    for s in 0..shelves.len() { for w in words { if shelves[s].part.block_of(w) is .Some(b) { blocks.push((s, b)) } } }
+    let got: Vec<Vec<u8>> = read_spans(blocks, shelves, pool)?
+    // Each part's words with their number, if any text has them. A damaged part has no bases left.
+    let entries: Vec<Vec<(u64, fts.Entry)>> = [[] for _ in shelves]
+    let bad: Vec<bool> = [false for _ in shelves]
+    let next: u64 = 0
+    for s in 0..shelves.len() {
+        for w in 0..words.len() {
+            if shelves[s].part.block_of(words[w]) is .None { continue }
+            next += 1
+            let r: Result<Option<fts.Entry>, fts.Damaged> = try shelves[s].part.find(got[next - 1], words[w])
+            match move r {
+                .Ok(.Some(e)) => { entries[s].push((w, move e)) }
+                .Ok(.None) => {}
+                .Err(_) => { bad[s] = true }
+            }
+        }
+    }
+    // Lists, counts and lengths in one round of requests.
+    let lists: Vec<(u64, fts.Span)> = []
+    for s in 0..shelves.len() {
+        for (_, e) in entries[s] {
+            if e.rows_at() is .Some(x) { lists.push((s, x)) }
+            if e.counts_at() is .Some(x) { lists.push((s, x)) }
+        }
+        for i in 0..pieces_of(shelves[s].part) { lists.push((s, shelves[s].part.sizes_at(i))) }
+    }
+    got = read_spans(lists, shelves, pool)?
+    next = 0
+    for s in 0..shelves.len() {
+        let mine: Vec<(Vec<u8>, Vec<u8>)> = []
+        for (_, e) in entries[s] {
+            let list: Vec<u8> = []
+            let counts: Vec<u8> = []
+            if e.rows_at() is .Some(_) { list = std.mem.take(mut got[next]); next += 1 }
+            if e.counts_at() is .Some(_) { counts = std.mem.take(mut got[next]); next += 1 }
+            mine.push((move list, move counts))
+        }
+        let from: u64 = next
+        next += pieces_of(shelves[s].part)
+        if bad[s] { continue }
+        let r: Result<Made, fts.Damaged> = try tally_part(shelves[s].part, entries[s], mine, got[from..next])
+        let .Ok(m) = move r else { continue }
+        for f in 0..shelves[s].files.len() {
+            let .Some(d) = shelves[s].files[f] else { continue }
+            let url: str = data[d].url.clone()
+            let rows: view Vec<u32> = m.of
+            let part: [u32] = rows[shelves[s].bases[f]..shelves[s].bases[f + 1]]
+            let some: Vec<u32> = if hits.lookup(url) is .Some(h) { only_rows(part, h.rows) } else { part.to_vec() }
+            let .Some(tally) = written(m, move some, words) else { continue }
+            let all: Vec<Tally> = out.lookup(url) ?? [Tally {} for _ in spec.columns]
+            all[c] = move tally
+            out.insert(move url, move all)
+        }
+    }
+}
+
+priv fn pieces_of(p: fts.Part) -> u64 { (p.rows + fts.SIZES - 1) / fts.SIZES }
+
+/// `of` with no text for all but `rows`.
+priv fn only_rows(of: [u32], rows: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(of.len(), NO_TEXT)
+    for r in rows { if r.to_u64() < of.len() { out[r.to_u64()] = of[r.to_u64()] } }
+    out
+}
+
+/// What the texts of a part's rows are made of. `lists` has the rows and the counts of each entry, `sizes` the
+/// lengths.
+priv fn tally_part(p: fts.Part, entries: Vec<(u64, fts.Entry)>, lists: Vec<(Vec<u8>, Vec<u8>)>, sizes: [Vec<u8>]) -> Made fails { fts.Damaged } {
+    let m = Made { of: Vec.with_capacity<u32>(p.rows) }
+    let by_length: Map<u32, u32> = Map.new()
+    for i in 0..sizes.len() {
+        for n in p.sizes(i, sizes[i])? {
+            if n == 0 { m.of.push(NO_TEXT); continue }
+            let known: Option<u32> = by_length.lookup(n)
+            if known is .Some(k) { m.of.push(k); continue }
+            by_length.insert(n, m.texts.len().to_u32())
+            m.of.push(m.texts.len().to_u32())
+            m.texts.push((0, LENGTH, n - 1))
+        }
+    }
+    for k in 0..entries.len() {
+        let (w, e): (u64, view fts.Entry) = (entries[k].0, entries[k].1)
+        let rows: Vec<u32> = e.rows(p, lists[k].0)?
+        let counts: Vec<u32> = e.counts(p, lists[k].0, lists[k].1)?
+        if counts.len() != rows.len() { fail fts.Damaged { what: "the number of counts" } }
+        let by_count: Map<u64, u32> = Map.new()
+        for i in 0..rows.len() {
+            let r: u64 = rows[i].to_u64()
+            let before: u32 = m.of[r]
+            if before == NO_TEXT { fail fts.Damaged { what: "a word in a row without a text" } }
+            let key: u64 = before.to_u64() << 32 | counts[i].to_u64()
+            let known: Option<u32> = by_count.lookup(key)
+            if known is .Some(x) { m.of[r] = x; continue }
+            by_count.insert(key, m.texts.len().to_u32())
+            m.of[r] = m.texts.len().to_u32()
+            m.texts.push((before, w.to_u32(), counts[i]))
+        }
+    }
+    m
+}
+
+/// The tally of rows whose texts in `m` are `of`, with those texts written out. `.None` if one can't be right.
+priv fn written(m: Made, move of: Vec<u32>, words: Vec<Vec<u8>>) -> Option<Tally> {
+    let t = Tally { of: move of }
+    let number: Vec<u32> = Vec.filled(m.texts.len(), NO_TEXT)
+    for i in 0..t.of.len() {
+        if t.of[i] == NO_TEXT { continue }
+        let k: u64 = t.of[i].to_u64()
+        if number[k] == NO_TEXT {
+            let .Some(text) = write_text(m, k, words) else { return .None }
+            number[k] = t.texts.len().to_u32()
+            t.texts.push(move text)
+        }
+        t.of[i] = number[k]
+    }
+    .Some(move t)
+}
+
+/// Text `k` of `m`, as [[fts.count_words]] takes it.
+priv fn write_text(m: Made, k: u64, words: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    let some: Vec<(Vec<u8>, u32)> = []
+    let (at, seen): (u64, u64) = (k, 0)
+    loop {
+        let (before, w, n) = m.texts[at]
+        if w == LENGTH { return if seen > n.to_u64() { .None } else { .Some(fts.counted_text(n, some)) } }
+        some.push((words[w.to_u64()].clone(), n))
+        seen += n.to_u64()
+        at = before.to_u64()
+    }
+}

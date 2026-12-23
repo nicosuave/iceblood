@@ -1,0 +1,111 @@
+/// Orders that keep rows together which are alike in several columns, for compaction (pkg/engine/recast.blood).
+/// A sample of the rows gives cut points for each column, and pkg/exec/curve.blood makes keys with them.
+namespace engine
+
+/// A function only compaction calls: the place of some columns on a curve.
+priv const CURVE_NAME: str = "%curve"
+
+/// Another one: which bucket a value is in.
+priv const BUCKET_NAME: str = "%bucket"
+
+/// How many rows to sample, about. Delta looks at 1 million for 1000 ranges.
+priv const SAMPLE_ROWS: i64 = 200_000
+
+/// The most bits of a column's rank, and of a place on a curve.
+priv const RANK_BITS: u64 = 10
+priv const CURVE_BITS: u64 = 62
+
+priv const CURVE_COLUMNS: u64 = 16
+
+/// What to sort by to follow a curve through `columns`. For one column that is the column.
+priv fn curve_keys(o: ledger.Open, columns: Vec<str>) -> Vec<sql.OrderItem> fails { Error } {
+    if columns.len() > CURVE_COLUMNS { fail said("a curve goes through $CURVE_COLUMNS columns at most") }
+    let seen: Vec<i32> = []
+    let cs: Vec<sql.Expr> = []
+    for c in columns {
+        let .Some(f) = o.table.field(c) else { fail said("there is no column $c") }
+        if seen.contains(f.id) { fail said("column $c is named twice") }
+        if f.typ is .Other { fail .Unsupported { what: "ordering by ${f.name} along a curve" } }
+        seen.push(f.id)
+        cs.push(column_at(["t", f.name.clone()]))
+    }
+    [sql.OrderItem { expr: if cs.len() == 1 { cs[0].clone() } else { sql_call(CURVE_NAME, cs) }, descending: false, nulls_first: .None }]
+}
+
+/// The rank bits of each of `n` columns.
+priv fn rank_bits(n: u64) -> u64 { std.num.min(RANK_BITS, CURVE_BITS / n) }
+
+/// Cut points for each of `columns`, from about every so many-th of `rows` rows.
+priv fn cut_points(j: Job, columns: Vec<str>, tables: Vec<TableInfo>, rows: i64, pool: objstore.Pool) -> Vec<Vec<exec.Ex>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let some: Vec<sql.Expr> = []
+    let step: i64 = rows / SAMPLE_ROWS
+    if step > 1 {
+        // A prime step, so that it doesn't keep in time with a pattern in the rows.
+        while !is_prime(step) { step += 1 }
+        let turn: sql.Expr = sql.Expr.Binary { op: .Mod, left: column_at(["t", PLACE_NAME]), right: sql.Expr.Number { text: "$step" } }
+        some.push(sql.Expr.Binary { op: .Eq, left: move turn, right: sql.Expr.Number { text: "0" } })
+    }
+    let q: sql.Query = sql.select_from([named_item(column_at(["t", c.clone()]), "") for c in columns], [target_ref("t")], some)
+    let s: Statement = optimize(bind(q, tables, []) catch { e => fail located("", e) })
+    let a: Answer = j.run(Prepared { statement: move s, tables: tables.clone() }, pool)?
+    let out: Vec<Vec<exec.Ex>> = [cuts_of(a, c, (1u64 << rank_bits(columns.len())) - 1) for c in 0..columns.len()]
+    a.close()
+    out
+}
+
+priv fn is_prime(n: i64) -> bool {
+    let d: i64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    n > 1
+}
+
+/// At most `most` values that cut column `c` of `a` into about equal parts, sorted, each once. The least value
+/// isn't one, as nothing is below it.
+priv fn cuts_of(a: Answer, c: u64, most: u64) -> Vec<exec.Ex> {
+    let col: view exec.Col = a.column(c)
+    let t: exec.Type = col.typ
+    let rows: Vec<u64> = [i for i in 0..a.rows() if col.has(i)]
+    let out: Vec<exec.Ex> = []
+    if rows.len() == 0 { return out }
+    let at: Vec<u64> = [(k * rows.len()) / (most + 1) for k in 0..most + 1]
+    if t.is_bytes() {
+        let words: view parquet.StrTable = a.words(c)
+        let all: Vec<Vec<u8>> = [words.at(col.vals[i].to_u64()).to_vec() for i in rows]
+        all.sort()
+        for k in 1..at.len() { if all[at[k]] != all[at[k - 1]] { out.push(exec.Ex.word(t, exec.show_bytes(t, all[at[k]]))) } }
+    } else if t == .Double {
+        let all: Vec<f64> = [std.f64.from_bits(col.vals[i].to_u64()) for i in rows]
+        all = [x for x in all if x == x]
+        if all.len() == 0 { return out }
+        all.sort_by(|x: f64, y: f64| -> std.Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } })
+        at = [(k * all.len()) / (most + 1) for k in 0..most + 1]
+        for k in 1..at.len() { if all[at[k]] != all[at[k - 1]] { out.push(exec.Ex.number(t, exec.Wide.of(std.f64.to_bits(all[at[k]]).to_i64()))) } }
+    } else {
+        let all: Vec<exec.Wide> = [col.at(i) for i in rows]
+        all.sort_by(|x: exec.Wide, y: exec.Wide| -> std.Ordering { x.cmp(y) })
+        for k in 1..at.len() { if all[at[k]] != all[at[k - 1]] { out.push(exec.Ex.number(t, all[at[k]])) } }
+    }
+    out
+}
+
+/// `p` with the columns of its curve ranked by `cuts`.
+priv fn with_cuts(p: Plan, cuts: Vec<Vec<exec.Ex>>, hilbert: bool) -> Plan {
+    let q: Plan = p.over([with_cuts(i, cuts, hilbert) for i in p.inputs()])
+    let .Project { input, items } = q else { return q }
+    let new: Vec<(u64, exec.Ex)> = []
+    for (id, e) in items {
+        if e.op != .Curve { new.push((id, e.clone())); continue }
+        let bits: i64 = rank_bits(e.args.len()).to_i64()
+        let ranks: Vec<exec.Ex> = []
+        for k in 0..e.args.len() {
+            let r = exec.Ex { op: .Rank, typ: .Int, args: [e.args[k].clone()], v: bits }
+            r.args.append_cloned(cuts[k])
+            ranks.push(move r)
+        }
+        new.push((id, exec.Ex { op: .Curve, typ: .Int, args: move ranks, v: bits, w: if hilbert { 1 } else { 0 } }))
+    }
+    Plan.Project { input: input.clone(), items: move new }
+}

@@ -11,6 +11,7 @@ under `iceblood-functions` in the temporary directory.
 | `aggregates.py BINARY SEED N [big]` | The same for aggregates and windows: random groups, filters, `DISTINCT` and frames. `big` reads the 3 million rows of `speed.py`, which has to have run, so that workers merge their groups, half of the time with 60 MB of memory so that they go to disk. |
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions.md`](../../docs/functions.md). `groups.json` has the headings. |
+| `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
 | `ask.py < FILE` | Prints DuckDB's answer, types or error for each line of expressions. |
 
 A new function gets a line in `KINDS` in `compare.py`. One difference is known: `repeat(null, 2)` has another type.
