@@ -1,0 +1,128 @@
+/// Outer joins of which a filter asks that at least one found a match.
+namespace engine
+
+/// Whether `e` can't be true for a row that has nulls in all of `ids`. Beyond the shapes that
+/// [[exec.rejects_null]] knows, it tries: `0 < coalesce(x, 0)` is false once `x` is null.
+priv fn drops_nulls(e: exec.Ex, ids: Vec<u64>) -> bool {
+    if exec.rejects_null(e, ids) { return true }
+    if !e.touches(ids) { return false }
+    match (try refold(nulled(e, ids))) {
+        .Ok(x) => x.is_false(),
+        // One that fails over nulls has to fail when it runs.
+        .Err(_) => false,
+    }
+}
+
+/// `e` with nulls for the columns `ids`.
+priv fn nulled(e: exec.Ex, ids: Vec<u64>) -> exec.Ex {
+    if e.op == .Col { return if ids.contains(e.v.to_u64()) { exec.Ex.null(e.typ) } else { e.clone() } }
+    let out = exec.Ex { op: e.op, typ: e.typ, v: e.v, w: e.w, s: e.s.clone() }
+    for a in e.args { out.args.push(nulled(a, ids)) }
+    out
+}
+
+/// The left joined inputs of which a row needs a match in at least one.
+priv fn needed_matches(w: Work, all: Vec<exec.Ex>) -> Vec<u64> {
+    for e in all {
+        let some: Vec<u64> = []
+        let ids: Vec<u64> = []
+        for i in 0..w.inputs.len() {
+            let .Some(j) = w.inputs[i].join else { continue }
+            if j.kind != .Left || !e.touches(w.inputs[i].ids) { continue }
+            some.push(i)
+            ids.append_copy(w.inputs[i].ids)
+        }
+        if some.len() > 0 && drops_nulls(e, ids) { return some }
+    }
+    []
+}
+
+/// The columns of `theirs` that input `i` has to equal in its columns: `(its column, the other)`.
+priv fn pairs_with(w: Work, i: u64, theirs: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(j) = w.inputs[i].join else { return out }
+    for e in j.on {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        if w.inputs[i].ids.contains(a) && theirs.contains(z) { out.push((a, z)) }
+        if w.inputs[i].ids.contains(z) && theirs.contains(a) { out.push((z, a)) }
+    }
+    out
+}
+
+/// A table, its columns, and which of them has to equal what.
+priv struct Match {
+    priv table: u64,
+    priv ids: Vec<u64>,
+    priv pairs: Vec<(u64, u64)>,
+}
+
+/// The fewest rows, by estimate, of a grouping worth looking matches up for.
+priv const WORTH_MATCHING: f64 = 100000.0
+
+/// Has groups that would find no match in any of the joins that need one dropped before they are made:
+/// their rows are looked up in the joined tables first. It takes a big grouping to be worth it, and tables
+/// that aren't bigger still, since those are better read once the keys of the groups are known.
+priv fn match_first(mut r: Runner, mut w: Work, all: Vec<exec.Ex>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let some: Vec<u64> = needed_matches(w, all)
+    if some.len() == 0 { return }
+    for p in 0..w.inputs.len() {
+        let x: view Input = w.inputs[p]
+        if x.join is .Some(_) || x.table is .Some(_) || x.rows < WORTH_MATCHING { continue }
+        let most: f64 = x.rows * 2.0
+        let ms: Vec<Match> = [Match { table: 0, ids: w.inputs[i].ids.clone(), pairs: pairs_with(w, i, x.ids) } for i in some if w.inputs[i].rows <= most]
+        if ms.len() < some.len() || ms.any(|m| m.pairs.len() == 0) || !groups_by(x.plan, ms) { continue }
+        for k in 0..some.len() {
+            run_input(mut r, mut w, some[k], pool)?
+            ms[k].table = w.inputs[some[k]].table ?? 0
+        }
+        let plan: Plan = w.inputs[p].plan.clone()
+        w.inputs[p].plan = with_matches(mut r, plan, ms)
+        r.trace.push("input $p only where it has a match")
+        return
+    }
+}
+
+/// `ms` in terms of the columns that `items` are made of, if each is a plain one.
+priv fn below(ms: Vec<Match>, items: Vec<(u64, exec.Ex)>) -> Option<Vec<Match>> {
+    let out: Vec<Match> = []
+    for m in ms {
+        let pairs: Vec<(u64, u64)> = []
+        for (mine, theirs) in m.pairs { for (id, e) in items { if id == theirs && e.op == .Col { pairs.push((mine, e.v.to_u64())) } } }
+        if pairs.len() < m.pairs.len() { return .None }
+        out.push(Match { table: m.table, ids: m.ids.clone(), pairs: move pairs })
+    }
+    .Some(move out)
+}
+
+/// Whether `p` makes groups by all the columns that `ms` read.
+priv fn groups_by(p: Plan, ms: Vec<Match>) -> bool {
+    match p {
+        .Filter { input, .. } => groups_by(input, ms),
+        .Project { input, items } => if below(ms, items) is .Some(b) { groups_by(input, b) } else { false },
+        .Aggregate { agg, .. } => agg.sets.len() == 0 && below(ms, agg.keys) is .Some(_),
+        _ => false,
+    }
+}
+
+/// `p`, for which [[groups_by]] holds, over only those rows that match one of `ms`.
+priv fn with_matches(mut r: Runner, p: Plan, ms: Vec<Match>) -> Plan {
+    match p {
+        .Filter { input, .. } => p.over([with_matches(mut r, input, ms)]),
+        .Project { input, items } => p.over([with_matches(mut r, input, below(ms, items) ?? [])]),
+        .Aggregate { input, agg } => p.over([only_matching(mut r, input, below(ms, agg.keys) ?? [])]),
+        _ => p.clone(),
+    }
+}
+
+priv fn only_matching(mut r: Runner, p: Plan, ms: Vec<Match>) -> Plan {
+    let out: Region = if p is .Region { inner } { inner.clone() } else { Region { parts: [p.clone()], hung: [], all: [], ids: p.outputs() } }
+    let any = exec.Ex { op: .Or, typ: .Bool }
+    for m in ms {
+        let mark: u64 = new_id(mut r, .Bool)
+        let on: Vec<exec.Ex> = [exec.Ex.eq(exec.Ex.col(b, r.columns[b].typ), exec.Ex.col(a, r.columns[a].typ)) for (a, b) in m.pairs]
+        out.hung.push(Hung { plan: .Stored { table: m.table, ids: m.ids.clone() }, join: JoinInfo { kind: .Mark, on: move on, mark: mark } })
+        any.args.push(exec.Ex.col(mark, .Bool))
+    }
+    out.all.push(if any.args.len() == 1 { any.args[0].clone() } else { move any })
+    Plan.Region { inner: move out }
+}
