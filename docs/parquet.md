@@ -73,8 +73,8 @@ type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits
 
 Rows that don't fit in `--memory` wait in temporary files and are read back in pieces. Then each piece starts a row group of
 its own for every directory, so a small `--memory` with many directories makes small row groups. A single file, or one for
-each directory, grows on disk as it is written. A store takes only whole files: there a single file has to fit in memory
-as it is stored, and `partition_by` may give a directory several files.
+each directory, grows on disk as it is written. To S3, Google Cloud and Azure it is sent in parts of 32 MB, up to 320 GB
+in all; for more, write several files. With many directories in a store, one may get several files.
 
 `COPY .. FROM` fills a table's columns by place, like `insert into .. from read_parquet(..)`, which has more options.
 
