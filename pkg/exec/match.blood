@@ -1,0 +1,732 @@
+/// `MATCH_RECOGNIZE`: finds runs of rows that fit a pattern, partition by partition.
+///
+/// What a variable's condition reads of its own row and of rows at a fixed distance is computed for all rows
+/// first, in batches, and becomes a mask of the variables that each row could be. [[Ahead]] then tells from which
+/// places of the pattern a match can still be completed, so a search only starts where one begins, and only goes
+/// where it can end. When a condition also depends on the rows matched so far, that part is evaluated during the
+/// search, which then may have to go back. It remembers what failed, as far as the conditions still to come can
+/// tell two ways to a row apart.
+namespace exec
+
+/// Where the next search starts after a match.
+@derive(Eq, Show)
+pub enum Skip {
+    PastLast
+    NextRow
+    /// At the first or last row that is one of some variables, a truth value for each variable.
+    ToFirst(Vec<bool>)
+    ToLast(Vec<bool>)
+}
+
+@derive(Copy, Eq, Show)
+pub enum CellKind {
+    /// A column's value at a row of the match: the `n`-th one from the first that is one of the variables, or from
+    /// the last, and then `by` rows on in the partition.
+    At { col: u64, last: bool, n: u64, by: i64 }
+    /// The variable that such a row is.
+    NameAt { last: bool, n: u64, by: i64 }
+    /// The match's number in its partition.
+    Number
+    /// Over the rows that are one of the variables. No column counts them.
+    Fold { kind: AggKind, col: Option<u64> }
+    /// Whether the row is one of the variables.
+    Among
+    /// A number that no other match has, whatever its partition.
+    Key
+    /// The row's place in its match, from 1, or 0 when it is in none.
+    Place
+    /// Whether the row is the last one of its match, or not in a match at all.
+    Ends
+    /// Whether the row is to be shown.
+    Shown
+}
+
+/// A value that a condition or a measure reads from the match.
+@derive(Eq, Show)
+pub struct Cell {
+    pub id: u64,
+    pub kind: CellKind,
+    /// The variables it is about, or none for all rows.
+    pub of: Vec<bool>,
+    /// Whether it sees the whole match from every row, and not only the rows up to that one.
+    pub whole: bool,
+}
+
+pub struct Matching {
+    pub partition: Vec<u64>,
+    pub order: Vec<SortKey>,
+    pub pattern: Pattern,
+    /// The name of each variable.
+    pub names: Vec<str>,
+    /// Columns with the values that another column has so many rows on: `(id, from, by)`.
+    pub shifts: Vec<(u64, u64, i64)>,
+    /// For each variable, conditions on a row that read the input's columns and `shifts`.
+    pub tests: Vec<Vec<Ex>>,
+    /// The same for conditions that also read `cells`.
+    pub later: Vec<Vec<Ex>>,
+    pub cells: Vec<Cell>,
+    /// The input's columns that the result has, and those it gains.
+    pub keep: Vec<u64>,
+    pub made: Vec<Cell>,
+    pub skip: Skip,
+    /// One row for each match, not one for each of its rows.
+    pub one: bool,
+    /// Whether matches without rows give one, the row that they are at.
+    pub empty: bool,
+    /// Whether rows in no match are there too.
+    pub unmatched: bool,
+    /// Whether hidden rows are there too. [[CellKind.Shown]] tells them apart.
+    pub hidden: bool,
+}
+
+/// Every column of the input that it reads.
+pub fn Matching.reads(m: Matching) -> Vec<u64> {
+    let out: Vec<u64> = m.keep.clone()
+    out.append_copy(m.partition)
+    for k in m.order { out.push(k.id) }
+    let made: Vec<u64> = [c.id for c in m.cells]
+    for (id, from, _) in m.shifts {
+        out.push(from)
+        made.push(id)
+    }
+    for c in m.cells { if c.reads() is .Some(id) { out.push(id) } }
+    for c in m.made { if c.reads() is .Some(id) { out.push(id) } }
+    for all in m.tests { for e in all { e.columns(mut out) } }
+    for all in m.later { for e in all { e.columns(mut out) } }
+    [id for id in out if !made.contains(id)]
+}
+
+pub fn Cell.reads(c: Cell) -> Option<u64> {
+    match c.kind {
+        .At { col, .. } => .Some(col),
+        .Fold { col, .. } => col,
+        _ => .None,
+    }
+}
+
+/// The type of a cell over a column of type `arg`.
+pub fn Cell.typ(c: Cell, arg: Type) -> Type {
+    match c.kind {
+        .At { .. } => arg,
+        .NameAt { .. } => .Text,
+        .Number | .Key | .Place => .Int,
+        .Among | .Ends | .Shown => .Bool,
+        .Fold { kind, .. } => agg_type(kind, arg),
+    }
+}
+
+/// Not a row.
+priv const NO_ROW: u32 = 0xffff_ffff
+/// Not a place in the pattern: the row is in no match.
+priv const LOOSE: u32 = 0xffff_fffd
+/// The most variables, which are bits of a word.
+priv const MOST_VARS: u64 = 64
+
+/// The rows in the order of the search, and what is known of them before it.
+pub struct Field {
+    /// Partitions and the order. `order[i]` is row `i`'s place in the input.
+    priv lane: Lane,
+    /// The table with the columns that conditions and cells read, in that order.
+    priv table: u64,
+    /// The variables each row could be.
+    priv masks: Vec<u64>,
+    /// How to run the conditions in `later`, for each variable.
+    priv checks: Vec<Option<Checked>>,
+    /// The register of each of `cells`.
+    priv regs: Vec<u32>,
+    /// The dictionary of the variables' names.
+    priv names: u64,
+}
+
+@derive(Copy)
+pub struct Checked {
+    priv from: u64,
+    priv to: u64,
+    priv reg: u32,
+}
+
+/// Rows of the result, and the cells of each.
+priv struct Found {
+    /// The row that each is made from.
+    priv rows: Vec<u32>,
+    /// For each cell of `made`: the row its value is at if it is an `At`, or else the value.
+    priv at: Vec<Vec<u32>>,
+    priv cols: Vec<Col>,
+}
+
+/// Runs `m` over the rows of `table`. With `thin`, partitions that can't have a match may be left out before the sort.
+pub fn match_rows(mut cx: Context, given: u64, m: Matching, thin: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let table: u64 = given
+    if m.names.len() > MOST_VARS { fail unsupported("more than $MOST_VARS pattern variables") }
+    if cx.on_disk(table) { return cx.match_apart(table, m, thin)? }
+    if thin { table = cx.likely_parts(table, m) }
+    let a: Automaton = Automaton.of(m.pattern.within_rows(cx.rows(table)))?
+    let f: Field = cx.lay_out(table, m)?
+    let spans: Vec<(u64, u64)> = part_spans(f.lane, cx.workers)
+    let shared: view Context = cx
+    let made: Vec<Result<Found, Error>> = std.tasks.par_map_dynamic<(u64, u64), Result<Found, Error>>(spans, 1, |x: (u64, u64)| -> Result<Found, Error> { try search_span(shared, m, a, f, x.0, x.1) })
+    let all: Vec<Found> = []
+    for r in move made {
+        match move r {
+            .Ok(x) => { all.push(move x) }
+            .Err(e) => { fail e }
+        }
+    }
+    cx.gather_found(table, m, f, move all)
+}
+
+/// Rows on disk are matched a piece at a time, each with whole partitions.
+priv fn Context.match_apart(mut cx: Context, table: u64, m: Matching, thin: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if m.partition.len() == 0 {
+        cx.load(table)?
+        return match_rows(mut cx, table, m, thin)?
+    }
+    let bytes: u64 = cx.size(table) * 2 + cx.rows(table) * 32
+    let parts: Vec<u64> = cx.split(table, m.partition, cx.pieces(bytes), 0)?
+    let none: Vec<u64> = []
+    let old: Vec<u64> = cx.refine(mut parts, m.partition, mut none, [], false, cx.size(table))?
+    let made: Vec<u64> = []
+    for t in parts {
+        if cx.rows(t) == 0 && made.len() > 0 { continue }
+        cx.load(t)?
+        made.push(match_rows(mut cx, t, m, thin)?)
+        cx.empty(t)
+        cx.ease(made)?
+    }
+    let out: u64 = cx.stack(made)?
+    for t in old { cx.discard(t) }
+    out
+}
+
+/// A condition that more than one in so many rows meet leaves hardly a partition out.
+priv const RARE: u64 = 64
+
+/// The rows of the partitions that have a row for a variable that no match is without, which can be asked before
+/// they are sorted. All of them if that wouldn't leave out many.
+priv fn Context.likely_parts(mut cx: Context, table: u64, m: Matching) -> u64 needs { std.tasks.Tasks } {
+    let n: u64 = cx.rows(table)
+    if m.partition.len() == 0 || m.unmatched || n < SPLIT_ROWS { return table }
+    let moved: Vec<u64> = [id for (id, _, _) in m.shifts]
+    let must: Vec<u64> = m.pattern.required()
+    let tests: Vec<Vec<Ex>> = []
+    for v in must {
+        let some: Vec<Ex> = [e.clone() for e in m.tests[v] if !e.touches(moved) && !e.draws()]
+        if some.len() > 0 { tests.push(move some) }
+    }
+    if tests.len() == 0 { return table }
+    // If a condition fails, the search says so.
+    let masks: Vec<u64> = cx.mask_rows(table, tests) catch { _ => return table }
+    let counts: Vec<u64> = count_bits(masks, tests.len())
+    let k: u64 = 0
+    for i in 0..counts.len() { if counts[i] < counts[k] { k = i } }
+    if counts[k] > n / RARE { return table }
+    // Rows whose first key has no such row are in none of those partitions.
+    let keys: view Col = cx.stored(table, m.partition[0])
+    let (wanted, missing): (Set<i64>, bool) = (Set.new(), false)
+    for i in 0..n {
+        if (masks[i] >> k) & 1 == 0 { continue }
+        if keys.has(i) { let _ = wanted.insert(keys.vals[i]) } else { missing = true }
+    }
+    let kept: Vec<Vec<u32>> = std.tasks.par_map<(u64, u64), Vec<u32>>(stretches(n), |s: (u64, u64)| -> Vec<u32> { [i.to_u32() for i in s.0..s.1 if if keys.has(i) { wanted.contains(keys.vals[i]) } else { missing }] })
+    let rows: Vec<u32> = []
+    for some in kept { for i in some { rows.push(i) } }
+    if rows.len() > n / 2 { table } else { cx.in_order(table, rows) }
+}
+
+/// How many of `masks` have each of the first `vars` bits.
+@overflow(wrap)
+priv fn count_bits(masks: Vec<u64>, vars: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(vars, 0)
+    for v in 0..vars {
+        let k: u64 = 0
+        for x in masks { k += (x >> v) & 1 }
+        out[v] = k
+    }
+    out
+}
+
+/// Sorts the rows, and evaluates what doesn't depend on a match.
+priv fn Context.lay_out(mut cx: Context, table: u64, m: Matching) -> Field needs { std.tasks.Tasks } fails { Error } {
+    let store: u64 = cx.tables[table].store
+    let lane: Lane = make_lane(cx, cx.stores[store], places(cx, table, m.partition)?, m.order, places(cx, table, [k.id for k in m.order])?)
+    // Only what is read again and again is copied in order.
+    let used: Vec<u64> = [from for (_, from, _) in m.shifts]
+    for c in m.cells { if c.reads() is .Some(id) { used.push(id) } }
+    for c in m.made { if c.reads() is .Some(id) { used.push(id) } }
+    for all in m.tests { for e in all { e.columns(mut used) } }
+    for all in m.later { for e in all { e.columns(mut used) } }
+    let some = Table { store: store, ids: [if used.contains(id) { id } else { NO_NAME } for id in cx.tables[table].ids] }
+    cx.tables.push(move some)
+    let sorted: u64 = cx.tables.len() - 1
+    if !in_place(lane.order) { sorted = cx.in_order(sorted, lane.order) }
+    for (id, from, by) in m.shifts {
+        let at: Vec<u32> = moved_rows(lane, by)
+        let col: Col = pick_rows(cx.stored(sorted, from), at)
+        sorted = cx.gain(sorted, id, move col)
+    }
+    let names: parquet.StrTable = parquet.StrTable.new()
+    for n in m.names { let _ = names.intern(n) }
+    let dict: u64 = cx.add_dict(move names)
+    let masks: Vec<u64> = cx.mask_rows(sorted, m.tests)?
+    let f = Field { lane: move lane, table: sorted, masks: move masks, checks: [], regs: [], names: dict }
+    cx.prepare(mut f, m)?
+    f
+}
+
+/// The table with one more column.
+priv fn Context.gain(mut cx: Context, table: u64, id: u64, move col: Col) -> u64 {
+    let store: u64 = cx.tables[table].store
+    let ids: Vec<u64> = cx.tables[table].ids.clone()
+    while ids.len() < cx.stores[store].cols.len() { ids.push(NO_NAME) }
+    ids.push(id)
+    cx.stores[store].cols.push(move col)
+    cx.tables.push(Table { store: store, ids: move ids })
+    cx.tables.len() - 1
+}
+
+priv fn in_place(order: [u32]) -> bool {
+    for i in 0..order.len() { if order[i].to_u64() != i { return false } }
+    true
+}
+
+/// For each row the one `by` rows on, if it is in the same partition.
+priv fn moved_rows(l: Lane, by: i64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let out: Vec<u32> = Vec.filled<u32>(l.order.len(), NO_ROW)
+    std.tasks.par_for_chunks_mut<u32>(mut out.slice_mut(0, out.len()), STRETCH_ROWS, |k: u64, mut to: [u32]| {
+        let base: u64 = k * STRETCH_ROWS
+        move_rows(l.part[base..base + to.len()], l.part_end[base..base + to.len()], base, by, mut to)
+    })
+    out
+}
+
+@overflow(wrap)
+priv fn move_rows(part: [u32], end: [u32], base: u64, by: i64, mut to: [u32]) requires part.len() == to.len() && end.len() == to.len() {
+    for i in 0..to.len() {
+        let at: i64 = std.i64.saturating_add((base + i).to_i64(), by)
+        if at >= part[i].to_i64() && at < end[i].to_i64() { to[i] = at.to_u32() }
+    }
+}
+
+/// The values of `c` at rows `at`, null for [[NO_ROW]].
+priv fn pick_rows(c: Col, at: Vec<u32>) -> Col needs { std.tasks.Tasks } {
+    let n: u64 = at.len()
+    let out = Col { typ: c.typ, vals: Vec.filled<i64>(n, 0), dict: c.dict }
+    std.tasks.par_for_chunks_mut<i64>(mut out.vals.slice_mut(0, n), STRETCH_ROWS, |k: u64, mut to: [i64]| { pick_some(c.vals, at[k * STRETCH_ROWS..k * STRETCH_ROWS + to.len()], mut to) })
+    if c.high.len() > 0 {
+        out.high = Vec.filled<i64>(n, 0)
+        std.tasks.par_for_chunks_mut<i64>(mut out.high.slice_mut(0, n), STRETCH_ROWS, |k: u64, mut to: [i64]| { pick_some(c.high, at[k * STRETCH_ROWS..k * STRETCH_ROWS + to.len()], mut to) })
+    }
+    out.valid = Vec.filled<u64>((n + 63) / 64, 0)
+    let holes: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    std.tasks.par_for_chunks_mut<u64>(mut out.valid.slice_mut(0, (n + 63) / 64), STRETCH_ROWS / 64, |k: u64, mut to: [u64]| { if some_missing(c, at[k * STRETCH_ROWS..std.num.min(n, (k + 1) * STRETCH_ROWS)], mut to) { holes.store(true, .Relaxed) } })
+    out.nulls = holes.load(.Relaxed)
+    if !out.nulls { out.valid = [] }
+    out
+}
+
+@overflow(wrap)
+priv fn pick_some(xs: [i64], at: [u32], mut to: [i64]) requires at.len() == to.len() { for i in 0..to.len() { if at[i] != NO_ROW { to[i] = xs[at[i].to_u64()] } } }
+
+/// Marks the rows that have a value. Says whether one hasn't.
+@overflow(wrap)
+priv fn some_missing(c: Col, at: [u32], mut to: [u64]) -> bool {
+    let any: bool = false
+    for i in 0..at.len() {
+        let has: bool = at[i] != NO_ROW && c.has(at[i].to_u64())
+        any = any || !has
+        if has { to[i >> 6] = to[i >> 6] | (1u64 << (i & 63)) }
+    }
+    any
+}
+
+// ---- Conditions ----
+
+/// The variables that each row of `table` could be, as far as their `tests` can tell.
+priv fn Context.mask_rows(mut cx: Context, table: u64, tests: Vec<Vec<Ex>>) -> Vec<u64> needs { std.tasks.Tasks } fails { Error } {
+    let n: u64 = cx.rows(table)
+    let always: u64 = 0
+    for v in 0..tests.len() { if tests[v].len() == 0 { always |= 1u64 << v } }
+    let out: Vec<u64> = Vec.filled<u64>(n, always)
+    if tests.all(|all: Vec<Ex>| -> bool { all.len() == 0 }) || n == 0 { return out }
+    let c = Compiler { p: Prog.empty(), binds: [], known: [], alone: false, words: false, shapes: cx.shapes.clone() }
+    let at: u32 = c.reg(.Int, .None)
+    c.p.rows = at
+    c.bind_store(cx, table, at, true, false)
+    let regs: Vec<(u64, u32)> = []
+    for v in 0..tests.len() { if tests[v].len() > 0 { regs.push((v, c.conditions(tests[v], [])?)) } }
+    cx.progs = [move c.p]
+    let shared: view Context = cx
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let workers: u64 = std.num.min(cx.workers, (n + STRETCH_ROWS - 1) / STRETCH_ROWS)
+    let done: Vec<(Vec<(u64, Vec<u64>)>, Option<Error>)> = std.tasks.run_workers<(Vec<(u64, Vec<u64>)>, Option<Error>)>(workers, |_k: u64| -> (Vec<(u64, Vec<u64>)>, Option<Error>) {
+        let w: Worker = Worker.new(shared, 0)
+        let mine: Vec<(u64, Vec<u64>)> = []
+        while w.error is .None {
+            let from: u64 = next.fetch_add(STRETCH_ROWS, .Relaxed)
+            if from >= n { break }
+            let some: Vec<u64> = Vec.filled<u64>(std.num.min(n - from, STRETCH_ROWS), always)
+            w.mask_stretch(shared, regs, from, mut some)
+            mine.push((from, move some))
+        }
+        (move mine, w.error.clone())
+    })
+    for (some, e) in done {
+        if e is .Some(x) { fail x.clone() }
+        for (from, masks) in some { out.items.copy_from_slice(from, masks, 0, masks.len()) }
+    }
+    out
+}
+
+/// Sets the bit of each variable whose condition holds, for the rows from `from` on.
+@overflow(wrap)
+priv fn Worker.mask_stretch(mut w: Worker, cx: Context, regs: Vec<(u64, u32)>, from: u64, mut out: Vec<u64>) {
+    let base: u64 = 0
+    let none: scan.Batch = scan.Batch.for_spec(scan.ScanSpec { columns: [], ranges: [] })
+    let halt: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    while base < out.len() {
+        let n: u64 = std.num.min(BATCH, out.len() - base)
+        w.count_from(cx, from + base, n)
+        let _ = w.exec_only(cx, halt, none, [], 0, cx.progs[0].ins.len(), n)
+        for (v, r) in regs {
+            w.check(r, n)
+            set_where(w.regs[r.to_u64()].vals.slice(0, n), v, mut out.slice_mut(base, base + n))
+        }
+        if w.error is .Some(_) { return }
+        base += n
+    }
+}
+
+/// The rows of a batch: `n` of them from `from` on.
+@overflow(wrap)
+pub fn Worker.count_from(mut w: Worker, cx: Context, from: u64, n: u64) {
+    let at: u64 = cx.progs[w.branch].rows.to_u64()
+    w.regs[at].reset()
+    let out: [i64] = w.regs[at].vals.slice_mut(0, n)
+    for i in 0..n { out[i] = (from + i).to_i64() }
+}
+
+@overflow(wrap)
+priv fn set_where(xs: [i64], v: u64, mut out: [u64]) requires xs.len() == out.len() { for i in 0..out.len() { out[i] = out[i] | ((if xs[i] != 0 { 1u64 } else { 0u64 }) << v) } }
+
+/// Compiles the conditions that depend on the match. Each runs on one row, with the cells it reads in registers.
+priv fn Context.prepare(mut cx: Context, mut f: Field, m: Matching) fails { Error } {
+    cx.progs = [Prog.empty()]
+    if m.cells.len() == 0 && m.later.all(|all: Vec<Ex>| -> bool { all.len() == 0 }) { return }
+    let c = Compiler { p: Prog.empty(), binds: [], known: [], alone: false, words: false, shapes: cx.shapes.clone() }
+    let at: u32 = c.reg(.Int, .None)
+    c.p.rows = at
+    c.bind_store(cx, f.table, at, false, false)
+    for x in m.cells {
+        let (arg, dict) = cx.arg_of(f.table, x)?
+        let t: Type = x.typ(arg)
+        let r: u32 = c.reg(t, if x.kind is .NameAt { .. } { .Shared(f.names) } else if t.is_bytes() { .Shared(dict) } else { .None })
+        c.bind(x.id, r)
+        f.regs.push(r)
+    }
+    for all in m.later {
+        if all.len() == 0 {
+            f.checks.push(.None)
+            continue
+        }
+        // Another variable's instructions may not have run on the row.
+        c.known.clear()
+        let from: u64 = c.p.ins.len()
+        let r: u32 = c.conditions(all, [])?
+        f.checks.push(.Some(Checked { from: from, to: c.p.ins.len(), reg: r }))
+    }
+    cx.progs = [move c.p]
+}
+
+/// The type and the dictionary of the column that a cell reads.
+pub fn Context.arg_of(cx: Context, table: u64, c: Cell) -> (Type, u64) fails { Error } {
+    let .Some(id) = c.reads() else { return (.Int, 0) }
+    let at: u64 = cx.column(table, id)?
+    let col: view Col = cx.stores[cx.tables[table].store].cols[at]
+    (col.typ, col.dict)
+}
+
+// ---- The search ----
+
+/// What a search in one stretch of the rows works with.
+pub struct Search {
+    priv ahead: Ahead,
+    /// The first row of the partition, and for each row of it the set of places it fits.
+    priv base: u64,
+    priv sets: Vec<u32>,
+    /// The match at hand: its first row, its number and each row's place in the pattern.
+    priv start: u64,
+    priv number: u64,
+    priv path: Vec<u32>,
+    priv w: Worker,
+    priv tried: Tried,
+}
+
+priv fn search_span(cx: Context, m: Matching, a: Automaton, f: Field, lo: u64, hi: u64) -> Found fails { Error } {
+    let out = Found { rows: [], at: [[] for _ in m.made], cols: [] }
+    for c in m.made {
+        let (arg, dict) = cx.arg_of(f.table, c)?
+        out.cols.push(Col.new(c.typ(arg), if c.kind is .NameAt { .. } { f.names } else { dict }))
+    }
+    let s = Search { ahead: Ahead.new(a), base: lo, sets: [], start: 0, number: 0, path: [], w: Worker.new(cx, 0), tried: Tried.new(m, a) }
+    let e: Emitter = Emitter.new(m)
+    let from: u64 = lo
+    while from < hi {
+        let to: u64 = f.lane.part_end[from].to_u64()
+        s.partition(cx, m, a, f, from, to, mut e, mut out)?
+        from = to
+    }
+    out
+}
+
+/// Finds the matches in rows `from..to`.
+priv fn Search.partition(mut s: Search, cx: Context, m: Matching, a: Automaton, f: Field, from: u64, to: u64, mut e: Emitter, mut out: Found) fails { Error } {
+    let n: u64 = to - from
+    s.base = from
+    s.number = 0
+    if s.sets.len() < n { s.sets = Vec.filled<u32>(n, 0) }
+    s.ahead.look(a, f.masks[from..to], mut s.sets.slice_mut(0, n))
+    let later: bool = f.checks.len() > 0
+    if later { s.tried.forget() }
+    let i: u64 = 0
+    // The end of the match that went furthest.
+    let taken: u64 = 0
+    while i < n {
+        if !m.unmatched {
+            i = s.next_start(i, n)
+            if i == n { break }
+        }
+        s.start = i
+        s.path.clear()
+        s.number += 1
+        let found: bool = s.may_start(a, i) && (if later { s.go_back_and_forth(cx, m, a, f, n)? } else { s.go_ahead(a, n) })
+        if !found {
+            s.number -= 1
+            if m.unmatched && i >= taken { e.loose(m, f, from + i, mut out) }
+            i += 1
+            continue
+        }
+        e.found(cx, m, a, f, s, to, mut out)?
+        taken = std.num.max(taken, i + s.path.len())
+        i = if s.path.len() == 0 { i + 1 } else { s.after_match(m, a, i)? }
+    }
+}
+
+/// The first row from `i` on that a match could begin with.
+@overflow(wrap)
+priv fn Search.next_start(s: Search, i: u64, n: u64) -> u64 {
+    if i == 0 { return 0 }
+    let k: u64 = i
+    let begin: [u32] = s.ahead.begin
+    let sets: [u32] = s.sets[0..n]
+    while k < sets.len() && begin[sets[k].to_u64()] == NOWHERE { k += 1 }
+    k
+}
+
+priv fn Search.may_start(s: Search, a: Automaton, i: u64) -> bool {
+    let set: u64 = s.sets[i].to_u64()
+    if i > 0 { s.ahead.begin[set] != NOWHERE } else { s.ahead.pick(set, a.next(a.places() + 1), 0).0 != NOWHERE }
+}
+
+/// The match from `s.start` on when no condition depends on it: every step is right the first time.
+@overflow(wrap)
+priv fn Search.go_ahead(mut s: Search, a: Automaton, n: u64) -> bool {
+    let i: u64 = s.start
+    let at: u64 = a.places() + (if i == 0 { 1u64 } else { 0u64 })
+    while i < n {
+        let (p, _) = s.ahead.pick(s.sets[i].to_u64(), a.next(at), 0)
+        if p == DONE { return true }
+        if p == NOWHERE { return false }
+        s.path.push(p)
+        at = p.to_u64()
+        i += 1
+    }
+    true
+}
+
+/// Where to search next after the match from row `i` on.
+priv fn Search.after_match(s: Search, m: Matching, a: Automaton, i: u64) -> u64 fails { Error } {
+    let k: Option<u64> = match m.skip {
+        .PastLast => .Some(s.path.len()),
+        .NextRow => .Some(1),
+        .ToFirst(of) => first_among(s.path, a, of),
+        .ToLast(of) => last_among(s.path, a, of),
+    }
+    let .Some(by) = k else { fail .Value { what: "AFTER MATCH SKIP TO a variable that has no row in a match" } }
+    if by == 0 { fail .Value { what: "AFTER MATCH SKIP TO the first row of a match, which would be found again" } }
+    i + by
+}
+
+/// Whether a row at place `p` is one of the variables `of`.
+@inline
+priv fn is_one(a: Automaton, p: u32, of: [bool]) -> bool { of.len() == 0 || of[a.vars[p.to_u64()].to_u64()] }
+
+priv fn first_among(path: [u32], a: Automaton, of: [bool]) -> Option<u64> {
+    for i in 0..path.len() { if is_one(a, path[i], of) { return .Some(i) } }
+    .None
+}
+
+priv fn last_among(path: [u32], a: Automaton, of: [bool]) -> Option<u64> {
+    for t in 0..path.len() { if is_one(a, path[path.len() - 1 - t], of) { return .Some(path.len() - 1 - t) } }
+    .None
+}
+
+// ---- The result ----
+
+/// Writes matches down as rows.
+priv struct Emitter {
+    /// The rows of a match that a cell is about.
+    priv hits: Vec<u32>,
+}
+
+priv fn Emitter.new(_m: Matching) -> Emitter { Emitter { hits: [] } }
+
+/// Adds a value to a column, or null.
+priv fn Col.add_value(mut c: Col, v: Option<Wide>) {
+    let i: u64 = c.vals.len()
+    c.vals.push(0)
+    if c.high.len() > 0 { c.high.push(0) }
+    if c.nulls {
+        if c.valid.len() <= i >> 6 { c.valid.push(0) }
+        if v is .Some(_) { c.valid[i >> 6] = c.valid[i >> 6] | (1u64 << (i & 63)) }
+    }
+    if v is .Some(x) { c.put(i, x) } else { c.put_null(i) }
+}
+
+/// A row that is in no match.
+priv fn Emitter.loose(mut e: Emitter, m: Matching, f: Field, row: u64, mut out: Found) {
+    out.rows.push(row.to_u32())
+    for k in 0..m.made.len() {
+        match m.made[k].kind {
+            .At { .. } => { out.at[k].push(NO_ROW) }
+            .Among => { out.cols[k].add_value(.Some(Wide.of(0))) }
+            .Ends | .Shown => { out.cols[k].add_value(.Some(Wide.of(1))) }
+            .Key => { out.cols[k].add_value(.Some(Wide.of(row.to_i64()))) }
+            .Place => { out.cols[k].add_value(.Some(Wide.of(0))) }
+            _ => { out.cols[k].add_value(.None) }
+        }
+    }
+    e.hits.clear()
+}
+
+/// The match that `s` is at, in a partition that ends before row `to`.
+priv fn Emitter.found(mut e: Emitter, cx: Context, m: Matching, a: Automaton, f: Field, s: Search, to: u64, mut out: Found) fails { Error } {
+    let from: u64 = s.base + s.start
+    let len: u64 = s.path.len()
+    if len == 0 && !m.one && !m.empty { return }
+    // One row for a match without any, too.
+    if m.one || len == 0 { out.rows.push(from.to_u32()) } else {
+        for i in 0..len { if m.hidden || !a.hidden[s.path[i].to_u64()] { out.rows.push((from + i).to_u32()) } }
+    }
+    let need: u64 = out.rows.len()
+    for k in 0..m.made.len() {
+        let c: view Cell = m.made[k]
+        match c.kind {
+            .At { last, n, by, .. } => { e.rows_at(m, a, s, c, last, n, by, to, mut out.at[k]) }
+            .NameAt { last, n, by } => {
+                let at: Vec<u32> = []
+                e.rows_at(m, a, s, c, last, n, by, to, mut at)
+                for row in at {
+                    let inside: bool = row != NO_ROW && row.to_u64() >= from && row.to_u64() < from + len
+                    out.cols[k].add_value(if inside { .Some(Wide.of(a.vars[s.path[row.to_u64() - from].to_u64()].to_i64())) } else { .None })
+                }
+            }
+            .Fold { kind, .. } => {
+                let arg: Type = cx.arg_of(f.table, c)?.0
+                let r = Running {}
+                let all: bool = m.one || c.whole || len == 0
+                for i in 0..len {
+                    let p: u64 = s.path[i].to_u64()
+                    fold_row(mut r, cx, f.table, c, a.vars[p].to_u64(), from + i)
+                    if !all && (m.hidden || !a.hidden[p]) { out.cols[k].add_value(r.value(kind, arg)?) }
+                }
+                if all {
+                    let v: Option<Wide> = r.value(kind, arg)?
+                    while out.cols[k].vals.len() < need { out.cols[k].add_value(v) }
+                }
+            }
+            _ => {
+                if m.one || len == 0 { out.cols[k].add_value(.Some(Wide.of(cell_number(c, s, a, from, if len == 0 { .None } else { .Some(len - 1) })))) } else {
+                    for i in 0..len { if m.hidden || !a.hidden[s.path[i].to_u64()] { out.cols[k].add_value(.Some(Wide.of(cell_number(c, s, a, from, .Some(i))))) } }
+                }
+            }
+        }
+    }
+}
+
+/// What a cell that reads no column has at row `i` of the match, or for a match without rows.
+priv fn cell_number(c: Cell, s: Search, a: Automaton, from: u64, i: Option<u64>) -> i64 {
+    match c.kind {
+        .Number => s.number.to_i64(),
+        .Key => from.to_i64(),
+        .Place => if i is .Some(k) { k.to_i64() + 1 } else { 0 },
+        .Among => if i is .Some(k) && is_one(a, s.path[k], c.of) { 1 } else { 0 },
+        .Ends => if i is .Some(k) && k + 1 < s.path.len() { 0 } else { 1 },
+        .Shown => if i is .Some(k) && a.hidden[s.path[k].to_u64()] { 0 } else { 1 },
+        _ => 0,
+    }
+}
+
+/// For each row of the result that a match gives, the row that `c` looks at: the `n`-th from the first or the last of
+/// its rows, and `by` on.
+priv fn Emitter.rows_at(mut e: Emitter, m: Matching, a: Automaton, s: Search, c: Cell, last: bool, n: u64, by: i64, to: u64, mut out: Vec<u32>) {
+    let from: u64 = s.base + s.start
+    let len: u64 = s.path.len()
+    if m.one || c.whole || len == 0 {
+        let at: Option<u64> = nth_of(s.path, a, c.of, last, n)
+        let row: u32 = if at is .Some(i) { shifted_row(from + i, by, s.base, to) } else { NO_ROW }
+        if m.one || len == 0 { return out.push(row) }
+        for i in 0..len { if m.hidden || !a.hidden[s.path[i].to_u64()] { out.push(row) } }
+        return
+    }
+    e.hits.clear()
+    for i in 0..len {
+        let p: u32 = s.path[i]
+        if is_one(a, p, c.of) { e.hits.push(i.to_u32()) }
+        if !m.hidden && a.hidden[p.to_u64()] { continue }
+        let have: u64 = e.hits.len()
+        out.push(if n >= have { NO_ROW } else { shifted_row(from + e.hits[if last { have - 1 - n } else { n }].to_u64(), by, s.base, to) })
+    }
+}
+
+priv fn shifted_row(row: u64, by: i64, from: u64, to: u64) -> u32 {
+    let at: i64 = std.i64.saturating_add(row.to_i64(), by)
+    if at >= from.to_i64() && at < to.to_i64() { at.to_u32() } else { NO_ROW }
+}
+
+/// The `n`-th row from the first or the last of those that are one of the variables `of`.
+priv fn nth_of(path: [u32], a: Automaton, of: [bool], last: bool, n: u64) -> Option<u64> {
+    if of.len() == 0 { return if n >= path.len() { .None } else { .Some(if last { path.len() - 1 - n } else { n }) } }
+    let left: u64 = n
+    for t in 0..path.len() {
+        let i: u64 = if last { path.len() - 1 - t } else { t }
+        if !is_one(a, path[i], of) { continue }
+        if left == 0 { return .Some(i) }
+        left -= 1
+    }
+    .None
+}
+
+/// Makes a table of what was found.
+priv fn Context.gather_found(mut cx: Context, table: u64, m: Matching, f: Field, move all: Vec<Found>) -> u64 needs { std.tasks.Tasks } {
+    let found: Vec<Found> = move all
+    let rows: Vec<u32> = []
+    let given: Vec<u32> = []
+    for x in found { for r in x.rows { rows.push(r) } }
+    for r in rows { given.push(f.lane.order[r.to_u64()]) }
+    let ids: Vec<u64> = m.keep.clone()
+    let cols: Vec<Col> = []
+    for id in m.keep { cols.push(pick_rows(cx.stored(table, id), given)) }
+    let pieces: Vec<Vec<Col>> = []
+    for x in mut found { pieces.push(std.mem.replace<Vec<Col>>(mut x.cols, [])) }
+    let plain: Vec<Col> = concat(move pieces, m.made.len())
+    for k in 0..m.made.len() {
+        ids.push(m.made[k].id)
+        if m.made[k].kind is .At { col, .. } {
+            let at: Vec<u32> = []
+            for x in found { for r in x.at[k] { at.push(r) } }
+            cols.push(pick_rows(cx.stored(f.table, col), at))
+        } else { cols.push(std.mem.replace<Col>(mut plain[k], Col.new(.Null, 0))) }
+    }
+    if cx.tables[f.table].store != cx.tables[table].store { cx.empty(f.table) }
+    cx.add(Rows { n: rows.len(), cols: move cols }, ids)
+}
