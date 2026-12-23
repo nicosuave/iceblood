@@ -1,0 +1,120 @@
+/// What each snapshot changed, told by the files whose rows it added, removed or both. Follows Iceberg Java's
+/// `BaseIncrementalChangelogScan`, which refuses tables with delete files. Here a data file that a snapshot's
+/// delete files are about counts as removed as it was before, and added as it was after.
+namespace ledger
+
+/// One snapshot that isn't a rewrite of the same rows, and the data files that have its changes: `before` as its
+/// parent has them, `after` as it has them itself. Rows that are in both didn't change.
+pub struct Change {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub before: Vec<Held> = [],
+    pub after: Vec<Held> = [],
+    /// Whether delete files of then may be about rows in `before`, and in `after`.
+    pub before_masked: bool = false,
+    pub after_masked: bool = false,
+}
+
+/// Which snapshots to tell the changes of: those after one, or after a time, and until a time in milliseconds.
+@derive(Copy, Eq, Show)
+pub struct Period {
+    pub start: Option<i64> = .None,
+    pub after: Option<i64> = .None,
+    pub until: Option<i64> = .None,
+}
+
+/// The changes that led to the current snapshot of `o`, oldest first.
+pub fn changes(o: Open, p: Period, pool: objstore.Pool) -> Vec<Change> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let all: Map<i64, Snap> = Map.new()
+    for s in o.snaps()? { all.insert(s.id, s.clone()) }
+    let line: Vec<Snap> = []
+    let at: Option<i64> = snapshot_id(o)
+    let met: bool = p.start is .None
+    while at is .Some(id) {
+        if p.start == at { met = true; break }
+        let .Some(s) = all.lookup(id) else { break }
+        if p.after is .Some(t) { if s.at <= t { break } }
+        at = s.parent
+        if p.until is .Some(t) { if s.at > t { continue } }
+        if (s.summary.text("operation") ?? "") != "replace" { line.push(s.clone()) }
+    }
+    if !met { fail wrong("snapshot ${p.start ?? 0} isn't among those that led to the last one asked for, or one between them has expired") }
+    line.reverse()
+
+    let place: Map<i64, u64> = Map.new()
+    let out: Vec<Change> = []
+    for s in line { place.insert(s.id, out.len()); out.push(Change { id: s.id, parent: s.parent }) }
+    let deletes: Vec<Vec<Held>> = [[] for _ in line]
+    // A snapshot's own manifests tell what it added and removed, so nobody reads the rest.
+    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in all_manifests(o, line, pool)? if place.contains(m.snapshot)]
+    o.each_manifest(ms, pool, |m: iceberg.ManifestRecord, fs: Vec<iceberg.FileRecord>| -> () {
+        let k: u64 = place.lookup(m.snapshot) ?? 0
+        for f in fs {
+            if f.status == .Existing || (f.snapshot ?? m.snapshot) != m.snapshot { continue }
+            let h = Held { spec: m.spec_id, file: f.clone() }
+            if f.content != .Data { deletes[k].push(move h) } else if f.status == .Added { out[k].after.push(move h) } else { out[k].before.push(move h) }
+        }
+    })?
+    let wide: Vec<i32> = o.wide_specs()
+    for k in 0..out.len() {
+        let gone: bool = out[k].parent is .Some(x) && !all.contains(x)
+        if gone && (out[k].before.len() > 0 || deletes[k].len() > 0) { fail wrong("the snapshot before ${out[k].id} has expired, so the rows that it removed can't be told. Ask for the changes after it, with start_snapshot_id => ${out[k].id}") }
+        // Older deletes never apply to a new file.
+        out[k].after_masked = deletes[k].len() > 0
+        let .Some(parent) = out[k].parent else { continue }
+        if out[k].before.len() > 0 {
+            let .Some(s) = all.lookup(parent) else { continue }
+            out[k].before_masked = o.manifests(s, pool)?.any(|m: iceberg.ManifestRecord| -> bool { m.deletes && m.added + m.existing != 0 })
+        }
+        if deletes[k].len() == 0 { continue }
+        let removed: Map<str, bool> = Map.new()
+        for h in out[k].before { removed.insert(h.file.url.clone(), true) }
+        let by: Deletes = Deletes.of(deletes[k])
+        for h in contents(as_of(o, parent)?, pool)?.data {
+            if removed.contains(h.file.url) || !by.touch(h, wide) { continue }
+            out[k].before_masked = true
+            out[k].before.push(h.clone())
+            out[k].after.push(h.clone())
+        }
+    }
+    out
+}
+
+/// Delete files, found by what they are about.
+priv struct Deletes {
+    priv named: Map<str, bool> = Map.new(),
+    priv placed: Map<str, Vec<Held>> = Map.new(),
+    priv wide: Vec<Held> = [],
+}
+
+priv fn Deletes.of(ds: Vec<Held>) -> Deletes {
+    let out = Deletes {}
+    for d in ds {
+        if d.file.referenced is .Some(u) { out.named.insert(u.clone(), true); continue }
+        if d.file.content == .EqualityDeletes { out.wide.push(d.clone()) }
+        put_under(mut out.placed, partition_key(d), d)
+    }
+    out
+}
+
+/// Whether one of them may take rows out of `h`.
+priv fn Deletes.touch(x: Deletes, h: Held, wide: Vec<i32>) -> bool {
+    if x.named.contains(h.file.url) { return true }
+    if x.placed.lookup(partition_key(h)) is .Some(ds) { if ds.any(|d: Held| -> bool { may_apply(d, h, false) }) { return true } }
+    x.wide.any(|d: Held| -> bool { wide.contains(d.spec) && may_apply(d, h, true) })
+}
+
+/// The columns that tell the table's rows apart, as its schema says.
+pub fn Open.key_columns(o: Open) -> Vec<str> fails { LedgerError } {
+    let lost: LedgerError = bad_metadata(o.table.location)
+    let now: i64 = o.doc.long("current-schema-id") ?? 0
+    let out: Vec<str> = []
+    for t in o.doc.list("schemas") catch { _ => fail lost.clone() } {
+        let d: Doc = Doc.parse(t) catch { _ => fail lost.clone() }
+        if (d.long("schema-id") ?? 0) != now || d.get("identifier-field-ids") is .None { continue }
+        for i in d.list("identifier-field-ids") catch { _ => fail lost.clone() } {
+            for f in o.table.fields { if "${f.id}" == std.text.trim(i) { out.push(f.name.clone()) } }
+        }
+    }
+    out
+}

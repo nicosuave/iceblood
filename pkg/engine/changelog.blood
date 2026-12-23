@@ -1,0 +1,228 @@
+/// The rows that each snapshot of a table added and removed: `table_changes('db.t', ..)`, and the view of them that
+/// Iceberg's procedure `create_changelog_view` makes. The columns, their values and what counts as a change are
+/// those of Iceberg for Spark (`CreateChangelogViewProcedure` and its `ChangelogIterator`s), told in SQL here.
+namespace engine
+
+/// The function's name.
+priv const CHANGES: str = "table_changes"
+
+priv struct ChangeOptions {
+    priv period: ledger.Period = ledger.Period {},
+    priv end: Option<i64> = .None,
+    /// Whether rows that came and went in between are left out.
+    priv net: bool = false,
+    /// Whether a removed and an added row with the same keys are an update. Unless it says, if it has keys.
+    priv updates: Option<bool> = .None,
+    priv keys: Vec<str> = [],
+}
+
+/// What a changelog has besides the table's columns. In each data file they have one value, so one scan reads the changes of
+/// many snapshots, and skips those that a filter rules out.
+priv fn told_columns() -> Vec<(str, iceberg.Type)> { [("_change_type", .Text), ("_change_ordinal", .Long), ("_commit_snapshot_id", .Long)] }
+
+/// Opens what the calls of [[CHANGES]] among `calls` read, and says what they stand for.
+priv fn open_changes(calls: Vec<sql.TableRef>, view: Vec<str>, space: Vec<str>, text: str, known: Vec<exec.Ex>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>)
+    needs { std.sys.Fs, objstore.Host } fails { Error }
+{
+    for c in calls {
+        let .Function { name, args, named, at, .. } = c else { continue }
+        if name != CHANGES { continue }
+        let b: Binder = new_binder([], known)
+        if args.len() != 1 { fail located(text, at_error(at, "$CHANGES takes the name of a table as text, and options with names")) }
+        let first: exec.Ex = option_value(mut b, args[0]) catch { e => fail located(text, e) }
+        if first.typ != .Text || first.op != .Const { fail located(text, at_error(at, "$CHANGES takes the name of a table as text")) }
+        let o = ChangeOptions {}
+        for (key, e) in named { o.set(mut b, key, e, at) catch { x => fail located(text, x) } }
+        let own: Vec<str> = sql.parse_name(first.s)
+        let path: Vec<str> = if own.len() == 1 && !is_place(own) { space.clone() } else { [] }
+        path.append_cloned(own)
+        changes_of(path, o, call_path(at, view), mut lake, pool, mut out)?
+    }
+}
+
+priv fn ChangeOptions.set(mut o: ChangeOptions, mut b: Binder, key: str, e: sql.Expr, at: u64) fails { exec.Error } {
+    if key == "identifier_columns" {
+        for k in paths_of(mut b, e, CHANGES, at)? { o.keys.push(k.clone()) }
+        return
+    }
+    let x: exec.Ex = option_value(mut b, e)?
+    if x.op != .Const { fail at_error(at, "$key takes a constant") }
+    let wrong_: exec.Error = at_error(at, "$CHANGES can't take that as $key")
+    match key {
+        "net_changes" | "compute_updates" => {
+            if x.typ != .Bool { fail wrong_ }
+            if key == "net_changes" { o.net = x.v != 0 } else { o.updates = .Some(x.v != 0) }
+        }
+        "start_snapshot_id" | "end_snapshot_id" | "start_timestamp" | "end_timestamp" => {
+            let n: i64 = match x.typ {
+                .Int => x.v,
+                // Snapshot ids are often passed on as text.
+                .Text => std.text.parse_i64(x.s) catch { _ => fail wrong_.clone() },
+                .Timestamp | .TimestampTz if key.ends_with("timestamp") => std.i64.div_floor(x.v, 1000),
+                _ => fail wrong_,
+            }
+            match key { "start_snapshot_id" => o.period.start = .Some(n), "end_snapshot_id" => o.end = .Some(n), "start_timestamp" => o.period.after = .Some(n), _ => o.period.until = .Some(n) }
+        }
+        _ => fail at_error(at, "$CHANGES has no option $key, only start_snapshot_id, end_snapshot_id, start_timestamp, end_timestamp, net_changes, compute_updates and identifier_columns"),
+    }
+}
+
+/// The table that `path` names, as of the version that it or `end` says.
+priv fn open_until(path: Vec<str>, end: Option<i64>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let o: ledger.Open = if by_suffix(path) is .Some((plain, m)) && found_table(path, mut lake, pool)? is .None {
+        let whole: ledger.Open = open_to_read(plain, false, mut lake, pool)?
+        whole.at(m) catch { e => fail ledger_error(e) }
+    } else { open_to_read(path, false, mut lake, pool)? }
+    if end is .Some(id) { return o.at(.Version { text: "$id" }) catch { e => fail ledger_error(e) } }
+    o
+}
+
+/// Adds the sides of each change to `out`, and under `place` the query over them.
+priv fn changes_of(path: Vec<str>, by: ChangeOptions, place: Vec<str>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let o: ledger.Open = open_until(path, by.end, mut lake, pool)?
+    let keys: Vec<str> = if by.keys.len() > 0 { by.keys.clone() } else { o.key_columns() catch { e => fail ledger_error(e) } }
+    let updates: bool = by.updates ?? by.keys.len() > 0
+    if updates && by.net { fail said("$CHANGES can't give net_changes and compute_updates together") }
+    if updates && keys.len() == 0 { fail said("compute_updates needs identifier_columns, as the table has no identifier fields") }
+    let columns: Vec<str> = []
+    for f in o.table.fields { if !f.inside && !f.hidden { columns.push(quoted_name(f.name)) } }
+    let ids: Vec<str> = []
+    for k in keys {
+        let .Some(f) = o.table.field(k) else { fail said("there is no column $k") }
+        ids.push(quoted_name(f.name))
+    }
+
+    let found: Vec<ledger.Change> = ledger.changes(o, by.period, pool) catch { e => fail ledger_error(e) }
+    let list: str = std.text.join(columns, ", ")
+    let wanted: str = "$list, _change_type, _change_ordinal, _commit_snapshot_id"
+    // Snapshots that only add rows or only remove some, and those whose rows have to be compared.
+    let (plain, mixed): (Vec<str>, Vec<str>) = ([], [])
+    let (plain_files, mixed_files): (Vec<iceberg.Entry>, Vec<iceberg.Entry>) = ([], [])
+    let k: u64 = 0
+    for c in found {
+        let compared: bool = by.net || c.before.len() > 0 && c.after.len() > 0
+        for added in [false, true] {
+            let files: view Vec<ledger.Held> = if added { c.after } else { c.before }
+            if files.len() == 0 { continue }
+            let what: str = if added { "INSERT" } else { "DELETE" }
+            if !(if added { c.after_masked } else { c.before_masked }) {
+                for i in 0..files.len() {
+                    let h: view ledger.Held = files[i]
+                    let e: iceberg.Entry = entry_of(h)
+                    e.partition.append_cloned([.Text(std.bytes.of_str(what)), .Int(k.to_i64()), .Int(c.id)])
+                    if compared { mixed_files.push(move e) } else { plain_files.push(move e) }
+                }
+                continue
+            }
+            // Which deletes apply depends on the snapshot. There is a parent if there are rows of before.
+            let then: ledger.Open = o.at(.Version { text: "${if added { c.id } else { c.parent ?? c.id }}" }) catch { e => fail ledger_error(e) }
+            let name: Vec<str> = below(place, "$k $what")
+            let text: str = "SELECT $list, '$what' AS _change_type, $k AS _change_ordinal, CAST(${c.id} AS BIGINT) AS _commit_snapshot_id FROM ${name_text(name)}"
+            if compared { mixed.push(move text) } else { plain.push(move text) }
+            out.push(TableInfo { path: move name, table: then.table.clone(), only: .Some([entry_of(files[i]) for i in 0..files.len()]) })
+        }
+        k += 1
+    }
+    for (name, files) in [("plain", plain_files.clone()), ("mixed", mixed_files.clone())] {
+        if files.len() == 0 { continue }
+        let at: Vec<str> = below(place, name)
+        let text: str = "SELECT $wanted FROM ${name_text(at)}"
+        if name == "plain" { plain.push(move text) } else { mixed.push(move text) }
+        out.push(TableInfo { path: move at, table: told_table(o.table), only: .Some(files.clone()) })
+    }
+    let parts: Vec<str> = plain.clone()
+    if mixed.len() > 0 {
+        let all: str = "SELECT *, CASE _change_type WHEN 'INSERT' THEN 1 ELSE -1 END AS _sign FROM (${all_of(mixed)}) m"
+        // One row for each different one, and how often it is there more than it was.
+        let left: str = if by.net { net_rows(list, all) } else { kept_out(list, all) }
+        // As many as that again.
+        parts.push("SELECT $list, CASE WHEN _n > 0 THEN 'INSERT' ELSE 'DELETE' END AS _change_type, _change_ordinal, _commit_snapshot_id FROM ($left) r, UNNEST(string_split(repeat(',', CAST(abs(_n) - 1 AS BIGINT)), ',')) AS u(_again)")
+    }
+    let q: str = if parts.len() > 0 { all_of(parts) } else {
+        out.push(TableInfo { path: below(place, "none"), table: o.table.clone(), only: .Some([]) })
+        "SELECT $list, '' AS _change_type, 0 AS _change_ordinal, CAST(0 AS BIGINT) AS _commit_snapshot_id FROM ${name_text(below(place, "none"))} WHERE false"
+    }
+    if updates { q = with_updates(wanted, std.text.join(ids, ", "), q) }
+    let read: sql.Query = sql.parse(q) catch { sql.SyntaxError { what, .. } => fail said("$CHANGES: $what") }
+    out.push(TableInfo { path: place.clone(), table: scan.plain_table(CHANGES, [], [], [], false), instead: [move read] })
+}
+
+priv fn below(place: Vec<str>, name: str) -> Vec<str> {
+    let out: Vec<str> = place.clone()
+    out.push(name.clone())
+    out
+}
+
+priv fn name_text(name: Vec<str>) -> str { std.text.join([quoted_name(n) for n in name], ".") }
+
+/// `t` with the columns that [[told_columns]] names, as partitions of every spec, and without a snapshot whose deletes count.
+priv fn told_table(t: iceberg.Table) -> iceberg.Table {
+    let out: iceberg.Table = t.clone()
+    let told: Vec<(str, iceberg.Type)> = told_columns()
+    for i in 0..told.len() {
+        let id: i32 = FIRST_CONSTANT - i.to_i32()
+        out.fields.push(iceberg.Field { id: id, name: told[i].0.clone(), typ: told[i].1, required: false, initial: .Null })
+        for s in mut out.specs { s.fields.push(iceberg.PartField { source_id: id, field_id: id, transform: .Identity }) }
+    }
+    out.snapshot = .Some(iceberg.Snapshot { id: 0, seq: 0, list: "", manifests: [] })
+    out
+}
+
+/// The rows of all of `qs`, halved again and again so that many don't nest deeply.
+priv fn all_of(qs: Vec<str>) -> str {
+    if qs.len() == 1 { return qs[0].clone() }
+    let half: u64 = qs.len() / 2
+    "(${all_of(qs[0..half].to_vec())}) UNION ALL (${all_of(qs[half..qs.len()].to_vec())})"
+}
+
+/// Of rows equal in `list`, how many more or fewer each snapshot has than the one before.
+priv fn kept_out(list: str, all: str) -> str {
+    "SELECT $list, _change_ordinal, _commit_snapshot_id, sum(_sign) AS _n FROM ($all) s GROUP BY $list, _change_ordinal, _commit_snapshot_id HAVING sum(_sign) <> 0"
+}
+
+/// Of rows equal in `list` over all changes, how many more came than went. They count as the change of the first one
+/// since there was last none left, as in Iceberg's `RemoveNetCarryoverIterator`. That one also counts rows which a
+/// snapshot only copied to a new file as gone and come again, and so names the last copy. Here those are out first.
+priv fn net_rows(list: str, all: str) -> str {
+    let run: str = "SELECT *, sum(_n) OVER (PARTITION BY $list ORDER BY _change_ordinal) AS _r FROM (${kept_out(list, all)}) e"
+    let starts: str = "SELECT *, CASE WHEN _r <> 0 AND (_r - _n = 0 OR (_r - _n < 0) <> (_r < 0)) THEN _change_ordinal END AS _start FROM ($run) w"
+    "SELECT $list, max(_start) AS _change_ordinal, arg_max(_commit_snapshot_id, _start) AS _commit_snapshot_id, sum(_n) AS _n FROM ($starts) t GROUP BY $list HAVING sum(_n) <> 0"
+}
+
+/// A removed and an added row of one snapshot with the same `ids` become an update's two sides.
+priv fn with_updates(wanted: str, ids: str, q: str) -> str {
+    let pairs: str = "SELECT *, count(CASE WHEN _change_type = 'DELETE' THEN 1 END) OVER (PARTITION BY $ids, _change_ordinal) AS _gone, count(CASE WHEN _change_type = 'INSERT' THEN 1 END) OVER (PARTITION BY $ids, _change_ordinal) AS _come FROM ($q) p"
+    // Which row became which can't be told if there are several, so those stay as they are, where Iceberg gives up.
+    let kind: str = "CASE WHEN _gone <> 1 OR _come <> 1 THEN _change_type WHEN _change_type = 'DELETE' THEN 'UPDATE_BEFORE' ELSE 'UPDATE_AFTER' END"
+    "SELECT ${wanted.replace("_change_type,", "$kind AS _change_type,")} FROM ($pairs) q"
+}
+
+priv fn quoted_name(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+
+/// Makes the view that `create_changelog_view` is asked for and answers with its name. Spark's lasts as long as its
+/// session. This one stays, and without an end it goes on to show what comes later.
+priv fn changelog_view(j: Job, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let table: str = g.text("table")? ?? ""
+    let source: Vec<str> = sql.parse_name(table)
+    let name: Vec<str> = if g.text("changelog_view")? is .Some(v) { sql.parse_name(v) } else if is_place(source) { fail g.bad("changelog_view", "given for a table named by its place") } else {
+        let made: Vec<str> = source.clone()
+        let last: u64 = made.len() - 1
+        made[last] = "${made[last]}_changes"
+        made
+    }
+    let args: Vec<str> = [text_cell(table)]
+    for (k, v) in g.pairs("options")? {
+        let key: str = match std.text.lower(k) {
+            "start-snapshot-id" => "start_snapshot_id", "end-snapshot-id" => "end_snapshot_id", "start-timestamp" => "start_timestamp", "end-timestamp" => "end_timestamp",
+            _ => fail g.bad("options", "a map of start-snapshot-id, end-snapshot-id, start-timestamp and end-timestamp, not $k"),
+        }
+        args.push("$key => ${text_cell(v)}")
+    }
+    for k in ["compute_updates", "net_changes"] { if g.has(k) { args.push("$k => ${g.flag(k)?}") } }
+    let keys: Vec<str> = g.list("identifier_columns")?
+    if keys.len() > 0 { args.push("identifier_columns => [${std.text.join([text_cell(k) for k in keys], ", ")}]") }
+    let text: str = "SELECT * FROM $CHANGES(${std.text.join(args, ", ")})"
+    let q: sql.Query = sql.parse(text) catch { sql.SyntaxError { what, .. } => fail said("$CHANGES: $what") }
+    create_view(j, ViewText { name: name.clone(), replace: true, absent: false, columns: [], text: text }, q, mut lake, pool)?
+    [[text_cell(std.text.join(name, "."))]]
+}
