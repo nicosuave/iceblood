@@ -99,13 +99,14 @@ data files.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/fts pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
 |---|---|
 | `pkg/sql` | Lexer, parser and syntax tree |
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
+| `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
