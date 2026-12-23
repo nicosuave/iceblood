@@ -1,0 +1,299 @@
+/// Lists of floats or doubles, one a row, handed over as they lie in the file. A page of them is mostly the
+/// values themselves, so that nothing needs to be done for each element: rows are found from the runs of
+/// the repetition levels, and one run says that a page has no nulls.
+namespace parquet
+
+/// Which definition levels say what. A list that isn't there is null.
+@derive(Copy, Eq, Show)
+pub struct ListLevels {
+    /// From which on the list is there, and has an element.
+    pub list: u32,
+    pub item: u32,
+    /// Whether the file has the elements. If not, they are all null.
+    pub values: bool = true,
+}
+
+/// Gets the rows that [[VectorCursor.read]] is asked for.
+pub trait TakesVectors {
+    /// The elements of row `i`, little-endian and side by side.
+    fn vector(mut t: Self, i: u64, v: [u8], doubles: bool);
+    /// Row `i` is null, or has a null in it.
+    fn no_vector(mut t: Self, i: u64, null: bool);
+}
+
+@derive(Copy, Eq, Show)
+priv enum Vector {
+    Null
+    /// It has a null in it.
+    Holed
+    /// Bytes `from..to` of the page's values, or of `carry`.
+    Here(u64, u64)
+    Carried
+}
+
+pub struct VectorCursor {
+    priv cur: ColumnCursor,
+    priv levels: ListLevels,
+    /// The entries of the current page, how many of its rows are used up, and how many of its values.
+    priv entries: u64 = 0,
+    priv row: u64 = 0,
+    priv value: u64 = 0,
+    /// Rows of the current page that nobody asks for, which it doesn't have.
+    priv gone: u64 = 0,
+    /// A dictionary's values, as doubles.
+    priv looked_up: Vec<u8> = [],
+    /// A row that goes on in the next page: its elements so far as doubles, and what else there was.
+    priv open: bool = false,
+    priv carry: Vec<u8> = [],
+    priv odd: Option<Vector> = .None,
+}
+
+/// Makes `c`, opened with a [[leveled_spec]], read lists of floats or doubles.
+pub fn VectorCursor.new(move c: ColumnCursor, levels: ListLevels) -> VectorCursor fails { Error } {
+    if c.repeats != 1 { fail .UnsupportedSchema { msg: "lists of lists as vectors" } }
+    let v = VectorCursor { cur: move c, levels: levels }
+    v.cur.rowed = true
+    v
+}
+
+pub fn VectorCursor.stats(c: VectorCursor) -> CursorStats { c.cur.stats }
+
+/// Finds where the rows start among `n` entries, whose repetition levels of 0 or 1 are in `src`.
+@overflow(wrap)
+priv fn read_starts(src: [u8], n: u64, mut out: Vec<u32>) fails { Error } {
+    out.clear()
+    let (at, i): (u64, u64) = (0, 0)
+    while i < n {
+        let (head, next) = read_uleb128(src, at)?
+        at = next
+        let count: u64 = head >> 1
+        if count == 0 || count > MAX_PAGE_VALUES { fail .InvalidRle }
+        if head & 1 == 0 {
+            if at >= src.len() { fail .Truncated }
+            let level: u8 = src[at]
+            at += 1
+            if level > 1 { fail .InvalidRle }
+            let end: u64 = std.num.min(i + count, n)
+            if level == 0 { for k in i..end { out.push(k.to_u32()) } }
+            i = end
+            continue
+        }
+        for _ in 0..count {
+            if i >= n { break }
+            if at >= src.len() { fail .Truncated }
+            // A bit for each entry, the first one lowest.
+            let zeros: u32 = (src[at] ^ 255).to_u32()
+            at += 1
+            while zeros != 0 {
+                let k: u64 = i + zeros.trailing_zeros().to_u64()
+                if k < n { out.push(k.to_u32()) }
+                zeros &= zeros - 1
+            }
+            i += 8
+        }
+    }
+}
+
+/// Whether one run says that all of `n` levels are `most`.
+priv fn is_all(src: [u8], n: u64, most: u32) -> bool fails { Error } {
+    if most > 255 { return false }
+    let (head, at) = read_uleb128(src, 0)?
+    head & 1 == 0 && head >> 1 >= n && at < src.len() && src[at].to_u32() == most
+}
+
+/// As [[prepare_leveled_page]], keeping where rows start, and definition levels only if they differ.
+priv fn prepare_rowed_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, mut sc: QueryScratch) -> PreparedPage fails { Error } {
+    let n: u64 = data_page_num_values(hdr)?
+    if n > MAX_PAGE_VALUES { fail .SizeLimit }
+    let starts: Vec<u32> = std.mem.take(mut sc.starts)
+    let defs: Vec<u32> = std.mem.take(mut sc.level_codes)
+    let p: LeveledPage = open_leveled_page(hdr, body, codec, 1, mut sc)?
+    let raw: [u8] = if p.levels_in_buf { sc.page_buf } else { body }
+    read_starts(raw[p.reps.0..p.reps.1], n, mut starts)?
+    let there: u64 = n
+    if sc.levels > 0 && n > 0 && !is_all(raw[p.defs.0..p.defs.1], n, sc.levels)? {
+        read_levels(raw[p.defs.0..p.defs.1], n, sc.levels, mut defs)?
+        there = 0
+        for d in defs[0..n] { if d == sc.levels { there += 1 } }
+    }
+    sc.starts = move starts
+    sc.level_codes = move defs
+    PreparedPage { num_values: n, non_null: there, all_valid: there == n, encoding: p.encoding, in_page_buf: p.in_buf, val_start: p.vals.0, val_len: p.vals.1 - p.vals.0 }
+}
+
+/// Passes over the next `n` rows.
+@overflow(wrap)
+pub fn VectorCursor.skip(mut c: VectorCursor, file: Source, n: u64) fails { Error } {
+    let left: u64 = n
+    while left > 0 {
+        // Whole pages, when their rows are known.
+        if c.gone == 0 && c.row == c.cur.sc.starts.len() && c.cur.pages.len() > 0 {
+            let k: u64 = c.cur.page_at
+            while k < c.cur.pages.len() && c.cur.pages[k].rows == 0 { k += 1 }
+            if k == c.cur.pages.len() { fail .Truncated }
+            let p: PageRef = c.cur.pages[k]
+            if p.rows <= left {
+                c.cur.page_at = k + 1
+                c.cur.stats.pages += 1
+                c.cur.stats.pages_skipped += 1
+                c.cur.stats.bytes_skipped += p.len
+                left -= p.rows
+                continue
+            }
+        }
+        let _ = c.next_row(file)?
+        left -= 1
+    }
+}
+
+/// Reads the next `n` rows and gives those in `sel` to `to`.
+pub fn VectorCursor.read<T: TakesVectors>(mut c: VectorCursor, file: Source, n: u64, sel: [u64], mut to: T) fails { Error } {
+    for i in 0..n {
+        let v: Vector = c.next_row(file)?
+        if (sel[i >> 6] >> (i & 63)) & 1 == 0 { continue }
+        match v {
+            .Null => to.no_vector(i, true),
+            .Holed => to.no_vector(i, false),
+            .Carried => to.vector(i, c.carry, true),
+            .Here(a, z) => {
+                if c.cur.mode == .Dict { to.vector(i, c.looked_up[a..z], true) } else {
+                    let page: [u8] = if c.cur.in_buf { c.cur.sc.page_buf } else { file.bytes }
+                    to.vector(i, page[a..z], c.cur.pt == .Double)
+                }
+            }
+        }
+    }
+}
+
+/// Whether the current page ends with its last row. Without an index to say so, only the last page does.
+priv fn VectorCursor.ends(c: VectorCursor) -> bool { c.cur.pages.len() > 0 || c.cur.rows_left == 0 }
+
+@overflow(wrap)
+priv fn VectorCursor.next_row(mut c: VectorCursor, file: Source) -> Vector fails { Error } {
+    loop {
+        if c.gone > 0 {
+            c.gone -= 1
+            return .Null
+        }
+        let rows: u64 = c.cur.sc.starts.len()
+        if c.row < rows {
+            let from: u64 = c.cur.sc.starts[c.row].to_u64()
+            c.row += 1
+            if c.row < rows { return c.entries_of(from, c.cur.sc.starts[c.row].to_u64())? }
+            let v: Vector = c.entries_of(from, c.entries)?
+            if c.ends() { return v }
+            c.open = true
+            c.odd = .None
+            c.carry.clear()
+            c.carry_on(file, v)
+        }
+        c.next_page(file)?
+        let first: u64 = if c.cur.sc.starts.len() > 0 { c.cur.sc.starts[0].to_u64() } else { c.entries }
+        if !c.open {
+            if first > 0 { fail .InvalidPage }
+            continue
+        }
+        if first > 0 {
+            let v: Vector = c.entries_of(0, first)?
+            c.carry_on(file, v)
+        }
+        if c.cur.sc.starts.len() == 0 && !c.ends() { continue }
+        c.open = false
+        return c.odd ?? .Carried
+    }
+}
+
+/// What entries `from..to` of the page are, which come after those asked for before.
+@overflow(wrap)
+priv fn VectorCursor.entries_of(mut c: VectorCursor, from: u64, to: u64) -> Vector fails { Error } {
+    let there: u64 = to - from
+    if !c.cur.all_valid {
+        let defs: [u32] = c.cur.sc.level_codes[from..to]
+        there = 0
+        for d in defs { if d == c.cur.sc.levels { there += 1 } }
+        let at: u64 = c.value
+        c.value += there
+        if defs[0] < c.levels.item {
+            if defs.len() > 1 { fail .InvalidPage }
+            return if defs[0] < c.levels.list { .Null } else { .Here(0, 0) }
+        }
+        if there < to - from || !c.levels.values { return .Holed }
+        c.value = at
+    }
+    if !c.levels.values { return .Holed }
+    let w: u64 = if c.cur.mode == .Dict { 8 } else { c.cur.width }
+    let start: u64 = (if c.cur.mode == .Dict { 0 } else { c.cur.val_at }) + c.value * w
+    c.value += there
+    .Here(start, start + there * w)
+}
+
+/// Adds `v`, part of a row, to what is carried over.
+@overflow(wrap)
+priv fn VectorCursor.carry_on(mut c: VectorCursor, file: Source, v: Vector) {
+    let .Here(a, z) = v else {
+        c.odd = .Some(v)
+        return
+    }
+    if c.cur.mode == .Dict {
+        c.carry.push_bytes(c.looked_up[a..z])
+        return
+    }
+    let page: [u8] = if c.cur.in_buf { c.cur.sc.page_buf } else { file.bytes }
+    if c.cur.pt == .Double {
+        c.carry.push_bytes(page[a..z])
+        return
+    }
+    let at: u64 = a
+    while at < z {
+        push_double(mut c.carry, std.f64.to_bits(std.f32.from_bits(std.bytes.load_u32_le(page, at)).to_f64()))
+        at += 4
+    }
+}
+
+priv fn push_double(mut out: Vec<u8>, bits: u64) {
+    for i in 0..8u32 { out.push(((bits >> (i * 8)) & 255).to_u8()) }
+}
+
+/// Opens the next page.
+@overflow(wrap)
+priv fn VectorCursor.next_page(mut c: VectorCursor, file: Source) fails { Error } {
+    cursor_next_page(mut c.cur, file)?
+    cursor_materialize(mut c.cur, file)?
+    let n: u64 = c.cur.page_left
+    c.cur.page_left = 0
+    c.row = 0
+    c.value = 0
+    c.entries = n
+    if c.cur.mode == .Absent {
+        c.cur.sc.starts.clear()
+        c.entries = 0
+        c.gone = n
+        return
+    }
+    c.cur.rows_left -= n
+    if c.cur.pages.len() > 0 && c.cur.sc.starts.len() != c.cur.pages[c.cur.page_at - 1].rows { fail .InvalidPage }
+    let there: u64 = n
+    if !c.cur.all_valid {
+        there = 0
+        for d in c.cur.sc.level_codes[0..n] { if d == c.cur.sc.levels { there += 1 } }
+    }
+    if !c.levels.values { return }
+    if c.cur.pt != .Float && c.cur.pt != .Double { fail .UnsupportedType { code: physical_type_code(c.cur.pt) } }
+    match c.cur.mode {
+        .Plain => { if there > (c.cur.val_end - c.cur.val_at) / c.cur.width { fail .Truncated } }
+        .Dict => {
+            c.looked_up.clear()
+            c.looked_up.reserve(there * 8)
+            let vals: Vec<i64> = std.mem.take(mut c.cur.dense)
+            let left: u64 = there
+            while left > 0 {
+                let k: u64 = std.num.min(left, BATCH)
+                cursor_ints(mut c.cur, file, k, mut vals.slice_mut(0, k))?
+                for i in 0..k { push_double(mut c.looked_up, vals[i].to_u64()) }
+                left -= k
+            }
+            c.cur.dense = move vals
+        }
+        _ => fail .InvalidPage,
+    }
+}

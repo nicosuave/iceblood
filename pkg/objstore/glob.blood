@@ -1,0 +1,352 @@
+/// Files by a pattern for their names, such as `s3://bucket/year=*/*.parquet`.
+///
+/// The patterns are DuckDB 2.0's, and so is the order in which files come. `*` stands for any characters but
+/// a slash, `?` for one, `[abc]` and `[a-z]` for one of these, `[!a]` for one that isn't, and a backslash takes
+/// the next character as it is. A part that is `**` stands for any number of directories.
+///
+/// A store lists what starts with some prefix, a thousand names at a time and each page only after the one
+/// before. DuckDB's httpfs reads one page and then may go on directory by directory, many at once, which
+/// skips those that can't match. Here that is done where the first page shows that it pays: see [[spreads]].
+namespace objstore
+
+/// Listings asked for at once.
+priv const LISTINGS: u64 = 64
+
+/// Whether `s` is a pattern rather than a plain name.
+pub fn has_pattern(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) is '*' | '?' | '[' { return true } }
+    false
+}
+
+/// The character at `at`, and how many bytes it takes. A byte that starts none is taken by itself.
+priv fn letter(s: [u8], at: u64) -> (u32, u64) {
+    let b: u32 = s[at].to_u32()
+    let n: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+    if n == 1 || at + n > s.len() { return (b, 1) }
+    let out: u32 = b & (0x7fu32 >> n.to_u32())
+    for i in 1..n {
+        let c: u32 = s[at + i].to_u32()
+        if (c & 0xc0) != 0x80 { return (b, 1) }
+        out = (out << 6) | (c & 0x3f)
+    }
+    (out, n)
+}
+
+/// Whether `c` is in the brackets of `pat` whose inside begins at `start`, and where they end. `.None` if they
+/// never do.
+priv fn in_brackets(c: u32, pat: [u8], start: u64) -> Option<(bool, u64)> {
+    let at: u64 = start
+    let not: bool = at < pat.len() && pat[at] == '!'
+    if not { at += 1 }
+    let from: u64 = at
+    let hit: bool = false
+    while at < pat.len() {
+        // A closing bracket that comes first is one of the characters.
+        if pat[at] == ']' && at > from { return .Some((hit != not, at + 1)) }
+        let (lo, n) = letter(pat, at)
+        at += n
+        if at + 1 < pat.len() && pat[at] == '-' && pat[at + 1] != ']' {
+            let (hi, m) = letter(pat, at + 1)
+            if c >= lo && c <= hi { hit = true }
+            at += 1 + m
+        } else if c == lo { hit = true }
+    }
+    .None
+}
+
+/// Whether `pat` stands for all of `name`, which is one part of a path.
+pub fn name_matches(pat: [u8], name: [u8]) -> bool {
+    let (i, k): (u64, u64) = (0, 0)
+    // Where to go on after the last star if what follows doesn't fit.
+    let star: Option<(u64, u64)> = .None
+    while i < name.len() {
+        let step: Option<(u64, u64)> = .None
+        if k < pat.len() {
+            let p: u8 = pat[k]
+            if p == '*' {
+                k += 1
+                star = .Some((k, i))
+                continue
+            }
+            let (c, n) = letter(name, i)
+            if p == '?' { step = .Some((k + 1, n)) }
+            else if p == '[' {
+                let .Some((hit, end)) = in_brackets(c, pat, k + 1) else { return false }
+                if hit { step = .Some((end, n)) }
+            }
+            else if p == '\\' {
+                if k + 1 == pat.len() { return false }
+                if pat[k + 1] == name[i] { step = .Some((k + 2, 1)) }
+            }
+            else if p == name[i] { step = .Some((k + 1, 1)) }
+        }
+        if step is .Some((next, n)) {
+            k = next
+            i += n
+            continue
+        }
+        let .Some((after, at)) = star else { return false }
+        let (_, n) = letter(name, at)
+        star = .Some((after, at + n))
+        k = after
+        i = at + n
+    }
+    while k < pat.len() && pat[k] == '*' { k += 1 }
+    k == pat.len()
+}
+
+/// Whether the parts `pat` from `i` on stand for the parts `path` from `k` on.
+priv fn path_matches(pat: Vec<str>, i: u64, path: Vec<str>, k: u64) -> bool {
+    if i == pat.len() { return k == path.len() }
+    if pat[i] == "**" {
+        // At the end it stands for every file below.
+        if i + 1 == pat.len() { return k < path.len() }
+        for j in k..path.len() { if path_matches(pat, i + 1, path, j) { return true } }
+        return false
+    }
+    k < path.len() && name_matches(pat[i], path[k]) && path_matches(pat, i + 1, path, k + 1)
+}
+
+/// `s` without the backslashes that make characters plain.
+priv fn unescaped(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 1 < s.len() { i += 1 }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The files that `pattern` stands for, in DuckDB's order: those of a directory by name, then those of the
+/// directories in it. In a store they come by key. None is no error. An `http(s)://` server can't list.
+pub fn Pool.glob(p: Pool, pattern: str) -> Vec<Found> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let deep: u64 = 0
+    for part in pattern.split("/") { if part == "**" { deep += 1 } }
+    if deep > 1 { fail .Pattern { what: "a pattern can have only one `**`: $pattern" } }
+    if is_local(pattern) {
+        let path: str = local_path(pattern).clone()
+        return glob_local(slashed(path))
+    }
+    if store_of(store_name(pattern)) == .Web { fail .Pattern { what: "a web server can't list files, so a pattern doesn't work there: $pattern" } }
+    p.glob_store(pattern)?
+}
+
+// ---- Local files ----
+
+/// A local path with slashes. Windows has backslashes too, which then don't escape anything.
+pub fn slashed(path: str) -> str { if std.os.windows() { path.replace("\\", "/") } else { path.clone() } }
+
+priv fn glob_local(pattern: str) -> Vec<Found> needs { std.sys.Fs } {
+    let parts: Vec<str> = []
+    for part in pattern.split("/") {
+        if part.len() == 0 || part == "." { continue }
+        if part == ".." && parts.len() > 0 && parts[parts.len() - 1] != ".." && parts[parts.len() - 1] != "**" {
+            parts.truncate(parts.len() - 1)
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let out: Vec<Found> = []
+    if parts.len() > 0 { walk(if pattern.starts_with("/") { "/" } else { "" }, parts, 0, mut out) }
+    out
+}
+
+/// What `path` is, with links followed, if it is there.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } { (try std.sys.Fs.stat(path)).ok() }
+
+priv fn add_file(path: str, mut out: Vec<Found>) needs { std.sys.Fs } {
+    if stat_of(path) is .Some(st) && !(st.kind is .Dir) { out.push(Found { url: path.clone(), size: st.len, changed: .Some(st.modified.ns / 1_000_000) }) }
+}
+
+/// Adds the files under `dir`, which is empty or ends with a slash, that parts `i..` stand for.
+priv fn walk(dir: str, parts: Vec<str>, i: u64, mut out: Vec<Found>) needs { std.sys.Fs } {
+    let part: str = parts[i].clone()
+    let last: bool = i + 1 == parts.len()
+    if part != "**" && !has_pattern(part) {
+        let path: str = "$dir${unescaped(part)}"
+        if last { add_file(path, mut out) } else { walk("$path/", parts, i + 1, mut out) }
+        return
+    }
+    let all: Vec<std.sys.DirEntry> = std.sys.Fs.list(if dir.len() == 0 { "." } else { dir.clone() }) catch { _ => return }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    if part == "**" {
+        if last { for e in all { if !(e.kind is .Dir) { add_file("$dir${e.name}", mut out) } } } else { walk(dir, parts, i + 1, mut out) }
+        // Links to directories could lead in a circle.
+        for e in all { if e.kind is .Dir { walk("$dir${e.name}/", parts, i, mut out) } }
+        return
+    }
+    for e in all {
+        if !name_matches(part, e.name) { continue }
+        let path: str = "$dir${e.name}"
+        if last { if !(e.kind is .Dir) { add_file(path, mut out) } } else if e.kind is .Dir || (e.kind is .Symlink && stat_of(path) is .Some(st) && st.kind is .Dir) { walk("$path/", parts, i + 1, mut out) }
+    }
+}
+
+// ---- Stores ----
+
+/// How a prefix is listed.
+@derive(Copy, Eq)
+priv enum Listing {
+    /// All that is below it, a first page to see how it lies.
+    First
+    /// The rest of that.
+    Flat
+    /// Only the files and directories right in it.
+    Level
+}
+
+/// A listing to ask for. The pattern's parts before `level` stand for the directories in `prefix`.
+priv struct Errand {
+    priv prefix: str,
+    priv level: u64,
+    priv how: Listing,
+    priv from: str,
+    /// Whether it may still be split into its directories.
+    priv may_spread: bool,
+}
+
+/// The longest start that all names share which parts `level..` stand for, and the part where it ends.
+priv fn plain_start(parts: Vec<str>, level: u64) -> (str, u64) {
+    let out: str = ""
+    let i: u64 = level
+    while i < parts.len() {
+        let part: view str = parts[i]
+        if has_pattern(part) || part.contains("\\") {
+            let n: u64 = 0
+            while n < part.len() && !(part.byte(n) is '*' | '?' | '[' | '\\') { n += 1 }
+            return ("$out${part[0..n]}", i)
+        }
+        out = if i + 1 < parts.len() { "$out$part/" } else { "$out$part" }
+        i += 1
+    }
+    (out, parts.len() - 1)
+}
+
+/// Whether a prefix whose first page has these files, of which `hits` match, is better listed directory by
+/// directory: when most of the names wouldn't match, or when its directories are large, so that a listing of
+/// each brings many names. With a file or two in each it is a request for each file, where a page has 1,000.
+priv fn spreads(found: Vec<Found>, hits: u64, prefix: str) -> bool {
+    let dirs: u64 = 0
+    let from: u64 = 0
+    for i in 0..prefix.len() { if prefix.byte(i) == '/' { from = i + 1 } }
+    let last: str = ""
+    for f in found {
+        let rest: view str = f.url[from..f.url.len()]
+        let dir: str = rest[0..rest.find("/") ?? 0].clone()
+        if dir != last {
+            dirs += 1
+            last = move dir
+        }
+    }
+    hits * 10 < found.len() || found.len() >= dirs * 100
+}
+
+priv fn Pool.glob_store(p: Pool, pattern: str) -> Vec<Found> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let name: str = store_name(pattern)
+    let .Some(place) = parts_of(name) else { fail .BadUrl { url: pattern.clone() } }
+    // Names come out as the pattern was written.
+    let root: str = pattern[0..pattern.len() - place.key.len()].clone()
+    let parts: Vec<str> = place.key.split("/")
+    let shelf: Shelf = p.shelf(name[0..name.len() - place.key.len()].clone())?
+    let (prefix, level) = plain_start(parts, 0)
+    let waiting: Vec<Errand> = [Errand { prefix: move prefix, level: level, how: .First, from: "", may_spread: true }]
+    let out: Vec<Found> = []
+    while waiting.len() > 0 {
+        let now: Vec<Errand> = []
+        while now.len() < LISTINGS && waiting.try_pop() is .Some(e) { now.push(move e) }
+        let got: Vec<Reply> = p.call([shelf.page(e.prefix, e.how == .Level, e.from) for e in now])?
+        for i in 0..now.len() {
+            let e: view Errand = now[i]
+            if got[i].status != 200 { fail .Http { url: "$root${e.prefix}", status: got[i].status } }
+            let page: str = std.text.from_utf8_lossy(got[i].body)
+            let next: str = shelf.rest(page)
+            let found: Vec<Found> = files_in(page, shelf.azure)
+            let hits: Vec<Found> = [f.clone() for f in found if path_matches(parts, 0, f.url.split("/"), 0)]
+            if e.how == .First && next.len() > 0 && e.may_spread && e.level + 1 < parts.len() && spreads(found, hits.len(), e.prefix) {
+                waiting.push(Errand { prefix: e.prefix.clone(), level: e.level, how: .Level, from: "", may_spread: false })
+                continue
+            }
+            if next.len() > 0 { waiting.push(Errand { prefix: e.prefix.clone(), level: e.level, how: if e.how == .Level { .Level } else { .Flat }, from: move next, may_spread: false }) }
+            for f in move hits { out.push(move f) }
+            if e.how != .Level { continue }
+            for d in between(page, if shelf.azure { "<BlobPrefix>" } else { "<CommonPrefixes>" }, if shelf.azure { "</BlobPrefix>" } else { "</CommonPrefixes>" }) {
+                let dir: str = plain_xml(first_between(d, if shelf.azure { "<Name>" } else { "<Prefix>" }))
+                if !dir.ends_with("/") { continue }
+                if parts[e.level] == "**" {
+                    waiting.push(Errand { prefix: move dir, level: e.level, how: .First, from: "", may_spread: false })
+                    continue
+                }
+                let above: Vec<str> = dir.split("/")
+                let own: view str = above[above.len() - 2]
+                if !name_matches(parts[e.level], own) { continue }
+                let (more, level) = plain_start(parts, e.level + 1)
+                waiting.push(Errand { prefix: "$dir$more", level: level, how: .First, from: "", may_spread: true })
+            }
+        }
+    }
+    out.sort_by { a, b => a.url.cmp(b.url) }
+    [Found { url: "$root${f.url}", size: f.size, changed: f.changed, tag: f.tag.clone() } for f in out]
+}
+
+// ---- The ends of files ----
+
+/// The end of a file, with what is needed to read the rest.
+pub struct End {
+    pub size: u64,
+    /// See [[Found.tag]].
+    pub tag: str,
+    /// Its last bytes, or none where they weren't asked for together with the size.
+    pub bytes: Vec<u8>,
+}
+
+/// The size and version of each file, and up to `n` bytes of its end, all with one request each. Azure can't
+/// be asked for an end, and what is local needn't be, so of those there are no bytes.
+pub fn Pool.ends(p: Pool, urls: Vec<str>, n: u64) -> Vec<Result<End, StoreError>> needs { objstore.Host, std.sys.Fs } fails { StoreError } requires n > 0 {
+    let out: Vec<Result<End, StoreError>> = []
+    for u in urls { out.push(.Err(.BadUrl { url: u.clone() })) }
+    let failed: Option<StoreError> = p.loops[0].with(|mut l: Loop| -> Option<StoreError> {
+        try {
+            ends_on(mut l, urls, n, mut out)?
+            .None
+        } catch { e => {
+            l.reset()
+            .Some(e)
+        } }
+    })
+    if failed is .Some(e) { fail e }
+    out
+}
+
+priv fn ends_on(mut l: Loop, urls: Vec<str>, n: u64, mut out: Vec<Result<End, StoreError>>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    for i in 0..urls.len() {
+        let u: str = urls[i].clone()
+        if is_local(u) {
+            let path: str = local_path(u).clone()
+            out[i] = if stat_of(path) is .Some(st) && !(st.kind is .Dir) { .Ok(End { size: st.len, tag: "", bytes: [] }) } else { .Err(.Local { path: move path }) }
+        } else if store_of(store_name(u)) == .Azure { l.submit_length(i, u)? } else { l.submit_tail(i, u, n)? }
+    }
+    while l.in_flight() > 0 {
+        let .Some(f) = l.next(1000)? else { continue }
+        // The end of an empty object can't be had.
+        if f.status == 416 { out[f.id] = .Ok(End { size: 0, tag: "", bytes: [] }); continue }
+        if f.status != 0 { out[f.id] = .Err(refusal(l, urls[f.id], f.status)); continue }
+        if f.bytes.len() < 8 { out[f.id] = .Err(.BadUrl { url: urls[f.id].clone() }); continue }
+        out[f.id] = .Ok(End { size: std.bytes.load_u64_le(f.bytes, 0), tag: strong_tag(f.tag), bytes: f.bytes[8..f.bytes.len()].to_vec() })
+    }
+}
+
+/// Reads `ranges[i]` of `urls[i]`, all in a store, over worker `k`'s connections. Nothing is kept in memory.
+pub fn Pool.read_ends_on(p: Pool, k: u64, urls: Vec<str>, ranges: Vec<Range>) -> Vec<Vec<u8>> needs { objstore.Host, std.sys.Fs } fails { StoreError }
+    requires k < p.workers()
+{
+    let plans: Vec<ReadPlan> = [plan_reads([r], 0, 8_388_608) for r in ranges]
+    let got: Result<Vec<Vec<u8>>, StoreError> = p.loops[k].with(|mut l: Loop| -> Result<Vec<Vec<u8>>, StoreError> {
+        let r: Result<Vec<Vec<u8>>, StoreError> = try fetch_plans(mut l, urls, plans)
+        l.reset()
+        r
+    })
+    match move got { .Ok(b) => move b, .Err(e) => fail e }
+}

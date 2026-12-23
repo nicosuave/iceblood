@@ -131,7 +131,7 @@ priv struct Loaded {
 }
 
 /// Runs `pass` over `u`. `early` holds the filter columns' bytes and `late` the rest; a
-/// single-stage unit passes the same bytes twice.
+/// single-stage unit passes the same bytes twice. `file` is what [[objstore.Pool.paged]] says.
 @overflow(wrap)
 priv fn run_unit<C, S: Sink<C>>(
     mut w: Worker<S>,
@@ -139,9 +139,10 @@ priv fn run_unit<C, S: Sink<C>>(
     spec: ScanSpec,
     sets: Vec<KeySet>,
     mut u: Unit,
-    early: [u8],
+    file: u64,
+    early: parquet.Source,
     early_at: objstore.ReadPlan,
-    late: [u8],
+    late: parquet.Source,
     late_at: objstore.ReadPlan,
     pass: Pass,
 ) needs { std.sys.Fs } fails { parquet.Error } {
@@ -159,20 +160,25 @@ priv fn run_unit<C, S: Sink<C>>(
         // A nested column reads its parts.
         used = used && spec.columns[c].part is .None
         slot.push(if used { cur.len() } else { NO_CURSOR })
-        if used { cur.push(if col.filter { open_column(u, c, early, early_at)? } else { open_column(u, c, late, late_at)? }) }
+        if used { cur.push(if col.filter { open_column(u, c, file, early, early_at)? } else { open_column(u, c, file, late, late_at)? }) }
         lag.push(0)
     }
     let nests: Vec<Joiner> = []
+    let nears: Vec<Near> = []
     let absent: Vec<Const> = []
     if u.nests.len() > 0 && (pass is .Whole | .Deliver) {
         absent = [c.absent.clone() for c in u.columns]
         for n in u.nests {
             if !spec.columns[n.col].output { continue }
-            for k in 0..n.before[n.before.len() - 1] {
+            if spec.columns[n.col].near is .Some(_) {
+                nears.push(open_near(u, n, file, late, late_at)?)
+                continue
+            }
+            for k in 0..singles_of(n) {
                 w.tables[n.from + k] = parquet.StrTable.new()
                 w.tables[n.from + k].loose = true
             }
-            nests.push(open_nest(u, n, spec, late, late_at)?)
+            nests.push(open_nest(u, n, spec, file, late, late_at)?)
         }
     }
     if pass != .Deliver {
@@ -257,7 +263,7 @@ priv fn run_unit<C, S: Sink<C>>(
             copy_words(w.batch.sel, 0, mut u.live.slice_mut(w0, w0 + k))
         } else if any {
             for c in 0..nc {
-                if spec.columns[c].part is .Some(_) || is_joined(nests, c) { continue }
+                if spec.columns[c].part is .Some(_) || is_joined(nests, c) || is_near(nears, c) { continue }
                 // A key column that is also delivered has been read by now.
                 if !spec.columns[c].output || (pass == .Whole && u.columns[c].filter) || key_read[c] == base { continue }
                 if spec.place == .Some(c) {
@@ -273,6 +279,10 @@ priv fn run_unit<C, S: Sink<C>>(
                 w.batch.ids[c] = move ids
             }
             for j in 0..nests.len() { nests[j].owed -= n }
+            for j in 0..nears.len() {
+                if spec.columns[nears[j].col].near is .Some(q) { read_near(mut nears[j], q, late, n, mut w.batch)? }
+                nears[j].owed -= n
+            }
             w.batch.n = n
             w.stats.rows_out += count_bits(w.batch.sel)
             w.sink.batch(shared, w.batch, w.tables)
@@ -285,8 +295,10 @@ priv fn run_unit<C, S: Sink<C>>(
         // Columns this batch didn't touch owe it a skip.
         for c in 0..nc { lag[c] += n }
         for j in 0..nests.len() { nests[j].owed += n }
+        for j in 0..nears.len() { nears[j].owed += n }
     }
     for c in cur { w.stats.cursors.add(c.stats) }
+    for x in nears { w.stats.cursors.add(x.cur.stats()) }
     for j in nests { for l in j.leaves { w.stats.cursors.add(l.stats()) } }
 }
 
@@ -299,6 +311,8 @@ priv fn pass_reads(u: Unit, spec: ScanSpec, sets: Vec<KeySet>, c: u64, pass: Pas
     !col.missing && match pass {
         .Whole => col.used,
         .Filter | .Again => col.filter,
+        // What variants are read from comes after the scan's own columns.
+        .Deliver if c >= spec.columns.len() => col.used,
         .Deliver => spec.columns[c].output || (drops && is_key(sets, u.keyed, c)),
     }
 }
@@ -322,14 +336,14 @@ priv fn count_bits(xs: [u64]) -> u64 {
 /// goes negative by one batch once that is read, which the caller's `+= n` cancels.
 @inline
 @overflow(wrap)
-priv fn catch_up(mut c: parquet.ColumnCursor, bytes: [u8], mut lag: u64, n: u64) fails { parquet.Error } {
+priv fn catch_up(mut c: parquet.ColumnCursor, bytes: parquet.Source, mut lag: u64, n: u64) fails { parquet.Error } {
     if lag > 0 { parquet.cursor_skip(mut c, bytes, lag)? }
     lag = 0 - n
 }
 
 @overflow(wrap)
 priv fn filter_column<S>(
-    mut w: Worker<S>, spec: ScanSpec, c: u64, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: [u8], mut lag: u64, n: u64, pass: Pass,
+    mut w: Worker<S>, spec: ScanSpec, c: u64, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64, pass: Pass,
 ) fails { parquet.Error } {
     if k == NO_CURSOR {
         std.slice.fill(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), 0)
@@ -433,7 +447,7 @@ priv fn and_ids(ids: [u32], n: u64, mut sel: Vec<u64>) requires n <= ids.len() {
 
 @overflow(wrap)
 priv fn read_column<S>(
-    mut w: Worker<S>, kind: ColKind, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: [u8], mut lag: u64, n: u64,
+    mut w: Worker<S>, kind: ColKind, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64,
 ) fails { parquet.Error } {
     if k == NO_CURSOR {
         // A column added to the table after this file was written, or kept only in the partition.
