@@ -62,6 +62,9 @@ priv struct Part {
     priv dup: bool,
     /// One more than the place of its signature in [[Loop]]'s `tickets`, once the catalog gave one.
     priv ticket: u64 = 0,
+    /// Which version of its lease's key it was last sent with, and whether a refusal got it a new one.
+    priv version: u64 = 0,
+    priv renewed: bool = false,
 }
 
 /// A running mean and mean deviation, as TCP keeps of round trips.
@@ -87,6 +90,9 @@ priv struct Group {
     priv call: Option<Request>,
     /// The request that this one gets a signature for.
     priv signs: Option<Part> = .None,
+    /// The lease on the key or token that it needs, and the one that this request renews.
+    priv lease: Option<u64> = .None,
+    priv renews: Option<u64> = .None,
 }
 
 priv struct Server {
@@ -146,6 +152,13 @@ pub struct Loop {
     priv cfg: StoreConfig,
     /// Credentials by URL prefix. The first is `cfg`, for everything else.
     priv grants: Vec<Grant>,
+    /// Each grant's lease, if its keys can be renewed.
+    priv leased: Vec<Option<u64>>,
+    priv leases: Vec<Lease>,
+    /// Requests that wait for a new key.
+    priv waiting: Vec<Part>,
+    /// The time since 1970, as of the last look at the queue.
+    priv wall_ms: u64,
     /// The regions of buckets that turned out not to be in their grant's.
     priv regions: Map<str, str>,
     priv poller: std.sys.Poller,
@@ -260,7 +273,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => fail .Http { url: "", status: FAULT_IO } }
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
-        cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
+        cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], leased: [.None], leases: [], waiting: [], wall_ms: 0, regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
         queue_at: 0, groups: [], bufs: [], tags: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, rate: 0, rate_at: 0, rate_bytes: 0, turn: 0,
         ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
         throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
@@ -268,14 +281,17 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
 }
 
 /// Uses `g` for objects under its prefix from now on.
-priv fn add_grant(mut l: Loop, g: Grant) {
+priv fn add_grant(mut l: Loop, g: Grant, wall_ms: u64) {
+    let lease: Option<u64> = match g.renew { .Some(r) => .Some(take_lease(mut l.leases, r, "", g.cfg.until_ms, wall_ms)), .None => .None }
     for i in 1..l.grants.len() {
         if l.grants[i].prefix == g.prefix {
             l.grants[i] = g.clone()
+            l.leased[i] = lease
             return
         }
     }
     l.grants.push(g.clone())
+    l.leased.push(lease)
 }
 
 /// The grant for `url`. Only object reads are signed: other hosts must not see a session token.
@@ -328,6 +344,7 @@ priv fn submit_group(mut l: Loop, id: u64, r: Request) -> u64 needs { std.sys.Dn
     let made: Group = move old
     made.grant = .None
     made.call = .Some(r.clone())
+    made.lease = match r.login { .Some(w) => .Some(take_lease(mut l.leases, form_request(w.url, w.form), w.token, w.until_ms, l.wall_ms)), .None => .None }
     l.groups[g] = .Some(move made)
     l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
     g
@@ -347,7 +364,7 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64
     let host: u64 = server_for(mut l, move a)?
     let g = Group {
         id: id, host: host, target: move target, url: url.clone(), left: parts, status: 0,
-        grant: grant, rg: move rg, moved: false, call: .None,
+        grant: grant, rg: move rg, moved: false, call: .None, lease: l.leased[grant ?? 0],
     }
     l.open += 1
     if l.free.try_pop() is .Some(k) {
@@ -421,6 +438,8 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     l.tickets.clear()
     l.free.clear()
     l.done.clear()
+    l.waiting.clear()
+    for i in 0..l.leases.len() { l.leases[i].busy = false }
 }
 
 pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
@@ -681,6 +700,7 @@ priv fn claim(mut l: Loop, c: u64, p: Part, head: Head) -> bool needs { std.sys.
 /// Gives queued parts to idle connections, then to new ones.
 priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { StoreError } {
     l.soonest_ns = std.u64.MAX
+    l.wall_ms = wall_ms()
     let i: u64 = l.queue_at
     while i < l.queue.len() && l.busy < l.cap {
         let p: Part = l.queue[i]
@@ -693,6 +713,10 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
         l.queue[i] = l.queue[l.queue_at]
         l.queue_at += 1
         i = std.num.max(i, l.queue_at)
+        if lease_of(l, p) is .Some(k) && !may_go(mut l, k)? {
+            l.waiting.push(p)
+            continue
+        }
         let .Some(g) = l.groups[p.group] else { continue }
         // The caller gets the group's failure, so what is left of it needn't be fetched.
         if g.status != 0 {
@@ -711,6 +735,8 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
         l.queue_at = 0
     }
 }
+
+priv fn lease_of(l: Loop, p: Part) -> Option<u64> { if l.groups[p.group] is .Some(g) { g.lease } else { .None } }
 
 priv fn signer_of(l: Loop, g: Group) -> Option<Signer> {
     let .Some(k) = g.grant else { return .None }
@@ -956,7 +982,9 @@ priv fn will_recur(e: tls.Error) -> bool {
 priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     let .Some(p) = l.conns[c].job else { return }
     let signed: Option<Ticket> = if p.ticket > 0 { l.tickets[p.ticket - 1].clone() } else { .None }
-    l.conns[c].job = .Some(unsigned(mut l, p))
+    let sent: Part = unsigned(mut l, p)
+    if lease_of(l, p) is .Some(k) { sent.version = l.leases[k].version }
+    l.conns[c].job = .Some(sent)
     let .Some(g) = l.groups[p.group] else { return }
     let a: view Address = l.servers[l.conns[c].server].address
     let host: str = authority(a)
@@ -968,6 +996,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     if g.call is .Some(r) {
         text = "${r.method} ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n"
         for (name, value) in r.headers { text = "$text$name: $value\r\n" }
+        if r.login is .Some(_) && g.lease is .Some(k) { text = "${text}Authorization: Bearer ${l.leases[k].token}\r\n" }
         if r.body.len() > 0 { text = "${text}Content-Length: ${r.body.len()}\r\n" }
         if r.service.len() > 0 {
             let rg: str = if r.region_name.len() > 0 { r.region_name.clone() } else { l.cfg.region_name.clone() }
@@ -1359,6 +1388,7 @@ priv fn digest_call(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Ho
 
 priv fn answer_call(mut l: Loop, c: u64, head: Head, body: Vec<u8>) needs { objstore.Host } {
     let .Some(p) = l.conns[c].job else { return }
+    if (head.status == 401 || head.status == 419) && with_new_key(mut l, c) { return }
     let out: Vec<u8> = []
     if head.gzip {
         let d: std.compress.gzip.Decoder = std.compress.gzip.Decoder.new()
@@ -1467,6 +1497,8 @@ priv fn refused(mut l: Loop, c: u64, status: u32, pause: u64) needs { objstore.H
             l.cap = std.num.min(l.cap, std.num.max(less, 4))
         }
     }
+    // Keys that ran out are refused with 400, others with 403.
+    if (status == 400 || status == 401 || status == 403) && with_new_key(mut l, c) { return }
     // S3 also answers 400 when a request took too long to arrive, so that gets one more try.
     let first: bool = match l.conns[c].job { .Some(p) => p.tries == 0, .None => false }
     if status == 408 || status == 429 || status >= 500 || (status == 400 && first) { return try_again(mut l, c, status.to_i64(), pause) }
@@ -1596,6 +1628,7 @@ priv fn settle(mut l: Loop, p: Part, status: i64) {
     l.free.push(p.group)
     l.open -= 1
     let bytes: std.bytes.Bytes = std.mem.replace(mut l.bufs[p.group], std.bytes.Bytes.new())
+    if h.renews is .Some(k) { return take_renewed(mut l, k, h.status, bytes.view_of()) }
     if h.signs is .Some(q) { return take_signature(mut l, q, h.status, bytes.view_of()) }
     l.done.push(Fetched { id: h.id, status: h.status, bytes: bytes.into_vec() })
 }
