@@ -1,4 +1,4 @@
-# s3time.py BIN S3SIM [LATENCY_US CONN_MBPS TOTAL_MBPS]: six searches and three rankings over the table of s3.py on simulated S3, without
+# s3time.py BIN S3SIM [LATENCY_US CONN_MBPS TOTAL_MBPS]: six searches and six rankings over the table of s3.py on simulated S3, without
 # and with an index, three runs each in a process of its own, so nothing is cached. Bytes and requests are those
 # that the store counted, metadata and index included.
 import json,os,re,subprocess,sys,tempfile,time,urllib.request
@@ -18,7 +18,7 @@ try:
     print('index:',round(sum(os.path.getsize(m+f) for f in os.listdir(m) if f.endswith('.puffin'))/1e6),'MB')
     ask(f'set?latency-us={lat}&conn-mbps={conn}&total-mbps={total}',b'')
     T="id, bm25(text, '{0}') r from hn"; L=' order by r desc nulls last limit 10'
-    for q in ["hasToken(text, 'clickhouse')","hasAllTokens(text, 'postgres vacuum')","hasPhrase(text, 'garbage collector')","hasToken(text, 'python')","hasToken(text, 'the')","hasToken(text, 'zzzznever')",T.format('garbage collector')+L,T.format('garbage collector')+" where hasAnyTokens(text, 'garbage collector')"+L,T.format('the best database')+L]:
+    for q in ["hasToken(text, 'clickhouse')","hasAllTokens(text, 'postgres vacuum')","hasPhrase(text, 'garbage collector')","hasToken(text, 'python')","hasToken(text, 'the')","hasToken(text, 'zzzznever')",T.format('garbage collector')+L,T.format('garbage collector')+" where hasAnyTokens(text, 'garbage collector')"+L,T.format('the best database')+L,T.format('the best database')+' where text is not null'+L,T.format('the best database')+' where id > 20000000'+L,'substring(text, 1, 9) t, '+T.format('the best database')+L]:
         for v in '12':
             open(m+'version-hint.text','w').write(v); x=[run(f'select {q}' if 'bm25' in q else f'select count(*), max(id) from hn where {q}') for _ in range(3)]
             s=x[-1][2]; print(q,'index' if v=='2' else 'scan ',x[0][1].split('\n')[1],[round(t*1000) for t,_,_ in x],'ms,',round(s['bytes']/1e6,1),'MB,',s['gets']+s['heads']+s['lists'],'requests')
