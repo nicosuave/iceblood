@@ -94,4 +94,4 @@ export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret
 - [SQL](sql.md): what works, and where it differs from DuckDB
 - [Writing and maintaining tables](tables.md)
 - [Server](server.md): query over HTTP, or from Python through ADBC
-- [Performance](performance.md): why a query is slow, and what to change
+- [Performance](performance.md): why a query is slow (`EXPLAIN ANALYZE`), and what to change

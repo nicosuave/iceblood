@@ -22,7 +22,7 @@ One run takes one statement.
 | Tables | `create [or replace] table [as]`, `alter table`, `drop table`, `truncate` |
 | Rows | `insert`, `update`, `delete`, `merge`, with `returning` |
 | Views and schemas | `create`, `alter` and `drop view`, `create` and `drop schema` |
-| Looking | `show tables`, `show all tables`, `show schemas`, `describe` |
+| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `explain [analyze]` (of queries) |
 | Files | `copy .. to`, `copy .. from` |
 | Upkeep | `call system.<procedure>(..)` |
 | Search | `create index`, `reindex` |
@@ -59,7 +59,7 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 ## Not supported
 
 `PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
-the `EXPLAIN` statement, `SET`, transactions (`BEGIN`), table functions such as `range`, `generate_series`,
+`SET`, transactions (`BEGIN`), table functions such as `range`, `generate_series`,
 `read_csv` and `read_json`, and reading older snapshots.
 
 **`ANTI JOIN` gives wrong answers:** `from a anti join b using (id)` reads `anti` as another name for `a` and runs an
