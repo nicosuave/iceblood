@@ -10,7 +10,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md) and [full-text search](research/full-text-search.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md) and [vector search](research/vector-search.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -171,7 +171,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
-| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built. **Differs from D**, which joins and then groups the result: each side drops its duplicates on every core first, unless it is grouped already. The sides then meet on one |
+| L8 | INTERSECT and EXCEPT by hash (CH 129089; D `PlanSetOperation` makes them semi and anti joins where nulls are equal) | D numbers the copies of a row for the ALL forms | Built as D has it: `set_join`, a semi or anti join with `same_nulls`, on every core and without a table between chained ones. **Differs:** D joins and then groups; here each side drops its duplicates first, so a row is looked up once however often it is there. The ALL forms, and sides whose types differ, still meet on one core |
 | L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
 | L10 | Fill hash tables denser before spilling (CH 134419, DuckDB 2.0.1 `EXTERNAL_LOAD_FACTOR`) | CH fills to 90% only with Robin Hood hashing, and only when a limit is near; D fills to two thirds with linear probing | Built for joins as D does it, since we probe linearly. **Differs:** decided before the table is built, from its row count |
 | L11 | Windows on every core (D `PhysicalWindow`: rows are hashed into partitions, and threads take blocks of them) | | Built for tables with a `PARTITION BY`. **Differs:** all rows are sorted once, by every core, and cut only between partitions, so a single large partition is still one worker's. Where a row's whole key fits a word beside its number, the sorted words also tell where partitions and peers end (`sort_marks`) |
@@ -260,6 +260,33 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
 | T9 | Block-max MAXSCORE by windows (Lucene, turbopuffer) | F1, F2, F3 | **Missing** |
 | T10 | Merging postings by renumbering rows (CH, Doris) | Doris rebuilds when settings differ | **Missing** |
+
+## Vector search
+
+The whole write-up, with our own measurements on 1 million embeddings: [research/vector-search.md](research/vector-search.md). V1 to V15 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | **Missing** |
+| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | **Missing** |
+| N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
+| N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
+| N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |
+| N6 | Codes of a list in one request; raw vectors apart, at a fixed stride (Lance 12147) | V15 | **Missing** |
+| N7 | Separate `approx_*` functions, so that an index never changes an exact answer (SR) | V3, V11 | **Missing** |
+| N8 | Uncovered files scanned and merged with what the index finds (turbopuffer, Lance) | V8, V13 | **Missing** |
+| N9 | Filter first, and an exact search when few rows are left (SR, SIEVE, Lance 12696) | V4 | **Missing** |
+| N10 | More lists probed for narrow filters, until k are found (Lance, DuckIR) | V4 | **Missing** |
+| N11 | Small indexes with shared centroids for appends, joined later (ours; Lance is the nearest) | V9 | **Missing** |
+| N12 | Lists probed until a recall estimate is met (Quake, Lance) | V14; calibrated by metric and k | **Missing** |
+| N13 | Lists without a match for the filter skipped, by an index of the filter's column by list (turbopuffer, Curator) | None named in what we read | **Missing** |
+| N14 | Lists split, merged and rows reassigned as data changes (SPFresh, Quake) | Quake keeps a change only if it pays: recall fell from 90.5 to 66.2% without that; SPFresh numbers row versions | **Missing** |
+| N15 | 8-bit centroids, kept whole in memory (Elasticsearch, which also has a tree of up to two levels) | Ours at 4 bits lost 3 to 8 points of recall | **Missing** |
+| N16 | Joining text and vector results: rank fusion, weighted sums, exact re-ranking (arXiv 2508.01405) | Fusion can fall below its better input | **Missing** as a function; plain SQL can express it |
+| N17 | Graphs: HNSW, DiskANN (CH, SR, Lucene, DuckDB vss) | V4, V5 | **Missing**, not planned: 7 to 43 rounds that wait for each other |
+| N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
+| N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
+| N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
 | T11 | A document's exact length beside each posting (ParadeDB) | F3 | **Missing** |
 | T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | **Missing** |
 | T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
