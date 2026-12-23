@@ -6,3 +6,8 @@ that are green and merge cleanly in git can still break each other: one adds a m
 
     git fetch origin main <branch> && git worktree add --detach /tmp/join origin/main && cd /tmp/join
     git merge --no-edit origin/<branch> && blood check
+
+If main has changed a package that the pull request changes too since its checks ran, also run that package's tests there, such
+as `blood test pkg/engine` (70 seconds; `pkg/exec` with `--release`). Two changes that compile together can still undo each
+other: one rewrites a filter by its shape, the other gives it a new one. This is a local run only. If it passes, merge at once
+and don't wait for new checks.
