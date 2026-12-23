@@ -125,6 +125,16 @@ blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
 needs, and whether it is built, differs on purpose, or is missing. Read its row before building one, and update it in the
 same pull request.
 
+## Geometries
+
+Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
+bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
+`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
+`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
+(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+Geometric computation, such as distances and areas, isn't there.
+
 ## Not supported yet
 
 In SQL: anything but queries, and `ORDER BY` or `LIMIT` inside a recursive CTE.
@@ -134,8 +144,7 @@ out, aggregates that make a list, and lambdas. They can be written (`[1, 2]`, `{
 sorted, grouped, joined on, unnested, sliced (`l[2:]`), put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`,
 `s.a`, `len`, `list_contains`, `map_keys`, `map_values`).
 
-In tables: columns of the types variant, geometry and geography. A query that names one, or `*` over a table with one, fails
-and says so. Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
+In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
 
 ## Benchmarks
 
