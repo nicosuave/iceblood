@@ -56,8 +56,11 @@ priv struct Group {
     priv url: str,
     priv left: u64,
     priv status: i64,
-    /// Which of the loop's grants signs it, if any.
+    /// Which of the loop's grants signs it, if any, and for which region.
     priv grant: Option<u64>,
+    priv rg: str,
+    /// Whether S3 already sent it to another region.
+    priv moved: bool,
     priv call: Option<Request>,
 }
 
@@ -100,6 +103,8 @@ pub struct Loop {
     priv cfg: StoreConfig,
     /// Credentials by URL prefix. The first is `cfg`, for everything else.
     priv grants: Vec<Grant>,
+    /// The regions of buckets that turned out not to be in their grant's.
+    priv regions: Map<str, str>,
     priv poller: std.sys.Poller,
     priv events: Vec<std.sys.PollEvent>,
     priv servers: Vec<Server>,
@@ -149,7 +154,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => fail .Http { url: "", status: FAULT_IO } }
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
-        cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
+        cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
         queue_at: 0, groups: [], bufs: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, stats: TransportStats {},
     }
 }
@@ -218,13 +223,19 @@ pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } 
 
 priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64 needs { std.sys.Dns } fails { StoreError } {
     let grant: Option<u64> = l.grant_for(url)
-    let http: str = http_url(url, l.grants[grant ?? 0].cfg)?
+    let cfg: view StoreConfig = l.grants[grant ?? 0].cfg
+    let rg: str = cfg.region_name.clone()
+    if aws_bucket(url, cfg) is .Some(b) {
+        let known: str = l.regions.get(b) ?? ""
+        if may_move(rg, known) { rg = move known }
+    }
+    let http: str = http_url_in(url, cfg, rg)?
     let a: Address = parse_address(http)?
     let target: str = a.target.clone()
     let host: u64 = server_for(mut l, move a)?
     let g = Group {
         id: id, host: host, target: move target, url: url.clone(), left: parts, status: 0,
-        grant: grant, call: .None,
+        grant: grant, rg: move rg, moved: false, call: .None,
     }
     l.open += 1
     if l.free.try_pop() is .Some(k) {
@@ -486,9 +497,8 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         for (name, value) in r.headers { text = "$text$name: $value\r\n" }
         if r.body.len() > 0 { text = "${text}Content-Length: ${r.body.len()}\r\n" }
         if r.service.len() > 0 {
-            let cfg: StoreConfig = l.cfg.clone()
-            if r.region_name.len() > 0 { cfg.region_name = r.region_name.clone() }
-            text = "$text${sign_v4(cfg, r.service, r.method, host, path, query, "", hex(std.crypto.sha256(r.body)), std.sys.Clock.wall())}"
+            let rg: str = if r.region_name.len() > 0 { r.region_name.clone() } else { l.cfg.region_name.clone() }
+            text = "$text${sign_v4(l.cfg, rg, r.service, r.method, host, path, query, "", hex(std.crypto.sha256(r.body)), std.sys.Clock.wall())}"
         }
         body = r.body.clone()
     } else {
@@ -497,7 +507,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         text = "$verb ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n"
         if range.len() > 0 { text = "${text}Range: $range\r\n" }
         if g.grant is .Some(k) && l.grants[k].cfg.key.len() > 0 {
-            text = "$text${sign_v4(l.grants[k].cfg, "s3", verb, host, path, query, range, EMPTY_SHA, std.sys.Clock.wall())}"
+            text = "$text${sign_v4(l.grants[k].cfg, g.rg, "s3", verb, host, path, query, range, EMPTY_SHA, std.sys.Clock.wall())}"
         }
     }
     let now: u64 = std.sys.Clock.now()
@@ -752,7 +762,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
             return digest_call(mut l, c, head)
         }
         if head.status >= 300 {
-            refused(mut l, c, head.status)
+            if !follow(mut l, c, head) { refused(mut l, c, head.status) }
             return false
         }
         let bad: bool = match p.want {
@@ -891,6 +901,39 @@ priv fn put_at(mut b: std.bytes.Bytes, at: u64, from: [u8]) {
     let over: u64 = std.num.min(b.len() - at, from.len)
     if over > 0 { b.copy_from_slice(at, from, 0, over) }
     if over < from.len { b.push_bytes(from[over..from.len]) }
+}
+
+/// Sends a request again to the region its bucket turned out to be in, and remembers the region for
+/// the next ones. Only the region's name is taken from the answer, never a `Location`, so credentials
+/// stay with AWS. Returns false if the answer is no such redirect.
+priv fn follow(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } {
+    if head.status != 301 && head.status != 307 && head.status != 400 { return false }
+    let .Some(p) = l.conns[c].job else { return false }
+    let .Some(g) = l.groups[p.group] else { return false }
+    let .Some(k) = g.grant else { return false }
+    let .Some(bucket) = aws_bucket(g.url, l.grants[k].cfg) else { return false }
+    if l.conns[c].server == g.host {
+        let .Some(to) = header_value(l.conns[c].rx.view_of()[0..head.size], "x-amz-bucket-region") else { return false }
+        if g.moved || !may_move(g.rg, to) { return false }
+        let at: Option<Address> = try { .Some(parse_address(http_url_in(g.url, l.grants[k].cfg, to)?)?) } catch { _ => .None }
+        let .Some(a) = at else { return false }
+        let target: str = a.target.clone()
+        let host: u64 = server_for(mut l, move a) catch { _ => return false }
+        l.regions.insert(move bucket, to.clone())
+        let .Some(old) = std.mem.replace(mut l.groups[p.group], .None) else { return false }
+        let h: Group = move old
+        h.host = host
+        h.target = move target
+        h.rg = move to
+        h.moved = true
+        l.groups[p.group] = .Some(move h)
+    }
+    // Otherwise another part of the group moved it while this one was on its way.
+    hang_up(mut l, c)
+    l.conns[c].job = .None
+    l.busy -= 1
+    l.queue.push(p)
+    true
 }
 
 /// The store said no. Overload is worth retrying; a missing object or a refused key is not.
