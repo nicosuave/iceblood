@@ -1,0 +1,64 @@
+"""Reads files that are in no table from each store: by name, by pattern, from directories and packed.
+
+    files.py ICEBLOOD [LIFE=7 SLOW=0.5 FAIL=5 CUT=6]
+
+The settings are those of stores.py. The answers are those of the same query on the same files on disk."""
+import gzip
+import json
+import os
+import shutil
+import sys
+
+from common import AZURE_ACCOUNT, AZURE_KEY, Server, arguments, make_keys, make_lake, one_line, run, settings_of
+
+a = arguments(__doc__, ("settings", {"nargs": "*"}))
+make_lake(a.work)
+make_keys(a.work)
+S3_KEYS = {"AWS_ACCESS_KEY_ID": "AKSTATICA", "AWS_SECRET_ACCESS_KEY": "secret/A+x", "AWS_REGION": "eu-west-1"}
+# The stand-in, where it keeps the files, their address, and the environment.
+CASES = {
+    "s3": ("aws_stores.py", "s3/new/files", "s3://new/files", S3_KEYS | {"AWS_ENDPOINT_URL_S3": "@/s3"}),
+    "google": ("stores.py", "gs/lake/files", "gs://lake/files", {"CLOUDSDK_API_ENDPOINT_OVERRIDES_STORAGE": "@/gs", "GCE_METADATA_HOST": "@"}),
+    "azure": ("stores.py", "az/lake/files", f"abfss://lake@{AZURE_ACCOUNT}.dfs.core.windows.net/files", {"AZURE_STORAGE_ACCOUNT": AZURE_ACCOUNT, "AZURE_STORAGE_KEY": AZURE_KEY, "AZURE_STORAGE_ENDPOINT": "@/az"}),
+}
+QUERIES = [
+    "select count(*), sum(id), max(name), sum(size.w) from '$D/large one.json'",
+    "select count(*), sum(id), min(name), sum(year) from '$D/days/**/*.json' where year >= 2025",
+    "select year, count(*), sum(id) from read_json('$D/days', hive_partitioning = true) group by 1 order by 1",
+    "select count(*), sum(id) from '$D/days/year=2026/*.ndjson.gz'",
+    "select count(*), sum(id) from ['$D/large one.json', '$D/days/year=2025/0.json'] (union_by_name = true)",
+    "select count(*), min(json->>'name') from read_ndjson_objects('$D/days/year=2025/[0-1].json')",
+    "select count(*) from '$D/none/*.json'",
+]
+
+
+def rows(ids):
+    return "".join(json.dumps({"id": i, "name": f"name é {i}", "size": {"w": i % 7, "h": None}}) + "\n" for i in ids).encode()
+
+
+def make(to):
+    shutil.rmtree(to, ignore_errors=True)
+    for year in (2024, 2025, 2026):
+        os.makedirs(f"{to}/days/year={year}")
+        for i in range(3):
+            open(f"{to}/days/year={year}/{i}.json", "wb").write(rows(range(year * 1000 + i * 100, year * 1000 + i * 100 + 50)))
+    with gzip.open(f"{to}/days/year=2026/more.ndjson.gz", "wb") as f:
+        f.write(rows(range(20000)))
+    # Large enough to be read in parts.
+    open(f"{to}/large one.json", "wb").write(rows(range(400_000)))
+
+
+fine = True
+for name, (script, kept, there, env) in CASES.items():
+    here = f"{a.work}/written/{kept}"
+    make(here)
+    with Server(script, a.work, WRITE=1, **settings_of(a.settings)) as s:
+        host = f"127.0.0.1:{s.port}"
+        env = {k: v.replace("@", host if k == "GCE_METADATA_HOST" else f"http://{host}") for k, v in env.items()}
+        for q in QUERIES:
+            # The time that a query took differs, and a message names the file.
+            want, got = (one_line(run(a.iceblood, env, q.replace("$D", d))).split("time_us")[0].replace(d, "") for d in (here, there))
+            good = want == got and ("none" in q) != ("sum" in q or "min" in q)
+            fine = fine and good
+            print("ok  " if good else "FAIL", name, q, *([] if good else [f"\n   disk  {want}\n   store {got}"]), flush=True)
+sys.exit(not fine)
