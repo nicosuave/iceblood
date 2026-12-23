@@ -12,7 +12,7 @@ Needs Blood 0.0.19.
 
 ```sh
 blood build iceblood.main -o iceblood
-blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/client pkg/adbc
+blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 ## Use
@@ -82,3 +82,8 @@ spilling to disk.
 
 In tables: nested columns, decimals over 18 digits, ORC and Avro data files, Iceberg v1 tables without manifest
 lists, storage other than S3, and catalogs that only sign requests remotely.
+
+## Benchmarks
+
+[apps/bench](apps/bench/README.md) runs TPC-H and TPC-DS from SQL on iceblood, DuckDB and ClickHouse over the same Iceberg
+tables, and checks every answer. `apps/s3sim` is the simulated S3 store that it reads from.
