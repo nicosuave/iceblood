@@ -45,6 +45,8 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 | `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19 |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/results` | Query result to Arrow record-batch conversion |
+| `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
+| `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |

@@ -102,11 +102,25 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 
 - **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
 - **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances.
-- **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. They still take up candidate places, so recall drops where most rows are deleted, until the table is compacted and reindexed.
-- **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high.
+- **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
+- **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
 - **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance, or if the `ORDER BY` is above a join.
 - **Index options & storage**:
   - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
   - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
+
+## Index introspection
+
+`SHOW INDEXES FROM <table>` returns one row per text or IVF index:
+
+| Column | Description |
+|---|---|
+| `index_name`, `column_name` | Name of the index and of the indexed column |
+| `method`, `options` | `text` or `ivf`, and the options it was built with |
+| `parts`, `bytes` | Number of index parts and their total size |
+| `files`, `files_indexed` | Data files in the table, and how many of them the index covers |
+| `rows`, `rows_indexed` | The same in rows, including deleted rows that are still stored |
+
+If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.
