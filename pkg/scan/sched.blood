@@ -26,8 +26,8 @@ priv enum Then {
     /// A footer another scan will want.
     Keep { url: str, size: u64 }
     Index { file: u64, meta: parquet.FileMetaData }
-    /// Bloom filters and dictionaries that may rule out some of `units`.
-    Probes { file: u64, units: Vec<Unit> }
+    /// Bloom filters that may rule out some of `units`.
+    Blooms { file: u64, units: Vec<Unit> }
     Work { run: Run }
 }
 
@@ -336,15 +336,12 @@ priv fn resume<C, S: Sink<C>>(
             done_ahead(lock)
         }
         .Index { file, meta } => { plan_file(mut w, shared, mut io, mut net, lock, plan, file, plan.files[file].size, meta, l.bytes, l.at)? }
-        .Probes { file, units } => {
-            let dicts: u64 = 0
-            for u in units { for d in u.dicts { dicts += d.at.len } }
-            w.stats.dict_bytes += dicts
-            w.stats.bloom_bytes += l.at.total - std.num.min(dicts, l.at.total)
+        .Blooms { file, units } => {
+            w.stats.bloom_bytes += l.at.total
             let kept: Vec<Unit> = []
             for u in move units {
                 let q: Unit = move u
-                if !blooms_exclude(mut q, l.bytes, l.at, mut w.stats) && !dictionaries_exclude(mut q, l.bytes, l.at, plan.spec, mut w.stats) { kept.push(move q) }
+                if !blooms_exclude(mut q, l.bytes, l.at, mut w.stats) { kept.push(move q) }
             }
             queue_units(mut w, shared, lock, plan, file, move kept, l.bytes, l.at, true)?
         }
@@ -423,17 +420,11 @@ priv fn footer_landed<C, S: Sink<C>>(
             let first: u64 = missing[0].off
             for r in missing { first = std.num.min(first, r.off) }
             let rest = objstore.Range { off: first, len: size - first }
-            // Bloom filters and dictionaries come along, since this round trip is made anyway.
-            let (wanted, dicts) = probes_with_index(meta, f, plan.spec, w.stats)
-            let extra: u64 = 0
-            for r in dicts {
-                wanted.push(r)
-                extra += r.len
-            }
+            // Bloom filters come along, since this round trip is made anyway.
+            let wanted: Vec<objstore.Range> = blooms_with_index(meta, f, plan.spec, w.stats)
             wanted.push(rest)
             let more: Loaded = load(objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST))
-            w.stats.dict_bytes += extra
-            w.stats.bloom_bytes += more.at.total - std.num.min(rest.len + extra, more.at.total)
+            w.stats.bloom_bytes += more.at.total - rest.len
             fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Index { file: i, meta: move meta } })?
         }
     }
@@ -447,65 +438,44 @@ priv fn plan_file<C, S: Sink<C>>(
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
     check_kinds(meta, plan.spec)?
-    let planned: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(from.at, e) }
-    let units: Vec<Unit> = []
-    for u in move planned {
-        let q: Unit = move u
-        // Where the rest of the file is at hand too, reading a column asks its dictionary.
-        if from.local || at.total >= size || !dictionaries_exclude(mut q, bytes, at, plan.spec, mut w.stats) { units.push(move q) }
-    }
+    let units: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(from.at, e) }
     if from.local || have_all(units, at) { return queue_units(mut w, shared, lock, plan, i, move units, bytes, at, true)? }
-    let wanted: Vec<objstore.Range> = probes_to_read(io, lock, mut units, plan.opt, w.stats)
+    let wanted: Vec<objstore.Range> = blooms_to_read(io, lock, mut units, plan.opt, w.stats)
     if wanted.len() == 0 { return queue_units(mut w, shared, lock, plan, i, move units, bytes, at, true)? }
     // Units with nothing to ask start at once.
     let asking: Vec<Unit> = []
     let sure: Vec<Unit> = []
-    for u in move units { if u.probes.len() > 0 || u.dicts.len() > 0 { asking.push(move u) } else { sure.push(move u) } }
+    for u in move units { if u.probes.len() > 0 { asking.push(move u) } else { sure.push(move u) } }
     queue_units(mut w, shared, lock, plan, i, move sure, bytes, at, false)?
     let more: Loaded = load(objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST))
-    fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Probes { file: i, units: move asking } })?
+    fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Blooms { file: i, units: move asking } })?
 }
 
-/// The parts of Bloom filters and the dictionaries worth a round trip before `units` are read, and
-/// drops the ones that aren't. One pays when the bytes it is expected to save take longer to arrive than it
-/// does, and the trip, which everything waiting side by side shares, when they do together.
-priv fn probes_to_read(io: objstore.Loop, lock: std.sync.Mutex<State>, mut units: Vec<Unit>, opt: ScanOptions, stats: ScanStats) -> Vec<objstore.Range> {
+/// The Bloom filter ranges worth a round trip before `units` are read, and drops the probes that
+/// aren't. A filter pays when the bytes it is expected to save take longer to arrive than the
+/// filter does, and the trip, which everything waiting side by side shares, when they do together.
+priv fn blooms_to_read(io: objstore.Loop, lock: std.sync.Mutex<State>, mut units: Vec<Unit>, opt: ScanOptions, stats: ScanStats) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
     let saved: f64 = 0.0
     for i in 0..units.len() {
-        if units[i].probes.len() == 0 && units[i].dicts.len() == 0 { continue }
+        if units[i].probes.len() == 0 { continue }
         let worth: u64 = live_bytes(units[i], true)
-        if !payload_later(io, lock, units[i], opt) { worth += live_bytes(units[i], false) }
+        if !payload_later(io, lock, units[i], opt, stats) { worth += live_bytes(units[i], false) }
         let best: f64 = 0.0
         let kept: Vec<Probe> = []
-        let asked: Vec<DictProbe> = []
-        for d in units[i].dicts {
-            let gain: f64 = dictionary_gain(d, worth, stats)
-            // A column's Bloom filter is asked instead when that is the better deal.
-            for p in units[i].probes { if p.col == d.col && probe_gain(p, worth, stats) >= gain { gain = 0.0 } }
-            if gain <= 0.0 { continue }
-            best = std.num.max(best, gain)
-            out.push(d.at)
-            asked.push(d.clone())
-        }
         for p in units[i].probes {
             let gain: f64 = probe_gain(p, worth, stats)
-            for d in asked { if d.col == p.col { gain = 0.0 } }
             if gain <= 0.0 { continue }
             best = std.num.max(best, gain)
             add_ranges(p, mut out)
             kept.push(p.clone())
         }
         units[i].probes = move kept
-        units[i].dicts = move asked
         saved += best
     }
     let waiting: u64 = lock.with(|mut s: State| -> u64 { s.ready.len() + s.in_flight + 1 })
     if saved / bandwidth(io) > io.stats.ttfb_ns.to_f64() / 1000000000.0 / waiting.to_f64() { return out }
-    for i in 0..units.len() {
-        units[i].probes = []
-        units[i].dicts = []
-    }
+    for i in 0..units.len() { units[i].probes = [] }
     []
 }
 
@@ -565,12 +535,12 @@ priv fn have_all(units: Vec<Unit>, at: objstore.ReadPlan) -> bool {
 
 /// Whether to read the payload only after the filters. That saves the bytes no survivor needs and
 /// costs one more round trip, which units waiting side by side share.
-priv fn payload_later(io: objstore.Loop, lock: std.sync.Mutex<State>, u: Unit, opt: ScanOptions) -> bool {
+priv fn payload_later(io: objstore.Loop, lock: std.sync.Mutex<State>, u: Unit, opt: ScanOptions, stats: ScanStats) -> bool {
     let payload: u64 = live_bytes(u, false)
     if payload == 0 || live_bytes(u, true) == 0 || opt.payload == .Early { return false }
     if opt.payload == .Late { return true }
     let (seen, needed, waiting) = lock.with(|mut s: State| -> (u64, u64, u64) { (s.seen, s.needed, s.ready.len() + s.in_flight + 1) })
-    let cover: f64 = if seen > payload * 2 { needed.to_f64() / seen.to_f64() } else { expected_coverage_ppm(u).to_f64() / 1000000.0 }
+    let cover: f64 = if seen > payload * 2 { needed.to_f64() / seen.to_f64() } else { expected_coverage_ppm(u).to_f64() / 1000000.0 * dictionary_keeps(u, stats) }
     let saved_s: f64 = payload.to_f64() * (1.0 - cover) / bandwidth(io)
     let trip_s: f64 = io.stats.ttfb_ns.to_f64() / 1000000000.0 / waiting.to_f64()
     saved_s > trip_s
@@ -590,7 +560,7 @@ priv fn gap_now(io: objstore.Loop) -> u64 {
 priv fn start_unit<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, move u: Unit,
 ) needs { objstore.Host } fails { ScanError } {
-    let later: bool = payload_later(io, lock, u, plan.opt)
+    let later: bool = payload_later(io, lock, u, plan.opt, w.stats)
     let wanted: Vec<objstore.Range> = []
     for c in 0..plan.spec.columns.len() {
         if !later || u.columns[c].filter { let _ = want_column(u, c, mut wanted) }
