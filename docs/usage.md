@@ -272,7 +272,7 @@ Values for `?` or `$1` in a query travel beside it as Arrow, never as part of it
 `--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 Queries can name only the tables of its warehouse or catalog. `--allow-paths` lets them name any path or URL that the
-server itself can read, [Parquet files](#parquet-files) included.
+server itself can read, [Parquet files](#parquet-files) included. `COPY .. TO` needs both options.
 A result is held in memory until it is read.
 
 Queries run in engine processes, which the server starts from its own program as it needs them, at most
