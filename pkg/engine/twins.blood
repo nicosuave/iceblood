@@ -1,0 +1,290 @@
+/// Reading a table once for two scans that want the same rows. A query that compares rows with an average
+/// over rows like them scans its table twice: once below the grouping, and once for the rows themselves.
+/// Join keys often leave both the same few rows. Then the first scan also reads the columns of the second,
+/// and its rows are kept.
+///
+/// DuckDB's `CommonSubplanOptimizer` shares only parts of a plan that are the same throughout, which these
+/// aren't: their columns differ, and the keys aren't known until the query runs.
+namespace engine
+
+/// A scan and the one that may use its rows.
+priv struct Twin {
+    /// The columns of the scan that runs first, as its draft has them.
+    priv first: Vec<u64>,
+    /// The first scan with the columns of the second added.
+    priv both: Plan,
+    /// The columns of the second, and those of `both` that equal them.
+    priv ids: Vec<u64>,
+    priv from: Vec<u64>,
+    /// The filters `both` ran with, and the table of its rows.
+    priv ran: Option<(ScanDraft, u64)> = .None,
+}
+
+/// Rows are kept when the keys leave at most this share of the table.
+priv const FEW: f64 = 0.1
+
+/// The most values that a filter over kept rows compares each with.
+priv const MOST_VALUES: u64 = 64
+
+/// Notes the scans among `parts` that match one below a grouping, by a column that they are grouped by.
+priv fn note_twins(mut r: Runner, parts: Vec<Plan>, classes: Vec<Vec<u64>>) {
+    for p in parts {
+        for (key, inner) in grouped_scans(p) {
+            for q in parts {
+                let .Scan { ids, .. } = q else { continue }
+                if !classes.any(|c: Vec<u64>| -> bool { c.contains(key) && c.any(|x: u64| -> bool { ids.contains(x) }) }) { continue }
+                // Either may turn out to run first.
+                for t in [twin_of(inner, q), twin_of(q, inner)] {
+                    let .Some(new) = t else { continue }
+                    if !r.twins.any(|x: Twin| -> bool { x.first == new.first && x.ids == new.ids }) { r.twins.push(new.clone()) }
+                }
+            }
+        }
+    }
+}
+
+/// The scans below a grouping, each with the outer number of a column of it that is a grouping key.
+priv fn grouped_scans(p: Plan) -> Vec<(u64, Plan)> {
+    match p {
+        .Filter { input, .. } => grouped_scans(input),
+        .Project { input, items } => {
+            let out: Vec<(u64, Plan)> = []
+            for (key, s) in grouped_scans(input) { for (id, e) in items { if e.op == .Col && e.v.to_u64() == key { out.push((id, s.clone())) } } }
+            out
+        }
+        .Aggregate { input, agg } => {
+            let out: Vec<(u64, Plan)> = []
+            if agg.sets.len() > 0 { return out }
+            for (id, e) in agg.keys { if e.op == .Col { if scan_with(input, e.v.to_u64()) is .Some(s) { out.push((id, move s)) } } }
+            out
+        }
+        _ => [],
+    }
+}
+
+/// The scan that column `id` of `p` comes from unchanged.
+priv fn scan_with(p: Plan, id: u64) -> Option<Plan> {
+    match p {
+        .Scan { ids, .. } => if ids.contains(id) { .Some(p.clone()) } else { .None },
+        .Filter { input, .. } => scan_with(input, id),
+        .Project { input, items } => {
+            for (to, e) in items { if to == id && e.op == .Col { return scan_with(input, e.v.to_u64()) } }
+            .None
+        }
+        .Region { inner } => {
+            for q in inner.parts { if scan_with(q, id) is .Some(s) { return .Some(move s) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// How scan `b` could use the rows of scan `a`, if they are of one table and have the same filters.
+priv fn twin_of(a: Plan, b: Plan) -> Option<Twin> {
+    let .Scan { table, ids, fields, filter, extra } = a else { return .None }
+    let .Scan { table: table2, ids: ids2, fields: fields2, filter: filter2, extra: extra2 } = b else { return .None }
+    if table != table2 || filter.len() != filter2.len() || fields.contains(PLACE) || fields2.contains(PLACE) { return .None }
+    let first: Vec<u64> = ids.clone()
+    for (id, _) in extra { first.push(id) }
+    let (all, at): (Vec<u64>, Vec<u64>) = (ids.clone(), fields.clone())
+    let rest: Vec<(u64, u64)> = extra.clone()
+    let from: Vec<u64> = []
+    for i in 0..ids2.len() {
+        if place_in(at, fields2[i]) is .Some(k) {
+            from.push(all[k])
+            continue
+        }
+        // A column that only the filters read is now one to keep.
+        let known: Vec<u64> = [id for (id, f) in rest if f == fields2[i]]
+        let id: u64 = if known.len() > 0 { known[0] } else { ids2[i] }
+        rest = [x for x in rest if x.0 != id]
+        all.push(id)
+        at.push(fields2[i])
+        from.push(id)
+    }
+    let theirs: Vec<u64> = ids2.clone()
+    for (id, f) in extra2 {
+        let same: Vec<u64> = [x for (x, g) in rest if g == f]
+        if place_in(at, f) is .Some(k) { from.push(all[k]) } else if same.len() > 0 { from.push(same[0]) } else { return .None }
+        theirs.push(id)
+    }
+    if has_twice(from) { return .None }
+    // The filters must be the same, whatever each calls its columns.
+    let found: Vec<bool> = [filter.any(|x: exec.Ex| -> bool { same_but_names(x, e, theirs, from) }) for e in filter2]
+    let back: Vec<bool> = [filter2.any(|x: exec.Ex| -> bool { same_but_names(e, x, theirs, from) }) for e in filter]
+    if found.contains(false) || back.contains(false) { return .None }
+    .Some(Twin { first: move first, both: .Scan { table: table, ids: move all, fields: move at, filter: filter.clone(), extra: move rest }, ids: move theirs, from: move from })
+}
+
+/// Whether `b`, with its columns `ids` called `from`, is `a`.
+priv fn same_but_names(a: exec.Ex, b: exec.Ex, ids: Vec<u64>, from: Vec<u64>) -> bool {
+    if a.op == .Col && b.op == .Col {
+        if place_in(ids, b.v.to_u64()) is .Some(k) { return from[k] == a.v.to_u64() && a.typ == b.typ }
+        return false
+    }
+    if a.op != b.op || a.typ != b.typ || a.v != b.v || a.w != b.w || a.s != b.s || a.args.len() != b.args.len() { return false }
+    for i in 0..a.args.len() { if !same_but_names(a.args[i], b.args[i], ids, from) { return false } }
+    true
+}
+
+/// `p`, a scan and its steps, over kept rows where that saves a scan now or later.
+priv fn shared_scan(mut r: Runner, p: Pipe, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Scan(d) = p.source else { return p.clone() }
+    if d.spec.place is .Some(_) || d.spec.only is .Some(_) { return p.clone() }
+    let twins: Vec<Twin> = r.twins.clone()
+    // Once one of two has run, keeping the rows of the other serves nobody.
+    let late: bool = twins.any(|t: Twin| -> bool { t.ran is .Some(_) && t.ids == d.ids })
+    for t in twins {
+        if t.ran is .Some(ran) {
+            if t.ids != d.ids { continue }
+            let (old, made): (ScanDraft, u64) = ran.clone()
+            let .Some(all) = what_is_left(old, d, t.from) else { continue }
+            r.trace.push("scan ${name_of(r, d)}: from the rows kept before")
+            let (mine, theirs): (Vec<u64>, Vec<u64>) = kept_columns(old, t)
+            let out: Pipe = table_pipe(r.ctx.rename(made, theirs, mine))
+            with_filter(mut out, all)
+            out.steps.append_cloned(p.steps)
+            return out
+        }
+        if late || t.first != d.ids || kept_share(r, d) > FEW { continue }
+        let rest: Vec<exec.Ex> = []
+        let .Some(u) = draft_of(r, t.both, mut rest) else { continue }
+        add_limits(mut u, d)
+        let keep: Vec<u64> = [id for (_, id) in outputs_of(u)]
+        let one = Pipe { source: .Scan(u.clone()), steps: [] }
+        with_filter(mut one, rest)
+        let made: u64 = run_pipe(mut r, one, .Collect { ids: move keep }, pool)?
+        note_run(mut r.twins, t, u, made)
+        // Its own filters have been applied, and applying them again does no harm.
+        return Pipe { source: .Table(made), steps: p.steps.clone() }
+    }
+    p.clone()
+}
+
+priv fn note_run(mut twins: Vec<Twin>, t: Twin, u: ScanDraft, made: u64) {
+    for i in 0..twins.len() { if twins[i].first == t.first && twins[i].ids == t.ids { twins[i].ran = .Some((u.clone(), made)) } }
+}
+
+priv fn draft_of(r: Runner, p: Plan, mut rest: Vec<exec.Ex>) -> Option<ScanDraft> {
+    let .Scan { table, ids, fields, filter, extra } = p else { return .None }
+    .Some(draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest))
+}
+
+priv fn name_of(r: Runner, d: ScanDraft) -> str { std.text.join(r.tables[d.table].path, ".") }
+
+priv fn has_twice(xs: Vec<u64>) -> bool {
+    let seen: Vec<u64> = []
+    for x in xs {
+        if seen.contains(x) { return true }
+        seen.push(x)
+    }
+    false
+}
+
+/// The columns that scan `d` delivers, each with its place among all it reads.
+priv fn outputs_of(d: ScanDraft) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let c: u64 = 0
+    for x in d.spec.columns {
+        if x.output && c < d.ids.len() { out.push((c, d.ids[c])) }
+        c += 1
+    }
+    out
+}
+
+/// The columns of the second scan that `old` kept, and what they are called there.
+priv fn kept_columns(old: ScanDraft, t: Twin) -> (Vec<u64>, Vec<u64>) {
+    let (mine, theirs): (Vec<u64>, Vec<u64>) = ([], [])
+    for (_, id) in outputs_of(old) {
+        let .Some(k) = place_in(t.from, id) else { continue }
+        if k >= t.ids.len() { continue }
+        mine.push(t.ids[k])
+        theirs.push(id)
+    }
+    (move mine, move theirs)
+}
+
+/// Limits `u` by the ranges and keys of `d`, whose columns it has.
+priv fn add_limits(mut u: ScanDraft, d: ScanDraft) {
+    for x in d.spec.ranges { if place_in(u.ids, d.ids[x.col]) is .Some(c) { narrow(mut u, c, x.lo, x.hi) } }
+    for m in d.spec.members { if place_in(u.ids, d.ids[m.col]) is .Some(c) {
+        let y: scan.Members = m.clone()
+        y.col = c
+        u.spec.members.push(move y)
+    } }
+}
+
+/// About what share of its table's rows the keys of `d` leave.
+priv fn kept_share(r: Runner, d: ScanDraft) -> f64 {
+    let t: view iceberg.Table = r.tables[d.table].table
+    let out: f64 = 1.0
+    for m in d.spec.members {
+        let .Some(f) = t.field_by_id(d.spec.columns[m.col].field_id) else { continue }
+        let s: ColumnStats = column_stats(t, r.stats[d.table], f, r.stats[d.table].unread.len() == 0)
+        out = std.num.min(out, m.count().to_f64() / std.num.max(s.distinct, 1.0))
+    }
+    out
+}
+
+/// What the rows that `k` kept must still pass to be those that `d` wants, or `.None` if some of these
+/// may be missing or it would take too long to say. `from[i]` is the column of `k` for column `i` of `d`.
+priv fn what_is_left(k: ScanDraft, d: ScanDraft, from: Vec<u64>) -> Option<Vec<exec.Ex>> {
+    let (a, b): (scan.ScanSpec, scan.ScanSpec) = (scan.with_member_ranges(k.spec), scan.with_member_ranges(d.spec))
+    let out: Vec<exec.Ex> = []
+    let matched: u64 = 0
+    for i in 0..d.ids.len() {
+        let .Some(c) = place_in(k.ids, from[i]) else { return .None }
+        let col = exec.Ex.col(d.ids[i], d.types[i])
+        let was: Option<scan.IntRange> = range_on(a, c)
+        let now: Option<scan.IntRange> = range_on(b, i)
+        if was is .Some(_) { matched += 1 }
+        let .Some(y) = now else {
+            if was is .Some(_) { return .None }
+            continue
+        }
+        if was is .Some(x) { if y.lo <= y.hi && (y.lo < x.lo || y.hi > x.hi) { return .None } }
+        let old: Option<scan.Members> = members_on(a, c)
+        let new: Option<scan.Members> = members_on(b, i)
+        let .Some(n) = new else {
+            if old is .Some(_) { return .None }
+            if was is .Some(x) { if x.lo == y.lo && x.hi == y.hi { continue } }
+            out.push(exec.Ex.call2(.LessEq, .Bool, plain_const(d.types[i], y.lo), col.clone()))
+            out.push(exec.Ex.call2(.LessEq, .Bool, move col, plain_const(d.types[i], y.hi)))
+            continue
+        }
+        if old is .Some(o) {
+            let .Some(more) = n.minus(o, 0) else { return .None }
+            if more.len() > 0 { return .None }
+            if o.minus(n, MOST_VALUES) is .Some(gone) {
+                if gone.len() > 0 { out.push(exec.Ex.not(one_of(col, gone))) }
+                continue
+            }
+        }
+        if n.count() > MOST_VALUES { return .None }
+        let values: Vec<i64> = n.minus(scan.Members.listed(0, []), MOST_VALUES) ?? []
+        out.push(if values.len() == 0 { exec.Ex.truth(false) } else { one_of(col, values) })
+    }
+    // Every limit of the kept rows was on a column that `d` has too.
+    let limits: u64 = [x.col for x in a.ranges].len()
+    if matched < limits { .None } else { .Some(move out) }
+}
+
+priv fn plain_const(t: exec.Type, v: i64) -> exec.Ex { exec.Ex { op: .Const, typ: t, v: v } }
+
+priv fn one_of(col: exec.Ex, values: Vec<i64>) -> exec.Ex {
+    let args: Vec<exec.Ex> = [col.clone()]
+    for v in values { args.push(plain_const(col.typ, v)) }
+    exec.Ex { op: .In, typ: .Bool, args: move args }
+}
+
+priv fn range_on(s: scan.ScanSpec, c: u64) -> Option<scan.IntRange> {
+    for x in s.ranges { if x.col == c { return .Some(x) } }
+    .None
+}
+
+priv fn members_on(s: scan.ScanSpec, c: u64) -> Option<scan.Members> {
+    for m in s.members { if m.col == c { return .Some(m.clone()) } }
+    .None
+}
