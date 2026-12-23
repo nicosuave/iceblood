@@ -35,7 +35,8 @@ Queries, their schema without running them (`ExecuteSchema`), cancelling from an
 connection can run at the same time, from any threads, and results can be read in any order. Rows come in
 the query's order.
 
-There is one catalog, without a name. A nested namespace is a schema with dots in its name.
+There is one catalog, without a name. A nested namespace is a schema with dots in its name, and tables in no
+namespace are in a schema without a name.
 
 Not there yet: parameters, partitioned results and statistics. iceblood only reads, so there is no
 ingestion, and there are no transactions: autocommit can't be turned off.
