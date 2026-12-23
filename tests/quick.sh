@@ -30,6 +30,7 @@ reals/check.py 1 60
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
+remote/trips.py
 history/past.py
 history/metadata.py
 history/branches.py 1 30
