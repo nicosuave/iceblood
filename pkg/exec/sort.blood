@@ -57,51 +57,113 @@ priv fn rank_column(c: Col, k: SortKey, own: Vec<Dict>, shared: Vec<Dict>, names
     Ranked { vals: move out, bits: bits_for(if c.nulls { span + 1 } else { span }) }
 }
 
-/// The rows of `r` in order, after leaving out the first `offset` and at most `limit` of them. Equal
-/// rows keep their order. `names` says where each key's strings are.
-priv fn sort_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<Dict>, shared: Vec<Dict>, names: Vec<Names>, limit: u64, offset: u64) -> Vec<u32> {
-    let n: u64 = r.n
+/// The sort keys as words that compare in turn, the first one weighing most.
+priv fn rank_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<Dict>, shared: Vec<Dict>, names: Vec<Names>) -> Vec<Ranked> {
     let words: Vec<Ranked> = []
-    for i in 0..keys.len() {
-        let x: Ranked = rank_column(r.cols[at[i]], keys[i], own, shared, names[i])
-        if x.bits == 0 { continue }
-        // Neighbouring keys share a word when they fit.
-        if words.len() > 0 && words[words.len() - 1].bits + x.bits <= 64 {
-            let w: u64 = words.len() - 1
-            for j in 0..n { words[w].vals[j] = (words[w].vals[j] << x.bits) | x.vals[j] }
-            words[w].bits += x.bits
-            continue
-        }
-        words.push(move x)
+    for i in 0..keys.len() { join_words(mut words, rank_column(r.cols[at[i]], keys[i], own, shared, names[i])) }
+    words
+}
+
+/// Adds a key to the words. Neighbouring keys share one when they fit.
+@overflow(wrap)
+priv fn join_words(mut words: Vec<Ranked>, move x: Ranked) {
+    if x.bits == 0 { return }
+    if words.len() > 0 && words[words.len() - 1].bits + x.bits <= 64 {
+        let w: u64 = words.len() - 1
+        for j in 0..x.vals.len() { words[w].vals[j] = (words[w].vals[j] << x.bits) | x.vals[j] }
+        words[w].bits += x.bits
+        return
     }
+    words.push(move x)
+}
+
+/// Rows whose first word is from `from` up to `to`, in order.
+@overflow(wrap)
+priv fn sort_words(words: Vec<Ranked>, n: u64, from: u64, to: u64) -> Vec<u32> {
     let order: Vec<u32> = []
     let low: u64 = bits_for(n)
     if words.len() == 0 {
         for i in 0..n { order.push(i.to_u32()) }
-    } else if words.len() == 1 && words[0].bits + low <= 64 {
+        return order
+    }
+    let first: [u64] = words[0].vals
+    if words.len() == 1 && words[0].bits + low <= 64 {
         // The row number fits beside the key, which also settles ties.
-        let all: Vec<u64> = Vec.with_capacity<u64>(n)
-        for i in 0..n { all.push((words[0].vals[i] << low) | i) }
-        std.slice.sort_u64(mut all.slice_mut(0, n))
+        let all: Vec<u64> = []
+        for i in 0..n { if first[i] >= from && first[i] <= to { all.push((first[i] << low) | i) } }
+        std.slice.sort_u64(mut all.slice_mut(0, all.len()))
         let mask: u64 = low_mask(low)
         for x in all { order.push((x & mask).to_u32()) }
-    } else {
-        for i in 0..n { order.push(i.to_u32()) }
-        order.sort_by { (a: u32, b: u32) -> Ordering =>
-            let out: Ordering = a.cmp(b)
-            for w in words {
-                let o: Ordering = w.vals[a.to_u64()].cmp(w.vals[b.to_u64()])
-                if o != .Equal {
-                    out = o
-                    break
-                }
-            }
-            out
-        }
+        return order
     }
-    let from: u64 = std.num.min(offset, n)
-    let to: u64 = std.num.min(std.u64.saturating_add(from, limit), n)
+    for i in 0..n { if first[i] >= from && first[i] <= to { order.push(i.to_u32()) } }
+    order.sort_by { (a: u32, b: u32) -> Ordering =>
+        let out: Ordering = a.cmp(b)
+        for w in words {
+            let o: Ordering = w.vals[a.to_u64()].cmp(w.vals[b.to_u64()])
+            if o != .Equal {
+                out = o
+                break
+            }
+        }
+        out
+    }
+    order
+}
+
+/// The rows of `r` in order, after leaving out the first `offset` and at most `limit` of them. Equal
+/// rows keep their order. `names` says where each key's strings are.
+priv fn sort_rows(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, own: Vec<Dict>, shared: Vec<Dict>, names: Vec<Names>, limit: u64, offset: u64) -> Vec<u32> {
+    cut(sort_words(rank_rows(r, keys, at, own, shared, names), r.n, 0, std.u64.MAX), limit, offset)
+}
+
+priv fn cut(order: Vec<u32>, limit: u64, offset: u64) -> Vec<u32> {
+    let from: u64 = std.num.min(offset, order.len())
+    let to: u64 = std.num.min(std.u64.saturating_add(from, limit), order.len())
     order[from..to].to_vec()
+}
+
+/// Fewer rows than this are sorted on the spot.
+priv const SPLIT_ROWS: u64 = 65_536
+
+/// [[sort_rows]] with every worker: a sample of the first word splits the rows into ranges, and each
+/// worker picks out and sorts its own.
+@overflow(wrap)
+priv fn sort_wide(r: Rows, keys: Vec<SortKey>, at: Vec<u64>, shared: Vec<Dict>, names: Vec<Names>, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    if r.n < SPLIT_ROWS || workers <= 1 || keys.len() == 0 { return sort_rows(r, keys, at, [], shared, names, std.u64.MAX, 0) }
+    let jobs: Vec<u64> = []
+    for i in 0..keys.len() { jobs.push(i) }
+    let ranked: Vec<Ranked> = std.tasks.par_map_dynamic<u64, Ranked>(jobs, 1, |i: u64| -> Ranked { rank_column(r.cols[at[i]], keys[i], [], shared, names[i]) })
+    let words: Vec<Ranked> = []
+    for x in move ranked { join_words(mut words, move x) }
+    if words.len() == 0 { return sort_words(words, r.n, 0, std.u64.MAX) }
+    let sample: Vec<u64> = []
+    let step: u64 = r.n / 4096
+    let i: u64 = 0
+    while i < r.n {
+        sample.push(words[0].vals[i])
+        i += step
+    }
+    sample.sort()
+    let cuts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for k in 1..workers {
+        let to: u64 = sample[k * sample.len() / workers]
+        if to < from || to == std.u64.MAX { continue }
+        cuts.push((from, to))
+        from = to + 1
+    }
+    cuts.push((from, std.u64.MAX))
+    let done: Vec<Vec<u32>> = std.tasks.par_map_dynamic<(u64, u64), Vec<u32>>(cuts, 1, |c: (u64, u64)| -> Vec<u32> { sort_words(words, r.n, c.0, c.1) })
+    let out: Vec<u32> = Vec.with_capacity<u32>(r.n)
+    for d in done { for x in d { out.push(x) } }
+    out
+}
+
+/// Rows `at`, in that order, a column to a worker.
+pub fn Rows.take_wide(r: Rows, at: Vec<u32>) -> Rows needs { std.tasks.Tasks } {
+    if at.len() < SPLIT_ROWS { return r.take_rows(at) }
+    Rows { n: at.len(), cols: std.tasks.par_map<Col, Col>(r.cols, |c: Col| -> Col { c.take_rows(at) }) }
 }
 
 /// Where the strings of some columns of a finished table are.
@@ -126,4 +188,43 @@ pub fn Worker.prune_top(mut w: Worker, cx: Context, force: bool) {
     let order: Vec<u32> = sort_rows(r, p.order, p.order_at, w.own, cx.dicts, names, want, 0)
     order.sort()
     w.cols = std.mem.replace<Vec<Col>>(mut r.take_rows(order).cols, [])
+    w.bar = bar_of(w.cols[p.order_at[0]], p.order[0])
+}
+
+/// A value's place in the order of a key that isn't text: less comes first.
+@inline
+priv fn place_of(v: i64, reals: bool, descending: bool) -> i64 {
+    let x: i64 = if reals { order_bits(v) } else { v }
+    if descending { -1 ^ x } else { x }
+}
+
+/// The last place by the first key among the rows kept. Later rows past it can't make it.
+priv fn bar_of(c: Col, k: SortKey) -> Option<i64> {
+    if c.typ == .Text { return .None }
+    let out: i64 = std.i64.MIN
+    for i in 0..c.vals.len() {
+        if !c.has(i) {
+            if k.nulls_first { continue }
+            return .None
+        }
+        out = std.num.max(out, place_of(c.vals[i], c.typ == .Double, k.descending))
+    }
+    .Some(out)
+}
+
+/// Lists the rows that pass the bar in `w.idx`, and returns how many do.
+@overflow(wrap)
+pub fn Worker.pass_bar(mut w: Worker, p: Prog, bar: i64, n: u64) -> u64 {
+    let k: view SortKey = p.order[0]
+    let at: u64 = p.outs[p.order_at[0]].to_u64()
+    let reals: bool = p.meta[at].typ == .Double
+    let r: view Reg = w.regs[at]
+    let m: u64 = 0
+    for i in 0..n {
+        let null: bool = r.nulls && !bit(r.valid, i)
+        let ok: bool = if null { k.nulls_first } else { place_of(r.vals[i], reals, k.descending) <= bar }
+        w.idx[m] = i.to_u32()
+        m += if ok { 1u64 } else { 0u64 }
+    }
+    m
 }
