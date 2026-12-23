@@ -108,7 +108,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -131,6 +131,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/catalog` | Iceberg REST catalogs |
 | `pkg/objstore` | HTTP, S3, Google Cloud Storage and Azure: one non-blocking network loop per worker, request merging, retries, signing |
 | `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
+| `pkg/pages` | Parquet pages that queries read again, kept decompressed |
 | `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads and RS256 signatures in TLS |
 | `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |

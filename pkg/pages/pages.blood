@@ -1,0 +1,213 @@
+/// Decompressed Parquet pages, for data that queries keep coming back to. Decompressing takes about
+/// half the CPU time of a scan whose bytes are in memory already.
+///
+/// ClickHouse keeps whole decoded columns (ClickHouse#124531). It fills that cache on the first read,
+/// which it measured to make that read 24% slower, and it keeps nothing of a scan that is large. Here a
+/// page is kept when it is decompressed for the second time, so data that is read once costs a count.
+///
+/// A page comes in only over pages that were asked for less often than it (after TinyLFU, Einziger et
+/// al. 2017). Queries that go round more data than fits then keep what is there, where dropping the
+/// page used least recently would throw out each one just before its turn.
+namespace pages
+
+priv const SLOTS: u64 = 262_144
+/// Counts stop here, and are halved now and then, so that what was popular once can leave.
+priv const MOST: u64 = 15
+
+/// A file, by its number in this cache, and a place in it.
+@derive(Copy, Eq, Hash)
+priv struct Key {
+    priv file: u64,
+    priv at: u64,
+}
+
+priv linear struct Page {
+    priv key: Key,
+    priv bytes: Option<std.sync.Shared<Vec<u8>>>,
+    priv size: u64,
+    priv asked: u64,
+}
+
+priv struct Kept {
+    priv files: Map<str, u64>,
+    priv places: Map<Key, u64>,
+    priv pages: Vec<Page>,
+    priv free: Vec<u64>,
+    priv bytes: u64,
+    /// Where the search for a page to drop goes on.
+    priv hand: u64,
+    /// How often pages that aren't here were asked for: a tag of the key above `MOST`'s bits.
+    priv counts: Vec<u64>,
+    priv asked: u64,
+}
+
+pub struct Cache {
+    priv state: std.sync.Mutex<Kept>,
+    priv cap: std.sync.Atomic<u64>,
+}
+
+/// A cache of at most `cap` bytes.
+pub fn Cache.new(cap: u64) -> Cache {
+    let k = Kept {
+        files: Map.new(), places: Map.new(), pages: Vec.new_linear<Page>(), free: [], bytes: 0, hand: 0,
+        counts: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, asked: 0,
+    }
+    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap) }
+}
+
+pub fn Cache.close(move c: Cache) {
+    let Cache { state, cap: _ } = move c
+    let Kept { pages, .. } = state.into_inner()
+    pages.drain_with(|move p: Page| {
+        let Page { bytes, .. } = move p
+        if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+    })
+}
+
+/// Bytes held.
+pub fn Cache.held(c: Cache) -> u64 { c.state.with(|mut k: Kept| -> u64 { k.bytes }) }
+
+/// The number of the file at `url`, whose bytes never change.
+pub fn Cache.file(c: Cache, url: str) -> u64 {
+    c.state.with(|mut k: Kept| -> u64 {
+        if k.files.lookup(url) is .Some(n) { return n }
+        let n: u64 = k.files.len() + 1
+        k.files.insert(url.clone(), n)
+        n
+    })
+}
+
+/// Changes how much it may hold, and drops pages down to that.
+pub fn Cache.set_limit(c: Cache, cap: u64) {
+    if c.cap.swap(cap, .AcqRel) <= cap { return }
+    let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
+        let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+        let _: bool = make_room(mut k, cap, std.u64.MAX, std.u64.MAX, mut out)
+        out
+    })
+    let_go(move out)
+}
+
+/// What [[Cache.find]] says of a page.
+@derive(Copy, Eq, Show)
+pub enum Found {
+    /// It is in the buffer.
+    Here
+    /// It isn't here, and [[Cache.keep]] would like it.
+    Wanted
+    Unknown
+}
+
+/// Puts the page of `file` at `at` in `out`, if it is here and has `size` bytes.
+pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> Found {
+    let key = Key { file: file, at: at }
+    let cap: u64 = c.cap.load(.Relaxed)
+    if size == 0 || size > cap / 16 { return .Unknown }
+    let hit: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    let seen: u64 = c.state.with(|mut k: Kept| -> u64 {
+        k.asked += 1
+        if k.asked > 8 * (k.places.len() + 1024) { age(mut k) }
+        if k.places.lookup(key) is .Some(i) {
+            k.pages[i].asked = std.num.min(k.pages[i].asked + 1, MOST)
+            if k.pages[i].bytes is .Some(b) { hit.push_linear(b.share()) }
+            return 0
+        }
+        let n: u64 = std.num.min(counted(k, key) + 1, MOST)
+        set_count(mut k, key, n)
+        n
+    })
+    let here: bool = hit.len() > 0 && hit[0].with(|b: Vec<u8>| -> bool {
+        if b.len() != size { return false }
+        out.clear()
+        out.push_bytes(b)
+        true
+    })
+    let_go(move hit)
+    if here { .Here } else if seen > 1 { .Wanted } else { .Unknown }
+}
+
+/// Keeps a page, if pages that were asked for less often make room for it.
+pub fn Cache.keep(c: Cache, file: u64, at: u64, bytes: [u8]) {
+    let key = Key { file: file, at: at }
+    let n: u64 = bytes.len()
+    let cap: u64 = c.cap.load(.Relaxed)
+    if n == 0 || n > cap / 16 { return }
+    let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    // Room comes first, so that a page that isn't let in is never copied.
+    let room: bool = c.state.with(|mut k: Kept| -> bool {
+        if k.places.lookup(key) is .Some(_) { return false }
+        let asked: u64 = counted(k, key)
+        let ok: bool = make_room(mut k, cap - n, asked, 32, mut out)
+        if ok { k.bytes += n }
+        ok
+    })
+    let_go(move out)
+    if !room { return }
+    let b: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(bytes.to_vec())
+    c.state.with(|mut k: Kept| {
+        // Another worker can have been faster.
+        if k.places.lookup(key) is .Some(_) {
+            k.bytes -= n
+            return
+        }
+        let i: u64 = k.free.try_pop() ?? k.pages.len()
+        if i == k.pages.len() { k.pages.push_linear(Page { key: key, bytes: .None, size: 0, asked: 0 }) }
+        k.pages[i].key = key
+        k.pages[i].size = n
+        k.pages[i].asked = counted(k, key)
+        if std.mem.replace(mut k.pages[i].bytes, .Some(b.share())) is .Some(old) { std.sync.Shared.release<Vec<u8>>(move old) }
+        k.places.insert(key, i)
+    })
+    std.sync.Shared.release<Vec<u8>>(move b)
+}
+
+priv fn let_go(move xs: Vec<std.sync.Shared<Vec<u8>>>) {
+    xs.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
+}
+
+/// Drops pages asked for less than `asked` times until at most `most` bytes are left. Looks at no more
+/// than `tries` pages. Returns whether that was enough.
+priv fn make_room(mut k: Kept, most: u64, asked: u64, tries: u64, mut out: Vec<std.sync.Shared<Vec<u8>>>) -> bool {
+    let looked: u64 = 0
+    while k.bytes > most {
+        if looked >= tries || looked >= 2 * k.pages.len() { return false }
+        looked += 1
+        k.hand = if k.hand + 1 < k.pages.len() { k.hand + 1 } else { 0 }
+        let i: u64 = k.hand
+        if k.pages[i].size == 0 || k.pages[i].asked >= asked { continue }
+        k.bytes -= k.pages[i].size
+        k.pages[i].size = 0
+        let key: Key = k.pages[i].key
+        let n: u64 = k.pages[i].asked
+        set_count(mut k, key, n)
+        let _ = k.places.remove(key)
+        k.free.push(i)
+        if std.mem.replace(mut k.pages[i].bytes, .None) is .Some(b) { out.push_linear(move b) }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn mixed(key: Key) -> u64 {
+    let x: u64 = (key.file * 0x9e37_79b9_7f4a_7c15) ^ key.at
+    x = (x ^ (x >> 32)) * 0xd6e8_feb8_6659_fd93
+    x ^ (x >> 32)
+}
+
+/// How often `key` was asked for, as far as is known.
+priv fn counted(k: Kept, key: Key) -> u64 {
+    let h: u64 = mixed(key)
+    let e: u64 = k.counts[h % SLOTS]
+    if e / (MOST + 1) == h / (MOST + 1) { e % (MOST + 1) } else { 0 }
+}
+
+priv fn set_count(mut k: Kept, key: Key, n: u64) {
+    let h: u64 = mixed(key)
+    k.counts[h % SLOTS] = h / (MOST + 1) * (MOST + 1) + n
+}
+
+priv fn age(mut k: Kept) {
+    k.asked = 0
+    for i in 0..k.pages.len() { k.pages[i].asked = k.pages[i].asked / 2 }
+    for i in 0..SLOTS { k.counts[i] = k.counts[i] / (MOST + 1) * (MOST + 1) + k.counts[i] % (MOST + 1) / 2 }
+}
