@@ -43,7 +43,7 @@ for i in range(N):
     q=gen()
     try: want=sorted([norm(v) for v in x] for x in c.execute(q).fetchall())
     except duckdb.Error as e: skip+=1; continue
-    run=lambda *o: subprocess.run([B,*o,*os.environ.get('OPTS','').split(),'--warehouse',f'{TESTS}/fuzz/lake',q],capture_output=True,text=True)
+    run=lambda *o: subprocess.run([B,*o,*os.environ.get('OPTS','').split(),'--folder',f'{TESTS}/fuzz/lake',q],capture_output=True,text=True)
     r=run(); shared+='shared' in run('--explain').stdout
     got=sorted([norm(v) for v in x] for x in [x for x in csv.reader(io.StringIO(r.stdout))][1:])
     if r.returncode or got!=want: bad+=1; print('BAD',q,r.stderr[-300:] if r.returncode else '',[x for x in got if x not in want][:2],[x for x in want if x not in got][:2],len(got),len(want),flush=True)
