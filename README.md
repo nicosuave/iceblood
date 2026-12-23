@@ -66,8 +66,8 @@ For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs
 
 ## Speed
 
-TPC-H and TPC-DS at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
-answers checked against DuckDB. How many times faster iceblood is, by geometric mean:
+TPC-H and TPC-DS at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), every engine
+reading the same Iceberg tables, all answers checked against DuckDB. How many times faster iceblood is, by geometric mean:
 
 | Compared with | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---|---|---|---|
@@ -76,10 +76,11 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 
 - It is ahead on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and on all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md)
   but one: ClickHouse is faster on Q51 warm. ClickHouse can't run five of the 99.
-- On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is much the same. The exception is TPC-H Q9 where
-  a few customers and parts have 40% of the rows: warm, both are faster than iceblood.
-- With [several streams at once](docs/benchmarks/tpch-sf10-streams.md) it is ahead of both with four, and level with DuckDB
-  with eight. Those runs are from before the server's processes shared a cache, so it read far more than the others did.
+- **DuckDB is much closer when it is handed the tables' Parquet files** and skips the Iceberg metadata: iceblood is then 1.05x
+  as fast on TPC-H and 1.3x on TPC-DS, cold, and behind on 12 of 22 and 10 of 99 queries. At scale factor 1 they are level.
+  [What the comparison depends on](docs/benchmarks/conditions.md).
+- The picture is much the same on [harder files](docs/benchmarks/tpch-sf10-layouts.md), and with
+  [up to eight streams at once](docs/benchmarks/tpch-sf10-streams.md).
 - It is developed against this simulator, and the other engines were not tuned for it.
   [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
 
