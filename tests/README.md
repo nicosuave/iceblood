@@ -16,6 +16,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | Folder | What it checks |
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [syntax](syntax/README.md) | Every form of a query in DuckDB's documentation, and random ones in its own syntax, against DuckDB |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |

@@ -9,9 +9,17 @@ iceblood follows DuckDB's dialect. This page lists what works, what doesn't and 
   `qualify`, `order by` (also `all`, `nulls first`), `limit`, `offset`, and `from` first: `from t select a`
 - inner, left, right, full, cross, semi, anti and natural joins, with `on` or `using`
 - subqueries anywhere, correlated ones included; `with`, also recursive
-- `union`, `intersect`, `except`, and `values`
-- `select * exclude (..)`, `replace (..)`, `rename (..)`
+- `union`, `intersect`, `except`, `union [all] by name`, `values`, and `table t` for `select * from t`
+- `select distinct on (a, b) ..`, the first row in the order for each `a` and `b`
+- `select * exclude (..)`, `replace (..)`, `rename (..)`, `* like 'x%'`
+- `columns(..)` for an expression over many columns: `max(columns(*))`, `columns('^pay_(.*)') as '\1'`, `columns(['a', 'b']) > 1` in `where`,
+  `columns(lambda c: c like 'a%')`, and `coalesce(*columns(..))` for all of them as arguments
+- names of the select list in the rest of it and in `where`: `select a + b as c, c * 2 where c > 1`. A column goes before a name
+- `window w as (partition by a)`, then `over w` and `over (w order by b)`
 - `?` and `$1` parameters, through the server
+
+In expressions there are also `x > any (select ..)` and `all`, `x in list`, `x is true`, `glob`, `array(select ..)`, calls written as
+methods (`name.upper().length()`), `integer '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and commas after the last item of a list.
 
 One run takes one statement.
 
@@ -59,8 +67,10 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 ## Not supported
 
-`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`,
-`SET`, transactions (`BEGIN`), and the table function `read_csv`.
+The most used first: `PIVOT` and `UNPIVOT`, `ASOF` and `POSITIONAL` joins, `LATERAL` before a subquery, `USING SAMPLE`,
+`SET` and variables, `CREATE MACRO`, temporary tables, several statements in one run, `EXCLUDE`, `GROUPS` and `IGNORE NULLS` in windows,
+`LIMIT` with a percentage or a subquery, `AT TIME ZONE`, `PREPARE`, `COLLATE`, transactions (`BEGIN`), `query(..)`, `rowid`,
+types and sequences of your own, and the table function `read_csv`. `tests/syntax` tries each form in DuckDB's documentation.
 
 ## Variants
 
