@@ -403,6 +403,22 @@ With a filter, for 60 of the queries, from the default of 32 lists:
 
 More lists are looked at the fewer rows are left. Without that, the 10% and 3% filters found .940 and .910 (50 queries).
 
+That number of lists supposes that the rows left are spread evenly. A filter that keeps the 1% of rows most like one row
+(`tests/vector/region.py`) puts them in clusters far from most queries, and found .915. So a search also counts the rows
+left that it comes by, and looks at twice as many lists while those are fewer than an even spread would give. Then it finds
+.970 (20 queries), in 384 ms instead of 358; most of both is reading a filter of 10,000 numbers and finding their rows.
+
+Deleted rows used to be ranked like others and dropped afterwards, so they took places among the 100 candidates. Now a
+search leaves them out as it does those that a filter drops, with 32 lists and 20 queries:
+
+| Rows deleted, of 1 million | Recall@10 before | Now | Median before | Now |
+|---|---|---|---|---|
+| 50% (`id % 2 <> 0`) | .975 | .990 | 40 ms | 41 ms |
+| 90% (`id % 10 <> 0`) | .920 | 1.000 | 56 ms | 50 ms |
+
+An exact search of these tables takes 1.1 s. Equality deletes aren't known before the rows are read, so rows that these take
+away still have places.
+
 A second set, 500,000 OpenAI vectors of 1,536 floats, also with 100 queries: 32 lists find .989 in 39 ms, 128 find .996 in
 69 ms, and an exact search takes 1,139 ms. With `id % 10 = 3`, 32 lists find .986 in 63 ms (50 queries).
 

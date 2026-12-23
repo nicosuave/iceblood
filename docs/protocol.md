@@ -19,6 +19,7 @@ where they say something.
 | `POST /v1/query`, SQL in the body | Runs a query. Stream 0 of the result |
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
+| `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
 | `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first. A client that disconnects before its answer starts cancels its query too |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
@@ -37,6 +38,11 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
+| `Iceblood-Profile: 1` | Records the query's profile, for `GET /v1/query/ID/profile` |
+| `traceparent`, `tracestate` | The client's span, as in [W3C Trace Context](https://www.w3.org/TR/trace-context/). The server's spans go under it when it [exports traces](tracing.md) |
+
+A profile is `{"spans":[...],"spans_dropped":0}`. A span has a `name`, `start_ns` since the first one began, `elapsed_ns`,
+`attributes`, the `spans` within it, and an `error` if it failed. Names and attributes can change between versions.
 
 ### Parameters
 
