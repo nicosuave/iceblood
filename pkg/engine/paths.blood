@@ -1,0 +1,225 @@
+/// Which fields of variants a statement reads, and what its filters say of them. Where a file keeps such a field in a
+/// column of its own, the scan reads that instead of the whole value, and skips what its bounds rule out.
+///
+/// DuckDB does the first for the extracts of a column that has no other use (`RemoveUnusedColumns`), and the second by
+/// statistics on extracts (`ParquetReader`, `IsFullyShredded`). It reads a variant's metadata, its leftover `value` and
+/// all shredded fields unless the field is fully shredded all through the file.
+namespace engine
+
+/// The field that `e` takes out of a column: its number, and the way there, with `.None` for an element of an array.
+priv fn variant_field(e: exec.Ex) -> Option<(u64, Vec<Option<str>>)> {
+    if e.op == .Col { return .Some((e.v.to_u64(), [])) }
+    let step: Option<str> = match e.op {
+        .Call(.VarField) if e.args[1].op == .Const => .Some(e.args[1].s.clone()),
+        .Call(.VarItem) => .None,
+        _ => return .None,
+    }
+    let .Some((id, path)) = variant_field(e.args[0]) else { return .None }
+    path.push(step)
+    .Some((id, move path))
+}
+
+/// The same for what `e` looks at, if it is a function that takes the name of a field to look at. Whether the field is
+/// there isn't among them: it isn't null for a value that has no fields.
+priv fn looked_at(e: exec.Ex) -> Option<(u64, Vec<Option<str>>)> {
+    if !(e.op is .Call(.VarString | .VarKind | .VarType | .VarKeys | .VarCount)) || e.args.len() != 2 { return .None }
+    if e.args[1].op != .Const || e.args[1].typ != .Text || e.args[1].s.len() == 0 { return .None }
+    let .Some((id, path)) = variant_field(e.args[0]) else { return .None }
+    path.push(.Some(e.args[1].s.clone()))
+    .Some((id, move path))
+}
+
+/// More fields of one column than this aren't told apart.
+priv const MAX_PATHS: u64 = 64
+
+/// What is read of a column: some of its fields, or all of it.
+@derive(Eq)
+priv struct Reads {
+    priv whole: bool = false,
+    priv paths: Vec<Vec<Option<str>>> = [],
+}
+
+priv fn Reads.add(mut r: Reads, path: Vec<Option<str>>) {
+    if r.whole || r.paths.contains(path) { return }
+    if path.len() == 0 || r.paths.len() == MAX_PATHS { r.whole = true } else { r.paths.push(path.clone()) }
+}
+
+/// What a statement reads of each column, and which columns are others under a new name, as `(new, old)`.
+priv struct Reading {
+    priv of: Vec<Reads>,
+    priv renamed: Vec<(u64, u64)> = [],
+}
+
+priv fn Reading.whole(mut r: Reading, ids: Vec<u64>) { for id in ids { r.of[id].whole = true } }
+
+priv fn Reading.expression(mut r: Reading, e: exec.Ex) {
+    let found: Option<(u64, Vec<Option<str>>)> = variant_field(e)
+    if found is .None { found = looked_at(e) }
+    if found is .Some((id, path)) { r.of[id].add(path) }
+    let in_field: bool = found is .Some(_)
+    // The number of an element may come from a column too.
+    if in_field { r.numbers(e) } else { for a in e.args { r.expression(a) } }
+}
+
+/// What the numbers of elements on the way to field `e` read.
+priv fn Reading.numbers(mut r: Reading, e: exec.Ex) {
+    if e.op == .Call(.VarItem) { r.expression(e.args[1]) }
+    if e.args.len() > 0 { r.numbers(e.args[0]) }
+}
+
+priv fn Reading.plan(mut r: Reading, p: Plan, shared: Vec<Plan>) {
+    match p {
+        .Project { items, .. } => { for (id, e) in items { if e.op == .Col { r.renamed.push((id, e.v.to_u64())) } else { r.expression(e) } } }
+        .Sort { keys, .. } => r.whole([k.id for k in keys]),
+        .Window { calls, .. } => { for c in calls { r.whole(c.reads()) } }
+        .Set { kind, ids, left_ids, right_ids, .. } => {
+            if kind == .UnionAll { for i in 0..ids.len() { r.renamed.push((ids[i], left_ids[i])); r.renamed.push((ids[i], right_ids[i])) } } else {
+                r.whole(left_ids)
+                r.whole(right_ids)
+            }
+        }
+        .Recurse { base, step_ids, .. } => {
+            r.whole(base.outputs())
+            r.whole(step_ids)
+        }
+        .Shared { ids, from, .. } => { for i in 0..ids.len() { r.renamed.push((ids[i], from[i])) } }
+        _ => { for e in own_expressions(p) { r.expression(e) } }
+    }
+    for q in p.inputs() { r.plan(q, shared) }
+}
+
+/// Notes which fields the statement reads of each variant that it doesn't need all of.
+priv fn note_paths(mut s: Statement) {
+    let ours: Vec<u64> = [i for i in 0..s.columns.len() if is_one_variant(s.shapes, s.columns[i].typ)]
+    if ours.len() == 0 { return }
+    let r = Reading { of: [Reads {} for _ in s.columns] }
+    r.plan(s.plan, s.shared)
+    r.whole(s.output)
+    for q in s.shared { r.plan(q, s.shared) }
+    for q in s.params {
+        r.plan(q.plan, s.shared)
+        if q.id is .Some(id) { r.whole([id]) }
+    }
+    // A name for a name may come before what it stands for.
+    let more: bool = true
+    while more {
+        more = false
+        for (new, old) in r.renamed.clone() {
+            let from: Reads = r.of[new].clone()
+            let was: Reads = r.of[old].clone()
+            if from.whole { r.of[old].whole = true }
+            for p in from.paths { r.of[old].add(p) }
+            if r.of[old] != was { more = true }
+        }
+    }
+    for i in ours { if !r.of[i].whole { s.columns[i].paths = r.of[i].paths.clone() } }
+}
+
+priv fn is_one_variant(shapes: Vec<Vec<iceberg.Part>>, t: exec.Type) -> bool { if t is .Nested(k) { shapes[k.to_u64()].len() == 1 && shapes[k.to_u64()][0].typ == .Variant } else { false } }
+
+// ---- Filters ----
+
+/// Columns of the fields that filters look at start here.
+priv const FIRST_FIELD: u64 = 1 << 40
+
+/// `e` with a column of its own, among `fields`, for each field of a variant that it casts or compares. `.None` if it
+/// reads anything else.
+priv fn over_fields(e: exec.Ex, d: ScanDraft, mut fields: ScanDraft) -> Option<exec.Ex> {
+    if e.op is .Eq | .Less | .LessEq | .In {
+        // Compared as variants, a value of another kind than the constant's says nothing. Doubles are another kind than
+        // whole numbers and decimals.
+        let sides: Vec<exec.Ex> = [unwrapped(a) for a in e.args]
+        if sides.any(|a: exec.Ex| -> bool { variant_field(a) is .Some(_) && a.typ is .Nested(_) }) {
+            let known: Vec<exec.Ex> = [a.clone() for a in sides if a.op == .Const]
+            if known.len() + 1 != sides.len() { return .None }
+            let exact: bool = known[0].typ is .Int | .Decimal { .. }
+            if known.any(|k: exec.Ex| -> bool { k.typ != known[0].typ && !(exact && k.typ is .Int | .Decimal { .. }) }) { return .None }
+            let typ: exec.Type = if exact { .Double } else { known[0].typ }
+            let kind: Option<scan.FieldKind> = if exact { .Some(.Exact) } else if typ == .Double { .Some(.Floating) } else { field_kind(typ) }
+            let args: Vec<exec.Ex> = []
+            for a in sides {
+                if a.op != .Const { args.push(field_column(a, typ, kind, d, mut fields)?); continue }
+                let v: exec.Ex = refold(if typ == .Double { cast(a.clone(), .Double)? } else { a.clone() }) catch { _ => return .None }
+                if v.op != .Const || v.typ != typ { return .None }
+                args.push(move v)
+            }
+            return .Some(exec.Ex { args: move args, ..e.clone() })
+        }
+    }
+    if e.op == .Call(.VarTo) { return field_column(e.args[0], e.typ, field_kind(e.typ), d, mut fields) }
+    if e.op == .Call(.VarString) && looked_at(e) is .None && e.args.len() == 1 { return field_column(e.args[0], .Text, .Some(.Text), d, mut fields) }
+    if e.op == .Col { return .None }
+    let args: Vec<exec.Ex> = []
+    for a in e.args { args.push(over_fields(a, d, mut fields)?) }
+    .Some(exec.Ex { args: move args, ..e.clone() })
+}
+
+/// What `e` compares, out of the form in which variants are compared, and out of the variant that a constant was made.
+priv fn unwrapped(e: exec.Ex) -> exec.Ex { if e.op is .Call(.OrderOf | .PlainOf | .VarOf) && e.args.len() == 1 { unwrapped(e.args[0]) } else { e.clone() } }
+
+/// What a cast to `typ` takes a field as.
+priv fn field_kind(typ: exec.Type) -> Option<scan.FieldKind> {
+    match typ {
+        .Int => .Some(.Whole(0)),
+        .Decimal { scale, .. } => if can_be_wide(typ) { .None } else { .Some(.Whole(scale)) },
+        .Double => .Some(.Real),
+        .Text => .Some(.Text),
+        .Date => .Some(.Moment(.Date)),
+        .Time => .Some(.Moment(.Time)),
+        .Timestamp => .Some(.Moment(.Micros)),
+        .TimestampTz => .Some(.Moment(.MicrosTz)),
+        .TimestampNs => .Some(.Moment(.Nanos)),
+        .TimestampTzNs => .Some(.Moment(.NanosTz)),
+        _ => .None,
+    }
+}
+
+/// The column of field `e` taken as a `kind`, which has values of type `typ`.
+priv fn field_column(e: exec.Ex, typ: exec.Type, as: Option<scan.FieldKind>, d: ScanDraft, mut fields: ScanDraft) -> Option<exec.Ex> {
+    let kind: scan.FieldKind = as?
+    let .Some((id, steps)) = variant_field(e) else { return .None }
+    let .Some(col) = place_in(d.ids, id) else { return .None }
+    let path: Vec<str> = []
+    for s in steps { path.push((s?).clone()) }
+    for i in 0..fields.ids.len() {
+        let f: view scan.Field = fields.spec.fields[i]
+        if f.col == col && f.kind == kind && f.path == path { return .Some(exec.Ex.col(fields.ids[i], typ)) }
+    }
+    let new: u64 = FIRST_FIELD + fields.ids.len()
+    fields.ids.push(new)
+    fields.types.push(typ)
+    fields.spec.columns.push(scan.Column { field_id: -1, name: "", kind: if typ == .Text { .Str } else if typ == .Double { .Float } else { .Int } })
+    fields.spec.fields.push(scan.Field { col: col, path: move path, kind: kind })
+    .Some(exec.Ex.col(new, typ))
+}
+
+/// Has the scan skip what `filter` rules out by the fields of variants. The filter still runs on what is read.
+priv fn skip_by_fields(mut d: ScanDraft, filter: Vec<exec.Ex>) {
+    if !d.types.any(|t: exec.Type| -> bool { t is .Nested(_) }) { return }
+    let f = ScanDraft { table: d.table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: [], types: [], shown: [] }
+    let all: Vec<exec.Ex> = []
+    for e in filter { if over_fields(e, d, mut f) is .Some(x) { all.push(move x) } }
+    if f.ids.len() == 0 { return }
+    let rest: Vec<exec.Ex> = []
+    for e in all {
+        if range_of(e) is .Some((id, lo, hi)) { if place_in(f.ids, id) is .Some(c) { narrow(mut f, c, lo, hi) } } else if !split_or(mut f, e) { rest.push(e.clone()) }
+    }
+    limit_texts(mut f, rest)
+    exclude(mut f, rest)
+    real_ranges(mut f, rest)
+    limit_spans(mut f, rest)
+    for e in rest {
+        // The scan can't look each value up in a list here, but may skip what is between them.
+        if e.op != .In || e.args[0].op != .Col || !is_whole(e.args[0].typ) || e.args.len() > MAX_BRANCHES { continue }
+        let .Some(c) = place_in(f.ids, e.args[0].v.to_u64()) else { continue }
+        if e.args[1..].any(|v: exec.Ex| -> bool { v.op != .Const || is_wide(v) || v.typ.scale() != e.args[0].typ.scale() }) { continue }
+        f.spec.either.push([[scan.IntRange { col: c, lo: v.v, hi: v.v }] for v in e.args[1..]])
+    }
+    d.spec.inside = f.spec.either.clone()
+    for r in f.spec.ranges { d.spec.inside.push([[r]]) }
+    d.spec.fields = f.spec.fields.clone()
+    for i in 0..f.ids.len() {
+        d.spec.fields[i].within = f.spec.columns[i].within.clone()
+        d.spec.fields[i].within_or_null = f.spec.columns[i].within_or_null
+    }
+}
