@@ -64,6 +64,8 @@ So the work is linear for each match, whatever the pattern. DuckDB and DataFusio
 - After it has gone back over 64 rows it remembers what failed, by place, row, and what the later conditions can see of the way there: for `LAST(A.x)` that is a row number, for a sum its value. Different ways that look alike to them are tried once. DuckDB remembers failures only while nothing but the start matters to the conditions, and none otherwise.
 - If fewer than one in 16 of those entries helps, as when conditions see the first row and no two starts are alike, it stops remembering, until one search has gone back over more rows than there are at each place. That bounds what forgetting can cost.
 
+**One long partition on several cores.** From 262,144 rows on, a partition is cut into stretches, four for each core. Each is searched from its first row, though a match that began before may cover that row. Afterwards the stretches are joined from the front: the search goes on from where it really arrives until it tries a row that the stretch's own search tried as well, and from there on both are the same. Match numbers are added then. The pass from the back stays on one core. The search is not split when conditions read `MATCH_NUMBER()`, or with unmatched rows unless `AFTER MATCH SKIP PAST LAST ROW`. An error in a stretch may come from a match that isn't one, so the partition is then searched again on one core.
+
 **Partitions left out before the sort** (DataFusion, and the join paper's filter in its simplest form). If every match needs a row of `A`, and the condition of `A` can be evaluated on unsorted rows and holds for fewer than one in 64, only partitions with such a row are sorted. `--without parts` turns it off.
 
 **Measures** are read from the found matches. Navigation and simple aggregates are computed while results are written. Any other aggregate, such as `median` or `list`, becomes a window over the matches, as in DuckDB. Filters on partition columns go below the match, and only columns that are needed are read.
@@ -92,6 +94,16 @@ So the work is linear for each match, whatever the pattern. DuckDB and DataFusio
 
 Leaving out partitions took the rare row from 0.34 s to 0.14 s in a run with and without it. Ceasing to remember took a five times larger version of the query on the least so far from 4.1 s to 1.8 s.
 
+One partition of 5 million rows before and after its search was split, 4 cores, best of 3, two runs of each. The machine was shared and the runs differ by up to 40%, so only the second and third rows show a clear gain:
+
+| Query | One core searches | All cores search |
+|---|---:|---:|
+| V shape | 0.57 to 0.60 | 0.38 to 0.54 |
+| Below the first price, then above | 0.95 to 1.01 | 0.68 to 0.71 |
+| Until the sum reaches 500 | 0.90 to 0.95 | 0.54 to 0.64 |
+| V shape, all rows with a median | 1.98 to 2.23 | 1.74 to 1.89 |
+| `SKIP TO LAST` | 0.61 to 0.64 | 0.59 to 0.62 |
+
 Answers: 9,000 random queries (`tests/match/compare.py`) gave no wrong one against a plain matcher written from the rules above, and none against DuckDB other than repetitions that take no row.
 
 ## Not built
@@ -100,7 +112,6 @@ Answers: 9,000 random queries (`tests/match/compare.py`) gave no wrong one again
 - **Conditions pushed to the scan.** The partitions found by the rare condition could filter the scan of the other columns, as keys of a join do, and save reading them from a remote store.
 - **Absorbing starts** (PostgreSQL). For conditions that depend on the match, `A+ B` from each row is still quadratic in the length of a run when nothing matches.
 - **A faster evaluator for single rows.** Conditions that depend on the match run through the vectorised programs with one row at a time, which spends more on getting there than on the comparison.
-- **One partition on several cores.** The sort and the conditions use all of them; the search in a partition uses one.
 - **Row patterns in windows** (`OVER (.. PATTERN ..)`), the standard's other half.
 
 ## Limits
