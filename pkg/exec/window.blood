@@ -99,17 +99,21 @@ pub fn window(mut cx: Context, table: u64, calls: Vec<WindowCall>) -> u64 needs 
         lane_of.push(lanes.len() - 1)
     }
     let args: Vec<Vec<u64>> = []
+    let orders: Vec<Vec<u64>> = []
     let jobs: Vec<u64> = []
     for i in 0..calls.len() {
         let mine: Vec<u64> = places(cx, table, calls[i].args)?
         for x in places(cx, table, calls[i].fallback)? { mine.push(x) }
         args.push(move mine)
+        let by: Vec<u64> = []
+        for k in calls[i].order { by.push(k.id) }
+        orders.push(places(cx, table, by)?)
         jobs.push(i)
     }
     let rows: view Rows = cx.stores[store]
     let shared: view Vec<parquet.StrTable> = cx.dicts
     let made: Vec<Result<Col, Error>> = std.tasks.par_map_dynamic<u64, Result<Col, Error>>(jobs, 1, |i: u64| -> Result<Col, Error> {
-        try window_column(rows, lanes[lane_of[i]], calls[i], args[i], shared)
+        try window_column(rows, lanes[lane_of[i]], calls[i], args[i], orders[i], shared)
     })
     let out = Rows { n: rows.n, cols: rows.cols.clone() }
     for m in move made {
@@ -124,21 +128,77 @@ pub fn window(mut cx: Context, table: u64, calls: Vec<WindowCall>) -> u64 needs 
     cx.add(move out, ids)
 }
 
+/// Where frames start or end, for an edge that depends on key values. Empty for other edges.
+@overflow(wrap)
+priv fn near_places(r: Rows, l: Lane, c: WindowCall, edge: FrameEdge, end: bool, at: Vec<u64>) -> Vec<u32> fails { Error } {
+    let .Near { by, months } = edge else { return [] }
+    if at.len() != 1 || !(r.cols[at[0]].typ is .Int | .Decimal { .. } | .Double | .Date | .Timestamp) {
+        fail wrong("a RANGE frame with an offset needs one number, date or timestamp to order by")
+    }
+    let col: view Col = r.cols[at[0]]
+    let down: bool = c.order[0].descending
+    let reals: bool = col.typ == .Double
+    let n: u64 = r.n
+    let out: Vec<u32> = Vec.with_capacity<u32>(n)
+    let s: u64 = 0
+    // The rows of a partition that have a key: nulls stand together before or after them.
+    let first: u64 = 0
+    let last: u64 = 0
+    for i in 0..n {
+        let row: u64 = l.order[i].to_u64()
+        if l.part[i].to_u64() == i {
+            s = i
+            first = i
+            last = l.part_end[i].to_u64()
+            if !col.has(row) { first = l.peer_end[i].to_u64() } else if !col.has(l.order[last - 1].to_u64()) { last = l.peer[last - 1].to_u64() }
+        }
+        if !col.has(row) {
+            out.push(if end { l.peer_end[i] } else { l.peer[i] })
+            continue
+        }
+        let goal: i64 = place_of(shifted(col.vals[row], col.typ, by, months, down), reals, down)
+        let lo: u64 = first
+        let hi: u64 = last
+        while lo < hi {
+            let m: u64 = (lo + hi) / 2
+            let x: i64 = place_of(col.vals[l.order[m].to_u64()], reals, down)
+            if x < goal || (end && x == goal) { lo = m + 1 } else { hi = m }
+        }
+        out.push(lo.to_u32())
+    }
+    out
+}
+
+/// A key moved toward later rows, or earlier ones for a negative offset.
+@overflow(wrap)
+priv fn shifted(v: i64, t: Type, by: i64, months: i64, down: bool) -> i64 {
+    if t == .Double { return unreal(if down { real(v) - real(by) } else { real(v) + real(by) }) }
+    let x: i64 = v
+    if months != 0 {
+        let day: i64 = if t == .Timestamp { std.i64.div_floor(v, DAY_MICROS) } else { v }
+        let moved: i64 = add_months(day, if down { 0 - months } else { months })
+        x = if t == .Timestamp { moved * DAY_MICROS + (v - day * DAY_MICROS) } else { moved }
+    }
+    if down { std.i64.saturating_sub(x, by) } else { std.i64.saturating_add(x, by) }
+}
+
 /// The rows of place `i`'s frame, as places.
 @overflow(wrap)
-priv fn frame(l: Lane, c: WindowCall, i: u64) -> (u64, u64) {
+priv fn frame(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), i: u64) -> (u64, u64) {
     let s: i64 = l.part[i].to_i64()
     let e: i64 = l.part_end[i].to_i64()
     let from: i64 = match c.from {
         .Start => s,
-        .Row(k) => i.to_i64() + k,
+        .Row(k) => std.i64.saturating_add(i.to_i64(), k),
         .Peers => l.peer[i].to_i64(),
+        .Near { .. } => near.0[i].to_i64(),
         .End => e,
     }
     let to: i64 = match c.to {
         .Start => s,
-        .Row(k) => i.to_i64() + k + 1,
+        .Row(k) => std.i64.saturating_add(i.to_i64() + 1, k),
         .Peers => l.peer_end[i].to_i64(),
+        .Near { .. } => near.1[i].to_i64(),
         .End => e,
     }
     from = std.num.min(std.num.max(from, s), e)
@@ -157,9 +217,10 @@ pub fn Col.put_null(mut c: Col, i: u64) {
 
 pub fn Col.put_from(mut c: Col, i: u64, from: Col, row: u64) { if from.has(row) { c.vals[i] = from.vals[row] } else { c.put_null(i) } }
 
-priv fn window_column(r: Rows, l: Lane, c: WindowCall, args: Vec<u64>, shared: Vec<parquet.StrTable>) -> Col fails { Error } {
+priv fn window_column(r: Rows, l: Lane, c: WindowCall, args: Vec<u64>, order: Vec<u64>, shared: Vec<parquet.StrTable>) -> Col fails { Error } {
     let n: u64 = r.n
-    if c.kind is .Aggregate(k) { return window_aggregate(r, l, c, k, args, shared)? }
+    let near: (Vec<u32>, Vec<u32>) = (near_places(r, l, c, c.from, false, order)?, near_places(r, l, c, c.to, true, order)?)
+    if c.kind is .Aggregate(k) { return window_aggregate(r, l, c, near, k, args, shared)? }
     let typ: Type = match c.kind {
         .PercentRank | .CumeDist => .Double,
         .Lag | .Lead | .FirstValue | .LastValue => r.cols[args[0]].typ,
@@ -200,7 +261,7 @@ priv fn window_column(r: Rows, l: Lane, c: WindowCall, args: Vec<u64>, shared: V
                 } else if args.len() > 1 { out.put_from(row, r.cols[args[1]], row) } else { out.put_null(row) }
             }
             .FirstValue | .LastValue => {
-                let (a, b) = frame(l, c, i)
+                let (a, b) = frame(l, c, near, i)
                 if a == b { out.put_null(row) } else { out.put_from(row, r.cols[args[0]], l.order[if c.kind == .FirstValue { a } else { b - 1 }].to_u64()) }
             }
             .Aggregate(_) => {}
@@ -245,6 +306,17 @@ pub fn Running.add(mut a: Running, col: Col, row: u64, kind: AggKind, shared: Ve
     }
 }
 
+/// Takes back a value of an exact sum or a count.
+@overflow(wrap)
+pub fn Running.drop(mut a: Running, col: Col, row: u64, kind: AggKind) {
+    if !col.has(row) { return }
+    a.count -= 1
+    if kind == .Count { return }
+    let lo: i64 = a.lo - (col.vals[row] & 0xffff_ffff)
+    a.hi += (lo >> 32) - (col.vals[row] >> 32)
+    a.lo = lo & 0xffff_ffff
+}
+
 /// The aggregate's value, or `.None` for null.
 @overflow(wrap)
 pub fn Running.value(a: Running, kind: AggKind, arg: Type) -> Option<i64> fails { Error } {
@@ -269,7 +341,7 @@ pub fn Running.value(a: Running, kind: AggKind, arg: Type) -> Option<i64> fails 
     }
 }
 
-priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, kind: AggKind, args: Vec<u64>, shared: Vec<parquet.StrTable>) -> Col fails { Error } {
+priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, args: Vec<u64>, shared: Vec<parquet.StrTable>) -> Col fails { Error } {
     let n: u64 = r.n
     // Counting rows is counting a column without nulls.
     let every: Col = Col.new(.Int, 0)
@@ -279,9 +351,10 @@ priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, kind: AggKind, args: V
     let out: Col = Col.new(typ, col.dict)
     out.vals = Vec.filled<i64>(n, 0)
     // A frame that starts with the partition only grows from row to row, and one that ends with it
-    // only grows going backward. Others are added up afresh.
+    // only grows going backward. Exact sums also slide; others are added up afresh.
     let forward: bool = c.from is .Start
     let backward: bool = !forward && c.to is .End
+    let slides: bool = !forward && !backward && kind is .Count | .Sum | .Avg && (col.typ != .Double || kind == .Count)
     let a = Running {}
     let last: Option<i64> = .None
     let s: u64 = 0
@@ -289,10 +362,11 @@ priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, kind: AggKind, args: V
         let e: u64 = l.part_end[s].to_u64()
         a = Running {}
         let seen: u64 = if backward { e } else { s }
+        let gone: u64 = s
         let fresh: bool = true
         for t in 0..e - s {
             let i: u64 = if backward { e - 1 - t } else { s + t }
-            let (from, to) = frame(l, c, i)
+            let (from, to) = frame(l, c, near, i)
             if forward {
                 if to > seen { fresh = true }
                 while seen < to {
@@ -304,6 +378,16 @@ priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, kind: AggKind, args: V
                 while seen > from {
                     seen -= 1
                     a.add(col, l.order[seen].to_u64(), kind, shared)
+                }
+            } else if slides {
+                fresh = true
+                while seen < to {
+                    a.add(col, l.order[seen].to_u64(), kind, shared)
+                    seen += 1
+                }
+                while gone < from {
+                    a.drop(col, l.order[gone].to_u64(), kind)
+                    gone += 1
                 }
             } else {
                 a = Running {}

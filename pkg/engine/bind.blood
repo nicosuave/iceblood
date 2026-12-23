@@ -69,6 +69,8 @@ priv struct Binder {
     priv shared: Vec<SharedQuery>,
     priv params: Vec<Param>,
     priv pending: Vec<Attach>,
+    /// Whether this is the step of a recursive query.
+    priv repeating: bool,
 }
 
 priv fn new_column(mut b: Binder, name: str, t: exec.Type) -> u64 {
@@ -84,7 +86,7 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 
 /// Binds `q` against `tables`, which hold every table it names.
 pub fn bind(q: sql.Query, tables: Vec<TableInfo>) -> Statement fails { exec.Error } {
-    let b = Binder { tables: tables.clone(), columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [] }
+    let b = Binder { tables: tables.clone(), columns: [], scopes: [empty_scope()], calls: [new_calls("this place")], shared: [], params: [], pending: [], repeating: false }
     let (plan, output) = bind_query(mut b, q)?
     let ids: Vec<u64> = [o.id for o in output]
     let names: Vec<str> = [o.name.clone() for o in output]
@@ -96,16 +98,7 @@ pub fn bind(q: sql.Query, tables: Vec<TableInfo>) -> Statement fails { exec.Erro
 
 priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { exec.Error } {
     b.scopes.push(empty_scope())
-    for c in q.with {
-        let (sorted, output) = bind_query(mut b, c.query[0])?
-        let plan: Plan = unsorted(sorted)
-        if c.columns.len() > output.len() { fail wrong("${c.name} names more columns than its query returns") }
-        for i in 0..c.columns.len() { output[i].name = c.columns[i].clone() }
-        if plan.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
-        b.shared.push(SharedQuery { plan: move plan, output: move output })
-        let top: u64 = b.scopes.len() - 1
-        b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
-    }
+    bind_with(mut b, q.with)?
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     b.scopes.truncate(b.scopes.len() - 1)
     let limit: Option<u64> = .None
@@ -115,6 +108,88 @@ priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { e
     if limit is .None && offset == 0 { return (move plan, move output) }
     // The sort is on top, maybe under the projection that hides its keys.
     (with_limit(plan, limit, offset), move output)
+}
+
+/// Binds the queries of a `WITH` and names them in the innermost scope.
+priv fn bind_with(mut b: Binder, with: Vec<sql.Cte>) fails { exec.Error } {
+    for c in with {
+        if reads_itself(c) {
+            bind_recursive(mut b, c)?
+            continue
+        }
+        let (sorted, output) = bind_query(mut b, c.query[0])?
+        let plan: Plan = unsorted(sorted)
+        if c.columns.len() > output.len() { fail wrong("${c.name} names more columns than its query returns") }
+        for i in 0..c.columns.len() { output[i].name = c.columns[i].clone() }
+        if plan.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
+        b.shared.push(SharedQuery { plan: move plan, output: move output })
+        let top: u64 = b.scopes.len() - 1
+        b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
+    }
+}
+
+/// Binds `base UNION step`, where the step reads what this query made last. The base decides the
+/// columns' types.
+priv fn bind_recursive(mut b: Binder, c: sql.Cte) fails { exec.Error } {
+    if b.repeating { fail unsupported("a recursive query inside the step of another") }
+    let q: view sql.Query = c.query[0]
+    if q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { fail unsupported("ORDER BY or LIMIT in a recursive query") }
+    let .Set { all, left, right, .. } = q.body else { fail wrong("${c.name} isn't recursive") }
+    b.scopes.push(empty_scope())
+    bind_with(mut b, q.with)?
+    let (base, bo) = bind_body(mut b, left, [])?
+    if c.columns.len() > bo.len() { fail wrong("${c.name} names more columns than its query returns") }
+    let ids: Vec<u64> = []
+    let items: Vec<(u64, exec.Ex)> = []
+    let output: Vec<Output> = []
+    for i in 0..bo.len() {
+        let x: exec.Ex = col(b, bo[i].id)
+        let t: exec.Type = if x.typ == .Null { .Int } else { x.typ }
+        let name: str = if i < c.columns.len() { c.columns[i].clone() } else { bo[i].name.clone() }
+        let id: u64 = new_column(mut b, name, t)
+        ids.push(id)
+        items.push((id, cast(move x, t)?))
+        output.push(Output { id: id, name: move name })
+    }
+    let work: u64 = b.shared.len()
+    let (values, scope): (u64, u64) = (b.params.len(), b.scopes.len() - 1)
+    b.shared.push(SharedQuery { plan: Plan.One, output: output.clone() })
+    b.scopes[scope].ctes.push(CteName { name: c.name.clone(), query: work })
+    b.repeating = true
+    let (step, so) = bind_body(mut b, right, [])?
+    b.repeating = false
+    b.scopes.truncate(scope)
+    if so.len() != ids.len() { fail wrong("the two parts of ${c.name} have ${ids.len()} and ${so.len()} columns") }
+    let step_ids: Vec<u64> = []
+    let made: Vec<(u64, exec.Ex)> = []
+    for i in 0..so.len() {
+        let t: exec.Type = b.columns[ids[i]].typ
+        let id: u64 = new_column(mut b, "", t)
+        step_ids.push(id)
+        made.push((id, cast(col(b, so[i].id), t)?))
+    }
+    // What depends on the rows made last, directly or through one another.
+    let cycle = Cycle { work: work, shared: [], params: [], all: all }
+    let moving: Vec<u64> = [work]
+    loop {
+        let before: u64 = moving.len() + cycle.params.len()
+        for i in work + 1..b.shared.len() { if !moving.contains(i) && depends(b.shared[i].plan, moving, cycle.params) { moving.push(i) } }
+        for i in values..b.params.len() {
+            if cycle.params.contains(i) || !depends(b.params[i].plan, moving, cycle.params) { continue }
+            cycle.params.push(i)
+            b.params[i].inner = true
+        }
+        if moving.len() + cycle.params.len() == before { break }
+    }
+    cycle.shared = moving[1..moving.len()].to_vec()
+    cycle.params.sort()
+    let plan: Plan = Plan.Recurse {
+        base: Plan.Project { input: move base, items: move items }, step: Plan.Project { input: move step, items: move made },
+        ids: move ids, step_ids: move step_ids, cycle: move cycle,
+    }
+    if plan.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
+    b.shared.push(SharedQuery { plan: move plan, output: move output })
+    b.scopes[scope - 1].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
 }
 
 /// `p` without an order that nothing outside it can see.
@@ -382,11 +457,11 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     let r: Plan = bind_table_ref(mut b, right)?
     let end: u64 = b.scopes[top].columns.len()
     let preds: Vec<exec.Ex> = []
+    let merged: Vec<(u64, exec.Ex)> = []
     // The condition sees only these two sides, not the tables before them.
     let before: Vec<ScopeColumn> = b.scopes[top].columns[0..start].to_vec()
     b.scopes[top].columns = b.scopes[top].columns[start..end].to_vec()
     for name in using {
-        if kind == .Full { fail unsupported("FULL JOIN with USING") }
         let a: Option<u64> = .None
         let z: Option<u64> = .None
         for i in 0..end - start {
@@ -399,6 +474,21 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         let lid: u64 = b.scopes[top].columns[x].id
         let rid: u64 = b.scopes[top].columns[y].id
         preds.push(compare(.Eq, col(b, lid), col(b, rid))?)
+        if kind == .Full {
+            // Either side may be missing, so the merged column is whichever is there.
+            let one: exec.Ex = choose_present(col(b, lid), col(b, rid))?
+            let id: u64 = new_column(mut b, name, one.typ)
+            merged.push((id, move one))
+            b.scopes[top].columns[x].merged = true
+            b.scopes[top].columns[y].merged = true
+            let there: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, [])
+            b.scopes[top].columns = there[0..x].to_vec()
+            b.scopes[top].columns.push(ScopeColumn { table: "", name: name.clone(), id: id, merged: false })
+            b.scopes[top].columns.append_cloned(there[x..there.len()].to_vec())
+            mid += 1
+            end += 1
+            continue
+        }
         // The side that is always there supplies the merged column.
         b.scopes[top].columns[if kind == .Right { x } else { y }].merged = true
     }
@@ -413,7 +503,16 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         .Full => .Full,
     }, on: move preds }
     if kind == .Right { return Plan.Join { left: move r, right: move l, join: move j } }
-    Plan.Join { left: move l, right: move r, join: move j }
+    let p: Plan = Plan.Join { left: move l, right: move r, join: move j }
+    if merged.len() == 0 { return p }
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
+    items.append_move(move merged)
+    Plan.Project { input: move p, items: move items }
+}
+
+priv fn choose_present(a: exec.Ex, z: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let .Some(t) = common_type(a.typ, z.typ) else { fail wrong("a join compares a ${a.typ.name()} with a ${z.typ.name()}") }
+    choose([negate(is_null(a)), cast(a.clone(), t)?, cast(z.clone(), t)?])?
 }
 
 /// An expression that must be a truth value, with what its ORs share pulled out.
