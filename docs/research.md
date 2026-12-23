@@ -10,7 +10,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md) and [vector search](research/vector-search.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md) and [JIT and SQL functions](research/jit.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -171,7 +171,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
-| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built. **Differs from D**, which joins and then groups the result: each side drops its duplicates on every core first, unless it is grouped already. The sides then meet on one |
+| L8 | INTERSECT and EXCEPT by hash (CH 129089; D `PlanSetOperation` makes them semi and anti joins where nulls are equal) | D numbers the copies of a row for the ALL forms | Built as D has it: `set_join`, a semi or anti join with `same_nulls`, on every core and without a table between chained ones. **Differs:** D joins and then groups; here each side drops its duplicates first, so a row is looked up once however often it is there. The ALL forms, and sides whose types differ, still meet on one core |
 | L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
 | L10 | Fill hash tables denser before spilling (CH 134419, DuckDB 2.0.1 `EXTERNAL_LOAD_FACTOR`) | CH fills to 90% only with Robin Hood hashing, and only when a limit is near; D fills to two thirds with linear probing | Built for joins as D does it, since we probe linearly. **Differs:** decided before the table is built, from its row count |
 | L11 | Windows on every core (D `PhysicalWindow`: rows are hashed into partitions, and threads take blocks of them) | | Built for tables with a `PARTITION BY`. **Differs:** all rows are sorted once, by every core, and cut only between partitions, so a single large partition is still one worker's. Where a row's whole key fits a word beside its number, the sorted words also tell where partitions and peers end (`sort_marks`) |
@@ -184,6 +184,17 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L18 | Aggregate only the keys that are needed (D 28579) | | **Partly:** what a filter says of the keys goes below a grouping. Whether join keys do in every shape isn't checked |
 | L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
+
+## Expressions and functions
+
+From the [JIT assessment](research/jit.md), which also lists the functions we lack, most used first.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| X1 | Compile hot expressions, sums and sort keys to machine code (CH `compile_expressions`, Umbra, LingoDB) | CH only after 3 uses; a normal version of every function stays | **Missing, on purpose:** number and date expressions take 0.6% of CPU on TPC-H and 1.9% on TPC-DS. Look again when they take 20% to 30% in real queries |
+| X2 | Loops compiled ahead for common chains of steps (Redshift FastCompose) | Falls back to one loop per step | **Missing.** One tried by hand was as fast as generated AVX2 code |
+| X3 | Year and month from a date without divisions (Neri and Schneider) | Valid only in a range of days | **Missing.** Tried: 5 times faster on `sum(year * month)`, right for years 0 to 9999 |
+| X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
 
 ## Spilling to disk
 
@@ -250,7 +261,7 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | **Missing** |
+| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
 | T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | **Missing** |
 | T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | **Missing** |
 | T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
@@ -332,3 +343,27 @@ Nothing on main writes data files yet. These hold for what will.
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Table maintenance
+
+The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G16 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| U1 | Files to rewrite chosen by size and deletes, in groups by partition (Iceberg `SizeBasedFileRewritePlanner`) | The last file is spread over the others when it would be small; a file of an old spec counts as unpartitioned (G13) | **Missing** |
+| U2 | Replaced files' successors keep the sequence number the rewrite started from (Iceberg) | G2 | **Missing** |
+| U3 | Deletes that land on a replaced file during the rewrite are carried over to the new one (Commutative Compaction) | G1; Iceberg fails instead | **Missing** |
+| U4 | Each group is planned on the newest snapshot and commits by itself (Iceberg's mailing list, `partial-progress`) | At most 10 commits; what is done stays done | **Missing** |
+| U5 | Sorted rewrites (Iceberg, Trino) | `sort_order_id` only for the table's own order (G16) | **Missing** |
+| U6 | Values ranked by quantiles, then mixed by z-order or Hilbert (Delta) | One column is sorted plainly | **Missing** |
+| U7 | Files of a large finished cluster are left alone (Databricks) | A changed set of keys starts over | **Missing** |
+| U8 | Row ids and their sequence numbers kept through a rewrite (Iceberg v3) | G11 | **Missing** |
+| U9 | Position deletes merged, and turned into deletion vectors in v3 (Iceberg, DI 1871) | Positions of files that are gone are dropped | **Missing** |
+| U10 | Equality deletes turned into deletion vectors or position deletes (Iceberg's Flink module) | Only rows with a lower sequence number | **Missing** |
+| U11 | Deletes that no longer apply dropped (Iceberg 17205) | G14 | **Missing** |
+| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | **Missing** |
+| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Missing** |
+| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Missing** |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | **Missing** |
+| U16 | Table and partition statistics written (Iceberg) | Entries of other blobs in the same snapshot are kept (G9) | **Missing** |
+| U17 | Tables and partitions ranked by what a rewrite would save (AutoComp, [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite | **Missing** |
