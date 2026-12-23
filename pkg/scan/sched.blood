@@ -34,9 +34,10 @@ priv struct Local {
 /// What to do when a fetch lands.
 priv enum Then {
     /// `had` is the end of the file, when the read before this one got too little of it.
-    Footer { file: u64, had: Loaded }
+    /// `tail` is how much of what is read is the end.
+    Footer { file: u64, had: Loaded, tail: u64 }
     /// A footer another scan will want.
-    Keep { url: str, size: u64 }
+    Keep { url: str, size: u64, tail: u64 }
     Index { file: u64, meta: parquet.FileMetaData, had: Loaded }
     /// Bloom filters that may rule out some of `units`.
     Blooms { file: u64, units: Vec<Unit> }
@@ -138,7 +139,7 @@ pub struct Plan {
 pub fn Plan.lend_footers(mut p: Plan, mut other: Plan) {
     if p.lent { return }
     p.lent = true
-    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].live is .None { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len() }) } }
+    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].live is .None { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone() }) } }
 }
 
 /// Has the first of `plans` that reads anything fetch the footers its [[ScanSpec.ahead]] asks for, but for
@@ -236,6 +237,7 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     for p in plans { states.push(start_state(p)?) }
     let locks: Vec<std.sync.Mutex<State>> = []
     for s in move states { locks.push(std.sync.Mutex.new(move s)) }
+    pool.share_pace()
     let done: Vec<Vec<Worker<S>>> = std.tasks.run_workers<Vec<Worker<S>>>(pool.workers(), |k: u64| -> Vec<Worker<S>> {
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
@@ -320,7 +322,7 @@ priv fn work<C, S: Sink<C>>(
             }
             .Ahead(i) => {
                 let f: view Coming = plan.ahead[i]
-                try { fetch_ahead(mut io, mut net, lock, pool.cache, f, plan.opt)? } catch { e => give_up(lock, e) }
+                try { fetch_ahead(mut io, mut net, lock, pool, f, plan.opt)? } catch { e => give_up(lock, e) }
             }
             .Unit(next) => {
                 let whole: Unit = move next
@@ -521,13 +523,12 @@ priv fn land(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>)
     }
 }
 
-/// Reads the end of `f` into the cache, unless it is there or the file is better read whole.
-priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, cache: objstore.Cache, f: Coming, opt: ScanOptions) needs { std.sys.Dns } fails { ScanError } {
+/// Reads the end of `f` into the cache, unless it is there.
+priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, pool: objstore.Pool, f: Coming, opt: ScanOptions) needs { std.sys.Dns } fails { ScanError } {
     let n: u64 = tail_length(io, f.size, f.beside, opt)
-    // A whole file is kept only if it is short.
-    if (n == f.size && n > KEEP_WHOLE) || cache.get(f.url) is .Some(_) { return done_ahead(lock) }
-    let at = objstore.plan_reads([objstore.Range { off: f.size - n, len: n }], 0, MAX_REQUEST)
-    fetch(mut io, mut net, lock, f.url, Parked { into: load(at), then: .Keep { url: f.url.clone(), size: f.size } })?
+    if pool.cache.get(f.url) is .Some(_) { return done_ahead(lock) }
+    let at: objstore.ReadPlan = end_and_likely(io, pool, f.size, n, f.likely, f.beside)
+    fetch(mut io, mut net, lock, f.url, Parked { into: load(at), then: .Keep { url: f.url.clone(), size: f.size, tail: n } })?
 }
 
 priv fn done_ahead(lock: std.sync.Mutex<State>) {
@@ -535,6 +536,32 @@ priv fn done_ahead(lock: std.sync.Mutex<State>) {
         s.footers -= 1
         s.open -= 1
     })
+}
+
+/// The first read of a file: its last `n` bytes, and of the rest what is `likely` to be wanted. A guess may
+/// be wrong, and the footer may show that not all of it is needed, so all `beside` files together take at
+/// most what comes in the time of the round trip that this saves.
+priv fn end_and_likely(io: objstore.Loop, pool: objstore.Pool, size: u64, n: u64, likely: Vec<objstore.Range>, beside: u64) -> objstore.ReadPlan {
+    let end: Vec<objstore.Range> = [objstore.Range { off: size - n, len: n }]
+    let more: Vec<objstore.Range> = objstore.ranges_before(likely, size - n)
+    let total: u64 = 0
+    for r in more { total += r.len }
+    let trip: u64 = objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps)
+    // What doesn't fit in the cache would be read again.
+    if total == 0 || total > trip / std.num.max(beside, 1) || total + n > pool.data.limit() / 8 { return objstore.plan_reads(end, 0, MAX_REQUEST) }
+    more.push(end[0])
+    objstore.plan_reads(more, REQUEST_COST, MAX_REQUEST)
+}
+
+/// The last `n` bytes of `l`, which end a file. What else it has goes to memory, for the units to find.
+priv fn end_of(pool: objstore.Pool, url: str, move l: Loaded, n: u64) -> Loaded {
+    let all: u64 = l.bytes.len()
+    if all <= n { return l }
+    let k: u64 = l.at.offs.len() - 1
+    let size: u64 = l.at.offs[k] + l.at.lens[k]
+    let out = Loaded { bytes: l.bytes[all - n..all].to_vec(), at: objstore.plan_reads([objstore.Range { off: size - n, len: n }], 0, std.u64.MAX) }
+    pool.data.keep(url, l.at, move l.bytes)
+    out
 }
 
 /// How much of a file to read first, when `files` are to be read.
@@ -576,9 +603,14 @@ priv fn resume<C, S: Sink<C>>(
     let fill: Option<Fill> = std.mem.replace(mut p.fill, .None)
     let l: Loaded = settled(cache, url, move p.into, move fill)
     match move p.then {
-        .Footer { file, had } => { footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, file, joined(l, had))? }
-        .Keep { url, size } => {
+        .Footer { file, had, tail } => {
+            let end: Loaded = end_of(pool, plan.src[file].at, l, tail)
+            footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, file, joined(end, had))?
+        }
+        .Keep { url, size, tail } => {
+            let l: Loaded = end_of(pool, url, l, tail)
             if (parquet.read_metadata_tail(l.bytes, size) catch { e => fail parquet_error(url, e) }) is .Ok(meta) { keep_footer(pool.cache, url, size, meta, l.bytes) }
+            if l.bytes.len() == size && size > KEEP_WHOLE { pool.data.keep(url, l.at, move l.bytes) }
             done_ahead(lock)
         }
         .Index { file, meta, had } => {
@@ -680,8 +712,8 @@ priv fn start_file<C, S: Sink<C>>(
         return footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)?
     }
     let n: u64 = tail_length(io, size, plan.files.len(), plan.opt)
-    let at = objstore.plan_reads([objstore.Range { off: size - n, len: n }], 0, MAX_REQUEST)
-    fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing() } })?
+    let at: objstore.ReadPlan = end_and_likely(io, pool, size, n, if f.frozen { f.likely } else { [] }, plan.files.len())
+    fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing(), tail: n } })?
 }
 
 priv fn parquet_error(url: str, e: parquet.Error) -> ScanError { .Parquet { url: url.clone(), error: e.clone() } }
@@ -700,7 +732,8 @@ priv fn footer_landed<C, S: Sink<C>>(
             // second read asks for as much again of what precedes it too.
             let want: u64 = std.num.min(size, n + std.num.min(n, plan.opt.tail))
             let more: Loaded = load(objstore.plan_reads([objstore.Range { off: size - want, len: want - l.bytes.len() }], 0, MAX_REQUEST))
-            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i, had: l.clone() } })?
+            let n: u64 = more.at.total
+            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Footer { file: i, had: l.clone(), tail: n } })?
         }
         .Ok(meta) => {
             if f.frozen { keep_footer(pool.cache, from.at, size, meta, l.bytes) }
