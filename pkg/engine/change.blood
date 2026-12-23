@@ -1,0 +1,167 @@
+/// Statements of every kind: queries, and those that change tables.
+namespace engine
+
+/// How much a statement may use: see [[Prepared.run_within]].
+pub struct Limits {
+    pub scan: scan.ScanOptions = scan.ScanOptions {},
+    pub memory: u64 = std.u64.MAX,
+    pub dir: str = "",
+}
+
+/// Everything that carrying out a statement needs besides the lake.
+priv struct Job {
+    priv text: str,
+    priv known: Vec<exec.Ex>,
+    priv limits: Limits,
+}
+
+/// Runs one statement of any kind. One that changes rows answers with their number, called `Count`, and any
+/// other that returns nothing with no rows of a column `Success`, as DuckDB does.
+pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let j = Job { text: text.clone(), known: constants_of(values, wanted)?, limits: Limits { scan: limits.scan, memory: limits.memory, dir: limits.dir.clone() } }
+    if s is .Query { query } { return j.run(prepare_query(query, text, j.known, mut lake, pool)?, pool)? }
+    if !lake.writes { fail .ReadOnly }
+    match s {
+        .CreateTable { make } => {
+            create_table(j, make, mut lake, pool)?
+            nothing(j, pool)?
+        }
+        .Insert { name, columns, by_name, query } => {
+            let n: u64 = insert(j, name, columns, by_name, query, mut lake, pool)?
+            counted(j, n, pool)?
+        }
+        _ => fail .Unsupported { what: "this statement" },
+    }
+}
+
+/// The names and types of the columns that a statement answers with, without running it, and what nested types
+/// are made of.
+pub fn columns_of(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool) -> (Vec<str>, Vec<exec.Type>, Vec<Vec<iceberg.Part>>) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    let known: Vec<exec.Ex> = constants_of(values, wanted)?
+    match s {
+        .Query { query } => prepare_query(query, text, known, mut lake, pool)?.columns(),
+        .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } | .Truncate { .. } => (["Count"], [.Int], []),
+        _ => (["Success"], [.Bool], []),
+    }
+}
+
+fn Job.run(j: Job, p: Prepared, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    p.run_within(pool, j.limits.scan, j.limits.memory, j.limits.dir)?
+}
+
+/// The answer to a query over no tables.
+priv fn answer_to(j: Job, text: str, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let none: Lake = Lake.folder(".")
+    j.run(prepare(text, mut none, pool)?, pool)?
+}
+
+priv fn counted(j: Job, n: u64, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } { answer_to(j, "SELECT $n AS \"Count\"", pool)? }
+
+priv fn nothing(j: Job, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } { answer_to(j, "SELECT true AS \"Success\" LIMIT 0", pool)? }
+
+priv fn ledger_error(e: ledger.LedgerError) -> Error {
+    match e {
+        .NoTable { name } => .Catalog { error: .NoTable { name: name.clone() } },
+        .Catalog { error } => .Catalog { error: error.clone() },
+        .Unsupported { what } => .Unsupported { what: what.clone() },
+        .Wrong { what } => said(what),
+        _ => .Ledger { error: e.clone() },
+    }
+}
+
+priv fn said(what: str) -> Error { .Query { line: 0, column: 0, what: what.clone() } }
+
+/// Whether `name` is kept in the catalog. Otherwise it is a directory.
+priv fn in_catalog(name: Vec<str>, lake: Lake) -> bool { lake.rest.len() > 0 && !is_place(name) }
+
+/// `name` with its namespace.
+priv fn full_name(name: Vec<str>, lake: Lake) -> Vec<str> {
+    if name.len() > 1 || !in_catalog(name, lake) { return name.clone() }
+    let f: Vec<str> = lake.space.clone()
+    f.append_cloned(name)
+    f
+}
+
+/// The directory that `name` stands for.
+priv fn folder_of(name: Vec<str>, lake: Lake) -> str fails { Error } {
+    if is_place(name) {
+        if !lake.open { fail .Catalog { error: .NoTable { name: name.clone() } } }
+        if name[0].ends_with(".json") { fail .Unsupported { what: "changing a table by the name of a metadata file" } }
+        return if name[0].ends_with("/") { name[0][0..name[0].len() - 1].clone() } else { name[0].clone() }
+    }
+    if !stays_inside(name) { fail said("${std.text.join(name, ".")} can't be a table's name") }
+    "${lake.root}/${std.text.join(name, "/")}"
+}
+
+/// Opens table `name` to change it.
+priv fn open_target(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(name, lake) { return ledger.open_named(full_name(name, lake), mut lake.rest[0], pool) catch { e => fail ledger_error(e) } }
+    let dir: str = folder_of(name, lake)?
+    ledger.open_folder(name, dir, pool) catch { e => fail ledger_error(e) }
+}
+
+// ---- INSERT ----
+
+/// The columns of `o` that a file has.
+priv fn columns_in(o: ledger.Open) -> Vec<iceberg.Field> { [f.clone() for f in o.table.fields if !f.inside && f.typ != .Unknown] }
+
+/// Adds the rows of `query` and returns how many there were.
+priv fn insert(j: Job, name: Vec<str>, columns: Vec<str>, by_name: bool, query: Vec<sql.Query>, mut lake: Lake, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let o: ledger.Open = open_target(name, mut lake, pool)?
+    let f = Filling { fields: columns_in(o), others: [], named: columns.clone(), by_name: by_name }
+    for x in f.fields { f.others.push(default_of(o, x)) }
+    let q: sql.Query = if query.len() > 0 { with_defaults(query[0], f) catch { e => fail located(j.text, e) } } else {
+        // A row of defaults is a row that names no column.
+        f.by_name = true
+        one_row()
+    }
+    let tables: Vec<TableInfo> = open_all(tables_in(q), mut lake, pool)?
+    let s: Statement = bind_into(q, tables, j.known, f) catch { e => fail located(j.text, e) }
+    let a: Answer = j.run(Prepared { statement: optimize(s), tables: move tables }, pool)?
+    let n: u64 = a.rows()
+    if n == 0 { return 0 }
+    let added: Vec<iceberg.FileRecord> = write_rows(a, f.fields, o, pool, j.limits.scan.workers)?
+    commit_files(mut o, ledger.Work { operation: "append", added: move added, spec_id: o.spec_id() }, mut lake, pool)?
+    n
+}
+
+/// A query for one row without columns.
+priv fn one_row() -> sql.Query { sql.select_from([], [], []) }
+
+/// Commits `w`, or removes the files that were written for it.
+priv fn commit_files(mut o: ledger.Open, w: ledger.Work, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    ledger.commit_work(mut o, w, mut lake.rest, pool) catch {
+        // The files may be in the table.
+        ledger.LedgerError.Unsure { name } => fail .Ledger { error: .Unsure { name: name.clone() } }
+        e => {
+            let urls: Vec<str> = [f.url.clone() for f in w.added]
+            for (_, f) in w.deletes { if !urls.contains(f.url) { urls.push(f.url.clone()) } }
+            pool.remove_all(urls) ?? ()
+            fail ledger_error(e)
+        }
+    }
+}
+
+/// `q` with the word `DEFAULT` in rows of `VALUES` replaced by what it stands for.
+priv fn with_defaults(q: sql.Query, f: Filling) -> sql.Query fails { exec.Error } {
+    let .Values { rows } = q.body else { return q.clone() }
+    let out: sql.Query = q.clone()
+    let places: Vec<Option<u64>> = []
+    for i in 0..(if f.named.len() > 0 { f.named.len() } else { f.fields.len() }) { places.push(if f.named.len() > 0 { place_named(f.fields, f.named[i]) } else { .Some(i) }) }
+    let all: Vec<Vec<sql.Expr>> = []
+    for r in rows {
+        let cells: Vec<sql.Expr> = []
+        for i in 0..r.len() {
+            if i < places.len() && places[i] is .Some(k) && is_default(r[i]) { cells.push(if f.others[k] is .Some(s) { sql.Expr.Text { value: s.clone() } } else { sql.Expr.Null }) } else { cells.push(r[i].clone()) }
+        }
+        all.push(move cells)
+    }
+    out.body = sql.Body.Values { rows: move all }
+    out
+}
+
+priv fn is_default(e: sql.Expr) -> bool { if e is .Column { path, .. } { path.len() == 1 && std.text.lower(path[0]) == "default" } else { false } }

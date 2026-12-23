@@ -1,0 +1,427 @@
+/// One column chunk: its dictionary, its pages, and the totals over them.
+namespace pqwrite
+
+/// The entries of a leaf over some rows. Without `reps` each row has one, and without `defs` each has a
+/// value. `vals` has only the values that are there: numbers, whose second words are in `high` when any
+/// needs one, the bits of doubles, or ids of strings in the column's table.
+pub struct Entries {
+    pub rows: u64 = 0,
+    pub reps: Vec<u32> = [],
+    pub defs: Vec<u32> = [],
+    pub vals: Vec<i64> = [],
+    pub high: Vec<i64> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum Codec {
+    None
+    Zstd
+    Gzip
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub codec: Codec = .Zstd,
+    /// Rows in a page and in a row group, at most.
+    pub page_rows: u64 = 16_384,
+    pub group_rows: u64 = 262_144,
+}
+
+/// The least and the greatest value of a page or a chunk.
+@derive(Copy)
+priv struct Extent {
+    priv any: bool,
+    /// For text, ids of its strings.
+    priv lo: i64,
+    priv hi: i64,
+    priv lo_high: i64,
+    priv hi_high: i64,
+}
+
+priv struct PageInfo {
+    /// Where it starts in the chunk, and how long it is with its header.
+    priv at: u64,
+    priv size: u64,
+    priv first_row: u64,
+    priv nulls: u64,
+    priv nans: u64,
+    priv extent: Extent,
+    /// Its bounds as Parquet stores values.
+    priv lo_bytes: Vec<u8>,
+    priv hi_bytes: Vec<u8>,
+}
+
+/// An encoded chunk and what the footer says about it.
+pub struct Chunk {
+    priv bytes: std.bytes.Bytes,
+    priv plain_size: u64,
+    priv entries: u64,
+    priv dict_size: u64,
+    priv pages: Vec<PageInfo>,
+    pub nulls: u64,
+    pub nans: u64,
+    /// The bounds as Parquet stores values, whole.
+    pub lo: Option<Vec<u8>>,
+    pub hi: Option<Vec<u8>>,
+}
+
+priv const PAGE_DATA: i64 = 0
+priv const PAGE_DICT: i64 = 2
+priv const ENC_PLAIN: i64 = 0
+priv const ENC_RLE: i64 = 3
+priv const ENC_DICT: i64 = 8
+
+/// Most distinct values and bytes that a dictionary may have.
+priv const DICT_VALUES: u64 = 65_536
+priv const DICT_BYTES: u64 = 1_048_576
+/// Bytes past which a page of strings ends early.
+priv const PAGE_BYTES: u64 = 1_048_576
+
+/// The distinct values of a chunk and each value's number among them.
+priv struct Dict {
+    priv values: Vec<i64>,
+    priv codes: Vec<u32>,
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_word(v: i64) -> u64 { (v.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 20 }
+
+/// The distinct numbers of `vals`, or `.None` once they are too many to be worth it.
+@overflow(wrap)
+priv fn number_dict(vals: [i64], most: u64) -> Option<Dict> {
+    let slots: Vec<u32> = Vec.filled<u32>(1024, 0)
+    let mask: u64 = 1023
+    let d = Dict { values: [], codes: [] }
+    d.codes.reserve(vals.len())
+    for v in vals {
+        let h: u64 = hash_word(v) & mask
+        while slots[h] != 0 && d.values[slots[h].to_u64() - 1] != v { h = (h + 1) & mask }
+        if slots[h] == 0 {
+            if d.values.len() >= most { return .None }
+            d.values.push(v)
+            slots[h] = d.values.len().to_u32()
+            d.codes.push(d.values.len().to_u32() - 1)
+            if d.values.len() * 2 > slots.len() {
+                let bigger: Vec<u32> = Vec.filled<u32>(slots.len() * 4, 0)
+                mask = bigger.len() - 1
+                for i in 0..d.values.len() {
+                    let k: u64 = hash_word(d.values[i]) & mask
+                    while bigger[k] != 0 { k = (k + 1) & mask }
+                    bigger[k] = i.to_u32() + 1
+                }
+                slots = move bigger
+            }
+        } else {
+            d.codes.push(slots[h] - 1)
+        }
+    }
+    .Some(move d)
+}
+
+/// Bytes that a value takes without a dictionary, or 0 when that varies.
+priv fn width_in(p: Phys) -> u64 {
+    match p { .Bool => 1, .I32 | .F32 => 4, .I64 | .F64 => 8, .Fixed(n) => n.to_u64(), .Bytes => 0 }
+}
+
+/// A dictionary for the chunk where it makes the chunk smaller.
+priv fn dict_for(l: Leaf, e: Entries, words: parquet.StrTable) -> Option<Dict> {
+    let n: u64 = e.vals.len()
+    if l.phys == .Bool || e.high.len() > 0 || n == 0 { return .None }
+    let .Some(d) = number_dict(e.vals, std.num.min(DICT_VALUES, n / 2 + 1)) else { return .None }
+    let held: u64 = 0
+    let plain: u64 = 0
+    if l.phys == .Bytes {
+        for v in d.values { held += words.at(v.to_u64()).len() + 4 }
+        for v in e.vals { plain += words.at(v.to_u64()).len() + 4 }
+    } else {
+        held = d.values.len() * width_in(l.phys)
+        plain = n * width_in(l.phys)
+    }
+    let codes: u64 = n * width_of(d.values.len() - 1).to_u64() / 8
+    if held > DICT_BYTES || held + codes >= plain { return .None }
+    .Some(move d)
+}
+
+/// The scratch memory that one worker needs to write chunks.
+pub struct Scratch {
+    priv zstd: std.compress.zstd.CompressScratch,
+    priv page: std.bytes.Bytes,
+    priv packed: Vec<u8>,
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { zstd: std.compress.zstd.CompressScratch.new(), page: std.bytes.Bytes.new(), packed: [] } }
+
+priv fn fail_range(l: Leaf, why: str) -> WriteError { .Range { name: std.text.join(l.path, "."), why: why.clone() } }
+
+/// Encodes a chunk. A string's id is its number in `words`.
+pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
+    if l.most_def == 0 && e.defs.len() > 0 { fail .Missing { name: std.text.join(l.path, ".") } }
+    let c = Chunk { bytes: std.bytes.Bytes.new(), plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
+    let dict: Option<Dict> = dict_for(l, e, words)
+    let codes: Vec<u32> = []
+    let width: u32 = 0
+    if dict is .Some(d) {
+        sc.page.clear()
+        put_values(mut sc.page, l, d.values, [], words)?
+        put_page(mut c, mut sc, opt.codec, d.values.len(), true, false)
+        c.dict_size = c.bytes.len()
+        codes = d.codes.clone()
+        width = width_of(d.values.len() - 1)
+    }
+    let whole = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
+    let row: u64 = 0
+    let entry: u64 = 0
+    let value: u64 = 0
+    while row < e.rows {
+        // Where the page ends, in rows, entries and values.
+        let (to, entry_to, value_to): (u64, u64, u64) = page_end(l, e, words, dict is .Some(_), opt.page_rows, row, entry, value)
+        sc.page.clear()
+        if l.most_rep > 0 { put_levels(mut sc.page, e.reps[entry..entry_to], l.most_rep) }
+        if l.most_def > 0 {
+            if e.defs.len() > 0 { put_levels(mut sc.page, e.defs[entry..entry_to], l.most_def) } else { put_level_run(mut sc.page, entry_to - entry, l.most_def) }
+        }
+        if dict is .Some(_) {
+            sc.page.push_byte(width.to_u8())
+            put_hybrid(mut sc.page, codes[value..value_to], width)
+        } else {
+            let high: [i64] = if e.high.len() > 0 { e.high[value..value_to] } else { [] }
+            put_values(mut sc.page, l, e.vals[value..value_to], high, words)?
+        }
+        let (x, nans): (Extent, u64) = extent_of(l, e, words, value, value_to)
+        let p = PageInfo { at: c.bytes.len(), size: 0, first_row: row, nulls: (entry_to - entry) - (value_to - value), nans: nans, extent: x, lo_bytes: [], hi_bytes: [] }
+        if x.any {
+            p.lo_bytes = bound_bytes(l, x.lo, x.lo_high, words, false)
+            p.hi_bytes = bound_bytes(l, x.hi, x.hi_high, words, true)
+        }
+        put_page(mut c, mut sc, opt.codec, entry_to - entry, false, dict is .Some(_))
+        p.size = c.bytes.len() - p.at
+        c.entries += entry_to - entry
+        c.nulls += p.nulls
+        c.nans += nans
+        widen(mut whole, x, l, words)
+        c.pages.push(move p)
+        row = to
+        entry = entry_to
+        value = value_to
+    }
+    if whole.any {
+        c.lo = .Some(bound_bytes(l, whole.lo, whole.lo_high, words, false))
+        c.hi = .Some(bound_bytes(l, whole.hi, whole.hi_high, words, true))
+    }
+    c
+}
+
+priv fn page_end(l: Leaf, e: Entries, words: parquet.StrTable, coded: bool, page_rows: u64, row: u64, entry: u64, value: u64) -> (u64, u64, u64) {
+    let to: u64 = std.num.min(row + page_rows, e.rows)
+    let long: bool = l.phys == .Bytes && !coded
+    if !long && l.most_rep == 0 && e.defs.len() == 0 { return (to, entry + to - row, value + to - row) }
+    let r: u64 = row
+    let i: u64 = entry
+    let v: u64 = value
+    let size: u64 = 0
+    while r < to && (r == row || size < PAGE_BYTES) {
+        // One row: an entry, and those that repeat in it.
+        loop {
+            let there: bool = e.defs.len() == 0 || e.defs[i] == l.most_def
+            if there {
+                size += if long { words.at(e.vals[v].to_u64()).len() + 4 } else { 8 }
+                v += 1
+            }
+            i += 1
+            if l.most_rep == 0 || i == e.reps.len() || e.reps[i] == 0 { break }
+        }
+        r += 1
+    }
+    (r, i, v)
+}
+
+/// Appends levels as version 1 of a data page has them: a length, then the runs.
+priv fn put_levels(mut b: std.bytes.Bytes, xs: [u32], most: u32) {
+    let at: u64 = b.len()
+    b.push_u32_le(0)
+    put_hybrid(mut b, xs, width_of(most.to_u64()))
+    set_length(mut b, at)
+}
+
+/// The levels of `n` entries that all have a value.
+@overflow(wrap)
+priv fn put_level_run(mut b: std.bytes.Bytes, n: u64, most: u32) {
+    let at: u64 = b.len()
+    b.push_u32_le(0)
+    put_varint(mut b, n << 1)
+    b.push_byte(most.to_u8())
+    set_length(mut b, at)
+}
+
+priv fn set_length(mut b: std.bytes.Bytes, at: u64) {
+    let n: u64 = b.len() - at - 4
+    let dst: [u8] = b.slice_mut(at, at + 4)
+    std.bytes.store_u32_le_slice(mut dst, 0, n.to_u32())
+}
+
+/// Compresses the page in the scratch memory and appends it with its header.
+priv fn put_page(mut c: Chunk, mut sc: Scratch, codec: Codec, n: u64, is_dict: bool, coded: bool) {
+    let plain: u64 = sc.page.len()
+    sc.packed.clear()
+    match codec {
+        .None => {}
+        .Zstd => { let _ = std.compress.zstd.compress_with_scratch_into(sc.page.view_of(), mut sc.zstd, mut sc.packed) }
+        .Gzip => { let _ = std.compress.gzip.compress_into(sc.page.view_of(), mut sc.packed) }
+    }
+    let stored: u64 = if codec == .None { plain } else { sc.packed.len() }
+    let t: Thrift = Thrift.new()
+    t.int(1, if is_dict { PAGE_DICT } else { PAGE_DATA })
+    t.int(2, plain.to_i64())
+    t.int(3, stored.to_i64())
+    t.open(if is_dict { 7 } else { 5 })
+    t.int(1, n.to_i64())
+    t.int(2, if coded { ENC_DICT } else { ENC_PLAIN })
+    if !is_dict {
+        t.int(3, ENC_RLE)
+        t.int(4, ENC_RLE)
+    }
+    t.end()
+    t.out.push_byte(0)
+    c.plain_size += plain + t.out.len()
+    c.bytes.push_bytes(t.out.view_of())
+    if codec == .None { c.bytes.push_bytes(sc.page.view_of()) } else { c.bytes.push_bytes(sc.packed) }
+}
+
+/// Appends values one after another as Parquet stores them.
+@overflow(wrap)
+priv fn put_values(mut b: std.bytes.Bytes, l: Leaf, vals: [i64], high: [i64], words: parquet.StrTable) fails { WriteError } {
+    match l.phys {
+        .Bool => {
+            let acc: u8 = 0
+            for i in 0..vals.len() {
+                if vals[i] != 0 { acc |= 1u8 << (i & 7).to_u8() }
+                if i & 7 == 7 { b.push_byte(acc); acc = 0 }
+            }
+            if vals.len() & 7 != 0 { b.push_byte(acc) }
+        }
+        .I32 => {
+            for v in vals {
+                if v < -2_147_483_648 || v > 2_147_483_647 { fail fail_range(l, "$v doesn't fit in 32 bits") }
+                b.push_u32_le((v & 0xffff_ffff).to_u32())
+            }
+        }
+        .I64 => {
+            if high.len() > 0 { for i in 0..vals.len() { if high[i] != vals[i] >> 63 { fail fail_range(l, "a number doesn't fit in 64 bits") } } }
+            for v in vals { b.push_u64_le(v.to_u64()) }
+        }
+        .F32 => { for v in vals { b.push_u32_le(narrow(v)) } }
+        .F64 => { for v in vals { b.push_u64_le(v.to_u64()) } }
+        .Bytes => {
+            for v in vals {
+                let s: [u8] = words.at(v.to_u64())
+                b.push_u32_le(s.len().to_u32())
+                b.push_bytes(s)
+            }
+        }
+        .Fixed(n) => {
+            if l.typ is .Decimal { .. } {
+                for i in 0..vals.len() { push_be(mut b, if high.len() > 0 { high[i] } else { vals[i] >> 63 }, vals[i], n.to_u64()) }
+            } else {
+                for v in vals {
+                    let s: [u8] = words.at(v.to_u64())
+                    if s.len() != n.to_u64() { fail fail_range(l, "a value has ${s.len()} bytes and needs $n") }
+                    b.push_bytes(s)
+                }
+            }
+        }
+    }
+}
+
+/// The bits of the `float` nearest the double whose bits are `v`.
+priv fn narrow(v: i64) -> u32 { std.f64.from_bits(v.to_u64()).to_f32().to_bits() }
+
+/// Appends the last `n` bytes of a number of 128 bits, highest first.
+@overflow(wrap)
+priv fn push_be(mut b: std.bytes.Bytes, hi: i64, lo: i64, n: u64) {
+    for k in 0..n {
+        let i: u64 = n - 1 - k
+        let w: i64 = if i >= 8 { hi } else { lo }
+        b.push_byte(((w >> ((i % 8) * 8).to_i64()) & 255).to_u8())
+    }
+}
+
+// ---- Bounds ----
+
+priv fn is_words(l: Leaf) -> bool { l.typ is .Text | .Uuid | .Binary }
+
+priv fn is_real(l: Leaf) -> bool { l.phys == .F32 || l.phys == .F64 }
+
+/// Whether value `a` comes before `b`.
+priv fn before(l: Leaf, words: parquet.StrTable, a: i64, a_high: i64, b: i64, b_high: i64) -> bool {
+    if is_words(l) { return a != b && std.slice.cmp(words.at(a.to_u64()), words.at(b.to_u64())) == .Less }
+    if is_real(l) { return std.f64.from_bits(a.to_u64()) < std.f64.from_bits(b.to_u64()) }
+    if a_high != b_high { a_high < b_high } else if a_high == a >> 63 && b_high == b >> 63 { a < b } else { a.to_u64() < b.to_u64() }
+}
+
+/// The bounds of values `from..to`, and how many of them are NaN, which bounds leave out.
+@overflow(wrap)
+priv fn extent_of(l: Leaf, e: Entries, words: parquet.StrTable, from: u64, to: u64) -> (Extent, u64) {
+    let x = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
+    let nans: u64 = 0
+    if !is_words(l) && !is_real(l) && e.high.len() == 0 {
+        let lo: i64 = std.i64.MAX
+        let hi: i64 = std.i64.MIN
+        for v in e.vals[from..to] {
+            lo = std.num.min(lo, v)
+            hi = std.num.max(hi, v)
+        }
+        return (Extent { any: from < to, lo: lo, hi: hi, lo_high: lo >> 63, hi_high: hi >> 63 }, 0)
+    }
+    for i in from..to {
+        let v: i64 = e.vals[i]
+        let h: i64 = if e.high.len() > 0 { e.high[i] } else { v >> 63 }
+        if is_real(l) {
+            let d: f64 = std.f64.from_bits(v.to_u64())
+            if d != d { nans += 1; continue }
+        }
+        if !x.any { x = Extent { any: true, lo: v, hi: v, lo_high: h, hi_high: h }; continue }
+        if before(l, words, v, h, x.lo, x.lo_high) { x.lo = v; x.lo_high = h }
+        if before(l, words, x.hi, x.hi_high, v, h) { x.hi = v; x.hi_high = h }
+    }
+    (x, nans)
+}
+
+priv fn widen(mut a: Extent, b: Extent, l: Leaf, words: parquet.StrTable) {
+    if !b.any { return }
+    if !a.any { a = b; return }
+    if before(l, words, b.lo, b.lo_high, a.lo, a.lo_high) { a.lo = b.lo; a.lo_high = b.lo_high }
+    if before(l, words, a.hi, a.hi_high, b.hi, b.hi_high) { a.hi = b.hi; a.hi_high = b.hi_high }
+}
+
+/// A bound as Parquet's statistics store it. A zero is the one that keeps the bound true for both zeros.
+priv fn bound_bytes(l: Leaf, v: i64, high: i64, words: parquet.StrTable, upper: bool) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let zero: bool = is_real(l) && std.f64.from_bits(v.to_u64()) == 0.0
+    match l.phys {
+        .Bool => b.push_byte(if v != 0 { 1 } else { 0 }),
+        .I32 => b.push_u32_le((v & 0xffff_ffff).to_u32()),
+        .I64 => b.push_u64_le(v.to_u64()),
+        .F32 => b.push_u32_le(if zero { if upper { 0 } else { 0x8000_0000 } } else { narrow(v) }),
+        .F64 => b.push_u64_le(if zero { if upper { 0 } else { 0x8000_0000_0000_0000 } } else { v.to_u64() }),
+        .Bytes => b.push_bytes(words.at(v.to_u64())),
+        .Fixed(n) => if l.typ is .Decimal { .. } { push_be(mut b, high, v, n.to_u64()) } else { b.push_bytes(words.at(v.to_u64())) },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Cuts a bound of text or bytes to `most` bytes, or for text to whole characters within that. An upper
+/// one is raised to still be a bound, or is `.None` when that can't be done.
+pub fn cut_bound(b: [u8], most: u64, upper: bool, is_text: bool) -> Option<Vec<u8>> {
+    if b.len() <= most { return .Some(b.to_vec()) }
+    let n: u64 = most
+    while is_text && n > 0 && (b[n] & 0xc0) == 0x80 { n -= 1 }
+    let out: Vec<u8> = b[0..n].to_vec()
+    if !upper { return .Some(move out) }
+    // In text only ASCII is raised, so that it stays valid.
+    let last: u8 = if is_text { 125 } else { 254 }
+    while out.len() > 0 && out[out.len() - 1] > last { out.truncate(out.len() - 1) }
+    if out.len() == 0 { return .None }
+    out[out.len() - 1] = out[out.len() - 1] + 1
+    .Some(move out)
+}

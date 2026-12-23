@@ -1,0 +1,297 @@
+/// New data files from the rows of a finished query.
+namespace engine
+
+/// Bytes a data file grows to, unless the table says otherwise. Iceberg's default.
+priv const FILE_BYTES: u64 = 536_870_912
+/// Bytes of finished files that wait to be sent together.
+priv const SEND_BYTES: u64 = 134_217_728
+/// Columns that a manifest gets bounds for, and how much of a long text or string of bytes. Iceberg's defaults.
+priv const BOUND_COLUMNS: u64 = 100
+priv const BOUND_BYTES: u64 = 16
+
+/// Rows `from..to` of partition `part`, which become a row group.
+@derive(Copy)
+priv struct Batch {
+    priv part: u64,
+    priv from: u64,
+    priv to: u64,
+}
+
+/// A query's rows by partition: row `order[i]` comes `i`th, or row `i` when `order` is empty. Partition `k`
+/// ends before `ends[k]`.
+priv struct Spread {
+    priv order: Vec<u32>,
+    priv ends: Vec<u64>,
+    priv parts: Vec<Vec<iceberg.Datum>>,
+}
+
+priv fn write_error(e: pqwrite.WriteError) -> Error {
+    match e {
+        .Range { name, why } => .Overflow { what: "$why, in column $name" },
+        .Missing { name } => .Query { line: 0, column: 0, what: "column $name can't be null" },
+        .Type { name, label } => .Unsupported { what: "writing $name, a column of type $label" },
+    }
+}
+
+priv fn codec_of(o: ledger.Open) -> pqwrite.Codec {
+    match std.text.lower(o.prop("write.parquet.compression-codec", "zstd")) {
+        "gzip" => .Gzip,
+        "none" | "uncompressed" => .None,
+        _ => .Zstd,
+    }
+}
+
+/// Writes the rows of `a`, whose columns are `fields`, as data files of `o`. If it fails, none stay.
+priv fn write_rows(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64) -> Vec<iceberg.FileRecord>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if a.rows() == 0 { return [] }
+    let sent: Vec<str> = []
+    write_files(a, fields, o, pool, workers, mut sent) catch { e => {
+        pool.remove_all(sent) ?? ()
+        fail e.clone()
+    } }
+}
+
+priv fn write_files(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64, mut sent: Vec<str>) -> Vec<iceberg.FileRecord>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields) catch { e => fail write_error(e) }
+    let opt = pqwrite.Options { codec: codec_of(o) }
+    let target: u64 = (try std.text.parse_u64(o.prop("write.target-file-size-bytes", ""))).ok() ?? FILE_BYTES
+    let spread: Spread = spread_rows(a, fields, o)?
+    let batches: Vec<Batch> = []
+    let at: u64 = 0
+    for k in 0..spread.ends.len() {
+        while at < spread.ends[k] {
+            let to: u64 = std.num.min(at + opt.group_rows, spread.ends[k])
+            batches.push(Batch { part: k, from: at, to: to })
+            at = to
+        }
+    }
+    let out: Vec<iceberg.FileRecord> = []
+    let ready: Vec<(str, Vec<u8>)> = []
+    let base: str = "${o.data_dir()}/${ledger.fresh_name() catch { e => fail .Ledger { error: e.clone() } }}"
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let i: u64 = 0
+    while i < batches.len() {
+        let wave: Vec<Batch> = batches[i..std.num.min(i + std.num.max(workers, 1) * 2, batches.len())].to_vec()
+        let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map<Batch, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, |b: Batch| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
+            try encode_batch(a, s, spread.order, b, opt)
+        })
+        for k in 0..wave.len() {
+            match made[k] {
+                .Ok(chunks) => f.add_group(s, wave[k].to - wave[k].from, chunks, opt),
+                .Err(e) => fail write_error(e),
+            }
+            i += 1
+            if i < batches.len() && batches[i].part == wave[k].part && f.bytes.len() < target { continue }
+            let whole: pqwrite.File = std.mem.replace<pqwrite.File>(mut f, pqwrite.File.new(s))
+            whole.finish(s, opt)
+            let url: str = "$base-${padded(out.len() + 1)}.parquet"
+            out.push(record_of(whole, s, url, spread.parts[wave[k].part]))
+            ready.push((move url, whole.bytes.view_of().to_vec()))
+        }
+        let waiting: u64 = 0
+        for (_, b) in ready { waiting += b.len() }
+        if waiting >= SEND_BYTES || i == batches.len() {
+            for (u, _) in ready { sent.push(u.clone()) }
+            pool.put_all(std.mem.take(mut ready)) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
+        }
+    }
+    out
+}
+
+priv fn padded(n: u64) -> str {
+    let s: str = "$n"
+    while s.len() < 5 { s = "0$s" }
+    s
+}
+
+/// Encodes a row group, a chunk for each single value of each column.
+priv fn encode_batch(a: Answer, s: pqwrite.Schema, order: Vec<u32>, b: Batch, opt: pqwrite.Options) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
+    let out: Vec<pqwrite.Chunk> = []
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let none: parquet.StrTable = parquet.StrTable.new()
+    for c in 0..s.fields.len() {
+        let x: view exec.Col = a.column(c)
+        let words: view parquet.StrTable = if a.types[c].is_bytes() { a.words(c) } else { none }
+        if s.fields[c].nested.len() == 0 {
+            out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), words, opt, mut sc)?)
+            continue
+        }
+        let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c])
+        for i in b.from..b.to {
+            let r: u64 = row_at(order, i)
+            sh.add(if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
+        }
+        for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sh.entries[k], sh.words[k], opt, mut sc)?) }
+    }
+    out
+}
+
+@inline
+priv fn row_at(order: Vec<u32>, i: u64) -> u64 { if order.len() == 0 { i } else { order[i].to_u64() } }
+
+/// The values of `x` in the rows of `b`.
+priv fn entries_of_rows(x: exec.Col, order: Vec<u32>, b: Batch) -> pqwrite.Entries {
+    let n: u64 = b.to - b.from
+    let e = pqwrite.Entries { rows: n }
+    let nulls: bool = x.any_null()
+    e.vals.reserve(n)
+    for i in b.from..b.to {
+        let r: u64 = row_at(order, i)
+        if nulls {
+            let there: bool = x.has(r)
+            e.defs.push(if there { 1 } else { 0 })
+            if !there { continue }
+        }
+        e.vals.push(x.vals[r])
+        if x.high.len() > 0 { e.high.push(x.high[r]) }
+    }
+    // A column that must have values has no levels.
+    if e.vals.len() == n { e.defs.clear() }
+    e
+}
+
+/// The value of `x` in row `r` for partitioning, as type `t`.
+priv fn datum_at(x: exec.Col, words: parquet.StrTable, r: u64, t: iceberg.Type) -> iceberg.Datum {
+    if !x.has(r) { return .Null }
+    let v: i64 = x.vals[r]
+    match t {
+        .Text => .Text(words.at(v.to_u64()).to_vec()),
+        .Uuid | .Binary => .Raw(words.at(v.to_u64()).to_vec()),
+        .Double => .Raw(low_bytes(v.to_u64(), 8)),
+        .Float => .Raw(low_bytes(std.f64.from_bits(v.to_u64()).to_f32().to_bits().to_u64(), 4)),
+        .Decimal { .. } if x.high.len() > 0 && x.high[r] != v >> 63 => {
+            let b: Vec<u8> = low_bytes(v.to_u64(), 8)
+            b.append_copy(low_bytes(x.high[r].to_u64(), 8))
+            b.reverse()
+            .Raw(iceberg.shortest(b))
+        }
+        _ => .Int(v),
+    }
+}
+
+@overflow(wrap)
+priv fn low_bytes(v: u64, n: u64) -> Vec<u8> { [((v >> (i * 8)) & 255).to_u8() for i in 0..n] }
+
+/// Sorts the rows of `a` by the partitions of `o`'s default spec, keeping their order within each.
+priv fn spread_rows(a: Answer, fields: Vec<iceberg.Field>, o: ledger.Open) -> Spread fails { Error } {
+    let n: u64 = a.rows()
+    let .Some(spec) = o.table.spec(o.spec_id()) else { fail .Unsupported { what: "a table without its partition spec" } }
+    if spec.fields.len() == 0 { return Spread { order: [], ends: [n], parts: [[]] } }
+    // The partitions so far, and each row's.
+    let mine: Vec<u32> = Vec.filled<u32>(n, 0)
+    let parts: Vec<Vec<iceberg.Datum>> = [[]]
+    for p in spec.fields {
+        if p.transform == .Unknown { fail .Unsupported { what: "writing to a table with a partition transform that this version doesn't know" } }
+        if p.transform == .Void {
+            for i in 0..parts.len() { parts[i].push(.Null) }
+            continue
+        }
+        let c: Option<u64> = .None
+        for i in 0..fields.len() { if fields[i].id == p.source_id { c = .Some(i) } }
+        let .Some(k) = c else { fail .Unsupported { what: "writing to a table partitioned by a field of a struct, or by a column that is gone" } }
+        let none: parquet.StrTable = parquet.StrTable.new()
+        let words: view parquet.StrTable = if a.types[k].is_bytes() { a.words(k) } else { none }
+        let (codes, values) = part_codes(a.column(k), words, n, fields[k].typ, p.transform)
+        let seen: Map<u64, u32> = Map.new()
+        let next: Vec<Vec<iceberg.Datum>> = []
+        for r in 0..n {
+            let key: u64 = mine[r].to_u64() * values.len() + codes[r].to_u64()
+            let g: u32 = match seen.lookup(key) {
+                .Some(g) => g,
+                .None => {
+                    let d: Vec<iceberg.Datum> = parts[mine[r].to_u64()].clone()
+                    d.push(values[codes[r].to_u64()].clone())
+                    next.push(move d)
+                    seen.insert(key, next.len().to_u32() - 1)
+                    next.len().to_u32() - 1
+                }
+            }
+            mine[r] = g
+        }
+        parts = move next
+    }
+    let ends: Vec<u64> = Vec.filled<u64>(parts.len(), 0)
+    for g in mine { ends[g.to_u64()] += 1 }
+    let at: Vec<u64> = []
+    let sum: u64 = 0
+    for i in 0..ends.len() {
+        at.push(sum)
+        sum += ends[i]
+        ends[i] = sum
+    }
+    let order: Vec<u32> = Vec.filled<u32>(n, 0)
+    for r in 0..n {
+        let g: u64 = mine[r].to_u64()
+        order[at[g]] = r.to_u32()
+        at[g] += 1
+    }
+    Spread { order: move order, ends: move ends, parts: move parts }
+}
+
+/// The distinct partition values that `tr` makes of `x`, and which of them each row has.
+priv fn part_codes(x: exec.Col, words: parquet.StrTable, n: u64, t: iceberg.Type, tr: iceberg.Transform) -> (Vec<u32>, Vec<iceberg.Datum>) {
+    let codes: Vec<u32> = []
+    let values: Vec<iceberg.Datum> = []
+    // Values are looked up as they are stored, and only new ones are transformed.
+    let known: Map<i64, u32> = Map.new()
+    let named: Map<str, u32> = Map.new()
+    let wide: bool = x.high.len() > 0
+    for r in 0..n {
+        let there: bool = x.has(r)
+        if there && !wide && known.lookup(x.vals[r]) is .Some(c) {
+            codes.push(c)
+            continue
+        }
+        let d: iceberg.Datum = iceberg.partition_value(tr, t, datum_at(x, words, r, t))
+        let name: str = "$d"
+        let c: u32 = match named.lookup(name) {
+            .Some(c) => c,
+            .None => {
+                values.push(move d)
+                named.insert(name, values.len().to_u32() - 1)
+                values.len().to_u32() - 1
+            }
+        }
+        if there && !wide { known.insert(x.vals[r], c) }
+        codes.push(c)
+    }
+    (move codes, move values)
+}
+
+/// What the manifest says about a finished file.
+priv fn record_of(f: pqwrite.File, s: pqwrite.Schema, url: str, part: Vec<iceberg.Datum>) -> iceberg.FileRecord {
+    let r = iceberg.FileRecord { url: url.clone(), partition: part.clone(), rows: f.rows.to_i64(), size: f.bytes.len().to_i64(), splits: [x.to_i64() for x in f.splits], order: .Some(0) }
+    for i in 0..f.totals.len() {
+        let t: view pqwrite.Total = f.totals[i]
+        let l: view pqwrite.Leaf = s.leaves[i]
+        r.sizes.push((t.id, t.bytes.to_i64()))
+        if i >= BOUND_COLUMNS { continue }
+        r.values.push((t.id, t.values.to_i64()))
+        r.nulls.push((t.id, t.nulls.to_i64()))
+        if t.nans >= 0 { r.nans.push((t.id, t.nans)) }
+        // Inside a list or a map bounds aren't of the rows.
+        if l.repeats() { continue }
+        if t.lo is .Some(b) && bound_of(l, b, false) is .Some(x) { r.lows.push((t.id, move x)) }
+        if t.hi is .Some(b) && bound_of(l, b, true) is .Some(x) { r.highs.push((t.id, move x)) }
+    }
+    r
+}
+
+/// Bound `b`, as Parquet stores it, as a manifest stores it.
+priv fn bound_of(l: pqwrite.Leaf, b: Vec<u8>, upper: bool) -> Option<Vec<u8>> {
+    match l.typ {
+        .Decimal { precision, .. } => {
+            let x: Vec<u8> = b.clone()
+            // Parquet has the lowest byte first in decimals that are whole numbers there.
+            if precision <= 18 { x.reverse() }
+            .Some(iceberg.shortest(x))
+        }
+        .Text => pqwrite.cut_bound(b, BOUND_BYTES, upper, true),
+        .Binary => if l.label.starts_with("fixed") { .Some(b.clone()) } else { pqwrite.cut_bound(b, BOUND_BYTES, upper, false) },
+        _ => .Some(b.clone()),
+    }
+}

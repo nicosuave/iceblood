@@ -1,13 +1,13 @@
 # iceblood
 
-A SQL query engine built for Apache Iceberg tables on S3, written from scratch in [Blood](https://github.com/anomalyco/blood).
+A SQL query engine built for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
 
-The SQL parser, planner, joins and aggregation, Parquet reader, Iceberg support, S3 client and TLS are all
+The SQL parser, planner, joins and aggregation, Parquet reader, Iceberg support, storage clients and TLS are all
 Blood. No C, C++ or Rust libraries.
 
 > [!WARNING]
 > Early work. Blood is pre-alpha, its TLS has not been audited, and iceblood has only been run against
-> simulated S3, not AWS S3 or R2.
+> simulated S3 and emulators of Google Cloud Storage and Azure, not the real services.
 
 ## What it does
 
@@ -15,6 +15,7 @@ Blood. No C, C++ or Rust libraries.
   sets and set operations. All TPC-H and TPC-DS queries run.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
+- **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
@@ -34,7 +35,7 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Set the usual `AWS_*` variables for [your store](docs/usage.md#s3-and-compatible-stores). Then query tables
+Set the usual variables of AWS, Google Cloud or Azure for [your store](docs/usage.md#storage). Then query tables
 through an Iceberg REST catalog, with your own catalog's address and names:
 
 ```sh
@@ -45,7 +46,7 @@ export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret
 ./iceblood "select count(*) from sales.lineitem"
 ```
 
-Or point it straight at a directory of tables, local or on S3:
+Or point it straight at a directory of tables, local or in a store:
 
 ```sh
 ./iceblood --warehouse s3://bucket/warehouse "select l_shipmode, count(*) from lineitem group by 1"
@@ -76,19 +77,20 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: anything but queries.
+In SQL: statements other than queries, `CREATE TABLE` and `INSERT`. `CREATE TABLE AS` is missing too.
 
-Of lists, maps and structs: aggregates that make a list, and lambdas. They can be written (`[1, 2]`, `{'a': 1}`,
-`map {'k': 1}`), read, compared, sorted, grouped, joined on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`),
-put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`,
-`map_values`).
+Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
+`{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
+on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
+`m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
+`list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
 
-In tables: columns of the types variant, geometry and geography. A query that names one, or `*` over a table with one, fails
-and says so. Also ORC data files, and storage other than S3.
+In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC
+data files.
 
 ## Documentation
 
-- [Usage](docs/usage.md): options, tables, S3 settings, memory, catalogs and the server
+- [Usage](docs/usage.md): options, tables, storage and credentials, memory, catalogs and the server
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [HTTP protocol](docs/protocol.md)
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
@@ -98,13 +100,15 @@ and says so. Also ORC data files, and storage other than S3.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
 |---|---|
 | `pkg/sql` | Lexer, parser and syntax tree |
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
+| `pkg/puffin` | Iceberg's container for statistics and indexes |
+| `pkg/fts` | Full-text search: words and matching |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
 | `pkg/results` | A result's rows as Arrow record batches |
@@ -112,10 +116,12 @@ blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan
 | `pkg/parquet` | Decodes Parquet: footers, page indexes, Bloom filters, every value encoding |
 | `pkg/avro` | Takes the rows of Avro data files apart into Parquet pages in memory, which the scan then reads |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
+| `pkg/pqwrite` | Encodes Parquet: levels, dictionaries, page indexes, bounds. No I/O |
+| `pkg/ledger` | Changes tables: new metadata, snapshots and commits, in directories and through catalogs |
 | `pkg/catalog` | Iceberg REST catalogs |
-| `pkg/objstore` | HTTP and S3: one non-blocking network loop per worker, request merging, retries, signing |
+| `pkg/objstore` | HTTP, S3, Google Cloud Storage and Azure: one non-blocking network loop per worker, request merging, retries, signing |
 | `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
-| `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads in TLS |
+| `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads and RS256 signatures in TLS |
 | `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |
 | `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
