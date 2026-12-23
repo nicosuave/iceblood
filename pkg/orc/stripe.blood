@@ -1,0 +1,435 @@
+/// Where a stripe has each column's rows. With a row index a column falls into pages, one per stride of rows,
+/// that can be read without the others.
+namespace orc
+
+/// The start of a page in a stream: the chunk or byte it is in, how far into the unpacked chunk, how many
+/// values into the run there, and how many bits into the byte.
+@derive(Copy, Eq, Show)
+priv struct Mark {
+    priv chunk: u64 = 0,
+    priv skip: u64 = 0,
+    priv run: u64 = 0,
+    priv bit: u64 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Stream {
+    /// In the file.
+    priv from: u64,
+    priv len: u64,
+    /// By page.
+    priv marks: Vec<Mark>,
+}
+
+/// One of the columns from below the row down to a value.
+@derive(Eq, Show)
+priv struct Step {
+    priv kind: Kind,
+    /// Which entries aren't null, if there are any that are.
+    priv present: Option<Stream> = .None,
+    /// The values, or how many items lists have.
+    priv data: Stream,
+    /// Lengths of text, or what completes a time or a decimal.
+    priv more: Stream,
+    /// The text that numbers in `data` stand for.
+    priv words: Option<Stream> = .None,
+    priv distinct: u64 = 0,
+    /// Whether integers are in the second version of their encoding.
+    priv second: bool = false,
+}
+
+/// A column of single values in one stripe.
+@derive(Eq)
+pub struct Leaf {
+    priv codec: Codec,
+    priv block: u64,
+    pub rows: u64,
+    /// Rows of every page but the last.
+    pub each: u64,
+    pub pages: u64,
+    priv steps: Vec<Step>,
+    priv levels: u32,
+    priv repeats: u32,
+    /// Whether times are in nanoseconds.
+    priv fine: bool,
+    /// The writer's time zone, when that isn't UTC and matters.
+    priv zone: str = "",
+    /// That zone's rules, as the system has them.
+    priv rules: Vec<u8> = [],
+    /// Which bytes of the file each page needs, stretched where the end isn't known exactly.
+    priv spans: Vec<Vec<(u64, u64)>> = [],
+}
+
+/// The bytes of the file that page `i` needs: offsets and lengths, which may be 0.
+pub fn Leaf.page_ranges(l: Leaf, i: u64) -> Vec<(u64, u64)> { l.spans[i].clone() }
+
+/// The bytes that all pages need: a dictionary, or nothing.
+pub fn Leaf.shared_ranges(l: Leaf) -> Vec<(u64, u64)> {
+    let s: view Step = l.steps[l.steps.len() - 1]
+    if s.words is .Some(w) { [(w.from, w.len), (s.more.from, s.more.len)] } else { [] }
+}
+
+/// How much of the stream belongs to page `i`, going by where chunks start.
+pub fn Stream.own(s: Stream, i: u64) -> u64 { (if i + 1 < s.marks.len() { s.marks[i + 1].chunk } else { s.len }) - s.marks[i].chunk }
+
+/// The first chunk known to start after `at`, or the end of the stream. `i` is the page to look from.
+pub fn Stream.after(s: Stream, i: u64, at: u64) -> u64 {
+    for m in s.marks[i..s.marks.len()] { if m.chunk > at { return m.chunk } }
+    s.len
+}
+
+/// What page `i` needs of the stream. A page ends where the next one starts, but its last run may go on past
+/// that, and the chunk that is in may too. Where that ends isn't written down. Java allows for the longest run
+/// in the longest chunks (`RecordReaderUtils.estimateRgEndOffset`); where later chunks are known to start,
+/// two of them are enough.
+pub fn Stream.span(s: Stream, i: u64, codec: Codec, block: u64) -> (u64, u64) {
+    let from: u64 = s.marks[i].chunk
+    let end: u64 = s.len
+    if i + 1 < s.marks.len() {
+        let m: Mark = s.marks[i + 1]
+        let clean: bool = m.run == 0 && m.bit == 0
+        if codec == .None { end = m.chunk + (if clean { 0 } else { MOST_RUN }) } else if !(clean && m.skip == 0) {
+            let next: u64 = s.after(i + 1, m.chunk)
+            let most: u64 = m.chunk + (if clean { 1 } else { 2 + MOST_RUN / std.num.max(block, 1) }) * (block + 3)
+            end = std.num.min(most, if clean { next } else if block >= 8192 { s.after(i + 1, next) } else { s.len })
+        } else { end = m.chunk }
+    }
+    (s.from + from, std.num.min(end, s.len) - from)
+}
+
+/// Streams of a stripe by the column they are of.
+pub struct Listed {
+    priv streams: Vec<Vec<(u64, u64, u64)>>,
+    priv encodings: Vec<(u64, u64)>,
+    priv zone: str = "",
+}
+
+priv const PRESENT: u64 = 0
+priv const DATA: u64 = 1
+priv const LENGTH: u64 = 2
+priv const DICTIONARY: u64 = 3
+priv const SECONDARY: u64 = 5
+priv const ROW_INDEX: u64 = 6
+
+pub fn Listed.find(l: Listed, col: u64, kind: u64) -> Option<(u64, u64)> {
+    for (k, from, len) in l.streams[col] { if k == kind { return .Some((from, len)) } }
+    .None
+}
+
+priv fn parse_streams(d: [u8], s: Stripe, columns: u64) -> Listed fails { Error } {
+    let out = Listed { streams: [[] for _ in 0..columns], encodings: [] }
+    let from: u64 = s.from
+    let at: u64 = 0
+    while next_field(d, mut at)? is .Some(f) {
+        if f.id == 1 {
+            let m: [u8] = d[f.from..f.to]
+            let (kind, col, len): (u64, u64, u64) = (0, 0, 0)
+            let k: u64 = 0
+            while next_field(m, mut k)? is .Some(x) {
+                if x.id == 1 { kind = x.val }
+                if x.id == 2 { col = x.val }
+                if x.id == 3 { len = x.val }
+            }
+            if len > s.from + s.index + s.data - from { fail corrupt("a stream's length") }
+            if col < columns { out.streams[col].push((kind, from, len)) }
+            from += len
+        }
+        if f.id == 2 {
+            let m: [u8] = d[f.from..f.to]
+            let (kind, size): (u64, u64) = (0, 0)
+            let k: u64 = 0
+            while next_field(m, mut k)? is .Some(x) {
+                if x.id == 1 { kind = x.val }
+                if x.id == 2 { size = x.val }
+            }
+            out.encodings.push((kind, size))
+        }
+        if f.id == 3 { out.zone = text_of(d, f) }
+    }
+    if out.encodings.len() < columns { fail corrupt("a stripe's encodings") }
+    out
+}
+
+/// An entry of a row index: positions, and where its statistics are.
+priv struct Entry {
+    priv marks: Vec<u64>,
+    priv stats: (u64, u64),
+}
+
+priv fn parse_index(d: [u8]) -> Vec<Entry> fails { Error } {
+    let out: Vec<Entry> = []
+    let at: u64 = 0
+    while next_field(d, mut at)? is .Some(f) {
+        if f.id != 1 { continue }
+        let e = Entry { marks: [], stats: (0, 0) }
+        let m: [u8] = d[f.from..f.to]
+        let k: u64 = 0
+        while next_field(m, mut k)? is .Some(x) {
+            if x.id == 1 { add_numbers(m, x, mut e.marks)? }
+            if x.id == 2 { e.stats = (f.from + x.from, f.from + x.to) }
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// How a position in a stream is written: with a place in a run, and with one in a byte too.
+@derive(Copy, Eq)
+priv enum Reach {
+    Raw
+    Run
+    Bit
+}
+
+/// Gives `s` the next positions of each entry. `at` is how far they have been read.
+pub fn Stream.mark(mut s: Stream, es: Vec<Entry>, packed: bool, reach: Reach, mut at: u64) fails { Error } {
+    let n: u64 = (if packed { 2 } else { 1 }) + (match reach { .Raw => 0, .Run => 1, .Bit => 2 })
+    let last: u64 = 0
+    for i in 0..es.len() {
+        let e: view Entry = es[i]
+        // The stripe's start may be left out.
+        if i == 0 && e.marks.len() == 0 { s.marks.push(Mark {}); continue }
+        if at + n > e.marks.len() { fail corrupt("a row index") }
+        let k: u64 = at
+        let m = Mark { chunk: e.marks[k] }
+        k += 1
+        if packed { m.skip = e.marks[k]; k += 1 }
+        if reach != .Raw { m.run = e.marks[k]; k += 1 }
+        if reach == .Bit { m.bit = e.marks[k] }
+        if m.chunk > s.len || m.chunk < last || m.skip > MAX_BLOCK || m.run > 1024 || m.bit > 8 { fail corrupt("a row index") }
+        last = m.chunk
+        s.marks.push(m)
+    }
+    at += n
+}
+
+priv fn stream(place: Option<(u64, u64)>) -> Stream {
+    let (from, len): (u64, u64) = place ?? (0, 0)
+    Stream { from: from, len: len, marks: [] }
+}
+
+/// A file's stripes with their pages laid out, as a Parquet file with page indexes would have them.
+pub struct Paged {
+    /// The footer. What it says of places is made up: page indexes are in `index`, and pages far behind
+    /// it, each as long as what it takes in the file.
+    pub meta: parquet.FileMetaData,
+    pub index: Vec<u8> = [],
+    /// By stripe and leaf.
+    pub leaves: Vec<Vec<Option<Leaf>>> = [],
+    priv next: u64,
+}
+
+/// Made-up places are from here to below [[FAR_END]].
+priv const FAR: u64 = 1_099_511_627_776
+pub const FAR_END: u64 = 4_611_686_018_427_387_904
+
+pub fn Paged.new(meta: parquet.FileMetaData) -> Paged {
+    // No page index is at 0.
+    Paged { meta: meta.clone(), index: [0u8], next: FAR, leaves: [[.None for _ in meta.leaves] for _ in meta.row_groups] }
+}
+
+/// Lays out stripe `g`'s columns `leaves`. `foot` is its footer, and `index` its index section or nothing.
+pub fn Paged.add(mut p: Paged, f: File, g: u64, leaves: Vec<u64>, foot: [u8], index: [u8]) fails { Error } {
+    let s: Stripe = f.stripes[g]
+    let room: Room = Room.new()
+    let l: Listed = parse_streams(unpack_all(f.codec, f.block, foot, mut room)?, s, f.columns.len())?
+    for k in leaves {
+        if p.leaves[g][k] is .Some(_) { continue }
+        p.add_leaf(f, g, k, s, l, index, mut room)?
+    }
+}
+
+pub fn Paged.add_leaf(mut p: Paged, f: File, g: u64, k: u64, s: Stripe, l: Listed, index: [u8], mut room: Room) fails { Error } {
+    let path: view Vec<u64> = f.paths[k]
+    let want: u64 = if f.stride > 0 { (s.rows + f.stride - 1) / f.stride } else { 0 }
+    let bodies: Vec<Vec<u8>> = []
+    let entries: Vec<Vec<Entry>> = []
+    let paged: bool = want > 0
+    for i in 0..path.len() {
+        let c: u64 = path[i]
+        let body: Vec<u8> = []
+        if l.find(c, ROW_INDEX) is .Some((from, len)) && from - s.from + len <= index.len() { body = unpack_all(f.codec, f.block, index[from - s.from..from - s.from + len], mut room)? }
+        let es: Vec<Entry> = parse_index(body)?
+        paged = paged && es.len() == want
+        bodies.push(move body)
+        entries.push(move es)
+    }
+    let leaf: parquet.LeafColumn = p.meta.leaves[k].clone()
+    let out = Leaf {
+        codec: f.codec, block: f.block, rows: s.rows, each: if paged { f.stride } else { std.num.max(s.rows, 1) }, pages: if paged { want } else { 1 },
+        steps: [], levels: leaf.levels, repeats: leaf.repeats, fine: leaf.unit == .Nanos,
+    }
+    let spots: Vec<(u64, u64)> = [e.stats for e in entries[entries.len() - 1]]
+    for i in 0..path.len() {
+        let one: Vec<Entry> = if paged { std.mem.take(mut entries[i]) } else { [Entry { marks: Vec.filled<u64>(16, 0), stats: (0, 0) }] }
+        out.steps.push(step_of(f, path[i], l, one)?)
+    }
+    let kind: Kind = out.steps[out.steps.len() - 1].kind
+    let by_clock: bool = kind is .Time { zoned: false }
+    if by_clock && !is_utc(l.zone) { out.zone = l.zone.clone() }
+    for i in 0..out.pages {
+        let of: Vec<(u64, u64)> = []
+        for x in out.steps {
+            if x.present is .Some(b) { of.push(b.span(i, f.codec, f.block)) }
+            of.push(x.data.span(i, f.codec, f.block))
+            if x.words is .None { of.push(x.more.span(i, f.codec, f.block)) }
+        }
+        out.spans.push(move of)
+    }
+    let known: Vec<Known> = []
+    if paged && leaf.repeats == 0 {
+        let body: view Vec<u8> = bodies[bodies.len() - 1]
+        for i in 0..spots.len() {
+            let (a, z): (u64, u64) = spots[i]
+            known.push(f.known(body[a..z], k, leaf, std.num.min(f.stride, s.rows - i * f.stride))?)
+        }
+    }
+    p.place(g, k, out, known)
+    set_leaf(mut p.leaves[g], k, out)
+}
+
+priv fn is_utc(zone: str) -> bool { zone == "" || zone == "UTC" || zone == "GMT" || zone == "Etc/UTC" || zone == "Etc/GMT" }
+
+priv fn step_of(f: File, c: u64, l: Listed, es: Vec<Entry>) -> Step fails { Error } {
+    let packed: bool = f.codec != .None
+    let kind: Kind = f.columns[c].kind
+    let (encoding, distinct): (u64, u64) = l.encodings[c]
+    let s = Step { kind: kind, data: stream(l.find(c, DATA)), more: stream(.None), second: encoding == 2 || encoding == 3 }
+    let at: u64 = 0
+    if l.find(c, PRESENT) is .Some(place) {
+        let b: Stream = stream(.Some(place))
+        b.mark(es, packed, .Bit, mut at)?
+        s.present = .Some(move b)
+    }
+    let words: bool = kind == .Text && (encoding == 1 || encoding == 3)
+    // Columns that are all null may have no streams, and then no positions of them.
+    let empty: bool = false
+    match kind {
+        .List | .Map => { s.data = stream(l.find(c, LENGTH)) }
+        .Text if words => {
+            s.more = stream(l.find(c, LENGTH))
+            s.words = .Some(stream(l.find(c, DICTIONARY)))
+            s.distinct = distinct
+        }
+        .Text | .Binary => { s.more = stream(l.find(c, LENGTH)) }
+        .Time { .. } | .Decimal { .. } => { s.more = stream(l.find(c, SECONDARY)) }
+        .Struct => { empty = true }
+        .Other(n) => fail .Unsupported { what: "a column of ORC's type $n" },
+        _ => {}
+    }
+    empty = empty || (s.data.len == 0 && s.more.len == 0)
+    if empty {
+        s.data.marks = [Mark {} for _ in es]
+        s.more.marks = s.data.marks.clone()
+        return s
+    }
+    let how: Reach = match kind { .Bool => .Bit, .Float | .Double | .Binary | .Decimal { .. } => .Raw, .Text if !words => .Raw, _ => .Run }
+    s.data.mark(es, packed, how, mut at)?
+    if words || !(kind is .Text | .Binary | .Time { .. } | .Decimal { .. }) { s.more.marks = [Mark {} for _ in es] } else { s.more.mark(es, packed, .Run, mut at)? }
+    s
+}
+
+/// Gives leaf `k` of stripe `g` its made-up places, and writes its page indexes.
+pub fn Paged.place(mut p: Paged, g: u64, k: u64, l: Leaf, known: Vec<Known>) {
+    let start: u64 = p.next
+    let shared: u64 = 0
+    for (_, n) in l.shared_ranges() { shared += n }
+    p.next += shared
+    let pages: Vec<parquet.PageLocation> = []
+    for i in 0..l.pages {
+        // Even a page of nothing but nulls takes a byte.
+        let n: u64 = 1
+        for s in l.steps {
+            if s.present is .Some(b) { n += b.own(i) }
+            n += s.data.own(i)
+            if s.words is .None { n += s.more.own(i) }
+        }
+        pages.push(parquet.PageLocation { offset: p.next, len: n, first_row: i * l.each })
+        p.next += n
+    }
+    let c: parquet.ColumnChunk = p.meta.row_groups[g].columns[k].clone()
+    if c.meta_data is .Some(old) {
+        let m: parquet.ColumnMetaData = old.clone()
+        m.data_page_offset = (start + shared).to_i64()
+        if shared > 0 { m.dictionary_page_offset = .Some(start.to_i64()) }
+        m.total_compressed_size = (p.next - start).to_i64()
+        m.total_uncompressed_size = m.total_compressed_size
+        c.meta_data = .Some(move m)
+    }
+    let offsets: Vec<u8> = parquet.make_offset_index(pages)
+    c.offset_index_offset = p.index.len().to_i64()
+    c.offset_index_length = offsets.len().to_i32()
+    p.index.push_bytes(offsets)
+    if known.len() > 0 {
+        let bounds: Vec<u8> = parquet.make_column_index(bounds_of(known, l.steps[l.steps.len() - 1].kind))
+        c.column_index_offset = p.index.len().to_i64()
+        c.column_index_length = bounds.len().to_i32()
+        p.index.push_bytes(bounds)
+    }
+    set_chunk(mut p.meta.row_groups[g].columns, k, c)
+}
+
+priv fn set_chunk(mut cs: Vec<parquet.ColumnChunk>, k: u64, move c: parquet.ColumnChunk) { cs[k] = move c }
+
+priv fn set_leaf(mut ls: Vec<Option<Leaf>>, k: u64, move l: Leaf) { ls[k] = .Some(move l) }
+
+/// Bounds that aren't known are the wrong way round or, for numbers, no numbers, and rule nothing out.
+priv fn bounds_of(known: Vec<Known>, kind: Kind) -> parquet.ColumnIndex {
+    let out = parquet.ColumnIndex { null_pages: [], mins: [], maxs: [], nulls: [], nans: [] }
+    for x in known {
+        let blank: bool = x.blank && x.nulls is .Some(_)
+        out.null_pages.push(blank)
+        let (lo, hi): (Vec<u8>, Vec<u8>) = x.bounds.clone() ?? (if kind is .Text | .Binary && !blank { ([1u8], []) } else { ([], []) })
+        out.mins.push(move lo)
+        out.maxs.push(move hi)
+        if x.nulls is .Some(n) { out.nulls.push(n.to_i64()) }
+        if kind is .Float | .Double { out.nans.push(if x.real || blank { 0 } else { 1 }) }
+    }
+    if out.nulls.len() != known.len() { out.nulls = [] }
+    out
+}
+
+/// The time zones whose rules are needed.
+pub fn Paged.zones(p: Paged) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in p.leaves { for l in g { if l is .Some(x) && x.zone != "" && !out.contains(x.zone) { out.push(x.zone.clone()) } } }
+    out
+}
+
+/// Whether a zone's name is one, and not a way to some other file.
+pub fn zone_ok(name: str) -> bool { time.is_valid_zone_name(name) }
+
+/// The name now used for a zone that has an old one, which not every system still knows.
+pub fn new_name(zone: str) -> str {
+    match zone {
+        "US/Eastern" => "America/New_York",
+        "US/Central" => "America/Chicago",
+        "US/Mountain" => "America/Denver",
+        "US/Pacific" => "America/Los_Angeles",
+        "US/Arizona" => "America/Phoenix",
+        "US/Alaska" => "America/Anchorage",
+        "US/Hawaii" => "Pacific/Honolulu",
+        "Asia/Calcutta" => "Asia/Kolkata",
+        "PRC" => "Asia/Shanghai",
+        "Japan" => "Asia/Tokyo",
+        "Singapore" => "Asia/Singapore",
+        "GB" => "Europe/London",
+        _ => zone.clone(),
+    }
+}
+
+/// Gives the columns written in `zone` its rules, a file of the system's zone database.
+pub fn Paged.set_zone(mut p: Paged, zone: str, rules: [u8]) fails { Error } {
+    let _ = time.TimeZone.parse(rules) catch { _ => fail corrupt("a time zone's rules") }
+    for g in 0..p.leaves.len() { set_rules(mut p.leaves[g], zone, rules) }
+}
+
+priv fn set_rules(mut ls: Vec<Option<Leaf>>, zone: str, rules: [u8]) {
+    for k in 0..ls.len() {
+        let .Some(x) = ls[k].clone() else { continue }
+        if x.zone != zone { continue }
+        let l: Leaf = move x
+        l.rules = rules.to_vec()
+        set_leaf(mut ls, k, l)
+    }
+}
