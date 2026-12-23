@@ -46,6 +46,10 @@ A client can read a large result as several streams at once, compressed with LZ4
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 A result is held in memory until it is read.
 
+Queries run in engine processes, which the server starts from its own program as it needs them, at most
+two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
+with it, and the unread results of any others that shared it, but not the server, which starts a new one.
+
 ### Iceberg REST catalogs
 
 ```sh

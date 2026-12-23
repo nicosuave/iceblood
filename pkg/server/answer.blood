@@ -25,7 +25,12 @@ pub struct Site {
     priv permits: std.sync.Semaphore,
     priv waiting: std.sync.Atomic<u64>,
     priv queries: std.sync.Mutex<Registry>,
+    /// The engines that run the queries, if this server has any, and the secret they answer to.
+    priv fleet: std.sync.Mutex<Fleet>,
+    priv secret: str,
 }
+
+priv fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
 
 pub const VERSION: str = "0.1.0"
 pub const MAX_STREAMS: u64 = 16
@@ -52,7 +57,7 @@ priv fn permitted(s: Site, r: Request) -> bool { s.cfg.token.len() == 0 || std.c
 /// Answers one request, whose head is already taken from `rx`. Returns whether the connection can
 /// serve another.
 priv fn answer(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost }
 {
     // A refused client's body isn't worth waiting for, and without it the connection can't go on.
     if !permitted(s, r) {
@@ -77,7 +82,7 @@ priv fn answer(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
 
 /// Returns whether the answer was sent to its end.
 priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
 {
     let p: view Vec<str> = r.path
     if p.len() < 2 || p[0] != "v1" { fail fault(404, "08P01", "there is nothing here") }
@@ -85,15 +90,18 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
         match p[1] {
             "query" => {
                 if !(r.method is .Post) { fail wrong_method() }
-                return query(mut c, mut d, s, r, text_of(body)?)?
+                let text: str = text_of(body)?
+                return if s.fronts() { front_query(mut c, mut d, s, r, text)? } else { query(mut c, mut d, s, r, text)? }
             }
             "schema" => {
                 if !(r.method is .Post) { fail wrong_method() }
-                return schema(mut c, mut d, s, r, text_of(body)?)?
+                let text: str = text_of(body)?
+                return if s.fronts() { front_pass(mut c, mut d, s, r, text)? } else { schema(mut c, mut d, s, r, text)? }
             }
             _ => {}
         }
         if !(r.method is .Get) { fail wrong_method() }
+        if s.fronts() && (p[1] == "namespaces" || p[1] == "tables") { return front_pass(mut c, mut d, s, r, "")? }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         match p[1] {
             "server" => out.push_str("{\"name\":\"iceblood\",\"version\":\"$VERSION\",\"protocol\":1,\"codecs\":[\"lz4\",\"zstd\"],\"max_streams\":$MAX_STREAMS}"),
@@ -109,13 +117,18 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
     if p.len() == 4 {
         if !(r.method is .Get) { fail wrong_method() }
         let k: u64 = std.text.parse_u64(p[3]) catch { _ => fail fault(404, "02000", "there is no such stream") }
-        return stream(mut c, mut d, s, r, id, k)?
+        return if s.fronts() { front_stream(mut c, mut d, s, r, id, k)? } else { stream(mut c, mut d, s, r, id, k)? }
     }
     match r.method {
         .Delete => {
             let now: u64 = std.sys.Clock.now()
             // Under the lock, so that the slot can't have gone on to another query.
-            s.queries.with(|mut q: Registry| { if q.cancel(id, now) is .Some(k) { s.slots[k].pool.stop() } })
+            if s.fronts() { front_cancel(mut d, s, id) } else {
+                s.queries.with(|mut q: Registry| {
+                    if q.cancel(id, now) is .Some(k) { s.slots[k].pool.stop() }
+                    if s.cfg.engine { q.forbid(id, now) }
+                })
+            }
             c.send(mut d.poller, "HTTP/1.1 204 No Content\r\n${closing(r.close)}\r\n", "")?
         }
         .Get => {
@@ -165,6 +178,12 @@ priv fn push_names(mut out: std.bytes.Bytes, what: str, names: Vec<Vec<str>>) {
 
 /// Waits for a slot.
 priv fn enter(s: Site) -> u64 fails { Fault } {
+    wait_turn(s)?
+    s.free.with(|mut f: Vec<u64>| -> u64 { f.try_pop() ?? 0 })
+}
+
+/// Waits until there are fewer queries running than may.
+priv fn wait_turn(s: Site) fails { Fault } {
     if s.waiting.fetch_add(1, .AcqRel) >= MAX_WAITING {
         let _ = s.waiting.fetch_sub(1, .AcqRel)
         fail fault(503, "53300", "too many queries at once")
@@ -172,7 +191,6 @@ priv fn enter(s: Site) -> u64 fails { Fault } {
     let got: bool = s.permits.acquire_timeout(1, std.time.seconds(MAX_WAIT_S))
     let _ = s.waiting.fetch_sub(1, .AcqRel)
     if !got { fail fault(503, "53300", "too many queries at once") }
-    s.free.with(|mut f: Vec<u64>| -> u64 { f.try_pop() ?? 0 })
 }
 
 priv fn leave(s: Site, k: u64) {
@@ -231,12 +249,18 @@ priv fn plan_columns(s: Site, text: str) -> (Vec<str>, Vec<exec.Type>) needs { s
     prepare(s, k, text)?.columns()
 }
 
+priv fn new_id() -> str needs { std.sys.Random } fails { Fault } { std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail fault(500, "XX000", "no random numbers") }) }
+
 priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
 {
-    let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail fault(500, "XX000", "no random numbers") }) }
+    let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
     let now: u64 = std.sys.Clock.now()
-    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) { fail f.clone() }
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) {
+        // An engine may hear of a cancelled query late.
+        let late: bool = s.cfg.engine && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) })
+        fail if late { cancelled() } else { f.clone() }
+    }
     let rows: std.sync.Shared<Rows> = run(s, r, id, text) catch { f => {
         let at: u64 = std.sys.Clock.now()
         s.queries.with(|mut q: Registry| { q.end(id, f, at) })
