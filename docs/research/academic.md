@@ -226,7 +226,7 @@ More keys than that pass on their least and greatest text (`text_ends`). It serv
 |---|---|---|---|
 | urgent orders of one month | 38,537 | 155 ms, 135 MB read | 15 ms, 2.0 MB read |
 | large orders of the last two weeks | 26,143 | 152 ms, 141 MB read | 11 ms, 1.4 MB read |
-| the orders of a year by priority | 2,275,919 | 608 ms, 131 MB read | 379 ms, 21 MB read |
+| the orders of a year by priority | 2,275,919 | 550 ms, 131 MB read | 358 ms, 21 MB read |
 
 Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
