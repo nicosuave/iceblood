@@ -279,6 +279,14 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | N10 | More lists probed for narrow filters, until k are found (Lance, DuckIR) | V4 | **Missing** |
 | N11 | Small indexes with shared centroids for appends, joined later (ours; Lance is the nearest) | V9 | **Missing** |
 | N12 | Lists probed until a recall estimate is met (Quake, Lance) | V14; calibrated by metric and k | **Missing** |
+| N13 | Lists without a match for the filter skipped, by an index of the filter's column by list (turbopuffer, Curator) | None named in what we read | **Missing** |
+| N14 | Lists split, merged and rows reassigned as data changes (SPFresh, Quake) | Quake keeps a change only if it pays: recall fell from 90.5 to 66.2% without that; SPFresh numbers row versions | **Missing** |
+| N15 | 8-bit centroids, kept whole in memory (Elasticsearch, which also has a tree of up to two levels) | Ours at 4 bits lost 3 to 8 points of recall | **Missing** |
+| N16 | Joining text and vector results: rank fusion, weighted sums, exact re-ranking (arXiv 2508.01405) | Fusion can fall below its better input | **Missing** as a function; plain SQL can express it |
+| N17 | Graphs: HNSW, DiskANN (CH, SR, Lucene, DuckDB vss) | V4, V5 | **Missing**, not planned: 7 to 43 rounds that wait for each other |
+| N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
+| N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
+| N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
 | T11 | A document's exact length beside each posting (ParadeDB) | F3 | **Missing** |
 | T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | **Missing** |
 | T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
