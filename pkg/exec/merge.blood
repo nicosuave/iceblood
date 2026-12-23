@@ -4,6 +4,9 @@ namespace exec
 /// Groups below this aren't worth splitting among workers.
 priv const SPLIT_GROUPS: u64 = 32_768
 
+/// About as many groups go to a piece, so that its hash table stays in the cache.
+priv const PIECE_GROUPS: u64 = 32_768
+
 /// Moves the text of each worker's own dictionaries into new ones of the context. Returns, for each
 /// dictionary, its number in the context, and for each worker what its strings became.
 pub fn Context.adopt_dicts(mut cx: Context, mut ws: Vec<Worker>, used: Vec<bool>) -> (Vec<u64>, Vec<Vec<Vec<i64>>>) {
@@ -210,15 +213,11 @@ priv fn slice_bounds(xs: [i64]) -> (i64, i64) {
     (lo, hi)
 }
 
-/// The rows of each partition: partition `k` has `list[starts[k]..starts[k + 1]]`. The one past the
-/// last has the groups that are final already.
-pub struct Split {
-    priv starts: Vec<u64>,
-    priv list: Vec<u32>,
-}
-
+/// Puts the groups of a part in the order of their pieces, piece `k` at `starts[k]..starts[k + 1]`. The
+/// one past the last has the groups that are final already. Merging a piece then reads each part's
+/// share from one place.
 @overflow(wrap)
-priv fn split_part(p: Part, pieces: u64, zones: Option<Zones>) -> Split {
+priv fn split_part(mut p: Part, pieces: u64, zones: Option<Zones>) {
     let of: Vec<u8> = Vec.filled<u8>(p.n, 0)
     let starts: Vec<u64> = Vec.filled<u64>(pieces + 2, 0)
     for e in 0..p.n {
@@ -246,15 +245,28 @@ priv fn split_part(p: Part, pieces: u64, zones: Option<Zones>) -> Split {
         list[next[x]] = e.to_u32()
         next[x] = next[x] + 1
     }
-    Split { starts: move starts, list: move list }
+    for k in 0..p.keys.len() { place_by(mut p.keys[k], list) }
+    place_by(mut p.rows, list)
+    if p.marks.len() > 0 { p.marks = [p.marks[e.to_u64()] for e in list] }
+    for s in 0..p.states.len() { p.states[s].reorder(list) }
+    p.starts = move starts
+}
+
+/// Row `i` becomes what row `list[i]` was.
+@overflow(wrap)
+pub fn place_by(mut xs: Vec<i64>, list: [u32]) {
+    if xs.len() == 0 { return }
+    let from: Vec<i64> = std.mem.replace<Vec<i64>>(mut xs, Vec.filled<i64>(list.len(), 0))
+    for i in 0..list.len() { xs[i] = from[list[i].to_u64()] }
 }
 
 /// Merges one partition of every part, with the keys outside `set` read as null. The strings of `.Own`
 /// names are in `own`. With `pairs`, distinct values stay as they are, for a later merge to count. Of
 /// several `passes`, each takes another share of the distinct values, and `add_pass` puts them together.
 @overflow(wrap)
-priv fn merge_parts(parts: Vec<Part>, splits: Vec<Split>, piece: u64, specs: Vec<StateSpec>, nk: u64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64) -> Part {
+priv fn merge_parts(parts: Vec<Part>, piece: u64, specs: Vec<StateSpec>, nk: u64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64) -> Part {
     let g: Groups = Groups.new(nk, 16)
+    for o in parts { if o.starts.len() > 0 { g.room += (o.starts[piece + 1] - o.starts[piece]) / 2 } }
     let states: Vec<State> = []
     let seen: Vec<Groups> = []
     for s in specs {
@@ -280,17 +292,14 @@ priv fn merge_parts(parts: Vec<Part>, splits: Vec<Split>, piece: u64, specs: Vec
         for s in 0..specs.len() { if !specs[s].distinct { states[s].brace(o.states[s]) } }
         let from: u64 = 0
         let to: u64 = o.n
-        if splits.len() > 0 {
-            from = splits[q].starts[piece]
-            to = splits[q].starts[piece + 1]
+        if o.starts.len() > 0 {
+            from = o.starts[piece]
+            to = o.starts[piece + 1]
         }
         let map: Vec<u32> = if any_distinct { Vec.filled<u32>(o.n, NONE) } else { [] }
         while from < to {
             let n: u64 = std.num.min(BATCH, to - from)
-            if splits.len() > 0 {
-                let list: [u32] = splits[q].list
-                for i in 0..n { idx[i] = list[from + i] }
-            } else { for i in 0..n { idx[i] = (from + i).to_u32() } }
+            for i in 0..n { idx[i] = (from + i).to_u32() }
             for k in 0..nk {
                 regs[k].reset()
                 if outside[k] {
@@ -299,8 +308,7 @@ priv fn merge_parts(parts: Vec<Part>, splits: Vec<Split>, piece: u64, specs: Vec
                     std.slice.fill<u64>(mut regs[k].valid.slice_mut(0, WORDS), 0)
                     continue
                 }
-                let xs: [i64] = o.keys[k]
-                for i in 0..n { regs[k].vals[i] = xs[idx[i].to_u64()] }
+                let _ = std.slice.copy_from<i64>(mut regs[k].vals.slice_mut(0, n), o.keys[k][from..from + n])
                 if o.marks.len() > 0 { for i in 0..n { if ((o.marks[idx[i].to_u64()] >> k) & 1) != 0 { regs[k].set_null(i) } } }
             }
             let _ = g.assign(regs, ks, n, mut gid)
@@ -438,14 +446,16 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
     let distinct: bool = false
     for s in specs { distinct = distinct || s.distinct }
     let shares: Vec<Share> = []
-    if parts.len() == 1 && sets.len() == 0 && !distinct {
+    let loose: bool = false
+    for x in parts { loose = loose || x.loose }
+    if parts.len() == 1 && sets.len() == 0 && !distinct && !loose {
         let x: view Part = parts[0]
         shares.push(cx.share(p, x, .None, place, .None))
     } else {
         let pieces: u64 = 1
-        if sets.len() == 0 && nk > 0 && total > SPLIT_GROUPS { while pieces < cx.workers * 4 && pieces < 128 { pieces *= 2 } }
-        let zones: Option<Zones> = if pieces > 1 && !distinct && parts.len() > 1 { find_zones(parts, nk) } else { .None }
-        let splits: Vec<Split> = if pieces > 1 { std.tasks.par_map<Part, Split>(parts, |x: Part| -> Split { split_part(x, pieces, zones) }) } else { [] }
+        if sets.len() == 0 && nk > 0 && total > SPLIT_GROUPS { while pieces < 128 && (pieces < cx.workers * 4 || (pieces * PIECE_GROUPS < total && !distinct)) { pieces *= 2 } }
+        let zones: Option<Zones> = if pieces > 1 && !distinct && !loose && parts.len() > 1 { find_zones(parts, nk) } else { .None }
+        if pieces > 1 { std.tasks.par_for_chunks_mut<Part>(mut parts.slice_mut(0, parts.len()), 1, |_k: u64, mut some: [Part]| { split_part(mut some[0], pieces, zones) }) }
         let merges: u64 = std.num.max(sets.len(), pieces)
         let c: view Context = cx
         let passes: u64 = if distinct && pieces == 1 { passes_for(parts, total, cx.workers) } else { 1 }
@@ -453,7 +463,7 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
             let jobs: Vec<u64> = [k for k in 0..merges * passes]
             let made: Vec<Part> = std.tasks.par_map_dynamic<u64, Part>(jobs, 1, |k: u64| -> Part {
                 let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k / passes]) } else { .None }
-                merge_parts(parts, [], 0, specs, nk, set, [], c.dicts, false, k % passes, passes)
+                merge_parts(parts, 0, specs, nk, set, [], c.dicts, false, k % passes, passes)
             })
             std.tasks.par_for_chunks_mut(mut made.slice_mut(0, made.len()), passes, |_i: u64, mut some: [Part]| {
                 for q in 1..passes {
@@ -471,11 +481,11 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
             shares = std.tasks.par_map_dynamic<u64, Share>(jobs, 1, |k: u64| -> Share {
                 if k >= merges {
                     let q: u64 = k - merges
-                    let own: view Split = splits[q]
-                    return c.share(p, parts[q], .None, place, .Some(own.list[own.starts[pieces]..own.starts[pieces + 1]]))
+                    let mine: Vec<u32> = [e.to_u32() for e in parts[q].starts[pieces]..parts[q].starts[pieces + 1]]
+                    return c.share(p, parts[q], .None, place, .Some(mine))
                 }
                 let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
-                let x: Part = merge_parts(parts, splits, if sets.len() > 0 { 0 } else { k }, specs, nk, set, [], c.dicts, false, 0, 1)
+                let x: Part = merge_parts(parts, if sets.len() > 0 { 0 } else { k }, specs, nk, set, [], c.dicts, false, 0, 1)
                 // Without keys there is a row even when there was none to read.
                 if x.n == 0 && (nk == 0 || (sets.len() > 0 && sets[k].len() == 0)) { x = empty_group(specs, nk) }
                 c.share(p, x, set, place, .None)
