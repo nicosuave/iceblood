@@ -1,0 +1,244 @@
+/// Lists of the rows of each group, held by their parts: once the rows are sorted by group, each list is a stretch of
+/// them, and nothing has to be written for it but where it starts. DuckDB copies a group's linked list into a vector
+/// with children (`ListFinalize`), which comes to the same. Only pipelines can read a column like that, through its
+/// slots (slots.blood). [[Context.write_nests]] turns it into bytes for whoever else wants the table.
+namespace exec
+
+/// The parts of the lists in a column. The column has slots of the first part, and `dict` is the number of its dictionary,
+/// which stays empty until somebody needs bytes.
+pub struct Nest {
+    priv dict: u64,
+    priv shape: Vec<iceberg.Part>,
+    /// How each part's single values are named.
+    priv names: Vec<Names>,
+    priv kids: Vec<scan.Slots>,
+}
+
+pub fn Nest.size(x: Nest) -> u64 {
+    let out: u64 = 0
+    for k in x.kids { out += (k.vals.len() + k.high.len() + k.lens.len() + k.valid.len()) * 8 }
+    out
+}
+
+/// Which nest has the values of `c`.
+pub fn Context.nest_of(cx: Context, c: Col) -> Option<u64> {
+    if !(c.typ is .Nested(_)) { return .None }
+    for i in 0..cx.nests.len() { if cx.nests[i].dict == c.dict && cx.nests[i].kids.len() > 0 { return .Some(i) } }
+    .None
+}
+
+/// Forgets the nest of a dictionary. Others keep their places.
+pub fn Context.drop_nest(mut cx: Context, dict: u64) {
+    for x in mut cx.nests { if x.dict == dict {
+        x.kids.clear()
+        x.names.clear()
+    } }
+}
+
+/// Whether [[gather_lists]] can make lists of type `list` from columns of the types `of`.
+pub fn Context.lists_plainly(cx: Context, list: Type, of: Vec<Type>) -> bool {
+    let .Nested(k) = list else { return false }
+    let shape: view Vec<iceberg.Part> = cx.shapes[k.to_u64()]
+    let first: u64 = shape.len() - of.len()
+    if first > 2 || shape[0].form != .List || first == 2 && shape[1].form != .Struct { return false }
+    for i in 0..of.len() { if !holds_plain(shape, first + i, of[i]) { return false } }
+    of.len() > 0
+}
+
+/// Whether `table` is in memory with room for [[gather_lists]]. Under a limit the lists would sooner or later be written to
+/// disk, as bytes.
+pub fn Context.can_gather(cx: Context, table: u64) -> bool {
+    !cx.on_disk(table) && cx.rows(table) > 0 && (cx.disk.memory == std.u64.MAX || cx.size(table) < cx.disk.memory / 16)
+}
+
+/// A row for each group of rows with the same `partition`, with those columns and a list for each of `calls`. All of these
+/// have that partition and one order, see [[Context.lists_plainly]] for their columns, and of [[WindowCall]] use only `n`,
+/// `distinct` and `keep` besides. A list of structs takes a column for each field. With `number`, the second table has the
+/// columns `also` of the rows, group after group, and one of that name that says in what row of the first their group is.
+pub fn gather_lists(mut cx: Context, table: u64, calls: Vec<WindowCall>, number: Option<u64>, also: Vec<u64>) -> (u64, u64) needs { std.tasks.Tasks } fails { Error } {
+    let store: u64 = cx.tables[table].store
+    let by: Vec<u64> = places(cx, table, calls[0].partition)?
+    let order: Vec<u64> = places(cx, table, [k.id for k in calls[0].order])?
+    let lane: Lane = make_lane(cx, cx.stores[store], by, calls[0].order, order)
+    let starts: Vec<u32> = group_starts(lane.part)
+    let n: u64 = starts.len()
+    let firsts: Vec<u32> = [lane.order[s.to_u64()] for s in starts]
+    let cols: Vec<Col> = std.tasks.par_map_dynamic<u64, Col>(by, 1, |c: u64| -> Col { cx.stores[store].cols[c].take_rows(firsts) })
+    let ids: Vec<u64> = calls[0].partition.clone()
+    for c in calls {
+        let args: Vec<u64> = places(cx, table, c.args)?
+        let keep: Vec<u64> = places(cx, table, c.keep)?
+        let .Nested(k) = c.typ else { continue }
+        let shape: Vec<iceberg.Part> = cx.shapes[k.to_u64()].clone()
+        let rows: view Rows = cx.stores[store]
+        let nest = Nest { dict: cx.dicts.len(), shape: shape.clone(), names: [.None for _ in shape], kids: [scan.Slots {}] }
+        let lists = Col { typ: c.typ, vals: [i.to_i64() for i in 0..n], dict: nest.dict }
+        let whole: bool = keep.len() == 0 && !c.distinct && c.n == std.i64.MAX
+        let chosen: Vec<u32> = []
+        if whole {
+            for i in 0..n {
+                nest.kids[0].vals.push(starts[i].to_i64())
+                nest.kids[0].lens.push((lane.part_end[starts[i].to_u64()] - starts[i]).to_i64())
+            }
+        } else {
+            let spans: Vec<(u64, u64)> = in_stretches(n)
+            let made: Vec<(Vec<u32>, Vec<i64>)> = std.tasks.par_map_dynamic<(u64, u64), (Vec<u32>, Vec<i64>)>(spans, 1, |s: (u64, u64)| -> (Vec<u32>, Vec<i64>) { choose_rows(rows, lane, c, args[0], keep, cx.dicts, starts[s.0..s.1]) })
+            for (some, lens) in made {
+                let at: u64 = chosen.len()
+                for m in lens {
+                    // With no rows left there is no list either.
+                    if m == 0 { lists.put_null(nest.kids[0].lens.len()) }
+                    nest.kids[0].vals.push(at.to_i64())
+                    nest.kids[0].lens.push(m)
+                    at += m.to_u64()
+                }
+                chosen.append_copy(some)
+            }
+        }
+        nest.kids[0].n = n
+        let picked: view Vec<u32> = if whole { lane.order } else { chosen }
+        if shape[1].form == .Struct { nest.kids.push(scan.Slots { n: picked.len() }) }
+        for i in 0..args.len() {
+            let x: view Col = rows.cols[args[i]]
+            if x.typ.is_bytes() { nest.names[nest.kids.len()] = .Shared(x.dict) }
+            nest.kids.push(pick_slots(x, picked))
+        }
+        cols.push(move lists)
+        ids.push(c.id)
+        let _ = cx.add_dict(parquet.StrTable.new())
+        cx.nests.push(move nest)
+    }
+    let sorted: u64 = table
+    if number is .Some(id) {
+        let own: Vec<Col> = std.tasks.par_map_dynamic<u64, Col>(places(cx, table, also)?, 1, |c: u64| -> Col { cx.stores[store].cols[c].take_rows(lane.order) })
+        own.push(Col { typ: .Int, vals: numbers_of(lane.part, starts) })
+        let names: Vec<u64> = also.clone()
+        names.push(id)
+        sorted = cx.add(Rows { n: lane.order.len(), cols: move own }, names)
+    }
+    (cx.add(Rows { n: n, cols: move cols }, ids), sorted)
+}
+
+/// Adds the columns `ids` of `from` to `table`. Row `r` of `from` goes with the row that its column `number` says, and there
+/// is one for each.
+pub fn Context.line_up(mut cx: Context, table: u64, from: u64, number: u64, ids: Vec<u64>) fails { Error } {
+    let n: u64 = cx.rows(table)
+    if cx.rows(from) != n { fail wrong("${cx.rows(from)} groups where there should be $n") }
+    let at: Vec<u32> = Vec.filled<u32>(n, 0)
+    let to: view Col = cx.stored(from, number)
+    for r in 0..n { at[to.vals[r].to_u64()] = r.to_u32() }
+    for id in ids {
+        let c: Col = cx.stored(from, id).take_rows(at)
+        cx.stores[cx.tables[table].store].cols.push(move c)
+        cx.tables[table].ids.push(id)
+    }
+}
+
+/// `0..n` in pieces for the workers to share.
+priv fn in_stretches(n: u64) -> Vec<(u64, u64)> { [(k * STRETCH_ROWS, std.num.min((k + 1) * STRETCH_ROWS, n)) for k in 0..(n + STRETCH_ROWS - 1) / STRETCH_ROWS] }
+
+/// Where each partition starts, in the order of a lane.
+priv fn group_starts(part: Vec<u32>) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n: u64 = part.len()
+    let found: Vec<Vec<u32>> = std.tasks.par_map_dynamic<(u64, u64), Vec<u32>>(in_stretches(n), 1, |s: (u64, u64)| -> Vec<u32> { starts_in(part[s.0..s.1], s.0) })
+    let out: Vec<u32> = []
+    for f in found { out.append_copy(f) }
+    out
+}
+
+/// Which partition each place of a lane is in.
+priv fn numbers_of(part: Vec<u32>, starts: Vec<u32>) -> Vec<i64> needs { std.tasks.Tasks } {
+    let out: Vec<i64> = Vec.filled<i64>(part.len(), 0)
+    std.tasks.par_for_chunks_mut<i64>(mut out.slice_mut(0, part.len()), STRETCH_ROWS, |k: u64, mut to: [i64]| {
+        let from: u64 = k * STRETCH_ROWS
+        // The last one that starts at or before the first place.
+        let (lo, hi): (u64, u64) = (0, starts.len())
+        while hi - lo > 1 {
+            let mid: u64 = (lo + hi) / 2
+            if starts[mid].to_u64() <= from { lo = mid } else { hi = mid }
+        }
+        for i in 0..to.len() {
+            if lo + 1 < starts.len() && starts[lo + 1].to_u64() == from + i { lo += 1 }
+            to[i] = lo.to_i64()
+        }
+    })
+    out
+}
+
+@overflow(wrap)
+priv fn starts_in(part: [u32], base: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..part.len() { if part[i].to_u64() == base + i { out.push(part[i]) } }
+    out
+}
+
+/// The rows of the lists that start at `starts`, and how many each has.
+priv fn choose_rows(r: Rows, l: Lane, c: WindowCall, of: u64, keep: Vec<u64>, shared: Vec<parquet.StrTable>, starts: [u32]) -> (Vec<u32>, Vec<i64>) {
+    let (out, lens): (Vec<u32>, Vec<i64>) = ([], [])
+    let most: i64 = std.num.max(c.n, 0)
+    for s in starts {
+        let n: i64 = 0
+        let kept: bool = false
+        for i in s.to_u64()..l.part_end[s.to_u64()].to_u64() {
+            let row: u32 = l.order[i]
+            if n == most { break }
+            if keep.len() > 0 { if r.cols[keep[0]].vals[row.to_u64()] == 0 || !r.cols[keep[0]].has(row.to_u64()) { continue } }
+            // Equal values stand together.
+            if c.distinct && kept { if same_value(r.cols[of], out[out.len() - 1].to_u64(), row.to_u64(), shared) { continue } }
+            kept = true
+            out.push(row)
+            n += 1
+        }
+        lens.push(n)
+    }
+    (move out, move lens)
+}
+
+/// The values of `c` in the rows `at`, as slots.
+priv fn pick_slots(c: Col, at: Vec<u32>) -> scan.Slots needs { std.tasks.Tasks } {
+    let n: u64 = at.len()
+    let out = scan.Slots { n: n, vals: gather_wide(c.vals, at), high: if c.high.len() > 0 { gather_wide(c.high, at) } else { [] }, nulls: c.nulls }
+    if c.nulls {
+        out.valid = Vec.filled<u64>((n + 63) / 64, 0)
+        std.tasks.par_for_chunks_mut<u64>(mut out.valid.slice_mut(0, (n + 63) / 64), STRETCH_ROWS / 64, |k: u64, mut to: [u64]| { valid_at(c.valid, at[k * STRETCH_ROWS..std.num.min(n, (k + 1) * STRETCH_ROWS)], mut to) })
+    }
+    out
+}
+
+/// Writes the columns of `table` that are nests as bytes, in their dictionaries. Then anyone can read them.
+pub fn Context.write_nests(mut cx: Context, table: u64) needs { std.tasks.Tasks } {
+    let store: u64 = cx.tables[table].store
+    for i in 0..cx.stores[store].cols.len() {
+        let .Some(k) = cx.nest_of(cx.stores[store].cols[i]) else { continue }
+        let x: view Nest = cx.nests[k]
+        let dict: u64 = x.dict
+        let t = Tree { by: .Nest(k), col: 0, leaves: 0, shape: x.shape.clone(), names: x.names.clone(), reads: [] }
+        let n: u64 = x.kids[0].n
+        let spans: Vec<(u64, u64)> = in_stretches(n)
+        let made: Vec<(Vec<i64>, parquet.StrTable)> = std.tasks.par_map_dynamic<(u64, u64), (Vec<i64>, parquet.StrTable)>(spans, 1, |s: (u64, u64)| -> (Vec<i64>, parquet.StrTable) { bytes_of_slots(x, t, cx.dicts, s.0, s.1) })
+        let numbers: Vec<i64> = []
+        let all: Vec<parquet.StrTable> = []
+        let parts: Vec<Vec<i64>> = []
+        for (mine, names) in move made {
+            parts.push(move mine)
+            all.push(move names)
+        }
+        let (one, to) = parquet.StrTable.unite(move all)
+        for p in 0..parts.len() { for v in parts[p] { numbers.push(if to[p].len() > 0 { to[p][v.to_u64()] } else { v }) } }
+        cx.dicts[dict] = move one
+        cx.drop_nest(dict)
+        for r in mut cx.stores { for c in mut r.cols { if c.typ is .Nested(_) && c.dict == dict { c.renumber(numbers) } } }
+    }
+}
+
+priv fn bytes_of_slots(x: Nest, t: Tree, dicts: Vec<parquet.StrTable>, lo: u64, hi: u64) -> (Vec<i64>, parquet.StrTable) {
+    let names: parquet.StrTable = parquet.StrTable.new()
+    let out: Vec<i64> = []
+    let bytes: Vec<u8> = []
+    for i in lo..hi {
+        bytes.clear()
+        push_body(x.kids, t, [], dicts, [], 0, i, mut bytes)
+        out.push(names.gather(bytes).to_i64())
+    }
+    (move out, move names)
+}
