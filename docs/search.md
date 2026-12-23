@@ -35,6 +35,20 @@ SELECT count(*) FROM tickets WHERE NOT hasToken(body, 'disk');            -- sin
 - **Tokenization**: Case-insensitive alphanumeric runs separated by any non-alphanumeric character (`node-7` tokenizes as `node` and `7`). Han (CJK) characters and hiragana are each emitted as individual tokens.
 - **Constraints**: Query strings must be compile-time constants. `NULL` strings evaluate to `NULL` (neither matching nor non-matching).
 
+### Stemming
+
+An optional third argument compares word stems instead of exact tokens, in every predicate and in `bm25`:
+
+```sql
+SELECT id FROM tickets WHERE hasAllTokens(body, 'disk failure', 'english');       -- also finds "disks failures"
+SELECT id, bm25(body, 'failing disks', 'english') AS score FROM tickets ORDER BY score DESC, id LIMIT 10;
+SELECT stem('failures', 'english');                                               -- failur
+CREATE INDEX ON tickets USING text (body) WITH (stemmer = 'english');             -- tickets_body_english_idx
+```
+
+- **Stemmers**: `english` (Snowball 3.2 English, also known as Porter2). No stop words are removed.
+- **Matching index**: The query selects the stemmer, never the index. A text index stores either exact tokens or the stems of one stemmer, records which, and only serves queries that ask for the same. Other queries scan. A column can have one index of each kind.
+
 ### BM25 ranking
 
 `bm25(column, query)` scores rows using Lucene's BM25 formula ($k_1 = 1.2$, $b = 0.75$):
@@ -66,7 +80,7 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
-- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`. Stemming is not yet supported.
+- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`.
 
 ## Vector search
 

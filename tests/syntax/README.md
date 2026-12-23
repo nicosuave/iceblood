@@ -8,3 +8,4 @@ The scripts make their own small tables in the temporary directory.
 - `queries.py BIN SEED N`: random queries that mix `DISTINCT ON`, `COLUMNS`, names used in the same `SELECT`, `UNION BY NAME`, `WINDOW`, `LATERAL`, `LIMIT` with a percentage,
   `ANY` and `ALL`, `IS TRUE` and method calls, answers and column names, against DuckDB. "Only we take" counts those that DuckDB refuses.
 - `samples.py BIN`: how many rows each form of a sample gives, and that every part of a table is drawn as often as the others.
+- `frames.py BIN SEED N [ROWS]`: random window calls with `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, `DISTINCT` and an order of their own.

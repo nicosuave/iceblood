@@ -118,6 +118,7 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 `--memory MB` caps query execution memory (default: 80% of system RAM minus `--cache-memory`) by spilling hash tables, aggregations, and sort runs to `--temp`.
 
 - **Overhead**: Scan buffers, the cache, and the materialized query result sit outside `--memory`; leave ~100 MB of extra headroom for wide string columns.
+- **Large pages (Linux)**: iceblood restarts itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so memory comes in 2 MB pages where the kernel leaves that to the program (`madvise`, the usual default). TPC-DS at SF10 takes 6% less CPU. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
 - **In-memory exceptions**: Non-equi joins (joins without an equality predicate) and window functions without `PARTITION BY` currently require their input to fit in memory.
 
 ## Benchmarks
