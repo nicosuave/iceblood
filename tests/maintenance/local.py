@@ -11,8 +11,8 @@ BIN = os.path.abspath(sys.argv[1])
 WAREHOUSE = tempfile.mkdtemp(prefix="iceblood-maintenance-")
 
 
-def ice(q):
-    r = subprocess.run([BIN, "--warehouse", WAREHOUSE, q], capture_output=True, text=True)
+def ice(q, warehouse=WAREHOUSE):
+    r = subprocess.run([BIN, "--warehouse", warehouse, q], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"FAILED {q}\n{r.stderr}{r.stdout}")
     return r.stdout
@@ -65,7 +65,29 @@ def run(version):
     assert d.execute(f"select count(*), sum(a) from iceberg_scan('{metadata(t)}')").fetchall() == [(8, 52)]
 
 
+def linked():
+    """A table whose files are named through a symbolic link, looked after through the real path."""
+    link = f"{WAREHOUSE}-link"
+    os.symlink(WAREHOUSE, link)
+    try:
+        ice("create table far (a int)", link)
+        for i in range(3):
+            ice(f"insert into far values ({i})", link)
+        files = [p for p in glob.glob(f"{WAREHOUSE}/far/**", recursive=True) if os.path.isfile(p)]
+        for p in files:
+            os.utime(p, (1, 1))
+        ice("call remove_orphan_files(table => 'far')")
+        assert all(os.path.exists(p) for p in files)
+        ice("insert into far values (3)")
+        ice("call expire_snapshots(table => 'far', older_than => timestamp '2099-01-01')")
+        ice("call remove_orphan_files(table => 'far')", link)
+        check("far", 4)
+    finally:
+        os.remove(link)
+
+
 try:
+    linked()
     for v in (2, 3):
         run(v)
     print("local: all as expected")
