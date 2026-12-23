@@ -1,0 +1,116 @@
+/// Skipping by what is in lists and maps. For `l[1] = 5`, `list_contains(l, 5)` or `m['k'] = 5` to hold, some element has
+/// to be 5, and Parquet keeps bounds of the elements of each row group and page. So the filter is read as one on a column
+/// that has that element, and what it rules out for any value is skipped. DuckDB doesn't do this for lists.
+namespace engine
+
+/// The columns of a scan, by number, and what each is made of.
+priv struct Stored {
+    priv ids: Vec<u64>,
+    priv shapes: Vec<Vec<iceberg.Part>>,
+}
+
+/// The elements that filters look at.
+priv struct Elements {
+    priv f: ScanDraft,
+    /// What each is read by, so that a filter which reads it twice reads one value.
+    priv from: Vec<Option<exec.Ex>>,
+}
+
+/// The column of the table that `e` is a part of, and which part. `.None` where it is all of the column, or no part of one.
+priv fn part_read(e: exec.Ex, d: Stored) -> Option<(u64, u64)> {
+    let .Call(f) = e.op else { return .None }
+    if !(f is .FieldOf | .ItemAt | .ValueOf) { return .None }
+    let (col, part): (u64, u64) = part_or_all(e.args[0], d)?
+    let inner: Vec<u64> = inner_parts(d.shapes[col], part)
+    let k: i64 = match f {
+        .FieldOf => if e.args[1].op == .Const { e.args[1].v } else { -1 },
+        .ItemAt => 0,
+        _ => 1,
+    }
+    if k < 0 || k.to_u64() >= inner.len() { return .None }
+    .Some((col, inner[k.to_u64()]))
+}
+
+priv fn part_or_all(e: exec.Ex, d: Stored) -> Option<(u64, u64)> {
+    if e.op != .Col { return part_read(e, d) }
+    let col: u64 = place_in(d.ids, e.v.to_u64())?
+    .Some((col, 0))
+}
+
+priv fn inner_parts(shape: Vec<iceberg.Part>, part: u64) -> Vec<u64> { if part < shape.len() && shape[part].form != .Value { iceberg.parts_of(shape, part) } else { [] } }
+
+/// A column for part `part` of column `col`, which has values of type `typ`, or `.None` if its bounds don't say enough.
+priv fn Elements.column(mut s: Elements, d: Stored, col: u64, part: u64, typ: exec.Type, move from: Option<exec.Ex>) -> Option<exec.Ex> {
+    if from is .Some(x) { for i in 0..s.from.len() { if s.from[i] is .Some(y) { if x == y { return .Some(exec.Ex.col(s.f.ids[i], typ)) } } } }
+    let p: view iceberg.Part = d.shapes[col][part]
+    if p.form != .Value || exec.type_of(p.typ) != .Some(typ) || !(is_whole(typ) || typ is .Double | .Text) || can_be_wide(typ) { return .None }
+    let id: u64 = FIRST_FIELD + s.f.ids.len()
+    s.f.ids.push(id)
+    s.f.types.push(typ)
+    s.f.spec.columns.push(scan.Column { field_id: -1, name: "", kind: if typ == .Text { .Str } else if typ == .Double { .Float } else { .Int } })
+    s.f.spec.inner.push(scan.Inner { col: col, part: part })
+    s.from.push(move from)
+    .Some(exec.Ex.col(id, typ))
+}
+
+/// `e`, which has to be true, with a column for each element that it reads. `.None` if it reads anything else.
+/// `more` gets what else has to be true then.
+priv fn Elements.over(mut s: Elements, e: exec.Ex, d: Stored, mut more: Vec<exec.Ex>) -> Option<exec.Ex> {
+    if e.op is .And | .Or {
+        // What one side of an OR needs, the other may not.
+        let left: Vec<exec.Ex> = []
+        let args: Vec<exec.Ex> = []
+        for a in e.args { args.push(s.over(a, d, mut left)?) }
+        if e.op == .And { more.append_cloned(left) }
+        return .Some(exec.Ex { args: move args, ..e.clone() })
+    }
+    if e.op == .Call(.Holds) {
+        // That one element is equal says nothing about another filter's.
+        if e.args[1].op != .Const { return .None }
+        let (col, part): (u64, u64) = part_or_all(e.args[0], d)?
+        let inner: Vec<u64> = inner_parts(d.shapes[col], part)
+        if inner.len() == 0 { return .None }
+        let x: exec.Ex = s.column(d, col, inner[0], e.args[1].typ, .None)?
+        return .Some(exec.Ex { op: .Eq, typ: .Bool, args: [move x, e.args[1].clone()] })
+    }
+    if e.op is .Eq | .Less | .LessEq | .In { for a in e.args { s.key_of_value(a, d, mut more) } }
+    s.values(e, d)
+}
+
+/// The same for a part of it, of which it isn't known whether it is true.
+priv fn Elements.values(mut s: Elements, e: exec.Ex, d: Stored) -> Option<exec.Ex> {
+    if part_read(e, d) is .Some((col, part)) { return s.column(d, col, part, e.typ, .Some(e.clone())) }
+    if e.op is .Col | .Call(.Holds) { return .None }
+    let args: Vec<exec.Ex> = []
+    for a in e.args { args.push(s.values(a, d)?) }
+    .Some(exec.Ex { args: move args, ..e.clone() })
+}
+
+/// A value in a map that is compared has its key in there too.
+priv fn Elements.key_of_value(mut s: Elements, e: exec.Ex, d: Stored, mut more: Vec<exec.Ex>) {
+    if e.op != .Call(.ValueOf) || e.args[1].op != .Const { return }
+    let .Some((col, part)) = part_read(e, d) else { return }
+    if s.column(d, col, part - 1, e.args[1].typ, .None) is .Some(k) { more.push(exec.Ex { op: .Eq, typ: .Bool, args: [move k, e.args[1].clone()] }) }
+}
+
+/// Has the scan skip what `filter` rules out by what is in lists and maps. The filter still runs on what is read.
+priv fn skip_by_elements(mut d: ScanDraft, shapes: Vec<Vec<iceberg.Part>>, filter: Vec<exec.Ex>) {
+    if shapes.all(|x: Vec<iceberg.Part>| -> bool { x.len() < 2 }) { return }
+    let of = Stored { ids: d.ids.clone(), shapes: shapes.clone() }
+    let s = Elements { f: ScanDraft { table: d.table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: [], types: [], shown: [] }, from: [] }
+    let all: Vec<exec.Ex> = []
+    for e in filter {
+        let more: Vec<exec.Ex> = []
+        if s.over(e, of, mut more) is .Some(x) {
+            all.push(move x)
+            all.append_cloned(more)
+        }
+    }
+    if s.f.ids.len() == 0 { return }
+    limit_all(mut s.f, all)
+    d.spec.among = s.f.spec.either.clone()
+    for r in s.f.spec.ranges { d.spec.among.push([[r]]) }
+    d.spec.inner = s.f.spec.inner.clone()
+    // A list that is too short has no null among its elements.
+    for i in 0..s.f.ids.len() { if !s.f.spec.columns[i].within_or_null { d.spec.inner[i].within = s.f.spec.columns[i].within.clone() } }
+}

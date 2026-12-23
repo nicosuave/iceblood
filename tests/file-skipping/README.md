@@ -13,3 +13,11 @@ python tests/file-skipping/compare.py ./iceblood [--rows N] [--only queries|part
 
 Tables are made in a temporary folder. It takes about 40 seconds and 1 GB of disk, and ends with 1 if an answer is wrong. A file
 opened twice, such as by a query and its subquery, counts twice for iceblood and once for DuckDB.
+
+```sh
+python tests/file-skipping/repeat.py ./iceblood [--questions N] [--seed N]
+```
+
+Asks random questions of two small tables with many manifests, nulls, a later column and deletes, three times each in one process:
+first manifests are read as they are, then in the packed form that the cache keeps. What is skipped and the answers must be the same
+each time, and the same as without skipping and counting from metadata. 300 questions take about 15 seconds.
