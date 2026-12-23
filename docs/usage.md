@@ -35,7 +35,7 @@ table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)
 An insert keeps its query's order within each partition, so `order by` in it gives files that filters skip well. It is
 one snapshot: readers see all of it or nothing. Several writers can insert into a table at once. In a directory each
 change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
-writing only if there is no object yet, as S3 does. A directory that a catalog manages is refused.
+writing only if there is no object yet, as S3, Google Cloud Storage and Azure do. A directory that a catalog manages is refused.
 
 Each column of a row group gets the encoding that is cheapest to fetch and undo, judged on a sample: a dictionary,
 differences (`DELTA_BINARY_PACKED`), lengths before text (`DELTA_LENGTH_BYTE_ARRAY`) or plain values, with zstd only
@@ -141,7 +141,7 @@ There are `variant_extract`, `variant_extract_string`, `variant_exists`, `varian
 
 ## Storage
 
-Tables can be in any of these stores, and are read in the same way from each:
+Tables can be in any of these stores. All but web servers can be written to:
 
 | Store | URLs | Credentials, the first that is there |
 |---|---|---|
@@ -154,8 +154,8 @@ Without credentials, public buckets and containers still work. `AWS_ENDPOINT_URL
 S3-compatible store, `STORAGE_EMULATOR_HOST` and `AZURE_STORAGE_ENDPOINT` select an emulator, and
 `AWS_CA_BUNDLE` another set of certificates, for every store. Tokens that run out are renewed during a scan.
 
-Google and Azure were run against the emulators fake-gcs-server and Azurite, and against a stand-in that checks
-signatures, tokens and their ends. They have yet to run against the real services. Google's workload
+Google and Azure were run against the emulators fake-gcs-server (reads only, since it lacks the XML API's uploads) and Azurite, and against a stand-in that checks
+signatures, tokens and their ends, all in [tests/cloud-stores](../tests/cloud-stores). They have yet to run against the real services. Google's workload
 identity federation (`external_account` files) isn't supported.
 
 ### Credentials for AWS
@@ -182,8 +182,8 @@ says where they were looked for.
 Profiles that ask for an MFA code, and those of `aws login`, need `credential_process = aws configure
 export-credentials --profile NAME` in a profile of their own.
 
-This was compared with boto3 for about 1,100 mixtures of settings, against a stand-in for S3, STS, SSO, containers and EC2
-that checks signatures and the ends of keys. It has yet to run against AWS itself.
+[tests/cloud-stores](../tests/cloud-stores) compares this with boto3 for over 1,000 mixtures of settings, against a
+stand-in for S3, STS, SSO, containers and EC2 that checks signatures and the ends of keys. It has yet to run against AWS itself.
 
 ## Cache
 
