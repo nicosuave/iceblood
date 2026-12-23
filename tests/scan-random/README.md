@@ -13,6 +13,7 @@ makes a run repeatable. A script ends with an error when an answer differs.
   `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
 - `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
+- `plainly.py BIN SEED N`: filters said in a roundabout way (`CASE`, `abs`, `greatest`, rounding, casts to text, lists of days, rows of columns), and that they open only the files they need.
 - `nest.py BIN N`: fields of structs, with nulls at each level.
 - `tz.py BIN N SEED`: timestamps with and without a zone, and partitions by year, month, day and hour.
 - `sess.py BIN N SEED [CACHE_MB [TABLES]]`: many queries on one server, so that later ones are answered from its caches. TPC-H at scale
