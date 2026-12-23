@@ -16,8 +16,11 @@ priv struct Parked {
 priv struct Local {
     priv parked: Vec<Option<Parked>>,
     priv free: Vec<u64>,
-    /// Bytes asked for and not yet landed.
+    /// Bytes asked for and not yet landed, and the requests they come in.
     priv coming: u64,
+    priv asked: u64,
+    /// Requests that may be open at once. More than these wait their turn.
+    priv slots: u64,
 }
 
 /// What to do when a fetch lands.
@@ -119,7 +122,7 @@ pub struct Plan {
 pub fn Plan.lend_footers(mut p: Plan, mut other: Plan) {
     if p.lent { return }
     p.lent = true
-    for i in 0..p.files.len() { if !p.src[i].local { other.ahead.push(p.files[i].clone()) } }
+    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].live is .None { other.ahead.push(p.files[i].clone()) } }
 }
 
 pub fn Plan.new(move files: Vec<DataFile>, spec: ScanSpec, opt: ScanOptions) -> Plan {
@@ -167,7 +170,7 @@ pub fn run_plan<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     let done: Vec<Worker<S>> = std.tasks.run_workers<Worker<S>>(pool.workers(), |k: u64| -> Worker<S> {
         let w: Worker<S> = new_worker<S>(plan.spec, sink.fork())
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0 }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.workers() }
             work(mut w, shared, mut io, mut net, lock, plan, pool, plan.opt.memory / pool.workers())
             // After a failure there may be requests nobody waits for any more.
             io.reset()
@@ -361,6 +364,7 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     if id == net.parked.len() { net.parked.push(.None) }
     io.submit(id, url, p.into.at) catch { e => fail .Store { error: e.clone() } }
     net.coming += p.into.at.total
+    net.asked += p.into.at.offs.len()
     net.parked[id] = .Some(move p)
     lock.with(|mut s: State| { s.in_flight += 1 })
 }
@@ -374,6 +378,7 @@ priv fn land(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>)
         net.free.push(f.id)
         let q: Parked = move p
         net.coming -= q.into.at.total
+        net.asked -= q.into.at.offs.len()
         if f.status != 0 {
             give_up(lock, .Store { error: .Http { url: "", status: f.status } })
             return
@@ -480,6 +485,14 @@ priv fn start_file<C, S: Sink<C>>(
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
+    if f.live is .Some(n) {
+        deliver_count(mut w, shared, i, n, plan.spec.brief)
+        lock.with(|mut s: State| {
+            s.footers -= 1
+            s.open -= 1
+        })
+        return
+    }
     if from.local { return plan_local(mut w, shared, mut io, mut net, lock, plan, i)? }
     let size: u64 = f.size
     if size == 0 { fail .Store { error: .BadUrl { url: from.at.clone() } } }
@@ -565,7 +578,7 @@ priv fn blooms_to_read(io: objstore.Loop, lock: std.sync.Mutex<State>, mut units
     for i in 0..units.len() {
         if units[i].probes.len() == 0 { continue }
         let worth: u64 = live_bytes(units[i], true)
-        if !payload_later(io, lock, units[i], opt, false) { worth += live_bytes(units[i], false) }
+        if !payload_later(io, lock, units[i], opt, false, stats) { worth += live_bytes(units[i], false) }
         let best: f64 = 0.0
         let kept: Vec<Probe> = []
         for p in units[i].probes {
@@ -642,13 +655,13 @@ priv fn have_all(units: Vec<Unit>, at: objstore.ReadPlan) -> bool {
 
 /// Whether to read the payload only after the filters. That saves the bytes no survivor needs and
 /// costs one more round trip, which units waiting side by side share.
-priv fn payload_later(io: objstore.Loop, lock: std.sync.Mutex<State>, u: Unit, opt: ScanOptions, ordered: bool) -> bool {
+priv fn payload_later(io: objstore.Loop, lock: std.sync.Mutex<State>, u: Unit, opt: ScanOptions, ordered: bool, stats: ScanStats) -> bool {
     let payload: u64 = live_bytes(u, false)
     if payload == 0 || live_bytes(u, true) == 0 || opt.payload == .Early { return false }
     if opt.payload == .Late { return true }
     let (seen, needed, waiting) = lock.with(|mut s: State| -> (u64, u64, u64) { (s.seen, s.needed, s.ready.len() + s.in_flight + 1) })
     // A bar moves quickly at first, so where it is now says little about what will pass.
-    let guess: f64 = if ordered { 0.0 } else { expected_coverage_ppm(u).to_f64() / 1000000.0 }
+    let guess: f64 = if ordered { 0.0 } else { expected_coverage_ppm(u).to_f64() / 1000000.0 * dictionary_keeps(u, stats) }
     let cover: f64 = if seen > payload * 2 && !ordered { needed.to_f64() / seen.to_f64() } else { guess }
     let saved_s: f64 = payload.to_f64() * (1.0 - cover) / bandwidth(io)
     let trip_s: f64 = io.stats.ttfb_ns.to_f64() / 1000000000.0 / waiting.to_f64()
@@ -661,21 +674,32 @@ priv fn request_length(io: objstore.Loop) -> u64 {
     std.num.clamp(objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps) * 2, 1_048_576, MAX_REQUEST)
 }
 
-priv fn gap_now(io: objstore.Loop) -> u64 {
-    let st: objstore.TransportStats = io.stats
-    objstore.read_through_gap(st.ttfb_ns, st.conn_bps, st.max_inflight)
+/// Requests for `wanted`, given the store's measured speed and what else is open.
+priv fn unit_reads(io: objstore.Loop, net: Local, wanted: Vec<objstore.Range>) -> objstore.ReadPlan {
+    let free: u64 = net.slots - std.num.min(net.asked, net.slots)
+    plan_for(wanted, free, objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps), request_length(io))
+}
+
+/// Requests for `wanted` when `free` more can be open at once and one connection moves `trip` bytes in a
+/// round trip. A request with a connection to itself waits for its answer alongside the others, so it
+/// costs no round trip, only the work of asking. When there are more requests than connections, each
+/// one keeps a connection idle for a round trip in which it could have read on through a gap.
+priv fn plan_for(wanted: Vec<objstore.Range>, free: u64, trip: u64, longest: u64) -> objstore.ReadPlan requires longest > 0 {
+    let p: objstore.ReadPlan = objstore.plan_reads(wanted, REQUEST_COST, longest)
+    if p.offs.len() <= free { return p }
+    objstore.plan_reads(wanted, std.num.clamp(trip, REQUEST_COST, 1_048_576), longest)
 }
 
 priv fn start_unit<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, move u: Unit,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
-    let later: bool = payload_later(io, lock, u, plan.opt, plan.spec.order is .Some(_))
+    let later: bool = payload_later(io, lock, u, plan.opt, plan.spec.order is .Some(_), w.stats)
     let wanted: Vec<objstore.Range> = []
     for c in 0..plan.spec.columns.len() {
         if !later || u.columns[c].filter { let _ = want_column(u, c, mut wanted) }
     }
     if later { w.stats.late += 1 } else { w.stats.early += 1 }
-    let l: Loaded = load(objstore.plan_reads(wanted, gap_now(io), request_length(io)))
+    let l: Loaded = load(unit_reads(io, net, wanted))
     let n: u64 = l.at.total
     w.stats.gap_bytes += l.at.waste
     lock.with(|mut s: State| { s.memory += n })
@@ -744,7 +768,7 @@ priv fn fetch_payload<C, S: Sink<C>>(
     for c in 0..plan.spec.columns.len() {
         if !r.u.columns[c].filter { let _ = want_column(r.u, c, mut wanted) }
     }
-    let l: Loaded = load(objstore.plan_reads(wanted, gap_now(io), request_length(io)))
+    let l: Loaded = load(unit_reads(io, net, wanted))
     let n: u64 = l.at.total
     w.stats.gap_bytes += l.at.waste
     lock.with(|mut s: State| { s.memory += n })
