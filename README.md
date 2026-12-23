@@ -100,6 +100,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
   Read a technique's row before building it, and update it in the same pull request.
 - [Benchmarks](apps/bench/README.md)
+- [Check scripts](tests/README.md): random statements and whole suites compared with DuckDB and PyIceberg
 
 ## Development
 

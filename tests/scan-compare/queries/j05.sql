@@ -1,0 +1,1 @@
+select count(*), sum(case when exists (select 1 from lineitem l where l.l_orderkey = o.k and l.l_shipmode = 'AIR') then 1 else 0 end) from (select o_orderkey k from orders where o_orderdate = date '1995-03-15' and o_custkey < 20000) o
