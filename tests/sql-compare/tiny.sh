@@ -13,6 +13,7 @@ sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
+sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
 sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/' pkg/parquet/unite.blood
 sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/' pkg/parquet/strings.blood

@@ -19,12 +19,14 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 
+from common import Uploads, cut
+
 PORT, WORK = int(sys.argv[1]), sys.argv[2]
 SETTING = lambda name: float(os.environ.get(name, 0))
 LIFE, SLOW, SLOW_KEYS, FAIL = SETTING("LIFE") or 3600, SETTING("SLOW"), SETTING("SLOW_KEYS"), int(SETTING("FAIL"))
 REGION = "eu-west-1"
 LOCK = threading.Lock()
-COUNTS, SEEN = {}, [0]
+COUNTS, SEEN, UPLOADS = {}, [0], Uploads()
 # Key to secret, session token, end and whose it is.
 KEYS = {f"AKSTATIC{n}": (f"secret/{n}+x", "", float("inf"), f"static{n}") for n in "ABCDE"}
 MACHINE_TOKENS, SSO_TOKENS, REFRESH_TOKENS = set(), {"live-token": float("inf")}, {"refresh-1"}
@@ -57,7 +59,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def answer(self, status, body=b""):
+    def answer(self, status, body=b"", tag=None):
         if not isinstance(body, bytes):
             body = (body if isinstance(body, str) else json.dumps(body)).encode()
         if status >= 400:
@@ -65,6 +67,8 @@ class Handler(BaseHTTPRequestHandler):
             print(status, self.command, self.path[:200], body[:300], flush=True)
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
+        if tag:
+            self.send_header("ETag", tag)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -116,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         path = urlsplit(self.path).path
+        if path.startswith("/s3/"):
+            return self.write(body)
         if path.startswith("/sts"):
             return self.sts(body)
         if path == "/oidc/token":
@@ -186,22 +192,32 @@ class Handler(BaseHTTPRequestHandler):
         count(f"s3 {self.command} {whose}")
         if not fine:
             return self.answer(400 if whose == "ExpiredToken" else 403, f"<Error><Code>{whose}</Code></Error>")
-        file = self.file_of(unquote(urlsplit(self.path).path))
+        u = urlsplit(self.path)
+        file, query, said, tag = self.file_of(unquote(u.path)), dict(parse_qsl(u.query, keep_blank_values=True)), b"", None
+        if query:
+            count("s3 parts")
         with LOCK:
             there = os.path.exists(file)
-            if self.command == "DELETE":
+            if query:
+                (status, said, tag), made = UPLOADS.ask(self.command, file, query, body)
+                if made is not None:
+                    self.keep(file, made)
+            elif self.command == "DELETE":
                 if there:
                     os.remove(file)
                 status = 204
             elif there and self.headers.get("If-None-Match") == "*":
                 status = 412
             else:
-                os.makedirs(os.path.dirname(file), exist_ok=True)
-                with open(f"{file}~", "wb") as f:
-                    f.write(body)
-                os.rename(f"{file}~", file)
+                self.keep(file, body)
                 status = 200
-        self.answer(status)
+        self.answer(status, said, tag)
+
+    def keep(self, file, body):
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        with open(f"{file}~", "wb") as f:
+            f.write(body)
+        os.rename(f"{file}~", file)
 
     def file_of(self, path):
         assert ".." not in path
@@ -211,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         path, query = unquote(u.path), dict(parse_qsl(u.query))
         if path == "/counts":
-            return self.answer(200, COUNTS)
+            return self.answer(200, COUNTS | {"uploads left": UPLOADS.left()} if UPLOADS.left() else COUNTS)
         if path == "/who":
             return self.answer(200, KEYS[query["k"]][3])
         for prefix, serve in (("/imds/", self.machine), ("/glue/", self.catalog), ("/s3/", self.read)):
@@ -274,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
         if "list-type" in query:
             top = file.rstrip("/") + "/"
             names = [os.path.join(d, n)[len(top):] for d, _, ns in os.walk(top) for n in ns]
-            keys = "".join(f"<Contents><Key>{n}</Key></Contents>" for n in sorted(names) if n.startswith(query.get("prefix", "")))
+            keys = "".join(f"<Contents><Key>{n}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in sorted(names) if n.startswith(query.get("prefix", "")))
             return self.answer(200, f"<ListBucketResult><IsTruncated>false</IsTruncated>{keys}</ListBucketResult>")
         if not os.path.isfile(file):
             return self.answer(404)
@@ -283,9 +299,10 @@ class Handler(BaseHTTPRequestHandler):
             body = f.read()
         asked = self.headers.get("Range")
         if asked:
-            a, b = asked[len("bytes="):].split("-")
-            body = body[int(a):int(b) + 1]
+            body, place = cut(body, asked)
         self.send_response(206 if asked else 200)
+        if asked:
+            self.send_header("Content-Range", place)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if self.command != "HEAD":

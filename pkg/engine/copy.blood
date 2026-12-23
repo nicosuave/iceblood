@@ -175,7 +175,7 @@ priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> 
     let done: Result<(), Error> = try copy_pieces(mut a, mut w, q.statement, source, width, pool)
     a.close()
     if done is .Err(e) {
-        for o in w.open { if o.disk is .Some(g) { g.drop() } }
+        for o in w.open { if o.begun is .Some(u) { u.drop(pool) } }
         // A file that was there before may still be whole.
         if w.plan.many() { pool.remove_all([u.clone() for u in w.sent if !there.contains(u)]) ?? () }
         fail e.clone()
@@ -334,7 +334,7 @@ priv fn copied_fields(a: Answer, types: Vec<exec.Type>, s: Statement, source: Ma
             .TimestampTz => .TimestampTz,
             .TimestampNs => .TimestampNs,
             .TimestampTzNs => .TimestampTzNs,
-            .Text => .Text,
+            .Text | .Bit => .Text,
             .Json => .Json,
             .Blob => .Binary,
             .Uuid => .Uuid,
@@ -384,7 +384,7 @@ priv fn spread_values(a: Answer, parts: Vec<u64>) -> Spread {
 /// A type whose values [[datum_at]] tells apart.
 priv fn telling_type(t: exec.Type) -> iceberg.Type {
     match t {
-        .Text | .Json => .Text,
+        .Text | .Json | .Bit => .Text,
         .Blob | .Uuid => .Binary,
         .Double => .Double,
         .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },
@@ -409,8 +409,8 @@ priv fn directory_of(a: Answer, parts: Vec<u64>, r: u64) -> str {
 priv struct OpenFile {
     priv f: pqwrite.File,
     priv dir: str,
-    /// What of it is on disk already.
-    priv disk: Option<objstore.Growing> = .None,
+    /// What of it is on disk or in the store already.
+    priv begun: Option<objstore.Upload> = .None,
 }
 
 /// Files being written from rows that come in pieces.
@@ -483,34 +483,54 @@ priv fn Copying.file_for(mut w: Copying, dir: str, s: pqwrite.Schema, pool: objs
     w.open.len() - 1
 }
 
-/// Makes room when open files have grown large: on disk what there is of them is written, and in a store, which takes
-/// only whole files, the largest are finished. A single file there has to be in memory.
+/// Makes room when open files have grown large: what there is of them is written to disk, or sent to the store if it
+/// fills a part. With so many files that none does, the largest are finished.
 priv fn Copying.trim(mut w: Copying, s: pqwrite.Schema, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     let held: u64 = 0
-    for o in w.open { held += o.f.bytes.len() }
-    if held <= std.num.min(SEND_BYTES, w.memory / 8) { return }
-    if objstore.is_local(w.to) {
-        for k in 0..w.open.len() { w.write_out(k)? }
-        return
+    for o in w.open { held += o.held() }
+    let most_held: u64 = std.num.min(SEND_BYTES, w.memory / 8)
+    if held <= most_held { return }
+    let local: bool = objstore.is_local(w.to)
+    held = 0
+    for k in 0..w.open.len() {
+        if local || w.open[k].held() >= objstore.PART_BYTES { w.write_out(k, pool)? }
+        held += w.open[k].held()
     }
-    if !w.plan.many() { return }
+    // A bit more than parts are large, so that files don't end early for want of a full one.
+    if held <= std.num.max(most_held, 2 * objstore.PART_BYTES) || !w.plan.many() { return }
     let enough: u64 = held / 2
     while held > enough && w.open.len() > 0 {
         let most: u64 = 0
-        for k in 1..w.open.len() { if w.open[k].f.bytes.len() > w.open[most].f.bytes.len() { most = k } }
-        held -= w.open[most].f.bytes.len()
+        for k in 1..w.open.len() { if w.open[k].held() > w.open[most].held() { most = k } }
+        held -= w.open[most].held()
         w.end_file(most, s, pool)?
     }
 }
 
-/// Moves what there is of open file `k` to disk.
-priv fn Copying.write_out(mut w: Copying, k: u64) needs { std.sys.Fs, std.sys.Random } fails { Error } {
-    let g: objstore.Growing = match std.mem.take(mut w.open[k].disk) {
-        .Some(g) => move g,
-        .None => objstore.Growing.new(if w.plan.many() { "${w.to}${w.open[k].dir}/data" } else { w.to.clone() }) catch { e => fail store_failed(e) },
+/// Bytes in memory.
+priv fn OpenFile.held(o: OpenFile) -> u64 {
+    o.f.bytes.len() + match o.begun { .Some(u) => u.held(), .None => 0 }
+}
+
+/// The place for the next file in directory `dir`.
+priv fn Copying.next_name(mut w: Copying, dir: str) -> str needs { std.sys.Random } fails { Error } {
+    if !w.plan.many() { return w.to.clone() }
+    let number: u64 = w.made.lookup(dir) ?? 0
+    w.made.insert(dir.clone(), number + 1)
+    "${w.to}$dir/${file_name(w.plan, number)?}"
+}
+
+/// Moves what there is of open file `k` to disk or to the store.
+priv fn Copying.write_out(mut w: Copying, k: u64, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let u: objstore.Upload = match std.mem.take(mut w.open[k].begun) {
+        .Some(u) => move u,
+        .None => {
+            let url: str = w.next_name(w.open[k].dir.clone())?
+            objstore.Upload.new(url) catch { e => fail store_failed(e) }
+        }
     }
-    let wrote: Result<(), objstore.StoreError> = try g.add(w.open[k].f.take())
-    w.open[k].disk = .Some(move g)
+    let wrote: Result<(), objstore.StoreError> = try u.add(pool, w.open[k].f.take())
+    w.open[k].begun = .Some(move u)
     if wrote is .Err(e) { fail store_failed(e) }
 }
 
@@ -518,19 +538,19 @@ priv fn Copying.write_out(mut w: Copying, k: u64) needs { std.sys.Fs, std.sys.Ra
 priv fn Copying.end_file(mut w: Copying, k: u64, s: pqwrite.Schema, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     w.open[k].f.notes = w.plan.notes.clone()
     w.open[k].f.finish(s, w.plan.opt)
-    if w.open[k].disk is .Some(_) { w.write_out(k)? }
+    if w.open[k].begun is .Some(_) { w.write_out(k, pool)? }
     let o: OpenFile = w.open.remove(k) catch { _ => fail said("no such file is open") }
-    let url: str = w.to.clone()
-    if w.plan.many() {
-        let number: u64 = w.made.lookup(o.dir) ?? 0
-        w.made.insert(o.dir.clone(), number + 1)
-        url = "${w.to}${o.dir}/${file_name(w.plan, number)?}"
-    }
-    if o.disk is .Some(g) {
-        w.sent.push(url.clone())
-        g.finish(url) catch { e => fail store_failed(e) }
+    if std.mem.take(mut o.begun) is .Some(u) {
+        w.sent.push(u.url.clone())
+        u.finish(pool) catch {
+            e => {
+                u.drop(pool)
+                fail store_failed(e)
+            }
+        }
         return
     }
+    let url: str = w.next_name(o.dir)?
     w.waiting += o.f.size()
     w.ready.push((move url, o.f.take()))
     if w.waiting >= SEND_BYTES || w.ready.len() >= 1_000 { w.send(pool)? }
