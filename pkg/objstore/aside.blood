@@ -1,0 +1,143 @@
+/// Reads that nobody waits for yet: columns that a later scan is likely to want. They outlive the scan that asked for
+/// them, so that it can end without them, and what lands goes to the pool's memory of data files.
+namespace objstore
+
+/// Groups with this bit in their id are such reads. [[Loop.next]] doesn't return them.
+priv const ASIDE: u64 = 1 << 63
+
+priv struct Aside {
+    priv id: u64,
+    priv url: str,
+    priv at: ReadPlan,
+}
+
+/// A stretch of an object that is on its way to memory.
+priv struct Coming {
+    priv id: u64,
+    priv url: str,
+    priv off: u64,
+    priv len: u64,
+    /// Whether the worker whose loop has it is there to take it in. Nobody should wait for it otherwise.
+    priv tended: bool,
+}
+
+/// Reads `at` of `url` into the pool's memory on the side, with loop `l`.
+pub fn Pool.read_aside(p: Pool, mut l: Loop, url: str, at: ReadPlan) needs { std.sys.Dns } fails { StoreError } {
+    if at.offs.len() == 0 { return }
+    let id: u64 = Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 {
+        b.asides += 1
+        ASIDE | b.asides
+    })
+    l.submit(id, url, at)?
+    l.aside += 1
+    l.asides.push(Aside { id: id, url: url.clone(), at: at.clone() })
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for i in 0..at.offs.len() { b.coming.push(Coming { id: id, url: url.clone(), off: at.offs[i], len: at.lens[i], tended: true }) }
+    })
+}
+
+/// Moves what has landed on the side to memory, and returns whether anything had. A read that failed is forgotten:
+/// whoever needs it asks again, and hears why it fails.
+pub fn Pool.take_asides(p: Pool, mut l: Loop) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let any: bool = false
+    while l.washed.try_pop() is .Some(f) {
+        let got: Fetched = move f
+        any = true
+        for i in 0..l.asides.len() {
+            if l.asides[i].id != got.id { continue }
+            let a: Aside = l.asides[i].clone()
+            l.asides = [x.clone() for x in l.asides if x.id != got.id]
+            if got.status == 0 { p.data.keep(a.url, a.at, std.mem.take(mut got.bytes)) }
+            break
+        }
+        // Only now, so that there is no moment when it is in neither place.
+        forget_coming(l, got.id)
+    }
+    any
+}
+
+/// The parts of `wanted` that aren't on their way already.
+pub fn Loop.not_coming(l: Loop, url: str, wanted: Vec<Range>) -> Vec<Range> {
+    let there: Vec<Range> = Shared.with_mutex<Board, Vec<Range>>(l.board, |mut b: Board| -> Vec<Range> { [Range { off: c.off, len: c.len } for c in b.coming if c.tended && c.url == url] })
+    if there.len() == 0 { return wanted.clone() }
+    let left: Vec<Range> = wanted.clone()
+    for t in there { left = without(left, t) }
+    left
+}
+
+/// `rs` but for what lies in `t`.
+priv fn without(rs: Vec<Range>, t: Range) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let end: u64 = t.off + t.len
+    for r in rs {
+        let last: u64 = r.off + r.len
+        if last <= t.off || r.off >= end { out.push(r); continue }
+        if r.off < t.off { out.push(Range { off: r.off, len: t.off - r.off }) }
+        if last > end { out.push(Range { off: end, len: last - end }) }
+    }
+    out
+}
+
+/// Bytes that `l` reads on the side.
+pub fn Loop.aside_bytes(l: Loop) -> u64 {
+    let n: u64 = 0
+    for a in l.asides { n += a.at.total }
+    n
+}
+
+/// Says whether `l`'s worker is there to take in what it reads on the side.
+pub fn Loop.tend(l: Loop, here: bool) {
+    if l.asides.len() == 0 { return }
+    let ids: Vec<u64> = [a.id for a in l.asides]
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for c in mut b.coming { if ids.contains(c.id) { c.tended = here } }
+    })
+}
+
+/// All workers are about to be there.
+pub fn Pool.tend_all(p: Pool) { p.loops[0].with(|mut l: Loop| { Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { for c in mut b.coming { c.tended = true } }) }) }
+
+priv fn forget_coming(l: Loop, id: u64) {
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { b.coming = [c.clone() for c in b.coming if c.id != id] })
+}
+
+/// Gives up what `l` reads on the side.
+priv fn drop_asides(mut l: Loop) {
+    for a in l.asides { forget_coming(l, a.id) }
+    l.asides.clear()
+    l.washed.clear()
+    l.aside = 0
+}
+
+/// Whether [[Loop.reset]] can leave the reads on the side alone: none of them waits for a key or a signature.
+priv fn may_drift(l: Loop) -> bool {
+    if l.aside == 0 || l.waiting.len() > 0 || l.tickets.any(|t: Option<Ticket>| -> bool { t is .Some(_) }) { return false }
+    for g in l.groups { if g is .Some(x) && (x.renews is .Some(_) || x.signs is .Some(_)) { return false } }
+    true
+}
+
+priv fn is_aside(l: Loop, p: Part) -> bool { l.groups[p.group] is .Some(g) && g.id & ASIDE != 0 }
+
+/// Drops everything in flight but for the reads on the side.
+priv fn drop_others(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..l.conns.len() {
+        if l.conns[i].job is .Some(p) && !is_aside(l, p) {
+            hang_up(mut l, i)
+            l.conns[i].job = .None
+            l.busy -= 1
+        }
+    }
+    let left: Vec<Part> = []
+    for i in l.queue_at..l.queue.len() { if is_aside(l, l.queue[i]) { left.push(l.queue[i]) } }
+    l.queue = move left
+    l.queue_at = 0
+    for i in 0..l.groups.len() {
+        if l.groups[i] is .Some(g) && g.id & ASIDE == 0 {
+            l.groups[i] = .None
+            l.bufs[i] = std.bytes.Bytes.new()
+            l.free.push(i)
+            l.open -= 1
+        }
+    }
+    l.done.clear()
+}
