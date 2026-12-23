@@ -15,6 +15,8 @@ pub struct Fetched {
     pub id: u64,
     pub status: i64,
     pub bytes: Vec<u8>,
+    /// The object's strong ETag, or empty.
+    pub tag: str = "",
 }
 
 /// Failure codes below the HTTP range.
@@ -24,6 +26,8 @@ pub const FAULT_IO: i64 = -3
 pub const FAULT_PROTOCOL: i64 = -4
 pub const FAULT_TIMEOUT: i64 = -5
 pub const FAULT_DNS: i64 = -6
+/// The object isn't the version that a [[pinned]] URL names.
+pub const FAULT_CHANGED: i64 = -7
 /// Less the HTTP status, 0 if none came, with which a catalog refused to sign a request.
 pub const FAULT_UNSIGNED: i64 = -1000
 /// The same for a cloud that refused a token for its store.
@@ -42,6 +46,7 @@ pub fn fault_text(status: i64) -> str {
         FAULT_PROTOCOL => "the answer made no sense",
         FAULT_TIMEOUT => "no answer came",
         FAULT_DNS => "the host isn't known",
+        FAULT_CHANGED => "it was changed while it was read",
         _ => "status $status",
     }
 }
@@ -53,6 +58,8 @@ priv enum Want {
     Whole
     /// Only its length.
     Length
+    /// Its last bytes, after its length.
+    Tail
     /// A [[Request]], whose answer comes back whatever its status.
     Call
 }
@@ -119,6 +126,8 @@ priv struct Group {
     /// The lease on the key or token that it needs, and the one that this request renews.
     priv lease: Option<u64> = .None,
     priv renews: Option<u64> = .None,
+    /// Whether only the version that the group's tag names will do.
+    priv pinned: bool = false,
 }
 
 priv struct Server {
@@ -373,9 +382,19 @@ priv fn grant_for(l: Loop, url: str) -> Option<u64> {
 /// Groups submitted and not yet returned by [[Loop.next]].
 pub fn Loop.in_flight(l: Loop) -> u64 { l.open + l.done.len() }
 
-/// Reads `plan`'s ranges of `url` into one buffer laid out as the plan says.
+/// Reads `plan`'s ranges of `url` into one buffer laid out as the plan says. If the URL is [[pinned]], an
+/// object of another version fails with `FAULT_CHANGED`.
 pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.sys.Dns } fails { StoreError } {
-    let g: u64 = add_group(mut l, id, url, plan.offs.len(), plan.total)?
+    let (at, tag) = split_pin(url)
+    let g: u64 = add_group(mut l, id, at, plan.offs.len(), plan.total)?
+    if tag.len() > 0 {
+        l.tags[g] = move tag
+        if std.mem.replace(mut l.groups[g], .None) is .Some(old) {
+            let h: Group = move old
+            h.pinned = true
+            l.groups[g] = .Some(move h)
+        }
+    }
     for i in 0..plan.offs.len() {
         l.queue.push(Part { group: g, want: .Range, off: plan.offs[i], len: plan.lens[i], at: plan.ats[i], skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
     }
@@ -391,6 +410,13 @@ pub fn Loop.submit_whole(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } f
 pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8)?
     l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
+}
+
+/// Asks for the object's last `n` bytes, or for all of a shorter one. They are delivered after its length,
+/// which takes eight little-endian bytes. Azure has no such ranges.
+pub fn Loop.submit_tail(mut l: Loop, id: u64, url: str, n: u64) needs { std.sys.Dns } fails { StoreError } {
+    let g: u64 = add_group(mut l, id, url, 1, 8 + n)?
+    l.queue.push(Part { group: g, want: .Tail, off: 0, len: n, at: 8, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Sends `r`. Its answer's `status` is the HTTP status, or a fault if none came.
@@ -896,7 +922,10 @@ priv fn base_of(l: Loop, g: Group) -> str {
 
 priv fn verb_of(p: Part) -> str { if p.want == .Length { "HEAD" } else { "GET" } }
 
-priv fn range_of(p: Part) -> str { if p.want == .Range { "bytes=${p.off + p.skip}-${p.off + p.len - 1}" } else { "" } }
+priv fn range_of(p: Part) -> str {
+    if p.want == .Tail { return "bytes=-${p.len}" }
+    if p.want == .Range { "bytes=${p.off + p.skip}-${p.off + p.len - 1}" } else { "" }
+}
 
 /// Sends `p` on an idle connection to its server, or on a new one.
 priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
@@ -1434,6 +1463,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
             .Range => head.length != p.len - p.skip || (head.status != 206 && head.status != 200)
             .Whole => head.length == NO_LENGTH
             .Length => head.length == NO_LENGTH
+            .Tail => head.length > p.len || total_of(l.conns[c].rx.view_of()[0..head.size], head) is .None
             .Call => false
         }
         if bad {
@@ -1448,6 +1478,11 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
         }
         let tag: str = strong_tag(header_value(l.conns[c].rx.view_of()[0..head.size], "etag") ?? "")
         if l.tags[p.group].len() == 0 { l.tags[p.group] = tag.clone() }
+        if tag.len() > 0 && tag != l.tags[p.group] && l.groups[p.group] is .Some(g) && g.pinned {
+            finish_part(mut l, c, FAULT_CHANGED)
+            hang_up(mut l, c)
+            return false
+        }
         l.conns[c].tagged = tag.len() > 0 && tag == l.tags[p.group]
         if p.skip > 0 && !l.conns[c].tagged {
             start_over(mut l, c)
@@ -1456,7 +1491,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
         if !claim(mut l, c, p, head) { return false }
         // A twin that is writing has sized the buffer already.
         let shared: bool = match twin_of(l, c) { .Some(k) => l.conns[k].head is .Some(_), .None => false }
-        if !shared { size_group(mut l, p, head) }
+        if !shared { size_group(mut l, p, head, total_of(l.conns[c].rx.view_of()[0..head.size], head) ?? 0) }
         l.conns[c].head = .Some(head)
     }
     let .Some(head) = l.conns[c].head else { return true }
@@ -1576,11 +1611,19 @@ priv fn take_tunnel(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Ho
     }
 }
 
-priv fn size_group(mut l: Loop, p: Part, head: Head) {
+/// How long the whole object is that an answer has a part of.
+priv fn total_of(raw: [u8], head: Head) -> Option<u64> {
+    if head.status != 206 { return if head.length == NO_LENGTH { .None } else { .Some(head.length) } }
+    let said: str = header_value(raw, "content-range") ?? ""
+    let slash: u64 = said.find("/") ?? { return .None }
+    (try std.text.parse_u64(said[slash + 1..said.len()])).ok()
+}
+
+priv fn size_group(mut l: Loop, p: Part, head: Head, total: u64) {
     if p.want == .Whole { l.bufs[p.group] = room_for(head.length) }
-    if p.want == .Length {
+    if p.want == .Length || p.want == .Tail {
         l.bufs[p.group].clear()
-        l.bufs[p.group].push_u64_le(head.length)
+        l.bufs[p.group].push_u64_le(if p.want == .Tail { total } else { head.length })
     }
 }
 
@@ -1801,7 +1844,7 @@ priv fn settle(mut l: Loop, p: Part, status: i64) {
     let bytes: std.bytes.Bytes = std.mem.replace(mut l.bufs[p.group], std.bytes.Bytes.new())
     if h.renews is .Some(k) { return take_renewed(mut l, k, h.status, bytes.view_of()) }
     if h.signs is .Some(q) { return take_signature(mut l, q, h.status, bytes.view_of()) }
-    l.done.push(Fetched { id: h.id, status: h.status, bytes: bytes.into_vec() })
+    l.done.push(Fetched { id: h.id, status: h.status, bytes: bytes.into_vec(), tag: l.tags[p.group].clone() })
 }
 
 /// Closes a connection's socket, leaving its slot free.

@@ -1,0 +1,41 @@
+# Checks of the ADBC driver
+
+They use the driver the way its users do, from Python through `adbc_driver_manager`, and pyarrow checks every buffer that comes back.
+Python is for these tests only.
+
+```sh
+blood build iceblood.main -o iceblood
+blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
+pip install -r tests/adbc/requirements.txt
+python tests/adbc/run.py
+```
+
+`run.py` starts the servers, runs every script below and stops the servers. It takes about 90 seconds, needs `openssl`, and exits with 1 if a check fails.
+`--driver` and `--iceblood` name builds in other places, and `--damaged SECONDS` runs the damaged results for longer than 20 seconds.
+`check_leaks.py` reads `/proc`, so it needs Linux.
+
+Against `standin.py`, a small server that follows `docs/protocol.md`, answers with DuckDB and misbehaves on request:
+
+| Script | What it checks |
+| --- | --- |
+| `check_driver.py` | Every Arrow type, compression, 1 to 8 streams, errors, broken results, metadata, options, cancelling, threads, lifetimes |
+| `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
+| `check_leaks.py` | Memory and descriptors stay level |
+| `check_damaged.py` | Results with random bytes changed don't crash the process |
+| `check_old_server.py` | A server without parameters gets a clear error |
+| `check_tls.py` | TLS, untrusted certificates, tokens |
+
+Against `iceblood serve` over the tables that `make_tables.py` writes with PyIceberg:
+
+| Script | What it checks |
+| --- | --- |
+| `check_server.py` | Every value of a table of 2 million rows, metadata, cancelling, threads, 1,500 queries in a row, Polars, pandas, DuckDB |
+| `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
+| `check_tls.py` | The same as above, against the real server |
+
+To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` names the driver's library:
+
+```sh
+python tests/adbc/standin.py 8123 &
+ICEBLOOD_ADBC=libadbc_driver_iceblood.so python tests/adbc/check_driver.py http://127.0.0.1:8123
+```
