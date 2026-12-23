@@ -1,0 +1,138 @@
+/// Rows that leave a query as row groups of Parquet files while it still runs.
+///
+/// Each worker encodes what it gathered as soon as that fills a row group, and forgets it. So a query whose rows go
+/// into a table takes the memory of a row group for each worker, however many rows there are, and no step waits for
+/// another. DuckDB's `PhysicalBatchCopyToFile` and Spark's writers work this way too. Rows that don't fill a row group
+/// at the end are the query's answer, as if there were no outlet.
+namespace exec
+
+/// Row groups on their way.
+pub struct Outlet {
+    priv schema: pqwrite.Schema,
+    priv opt: pqwrite.Options,
+    priv queue: std.sync.Mutex<Vec<Sent>>,
+    /// How many are in it, and how many more it takes.
+    priv full: std.sync.Semaphore,
+    priv free: std.sync.Semaphore,
+    /// Set when nobody wants more.
+    priv shut: std.sync.Atomic<bool>,
+}
+
+pub enum Sent {
+    Group { rows: u64, chunks: Vec<pqwrite.Chunk> }
+    /// A row group can't be written. The query stops.
+    Bad { error: pqwrite.WriteError }
+    /// The scan starts over: what came so far doesn't count.
+    Again
+}
+
+/// Room for `waiting` row groups that nobody has taken yet.
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64) -> Outlet {
+    Outlet { schema: schema.clone(), opt: opt, queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+}
+
+/// The next thing sent. None after [[Outlet.end]].
+pub fn Outlet.next(o: Outlet) -> Option<Sent> {
+    o.full.acquire(1)
+    let s: Option<Sent> = o.queue.with(|mut q: Vec<Sent>| -> Option<Sent> { q.try_remove(0) })
+    o.free.release(1)
+    s
+}
+
+/// Says that nothing more will be sent.
+pub fn Outlet.end(o: Outlet) { o.full.release(1) }
+
+/// Makes the query stop.
+pub fn Outlet.shut(o: Outlet) { o.shut.store(true, .Release) }
+
+pub fn Outlet.close(move o: Outlet) {
+    let Outlet { queue, .. } = move o
+    let _ = queue.into_inner()
+}
+
+/// Waits while too many are there.
+fn Outlet.put(o: Outlet, move s: Sent) {
+    o.free.acquire(1)
+    let one: Vec<Sent> = [move s]
+    o.queue.with(|mut q: Vec<Sent>| -> () { while one.try_pop() is .Some(x) { q.push(move x) } })
+    o.full.release(1)
+}
+
+/// Sends what the worker gathered, once it is a row group or takes more than its room.
+pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet) {
+    let p: view Prog = cx.progs[w.branch]
+    if w.error is .Some(_) || w.fed == 0 || (w.fed + BATCH <= o.opt.group_rows && w.gathered(p) <= std.num.max(p.room, w.floor * 2)) { return }
+    if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
+    let cols: Vec<Col> = [Col.new(p.meta[r.to_u64()].typ, 0) for r in p.outs]
+    let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
+    w.fed = 0
+    // A join can make many rows of a batch.
+    let parts: u64 = (r.n + o.opt.group_rows - 1) / o.opt.group_rows
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    for k in 0..parts {
+        let (from, to): (u64, u64) = (r.n * k / parts, r.n * (k + 1) / parts)
+        let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
+            let out: Vec<pqwrite.Chunk> = []
+            for c in 0..r.cols.len() {
+                let t: Option<view parquet.StrTable> = table_of(w.own, cx.dicts, p.meta[p.outs[c].to_u64()].names)
+                put_column(o.schema, c, r.cols[c], t ?? none, [], (from, to), o.opt, mut sc, mut out)?
+            }
+            out
+        }
+        match move made {
+            .Ok(chunks) => o.put(.Group { rows: to - from, chunks: move chunks }),
+            .Err(e) => {
+                o.put(.Bad { error: e })
+                return w.stop(.Disk { what: "the rows can't be written" })
+            }
+        }
+    }
+    w.forget(cx)
+    w.floor = w.gathered(p)
+}
+
+/// Encodes column `c` of `s`, a chunk for each single value of it: that of `x` in the rows `at.0..at.1` of `order`,
+/// or in those rows when that is empty.
+pub fn put_column(s: pqwrite.Schema, c: u64, x: Col, words: parquet.StrTable, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+    if s.is_split(c) {
+        let sp: pqwrite.Splitter = s.splitter(c)
+        for i in at.0..at.1 {
+            let r: u64 = row_at(order, i)
+            sp.add(s, c, if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
+        }
+        for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc)?) }
+        return
+    }
+    if s.fields[c].nested.len() == 0 || s.fields[c].typ.is_rich() { return out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, at), words, opt, mut sc)?) }
+    let sh: pqwrite.Shredder = pqwrite.Shredder.new(s.fields[c])
+    for i in at.0..at.1 {
+        let r: u64 = row_at(order, i)
+        sh.add(if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
+    }
+    for k in 0..sh.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sh.entries[k], sh.words[k], opt, mut sc)?) }
+}
+
+@inline
+pub fn row_at(order: Vec<u32>, i: u64) -> u64 { if order.len() == 0 { i } else { order[i].to_u64() } }
+
+/// The values of `x` in the rows `at.0..at.1` of `order`.
+pub fn entries_of_rows(x: Col, order: Vec<u32>, at: (u64, u64)) -> pqwrite.Entries {
+    let n: u64 = at.1 - at.0
+    let e = pqwrite.Entries { rows: n }
+    let nulls: bool = x.any_null()
+    e.vals.reserve(n)
+    for i in at.0..at.1 {
+        let r: u64 = row_at(order, i)
+        if nulls {
+            let there: bool = x.has(r)
+            e.defs.push(if there { 1 } else { 0 })
+            if !there { continue }
+        }
+        e.vals.push(x.vals[r])
+        if x.high.len() > 0 { e.high.push(x.high[r]) }
+    }
+    // A column that must have values has no levels.
+    if e.vals.len() == n { e.defs.clear() }
+    e
+}

@@ -1,7 +1,7 @@
 /// Data files written while the rows come in.
 ///
 /// Rows come in pieces of any size, each clustered by partition. One file is open at a time, so what is in memory
-/// is a piece, the open file, and finished files on their way out. A query whose rows are not in the order of
+/// is a piece, the end of the open file, and small finished files on their way out: a large file is sent as it grows. A query whose rows are not in the order of
 /// their partitions still works, but every piece then starts files of its own.
 namespace engine
 
@@ -27,6 +27,8 @@ pub struct FileSink {
     priv shaped: bool = false,
     /// The open file, and its partition.
     priv f: pqwrite.File,
+    /// What the store has of it already.
+    priv begun: Option<objstore.Upload> = .None,
     priv part: Vec<iceberg.Datum> = [],
     priv out: Vec<iceberg.FileRecord> = [],
     priv ready: Vec<(str, Vec<u8>)> = [],
@@ -41,7 +43,7 @@ pub fn FileSink.new(shape: Layout, fields: Vec<iceberg.Field>, p: Picked) -> Fil
 }
 
 /// Adds the rows of `a` that `p` picks, spread over partitions as `spread` says.
-pub fn FileSink.add(mut k: FileSink, a: Answer, p: Picked, spread: Spread, pool: objstore.Pool, workers: u64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+pub fn FileSink.add(mut k: FileSink, a: Answer, p: Picked, spread: Spread, pool: objstore.Pool, workers: u64) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     if !k.shaped && spread.ends.len() > 0 {
         k.s = schema_of(k.fields, p, shapes_of(a, p, k.fields))?
         k.f = pqwrite.File.new(k.s)
@@ -58,37 +60,134 @@ pub fn FileSink.add(mut k: FileSink, a: Answer, p: Picked, spread: Spread, pool:
             at = to
         }
     }
+    // While one wave is encoded, the one before goes to its files and on to the store.
+    let blank: FileSink = FileSink.new(k.shape, k.fields, p)?
+    let (s, opt): (pqwrite.Schema, pqwrite.Options) = (k.s.clone(), k.shape.opt)
+    let held: std.sync.Mutex<Option<FileSink>> = std.sync.Mutex.new<Option<FileSink>>(.Some(std.mem.replace<FileSink>(mut k, move blank)))
+    let bad: Option<Error> = .None
+    let before: Vec<Encoded> = []
     let i: u64 = 0
-    while i < batches.len() {
+    while bad is .None && (i < batches.len() || before.len() > 0) {
         let wave: Vec<Batch> = batches[i..std.num.min(i + std.num.max(workers, 1) * 2, batches.len())].to_vec()
-        let (s, opt): (pqwrite.Schema, pqwrite.Options) = (k.s.clone(), k.shape.opt)
-        let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map<Batch, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, |b: Batch| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
-            try encode_batch(a, p, s, spread.order, b, opt)
-        })
-        for w in 0..wave.len() {
-            let to: Vec<iceberg.Datum> = spread.parts[wave[w].part].clone()
-            if k.f.rows > 0 && (k.part != to || k.f.rows >= k.shape.most_rows || k.f.bytes.len() >= k.shape.most_bytes) { k.end_file() }
-            k.part = move to
-            match made[w] {
-                .Ok(chunks) => k.f.add_group(s, wave[w].to - wave[w].from, chunks, opt),
-                .Err(e) => fail write_error(e),
-            }
-        }
         i += wave.len()
-        let waiting: u64 = 0
-        for (_, b) in k.ready { waiting += b.len() }
-        if waiting >= SEND_BYTES { k.send(pool)? }
+        let (placed, made): (Result<(), Error>, Vec<Encoded>) = scope {
+            let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_in_files(held, before, spread, pool) }
+            let made: Vec<Encoded> = std.tasks.par_map_dynamic<Batch, Encoded>(wave, 1, |b: Batch| -> Encoded { Encoded { batch: b, chunks: try encode_batch(a, p, s, spread.order, b, opt) } })
+            (placing.join_ok(), move made)
+        }
+        if placed is .Err(e) { bad = .Some(e.clone()) }
+        before = move made
     }
+    if held.into_inner() is .Some(back) { k = move back }
+    if bad is .Some(e) { fail e }
 }
 
-priv fn FileSink.end_file(mut k: FileSink) {
-    let whole: pqwrite.File = std.mem.replace<pqwrite.File>(mut k.f, pqwrite.File.new(k.s))
-    whole.finish(k.s, k.shape.opt)
-    let url: str = "${k.shape.base}-${padded(k.out.len() + 1)}.parquet"
-    let r: iceberg.FileRecord = record_of(whole, k.s, url, k.part)
+/// A row group for `batch`.
+priv struct Encoded {
+    batch: Batch,
+    chunks: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>,
+}
+
+/// Lets a task change the sink in `held`. A task can't borrow what it changes, so it takes it and puts it back.
+priv fn take_sink(held: view std.sync.Mutex<Option<FileSink>>) -> Option<FileSink> { held.with(|mut x: Option<FileSink>| -> Option<FileSink> { std.mem.take(mut x) }) }
+
+priv fn return_sink(held: view std.sync.Mutex<Option<FileSink>>, move k: FileSink) {
+    let back: Vec<FileSink> = [move k]
+    held.with(|mut x: Option<FileSink>| -> () { x = back.try_pop() })
+}
+
+priv fn place_in_files(held: view std.sync.Mutex<Option<FileSink>>, made: Vec<Encoded>, spread: Spread, pool: objstore.Pool) -> Result<(), Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+    let .Some(k) = take_sink(held) else { return .Ok(()) }
+    let r: Result<(), Error> = try k.place(made, spread, pool)
+    return_sink(held, move k)
+    r
+}
+
+/// Adds row groups to the files of their partitions, and sends what is ready.
+fn FileSink.place(mut k: FileSink, made: Vec<Encoded>, spread: Spread, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    for x in made {
+        let to: Vec<iceberg.Datum> = spread.parts[x.batch.part].clone()
+        if k.f.rows > 0 && (k.part != to || k.f.rows >= k.shape.most_rows || k.f.size() >= k.shape.most_bytes) { k.end_file(pool)? }
+        k.part = move to
+        match x.chunks {
+            .Ok(chunks) => k.put(x.batch.to - x.batch.from, chunks, pool)?,
+            .Err(e) => fail write_error(e),
+        }
+    }
+    let waiting: u64 = 0
+    for (_, b) in k.ready { waiting += b.len() }
+    if waiting >= SEND_BYTES { k.send(pool)? }
+}
+
+/// Adds a row group to the open file.
+fn FileSink.put(mut k: FileSink, rows: u64, chunks: Vec<pqwrite.Chunk>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    k.f.add_group(k.s, rows, chunks, k.shape.opt)
+    if k.f.bytes.len() >= SEND_BYTES { k.push(pool)? }
+}
+
+/// Sends what there is of the open file.
+fn FileSink.push(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let u: objstore.Upload = std.mem.take(mut k.begun) ?? (objstore.Upload.new(k.url()) catch { e => fail store_failed(e) })
+    let sent: Result<(), objstore.StoreError> = try u.add(pool, k.f.take())
+    k.begun = .Some(move u)
+    if sent is .Err(e) { fail store_failed(e) }
+}
+
+/// What the open file is called.
+fn FileSink.url(k: FileSink) -> str { "${k.shape.base}-${padded(k.out.len() + 1)}.parquet" }
+
+priv fn FileSink.end_file(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    k.f.finish(k.s, k.shape.opt)
+    let url: str = k.url()
+    let r: iceberg.FileRecord = record_of(k.f, k.s, url, k.part)
     r.order = .Some(k.shape.order)
+    if k.begun is .Some(_) {
+        k.push(pool)?
+        k.sent.push(url.clone())
+        if std.mem.take(mut k.begun) is .Some(u) {
+            let done: Result<(), objstore.StoreError> = try u.finish(pool)
+            if done is .Err(e) { k.begun = .Some(move u); fail store_failed(e) }
+        }
+    } else { k.ready.push((move url, k.f.take())) }
     k.out.push(move r)
-    k.ready.push((move url, whole.bytes.view_of().to_vec()))
+    k.f = pqwrite.File.new(k.s)
+}
+
+/// Removes everything that was written.
+fn FileSink.undo(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    if std.mem.take(mut k.begun) is .Some(u) { u.drop(pool) }
+    pool.remove_all(std.mem.take(mut k.sent)) ?? ()
+}
+
+/// Starts over, as if nothing had been added.
+fn FileSink.reset(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    k.undo(pool)
+    k.f = pqwrite.File.new(k.s)
+    k.out.clear()
+    k.ready.clear()
+}
+
+/// Takes the row groups that a query sends until it ends. If one can't be written, the query is told to stop.
+fn FileSink.follow(mut k: FileSink, o: exec.Outlet, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+    let rows: u64 = 0
+    let bad: Option<Error> = .None
+    while o.next() is .Some(s) {
+        // What is still on its way has to be taken, or its sender waits forever.
+        if bad is .Some(_) { continue }
+        let done: Result<(), Error> = try {
+            match s {
+                .Group { rows: n, chunks } => {
+                    if k.f.size() >= k.shape.most_bytes { k.end_file(pool)? }
+                    k.put(n, chunks, pool)?
+                    rows += n
+                }
+                .Again => { k.reset(pool); rows = 0 }
+                .Bad { error } => fail write_error(error),
+            }
+        }
+        if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
+    }
+    if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
 }
 
 priv fn FileSink.send(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
@@ -98,7 +197,7 @@ priv fn FileSink.send(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, 
 
 /// Finishes the last file, and returns what there is.
 pub fn FileSink.finish(mut k: FileSink, pool: objstore.Pool) -> Vec<iceberg.FileRecord> needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if k.f.rows > 0 { k.end_file() }
+    if k.f.rows > 0 { k.end_file(pool)? }
     if k.ready.len() > 0 { k.send(pool)? }
     std.mem.take(mut k.out)
 }
