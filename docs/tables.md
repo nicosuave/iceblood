@@ -70,6 +70,33 @@ DELETE FROM sales.orders o USING old WHERE o.id = old.id;
 UPDATE sales.orders SET region = 'us' WHERE id = 3 RETURNING id, upper(region) AS region;
 ```
 
+## Transactions
+
+```sql
+BEGIN;
+UPDATE bank.accounts SET balance = balance - 10 WHERE id = 1;
+UPDATE bank.accounts SET balance = balance + 10 WHERE id = 2;
+INSERT INTO bank.transfers VALUES (1, 2, 10);
+COMMIT;
+```
+
+`COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back.
+
+- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`.
+- **Conflicts**: A table that only received new rows is committed on top of what other writers did. If another writer changed a table that the transaction updated, deleted from, or altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.
+- **History**: Each statement adds a snapshot, as it does outside a transaction.
+- **Errors**: After a failed statement, only `ROLLBACK` is possible.
+
+| Tables | Changes to several tables |
+|---|---|
+| REST catalog with `POST /v1/{prefix}/transactions/commit` | Atomic, within one catalog |
+| REST catalog without it, or `--folder` | One table per transaction; changing a second one is an error |
+
+Transactions support `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `CREATE TABLE`, and `ALTER TABLE` (except `RENAME TO`). Not supported inside a transaction: `DROP`, schemas, views, indexes, maintenance procedures, branches, and time travel on a table that the transaction changed.
+
+> [!NOTE]
+> Apache Polaris 1.7 can't create a table and change others in one commit. A transaction that only creates and fills one table works.
+
 ## Schema, partition, and catalog DDL
 
 ```sql
