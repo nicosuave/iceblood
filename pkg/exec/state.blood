@@ -1,0 +1,494 @@
+/// Aggregates in progress: a value or two per group, in columns.
+namespace exec
+
+@derive(Copy, Eq)
+pub enum StateKind {
+    /// Only how many values there were.
+    Count
+    SumInt
+    SumReal
+    MinInt
+    MaxInt
+    MinReal
+    MaxReal
+    MinText
+    MaxText
+    Moments
+    Any
+}
+
+/// What a pipeline's aggregates keep. Several aggregates may read one, as `sum(x)` and `avg(x)` do.
+@derive(Copy, Eq)
+pub struct StateSpec {
+    priv kind: StateKind,
+    /// The argument's register.
+    priv arg: u32,
+    priv distinct: bool,
+    priv names: Names,
+}
+
+pub struct State {
+    priv spec: StateSpec,
+    /// `SumInt`: what isn't in `hi` and `lo` yet. `SumReal`: the sum's bits. Least, greatest and any:
+    /// the value. `Moments`: the mean's bits.
+    priv a: Vec<i64>,
+    /// Once `wide`, `SumInt` has 128 bits in `hi` and `lo`, and least, greatest and any have the second
+    /// word of `a` in `hi`. `Moments`: `lo` has the squared distances' bits. `Any`:
+    /// `lo` is 0 before the first row, then 1 for a value and 2 for null.
+    priv hi: Vec<i64>,
+    priv lo: Vec<i64>,
+    priv wide: bool,
+    /// Whether a sum left 128 bits.
+    priv over: bool,
+    /// No `a` is farther from 0 than this.
+    priv bound: u64,
+    /// How many values each group has, when `counted`. Until then all its rows have one.
+    priv count: Vec<i64>,
+    priv counted: bool,
+    /// `distinct`: the pairs of group and value seen. Values are only added up at the very end.
+    priv seen: Vec<Groups>,
+}
+
+pub fn State.new(spec: StateSpec) -> State {
+    let s = State { spec: spec, a: [], hi: [], lo: [], wide: false, over: false, bound: 0, count: [], counted: spec.kind == .Moments || spec.distinct, seen: [] }
+    if spec.distinct { s.seen.push(Groups.new(2, 16)) }
+    s
+}
+
+priv fn grow_with(mut v: Vec<i64>, n: u64, x: i64) {
+    if n > v.cap() { v.reserve(std.num.max(n, v.cap() * 2) - v.len()) }
+    while v.len() < n { v.push(x) }
+}
+
+pub fn State.grow(mut s: State, n: u64) {
+    match s.spec.kind {
+        .Count => {}
+        .MinInt | .MinReal => {
+            grow_with(mut s.a, n, if s.wide { -1 } else { std.i64.MAX })
+            if s.wide { grow_with(mut s.hi, n, std.i64.MAX) }
+        }
+        .MaxInt | .MaxReal => {
+            grow_with(mut s.a, n, if s.wide { 0 } else { std.i64.MIN })
+            if s.wide { grow_with(mut s.hi, n, std.i64.MIN) }
+        }
+        .MinText | .MaxText => { grow_with(mut s.a, n, -1) }
+        .Moments | .Any => {
+            grow_with(mut s.a, n, 0)
+            grow_with(mut s.lo, n, 0)
+            if s.wide { grow_with(mut s.hi, n, 0) }
+        }
+        .SumInt => {
+            grow_with(mut s.a, n, 0)
+            if s.wide {
+                grow_with(mut s.hi, n, 0)
+                grow_with(mut s.lo, n, 0)
+            }
+        }
+        .SumReal => { grow_with(mut s.a, n, 0) }
+    }
+    if s.counted { grow_with(mut s.count, n, 0) }
+}
+
+/// Starts counting values apart from rows. `rows` has the rows so far.
+pub fn State.start_counting(mut s: State, rows: Vec<i64>) {
+    if s.counted { return }
+    s.counted = true
+    s.count = rows.clone()
+}
+
+/// Adds the number `h`, `l` to group `g`'s wide sum.
+@inline
+@overflow(wrap)
+priv fn add_words(mut hi: [i64], mut lo: [i64], g: u64, h: i64, l: i64) {
+    let x: u64 = lo[g].to_u64() + l.to_u64()
+    hi[g] = hi[g] + h + (if x < l.to_u64() { 1i64 } else { 0i64 })
+    lo[g] = x.to_i64()
+}
+
+/// Moves `a` into the wide sums.
+pub fn State.spill(mut s: State) {
+    let n: u64 = s.a.len()
+    if !s.wide {
+        s.wide = true
+        s.hi = Vec.filled<i64>(n, 0)
+        s.lo = Vec.filled<i64>(n, 0)
+    }
+    for g in 0..n {
+        let v: i64 = s.a[g]
+        add_words(mut s.hi.slice_mut(0, n), mut s.lo.slice_mut(0, n), g, v >> 63, v)
+        s.a[g] = 0
+    }
+    s.bound = 0
+}
+
+/// Adds a number that may be large.
+pub fn State.add_wide(mut s: State, g: u64, v: Wide) {
+    let r: Wide = words(s.hi[g], s.lo[g]).add(v) ?? {
+        s.over = true
+        return
+    }
+    s.hi[g] = r.hi
+    s.lo[g] = r.lo.to_i64()
+}
+
+/// Gives a least, greatest or any value its second word. `rows` has the rows of each group so far.
+pub fn State.widen(mut s: State, rows: Vec<i64>) {
+    s.wide = true
+    for g in s.hi.len()..s.a.len() {
+        // A group without values needs a start that every number beats.
+        if s.spec.kind != .Any && !s.has(g, rows) {
+            let least: bool = s.spec.kind == .MinInt
+            s.hi.push(if least { std.i64.MAX } else { std.i64.MIN })
+            s.a[g] = if least { -1 } else { 0 }
+        } else { s.hi.push(s.a[g] >> 63) }
+    }
+}
+
+/// Whether group `g` has any values. `rows` has its rows.
+@inline
+pub fn State.has(s: State, g: u64, rows: Vec<i64>) -> bool {
+    if s.counted { g < s.count.len() && s.count[g] > 0 } else { g < rows.len() && rows[g] > 0 }
+}
+
+/// Keeps the lesser or greater of what group `g` has and `v`, once `wide`.
+pub fn State.offer_wide(mut s: State, g: u64, v: Wide) {
+    if v.cmp(words(s.hi[g], s.a[g])) != (if s.spec.kind == .MinInt { .Less } else { .Greater }) { return }
+    s.hi[g] = v.hi
+    s.a[g] = v.lo.to_i64()
+}
+
+/// Above this, sums move into the wide ones.
+priv const MAX_BOUND: u64 = 0x4000_0000_0000_0000
+
+@overflow(wrap)
+priv fn add_ints(xs: [i64], gid: [u32], n: u64, groups: u64, mut a: [i64]) requires n <= xs.len() && n <= gid.len() && groups <= a.len() {
+    if groups == 1 {
+        let sum: i64 = 0
+        for i in 0..n { sum += xs[i] }
+        a[0] = a[0] + sum
+        return
+    }
+    if groups <= 64 {
+        // Rows of one group in a row would wait for each other's sum, so four sums take turns.
+        let acc: [i64; 256] = [0i64; 256]
+        let i: u64 = 0
+        while i + 4 <= n {
+            let g0: u64 = (gid[i].to_u64() & 63) * 4
+            let g1: u64 = (gid[i + 1].to_u64() & 63) * 4 + 1
+            let g2: u64 = (gid[i + 2].to_u64() & 63) * 4 + 2
+            let g3: u64 = (gid[i + 3].to_u64() & 63) * 4 + 3
+            acc[g0] += xs[i]
+            acc[g1] += xs[i + 1]
+            acc[g2] += xs[i + 2]
+            acc[g3] += xs[i + 3]
+            i += 4
+        }
+        while i < n {
+            acc[(gid[i].to_u64() & 63) * 4] += xs[i]
+            i += 1
+        }
+        for g in 0..groups { a[g] = a[g] + acc[g * 4] + acc[g * 4 + 1] + acc[g * 4 + 2] + acc[g * 4 + 3] }
+        return
+    }
+    for i in 0..n { a[gid[i].to_u64()] += xs[i] }
+}
+
+priv fn add_reals(xs: [i64], gid: [u32], n: u64, groups: u64, mut a: [i64]) requires n <= xs.len() && n <= gid.len() && groups <= a.len() {
+    if groups == 1 {
+        let s: f64 = real(a[0])
+        for i in 0..n { s = s + real(xs[i]) }
+        a[0] = std.f64.to_bits(s).to_i64()
+        return
+    }
+    for i in 0..n {
+        let g: u64 = gid[i].to_u64()
+        a[g] = std.f64.to_bits(real(a[g]) + real(xs[i])).to_i64()
+    }
+}
+
+/// Adds one to each row's group.
+@overflow(wrap)
+priv fn count_rows(gid: [u32], n: u64, groups: u64, mut out: [i64]) requires n <= gid.len() && groups <= out.len() {
+    if groups == 1 {
+        out[0] = out[0] + n.to_i64()
+        return
+    }
+    if groups <= 64 {
+        let acc: [i64; 256] = [0i64; 256]
+        for i in 0..n { acc[(gid[i].to_u64() & 63) * 4 + (i & 3)] += 1 }
+        for g in 0..groups { out[g] = out[g] + acc[g * 4] + acc[g * 4 + 1] + acc[g * 4 + 2] + acc[g * 4 + 3] }
+        return
+    }
+    for i in 0..n { out[gid[i].to_u64()] += 1 }
+}
+
+@overflow(wrap)
+priv fn count_valid(valid: [u64], gid: [u32], n: u64, mut out: [i64]) requires n <= gid.len() && n <= valid.len() * 64 {
+    for i in 0..n { out[gid[i].to_u64()] += ((valid[i >> 6] >> (i & 63)) & 1).to_i64() }
+}
+
+@overflow(wrap)
+priv fn keep_least(xs: [i64], gid: [u32], n: u64, most: bool, reals: bool, mut a: [i64]) requires n <= xs.len() && n <= gid.len() {
+    for i in 0..n {
+        let v: i64 = if reals { order_bits(xs[i]) } else { xs[i] }
+        let g: u64 = gid[i].to_u64()
+        let old: i64 = a[g]
+        a[g] = if most { if v > old { v } else { old } } else { if v < old { v } else { old } }
+    }
+}
+
+/// Strings that rows' numbers stand for.
+priv fn name_of(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, names: Names, id: u64) -> [u8] from { own, shared } {
+    match names {
+        .Shared(d) => shared[d].at(id),
+        .Own(d) => own[d].at(id),
+        _ => shared[0].at(id),
+    }
+}
+
+/// Adds a batch. `rows` has each group's rows before it, and `groups` counts the new groups too.
+@overflow(wrap)
+pub fn State.update(mut s: State, regs: Vec<Reg>, gid: Vec<u32>, n: u64, groups: u64, rows: Vec<i64>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) {
+    let r: view Reg = regs[s.spec.arg.to_u64()]
+    if s.spec.distinct { return s.see(r, gid, n) }
+    if r.nulls { s.start_counting(rows) }
+    let kind: StateKind = s.spec.kind
+    let big: bool = r.is_wide(n)
+    if big && !s.wide && kind is .MinInt | .MaxInt | .Any { s.widen(rows) }
+    s.grow(groups)
+    if s.counted && kind != .Moments {
+        if r.nulls { count_valid(r.valid, gid, n, mut s.count.slice_mut(0, groups)) } else { count_rows(gid, n, groups, mut s.count.slice_mut(0, groups)) }
+    }
+    match kind {
+        .Count => {}
+        .SumInt => {
+            if big {
+                s.spill()
+                for i in 0..n { if !r.nulls || bit(r.valid, i) { s.add_wide(gid[i].to_u64(), r.at(i)) } }
+                return
+            }
+            let bits: u64 = 64 - std.u64.leading_zeros(magnitude(r.vals, n))
+            if bits > 48 {
+                if !s.wide || s.bound > 0 { s.spill() }
+                let hi: [i64] = s.hi.slice_mut(0, groups)
+                let lo: [i64] = s.lo.slice_mut(0, groups)
+                for i in 0..n { add_words(mut hi, mut lo, gid[i].to_u64(), r.vals[i] >> 63, r.vals[i]) }
+                return
+            }
+            let more: u64 = n << bits
+            if s.bound + more > MAX_BOUND { s.spill() }
+            s.bound += more
+            add_ints(r.vals, gid, n, groups, mut s.a.slice_mut(0, groups))
+        }
+        .SumReal => { add_reals(r.vals, gid, n, groups, mut s.a.slice_mut(0, groups)) }
+        .MinInt | .MaxInt | .MinReal | .MaxReal => {
+            let most: bool = kind is .MaxInt | .MaxReal
+            let reals: bool = kind is .MinReal | .MaxReal
+            if s.wide {
+                for i in 0..n { if !r.nulls || bit(r.valid, i) { s.offer_wide(gid[i].to_u64(), r.at(i)) } }
+                return
+            }
+            if !r.nulls {
+                keep_least(r.vals, gid, n, most, reals, mut s.a.slice_mut(0, groups))
+                return
+            }
+            for i in 0..n {
+                if !bit(r.valid, i) { continue }
+                let v: i64 = if reals { order_bits(r.vals[i]) } else { r.vals[i] }
+                let g: u64 = gid[i].to_u64()
+                if most { s.a[g] = std.num.max(s.a[g], v) } else { s.a[g] = std.num.min(s.a[g], v) }
+            }
+        }
+        .MinText | .MaxText => {
+            for i in 0..n {
+                if r.nulls && !bit(r.valid, i) { continue }
+                s.offer_text(gid[i].to_u64(), r.vals[i], own, shared)
+            }
+        }
+        .Moments => {
+            for i in 0..n {
+                if r.nulls && !bit(r.valid, i) { continue }
+                s.add_moment(gid[i].to_u64(), real(r.vals[i]))
+            }
+        }
+        .Any => {
+            for i in 0..n {
+                let g: u64 = gid[i].to_u64()
+                if s.lo[g] != 0 { continue }
+                s.a[g] = r.vals[i]
+                if s.wide { s.hi[g] = r.at(i).hi }
+                s.lo[g] = if r.nulls && !bit(r.valid, i) { 2 } else { 1 }
+            }
+        }
+    }
+}
+
+pub fn State.offer_text(mut s: State, g: u64, v: i64, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) {
+    let old: i64 = s.a[g]
+    if old == v { return }
+    if old >= 0 {
+        let want: Ordering = if s.spec.kind == .MinText { .Less } else { .Greater }
+        if std.slice.cmp<u8>(name_of(own, shared, s.spec.names, v.to_u64()), name_of(own, shared, s.spec.names, old.to_u64())) != want { return }
+    }
+    s.a[g] = v
+}
+
+/// Welford's running mean and squared distances.
+pub fn State.add_moment(mut s: State, g: u64, x: f64) {
+    s.count[g] = s.count[g] + 1
+    let mean: f64 = real(s.a[g])
+    let d: f64 = x - mean
+    let next: f64 = mean + d / s.count[g].to_f64()
+    s.a[g] = std.f64.to_bits(next).to_i64()
+    s.lo[g] = std.f64.to_bits(real(s.lo[g]) + d * (x - next)).to_i64()
+}
+
+/// Notes the distinct values of a batch.
+pub fn State.see(mut s: State, r: Reg, gid: Vec<u32>, n: u64) {
+    let pair: Vec<Reg> = [Reg.new(), Reg.new()]
+    let k: u64 = 0
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) { continue }
+        pair[0].vals[k] = gid[i].to_i64()
+        pair[1].vals[k] = r.vals[i]
+        k += 1
+    }
+    let out: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let _ = s.seen[0].assign(pair, [0, 1], k, mut out)
+}
+
+/// Adds rows `from..` of another worker's state, where row `idx[i]` belongs to group `gid[i]`.
+/// `mine` and `theirs` have the rows of each group before this.
+@overflow(wrap)
+pub fn State.merge(mut s: State, o: State, idx: [u32], gid: [u32], n: u64, groups: u64, mine: Vec<i64>, theirs: Vec<i64>, shared: Vec<parquet.StrTable>)
+    requires n <= idx.len() && n <= gid.len()
+{
+    if o.counted { s.start_counting(mine) }
+    let kind: StateKind = s.spec.kind
+    if o.wide && !s.wide { if kind == .SumInt { s.spill() } else { s.widen(mine) } }
+    s.over = s.over || o.over
+    s.grow(groups)
+    if kind == .Moments {
+        for i in 0..n { s.merge_moments(gid[i].to_u64(), o, idx[i].to_u64()) }
+        return
+    }
+    if s.counted {
+        for i in 0..n {
+            let e: u64 = idx[i].to_u64()
+            s.count[gid[i].to_u64()] += if o.counted { o.count[e] } else { theirs[e] }
+        }
+    }
+    match kind {
+        .SumInt => {
+            for i in 0..n { s.a[gid[i].to_u64()] += o.a[idx[i].to_u64()] }
+            if o.wide {
+                for i in 0..n { s.add_wide(gid[i].to_u64(), words(o.hi[idx[i].to_u64()], o.lo[idx[i].to_u64()])) }
+            }
+        }
+        .SumReal => {
+            for i in 0..n {
+                let g: u64 = gid[i].to_u64()
+                s.a[g] = std.f64.to_bits(real(s.a[g]) + real(o.a[idx[i].to_u64()])).to_i64()
+            }
+        }
+        .MinInt | .MaxInt if s.wide => {
+            for i in 0..n {
+                let e: u64 = idx[i].to_u64()
+                if o.has(e, theirs) { s.offer_wide(gid[i].to_u64(), if o.wide { words(o.hi[e], o.a[e]) } else { Wide.of(o.a[e]) }) }
+            }
+        }
+        .MinInt | .MinReal => { for i in 0..n { let g: u64 = gid[i].to_u64(); s.a[g] = std.num.min(s.a[g], o.a[idx[i].to_u64()]) } }
+        .MaxInt | .MaxReal => { for i in 0..n { let g: u64 = gid[i].to_u64(); s.a[g] = std.num.max(s.a[g], o.a[idx[i].to_u64()]) } }
+        .MinText | .MaxText => {
+            for i in 0..n {
+                let v: i64 = o.a[idx[i].to_u64()]
+                if v >= 0 { s.offer_text(gid[i].to_u64(), v, [], shared) }
+            }
+        }
+        .Any => {
+            for i in 0..n {
+                let g: u64 = gid[i].to_u64()
+                let e: u64 = idx[i].to_u64()
+                if s.lo[g] == 0 {
+                    s.a[g] = o.a[e]
+                    if s.wide { s.hi[g] = if o.wide { o.hi[e] } else { o.a[e] >> 63 } }
+                    s.lo[g] = o.lo[e]
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn State.merge_moments(mut s: State, g: u64, o: State, e: u64) {
+    let n1: f64 = s.count[g].to_f64()
+    let n2: f64 = o.count[e].to_f64()
+    if n2 == 0.0 { return }
+    let n: f64 = n1 + n2
+    let d: f64 = real(o.a[e]) - real(s.a[g])
+    s.a[g] = std.f64.to_bits(real(s.a[g]) + d * n2 / n).to_i64()
+    s.lo[g] = std.f64.to_bits(real(s.lo[g]) + real(o.lo[e]) + d * d * n1 * n2 / n).to_i64()
+    s.count[g] = s.count[g] + o.count[e]
+}
+
+/// Makes room for a whole state that is about to be merged, whose sums `a` then can't overflow.
+pub fn State.brace(mut s: State, o: State) {
+    if s.spec.kind != .SumInt { return }
+    if s.bound + o.bound > MAX_BOUND { s.spill() }
+    s.bound += o.bound
+}
+
+/// The aggregate's column. `rows` has every group's rows.
+@overflow(wrap)
+pub fn State.finish(s: State, kind: AggKind, arg: Type, rows: Vec<i64>, mut out: Col) fails { Error } {
+    let n: u64 = rows.len()
+    let count: view Vec<i64> = if s.counted { s.count } else { rows }
+    out.vals = Vec.filled<i64>(n, 0)
+    if kind == .Count {
+        let _ = std.slice.copy_from<i64>(mut out.vals.slice_mut(0, n), count[0..n])
+        return
+    }
+    let need: i64 = if kind is .StddevSamp | .VarSamp { 2 } else { 1 }
+    if s.over { fail .Overflow { what: "a sum doesn't fit in 128 bits" } }
+    let unit: f64 = unit_of(arg.scale())
+    for g in 0..n {
+        let null: bool = if s.spec.kind == .Any { s.lo[g] != 1 } else { count[g] < need }
+        if null {
+            if !out.nulls {
+                out.nulls = true
+                out.valid = ones(n)
+            }
+            out.valid[g >> 6] = out.valid[g >> 6] & ((1u64 << (g & 63)) ^ std.u64.MAX)
+            continue
+        }
+        out.vals[g] = match s.spec.kind {
+            .SumInt => {
+                let sum: Wide = Wide.of(s.a[g])
+                if s.wide {
+                    sum = words(s.hi[g], s.lo[g]).add(sum) ?? { fail .Overflow { what: "a sum doesn't fit in 128 bits" } }
+                }
+                if kind == .Avg { unreal((if s.wide { sum.scaled(arg.scale()) } else { s.a[g].to_f64() / unit }) / count[g].to_f64()) } else {
+                    if s.wide { out.put(g, sum) }
+                    sum.lo.to_i64()
+                }
+            }
+            .SumReal => unreal(if kind == .Avg { real(s.a[g]) / count[g].to_f64() } else { real(s.a[g]) }),
+            .MinReal | .MaxReal => order_bits(s.a[g]),
+            .Moments => {
+                let v: f64 = real(s.lo[g]) / (count[g] - 1).to_f64()
+                unreal(if kind == .StddevSamp { v.sqrt() } else { v })
+            }
+            _ => {
+                if s.wide { out.put(g, words(s.hi[g], s.a[g])) }
+                s.a[g]
+            }
+        }
+    }
+}
+
+pub fn State.blank() -> State {
+    State {
+        spec: StateSpec { kind: .Count, arg: 0, distinct: false, names: .None }, a: [], hi: [], lo: [], wide: false, over: false, bound: 0, count: [], counted: false,
+        seen: [],
+    }
+}

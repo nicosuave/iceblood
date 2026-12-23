@@ -27,6 +27,9 @@ pub struct Column {
     /// For a `Str` column that an equality delete reads: the strings its keys use. Any other string
     /// reads as [[parquet.NO_ID]].
     pub known: Vec<str> = [],
+    /// Whether the sink copes with several ids for one string, and with ids that last for one batch:
+    /// those from [[parquet.StrTable.stable]] on.
+    pub loose: bool = false,
     /// Digits after the point that the reader of an `Int` column expects.
     pub scale: u32 = 0,
     /// Other names the column has in files without field ids.
@@ -61,12 +64,18 @@ pub struct IntRange {
 }
 
 /// Keeps rows whose value of `columns[col]` is in a set, such as the keys a join found: `v` is in it
-/// when bit `v - base` of `bits` is set. Nulls never match.
+/// when bit `v - base` of `bits` is set. Nulls never match. Values too far apart for that are in
+/// `far` instead, ascending and distinct, and `bits` is empty.
 @derive(Eq)
 pub struct Members {
     pub col: u64,
     pub base: i64,
     pub bits: Vec<u64>,
+    pub far: Vec<i64> = [],
+    /// `far` for looking up rows, by open addressing over a power of two. A free slot holds `hole`,
+    /// which isn't in the set.
+    priv slots: Vec<i64> = [],
+    priv hole: i64 = 0,
 }
 
 @derive(Eq)
@@ -74,7 +83,44 @@ pub struct ScanSpec {
     pub columns: Vec<Column>,
     pub ranges: Vec<IntRange>,
     pub members: Vec<Members> = [],
+    /// What is left of filters with an OR: of each, all ranges of one of the lists hold for a row
+    /// that matters. It serves to skip files, row groups and pages. Rows come out unfiltered by it.
+    pub either: Vec<Vec<Vec<IntRange>>> = [],
+    /// Whether the sink may soon have all it wants, by [[Sink.full]] or [[Sink.bar]]. The scan then
+    /// starts small and reads ahead more as it goes on.
+    pub brief: bool = false,
+    /// The column that [[Sink.bar]] is about. Files, row groups and pages go in its order.
+    pub order: Option<ScanOrder> = .None,
 }
+
+/// An order of an `Int` column, given by each value's place: less comes first.
+@derive(Copy, Eq, Show)
+pub struct ScanOrder {
+    pub col: u64,
+    pub descending: bool,
+    pub nulls_first: bool,
+    /// How many rows the sink wants, when it keeps every row it is given. The scan can then find a
+    /// bar itself, before a row's other columns are read. 0 when the sink may drop rows.
+    pub want: u64 = 0,
+}
+
+@inline
+pub fn ScanOrder.place(o: ScanOrder, v: i64) -> i64 { if o.descending { -1 ^ v } else { v } }
+
+/// The places that values in `lo..=hi` can have. A bound that isn't known, or a pair the wrong way
+/// round, leaves every place. `nulls` says whether there may be nulls, which only matter when they
+/// come first: a bar means that there are enough other rows.
+pub fn ScanOrder.places(o: ScanOrder, lo: Option<i64>, hi: Option<i64>, nulls: bool) -> (i64, i64) {
+    let .Some(l) = lo else { return ANY_PLACE }
+    let .Some(h) = hi else { return ANY_PLACE }
+    if l > h || (nulls && o.nulls_first) { return ANY_PLACE }
+    if o.descending { (o.place(h), o.place(l)) } else { (l, h) }
+}
+
+/// The places of a run of nothing but nulls.
+pub fn ScanOrder.null_places(o: ScanOrder) -> (i64, i64) { if o.nulls_first { ANY_PLACE } else { (std.i64.MAX, std.i64.MAX) } }
+
+priv const ANY_PLACE: (i64, i64) = (std.i64.MIN, std.i64.MAX)
 
 /// One data file, as a table snapshot describes it. `size` 0 means unknown.
 @derive(Eq)
@@ -97,6 +143,9 @@ pub struct DataFile {
     /// How many rows are left once deletes are gone, when metadata says and the scan needs to know
     /// nothing else about the file. Such a file isn't opened.
     pub live: Option<u64> = .None,
+    /// The first and last place a row of the file can have in the scan's order.
+    pub best: i64 = std.i64.MIN,
+    pub worst: i64 = std.i64.MAX,
 }
 
 /// Up to [[parquet.BATCH]] rows. Row `i` is live when bit `i` of `sel` is set. Values of rows that
@@ -128,16 +177,46 @@ pub fn Batch.for_spec(spec: ScanSpec) -> Batch {
 
 priv fn zero_words() -> Vec<u64> { Vec<u64> { items: std.buf.filled<u64>(parquet.BATCH_WORDS, 0) } }
 
+/// A new file and what goes in it.
+pub struct Write {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// Writes what a sink has ready.
+pub fn write_due<C, S: Sink<C>>(mut s: S) needs { std.sys.Fs } {
+    while s.due() is .Some(w) {
+        write_file(w.path, w.bytes) catch { e => s.undone("$e") }
+    }
+}
+
+/// Writes a file that must not exist yet, and that only its owner may read, since it holds a query's data.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if done is .Err(e) { fail e }
+}
+
 /// Where a scan's batches go. Every worker has its own sink, and `merge` folds them together. A sink
 /// that can fail, say by overflowing, remembers that and tells its query at the end.
 ///
 /// Every worker reads one `C`, such as the hash table a join probes.
 pub trait Sink<C> {
     fn batch(mut s: Self, shared: C, b: Batch, names: [parquet.StrTable]);
+    /// A file to write before the next batch, for a sink that keeps less in memory than it is given.
+    fn due(mut _s: Self) -> Option<Write> { .None }
+    /// Says that a file couldn't be written.
+    fn undone(mut _s: Self, _why: str) {}
     /// Ids in `other` are its worker's: `theirs` names them, and `names` is this worker's own.
     fn merge(mut s: Self, move other: Self, mut names: Vec<parquet.StrTable>, theirs: [parquet.StrTable]);
     /// An empty sink for another worker.
     fn fork(s: Self) -> Self;
+    /// Whether no worker's sink wants another row. For a scan that is [[ScanSpec.brief]].
+    fn full(_s: Self, _shared: C) -> bool { false }
+    /// The last place in the scan's order that is still wanted, once there is one. It may only get
+    /// lower. Rows past it needn't be delivered, and neither do nulls unless they come first.
+    fn bar(_s: Self, _shared: C) -> Option<i64> { .None }
 }
 
 @derive(Eq, Show)
@@ -147,6 +226,8 @@ pub enum ScanError {
     /// A filter or output column has a type the scan can't deliver.
     Column { name: str, why: str }
     Table { url: str, error: iceberg.Error }
+    /// [[objstore.Pool.stop]] was called.
+    Cancelled
 }
 
 /// How payload columns are fetched. `Auto` predicts which is faster from page bounds, observed
@@ -168,7 +249,8 @@ pub struct ScanOptions {
     pub payload: Payload = .Auto,
     /// Off, the scan ignores page indexes and reads whole column chunks.
     pub page_index: bool = true,
-    /// Bytes read from the end of a file in the hope of getting the footer and page indexes at once.
+    /// The most bytes read from the end of a file in the hope of getting the footer and page indexes at
+    /// once. See [[objstore.first_read]].
     pub tail: u64 = 262_144,
     /// Compressed bytes per unit of work, above which a row group is split.
     pub part: u64 = 16_777_216,
@@ -195,6 +277,8 @@ pub struct ScanStats {
     /// Payload bytes a late unit didn't have to fetch.
     pub payload_avoided: u64 = 0,
     pub gap_bytes: u64 = 0,
+    /// Files and units of work left out because every row was past the sink's bar.
+    pub past_bar: u64 = 0,
     pub rows_in: u64 = 0,
     pub rows_out: u64 = 0,
     pub cursors: parquet.CursorStats = parquet.CursorStats {},
@@ -225,6 +309,7 @@ pub fn ScanStats.add(mut a: ScanStats, b: ScanStats) {
     a.late += b.late
     a.payload_avoided += b.payload_avoided
     a.gap_bytes += b.gap_bytes
+    a.past_bar += b.past_bar
     a.rows_in += b.rows_in
     a.rows_out += b.rows_out
     a.cursors.add(b.cursors)

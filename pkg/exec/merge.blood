@@ -1,0 +1,513 @@
+/// Puts the workers' shares of a result together.
+namespace exec
+
+/// Groups below this aren't worth splitting among workers.
+priv const SPLIT_GROUPS: u64 = 32_768
+
+/// Moves the text of each worker's own dictionaries into new ones of the context. Returns, for each
+/// dictionary, its number in the context, and for each worker what its strings became.
+pub fn Context.adopt_dicts(mut cx: Context, mut ws: Vec<Worker>, used: Vec<bool>) -> (Vec<u64>, Vec<Vec<Vec<i64>>>) {
+    let place: Vec<u64> = []
+    let maps: Vec<Vec<Vec<i64>>> = []
+    for _ in ws { maps.push([]) }
+    for d in 0..used.len() {
+        if !used[d] {
+            place.push(0)
+            for k in 0..ws.len() { maps[k].push([]) }
+            continue
+        }
+        // The first worker's strings keep their numbers, which an empty map says.
+        let all: parquet.StrTable = if ws.len() > 0 { std.mem.replace<parquet.StrTable>(mut ws[0].own[d], parquet.StrTable.new()) } else { parquet.StrTable.new() }
+        for k in 0..ws.len() {
+            let m: Vec<i64> = []
+            if k > 0 {
+                let mine: view parquet.StrTable = ws[k].own[d]
+                for i in 0..mine.len() { m.push(all.intern(mine.at(i)).to_i64()) }
+            }
+            maps[k].push(move m)
+        }
+        place.push(cx.add_dict(move all))
+    }
+    (move place, move maps)
+}
+
+@overflow(wrap)
+priv fn renumber_all(mut xs: Vec<i64>, map: Vec<i64>) {
+    if map.len() == 0 { return }
+    for i in 0..xs.len() { if xs[i] >= 0 && xs[i].to_u64() < map.len() { xs[i] = map[xs[i].to_u64()] } }
+}
+
+/// Flattens the sinks that a scan merged.
+priv fn gather_workers(move w: Worker, mut out: Vec<Worker>) {
+    let x: Worker = move w
+    let rest: Vec<Worker> = std.mem.replace<Vec<Worker>>(mut x.others, [])
+    if x.ready { out.push(move x) }
+    for o in move rest { gather_workers(move o, mut out) }
+}
+
+priv fn context_dict(names: Names, place: Vec<u64>) -> u64 {
+    match names {
+        .Own(d) => place[d],
+        .Shared(d) => d,
+        _ => 0,
+    }
+}
+
+/// The table of what a `Collect` or `Top` gathered.
+pub fn Context.finish_rows(mut cx: Context, move given: Vec<Worker>) -> u64 needs { std.tasks.Tasks } {
+    let ws: Vec<Worker> = move given
+    let p: Prog = std.mem.replace<Prog>(mut cx.prog, Prog.empty())
+    let used: Vec<bool> = Vec.filled<bool>(p.owns, false)
+    for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { used[d] = true } }
+    let (place, maps) = cx.adopt_dicts(mut ws, used)
+    let out = Rows { n: 0, cols: [] }
+    for w in ws { out.n += w.fed }
+    let top: bool = p.sink is .Top
+    // Columns past the named ones are only there to sort by.
+    let width: u64 = if top { p.outs.len() } else { p.out_ids.len() }
+    let all: Vec<Vec<Col>> = []
+    for k in 0..ws.len() {
+        let mine: Vec<Col> = std.mem.replace<Vec<Col>>(mut ws[k].cols, [])
+        for c in 0..width {
+            let names: Names = p.meta[p.outs[c].to_u64()].names
+            mine[c].dict = context_dict(names, place)
+            if names is .Own(d) {
+                renumber_all(mut mine[c].vals, maps[k][d])
+                mine[c].clean()
+            }
+        }
+        all.push(move mine)
+    }
+    if all.len() == 0 {
+        let none: Vec<Col> = []
+        for c in 0..width { none.push(Col.new(p.meta[p.outs[c].to_u64()].typ, 0)) }
+        all.push(move none)
+    }
+    out.cols = concat(move all, width)
+    let ids: Vec<u64> = p.out_ids.clone()
+    if top {
+        if out.cols.len() > 0 { out.n = out.cols[0].vals.len() }
+        let order: Vec<u32> = cut(sort_wide(out, p.order, p.order_at, cx.dicts, dict_names(out, p.order_at), cx.workers), p.limit, p.offset)
+        while out.cols.len() > ids.len() { let _ = out.cols.try_pop() }
+        out = out.take_rows(order)
+    }
+    cx.add(move out, ids)
+}
+
+/// Rows `at`, in that order.
+pub fn Rows.take_rows(r: Rows, at: Vec<u32>) -> Rows {
+    let out = Rows { n: at.len(), cols: [] }
+    for c in r.cols { out.cols.push(c.take_rows(at)) }
+    out
+}
+
+@overflow(wrap)
+pub fn Col.take_rows(c: Col, at: Vec<u32>) -> Col {
+    let n: u64 = at.len()
+    let out = Col { typ: c.typ, vals: Vec.filled<i64>(n, 0), high: [], nulls: c.nulls, valid: [], dict: c.dict }
+    let xs: [i64] = c.vals
+    for i in 0..n { out.vals[i] = xs[at[i].to_u64()] }
+    if c.high.len() > 0 { for i in at { out.high.push(c.high[i.to_u64()]) } }
+    if c.nulls {
+        out.valid = Vec.filled<u64>((n + 63) / 64, 0)
+        for i in 0..n { if bit(c.valid, at[i].to_u64()) { out.valid[i >> 6] = out.valid[i >> 6] | (1u64 << (i & 63)) } }
+    }
+    out
+}
+
+/// One share of the final groups.
+pub struct Share {
+    priv n: u64,
+    priv cols: Vec<Col>,
+    priv error: Option<Error>,
+}
+
+/// Columns end to end, each worker copying a stretch of one.
+priv fn concat(move all: Vec<Vec<Col>>, width: u64) -> Vec<Col> needs { std.tasks.Tasks } {
+    let parts: Vec<Vec<Col>> = move all
+    if parts.len() == 0 { return [] }
+    if parts.len() == 1 { return std.mem.replace<Vec<Col>>(mut parts[0], []) }
+    let jobs: Vec<u64> = []
+    for c in 0..width { jobs.push(c) }
+    std.tasks.par_map_dynamic<u64, Col>(jobs, 1, |c: u64| -> Col {
+        let n: u64 = 0
+        for p in parts { n += p[c].vals.len() }
+        let out = Col { typ: parts[0][c].typ, vals: Vec.with_capacity<i64>(n), dict: parts[0][c].dict }
+        for p in parts {
+            out.append(p[c].vals, p[c].nulls, p[c].valid, p[c].vals.len())
+            out.append_high(p[c].high, p[c].vals.len())
+        }
+        out
+    })
+}
+
+/// Which groups no other part can have. Data that is sorted or clustered by a key, as Iceberg tables
+/// often are, gives workers stretches of it that barely meet, and only where they do is there
+/// anything to merge.
+pub struct Zones {
+    /// The key column, and which stretch of its range a value is in: `(v - lo) >> shift`.
+    priv key: u64,
+    priv lo: i64,
+    priv shift: u64,
+    /// A bit per stretch that several parts reach.
+    priv met: Vec<u64>,
+}
+
+priv const ZONE_BITS: u64 = 16
+
+@overflow(wrap)
+priv fn zone_bits(xs: [i64], lo: i64, shift: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(1u64 << (ZONE_BITS - 6), 0)
+    for v in xs {
+        let z: u64 = ((v - lo).to_u64() >> shift) & low_mask(ZONE_BITS)
+        out[z >> 6] = out[z >> 6] | (1u64 << (z & 63))
+    }
+    out
+}
+
+/// Looks for a key column by which the parts are mostly apart.
+@overflow(wrap)
+priv fn find_zones(parts: Vec<Part>, nk: u64) -> Option<Zones> needs { std.tasks.Tasks } {
+    for k in 0..std.num.min(nk, 4) {
+        let ends: Vec<(i64, i64)> = std.tasks.par_map<Part, (i64, i64)>(parts, |p: Part| -> (i64, i64) { slice_bounds(p.keys[k]) })
+        let lo: i64 = std.i64.MAX
+        let hi: i64 = std.i64.MIN
+        for (a, b) in ends {
+            lo = std.num.min(lo, a)
+            hi = std.num.max(hi, b)
+        }
+        if lo >= hi { continue }
+        let bits: u64 = bits_for((hi - lo).to_u64())
+        let shift: u64 = if bits > ZONE_BITS { bits - ZONE_BITS } else { 0 }
+        let sets: Vec<Vec<u64>> = std.tasks.par_map<Part, Vec<u64>>(parts, |p: Part| -> Vec<u64> { zone_bits(p.keys[k], lo, shift) })
+        let met: Vec<u64> = Vec.filled<u64>(1u64 << (ZONE_BITS - 6), 0)
+        let any: Vec<u64> = Vec.filled<u64>(met.len(), 0)
+        for s in sets {
+            for w in 0..met.len() {
+                met[w] = met[w] | (any[w] & s[w])
+                any[w] = any[w] | s[w]
+            }
+        }
+        let shared: u64 = 0
+        let used: u64 = 0
+        for w in 0..met.len() {
+            shared += std.u64.popcount(met[w])
+            used += std.u64.popcount(any[w])
+        }
+        if shared * 2 <= used { return .Some(Zones { key: k, lo: lo, shift: shift, met: move met }) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn slice_bounds(xs: [i64]) -> (i64, i64) {
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    for v in xs {
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    (lo, hi)
+}
+
+/// The rows of each partition: partition `k` has `list[starts[k]..starts[k + 1]]`. The one past the
+/// last has the groups that are final already.
+pub struct Split {
+    priv starts: Vec<u64>,
+    priv list: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn split_part(p: Part, pieces: u64, zones: Option<Zones>) -> Split {
+    let of: Vec<u8> = Vec.filled<u8>(p.n, 0)
+    let starts: Vec<u64> = Vec.filled<u64>(pieces + 2, 0)
+    for e in 0..p.n {
+        if zones is .Some(z) {
+            let at: u64 = ((p.keys[z.key][e] - z.lo).to_u64() >> z.shift) & low_mask(ZONE_BITS)
+            if (z.met[at >> 6] >> (at & 63)) & 1 == 0 {
+                of[e] = pieces.to_u8()
+                starts[pieces + 1] = starts[pieces + 1] + 1
+                continue
+            }
+        }
+        let h: u64 = 0
+        for k in 0..p.keys.len() { h = mix(h, p.keys[k][e]) }
+        if p.marks.len() > 0 { h ^= p.marks[e] * PRIME }
+        // Bits that neither the slot nor the tag of the table to come relies on alone.
+        let x: u64 = (h * PRIME) >> 48 & (pieces - 1)
+        of[e] = x.to_u8()
+        starts[x + 1] = starts[x + 1] + 1
+    }
+    for k in 0..pieces + 1 { starts[k + 1] = starts[k + 1] + starts[k] }
+    let next: Vec<u64> = starts.clone()
+    let list: Vec<u32> = Vec.filled<u32>(p.n, 0)
+    for e in 0..p.n {
+        let x: u64 = of[e].to_u64()
+        list[next[x]] = e.to_u32()
+        next[x] = next[x] + 1
+    }
+    Split { starts: move starts, list: move list }
+}
+
+/// Merges one partition of every part, with the keys outside `set` read as null.
+@overflow(wrap)
+priv fn merge_parts(parts: Vec<Part>, splits: Vec<Split>, piece: u64, specs: Vec<StateSpec>, nk: u64, set: Option<view Vec<u64>>, shared: Vec<parquet.StrTable>) -> Part {
+    let g: Groups = Groups.new(nk, 16)
+    let states: Vec<State> = []
+    let seen: Vec<Groups> = []
+    for s in specs {
+        states.push(State.new(StateSpec { distinct: false, ..s }))
+        if s.distinct {
+            states[states.len() - 1].counted = true
+            seen.push(Groups.new(2, 16))
+        } else { seen.push(Groups.blank()) }
+    }
+    let rows: Vec<i64> = []
+    let regs: Vec<Reg> = [Reg.new(), Reg.new()]
+    while regs.len() < nk { regs.push(Reg.new()) }
+    let ks: Vec<u32> = []
+    for k in 0..nk { ks.push(k.to_u32()) }
+    let outside: Vec<bool> = Vec.filled<bool>(nk, false)
+    if set is .Some(s) { for k in 0..nk { outside[k] = !s.contains(k) } }
+    let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let idx: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    let any_distinct: bool = false
+    for s in specs { any_distinct = any_distinct || s.distinct }
+    for q in 0..parts.len() {
+        let o: view Part = parts[q]
+        for s in 0..specs.len() { if !specs[s].distinct { states[s].brace(o.states[s]) } }
+        let from: u64 = 0
+        let to: u64 = o.n
+        if splits.len() > 0 {
+            from = splits[q].starts[piece]
+            to = splits[q].starts[piece + 1]
+        }
+        let map: Vec<u32> = if any_distinct { Vec.filled<u32>(o.n, NONE) } else { [] }
+        while from < to {
+            let n: u64 = std.num.min(BATCH, to - from)
+            if splits.len() > 0 {
+                let list: [u32] = splits[q].list
+                for i in 0..n { idx[i] = list[from + i] }
+            } else { for i in 0..n { idx[i] = (from + i).to_u32() } }
+            for k in 0..nk {
+                regs[k].reset()
+                if outside[k] {
+                    regs[k].nulls = true
+                    std.slice.fill<i64>(mut regs[k].vals.slice_mut(0, n), 0)
+                    std.slice.fill<u64>(mut regs[k].valid.slice_mut(0, WORDS), 0)
+                    continue
+                }
+                let xs: [i64] = o.keys[k]
+                for i in 0..n { regs[k].vals[i] = xs[idx[i].to_u64()] }
+                if o.marks.len() > 0 { for i in 0..n { if ((o.marks[idx[i].to_u64()] >> k) & 1) != 0 { regs[k].set_null(i) } } }
+            }
+            let _ = g.assign(regs, ks, n, mut gid)
+            for s in 0..specs.len() {
+                if !specs[s].distinct { states[s].merge(o.states[s], idx, gid, n, g.n, rows, o.rows, shared) }
+            }
+            grow_with(mut rows, g.n, 0)
+            for i in 0..n { rows[gid[i].to_u64()] += o.rows[idx[i].to_u64()] }
+            if any_distinct { for i in 0..n { map[idx[i].to_u64()] = gid[i] } }
+            from += n
+        }
+        for s in 0..specs.len() {
+            if !specs[s].distinct { continue }
+            let pairs: view Groups = o.states[s].seen[0]
+            let e: u64 = 0
+            while e < pairs.n {
+                let n: u64 = 0
+                while n < BATCH && e < pairs.n {
+                    let t: u32 = map[pairs.keys[0][e].to_u64()]
+                    if t != NONE {
+                        regs[0].vals[n] = t.to_i64()
+                        regs[1].vals[n] = pairs.keys[1][e]
+                        n += 1
+                    }
+                    e += 1
+                }
+                if n == 0 { continue }
+                regs[0].reset()
+                regs[1].reset()
+                let before: u64 = seen[s].n
+                let _ = seen[s].assign(regs, [0, 1], n, mut gid)
+                // Only values nobody saw before count, and those got the next numbers in order.
+                let fresh: u64 = 0
+                for i in 0..n {
+                    if gid[i].to_u64() != before + fresh { continue }
+                    idx[fresh] = regs[0].vals[i].to_u32()
+                    regs[1].vals[fresh] = regs[1].vals[i]
+                    fresh += 1
+                }
+                if fresh == 0 { continue }
+                let st: State = std.mem.replace<State>(mut states[s], State.blank())
+                let arg: u32 = st.spec.arg
+                st.spec.arg = 1
+                st.update(regs, idx, fresh, g.n, rows, [], shared)
+                st.spec.arg = arg
+                states[s] = move st
+            }
+        }
+    }
+    for s in 0..states.len() { states[s].grow(g.n) }
+    Part { n: g.n, keys: move g.keys, marks: move g.marks, rows: move rows, states: move states }
+}
+
+/// The table of what an `Aggregate` gathered.
+pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 needs { std.tasks.Tasks } fails { Error } {
+    let ws: Vec<Worker> = move all
+    let nw: u64 = ws.len()
+    for k in 0..nw { ws[k].finish_part(cx) }
+    let p: Prog = std.mem.replace<Prog>(mut cx.prog, Prog.empty())
+    let nk: u64 = p.outs.len()
+    let used: Vec<bool> = Vec.filled<bool>(p.owns, false)
+    for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { used[d] = true } }
+    for s in p.states { if s.names is .Own(d) { used[d] = true } }
+    let (place, maps) = cx.adopt_dicts(mut ws, used)
+    let specs: Vec<StateSpec> = []
+    for s in p.states { specs.push(StateSpec { names: if s.names is .None { .None } else { .Shared(context_dict(s.names, place)) }, ..s }) }
+    let parts: Vec<Part> = []
+    let total: u64 = 0
+    for k in 0..nw {
+        let mine: Vec<Part> = std.mem.replace<Vec<Part>>(mut ws[k].parts, [])
+        for q in move mine {
+            let x: Part = move q
+            for c in 0..nk {
+                if p.meta[p.outs[c].to_u64()].names is .Own(d) {
+                    renumber_all(mut x.keys[c], maps[k][d])
+                    // Null keys stay 0, so that every worker's go to the same place.
+                    if x.marks.len() > 0 && maps[k][d].len() > 0 { for i in 0..x.n { if (x.marks[i] >> c) & 1 != 0 { x.keys[c][i] = 0 } } }
+                }
+            }
+            for s in 0..specs.len() {
+                if p.states[s].names is .Own(d) {
+                    renumber_all(mut x.states[s].a, maps[k][d])
+                    for t in 0..x.states[s].seen.len() { renumber_all(mut x.states[s].seen[t].keys[1], maps[k][d]) }
+                }
+                x.states[s].spec = specs[s]
+            }
+            total += x.n
+            parts.push(move x)
+        }
+    }
+    let sets: view Vec<Vec<u64>> = p.sets_of
+    let distinct: bool = false
+    for s in specs { distinct = distinct || s.distinct }
+    let shares: Vec<Share> = []
+    if parts.len() == 1 && sets.len() == 0 && !distinct {
+        let x: view Part = parts[0]
+        shares.push(cx.share(p, x, .None, place, .None))
+    } else {
+        let pieces: u64 = 1
+        if sets.len() == 0 && nk > 0 && total > SPLIT_GROUPS { while pieces < cx.workers * 4 && pieces < 128 { pieces *= 2 } }
+        let zones: Option<Zones> = if pieces > 1 && !distinct && parts.len() > 1 { find_zones(parts, nk) } else { .None }
+        let splits: Vec<Split> = if pieces > 1 { std.tasks.par_map<Part, Split>(parts, |x: Part| -> Split { split_part(x, pieces, zones) }) } else { [] }
+        let merges: u64 = std.num.max(sets.len(), pieces)
+        let jobs: Vec<u64> = []
+        for k in 0..merges { jobs.push(k) }
+        if zones is .Some(_) { for q in 0..parts.len() { jobs.push(merges + q) } }
+        let c: view Context = cx
+        shares = std.tasks.par_map_dynamic<u64, Share>(jobs, 1, |k: u64| -> Share {
+            if k >= merges {
+                let q: u64 = k - merges
+                let own: view Split = splits[q]
+                return c.share(p, parts[q], .None, place, .Some(own.list[own.starts[pieces]..own.starts[pieces + 1]]))
+            }
+            let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
+            let x: Part = merge_parts(parts, splits, if sets.len() > 0 { 0 } else { k }, specs, nk, set, c.dicts)
+            // Without keys there is a row even when there was none to read.
+            if x.n == 0 && (nk == 0 || (sets.len() > 0 && sets[k].len() == 0)) { x = empty_group(specs, nk) }
+            c.share(p, x, set, place, .None)
+        })
+    }
+    let out = Rows { n: 0, cols: [] }
+    let all: Vec<Vec<Col>> = []
+    for k in 0..shares.len() {
+        if shares[k].error is .Some(e) { fail e.clone() }
+        if shares[k].n == 0 && all.len() > 0 { continue }
+        out.n += shares[k].n
+        all.push(std.mem.replace<Vec<Col>>(mut shares[k].cols, []))
+    }
+    out.cols = concat(move all, p.out_ids.len())
+    cx.add(move out, p.out_ids)
+}
+
+/// The one group of an aggregate without keys over no rows.
+priv fn empty_group(specs: Vec<StateSpec>, nk: u64) -> Part {
+    let x = Part { n: 1, keys: [], marks: [], rows: [0], states: [] }
+    for _ in 0..nk { x.keys.push([0]) }
+    if nk > 0 { x.marks = [std.u64.MAX] }
+    for s in specs {
+        let st: State = State.new(StateSpec { distinct: false, ..s })
+        st.grow(1)
+        x.states.push(move st)
+    }
+    x
+}
+
+/// Final groups as columns: all of a part, or those in `list` when it is only some.
+pub fn Context.share(cx: Context, p: Prog, x: Part, set: Option<view Vec<u64>>, place: Vec<u64>, only: Option<[u32]>) -> Share {
+    let cols: Vec<Col> = cx.group_columns(p, x, set, place) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } }
+    let list: [u32] = only ?? { return Share { n: x.n, cols: move cols, error: .None } }
+    if list.len() == x.n { return Share { n: x.n, cols: move cols, error: .None } }
+    Share { n: list.len(), cols: Rows { n: x.n, cols: move cols }.take_rows(list.to_vec()).cols, error: .None }
+}
+
+/// The result's columns for some final groups.
+@overflow(wrap)
+pub fn Context.group_columns(cx: Context, p: Prog, x: Part, set: Option<view Vec<u64>>, place: Vec<u64>) -> Vec<Col> fails { Error } {
+    let n: u64 = x.n
+    let cols: Vec<Col> = []
+    for from in p.keys {
+        match from {
+            .Key(k) => {
+                let m: Meta = p.meta[p.outs[k].to_u64()]
+                let col: Col = Col.new(m.typ, context_dict(m.names, place))
+                col.vals = x.keys[k].clone()
+                if x.marks.len() > 0 {
+                    let valid: Vec<u64> = Vec.filled<u64>((n + 63) / 64, 0)
+                    for i in 0..n { valid[i >> 6] = valid[i >> 6] | ((((x.marks[i] >> k) & 1) ^ 1) << (i & 63)) }
+                    col.nulls = true
+                    col.valid = move valid
+                }
+                cols.push(move col)
+            }
+            .Row { k, store, col, codes } => {
+                let at: Vec<u32> = Vec.with_capacity<u32>(n)
+                for i in 0..n {
+                    let v: i64 = x.keys[k][i]
+                    at.push((if codes is .Some(c) { p.codes[c].rows[v.to_u64()] } else { v }).to_u32())
+                }
+                cols.push(cx.stores[store].cols[col].take_rows(at))
+            }
+        }
+    }
+    for a in p.aggs {
+        let out: Col = Col.new(agg_type(a.kind, a.arg), 0)
+        if a.state is .Some(s) {
+            out.dict = context_dict(p.states[s].names, place)
+            x.states[s].finish(a.kind, a.arg, x.rows, mut out)?
+        } else { out.vals = x.rows.clone() }
+        cols.push(move out)
+    }
+    for (_, k) in p.grouping {
+        let inside: bool = if set is .Some(s) { s.contains(k) } else { true }
+        let col: Col = Col.new(.Int, 0)
+        col.vals = Vec.filled<i64>(n, if inside { 0 } else { 1 })
+        cols.push(move col)
+    }
+    cols
+}
+
+/// The type an aggregate gives over an argument of type `arg`.
+pub fn agg_type(kind: AggKind, arg: Type) -> Type {
+    match kind {
+        .Count => .Int,
+        .Avg | .StddevSamp | .VarSamp => .Double,
+        .Sum => match arg {
+            .Decimal { scale, .. } => .Decimal { precision: 38, scale: scale },
+            .Bool => .Int,
+            _ => arg,
+        },
+        _ => arg,
+    }
+}

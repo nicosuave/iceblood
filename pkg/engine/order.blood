@@ -1,0 +1,176 @@
+/// Join order. Every way to join a region's inputs is weighed, bushy ones included, by dynamic
+/// programming over the sets of inputs joined so far. Regions too big for that are joined greedily.
+namespace engine
+
+/// One input of a region: a table or subquery, or the right side of a semi, anti, outer or mark join,
+/// which can only be joined to a set that holds the inputs its condition reads.
+priv struct Unit {
+    priv rows: f64,
+    /// Rows before any filter, which bounds how many distinct key combinations there are.
+    priv raw: f64,
+    /// For each class of equal columns, the distinct values this input has, or 0 without one.
+    priv distinct: Vec<f64>,
+    priv hung: bool,
+    priv kind: JoinType,
+    priv needs: u64,
+    /// For a hung input, the factor by which joining it changes the row count.
+    priv share: f64,
+}
+
+priv enum Tree {
+    Leaf(u64)
+    Inner { probe: Tree, build: Tree }
+    /// Hung input `unit` joined to `left`.
+    Hang { left: Tree, unit: u64 }
+}
+
+/// Costs are in rows, weighted by about how long one takes.
+priv fn build_cost(rows: f64) -> f64 { rows * 3.0 }
+
+/// Looking up one row in a table of `built` rows: a table that outgrows a cache costs more.
+priv fn probe_cost(built: f64) -> f64 { if built < 30000.0 { 1.0 } else if built < 1000000.0 { 2.0 } else { 4.0 } }
+
+/// Whether a hung input should be probed with the left side's rows as the build side.
+priv fn swaps(kind: JoinType, left: f64, right: f64) -> bool {
+    kind is .Semi | .Anti | .Mark && build_cost(left) + right * probe_cost(left) < build_cost(right) + left * probe_cost(right)
+}
+
+priv fn hang_cost(kind: JoinType, left: f64, right: f64) -> f64 {
+    if swaps(kind, left, right) { build_cost(left) + right * probe_cost(left) } else { build_cost(right) + left * probe_cost(right) }
+}
+
+/// What joining the sets `p` and `b` multiplies their row counts by, and whether anything links them.
+priv fn link(us: Vec<Unit>, p: u64, b: u64) -> (f64, bool) {
+    let d: f64 = 1.0
+    let links: u64 = 0
+    let raw: f64 = 1.0
+    for c in 0..us[0].distinct.len() {
+        let x: f64 = 0.0
+        let y: f64 = 0.0
+        for i in 0..us.len() {
+            let v: f64 = us[i].distinct[c]
+            if v == 0.0 { continue }
+            if (p >> i) & 1 == 1 { x = if x == 0.0 { v } else { std.num.min(x, v) } }
+            if (b >> i) & 1 == 1 { y = if y == 0.0 { v } else { std.num.min(y, v) } }
+        }
+        if x == 0.0 || y == 0.0 { continue }
+        d = d * std.num.max(std.num.max(x, y), 1.0)
+        links += 1
+        for i in 0..us.len() { if us[i].distinct[c] > 0.0 && ((p | b) >> i) & 1 == 1 { raw = std.num.max(raw, us[i].raw) } }
+    }
+    // Keys of several columns: there are no more combinations than rows.
+    if links > 1 { d = std.num.min(d, raw) }
+    (1.0 / d, links > 0)
+}
+
+@derive(Copy)
+priv struct Best {
+    priv rows: f64,
+    /// Negative while the set can't be made.
+    priv cost: f64,
+    /// The probe side, or everything but the hung input.
+    priv left: u64,
+}
+
+priv const WIDEST: u64 = 13
+
+/// The cheapest order found. `edges` are other equalities, as the sets of inputs they read.
+priv fn order(us: Vec<Unit>, edges: Vec<u64>) -> Tree requires us.len() > 0 {
+    if us.len() > WIDEST { return greedy(us, edges) }
+    let full: u64 = (1u64 << us.len()) - 1
+    for cross in [false, true] {
+        let best: Vec<Best> = search(us, edges, cross)
+        if best[full].cost >= 0.0 { return tree_of(best, full, us) }
+    }
+    greedy(us, edges)
+}
+
+priv fn spans(edges: Vec<u64>, p: u64, b: u64) -> bool {
+    for e in edges { if e & (p | b) == e && e & p != 0 && e & b != 0 { return true } }
+    false
+}
+
+priv fn search(us: Vec<Unit>, edges: Vec<u64>, cross: bool) -> Vec<Best> {
+    let n: u64 = us.len()
+    let best: Vec<Best> = [Best { rows: 0.0, cost: -1.0, left: 0 } for _ in 0..(1u64 << n)]
+    let hung: u64 = 0
+    for i in 0..n {
+        if us[i].hung { hung = hung | (1 << i) } else { best[1 << i] = Best { rows: us[i].rows, cost: 0.0, left: 0 } }
+    }
+    for s in 1..(1u64 << n) {
+        if s & (s - 1) == 0 { continue }
+        let found = Best { rows: 0.0, cost: -1.0, left: 0 }
+        for i in 0..n {
+            if (s & hung) >> i & 1 == 0 { continue }
+            let l: u64 = s ^ (1 << i)
+            if best[l].cost < 0.0 || us[i].needs & l != us[i].needs { continue }
+            let rows: f64 = best[l].rows * us[i].share
+            let cost: f64 = best[l].cost + hang_cost(us[i].kind, best[l].rows, us[i].rows) + rows
+            if found.cost < 0.0 || cost < found.cost { found = Best { rows: rows, cost: cost, left: l } }
+        }
+        let p: u64 = (s - 1) & s
+        while p > 0 {
+            let b: u64 = s ^ p
+            if best[p].cost >= 0.0 && best[b].cost >= 0.0 {
+                let (factor, linked) = link(us, p, b)
+                if linked || cross || spans(edges, p, b) {
+                    // An equality that isn't between plain columns still keeps few rows.
+                    let rows: f64 = if found.cost >= 0.0 { found.rows } else { best[p].rows * best[b].rows * (if linked || !spans(edges, p, b) { factor } else { 0.001 }) }
+                    // The build side's keys filter the probe side's scan, so rows without a match cost little.
+                    let probed: f64 = std.num.min(best[p].rows, rows) + best[p].rows * 0.1
+                    let cost: f64 = best[p].cost + best[b].cost + build_cost(best[b].rows) + probed * probe_cost(best[b].rows) + rows
+                    if found.cost < 0.0 || cost < found.cost { found = Best { rows: rows, cost: cost, left: p } }
+                }
+            }
+            p = (p - 1) & s
+        }
+        best[s] = found
+    }
+    best
+}
+
+priv fn tree_of(best: Vec<Best>, s: u64, us: Vec<Unit>) -> Tree {
+    if s & (s - 1) == 0 { return .Leaf(std.u64.trailing_zeros(s)) }
+    let l: u64 = best[s].left
+    let r: u64 = s ^ l
+    if r & (r - 1) == 0 {
+        let i: u64 = std.u64.trailing_zeros(r)
+        if us[i].hung { return .Hang { left: tree_of(best, l, us), unit: i } }
+    }
+    .Inner { probe: tree_of(best, l, us), build: tree_of(best, r, us) }
+}
+
+/// Joins whichever pair makes the fewest rows, over and over.
+priv fn greedy(us: Vec<Unit>, edges: Vec<u64>) -> Tree {
+    let sets: Vec<(u64, f64, Tree)> = []
+    let waiting: Vec<u64> = []
+    for i in 0..us.len() { if us[i].hung { waiting.push(i) } else { sets.push((1 << i, us[i].rows, .Leaf(i))) } }
+    loop {
+        // A semi join that can go on now only makes later joins smaller.
+        for k in waiting.clone() {
+            for i in 0..sets.len() {
+                if us[k].needs & sets[i].0 != us[k].needs || !waiting.contains(k) || (us[k].share > 1.0 && sets.len() > 1) { continue }
+                sets[i] = (sets[i].0 | (1 << k), sets[i].1 * us[k].share, .Hang { left: sets[i].2.clone(), unit: k })
+                waiting = [w for w in waiting if w != k]
+            }
+        }
+        if sets.len() == 1 { return sets[0].2.clone() }
+        let pick: (u64, u64, f64, bool) = (0, 1, 0.0, false)
+        let any: bool = false
+        for i in 0..sets.len() {
+            for j in 0..sets.len() {
+                if i == j || sets[i].1 < sets[j].1 || (sets[i].1 == sets[j].1 && i > j) { continue }
+                let (factor, linked) = link(us, sets[i].0, sets[j].0)
+                let near: bool = linked || spans(edges, sets[i].0, sets[j].0)
+                let rows: f64 = sets[i].1 * sets[j].1 * factor
+                if any && ((pick.3 && !near) || (pick.3 == near && rows >= pick.2)) { continue }
+                pick = (i, j, rows, near)
+                any = true
+            }
+        }
+        let (i, j, rows, _) = pick
+        let joined: (u64, f64, Tree) = (sets[i].0 | sets[j].0, rows, .Inner { probe: sets[i].2.clone(), build: sets[j].2.clone() })
+        sets = [sets[k].clone() for k in 0..sets.len() if k != i && k != j]
+        sets.push(move joined)
+    }
+}

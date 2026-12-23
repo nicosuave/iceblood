@@ -1,0 +1,146 @@
+namespace engine
+
+priv fn plan_of(text: str) -> Statement fails { sql.SyntaxError, exec.Error } { optimize(bind(sql.parse(text)?, tpch_tables(), [])?) }
+
+/// The plan as text, a line each.
+priv fn lines_of(text: str) -> str fails { sql.SyntaxError, exec.Error } {
+    let s: Statement = plan_of(text)?
+    let out: Vec<str> = []
+    s.plan.describe(0, mut out)
+    std.text.join(out, "\n")
+}
+
+test "every TPC-H query binds, and leaves nothing correlated" {
+    for i in 0..TPCH_QUERIES.len() {
+        let s: Statement = plan_of(TPCH_QUERIES[i])?
+        assert s.plan.outer_columns().len() == 0
+        for p in s.params { assert p.plan.outer_columns().len() == 0 }
+    }
+}
+
+/// The range `cond` leaves column `x` of type `t`, as dates or numbers.
+priv fn span_text(t: str, cond: str) -> str fails { sql.SyntaxError, exec.Error } {
+    let s: Statement = bind(sql.parse("select 1 from (values (cast(null as $t))) v(x) where $cond")?, [], [])?
+    let all: Vec<exec.Ex> = []
+    find_filters(s.plan, mut all)
+    let known: Vec<Span> = []
+    for _ in 0..2 { for e in all { if span_of(settled_filter(e), known) is .Some(s) { known.push(s) } } }
+    let (lo, hi): (i64, i64) = (std.i64.MIN, std.i64.MAX)
+    for k in known {
+        lo = std.num.max(lo, k.lo)
+        hi = std.num.min(hi, k.hi)
+    }
+    let typ: exec.Type = if t == "date" { .Date } else if t == "timestamp" { .Timestamp } else { .Int }
+    let a: str = if lo == std.i64.MIN { "" } else { exec.show_value(typ, lo) }
+    let z: str = if hi == std.i64.MAX { "" } else { exec.show_value(typ, hi) }
+    "$a..$z"
+}
+
+priv fn find_filters(p: Plan, mut out: Vec<exec.Ex>) {
+    if p is .Filter { all, .. } { for e in all { e.conjuncts(mut out) } }
+    if p is .Region { inner } { for e in inner.all { e.conjuncts(mut out) } }
+    for i in p.inputs() { find_filters(i, mut out) }
+}
+
+test "filters on functions of a column become ranges of it" {
+    assert span_text("date", "year(x) = 2024")? == "2024-01-01..2024-12-31"
+    assert span_text("date", "year(x) = 2024 and month(x) = 2")? == "2024-02-01..2024-02-29"
+    assert span_text("date", "quarter(x) = 3 and year(x) = 2023")? == "2023-07-01..2023-09-30"
+    assert span_text("date", "month(x) = 2")? == ".."
+    assert span_text("date", "not (year(x) = 2024)")? == ".."
+    assert span_text("date", "year(x) in (2020, 2022)")? == "2020-01-01..2022-12-31"
+    assert span_text("date", "year(x) > 2020")? == "2021-01-01.."
+    assert span_text("date", "2020.5 >= year(x)")? == "..2020-12-31"
+    assert span_text("date", "date_trunc('month', x) = date '2024-03-01'")? == "2024-03-01..2024-03-31"
+    assert span_text("date", "date_trunc('month', x) <= date '2024-03-05'")? == "..2024-03-31"
+    assert span_text("date", "x + interval 1 month = date '2024-02-29'")? == "2024-01-29..2024-01-31"
+    assert span_text("date", "x + interval 100 day < date '2024-04-10'")? == "..2023-12-31"
+    assert span_text("date", "date '2024-03-10' - x < 7")? == "2024-03-04.."
+    assert span_text("timestamp", "cast(x as date) = date '2024-03-01'")? == "2024-03-01 00:00:00..2024-03-01 23:59:59.999999"
+    assert span_text("timestamp", "cast(x as date) = date '2024-03-01' and hour(x) = 5")? == "2024-03-01 05:00:00..2024-03-01 05:59:59.999999"
+    assert span_text("bigint", "x + 5 <= 10")? == "..5"
+    assert span_text("bigint", "-x * 2 < 7")? == "-3.."
+    assert span_text("bigint", "x // 10 = 0")? == "-9..9"
+    assert span_text("bigint", "x / 4 between 0.3 and 1")? == "2..4"
+    assert span_text("bigint", "x % 10 = 0")? == ".."
+    assert span_text("bigint", "x * 0 = 0")? == ".."
+    assert span_text("bigint", "x < 2.5")? == "..2"
+}
+
+/// What `cond` on numbers `x` and `y` has a scan skip by: the ranges that always hold, then for each
+/// OR those of its branches.
+priv fn or_text(cond: str) -> str fails { sql.SyntaxError, exec.Error } {
+    let s: Statement = bind(sql.parse("select 1 from (values (cast(null as bigint), cast(null as bigint))) v(x, y) where x + y > 0 and ($cond)")?, [], [])?
+    let all: Vec<exec.Ex> = []
+    find_filters(s.plan, mut all)
+    let ids: Vec<u64> = all[0].column_list()
+    ids.sort()
+    let d = ScanDraft { table: 0, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: ids, types: [.Int, .Int], shown: [] }
+    for e in all { split_or(mut d, settled_filter(e)) }
+    let out: str = ranges_text(d.spec.ranges)
+    for lists in d.spec.either {
+        // Folding may have turned them round.
+        let parts: Vec<str> = [ranges_text(rs) for rs in lists]
+        parts.sort()
+        out = "$out: ${std.text.join(parts, " or ")}"
+    }
+    out
+}
+
+priv fn end_text(v: i64) -> str { if v == std.i64.MIN || v == std.i64.MAX { "" } else { "$v" } }
+
+priv fn ranges_text(rs: Vec<scan.IntRange>) -> str {
+    let out: Vec<str> = ["${if r.col == 0 { "x" } else { "y" }} ${end_text(r.lo)}..${end_text(r.hi)}" for r in rs]
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+test "an OR gives a scan the ranges of its branches" {
+    assert or_text("x = 1 or y = 2")? == ": x 1..1 or y 2..2"
+    assert or_text("(x < 5 and y > 7) or (x > 90 and y < 3)")? == ": x ..4, y 8.. or x 91.., y ..2"
+    // A column that every branch limits keeps to what they span together.
+    assert or_text("x between 1 and 2 or (x between 8 and 9 and y = 4)")? == "x 1..9: x 1..2 or x 8..9, y 4..4"
+    assert or_text("x = 1 or (y = 2 or y = 6)")? == ": x 1..1 or y 2..2 or y 6..6"
+    // What a branch says about anything else is left to the filter.
+    assert or_text("(x = 1 and x % 3 = y) or y = 2")? == ": x 1..1 or y 2..2"
+    // One that says nothing lets every row through.
+    assert or_text("x = 1 or x % 3 = y")? == ""
+    assert or_text("x = 1 or y is null")? == ""
+    // One that can't hold is no branch.
+    assert or_text("x = 1 or (y = 2 and y = 3)")? == "x 1..1"
+    assert or_text("(x = 1 and x = 2) or (y = 2 and y = 3)")? == "x 1..0, y 1..0"
+}
+
+test "what one side of a join leaves the other" {
+    let d: exec.Ex = exec.Ex.col(7, .Date)
+    let year: exec.Ex = exec.Ex.call1(.Call(.Year), .Int, d.clone())
+    let whole: exec.Ex = exec.Ex.call1(.Cast, .Date, exec.Ex.col(7, .Timestamp))
+    assert span_across(.Eq, .Int, 1970, 1971, year, false) == .Some(Span { id: 7, lo: 0, hi: 729 })
+    assert span_across(.Less, .Int, 1970, 1971, year, false) == .Some(Span { id: 7, lo: 365, hi: std.i64.MAX })
+    assert span_across(.Less, .Int, 1970, 1971, year, true) == .Some(Span { id: 7, lo: std.i64.MIN, hi: 364 })
+    assert span_across(.LessEq, .Date, 3, 9, d, true) == .Some(Span { id: 7, lo: std.i64.MIN, hi: 9 })
+    assert span_across(.Eq, .Date, 1, 1, whole, false) == .Some(Span { id: 7, lo: exec.DAY_MICROS, hi: 2 * exec.DAY_MICROS - 1 })
+}
+
+test "a scan's rows serve another scan only when they would be the same" {
+    let t: iceberg.Table = tpch_tables()[0].table
+    let names: Vec<ColumnInfo> = [ColumnInfo { name: "", typ: .Int } for _ in 0..20]
+    let over: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(5), exec.Ex.col(1, .Int))
+    let rest: Vec<exec.Ex> = []
+    let a: ScanDraft = draft_scan(t, 0, [1, 2], [0, 1], [], [over.clone()], names, mut rest)
+    let k = Kept { scan: a.clone(), all: [exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(1, .Int), exec.Ex.col(2, .Int))], ids: [1, 2], made: 0 }
+    // The same columns the other way round, under other numbers.
+    let there: exec.Ex = over.replace([1], [exec.Ex.col(12, .Int)])
+    let b: ScanDraft = draft_scan(t, 0, [11, 12], [1, 0], [], [there], names, mut rest)
+    let same: exec.Ex = exec.Ex.call2(.NotEq, .Bool, exec.Ex.col(12, .Int), exec.Ex.col(11, .Int))
+    assert same_rows(k, b, [same.clone()], [11, 12]) == .Some([2, 1])
+    assert same_rows(k, b, [same.clone()], [12]) == .Some([1])
+    assert same_rows(k, b, [], [12]) is .None
+    assert same_rows(k, b, [same.replace([12], [exec.Ex.int(3)])], [12]) is .None
+    // Another range, none, another table, and a column the first doesn't have.
+    let other: exec.Ex = exec.Ex.call2(.Less, .Bool, exec.Ex.int(6), exec.Ex.col(12, .Int))
+    assert same_rows(k, draft_scan(t, 0, [11, 12], [1, 0], [], [other], names, mut rest), [same.clone()], [12]) is .None
+    assert same_rows(k, draft_scan(t, 0, [11, 12], [1, 0], [], [], names, mut rest), [same.clone()], [12]) is .None
+    assert same_rows(k, ScanDraft { table: 1, ..b.clone() }, [same.clone()], [12]) is .None
+    assert same_rows(k, draft_scan(t, 0, [11, 12], [2, 0], [], [], names, mut rest), [], [12]) is .None
+}

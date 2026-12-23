@@ -1,0 +1,256 @@
+/// Listening, and who serves which connection.
+///
+/// One thread waits on every connection that has nothing to say, so idle clients cost only memory.
+/// When one speaks, a worker takes its connection, answers what it asks, and hands it back.
+namespace server
+
+pub struct Config {
+    pub address: str = "127.0.0.1:8123",
+    /// Clients must send it, unless it is empty.
+    pub token: str = "",
+    /// Threads for each query.
+    pub workers: u64 = 4,
+    /// Queries that run side by side.
+    pub queries: u64 = 2,
+    pub max_conns: u64 = 4096,
+    /// Bytes that each query stays near, by moving what it gathers to files.
+    pub memory: u64 = std.u64.MAX,
+    /// Where those files go. Each engine has a directory of its own there.
+    pub temp: str = "/tmp",
+    /// The program that runs as an engine, with its arguments. Empty for a server that runs queries itself.
+    pub program: str = "",
+    pub engine_args: Vec<str> = [],
+    /// Whether this is an engine, which only another server talks to.
+    pub engine: bool = false,
+}
+
+@derive(Show)
+pub enum ServeError {
+    /// No engine starts.
+    Engine { why: str }
+    /// Can't listen, or can't wait for connections.
+    Listen { why: str }
+}
+
+/// Answers being sent, and queries waiting or running, at once.
+priv const WORKERS: u64 = 64
+/// How long a connection may stay silent.
+priv const IDLE_NS: u64 = 120_000_000_000
+
+priv const LISTENER: u64 = 0xffff_ffff_ffff_ffff
+priv const DOORBELL: u64 = 0xffff_ffff_ffff_fffe
+
+/// Where workers and the waiting thread pass connections to each other.
+priv struct Hall {
+    /// Connections with something to read.
+    priv busy: std.sync.Channel<Conn>,
+    /// Connections that went quiet.
+    priv quiet: std.sync.Channel<Conn>,
+    priv bell: std.sys.Waker,
+}
+
+priv fn listen_error(e: std.sys.IoError) -> ServeError { .Listen { why: std.sys.IoKind.message(e.kind) } }
+
+/// Listens and serves. Each of `slots` runs one query at a time. `ready` is called with the port once
+/// clients can connect. Returns only by failing.
+pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, ready: |u16| -> ())
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { ServeError }
+{
+    let fronts: bool = cfg.program.len() > 0
+    let n: u64 = if fronts { cfg.queries } else { slots.len_linear() }
+    let secret_word: str = if fronts { std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => {
+        Vec.drain_with<Slot>(move slots) { move x => x.close() }
+        fail .Engine { why: "no random numbers" }
+    } }) } else { "" }
+    let temp: str = ""
+    if fronts && cfg.memory != std.u64.MAX {
+        let (pid, nonce) = std.sys.Fs.temp_seed(cfg.temp)
+        temp = "${cfg.temp}/iceblood-serve-$pid-$nonce"
+    }
+    let s = Site {
+        cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), permits: std.sync.Semaphore.new(n),
+        waiting: std.sync.Atomic.new(0u64), queries: std.sync.Mutex.new<Registry>(Registry.new()),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n) } else { 0 }, temp)), secret: move secret_word,
+    }
+    let end: Result<(), ServeError> = try listen(s, secret, ready)
+    let Site { slots: old, queries, free, fleet, cfg: _, permits: _, waiting: _, secret: _ } = move s
+    fleet.into_inner().close()
+    let _ = free.into_inner()
+    queries.into_inner().close()
+    Vec.drain_with<Slot>(move old) { move x => x.close() }
+    end?
+}
+
+priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { ServeError }
+{
+    let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.address) catch { _ => fail .Listen { why: "${s.cfg.address} isn't an address and a port" } }
+    let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) catch { e => fail listen_error(e) }
+    let port: u16 = std.sys.Net.local_port(listener) catch { e => fail listen_error(e) }
+    if s.cfg.program.len() > 0 {
+        // Finds out now if engines can't start, and has one ready for the first query.
+        let at: Seat = board(s) catch { f => fail .Engine { why: f.message } }
+        alight(s, at)
+    }
+    let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail listen_error(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail listen_error(e) }
+    let bell: std.sys.Waker = poller.waker(std.sys.Token { raw: DOORBELL }) catch { e => fail listen_error(e) }
+    let hall = Hall { busy: std.sync.Channel.new<Conn>(0), quiet: std.sync.Channel.new<Conn>(0), bell: move bell }
+    ready(port)
+    let end: Option<std.sys.IoError> = scope {
+        let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS { crew.push_linear(fork { work(s, hall) }) }
+        let e: Option<std.sys.IoError> = try {
+            greet(s, secret, listener, mut poller, hall)?
+            .None
+        } catch { e => .Some(e) }
+        std.sync.Channel.close(hall.busy)
+        Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move crew) { move t => t.join_ok() }
+        e
+    }
+    let Hall { busy, quiet, bell: old } = move hall
+    std.sync.Channel.close_drain<Conn>(move busy) { move c => c.close() }
+    std.sync.Channel.close_drain<Conn>(move quiet) { move c => c.close() }
+    old.release()
+    if end is .Some(e) { fail listen_error(e) }
+}
+
+/// Waits on the listener and on every quiet connection.
+priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, hall: Hall)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError }
+{
+    let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
+    let end: Result<(), std.sys.IoError> = try {
+        let free: Vec<u64> = []
+        let events: Vec<std.sys.PollEvent> = []
+        let swept: u64 = std.sys.Clock.now()
+        while true {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000_000))?
+            for e in events {
+                let t: u64 = e.token.raw
+                if t == LISTENER {
+                    welcome(s, secret, listener, mut poller, mut conns, mut free)
+                    continue
+                }
+                if t == DOORBELL || t >= conns.len_linear() { continue }
+                if std.mem.replace(mut conns[t], .None) is .Some(c) {
+                    c.unwatch(mut poller)
+                    free.push(t)
+                    if hall.busy.try_send(move c) is .Err(why) { turn_away(move why) }
+                }
+            }
+            while hall.quiet.try_recv() is .Ok(c) { park(mut poller, mut conns, mut free, move c) }
+            let now: u64 = std.sys.Clock.now()
+            if now < swept + 5_000_000_000 { continue }
+            swept = now
+            let held: Vec<Seat> = s.queries.with(|mut q: Registry| -> Vec<Seat> {
+                q.sweep(now)
+                q.held()
+            })
+            s.fleet.with(|mut f: Fleet| { f.tidy(s.cfg.queries, held, now) })
+            for i in 0..conns.len_linear() {
+                let old: bool = if conns[i] is .Some(c) { now > c.idle_ns + IDLE_NS } else { false }
+                if !old { continue }
+                if std.mem.replace(mut conns[i], .None) is .Some(c) {
+                    c.unwatch(mut poller)
+                    free.push(i)
+                    c.close()
+                }
+            }
+        }
+    }
+    Vec.drain_with<Option<Conn>>(move conns) { move x => { if move x is .Some(c) { c.close() } } }
+    end?
+}
+
+priv fn turn_away(move why: std.sync.SendError<Conn>) needs { std.sys.Net } {
+    match move why { .Full { item } => item.close(), .Closed { item } => item.close() }
+}
+
+/// Takes every client that is waiting to connect.
+priv fn welcome(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
+    loop {
+        let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch {
+            e => {
+                // Out of descriptors, the listener stays ready, so don't spin on it.
+                if !(e.kind is .WouldBlock) { std.sys.Clock.sleep(std.time.millis(5)) }
+                return
+            }
+        }
+        if conns.len_linear() - free.len() >= s.cfg.max_conns {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        if secret is .Some(t) {
+            let got: Vec<u8> = std.sys.Random.bytes(32) ?? []
+            if got.len() != 32 {
+                std.sys.Net.close_quiet(move fd)
+                continue
+            }
+            let seed: [u8; 32] = [0; 32]
+            for i in 0..32 { seed[i] = got[i] }
+            park(mut poller, mut conns, mut free, Conn.new(.Shaking(tls.io.Handshake.server_manual(t, move fd, seed))))
+        } else { park(mut poller, mut conns, mut free, Conn.new(.Plain(move fd))) }
+    }
+}
+
+/// Watches a connection until it has something to say.
+priv fn park(mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>, move c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    c.idle_ns = std.sys.Clock.now()
+    let i: u64 = free.try_pop() ?? conns.len_linear()
+    if !c.watch(mut poller, i, std.sys.Interest.of(.Readable)) {
+        if i < conns.len_linear() { free.push(i) }
+        c.close()
+        return
+    }
+    if i == conns.len_linear() { conns.push_linear(.None) }
+    if std.mem.replace(mut conns[i], .Some(move c)) is .Some(old) { old.close() }
+}
+
+/// Serves one connection after another until there are no more.
+priv fn work(s: Site, hall: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } {
+    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => return }
+    let d = Desk { poller: move p, head: std.bytes.Bytes.new(), batches: [] }
+    loop {
+        let c: Conn = hall.busy.recv() catch { _ => break }
+        if !attend(mut c, mut d, s) {
+            c.close()
+            continue
+        }
+        if hall.quiet.try_send(move c) is .Err(why) { turn_away(move why) } else { hall.bell.wake() }
+        // A big answer's memory isn't kept for small ones.
+        if d.batches.len() > 0 && d.batches[0].body.bytes().len() > KEEP_BYTES { d.batches.clear() }
+    }
+    std.sys.Poll.close(mut d.poller) ?? ()
+}
+
+priv const KEEP_BYTES: u64 = 4_194_304
+
+/// Answers what a connection asks until it goes quiet. Returns false once it should be closed.
+priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
+{
+    let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    if !c.watch(mut d.poller, 0, both) { return false }
+    let open: bool = try {
+        loop {
+            let r: Option<Request> = parse_request(c.rx.view_of()) catch { BadRequest { status, what } => {
+                send_fault(mut c, mut d, fault(status, "08P01", what), true)?
+                break false
+            } }
+            if r is .Some(q) {
+                c.rx.consume(q.size)
+                if !answer(mut c, mut d, s, q)? { break false }
+                continue
+            }
+            if !c.receive()? { break true }
+        }
+    } catch { Lost {} => false }
+    if open { c.unwatch(mut d.poller) }
+    open
+}

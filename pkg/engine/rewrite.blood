@@ -1,0 +1,503 @@
+/// Rewrites that always pay: filters move to the tables they read, inner joins gather into regions
+/// whose order is decided at run time, and columns nothing reads are dropped.
+namespace engine
+
+/// A region being gathered. Columns that a projection inside it defines are replaced by what they
+/// stand for, so that filters above the projection reach the tables below.
+priv struct Gather {
+    priv parts: Vec<Plan>,
+    priv hung: Vec<Hung>,
+    priv all: Vec<exec.Ex>,
+    priv from: Vec<u64>,
+    priv to: Vec<exec.Ex>,
+}
+
+/// Rewrites `p` to keep only rows for which all of `preds` hold.
+priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Filter { .. } | .Project { .. } | .Scan { .. } => gathered(p, preds, columns),
+        .Join { left, right, join } => {
+            if join.kind != .Full { return gathered(p, preds, columns) }
+            filter_over(Plan.Join { left: rewrite(left, [], columns), right: rewrite(right, [], columns), join: join.clone() }, preds)
+        }
+        .Aggregate { input, agg } => {
+            let ids: Vec<u64> = []
+            let to: Vec<exec.Ex> = []
+            for (id, e) in agg.keys {
+                ids.push(id)
+                to.push(e.clone())
+            }
+            let down: Vec<exec.Ex> = []
+            let keep: Vec<exec.Ex> = []
+            for e in preds {
+                if ids.len() > 0 && agg.sets.len() == 0 && e.within(ids) { down.push(e.replace(ids, to)) } else { keep.push(e.clone()) }
+            }
+            filter_over(Plan.Aggregate { input: rewrite(input, down, columns), agg: agg.clone() }, keep)
+        }
+        .Sort { input, keys, limit, offset } => {
+            let whole: bool = limit is .None && offset == 0
+            let q: Plan = Plan.Sort { input: rewrite(input, if whole { preds.clone() } else { [] }, columns), keys: keys.clone(), limit: limit, offset: offset }
+            if whole { q } else { filter_over(q, preds) }
+        }
+        .Window { input, calls } => {
+            // Whole partitions can go before the windows are computed.
+            let shared: Vec<u64> = if calls.len() > 0 { calls[0].partition.clone() } else { [] }
+            for c in calls { shared = [x for x in shared if c.partition.contains(x)] }
+            let down: Vec<exec.Ex> = [e.clone() for e in preds if e.within(shared)]
+            let keep: Vec<exec.Ex> = [e.clone() for e in preds if !e.within(shared)]
+            filter_over(Plan.Window { input: rewrite(input, down, columns), calls: calls.clone() }, keep)
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            let l: Vec<exec.Ex> = []
+            for id in left_ids { l.push(exec.Ex.col(id, columns[id].typ)) }
+            let r: Vec<exec.Ex> = []
+            for id in right_ids { r.push(exec.Ex.col(id, columns[id].typ)) }
+            Plan.Set {
+                kind: kind, left: rewrite(left, [settled_filter(e.replace(ids, l)) for e in preds], columns), right: rewrite(right, [settled_filter(e.replace(ids, r)) for e in preds], columns),
+                ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
+            }
+        }
+        .Recurse { base, step, .. } => filter_over(p.over([rewrite(base, [], columns), rewrite(step, [], columns)]), preds),
+        _ => filter_over(p.clone(), preds),
+    }
+}
+
+priv fn filter_over(p: Plan, all: Vec<exec.Ex>) -> Plan { if all.len() == 0 { p.clone() } else { Plan.Filter { input: p.clone(), all: all.clone() } } }
+
+priv fn gather(mut g: Gather, p: Plan) {
+    match p {
+        .One => {}
+        .Filter { input, all } => {
+            gather(mut g, input)
+            for e in all { tidy(e.replace(g.from, g.to)).conjuncts(mut g.all) }
+        }
+        .Project { input, items } => {
+            gather(mut g, input)
+            let made: Vec<exec.Ex> = []
+            for (_, e) in items { made.push(e.replace(g.from, g.to)) }
+            for i in 0..items.len() {
+                // A column passed on as it is may yet be defined, by a join that `promote` gathers.
+                if made[i].op == .Col && made[i].v.to_u64() == items[i].0 { continue }
+                g.from.push(items[i].0)
+                g.to.push(made[i].clone())
+            }
+        }
+        .Join { left, right, join } => {
+            if join.kind == .Full {
+                g.parts.push(p.clone())
+                return
+            }
+            gather(mut g, left)
+            if join.kind == .Inner { gather(mut g, right) }
+            let j: JoinInfo = join.clone()
+            j.on = []
+            for e in join.on { tidy(e.replace(g.from, g.to)).conjuncts(mut j.on) }
+            if join.kind == .Inner { g.all.append_cloned(j.on) } else { g.hung.push(Hung { plan: right.clone(), join: move j }) }
+        }
+        _ => { g.parts.push(p.clone()) }
+    }
+}
+
+/// Applies what a projection gathered late defines to everything gathered before it.
+priv fn settle(mut g: Gather) {
+    for i in 0..g.all.len() { g.all[i] = g.all[i].replace(g.from, g.to) }
+    for i in 0..g.to.len() { g.to[i] = g.to[i].replace(g.from, g.to) }
+    for i in 0..g.hung.len() { for k in 0..g.hung[i].join.on.len() { g.hung[i].join.on[k] = g.hung[i].join.on[k].replace(g.from, g.to) } }
+}
+
+/// A filter in which columns may have become constants, folded and tidied.
+priv fn settled_filter(e: exec.Ex) -> exec.Ex {
+    // One that can't be folded, say because it overflows, fails when it runs.
+    let x: exec.Ex = refold(e) catch { _ => e.clone() }
+    tidy(x)
+}
+
+/// `a = 1 or a = 2` as `a in (1, 2)`, which the scan can apply.
+priv fn tidy(e: exec.Ex) -> exec.Ex {
+    if e.op == .And { return exec.factor(exec.Ex.all([tidy(a) for a in e.args])) }
+    if e.op != .Or { return e.clone() }
+    let args: Vec<exec.Ex> = []
+    let rest: Vec<exec.Ex> = []
+    for a in e.args {
+        let is_set: bool = (a.op == .Eq && a.args[1].op == .Const) || a.op == .In
+        if !is_set || a.args[0].op != .Col || (args.len() > 0 && args[0] != a.args[0]) {
+            rest.push(tidy(a))
+            continue
+        }
+        if args.len() == 0 { args.push(a.args[0].clone()) }
+        for v in a.args[1..] { if !args.contains(v) { args.push(v.clone()) } }
+    }
+    if args.len() > 0 { rest.push(if args.len() == 2 { exec.Ex.eq(args[0].clone(), args[1].clone()) } else { exec.Ex { op: .In, typ: .Bool, args: move args } }) }
+    if rest.len() == 1 { return rest[0].clone() }
+    exec.factor(exec.Ex { op: .Or, typ: .Bool, args: move rest })
+}
+
+/// The columns on both sides of an equality of plain columns.
+priv fn column_pair(e: exec.Ex) -> Option<(u64, u64)> {
+    if e.op != .Eq || e.args[0].op != .Col || e.args[1].op != .Col { return .None }
+    .Some((e.args[0].v.to_u64(), e.args[1].v.to_u64()))
+}
+
+/// Sets of columns that `all` make equal.
+priv fn equal_columns(all: Vec<exec.Ex>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for e in all {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        let joined: Vec<u64> = [a, z]
+        let rest: Vec<Vec<u64>> = []
+        for c in out {
+            if !c.contains(a) && !c.contains(z) {
+                rest.push(c.clone())
+                continue
+            }
+            for x in c { if !joined.contains(x) { joined.push(x) } }
+        }
+        rest.push(move joined)
+        out = move rest
+    }
+    out
+}
+
+priv fn add_new(mut to: Vec<exec.Ex>, e: exec.Ex) { if !to.contains(e) && !e.is_true() { to.push(e.clone()) } }
+
+/// A left join whose missing rows a filter would drop anyway is an inner join.
+priv fn promote(mut g: Gather) {
+    loop {
+        let at: Option<u64> = .None
+        for i in 0..g.hung.len() {
+            if at is .Some(_) || g.hung[i].join.kind != .Left || g.hung[i].join.single { continue }
+            let ids: Vec<u64> = g.hung[i].plan.outputs()
+            for e in g.all { if exec.rejects_null(e, ids) { at = .Some(i) } }
+        }
+        let .Some(i) = at else { return }
+        let h: Hung = g.hung[i].clone()
+        g.hung = [g.hung[k].clone() for k in 0..g.hung.len() if k != i]
+        gather(mut g, h.plan)
+        for e in h.join.on { g.all.push(e.clone()) }
+        settle(mut g)
+    }
+}
+
+/// The part among `outs` that `e` reads, if it is only one.
+priv fn sole_part(e: exec.Ex, outs: Vec<Vec<u64>>) -> Option<u64> {
+    for i in 0..outs.len() { if e.within(outs[i]) { return .Some(i) } }
+    .None
+}
+
+priv fn gathered(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan {
+    let wanted: Vec<u64> = p.outputs()
+    if p is .Scan { table, ids, fields, filter, extra } {
+        let all: Vec<exec.Ex> = filter.clone()
+        for e in preds { add_new(mut all, e) }
+        return Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move all, extra: extra.clone() }
+    }
+    let g = Gather { parts: [], hung: [], all: [], from: [], to: [] }
+    gather(mut g, p)
+    for e in preds { settled_filter(e.replace(g.from, g.to)).conjuncts(mut g.all) }
+    for e in g.all { if e.op == .Null || (e.op == .Const && e.v == 0) { return Plan.Rows { ids: move wanted, rows: [] } } }
+    promote(mut g)
+    let outs: Vec<Vec<u64>> = [q.outputs() for q in g.parts]
+    // What a semi join asks of its left side alone is an ordinary filter.
+    for i in 0..g.hung.len() {
+        if g.hung[i].join.kind != .Semi { continue }
+        let right: Vec<u64> = g.hung[i].plan.outputs()
+        for e in g.hung[i].join.on { if !e.touches(right) { add_new(mut g.all, e) } }
+        g.hung[i].join.on = [e.clone() for e in g.hung[i].join.on if e.touches(right)]
+    }
+    let classes: Vec<Vec<u64>> = equal_columns(g.all)
+    // A filter on one column holds for every column equal to it.
+    for e in g.all.clone() {
+        let cs: Vec<u64> = e.column_list()
+        if cs.len() == 1 {
+            for c in classes {
+                if !c.contains(cs[0]) { continue }
+                for d in c { if d != cs[0] { add_new(mut g.all, e.replace(cs, [exec.Ex.col(d, columns[d].typ)])) } }
+            }
+        } else if e.op == .Or {
+            for o in outs { if exec.implied(e, o) is .Some(x) { add_new(mut g.all, tidy(x)) } }
+        }
+    }
+    for c in classes {
+        for o in outs {
+            let mine: Vec<u64> = [x for x in c if o.contains(x)]
+            for x in mine { if x != mine[0] { add_new(mut g.all, exec.Ex.eq(exec.Ex.col(mine[0], columns[mine[0]].typ), exec.Ex.col(x, columns[x].typ))) } }
+        }
+    }
+    let down: Vec<Vec<exec.Ex>> = [[] for _ in g.parts]
+    let keep: Vec<exec.Ex> = []
+    for e in g.all {
+        match sole_part(e, outs) {
+            .Some(i) => { down[i].push(e.clone()) }
+            .None => { keep.push(e.clone()) }
+        }
+    }
+    let r = Region { parts: [], hung: [], all: move keep, ids: [] }
+    for i in 0..g.parts.len() { r.parts.push(rewrite(g.parts[i], down[i], columns)) }
+    for h in g.hung { r.hung.push(rewrite_hung(h, g.all, columns)) }
+    let core: Plan = if r.parts.len() == 0 && r.hung.len() == 0 { filter_over(Plan.One, r.all) }
+        else if r.parts.len() == 1 && r.hung.len() == 0 { filter_over(r.parts[0], r.all) }
+        else {
+            for o in outs { r.ids.append_copy(o) }
+            for h in r.hung {
+                if h.join.kind == .Left { r.ids.append_copy(h.plan.outputs()) }
+                if h.join.kind == .Mark { r.ids.push(h.join.mark) }
+            }
+            if r.parts.len() == 0 { r.parts.push(Plan.One) }
+            Plan.Region { inner: move r }
+        }
+    if g.from.len() == 0 && !(p is .Project { .. }) { return core }
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in wanted { items.push((id, exec.Ex.col(id, columns[id].typ).replace(g.from, g.to))) }
+    Plan.Project { input: move core, items: move items }
+}
+
+/// The right side of a join, with the filters that its condition and the left side's filters imply.
+priv fn rewrite_hung(h: Hung, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Hung {
+    let j: JoinInfo = h.join.clone()
+    if j.null_aware { return Hung { plan: rewrite(h.plan, [], columns), join: move j } }
+    let right: Vec<u64> = h.plan.outputs()
+    let down: Vec<exec.Ex> = [e.clone() for e in j.on if e.column_list().len() > 0 && e.within(right)]
+    j.on = [e.clone() for e in j.on if e.column_list().len() == 0 || !e.within(right)]
+    for on in j.on {
+        let .Some((a, z)) = column_pair(on) else { continue }
+        let (mine, theirs): (u64, u64) = if right.contains(a) { (a, z) } else { (z, a) }
+        for e in all { if e.column_list() == [theirs] { add_new(mut down, e.replace([theirs], [exec.Ex.col(mine, columns[mine].typ)])) } }
+    }
+    Hung { plan: rewrite(h.plan, down, columns), join: move j }
+}
+
+// ---- Dropping columns ----
+
+priv fn want(mut out: Vec<u64>, e: exec.Ex) { e.columns(mut out) }
+
+priv fn want_ids(mut out: Vec<u64>, ids: Vec<u64>) { for i in ids { if !out.contains(i) { out.push(i) } } }
+
+/// `p` without the columns that neither it nor `need` reads. Adds what it reads of each shared query
+/// to `shared`.
+priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
+    match p {
+        .One | .Stored { .. } => p.clone(),
+        .Rows { ids, rows } => {
+            let keep: Vec<u64> = [i for i in 0..ids.len() if need.contains(ids[i])]
+            let out: Vec<Vec<exec.Ex>> = []
+            for r in rows { out.push([r[i].clone() for i in keep]) }
+            Plan.Rows { ids: [ids[i] for i in keep], rows: move out }
+        }
+        .Scan { table, ids, fields, filter, .. } => {
+            let read: Vec<u64> = []
+            for e in filter { want(mut read, e) }
+            let more: Vec<(u64, u64)> = []
+            for i in 0..ids.len() { if !need.contains(ids[i]) && read.contains(ids[i]) { more.push((ids[i], fields[i])) } }
+            let keep: Vec<u64> = [i for i in 0..ids.len() if need.contains(ids[i])]
+            Plan.Scan { table: table, ids: [ids[i] for i in keep], fields: [fields[i] for i in keep], filter: filter.clone(), extra: move more }
+        }
+        .Filter { input, all } => {
+            let n: Vec<u64> = need.clone()
+            for e in all { want(mut n, e) }
+            Plan.Filter { input: prune(input, n, mut shared), all: all.clone() }
+        }
+        .Project { input, items } => {
+            let keep: Vec<(u64, exec.Ex)> = []
+            let n: Vec<u64> = []
+            for (id, e) in items {
+                if !need.contains(id) { continue }
+                want(mut n, e)
+                keep.push((id, e.clone()))
+            }
+            Plan.Project { input: prune(input, n, mut shared), items: move keep }
+        }
+        .Join { left, right, join } => {
+            let n: Vec<u64> = need.clone()
+            for e in join.on { want(mut n, e) }
+            Plan.Join { left: prune(left, n, mut shared), right: prune(right, n, mut shared), join: join.clone() }
+        }
+        .Region { inner: reg } => {
+            let n: Vec<u64> = need.clone()
+            for e in reg.all { want(mut n, e) }
+            for h in reg.hung { for e in h.join.on { want(mut n, e) } }
+            let r = Region { parts: [], hung: [], all: reg.all.clone(), ids: [i for i in reg.ids if need.contains(i)] }
+            for q in reg.parts { r.parts.push(prune(q, n, mut shared)) }
+            for h in reg.hung { r.hung.push(Hung { plan: prune(h.plan, n, mut shared), join: h.join.clone() }) }
+            Plan.Region { inner: move r }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.aggs = [g.clone() for g in agg.aggs if need.contains(g.id)]
+            let n: Vec<u64> = []
+            for (_, e) in a.keys { want(mut n, e) }
+            for g in a.aggs {
+                for e in g.arg { want(mut n, e) }
+                for e in g.filter { want(mut n, e) }
+            }
+            Plan.Aggregate { input: prune(input, n, mut shared), agg: move a }
+        }
+        .Sort { input, keys, limit, offset } => {
+            let n: Vec<u64> = need.clone()
+            want_ids(mut n, [k.id for k in keys])
+            Plan.Sort { input: prune(input, n, mut shared), keys: keys.clone(), limit: limit, offset: offset }
+        }
+        .Window { input, calls } => {
+            let keep: Vec<exec.WindowCall> = [c.clone() for c in calls if need.contains(c.id)]
+            let n: Vec<u64> = need.clone()
+            for c in keep {
+                want_ids(mut n, c.args)
+                want_ids(mut n, c.fallback)
+                want_ids(mut n, c.partition)
+                want_ids(mut n, [k.id for k in c.order])
+            }
+            Plan.Window { input: prune(input, n, mut shared), calls: move keep }
+        }
+        .Set { kind, left, right, ids, left_ids, right_ids } => {
+            // Only a plain union can lose columns without changing its rows.
+            let keep: Vec<u64> = [i for i in 0..ids.len() if kind != .UnionAll || need.contains(ids[i])]
+            let l: Vec<u64> = [left_ids[i] for i in keep]
+            let r: Vec<u64> = [right_ids[i] for i in keep]
+            Plan.Set { kind: kind, left: prune(left, l, mut shared), right: prune(right, r, mut shared), ids: [ids[i] for i in keep], left_ids: l.clone(), right_ids: r.clone() }
+        }
+        .Recurse { base, step, ids, step_ids, .. } => {
+            // The step may read any of them.
+            p.over([prune(base, ids, mut shared), prune(step, step_ids, mut shared)])
+        }
+        .Shared { query, ids, from } => {
+            let keep: Vec<u64> = [i for i in 0..ids.len() if need.contains(ids[i])]
+            let f: Vec<u64> = [from[i] for i in keep]
+            want_ids(mut shared[query], f)
+            Plan.Shared { query: query, ids: [ids[i] for i in keep], from: move f }
+        }
+    }
+}
+
+// ---- The whole statement ----
+
+/// How many places read each shared query.
+priv fn uses_of(s: Statement) -> Vec<u64> {
+    let uses: Vec<u64> = [0 for _ in s.shared]
+    count_uses(s.plan, mut uses)
+    for q in s.params { count_uses(q.plan, mut uses) }
+    for q in s.shared { count_uses(q, mut uses) }
+    uses
+}
+
+priv fn count_uses(p: Plan, mut uses: Vec<u64>) {
+    if p is .Shared { query, .. } { uses[query] += 1 }
+    // The rows a step reads are no query to put in its place.
+    if p is .Recurse { cycle, .. } { uses[cycle.work] += 2 }
+    for i in p.inputs() { count_uses(i, mut uses) }
+}
+
+/// `p` with the shared queries that only it reads put in place.
+priv fn inline(p: Plan, uses: Vec<u64>, shared: Vec<Plan>, columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Shared { query, ids, from } => {
+            if uses[query] != 1 { return p.clone() }
+            let items: Vec<(u64, exec.Ex)> = []
+            for i in 0..ids.len() { items.push((ids[i], exec.Ex.col(from[i], columns[from[i]].typ))) }
+            Plan.Project { input: inline(shared[query], uses, shared, columns), items: move items }
+        }
+        _ => p.over([inline(q, uses, shared, columns) for q in p.inputs()]),
+    }
+}
+
+/// The filters of everything in `p` that reads shared query `q`, in the query's own columns. A reader
+/// without one adds what is always true.
+priv fn filters_on(p: Plan, q: u64, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>, mut out: Vec<exec.Ex>) {
+    match p {
+        .Filter { input, all: mine } => filters_on(input, q, mine, columns, mut out),
+        .Shared { query, ids, from } => {
+            if query != q { return }
+            let to: Vec<exec.Ex> = [exec.Ex.col(f, columns[f].typ) for f in from]
+            // A subquery's value may not be known yet when the shared query runs.
+            let usable: Vec<exec.Ex> = [e.clone() for e in all if e.within(ids) && !has_any_param(e)]
+            // One left out may be what keeps another from failing, `d <> 0 and n // d > 2`.
+            let some: bool = usable.len() < all.len()
+            out.push(exec.Ex.all([e.replace(ids, to) for e in usable if !(some && can_fail(e))]))
+        }
+        _ => { for i in p.inputs() { filters_on(i, q, [], columns, mut out) } }
+    }
+}
+
+/// Whether `e` can end the query with an error for some values of its columns.
+priv fn can_fail(e: exec.Ex) -> bool {
+    for a in e.args { if can_fail(a) { return true } }
+    match e.op {
+        .Add | .Sub | .Mul | .Neg => e.typ != .Double,
+        .IntDiv | .Mod => true,
+        .Cast => e.typ != .Text && e.args[0].typ != e.typ,
+        .Call(.Abs) | .Call(.Round) | .Call(.Sqrt) | .Call(.Ln) | .Call(.Exp) | .Call(.Power) => true,
+        _ => false,
+    }
+}
+
+/// Whether anything computed for `p`, shared queries included, can fail like that.
+priv fn plan_can_fail(p: Plan, shared: Vec<Plan>) -> bool {
+    let mine: Vec<exec.Ex> = []
+    match p {
+        .Rows { rows, .. } => { for r in rows { mine.append_cloned(r) } }
+        .Scan { filter, .. } => mine.append_cloned(filter),
+        .Filter { all, .. } => mine.append_cloned(all),
+        .Project { items, .. } => { for (_, e) in items { mine.push(e.clone()) } }
+        .Join { join, .. } => mine.append_cloned(join.on),
+        .Region { inner } => {
+            mine.append_cloned(inner.all)
+            for h in inner.hung { mine.append_cloned(h.join.on) }
+        }
+        .Aggregate { agg, .. } => {
+            for (_, e) in agg.keys { mine.push(e.clone()) }
+            for a in agg.aggs {
+                mine.append_cloned(a.arg)
+                mine.append_cloned(a.filter)
+            }
+        }
+        .Shared { query, .. } => { if plan_can_fail(shared[query], shared) { return true } }
+        // Its step reads itself, and counting on it costs more than it is worth.
+        .Recurse { .. } => { return true }
+        _ => {}
+    }
+    for e in mine { if can_fail(e) { return true } }
+    for i in p.inputs() { if plan_can_fail(i, shared) { return true } }
+    false
+}
+
+priv fn has_any_param(e: exec.Ex) -> bool {
+    if e.op == .Param { return true }
+    for a in e.args { if has_any_param(a) { return true } }
+    false
+}
+
+/// What some reader of shared query `q` wants: rows that none does needn't be made.
+priv fn asked_of(s: Statement, q: u64) -> Vec<exec.Ex> {
+    let any: Vec<exec.Ex> = []
+    filters_on(s.plan, q, [], s.columns, mut any)
+    for p in s.params { filters_on(p.plan, q, [], s.columns, mut any) }
+    for i in q + 1..s.shared.len() { filters_on(s.shared[i], q, [], s.columns, mut any) }
+    if any.len() == 0 { return [] }
+    for e in any { if e.is_true() { return [] } }
+    let out: Vec<exec.Ex> = []
+    tidy(exec.factor(exec.Ex { op: .Or, typ: .Bool, args: move any })).conjuncts(mut out)
+    out
+}
+
+/// Rewrites every query of the statement.
+pub fn optimize(s: Statement) -> Statement {
+    let out: Statement = s.clone()
+    let uses: Vec<u64> = uses_of(s)
+    out.plan = rewrite(inline(s.plan, uses, s.shared, s.columns), [], s.columns)
+    let read: Vec<Vec<u64>> = [[] for _ in s.shared]
+    out.plan = prune(out.plan, s.output, mut read)
+    for i in 0..out.params.len() {
+        out.params[i].plan = rewrite(inline(s.params[i].plan, uses, s.shared, s.columns), [], s.columns)
+        let need: Vec<u64> = []
+        if out.params[i].id is .Some(id) { need.push(id) }
+        out.params[i].plan = prune(out.params[i].plan, need, mut read)
+    }
+    // A shared query reads only earlier ones, so by its turn all its readers are known.
+    for k in 0..s.shared.len() {
+        let i: u64 = s.shared.len() - 1 - k
+        if uses[i] < 2 { continue }
+        out.shared[i] = rewrite(inline(s.shared[i], uses, s.shared, s.columns), asked_of(out, i), s.columns)
+        let need: Vec<u64> = read[i].clone()
+        out.shared[i] = prune(out.shared[i], need, mut read)
+    }
+    thin_all(mut out)
+    out
+}

@@ -1,0 +1,282 @@
+/// Engines: processes that run the queries, so that a crash takes down one query and not the server.
+///
+/// An engine is this same program, serving on a port of its own that only this machine can reach and
+/// only with a secret. Its standard input is its leash: when that closes, the engine ends.
+namespace server
+
+/// An engine's place and which of its lives this is, so that nobody mistakes it for the next.
+@derive(Copy, Eq, Show)
+pub struct Seat { pub engine: u64, pub life: u64 }
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Off
+    Starting
+    Up
+}
+
+pub struct Engine {
+    priv phase: Phase,
+    priv life: u64,
+    /// Whether it runs a query now.
+    priv busy: bool,
+    priv port: u16,
+    priv child: Option<std.sys.IoChild>,
+    /// Connections to it that aren't in use.
+    priv links: Vec<Conn>,
+    /// When it last ended a query.
+    priv used_ns: u64,
+}
+
+pub struct Fleet {
+    priv engines: Vec<Engine>,
+    /// What the names of the engines' temporary directories start with. Empty when they don't have any.
+    priv temp: str,
+}
+
+/// What to do for an engine.
+@derive(Copy, Eq, Show)
+pub enum Pick {
+    Use(Seat)
+    Start(Seat)
+    Full
+}
+
+/// How long an engine may take to start.
+priv const START_NS: u64 = 60_000_000_000
+/// How long an engine beyond the usual number stays with nothing to do, and a connection to one. Engines
+/// themselves hang up later than that.
+priv const SPARE_NS: u64 = 60_000_000_000
+
+pub fn Fleet.new(n: u64, temp: str) -> Fleet {
+    let all: Vec<Engine> = Vec.new_linear<Engine>()
+    for _ in 0..n {
+        all.push_linear(Engine { phase: .Off, life: 0, busy: false, port: 0, child: .None, links: Vec.new_linear<Conn>(), used_ns: 0 })
+    }
+    Fleet { engines: move all, temp: temp.clone() }
+}
+
+/// How many engines there may be for `queries` at once. The spare ones keep a query away from results
+/// that still wait for their readers, which a crash would take along.
+pub fn fleet_size(queries: u64) -> u64 { queries * 2 + 2 }
+
+/// Picks an engine for a query: one that has nothing else, or a new one, or else one with the results in
+/// `held` still to send.
+pub fn Fleet.pick(mut f: Fleet, held: Vec<Seat>) -> Pick needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let best: Option<u64> = .None
+    let off: Option<u64> = .None
+    let shared: Option<u64> = .None
+    for k in 0..f.engines.len_linear() {
+        if f.engines[k].busy { continue }
+        if f.engines[k].phase is .Up && !f.alive(k) { f.bury(k) }
+        if f.engines[k].phase is .Off {
+            if off is .None { off = .Some(k) }
+            continue
+        }
+        // The last one used has the warmest caches.
+        let used: u64 = f.engines[k].used_ns
+        if held.contains(Seat { engine: k, life: f.engines[k].life }) {
+            if shared is .Some(j) && f.engines[j].used_ns >= used { continue }
+            shared = .Some(k)
+        } else {
+            if best is .Some(j) && f.engines[j].used_ns >= used { continue }
+            best = .Some(k)
+        }
+    }
+    let .Some(k) = if best is .Some(_) { best } else if off is .Some(_) { off } else { shared } else { return .Full }
+    f.engines[k].busy = true
+    let seat = Seat { engine: k, life: f.engines[k].life }
+    if f.engines[k].phase is .Up { return .Use(seat) }
+    f.engines[k].phase = .Starting
+    .Start(seat)
+}
+
+/// Whether the engine's process still runs.
+pub fn Fleet.alive(mut f: Fleet, k: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let .Some(c) = std.mem.replace(mut f.engines[k].child, .None) else { return false }
+    let child: std.sys.IoChild = move c
+    let runs: bool = (try child.try_wait()) is .Ok(.None)
+    if std.mem.replace(mut f.engines[k].child, .Some(move child)) is .Some(old) { old.abort() }
+    runs
+}
+
+/// Ends an engine that is over or no longer needed.
+pub fn Fleet.bury(mut f: Fleet, k: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let left: str = f.temp_of(Seat { engine: k, life: f.engines[k].life })
+    let ran: bool = !(f.engines[k].phase is .Off)
+    f.engines[k].phase = .Off
+    f.engines[k].life += 1
+    f.engines[k].busy = false
+    if std.mem.replace(mut f.engines[k].child, .None) is .Some(c) { c.abort() }
+    while f.engines[k].links.try_pop() is .Some(l) { l.close() }
+    if ran && left.len() > 0 { sweep_out(left) }
+}
+
+/// The directory for the temporary files of one engine, or nothing if there is none.
+pub fn Fleet.temp_of(f: Fleet, at: Seat) -> str { if f.temp.len() > 0 { "${f.temp}-${at.engine}-${at.life}" } else { "" } }
+
+/// Removes a directory of temporary files, where a query may still be at work.
+priv fn sweep_out(dir: str) needs { std.sys.Fs } {
+    for _ in 0..3 { if (try std.sys.Fs.remove_tree(dir)).is_ok() { return } }
+}
+
+pub fn Fleet.is(f: Fleet, at: Seat) -> bool { f.engines[at.engine].life == at.life }
+
+/// Frees an engine for the next query.
+pub fn Fleet.leave(mut f: Fleet, at: Seat, now: u64) {
+    if !f.is(at) { return }
+    f.engines[at.engine].busy = false
+    f.engines[at.engine].used_ns = now
+}
+
+/// Ends the engines beyond `usual` that have had nothing to do for a while.
+pub fn Fleet.tidy(mut f: Fleet, usual: u64, held: Vec<Seat>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    let up: u64 = 0
+    for k in 0..f.engines.len_linear() { if f.engines[k].phase is .Up { up += 1 } }
+    for k in 0..f.engines.len_linear() {
+        if up <= usual { return }
+        if !(f.engines[k].phase is .Up) || f.engines[k].busy || now < f.engines[k].used_ns + SPARE_NS { continue }
+        if held.contains(Seat { engine: k, life: f.engines[k].life }) { continue }
+        f.bury(k)
+        up -= 1
+    }
+}
+
+pub fn Fleet.close(move f: Fleet) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    for k in 0..f.engines.len_linear() { f.bury(k) }
+    let Fleet { engines, .. } = move f
+    Vec.drain_with<Engine>(move engines) { move e => {
+        let Engine { child, links, .. } = move e
+        if move child is .Some(c) { c.abort() }
+        Vec.drain_with<Conn>(move links) { move l => l.close() }
+    } }
+}
+
+// ---- One engine ----
+
+priv fn no_engine(why: str) -> Fault { fault(500, "XX000", "the query engine didn't start: $why") }
+
+priv fn crashed() -> Fault { fault(500, "XX000", "the engine that ran the query crashed") }
+
+/// Starts an engine and waits until it listens.
+priv fn launch(s: Site, temp: str) -> (std.sys.IoChild, u16) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let cmd: std.sys.Command = std.sys.command(s.cfg.program)
+    cmd.args = s.cfg.engine_args.clone()
+    // The last of an option's values counts.
+    if temp.len() > 0 {
+        cmd.args.push("--temp")
+        cmd.args.push(temp.clone())
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true }) catch {
+        e => fail no_engine(std.sys.IoKind.message(e.kind))
+    }
+    let got: Result<u16, Fault> = try hello(mut child, s.secret)
+    match got {
+        .Ok(port) => (move child, port),
+        .Err(f) => {
+            child.abort()
+            fail f
+        }
+    }
+}
+
+/// Tells a new engine the secret, and hears its port.
+priv fn hello(mut child: std.sys.IoChild, secret: str) -> u16 needs { std.sys.Clock } fails { Fault } {
+    child.write_all(std.bytes.of_str("$secret\n")) catch { _ => fail no_engine("it doesn't listen") }
+    let heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    let until: u64 = std.sys.Clock.now() + START_NS
+    while !std.bytes.ends_with(heard.view_of(), "\n") {
+        let now: u64 = std.sys.Clock.now()
+        if now >= until { fail no_engine("it took too long") }
+        let n: u64 = child.read_stdout_within(mut heard, until - now) catch { _ => fail no_engine("it took too long") }
+        if n == 0 { fail no_engine("it ended at once") }
+    }
+    let port: u64 = std.text.parse_u64(std.text.from_utf8_lossy(heard.view_of()).trim()) catch { _ => fail no_engine("it said something else than its port") }
+    port.to_u16()
+}
+
+/// Waits for a turn, and gives an engine to run a query on.
+priv fn board(s: Site) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } fails { Fault } {
+    wait_turn(s)?
+    let held: Vec<Seat> = s.queries.with(|mut q: Registry| -> Vec<Seat> { q.held() })
+    let got: Result<Seat, Fault> = try {
+        match s.fleet.with(|mut f: Fleet| -> Pick { f.pick(held) }) {
+            .Use(at) => at,
+            .Full => fail fault(503, "53300", "too many queries at once"),
+            .Start(at) => {
+                raise(s, at)?
+                at
+            }
+        }
+    }
+    if got is .Err(_) { s.permits.release(1) }
+    got?
+}
+
+/// Starts the engine at a seat that [[Fleet.pick]] gave.
+priv fn raise(s: Site, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let (child, port) = launch(s, s.fleet.with(|mut f: Fleet| -> str { f.temp_of(at) })) catch { f => {
+        s.fleet.with(|mut f: Fleet| { f.bury(at.engine) })
+        fail f
+    } }
+    // Passed in a list, since a closure can't give a linear value away.
+    let box: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    box.push_linear(move child)
+    s.fleet.with(|mut f: Fleet| { settle(mut f, at, mut box, port) })
+    Vec.drain_with<std.sys.IoChild>(move box) { move c => c.abort() }
+}
+
+priv fn settle(mut f: Fleet, at: Seat, mut box: Vec<std.sys.IoChild>, port: u16) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(c) = box.try_pop() else { return }
+    if std.mem.replace(mut f.engines[at.engine].child, .Some(move c)) is .Some(old) { old.abort() }
+    f.engines[at.engine].port = port
+    f.engines[at.engine].phase = .Up
+}
+
+/// Frees the engine for the next query, once its own has stopped running.
+priv fn alight(s: Site, at: Seat) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    s.fleet.with(|mut f: Fleet| { f.leave(at, now) })
+    s.permits.release(1)
+}
+
+/// Ends an engine that no longer answers, and with it whatever it still held.
+priv fn lose(s: Site, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    s.fleet.with(|mut f: Fleet| { if f.is(at) { f.bury(at.engine) } })
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.crash(at, now) })
+}
+
+/// A connection to an engine.
+priv fn link_to(s: Site, at: Seat) -> Conn needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let now: u64 = std.sys.Clock.now()
+    let (port, ready) = s.fleet.with(|mut f: Fleet| -> (u16, Option<Conn>) { take_link(mut f, at, now) })
+    if move ready is .Some(l) { return l }
+    if port == 0 { fail crashed() }
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch { _ => {
+        lose(s, at)
+        fail crashed()
+    } }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    Conn.new(.Plain(move fd))
+}
+
+/// The engine's port, or 0 when it is gone, and a connection to it that is still good, if there is one.
+priv fn take_link(mut f: Fleet, at: Seat, now: u64) -> (u16, Option<Conn>) needs { std.sys.Net } {
+    if !f.is(at) || !(f.engines[at.engine].phase is .Up) { return (0, .None) }
+    let port: u16 = f.engines[at.engine].port
+    while f.engines[at.engine].links.try_pop() is .Some(l) {
+        if now < l.idle_ns + SPARE_NS { return (port, .Some(move l)) }
+        l.close()
+    }
+    (port, .None)
+}
+
+/// Keeps a link for the next request.
+priv fn put_link(s: Site, at: Seat, move l: Conn) needs { std.sys.Net, std.sys.Clock } {
+    l.idle_ns = std.sys.Clock.now()
+    let box: Vec<Conn> = Vec.new_linear<Conn>()
+    box.push_linear(move l)
+    s.fleet.with(|mut f: Fleet| { if f.is(at) { if box.try_pop() is .Some(x) { f.engines[at.engine].links.push_linear(move x) } } })
+    Vec.drain_with<Conn>(move box) { move x => x.close() }
+}

@@ -1,0 +1,272 @@
+/// From Arrow IPC messages to columns. Uncompressed buffers stay where they are in the message.
+///
+/// Lengths and offsets are checked against the bytes that arrived, because the C data interface has no
+/// room for them: a client reads whatever they point at.
+namespace adbc
+
+/// What a stream needs from one message to the next.
+pub struct Decoder {
+    priv schema: arrow.Schema,
+    pub dicts: Vec<Dictionary>,
+    priv lz4: lz4.DecompressScratch,
+    priv zstd: std.compress.zstd.DecompressScratch,
+}
+
+pub struct Dictionary {
+    pub stream: u64,
+    pub id: i64,
+    pub values: Column,
+}
+
+@derive(Copy)
+priv enum Codec { None, Lz4, Zstd }
+
+/// Where decoding a record batch stands: its column headers and buffers come in the schema's order.
+priv struct Walk {
+    priv nodes: Vec<u8>,
+    priv node: u64,
+    priv buffers: Vec<u8>,
+    priv buffer: u64,
+    /// Where the body starts in the message, and its length.
+    priv body: u64,
+    priv len: u64,
+    priv codec: Codec,
+    priv stream: u64,
+}
+
+/// More than any batch holds, so that arithmetic on lengths can't overflow.
+priv const MAX_LENGTH: u64 = 0xff_ffff_ffff
+
+priv fn corrupt(why: str) -> client.Error { client.Error { kind: .Internal, message: "the server sent a bad Arrow batch: $why", sqlstate: "08P01" } }
+
+priv fn unreadable(e: arrow.Error) -> client.Error { corrupt("$e") }
+
+priv const READ: arrow.IpcReadOptions = arrow.IpcReadOptions { max_message_bytes: 67_108_864, max_decompressed_bytes: 0xff_ffff_ffff };
+
+/// Reads the schema message that starts a stream.
+pub fn Decoder.start(message: [u8]) -> Decoder fails { client.Error } {
+    let schema: arrow.Schema = try {
+        let r = arrow.StreamReader.with_options(message, READ)?
+        r.schema().to_owned()
+    } catch { e => fail unreadable(e) }
+    Decoder { schema: schema, dicts: [], lz4: lz4.DecompressScratch.new(), zstd: std.compress.zstd.DecompressScratch.new() }
+}
+
+pub fn Decoder.shape(d: Decoder) -> Shape { shape_of_schema(d.schema) }
+
+/// Decodes one record batch into the struct of its columns.
+pub fn Decoder.batch(mut d: Decoder, message: [u8], stream: u64) -> Column fails { client.Error } {
+    try {
+        let .Some(m) = arrow.parse_encapsulated_message(message, 0, READ)? else { fail corrupt("it is empty") }
+        let root: arrow.FbTable = arrow.FbTable.root(message[m.fb_start..m.fb_start + m.fb_len])?
+        let .Some(t) = root.get_table(8)? else { fail corrupt("it has no header") }
+        let fields: Vec<arrow.Field> = d.schema.fields.clone()
+        d.columns(message, t, m.body_start, m.body_len, fields, stream)?
+    } catch {
+        client.Error { kind, message: text, sqlstate, status } => fail client.Error { kind: kind, message: text, sqlstate: sqlstate, status: status }
+        _ => fail corrupt("its header can't be read")
+    }
+}
+
+/// Takes in a dictionary, replacing an earlier one with its id.
+pub fn Decoder.dictionary(mut d: Decoder, message: [u8], stream: u64) fails { client.Error } {
+    try {
+        let .Some(m) = arrow.parse_encapsulated_message(message, 0, READ)? else { fail corrupt("it is empty") }
+        let root: arrow.FbTable = arrow.FbTable.root(message[m.fb_start..m.fb_start + m.fb_len])?
+        let .Some(t) = root.get_table(8)? else { fail corrupt("it has no header") }
+        let id: i64 = t.get_i64(4, 0)?
+        if t.get_bool(8, false)? { fail client.Error.new(.Unsupported, "the server sent a delta dictionary") }
+        let .Some(data) = t.get_table(6)? else { fail corrupt("a dictionary has no values") }
+        let .Some(of) = find_values(d.schema.fields, id) else { fail corrupt("a dictionary belongs to no column") }
+        let batch: Column = d.columns(message, data, m.body_start, m.body_len, [arrow.Field.new("", move of, true)], stream)?
+        let .Some(values) = batch.kids.try_pop() else { fail corrupt("a dictionary has no values") }
+        // It outlives its message.
+        let kept = Dictionary { stream: stream, id: id, values: owned(values, message) }
+        for i in 0..d.dicts.len() {
+            if d.dicts[i].stream == stream && d.dicts[i].id == id {
+                d.dicts[i] = move kept
+                return
+            }
+        }
+        d.dicts.push(move kept)
+    } catch {
+        client.Error { kind, message: text, sqlstate, status } => fail client.Error { kind: kind, message: text, sqlstate: sqlstate, status: status }
+        _ => fail corrupt("its header can't be read")
+    }
+}
+
+/// The type of the values in dictionary `id`.
+priv fn find_values(fields: Vec<arrow.Field>, id: i64) -> Option<arrow.DataType> {
+    for f in fields {
+        let inside: Vec<arrow.Field> = match f.data_type {
+            .Dictionary { value_type, .. } => {
+                if f.dict_id == .Some(id) { return .Some(value_type.get()) }
+                [arrow.Field.new("", value_type.get(), true)]
+            }
+            .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => [item.get()]
+            .Struct { fields: inner } => inner.clone()
+            _ => []
+        }
+        if inside.len() > 0 {
+            if find_values(inside, id) is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+priv fn owned(c: Column, message: [u8]) -> Column {
+    Column {
+        length: c.length, nulls: c.nulls, dict: c.dict,
+        slabs: [match s {
+            .Absent => Slab.Absent
+            .Part { at, len } => Slab.Own { bytes: message[at..at + len].to_vec() }
+            .Own { bytes } => Slab.Own { bytes: bytes.clone() }
+        } for s in c.slabs],
+        kids: [owned(k, message) for k in c.kids],
+    }
+}
+
+priv fn Decoder.columns(mut d: Decoder, message: [u8], t: arrow.FbTable, body: u64, len: u64, fields: Vec<arrow.Field>, stream: u64) -> Column fails { client.Error, arrow.Error } {
+    let rows: i64 = t.get_i64(4, 0)?
+    if rows < 0 || rows.to_u64() > MAX_LENGTH { fail corrupt("its length is out of range") }
+    let codec: Codec = match t.get_table(10)? {
+        .None => .None
+        .Some(c) => if c.get_u8(4, 0)? == 0 { .Lz4 } else { .Zstd }
+    }
+    let nodes: Vec<u8> = match t.get_struct_vec(6, 16)? { .Some((b, _)) => b.to_vec(), .None => [] }
+    let buffers: Vec<u8> = match t.get_struct_vec(8, 16)? { .Some((b, _)) => b.to_vec(), .None => [] }
+    let w = Walk { nodes: nodes, node: 0, buffers: buffers, buffer: 0, body: body, len: len, codec: codec, stream: stream }
+    let kids: Vec<Column> = []
+    for f in fields {
+        let k: Column = d.column(message, mut w, f, 0)?
+        if k.length != rows.to_u64() { fail corrupt("its columns differ in length") }
+        kids.push(move k)
+    }
+    Column { length: rows.to_u64(), nulls: 0, slabs: [Slab.Absent], kids: move kids }
+}
+
+priv fn Decoder.column(mut d: Decoder, message: [u8], mut w: Walk, f: arrow.Field, depth: u64) -> Column fails { client.Error, arrow.Error } {
+    if depth > 64 { fail corrupt("its types are nested too deeply") }
+    if w.node * 16 + 16 > w.nodes.len() { fail corrupt("a column is missing") }
+    let length: u64 = std.bytes.load_u64_le(w.nodes, w.node * 16)
+    let nulls: u64 = std.bytes.load_u64_le(w.nodes, w.node * 16 + 8)
+    w.node += 1
+    if length > MAX_LENGTH || nulls > length { fail corrupt("a column's length is out of range") }
+    let c = Column { length: length, nulls: nulls, slabs: [] }
+    if f.data_type is .Null {
+        c.nulls = length
+        return c
+    }
+    // Validity comes first, and may be left out when nothing is null.
+    let valid: Slab = d.slab(message, mut w)?
+    let bits: u64 = (length + 7) / 8
+    if nulls == 0 { valid = Slab.Absent } else if slab_len(valid) < bits { fail corrupt("a validity bitmap is too short") }
+    c.slabs.push(move valid)
+    match f.data_type {
+        .Boolean => c.slabs.push(d.sized(message, mut w, bits)?)
+        .Utf8 | .Binary | .LargeUtf8 | .LargeBinary => {
+            let large: bool = f.data_type is .LargeUtf8 || f.data_type is .LargeBinary
+            let offsets: Slab = d.offsets(message, mut w, length, large)?
+            let data: Slab = d.slab(message, mut w)?
+            check_offsets(slab_view(offsets, message), length, slab_len(data), large)?
+            c.slabs.push(move offsets)
+            c.slabs.push(move data)
+        }
+        .FixedSizeBinary { byte_width } => {
+            if byte_width < 0 { fail corrupt("a column has a negative width") }
+            c.slabs.push(d.sized(message, mut w, length * byte_width.to_u64())?)
+        }
+        .List { item } | .LargeList { item } => {
+            let large: bool = f.data_type is .LargeList { .. }
+            let offsets: Slab = d.offsets(message, mut w, length, large)?
+            let kid: Column = d.column(message, mut w, item.view(), depth + 1)?
+            check_offsets(slab_view(offsets, message), length, kid.length, large)?
+            c.slabs.push(move offsets)
+            c.kids.push(move kid)
+        }
+        .FixedSizeList { item, list_size } => {
+            let kid: Column = d.column(message, mut w, item.view(), depth + 1)?
+            if list_size < 0 || kid.length < length * list_size.to_u64() { fail corrupt("a list has too few items") }
+            c.kids.push(move kid)
+        }
+        .Struct { fields } => {
+            for k in fields {
+                let kid: Column = d.column(message, mut w, k, depth + 1)?
+                if kid.length < length { fail corrupt("a struct's column is too short") }
+                c.kids.push(move kid)
+            }
+        }
+        .Dictionary { key_type, .. } => {
+            let width: u64 = match key_type { .Int8 | .UInt8 => 1, .Int16 | .UInt16 => 2, .Int32 | .UInt32 => 4, .Int64 | .UInt64 => 8 }
+            c.slabs.push(d.sized(message, mut w, length * width)?)
+            let id: i64 = f.dict_id ?? 0
+            for i in 0..d.dicts.len() {
+                if d.dicts[i].stream == w.stream && d.dicts[i].id == id { c.dict = .Some(i) }
+            }
+            if c.dict is .None { fail corrupt("a dictionary is missing") }
+        }
+        _ => {
+            let .Some(width) = f.data_type.primitive_byte_width() else { fail corrupt("it has a column of an unknown type") }
+            c.slabs.push(d.sized(message, mut w, length * width)?)
+        }
+    }
+    c
+}
+
+/// The next buffer, decompressed.
+priv fn Decoder.slab(mut d: Decoder, message: [u8], mut w: Walk) -> Slab fails { client.Error } {
+    if w.buffer * 16 + 16 > w.buffers.len() { fail corrupt("a buffer is missing") }
+    let at: u64 = std.bytes.load_u64_le(w.buffers, w.buffer * 16)
+    let len: u64 = std.bytes.load_u64_le(w.buffers, w.buffer * 16 + 8)
+    w.buffer += 1
+    if at > w.len || len > w.len - at { fail corrupt("a buffer lies outside it") }
+    let from: u64 = w.body + at
+    if len == 0 || w.codec is .None { return Slab.Part { at: from, len: len } }
+    if len < 8 { fail corrupt("a compressed buffer is too short") }
+    let whole: i64 = std.bytes.load_i64_le(message, from)
+    // The server leaves alone what doesn't get smaller.
+    if whole == -1 { return Slab.Part { at: from + 8, len: len - 8 } }
+    if whole < 0 || whole.to_u64() > MAX_LENGTH { fail corrupt("a buffer's length is out of range") }
+    let n: u64 = whole.to_u64()
+    let packed: [u8] = message[from + 8..from + len]
+    // No codec packs more than about 1:255 in LZ4 blocks; Zstd can, and grows as it goes.
+    let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(n, packed.len() * 256 + 64))
+    let ok: bool = match w.codec {
+        .Lz4 => (try lz4.decompress_frame_with_scratch_into(packed, n, mut d.lz4, mut out)) is .Ok(_)
+        _ => (try std.compress.zstd.decompress_with_scratch_into(packed, n, mut d.zstd, mut out)) is .Ok(_)
+    }
+    if !ok || out.len() != n { fail corrupt("a buffer can't be decompressed") }
+    Slab.Own { bytes: move out }
+}
+
+/// The next buffer, which must hold `need` bytes.
+priv fn Decoder.sized(mut d: Decoder, message: [u8], mut w: Walk, need: u64) -> Slab fails { client.Error } {
+    let s: Slab = d.slab(message, mut w)?
+    if slab_len(s) < need { fail corrupt("a buffer is too short") }
+    s
+}
+
+/// An offsets buffer. A writer may leave it out when there are no rows, but readers expect one offset.
+priv fn Decoder.offsets(mut d: Decoder, message: [u8], mut w: Walk, length: u64, large: bool) -> Slab fails { client.Error } {
+    let width: u64 = if large { 8 } else { 4 }
+    let s: Slab = d.slab(message, mut w)?
+    if length == 0 && slab_len(s) < width { return Slab.Own { bytes: Vec.filled<u8>(width, 0) } }
+    if slab_len(s) < (length + 1) * width { fail corrupt("an offsets buffer is too short") }
+    s
+}
+
+priv fn check_offsets(offsets: [u8], length: u64, limit: u64, large: bool) fails { arrow.Error } {
+    if large { arrow.validate_offsets_i64(offsets, 0, length, limit)? } else { arrow.validate_offsets_i32(offsets, 0, length, limit)? }
+}
+
+pub fn slab_len(s: Slab) -> u64 {
+    match s { .Absent => 0, .Part { len, .. } => len, .Own { bytes } => bytes.len() }
+}
+
+pub fn slab_view(s: Slab, message: [u8]) -> [u8] from { s, message } {
+    match s {
+        .Absent => message[0..0]
+        .Part { at, len } => message[at..at + len]
+        .Own { bytes } => bytes.view_of()
+    }
+}

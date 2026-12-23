@@ -1,0 +1,303 @@
+/// Writes one snapshot over files that are already in place.
+namespace lake
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Data
+    PositionDeletes
+    EqualityDeletes
+}
+
+/// A file of the table: where it is on disk, and the URL readers will use.
+@derive(Eq, Show)
+pub struct Source {
+    pub path: str,
+    pub url: str,
+    pub role: Role = .Data,
+    /// The columns an equality delete compares.
+    pub equality_ids: Vec<i32> = [],
+    /// The partition a delete file is for, as months from 1970-01. A delete applies only within its
+    /// own partition. Data files say it themselves.
+    pub month: i32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Options {
+    /// Write column bounds and null counts. Without them only partitions can rule a file out.
+    pub stats: bool = true,
+    /// Partition by the month of this date column, or not at all when empty. Each data file must
+    /// hold a single month.
+    pub month_of: str = "",
+    /// Data files in one manifest.
+    pub manifest_files: u64 = 1000,
+}
+
+@derive(Eq, Show)
+pub struct Written {
+    pub metadata: str,
+    pub rows: i64,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+priv const SNAPSHOT: i64 = 1
+/// A fixed clock, so the same files always give the same metadata.
+priv const WHEN_MS: i64 = 1_766_448_000_000
+
+priv struct Placed {
+    priv src: Source,
+    priv info: FileInfo,
+    /// Months from 1970-01, or 0 in an unpartitioned table.
+    priv month: i32,
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+/// Months from 1970-01 to the month of day `d`.
+pub fn month_of_day(d: i64) -> i32 {
+    let t: std.time.DateTime = std.time.utc(std.time.Timestamp { ns: d * 86_400_000_000_000 })
+    let text: str = std.time.format_civil(t, "%Y %m")
+    let parts: Vec<str> = text.split(" ")
+    let y: i64 = std.text.parse_i64(parts[0]) ?? 1970
+    let m: i64 = std.text.parse_i64(parts[1]) ?? 1
+    ((y - 1970) * 12 + m - 1).to_i32()
+}
+
+priv fn place_file(s: Source, month_of: str) -> Placed needs { std.sys.Fs } fails { LakeError } {
+    let info: FileInfo = inspect(s.path)?
+    let p = Placed { src: s.clone(), info: move info, month: s.month }
+    if month_of.len() == 0 || s.role != .Data { return p }
+    for i in 0..p.info.columns.len() {
+        if p.info.columns[i].name != month_of { continue }
+        let (lo, hi): (Option<i64>, Option<i64>) = match (p.info.summaries[i].lo, p.info.summaries[i].hi) {
+            (.Some(a), .Some(b)) => (load_int(a), load_int(b))
+            _ => (.None, .None)
+        }
+        let .Some(a) = lo else { break }
+        let .Some(b) = hi else { break }
+        if month_of_day(a) != month_of_day(b) { fail .File { path: s.path.clone(), why: "holds more than one month of $month_of" } }
+        p.month = month_of_day(a)
+        return p
+    }
+    fail .File { path: s.path.clone(), why: "has no bounds for $month_of" }
+}
+
+priv fn schema_json(cols: Vec<Column>) -> str {
+    let s: str = "{\"type\":\"struct\",\"schema-id\":0,\"fields\":["
+    for i in 0..cols.len() {
+        if i > 0 { s.push(",") }
+        s.push("{\"id\":${cols[i].id},\"name\":${quote(cols[i].name)},\"required\":${cols[i].required},\"type\":${quote(cols[i].type_name)}}")
+    }
+    s.push("]}")
+    s
+}
+
+priv fn spec_fields(cols: Vec<Column>, month_of: str) -> str {
+    for c in cols {
+        if month_of.len() > 0 && c.name == month_of {
+            return "[{\"source-id\":${c.id},\"field-id\":1000,\"name\":${quote("${month_of}_month")},\"transform\":\"month\"}]"
+        }
+    }
+    "[]"
+}
+
+priv fn map_type(key: i64, value: i64, item: str) -> str {
+    "[\"null\",{\"type\":\"array\",\"logicalType\":\"map\",\"items\":{\"type\":\"record\",\"name\":\"k${key}_v$value\",\"fields\":[{\"name\":\"key\",\"type\":\"int\",\"field-id\":$key},{\"name\":\"value\",\"type\":\"$item\",\"field-id\":$value}]}}]"
+}
+
+/// The Avro schema of a manifest. `month_of` names the partition source, or is empty.
+priv fn entry_schema(month_of: str) -> str {
+    let part: str = if month_of.len() == 0 { "" } else { "{\"name\":${quote("${month_of}_month")},\"type\":[\"null\",\"int\"],\"default\":null,\"field-id\":1000}" }
+    let s: str = "{\"type\":\"record\",\"name\":\"manifest_entry\",\"fields\":[{\"name\":\"status\",\"type\":\"int\",\"field-id\":0},{\"name\":\"snapshot_id\",\"type\":[\"null\",\"long\"],\"default\":null,\"field-id\":1},{\"name\":\"sequence_number\",\"type\":[\"null\",\"long\"],\"default\":null,\"field-id\":3},{\"name\":\"file_sequence_number\",\"type\":[\"null\",\"long\"],\"default\":null,\"field-id\":4},{\"name\":\"data_file\",\"type\":{\"type\":\"record\",\"name\":\"r2\",\"fields\":["
+    s.push("{\"name\":\"content\",\"type\":\"int\",\"field-id\":134},{\"name\":\"file_path\",\"type\":\"string\",\"field-id\":100},{\"name\":\"file_format\",\"type\":\"string\",\"field-id\":101},{\"name\":\"partition\",\"type\":{\"type\":\"record\",\"name\":\"r102\",\"fields\":[$part]},\"field-id\":102},{\"name\":\"record_count\",\"type\":\"long\",\"field-id\":103},{\"name\":\"file_size_in_bytes\",\"type\":\"long\",\"field-id\":104}")
+    s.push(",{\"name\":\"column_sizes\",\"type\":${map_type(117, 118, "long")},\"default\":null,\"field-id\":108}")
+    s.push(",{\"name\":\"value_counts\",\"type\":${map_type(119, 120, "long")},\"default\":null,\"field-id\":109}")
+    s.push(",{\"name\":\"null_value_counts\",\"type\":${map_type(121, 122, "long")},\"default\":null,\"field-id\":110}")
+    s.push(",{\"name\":\"lower_bounds\",\"type\":${map_type(126, 127, "bytes")},\"default\":null,\"field-id\":125}")
+    s.push(",{\"name\":\"upper_bounds\",\"type\":${map_type(129, 130, "bytes")},\"default\":null,\"field-id\":128}")
+    s.push(",{\"name\":\"split_offsets\",\"type\":[\"null\",{\"type\":\"array\",\"items\":\"long\",\"element-id\":133}],\"default\":null,\"field-id\":132}")
+    s.push(",{\"name\":\"equality_ids\",\"type\":[\"null\",{\"type\":\"array\",\"items\":\"int\",\"element-id\":136}],\"default\":null,\"field-id\":135}")
+    s.push(",{\"name\":\"sort_order_id\",\"type\":[\"null\",\"int\"],\"default\":null,\"field-id\":140}]},\"field-id\":2}]}")
+    s
+}
+
+priv const LIST_SCHEMA: str = "{\"type\":\"record\",\"name\":\"manifest_file\",\"fields\":[{\"name\":\"manifest_path\",\"type\":\"string\",\"field-id\":500},{\"name\":\"manifest_length\",\"type\":\"long\",\"field-id\":501},{\"name\":\"partition_spec_id\",\"type\":\"int\",\"field-id\":502},{\"name\":\"content\",\"type\":\"int\",\"field-id\":517},{\"name\":\"sequence_number\",\"type\":\"long\",\"field-id\":515},{\"name\":\"min_sequence_number\",\"type\":\"long\",\"field-id\":516},{\"name\":\"added_snapshot_id\",\"type\":\"long\",\"field-id\":503},{\"name\":\"added_files_count\",\"type\":\"int\",\"field-id\":504},{\"name\":\"existing_files_count\",\"type\":\"int\",\"field-id\":505},{\"name\":\"deleted_files_count\",\"type\":\"int\",\"field-id\":506},{\"name\":\"added_rows_count\",\"type\":\"long\",\"field-id\":512},{\"name\":\"existing_rows_count\",\"type\":\"long\",\"field-id\":513},{\"name\":\"deleted_rows_count\",\"type\":\"long\",\"field-id\":514},{\"name\":\"partitions\",\"type\":[\"null\",{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"r508\",\"fields\":[{\"name\":\"contains_null\",\"type\":\"boolean\",\"field-id\":509},{\"name\":\"contains_nan\",\"type\":[\"null\",\"boolean\"],\"default\":null,\"field-id\":518},{\"name\":\"lower_bound\",\"type\":[\"null\",\"bytes\"],\"default\":null,\"field-id\":510},{\"name\":\"upper_bound\",\"type\":[\"null\",\"bytes\"],\"default\":null,\"field-id\":511}]},\"element-id\":508}],\"default\":null,\"field-id\":507}]}"
+
+/// Writes a map of longs, leaving out columns without a value.
+priv fn put_counts(mut b: std.bytes.Bytes, p: Placed, pick: Summary -> Option<i64>) {
+    put_some(mut b, true)
+    let n: u64 = 0
+    for s in p.info.summaries { if pick(s) is .Some(_) { n += 1 } }
+    start_array(mut b, n)
+    for i in 0..p.info.summaries.len() {
+        if pick(p.info.summaries[i]) is .Some(v) {
+            put_long(mut b, p.info.columns[i].id.to_i64())
+            put_long(mut b, v)
+        }
+    }
+    end_array(mut b)
+}
+
+priv fn put_bounds(mut b: std.bytes.Bytes, p: Placed, upper: bool) {
+    put_some(mut b, true)
+    let n: u64 = 0
+    for s in p.info.summaries { if (if upper { s.hi } else { s.lo }) is .Some(_) { n += 1 } }
+    start_array(mut b, n)
+    for i in 0..p.info.summaries.len() {
+        let s: view Summary = p.info.summaries[i]
+        let v: Option<Vec<u8>> = if upper { s.hi.clone() } else { s.lo.clone() }
+        if v is .Some(x) {
+            put_long(mut b, p.info.columns[i].id.to_i64())
+            put_bytes(mut b, x)
+        }
+    }
+    end_array(mut b)
+}
+
+priv fn put_entry(mut a: Avro, p: Placed, seq: i64, opt: Options) {
+    a.rows += 1
+    put_long(mut a.out, 1)
+    put_some(mut a.out, true)
+    put_long(mut a.out, SNAPSHOT)
+    put_some(mut a.out, true)
+    put_long(mut a.out, seq)
+    put_some(mut a.out, true)
+    put_long(mut a.out, seq)
+    put_long(mut a.out, match p.src.role { .Data => 0, .PositionDeletes => 1, .EqualityDeletes => 2 })
+    put_bytes(mut a.out, p.src.url)
+    put_bytes(mut a.out, "PARQUET")
+    if opt.month_of.len() > 0 {
+        put_some(mut a.out, true)
+        put_long(mut a.out, p.month.to_i64())
+    }
+    put_long(mut a.out, p.info.rows)
+    put_long(mut a.out, p.info.size.to_i64())
+    put_counts(mut a.out, p) { (s: Summary) -> Option<i64> => .Some(s.bytes) }
+    if opt.stats || p.src.role != .Data {
+        put_counts(mut a.out, p) { (s: Summary) -> Option<i64> => .Some(s.values) }
+        put_counts(mut a.out, p) { (s: Summary) -> Option<i64> => s.nulls }
+        put_bounds(mut a.out, p, false)
+        put_bounds(mut a.out, p, true)
+    } else {
+        for _ in 0..4 { put_some(mut a.out, false) }
+    }
+    put_some(mut a.out, true)
+    start_array(mut a.out, p.info.splits.len())
+    for x in p.info.splits { put_long(mut a.out, x) }
+    end_array(mut a.out)
+    put_some(mut a.out, p.src.equality_ids.len() > 0)
+    if p.src.equality_ids.len() > 0 {
+        start_array(mut a.out, p.src.equality_ids.len())
+        for x in p.src.equality_ids { put_long(mut a.out, x.to_i64()) }
+        end_array(mut a.out)
+    }
+    put_some(mut a.out, false)
+}
+
+priv fn put_manifest(mut l: Avro, url: str, size: u64, files: [Placed], deletes: bool, seq: i64, opt: Options) {
+    l.rows += 1
+    let rows: i64 = 0
+    let lo: i32 = std.i32.MAX
+    let hi: i32 = std.i32.MIN
+    for p in files {
+        rows += p.info.rows
+        lo = std.num.min(lo, p.month)
+        hi = std.num.max(hi, p.month)
+    }
+    put_bytes(mut l.out, url)
+    put_long(mut l.out, size.to_i64())
+    put_long(mut l.out, 0)
+    put_long(mut l.out, if deletes { 1 } else { 0 })
+    put_long(mut l.out, seq)
+    put_long(mut l.out, seq)
+    put_long(mut l.out, SNAPSHOT)
+    put_long(mut l.out, files.len().to_i64())
+    put_long(mut l.out, 0)
+    put_long(mut l.out, 0)
+    put_long(mut l.out, rows)
+    put_long(mut l.out, 0)
+    put_long(mut l.out, 0)
+    put_some(mut l.out, true)
+    if opt.month_of.len() > 0 {
+        start_array(mut l.out, 1)
+        l.out.push_byte(0)
+        put_some(mut l.out, true)
+        l.out.push_byte(0)
+        for v in [lo, hi] {
+            put_some(mut l.out, true)
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le((v.to_i64() & 0xffff_ffff).to_u32())
+            put_bytes(mut l.out, b.view_of())
+        }
+    }
+    end_array(mut l.out)
+}
+
+priv fn save(path: str, move b: Vec<u8>) needs { std.sys.Fs } fails { LakeError } {
+    std.sys.Fs.write(path, b) catch { _ => fail .Io { path: path.clone() } }
+}
+
+/// Makes `sources` the table whose metadata goes in `dir`/metadata and whose location is `url`.
+/// Deletes get a later sequence number than the data, so they apply to all of it.
+pub fn create(dir: str, url: str, sources: Vec<Source>, opt: Options) -> Written needs { std.sys.Fs } fails { LakeError } requires sources.len() > 0 && opt.manifest_files > 0 {
+    std.sys.Fs.make_dir_all("$dir/metadata") catch { _ => fail .Io { path: dir.clone() } }
+    let data: Vec<Placed> = []
+    let dels: Vec<Placed> = []
+    for s in sources {
+        let p: Placed = place_file(s, opt.month_of)?
+        if s.role == .Data { data.push(move p) } else { dels.push(move p) }
+    }
+    if data.len() == 0 { fail .File { path: dir.clone(), why: "no data files" } }
+    let cols: Vec<Column> = data[0].info.columns.clone()
+    for p in data {
+        if p.info.columns != cols { fail .File { path: p.src.path.clone(), why: "its columns differ from the first file's" } }
+    }
+    let schema: str = schema_json(cols)
+    let spec: str = spec_fields(cols, opt.month_of)
+    let list = Avro.new()
+    let count: u64 = 0
+    let w = Written { metadata: "$dir/metadata/v1.metadata.json", rows: 0, bytes: 0, files: sources.len() }
+    for deletes in [false, true] {
+        let all: [Placed] = if deletes { dels } else { data }
+        let at: u64 = 0
+        while at < all.len() {
+            let end: u64 = std.num.min(at + opt.manifest_files, all.len())
+            let part: [Placed] = all[at..end]
+            let seq: i64 = if deletes { 2 } else { 1 }
+            let a = Avro.new()
+            for p in part {
+                put_entry(mut a, p, seq, opt)
+                if !deletes { w.rows += p.info.rows }
+                w.bytes += p.info.size
+            }
+            let bytes: Vec<u8> = a.finish(entry_schema(opt.month_of), [
+                ("schema", schema.clone()), ("schema-id", "0"), ("partition-spec", spec.clone()), ("partition-spec-id", "0"), ("format-version", "2"),
+                ("content", if deletes { "deletes" } else { "data" }),
+            ])
+            let name: str = "metadata/manifest-$count.avro"
+            count += 1
+            put_manifest(mut list, "$url/$name", bytes.len(), part, deletes, seq, opt)
+            save("$dir/$name", move bytes)?
+            at = end
+        }
+    }
+    save("$dir/metadata/snap-1.avro", list.finish(LIST_SCHEMA, [("format-version", "2"), ("snapshot-id", "1"), ("sequence-number", "2")]))?
+    let last: i32 = 0
+    let last_part: u64 = if opt.month_of.len() > 0 { 1000 } else { 999 }
+    for c in cols { last = std.num.max(last, c.id) }
+    let doc: str = "{\"format-version\":2,\"table-uuid\":\"00000000-0000-4000-8000-${id_of(url)}\",\"location\":${quote(url)},\"last-sequence-number\":2,\"last-updated-ms\":$WHEN_MS,\"last-column-id\":$last,\"current-schema-id\":0,\"schemas\":[$schema],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":$spec}],\"last-partition-id\":$last_part,\"default-sort-order-id\":0,\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"properties\":{},\"current-snapshot-id\":$SNAPSHOT,\"refs\":{\"main\":{\"snapshot-id\":$SNAPSHOT,\"type\":\"branch\"}},\"snapshots\":[{\"snapshot-id\":$SNAPSHOT,\"sequence-number\":2,\"timestamp-ms\":$WHEN_MS,\"manifest-list\":${quote("$url/metadata/snap-1.avro")},\"schema-id\":0,\"summary\":{\"operation\":\"append\",\"total-records\":\"${w.rows}\",\"total-data-files\":\"${data.len()}\",\"total-delete-files\":\"${dels.len()}\",\"total-files-size\":\"${w.bytes}\"}}],\"snapshot-log\":[{\"snapshot-id\":$SNAPSHOT,\"timestamp-ms\":$WHEN_MS}],\"metadata-log\":[]}"
+    save(w.metadata, std.bytes.of_str(doc))?
+    save("$dir/metadata/version-hint.text", std.bytes.of_str("1"))?
+    w
+}
+
+/// Twelve hexadecimal digits that differ between tables.
+@overflow(wrap)
+priv fn id_of(url: str) -> str {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..url.len() { h = (h ^ url.byte(i).to_u64()) * 0x100_0000_01b3 }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for i in 0..12 { out.push_byte(digits[(h >> (i * 4)) & 15]) }
+    out.to_str() ?? ""
+}
