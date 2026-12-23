@@ -8,6 +8,10 @@ priv struct TableStats {
     priv rows: f64,
     priv files: Vec<iceberg.Entry>,
     priv unread: Vec<iceberg.Manifest> = [],
+    /// Whether `files` are only the first ones that the table's one scan may want, because it has a limit that
+    /// they may meet. `unread` then starts with manifests of others, for [[rows_by_turns]]. Any other way to run the
+    /// scan sees that `files` aren't all and lists them itself.
+    priv partly: bool = false,
     /// About how many rows a byte holds of files that don't say how many they have.
     priv density: f64 = 0.0,
 }
@@ -48,6 +52,58 @@ priv fn note_scans(p: Plan, tables: Vec<TableInfo>, columns: Vec<ColumnInfo>, mu
     for i in p.inputs() { note_scans(i, tables, columns, mut out) }
 }
 
+/// How much one scan of a table takes.
+@derive(Copy)
+priv struct Need {
+    priv table: u64,
+    /// This many rows are enough, whichever they are.
+    priv rows: Option<u64>,
+    /// Whether some rows are enough, whichever they are, of those that pass a filter.
+    priv stops: bool,
+}
+
+/// Notes what the scans of `p` need, when the plan above it takes `most` rows of any kind. `cut` says that it
+/// does so after a filter.
+priv fn note_needs(p: Plan, most: Option<u64>, cut: bool, mut out: Vec<Need>) {
+    match p {
+        .Scan { table, filter, .. } => { out.push(Need { table: table, rows: if filter.len() == 0 && !cut { most } else { .None }, stops: most is .Some(_) }) }
+        .Project { input, .. } => { note_needs(input, most, cut, mut out) }
+        .Filter { input, .. } => { note_needs(input, most, true, mut out) }
+        .Sort { input, keys, limit, offset } => { note_needs(input, if keys.len() == 0 && limit is .Some(n) { .Some(std.u64.saturating_add(n, offset)) } else { .None }, false, mut out) }
+        _ => { for i in p.inputs() { note_needs(i, .None, false, mut out) } }
+    }
+}
+
+/// How many rows of table `k` are enough for each of its scans, if any number is.
+priv fn first_rows(needs: Vec<Need>, k: u64) -> Option<u64> {
+    let most: Option<u64> = .None
+    for n in needs { if n.table == k { most = .Some(std.num.max(most ?? 0, n.rows ?? return .None)) } }
+    most
+}
+
+/// Leaves the manifests of `all` from `first` on, but for `keep` of them, for later. Not worth it for few, and
+/// deletes are matched to all files at once.
+priv fn put_off(ms: Vec<iceberg.Manifest>, keep: u64, first: u64, mut all: Vec<scan.ToList>, mut st: TableStats) {
+    if all.len() - first <= keep * 2 || ms.any(|m: iceberg.Manifest| -> bool { m.deletes || m.rows < 0 }) { return }
+    let later: Vec<iceberg.Manifest> = [x.manifest.clone() for x in all[first + keep..all.len()]]
+    for m in later { st.rows += m.rows.to_f64() }
+    all.truncate(first + keep)
+    later.append_cloned(st.unread)
+    st.unread = move later
+    st.partly = true
+}
+
+/// How many of the manifests `ms` hold `n` rows, where they say it and nothing can have been deleted from them.
+priv fn enough_for(ms: Vec<iceberg.Manifest>, n: u64) -> Option<u64> {
+    if ms.any(|m: iceberg.Manifest| -> bool { m.deletes || m.rows < 0 }) { return .None }
+    let rows: u64 = 0
+    for i in 0..ms.len() {
+        rows = std.u64.saturating_add(rows, ms[i].rows.to_u64())
+        if rows >= n { return .Some(i + 1) }
+    }
+    .None
+}
+
 /// Reads the manifests of every table at once, for what they say about sizes and for the scans that
 /// follow. A manifest that no scan of `s` can want is left out when the list gives its rows.
 priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
@@ -62,7 +118,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) ->
     let known: Vec<Vec<iceberg.Manifest>> = []
     for i in 0..tables.len() {
         known.push([])
-        if tables[i].only is .Some(fs) { out[i].add(fs); continue }
+        if tables[i].only is .Some(fs) { out[i].add(fs.clone()); continue }
         let .Some(s) = tables[i].table.snapshot else { continue }
         if s.list.len() == 0 {
             known[i] = s.unlisted()
@@ -80,19 +136,32 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) ->
         }
     }
     let kept: Vec<Option<Vec<i32>>> = [.Some(w.ids.clone()) for w in wants]
+    let needs: Vec<Need> = []
+    note_needs(s.plan, .None, false, mut needs)
+    for q in s.params { note_needs(q.plan, .None, false, mut needs) }
+    for q in s.shared { note_needs(q, .None, false, mut needs) }
     let all: Vec<scan.ToList> = []
     for k in 0..tables.len() {
         let ms: view Vec<iceberg.Manifest> = known[k]
         if ms.len() == 0 { continue }
         // Equality deletes are matched to files by the bounds of any column.
         if ms.any(|m: iceberg.Manifest| -> bool { m.deletes }) { kept[k] = .None }
-        out[k] = pick_manifests(tables[k].table, wants[k].specs, ms, k, mut all)
+        out[k] = if first_rows(needs, k) is .Some(n) && enough_for(ms, n) is .Some(m) {
+            let some: TableStats = pick_manifests(tables[k].table, wants[k].specs, ms[0..m].to_vec(), k, mut all)
+            for x in ms[m..ms.len()] { some.rows += x.rows.to_f64() }
+            some
+        } else {
+            let first: u64 = all.len()
+            let some: TableStats = pick_manifests(tables[k].table, wants[k].specs, ms, k, mut all)
+            if needs.filter({ (n: Need) -> bool => n.table == k }).len() == 1 && needs.any({ (n: Need) -> bool => n.table == k && n.stops }) { put_off(ms, pool.workers() * 2, first, mut all, mut some) }
+            some
+        }
     }
     for k in 0..tables.len() { if tables[k].files.len() > 0 { out[k] = file_stats(tables[k].table, tables[k].files, wants[k].specs, pool)? } }
     if all.len() == 0 { return out }
     let whole: Vec<iceberg.Table> = [t.table.clone() for t in tables]
     let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, pool) catch { e => fail .Scan { error: e.clone() } }
-    add_found(all, found, mut out)
+    add_found(all, move found, mut out)
     out
 }
 
@@ -116,10 +185,11 @@ priv fn rows_in(st: TableStats, f: iceberg.Entry) -> f64 { if f.rows == 0 { f.si
 
 priv fn manifests_in(url: str, body: Vec<u8>) -> Vec<iceberg.Manifest> fails { exec.Error } { iceberg.parse_manifest_list(body) catch { e => fail table_error(url, e) } }
 
-priv fn add_found(all: Vec<scan.ToList>, found: Vec<Vec<iceberg.Entry>>, mut out: Vec<TableStats>) {
-    for i in 0..all.len() {
-        let files: view Vec<iceberg.Entry> = found[i]
-        out[all[i].table].add(files)
+priv fn add_found(all: Vec<scan.ToList>, move found: Vec<Vec<iceberg.Entry>>, mut out: Vec<TableStats>) {
+    let i: u64 = 0
+    for files in move found {
+        out[all[i].table].add(move files)
+        i += 1
     }
 }
 
@@ -136,10 +206,10 @@ priv fn pick_manifests(t: iceberg.Table, specs: Vec<scan.ScanSpec>, ms: Vec<iceb
     out
 }
 
-priv fn TableStats.add(mut st: TableStats, files: Vec<iceberg.Entry>) {
-    for f in files {
+priv fn TableStats.add(mut st: TableStats, move files: Vec<iceberg.Entry>) {
+    for f in move files {
         st.rows += f.rows.to_f64()
-        st.files.push(f.clone())
+        st.files.push(move f)
     }
 }
 
