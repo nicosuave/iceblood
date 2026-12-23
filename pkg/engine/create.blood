@@ -1,0 +1,188 @@
+/// `CREATE TABLE`.
+namespace engine
+
+/// The properties that aren't kept as such.
+priv const VERSION_KEY: str = "format-version"
+
+priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if c.query.len() > 0 { fail .Unsupported { what: "CREATE TABLE AS" } }
+    if c.replace { fail .Unsupported { what: "CREATE OR REPLACE TABLE" } }
+    let t: ledger.NewTable = new_table(j, c, lake)?
+    if !in_catalog(c.name, lake) {
+        let dir: str = folder_of(c.name, lake)?
+        // A table may have lost its first version since.
+        let there: bool = if (try ledger.open_folder(c.name, dir, pool)) is .Err(e) { !(e is .NoTable { .. }) } else { true }
+        if there {
+            if c.absent { return }
+            fail .Ledger { error: .Exists { name: c.name.clone() } }
+        }
+    }
+    make_empty(t, mut lake, pool) catch {
+        Error.Ledger { error: .Exists { name } } => if !c.absent { fail .Ledger { error: .Exists { name: name.clone() } } }
+        e => fail e.clone()
+    }
+}
+
+priv fn make_empty(t: ledger.NewTable, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(t.name, lake) {
+        let _ = ledger.new_named(t, false, mut lake.rest[0], pool) catch { e => fail ledger_error(e) }
+        return
+    }
+    let dir: str = folder_of(t.name, lake)?
+    let o: ledger.Open = ledger.new_folder(t, dir) catch { e => fail ledger_error(e) }
+    ledger.create_empty(mut o, pool) catch { e => fail ledger_error(e) }
+}
+
+/// The table that `c` describes.
+priv fn new_table(j: Job, c: sql.CreateTable, lake: Lake) -> ledger.NewTable needs { std.sys.Fs } fails { Error } {
+    let t = ledger.NewTable { name: full_name(c.name, lake), columns: [] }
+    let version: Option<i64> = .None
+    for (k, v) in c.options {
+        match std.text.lower(k) {
+            "format-version" | "format_version" => {
+                version = (try std.text.parse_i64(v)).ok()
+                if !(version is .Some(2) | .Some(3)) { fail .Unsupported { what: "making tables of format version $v" } }
+            }
+            "location" => { t.location = v.clone() }
+            _ => t.props.push((k.clone(), v.clone())),
+        }
+    }
+    for d in c.columns {
+        for x in t.columns { if same_name(x.name, d.name) { fail located(j.text, at_error(d.at, "there are two columns called ${d.name}")) } }
+        t.columns.push(new_column_of(j, d)?)
+    }
+    // Only the third version has these.
+    let third: bool = false
+    for x in t.columns { if x.write.len() > 0 || needs_third(x.typ) { third = true } }
+    if third && version == .Some(2) { fail said("defaults and nanoseconds need a table of format version 3") }
+    t.version = version ?? if third { 3 } else { 2 }
+    t.parts = parts_of(j, c.parts)?
+    if t.location.len() == 0 && !in_catalog(c.name, lake) { t.location = whole_path(folder_of(c.name, lake)?)? }
+    t
+}
+
+/// A local path from the root, since the table's metadata names files by it. URLs stay as they are.
+priv fn whole_path(dir: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !objstore.is_local(dir) || dir.starts_with("/") || dir.starts_with("file:") { return dir.clone() }
+    let here: str = std.sys.Fs.resolve(".") catch { _ => fail .Disk { what: "can't tell where $dir is" } }
+    let rest: str = dir.clone()
+    while rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
+    if rest == "." { here } else { "$here/$rest" }
+}
+
+priv fn new_column_of(j: Job, d: sql.ColumnDef) -> ledger.NewColumn fails { Error } {
+    let c = ledger.NewColumn { name: d.name.clone(), typ: shape_for(d.typ) catch { e => fail located(j.text, e) }, required: d.required }
+    if d.initial.len() > 0 {
+        c.write = default_json(j, d.initial[0], c.typ)?
+    }
+    c
+}
+
+/// A type as Iceberg names it.
+priv fn shape_for(t: sql.TypeDef) -> ledger.Shape fails { exec.Error } {
+    match t {
+        .One { name } => ledger.Shape.One { name: stored_name(name)? },
+        .List { item } => ledger.Shape.List { item: shape_for(item)? },
+        .Map { key, value } => ledger.Shape.Map { key: shape_for(key)?, value: shape_for(value)? },
+        .Struct { names, items } => {
+            let out: Vec<ledger.Shape> = []
+            for i in items { out.push(shape_for(i)?) }
+            for i in 0..names.len() { for k in 0..i { if same_name(names[i], names[k]) { fail wrong("a struct has two fields called ${names[i]}") } } }
+            ledger.Shape.Struct { names: names.clone(), items: move out }
+        }
+    }
+}
+
+priv fn stored_name(t: sql.TypeName) -> str fails { exec.Error } {
+    match std.text.lower(t.name) {
+        // Iceberg has no narrower ones.
+        "int" | "integer" | "smallint" | "tinyint" | "int2" | "int4" => "int",
+        "float" | "real" | "float4" => "float",
+        "fixed" => if t.params.len() == 1 && t.params[0] > 0 { "fixed[${t.params[0]}]" } else { fail wrong("FIXED takes a length") },
+        _ => match type_named(t)? {
+            .Int => "long",
+            .Decimal { precision, scale } => "decimal($precision, $scale)",
+            .Double => "double",
+            .Text => "string",
+            .Date => "date",
+            .Time => "time",
+            .Timestamp => "timestamp",
+            .TimestampTz => "timestamptz",
+            .TimestampNs => "timestamp_ns",
+            .TimestampTzNs => "timestamptz_ns",
+            .Uuid => "uuid",
+            .Blob => "binary",
+            .Bool => "boolean",
+            other => fail unsupported("columns of type ${other.name()}"),
+        },
+    }
+}
+
+/// Whether a type is new in the third version.
+priv fn needs_third(s: ledger.Shape) -> bool {
+    match s {
+        .One { name } => name.ends_with("_ns"),
+        .List { item } => needs_third(item),
+        .Map { key, value } => needs_third(key) || needs_third(value),
+        .Struct { items, .. } => {
+            for i in items { if needs_third(i) { return true } }
+            false
+        }
+    }
+}
+
+priv fn parts_of(j: Job, ps: Vec<sql.PartDef>) -> Vec<ledger.NewPart> fails { Error } {
+    let out: Vec<ledger.NewPart> = []
+    for p in ps {
+        let name: str = match p.transform { "years" => "year", "months" => "month", "days" | "date" => "day", "hours" | "date_hour" => "hour", t => t.clone() }
+        let t: iceberg.Transform = iceberg.parse_transform(if name == "bucket" || name == "truncate" { "$name[${p.amount}]" } else { name })
+        if t == .Unknown || (t is .Bucket { .. } | .Truncate { .. }) && p.amount == 0 { fail located(j.text, at_error(p.at, "tables are partitioned by columns, and by year, month, day, hour, bucket(n, ..) or truncate(n, ..) of them")) }
+        out.push(ledger.NewPart { column: p.column.clone(), transform: t })
+    }
+    out
+}
+
+// ---- Defaults ----
+
+/// The value of `e` as the metadata of a column of type `s` has it.
+priv fn default_json(j: Job, e: sql.Expr, s: ledger.Shape) -> str fails { Error } {
+    let .One { name } = s else { fail .Unsupported { what: "defaults of lists, maps and structs" } }
+    let t: exec.Type = named_type(name)
+    let b: Binder = new_binder([], j.known)
+    let bound: exec.Ex = bind_expr(mut b, e) catch { x => fail located(j.text, x) }
+    let x: exec.Ex = cast(move bound, t) catch { x => fail located(j.text, x) }
+    json_of(x, t)?
+}
+
+/// The type of values in a column whose type Iceberg calls `name`.
+priv fn named_type(name: str) -> exec.Type { exec.type_of(iceberg.type_from(name)) ?? .Null }
+
+priv fn json_of(x: exec.Ex, t: exec.Type) -> str fails { Error } {
+    if x.op == .Null { return "" }
+    if x.op != .Const { fail said("a column's default has to be a constant") }
+    match t {
+        .Bool => if x.v != 0 { "true" } else { "false" },
+        .Int => "${x.v}",
+        .Double => {
+            let d: f64 = std.f64.from_bits(x.v.to_u64())
+            if d != d || d - d != 0.0 { fail said("a default has to be a finite number") }
+            "$d"
+        }
+        .Text | .Uuid => ledger.quoted(x.s),
+        .Blob => "\"${std.enc.hex_str(exec.bytes_of(.Blob, x.s))}\"",
+        .Decimal { .. } => "\"${exec.show_wide(t, x.value())}\"",
+        .Timestamp | .TimestampNs => "\"${exec.show_value(t, x.v).replace(" ", "T")}\"",
+        .TimestampTz | .TimestampTzNs => "\"${exec.show_value(t, x.v).replace(" ", "T").replace("+00", "")}+00:00\"",
+        _ => "\"${exec.show_value(t, x.v)}\"",
+    }
+}
+
+/// What rows get in column `f` that don't say, as text that SQL reads.
+priv fn default_of(o: ledger.Open, f: iceberg.Field) -> Option<str> {
+    let raw: str = o.write_default(f.id)?
+    if raw == "null" { return .None }
+    let s: str = if raw.starts_with("\"") { (try std.json.Cursor.new(raw).as_str()).ok()? } else { raw }
+    if f.typ != .Binary { return .Some(s) }
+    let b: Vec<u8> = (try std.text.from_hex(s)).ok()?
+    .Some(exec.show_bytes(.Blob, b))
+}
