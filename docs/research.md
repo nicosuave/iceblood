@@ -263,9 +263,9 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 |---|---|---|---|
 | T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
 | T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Partly: `pkg/puffin` writes files in pieces and reads footers, and `Table.statistics` lists our blobs of every snapshot. A blob's place is in its properties, so a search needs no footer. **Missing:** registering a file, matching data files |
-| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | **Missing** |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built in `pkg/fts`, not used yet: 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
 | T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
-| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | **Missing** |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built in `pkg/fts`, not used yet: blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
 | T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
 | T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
@@ -298,8 +298,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
 | N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
 | N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
-| T11 | A document's exact length beside each posting (ParadeDB) | F3 | **Missing** |
-| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | **Missing** |
+| T11 | A document's exact length beside each posting (ParadeDB) | F3 | Built in `pkg/fts`, not used yet: exact lengths beside the counts, as differences from the shortest in the block |
+| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | Built in `pkg/fts`, not used yet: a block of rows is a bitmap where that is shorter |
 | T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
 | T14 | A filter for absent terms, read in blocks (Doris) | CH dropped its own, so measure first | **Missing** |
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
