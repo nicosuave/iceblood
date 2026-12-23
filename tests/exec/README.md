@@ -7,6 +7,13 @@ the steadier number on a shared machine.
 python tests/exec/two_builds.py ./before ./after /data/tpcds_sf10 /data/queries d51 d97
 ```
 
+`against_duckdb.py BIN LAKE TABLES QUERIES` times a folder of queries in iceblood and DuckDB. `first/` holds
+queries over TPC-H's `lineitem` that want the first rows, groups or values of something:
+
+```sh
+python tests/exec/against_duckdb.py ./iceblood /data/tpch_sf1 lineitem tests/exec/first
+```
+
 The checks of the answers are in [sql-compare](../sql-compare/README.md). Build with its `tiny.sh` for them:
 tables large enough for every core's paths would take too long to compare.
 

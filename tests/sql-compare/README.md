@@ -33,7 +33,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
 - `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
 - `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
-- `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB.
+- `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
 
@@ -55,7 +55,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 
 - `abn.py QDIR LAKE BIN...`: times of several builds, best of 9, taken in turns.
 - `cores.py BIN LAKE QDIR`: how many cores each query keeps busy. `profall.sh BIN LAKE QDIR [PERF]`: profiles all queries and adds the time up by function.
-- `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. `truths.py BIN SEED N`: AND, OR and NOT with nulls, as filters, in CASE and as values. `argmax.py BIN SEED N`: `arg_min` and `arg_max` by numbers, dates, times and texts. All against DuckDB, over the tables of mk.py.
+- `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. `truths.py BIN SEED N`: AND, OR and NOT with nulls, as filters, in CASE and as values. `argmax.py BIN SEED N`: `arg_min` and `arg_max` by numbers, dates, times and texts. `firstgroups.py BIN SEED N`: the first groups by one of their keys. All against DuckDB, over the tables of mk.py.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).
