@@ -1,5 +1,5 @@
 """The same statements on simulated S3 behind a REST catalog that validates every commit with PyIceberg.
-rest.py ICEBLOOD CATALOG_SCRIPT, where the script is ../writes/rest_catalog.py."""
+rest.py ICEBLOOD CATALOG_SCRIPT, where the script is tests/writes/rest_catalog.py."""
 import os, socket, subprocess, sys, time
 
 import boto3
