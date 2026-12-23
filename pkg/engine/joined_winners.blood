@@ -1,0 +1,239 @@
+/// The first rows of a join, or of groups made from one, with the text of a big table read last: only
+/// for the rows that win. StarRocks reads columns late above joins too, by row number (#70412).
+///
+/// Groups need more care. Of `GROUP BY c_custkey, c_name`, the name can wait only if the key settles
+/// it, and nothing in an Iceberg table promises that. So the groups are made by the key alone, with
+/// the first and the last place of their rows. Where the two differ in any group, the key was no key,
+/// and the query runs as written.
+namespace engine
+
+/// A column of the result that is only handed on from a scan.
+priv struct Late {
+    /// The result's column.
+    priv out: u64,
+    /// What each operator on the way down calls it, the scan last.
+    priv path: Vec<u64>,
+}
+
+/// A scan whose columns wait.
+priv struct Waiting {
+    /// Which part of the region it is.
+    priv part: u64,
+    priv table: u64,
+    priv ids: Vec<u64>,
+    priv fields: Vec<u64>,
+    /// The place of a row, or the first and the last of a group.
+    priv place: u64,
+    priv first: u64,
+    priv last: u64,
+}
+
+priv fn Late.id(l: Late) -> u64 { l.path[l.path.len() - 1] }
+
+/// `late` one operator further down, where `items` make the columns: those that are plain columns
+/// which nothing else reads.
+priv fn through(late: Vec<Late>, items: Vec<(u64, exec.Ex)>, others: Vec<exec.Ex>) -> Vec<Late> {
+    let ids: Vec<u64> = [l.id() for l in late]
+    let read: Vec<u64> = []
+    for e in others { want(mut read, e) }
+    for (id, e) in items { if !ids.contains(id) || e.op != .Col { want(mut read, e) } }
+    let out: Vec<Late> = []
+    for l in late {
+        for (id, e) in items {
+            if id != l.id() || e.op != .Col || read.contains(e.v.to_u64()) { continue }
+            let next: Late = l.clone()
+            next.path.push(e.v.to_u64())
+            out.push(move next)
+        }
+    }
+    out
+}
+
+/// `late` without the columns that `all` read.
+priv fn unread(late: Vec<Late>, all: Vec<exec.Ex>) -> Vec<Late> {
+    let read: Vec<u64> = []
+    for e in all { want(mut read, e) }
+    [l.clone() for l in late if !read.contains(l.id())]
+}
+
+/// The region under `p` with at most one aggregate between, and what of `late` can wait above it.
+priv fn find_late(p: Plan, late: Vec<Late>, grouped: bool) -> Option<(Region, Option<AggInfo>, Vec<Late>)> {
+    if late.len() == 0 { return .None }
+    match p {
+        .Filter { input, all } => find_late(input, unread(late, all), grouped),
+        .Project { input, items } => find_late(input, through(late, items, []), grouped),
+        .Aggregate { input, agg } => {
+            if grouped || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+            let others: Vec<exec.Ex> = []
+            for a in agg.aggs {
+                others.append_cloned(a.arg)
+                others.append_cloned(a.filter)
+            }
+            let .Some((reg, _, found)) = find_late(input, through(late, agg.keys, others), true) else { return .None }
+            .Some((move reg, .Some(agg.clone()), move found))
+        }
+        .Region { inner } => {
+            let on: Vec<exec.Ex> = inner.all.clone()
+            for h in inner.hung { on.append_cloned(h.join.on) }
+            .Some((inner.clone(), .None, unread(late, on)))
+        }
+        _ => .None,
+    }
+}
+
+/// Whether the keys of `agg` seem to settle which row of the scan of `ids` a group has. Only a guess:
+/// see [[broken]].
+priv fn seems_settled(r: Runner, reg: Region, agg: AggInfo, ids: Vec<u64>, rows: f64) -> bool {
+    for (_, e) in agg.keys {
+        if e.op != .Col { continue }
+        let same: Vec<u64> = tied(reg.all, e.v.to_u64())
+        same.push(e.v.to_u64())
+        for id in same {
+            if !ids.contains(id) { continue }
+            if r.known.lookup(id) is .Some(c) { if (c.bounded || c.counted) && c.distinct >= rows * 0.9 { return true } }
+        }
+    }
+    false
+}
+
+/// The scans of `reg` that are big enough for some of `late` to wait, texts among them.
+priv fn pick_waiting(mut r: Runner, reg: Region, agg: Option<AggInfo>, late: Vec<Late>) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    for i in 0..reg.parts.len() {
+        let .Scan { table, ids, fields, filter, .. } = reg.parts[i] else { continue }
+        let mine: Vec<u64> = [l.id() for l in unread(late, filter)]
+        let wait: Vec<u64> = [k for k in 0..ids.len() if mine.contains(ids[k])]
+        let texts: u64 = 0
+        for k in wait { if r.columns[ids[k]].typ.is_bytes() { texts += 1 } }
+        if texts == 0 { continue }
+        let (rows, raw) = estimate(mut r, reg.parts[i])
+        if rows < SMALL { continue }
+        if agg is .Some(a) { if !seems_settled(r, reg, a, ids, raw) { continue } }
+        let place: u64 = new_id(mut r, .Int)
+        let (first, last): (u64, u64) = if agg is .Some(_) { (new_id(mut r, .Int), new_id(mut r, .Int)) } else { (place, place) }
+        out.push(Waiting { part: i, table: table, ids: [ids[k] for k in wait], fields: [fields[k] for k in wait], place: place, first: first, last: last })
+    }
+    out
+}
+
+/// `p` without the columns `gone`, but with the places of `ws`.
+priv fn with_places(p: Plan, gone: Vec<u64>, ws: Vec<Waiting>) -> Plan {
+    match p {
+        .Filter { input, all } => Plan.Filter { input: with_places(input, gone, ws), all: all.clone() },
+        .Project { input, items } => {
+            let keep: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if !gone.contains(id)]
+            for w in ws { keep.push((w.first, exec.Ex.col(w.first, .Int))) }
+            Plan.Project { input: with_places(input, gone, ws), items: move keep }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.keys = [(id, e.clone()) for (id, e) in agg.keys if !gone.contains(id)]
+            for w in ws {
+                a.aggs.push(exec.Agg { id: w.first, kind: .Min, arg: [exec.Ex.col(w.place, .Int)] })
+                a.aggs.push(exec.Agg { id: w.last, kind: .Max, arg: [exec.Ex.col(w.place, .Int)] })
+            }
+            // Under it, the places of rows.
+            Plan.Aggregate { input: with_places(input, gone, [Waiting { first: w.place, ..w.clone() } for w in ws]), agg: move a }
+        }
+        .Region { inner } => {
+            let reg: Region = inner.clone()
+            reg.ids = [i for i in inner.ids if !gone.contains(i)]
+            for w in ws {
+                reg.ids.push(w.place)
+                reg.parts[w.part] = scan_places(inner.parts[w.part], w)
+            }
+            Plan.Region { inner: move reg }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Scan `p` with the place of its rows for the columns that wait.
+priv fn scan_places(p: Plan, w: Waiting) -> Plan {
+    let .Scan { table, ids, fields, filter, extra } = p else { return p.clone() }
+    let keep: Vec<u64> = [k for k in 0..ids.len() if !w.ids.contains(ids[k])]
+    let (i, f): (Vec<u64>, Vec<u64>) = ([ids[k] for k in keep], [fields[k] for k in keep])
+    i.push(w.place)
+    f.push(PLACE)
+    Plan.Scan { table: table, ids: move i, fields: move f, filter: filter.clone(), extra: extra.clone() }
+}
+
+/// Runs the aggregate under `p`, if there is one, and puts its table there. `.None` if some group has
+/// more than one row of a scan that waits.
+priv fn run_groups(mut r: Runner, p: Plan, ws: Vec<Waiting>, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match p {
+        .Filter { input, .. } | .Project { input, .. } => {
+            let .Some(q) = run_groups(mut r, input, ws, pool)? else { return .None }
+            .Some(p.over([move q]))
+        }
+        .Aggregate { input, agg } => {
+            let t: u64 = aggregate(mut r, input, agg, [], pool)?
+            if broken(mut r, t, ws, pool)? { return .None }
+            .Some(Plan.Stored { table: t, ids: p.outputs() })
+        }
+        _ => .Some(p.clone()),
+    }
+}
+
+/// Whether some group of table `t` has more than one row of a scan that waits.
+priv fn broken(mut r: Runner, t: u64, ws: Vec<Waiting>, pool: objstore.Pool) -> bool
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    for w in ws {
+        let p: Pipe = table_pipe(t)
+        with_filter(mut p, [exec.Ex.not(exec.Ex.eq(exec.Ex.col(w.first, .Int), exec.Ex.col(w.last, .Int)))])
+        let found: u64 = finish(mut r, p, .Top { ids: [w.first], keys: [], limit: 1, offset: 0 }, pool)?
+        if r.ctx.rows(found) > 0 {
+            r.trace.push("the groups need the columns that were to wait")
+            return true
+        }
+    }
+    false
+}
+
+/// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` when no
+/// column is worth reading last.
+priv fn joined_winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if keys.len() == 0 || limit > MOST_WINNERS { return .None }
+    let sorted: Vec<u64> = [k.id for k in keys]
+    let .Some((reg, agg, late)) = find_late(input, [Late { out: o, path: [o] } for o in input.outputs() if !sorted.contains(o)], false) else { return .None }
+    let ws: Vec<Waiting> = pick_waiting(mut r, reg, agg, late)
+    if ws.len() == 0 { return .None }
+    // What each result column that waits is in its scan.
+    let from: Vec<(u64, u64)> = []
+    let gone: Vec<u64> = []
+    for l in late {
+        for w in ws {
+            if !w.ids.contains(l.id()) { continue }
+            from.push((l.out, l.id()))
+            want_ids(mut gone, l.path)
+        }
+    }
+
+    let .Some(thin) = run_groups(mut r, with_places(input, gone, ws), ws, pool)? else { return .None }
+    let kept: Vec<u64> = thin.outputs()
+    let p: Pipe = lower(mut r, thin, [], pool)?
+    let t: u64 = finish(mut r, p, .Top { ids: kept.clone(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
+    r.ctx.load(t)?
+
+    let whole = Region { parts: [Plan.Stored { table: t, ids: kept.clone() }], hung: [], all: [], ids: [o for o in input.outputs() if kept.contains(o)] }
+    for w in ws {
+        let (u, ids): (u64, Vec<u64>) = fetch_rows(mut r, t, w.first, w.place, w.table, w.ids, w.fields, pool)?
+        whole.all.push(exec.Ex.eq(exec.Ex.col(w.first, .Int), exec.Ex.col(ids[ids.len() - 1], .Int)))
+        whole.ids.append_copy(w.ids)
+        whole.parts.push(Plan.Stored { table: u, ids: move ids })
+    }
+    let items: Vec<(u64, exec.Ex)> = []
+    for o in input.outputs() {
+        let c: u64 = o
+        for (out, id) in from { if out == o { c = id } }
+        items.push((o, exec.Ex.col(c, r.columns[c].typ)))
+    }
+    let all: Pipe = lower(mut r, .Project { input: .Region { inner: move whole }, items: move items }, [], pool)?
+    let v: u64 = finish(mut r, all, .Collect { ids: input.outputs() }, pool)?
+    .Some(exec.sort(mut r.ctx, v, keys, .None, 0)?)
+}
