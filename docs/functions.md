@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 461 of 569 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 498 of 569 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -18,6 +18,8 @@ and are [compared with it on random calls](../tests/functions).
 - An aggregate that is arithmetic on others is a line of SQL in [`pkg/engine/mixes.blood`](../pkg/engine/mixes.blood). One that needs
   something of its own per group is an `AggKind`, with what it keeps in [`pkg/exec/state.blood`](../pkg/exec/state.blood) and the
   same for windows in `Running`. Merging two states must give what one pass gives.
+- One on JSON is a `JsonOp` in [`pkg/exec/json.blood`](../pkg/exec/json.blood), with its names in [`pkg/engine/json.blood`](../pkg/engine/json.blood).
+  Reading, paths and writing are in [`pkg/json`](../pkg/json).
 - One that is arithmetic on up to three numbers is a [`Maths`](../pkg/exec/numbers.blood), which runs a batch at a time, with its names in
   [`pkg/engine/numbers.blood`](../pkg/engine/numbers.blood). Sines, logarithms and the like are in [`pkg/reals`](../pkg/reals), whose tables
   [`real_tables.py`](../tests/functions/real_tables.py) writes.
@@ -36,13 +38,19 @@ and are [compared with it on random calls](../tests/functions).
 - `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
   be moved freely.
 - A bare `x::ENUM(..)` is refused, since no table has enums; functions of enums take it. `union_tag` gives text.
-- No name of a union's member is in what `to_json` gives of it, only the value.
 - `element_at` takes lists as well as maps, and a cast to a STRUCT gives the fields the case that the type has them in.
 - `list_distinct` and `list_intersect` keep the order of the list, where DuckDB has that of its hash table.
 - `bit_and`, `bit_or` and `bit_xor` take numbers of up to 64 bits and refuse longer ones. `geomean`, `wavg` and the `regr_` aggregates
   also take `FILTER`, and `wavg` works over windows.
 - Moments that leave the range of a TIMESTAMP in `date_trunc`, `date_diff`, `date_sub` or `time_bucket` stay at its end, where DuckDB
   gives an error. That is past the year 294,000. It leaves these unable to fail.
+- JSON follows DuckDB's own extension, its order of keys, its repeated keys and its error messages included. Where we differ:
+  `json_pretty` indents numbers past 64 bits like the rest, a list with nulls becomes `[null]` where DuckDB writes `[NULL]` and can't read it
+  back, `json_group_array` and its kin take `ORDER BY`, `DISTINCT` and `FILTER`, a wrong constant path is an error even when no row
+  is read, functions that look at a whole document refuse one that is over 1,000 levels deep, and unsigned and 128-bit types in a structure given to
+  `from_json` are decimals. Intervals can't become JSON yet, FLOAT is a double here and so has fewer digits,
+  and `json_each` has no `rowid`.
+- `j -> 'a' = 1` means `j -> ('a' = 1)`, as in DuckDB, since `->` was once its sign for lambdas. `->>` binds closer.
 - Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
   The session's time zone is always UTC.
 
@@ -50,15 +58,13 @@ and are [compared with it on random calls](../tests/functions).
 
 ### Lists, maps and structs
 
-Built: `apply`, `array_agg`, `array_aggr`, `array_aggregate`, `array_append`, `array_apply`, `array_cat`, `array_concat`, `array_contains`, `array_cosine_distance`, `array_cosine_similarity`, `array_cross_product`, `array_distance`, `array_distinct`, `array_dot_product`, `array_extract`, `array_filter`, `array_grade_up`, `array_has`, `array_has_all`, `array_has_any`, `array_indexof`, `array_inner_product`, `array_intersect`, `array_length`, `array_negative_dot_product`, `array_negative_inner_product`, `array_pop_back`, `array_pop_front`, `array_position`, `array_prepend`, `array_push_back`, `array_push_front`, `array_reduce`, `array_resize`, `array_reverse`, `array_reverse_sort`, `array_select`, `array_slice`, `array_sort`, `array_to_string`, `array_transform`, `array_unique`, `array_value`, `array_where`, `array_zip`, `cardinality`, `contains`, `element_at`, `enum_code`, `enum_first`, `enum_last`, `enum_range`, `enum_range_boundary`, `filter`, `flatten`, `grade_up`, `len`, `list`, `list_aggr`, `list_aggregate`, `list_any_value`, `list_append`, `list_apply`, `list_avg`, `list_bit_and`, `list_bit_or`, `list_bit_xor`, `list_bool_and`, `list_bool_or`, `list_cat`, `list_concat`, `list_contains`, `list_cosine_distance`, `list_cosine_similarity`, `list_count`, `list_distance`, `list_distinct`, `list_dot_product`, `list_element`, `list_extract`, `list_filter`, `list_first`, `list_grade_up`, `list_has`, `list_has_all`, `list_has_any`, `list_indexof`, `list_inner_product`, `list_intersect`, `list_kurtosis`, `list_kurtosis_pop`, `list_last`, `list_max`, `list_min`, `list_negative_dot_product`, `list_negative_inner_product`, `list_pack`, `list_position`, `list_prepend`, `list_product`, `list_reduce`, `list_resize`, `list_reverse`, `list_reverse_sort`, `list_select`, `list_sem`, `list_skewness`, `list_slice`, `list_sort`, `list_stddev_pop`, `list_stddev_samp`, `list_string_agg`, `list_sum`, `list_transform`, `list_unique`, `list_value`, `list_var_pop`, `list_var_samp`, `list_where`, `list_zip`, `listagg`, `map`, `map_concat`, `map_contains`, `map_contains_entry`, `map_contains_value`, `map_entries`, `map_extract`, `map_extract_value`, `map_from_entries`, `map_keys`, `map_values`, `reduce`, `row`, `struct_concat`, `struct_contains`, `struct_extract`, `struct_extract_at`, `struct_has`, `struct_indexof`, `struct_insert`, `struct_keys`, `struct_pack`, `struct_position`, `struct_update`, `struct_values`, `union_extract`, `union_tag`, `union_value`, `unnest`, `unpivot_list`.
+Built: `apply`, `array_agg`, `array_aggr`, `array_aggregate`, `array_append`, `array_apply`, `array_cat`, `array_concat`, `array_contains`, `array_cosine_distance`, `array_cosine_similarity`, `array_cross_product`, `array_distance`, `array_distinct`, `array_dot_product`, `array_extract`, `array_filter`, `array_grade_up`, `array_has`, `array_has_all`, `array_has_any`, `array_indexof`, `array_inner_product`, `array_intersect`, `array_length`, `array_negative_dot_product`, `array_negative_inner_product`, `array_pop_back`, `array_pop_front`, `array_position`, `array_prepend`, `array_push_back`, `array_push_front`, `array_reduce`, `array_resize`, `array_reverse`, `array_reverse_sort`, `array_select`, `array_slice`, `array_sort`, `array_to_json`, `array_to_string`, `array_transform`, `array_unique`, `array_value`, `array_where`, `array_zip`, `cardinality`, `contains`, `element_at`, `enum_code`, `enum_first`, `enum_last`, `enum_range`, `enum_range_boundary`, `filter`, `flatten`, `grade_up`, `len`, `list`, `list_aggr`, `list_aggregate`, `list_any_value`, `list_append`, `list_apply`, `list_avg`, `list_bit_and`, `list_bit_or`, `list_bit_xor`, `list_bool_and`, `list_bool_or`, `list_cat`, `list_concat`, `list_contains`, `list_cosine_distance`, `list_cosine_similarity`, `list_count`, `list_distance`, `list_distinct`, `list_dot_product`, `list_element`, `list_extract`, `list_filter`, `list_first`, `list_grade_up`, `list_has`, `list_has_all`, `list_has_any`, `list_indexof`, `list_inner_product`, `list_intersect`, `list_kurtosis`, `list_kurtosis_pop`, `list_last`, `list_max`, `list_min`, `list_negative_dot_product`, `list_negative_inner_product`, `list_pack`, `list_position`, `list_prepend`, `list_product`, `list_reduce`, `list_resize`, `list_reverse`, `list_reverse_sort`, `list_select`, `list_sem`, `list_skewness`, `list_slice`, `list_sort`, `list_stddev_pop`, `list_stddev_samp`, `list_string_agg`, `list_sum`, `list_transform`, `list_unique`, `list_value`, `list_var_pop`, `list_var_samp`, `list_where`, `list_zip`, `listagg`, `map`, `map_concat`, `map_contains`, `map_contains_entry`, `map_contains_value`, `map_entries`, `map_extract`, `map_extract_value`, `map_from_entries`, `map_keys`, `map_values`, `reduce`, `row`, `row_to_json`, `struct_concat`, `struct_contains`, `struct_extract`, `struct_extract_at`, `struct_has`, `struct_indexof`, `struct_insert`, `struct_keys`, `struct_pack`, `struct_position`, `struct_update`, `struct_values`, `union_extract`, `union_tag`, `union_value`, `unnest`, `unpivot_list`.
 
-Missing: `array_to_json`, `generate_series`, `generate_subscripts`, `histogram`, `histogram_exact`, `list_approx_count_distinct`, `list_entropy`, `list_histogram`, `list_mad`, `list_median`, `list_mode`, `range`, `row_to_json`.
+Missing: `generate_series`, `generate_subscripts`, `histogram`, `histogram_exact`, `list_approx_count_distinct`, `list_entropy`, `list_histogram`, `list_mad`, `list_median`, `list_mode`, `range`.
 
 ### JSON and variants
 
-Built: `to_json`, `variant_array_length`, `variant_contains`, `variant_exists`, `variant_extract`, `variant_extract_string`, `variant_group_array`, `variant_group_object`, `variant_keys`, `variant_to_parquet_variant`, `variant_type`.
-
-Missing: `from_json`, `from_json_strict`, `json`, `json_array`, `json_array_length`, `json_contains`, `json_deep_merge`, `json_each`, `json_exists`, `json_extract`, `json_extract_path`, `json_extract_path_text`, `json_extract_string`, `json_group_array`, `json_group_object`, `json_group_structure`, `json_insert`, `json_keys`, `json_merge_patch`, `json_merge_patch_diff`, `json_normalize`, `json_object`, `json_pretty`, `json_quote`, `json_remove`, `json_replace`, `json_set`, `json_strip_nulls`, `json_structure`, `json_transform`, `json_transform_strict`, `json_tree`, `json_type`, `json_valid`, `json_value`.
+Built: `from_json`, `from_json_strict`, `json`, `json_array`, `json_array_length`, `json_contains`, `json_deep_merge`, `json_each`, `json_exists`, `json_extract`, `json_extract_path`, `json_extract_path_text`, `json_extract_string`, `json_group_array`, `json_group_object`, `json_group_structure`, `json_insert`, `json_keys`, `json_merge_patch`, `json_merge_patch_diff`, `json_normalize`, `json_object`, `json_pretty`, `json_quote`, `json_remove`, `json_replace`, `json_set`, `json_strip_nulls`, `json_structure`, `json_transform`, `json_transform_strict`, `json_tree`, `json_type`, `json_valid`, `json_value`, `to_json`, `variant_array_length`, `variant_contains`, `variant_exists`, `variant_extract`, `variant_extract_string`, `variant_group_array`, `variant_group_object`, `variant_keys`, `variant_to_parquet_variant`, `variant_type`.
 
 ### Regular expressions
 

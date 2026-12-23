@@ -14,7 +14,8 @@ No capabilities required, no FFI (`caps: []`).
   `Nanosecond`, optional timezone), `Duration`, `Decimal128` (`precision: 1..=38`, `scale`)
 - **Variable & fixed binary / text:** `Utf8`, `LargeUtf8`, `Binary`, `LargeBinary`,
   `FixedSizeBinary`
-- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Struct`, `Dictionary`
+- **Nested & dictionary:** `List`, `LargeList`, `FixedSizeList`, `Struct`, `Map` (in schemas and IPC, with no array
+  type of its own), `Dictionary`
   (`Int8..64` / `UInt8..64` keys, ordered or unordered, IPC replacement and delta dictionaries)
 
 ## Core API
@@ -49,7 +50,7 @@ No capabilities required, no FFI (`caps: []`).
 
 - **Supported endianness:** Little-endian Arrow IPC (`Endianness.Little`) only; big-endian schemas
   fail closed with `Error.UnsupportedType`.
-- **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Map`, `Union` (dense/sparse),
+- **Omitted Arrow types:** `Float16`, `Decimal256`, `Interval`, `Union` (dense/sparse),
   `RunEndEncoded`, `Utf8View` / `BinaryView` / `ListView` / `LargeListView`, and `Tensor` /
   `SparseTensor` IPC messages fail closed with `Error.UnsupportedType`.
 - **Zero-copy `BatchLayout`:** Applies to uncompressed flat columns; compressed or nested/dictionary
