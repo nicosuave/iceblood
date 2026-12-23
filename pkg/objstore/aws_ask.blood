@@ -1,0 +1,290 @@
+/// The requests that lead to keys for AWS, one after another.
+///
+/// Only the next request is ever known: EC2 wants a token first and then the role's name, an SSO token may have to be
+/// renewed before it is traded for keys, and each role is assumed with the keys of the one before.
+namespace objstore
+
+/// How far it got.
+priv struct AwsRun {
+    priv stage: AwsStage = .Start,
+    /// Tries of this stage that failed for a passing reason.
+    priv tries: u32 = 0,
+    priv keys: AwsKeys = AwsKeys {},
+    /// EC2's or SSO's token, and when the latter runs out.
+    priv token: str = "",
+    priv token_ms: u64 = 0,
+    /// The name of the machine's role, and its region.
+    priv role: str = "",
+    priv region_name: str = "",
+}
+
+@derive(Copy, Eq)
+priv enum AwsStage {
+    Start
+    /// EC2: its token, the region if that isn't set, and the role's name.
+    Token
+    Place
+    Name
+    /// SSO: a new token.
+    Refresh
+    /// The first keys.
+    Keys
+    /// Those of role `n`.
+    Assume { n: u64 }
+}
+
+priv const STS_VERSION: str = "2011-06-15"
+/// How long before its end an SSO token is renewed, as in botocore.
+priv const SSO_AHEAD_MS: u64 = 900_000
+/// A `credential_process` that takes longer is waiting for something that won't come.
+priv const PROCESS_NS: u64 = 120_000_000_000
+priv const AWS_TRIES: u32 = 3
+
+/// The next request, or `.None` when `r.keys` are the ones wanted.
+priv fn aws_next(way: AwsWay, mut r: AwsRun, now: u64) -> Option<Request> needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    if r.stage == .Start {
+        r.stage = match way.source.clone() {
+            .Keys { keys } => { r.keys = keys; .Assume { n: 0 } },
+            .Process { command } => { r.keys = run_process(command)?; .Assume { n: 0 } },
+            .Machine { .. } => .Token,
+            .Sso { sso } => if read_sso(sso, mut r, now)? { .Refresh } else { .Keys },
+            _ => .Keys,
+        }
+    }
+    if r.stage is .Assume { n } && n == way.roles.len() { return .None }
+    .Some(aws_ask(way, r, now)?)
+}
+
+/// The request of this stage.
+priv fn aws_ask(way: AwsWay, r: AwsRun, now: u64) -> Request needs { std.sys.Fs } fails { StoreError } {
+    if r.stage is .Assume { n } {
+        let x: AwsRole = way.roles[n].clone()
+        let form: str = "Action=AssumeRole&Version=$STS_VERSION&RoleArn=${encode_part(x.arn)}&RoleSessionName=${session_of(x, now)}"
+        if x.external_id.len() > 0 { form = "$form&ExternalId=${encode_part(x.external_id)}" }
+        if x.seconds.len() > 0 { form = "$form&DurationSeconds=${x.seconds}" }
+        let q: Request = sts_request(way, form)
+        q.service = "sts"
+        // The address for the whole world is in this region.
+        q.region_name = if way.region_name.len() > 0 { way.region_name.clone() } else { "us-east-1" }
+        q.by = .Some(r.keys.clone())
+        return q
+    }
+    match way.source.clone() {
+        .Web { role, file } => {
+            let token: str = std.sys.Fs.read_text(file) catch { _ => fail .Credentials { what: "can't read the web identity in $file" } }
+            sts_request(way, "Action=AssumeRoleWithWebIdentity&Version=$STS_VERSION&RoleArn=${encode_part(role.arn)}&RoleSessionName=${session_of(role, now)}&WebIdentityToken=${encode_part(token.trim())}")
+        },
+        .Container { url, token, token_file } => {
+            let q = Request { url: url, wait_ms: 5_000, tries: 3 }
+            let said: str = token
+            if token_file.len() > 0 { said = std.sys.Fs.read_text(token_file) catch { _ => fail .Credentials { what: "can't read AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE, $token_file" } } }
+            if said.trim().len() > 0 { q.headers.push(("Authorization", said.trim().clone())) }
+            q
+        },
+        .Machine { url, sure } => {
+            // A machine that isn't Amazon's has nobody at this address, so it isn't worth waiting for.
+            let q = Request { url: "$url/latest/api/token", method: "PUT", wait_ms: 1_000, tries: if sure { 3 } else { 1 }, headers: [("X-aws-ec2-metadata-token-ttl-seconds", "21600")] }
+            if r.stage == .Token { return q }
+            let role: str = if r.stage == .Keys { encode_part(r.role) } else { "" }
+            q.url = if r.stage == .Place { "$url/latest/meta-data/placement/region" } else { "$url/latest/meta-data/iam/security-credentials/$role" }
+            q.method = "GET"
+            q.tries = 3
+            q.headers = [("X-aws-ec2-metadata-token", r.token.clone())]
+            q
+        },
+        .Sso { sso } => {
+            if r.stage == .Refresh { return sso_refresh(sso)? }
+            Request { url: "${sso.portal}/federation/credentials?role_name=${encode_part(sso.role)}&account_id=${encode_part(sso.account)}", headers: [("x-amz-sso_bearer_token", r.token.clone())], wait_ms: 15_000 }
+        },
+        _ => fail .Credentials { what: "there is nothing to ask for" },
+    }
+}
+
+priv fn sts_request(way: AwsWay, form: str) -> Request {
+    let q: Request = form_request("${way.sts}/", std.bytes.of_str(form))
+    // STS answers in XML unless JSON is asked for.
+    q.headers.push(("Accept", "*/*"))
+    q.wait_ms = 15_000
+    q
+}
+
+priv fn session_of(x: AwsRole, now: u64) -> str { if x.session.len() > 0 { encode_part(x.session) } else { "iceblood-${now / 1000}" } }
+
+/// Takes the answer to this stage's request, and goes on to the next one or stays to try again. Returns whether it stays.
+priv fn aws_hear(way: AwsWay, mut r: AwsRun, status: i64, body: [u8], now: u64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let text: str = std.text.from_utf8_lossy(body)
+    let xml: bool = r.stage is .Assume { .. } || way.source is .Web { .. }
+    let code: str = if xml { one(text, "Code") } else { "" }
+    if status == 429 || status >= 500 || code == "Throttling" || code == "ThrottlingException" || code == "IDPCommunicationError" {
+        r.tries += 1
+        if r.tries < AWS_TRIES { return true }
+    }
+    r.tries = 0
+    let ok: bool = status >= 200 && status < 300
+    match r.stage {
+        .Token => {
+            if !ok { fail .Credentials { what: if status < 0 { "nobody answers at EC2's metadata service (${fault_text(status)})" } else { "EC2's metadata service gave no token: status $status" } } }
+            r.token = text.trim().clone()
+            r.stage = if way.region_name.len() == 0 { .Place } else { .Name }
+            return false
+        },
+        // Without it the usual one has to do.
+        .Place => {
+            if ok { r.region_name = text.trim().clone() }
+            r.stage = .Name
+            return false
+        },
+        .Name => {
+            let name: str = text.trim().split("\n")[0].trim().clone()
+            if status == 404 || (ok && name.len() == 0) { fail .Credentials { what: "this EC2 machine has no role" } }
+            if !ok { fail .Credentials { what: "EC2's metadata service didn't name the machine's role: ${fault_text(status)}" } }
+            r.role = name
+            r.stage = .Keys
+            return false
+        },
+        .Refresh => {
+            if ok && way.source is .Sso { sso } { take_sso(sso, body, mut r, now)? }
+            // The old one may still be good.
+            else if now >= r.token_ms { fail .Credentials { what: "the SSO token has run out and couldn't be renewed (${fault_text(status)}). Run aws sso login" } }
+            r.stage = .Keys
+            return false
+        },
+        _ => {},
+    }
+    if !ok {
+        let said: str = if xml { "$code ${plain_xml(one(text, "Message"))}".trim().clone() } else { json_message(body) }
+        if way.source is .Sso { .. } && r.stage == .Keys && (status == 401 || status == 403) { said = "$said. The SSO token may have been withdrawn: run aws sso login".trim().clone() }
+        let whom: str = match r.stage { .Assume { n } => "STS wouldn't let the role ${way.roles[n].arn} be assumed", _ => if xml { "STS didn't take the web identity" } else { "no keys came" } }
+        fail .Credentials { what: "$whom: ${fault_text(status)}${if said.len() > 0 { ", $said" } else { "" }}" }
+    }
+    r.keys = if xml { read_sts(text) } else { read_keys(body)? }
+    if r.keys.key.len() == 0 || r.keys.secret.len() == 0 { fail .Credentials { what: "the answer holds no keys" } }
+    r.stage = .Assume { n: match r.stage { .Assume { n } => n + 1, _ => 0 } }
+    false
+}
+
+/// The text of the first element called `name`, or empty.
+priv fn one(text: str, name: str) -> str {
+    let xs: Vec<str> = between(text, "<$name>", "</$name>")
+    if xs.len() > 0 { xs[0].trim().clone() } else { "" }
+}
+
+priv fn read_sts(text: str) -> AwsKeys {
+    AwsKeys { key: plain_xml(one(text, "AccessKeyId")), secret: plain_xml(one(text, "SecretAccessKey")), token: plain_xml(one(text, "SessionToken")), until_ms: when(one(text, "Expiration")) }
+}
+
+/// The time that `s` names in milliseconds since 1970, or 0.
+priv fn when(s: str) -> u64 {
+    let at: std.time.Timestamp = std.time.parse_rfc3339(s) catch { _ => return 0 }
+    (std.num.max(at.ns, 0) / 1_000_000).to_u64()
+}
+
+/// Every top-level text and number of a JSON object, by lowercase name. Rust's SDK ignores case too.
+priv fn flat(body: [u8]) -> Props fails { std.json.Bad } {
+    let out = Props {}
+    let it: std.json.Cursor = std.json.Cursor.new(body)
+    while it.next_field()? is .Some(f) {
+        let name: str = std.text.ascii_lower_str(f.key_str()?)
+        match f.value.kind()? {
+            .Str => out.items.push((name, f.value.as_str()?)),
+            .Number => out.items.push((name, "${f.value.as_i64()?}")),
+            .Object => { if name == "rolecredentials" { return flat_inner(f.value)? } },
+            _ => {},
+        }
+    }
+    out
+}
+
+/// SSO's keys are one level down.
+priv fn flat_inner(c: std.json.Cursor) -> Props fails { std.json.Bad } {
+    let out = Props {}
+    let it: std.json.Cursor = c
+    while it.next_field()? is .Some(f) {
+        let name: str = std.text.ascii_lower_str(f.key_str()?)
+        match f.value.kind()? { .Str => out.items.push((name, f.value.as_str()?)), .Number => out.items.push((name, "${f.value.as_i64()?}")), _ => {} }
+    }
+    out
+}
+
+/// Keys as containers, EC2, SSO and processes send them.
+priv fn read_keys(body: [u8]) -> AwsKeys fails { StoreError } {
+    let p: Props = flat(body) catch { _ => fail .Credentials { what: "the answer isn't JSON" } }
+    // EC2 says with status 200 that it has none.
+    let code: str = first(p, ["code"])
+    if code.len() > 0 && code != "Success" { fail .Credentials { what: "$code ${first(p, ["message"])}".trim().clone() } }
+    let end: str = first(p, ["expiration", "expiresat"])
+    AwsKeys { key: first(p, ["accesskeyid"]), secret: first(p, ["secretaccesskey"]), token: first(p, ["token", "sessiontoken"]), until_ms: if whole(end) > 0 { whole(end) } else { when(end) }, region_name: first(p, ["region"]) }
+}
+
+priv fn json_message(body: [u8]) -> str {
+    let p: Props = flat(body) catch { _ => return "" }
+    "${first(p, ["code", "error"])} ${first(p, ["message", "error_description"])}".trim().clone()
+}
+
+/// `k` in the form that [[read_keys]] reads, to pass on to other loops.
+priv fn keys_text(k: AwsKeys) -> Vec<u8> {
+    std.bytes.of_str("{\"AccessKeyId\":${quoted(k.key)},\"SecretAccessKey\":${quoted(k.secret)},\"Token\":${quoted(k.token)},\"Expiration\":${k.until_ms},\"Region\":${quoted(k.region_name)}}")
+}
+
+/// Runs a `credential_process` with the shell, as AWS's libraries other than botocore do.
+priv fn run_process(command: str) -> AwsKeys needs { std.sys.Process } fails { StoreError } {
+    let c: std.sys.Command = if std.os.target() is .Windows { std.sys.Command.win_shell("cmd.exe", command) } else { std.sys.command("/bin/sh") }
+    if !(std.os.target() is .Windows) {
+        std.sys.arg(mut c, "-c")
+        std.sys.arg(mut c, command)
+    }
+    std.sys.timeout(mut c, PROCESS_NS)
+    let o: std.sys.Output = std.sys.Process.run_status(c) catch { e => fail .Credentials { what: if e.kind is .TimedOut { "the credential_process didn't end within two minutes" } else { "the credential_process can't be run" } } }
+    if !(o.status == .Code { code: 0 }) {
+        let said: str = o.stderr.trim().clone()
+        fail .Credentials { what: "the credential_process failed with ${o.status}${if said.len() > 0 { ": $said" } else { "" }}" }
+    }
+    let p: Props = flat(std.bytes.of_str(o.stdout)) catch { _ => fail .Credentials { what: "what the credential_process wrote isn't JSON" } }
+    if first(p, ["version"]) != "1" { fail .Credentials { what: "what the credential_process wrote doesn't have \"Version\": 1" } }
+    let k: AwsKeys = read_keys(std.bytes.of_str(o.stdout))?
+    k.region_name = ""
+    if k.key.len() == 0 || k.secret.len() == 0 { fail .Credentials { what: "what the credential_process wrote has no AccessKeyId or no SecretAccessKey" } }
+    k
+}
+
+/// Reads the token that `aws sso login` left. Returns whether to renew it first.
+priv fn read_sso(s: AwsSso, mut r: AwsRun, now: u64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let p: Props = sso_file(s)?
+    r.token = first(p, ["accesstoken"])
+    r.token_ms = when(first(p, ["expiresat"]))
+    let more: bool = s.renews && has(p, "refreshtoken") && has(p, "clientid") && has(p, "clientsecret") && when(first(p, ["registrationexpiresat"])) > now
+    if r.token.len() == 0 || (now >= r.token_ms && !more) { fail .Credentials { what: "the SSO token in ${s.cache} has run out. Run aws sso login" } }
+    more && now + SSO_AHEAD_MS > r.token_ms
+}
+
+priv fn sso_file(s: AwsSso) -> Props needs { std.sys.Fs } fails { StoreError } {
+    let text: str = std.sys.Fs.read_text(s.cache) catch { _ => fail .Credentials { what: "there is no SSO token in ${s.cache}. Run aws sso login" } }
+    flat(std.bytes.of_str(text)) catch { _ => fail .Credentials { what: "the SSO token in ${s.cache} can't be read. Run aws sso login" } }
+}
+
+/// Asks for a new SSO token with what came with the old one.
+priv fn sso_refresh(s: AwsSso) -> Request needs { std.sys.Fs } fails { StoreError } {
+    let p: Props = sso_file(s)?
+    let body: str = "{\"grantType\":\"refresh_token\",\"clientId\":${quoted(first(p, ["clientid"]))},\"clientSecret\":${quoted(first(p, ["clientsecret"]))},\"refreshToken\":${quoted(first(p, ["refreshtoken"]))}}"
+    Request { method: "POST", url: "${s.oidc}/token", headers: [("Content-Type", "application/json")], body: std.bytes.of_str(body), wait_ms: 15_000 }
+}
+
+/// Uses the new SSO token, and leaves it where AWS's tools find it: the old one may be good for nothing now.
+priv fn take_sso(s: AwsSso, body: [u8], mut r: AwsRun, now: u64) needs { std.sys.Fs } fails { StoreError } {
+    let old: Props = sso_file(s)?
+    let p: Props = flat(body) catch { _ => fail .Credentials { what: "SSO's new token can't be read" } }
+    if !has(p, "accesstoken") { fail .Credentials { what: "SSO gave no new token" } }
+    r.token = first(p, ["accesstoken"])
+    r.token_ms = now + whole(first(p, ["expiresin"])) * 1000
+    let next: str = if has(p, "refreshtoken") { first(p, ["refreshtoken"]) } else { first(old, ["refreshtoken"]) }
+    let end: str = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: r.token_ms.to_i64() * 1_000_000 }), "%Y-%m-%dT%H:%M:%SZ")
+    let text: str = "{\"startUrl\": ${quoted(s.start_url)}, \"region\": ${quoted(s.region_name)}, \"accessToken\": ${quoted(r.token)}, \"expiresAt\": \"$end\", \"clientId\": ${quoted(first(old, ["clientid"]))}, \"clientSecret\": ${quoted(first(old, ["clientsecret"]))}, \"registrationExpiresAt\": ${quoted(first(old, ["registrationexpiresat"]))}, \"refreshToken\": ${quoted(next)}}"
+    // Without a place to leave it, this query still has it.
+    let _: bool = try {
+        // Nobody else may read it.
+        let f: std.sys.AtomicFile = std.sys.AtomicFile.create(s.cache, 0o600)?
+        let wrote: Result<(), std.sys.IoError> = try f.write_all(std.bytes.of_str(text))
+        if wrote is .Err(_) { f.abort() } else { f.commit()? }
+        wrote is .Ok(_)
+    } catch { _ => false }
+}
