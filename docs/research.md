@@ -300,7 +300,7 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `exec/distance.blood`. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `vector/distance.blood`. Where nothing else is asked of the column, the scan sums the elements as they lie in the Parquet page (`scan/vectors.blood`, `parquet/vectors.blood`, `engine/near.blood`), without a list for each row, as DuckDB does for its arrays: 200,000 vectors of 768 floats take 0.4 s against DuckDB's 1.55 s, on 4 cores and a local disk, with the same bytes read. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
 | N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
 | N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
 | N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |

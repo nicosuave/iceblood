@@ -110,7 +110,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -119,6 +119,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
+| `pkg/vector` | Vector search: distances |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
 | `pkg/results` | A result's rows as Arrow record batches |
