@@ -1,0 +1,12 @@
+# Makes an index of the table of mk.py, for the scripts beside this one.
+import os,re,shutil,subprocess,sys,tempfile
+def over(B,D,how):
+    """A lake with an index that B makes, without positions if `how` is `words`, and what removes it again."""
+    # A copy of the metadata gets the index, so that the table itself stays as it is.
+    lake=tempfile.mkdtemp(prefix='fts-'); m=lake+'/docs/metadata'; shutil.copytree(D+'/lake/docs/metadata',m)
+    r=subprocess.run([B,'--warehouse',lake,'create index on docs using text (s)'+(' with (positions = false)' if how=='words' else '')],capture_output=True,text=True)
+    if r.returncode: sys.exit('no index: '+r.stderr)
+    def drop():
+        for f in set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read())): os.remove(f)
+        shutil.rmtree(lake)
+    return lake,drop

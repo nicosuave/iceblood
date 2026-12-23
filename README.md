@@ -84,7 +84,7 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
+In SQL: `SUMMARIZE` and `EXPLAIN`.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -95,8 +95,6 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 
 [Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
 
-In tables: writing columns of the types variant, geometry and geography. They are read.
-
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
@@ -105,6 +103,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [Functions](docs/functions.md): which of DuckDB's are built, and how to add one
 - [HTTP protocol](docs/protocol.md)
+- [Writing Blood here](docs/writing-blood.md): habits, traps and tests, for anyone changing the code
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
   Read a technique's row before building it, and update it in the same pull request.
 - [Benchmarks](apps/bench/README.md)

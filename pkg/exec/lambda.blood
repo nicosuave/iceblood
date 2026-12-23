@@ -17,6 +17,8 @@ pub struct Lambda {
     priv counted: bool,
     /// The worker's dictionary for the results.
     priv into: u64,
+    /// Whether they are only needed until the next batch, see [[Compiler.find_passing]].
+    priv passing: bool = false,
 }
 
 /// A lambda's parameters are bound as columns with numbers from here on.
@@ -135,7 +137,11 @@ priv struct Going {
     /// The list being made, for row `at`.
     priv at: u64,
     priv many: u64,
+    /// Its bytes, after those of the lists before it if they are `passing`. Then `ends` says where those stop.
     priv out: Vec<u8>,
+    priv ends: Vec<u64>,
+    /// Where it starts in `out`.
+    priv base: u64,
 }
 
 /// Runs `x`, a `MapList` or a `FoldList`, whose instructions start at `pc`.
@@ -152,33 +158,68 @@ pub fn Worker.each(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: s
         // A fold may well start with a null.
         if a == r && y.nulls { for i in 0..n { if !bit(y.valid, i) { d.set_null(i) } } }
     }
-    let g = Going { pair: [], lo: 0, starts: [], at: 0, many: 0, out: [0, 0, 0, 0] }
+    let g = Going { pair: [], lo: 0, starts: [], at: 0, many: 0, out: [0, 0, 0, 0], ends: [], base: 0 }
     let whole: Vec<u8> = []
+    let text: bool = shape[1].form == .Value && shape[1].typ.is_bytes()
+    let short: bool = text || shape[1].form == .Value && !scan.is_long(shape[1].typ)
     w.clear_spread(s, l.spread)
+    // Out of the worker while elements go in, as the lists are in there too.
+    let col: Col = std.mem.replace<Col>(mut w.spreads[l.spread][0], Col.new(.Int, 0))
+    let words: parquet.StrTable = if text { std.mem.replace<parquet.StrTable>(mut w.own[s.into[0]], parquet.StrTable.gone()) } else { parquet.StrTable.gone() }
     for i in 0..n {
         g.starts.push(g.pair.len())
         if !d.nulls || bit(d.valid, i) {
-            whole.clear()
-            whole.push_bytes(string_of(w.own, cx.dicts, names, from, w.regs[r.to_u64()].vals[i]))
-            let have: u64 = count_at(whole, 0)
-            w.spread_list(s, l.spread, 0, shape, whole, have)
+            let have: u64 = 0
+            if short {
+                have = take_words(string_of(w.own, cx.dicts, names, from, w.regs[r.to_u64()].vals[i]), text, mut words, mut col)
+            } else {
+                whole.clear()
+                whole.push_bytes(string_of(w.own, cx.dicts, names, from, w.regs[r.to_u64()].vals[i]))
+                have = count_at(whole, 0)
+                w.spread_list(s, l.spread, 0, shape, whole, have)
+            }
             for e in 0..have {
-                w.spreads[l.spread][1].add_one(.Some(e.to_i64() + 1))
+                w.spreads[l.spread][1].vals.push(e.to_i64() + 1)
                 g.pair.push(i.to_i64())
             }
         }
         if g.pair.len() < MAX_PAIRS && i + 1 < n { continue }
         g.starts.push(g.pair.len())
-        w.spreads[l.spread][0].settle_high()
+        if short { std.mem.swap<Col>(mut w.spreads[l.spread][0], mut col) } else { w.spreads[l.spread][0].settle_high() }
+        if text { std.mem.swap<parquet.StrTable>(mut w.own[s.into[0]], mut words) }
         if l.fold { w.fold_lists(cx, halt, b, names, x, pc, l, s, mut g, mut d) } else { w.map_lists(cx, halt, b, names, x, pc, l, s, mut g, mut d) }
         if w.error is .Some(_) { break }
         w.clear_spread(s, l.spread)
+        if short { std.mem.swap<Col>(mut w.spreads[l.spread][0], mut col) }
+        if text { std.mem.swap<parquet.StrTable>(mut w.own[s.into[0]], mut words) }
         g.pair.clear()
         g.starts.clear()
         g.lo = i + 1
     }
+    if text && w.error is .None { std.mem.swap<parquet.StrTable>(mut w.own[s.into[0]], mut words) }
     if !l.fold { while g.at < n { w.end_list(l, mut g, mut d) } }
+    if l.passing { w.own[l.into].swap_all(mut g.out, mut g.ends) }
     w.regs[x.dst.to_u64()] = move d
+}
+
+/// Adds the elements of the list `b` to `out`, and says how many there are. They are numbers of 64 bits, or `text`,
+/// which `words` numbers.
+priv fn take_words(b: [u8], text: bool, mut words: parquet.StrTable, mut out: Col) -> u64 {
+    let n: u64 = count_at(b, 0)
+    let at: u64 = 4
+    for _ in 0..n {
+        let known: bool = b[at] == 1
+        if known && text {
+            let have: u64 = count_at(b, at + 1)
+            out.add_one(.Some(words.intern(b[at + 5..at + 5 + have]).to_i64()))
+            at += 5 + have
+            continue
+        }
+        if known && !out.nulls { out.vals.push(std.bytes.load_i64_le(b, at + 1)) }
+        else { out.add_one(if known { .Some(std.bytes.load_i64_le(b, at + 1)) } else { .None }) }
+        at += if known { 9 } else { 1 }
+    }
+    n
 }
 
 /// Runs the body on the first `m` of the elements that the registers name.
@@ -198,6 +239,16 @@ priv fn Worker.map_lists(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
             w.regs[s.row.to_u64()].vals[t] = (from + t).to_i64()
         }
         if !w.body(cx, halt, b, names, x, pc, s, m) { return }
+        let y: view Reg = w.regs[l.body.to_u64()]
+        if l.passing && !y.bad && !y.wide && l.typ != .Null && !l.typ.is_bytes() && !is_wide_type(l.typ) {
+            let none: Reg = Reg.empty()
+            let c: view Reg = if l.cond is .Some(c) { w.regs[c.to_u64()] } else { none }
+            if !c.bad {
+                put_plain(y, c, l.cond is .Some(_), from, m, mut g, mut d)
+                from += m
+                continue
+            }
+        }
         for t in 0..m {
             let i: u64 = g.pair[from + t].to_u64()
             while g.at < i { w.end_list(l, mut g, mut d) }
@@ -216,8 +267,32 @@ priv fn Worker.map_lists(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>
     }
 }
 
+/// Adds the first `m` rows of `y`, numbers of 64 bits, to their lists: those for which `c` is true, if that is `asked`.
+priv fn put_plain(y: Reg, c: Reg, asked: bool, from: u64, m: u64, mut g: Going, mut d: Reg) {
+    for t in 0..m {
+        let i: u64 = g.pair[from + t].to_u64()
+        while g.at < i { end_passing(mut g, mut d) }
+        if asked && (c.vals[t] == 0 || c.nulls && !bit(c.valid, t)) { continue }
+        g.many += 1
+        push_plain(y, t, mut g.out)
+    }
+}
+
+/// [[Worker.end_list]] for lists that are `passing`.
+@inline
+priv fn end_passing(mut g: Going, mut d: Reg) {
+    set_count(mut g.out, g.base, g.many)
+    d.vals[g.at] = g.at.to_i64()
+    g.base = g.out.len()
+    g.ends.push(g.base)
+    push_count(mut g.out, 0)
+    g.many = 0
+    g.at += 1
+}
+
 /// Ends the list of row `g.at`.
 priv fn Worker.end_list(mut w: Worker, l: Lambda, mut g: Going, mut d: Reg) {
+    if l.passing { return end_passing(mut g, mut d) }
     if !d.nulls || bit(d.valid, g.at) {
         set_count(mut g.out, 0, g.many)
         d.vals[g.at] = w.own[l.into].intern(g.out).to_i64()

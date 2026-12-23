@@ -1,0 +1,170 @@
+/// `ALTER TABLE`, `DROP`, and schemas.
+namespace engine
+
+priv fn alter(j: Job, name: Vec<str>, absent: bool, a: sql.Alteration, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let there: Option<ledger.Open> = found_table(name, mut lake, pool)?
+    let .Some(o) = there else {
+        if absent { return }
+        fail .Catalog { error: .NoTable { name: name.clone() } }
+    }
+    match a {
+        .AddColumn { column, absent: unless } => {
+            if unless && column_called(o, column.name) is .Some(_) { return }
+            let c: ledger.NewColumn = new_column_of(j, column)?
+            if needs_third(c.typ) && o.table.version < 3 { fail said("nanoseconds need a table of format version 3, which ALTER TABLE .. SET ('format-version' = '3') makes of this one") }
+            // The rows that are there have it too.
+            c.initial = c.write.clone()
+            evolved(o, .Add { column: move c }, false, mut lake, pool)?
+        }
+        .DropColumn { name: c, absent: unless } => {
+            if unless && column_called(o, c) is .None { return }
+            evolved(o, .Drop { name: c.clone() }, false, mut lake, pool)?
+        }
+        .RenameColumn { from, to } => evolved(o, .Rename { name: from.clone(), to: to.clone() }, false, mut lake, pool)?,
+        .RenameTable { to } => {
+            if !in_catalog(name, lake) { fail .Unsupported { what: "renaming a table outside a catalog, since its metadata names its files by their place" } }
+            let full: Vec<str> = full_name(name, lake)
+            let new: Vec<str> = full[0..full.len() - 1].to_vec()
+            new.push(to.clone())
+            match lake.rest[0].rename_table(full, new, pool) catch { e => fail .Catalog { error: e.clone() } } {
+                .Done => {}
+                .Conflict => fail .Ledger { error: .Exists { name: [to.clone()] } },
+                .Unknown => fail .Ledger { error: .Unsure { name: name.clone() } },
+            }
+        }
+        .ColumnType { name: c, typ } => {
+            let .One { name: t } = shape_for(typ) catch { e => fail located(j.text, e) } else { fail .Unsupported { what: "turning a column into a list, a map or a struct" } }
+            evolved(o, .Retype { name: c.clone(), typ: t.clone() }, false, mut lake, pool)?
+        }
+        .Required { name: c, required } => {
+            if required { all_have(j, name, c, o, mut lake, pool)? }
+            evolved(o, .Require { name: c.clone(), required: required }, required, mut lake, pool)?
+        }
+        .Default { name: c, value } => {
+            let .Some(f) = column_called(o, c) else { fail said("there is no column $c") }
+            let v: str = if value.len() == 0 { "" } else if f.nested.len() > 0 { fail .Unsupported { what: "defaults of lists, maps and structs" } } else { default_json(j, value[0], .One { name: f.label.clone() })? }
+            evolved(o, .Default { name: c.clone(), value: v }, false, mut lake, pool)?
+        }
+        .SetOptions { items } => {
+            let props: Vec<(str, str)> = []
+            for (k, v) in items {
+                match std.text.lower(k) {
+                    "format-version" | "format_version" => {
+                        let read: Option<i64> = try std.text.parse_i64(v)
+                        let .Some(n) = read else { fail said("$v is no format version") }
+                        evolved(o, .Upgrade { version: n }, false, mut lake, pool)?
+                        if items.len() == 1 { return }
+                        o = open_target(name, mut lake, pool)?
+                    }
+                    "location" => fail .Unsupported { what: "moving a table" },
+                    key if key == CODEC_KEY => {
+                        if codec_named(v)? is .None { fail .Unsupported { what: "writing Parquet files with $v" } }
+                        props.push((k.clone(), v.clone()))
+                    }
+                    _ => props.push((k.clone(), v.clone())),
+                }
+            }
+            if props.len() > 0 { evolved(o, .SetProps { items: move props }, false, mut lake, pool)? }
+        }
+        .ResetOptions { keys } => evolved(o, .RemoveProps { keys: keys.clone() }, false, mut lake, pool)?,
+        .Partition { parts } => evolved(o, .Partition { parts: parts_of(j, parts)? }, false, mut lake, pool)?,
+    }
+}
+
+/// The column called `name`, or the field of a struct that `name` leads to.
+priv fn column_called(o: ledger.Open, name: str) -> Option<iceberg.Field> {
+    for f in o.table.fields { if same_name(f.name, name) { return .Some(f.clone()) } }
+    .None
+}
+
+priv fn evolved(o: ledger.Open, e: ledger.Edit, pinned: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let t: ledger.Open = o.clone()
+    ledger.evolve(mut t, e, pinned, mut lake.rest, pool) catch { x => fail ledger_error(x) }
+}
+
+/// Refuses unless every row of `o` has a value in `column`.
+priv fn all_have(j: Job, name: Vec<str>, column: str, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let .Some(f) = column_called(o, column) else { fail said("there is no column $column") }
+    if f.inside { fail .Unsupported { what: "NOT NULL for a field inside a struct" } }
+    let q: sql.Query = sql.select_from(
+        [sql.SelectItem { expr: sql.Expr.Number { text: "1" }, alias: "", text: "1" }], [sql.TableRef.Table { path: name.clone(), alias: "", columns: [], at: 0 }],
+        [sql.Expr.IsNull { arg: sql.Expr.Column { path: [f.name.clone()], at: 0 }, negated: false }],
+    )
+    q.limit = [sql.Expr.Number { text: "1" }]
+    let ts: Vec<TableInfo> = open_all(just(name), j.text, j.known, mut lake, pool)?
+    ts[0].table = o.table.clone()
+    let s: Statement = optimize(bind(q, ts, j.known) catch { e => fail located(j.text, e) })
+    if j.run(Prepared { statement: move s, tables: move ts }, pool)?.rows() > 0 { fail said("column ${f.name} has nulls") }
+}
+
+// ---- DROP ----
+
+priv fn drop_item(kind: sql.DropKind, name: Vec<str>, absent: bool, cascade: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    match kind {
+        .Table => if !drop_table(name, mut lake, pool)? && !absent { fail .Catalog { error: .NoTable { name: name.clone() } } },
+        .View => if !drop_view(name, mut lake, pool)? && !absent { fail said("there is no view ${std.text.join(name, ".")}") },
+        .Schema => if !drop_space(name, cascade, mut lake, pool)? && !absent { fail .Catalog { error: .NoSpace { name: name.clone() } } },
+    }
+}
+
+/// Drops a table and says whether there was one. A catalog only forgets it, and keeps or removes the files as
+/// it sees fit. Without one the files are the table, so they go.
+priv fn drop_table(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(name, lake) {
+        if lake.rest[0].drop_table(full_name(name, lake), pool) catch { e => fail .Catalog { error: e.clone() } } { return true }
+        if find_view(name, mut lake, pool)? is .Some(_) { fail said("${std.text.join(name, ".")} is a view, not a table") }
+        return false
+    }
+    let dir: str = folder_of(name, lake)?
+    if found_table(name, mut lake, pool)? is .None { return false }
+    if !objstore.is_local(dir) { fail .Unsupported { what: "dropping a table in a store without a catalog" } }
+    // Without its metadata it is no table any more, whatever happens to the rest.
+    let at: str = objstore.local_path(dir).clone()
+    std.sys.Fs.remove_tree("$at/metadata") catch { _ => fail .Disk { what: "can't remove $at/metadata" } }
+    std.sys.Fs.remove_tree(at) catch { _ => fail .Disk { what: "can't remove $at" } }
+    true
+}
+
+// ---- Schemas ----
+
+/// The directory of a schema.
+priv fn space_dir(name: Vec<str>, lake: Lake) -> str fails { Error } {
+    if is_place(name) || !stays_inside(name) { fail said("${std.text.join(name, ".")} can't be a schema's name") }
+    if !objstore.is_local(lake.root) { fail .Unsupported { what: "schemas in a store without a catalog, where tables with a schema in their name need no other" } }
+    "${objstore.local_path(lake.root)}/${std.text.join(name, "/")}"
+}
+
+priv fn create_space(name: Vec<str>, absent: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let new: bool = if lake.rest.len() > 0 { lake.rest[0].create_space(name, pool) catch { e => fail .Catalog { error: e.clone() } } } else {
+        let dir: str = space_dir(name, lake)?
+        let free: bool = !(std.sys.Fs.exists(dir) ?? false)
+        if free { std.sys.Fs.make_dir_all(dir) catch { _ => fail .Disk { what: "can't make $dir" } } }
+        free
+    }
+    if !new && !absent { fail said("there is a schema ${std.text.join(name, ".")} already") }
+}
+
+/// Drops a schema, with everything in it if `cascade` says so. Returns whether there was one.
+priv fn drop_space(name: Vec<str>, cascade: bool, mut lake: Lake, pool: objstore.Pool) -> bool needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if lake.rest.len() == 0 {
+        let dir: str = space_dir(name, lake)?
+        if !(std.sys.Fs.exists(dir) ?? false) || (std.sys.Fs.exists("$dir/metadata") ?? false) { return false }
+    }
+    let tables: Vec<Vec<str>> = lake.tables(name, pool) catch {
+        Error.Catalog { error: .NoSpace { .. } } => return false
+        e => fail e
+    }
+    let spaces: Vec<Vec<str>> = lake.namespaces(name, pool)?
+    let views: Vec<Vec<str>> = lake.views(name, pool)?
+    if !cascade && tables.len() + spaces.len() + views.len() > 0 { fail said("schema ${std.text.join(name, ".")} isn't empty; CASCADE drops what is in it, too") }
+    for t in tables { let _ = drop_table(t, mut lake, pool)? }
+    for v in views { let _ = drop_view(v, mut lake, pool)? }
+    for s in spaces { let _ = drop_space(s, true, mut lake, pool)? }
+    if lake.rest.len() > 0 { return lake.rest[0].drop_space(name, pool) catch { e => fail .Catalog { error: e.clone() } } }
+    let dir: str = space_dir(name, lake)?
+    // Only what this engine knows is dropped, so anything else in the directory keeps it.
+    let left: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => fail .Disk { what: "can't list $dir" } }
+    if left.len() > 0 { fail said("$dir has other files in it") }
+    std.sys.Fs.remove_tree(dir) catch { _ => fail .Disk { what: "can't remove $dir" } }
+    true
+}

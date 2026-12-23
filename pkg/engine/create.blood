@@ -1,45 +1,109 @@
-/// `CREATE TABLE`.
+/// `CREATE TABLE`, with columns or from a query, and `CREATE OR REPLACE TABLE`.
 namespace engine
 
 /// The properties that aren't kept as such.
 priv const VERSION_KEY: str = "format-version"
 
-priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    if c.query.len() > 0 { fail .Unsupported { what: "CREATE TABLE AS" } }
-    if c.replace { fail .Unsupported { what: "CREATE OR REPLACE TABLE" } }
-    let t: ledger.NewTable = new_table(j, c, lake)?
-    if !in_catalog(c.name, lake) {
-        let dir: str = folder_of(c.name, lake)?
-        // A table may have lost its first version since.
-        let there: bool = match (try ledger.open_folder(c.name, dir, pool)) {
-            .Err(.NoTable { .. }) => false,
-            // A store that lets nobody look doesn't say whether there is a table.
-            .Err(.Store { error }) => fail .Ledger { error: .Store { error: error.clone() } },
-            _ => true,
+/// How often a table is made or replaced again when other writers change it meanwhile.
+priv const REPLACE_TRIES: u64 = 10
+
+/// Makes the table, and says how many rows it got if it was made from a query.
+priv fn create_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let there: Option<ledger.Open> = .None
+    let looks: bool = c.replace || c.query.len() > 0 || !in_catalog(c.name, lake)
+    if looks { there = found_table(c.name, mut lake, pool)? }
+    if there is .Some(_) && !c.replace {
+        if c.absent { return .None }
+        fail .Ledger { error: .Exists { name: c.name.clone() } }
+    }
+    let columns: Vec<ledger.NewColumn> = if c.query.len() > 0 { columns_from(j, c.query[0], c.names, false, mut lake, pool)? } else { [new_column_of(j, d)? for d in c.columns] }
+    let t: ledger.NewTable = new_table(j, c, columns, lake)?
+    for k in 0..REPLACE_TRIES {
+        if k > 0 {
+            ledger.wait_turn(k) catch { e => fail ledger_error(e) }
+            there = found_table(c.name, mut lake, pool)?
         }
-        if there {
-            if c.absent { return }
-            fail .Ledger { error: .Exists { name: c.name.clone() } }
+        let done: Result<Option<u64>, Error> = try make_table(j, c, t, there, mut lake, pool)
+        match done {
+            .Ok(n) => return n,
+            .Err(.Ledger { error: .Exists { .. } }) if c.absent => return .None,
+            .Err(.Ledger { error: .Exists { .. } | .Conflict { .. } }) if c.replace => {}
+            .Err(e) => fail e.clone(),
         }
     }
-    make_empty(t, mut lake, pool) catch {
-        Error.Ledger { error: .Exists { name } } => if !c.absent { fail .Ledger { error: .Exists { name: name.clone() } } }
-        e => fail e.clone()
+    fail .Ledger { error: .Conflict { name: c.name.clone() } }
+}
+
+priv fn make_table(j: Job, c: sql.CreateTable, t: ledger.NewTable, there: Option<ledger.Open>, mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let o: ledger.Open = if there is .Some(old) { ledger.replacing(old, t) catch { e => fail ledger_error(e) } } else { coming_table(t, c.query.len() > 0, mut lake, pool)? }
+    if c.query.len() > 0 { return .Some(fill(j, mut o, c.name, [], false, c.query, mut lake, pool)?.count) }
+    if o.is_coming() { ledger.commit_empty(mut o, mut lake.rest, pool) catch { e => fail ledger_error(e) } }
+    .None
+}
+
+/// The table called `name`, or none.
+priv fn found_table(name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> Option<ledger.Open> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let got: Result<ledger.Open, Error> = try open_target(name, mut lake, pool)
+    match got {
+        .Ok(o) => .Some(o.clone()),
+        .Err(.Catalog { error: .NoTable { .. } }) => .None,
+        .Err(e) => fail e.clone(),
     }
 }
 
-priv fn make_empty(t: ledger.NewTable, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if in_catalog(t.name, lake) {
-        let _ = ledger.new_named(t, false, mut lake.rest[0], pool) catch { e => fail ledger_error(e) }
-        return
-    }
+/// A new table. In a catalog it is there at once, unless it is to be `filled` first.
+priv fn coming_table(t: ledger.NewTable, filled: bool, mut lake: Lake, pool: objstore.Pool) -> ledger.Open needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if in_catalog(t.name, lake) { return ledger.new_named(t, filled, mut lake.rest[0], pool) catch { e => fail ledger_error(e) } }
     let dir: str = folder_of(t.name, lake)?
-    let o: ledger.Open = ledger.new_folder(t, dir) catch { e => fail ledger_error(e) }
-    ledger.create_empty(mut o, pool) catch { e => fail ledger_error(e) }
+    ledger.new_folder(t, dir) catch { e => fail ledger_error(e) }
+}
+
+/// The columns that `q` gives a table, the first ones called `given`. Those of a view may have any type.
+priv fn columns_from(j: Job, q: sql.Query, given: Vec<str>, view: bool, mut lake: Lake, pool: objstore.Pool) -> Vec<ledger.NewColumn> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (names, types, shapes) = prepare_query(q, j.text, j.known, mut lake, pool)?.columns()
+    if given.len() > names.len() { fail said("the ${if view { "view" } else { "table" }} has more column names than the query has columns") }
+    let out: Vec<ledger.NewColumn> = []
+    for i in 0..names.len() {
+        let name: str = if i < given.len() { given[i].clone() } else { names[i].clone() }
+        // As in DuckDB, later columns of the same name get a number.
+        let free: str = name.clone()
+        let k: u64 = 1
+        while out.any(|x: ledger.NewColumn| -> bool { same_name(x.name, free) }) {
+            free = "${name}_$k"
+            k += 1
+        }
+        let typ: Result<ledger.Shape, Error> = try shape_of_type(types[i], shapes)
+        out.push(ledger.NewColumn { name: move free, typ: match typ {
+            .Ok(s) => s.clone(),
+            .Err(e) => if view { ledger.Shape.One { name: "string" } } else { fail e.clone() },
+        } })
+    }
+    out
+}
+
+/// What the values of a query's column are stored as.
+priv fn shape_of_type(t: exec.Type, shapes: Vec<Vec<iceberg.Part>>) -> ledger.Shape fails { Error } {
+    if t is .Nested(k) { return shape_of_part(shapes[k.to_u64()], 0)? }
+    // A column of nulls is one of numbers in DuckDB, too.
+    if t == .Null { return ledger.Shape.One { name: "int" } }
+    .One { name: stored_name(sql.TypeName { name: if t is .Decimal { .. } { "decimal" } else { t.name() }, params: if t is .Decimal { precision, scale } { [precision.to_u64(), scale.to_u64()] } else { [] } }) catch { e => fail located("", e) } }
+}
+
+priv fn shape_of_part(parts: Vec<iceberg.Part>, i: u64) -> ledger.Shape fails { Error } requires i < parts.len() {
+    let inner: Vec<u64> = iceberg.parts_of(parts, i)
+    match parts[i].form {
+        .Value => {
+            let .Some(t) = exec.type_of(parts[i].typ) else { fail .Unsupported { what: "making columns of type ${exec.part_name(parts, i)}" } }
+            shape_of_type(t, [])?
+        }
+        .List => .List { item: shape_of_part(parts, inner[0])? },
+        .Map => .Map { key: shape_of_part(parts, inner[0])?, value: shape_of_part(parts, inner[1])? },
+        .Struct => .Struct { names: [parts[k].name.clone() for k in inner], items: [shape_of_part(parts, k)? for k in inner] },
+    }
 }
 
 /// The table that `c` describes.
-priv fn new_table(j: Job, c: sql.CreateTable, lake: Lake) -> ledger.NewTable needs { std.sys.Fs } fails { Error } {
+priv fn new_table(j: Job, c: sql.CreateTable, columns: Vec<ledger.NewColumn>, lake: Lake) -> ledger.NewTable needs { std.sys.Fs } fails { Error } {
     let t = ledger.NewTable { name: full_name(c.name, lake), columns: [] }
     let version: Option<i64> = .None
     for (k, v) in c.options {
@@ -56,16 +120,14 @@ priv fn new_table(j: Job, c: sql.CreateTable, lake: Lake) -> ledger.NewTable nee
             _ => t.props.push((k.clone(), v.clone())),
         }
     }
-    for d in c.columns {
-        for x in t.columns { if same_name(x.name, d.name) { fail located(j.text, at_error(d.at, "there are two columns called ${d.name}")) } }
-        t.columns.push(new_column_of(j, d)?)
-        // Columns get their ids in order, from 1.
-        if d.typ is .List { length, .. } && length > 0 { t.props.push(ledger.length_prop(t.columns.len().to_i32(), length)) }
+    for i in 0..columns.len() {
+        for k in 0..i { if same_name(columns[k].name, columns[i].name) { fail located(j.text, at_error(if i < c.columns.len() { c.columns[i].at } else { 0 }, "there are two columns called ${columns[i].name}")) } }
+        t.columns.push(columns[i].clone())
     }
     // Only the third version has these.
     let third: bool = false
     for x in t.columns { if x.write.len() > 0 || needs_third(x.typ) { third = true } }
-    if third && version == .Some(2) { fail said("defaults and nanoseconds need a table of format version 3") }
+    if third && version == .Some(2) { fail said("defaults, nanoseconds, variants and geometries need a table of format version 3") }
     t.version = version ?? if third { 3 } else { 2 }
     t.parts = parts_of(j, c.parts)?
     if t.location.len() == 0 && !in_catalog(c.name, lake) { t.location = whole_path(folder_of(c.name, lake)?)? }
@@ -86,6 +148,7 @@ priv fn new_column_of(j: Job, d: sql.ColumnDef) -> ledger.NewColumn fails { Erro
     if d.initial.len() > 0 {
         c.write = default_json(j, d.initial[0], c.typ)?
     }
+    if d.typ is .List { length, .. } { c.length = length }
     c
 }
 
@@ -116,7 +179,9 @@ priv fn stored_name(t: sql.TypeName) -> str fails { exec.Error } {
         "int" | "integer" | "smallint" | "tinyint" | "int2" | "int4" => "int",
         "float" | "real" | "float4" => "float",
         "fixed" => if t.params.len() == 1 && t.params[0] > 0 { "fixed[${t.params[0]}]" } else { fail wrong("FIXED takes a length") },
-        "variant" | "geometry" | "geography" => fail unsupported("making columns of type ${t.name}"),
+        "variant" => "variant",
+        // Without a reference system Iceberg's own holds, longitude and latitude.
+        "geometry" | "geography" => stored_shape(std.text.lower(t.name), t.words)?,
         _ => match named_alone(t)? {
             .Int => "long",
             .Decimal { precision, scale } => "decimal($precision, $scale)",
@@ -141,10 +206,19 @@ priv fn named_alone(t: sql.TypeName) -> exec.Type fails { exec.Error } {
     type_named(mut b, t)?
 }
 
+/// The name of the type `kind` of geometries: `words` are its reference system and, for a geography, how edges run.
+priv fn stored_shape(kind: str, words: Vec<str>) -> str fails { exec.Error } {
+    if words.len() == 0 { return kind.clone() }
+    if words.len() > (if kind == "geography" { 2u64 } else { 1u64 }) { fail wrong("$kind takes a reference system${if kind == "geography" { " and how edges run" } else { "" }}") }
+    for w in words { if w.trim().len() == 0 || w.contains(",") || w.contains("(") || w.contains(")") { fail wrong("'$w' isn't the name of a reference system") } }
+    if words.len() == 2 && !(std.text.lower(words[1]) is "spherical" | "vincenty" | "thomas" | "andoyer" | "karney") { fail wrong("edges can't run as '${words[1]}': it is spherical, vincenty, thomas, andoyer or karney") }
+    "$kind(${std.text.join([if i == 0 { words[i].trim().clone() } else { std.text.lower(words[i]) } for i in 0..words.len()], ", ")})"
+}
+
 /// Whether a type is new in the third version.
 priv fn needs_third(s: ledger.Shape) -> bool {
     match s {
-        .One { name } => name.ends_with("_ns"),
+        .One { name } => name.ends_with("_ns") || name == "variant" || name.starts_with("geo"),
         .List { item } => needs_third(item),
         .Map { key, value } => needs_third(key) || needs_third(value),
         .Struct { items, .. } => {
