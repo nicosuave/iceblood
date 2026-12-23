@@ -79,10 +79,11 @@ describes what is measured and what it can't show.
 
 In SQL: anything but queries.
 
-Of lists, maps and structs: lambdas. They can be written (`[1, 2]`, `{'a': 1}`, `map {'k': 1}`), made by aggregates and
-windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined on, unnested (a struct into columns), sliced
-(`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`,
-`list_contains`, `map_keys`, `map_values`).
+Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
+`{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
+on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
+`m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
+`list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
 
 In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
 
@@ -100,13 +101,14 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/fts pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
 |---|---|
 | `pkg/sql` | Lexer, parser and syntax tree |
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
+| `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
