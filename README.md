@@ -25,6 +25,9 @@ iceblood --warehouse s3://bucket/warehouse --stats --file query.sql
 iceblood --warehouse s3://bucket/warehouse --explain --file query.sql
 ```
 
+The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
+file in it counts, which on S3 takes a listing. If a catalog keeps the table, go through the catalog.
+
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
