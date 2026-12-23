@@ -12,6 +12,8 @@ own order. [tests/benchmark/concurrent.py](../../tests/benchmark/README.md) runs
   before pass 1, which favours them. Each pass was timed once, so treat gaps under 10% as noise.
 - The runs with one stream are from an hour earlier and an iceblood from before #179.
 
+These runs are from before the engines of a server shared a cache (#181), so what is said of that no longer holds on Linux.
+
 **iceblood is ahead with one stream and with four, and level with DuckDB with eight.** Its engine processes don't
 share a cache: each gets a tenth of the 4 GB with four streams and an eighteenth with eight, less than the queries
 read. So it reads everything again, up to 59 GB in a pass, where DuckDB reads 1.5 GB once. On real S3 that costs
