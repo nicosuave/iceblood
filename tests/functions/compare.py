@@ -72,7 +72,19 @@ NUMBERS={
  'c':['trunc({C})','trunc({C},1)','trunc({C},0)','trunc({C},-1)','trunc({C},-3)','trunc({C},2)','trunc({C},9)','round_even({C},1)','round_even({C},0)','round_even({C},-1)','round_even({C},-2)','round_even({C},2)','roundbankers((n*5)::decimal(9,0),-1)','roundbankers((n*0.25)::decimal(9,2),1)','@ {C}','add({C},{C})','subtract({C},1)','multiply(2.5,{C})','typeof(trunc(12.345::decimal(5,3),1))','typeof(round_even(125::decimal(5,0),-1))'],
  'o':['signbit({W})','signbit(d)'],
 }
-KINDS={'text':TEXT,'dates':DATES,'numbers':NUMBERS}
+# Lists, maps, structs, rows and unions. {L} is a list of numbers, {T} one of texts, {M} a map, {Q} a row, {S} a struct, {N} a union.
+LISTS={
+ 'z':['list_zip({L},{T})','list_zip({L},{L},{o})','array_zip({T},{L},{T})','list_zip({L},null)','{L}[1:2]','row({i},{t},{L})','({i},{r})','row({Q},{S})','unpivot_list({i},{i},{i})','array_value({t},{t})','struct_concat({S},{{\'z\':{i}}})','struct_concat({Q},row({t}))',
+  'struct_insert({S},z:={t},y:={L})','struct_update({S},a:={t})','struct_update({S},B:={i},z:={r})','struct_keys({S})','struct_values({S})','union_value(k:={t})','{N}','[{N},{N}]','{{\'u\':{N}}}','map_concat({M},{M})','map_concat({M},{M},{M})','map_entries({M})',
+  'map_from_entries([({k},{t})])','map_from_entries(list_zip([1,2,3],{T}))','map_from_entries(map_entries({M}))','map_extract({M},{k})','element_at({M},{i})','[{S},{{\'b\':{t},\'c\':{i}}}]','[{Q},row({i},{t})]','{S}::struct(b varchar,a bigint)','[{S}]::struct(b varchar,q int)[]','{Q}::struct(x double,y varchar)',
+  'coalesce({S},{{\'a\':{i}}})','list_sort([{Q},{Q},{Q}])','list_sort([{N},{N},{N}])','len(list_distinct([{Q},{Q}]))','list_concat({L},{L},{L})','concat({L},{L})','grade_up({L})','grade_up({L},\'DESC\')','array_cross_product([coalesce(d,1),coalesce(n,4),1.5]::double[3],[coalesce(m,1),2,3]::double[3])','list_aggregate({L},\'max\',2)','list_aggregate({L},\'min\',3)',
+  'enum_range(null::enum(\'a\',\'b\'))','enum_range_boundary((case when ok then \'b\' end)::enum(\'a\',\'b\',\'c\'),null)','{M}::map(varchar,double)','least({Q},{Q})','greatest({S},{S})'],
+ 't':['union_tag({N})','{N}.b','union_extract({N},\'b\')','concat_ws(\',\',{L},{t},{T})','concat_ws({t},{T},{T})','struct_extract_at({S},2)','{Q}[2]','struct_extract({Q},2)','list_zip({L},{T})[1][2]'],
+ 'i':['{N}.a','{Q}[1]','struct_extract_at({S},1)','struct_position(row({i},{i},{t}),{i})','struct_indexof(row({t},{t}),{t})','array_length({L},1)','list_bit_and({L})','list_bit_or({L})','list_bit_xor({L})','list_aggregate([ok,not ok,null],\'count_if\')','enum_code((case when ok then \'b\' end)::enum(\'a\',\'b\'))','cardinality(map_concat({M},{M}))'],
+ 'o':['map_contains({M},{i})','map_contains_value({M},{i})','map_contains_entry({M},{k},{i})','struct_contains(row({i},{t}),{i})','struct_has(row({t},{i}),{t})','{Q}={Q}','{Q}<{Q}','{S}<{S}','{S}={Q}','{N}={N}','{N}<{N}','({i},{t})=({i},{t})','({i},{t})<>({i},{t})','({i},{t})<({i},{t})','({i},{t}) in (({i},{t}),(n,s))','not ({i},{t}) in ((2,\'a\'),(n,null))','{Q} is null','{S} is not distinct from {S}'],
+ 'r':['list_skewness({L}||[d,e])','list_kurtosis({L}||[d,e,3])','list_kurtosis_pop({L}||[d,e])','list_sem({L})','list_aggregate({L},\'fsum\')','list_aggregate({L},\'favg\')'],
+}
+KINDS={'text':TEXT,'dates':DATES,'numbers':NUMBERS,'lists':LISTS}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -84,15 +96,16 @@ def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(
 def fill(tpl):
     out='';i=0
     while i<len(tpl):
-        if tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
-            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'B':big,'C':deci,'R':reading,'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
+        if tpl[i:i+2] in ('{{','}}'): out+=tpl[i]; i+=2
+        elif tpl[i]=='{' and i+2<len(tpl) and tpl[i+2]=='}':
+            k=tpl[i+1]; out+={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'B':big,'C':deci,'R':reading,'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'L':lambda:R.choice(['[n,m,3]','[n]','[m,null,n]','(case when ok then [n,m] end)','([]::bigint[])','[2,1,2,5]']),'T':lambda:R.choice(['[s,t]','[u]','[s,null,\'b\']','(case when ok then [t] end)','([]::varchar[])']),'M':lambda:R.choice(['map{1:n,2:m}','map{2:n,3:null}','map{0:5}','map{coalesce(m,-9):n}','(case when ok then map{3:m,1:n} end)']),'Q':lambda:R.choice(['row(n,s)','row(m,null::varchar)','row(1,t)','(case when ok then row(n,u) end)']),'S':lambda:R.choice(["{'a':n,'b':s}","{'a':m,'b':null::varchar}","(case when ok then {'a':1,'b':t} end)"]),'N':lambda:R.choice(['n::union(a bigint,b varchar)','s::union(a bigint,b varchar)','(case when ok then m::union(a bigint,b varchar) end)','union_value(b:=t)::union(a bigint,b varchar)']),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}[k](); i+=3
         else: out+=tpl[i]; i+=1
     return out
 ALL=[(k,t) for s in SETS for k,v in KINDS[s].items() for t in v]
 def call(kind,d=1): return fill(R.choice([t for k,t in ALL if k==kind]))
 picks=[ALL[i%len(ALL)] for i in range(N)]
 exprs=[(k,t,fill(t)) for k,t in picks]
-def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
+def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else '(round(x,6)+0)::varchar' if k=='r' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
 def ours(x):
     p=subprocess.run([B,'--warehouse',LAKE,sql(x[0],x[2])],capture_output=True,timeout=60)
     if p.returncode: return 'ERR '+p.stderr.decode()[:200]
