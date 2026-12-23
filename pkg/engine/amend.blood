@@ -1,0 +1,447 @@
+/// DELETE, UPDATE, MERGE and TRUNCATE.
+///
+/// Each is a query over the table that gives, for every row to change, what to do with it, its place and its
+/// new values. Rows then go out of their files by place, and new versions into new files (merge on read, which
+/// DuckDB does too). If another writer changed the table meanwhile, all of it is done again from the new state.
+namespace engine
+
+/// How often a statement starts over when other writers get in between.
+priv const AMEND_TRIES: u64 = 30
+
+/// The changed table's name in the query. No other table can have it, not even the same one in a subquery.
+priv const TARGET: str = " target"
+/// Columns that a statement can't name.
+priv const PLACE_NAME: str = " place"
+priv const ROW_NAME: str = " row"
+priv const MARK_NAME: str = " mark"
+
+@derive(Copy, Eq, Show)
+priv enum Act {
+    Skip
+    Delete
+    Update
+    Insert
+    Error
+}
+
+/// What to do with the rows for which the query's first column has this branch's number, counted from 1.
+priv struct Branch {
+    priv act: Act,
+    /// For each field, the query's column with its value, or `.None` for the default.
+    priv cells: Vec<Option<u64>> = [],
+    /// The query's column with an error's message.
+    priv message: Option<u64> = .None,
+    /// What an error is called without one.
+    priv label: str = "",
+}
+
+/// A query for the rows to change, and what to do with them. Its columns are the branch's number, the row's
+/// place, its id as its file has it, and then whatever the branches need.
+pub struct Amending {
+    priv query: sql.Query,
+    priv items: Vec<sql.SelectItem>,
+    priv branches: Vec<Branch>,
+    priv f: Filling,
+    /// Whether a row may be changed only once. Otherwise one of several changes counts.
+    priv once: bool = false,
+}
+
+fn Amending.writes(m: Amending) -> bool { m.branches.any(|b: Branch| -> bool { b.act is .Update | .Insert }) }
+
+fn Amending.ask(mut m: Amending, e: sql.Expr) -> u64 {
+    m.items.push(named_item(e, ""))
+    m.items.len() - 1
+}
+
+priv fn named_item(e: sql.Expr, alias: str) -> sql.SelectItem { sql.SelectItem { expr: e.clone(), alias: alias.clone(), text: "" } }
+
+priv fn column_at(path: Vec<str>) -> sql.Expr { sql.Expr.Column { path: path.clone(), at: 0 } }
+
+priv fn present(e: sql.Expr) -> sql.Expr { sql.Expr.IsNull { arg: e.clone(), negated: true } }
+
+/// `all` of these hold.
+priv fn together(all: Vec<sql.Expr>) -> sql.Expr {
+    let out: sql.Expr = all[0].clone()
+    for e in all[1..all.len()] { out = sql.Expr.Binary { op: .And, left: move out, right: e.clone() } }
+    out
+}
+
+/// What the statement calls the table `path`.
+priv fn called(path: Vec<str>, alias: str) -> str { if alias.len() > 0 { alias.clone() } else { path[path.len() - 1].clone() } }
+
+/// Carries out a DELETE, an UPDATE or a MERGE, and returns how many rows it changed.
+priv fn amend(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let name: Vec<str> = match s { .Delete { name, .. } | .Update { name, .. } => name.clone(), .Merge { merge } => merge.name.clone(), _ => fail .Unsupported { what: "this statement" } }
+    for k in 0..AMEND_TRIES {
+        let done: Result<u64, Error> = try amend_once(j, s, name, mut lake, pool)
+        match done {
+            .Ok(n) => return n,
+            .Err(.Ledger { error: .Conflict { .. } }) => ledger.wait_turn(k) catch { e => fail ledger_error(e) },
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail .Ledger { error: .Conflict { name: name.clone() } }
+}
+
+priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let o: ledger.Open = open_target(name, mut lake, pool)?
+    if s is .Delete { using, filter, .. } { if using.len() + filter.len() == 0 { return drop_rows(j, name, mut o, mut lake, pool)? } }
+    // Only the third version keeps track of rows that move.
+    let rows: bool = o.table.version >= 3
+    let given: Vec<str> = if s is .Merge { merge } { columns_of_source(merge, j, mut lake, pool)? } else { [] }
+    let m: Amending = amending(s, name, o, rows, given) catch { e => fail located(j.text, e) }
+    let q: sql.Query = m.query.clone()
+    if q.body is .Select { select } {
+        let all: sql.Select = select.clone()
+        all.items = m.items.clone()
+        q.body = sql.Body.Select { select: move all }
+    }
+    let others: Names = names_in(q)
+    others.paths = [n.clone() for n in others.paths if n != [TARGET]]
+    let tables: Vec<TableInfo> = open_all(others, j.text, j.known, mut lake, pool)?
+    // The statement sees the table as it was in one version.
+    for i in 0..tables.len() { if tables[i].path == name { tables[i].table = o.table.clone() } }
+    let t: iceberg.Table = o.table.clone()
+    if rows { t.fields.push(row_id_field(ROW_NAME)) }
+    if rows { t.fields[t.fields.len() - 1].inside = true }
+    tables.push(TableInfo { path: [TARGET], table: move t, placed: true })
+    let b: Statement = optimize(bind_amending(q, tables, j.known, m) catch { e => fail located(j.text, e) })
+    let made: Option<u64> = place_id(b.plan)
+    for p in b.shared { if made is .None { made = place_id(p) } }
+    let a: Answer = j.run(Prepared { statement: move b, tables: move tables }, pool)?
+    let urls: Vec<str> = if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
+    let c: Changes = changes_in(a, m, urls)?
+    if c.count == 0 { return 0 }
+    let w = ledger.Work { operation: if c.kept.len() == 0 { "delete" } else if c.gone.len() == 0 { "append" } else { "overwrite" }, spec_id: o.spec_id(), pinned: true }
+    let e: Erased = erase(o, c.gone, pool, j.limits)?
+    w.deletes = e.deletes.clone()
+    w.removed = e.removed.clone()
+    if c.kept.len() > 0 {
+        let p = Picked { base: LEAD, rows: c.kept.clone(), ids: if rows && c.gone.len() > 0 { .Some(row_ids(a, c, urls, o, pool)?) } else { .None } }
+        let added: Result<Vec<iceberg.FileRecord>, Error> = try write_rows(a, p, m.f.fields, o, pool, j.limits.scan.workers)
+        match added {
+            .Ok(fs) => { w.added = fs.clone() }
+            .Err(x) => {
+                pool.remove_all([f.url.clone() for (_, f) in w.deletes]) ?? ()
+                fail x.clone()
+            }
+        }
+    }
+    commit_files(mut o, w, mut lake, pool)?
+    c.count
+}
+
+/// The column that the scan of the changed table gives places in.
+priv fn place_id(p: Plan) -> Option<u64> {
+    if p is .Scan { ids, fields, .. } { for i in 0..ids.len() { if fields[i] == PLACE { return .Some(ids[i]) } } }
+    for q in p.inputs() { if place_id(q) is .Some(id) { return .Some(id) } }
+    .None
+}
+
+/// Takes all rows out of `name`.
+priv fn empty_table(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    amend(j, sql.Statement.Delete { name: name.clone(), alias: "", using: [], filter: [] }, mut lake, pool)?
+}
+
+/// The same for a table that is open. Its files are only listed, not read.
+priv fn drop_rows(j: Job, name: Vec<str>, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if ledger.snapshot_id(o) is .None { return 0 }
+    let q: sql.Query = sql.select_from([named_item(sql.Expr.Call { call: sql.Call { name: "count", args: [], at: 0, star: true } }, "")], [sql.TableRef.Table { path: name.clone(), alias: "", columns: [], at: 0 }], [])
+    let tables: Vec<TableInfo> = [TableInfo { path: name.clone(), table: o.table.clone() }]
+    let s: Statement = bind(q, tables, []) catch { e => fail located(j.text, e) }
+    let a: Answer = j.run(Prepared { statement: optimize(s), tables: move tables }, pool)?
+    let n: u64 = a.column(0).vals[0].to_u64()
+    if n > 0 { commit_files(mut o, ledger.Work { operation: "delete", all: true, pinned: true }, mut lake, pool)? }
+    n
+}
+
+// ---- From statements to queries ----
+
+priv fn amending(s: sql.Statement, name: Vec<str>, o: ledger.Open, rows: bool, given: Vec<str>) -> Amending fails { exec.Error } {
+    let f = Filling { fields: columns_in(o), others: [], named: [], by_name: false }
+    for x in f.fields { f.others.push(default_of(o, x)) }
+    if s is .Merge { merge } { return merging(merge, f, rows, given)? }
+    let (alias, sets, from, filter): (str, Vec<sql.Assign>, Vec<sql.TableRef>, Vec<sql.Expr>) = match s {
+        .Delete { alias, using, filter, .. } => (alias.clone(), [], using.clone(), filter.clone()),
+        .Update { alias, sets, from, filter, .. } => (alias.clone(), sets.clone(), from.clone(), filter.clone()),
+        _ => fail unsupported("this statement"),
+    }
+    let t: str = called(name, alias)
+    let every: Vec<sql.TableRef> = [target_ref(t)]
+    every.append_cloned(from)
+    let m = Amending { query: sql.select_from([], move every, move filter), items: leading(sql.Expr.Number { text: "1" }, t, rows), branches: [], f: move f }
+    if s is .Update { .. } {
+        let cells: Vec<Option<u64>> = set_cells(mut m, sets, t, .None)?
+        m.branches.push(Branch { act: .Update, cells: move cells })
+    } else { m.branches.push(Branch { act: .Delete }) }
+    m
+}
+
+priv fn target_ref(t: str) -> sql.TableRef { sql.TableRef.Table { path: [TARGET], alias: t.clone(), columns: [], at: 0 } }
+
+/// How many columns come before the table's own.
+priv const LEAD: u64 = 3
+
+/// Those columns, for the changed table called `t`.
+priv fn leading(act: sql.Expr, t: str, rows: bool) -> Vec<sql.SelectItem> {
+    [named_item(act, ""), named_item(column_at([t.clone(), PLACE_NAME]), ""), named_item(if rows { column_at([t.clone(), ROW_NAME]) } else { sql.Expr.Null }, "")]
+}
+
+/// The new values of every column of `t`'s rows. With `when`, those of `sets` are computed only where that holds.
+priv fn set_cells(mut m: Amending, sets: Vec<sql.Assign>, t: str, when: Option<sql.Expr>) -> Vec<Option<u64>> fails { exec.Error } {
+    let fields: Vec<iceberg.Field> = m.f.fields.clone()
+    let by: Vec<Option<u64>> = [.None for _ in fields]
+    for k in 0..sets.len() {
+        let .Some(i) = place_named(fields, sets[k].column) else { fail at_error(sets[k].at, "there is no column ${sets[k].column} to set") }
+        if by[i] is .Some(_) { fail at_error(sets[k].at, "${sets[k].column} is set twice") }
+        by[i] = .Some(k)
+    }
+    let out: Vec<Option<u64>> = []
+    for i in 0..fields.len() {
+        let e: sql.Expr = match by[i] {
+            .None => column_at([t.clone(), fields[i].name.clone()]),
+            .Some(k) => {
+                if sets[k].value.len() == 0 { out.push(.None); continue }
+                guarded(sets[k].value[0], when)
+            }
+        }
+        out.push(.Some(m.ask(e)))
+    }
+    out
+}
+
+/// `e` where `when` holds, or else null.
+priv fn guarded(e: sql.Expr, when: Option<sql.Expr>) -> sql.Expr { if when is .Some(w) { sql.Expr.Case { operand: [], whens: [w.clone(), e.clone()], other: [] } } else { e.clone() } }
+
+/// One side of a MERGE, with what the statement computes from that side alone.
+pub struct Side {
+    priv name: str,
+    priv items: Vec<sql.SelectItem>,
+}
+
+/// Has the side compute `e`, and returns the column it is in.
+fn Side.ask(mut s: Side, e: sql.Expr) -> sql.Expr {
+    let alias: str = " ${s.items.len()}"
+    s.items.push(named_item(e, alias))
+    column_at([s.name.clone(), move alias])
+}
+
+/// A MERGE joins the table with its source, and picks for each row the first WHEN that fits. What a row that
+/// only one side has gives is computed on that side, so that names there can't mean the other one.
+priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>) -> Amending fails { exec.Error } {
+    let t: str = called(g.name, g.alias)
+    let u: str = match g.source { .Table { path, alias, .. } => called(path, alias), .Function { name, alias, .. } => if alias.len() > 0 { alias.clone() } else { name.clone() }, .Derived { alias, .. } | .Unnest { alias, .. } => alias.clone(), .Join { .. } => "" }
+    if u.len() == 0 { fail unsupported("MERGE from a source without a name") }
+    if same_name(t, u) { fail wrong("the table and its source are both called $t, so give one another name with AS") }
+    let theirs = Side { name: u.clone(), items: [named_item(sql.Expr.Star { table: "" }, ""), named_item(sql.Expr.Bool(true), MARK_NAME)] }
+    let mine = Side { name: t.clone(), items: [named_item(column_at([t.clone(), PLACE_NAME]), PLACE_NAME)] }
+    if rows { mine.items.push(named_item(column_at([t.clone(), ROW_NAME]), ROW_NAME)) }
+    for x in f.fields { mine.items.push(named_item(column_at([t.clone(), x.name.clone()]), x.name)) }
+    let own: u64 = mine.items.len()
+    let (here, there): (sql.Expr, sql.Expr) = (column_at([t.clone(), PLACE_NAME]), column_at([u.clone(), MARK_NAME]))
+    let m = Amending { query: sql.select_from([], [], []), items: leading(sql.Expr.Null, t, rows), branches: [], f: f.clone(), once: true }
+    let picks: Vec<sql.Expr> = []
+    let (left, right): (bool, bool) = (false, false)
+    let closed: Vec<sql.MatchKind> = []
+    for w in g.whens {
+        if closed.contains(w.kind) { fail wrong("a WHEN comes after one of the same kind that takes all rows") }
+        if w.also.len() == 0 { closed.push(w.kind) }
+        let all: Vec<sql.Expr> = match w.kind {
+            .Matched => [present(here), present(there)],
+            .NotByTarget => { right = true; [sql.Expr.IsNull { arg: here.clone(), negated: false }] }
+            .NotBySource => { left = true; [sql.Expr.IsNull { arg: there.clone(), negated: false }] }
+        }
+        for e in w.also { all.push(match w.kind { .Matched => e.clone(), .NotByTarget => theirs.ask(e), .NotBySource => mine.ask(e) }) }
+        let when: sql.Expr = together(all)
+        picks.push(when.clone())
+        picks.push(sql.Expr.Number { text: "${m.branches.len() + 1}" })
+        let b = Branch { act: .Skip, label: match w.kind { .Matched => "WHEN MATCHED", .NotByTarget => "WHEN NOT MATCHED", .NotBySource => "WHEN NOT MATCHED BY SOURCE" } }
+        match w.act {
+            .Nothing => {}
+            .Delete => { b.act = .Delete }
+            .Error { message } => {
+                b.act = .Error
+                for e in message { b.message = .Some(m.ask(match w.kind { .Matched => guarded(e, .Some(when.clone())), .NotByTarget => theirs.ask(e), .NotBySource => mine.ask(e) })) }
+            }
+            .Update { sets, by_name } => {
+                b.act = .Update
+                if sets.len() == 0 {
+                    if w.kind == .NotBySource { fail wrong("there is no source row to update from") }
+                    b.cells = source_cells(mut m, given, [], by_name, u, .Some(t.clone()))?
+                } else if w.kind == .NotBySource {
+                    let moved: Vec<sql.Assign> = [sql.Assign { column: a.column.clone(), value: [mine.ask(e) for e in a.value], at: a.at } for a in sets]
+                    b.cells = set_cells(mut m, moved, t, .None)?
+                } else { b.cells = set_cells(mut m, sets, t, .Some(when.clone()))? }
+            }
+            .Insert { columns, values, by_name } => {
+                b.act = .Insert
+                if values.len() == 0 { b.cells = source_cells(mut m, given, columns, by_name, u, .None)? } else {
+                    let to = Filling { fields: m.f.fields.clone(), others: [], named: columns.clone(), by_name: false }
+                    for p in places_of(to, columns, columns.len() > 0, values.len())? {
+                        let cell: Option<u64> = .None
+                        if p is .Some(k) { for e in values[k].value { cell = .Some(m.ask(theirs.ask(e))) } }
+                        b.cells.push(cell)
+                    }
+                }
+            }
+        }
+        m.branches.push(move b)
+    }
+    m.items[0] = named_item(sql.Expr.Case { operand: [], whens: move picks, other: [sql.Expr.Number { text: "0" }] }, "")
+    let a: sql.TableRef = if mine.items.len() > own { sql.TableRef.Derived { query: sql.select_from(mine.items.clone(), [target_ref(t)], []), alias: t.clone(), columns: [] } } else { target_ref(t) }
+    let z: sql.TableRef = sql.TableRef.Derived { query: sql.select_from(theirs.items.clone(), [g.source.clone()], []), alias: u.clone(), columns: [] }
+    let kind: sql.JoinKind = if left && right { .Full } else if left { .Left } else if right { .Right } else { .Inner }
+    m.query = sql.select_from([], [sql.TableRef.Join { kind: kind, left: move a, right: move z, on: g.on.clone(), using: g.using.clone() }], [])
+    m
+}
+
+/// The names of the columns of `g`'s source, if it takes any by place or by name.
+priv fn columns_of_source(g: sql.Merge, j: Job, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if !g.whens.any(|w: sql.When| -> bool { match w.act { .Update { sets, .. } => sets.len() == 0, .Insert { values, .. } => values.len() == 0, _ => false } }) { return [] }
+    let q: sql.Query = sql.select_from([named_item(sql.Expr.Star { table: "" }, "")], [g.source.clone()], [])
+    let tables: Vec<TableInfo> = open_all(names_in(q), j.text, j.known, mut lake, pool)?
+    let s: Statement = bind(q, tables, j.known) catch { e => fail located(j.text, e) }
+    s.names.clone()
+}
+
+/// The source's columns, called `given`, as the values of the table's, or of those called `named`. By name,
+/// a column that the source doesn't have keeps its value in table `keep`, or gets its default.
+priv fn source_cells(mut m: Amending, given: Vec<str>, named: Vec<str>, by_name: bool, u: str, keep: Option<str>) -> Vec<Option<u64>> fails { exec.Error } {
+    let names: Vec<str> = if by_name { given.clone() } else { named.clone() }
+    let to = Filling { fields: m.f.fields.clone(), others: [], named: [], by_name: by_name }
+    let from: Vec<Option<u64>> = places_of(to, names, by_name || names.len() > 0, given.len())?
+    let out: Vec<Option<u64>> = []
+    for i in 0..from.len() {
+        out.push(match from[i] {
+            .Some(k) => .Some(m.ask(column_at([u.clone(), given[k].clone()]))),
+            .None => if keep is .Some(t) { .Some(m.ask(column_at([t.clone(), to.fields[i].name.clone()]))) } else { .None },
+        })
+    }
+    out
+}
+
+// ---- Running them ----
+
+/// Binds `q`, the query of `m`, so that it returns the leading columns, one for each field when rows are
+/// written, and one for each branch that has a message. Rows to leave alone aren't among them.
+priv fn bind_amending(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>, m: Amending) -> Statement fails { exec.Error } {
+    let b: Binder = new_binder(tables, values)
+    let (plan, output) = bind_query(mut b, q)?
+    let (base, ids) = laid_bare(plan, [o.id for o in output])
+    let act: exec.Ex = col(b, ids[0])
+    let items: Vec<(u64, exec.Ex)> = []
+    let out: Vec<Output> = []
+    for i in 0..LEAD {
+        let x: exec.Ex = cast(col(b, ids[i]), .Int)?
+        let id: u64 = new_column(mut b, "", .Int)
+        items.push((id, move x))
+        out.push(Output { id: id, name: "" })
+    }
+    if m.writes() {
+        for i in 0..m.f.fields.len() {
+            let args: Vec<exec.Ex> = []
+            for k in 0..m.branches.len() {
+                if !(m.branches[k].act is .Update | .Insert) { continue }
+                let x: exec.Ex = match m.branches[k].cells[i] { .Some(c) => col(b, ids[c]), .None => m.f.other(i) }
+                args.push(exec.Ex.eq(act.clone(), exec.Ex.int(k.to_i64() + 1)))
+                args.push(as_field(mut b, x, m.f.fields[i])?)
+            }
+            let y: exec.Ex = if m.branches.len() == 1 { args[1].clone() } else {
+                args.push(exec.Ex.null(.Null))
+                choose_any(mut b, args)?
+            }
+            let id: u64 = new_column(mut b, m.f.fields[i].name, y.typ)
+            items.push((id, move y))
+            out.push(Output { id: id, name: m.f.fields[i].name.clone() })
+        }
+    }
+    for r in m.branches {
+        let .Some(c) = r.message else { continue }
+        let x: exec.Ex = cast(col(b, ids[c]), .Text)?
+        let id: u64 = new_column(mut b, "", .Text)
+        items.push((id, move x))
+        out.push(Output { id: id, name: "" })
+    }
+    let some: Plan = if m.once { Plan.Filter { input: move base, all: [compare(.Less, exec.Ex.int(0), act)?] } } else { move base }
+    let whole: Plan = independent(mut b, compute_over(some, items, b.columns))?
+    finished(b, move whole, out)
+}
+
+/// What a statement does to rows: which go out of their files, and which rows of the answer go into new ones.
+priv struct Changes {
+    priv gone: Vec<Gone> = [],
+    priv kept: Vec<u32> = [],
+    /// How many rows of the table were changed or added.
+    priv count: u64 = 0,
+}
+
+priv fn changes_in(a: Answer, m: Amending, urls: Vec<str>) -> Changes fails { Error } {
+    let c = Changes {}
+    let (acts, places): (view exec.Col, view exec.Col) = (a.column(0), a.column(1))
+    let old: Vec<u32> = []
+    let kept: Vec<u32> = []
+    for i in 0..a.rows() {
+        let k: u64 = acts.vals[i].to_u64()
+        if k == 0 { continue }
+        match m.branches[k - 1].act {
+            .Skip => {}
+            .Error => fail said(error_text(a, m, k - 1, i)),
+            .Insert => { kept.push(i.to_u32()) }
+            .Delete | .Update => { old.push(i.to_u32()) }
+        }
+    }
+    c.count = kept.len()
+    old.sort_by { (x: u32, y: u32) -> Ordering => {
+        let by: Ordering = places.vals[x.to_u64()].cmp(places.vals[y.to_u64()])
+        if by == .Equal { x.cmp(y) } else { by }
+    } }
+    let last: Option<u64> = .None
+    for i in 0..old.len() {
+        let r: u64 = old[i].to_u64()
+        let v: i64 = places.vals[r]
+        let update: bool = m.branches[acts.vals[r].to_u64() - 1].act == .Update
+        if i + 1 < old.len() && places.vals[old[i + 1].to_u64()] == v {
+            // Several rows of the source go with this one, and the last of them counts.
+            if m.once && (update || m.branches[acts.vals[old[i + 1].to_u64()].to_u64() - 1].act == .Update) { fail said("several rows of the source match the same row of the table, so MERGE can't tell which one to update it from") }
+            continue
+        }
+        let (file, row) = scan.split_place(v)
+        if last != .Some(file) { c.gone.push(Gone { url: urls[file].clone(), rows: [] }) }
+        last = .Some(file)
+        let g: u64 = c.gone.len() - 1
+        c.gone[g].rows.push(row)
+        c.count += 1
+        if update { kept.push(old[i]) }
+    }
+    kept.sort()
+    c.kept = move kept
+    c
+}
+
+priv fn error_text(a: Answer, m: Amending, k: u64, row: u64) -> str {
+    let at: u64 = LEAD + if m.writes() { m.f.fields.len() } else { 0 }
+    for i in 0..k { if m.branches[i].message is .Some(_) { at += 1 } }
+    if m.branches[k].message is .Some(_) { "${m.branches[k].label}: ${a.show(row, at)}" } else { "a row met the error of ${m.branches[k].label}" }
+}
+
+/// The ids of rows that move to another file: what their file says, or else counted from its first row's. Rows
+/// that are new have none, and get theirs from the file they go to.
+priv fn row_ids(a: Answer, c: Changes, urls: Vec<str>, o: ledger.Open, pool: objstore.Pool) -> exec.Col needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let first: Map<str, i64> = Map.new()
+    let known: Vec<(i32, iceberg.FileRecord)> = ledger.records_of(o, [g.url.clone() for g in c.gone], pool) catch { e => fail ledger_error(e) }
+    for (_, f) in known { if f.content == .Data && f.first_row is .Some(x) { first.insert(f.url.clone(), x) } }
+    let starts: Vec<Option<i64>> = [first.lookup(u) for u in urls]
+    let n: u64 = a.rows()
+    let out = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 0), nulls: true, valid: Vec.filled<u64>((n + 63) / 64, 0) }
+    let (places, ids): (view exec.Col, view exec.Col) = (a.column(1), a.column(2))
+    for r in c.kept {
+        let i: u64 = r.to_u64()
+        if !places.has(i) { continue }
+        let (file, row) = scan.split_place(places.vals[i])
+        let v: i64 = 0
+        if ids.has(i) { v = ids.vals[i] } else if starts[file] is .Some(x) { v = x + row.to_i64() } else { continue }
+        out.vals[i] = v
+        out.valid[i >> 6] = out.valid[i >> 6] | 1u64 << (i & 63)
+    }
+    out
+}

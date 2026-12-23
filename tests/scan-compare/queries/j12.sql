@@ -1,0 +1,1 @@
+select count(*) from lineitem l where l_quantity = 50 and not exists (select 1 from (select o_orderkey k from orders where o_orderdate = date '1995-03-15' and o_custkey < 20000) o where o.k = l.l_orderkey)

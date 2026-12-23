@@ -81,13 +81,15 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: statements other than queries, `CREATE TABLE`, `INSERT`, `CREATE INDEX` and `REINDEX`. `CREATE TABLE AS` is missing too.
+In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, `ALTER`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
 on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
 `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
+
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks: dates, statistics, regular expressions, JSON and more.
 
 In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
 
@@ -97,10 +99,12 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 - [Usage](docs/usage.md): options, tables, vector search, storage and credentials, memory, catalogs and the server
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
+- [Functions](docs/functions.md): which of DuckDB's are built, and how to add one
 - [HTTP protocol](docs/protocol.md)
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
   Read a technique's row before building it, and update it in the same pull request.
 - [Benchmarks](apps/bench/README.md)
+- [Check scripts](tests/README.md): random statements and whole suites compared with DuckDB and PyIceberg
 
 ## Development
 
