@@ -38,9 +38,10 @@ INSERT INTO sales.orders BY NAME SELECT 3 AS id, 'us' AS region;
 - **Partition transforms**: Identity columns, `year`, `month`, `day`, `hour`, `bucket(n, col)`, and `truncate(n, col)`.
 - **Sort preservation**: `INSERT ... ORDER BY ...` preserves row ordering within each partition, improving Parquet min/max pruning for subsequent queries.
 - **Concurrency**: Multiple concurrent writers are supported. In `--folder` mode, commits rely on conditional object creation (`PutIfAbsent`) for `vN.metadata.json` (supported by S3, GCS, and Azure). Writing directly to a catalog-managed directory is rejected.
+- **Lost answers**: When a catalog fails or its answer doesn't arrive, iceblood finds out whether the commit was made and makes it if not, for about ten seconds. If it still can't tell, the statement fails with "may or may not have been changed" and keeps the files it wrote. Those, and the files of a process that was killed, belong to nobody if the commit wasn't made; `CALL system.remove_orphan_files(table => '...')` removes them once they are three days old.
 - **Adaptive Parquet encoding**: Per row group and column, iceblood samples data to pick the cheapest encoding (`RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `PLAIN`) and applies Zstd only when compression pays off. Set `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4`, or `none`) to force a uniform codec (tables requesting `brotli` fall back to `zstd`). For compatibility with older Spark vectorized readers (before Iceberg 1.10 for delta integers or 1.11 for delta strings), set `'iceblood.parquet.delta-encodings' = 'false'`.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
-- **Memory limit**: Rows produced by a single `INSERT` must fit in memory.
+- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. A query that has to gather its rows first (a join, a grouping, `ORDER BY`) or a partitioned table spills to disk past `--memory`, and its rows are written a piece at a time. With `RETURNING` the rows must fit in memory.
 
 ## `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`
 
@@ -89,7 +90,7 @@ CREATE SCHEMA archive;
 DROP SCHEMA archive CASCADE;
 ```
 
-- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed integer expressions become `BIGINT` and computed non-decimal floating-point expressions become `DOUBLE`; `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
+- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **`ALTER TABLE`**: Metadata-only operation. Type widening supports `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`. Existing data files keep their original partition spec when partitioning evolves. Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
 
@@ -122,7 +123,7 @@ SUMMARIZE sales.orders;
 SUMMARIZE SELECT * FROM sales.orders WHERE region = 'eu';
 ```
 
-Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `BIGINT` for computed integers). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
+Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `ENUM('a')` where the table stores `VARCHAR`). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
 
 `SUMMARIZE` computes per-column statistics in a single pass: min, max, approximate distinct count (exact up to 512 distinct values, ~2% standard error beyond), average, standard deviation, approximate quartiles, row count, and null percentage.
 

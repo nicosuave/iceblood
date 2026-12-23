@@ -18,6 +18,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
 - `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
 - Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. A column goes before a name
+- Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
@@ -39,18 +40,35 @@ See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files
 
 ## Data types
 
-| Category | Supported types |
-|---|---|
-| Primitives | `BOOLEAN`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p, s)` (up to precision 38), `VARCHAR`, `BLOB`, `UUID` |
-| Temporal | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` |
-| Nested | Lists (`INT[]`), fixed-length vector lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) |
-| Semi-structured & spatial | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` |
+Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. Iceberg and Parquet have fewer types, so some values are stored as another type or cannot be stored:
+
+| Type | In queries | Iceberg column (`CREATE TABLE`, CTAS) | Parquet column (`COPY`) |
+|---|---|---|---|
+| `BOOLEAN`, `BIGINT`, `DOUBLE`, `FLOAT` | Yes | Same type | Same type |
+| `TINYINT`, `SMALLINT`, `INTEGER` | Yes | `INTEGER` | `INTEGER` |
+| `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | `INTEGER` |
+| `UINTEGER` | Yes | `BIGINT` | `BIGINT` |
+| `UBIGINT` | Yes | `DECIMAL(20, 0)` | `DECIMAL(20, 0)` |
+| `HUGEINT` | Yes | `DECIMAL(38, 0)` | `DECIMAL(38, 0)` |
+| `UHUGEINT` | Yes | Error | `VARCHAR` |
+| `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
+| `VARCHAR`, `BLOB`, `UUID` | Yes | Same type | Same type |
+| `JSON` | Yes | `VARCHAR` | `VARCHAR` |
+| `ENUM(...)` | Yes | `VARCHAR` | `VARCHAR` |
+| `BIT` | Yes | Error | `VARCHAR` |
+| `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
+| `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
+| `TIME_NS`, `TIMETZ` | Yes | Error | `VARCHAR` |
+| `INTERVAL` | Yes | Error | Error |
+| Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
+| `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
+| `BIGNUM` | No | Error | Error |
 
 Notes:
-- `TINYINT` and `SMALLINT` are mapped to `INTEGER` in table schemas.
-- `JSON` columns are stored as `VARCHAR`.
-- `HUGEINT`, unsigned integer types, and `INTERVAL` cannot be used as table column types.
-- `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC.
+- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
+- **Overflow**: Results outside the range of their type raise an error.
+- **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
+- **Time zone**: `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC.
 
 ## Nested types and lambdas
 
@@ -123,9 +141,14 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 ## Differences from DuckDB
 
 - **Empty iterations in row patterns**: A quantifier stops after an iteration that matches no rows, so `(a? | b)*` stops at the first `b`. DuckDB 2.1 continues with `b`.
-- **Integer arithmetic**: Computed integers are `BIGINT` and automatically widen to 128-bit arithmetic instead of overflowing at 64 bits (for example, `9223372036854775807 + 1` evaluates to `9223372036854775808`).
-- **Intervals**: `INTERVAL` values work in queries and expressions, but cannot be stored as table or Parquet column types.
+- **`VARCHAR` operands**: Comparisons, `CASE`, and `COALESCE` cast a constant `VARCHAR` to the type of the other operand, even with an explicit `::VARCHAR`. DuckDB requires a cast.
+- **`DECIMAL` arithmetic**: `DECIMAL` sums and products that exceed the declared precision but fit in 128 bits are returned instead of raising an error.
+- **`ENUM` values**: `ENUM` elements of lists and structs, and the results of `mode`, `median`, `quantile_disc`, and `arg_max` over `ENUM`, are `VARCHAR`.
+- **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
+- **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
+- **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
+- **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
 
 See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
@@ -135,8 +158,8 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
-- `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows
 - `AT TIME ZONE`, `COLLATE`
+- `BIGNUM`
 - Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
 - CSV file reader (`read_csv`)
 - `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`

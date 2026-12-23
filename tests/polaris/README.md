@@ -10,5 +10,10 @@ Runs iceblood against [Apache Polaris](https://polaris.apache.org), with moto as
 `all.sh` sets the catalog up with an `init.sql`, then runs `changes.py` of [../lakekeeper](../lakekeeper/README.md) and
 `dml_random.py`, `ddl_random.py` and `writers_race.py` of [../writes](../writes/README.md).
 
+`storm.py` has many writers change one table through `lossy.py`, a proxy that loses, delays and refuses a third of all
+commits, while one writer in seven is killed. No row may be lost or doubled, and no file that the table names may be gone.
+Start `python3 lossy.py 8291 http://127.0.0.1:8191 0` first; `all.sh` does that itself. Its first run left a table that nobody
+could read: a commit whose answer got lost was taken for a failure, and its files were removed.
+
 The first run, on 2026-12-23, found two mistakes that other catalogs had let pass: `ALTER TABLE` back to columns that the table
 once had was refused, and so was `DROP SCHEMA IF EXISTS` of one that isn't there.
