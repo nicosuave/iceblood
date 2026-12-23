@@ -1,8 +1,11 @@
 """What the checks in this directory share: the test data, the stand-ins, and running iceblood."""
 import argparse
 import base64
+import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -146,6 +149,71 @@ class Server:
     def __exit__(self, *_):
         self.process.kill()
         self.process.wait()
+
+
+def cut(body, asked):
+    """The bytes that a Range header asks for, and the Content-Range to go with them."""
+    a, b = asked[len("bytes="):].split("-")
+    start = int(a) if a else max(len(body) - int(b), 0)
+    part = body[start:int(b) + 1 if a and b else None]
+    return part, f"bytes {start}-{start + len(part) - 1}/{len(body)}"
+
+
+class Uploads:
+    """Objects that come in parts, by the rules of S3, R2 and Google, and blobs that come in blocks, by Azure's.
+    Each answer is a status, a body and an ETag."""
+
+    def __init__(self):
+        self.parts, self.blocks, self.joins = {}, {}, set()
+
+    def left(self):
+        return len(self.parts)
+
+    def ask(self, method, path, query, body):
+        """The answer, and the object if this made one."""
+        key = query.get("uploadId")
+        if method == "POST" and query == {"uploads": ""}:
+            key = secrets.token_urlsafe(12) + "+/="
+            self.parts[key] = (path, {})
+            return (200, f"<InitiateMultipartUploadResult><Bucket>b</Bucket><UploadId>{key}</UploadId></InitiateMultipartUploadResult>", None), None
+        if key not in self.parts or self.parts[key][0] != path:
+            return (404, "<Error><Code>NoSuchUpload</Code></Error>", None), None
+        have = self.parts[key][1]
+        if method == "PUT":
+            n, tag = int(query["partNumber"]), f'"{hashlib.md5(body).hexdigest()}"'
+            if query["partNumber"] == os.environ.get("REFUSE_PART"):
+                return (403, "<Error><Code>AccessDenied</Code></Error>", None), None
+            assert 1 <= n <= 10_000
+            have[n] = (tag, body)
+            return (200, "", tag), None
+        if method == "DELETE":
+            del self.parts[key]
+            return (204, "", None), None
+        # S3 can find out that it fails when it has said 200 already.
+        if key not in self.joins:
+            self.joins.add(key)
+            return (200, "<?xml version='1.0'?>\n  <Error><Code>InternalError</Code></Error>", None), None
+        asked = re.findall(r"<Part><PartNumber>(\d+)</PartNumber><ETag>([^<]+)</ETag></Part>", body.decode())
+        sizes = [len(have[int(n)][1]) for n, _ in asked]
+        if [int(n) for n, _ in asked] != list(range(1, len(have) + 1)) or any(have[int(n)][0] != t for n, t in asked):
+            return (400, "<Error><Code>InvalidPart</Code></Error>", None), None
+        if len(set(sizes[:-1])) > 1 or min(sizes[:-1], default=5 << 20) < 5 << 20 or sizes[-1] > max(sizes):
+            return (400, "<Error><Code>EntityTooSmall</Code></Error>", None), None
+        del self.parts[key]
+        return (200, "<CompleteMultipartUploadResult/>", None), b"".join(have[int(n)][1] for n, _ in asked)
+
+    def ask_azure(self, path, query, body):
+        have = self.blocks.setdefault(path, {})
+        if query["comp"] == "block":
+            name = base64.b64decode(query["blockid"], validate=True)
+            if any(len(name) != len(n) for n in have):
+                return (400, "InvalidBlobOrBlock"), None
+            have[name] = body
+            return (201, ""), None
+        names = [base64.b64decode(n) for n in re.findall(r"<Latest>([^<]+)</Latest>", body.decode())]
+        if not names or any(n not in have for n in names):
+            return (400, "InvalidBlockList"), None
+        return (201, ""), b"".join(have[n] for n in names)
 
 
 def run(iceblood, env, *args):

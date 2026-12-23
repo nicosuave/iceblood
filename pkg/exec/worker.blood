@@ -55,6 +55,8 @@ pub struct Worker {
     priv lucks: Vec<(i64, Luck)> = [],
     priv drawer: Option<u64> = .None,
     priv doc: json.Doc = json.Doc.new(),
+    /// The patterns that it ran lately.
+    priv regexes: Regexes,
     /// Room for the lists of a batch, end to end, and where each stops.
     priv made: Vec<u8> = [],
     priv ends: Vec<u64> = [],
@@ -115,14 +117,17 @@ priv const LOCAL_GROUPS: u64 = 65_536
 priv const LOOSE_ROWS: u64 = 1_048_576
 /// The most groups that a worker's own table grows to for keys that come back.
 priv const MOST_GROUPS: u64 = 4_194_304
-/// A direct table of this many bits still fits it.
-priv const LOCAL_BITS: u64 = 18
+/// The most bits of a direct table: 4 MiB. It takes one look a row, where a hash table of as many keys
+/// is over twice its size and has the key to compare as well.
+priv const LOCAL_BITS: u64 = 20
+/// The same for keys that keep moving on, as order numbers do: few of them are in use at a time.
+priv const SLIDE_BITS: u64 = 18
 
 /// A worker for the current program `branch`.
 pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     let p: view Prog = cx.progs[branch]
     let w = Worker {
-        branch: branch, regs: [], own: [], caches: [], rooms: [], spreads: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
+        branch: branch, regs: [], own: [], caches: [], regexes: Regexes.new(), rooms: [], spreads: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
         buf: [], touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.outs.len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
         parted: 0, floor: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, text_bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
     }
@@ -147,6 +152,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
         w.rooms[k].hit = Vec.filled<i64>(BATCH, 0)
     }
     w.groups.slides = true
+    w.groups.slide_bits = SLIDE_BITS
     if p.sink is .Touch {
         let j: view JoinRun = p.joins[p.joins.len() - 1]
         let ix: view Index = cx.indexes[j.index]
@@ -550,6 +556,10 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 d.choose(regs[x.args[k - 2].to_u64()], regs[x.args[k - 1].to_u64()], n)
                 k -= 2
             }
+        }
+        .Try => {
+            d.take_all(regs[a], n)
+            d.forgive(regs[z], x.args.len() == 1, n)
         }
         .Coalesce => {
             d.take_all(regs[a], n)
@@ -978,6 +988,7 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
     }
     let doc: json.Doc = std.mem.replace<json.Doc>(mut w.doc, json.Doc.new())
     let why: str = ""
+    let regexes: Regexes = std.mem.replace<Regexes>(mut w.regexes, Regexes.new())
     let a: [u8] = if texts[0] < call.args.len() { w.arg_text(cx, names, call.args[texts[0]], i) } else { none }
     let b: [u8] = if texts[1] < call.args.len() { w.arg_text(cx, names, call.args[texts[1]], i) } else { none }
     let c: [u8] = if texts[2] < call.args.len() { w.arg_text(cx, names, call.args[texts[2]], i) } else { none }
@@ -986,9 +997,10 @@ pub fn Worker.call_row(mut w: Worker, cx: Context, names: [parquet.StrTable], ca
         json_call(f, call, a, b, c, nums[0], mut doc, mut why, mut buf)
     } else if call.op is .Plain(.Call(.Word(f))) {
         buf.clear()
-        word_call(f, a, b, c, nums, call.args.len(), mut buf)
+        if f.is_regex() { regex_call(f, mut regexes, a, b, c, nums, mut buf) } else { word_call(f, a, b, c, nums, call.args.len(), mut buf) }
     } else { text_call(call, a, b, c, nums[0], nums[1], mut buf) }
-    if v is .Fail && call.op is .Plain(.Call(.Word(f))) { w.why = if f == .Raise { std.text.from_utf8_lossy(a) } else { refusal(f) } }
+    if v is .Fail && call.op is .Plain(.Call(.Word(f))) { w.why = if f == .Raise { std.text.from_utf8_lossy(a) } else if regexes.why.len() > 0 { regexes.why.clone() } else { refusal(f) } }
+    w.regexes = move regexes
     w.doc = move doc
     if why.len() > 0 { w.why = move why }
     w.buf = move buf
@@ -1106,6 +1118,11 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             return
         }
     }
+    if call.op == .Plain(.Call(.Word(.RegexFound))) && only == 0 && !d.wide {
+        find_pattern(mut w, cx, names, call, r, mut cache, lasting, mut d, n)
+        w.caches[t] = move cache
+        return
+    }
     if call.op is .Copy && !d.wide {
         copy_strings(mut w, cx, names, from, r, call.out, mut cache, lasting, mut d, n)
         w.caches[t] = move cache
@@ -1140,6 +1157,34 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         if s == 2 { d.set_null(i) } else if s == 3 { d.fail_as(i, why_of(call)) }
     }
     w.caches[t] = move cache
+}
+
+/// Whether each string of the first `n` rows of register `r` has the constant pattern of `call`.
+priv fn find_pattern(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, r: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64) {
+    let k: Regexes = std.mem.replace<Regexes>(mut w.regexes, Regexes.new())
+    let from: Names = call.args[0].names
+    let good: bool = k.seek(call.args[1].s, call.args[2].v)
+    for i in 0..n {
+        if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+        if !good {
+            d.fail_row(i)
+            continue
+        }
+        let id: i64 = w.regs[r].vals[i]
+        let keep: bool = id.to_u64() < lasting
+        if keep && cache.state[id.to_u64()] == 1 {
+            d.vals[i] = cache.vals[id.to_u64()]
+            continue
+        }
+        let y: i64 = if k.found(string_of(w.own, cx.dicts, names, from, id)) { 1 } else { 0 }
+        d.vals[i] = y
+        if keep {
+            cache.state[id.to_u64()] = 1
+            cache.vals[id.to_u64()] = y
+        }
+    }
+    if !good { w.why = k.why.clone() }
+    w.regexes = move k
 }
 
 /// Copies the strings of the first `n` rows of register `r` to dictionary `out`.
@@ -1362,6 +1407,20 @@ impl scan.Sink<Work> for Worker {
             sel[r >> 6] |= 1u64 << (r & 63)
         }
     }
+    fn again(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable], times: u64) -> bool {
+        if times < 3 || !shared.cx.progs[s.branch].repeats() { return false }
+        s.batch(shared, b, names)
+        if s.error is .Some(_) { return true }
+        let (groups, fed): (u64, u64) = (s.groups.n, s.fed)
+        let g: u64 = s.gid[0].to_u64()
+        let before: Vec<i64> = s.counts_of(g)
+        s.batch(shared, b, names)
+        let rows: u64 = std.u64.saturating_sub(s.fed, fed)
+        // Rows of several groups, or a table that was just put away, are taken one batch at a time.
+        let one: bool = s.groups.n == groups && s.fed >= fed && rows <= BATCH && s.gid[0..rows].all(|x: u32| -> bool { x.to_u64() == g })
+        if s.error is .None && one && rows > 0 { s.repeat(g, before, times - 2) } else if !one { for _ in 2..times { s.batch(shared, b, names) } }
+        true
+    }
     fn full(s: Self, shared: Work) -> bool {
         has_enough(shared.cx.progs[s.branch], shared.rows)
     }
@@ -1373,6 +1432,27 @@ impl scan.Sink<Work> for Worker {
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.
     fn fork(s: Self) -> Self { Worker.blank(s.branch) }
+}
+
+/// Whether what a batch does to the groups is known from how it changed their counts the last time.
+priv fn Prog.repeats(p: Prog) -> bool {
+    p.sink is .Group && p.joins.len() == 0 && p.spreads.len() == 0
+        && p.states.all(|s: StateSpec| -> bool { !s.distinct && s.kind is .Count | .MinInt | .MaxInt | .MinReal | .MaxReal | .Any })
+}
+
+/// The rows of group `g`, and then how many values each state has of it.
+priv fn Worker.counts_of(w: Worker, g: u64) -> Vec<i64> {
+    let out: Vec<i64> = [if g < w.rows.len() { w.rows[g] } else { 0 }]
+    for s in w.states { out.push(if g < s.count.len() { s.count[g] } else { 0 }) }
+    out
+}
+
+/// Counts `times` more of what came to group `g` since `before`.
+priv fn Worker.repeat(mut w: Worker, g: u64, before: Vec<i64>, times: u64) {
+    let k: i64 = times.to_i64()
+    let now: Vec<i64> = w.counts_of(g)
+    if g < w.rows.len() { w.rows[g] += (now[0] - before[0]) * k }
+    for i in 0..w.states.len() { if g < w.states[i].count.len() { w.states[i].count[g] += (now[i + 1] - before[i + 1]) * k } }
 }
 
 /// Whether `rows` are all that a `Top` without an order wants.
@@ -1402,7 +1482,7 @@ pub fn Worker.share_goal(mut w: Worker, p: Prog, gathered: std.sync.Atomic<u64>,
 /// What becomes a worker for program `branch` at its first batch.
 pub fn Worker.blank(branch: u64) -> Worker {
     Worker {
-        branch: branch, regs: [], own: [], caches: [], rooms: [], spreads: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
+        branch: branch, regs: [], own: [], caches: [], regexes: Regexes.new(), rooms: [], spreads: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
         rows: [], parts: [], parted: 0, floor: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, strings: STRING_ROOM, bar: .None, text_bar: .None, room: BAR_ROOM, error: .None, others: [], ready: false,
     }
 }

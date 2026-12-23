@@ -1,0 +1,245 @@
+/// The functions that take a pattern, on top of pkg/regex. What each gives in odd cases is what DuckDB's regexp.cpp,
+/// regexp_extract_all.cpp and string_split.cpp give, and how matches are replaced is RE2's `GlobalReplace`.
+namespace exec
+
+/// How to read a pattern and what to do with it, as bits.
+pub const REGEX_FOLD: i64 = 1
+pub const REGEX_DOT_ALL: i64 = 2
+pub const REGEX_LITERAL: i64 = 4
+pub const REGEX_WHOLE: i64 = 8
+/// Replace every match.
+pub const REGEX_EVERY: i64 = 16
+/// Without a match, give the text itself.
+pub const REGEX_KEEP: i64 = 32
+
+pub fn regex_options(flags: i64) -> regex.Options {
+    regex.Options { fold: flags & REGEX_FOLD != 0, dot_all: flags & REGEX_DOT_ALL != 0, literal: flags & REGEX_LITERAL != 0, whole: flags & REGEX_WHOLE != 0 }
+}
+
+priv struct KeptRegex {
+    priv pattern: Vec<u8>,
+    priv flags: i64,
+    priv re: regex.Regex,
+}
+
+/// The patterns run lately, compiled.
+pub struct Regexes {
+    priv list: Vec<KeptRegex>,
+    priv last: u64,
+    /// What was wrong with the last arguments that were refused.
+    priv why: str,
+    priv at: Vec<i64>,
+}
+
+/// How many patterns are kept. Most queries have one or two, but they can also come from a column.
+priv const KEPT_REGEXES: u64 = 16
+
+pub fn Regexes.new() -> Regexes { Regexes { list: [], last: 0, why: "", at: [] } }
+
+/// Makes `last` the place of `pattern`. Whether it is a pattern.
+pub fn Regexes.seek(mut k: Regexes, pattern: [u8], flags: i64) -> bool {
+    if k.last < k.list.len() {
+        let x: view KeptRegex = k.list[k.last]
+        if x.flags == flags && x.pattern == pattern { return true }
+    }
+    for i in 0..k.list.len() {
+        let x: view KeptRegex = k.list[i]
+        if x.flags == flags && x.pattern == pattern {
+            k.last = i
+            return true
+        }
+    }
+    let re: regex.Regex = try { regex.compile(std.text.from_utf8_lossy(pattern), regex_options(flags))? } catch {
+        regex.BadPattern { what } => {
+            k.why = what.clone()
+            return false
+        }
+    }
+    let new = KeptRegex { pattern: pattern.to_vec(), flags: flags, re: move re }
+    if k.list.len() < KEPT_REGEXES {
+        k.last = k.list.len()
+        k.list.push(move new)
+    } else {
+        k.last = (k.last + 1) % KEPT_REGEXES
+        k.list[k.last] = move new
+    }
+    true
+}
+
+/// Whether `a` has the pattern found last.
+pub fn Regexes.found(mut k: Regexes, a: [u8]) -> bool {
+    let at: u64 = k.last
+    k.list[at].re.matches(a)
+}
+
+/// Runs `w` on the text `a` and the pattern `b`.
+priv fn regex_call(w: Word, mut k: Regexes, a: [u8], b: [u8], c: [u8], x: [i64; 4], mut out: Vec<u8>) -> Outcome {
+    k.why = ""
+    if !k.seek(b, x[0] & (REGEX_FOLD | REGEX_DOT_ALL | REGEX_LITERAL | REGEX_WHOLE)) { return .Fail }
+    let at: Vec<i64> = std.mem.replace<Vec<i64>>(mut k.at, [])
+    let why: str = ""
+    let last: u64 = k.last
+    let v: Outcome = regex_run(w, mut k.list[last].re, a, c, b.len() == 0, x, mut at, mut why, mut out)
+    k.at = move at
+    k.why = move why
+    v
+}
+
+/// [[regex_call]] with the pattern compiled. `blank` is whether that is empty, and `why` gets what is wrong.
+priv fn regex_run(w: Word, mut re: regex.Regex, a: [u8], c: [u8], blank: bool, x: [i64; 4], mut at: Vec<i64>, mut why: str, mut out: Vec<u8>) -> Outcome {
+    match w {
+        .RegexFound => .Num(if re.matches(a) { 1 } else { 0 }),
+        .RegexReplace => {
+            why = wrong_rewrite(c, re.groups)
+            if why.len() > 0 { .Fail } else {
+                let cut: bool = replace_matches(mut re, a, c, x[0] & REGEX_EVERY != 0, mut at, mut out)
+                if cut && !std.bytes.is_valid_utf8(out) {
+                    why = CUT_CHAR.clone()
+                    .Fail
+                } else { .Text }
+            }
+        }
+        .RegexExtract => {
+            if x[1] >= 0 && x[1] <= re.groups.to_i64() && re.find(a, 0, x[1].to_u32(), mut at) {
+                if cuts_char(a, at[2 * x[1].to_u64()], at[2 * x[1].to_u64() + 1]) { why = CUT_CHAR.clone() }
+                out.push_bytes(group_of(a, at, x[1].to_u64()))
+            } else if x[0] & REGEX_KEEP != 0 { out.push_bytes(a) }
+            if why.len() > 0 { .Fail } else { .Text }
+        }
+        .RegexGroups => {
+            let some: bool = re.find(a, 0, x[1].to_u32(), mut at)
+            for g in 1..x[1].to_u64() + 1 {
+                push_item(mut out, if some { group_of(a, at, g) } else { "" })
+                if some && cuts_char(a, at[2 * g], at[2 * g + 1]) { why = CUT_CHAR.clone() }
+            }
+            if why.len() > 0 { .Fail } else { .Text }
+        }
+        .RegexAll | .RegexAllGroups => {
+            let many: bool = w == .RegexAllGroups
+            let past: bool = x[1] > re.groups.to_i64()
+            let n: u64 = 0
+            let from: u64 = 0
+            push_count(mut out, 0)
+            if x[1] >= 0 {
+                while re.find(a, from, if past { 0 } else { x[1].to_u32() }, mut at) {
+                    if past {
+                        why = "the pattern has ${re.groups} groups, so there is no group ${x[1]}"
+                        break
+                    }
+                    if many { out.push(1) }
+                    for g in (if many { 1 } else { x[1].to_u64() })..x[1].to_u64() + 1 {
+                        if at[2 * g] < 0 { out.push(0) } else { push_item(mut out, group_of(a, at, g)) }
+                        if cuts_char(a, at[2 * g], at[2 * g + 1]) { why = CUT_CHAR.clone() }
+                    }
+                    n += 1
+                    from = at[1].to_u64()
+                    if at[0] == at[1] { from = past_char(a, from) }
+                    if from > a.len() { break }
+                }
+            }
+            set_count(mut out, 0, n)
+            if why.len() > 0 { .Fail } else { .Text }
+        }
+        _ => {
+            if split_matches(mut re, a, blank, mut at, mut out) { .Text } else {
+                why = CUT_CHAR.clone()
+                .Fail
+            }
+        }
+    }
+}
+
+/// What group `g` matched, which is nothing if it had no part in the match.
+priv fn group_of(a: [u8], at: Vec<i64>, g: u64) -> [u8] from { a } { if at[2 * g] < 0 { a[0..0] } else { a[at[2 * g].to_u64()..at[2 * g + 1].to_u64()] } }
+
+/// Where a search goes on after an empty match at `i`. `\B` also matches inside a character, as in RE2.
+priv fn past_char(a: [u8], i: u64) -> u64 { if i < a.len() && a[i] & 0xc0 != 0x80 { next_char(a, i) } else { i + 1 } }
+
+/// Whether `a[from..to]` starts or ends inside a character.
+priv fn cuts_char(a: [u8], from: i64, to: i64) -> bool {
+    if from >= to { return false }
+    a[from.to_u64()] & 0xc0 == 0x80 || to.to_u64() < a.len() && a[to.to_u64()] & 0xc0 == 0x80
+}
+
+/// What is wrong with a match that [[cuts_char]].
+priv const CUT_CHAR: str = "the pattern matched a part of a character"
+
+/// What is wrong with `c` in place of matches of a pattern with `groups` groups, or nothing.
+priv fn wrong_rewrite(c: [u8], groups: u32) -> str {
+    let i: u64 = 0
+    let most: u8 = 0
+    while i < c.len() {
+        if c[i] == '\\' {
+            i += 1
+            if i == c.len() { return "what goes in place of a match can't end with \\" }
+            if c[i] != '\\' {
+                if c[i] < '0' || c[i] > '9' { return "in what goes in place of a match, \\ needs a digit or another \\ after it" }
+                most = std.num.max(most, c[i] - '0')
+            }
+        }
+        i += 1
+    }
+    if most.to_u32() > groups { "what goes in place of a match has \\$most, but the pattern has $groups groups" } else { "" }
+}
+
+/// Whether a match began or ended inside a character.
+priv fn replace_matches(mut re: regex.Regex, a: [u8], c: [u8], every: bool, mut at: Vec<i64>, mut out: Vec<u8>) -> bool {
+    let groups: u32 = 0
+    let cut: bool = false
+    for i in 1..c.len() { if c[i - 1] == '\\' && c[i] >= '0' && c[i] <= '9' { groups = std.num.max(groups, (c[i] - '0').to_u32()) } }
+    groups = std.num.min(groups, re.groups)
+    let from: u64 = 0
+    let last: u64 = std.u64.MAX
+    while from <= a.len() && re.find(a, from, groups, mut at) {
+        let (start, end): (u64, u64) = (at[0].to_u64(), at[1].to_u64())
+        out.push_bytes(a[from..start])
+        if start == last && start == end {
+            // Not an empty match right after a match.
+            if start == a.len() {
+                from = start
+                break
+            }
+            from = past_char(a, start)
+            out.push_bytes(a[start..from])
+            continue
+        }
+        if start < a.len() && a[start] & 0xc0 == 0x80 || end < a.len() && a[end] & 0xc0 == 0x80 { cut = true }
+        let i: u64 = 0
+        while i < c.len() {
+            if c[i] == '\\' {
+                i += 1
+                if c[i] == '\\' { out.push('\\') } else { out.push_bytes(group_of(a, at, (c[i] - '0').to_u64())) }
+            } else { out.push(c[i]) }
+            i += 1
+        }
+        from = end
+        last = end
+        if !every { break }
+    }
+    if from < a.len() { out.push_bytes(a[from..a.len()]) }
+    cut
+}
+
+/// The list of what is between the matches. A match of nothing where a part starts ends that part after one character.
+/// Whether no part begins or ends inside a character.
+priv fn split_matches(mut re: regex.Regex, a: [u8], blank: bool, mut at: Vec<i64>, mut out: Vec<u8>) -> bool {
+    push_count(mut out, 0)
+    if a.len() == 0 && blank { return true }
+    let n: u64 = 1
+    let from: u64 = 0
+    while from < a.len() && re.find(a, from, 0, mut at) {
+        let (start, end): (u64, u64) = (at[0].to_u64(), at[1].to_u64())
+        if start == from && end == from {
+            start = next_char(a, from)
+            end = start
+            if start >= a.len() { break }
+        }
+        push_item(mut out, a[from..start])
+        if cuts_char(a, from.to_i64(), start.to_i64()) { return false }
+        n += 1
+        from = end
+    }
+    push_item(mut out, a[from..a.len()])
+    set_count(mut out, 0, n)
+    !cuts_char(a, from.to_i64(), a.len().to_i64())
+}

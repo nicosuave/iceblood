@@ -7,7 +7,7 @@ iceblood follows DuckDB's dialect. This page lists what works, what doesn't and 
 
 - `select` with `where`, `group by` (also `all`, `rollup`, grouping sets), `having`, window functions with frames,
   `qualify`, `order by` (also `all`, `nulls first`), `limit`, `offset`, and `from` first: `from t select a`
-- inner, left, right, full and cross joins, with `on` or `using`
+- inner, left, right, full, cross, semi, anti and natural joins, with `on` or `using`
 - subqueries anywhere, correlated ones included; `with`, also recursive
 - `union`, `intersect`, `except`, and `values`
 - `select * exclude (..)`, `replace (..)`, `rename (..)`
@@ -34,9 +34,9 @@ See [writing tables](tables.md), [Parquet files](parquet.md) and [search](search
 
 `boolean`, `integer`, `bigint`, `float`, `double`, `decimal(p, s)` up to 38 digits, `varchar`, `blob`, `uuid`, `date`,
 `time`, `timestamp`, `timestamptz`, `timestamp_ns`, lists (`int[]`), structs (`struct(a int)`) and maps
-(`map(varchar, int)`). `tinyint` and `smallint` become `integer`. `hugeint`, unsigned types, `interval` and `json`
-can't be column types. `variant`,
-`geometry` and `geography` can.
+(`map(varchar, int)`). `tinyint` and `smallint` become `integer`. `variant`, `geometry` and
+`geography` work too. A `json` column is stored as `varchar`. `hugeint`, unsigned types and `interval` can't be
+column types.
 
 `timestamptz` is always shown in UTC, and the time zone can't be set.
 
@@ -59,12 +59,8 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 ## Not supported
 
-`ASOF` joins, `PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
-`SET`, transactions (`BEGIN`), and table functions such as `range`, `generate_series`,
-`read_csv` and `read_json`.
-
-**`ANTI JOIN` gives wrong answers:** `from a anti join b using (id)` reads `anti` as another name for `a` and runs an
-inner join. Use `where not exists (..)`. `asof join .. using` is misread the same way.
+`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
+`SET`, transactions (`BEGIN`), and the table functions `read_csv` and `read_json`.
 
 ## Variants
 
