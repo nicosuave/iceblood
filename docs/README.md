@@ -17,7 +17,8 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Tables and maintenance](tables.md) | DDL, DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), views, time travel, changelogs, metadata tables, and compaction |
 | [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
 | [Server and ADBC](server.md) | `iceblood serve`, Arrow IPC over HTTP, TLS/bearer auth, and the ADBC driver |
-| [Performance and tuning](performance.md) | Scan pruning, `EXPLAIN ANALYZE`, `--stats`, CLI flags, caching, and memory/spilling |
+| [Performance and tuning](performance.md) | Scan pruning, `EXPLAIN ANALYZE`, `--profile`, `--stats`, CLI flags, caching, and memory/spilling |
+| [Tracing](tracing.md) | OpenTelemetry traces over OTLP: spans, trace context, privacy, and configuration |
 
 ## Internals and reference
 
