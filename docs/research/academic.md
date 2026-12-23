@@ -133,9 +133,9 @@ An entry is found by the data file, the row group and a hash of the filters. Joi
 | TPC-H, simulated S3, 1 MB of page cache | 28.4 s | 26.3 s |
 | A brand, a container and a size of `part` joined to `lineitem` | 339 ms | 221 ms |
 | TPC-H, first run | 12.2 s | 12.6 s |
-| 12 TPC-DS queries, first run | 1.90 s | 1.94 s |
+| 13 TPC-DS queries, first run | 1.90 s | 1.94 s |
 
-All answers were equal. The most gained TPC-DS Q96 (50 to 25 ms), Q54 (101 to 59) and Q49 (287 to 189), and TPC-H Q20 (428 to 306) and Q19 (428 to 334). Over S3, Q6 read 23% fewer bytes over its three runs and Q20 17%, and all 22 queries 5% fewer. Each figure comes from one round of three runs, so single queries within 10% say nothing.
+All answers were equal. The most gained TPC-DS Q96 (50 to 25 ms), Q54 (101 to 59) and Q49 (287 to 189), and TPC-H Q20 (428 to 306) and Q19 (428 to 334). Over S3, Q6 read 23% fewer bytes over its three runs and Q20 17%, and all 22 queries 5% fewer. Repeats come from one round of three runs, first runs are the best of three, so single queries within 10% say nothing.
 
 **Why no more.** Most of these queries spend their time on the columns that they return, and matches are spread evenly, so few pages are left out. Tables sorted by what is filtered, dashboards that ask one filter for many figures, and data larger than the page cache should gain more. We haven't measured those.
 
