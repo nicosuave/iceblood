@@ -1,7 +1,9 @@
 """Random MATCH_RECOGNIZE queries on small tables, against two other opinions: DuckDB 2.1 (when this Python has it) and
 a plain backtracking matcher below, written from the standard's rules with no cleverness.
 
-usage: compare.py BINARY [SEED] [COUNT]"""
+usage: compare.py BINARY [SEED] [COUNT] [cores]
+
+With "cores" each query is about one partition of 300,000 rows, and iceblood on one core has the other opinion."""
 import csv, io, os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -406,6 +408,31 @@ def one(seed):
     return case, mine, plain, theirs, plain is None or same(mine, plain), theirs is None or same(mine, theirs)
 
 
+def on_cores(seed):
+    """Whether several cores find what one does. Queries that take long on one are left out."""
+    case = Case(seed)
+    k = seed % 997
+    table = f"SELECT 0 AS p, i AS o, CASE WHEN i % 13 <> 5 THEN (i * i * 31 + i * {k}) % 1013 % 7 END AS x, (i * 5 + i * i * {k}) % 1709 % 7 AS y FROM range(300000) s(i)"
+    names = [f"m{i}" for i in range(len(case.measures))] + ([] if case.rows == "one" else ["o", "x"])
+    pattern = case.sql[case.sql.index("MATCH_RECOGNIZE") :]
+    sql = f"SELECT count(*), " + ", ".join(f"count({c}), sum(hash({c}, {names[0]}, {names[-1]}) % 100000)" for c in names) + f" FROM ({table}) t {pattern}"
+    try:
+        alone, together = (subprocess.run([BINARY, "--folder", HOME, "--workers", w, sql], capture_output=True, text=True, timeout=4) for w in ("1", "4"))
+    except subprocess.TimeoutExpired:
+        return None, sql
+    return (alone.stdout, alone.returncode) == (together.stdout, together.returncode), sql
+
+
+def cores():
+    with ThreadPoolExecutor(2) as pool:
+        all = list(pool.map(on_cores, range(SEED * 1000000, SEED * 1000000 + COUNT)))
+    for same, sql in all:
+        if same is False:
+            print("DIFFERENT", sql, "", sep="\n")
+    print(f"{COUNT} queries: {sum(s is False for s, _ in all)} differ by cores, {sum(s is None for s, _ in all)} took too long")
+    sys.exit(any(s is False for s, _ in all))
+
+
 def main():
     if not duckdb:
         print("no DuckDB 2.1 here: only the plain matcher is asked")
@@ -429,4 +456,4 @@ def main():
     sys.exit(wrong + other > 0)
 
 
-main()
+cores() if "cores" in sys.argv[4:] else main()

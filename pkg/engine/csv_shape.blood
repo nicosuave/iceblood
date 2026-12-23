@@ -1,0 +1,517 @@
+/// How a CSV file is written and what its columns are, found from its first rows as DuckDB does
+/// (execution/operator/csv_scanner/sniffer): types from the likely ones, of which each value strikes out those that it
+/// isn't, and the names from the first row unless that has values of those types itself.
+namespace engine
+
+/// What a column can be. Each is tried before those above it.
+@derive(Copy, Eq, Show)
+pub enum CsvType { Text, Double, Float, Decimal, Bignum, Huge, Long, Int, Small, Tiny, Zoned, Moment, Day, Clock, Bool, Nothing }
+
+priv const CSV_TYPES: [(CsvType, str); 16] = [
+    (.Text, "VARCHAR"), (.Double, "DOUBLE"), (.Float, "FLOAT"), (.Decimal, "DECIMAL(18,3)"), (.Bignum, "BIGNUM"), (.Huge, "HUGEINT"), (.Long, "BIGINT"),
+    (.Int, "INTEGER"), (.Small, "SMALLINT"), (.Tiny, "TINYINT"), (.Zoned, "TIMESTAMP WITH TIME ZONE"), (.Moment, "TIMESTAMP"), (.Day, "DATE"), (.Clock, "TIME"),
+    (.Bool, "BOOLEAN"), (.Nothing, "\"NULL\""),
+]
+
+pub fn CsvType.name(t: CsvType) -> str {
+    for (x, name) in CSV_TYPES { if x == t { return name.clone() } }
+    ""
+}
+
+/// The type of a column in a query. We have no whole numbers past 38 digits, and those stay text.
+pub fn CsvType.in_sql(t: CsvType) -> str { match t { .Huge => "DECIMAL(38,0)", .Bignum | .Nothing => "VARCHAR", _ => t.name() } }
+
+priv fn is_unsigned(name: str) -> bool { std.text.lower(name) is "utinyint" | "usmallint" | "uinteger" | "ubigint" | "uhugeint" }
+
+/// The one of the types that is the most like the type `name`, which may be any. `.None` if none is.
+priv fn csv_type_of(name: str) -> Option<CsvType> { if is_unsigned(name) { .Some(.Huge) } else { csv_type_called(name.split("(")[0]) } }
+
+priv fn csv_type_called(name: str) -> Option<CsvType> {
+    match std.text.lower(name.trim()) {
+        "varchar" | "text" | "string" => .Some(.Text),
+        "double" | "float8" => .Some(.Double),
+        "float" | "real" | "float4" => .Some(.Float),
+        "decimal" | "numeric" => .Some(.Decimal),
+        "bignum" | "varint" => .Some(.Bignum),
+        "hugeint" | "int128" => .Some(.Huge),
+        "bigint" | "int8" | "int64" | "long" => .Some(.Long),
+        "integer" | "int" | "int4" | "int32" => .Some(.Int),
+        "smallint" | "int2" | "int16" | "short" => .Some(.Small),
+        "tinyint" | "int1" => .Some(.Tiny),
+        "timestamptz" | "timestamp with time zone" => .Some(.Zoned),
+        "timestamp" | "datetime" => .Some(.Moment),
+        "date" => .Some(.Day),
+        "time" => .Some(.Clock),
+        "boolean" | "bool" => .Some(.Bool),
+        "\"null\"" | "null" => .Some(.Nothing),
+        _ => .None,
+    }
+}
+
+priv fn usual_types() -> Vec<CsvType> { [.Text, .Double, .Bignum, .Huge, .Long, .Zoned, .Moment, .Day, .Clock, .Bool, .Nothing] }
+
+/// What `t` is among what several files have in one column: the first that both can be.
+pub fn CsvType.with(t: CsvType, o: CsvType) -> CsvType {
+    if o.can_be(t) { return t }
+    if t.can_be(o) { return o }
+    for x in [CsvType.Bool, .Long, .Huge, .Bignum, .Double] { if t.can_be(x) && o.can_be(x) { return x } }
+    .Text
+}
+
+priv fn CsvType.rank(t: CsvType) -> u64 { match t { .Tiny => 1, .Small => 2, .Int => 3, .Long => 4, .Decimal => 5, .Huge => 6, .Bignum => 7, .Float => 8, .Double => 9, _ => 0 } }
+
+/// Whether all values of `t` can be read as `to`.
+pub fn CsvType.can_be(t: CsvType, to: CsvType) -> bool {
+    if t == to || to == .Text || t == .Nothing { return true }
+    if t.rank() == 0 || to.rank() == 0 || t == .Decimal { return false }
+    if t is .Huge | .Bignum && to == .Float { return false }
+    t.rank() < to.rank()
+}
+
+// ---- What fits a value ----
+
+/// Formats of dates or of timestamps that are still possible, the last one first.
+priv struct FormHunt {
+    priv forms: Vec<str> = [],
+    priv started: bool = false,
+    priv matched: bool = false,
+    /// How many there were at first.
+    priv all: u64 = 0,
+    /// The format in use, with only the parts of a date that STRPTIME has, or empty for the usual one.
+    priv now: str = "",
+    /// Whether the query gave it.
+    priv given: bool = false,
+}
+
+priv const CSV_DATES: [str; 6] = ["%m-%d-%Y", "%m-%d-%y", "%d-%m-%Y", "%d-%m-%y", "%Y-%m-%d", "%y-%m-%d"]
+priv const CSV_TIMES: [str; 7] = [
+    "%Y-%m-%d %H:%M:%S.%f", "%m-%d-%Y %I:%M:%S %p", "%m-%d-%y %I:%M:%S %p", "%d-%m-%Y %H:%M:%S", "%d-%m-%y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%y-%m-%d %H:%M:%S",
+]
+
+/// The mark between the parts of a date that starts `s`: what is between its first number and the second, and between that
+/// and the third.
+priv fn date_mark(s: [u8]) -> Option<str> {
+    let i: u64 = 0
+    while i < s.len() && is_white(s[i]) { i += 1 }
+    let marks: Vec<(u64, u64)> = []
+    for _ in 0..2u64 {
+        let from: u64 = i
+        while i < s.len() && is_figure(s[i]) { i += 1 }
+        if i == from || i == s.len() { return .None }
+        let start: u64 = i
+        while i < s.len() && !is_figure(s[i]) { i += 1 }
+        if i == s.len() { return .None }
+        marks.push((start, i))
+    }
+    let (a, b): ([u8], [u8]) = (s[marks[0].0..marks[0].1], s[marks[1].0..marks[1].1])
+    if !std.bytes.eq(a, b) || a.len() != 1 || !(a[0] is '-' | '.' | '/' | ' ') { return .None }
+    .Some(std.text.from_utf8_lossy(a))
+}
+
+priv fn is_white(c: u8) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+priv fn is_figure(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Looks for a format that `s`, whose parts have `mark` between them, is written in.
+priv fn FormHunt.look(mut h: FormHunt, templates: [str], mark: str, s: str) {
+    if h.given { return }
+    if !h.started {
+        h.started = true
+        h.matched = false
+        // The usual one needs no format.
+        h.forms = [t.replace("-", mark) for t in templates if mark != "-" || !t.contains("%Y-%m-%d")]
+        h.all = h.forms.len()
+    }
+    let saved: Vec<str> = h.forms.clone()
+    while h.forms.len() > 0 {
+        h.now = h.forms[h.forms.len() - 1].clone()
+        if exec.moment_fits(s, h.now) && has_long_year(s, h.now) { h.matched = true; return }
+        h.forms.truncate(h.forms.len() - 1)
+    }
+    if saved.len() == h.all && !h.matched {
+        // It was no value of the type at all.
+        h.started = false
+        h.now = ""
+        return
+    }
+    h.forms = saved
+    h.now = h.forms[h.forms.len() - 1].clone()
+}
+
+/// Whether the year in `s`, which is written as `form` says, has more than one digit. `1.2.3` is more often a version.
+priv fn has_long_year(s: str, form: str) -> bool {
+    let skip: u64 = if form.starts_with("%Y") || form.starts_with("%y") { 0 } else { 2 }
+    let i: u64 = 0
+    for k in 0..skip + 1 {
+        while i < s.len() && !is_figure(s.byte(i)) { i += 1 }
+        let from: u64 = i
+        while i < s.len() && is_figure(s.byte(i)) { i += 1 }
+        if k == skip { return i > from + 1 }
+    }
+    false
+}
+
+/// What decides whether a value has a type.
+priv struct CsvTyping {
+    priv date: FormHunt = FormHunt {},
+    priv time: FormHunt = FormHunt {},
+    /// The mark of decimals, and that between thousands or 0.
+    priv point: u8 = 46,
+    priv thousands: u8 = 0,
+}
+
+/// The digits of a whole number that has no zero before it, or `.None`.
+priv fn digits_in(x: str) -> Option<u64> {
+    let from: u64 = if x.starts_with("-") { 1 } else { 0 }
+    if x.len() == from || x.byte(from) == '0' && x.len() > from + 1 { return .None }
+    for i in from..x.len() { if !is_figure(x.byte(i)) { return .None } }
+    .Some(x.len() - from)
+}
+
+/// Whether `s`, which isn't null, can be of type `t`.
+priv fn CsvTyping.fits(y: CsvTyping, s: str, t: CsvType) -> bool {
+    let b: [u8] = std.bytes.of_str(s)
+    match t {
+        .Text => true,
+        .Nothing => false,
+        .Bool => b.len() < 6 && std.text.lower(s) is "t" | "f" | "true" | "false" | "yes" | "no",
+        // `12:0` is none, though `12:0:0` is.
+        .Clock => b.len() > 2 && exec.text_fits(s, .Time) && (s.split(":").len() > 2 || b.len() > 3 && is_figure(b[b.len() - 2])),
+        .Day => if y.date.now.len() > 0 { exec.moment_fits(s, y.date.now) } else { b.len() > 5 && (scan.plain_day(b) is .Some(_) && b.len() == 10 || exec.parse_date(s) is .Some(_)) },
+        .Moment => {
+            if y.time.now.len() > 0 { return exec.moment_fits(s, y.time.now) }
+            b.len() > 5 && (scan.plain_moment(b) is .Some(_) || !has_offset(s) && exec.parse_timestamp(s, false) is .Some(_))
+        }
+        .Zoned => b.len() > 5 && exec.parse_timestamp(s, true) is .Some(_),
+        _ => y.number_fits(s, t),
+    }
+}
+
+priv fn CsvTyping.number_fits(y: CsvTyping, given: str, t: CsvType) -> bool {
+    let s: str = if y.thousands != 0 { given.replace(std.text.from_utf8_lossy([y.thousands]), "") } else { given.clone() }
+    let x: str = s.trim().clone()
+    match t {
+        .Double | .Float => {
+            // As in DuckDB there may be spaces before a number, but not after it.
+            if x.len() == 0 || is_white(s.byte(s.len() - 1)) || x.byte(0) == '+' || x.contains("_") || x.byte(0) == '0' && x.len() > 1 && is_figure(x.byte(1)) { return false }
+            if y.point == ',' {
+                if x.contains(".") { return false }
+                x = x.replace(",", ".")
+            }
+            exec.text_fits(x, .Double)
+        }
+        .Decimal => exec.text_fits(if y.point == ',' { x.replace(",", ".") } else { x.clone() }, .Decimal { precision: 18, scale: 3 }),
+        .Bignum => digits_in(x) is .Some(_),
+        .Huge => (digits_in(x) ?? 99) <= 38,
+        _ => {
+            let v: i64 = 0
+            if digits_in(x) is .Some(n) {
+                if n < 19 && t == .Long { return true }
+                let .Some(k) = (exec.parse_value(std.bytes.of_str(x), .Int) ?? return false).narrow() else { return false }
+                v = k
+            } else {
+                if !(x.starts_with("0x") || x.starts_with("0b")) || !exec.text_fits(x, .Int) && exec.parse_value(std.bytes.of_str(x), .Int) is .None { return false }
+                if t != .Long { return false }
+            }
+            match t { .Int => v >= -2_147_483_648 && v <= 2_147_483_647, .Small => v >= -32_768 && v <= 32_767, .Tiny => v >= -128 && v <= 127, _ => true }
+        }
+    }
+}
+
+// ---- Rows of a sample ----
+
+/// Values of some rows, one row after the other.
+priv struct CsvRowsSeen {
+    priv width: u64,
+    priv rows: u64 = 0,
+    /// Where each is in `text`. A null has nothing but `std.u64.MAX`.
+    priv at: Vec<(u64, u64)> = [],
+    priv text: Vec<u8> = [],
+}
+
+/// Takes in the row that `r` is at.
+priv fn CsvRowsSeen.take(mut s: CsvRowsSeen, mut r: csv.Reader, b: [u8]) {
+    s.rows += 1
+    for i in 0..s.width {
+        let c: csv.Cell = r.rows.cells[i]
+        if r.is_null(b, c) {
+            s.at.push((std.u64.MAX, std.u64.MAX))
+            continue
+        }
+        let from: u64 = s.text.len()
+        if c.escaped { csv.unescape(r.machine.dialect, b[c.from..c.to], mut s.text) } else { s.text.push_bytes(b[c.from..c.to]) }
+        s.at.push((from, s.text.len()))
+    }
+}
+
+priv fn CsvRowsSeen.get(s: CsvRowsSeen, row: u64, c: u64) -> Option<str> {
+    let (from, to): (u64, u64) = s.at[row * s.width + c]
+    if from == std.u64.MAX { .None } else { .Some(std.text.from_utf8_lossy(s.text[from..to])) }
+}
+
+/// Takes the types out of `left`, one list for each column, that the first rows of a file, from `start` on, haven't got.
+/// Formats of dates are looked for on the way.
+priv fn strike_first(s: CsvRowsSeen, start: u64, mut left: Vec<Vec<CsvType>>, mut y: CsvTyping) {
+    let (day_known, time_known): (bool, bool) = (false, false)
+    for c in 0..s.width {
+        for row in start..s.rows {
+            let .Some(v) = s.get(row, c) else { continue }
+            let top: CsvType = left[c][left[c].len() - 1]
+            while left[c].len() > 1 {
+                let t: CsvType = left[c][left[c].len() - 1]
+                if t == .Moment && !time_known || t == .Day && !day_known {
+                    if date_mark(std.bytes.of_str(v)) is .Some(mark) { if t == .Day { y.date.look(CSV_DATES[..], mark, v) } else { y.time.look(CSV_TIMES[..], mark, v) } }
+                }
+                if y.fits(v, t) { break }
+                // What looked like one of these and isn't is text.
+                let next: CsvType = left[c][left[c].len() - 2]
+                if row != start && (top is .Bool | .Day | .Clock | .Zoned || top == .Moment && next != .Zoned) {
+                    left[c].truncate(1)
+                    break
+                }
+                left[c].truncate(left[c].len() - 1)
+            }
+        }
+        match left[c][left[c].len() - 1] {
+            .Day => { day_known = true }
+            .Moment => { time_known = true }
+            _ => {}
+        }
+    }
+}
+
+/// The same with rows that come later, where all that there are have to fit.
+priv fn strike_later(s: CsvRowsSeen, mut left: Vec<Vec<CsvType>>, y: CsvTyping) {
+    for c in 0..s.width {
+        let was_bool: bool = left[c][left[c].len() - 1] == .Bool
+        while left[c].len() > 1 {
+            let t: CsvType = left[c][left[c].len() - 1]
+            let bad: bool = for row in 0..s.rows { if s.get(row, c) is .Some(v) { if !y.fits(v, t) { break true } } } else { false }
+            if !bad { break }
+            left[c].truncate(if was_bool { 1 } else { left[c].len() - 1 })
+        }
+    }
+}
+
+// ---- A file ----
+
+/// What was found out about a file.
+pub struct CsvLook {
+    priv dialect: csv.Dialect,
+    priv skip: u64,
+    priv header: bool,
+    /// Where the first row after the header starts.
+    priv from: u64,
+    /// Where the first row starts, be it the header.
+    priv start: u64,
+    priv names: Vec<str>,
+    priv types: Vec<CsvType>,
+    /// Formats of dates and timestamps, or empty.
+    priv date: str,
+    priv time: str,
+    /// Rows that were looked at, with the header, and their bytes.
+    priv rows: u64,
+    priv bytes: u64,
+}
+
+/// Whether it has no rows but the header.
+pub fn CsvLook.is_bare(l: CsvLook) -> bool { l.rows == 0 || l.rows == 1 && l.header }
+
+/// What the query says about how files are written and what is in them.
+pub struct CsvTold {
+    priv given: csv.Given = csv.Given {},
+    /// Whether what it doesn't say is looked for.
+    priv look: bool = true,
+    priv header: Option<bool> = .None,
+    priv nulls: Vec<str> = [""],
+    priv quoted_nulls: bool = true,
+    priv types: Vec<CsvType> = [],
+    priv typing: CsvTyping = CsvTyping {},
+    /// Names of the columns and what they can be, if it says both.
+    priv names: Vec<str> = [],
+    priv columns: Vec<Option<CsvType>> = [],
+    priv normal: bool = false,
+}
+
+pub fn CsvTold.form(o: CsvTold, d: csv.Dialect, columns: u64) -> csv.Form {
+    csv.Form { dialect: d.clone(), columns: columns, pad: o.given.pad, lax: o.given.lax, nulls: o.nulls.clone(), quoted_nulls: o.quoted_nulls, longest: o.given.longest }
+}
+
+/// A way of reading that is tried on the first rows.
+priv struct CsvTrial {
+    priv fit: csv.Fit,
+    priv reader: csv.Reader,
+    priv start: u64,
+    /// Where the second row starts.
+    priv second: u64,
+    priv seen: CsvRowsSeen,
+    priv left: Vec<Vec<CsvType>>,
+    priv texts: u64,
+    /// Whether the file ended in these rows.
+    priv done: bool,
+}
+
+/// Looks at `b`, the first bytes of a file or with `whole` all of it. `.None` if it takes more of them.
+priv fn look_at_csv(url: str, b: [u8], whole: bool, o: CsvTold) -> Option<CsvLook> fails { scan.ScanError } {
+    // Where rows may be wrong and marks may be anywhere, about any dialect does. DuckDB takes one then that reads no row of
+    // a usual file with quotes. The one that has no wrong rows comes first here.
+    if o.look && o.given.lax && !o.given.strict {
+        let clean: CsvTold = o.clone()
+        clean.given.lax = false
+        let found: Result<Option<CsvLook>, scan.ScanError> = try look_at_csv(url, b, whole, clean)
+        if found is .Ok(l) { return l.clone() }
+    }
+    let g: csv.Given = o.given.clone()
+    let fits: Vec<csv.Fit> = []
+    if o.look {
+        let .Some(found) = csv.find_dialects(b, whole, g) else { return .None }
+        match move found {
+            .Ok(all) => { fits = move all }
+            .Err(e) => {
+                let more: str = if e.columns is .Some(n) { ". The option columns names $n, and at most ${e.found} were found" } else { "" }
+                fail scan.csv_error(url, b, b, 0, false, "no delimiter, quote and escape fit its first rows, each of which should have the same number of values$more. ignore_errors = true leaves out rows that differ, null_padding = true takes short ones, and strict_mode = false what breaks the rules of CSV")
+            }
+        }
+    } else {
+        let d = csv.Dialect { delim: g.delim ?? [','], quote: g.quote ?? '"', escape: g.escape ?? '"', comment: g.comment ?? 0, newline: g.newline ?? csv.newline_of(b), strict: g.strict }
+        fits.push(csv.Fit { machine: csv.Machine.new(d), skip: g.skip ?? 0, columns: g.columns ?? 1 })
+    }
+    let best: Option<CsvTrial> = .None
+    let bad: Option<scan.ScanError> = .None
+    let typing: CsvTyping = o.typing.clone()
+    let best_typing: CsvTyping = o.typing.clone()
+    for one in move fits {
+        let fit: csv.Fit = move one
+        let start: u64 = csv.text_start(b)
+        if fit.skip > 0 { start = csv.past_rows(fit.machine, b, start, fit.skip) }
+        let form: csv.Form = o.form(fit.machine.dialect, fit.columns)
+        let t = CsvTrial {
+            reader: csv.Reader.new(fit.machine, form, start), start: start, second: start, seen: CsvRowsSeen { width: fit.columns },
+            left: [o.types.clone() for _ in 0..fit.columns], texts: 0, done: false, fit: move fit,
+        }
+        let (fault, short) = t.read(url, b, whole)
+        if short { return .None }
+        if fault is .Some(e) {
+            if bad is .None { bad = .Some(e.clone()) }
+            continue
+        }
+        strike_first(t.seen, if t.seen.rows > 1 && o.header != .Some(false) { 1 } else { 0 }, mut t.left, mut typing)
+        for l in t.left { if l.len() == 1 { t.texts += 1 } }
+        let better: bool = if best is .Some(x) { t.texts < x.texts && (!g.lax || t.reader.dropped < x.reader.dropped) } else { true }
+        if better {
+            best = .Some(move t)
+            best_typing = typing.clone()
+        }
+    }
+    let .Some(first) = move best else { fail bad ?? scan.csv_error(url, b, b, 0, false, "it can't be read") }
+    let t: CsvTrial = move first
+    // What the later rows say about the types. A row that is wrong is left to the scan.
+    let head: Vec<Option<str>> = if t.seen.rows > 0 { [t.seen.get(0, c) for c in 0..t.seen.width] } else { [] }
+    let (rows, second): (u64, u64) = (t.seen.rows, t.second)
+    let chunks: u64 = g.chunks
+    let i: u64 = 1
+    let width: u64 = t.fit.columns
+    while i < chunks && !t.done {
+        t.seen = CsvRowsSeen { width: width }
+        let (fault, short) = t.read(url, b, whole)
+        if short { return .None }
+        if t.seen.rows == 0 { break }
+        rows += t.seen.rows
+        strike_later(t.seen, mut t.left, best_typing)
+        if fault is .Some(_) { break }
+        i += 1
+    }
+    let types: Vec<CsvType> = [l[l.len() - 1] for l in t.left]
+    // A column without values may have some later on.
+    if !t.done { for x in mut types { if x == .Nothing { x = .Text } } }
+    let header: bool = o.header ?? (if !o.look { false } else { o.has_header(head, types, best_typing) })
+    if rows == 0 { header = false }
+    let out = CsvLook {
+        dialect: t.fit.machine.dialect.clone(), skip: t.fit.skip, header: header, start: t.start, from: if header { second } else { t.start }, names: [], types: move types,
+        date: best_typing.date.now.clone(), time: best_typing.time.now.clone(), rows: rows, bytes: t.reader.rows.at,
+    }
+    out.names = if header { header_names(head, o.normal) } else { [column_name(width, c) for c in 0..width] }
+    .Some(move out)
+}
+
+/// Reads up to a chunk of rows: what is wrong with the last, and whether there have to be more bytes.
+priv fn CsvTrial.read(mut t: CsvTrial, url: str, b: [u8], whole: bool) -> (Option<scan.ScanError>, bool) {
+    while t.seen.rows < csv.CHUNK {
+        match t.reader.next(b, whole) {
+            .Row => {
+                // A row that isn't UTF-8 is left out with the other bad ones.
+                if t.reader.form.lax && !std.bytes.is_valid_utf8(b[t.reader.start..t.reader.rows.at]) { t.reader.dropped += 1; continue }
+                t.seen.take(mut t.reader, b)
+                if t.second == t.start { t.second = t.reader.rows.at }
+            }
+            .Bad(fault) => return (.Some(scan.csv_error(url, b, b, t.reader.start, false, fault.show(t.fit.columns))), false),
+            .Short => return (.None, true),
+            .End => { t.done = true; break }
+        }
+    }
+    if !std.bytes.is_valid_utf8(t.seen.text) { return (.Some(scan.csv_error(url, b, b, t.start, false, "it has text that isn't UTF-8. encoding = 'latin-1' or 'utf-16' may fit")), false) }
+    (.None, false)
+}
+
+/// Whether the first row has the names of the columns.
+priv fn CsvTold.has_header(o: CsvTold, head: Vec<Option<str>>, types: Vec<CsvType>, y: CsvTyping) -> bool {
+    if head.len() == 0 { return false }
+    let want: Vec<Option<CsvType>> = [.Some(t) for t in types]
+    if o.columns.len() > 0 {
+        if head.len() < o.columns.len() { return false }
+        if head[..o.names.len()].any(|v: Option<str>| -> bool { v is .None }) { return false }
+        let same: bool = for i in 0..o.names.len() { if head[i] != .Some(o.names[i].clone()) { break false } } else { true }
+        if same { return true }
+        want = o.columns.clone()
+    } else if !head.any(|v: Option<str>| -> bool { v is .Some(_) }) { return true }
+    let all_text: bool = true
+    for i in 0..std.num.min(want.len(), head.len()) {
+        if want[i] == .Some(.Text) { continue }
+        all_text = false
+        if head[i] is .Some(v) && want[i] is .Some(t) { if !y.fits(v, t) { return true } }
+    }
+    all_text
+}
+
+/// The name of a column that has none, which has as many digits as the last one needs.
+priv fn column_name(columns: u64, i: u64) -> str {
+    let (n, last): (str, str) = ("$i", "${std.num.max(columns, 1) - 1}")
+    let out: str = "column"
+    for _ in n.len()..last.len() { out.push("0") }
+    out.push(n)
+    out
+}
+
+/// The names that the first row gives.
+priv fn header_names(head: Vec<Option<str>>, normal: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..head.len() {
+        let name: str = head[i].clone() ?? ""
+        if name.len() == 0 || !normal && name.trim().len() == 0 { name = column_name(head.len(), i) }
+        name = if normal { normal_name(name) } else { name.trim().clone() }
+        while seen.lookup(std.text.lower(name)) is .Some(n) {
+            seen.insert(std.text.lower(name), n + 1)
+            name = "${name}_${n + 1}"
+        }
+        seen.insert(std.text.lower(name), 0)
+        out.push(name)
+    }
+    out
+}
+
+/// `name` as one that needs no quotes in SQL.
+priv fn normal_name(name: str) -> str {
+    let plain: str = exec.without_accents(name)
+    let kept: Vec<u8> = []
+    for c in std.bytes.of_str(plain) {
+        if c == '_' || is_figure(c) || (c | 32) >= 'a' && (c | 32) <= 'z' { kept.push(c) } else if is_white(c) { kept.push(' ') }
+    }
+    let words: Vec<str> = [w.clone() for w in std.text.from_utf8_lossy(kept).split(" ") if w.len() > 0]
+    let out: str = std.text.lower(std.text.join(words, "_"))
+    if out.len() == 0 { return "_" }
+    if is_figure(out.byte(0)) || KEYWORDS.split(" ").contains(out) { "_$out" } else { out }
+}
+
+/// DuckDB's words that `normalize_names` puts an underscore before.
+priv const KEYWORDS: str = "abort absolute access action add admin after aggregate all also alter always analyse analyze and anti any approx array as asc asof assertion assignment asymmetric at attach attribute authorization backward before begin binary both by cache call called cascade cascaded case cast catalog centuries century chain characteristics check checkpoint class close cluster collate collation column columns comment comments commit committed compression concurrently configuration conflict connect connection constraint constraints content continue conversion copy cost create cross csv cube current cursor cycle data database day days deallocate decade decades declare default defaults deferrable deferred definer delete delimiter delimiters depends desc describe destroy detach dictionary disable discard disconnect distance distinct do document domain double drop each else enable encoding encrypted end enum error escape event exact except exclude excluding exclusive execute explain export export_state extension extensions external false family fetch filter first following for force foreign forward freeze from full function functions generated glob global grant granted group groups handler having header hold hour hours identity if ignore ilike immediate immutable implicit import in include including increment index indexes inherit inherits initially inline inner input insensitive insert install instead intersect into invoker is isnull isolation join json key label lambda language large last lateral leading leakproof left level like limit listen load local location lock locked logged macro map mapping match matched materialized maxvalue merge method microsecond microseconds millennia millennium millisecond milliseconds minute minutes minvalue mode month months move name names natural nearest new next no not nothing notify notnull nowait null nulls object of off offset oids old on only operator option options or order ordinality others outer over overlaps overriding owned owner parallel parser partial partition partitioned passing password percent persistent pivot pivot_longer pivot_wider placing plans policy positional pragma preceding prepare prepared preserve primary prior privileges procedural procedure program publication qualify quarter quarters quote range read reassign recheck recursive ref references referencing refresh register reindex relative release rename repeatable replace replica reset resource resources respect restart restrict returning returns revoke right role rollback rollup rows rule sample savepoint schema schemas scope scroll search second seconds secret secure security select semi sequence sequences serializable server session set sets share show similar similarity simple skip snapshot some sorted source sql stable standalone start statement statistics stdin stdout storage stored strict strip struct subscription summarize symmetric sysid system table tables tablesample tablespace target temp template temporary text then ties to trailing transaction transform trigger true truncate trusted try_cast tuple type types unbounded uncommitted unencrypted union unique unknown unlisten unlogged unpack unpivot until update use user using vacuum valid validate validator value variable variadic varying verbose version view views virtual volatile week weeks when where whitespace window with within without work wrapper write xml year years yes zone"

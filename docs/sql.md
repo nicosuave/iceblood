@@ -32,7 +32,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Maintenance | `CALL system.<procedure>(...)` |
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX` |
 
-See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
 ## Data types
 
@@ -77,8 +77,8 @@ SELECT * FROM ticks MATCH_RECOGNIZE (
 | Clause | Supported syntax |
 |---|---|
 | `PATTERN` | Concatenation, `a \| b`, grouping, `*`, `+`, `?`, `{n}`, `{n,}`, `{,m}`, `{n,m}`, reluctant quantifiers (`*?`), anchors (`^`, `$`), `PERMUTE(a, b)`, exclusion (`{- a -}`) |
-| `DEFINE`, `MEASURES` | `a.x`, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER()`, `MATCH_NUMBER()`, aggregates |
-| `MEASURES` only | `RUNNING`, `FINAL`, and aggregates such as `median` and `list` |
+| `DEFINE`, `MEASURES` | `a.x`, `PREV`, `NEXT`, `FIRST`, `LAST`, `CLASSIFIER()`, `MATCH_NUMBER()`, `RUNNING`, aggregates |
+| `MEASURES` only | `FINAL` and aggregates such as `median` and `list` |
 | Output | `ONE ROW PER MATCH` (default), `ALL ROWS PER MATCH` with `SHOW EMPTY MATCHES` (default), `OMIT EMPTY MATCHES`, or `WITH UNMATCHED ROWS` |
 | `AFTER MATCH SKIP` | `PAST LAST ROW` (default), `TO NEXT ROW`, `TO FIRST a`, `TO LAST a` |
 | `SUBSET` | `u = (a, b)` |
