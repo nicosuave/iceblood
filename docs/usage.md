@@ -160,7 +160,7 @@ drop schema archive cascade;
 ```
 
 A table made from a query gets its columns' types from it: every whole number is stored as a `bigint`, and every fraction
-that isn't a decimal as a `double`. The table is there with its rows or not at all. A replaced table keeps its history, so
+that isn't a decimal as a `double`. Variants and geometries keep their types, reference systems included. The table is there with its rows or not at all. A replaced table keeps its history, so
 its older snapshots stay readable, but its columns are new ones.
 
 `alter table` writes only metadata. A column can become wider (`int` to `bigint`, `float` to `double`, more digits before a
