@@ -64,7 +64,9 @@ COPY sales.orders FROM 'orders.parquet';
 
 - **Format**: Without a `format` option, targets ending in `.parquet` are written as Parquet, `.json`/`.jsonl`/`.ndjson` as JSON, and everything else as [CSV](csv.md#writing-csv-and-json-files-copy), as in DuckDB. Directories of Parquet files therefore need `FORMAT parquet`.
 - **Target semantics & atomicity**: When `partition_by` or a multi-file option is specified, the target is treated as a directory; otherwise it is a single file (overwritten if present). Files are written atomically. On failure, newly created files are cleaned up, though previously overwritten files remain replaced. `overwrite` deletes old files last and refuses to target an Iceberg table directory.
-- **Ordering and types**: Output row order is only guaranteed when the query specifies `ORDER BY`. Pass-through columns retain their original types; computed integers are written as `BIGINT`, 64-bit unsigned values as `DECIMAL(20, 0)`, and >64-bit sums as `DECIMAL(38, 0)`.
+- **Ordering and types**: Output row order is only guaranteed when the query specifies `ORDER BY`. See [Data types](sql.md#data-types) for how each type is written.
+- **Integer columns of different widths**: Without `union_by_name`, every file is read with the types of the first one, and a later file with a value outside that range raises an error.
+- **Unsupported Parquet types**: `INTERVAL` columns cannot be read. Nanosecond times are read as `TIME`, and times adjusted to UTC as `TIME` without a zone.
 - **Large writes & multipart uploads**: Rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
 - **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options).
 
