@@ -19,7 +19,7 @@ def words():
     if R.random()<.1: q.append('zzzznever')
     if R.random()<.03: q=['']
     return ' '.join(q)
-bad=0; found=0; served=0; quick=0; short=0; told=0
+bad=0; found=0; served=0; quick=0; short=0; told=0; chose=0
 for _ in range(n):
     text=words(); q=ref.words(text); k=R.choice([1,10,100,3000]); skip=R.choice([0,0,0,1,7,2500]); form=R.choice(['top','top','g','any','all']); by=1 if form=='all' else R.choice([1,1,1,2.5])
     f=f"bm25(s, '{text}')"; where={'top':R.choice(['s is not null','true']),'g':'g = 3 and s is not null','any':f"hasAnyTokens(s, '{text}')",'all':f'{f} > 0'}[form]
@@ -33,7 +33,7 @@ for _ in range(n):
     got=[(int(x[0]),float(x[1])) for x in list(csv.reader(io.StringIO(r.stdout)))[1:]] if r.returncode==0 else []
     # The last digits may differ, so rows that close may change places.
     ok=r.returncode==0 and len(got)==len(want) and all(abs(g[1]+w[0])<1e-9 and abs(by*score(g[0],q)-g[1])<1e-9 for g,w in zip(got,want)) and len({g[0] for g in got})==len(got)
-    found+=len(got); served+=bool(re.search(r'answered: [1-9]',r.stdout+r.stderr)); told+='knows how many texts' in r.stdout+r.stderr
+    found+=len(got); served+=bool(re.search(r'answered: [1-9]',r.stdout+r.stderr)); told+='knows how many texts' in r.stdout+r.stderr; chose+='the text index chose' in r.stdout+r.stderr
     # A top of fewer rows than have a word looks at those alone.
     if form!='all': late='too few rows have a word' in r.stdout+r.stderr; short+=late; quick+=how!='scan' and not late and len(q)>0
     f=f"bm25(s, '{text}')"
@@ -50,4 +50,4 @@ for _ in range(n):
     if r2.returncode or len(got2)!=len(want2) or not all(len(a)==len(b) and all(map(same,a,b)) for a,b in zip(got2,want2)): ok=False; print('ALSO',sql2,str(got2)[:300],str(want2)[:300],r2.stderr[:200])
     if not ok: bad+=1; print('BAD',sql,got[:3],want[:3],r.stderr[:300])
 if how!='scan': drop()
-print(n,'searches',bad,'bad',found,'rows',served,'ranked by the index,',told,'with its totals,',quick,'tops found among the rows with a word,',short,'not'); sys.exit(bad>0 or (how!='scan' and served==0))
+print(n,'searches',bad,'bad',found,'rows',served,'ranked by the index,',told,'with its totals,',chose,'with rows it chose,',quick,'tops found among the rows with a word,',short,'not'); sys.exit(bad>0 or (how!='scan' and served==0))

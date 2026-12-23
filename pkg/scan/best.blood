@@ -1,0 +1,328 @@
+/// The best rows of a ranking by the words they have, found in a text index alone.
+///
+/// Block-max MAXSCORE over windows of rows, as in Lucene's `BlockMaxMaxscoreScorer` and turbopuffer. No row of a
+/// block scores more than one with the block's highest count and shortest text would. So once enough rows are
+/// found, words whose bounds together stay below the worst of those can't bring in a row by themselves: only the
+/// rows of the others are looked at, and blocks that can't reach that score aren't unpacked.
+///
+/// Traps F1 to F3 of docs/research/full-text-search.md: the formula is Lucene's, which can't fall as counts rise or
+/// texts get shorter; bounds are worked out here from the whole table's average, not stored; lengths are exact. Sums
+/// in another order round differently, so whatever is left out misses the bar by [[SLACK]] at least. The query then
+/// scores the rows that are left by itself, so what is worked out here only chooses.
+namespace scan
+
+/// `sum of weight - weight / (1 + count / (base + slope * length))` over `words`. All numbers are positive,
+/// but for the weight of a word that is only to be counted, which is 0.
+pub struct WordScore {
+    pub words: Vec<(Vec<u8>, f64)> = [],
+    pub base: f64,
+    pub slope: f64,
+}
+
+/// Rows of files, and for each of the files what [[Column.tally]] would find of those.
+pub struct BestRows {
+    pub rows: Vec<FileRows> = [],
+    pub tallies: Vec<Tally> = [],
+}
+
+/// What is still good enough, as a part of the worst score that is wanted.
+priv const SLACK: f64 = 0.999_999_999
+
+/// Rows that are looked at together, and those that a worker takes at once.
+priv const WINDOW: u64 = 4096
+priv const CHUNK: u64 = 262_144
+
+/// Where a chunk is in the list of one word.
+priv struct Reader {
+    priv weight: f64,
+    /// The block at the window's start.
+    priv block: u64 = 0,
+    /// The block in `rows` and `counts`, and the first row there that wasn't looked at.
+    priv open: u64 = std.u64.MAX,
+    priv next: u64 = 0,
+    priv rows: Vec<u32> = [],
+    priv counts: Vec<u32> = [],
+    /// The bound of block `bounded`.
+    priv bounded: u64 = std.u64.MAX,
+    priv bound: f64 = 0.0,
+}
+
+/// The rows found so far, and the score below which none matters.
+priv struct Top {
+    priv want: u64,
+    priv full: u64,
+    priv rows: Vec<(f64, u64)> = [],
+    priv bar: f64 = 0.0,
+}
+
+@inline
+priv fn WordScore.of(f: WordScore, weight: f64, count: u32, length: u32) -> f64 { weight - weight / (1.0 + count.to_f64() / (f.base + f.slope * length.to_f64())) }
+
+/// At least the `n` best rows of column `field` by `f`, with all that score as well as the last. `.None` if the
+/// index can't tell: rows were deleted, files aren't covered, or fewer rows have a word.
+pub fn best_rows(t: iceberg.Table, field: i32, f: WordScore, n: u64, pool: objstore.Pool) -> Option<BestRows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+    if n == 0 || f.words.len() == 0 { return .None }
+    let .Some(data) = undeleted(t, pool)? else { return .None }
+    let r: Result<Option<BestRows>, ScanError> = try best_of(t, field, data, f, n, pool)
+    match move r {
+        .Ok(x) => move x,
+        // An index file that is gone counts as none.
+        .Err(e) => if is_gone(e) { .None } else { fail e },
+    }
+}
+
+priv fn best_of(t: iceberg.Table, field: i32, data: Vec<iceberg.Entry>, f: WordScore, n: u64, pool: objstore.Pool) -> Option<BestRows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+    let words: Vec<Vec<u8>> = [w.clone() for (w, _) in f.words]
+    let .Some(shelves) = whole_shelves(t, field, data, words, pool)? else { return .None }
+    let (entries, bad) = find_words(shelves, words, pool)?
+    if bad.contains(true) { return .None }
+    let .Some((walks, sizes)) = open_lists(shelves, entries, pool)? else { return .None }
+    let chunks: Vec<(u64, u64)> = []
+    for s in 0..shelves.len() { for c in 0..(shelves[s].part.rows + CHUNK - 1) / CHUNK { chunks.push((s, c * CHUNK)) } }
+    let bar: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let found: Vec<Result<Vec<(f64, u64)>, fts.Damaged>> = std.tasks.par_map<(u64, u64), Result<Vec<(f64, u64)>, fts.Damaged>>(chunks, |c: (u64, u64)| -> Result<Vec<(f64, u64)>, fts.Damaged> {
+        try best_in(shelves[c.0].part, entries[c.0], walks[c.0], sizes[c.0], f, c.1, n, bar)
+    })
+    let all: Vec<(f64, u64, u64)> = []
+    for i in 0..chunks.len() {
+        match found[i] {
+            .Ok(rows) => { for (x, row) in rows { all.push((x, chunks[i].0, row)) } }
+            .Err(_) => return .None,
+        }
+    }
+    if all.len() < n { return .None }
+    let scores: Vec<f64> = [x for (x, _, _) in all]
+    let last: f64 = nth(mut scores, n) * SLACK
+    let some: Vec<(u64, u64)> = [(s, row) for (x, s, row) in all if x >= last]
+    let r: Result<BestRows, fts.Damaged> = try told_of(shelves, data, entries, walks, sizes, words, some)
+    match move r {
+        .Ok(x) => .Some(move x),
+        .Err(_) => .None,
+    }
+}
+
+/// The parts of the index of column `field`, if they cover each of `data` and nothing else, and would have `words`.
+priv fn whole_shelves(t: iceberg.Table, field: i32, data: Vec<iceberg.Entry>, words: Vec<Vec<u8>>, pool: objstore.Pool) -> Option<Vec<Shelf>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let shelves: Vec<Shelf> = shelves_of(t, data, [field], pool)?
+    let covered: u64 = 0
+    for s in shelves {
+        for w in words { if !s.part.knows(w) { return .None } }
+        for f in s.files { if f is .None { return .None } }
+        covered += s.files.len()
+    }
+    if covered == data.len() { .Some(move shelves) } else { .None }
+}
+
+/// The lists of all entries and the pieces of all lengths, read in one round of requests. `.None` if any is damaged.
+priv fn open_lists(shelves: Vec<Shelf>, entries: Vec<Vec<(u64, fts.Entry)>>, pool: objstore.Pool) -> Option<(Vec<Vec<fts.Walk>>, Vec<Vec<Vec<u8>>>)> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let spans: Vec<(u64, fts.Span)> = []
+    for s in 0..shelves.len() {
+        if entries[s].len() == 0 { continue }
+        for (_, e) in entries[s] {
+            if e.rows_at() is .Some(x) { spans.push((s, x)) }
+            if e.counts_at() is .Some(x) { spans.push((s, x)) }
+        }
+        for i in 0..pieces_of(shelves[s].part) { spans.push((s, shelves[s].part.sizes_at(i))) }
+    }
+    let got: Vec<Vec<u8>> = read_spans(spans, shelves, pool)?
+    let next: u64 = 0
+    let walks: Vec<Vec<fts.Walk>> = [[] for _ in shelves]
+    let sizes: Vec<Vec<Vec<u8>>> = [[] for _ in shelves]
+    for s in 0..shelves.len() {
+        if entries[s].len() == 0 { continue }
+        for (_, e) in entries[s] {
+            let (list, ranks): (Vec<u8>, Vec<u8>) = ([], [])
+            if e.rows_at() is .Some(_) { list = std.mem.take(mut got[next]); next += 1 }
+            if e.counts_at() is .Some(_) { ranks = std.mem.take(mut got[next]); next += 1 }
+            let w: Result<fts.Walk, fts.Damaged> = try e.walk(shelves[s].part, list, ranks)
+            let .Ok(walk) = move w else { return .None }
+            walks[s].push(move walk)
+        }
+        for _ in 0..pieces_of(shelves[s].part) { sizes[s].push(std.mem.take(mut got[next])); next += 1 }
+    }
+    .Some((move walks, move sizes))
+}
+
+/// The best rows among the [[CHUNK]] from `from` on. `shared` is the bar of all chunks, as bits, which are in the
+/// order of the numbers.
+priv fn best_in(p: fts.Part, entries: Vec<(u64, fts.Entry)>, walks: Vec<fts.Walk>, sizes: Vec<Vec<u8>>, f: WordScore, from: u64, n: u64, shared: std.sync.Atomic<u64>) -> Vec<(f64, u64)> fails { fts.Damaged } {
+    let top = Top { want: n, full: std.num.max(n * 2, 64) }
+    let to: u64 = std.num.min(from + CHUNK, p.rows)
+    let rs: Vec<Reader> = [Reader { weight: f.words[w].1 } for (w, _) in entries]
+    let lengths: Vec<u32> = []
+    let piece: u64 = std.u64.MAX
+    let sums: Vec<f64> = Vec.filled(WINDOW, 0.0)
+    let a: u64 = from
+    while a < to {
+        let z: u64 = std.num.min(a + WINDOW, to)
+        top.raise(shared)
+        let bounds: Vec<(f64, u64)> = [(bound_in(mut rs[i], walks[i], f, a, z), i) for i in 0..rs.len()]
+        bounds.sort_by(|x: (f64, u64), y: (f64, u64)| -> std.Ordering { std.f64.to_bits(x.0).cmp(std.f64.to_bits(y.0)) })
+        // What the words up to each can add up to. The first `few` can't reach the bar by themselves.
+        let up_to: Vec<f64> = []
+        let all: f64 = 0.0
+        for (b, _) in bounds { all += b; up_to.push(all) }
+        let few: u64 = 0
+        while few < up_to.len() && (up_to[few] < top.bar || up_to[few] == 0.0) { few += 1 }
+        if few < bounds.len() {
+            if piece != a / fts.SIZES {
+                piece = a / fts.SIZES
+                lengths = p.sizes(piece, sizes[piece])?
+            }
+            for (b, i) in bounds[few..] { add_up(mut rs[i], walks[i], f, a, z, top.bar - (all - b), lengths, mut sums)? }
+            for k in 0..z - a {
+                if sums[k] == 0.0 { continue }
+                let score: f64 = sums[k]
+                sums[k] = 0.0
+                let j: u64 = few
+                while j > 0 && score + up_to[j - 1] >= top.bar {
+                    j -= 1
+                    let i: u64 = bounds[j].1
+                    let c: u32 = count_at(mut rs[i], walks[i], a + k)?
+                    if c > 0 { score += f.of(rs[i].weight, c, words_in(lengths, a + k)?) }
+                }
+                if j == 0 && score >= top.bar { top.add(score, a + k) }
+            }
+        }
+        a = z
+    }
+    top.raise(shared)
+    std.mem.take(mut top.rows)
+}
+
+/// How many words row `row` has, where `lengths` is the piece it is in.
+@inline
+priv fn words_in(lengths: Vec<u32>, row: u64) -> u32 fails { fts.Damaged } {
+    let n: u32 = lengths[row % fts.SIZES]
+    if n == 0 { fail fts.Damaged { what: "a word in a row without a text" } }
+    n - 1
+}
+
+/// The most that the word of `r` can add to a row in `a..z`.
+priv fn bound_in(mut r: Reader, w: fts.Walk, f: WordScore, a: u64, z: u64) -> f64 {
+    r.block = w.seek(r.block, a)
+    let most: f64 = 0.0
+    let i: u64 = r.block
+    while i < w.len() && w.span(i).0 < z {
+        most = std.num.max(most, bound_of(mut r, w, f, i))
+        i += 1
+    }
+    most
+}
+
+priv fn bound_of(mut r: Reader, w: fts.Walk, f: WordScore, i: u64) -> f64 {
+    if r.bounded != i {
+        let (count, length) = w.best(i)
+        r.bound = f.of(r.weight, count, length)
+        r.bounded = i
+    }
+    r.bound
+}
+
+/// Adds what the word of `r` gives rows in `a..z` to `sums`, but for blocks where that is less than `least`.
+priv fn add_up(mut r: Reader, w: fts.Walk, f: WordScore, a: u64, z: u64, least: f64, lengths: Vec<u32>, mut sums: Vec<f64>) fails { fts.Damaged } {
+    let i: u64 = r.block
+    while i < w.len() && w.span(i).0 < z {
+        if bound_of(mut r, w, f, i) < least { i += 1; continue }
+        open_at(mut r, w, i, a)?
+        let k: u64 = r.next
+        while k < r.rows.len() && r.rows[k].to_u64() < z {
+            let row: u64 = r.rows[k].to_u64()
+            sums[row - a] = sums[row - a] + f.of(r.weight, r.counts[k], words_in(lengths, row)?)
+            k += 1
+        }
+        r.next = k
+        i += 1
+    }
+}
+
+/// Unpacks block `i` unless it is, and goes to its first row from `row` on.
+priv fn open_at(mut r: Reader, w: fts.Walk, i: u64, row: u64) fails { fts.Damaged } {
+    if r.open != i {
+        w.read(i, mut r.rows, mut r.counts)?
+        r.open = i
+        r.next = 0
+    }
+    while r.next < r.rows.len() && r.rows[r.next].to_u64() < row { r.next += 1 }
+}
+
+/// How often row `row` has the word of `r`. Rows are asked for in ascending order.
+priv fn count_at(mut r: Reader, w: fts.Walk, row: u64) -> u32 fails { fts.Damaged } {
+    r.block = w.seek(r.block, row)
+    if r.block >= w.len() || w.span(r.block).0 > row { return 0 }
+    open_at(mut r, w, r.block, row)?
+    if r.next < r.rows.len() && r.rows[r.next].to_u64() == row { r.counts[r.next] } else { 0 }
+}
+
+priv fn Top.add(mut t: Top, score: f64, row: u64) {
+    t.rows.push((score, row))
+    if t.rows.len() >= t.full { t.cut() }
+}
+
+/// Leaves the best rows, with all that are as good as the last of them.
+priv fn Top.cut(mut t: Top) {
+    if t.rows.len() < t.want { return }
+    let scores: Vec<f64> = [x for (x, _) in t.rows]
+    t.bar = std.num.max(t.bar, nth(mut scores, t.want) * SLACK)
+    let bar: f64 = t.bar
+    t.rows = [x for x in t.rows if x.0 >= bar]
+    // Rows that are all alike stay, and aren't worth sorting again soon.
+    t.full = std.num.max(t.full, t.rows.len() * 2)
+}
+
+/// Shares the bar with the other chunks.
+priv fn Top.raise(mut t: Top, shared: std.sync.Atomic<u64>) {
+    let known: u64 = shared.load(.Relaxed)
+    while std.f64.to_bits(t.bar) > known {
+        let (found, stored) = shared.compare_exchange(known, std.f64.to_bits(t.bar), .Relaxed, .Relaxed)
+        if stored { return }
+        known = found
+    }
+    t.bar = std.f64.from_bits(known)
+}
+
+/// The `n`th best of `xs`, which has as many. None is negative, so their bits are in the same order.
+priv fn nth(mut xs: Vec<f64>, n: u64) -> f64 requires n > 0 && n <= xs.len() {
+    xs.sort_by(|x: f64, y: f64| -> std.Ordering { std.f64.to_bits(y).cmp(std.f64.to_bits(x)) })
+    xs[n - 1]
+}
+
+/// What the index says of the rows `some`, each with its part's number.
+priv fn told_of(shelves: Vec<Shelf>, data: Vec<iceberg.Entry>, entries: Vec<Vec<(u64, fts.Entry)>>, walks: Vec<Vec<fts.Walk>>, sizes: Vec<Vec<Vec<u8>>>, words: Vec<Vec<u8>>, some: Vec<(u64, u64)>) -> BestRows fails { fts.Damaged } {
+    let out = BestRows {}
+    let rows: Vec<(u64, u64)> = some.clone()
+    rows.sort()
+    let (rs, lengths): (Vec<Reader>, Vec<u32>) = ([], [])
+    let (shelf, file, piece): (u64, u64, u64) = (std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    for (s, row) in rows {
+        if s != shelf {
+            rs = [Reader { weight: 0.0 } for _ in entries[s]]
+            shelf = s
+            file = std.u64.MAX
+            piece = std.u64.MAX
+        }
+        if piece != row / fts.SIZES {
+            piece = row / fts.SIZES
+            lengths = shelves[s].part.sizes(piece, sizes[s][piece])?
+        }
+        let bases: view Vec<u64> = shelves[s].bases
+        if file == std.u64.MAX || row >= bases[file + 1] {
+            file = if file == std.u64.MAX { 0 } else { file }
+            while row >= bases[file + 1] { file += 1 }
+            let .Some(d) = shelves[s].files[file] else { fail fts.Damaged { what: "a file" } }
+            out.rows.push(FileRows { url: data[d].url.clone(), file: d, rows: [] })
+            out.tallies.push(Tally {})
+        }
+        let has: Vec<(Vec<u8>, u32)> = []
+        for i in 0..rs.len() {
+            let c: u32 = count_at(mut rs[i], walks[s][i], row)?
+            if c > 0 { has.push((words[entries[s][i].0].clone(), c)) }
+        }
+        let k: u64 = out.rows.len() - 1
+        out.rows[k].rows.push(row - bases[file])
+        out.tallies[k].rows.push((row - bases[file]).to_u32())
+        out.tallies[k].of.push(out.tallies[k].texts.len().to_u32())
+        out.tallies[k].texts.push(fts.counted_text(words_in(lengths, row)?, has))
+    }
+    out
+}
