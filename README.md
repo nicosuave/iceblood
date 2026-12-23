@@ -31,9 +31,10 @@ file in it counts, which on S3 takes a listing. If a catalog keeps the table, go
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
-`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
-scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
+`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in the
+system's temporary directory or the one that `--temp` names. By default the limit is 80% of the machine's
+memory less the cache. The scan's buffers, the cache and the answer come on top, so allow about 100 MB more
+for wide text columns.
 Joins without an equality and windows without `PARTITION BY` still need their input in memory.
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
