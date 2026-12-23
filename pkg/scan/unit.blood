@@ -53,7 +53,7 @@ priv fn index_ranges(meta: parquet.FileMetaData, cols: [Option<u64>], spec: Scan
             if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
                 out.push(objstore.Range { off: cc.offset_index_offset.to_u64(), len: cc.offset_index_length.to_u64() })
             }
-            if (is_filtered(spec, c) || is_ordering(spec, c)) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
+            if (is_filtered(spec, c) || is_ordering(spec, c) || is_in_either(spec, c)) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
                 out.push(objstore.Range { off: cc.column_index_offset.to_u64(), len: cc.column_index_length.to_u64() })
             }
         }
@@ -62,6 +62,11 @@ priv fn index_ranges(meta: parquet.FileMetaData, cols: [Option<u64>], spec: Scan
 }
 
 priv fn is_ordering(spec: ScanSpec, col: u64) -> bool { if spec.order is .Some(o) { o.col == col } else { false } }
+
+priv fn is_in_either(spec: ScanSpec, col: u64) -> bool {
+    for lists in spec.either { for rs in lists { for r in rs { if r.col == col { return true } } } }
+    false
+}
 
 priv fn is_filtered(spec: ScanSpec, col: u64) -> bool {
     if spec.columns[col].one_of.len() > 0 { return true }
@@ -340,6 +345,7 @@ priv fn plan_units(
             u.columns[o.col].used = true
         }
         prune_pages(meta, g, cols, bytes, at, spec, mut u, mut stats)?
+        for lists in spec.either { prune_either(meta, g, cols, bytes, at, spec, lists, mut u)? }
         if !any_live(u.live, 0, rows) {
             stats.groups_pruned += 1
             continue
@@ -358,6 +364,11 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
     for c in 0..cols.len() {
         if cols[c] is .None && !const_passes(spec, c, absent_value(df, c)) { return .None }
     }
+    for lists in spec.either {
+        let any: bool = false
+        for rs in lists { any = any || rs.all(|r: IntRange| -> bool { group_may_reach(meta, g, cols[r.col], df, spec, r) }) }
+        if !any { return .None }
+    }
     let pass: u64 = 1000000
     for r in spec.ranges {
         let .Some(k) = cols[r.col] else { continue }
@@ -371,6 +382,12 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
         if !group_may_have(meta, g, k, spec.columns[c]) { return .None }
     }
     .Some(pass)
+}
+
+/// Whether a row of row group `g` can have a value in `r`.
+priv fn group_may_reach(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
+    let .Some(k) = leaf else { return match absent_value(df, r.col) { .Int(x) => x >= r.lo && x <= r.hi, .Null => false, .Text(_) => true } }
+    group_range_ppm(meta, g, k, spec, r) != .Some(0)
 }
 
 priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec, r: IntRange) -> Option<u64> {
@@ -450,13 +467,9 @@ priv fn prune_pages(
     for c in 0..cols.len() {
         let .Some(k) = cols[c] else { continue }
         let ordering: bool = is_ordering(spec, c)
-        if !u.columns[c].filter || !(ordering || is_filtered(spec, c)) || u.columns[c].pages.len() == 0 { continue }
-        let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
-        if cc.column_index_length <= 0 || cc.column_index_offset <= 0 { continue }
-        let n: u64 = cc.column_index_length.to_u64()
-        let .Some(p) = at.locate(cc.column_index_offset.to_u64(), n) else { continue }
+        if !u.columns[c].filter || !(ordering || is_filtered(spec, c)) { continue }
         let np: u64 = u.columns[c].pages.len()
-        let ci: parquet.ColumnIndex = parquet.parse_column_index(bytes[p..p + n], np)?
+        let .Some(ci) = column_index(meta, g, cols[c], bytes, at, np)? else { continue }
         let pt: parquet.PhysicalType = u.columns[c].spec.phys_type
         let col_est: u64 = 0
         let leaf: view parquet.LeafColumn = meta.leaves[k]
@@ -499,6 +512,53 @@ priv fn prune_pages(
         est = est * col_est / 1000000
     }
     if any { u.pass_ppm = std.num.max(est, 1) }
+}
+
+/// Clears the rows for which no list of `lists` can hold, going by page bounds. Within a list every
+/// range must reach a row, and one list that does is enough.
+priv fn prune_either(
+    meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, bytes: [u8], at: objstore.ReadPlan, spec: ScanSpec, lists: Vec<Vec<IntRange>>,
+    mut u: Unit,
+) fails { parquet.Error } {
+    let index: Vec<Option<parquet.ColumnIndex>> = []
+    for c in 0..cols.len() { index.push(if is_in_either(spec, c) { column_index(meta, g, cols[c], bytes, at, u.columns[c].pages.len())? } else { .None }) }
+    let reached: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(u.live.len(), 0) }
+    for rs in lists {
+        let left: Vec<u64> = u.live.clone()
+        for r in rs {
+            let .Some(ci) = index[r.col] else { continue }
+            let .Some(k) = cols[r.col] else { continue }
+            let col: view UnitColumn = u.columns[r.col]
+            for i in 0..col.pages.len() {
+                if page_may_reach(ci, i, col.spec.phys_type, bounds_usable(meta.leaves[k]), r) { continue }
+                let (from, to) = page_rows(col, i, u.rows)
+                clear_rows(mut left, from, to)
+            }
+        }
+        for w in 0..reached.len() { reached[w] = reached[w] | left[w] }
+    }
+    u.live = move reached
+}
+
+/// Whether page `i` can hold a value in `r`.
+priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, pt: parquet.PhysicalType, plain: bool, r: IntRange) -> bool {
+    if ci.null_pages[i] { return false }
+    if !plain { return true }
+    let .Some(min) = parquet.int_bound(ci.mins[i], pt) else { return true }
+    let .Some(max) = parquet.int_bound(ci.maxs[i], pt) else { return true }
+    overlap_ppm(min, max, r.lo, r.hi) > 0
+}
+
+/// The bounds of the `pages` pages of a column in row group `g`, when they were read.
+priv fn column_index(
+    meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, bytes: [u8], at: objstore.ReadPlan, pages: u64,
+) -> Option<parquet.ColumnIndex> fails { parquet.Error } {
+    let .Some(k) = leaf else { return .None }
+    let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
+    if pages == 0 || cc.column_index_length <= 0 || cc.column_index_offset <= 0 { return .None }
+    let n: u64 = cc.column_index_length.to_u64()
+    let .Some(p) = at.locate(cc.column_index_offset.to_u64(), n) else { return .None }
+    .Some(parquet.parse_column_index(bytes[p..p + n], pages)?)
 }
 
 /// The first and last place in the scan's order of row group `g`'s rows.

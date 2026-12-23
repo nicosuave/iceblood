@@ -28,7 +28,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | `date_trunc('month', l_shipdate) = …` | **47** | 0.7 | P1 |
 | `year(l_shipdate) = 1994` | **47** | 7.4 | P1 |
 | `CAST(l_shipdate AS TIMESTAMP) = …` | **47** | 0.7 | P1 |
-| OR of two date ranges, each with another filter | **97** | 3.2 | P3 |
+| OR of two date ranges, each with another filter | 0.4 | 3.2 | |
+| OR of two key ranges, with an OR of two dates | 122 | 484 | |
 | `<>` with `NOT IN` | 231 | 233 | |
 | `l_orderkey = 12345`, every column | 186 | 475 | |
 | Join on one customer's orders | 278 | 668 | |
@@ -64,7 +65,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | Built for `year`, `date_trunc`, casts, date arithmetic and any other arithmetic on one column (`engine/span.blood`). **Differs:** no inverse for each function; the end of the range is found by trying values, which needs only that the function goes one way. A list gives one range from its least to its greatest value, not an OR of ranges. **Missing:** `date_format` (not in our SQL yet) and text prefixes. Timestamps with a zone count as UTC, so clock changes don't arise |
 | P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | Built the same way: within one year the month only goes up. Also quarter in a year, day in a month and hour in a day |
-| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | | **Partly.** An OR gives each column the hull of its branches; two far-apart branches prune nothing |
+| P3 | A branch that says nothing about any column lets all rows through; the filter still runs | Built for files, row groups and pages: `split_or`, `Pred.either`, `prune_either`. Up to 128 branches. Text in a branch is left to the filter. **Missing:** fetching a column only when a branch needs it |
 | P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | **Missing.** No loss in the run above, since it pays only when one value fills a file |
 | P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | **Missing:** text is pruned by equality and IN only |
 | P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | **Missing:** a scan takes no filter on a double |
