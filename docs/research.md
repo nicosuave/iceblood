@@ -203,6 +203,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. **Differs:** a list or a map is read with all that it holds, so `l[1].a` also reads the other fields of the list's structs |
 | C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
 | C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a sixth of a batch is left | Built |
+| C11 | Null levels and dictionary codes in short runs (D `RleBpDecoder::GetBatch` takes them run by run) | Ours: a null here and there makes runs of about 8, so runs with one-byte headers are decoded in one loop, null levels without branches; nulls are spread by copying what is between them | Built |
 
 ## Bugs the sources fixed, as fixtures
 
