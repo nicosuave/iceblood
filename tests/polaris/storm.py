@@ -100,8 +100,8 @@ for version in (2, 3):
     if not adds[0] <= n <= adds[1]: bad.append(f"version {version}: {n} after {adds[0]} to {adds[1]} additions")
 
     # Files: all that are named are there, and all others can be found.
-    home = f"p/{space}/t{version}/"
     named = {r.split("/lake/")[1] for r in must(f"select file_path from {t}.all_files")}
+    home = min(named).split("/data/")[0] + "/"
     there = set(objects(home))
     if not there: bad.append(f"nothing in {home}")
     if named - there: bad.append(f"version {version}: {len(named - there)} files are named and gone")
