@@ -158,6 +158,23 @@ priv fn blocks(r: Runner, p: Plan) -> bool {
     }
 }
 
+/// How many rows the tables have that `p` has still to read.
+priv fn reading(mut r: Runner, p: Plan) -> f64 {
+    match p {
+        .Scan { .. } => estimate(mut r, p).1,
+        .Shared { query, .. } => {
+            if r.made[query] is .Some(_) { return 0.0 }
+            let q: Plan = r.shared[query].clone()
+            reading(mut r, q)
+        }
+        _ => {
+            let n: f64 = 0.0
+            for i in p.inputs() { n += reading(mut r, i) }
+            n
+        }
+    }
+}
+
 /// Whether `p` reads a shared query that keys from other inputs could make cheaper.
 priv fn waits(r: Runner, p: Plan) -> bool {
     if p is .Shared { query, .. } { return r.made[query] is .None && !blocks(r, p) }
@@ -186,7 +203,12 @@ priv const SPARSE_WORDS: u64 = 1_048_576
 
 /// Notes the keys that table `t` has in column `id`, for every column that must equal it.
 priv fn learn(mut r: Runner, mut w: Work, t: u64, id: u64, same: Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
-    let .Some(f) = r.ctx.key_filter(t, id, SPARSE_WORDS)? else { return }
+    let .Some(f) = r.ctx.key_filter(t, id, SPARSE_WORDS)? else {
+        if r.opt.takes(.Split) && r.columns[id].typ.is_bytes() {
+            for c in same { if c != id { w.keys.push(Keys { id: c, lo: std.i64.MIN, hi: std.i64.MAX, bits: .None, count: r.ctx.rows(t).to_f64(), from: .Some((t, id)) }) } }
+        }
+        return
+    }
     let count: f64 = (f.count() ?? r.ctx.rows(t)).to_f64()
     r.known.insert(id, ColumnStats { distinct: count, bounded: true, lo: f.lo, hi: f.hi })
     for c in same {
@@ -254,14 +276,35 @@ priv fn hung_keys(w: Work, i: u64) -> Vec<Keys> {
     out
 }
 
+/// The rows of table `t` whose texts are among those in `ks`, where that is likely to drop many. A scan can't
+/// use such keys, since each table numbers its texts its own way, but what is left gives fewer of the
+/// other keys to scans still to come: customers by their names, then sales by customer.
+priv fn among_texts(mut r: Runner, t: u64, ids: Vec<u64>, ks: Vec<Keys>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let p: Pipe = table_pipe(t)
+    for k in ks {
+        let .Some((build, column)) = k.from else { continue }
+        if !ids.contains(k.id) || k.count * 2.0 > r.ctx.rows(t).to_f64() { continue }
+        p.steps.push(.Join { join: exec.Join { kind: .Semi, build: build, probe: [exec.Ex.col(k.id, r.columns[k.id].typ)], built: [column], residual: [] } })
+    }
+    if p.steps.len() == 0 { t } else { finish(mut r, p, .Collect { ids: ids.clone() }, pool)? }
+}
+
 /// Runs input `i` now and learns its keys.
 priv fn run_input(mut r: Runner, mut w: Work, i: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let ks: Vec<Keys> = w.keys.clone()
     ks.append_cloned(hung_keys(w, i))
     let plan: Plan = w.inputs[i].plan.clone()
     let ids: Vec<u64> = w.inputs[i].ids.clone()
+    if r.opt.takes(.Split) && w.inputs[i].join is .None {
+        if agreed_keys(r, w, i) is .Some((q, agreed)) {
+            r.trace.push("shared $q, only the rows that all its readers want")
+            let _ = shared_table(mut r, q, agreed, pool)?
+        }
+    }
     let p: Pipe = lower(mut r, plan, ks, pool)?
-    let t: u64 = store(mut r, p, ids, pool)?
+    let t: u64 = among_texts(mut r, store(mut r, p, ids, pool)?, ids, ks, pool)?
     w.inputs[i].table = .Some(t)
     w.inputs[i].rows = r.ctx.rows(t).to_f64()
     let semi: Option<Vec<exec.Ex>> = .None
@@ -341,6 +384,7 @@ priv fn run_early(mut r: Runner, mut w: Work, pool: objstore.Pool) needs { std.s
             if x.table is .None { left += 1 }
         }
         let pick: Option<u64> = .None
+        let least: f64 = 0.0
         for pass in 0..2u64 {
             for i in 0..w.inputs.len() {
                 let x: view Input = w.inputs[i]
@@ -354,7 +398,11 @@ priv fn run_early(mut r: Runner, mut w: Work, pool: objstore.Pool) needs { std.s
                 if !semi && left < 2 && !blocks(r, x.plan) { continue }
                 let ready: bool = if pass == 0 { !blocks(r, x.plan) && x.rows <= std.num.max(SMALL, most / 10.0) && (x.rows < most || semi) && !waits(r, x.plan) } else { blocks(r, x.plan) }
                 if !ready { continue }
-                if pick is .Some(k) { if w.inputs[k].rows <= x.rows { continue } }
+                // What has to be finished anyway goes by what it reads, so that the keys of the cheap ones
+                // are there for the others.
+                let cost: f64 = if pass == 0 { x.rows } else { reading(mut r, x.plan) }
+                if pick is .Some(k) { if least < cost || least == cost && w.inputs[k].rows <= x.rows { continue } }
+                least = cost
                 pick = .Some(i)
             }
             if pick is .Some(_) { break }
@@ -463,10 +511,12 @@ priv fn input_pipe(mut r: Runner, w: Work, i: u64, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if w.inputs[i].table is .Some(t) { return table_pipe(t) }
-    let ks: Vec<Keys> = w.keys.clone()
-    ks.append_cloned(hung_keys(w, i))
-    let plan: Plan = w.inputs[i].plan.clone()
-    lower(mut r, plan, ks, pool)?
+    let hung: Vec<Keys> = hung_keys(w, i)
+    if hung.len() == 0 { return lower(mut r, w.inputs[i].plan, w.keys, pool)? }
+    // Sets of keys can be large, so only those that this input has a use for are copied.
+    let mine: Vec<u64> = w.inputs[i].plan.outputs()
+    for k in w.keys { if mine.contains(k.id) { hung.push(k.clone()) } }
+    lower(mut r, w.inputs[i].plan, hung, pool)?
 }
 
 /// Lets later scans filter by the keys in table `t`, the result of joining the inputs in `s`.
@@ -511,7 +561,7 @@ priv fn run_tree(mut r: Runner, mut w: Work, t: Tree, live: Vec<u64>, pool: objs
                 if mask & (ps | bs) != mask || mask & ps == mask || mask & bs == mask { continue }
                 if e.op == .Eq { info.on.push(e.clone()) } else { after.push(e.clone()) }
             }
-            let out: Pipe = joined(mut r, p, table_pipe(bt), ids, .Inner, info, pool)?
+            let out: Pipe = joined(mut r, move p, table_pipe(bt), ids, .Inner, info, pool)?
             expect_join(mut out, w, ps | bs)
             with_filter(mut out, after)
             out
@@ -552,7 +602,7 @@ priv fn hang(mut r: Runner, mut w: Work, left: Tree, i: u64, j: JoinInfo, ls: u6
         let b: Pipe = input_pipe(mut r, w, i, pool)?
         let t: u64 = store(mut r, b, ids, pool)?
         let p: Pipe = run_tree(mut r, mut w, left, live, pool)?
-        return joined(mut r, p, table_pipe(t), ids, plain_kind(j.kind), j, pool)?
+        return joined(mut r, move p, table_pipe(t), ids, plain_kind(j.kind), j, pool)?
     }
     // The left side's columns, and those that only this join reads.
     let li: Vec<u64> = wanted(w, ls)
@@ -566,9 +616,9 @@ priv fn hang(mut r: Runner, mut w: Work, left: Tree, i: u64, j: JoinInfo, ls: u6
         .Mark => .Some(.BuildMark),
         _ => .None,
     }
-    let .Some(kind) = flip else { return joined(mut r, table_pipe(lt), b, ids, plain_kind(j.kind), j, pool)? }
+    let .Some(kind) = flip else { return joined(mut r, table_pipe(lt), move b, ids, plain_kind(j.kind), j, pool)? }
     // The pipeline of the right side ends in the left side's rows.
-    let p: Pipe = joined(mut r, b, table_pipe(lt), li, kind, j, pool)?
+    let p: Pipe = joined(mut r, move b, table_pipe(lt), li, kind, j, pool)?
     let s: u64 = ls | (1 << i)
     let kept: Vec<u64> = wanted(w, s)
     // The filters that waited for this join read the rows it leaves.
