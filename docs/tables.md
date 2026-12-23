@@ -274,6 +274,7 @@ Default strategy is `binpack` (preserves row order). Use `strategy => 'sort'` to
 - **Filtering & partition evolution**: `where` restricts compaction to matching files. Files written under older partition specs are migrated to the current spec (or `output-spec-id`).
 - **Branches**: Pass `branch => 'dev'` (or target `orders.branch_dev`) for `rewrite_data_files`, `rewrite_position_delete_files`, and `rewrite_manifests`.
 - **Concurrent writers**: Safe alongside active writers—concurrent row deletes against a file being compacted are re-applied to the compacted output (and v3 row IDs are preserved). If a concurrent commit replaces a target file or introduces equality deletes during a partition-spec migration, compaction aborts cleanly without corrupting the table.
+- **Search indexes**: Text and IVF indexes are updated to cover the compacted files after the commit, which adds the time of indexing them. Set the table property `iceblood.index.follow = 'false'` to skip this (see [Inverted text indexes](search.md#inverted-text-indexes)).
 
 ### Recommended maintenance schedule
 
