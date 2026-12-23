@@ -23,9 +23,10 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | Q1, Q6, Q12 on small files | 431, 426, 393 | 1579, 1579, 1973 | |
 | `LIMIT 5` | 5 | 72 | |
 | `ORDER BY l_shipdate DESC LIMIT 10` | 0.06 | 0.06 | |
-| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **247** to 290 | 139 to 185 | L2 |
+| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | 33 to 74 | 139 to 185 | |
 | `ORDER BY l_quantity DESC, l_orderkey LIMIT 5`, every column | 276 | 335 | |
 | `ORDER BY l_comment LIMIT 4`, every column | **741** | 298 | L2 |
+| `l_extendedprice > 104900` | 7.3 | 7.4 | |
 | `COUNT(*)` | 0.05 | 0.005 | |
 | `date_trunc('month', l_shipdate) = …` | 0.7 | 0.7 | |
 | `year(l_shipdate) = 1994` | 7.2 | 7.4 | |
@@ -145,7 +146,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | Built: `ScanSpec.brief`. The first pieces are small and grow with what is done, so little is read ahead of the limit. Only a LIMIT straight over a scan and its joins; not one above a sort, a grouping or a union |
-| L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | Built for numbers, dates and times: `ScanSpec.order`, `Sink.bar`, `within_bar`, `keep_places`. Unlike the sources, the scan also finds a bar itself from the ordering column alone, before other columns are read. Ties pass while there are further keys, nulls follow NULLS FIRST or LAST, unknown and inverted bounds leave a file in. No bar for text, nor for doubles, whose bounds may leave out NaN |
+| L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | Built for numbers, dates and times: `ScanSpec.order`, `Sink.bar`, `within_bar`, `keep_places`. Unlike the sources, the scan also finds a bar itself from the ordering column alone, before other columns are read. Within a file the most promising pages are read first, a few at a time until there is a bar (`split_best`, `first_piece`), and workers pool what they found to agree on it (`share_bar`). Where every page ties on its best value, as with `l_quantity`, that order can't help, and with equality deletes such a query reads about 10% more than before. Ties pass while there are further keys, nulls follow NULLS FIRST or LAST, unknown and inverted bounds leave a file in. No bar for text, nor for doubles, whose bounds may leave out NaN |
 | L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | Built: `entry_places`. Files without bounds come first and are always read |
 | L4 | Fetch other columns only for the winners (SR 70412, D `LateMaterialization`) | D: up to 50 rows, only over filters and projections, never with a volatile expression; sorts again at the end | Built: `winners`, which finds the rows from the columns that order and filter them, then reads the others for those rows alone, by file and row number (`ScanSpec.place`, `ScanSpec.only`). **Differs:** up to 1,024 rows; the second scan doesn't read the first one's columns again, nor any deletes; not when the filters leave under 100,000 rows. Not above a join |
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
@@ -204,7 +205,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | B3 | A column name reused (CH 128679) | Go by field id | Right |
 | B4 | A null among a manifest's partitions (CH 129929) | Check the flag | Right: no filter that prunes matches nulls |
 | B5 | Offset index not from row 0 (CH 114530) | Refuse it | Right, tested |
-| B6 | Unknown column order, or UUIDs (D 30382, CH 118387) | Ignore bounds | Right: `bounds_usable` |
+| B6 | Unknown column order, or UUIDs (D 30382, CH 118387) | Ignore bounds | Right, tested: `bounds_usable`. Decimals count, stored as integers or, where the file says how it ordered them, at a fixed length; until PR 49 all bounds of decimals were ignored, which no source asks for |
 | B7 | Old parquet-mr undercounts nulls (SR 78329) | A null count alone proves nothing | **Open:** `group_proves` trusts it |
 | B8 | A row group without bounds (SR 86277) | Its bounds are unknown | Right: groups are judged one by one |
 | B9 | Partitions read with today's spec (SR 81789) | The file's own spec | Right |
