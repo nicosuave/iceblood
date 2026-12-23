@@ -5,7 +5,11 @@
 /// meanwhile. Only those that would arrive too late wait. A store may also refuse keys that nobody said
 /// would run out. Then they are renewed once, unless they are so new that something else is wrong.
 ///
-/// Each loop renews for itself, so no worker waits for another.
+/// Tokens that a cloud gives out for its store work the same way, except that there is none at first, so the
+/// first request waits.
+///
+/// Each loop renews for itself, so no worker waits for another. But it leaves the answer on a [[Board]] for
+/// the others, so that a query, which starts on one of them, doesn't wait for a token on each.
 namespace objstore
 
 /// The time since 1970 in milliseconds.
@@ -26,6 +30,18 @@ priv struct Lease {
     priv busy: bool,
     /// Goes up with each renewal.
     priv version: u64,
+    /// Why the last try to renew it failed: an HTTP status or a fault, or 0.
+    priv failed: i64,
+}
+
+/// The newest answer to each request that renews a lease, for all loops of a pool.
+priv struct Board { priv posts: Vec<Post> }
+
+priv struct Post {
+    priv ask: Request,
+    priv body: Vec<u8>,
+    /// When it came.
+    priv at_ms: u64,
 }
 
 /// The longest time ahead that a lease is renewed.
@@ -48,13 +64,15 @@ priv fn renew_at(until: u64, now: u64) -> u64 {
 priv fn take_lease(mut leases: Vec<Lease>, ask: Request, token: str, until: u64, now: u64) -> u64 {
     for i in 0..leases.len() {
         if leases[i].ask != ask { continue }
+        // The grant says only that there is no token yet.
+        if ask.oauth { return i }
         // A token that is renewed here is newer than the one its request was made with.
         if token.len() == 0 || until > leases[i].until_ms { hold(mut leases[i], token, until, now) }
         return i
     }
     // A token was got before this pool heard of it.
     let got: u64 = if token.len() > 0 { 0 } else { now }
-    leases.push(Lease { ask: ask.clone(), token: token.clone(), until_ms: until, renew_ms: renew_at(until, now), got_ms: got, asked_ms: 0, busy: false, version: 0 })
+    leases.push(Lease { ask: ask.clone(), token: token.clone(), until_ms: until, renew_ms: renew_at(until, now), got_ms: got, asked_ms: 0, busy: false, version: 0, failed: 0 })
     leases.len() - 1
 }
 
@@ -65,6 +83,7 @@ priv fn hold(mut x: Lease, token: str, until: u64, now: u64) {
     x.renew_ms = renew_at(until, now)
     x.got_ms = now
     x.version += 1
+    x.failed = 0
 }
 
 /// Whether to ask for a new one now.
@@ -74,11 +93,26 @@ priv fn is_due(x: Lease, now: u64) -> bool { x.until_ms > 0 && now >= x.renew_ms
 priv fn is_late(x: Lease, now: u64) -> bool { x.until_ms > 0 && now + ARRIVE_MS >= x.until_ms }
 
 /// Whether requests under lease `k` may leave now. Renews it when it is time.
-priv fn may_go(mut l: Loop, k: u64) -> bool needs { std.sys.Dns } fails { StoreError } {
+priv fn may_go(mut l: Loop, k: u64) -> bool needs { std.sys.Dns, std.sys.Fs, std.sys.Random } fails { StoreError } {
+    if is_due(l.leases[k], l.wall_ms) { take_post(mut l, k) }
     if is_due(l.leases[k], l.wall_ms) {
         l.leases[k].asked_ms = l.wall_ms
+        let ask: Request = l.leases[k].ask.clone()
+        match ask.proof.clone() {
+            .Some(.Google { key }) => {
+                let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
+                if seed.len() != 32 { fail .Credentials { what: "there is no randomness to sign with" } }
+                take_renewed(mut l, k, 200, google_token(key, l.wall_ms, tls.array32(seed))?)
+                return true
+            },
+            .Some(.File { path }) => {
+                let text: str = std.sys.Fs.read_text(path) catch { _ => fail .Credentials { what: "can't read $path" } }
+                ask.body.push_bytes(encode_part(text.trim()))
+            },
+            .None => {},
+        }
         l.leases[k].busy = true
-        let g: u64 = submit_group(mut l, 0, l.leases[k].ask.clone())?
+        let g: u64 = submit_group(mut l, 0, ask)?
         if std.mem.replace(mut l.groups[g], .None) is .Some(old) {
             let made: Group = move old
             made.renews = .Some(k)
@@ -89,37 +123,78 @@ priv fn may_go(mut l: Loop, k: u64) -> bool needs { std.sys.Dns } fails { StoreE
     !(l.leases[k].busy && is_late(l.leases[k], l.wall_ms))
 }
 
-/// Takes the catalog's answer about lease `k`, and lets the requests go that waited for it.
+/// Why requests under lease `k` can't leave at all, or 0: there never was a token.
+priv fn shut_out(x: Lease) -> i64 { if x.ask.oauth && !x.ask.optional && x.version == 0 { x.failed } else { 0 } }
+
+/// Takes what another loop got for lease `k`, if that is newer.
+priv fn take_post(mut l: Loop, k: u64) {
+    let (ask, got): (Request, u64) = (l.leases[k].ask.clone(), l.leases[k].got_ms)
+    let found: Option<(Vec<u8>, u64)> = Shared.with_mutex<Board, Option<(Vec<u8>, u64)>>(l.board, |mut b: Board| -> Option<(Vec<u8>, u64)> {
+        for p in b.posts { if p.at_ms > got && p.ask == ask { return .Some((p.body.clone(), p.at_ms)) } }
+        .None
+    })
+    if found is .Some((body, at)) { let _: bool = take_answer(mut l, k, body, at) }
+}
+
+priv fn post(l: Loop, ask: Request, body: [u8]) {
+    let now: u64 = l.wall_ms
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        for i in 0..b.posts.len() {
+            if b.posts[i].ask == ask {
+                b.posts[i].body = body.to_vec()
+                b.posts[i].at_ms = now
+                return
+            }
+        }
+        b.posts.push(Post { ask: ask.clone(), body: body.to_vec(), at_ms: now })
+    })
+}
+
+/// Takes the answer about lease `k`, and lets the requests go that waited for it.
 priv fn take_renewed(mut l: Loop, k: u64, status: i64, body: [u8]) {
     l.leases[k].busy = false
-    if status >= 200 && status < 300 {
-        let _: bool = if l.leases[k].token.len() > 0 { new_token(mut l, k, body) } else { new_keys(mut l, k, body) }
-    }
+    if status >= 200 && status < 300 && take_answer(mut l, k, body, l.wall_ms) { post(l, l.leases[k].ask, body) } else { l.leases[k].failed = status }
     for p in l.waiting { l.queue.push(p) }
     l.waiting.clear()
 }
 
-priv fn new_token(mut l: Loop, k: u64, body: [u8]) -> bool {
-    let got: Option<(str, i64)> = try { .Some(read_token(body.to_vec())?) } catch { _ => .None }
+/// Uses what came for lease `k` at `at`. Returns false if it made no sense.
+priv fn take_answer(mut l: Loop, k: u64, body: [u8], at: u64) -> bool {
+    if l.leases[k].token.len() > 0 { new_token(mut l, k, body, at) } else { new_keys(mut l, k, body, at) }
+}
+
+priv fn new_token(mut l: Loop, k: u64, body: [u8], at: u64) -> bool {
+    let got: Option<(str, i64)> = try { .Some(read_token(body.to_vec(), at)?) } catch { _ => .None }
     let .Some((token, seconds)) = got else { return false }
     if token.len() == 0 || !plain_text(token) { return false }
-    hold(mut l.leases[k], token, if seconds > 0 { l.wall_ms + seconds.to_u64() * 1000 } else { 0 }, l.wall_ms)
+    hold(mut l.leases[k], token, if seconds > 0 { at + seconds.to_u64() * 1000 } else { 0 }, at)
     true
 }
 
-priv fn new_keys(mut l: Loop, k: u64, body: [u8]) -> bool {
+priv fn new_keys(mut l: Loop, k: u64, body: [u8], at: u64) -> bool {
+    let oauth: bool = l.leases[k].ask.oauth
     let until: u64 = std.u64.MAX
     let any: bool = false
     for i in 0..l.grants.len() {
         if l.leased[i] != .Some(k) { continue }
-        let got: Option<StoreConfig> = try { renewed(body, l.grants[i])? } catch { _ => .None }
+        let got: Option<StoreConfig> = try { if oauth { with_token(body, l.grants[i], at)? } else { renewed(body, l.grants[i])? } } catch { _ => .None }
         let .Some(cfg) = got else { continue }
         any = true
         until = std.num.min(until, if cfg.until_ms > 0 { cfg.until_ms } else { std.u64.MAX })
         l.grants[i].cfg = cfg
     }
-    if any { hold(mut l.leases[k], "", if until == std.u64.MAX { 0 } else { until }, l.wall_ms) }
+    if any { hold(mut l.leases[k], "", if until == std.u64.MAX { 0 } else { until }, at) }
     any
+}
+
+/// `g`'s settings with the token in a cloud's answer of `at`.
+priv fn with_token(body: [u8], g: Grant, at: u64) -> Option<StoreConfig> fails { std.json.Bad } {
+    let (token, seconds): (str, i64) = read_token(body.to_vec(), at)?
+    if token.len() == 0 || !plain_text(token) { return .None }
+    let out: StoreConfig = g.cfg.clone()
+    out.bearer = token
+    out.until_ms = if seconds > 0 { at + seconds.to_u64() * 1000 } else { 0 }
+    .Some(out)
 }
 
 /// The keys for `g` in a catalog's answer: those with the longest prefix that covers it, or the
@@ -131,15 +206,15 @@ priv fn renewed(body: [u8], g: Grant) -> Option<StoreConfig> fails { std.json.Ba
     if c.opt_field("storage-credentials")? is .Some(list) {
         let it: std.json.Cursor = list
         while it.next_elem()? is .Some(x) {
-            let at: str = s3_name(x.field("prefix")?.as_str()?)
+            let at: str = store_name(x.field("prefix")?.as_str()?)
             let ps: Props = read_props(x, "config")?
-            if keyed(ps) && g.prefix.starts_with(at) && (far is .None || at.len() > (far ?? 0)) {
+            if keyed(ps, g.prefix) && g.prefix.starts_with(at) && (far is .None || at.len() > (far ?? 0)) {
                 best = ps
                 far = .Some(at.len())
             }
         }
     }
-    if keyed(best) { storage_of(best, g.cfg) } else { .None }
+    if keyed(best, g.prefix) { storage_of(best, g.cfg, g.prefix) } else { .None }
 }
 
 /// Sends `c`'s request again after its key was refused, if there is or may be a newer one.

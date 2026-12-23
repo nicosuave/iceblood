@@ -14,16 +14,59 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 
 With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
 Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
-`sales.orders` for `sales/orders`. In double quotes a name can also be a path or an `s3://` or `http(s)://` URL.
+`sales.orders` for `sales/orders`. In double quotes a name can also be a path or a URL.
 
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
-file in it counts, which on S3 takes a listing.
+file in it counts, which in a store takes a listing.
 
-## S3 and compatible stores
+## Making and filling tables
 
-`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION` work as usual.
-`AWS_ENDPOINT_URL` selects R2 or another S3-compatible store, and `AWS_CA_BUNDLE` another set of
-certificates.
+```sql
+create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
+  partitioned by (day(at), bucket(16, id)) with ('write.parquet.compression-codec' = 'zstd');
+insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
+insert into sales.orders by name select 3 as id, 'us' as region;
+```
+
+A table gets format version 2, or 3 if it has defaults or times in nanoseconds; `with ('format-version' = 3)` chooses.
+`location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
+table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
+
+An insert keeps its query's order within each partition, so `order by` in it gives files that filters skip well. It is
+one snapshot: readers see all of it or nothing. Several writers can insert into a table at once. In a directory each
+change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
+writing only if there is no object yet, as S3 does. A directory that a catalog manages is refused.
+
+The rows of one insert have to fit in memory.
+
+## Geometries
+
+Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
+bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
+`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
+`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
+(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+Geometric computation, such as distances and areas, isn't there.
+
+## Storage
+
+Tables can be in any of these stores, and are read in the same way from each:
+
+| Store | URLs | Credentials, the first that is there |
+|---|---|---|
+| S3 and compatible stores | `s3://bucket/key` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, with `AWS_REGION` |
+| Google Cloud Storage | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; a service account's or gcloud user's file, named by `GOOGLE_APPLICATION_CREDENTIALS` or where gcloud keeps it; the machine's service account at Google |
+| Azure Blob Storage and Data Lake Storage Gen2 | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` with `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`; the machine's managed identity at Azure |
+| Any web server that serves ranges | `https://host/path` | none. Redirects are followed |
+
+Without credentials, public buckets and containers still work. `AWS_ENDPOINT_URL` selects R2 or another
+S3-compatible store, `STORAGE_EMULATOR_HOST` and `AZURE_STORAGE_ENDPOINT` select an emulator, and
+`AWS_CA_BUNDLE` another set of certificates, for every store. Tokens that run out are renewed during a scan.
+
+Google and Azure were run against the emulators fake-gcs-server and Azurite, and against a stand-in that checks
+signatures, tokens and their ends. They have yet to run against the real services. Google's workload
+identity federation (`external_account` files) isn't supported.
 
 ## Cache
 
@@ -50,8 +93,7 @@ iceblood tables
 `ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
 for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
 `ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
-hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
-new ones.
+hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they run out.
 
 A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
 round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
@@ -68,7 +110,8 @@ curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > 
 
 A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
 Values for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
-[protocol.md](protocol.md) describes it all. To listen where other machines can connect, set
+[protocol.md](protocol.md) describes it all. It only reads, unless it is started with
+`--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 A result is held in memory until it is read.
 

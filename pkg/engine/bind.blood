@@ -50,9 +50,6 @@ priv struct Output {
 priv struct Attach {
     priv plan: Plan,
     priv join: JoinInfo,
-    /// Columns that `plan` reads from the rows it is joined to, one row for each different set of
-    /// values. They come from its [[HOLE]]s.
-    priv holes: Vec<(u64, exec.Ex)>,
 }
 
 /// Aggregates and window calls found while binding one `SELECT`'s expressions.
@@ -107,7 +104,8 @@ priv fn empty_scope() -> Scope { Scope { columns: [], aliases: [], ctes: [] } }
 /// Binds `q` against `tables`, which hold every table it names, with `values` for its parameters.
 pub fn bind(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>) -> Statement fails { exec.Error } {
     let b: Binder = new_binder(tables, values)
-    let (plan, output) = bind_query(mut b, q)?
+    let (bound, output) = bind_query(mut b, q)?
+    let plan: Plan = independent(mut b, bound)?
     finished(b, move plan, output)
 }
 
@@ -130,13 +128,18 @@ priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { e
     bind_with(mut b, q.with)?
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     b.scopes.truncate(b.scopes.len() - 1)
+    (limited(mut b, plan, q)?, move output)
+}
+
+/// `plan`, the body of `q`, with `q`'s limit and offset.
+priv fn limited(mut b: Binder, plan: Plan, q: sql.Query) -> Plan fails { exec.Error } {
     let limit: Option<u64> = .None
     let offset: u64 = 0
     if q.limit.len() > 0 { limit = row_count(mut b, q.limit[0], "LIMIT")? }
     if q.offset.len() > 0 { offset = row_count(mut b, q.offset[0], "OFFSET")? ?? 0 }
-    if limit is .None && offset == 0 { return (move plan, move output) }
+    if limit is .None && offset == 0 { return plan.clone() }
     // The sort is on top, maybe under the projection that hides its keys.
-    (with_limit(plan, limit, offset), move output)
+    with_limit(plan, limit, offset)
 }
 
 /// Binds the queries of a `WITH` and names them in the innermost scope.
@@ -151,6 +154,7 @@ priv fn bind_with(mut b: Binder, with: Vec<sql.Cte>) fails { exec.Error } {
         if c.columns.len() > output.len() { fail wrong("${c.name} names more columns than its query returns") }
         for i in 0..c.columns.len() { output[i].name = c.columns[i].clone() }
         if plan.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
+        plan = independent(mut b, plan)?
         b.shared.push(SharedQuery { plan: move plan, output: move output })
         let top: u64 = b.scopes.len() - 1
         b.scopes[top].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
@@ -161,12 +165,12 @@ priv fn bind_with(mut b: Binder, with: Vec<sql.Cte>) fails { exec.Error } {
 /// columns' types.
 priv fn bind_recursive(mut b: Binder, c: sql.Cte) fails { exec.Error } {
     if b.repeating { fail unsupported("a recursive query inside the step of another") }
-    let q: view sql.Query = c.query[0]
-    if q.order.len() > 0 || q.limit.len() > 0 || q.offset.len() > 0 { fail unsupported("ORDER BY or LIMIT in a recursive query") }
+    let q: sql.Query = plain_query(c.query[0])
     let .Set { all, left, right, .. } = q.body else { fail wrong("${c.name} isn't recursive") }
     b.scopes.push(empty_scope())
     bind_with(mut b, q.with)?
-    let (base, bo) = bind_body(mut b, left, [])?
+    let (first, bo) = bind_body(mut b, left, [])?
+    let base: Plan = independent_alone(mut b, first)?
     if c.columns.len() > bo.len() { fail wrong("${c.name} names more columns than its query returns") }
     let ids: Vec<u64> = []
     let items: Vec<(u64, exec.Ex)> = []
@@ -185,7 +189,8 @@ priv fn bind_recursive(mut b: Binder, c: sql.Cte) fails { exec.Error } {
     b.shared.push(SharedQuery { plan: Plan.One, output: output.clone() })
     b.scopes[scope].ctes.push(CteName { name: c.name.clone(), query: work })
     b.repeating = true
-    let (step, so) = bind_body(mut b, right, [])?
+    let (next, so) = bind_body(mut b, right, [])?
+    let step: Plan = independent_alone(mut b, next)?
     b.repeating = false
     b.scopes.truncate(scope)
     if so.len() != ids.len() { fail wrong("the two parts of ${c.name} have ${ids.len()} and ${so.len()} columns") }
@@ -216,9 +221,22 @@ priv fn bind_recursive(mut b: Binder, c: sql.Cte) fails { exec.Error } {
         base: Plan.Project { input: move base, items: move items }, step: Plan.Project { input: move step, items: move made },
         ids: move ids, step_ids: move step_ids, cycle: move cycle,
     }
+    // An order and a limit are of all it makes, as they would be around it. A limit alone ends it early.
+    if q.order.len() > 0 {
+        let (sorted, named) = order_outputs(mut b, plan, output, q.order)?
+        plan = move sorted
+        output = move named
+    }
+    plan = unsorted(limited(mut b, plan, q)?)
     if plan.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
     b.shared.push(SharedQuery { plan: move plan, output: move output })
     b.scopes[scope - 1].ctes.push(CteName { name: c.name.clone(), query: b.shared.len() - 1 })
+}
+
+/// [[independent]] for a part of a `WITH` query, which reads nothing around that.
+priv fn independent_alone(mut b: Binder, p: Plan) -> Plan fails { exec.Error } {
+    if p.outer_columns().len() > 0 { fail unsupported("a WITH query that reads the query around it") }
+    independent(mut b, p)?
 }
 
 /// `p` without an order that nothing outside it can see.
@@ -516,7 +534,8 @@ priv fn element_type(mut b: Binder, e: exec.Ex) -> exec.Type fails { exec.Error 
     match parts[0].form {
         .List => part_type(mut b, parts, 1),
         .Map => fail wrong("UNNEST takes a list, not a map: use map_keys and map_values"),
-        _ => fail wrong("UNNEST takes a list, not a struct"),
+        .Value => fail wrong("UNNEST takes a list, not a ${type_text(b, e.typ)}"),
+        _ => fail wrong("UNNEST of a struct makes columns, so it has to be an item of a select list by itself"),
     }
 }
 
@@ -557,14 +576,72 @@ priv fn unnest_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } 
     let top: u64 = b.calls.len() - 1
     if b.calls[top].refuse.len() > 0 && b.calls[top].refuse != "GROUP BY" { fail at_error(c.at, "UNNEST can't be used in ${b.calls[top].refuse}") }
     if c.args.len() != 1 { fail at_error(c.at, "UNNEST takes one list here") }
+    let depth: u64 = unnest_depth(mut b, c)?
     let was: str = std.mem.replace<str>(mut b.calls[top].refuse, "UNNEST")
     let e: exec.Ex = bind_expr(mut b, c.args[0])?
     b.calls[top].refuse = move was
+    let levels: u64 = std.num.min(list_levels(b, e.typ), depth)
+    if levels > 1 { e = flattened(mut b, e, levels - 1)? }
     let t: exec.Type = element_type(mut b, e)?
     for (id, x) in b.calls[top].spreads { if x == e { return exec.Ex.col(id, t) } }
     let id: u64 = new_column(mut b, "unnest", t)
     b.calls[top].spreads.push((id, move e))
     exec.Ex.col(id, t)
+}
+
+/// How many levels of lists and structs `unnest` takes apart.
+priv fn unnest_depth(mut b: Binder, c: sql.Call) -> u64 fails { exec.Error } {
+    let depth: u64 = 1
+    for (name, value) in c.named {
+        let x: exec.Ex = bind_expr(mut b, value)?
+        if name == "recursive" && x.op == .Const && x.typ == .Bool {
+            if x.v != 0 { depth = std.u64.MAX }
+        } else if name == "max_depth" && x.op == .Const && x.typ == .Int && x.v > 0 {
+            depth = x.v.to_u64()
+        } else { fail at_error(c.at, "UNNEST takes `recursive := true` or `max_depth := n`, with n above 0") }
+    }
+    depth
+}
+
+/// How many levels of lists `t` begins with.
+priv fn list_levels(b: Binder, t: exec.Type) -> u64 {
+    let .Nested(k) = t else { return 0 }
+    let shape: view Vec<iceberg.Part> = b.shapes[k.to_u64()]
+    let n: u64 = 0
+    while n < shape.len() && shape[n].form == .List { n += 1 }
+    n
+}
+
+/// What `UNNEST` of a struct, or of lists of them, makes of select item `i`: an item for each field.
+/// `.None` where it makes one column.
+priv fn unnest_fields(mut b: Binder, i: sql.SelectItem) -> Option<Vec<sql.SelectItem>> fails { exec.Error } {
+    let .Call { call } = i.expr else { return .None }
+    if call.name != "unnest" || call.args.len() != 1 || call.over.len() > 0 { return .None }
+    // Bound for its type alone. What is wrong with it comes up when it is bound for good.
+    let (waiting, params): (u64, u64) = (b.pending.len(), b.params.len())
+    b.calls.push(new_calls(""))
+    let bound: Option<exec.Ex> = (try bind_expr(mut b, call.args[0])).ok()
+    b.calls.truncate(b.calls.len() - 1)
+    b.pending.truncate(waiting)
+    b.params.truncate(params)
+    let .Nested(k) = bound?.typ else { return .None }
+    let depth: u64 = unnest_depth(mut b, call)?
+    let levels: u64 = list_levels(b, .Nested(k))
+    let parts: Vec<iceberg.Part> = b.shapes[k.to_u64()].clone()
+    if levels >= depth || parts[levels].form != .Struct { return .None }
+    let out: Vec<sql.SelectItem> = []
+    take_apart(parts, levels, if levels > 0 { i.expr.clone() } else { call.args[0].clone() }, depth - levels, mut out)
+    .Some(move out)
+}
+
+/// An item for each field of struct `e`, whose type is part `at` of `parts`, and for those of structs in it down
+/// to `depth` levels.
+priv fn take_apart(parts: Vec<iceberg.Part>, at: u64, e: sql.Expr, depth: u64, mut out: Vec<sql.SelectItem>) {
+    for f in iceberg.parts_of(parts, at) {
+        let name: str = parts[f].name.clone()
+        let x: sql.Expr = sql.Expr.Call { call: sql.Call { name: "struct_extract", args: [e.clone(), sql.Expr.Text { value: name.clone() }], at: 0 } }
+        if parts[f].form == .Struct && depth > 1 { take_apart(parts, f, x, depth - 1, mut out) } else { out.push(sql.SelectItem { expr: move x, alias: move name, text: "" }) }
+    }
 }
 
 priv fn spread(p: Plan, all: [(u64, exec.Ex)]) -> Plan {
@@ -581,7 +658,7 @@ priv fn shape_of(mut b: Binder, parts: [iceberg.Part], i: u64) -> exec.Type {
 }
 
 /// The type of part `i` of `parts`.
-priv fn part_type(mut b: Binder, parts: [iceberg.Part], i: u64) -> exec.Type { if parts[i].form == .Value { exec.type_of(parts[i].typ) ?? .Null } else { shape_of(mut b, parts, i) } }
+priv fn part_type(mut b: Binder, parts: [iceberg.Part], i: u64) -> exec.Type { if parts[i].form == .Value && !parts[i].typ.is_rich() { exec.type_of(parts[i].typ) ?? .Null } else { shape_of(mut b, parts, i) } }
 
 priv fn type_text(b: Binder, t: exec.Type) -> str { if t is .Nested(k) { exec.part_name(b.shapes[k.to_u64()], 0) } else { t.name() } }
 
@@ -611,10 +688,7 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
         if kind == .Left && all.len() > 0 {
             // Rows without an element that passes are kept, so the elements are joined on.
             let .Unnest { lists, ids, place, .. } = p else { return p }
-            let own: Plan = Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }
-            let f: Freed = free(mut b, own, own.outer_columns())?
-            all.append_cloned(f.on)
-            return attach(mut b, l, Attach { plan: f.plan.clone(), join: JoinInfo { kind: .Left, on: move all }, holes: f.holes.clone() })
+            return Plan.Join { left: move l, right: Plan.Unnest { input: .One, lists: lists.clone(), ids: ids.clone(), place: place, keep: false }, join: JoinInfo { kind: .Left, on: move all, depend: true } }
         }
         return if all.len() > 0 { Plan.Filter { input: move p, all: move all } } else { p }
     }
@@ -711,14 +785,14 @@ priv fn filtered(mut b: Binder, p: Plan, all: Vec<exec.Ex>) -> Plan {
         if j.kind == .Semi { j.null_aware = false }
         waiting[i].join = move j
     }
-    if waiting.any(|a: Attach| -> bool { a.holes.len() > 0 }) {
+    if waiting.any(|a: Attach| -> bool { a.join.depend }) {
         // What reads its rows twice should have few.
         let mine: Vec<u64> = p.outputs()
         let first: Vec<exec.Ex> = [e.clone() for e in keep if e.within(mine) && e.column_list().len() > 0]
         keep = [e.clone() for e in keep if !(e.within(mine) && e.column_list().len() > 0)]
         if first.len() > 0 { out = Plan.Filter { input: move out, all: move first } }
     }
-    for a in waiting { out = attach(mut b, out, a) }
+    for a in waiting { out = attach(out, a) }
     if keep.len() == 0 { return out }
     Plan.Filter { input: move out, all: move keep }
 }
@@ -726,7 +800,7 @@ priv fn filtered(mut b: Binder, p: Plan, all: Vec<exec.Ex>) -> Plan {
 /// `p` with the subqueries that waiting expressions read joined on.
 priv fn attached(mut b: Binder, p: Plan) -> Plan {
     let out: Plan = p.clone()
-    for a in std.mem.replace(mut b.pending, []) { out = attach(mut b, out, a) }
+    for a in std.mem.replace(mut b.pending, []) { out = attach(out, a) }
     out
 }
 
@@ -840,7 +914,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, order: Vec<sql.OrderItem>) -> 
         plan = if i == 0 { move t } else { Plan.Join { left: move plan, right: move t, join: JoinInfo { kind: .Inner, on: [] } } }
     }
     // The select list's names, for the clauses that may use them. They are bound where they are used.
-    let items: Vec<sql.SelectItem> = expand_stars(b, s.items)?
+    let items: Vec<sql.SelectItem> = expand_stars(mut b, s.items)?
     let all: sql.Select = s.clone()
     all.items = items.clone()
     b.calls.push(new_calls("WHERE"))
@@ -899,13 +973,13 @@ priv fn bind_select(mut b: Binder, s: sql.Select, order: Vec<sql.OrderItem>) -> 
             let made: Vec<u64> = attach_columns(a)
             let early: bool = false
             for g in calls.aggs { for e in g.arg { if e.touches(made) { early = true } } }
-            if early { plan = attach(mut b, plan, a) } else { waiting.push(a.clone()) }
+            if early { plan = attach(plan, a) } else { waiting.push(a.clone()) }
         }
         for i in 0..waiting.len() {
             for k in 0..waiting[i].join.on.len() { waiting[i].join.on[k] = regroup(waiting[i].join.on[k], keys, ids) }
-            for k in 0..waiting[i].holes.len() { waiting[i].holes[k].1 = regroup(waiting[i].holes[k].1, keys, ids) }
+            if waiting[i].join.depend { waiting[i].plan = mapped(waiting[i].plan, keys, ids) }
             for e in waiting[i].join.on { check_grouped(b, e, input)? }
-            for (_, e) in waiting[i].holes { check_grouped(b, e, input)? }
+            if waiting[i].join.depend { for c in waiting[i].plan.outer_columns() { check_grouped(b, col(b, c), input)? } }
         }
         b.pending = move waiting
         plan = Plan.Aggregate { input: move plan, agg: move agg }
@@ -1025,13 +1099,13 @@ priv fn note_aliases(mut b: Binder, s: sql.Select) {
     b.scopes[top].aliases = move found
 }
 
-/// Replaces `*` and `t.*` by the columns they stand for.
-priv fn expand_stars(b: Binder, items: Vec<sql.SelectItem>) -> Vec<sql.SelectItem> fails { exec.Error } {
+/// Replaces `*` and `t.*` by the columns they stand for, and `s.*` and `unnest(s)` by the fields of struct `s`.
+priv fn expand_stars(mut b: Binder, items: Vec<sql.SelectItem>) -> Vec<sql.SelectItem> fails { exec.Error } {
     let out: Vec<sql.SelectItem> = []
-    let s: view Scope = b.scopes[b.scopes.len() - 1]
+    let s: Scope = b.scopes[b.scopes.len() - 1].clone()
     for i in items {
         let .Star { table } = i.expr else {
-            out.push(i.clone())
+            if unnest_fields(mut b, i)? is .Some(fields) { out.append_cloned(fields) } else { out.push(i.clone()) }
             continue
         }
         let any: bool = false
@@ -1042,6 +1116,19 @@ priv fn expand_stars(b: Binder, items: Vec<sql.SelectItem>) -> Vec<sql.SelectIte
             if c.unread.len() > 0 { fail wrong("${c.name} has the type ${c.unread}, which can't be read yet, so name the columns you want instead of `*`") }
             // The number itself is the name, so that repeated names stay apart.
             out.push(sql.SelectItem { expr: sql.Expr.Column { path: ["#${c.id}"], at: 0 }, alias: c.name.clone(), text: "" })
+        }
+        if !any && table.len() > 0 && whole_column(s, [table.clone()]) is .Some(id) && b.columns[id].typ is .Nested(k) {
+            let parts: Vec<iceberg.Part> = b.shapes[k.to_u64()].clone()
+            if parts[0].form == .Struct {
+                let of: str = ""
+                for c in s.columns { if c.id == id { of = c.table.clone() } }
+                for f in iceberg.parts_of(parts, 0) {
+                    // Its own column where the table has one for it.
+                    let path: Vec<str> = if of.len() > 0 { [of.clone(), table.clone(), parts[f].name.clone()] } else { [table.clone(), parts[f].name.clone()] }
+                    out.push(sql.SelectItem { expr: sql.Expr.Column { path: move path, at: 0 }, alias: parts[f].name.clone(), text: "" })
+                }
+                continue
+            }
         }
         if !any { fail wrong(if table.len() > 0 { "there is no table $table here" } else { "`*` needs a FROM" }) }
     }

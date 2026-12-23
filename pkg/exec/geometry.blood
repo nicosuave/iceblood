@@ -1,0 +1,562 @@
+/// Geometries and geographies, whose values are well-known binary (WKB): as text (WKT), as GeoJSON, and
+/// what can be asked of them without geometric computation. The rules are those of DuckDB 2.0's
+/// `geometry.cpp` and `json_geojson.cpp`. Values from files stay as they are, so either byte order is
+/// read here; what a query makes is always little-endian.
+namespace exec
+
+@derive(Eq, Show)
+priv enum BadShape { BadShape }
+
+/// Geometries may be this deep in one another.
+priv const MAX_SHAPES: u64 = 16
+
+/// What each part of a geometry starts with.
+@derive(Copy)
+priv struct ShapeHead {
+    /// 1 to 7: a point, a line string, a polygon, the same three as `MULTI`, and a collection.
+    priv kind: u64,
+    priv z: bool,
+    priv m: bool,
+    priv big: bool,
+}
+
+priv fn ShapeHead.dims(h: ShapeHead) -> u64 { 2 + (if h.z { 1u64 } else { 0u64 }) + (if h.m { 1u64 } else { 0u64 }) }
+
+priv const SHAPES: [str; 8] = ["", "POINT", "LINESTRING", "POLYGON", "MULTIPOINT", "MULTILINESTRING", "MULTIPOLYGON", "GEOMETRYCOLLECTION"]
+priv const JSON_SHAPES: [str; 8] = ["", "Point", "LineString", "Polygon", "MultiPoint", "MultiLineString", "MultiPolygon", "GeometryCollection"]
+
+priv fn shape_word(b: [u8], mut at: u64, big: bool) -> u64 fails { BadShape } {
+    if at + 4 > b.len() { fail .BadShape }
+    at += 4
+    if big { std.bytes.load_u32_be(b, at - 4).to_u64() } else { std.bytes.load_u32_le(b, at - 4).to_u64() }
+}
+
+/// The bits of a coordinate.
+priv fn shape_real(b: [u8], mut at: u64, big: bool) -> u64 fails { BadShape } {
+    if at + 8 > b.len() { fail .BadShape }
+    at += 8
+    if big { std.bytes.load_u64_be(b, at - 8) } else { std.bytes.load_u64_le(b, at - 8) }
+}
+
+priv fn shape_head(b: [u8], mut at: u64) -> ShapeHead fails { BadShape } {
+    if at >= b.len() || b[at] > 1 { fail .BadShape }
+    let big: bool = b[at] == 0
+    at += 1
+    let w: u64 = shape_word(b, mut at, big)?
+    // PostGIS has flags of its own, and a number for the reference system after them.
+    if (w & 0x2000_0000) != 0 { let _ = shape_word(b, mut at, big)? }
+    let flag: u64 = (w & 0xffff) / 1000
+    let kind: u64 = (w & 0xffff) % 1000
+    if kind < 1 || kind > 7 || flag > 3 { fail .BadShape }
+    ShapeHead { kind: kind, z: (flag & 1) != 0 || (w & 0x8000_0000) != 0, m: (flag & 2) != 0 || (w & 0x4000_0000) != 0, big: big }
+}
+
+/// The head of a part of a geometry that starts with `h`: only of the kind that such a geometry has.
+priv fn inner_head(b: [u8], mut at: u64, h: ShapeHead) -> ShapeHead fails { BadShape } {
+    let p: ShapeHead = shape_head(b, mut at)?
+    if (h.kind < 7 && p.kind + 3 != h.kind) || p.z != h.z || p.m != h.m { fail .BadShape }
+    p
+}
+
+// ---- Binary ----
+
+priv fn push_head(mut out: Vec<u8>, kind: u64, z: bool, m: bool) {
+    out.push(1)
+    push_count(mut out, kind + (if z { 1000u64 } else { 0u64 }) + (if m { 2000u64 } else { 0u64 }))
+}
+
+/// Writes the geometry in `b` as little-endian ISO WKB, which makes equal ones equal bytes.
+priv fn plain_shape(b: [u8], mut out: Vec<u8>) -> bool {
+    let at: u64 = 0
+    (try copy_shape(b, mut at, .None, 0, mut out)) is .Ok(_) && at == b.len()
+}
+
+priv fn copy_shape(b: [u8], mut at: u64, within: Option<ShapeHead>, depth: u64, mut out: Vec<u8>) fails { BadShape } {
+    if depth == MAX_SHAPES { fail .BadShape }
+    let h: ShapeHead = if within is .Some(w) { inner_head(b, mut at, w)? } else { shape_head(b, mut at)? }
+    push_head(mut out, h.kind, h.z, h.m)
+    match h.kind {
+        1 => copy_places(b, mut at, h, 1, mut out)?,
+        2 => copy_line(b, mut at, h, mut out)?,
+        3 => {
+            let n: u64 = shape_word(b, mut at, h.big)?
+            push_count(mut out, n)
+            for _ in 0..n { copy_line(b, mut at, h, mut out)? }
+        }
+        _ => {
+            let n: u64 = shape_word(b, mut at, h.big)?
+            push_count(mut out, n)
+            for _ in 0..n { copy_shape(b, mut at, .Some(h), depth + 1, mut out)? }
+        }
+    }
+}
+
+priv fn copy_line(b: [u8], mut at: u64, h: ShapeHead, mut out: Vec<u8>) fails { BadShape } {
+    let n: u64 = shape_word(b, mut at, h.big)?
+    push_count(mut out, n)
+    copy_places(b, mut at, h, n, mut out)?
+}
+
+priv fn copy_places(b: [u8], mut at: u64, h: ShapeHead, n: u64, mut out: Vec<u8>) fails { BadShape } {
+    let size: u64 = n * h.dims() * 8
+    if at + size > b.len() { fail .BadShape }
+    if h.big { for _ in 0..n * h.dims() { push_word(mut out, shape_real(b, mut at, true)?.to_i64()) } } else {
+        out.push_bytes(b[at..at + size])
+        at += size
+    }
+}
+
+// ---- Text ----
+
+/// The geometry in `b` as `POINT (1 2)`, or `.None` when it isn't one.
+priv fn show_shape(b: [u8]) -> Option<str> {
+    let out: str = ""
+    let at: u64 = 0
+    if (try write_shape(b, mut at, .None, 0, mut out)) is .Ok(_) { .Some(move out) } else { .None }
+}
+
+priv fn write_shape(b: [u8], mut at: u64, within: Option<ShapeHead>, depth: u64, mut out: str) fails { BadShape } {
+    if depth == MAX_SHAPES { fail .BadShape }
+    let h: ShapeHead = if within is .Some(w) { inner_head(b, mut at, w)? } else { shape_head(b, mut at)? }
+    let bare: bool = if within is .Some(w) { w.kind < 7 } else { false }
+    if !bare {
+        out.push(SHAPES[h.kind])
+        out.push(if h.z { if h.m { " ZM " } else { " Z " } } else if h.m { " M " } else { " " })
+    }
+    match h.kind {
+        1 => write_place(b, mut at, h, true, !bare, mut out)?,
+        2 => write_line(b, mut at, h, mut out)?,
+        _ => {
+            let n: u64 = shape_word(b, mut at, h.big)?
+            if n == 0 {
+                out.push("EMPTY")
+                return
+            }
+            for i in 0..n {
+                out.push(if i == 0 { "(" } else { ", " })
+                if h.kind == 3 { write_line(b, mut at, h, mut out)? } else { write_shape(b, mut at, .Some(h), depth + 1, mut out)? }
+            }
+            out.push(")")
+        }
+    }
+}
+
+priv fn write_line(b: [u8], mut at: u64, h: ShapeHead, mut out: str) fails { BadShape } {
+    let n: u64 = shape_word(b, mut at, h.big)?
+    if n == 0 {
+        out.push("EMPTY")
+        return
+    }
+    for i in 0..n {
+        out.push(if i == 0 { "(" } else { ", " })
+        write_place(b, mut at, h, false, false, mut out)?
+    }
+    out.push(")")
+}
+
+/// A point that is `alone` and has no numbers is empty.
+priv fn write_place(b: [u8], mut at: u64, h: ShapeHead, alone: bool, round: bool, mut out: str) fails { BadShape } {
+    let s: str = ""
+    let none: bool = true
+    for i in 0..h.dims() {
+        let x: f64 = std.f64.from_bits(shape_real(b, mut at, h.big)?)
+        if x == x { none = false }
+        if i > 0 { s.push(" ") }
+        let t: str = show_real(x)
+        s.push(t[0..if t.ends_with(".0") { t.len() - 2 } else { t.len() }])
+    }
+    if alone && none { out.push("EMPTY") } else if round { out.push("($s)") } else { out.push(s) }
+}
+
+/// Text being read as a geometry.
+priv struct ShapeText {
+    priv b: Vec<u8>,
+    priv i: u64 = 0,
+}
+
+priv fn ShapeText.skip_blanks(mut t: ShapeText) { while t.i < t.b.len() && is_blank(t.b[t.i]) { t.i += 1 } }
+
+/// Passes over `word`, in capitals or not, and the blanks after it.
+priv fn ShapeText.take(mut t: ShapeText, word: str) -> bool {
+    let w: [u8] = word
+    if t.i + w.len() > t.b.len() { return false }
+    for k in 0..w.len() { if upper(t.b[t.i + k]) != w[k] { return false } }
+    t.i += w.len()
+    t.skip_blanks()
+    true
+}
+
+priv fn ShapeText.expect(mut t: ShapeText, word: str) fails { BadShape } { if !t.take(word) { fail .BadShape } }
+
+priv fn ShapeText.number(mut t: ShapeText) -> f64 fails { BadShape } {
+    let from: u64 = t.i
+    while t.i < t.b.len() && !is_blank(t.b[t.i]) && !(t.b[t.i] is ',' | '(' | ')' | ';' | '+') || t.i > from && t.i < t.b.len() && t.b[t.i] == '+' { t.i += 1 }
+    let x: f64 = std.num.parse_f64(std.text.from_utf8_lossy(t.b[from..t.i])) catch { _ => fail .BadShape }
+    t.skip_blanks()
+    x
+}
+
+/// The geometry that `s` writes, or `.None`. A reference system before it is passed over, as in DuckDB.
+priv fn parse_shape(s: [u8]) -> Option<Vec<u8>> {
+    let t = ShapeText { b: s.to_vec() }
+    t.skip_blanks()
+    let out: Vec<u8> = []
+    if (try read_shape(mut t, .None, 0, mut out)) is .Ok(_) && t.i == t.b.len() { .Some(move out) } else { .None }
+}
+
+priv fn read_shape(mut t: ShapeText, within: Option<ShapeHead>, depth: u64, mut out: Vec<u8>) fails { BadShape } {
+    if depth == MAX_SHAPES { fail .BadShape }
+    if t.take("SRID") {
+        t.expect("=")?
+        let _ = t.number()?
+        t.expect(";")?
+    }
+    let kind: u64 = 1
+    while kind < 8 && !t.take(SHAPES[kind]) { kind += 1 }
+    if kind == 8 { fail .BadShape }
+    let h = ShapeHead { kind: kind, z: t.take("Z"), m: t.take("M"), big: false }
+    if within is .Some(w) && (w.z != h.z || w.m != h.m) { fail .BadShape }
+    push_head(mut out, kind, h.z, h.m)
+    read_body(mut t, h, depth, mut out)?
+}
+
+/// What follows the head: `EMPTY`, or parts in brackets.
+priv fn read_body(mut t: ShapeText, h: ShapeHead, depth: u64, mut out: Vec<u8>) fails { BadShape } {
+    if t.take("EMPTY") {
+        if h.kind == 1 { for _ in 0..h.dims() { push_word(mut out, NO_PLACE) } } else { push_count(mut out, 0) }
+        return
+    }
+    if h.kind == 1 {
+        t.expect("(")?
+        read_place(mut t, h, mut out)?
+        t.expect(")")?
+        return
+    }
+    let place: u64 = out.len()
+    let n: u64 = 0
+    push_count(mut out, 0)
+    t.expect("(")?
+    loop {
+        match h.kind {
+            2 => read_place(mut t, h, mut out)?,
+            // A ring is a line without a head, and is never `EMPTY`.
+            3 => read_ring(mut t, h, depth, mut out)?,
+            4 => {
+                push_head(mut out, 1, h.z, h.m)
+                let round: bool = t.take("(")
+                if t.take("EMPTY") { for _ in 0..h.dims() { push_word(mut out, NO_PLACE) } } else { read_place(mut t, h, mut out)? }
+                if round { t.expect(")")? }
+            }
+            5 | 6 => {
+                push_head(mut out, h.kind - 3, h.z, h.m)
+                read_body(mut t, ShapeHead { kind: h.kind - 3, z: h.z, m: h.m, big: false }, depth, mut out)?
+            }
+            _ => read_shape(mut t, .Some(h), depth + 1, mut out)?,
+        }
+        n += 1
+        if !t.take(",") { break }
+    }
+    t.expect(")")?
+    set_count(mut out, place, n)
+}
+
+/// NaN.
+priv const NO_PLACE: i64 = 0x7ff8_0000_0000_0000
+
+priv fn read_ring(mut t: ShapeText, h: ShapeHead, depth: u64, mut out: Vec<u8>) fails { BadShape } {
+    if t.take("EMPTY") { fail .BadShape }
+    read_body(mut t, ShapeHead { kind: 2, z: h.z, m: h.m, big: false }, depth, mut out)?
+}
+
+priv fn read_place(mut t: ShapeText, h: ShapeHead, mut out: Vec<u8>) fails { BadShape } {
+    for _ in 0..h.dims() { push_word(mut out, t.number()?.to_bits().to_i64()) }
+}
+
+// ---- GeoJSON ----
+
+/// The geometry in `b` as GeoJSON, which has no `m`.
+priv fn shape_json(b: [u8]) -> Option<str> {
+    let out: str = ""
+    let at: u64 = 0
+    if (try write_json(b, mut at, .None, 0, mut out)) is .Ok(_) { .Some(move out) } else { .None }
+}
+
+priv fn write_json(b: [u8], mut at: u64, within: Option<ShapeHead>, depth: u64, mut out: str) fails { BadShape } {
+    if depth == MAX_SHAPES { fail .BadShape }
+    let h: ShapeHead = if within is .Some(w) { inner_head(b, mut at, w)? } else { shape_head(b, mut at)? }
+    let bare: bool = if within is .Some(w) { w.kind < 7 } else { false }
+    if !bare { out.push("{\"type\":\"${JSON_SHAPES[h.kind]}\",\"${if h.kind == 7 { "geometries" } else { "coordinates" }}\":") }
+    if h.kind == 1 {
+        let p: str = json_place(b, mut at, h)?
+        out.push(if p.len() == 0 { "[]" } else { p })
+    } else {
+        let n: u64 = shape_word(b, mut at, h.big)?
+        let some: bool = false
+        out.push("[")
+        for _ in 0..n {
+            if h.kind == 4 {
+                let p: ShapeHead = inner_head(b, mut at, h)?
+                let s: str = json_place(b, mut at, p)?
+                // An empty point has no form in there.
+                if s.len() == 0 { continue }
+                if some { out.push(",") }
+                out.push(s)
+            } else {
+                if some { out.push(",") }
+                if h.kind == 2 { out.push(json_line_place(b, mut at, h)?) }
+                else if h.kind == 3 {
+                    let k: u64 = shape_word(b, mut at, h.big)?
+                    out.push("[")
+                    for i in 0..k {
+                        if i > 0 { out.push(",") }
+                        out.push(json_line_place(b, mut at, h)?)
+                    }
+                    out.push("]")
+                } else { write_json(b, mut at, .Some(h), depth + 1, mut out)? }
+            }
+            some = true
+        }
+        out.push("]")
+    }
+    if !bare { out.push("}") }
+}
+
+priv fn json_line_place(b: [u8], mut at: u64, h: ShapeHead) -> str fails { BadShape } {
+    let s: str = ""
+    for i in 0..h.dims() {
+        let x: f64 = std.f64.from_bits(shape_real(b, mut at, h.big)?)
+        if i == 2 && !h.z || i == 3 { continue }
+        s.push(if i == 0 { "[" } else { "," })
+        s.push(json_real(x))
+    }
+    s.push("]")
+    s
+}
+
+/// The place of a point, or nothing when it is empty.
+priv fn json_place(b: [u8], mut at: u64, h: ShapeHead) -> str fails { BadShape } {
+    let from: u64 = at
+    let x: f64 = std.f64.from_bits(shape_real(b, mut from, h.big)?)
+    let y: f64 = std.f64.from_bits(shape_real(b, mut from, h.big)?)
+    let s: str = json_line_place(b, mut at, h)?
+    if x != x && y != y { "" } else { s }
+}
+
+/// A double as JSON writers print it: all digits from a millionth up to 10^21, and always a point.
+priv fn json_real(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x - x != 0.0 { return if x > 0.0 { "Infinity" } else { "-Infinity" } }
+    let s: str = "${x.abs()}"
+    let sign: str = if x < 0.0 || (x == 0.0 && x.to_bits() != 0) { "-" } else { "" }
+    let e: u64 = s.find("e") catch { _ => return "$sign$s" }
+    let power: i64 = std.text.parse_i64(s[e + 1..]) catch { _ => return "$sign$s" }
+    let head: str = s[..if s[..e].ends_with(".0") { e - 2 } else { e }].clone()
+    let digits: str = head.replace(".", "").clone()
+    if power >= 21 || power < -6 { return "$sign${if digits.len() > 1 { "${digits[..1]}.${digits[1..]}" } else { digits.clone() }}e$power" }
+    if power < 0 {
+        let zeros: str = ""
+        for _ in 1..-power { zeros.push("0") }
+        return "${sign}0.$zeros$digits"
+    }
+    for _ in digits.len().to_i64()..power + 1 { digits.push("0") }
+    let whole: u64 = power.to_u64() + 1
+    "$sign${digits[..whole]}.${if digits.len() > whole { digits[whole..] } else { "0" }}"
+}
+
+/// The geometry that the GeoJSON `s` describes.
+priv fn from_json(s: [u8]) -> Option<Vec<u8>> {
+    let c: std.json.Cursor = std.json.Cursor.new(s)
+    let z: bool = (try json_has_z(c, 0)).ok() ?? { return .None }
+    let out: Vec<u8> = []
+    if (try read_json(c, z, 0, mut out)) is .Ok(true) { .Some(move out) } else { .None }
+}
+
+/// Whether some place in `c` has three numbers, which gives them all three.
+priv fn json_has_z(c: std.json.Cursor, depth: u64) -> bool fails { std.json.Bad } {
+    if depth == MAX_SHAPES { return false }
+    let kind: std.json.Kind = c.kind()?
+    if kind == .Object {
+        if c.opt_field("geometries")? is .Some(g) { return json_has_z(g, depth)? }
+        if c.opt_field("coordinates")? is .Some(p) { return json_has_z(p, depth)? }
+        return false
+    }
+    if kind != .Array { return false }
+    let it: std.json.Cursor = c
+    let n: u64 = 0
+    while it.next_elem()? is .Some(x) {
+        n += 1
+        if x.kind()? == .Number { if n >= 3 { return true } } else if json_has_z(x, depth + 1)? { return true }
+    }
+    false
+}
+
+/// Appends the geometry at `c`. Returns whether it is one.
+priv fn read_json(c: std.json.Cursor, z: bool, depth: u64, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    if depth == MAX_SHAPES || c.kind()? != .Object { return false }
+    let name: str = c.field("type")?.as_str()?
+    let kind: u64 = 1
+    while kind < 8 && JSON_SHAPES[kind] != name { kind += 1 }
+    if kind == 8 { return false }
+    push_head(mut out, kind, z, false)
+    json_body(c.field(if kind == 7 { "geometries" } else { "coordinates" })?, kind, z, depth, mut out)?
+}
+
+priv fn json_body(c: std.json.Cursor, kind: u64, z: bool, depth: u64, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Array { return false }
+    let it: std.json.Cursor = c
+    if kind == 1 { return json_point(c, z, mut out)? }
+    let at: u64 = out.len()
+    let n: u64 = 0
+    push_count(mut out, 0)
+    while it.next_elem()? is .Some(x) {
+        n += 1
+        if kind is 4 | 5 | 6 { push_head(mut out, kind - 3, z, false) }
+        let ok: bool = match kind {
+            2 | 4 => json_numbers(x, z, mut out)?,
+            3 | 5 => json_body(x, 2, z, depth, mut out)?,
+            6 => json_body(x, 3, z, depth, mut out)?,
+            _ => read_json(x, z, depth + 1, mut out)?,
+        }
+        if !ok { return false }
+    }
+    set_count(mut out, at, n)
+    true
+}
+
+/// A point of its own may have no place.
+priv fn json_point(c: std.json.Cursor, z: bool, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    let it: std.json.Cursor = c
+    if it.next_elem()? is .Some(_) { return json_numbers(c, z, mut out)? }
+    for _ in 0..(if z { 3u64 } else { 2u64 }) { push_word(mut out, NO_PLACE) }
+    true
+}
+
+priv fn json_numbers(c: std.json.Cursor, z: bool, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    if c.kind()? != .Array { return false }
+    let it: std.json.Cursor = c
+    let n: u64 = 0
+    let most: u64 = if z { 3 } else { 2 }
+    while n < most && it.next_elem()? is .Some(x) {
+        if x.kind()? != .Number { return false }
+        push_word(mut out, x.as_f64()?.to_bits().to_i64())
+        n += 1
+    }
+    if n < 2 { return false }
+    if n < most { push_word(mut out, 0) }
+    true
+}
+
+// ---- Places ----
+
+/// The least and the greatest x, y, z and m of all places.
+@derive(Copy)
+priv struct Extent {
+    priv lo: [f64; 4],
+    priv hi: [f64; 4],
+    /// Whether there is any place, and whether they have a z and an m.
+    priv some: bool,
+    priv z: bool,
+    priv m: bool,
+}
+
+priv fn extent_of(b: [u8]) -> Option<Extent> {
+    let inf: f64 = std.f64.INFINITY
+    let e = Extent { lo: [inf, inf, inf, inf], hi: [-inf, -inf, -inf, -inf], some: false, z: false, m: false }
+    let at: u64 = 0
+    while at < b.len() { if (try widen(b, mut at, mut e)) is .Err(_) { return .None } }
+    .Some(e)
+}
+
+/// Widens `e` by the places after the head at `at`. The parts of a geometry have heads too.
+priv fn widen(b: [u8], mut at: u64, mut e: Extent) fails { BadShape } {
+    let h: ShapeHead = shape_head(b, mut at)?
+    e.z = e.z || h.z
+    e.m = e.m || h.m
+    if h.kind == 1 { return widen_by(b, mut at, h, 1, mut e)? }
+    let n: u64 = shape_word(b, mut at, h.big)?
+    if h.kind == 2 { return widen_by(b, mut at, h, n, mut e)? }
+    if h.kind != 3 { return }
+    for _ in 0..n {
+        let k: u64 = shape_word(b, mut at, h.big)?
+        widen_by(b, mut at, h, k, mut e)?
+    }
+}
+
+priv fn widen_by(b: [u8], mut at: u64, h: ShapeHead, n: u64, mut e: Extent) fails { BadShape } {
+    for _ in 0..n {
+        for i in 0..h.dims() {
+            let x: f64 = std.f64.from_bits(shape_real(b, mut at, h.big)?)
+            let k: u64 = if i == 2 && !h.z { 3 } else { i }
+            if x == x { e.some = true }
+            if x < e.lo[k] { e.lo[k] = x }
+            if x > e.hi[k] { e.hi[k] = x }
+        }
+    }
+}
+
+/// Coordinate `k` of a point: 0 is x, 1 is y, 2 is z and 3 is m. Null for what isn't a point or has none.
+priv fn spot_of(b: [u8], k: u64) -> Outcome {
+    let at: u64 = 0
+    let h: ShapeHead = (try shape_head(b, mut at)).ok() ?? { return .Fail }
+    if h.kind != 1 || k == 2 && !h.z || k == 3 && !h.m { return .Null }
+    let out: Option<i64> = .None
+    let none: bool = true
+    for i in 0..h.dims() {
+        let bits: u64 = (try shape_real(b, mut at, h.big)).ok() ?? { return .Fail }
+        let x: f64 = std.f64.from_bits(bits)
+        if x == x { none = false }
+        if i == (if k == 3 && !h.z { 2 } else { k }) { out = .Some(bits.to_i64()) }
+    }
+    if none { return .Null }
+    if out is .Some(v) { .Num(v) } else { .Null }
+}
+
+/// Runs `f` on the bytes or text `a`, and `b`. `k` says which number is asked for.
+priv fn shape_call(f: Func, a: [u8], b: [u8], k: i64, mut out: Vec<u8>) -> Outcome {
+    match f {
+        .ShapeOfText => match parse_shape(a) {
+            .Some(x) => {
+                out.push_bytes(x)
+                .Text
+            }
+            .None => .Fail,
+        },
+        .ShapeOfBytes => if plain_shape(a, mut out) { .Text } else { .Fail },
+        .ShapeOfJson => match from_json(a) {
+            .Some(x) => {
+                out.push_bytes(x)
+                .Text
+            }
+            .None => .Fail,
+        },
+        .ShapeJson => match shape_json(a) {
+            .Some(s) => {
+                out.push_bytes(std.bytes.of_str(s))
+                .Text
+            }
+            .None => .Fail,
+        },
+        .ShapeKind => {
+            let at: u64 = 0
+            let h: ShapeHead = (try shape_head(a, mut at)).ok() ?? { return .Fail }
+            out.push_bytes(std.bytes.of_str(SHAPES[h.kind]))
+            .Text
+        }
+        .ShapePlace => spot_of(a, k.to_u64()),
+        .ShapeEdge => {
+            let e: Extent = extent_of(a) ?? { return .Fail }
+            let i: u64 = k.to_u64() & 3
+            if !e.some || i == 2 && !e.z || i == 3 && !e.m { return .Null }
+            .Num((if k < 4 { e.lo[i] } else { e.hi[i] }).to_bits().to_i64())
+        }
+        .ShapesMeet => {
+            let x: Extent = extent_of(a) ?? { return .Fail }
+            let y: Extent = extent_of(b) ?? { return .Fail }
+            .Num(if x.some && y.some && x.lo[0] <= y.hi[0] && y.lo[0] <= x.hi[0] && x.lo[1] <= y.hi[1] && y.lo[1] <= x.hi[1] { 1 } else { 0 })
+        }
+        _ => .Fail,
+    }
+}
+
+/// [[show_bytes]] of the geometry that `s` writes, for a constant.
+pub fn shape_constant(s: str) -> Option<str> { .Some(show_bytes(.Blob, parse_shape(s)?)) }
