@@ -148,7 +148,7 @@ def kept(nm,n,cols):
     (e,t),(e2,t2)=rnd.choice(L),rnd.choice(L); cn,ct,_,_=rnd.choice(cols); a=rnd.randrange(n+1); w=rnd.choice(['1=1',f'id < {a}',f'id between {a} and {a+50}','id%7=3',f'id % 1000 = {a%1000}'])
     num=pa.types.is_integer(t); lim=rnd.choice([5,1000,1000000]); x=rnd.choice(exprs('x',t) if pa.types.is_nested(t) else ['x::varchar','x is null',"coalesce(x::varchar,'-')||id"])
     f=rnd.choice(['x is not null','i > 1','(i + id) % 2 = 0',f'x::varchar = {e}[1]::varchar',f'i < len({e2})']+(['x > 3','x % 3 = id % 3'] if num else []))
-    k=rnd.randrange(14)
+    k=rnd.randrange(16)
     if k==0: return f'select id,list_filter({e}, lambda x, i: {f})::varchar as v from {nm} where {w} order by id limit {lim}'
     if k==1: return f'select id,list_transform({e}, lambda x, i: {x})::varchar as v from {nm} where {w} order by id limit {lim}'
     if k==2: return f'select id,[{x} for x, i in {e} if {f}]::varchar as v from {nm} where {w} order by id limit {lim}'
@@ -163,6 +163,8 @@ def kept(nm,n,cols):
     if k==11: return f'select id,list_contains({e},{e}[2]) as v,{e} = {e} as y from {nm} where {w} order by id limit {lim}'
     if k==12: return f'select id,count(x) as n,max(x::varchar) as v from {nm}, unnest({e}) u(x) where {w} group by id order by id'
     if k==13: return f'select id,list_transform({e}, lambda x: list_transform({e2}, lambda y: x::varchar || y::varchar))::varchar as v from {nm} where {w} order by id limit 300'
+    # filters only look for what is true, so an unknown one has to count as false
+    if k>=14: return f'select count(*) as n,sum(id) as s from {nm} where {rnd.choice(["","not "])}list_contains({e},{rnd.choice([e+"[1]",e+"[2]",e2+"[1]" if t2==t else e+"[-1]"])}) {rnd.choice(["and","or"])} {rnd.choice(["len("+e2+") = 1",e2+"[1] is null",cn+" is null","id%5=1"])}'
 both=0; bad=0; UN=os.environ.get('UN')
 for i in range(NQ):
     nm,n,cols,mode=rnd.choice(tabs); a=rnd.randrange(n+1); w=rnd.choice(['1=1',f'id < {a}',f'id >= {a}',f'id = {a}',f'id between {a} and {a+50}','id%7=3',f'id % 1000 = {a%1000}'])
