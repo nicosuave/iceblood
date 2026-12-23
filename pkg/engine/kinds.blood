@@ -1,0 +1,804 @@
+/// The types that registers don't have as queries see them: which type two values take together, what casts to and from
+/// them do, and what a function gives for them. Everything that knows of them is in the binder. [[erased]] then puts the
+/// type that a value is kept as ([[exec.Type.kept]]) in place of each, so that no plan and no operator has to.
+///
+/// The rules are DuckDB's: `LogicalType::MaxLogicalType` and `CombineUnequalTypes` in `common/types.cpp` for what
+/// goes together, `BindBinaryArithmetic` and the list of overloads in `function/scalar/operator/arithmetic.cpp` for
+/// arithmetic, and `BoundFunctionExpression`s of each function for its result.
+namespace engine
+
+/// Whether a value of type `t` is kept as one of another type.
+priv fn is_kind(t: exec.Type) -> bool { t.kept() != t }
+
+/// Whether `e` is a whole number as the query writes it. It takes the type of what is beside it if it fits.
+priv fn is_literal(e: exec.Ex) -> bool { e.op == .Const && e.w == 1 && e.typ.is_number() }
+
+/// `e` without that mark.
+priv fn unmarked(move e: exec.Ex) -> exec.Ex {
+    if e.op != .Const || e.w == 0 { return e }
+    let out: exec.Ex = move e
+    out.w = 0
+    out
+}
+
+/// A whole number that the query writes, as the narrowest of the types that DuckDB takes for one.
+priv fn whole_literal(v: exec.Wide) -> exec.Ex {
+    let out: exec.Ex = exec.Ex.number(.Whole(.I128), v)
+    for t in [exec.Type.Whole(.I32), .Int] { if out.typ == .Whole(.I128) && exec.is_within(v, t.code()) { out.typ = t } }
+    out.w = 1
+    out
+}
+
+/// Whether each value of type `a` is the same register as one of type `b`. Those of an ENUM are the places of its names.
+priv fn is_free(a: exec.Type, b: exec.Type) -> bool {
+    if a == b || a is .Enum(_) && b.is_whole() { return true }
+    if a.is_whole() && b.is_whole() { return exec.holds_all(b, a) }
+    match b {
+        .Decimal { precision, scale } => scale == 0 && (a.is_whole() && (precision > 38 || a.digits() <= precision) || a is .Decimal { scale: 0, .. } && precision > 38),
+        .Double => a == .Single,
+        .Timestamp => a is .TimestampS | .TimestampMs,
+        .TimestampMs => a == .TimestampS,
+        _ => false,
+    }
+}
+
+/// `e` under the name of a type that all its values are of as well.
+priv fn named(move e: exec.Ex, t: exec.Type) -> exec.Ex {
+    if e.typ == t { return e }
+    if e.is_const() {
+        let out: exec.Ex = unmarked(move e)
+        out.typ = t
+        return out
+    }
+    exec.Ex.call1(.Cast, t, move e)
+}
+
+/// The type that functions know which has all values of `t`.
+priv fn base_type(t: exec.Type) -> exec.Type {
+    match t {
+        .Whole(.I128) => .Decimal { precision: 39, scale: 0 },
+        .Whole(.U64) => .Decimal { precision: 20, scale: 0 },
+        .Whole(_) => .Int,
+        .Single => .Double,
+        .TimestampS | .TimestampMs => .Timestamp,
+        _ => t,
+    }
+}
+
+priv fn based(move e: exec.Ex) -> exec.Ex {
+    let t: exec.Type = base_type(e.typ)
+    named(move e, t)
+}
+
+/// `e` as functions take it that know of no other whole numbers than BIGINT, no other doubles and no names.
+priv fn plain(b: Binder, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    match e.typ {
+        .Whole(_) | .Int => named(e.clone(), .Int),
+        .Single | .TimestampS | .TimestampMs => based(e.clone()),
+        .Vast => cast(e.clone(), .Double)?,
+        .Enum(_) => enum_text(b, e),
+        _ => unmarked(e.clone()),
+    }
+}
+
+/// The bits of `e`, a UHUGEINT, as those of a number that has a sign. Both are kept as 128 bits, of which only the first differs.
+priv fn vast_bits(e: exec.Ex) -> exec.Ex { maths(.BitXor, .Whole(.I128), [retyped(e, .Whole(.I128)), exec.Ex.number(.Whole(.I128), exec.limits_of(4).0)]) }
+
+/// The other way.
+priv fn vast_of_bits(e: exec.Ex) -> exec.Ex { retyped(vast_bits(e), .Vast) }
+
+// ---- Which type two values take together ----
+
+/// How many digits of a decimal the whole numbers of `t` take.
+priv fn whole_digits(t: exec.Type) -> u32 {
+    match t {
+        .Decimal { precision, scale } => precision - std.num.min(scale, precision),
+        _ => std.num.min(t.digits(), 38),
+    }
+}
+
+/// The type for both `a` and `b` where one of two values is chosen.
+priv fn whole_beside(a: exec.Type, b: exec.Type) -> exec.Type {
+    if a == b { return a }
+    if a == .Vast || b == .Vast {
+        // Those without a sign are among them. For the others DuckDB takes the next wider type.
+        return match if a == .Vast { b } else { a } {
+            .Whole(.I8) => .Whole(.I16),
+            .Whole(.I16) => .Whole(.I32),
+            .Whole(.I32) => .Int,
+            .Whole(.I128) => .Double,
+            .Int => .Whole(.I128),
+            _ => .Vast,
+        }
+    }
+    if exec.holds_all(a, b) { return a }
+    if exec.holds_all(b, a) { return b }
+    for t in [exec.Type.Whole(.I16), .Whole(.I32), .Int] { if exec.holds_all(t, a) && exec.holds_all(t, b) { return t } }
+    .Whole(.I128)
+}
+
+/// The type in which `a` and `b` are added and so on.
+priv fn whole_with(a: exec.Type, b: exec.Type) -> exec.Type {
+    if a == b { return a }
+    let (x, y): (bool, bool) = (has_sign(a), has_sign(b))
+    if x == y { return if b == .Vast || a != .Vast && exec.holds_all(b, a) { b } else { a } }
+    let (s, u): (exec.Type, exec.Type) = if x { (a, b) } else { (b, a) }
+    if u == .Vast { .Double } else if exec.holds_all(s, u) { s } else if u == .Whole(.U64) { .Whole(.I128) } else { .Int }
+}
+
+priv fn has_sign(t: exec.Type) -> bool { !(t is .Vast | .Whole(.U8) | .Whole(.U16) | .Whole(.U32) | .Whole(.U64)) }
+
+/// The type that two numbers can both become. With `sum`, for arithmetic.
+priv fn number_beside(a: exec.Type, b: exec.Type, sum: bool) -> exec.Type {
+    if a == .Double || b == .Double { return .Double }
+    if a == .Single || b == .Single { return .Single }
+    if a is .Decimal { .. } || b is .Decimal { .. } {
+        let s: u32 = std.num.max(a.scale(), b.scale())
+        let whole: u32 = std.num.max(whole_digits(a), whole_digits(b))
+        return .Decimal { precision: std.num.min(whole + s, 38), scale: s }
+    }
+    if sum { whole_with(a, b) } else { whole_beside(a, b) }
+}
+
+/// The same for two moments, times or days of which one is of a type that registers don't have.
+priv fn moment_beside(a: exec.Type, b: exec.Type) -> Option<exec.Type> {
+    if a == b { return .Some(a) }
+    for (x, y) in [(a, b), (b, a)] {
+        match x {
+            .TimestampS if y is .Date | .TimestampMs | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => return .Some(if y == .Date { x } else { y }),
+            .TimestampMs if y is .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => return .Some(if y == .Date { x } else { y }),
+            .TimeTz if y == .Time => return .Some(x),
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Which of two types that have nothing in common a column of a `UNION` takes: the one with the higher number. After DuckDB's
+/// `GetLogicalTypeScore`.
+priv fn rank_of(t: exec.Type) -> u32 {
+    match t {
+        .Null => 0,
+        .Bool => 1,
+        .Time | .TimeTz => 50,
+        .TimeNs => 51,
+        .Date => 52,
+        .TimestampS => 53,
+        .TimestampMs => 54,
+        .Timestamp | .TimestampTz => 55,
+        .TimestampNs | .TimestampTzNs => 56,
+        .Interval => 58,
+        .Text => 77,
+        .Enum(_) => 78,
+        .Bit => 100,
+        .Blob => 101,
+        .Uuid => 102,
+        .Nested(_) => 125,
+        _ => if t.is_number() { 10 } else { 150 },
+    }
+}
+
+/// The type of a column whose rows have `a` in one place and `b` in another. Unlike in one expression, any two have one.
+priv fn column_beside(a: exec.Type, b: exec.Type) -> Option<exec.Type> {
+    let zoned: bool = a == .TimestampTz && b == .TimestampNs || a == .TimestampNs && b == .TimestampTz || a == .Time && b == .TimeTz || a == .TimeTz && b == .Time
+    if !zoned && common_type(a, b) is .Some(t) { return .Some(t) }
+    if a is .Nested(_) || b is .Nested(_) { return .None }
+    .Some(if rank_of(a) < rank_of(b) { b } else { a })
+}
+
+/// The type of `a` and `b` together, where a number that is written in the query takes the other's if it can.
+priv fn number_with(a: exec.Ex, b: exec.Ex, sum: bool) -> exec.Type {
+    if is_literal(a) != is_literal(b) {
+        let (l, x): (exec.Ex, exec.Ex) = if is_literal(a) { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        if takes(x.typ, l) { return x.typ }
+    }
+    number_beside(a.typ, b.typ, sum)
+}
+
+/// Whether the literal `l` can be of type `t`, one of whole numbers.
+priv fn takes(t: exec.Type, l: exec.Ex) -> bool { l.typ.is_whole() && (t.is_whole() && exec.is_within(l.value(), t.code()) || t == .Vast && l.value().hi >= 0) }
+
+// ---- Casts ----
+
+/// The call `e`, worked out if it can be.
+priv fn made(e: exec.Ex) -> exec.Ex { exec.fold_maths(e) ?? exec.fold_word(e) ?? exec.fold_moment(e) ?? e }
+
+/// `x`, a whole number in a register that may be past the limits of `t`, as one of type `t`.
+priv fn limited_to(x: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    if x.op == .Const {
+        if !exec.is_within(x.value(), t.code()) { fail .Overflow { what: "${x.value().show(0)} as ${t.name()}" } }
+        return exec.Ex.number(t, x.value())
+    }
+    call_of(.Maths(.Within), t, [x.clone(), exec.Ex.int(t.code())])
+}
+
+/// The call of `m`, which can't be worked out only for values that it refuses.
+priv fn certain(m: exec.Maths, t: exec.Type, args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    let out: exec.Ex = maths(m, t, args)
+    if out.is_const() { return out }
+    for a in args { if a.op != .Const { return out } }
+    fail .Overflow { what: "${args[0].describe()} as ${t.name()}" }
+}
+
+/// [[cast]] where one of the types is kept as another. Names of an ENUM are for [[cast_any]].
+priv fn cast_kind(e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    let f: exec.Type = e.typ
+    if e.op == .Const && f != .Text && is_free(f, t) { return named(e.clone(), t) }
+    let refused: exec.Error = wrong("${f.name()} can't become ${t.name()}")
+    if t == .Text { return kind_text(e) }
+    if f == .Text { return kind_of_text(e, t)? }
+    if f == .Bool && t.is_number() && !t.is_whole() { return cast(cast(e.clone(), .Whole(.I32))?, t)? }
+    if f.is_whole() && t.is_whole() { return if exec.holds_all(t, f) { named(e.clone(), t) } else { limited_to(e, t)? } }
+    if f == .Vast {
+        if t == .Bool { return compare(.NotEq, e.clone(), certain(.VastOf, .Vast, [exec.Ex.int(0)])?)? }
+        if t == .Double { return certain(.RealOfVast, .Double, [e.clone()])? }
+        if t == .Uuid { return made(call_of(.Word(.UuidOfNumber), t, [vast_bits(e)])) }
+        if !t.is_number() { fail refused }
+        if t == .Single { return certain(.NearSingle, t, [certain(.RealOfVast, .Double, [e.clone()])?])? }
+        return cast(certain(.OfVast, .Whole(.I128), [e.clone()])?, t)?
+    }
+    if t == .Vast {
+        if f == .Uuid { return vast_of_bits(made(call_of(.Word(.NumberOfUuid), .Whole(.I128), [e.clone()]))) }
+        if f.is_whole() { return certain(.VastOf, t, [e.clone()])? }
+        if f.is_real() { return certain(.VastOfReal, t, [e.clone()])? }
+        if f is .Decimal { .. } | .Bool { return cast(cast(e.clone(), .Whole(.I128))?, t)? }
+        fail refused
+    }
+    if t == .Single {
+        if f == .Double { return certain(.ToSingle, t, [e.clone()])? }
+        if f.is_number() || f == .Bool { return certain(.NearSingle, t, [cast(cast(e.clone(), if f == .Bool { .Int } else { f })?, .Double)?])? }
+        fail refused
+    }
+    if f == .Single { return if t == .Double { named(e.clone(), t) } else { cast(based(e.clone()), t)? } }
+    if t.is_whole() {
+        if f == .Bool { return retyped(cast(e.clone(), .Int)?, t) }
+        let whole: exec.Ex = if f == .Double {
+            if exec.holds_all(.Int, t) { cast(e.clone(), .Int)? } else { certain(.WholeOfReal, .Whole(.I128), [e.clone()])? }
+        } else if f is .Decimal { scale: 0, .. } { e.clone() } else if f is .Decimal { .. } { cast(e.clone(), .Decimal { precision: 38, scale: 0 })? } else { fail refused }
+        return limited_to(whole, t)?
+    }
+    if f.is_whole() {
+        if is_free(f, t) { return named(e.clone(), t) }
+        if is_kind(t) { fail refused }
+        return cast(based(e.clone()), t)?
+    }
+    if t is .TimestampS | .TimestampMs {
+        if is_free(f, t) { return named(e.clone(), t) }
+        if f.is_nanos() && t == .TimestampS { fail refused }
+        return made(moment(if t == .TimestampS { .WholeSecond } else { .WholeMilli }, t, [cast(e.clone(), .Timestamp)?]))
+    }
+    if f is .TimestampS | .TimestampMs && t != .TimeTz { return cast(based(e.clone()), t)? }
+    match t {
+        .TimeNs => {
+            if f == .Time { return made(moment(.ClockNanos, t, [e.clone()])) }
+            if f != .TimestampNs { fail refused }
+            let day: exec.Ex = exec.Ex.int(exec.DAY_NANOS)
+            // Before 1970 the rest is below 0.
+            let rest: exec.Ex = arithmetic(.Mod, moment(.Same, .Int, [e.clone()]), day.clone())?
+            return retyped(arithmetic(.Mod, arithmetic(.Add, move rest, day.clone())?, day)?, t)
+        }
+        .TimeTz => {
+            if !(f is .Time | .Timestamp | .TimestampTz) { fail refused }
+            return made(moment(.Zoned, t, [cast(e.clone(), .Time)?, exec.Ex.int(0)]))
+        }
+        .Time if f == .TimeNs => { return made(moment(.ClockMicros, t, [e.clone()])) }
+        .Time if f == .TimeTz => { return made(moment(.ZonedClock, t, [e.clone()])) }
+        _ => fail refused,
+    }
+}
+
+/// `e` with another name for its type, which its registers are of.
+priv fn retyped(e: exec.Ex, t: exec.Type) -> exec.Ex {
+    let out: exec.Ex = e.clone()
+    out.typ = t
+    out
+}
+
+/// `e` as text.
+priv fn kind_text(e: exec.Ex) -> exec.Ex {
+    if e.op == .Const { return exec.Ex.text(exec.show_kind(e.typ, e.value())) }
+    let w: exec.Word = match e.typ {
+        .Vast => .ShowVast,
+        .Single => .ShowSingle,
+        .TimeNs => .ShowNanos,
+        .TimeTz => .ShowZoned,
+        _ => return exec.Ex.call1(.Cast, .Text, based(e.clone())),
+    }
+    call_of(.Word(w), .Text, [e.clone()])
+}
+
+/// The text `e` as a value of type `t`.
+priv fn kind_of_text(e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    if e.op == .Const {
+        let .Some(v) = exec.parse_kind(e.s, t) else { fail .Value { what: "'${e.s}' isn't a ${t.name()}" } }
+        return exec.Ex.number(t, v)
+    }
+    let w: exec.Word = match t {
+        .TimestampS => { return moment(.WholeSecond, t, [cast(e.clone(), .Timestamp)?]) }
+        .TimestampMs => { return moment(.WholeMilli, t, [cast(e.clone(), .Timestamp)?]) }
+        .Vast => .ReadVast,
+        .Single => .ReadSingle,
+        .TimeNs => .ReadNanos,
+        .TimeTz => .ReadZoned,
+        _ => .ReadWhole,
+    }
+    call_of(.Word(w), t, [e.clone(), exec.Ex.int(t.code())])
+}
+
+// ---- Arithmetic ----
+
+/// Between which numbers `e` surely is, if it is a whole number.
+priv fn reach(e: exec.Ex) -> (exec.Wide, exec.Wide) {
+    if e.op == .Const { return (e.value(), e.value()) }
+    if e.op == .Cast && e.args[0].typ.is_whole() { return reach(e.args[0]) }
+    exec.limits_of(e.typ.code())
+}
+
+/// Whether `a op b` can't leave type `t`.
+priv fn stays(op: exec.Op, a: exec.Ex, b: exec.Ex, t: exec.Type) -> bool {
+    if op == .Mod { return true }
+    let (x, y): ((exec.Wide, exec.Wide), (exec.Wide, exec.Wide)) = (reach(a), reach(b))
+    // Only the least number divided by -1 gets larger.
+    if op == .IntDiv { return exec.is_within(exec.Wide.of(0), t.code()) && (!has_sign(t) || y.0.hi >= 0) }
+    for p in [x.0, x.1] {
+        for q in [y.0, y.1] {
+            let r: Option<exec.Wide> = match op { .Add => p.add(q), .Sub => p.sub(q), _ => p.mul(q) }
+            let .Some(v) = r else { return false }
+            if !exec.is_within(v, t.code()) { return false }
+        }
+    }
+    true
+}
+
+/// [[arithmetic]] between whole numbers, or a FLOAT and any number but a DOUBLE.
+priv fn kind_arithmetic(op: exec.Op, a: exec.Ex, b: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let t: exec.Type = number_with(a, b, true)
+    if t is .Single | .Double || op == .Div {
+        let real: exec.Type = if t == .Single { t } else { .Double }
+        if a.op == .Null || b.op == .Null { return exec.Ex.null(real) }
+        let x: exec.Ex = arithmetic(op, cast(cast(a.clone(), real)?, .Double)?, cast(cast(b.clone(), real)?, .Double)?)?
+        // The nearest FLOAT to the DOUBLE is what adding FLOATs gives as well.
+        return if t == .Single { certain(.NearSingle, .Single, [move x])? } else { x }
+    }
+    if a.op == .Null || b.op == .Null { return exec.Ex.null(t) }
+    let literal: bool = is_literal(a) && is_literal(b)
+    let (x, y): (exec.Ex, exec.Ex) = (cast(unmarked(a.clone()), t)?, cast(unmarked(b.clone()), t)?)
+    if t == .Vast {
+        let m: exec.Maths = match op { .Add => .VastAdd, .Sub => .VastSub, .Mul => .VastMul, .IntDiv => .VastDiv, _ => .VastRest }
+        return certain(m, t, [x, y])?
+    }
+    if x.op == .Const && y.op == .Const {
+        let out: exec.Ex = fold_arithmetic(op, t, x, y)?
+        return if literal && exec.is_within(out.value(), t.code()) { out } else { limited_to(out, t)? }
+    }
+    let out: exec.Ex = exec.Ex.call2(op, t, x.clone(), y.clone())
+    if stays(op, x, y, t) { out } else { limited_to(out, t)? }
+}
+
+/// [[arithmetic]] with a time that has a zone. Only a day goes with it.
+priv fn zoned_arithmetic(op: exec.Op, a: exec.Ex, b: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if op == .Add && a.typ is .Date | .Null && b.typ == .TimeTz { return made(moment(.JoinZoned, .TimestampTz, [cast(a.clone(), .Date)?, b.clone()])) }
+    if op == .Add && b.typ is .Date | .Null { return made(moment(.JoinZoned, .TimestampTz, [cast(b.clone(), .Date)?, a.clone()])) }
+    fail wrong("${a.typ.name()} and ${b.typ.name()} can't be combined with arithmetic")
+}
+
+/// The negative of `e`, a number of a type that has limits.
+priv fn kind_minus(e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    let t: exec.Type = e.typ
+    // 2^127, which is kept as 0, has the least HUGEINT below 0.
+    if t == .Vast && e.op == .Const && e.value() == exec.Wide.of(0) { return exec.Ex.number(.Whole(.I128), exec.Wide { hi: std.i64.MIN, lo: 0 }) }
+    if t == .Vast { return certain(.VastSub, t, [certain(.VastOf, t, [exec.Ex.int(0)])?, e.clone()])? }
+    if e.op == .Const {
+        if t == .Single { return retyped(double_const(-std.f64.from_bits(e.v.to_u64())), t) }
+        let .Some(v) = e.value().neg() else { fail .Overflow { what: "-${e.describe()}" } }
+        if is_literal(e) && t.is_whole() {
+            // The least BIGINT is written as a number that no BIGINT is.
+            let out: exec.Ex = exec.Ex.number(if t == .Whole(.I128) && exec.is_within(v, exec.Type.Int.code()) { .Int } else { t }, v)
+            out.w = 1
+            return out
+        }
+        return limited_to(exec.Ex.number(t, v), t)?
+    }
+    let out: exec.Ex = exec.Ex.call1(.Neg, t, e.clone())
+    if t == .Single { out } else { limited_to(out, t)? }
+}
+
+// ---- Functions ----
+
+/// Functions of values of any type, which know the types of this file by themselves.
+priv fn takes_kinds(name: str) -> bool {
+    name is "coalesce" | "ifnull" | "nvl" | "nullif" | "if" | "iff" | "greatest" | "least" | "list_value" | "list_pack" | "struct_pack" | "row" | "map" | "map_from_entries" | "switch" | "typeof" | "hash" | "format" | "printf" | "concat" | "concat_ws" | "json_array" | "json_object"
+        || name is "mod" | "add" | "subtract" | "multiply" | "divide" | "struct_insert" | "struct_update" | "union_value" | "is_histogram_other_bin" | "list_resize" | "array_resize"
+        || name is "list_append" | "array_append" | "array_push_back" | "list_prepend" | "array_prepend" | "array_push_front" | "list_contains" | "array_contains" | "list_has" | "array_has" | "contains" | "map_contains"
+        || name is "list_position" | "array_position" | "list_indexof" | "array_indexof" | "element_at" | "map_extract" | "map_extract_value" | "list_extract" | "array_extract" | "list_element"
+        || name.starts_with("iceblood_")
+}
+
+/// The type of what a function gives, where that isn't the one that computes it. `t` is the type of the first argument.
+priv fn result_kind(name: str, args: Vec<exec.Ex>) -> Option<exec.Type> {
+    let t: exec.Type = if args.len() > 0 { args[0].typ } else { .Null }
+    let first: Option<exec.Type> = if t.is_whole() { .Some(t) } else { .None }
+    match name {
+        "list_position" | "array_position" | "list_indexof" | "array_indexof" | "unicode" | "ord" | "ascii" | "bit_position" | "get_bit" => .Some(.Whole(.I32)),
+        "bit_count" if t.is_whole() => .Some(if t is .Whole(.I128) | .Whole(.U64) { .Whole(.I16) } else { .Whole(.I8) }),
+        "sign" => .Some(.Whole(.I8)),
+        "list_unique" | "array_unique" | "cardinality" | "hash" | "md5_number_lower" | "md5_number_upper" | "json_array_length" | "parse_formatted_bytes" | "txid_current" => .Some(.Whole(.U64)),
+        "uuid_extract_version" => .Some(.Whole(.U32)),
+        "factorial" | "!__postfix" | "binom" => .Some(.Whole(.I128)),
+        "gcd" | "greatest_common_divisor" | "lcm" | "least_common_multiple" => .Some(if args.any(|a: exec.Ex| -> bool { a.typ is .Whole(.I128) | .Whole(.U64) }) { .Whole(.I128) } else { .Int }),
+        "trunc" | "round_even" | "roundbankers" => if t == .Single { .Some(t) } else { first },
+        "round" => if t == .Single { .Some(t) } else if t is .Whole(.U64) { .Some(.Whole(.I128)) } else if has_sign(t) { first } else { .Some(.Int) },
+        "floor" | "ceil" | "ceiling" if t == .Single => .Some(t),
+        "fdiv" | "fmod" | "nextafter" => if args.any(|a: exec.Ex| -> bool { a.typ == .Single }) && !args.any(|a: exec.Ex| -> bool { a.typ == .Double }) { .Some(.Single) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `e`, which [[result_kind]] says is a `t`.
+priv fn as_result(e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    if e.op == .Null || e.typ == .Null { return exec.Ex.null(t) }
+    // Some are computed with more bits than they may have.
+    if e.typ == t { return if t == .Int && e.op != .Col { limited_to(e, t)? } else { e.clone() } }
+    if t == .Single && e.typ == .Double { return certain(.NearSingle, t, [e.clone()])? }
+    // Those that count or give one of a few numbers have no others.
+    if e.typ == .Int && e.op is .Call(.Word(_)) | .Call(.CountOf) { return retyped(e, t) }
+    cast(e.clone(), t)?
+}
+
+/// The functions whose work depends on the type of a number, given arguments of any type.
+priv fn kind_call(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> Option<exec.Ex> fails { exec.Error } {
+    if args.len() == 0 { return .None }
+    let x: exec.Ex = args[0].clone()
+    let t: exec.Type = x.typ
+    if c.name == "md5_number" && args.len() == 1 {
+        let halves: Vec<exec.Ex> = [made(call_of(.Word(w), .Int, [fitted(b, c, x, 's')?])) for w in [exec.Word.Md5Lower, .Md5Upper]]
+        return .Some(maths(.VastOfHalves, .Vast, halves))
+    }
+    if c.name is "to_json" | "json_quote" && args.len() == 1 {
+        // The digits as they are, and the rest between quotes.
+        if t == .Vast { return .Some(exec.Ex.call1(.Cast, .Json, kind_text(x))) }
+        if t is .TimeTz | .TimeNs | .Bit { return .Some(bind_plain(mut b, c, [cast(x, .Text)?])?) }
+    }
+    if (t is .TimeTz | .TimeNs) && args.len() == 1 { return zoned_part(c, x)? }
+    if c.name == "timezone" && args.len() == 2 && args[1].typ == .TimeTz {
+        if t != .Interval { fail unsupported("TIMEZONE of a time with anything but an interval") }
+        return .Some(made(moment(.ZonedAs, .TimeTz, [args[1].clone(), span_seconds(b, x)?])))
+    }
+    if !t.is_number() { return .None }
+    let two: bool = args.len() == 2
+    match c.name {
+        "abs" | "@" if t.is_whole() || t == .Vast => {
+            if !has_sign(t) { return .Some(unmarked(x)) }
+            if x.op == .Const { return .Some(limited_to(exec.Ex.number(t, x.value().abs() ?? { fail .Overflow { what: "ABS of ${x.describe()}" } }), t)?) }
+            .Some(limited_to(call_of(.Abs, t, [x.clone()]), t)?)
+        }
+        "abs" | "@" if t == .Single => .Some(call_of(.Abs, t, [x])),
+        "hex" | "to_hex" | "bin" | "to_binary" if args.len() == 1 && (t == .Vast || t.is_real()) => .Some(bind_plain(mut b, c, [named(if t == .Vast { vast_bits(x) } else { cast(x, .Whole(.I128))? }, .Int)])?),
+        "floor" | "ceil" | "ceiling" if args.len() == 1 && (t.is_whole() || t == .Vast) => .Some(cast(x, .Double)?),
+        "sign" if t == .Vast => .Some(cast(cast(x, .Bool)?, .Whole(.I8))?),
+        "round" if t == .Vast => .Some(cast(x, .Double)?),
+        "trunc" if t == .Vast && args.len() == 1 => .Some(x),
+        "&" | "|" | "xor" if two && (t.is_whole() || t == .Vast) && (args[1].typ.is_whole() || args[1].typ == .Vast) => {
+            let to: exec.Type = number_with(x, args[1], true)
+            if to == .Double { fail wrong("${c.name} takes whole numbers of one kind, not a ${t.name()} and a ${args[1].typ.name()}") }
+            let ys: Vec<exec.Ex> = [cast(unmarked(a.clone()), to)? for a in args]
+            let m: exec.Maths = match c.name { "&" => if to == .Vast { .VastAnd } else { .BitAnd }, "|" => if to == .Vast { .VastOr } else { .BitOr }, _ => if to == .Vast { .VastXor } else { .BitXor } }
+            .Some(maths(m, to, ys))
+        }
+        "~" if args.len() == 1 && t == .Vast => .Some(maths(.VastNot, t, [x])),
+        "~" if args.len() == 1 && t.is_whole() => {
+            if has_sign(t) { return .Some(maths(.BitNot, t, [unmarked(x)])) }
+            // All ones but those of `x`.
+            .Some(maths(.BitXor, t, [unmarked(x), exec.Ex.number(t, exec.limits_of(t.code()).1)]))
+        }
+        "<<" | ">>" if two && (t.is_whole() || t == .Vast) && (args[1].typ.is_whole() || args[1].typ == .Vast) => {
+            let to: exec.Type = number_with(x, args[1], true)
+            if to == .Double { fail wrong("${c.name} takes whole numbers of one kind, not a ${t.name()} and a ${args[1].typ.name()}") }
+            let (y, by): (exec.Ex, exec.Ex) = (cast(unmarked(x), to)?, cast(unmarked(args[1].clone()), to)?)
+            if to == .Vast { return .Some(certain(if c.name == "<<" { .VastLeft } else { .VastRight }, to, [move y, move by])?) }
+            .Some(if c.name == "<<" { certain(.LeftWithin, to, [move y, move by, exec.Ex.int(to.code() + (to.bits() << 8))])? } else { maths(.RightWithin, to, [move y, move by, exec.Ex.int(to.bits())]) })
+        }
+        "bit_count" if t == .Vast || t.is_whole() => {
+            .Some(maths(.OnesOf, if t.bits() == 128 || t == .Whole(.U64) { .Whole(.I16) } else { .Whole(.I8) }, [unmarked(x), exec.Ex.int(if t == .Vast { 129 } else { t.bits() })]))
+        }
+        _ => .None,
+    }
+}
+
+/// The seconds of the interval `x`.
+priv fn span_seconds(b: Binder, x: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if x.op != .Const { fail unsupported("a zone that isn't constant") }
+    let s: exec.Span = x.span()
+    if s.months != 0 { fail wrong("a zone isn't months ahead") }
+    exec.Ex.int((s.days * exec.DAY_MICROS + s.micros) / 1_000_000)
+}
+
+/// A part of the time `x`, which has a zone or nanoseconds.
+priv fn zoned_part(c: sql.Call, x: exec.Ex) -> Option<exec.Ex> fails { exec.Error } {
+    let nanos: bool = x.typ == .TimeNs
+    let ahead: exec.Ex = made(moment(.ZonedAhead, .Int, [x.clone()]))
+    match c.name {
+        "timezone" if !nanos => .Some(ahead),
+        "timezone_hour" if !nanos => .Some(arithmetic(.IntDiv, ahead, exec.Ex.int(3600))?),
+        "timezone_minute" if !nanos => .Some(arithmetic(.Mod, arithmetic(.IntDiv, ahead, exec.Ex.int(60))?, exec.Ex.int(60))?),
+        "epoch_ns" | "nanosecond" if nanos => {
+            let all: exec.Ex = retyped(x, .Int)
+            .Some(if c.name == "epoch_ns" { all } else { arithmetic(.Mod, all, exec.Ex.int(60_000_000_000))? })
+        }
+        "hour" | "minute" | "second" | "millisecond" | "microsecond" | "milliseconds" | "microseconds" | "epoch" | "epoch_ms" | "epoch_us" | "epoch_ns" | "nanosecond" => {
+            // Cut off, where a cast rounds.
+            .Some(part_named(c.name, if nanos { moment(.Same, .Time, [arithmetic(.IntDiv, retyped(x, .Int), exec.Ex.int(1000))?]) } else { cast(x.clone(), .Time)? })?)
+        }
+        _ => .None,
+    }
+}
+
+// ---- ENUM ----
+
+/// The names of the ENUM `t`.
+priv fn enum_names(b: Binder, t: exec.Type) -> Vec<str> { if t is .Enum(k) { b.enums[k.to_u64()].clone() } else { [] } }
+
+/// The ENUM of `names`. Those of the same names are one type.
+priv fn enum_type(mut b: Binder, names: Vec<str>) -> exec.Type fails { exec.Error } {
+    if names.len() == 0 { fail wrong("an ENUM has at least one name") }
+    for i in 0..names.len() { if names[0..i].any(|n: str| -> bool { n == names[i] }) { fail wrong("an ENUM has the name '${names[i]}' twice") } }
+    for k in 0..b.enums.len() { if b.enums[k] == names { return .Enum(k.to_u32()) } }
+    b.enums.push(names.clone())
+    .Enum((b.enums.len() - 1).to_u32())
+}
+
+/// The names as [[exec.Word.NameAt]] reads them.
+priv fn joined_names(names: Vec<str>) -> exec.Ex {
+    let out: Vec<u8> = []
+    for n in names {
+        out.push_bytes(std.bytes.of_str(n))
+        out.push(0)
+    }
+    exec.Ex.word(.Blob, exec.show_bytes(.Blob, out))
+}
+
+/// The names that the numbers `e` of an ENUM stand for. Anything else stays as it is.
+priv fn enum_text(b: Binder, e: exec.Ex) -> exec.Ex {
+    if !(e.typ is .Enum(_)) { return e.clone() }
+    if e.op == .Null { return exec.Ex.null(.Text) }
+    if e.op == .Const { return exec.Ex.text(enum_names(b, e.typ)[e.v.to_u64()]) }
+    call_of(.Word(.NameAt), .Text, [joined_names(enum_names(b, e.typ)), e.clone()])
+}
+
+/// The text `e` as the ENUM `t`.
+priv fn enum_of(b: Binder, e: exec.Ex, t: exec.Type) -> exec.Ex fails { exec.Error } {
+    let names: Vec<str> = enum_names(b, t)
+    if e.op == .Null { return exec.Ex.null(t) }
+    if e.op == .Const {
+        for i in 0..names.len() { if names[i] == e.s { return constant(t, i.to_i64()) } }
+        fail .Value { what: "'${e.s}' isn't one of ${type_text(b, t)}" }
+    }
+    call_of(.Word(.NumberOf), t, [e.clone(), joined_names(names)])
+}
+
+/// `es` with names as text, unless all are of one ENUM.
+priv fn without_enums(b: Binder, es: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let one: exec.Type = .Null
+    let mixed: bool = false
+    for e in es {
+        if e.typ == .Null { continue }
+        if one == .Null { one = e.typ } else if one != e.typ { mixed = true }
+    }
+    if mixed { [enum_text(b, e) for e in es] } else { es.clone() }
+}
+
+// ---- What the plan sees ----
+
+/// `e` with the types that registers have.
+priv fn erased_ex(e: exec.Ex) -> exec.Ex {
+    if e.op == .Cast && is_free(e.args[0].typ, e.typ) { return erased_ex(e.args[0]) }
+    let out = exec.Ex { op: e.op, typ: e.typ.kept(), v: e.v, w: if e.op == .Const { 0 } else { e.w }, s: e.s.clone() }
+    for a in e.args { out.args.push(erased_ex(a)) }
+    out
+}
+
+priv fn erased_all(es: Vec<exec.Ex>) -> Vec<exec.Ex> { [erased_ex(e) for e in es] }
+
+/// `p` and all under it with the types that registers have.
+priv fn erased(p: Plan) -> Plan {
+    let q: Plan = p.over([erased(i) for i in p.inputs()])
+    match q {
+        .One | .Shared { .. } | .Stored { .. } | .Held { .. } | .Sort { .. } | .Set { .. } | .Recurse { .. } => q.clone(),
+        .Rows { ids, rows } => Plan.Rows { ids: ids.clone(), rows: [erased_all(r) for r in rows] },
+        .Scan { table, ids, fields, filter, extra } => Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: erased_all(filter), extra: extra.clone() },
+        .Filter { input, all } => Plan.Filter { input: input.clone(), all: erased_all(all) },
+        .Cut { input, keys, limit, offset, percent } => Plan.Cut { input: input.clone(), keys: keys.clone(), limit: erased_ex(limit), offset: erased_ex(offset), percent: percent },
+        .Unnest { input, lists, ids, place, keep } => Plan.Unnest { input: input.clone(), lists: erased_all(lists), ids: ids.clone(), place: place, keep: keep },
+        .Project { input, items } => Plan.Project { input: input.clone(), items: [(id, erased_ex(e)) for (id, e) in items] },
+        .Window { input, calls } => {
+            let all: Vec<exec.WindowCall> = calls.clone()
+            for i in 0..all.len() { all[i].typ = calls[i].typ.kept() }
+            Plan.Window { input: input.clone(), calls: move all }
+        }
+        .Match { input, spec } => {
+            let m: exec.Matching = spec.clone()
+            for i in 0..m.tests.len() { m.tests[i] = erased_all(spec.tests[i]) }
+            for i in 0..m.later.len() { m.later[i] = erased_all(spec.later[i]) }
+            Plan.Match { input: input.clone(), spec: move m }
+        }
+        .Join { left, right, join } => {
+            let j: JoinInfo = join.clone()
+            j.on = erased_all(join.on)
+            Plan.Join { left: left.clone(), right: right.clone(), join: move j }
+        }
+        .Region { inner } => {
+            let r: Region = inner.clone()
+            r.all = erased_all(inner.all)
+            for i in 0..r.hung.len() { r.hung[i].join.on = erased_all(inner.hung[i].join.on) }
+            Plan.Region { inner: move r }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            for i in 0..a.keys.len() { a.keys[i].1 = erased_ex(agg.keys[i].1) }
+            for i in 0..a.aggs.len() {
+                a.aggs[i].arg = erased_all(agg.aggs[i].arg)
+                a.aggs[i].filter = erased_all(agg.aggs[i].filter)
+            }
+            Plan.Aggregate { input: input.clone(), agg: move a }
+        }
+    }
+}
+
+/// Whether a value of type `t` is in no form that an answer has, and goes out as text.
+priv fn is_told(t: exec.Type) -> bool { t is .Vast | .TimeNs | .TimeTz | .Enum(_) }
+
+/// `p` with columns that tell those of `ids` as text that no reader would understand, and the columns to give out. They
+/// are made below the last sort, as nothing above it keeps the order.
+priv fn told_apart(mut b: Binder, p: Plan, ids: Vec<u64>, mut columns: Vec<ColumnInfo>) -> (Plan, Vec<u64>) {
+    let out: Vec<u64> = ids.clone()
+    let made: Vec<(u64, exec.Ex)> = []
+    for i in 0..ids.len() {
+        let t: exec.Type = b.columns[ids[i]].typ
+        let x: exec.Ex = exec.Ex.col(ids[i], t)
+        let y: Option<exec.Ex> = if t is .Nested(k) { {
+            let shape: Vec<iceberg.Part> = b.shapes[k.to_u64()].clone()
+            told_inside(mut b, x, shape)
+        } } else if t is .Enum(_) { .Some(enum_text(b, x)) } else if is_told(t) { .Some(kind_text(x)) } else { .None }
+        let .Some(e) = y else { continue }
+        out[i] = columns.len()
+        columns.push(ColumnInfo { name: b.columns[ids[i]].name.clone(), typ: e.typ })
+        made.push((out[i], e))
+    }
+    if made.len() == 0 { return (p.clone(), move out) }
+    (with_told(p, made, b.columns), move out)
+}
+
+/// `x` with the values inside it as text that no reader would understand otherwise.
+priv fn told_inside(mut b: Binder, x: exec.Ex, given: Vec<iceberg.Part>) -> Option<exec.Ex> {
+    let parts: Vec<iceberg.Part> = given.clone()
+    let any: bool = false
+    for i in 0..parts.len() {
+        if !(part_kind(parts[i]) is .Some(t) && is_told(t)) || parts[i].form != .Value { continue }
+        parts[i].typ = .Text
+        parts[i].detail = ""
+        any = true
+    }
+    if any { (try become(mut b, x, parts)).ok() } else { .None }
+}
+
+priv fn with_told(p: Plan, made: Vec<(u64, exec.Ex)>, columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        // Only the rows that are kept are told. They are sorted again to stay in order.
+        .Sort { keys, limit: .Some(n), .. } if keys.len() > 0 => Plan.Sort { input: with_text(p, made, columns), keys: keys.clone(), limit: .Some(n), offset: 0 },
+        .Sort { input, keys, limit, offset } => Plan.Sort { input: with_told(input, made, columns), keys: keys.clone(), limit: limit, offset: offset },
+        .Cut { input, keys, limit, offset, percent } if keys.len() > 0 => Plan.Cut { input: with_told(input, made, columns), keys: keys.clone(), limit: limit.clone(), offset: offset.clone(), percent: percent },
+        .Project { input, items } if input is .Sort { .. } | .Cut { .. } && all_columns(items) => {
+            let from: Vec<u64> = [id for (id, _) in items]
+            let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+            let below: Plan = with_told(input, [(id, e.replace(from, to)) for (id, e) in made], columns)
+            let all: Vec<(u64, exec.Ex)> = items.clone()
+            for (id, e) in made { all.push((id, exec.Ex.col(id, e.typ))) }
+            Plan.Project { input: move below, items: move all }
+        }
+        _ => with_text(p, made, columns),
+    }
+}
+
+/// The columns of `p`, and those `made` of them.
+priv fn with_text(p: Plan, made: Vec<(u64, exec.Ex)>, columns: Vec<ColumnInfo>) -> Plan {
+    let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, columns[id].typ)) for id in p.outputs()]
+    items.append_cloned(made)
+    Plan.Project { input: p.clone(), items: move items }
+}
+
+// ---- Columns and the parts of lists ----
+
+/// The type of a column that Iceberg has as `t`.
+priv fn logical_type(t: iceberg.Type) -> Option<exec.Type> {
+    match t {
+        .Int => .Some(.Whole(.I32)),
+        .Float => .Some(.Single),
+        _ => exec.type_of(t),
+    }
+}
+
+/// The type of a value that a part of a list, a map or a struct is.
+priv fn part_kind(p: iceberg.Part) -> Option<exec.Type> { if p.detail.len() > 0 && kind_named(p.detail) is .Some(t) { .Some(t) } else { logical_type(p.typ) } }
+
+/// The type with the name `name`, if registers have it as another.
+priv fn kind_named(name: str) -> Option<exec.Type> {
+    for t in [exec.Type.Whole(.I8), .Whole(.I16), .Whole(.I32), .Whole(.I128), .Whole(.U8), .Whole(.U16), .Whole(.U32), .Whole(.U64), .Vast, .Single, .TimestampS, .TimestampMs, .TimeNs, .TimeTz, .Bit] { if t.name() == name { return .Some(t) } }
+    .None
+}
+
+/// What the part of a list is called whose values are of type `t`, if not by what it is stored as.
+priv fn part_detail(t: exec.Type) -> str { if (is_kind(t) || t == .Bit) && !(t is .Enum(_)) { t.name() } else { "" } }
+
+/// Whether a value of type `f` has to be worked out to be one of type `t`, both as they are inside a list.
+priv fn needs_care(f: exec.Type, t: exec.Type) -> bool { f != t && f != .Null && (is_kind(f) || is_kind(t) || f == .Text && t is .Bit | .Interval) && !is_free(f, t) }
+
+// ---- Text and JSON ----
+
+/// What text or JSON is read as on the way to a value of type `t`, where the reader doesn't know the limits of `t` or how
+/// its values are written.
+priv fn read_first(t: exec.Type) -> exec.Type {
+    match t {
+        .Whole(.I8) | .Whole(.I16) | .Whole(.I32) | .Whole(.U8) | .Whole(.U16) | .Whole(.U32) => .Int,
+        .Whole(_) | .Vast | .TimeTz | .TimeNs | .Bit | .Interval | .Enum(_) => .Text,
+        .Single => .Double,
+        .TimestampS | .TimestampMs => .Timestamp,
+        _ => t,
+    }
+}
+
+/// The same for what is inside `parts`.
+priv fn read_first_parts(parts: Vec<iceberg.Part>) -> Vec<iceberg.Part> {
+    let out: Vec<iceberg.Part> = parts.clone()
+    for i in 0..out.len() {
+        if out[i].form != .Value || out[i].typ.is_rich() { continue }
+        let .Some(t) = part_kind(out[i]) else { continue }
+        let first: exec.Type = read_first(t)
+        if first == t { continue }
+        out[i].typ = (try stored_type(first)).ok() ?? out[i].typ
+        out[i].detail = ""
+    }
+    out
+}
+
+/// The JSON `e` as type `t`. `how` and `more` are for the call that takes it, whose failures are nulls with `mild`.
+priv fn json_become(mut b: Binder, e: exec.Ex, t: exec.Type, how: i64, more: Vec<exec.Ex>, mild: bool) -> exec.Ex fails { exec.Error } {
+    let parts: Vec<iceberg.Part> = if t is .Nested(k) && rich_part(b, t) is .None { b.shapes[k.to_u64()].clone() } else { [] }
+    if t == .Bit || parts.any(|p: iceberg.Part| -> bool { p.form == .Value && part_kind(p) == .Some(.Bit) }) { fail wrong("a value of type BIT can't be read from JSON") }
+    let first: exec.Type = if parts.len() > 0 { whole_type(mut b, read_first_parts(parts)) } else { read_first(t) }
+    let taken: exec.Ex = json_taken(e, first, how)
+    for x in more { taken.args.push(x.clone()) }
+    if first == t { return taken }
+    let made: exec.Ex = if parts.len() > 0 { become(mut b, taken, parts)? } else { cast_any(mut b, taken, t)? }
+    if mild { tried(made, taken) } else { move made }
+}
+
+// ---- Aggregates ----
+
+/// `e`, what aggregate `kind` gives for values that [[aggregate_kind]] made of ones of type `t`, as what it gives for those.
+priv fn after_aggregate(kind: exec.AggKind, t: exec.Type, e: exec.Ex) -> exec.Ex fails { exec.Error } {
+    if kind is .BitAnd | .BitOr | .BitXor && t == .Vast { return vast_of_bits(e) }
+    if kind == .Avg && t is .TimestampS | .TimestampMs { return cast(e.clone(), .TimestampNs)? }
+    if kind == .Avg && t == .TimeTz { return cast(e.clone(), t)? }
+    e.clone()
+}
+
+/// The type of aggregate `kind` over values of type `t`, and `arg` as the type that it is worked out from.
+priv fn aggregate_kind(b: Binder, kind: exec.AggKind, arg: exec.Ex) -> (exec.Ex, Option<exec.Type>) fails { exec.Error } {
+    let t: exec.Type = arg.typ
+    match kind {
+        .Count | .AboutDistinct => (enum_text(b, arg), .None),
+        .Min | .Max | .Any | .First => {
+            let x: exec.Ex = unmarked(arg.clone())
+            (x.clone(), if is_kind(x.typ) { .Some(x.typ) } else { .None })
+        }
+        .BitAnd | .BitOr | .BitXor if t == .Vast => (vast_bits(arg), .Some(.Whole(.I128))),
+        .BitAnd | .BitOr | .BitXor if t.is_whole() => (unmarked(arg.clone()), .Some(t)),
+        .Sum if t == .Bool => (cast(arg.clone(), .Int)?, .Some(.Whole(.I128))),
+        .Sum if t.is_whole() => (plain(b, arg)?, .Some(.Whole(.I128))),
+        // That of the times in UTC.
+        .Avg if t == .TimeTz => (made(moment(.ZonedClock, .Time, [made(moment(.ZonedAs, t, [arg.clone(), exec.Ex.int(0)]))])), .None),
+        .Avg if t == .TimeNs => (moment(.Same, .Time, [arg.clone()]), .Some(t)),
+        .Near(_) => (plain(b, arg)?, if t.is_whole() || t.is_real() { .Some(t) } else { .None }),
+        _ => (plain(b, arg)?, .None),
+    }
+}
