@@ -82,7 +82,7 @@ In SQL: anything but queries.
 Of lists, maps and structs: aggregates that make a list, and lambdas. They can be written (`[1, 2]`, `{'a': 1}`,
 `map {'k': 1}`), read, compared, sorted, grouped, joined on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`),
 put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`,
-`map_values`).
+`map_values`). Lists of numbers are also [vectors](docs/usage.md#vector-search).
 
 In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC
 data files.
