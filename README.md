@@ -71,10 +71,11 @@ answers checked against DuckDB:
 
 | Compared with | Cold | Warm |
 |---|---|---|
-| DuckDB 2.0.1 | 1.4x faster | 1.5x faster |
-| ClickHouse 26.12.4 | 2.3x faster | 1.5x faster |
+| DuckDB 2.0.1 | 1.4x faster | 1.9x faster |
+| ClickHouse 26.12.4 | 2.6x faster | 2.0x faster |
 
-iceblood is faster than DuckDB on all 22 queries and slower than ClickHouse on Q13. It is developed against
+iceblood is faster on all 22 queries, by as little as 9% on Q15 cold. [All numbers](docs/benchmarks/tpch-sf10.md).
+It is developed against
 this simulator, and the other engines were not tuned for it. [The benchmark harness](apps/bench/README.md)
 describes what is measured and what it can't show.
 
