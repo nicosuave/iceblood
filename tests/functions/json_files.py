@@ -37,6 +37,8 @@ def lines(): # some rows of one form
         c=cols if sort else R.sample(cols,len(cols)); sep=pick(',',', ')
         s='{'+sep.join(q(k)+pick(':',': ')+maybe(f) for k,f in c if R.random()<=share)+'}'
         if R.random()<.004: s=pick('null','[1]','7','{"new":1}','{"a":1,"a":2}')
+        # Longer than what is read past the end of a part.
+        if R.random()<.0003: s=s[:-1]+(', ' if s[1:-1].strip() else '')+'"long":"'+'x'*R.randrange(150000)+'"}' if s[0]=='{' else s
         return s
     return row
 BARE=set()
@@ -58,7 +60,7 @@ def write(name,row,n):
     open(f'{w}/{name}{pack}','wb').write(b); return f'{name}{pack}'
 TYPES=['BIGINT','DOUBLE','VARCHAR','JSON','DATE','TIMESTAMP','BOOLEAN','BIGINT[]','STRUCT(a BIGINT, b VARCHAR)','MAP(VARCHAR, JSON)','DECIMAL(18,3)','JSON[]','UUID','TIME']
 def call(i):
-    row=lines(); files=[write(f'd{i}_{k}.json',row if R.random()<.7 else lines(),pick(0,1,3,30,30,30,3000)) for k in range(pick(1,1,1,1,2,3))]
+    row=lines(); files=[write(f'd{i}_{k}.json',row if R.random()<.7 else lines(),20000 if R.random()<.04 else pick(0,1,3,30,30,30,3000)) for k in range(pick(1,1,1,1,2,3))]
     fn=pick(*['read_json']*8,'read_json_auto','read_ndjson','read_json_objects','read_ndjson_objects'); o=[]
     if R.random()<.25: o.append('ignore_errors=true')
     if R.random()<.08: o.append("format='%s'"%pick('auto','nd','newline_delimited','array','unstructured'))

@@ -85,7 +85,7 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 
 ## Not supported yet
 
-In SQL: `SUMMARIZE`, `TRY_CAST`, `PIVOT`, time travel, and reading CSV or JSON files.
+In SQL: `SUMMARIZE`, `TRY_CAST`, `PIVOT`, time travel, and reading CSV files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -94,8 +94,8 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks include medians and quantiles, regular expressions,
-JSON and `range`.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks include medians and quantiles, regular expressions
+and `range`.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
