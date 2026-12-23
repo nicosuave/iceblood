@@ -27,6 +27,7 @@ sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
 sql-compare/texts.py 1 150
 sql-compare/truths.py 1 100
+sql-compare/argmax.py 1 120
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300
