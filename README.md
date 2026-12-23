@@ -42,31 +42,26 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Set the usual variables of AWS, Google Cloud or Azure for [your store](docs/storage.md#stores). Then query tables
-through an Iceberg REST catalog, with your own catalog's address and names:
+Then point it at your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs), with your own address and names:
 
 ```sh
 export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret
-./iceblood tables
-./iceblood "select count(*) from sales.lineitem"
+export ICEBERG_CATALOG_WAREHOUSE=sales      # which warehouse of the catalog, if it has several
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
+
+./iceblood tables                                  # the catalog's namespaces
+./iceblood tables shop                             # the tables in one
+./iceblood "select count(*) from shop.orders"
+./iceblood serve                                   # the same tables over HTTP
 ```
 
-Or point it straight at a directory of tables, local or in a store:
+For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs). Parquet files need no catalog:
 
 ```sh
-./iceblood --warehouse s3://bucket/warehouse "select l_shipmode, count(*) from lineitem group by 1"
+./iceblood "select * from 's3://bucket/logs/*.parquet' limit 10"
 ```
 
-Or run it as a server:
-
-```sh
-./iceblood serve --warehouse s3://bucket/warehouse
-
-# in another terminal
-curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
-```
+[Getting started](docs/getting-started.md) goes through both, and tables in plain folders.
 
 ## Speed
 

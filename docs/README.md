@@ -4,7 +4,7 @@ Start with [Getting started](getting-started.md).
 
 | Page | What is in it |
 |---|---|
-| [Getting started](getting-started.md) | Build, and first queries on a local table, object storage and a catalog |
+| [Getting started](getting-started.md) | Build, and first queries through a catalog, on Parquet files and on plain folders |
 | [SQL](sql.md) | Statements, types, variants and geometries, differences from DuckDB, what is missing |
 | [Functions](functions.md) | Which of DuckDB's functions there are |
 | [Storage and catalogs](storage.md) | S3, Google Cloud Storage, Azure, web servers, credentials, REST catalogs, errors |
