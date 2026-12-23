@@ -17,7 +17,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
-- leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. An avg of decimals can differ in its last rounded digit (seed 1 has one).
+- leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. Seed 1 has the known difference below.
 - onegroup.py (`BIN SEED N`): one big row group without a page index, in both page formats and without dictionaries. Makes its own table.
 
 - `vs3.py QDIR LAKE BIN [q1,q2]`: iceblood against DuckDB over the simulated S3, both cold: time, requests, bytes. Source simenv.sh first; `S3_DIR` is the folder that s3sim serves. Sets the store to 30 ms.
@@ -26,7 +26,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `tl.py BIN LAKE QUERY.sql`: timeline of busy workers and the top functions.
 - `tpch_sf10_mk.py`: TPC-H at SF10 as Iceberg tables in lake/h10, a tenth at a time (2 minutes).
 - `suite_vs_duckdb.py QUERIES LAKE BIN`: times against DuckDB on the lake's own data files, 4 threads, best of 3, and where we are furthest behind.
-- `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py. A mismatch in the last digit of round(avg(..),4) can be a rounding tie.
+- `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py.
 
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
 - `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
@@ -51,3 +51,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`
 or `load tpcds`.
+
+## Known differences
+
+- An `avg` of decimals without `GROUP BY` can differ in the last bit. DuckDB 2.0.1 then computes `sum(x)::DOUBLE / count(*)`, which
+  rounds twice. With `GROUP BY` it divides once, as iceblood always does.
