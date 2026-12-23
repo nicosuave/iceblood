@@ -23,7 +23,8 @@ Every engine gets the same SQL text. iceblood parses and plans it like any other
 - **Requests and MB**: what the store counted, for each engine alike. The last command above simulates a slower link, where reading more than a query needs costs the most.
 - **Exit status**: 1 when iceblood fails a query, answers it differently, or reads over 10% more than the thriftier DuckDB when cold. `--read-limit` changes the 10%.
 - **Threads**: iceblood gets `--threads`, one for each core. DuckDB and ClickHouse get `--other-threads`, about four for each core, because theirs wait on reads and both are mostly faster that way.
-- **Engines ending in `-nocache`** keep file metadata between runs but not file contents. iceblood has no cache of file contents, so compare it with these when warm.
+- **Engines ending in `-nocache`** keep file metadata between runs but not file contents. Compare them with each other when warm.
+- **Cache memory**: iceblood and ClickHouse each get `--cache-mb` for file contents. DuckDB can't limit its cache alone, so it keeps its default, which is more: up to 80% of the machine's memory, shared with its queries.
 - ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. It runs with `join_use_nulls`, so that outer joins mean what SQL says. It still differs on TPC-H Q8, where its decimal division keeps four digits. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.
 - **Reference answers** come from DuckDB's own tables, not from the Iceberg ones. Numbers may differ by rounding in the last printed digit or by one part in 10^9.
 

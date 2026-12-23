@@ -59,7 +59,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
 | R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4. A 503 that stands alone takes an eighth, not half |
 | R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
-| R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Missing; comes with the data cache |
+| R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Built, more strictly: what is in memory is never read again to save a request, except inside a gap that a request reads through anyway. Where the filters are in memory the other columns are read after them, since that costs no extra round trip |
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 
@@ -165,7 +165,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 |---|---|---|---|
 | S1 | Split both sides of a join by key and join piece by piece | Sizes are measured, not estimated; a piece that is still too large is split again, unless it has 80% of the rows, where splitting gains nothing | Built, with both. A piece of mostly one key is joined whole, as in D |
 | S2 | Join the pieces that fit while the other side is still being read | | **Differs:** the whole probe side is written first. Costs writes when a join is only just too large |
-| S3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it |
+| S3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it. A rollup's sets are merged from the finest groups, and are split and spilled each on their own, as D's are; D also gathers each on its own, from every row |
 | S4 | Keep join filters when the build side spills | Built from every build row, not only from the pieces in memory | Built: bounds are kept with the files, and the exact key set is read back from the key column alone |
 | S5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
 | S6 | Windows and set operations in pieces | As S1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
@@ -186,8 +186,8 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache is emptied instead of dropping what is oldest |
-| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | **Missing** |
+| C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache drops what was used longest ago, and what was read once before what was read again |
+| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | Built, a quarter of memory by default (`--cache-memory`). On purpose: no check of ETag or age, since only files that an Iceberg table names are kept and those never change; pieces count only with gaps between them, and only for row groups that aren't split, because our parts of one would each read the chunk; dropping follows ClickHouse's SLRU, so one large scan can't empty it. Not done: spilling it to disk, waiting for a range that another query is fetching, one cache for all of a server's engines |
 | C3 | Decoded columns (CH 124531) | File version and type in the key | **Missing** |
 | C4 | Decode short gaps and drop them (CH 131935, 128139) | 128 bytes of failing values at most, for values up to 8 bytes; never a page without survivors | **Missing** |
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |

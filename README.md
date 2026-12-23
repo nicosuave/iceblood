@@ -25,8 +25,11 @@ iceblood --warehouse s3://bucket/warehouse --stats --file query.sql
 iceblood --warehouse s3://bucket/warehouse --explain --file query.sql
 ```
 
+What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
+`--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
+
 `--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. The scan's buffers and the answer itself come on top. Rollups, joins
+the directory that `--temp` names. The scan's buffers, the cache and the answer come on top. Joins
 without an equality and windows without `PARTITION BY` still need their input in memory.
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
@@ -60,6 +63,8 @@ with it, and the unread results of any others that shared it, but not the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
+Each engine keeps its own share of `--cache-memory`.
+
 ### Iceberg REST catalogs
 
 ```sh
@@ -75,6 +80,10 @@ for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` 
 `ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
 hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
 new ones.
+
+A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
+round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
+answers as DuckDB.
 
 ### From Python and other clients
 
