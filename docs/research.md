@@ -250,6 +250,7 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | Q6 | The partitions of Q4 filter the scan of the other columns | | **Missing** |
 | Q7 | A start is absorbed by an earlier one that must do as well (PostgreSQL's patch) | Only for patterns and conditions where that is certain | **Missing.** Q2 does it when no condition depends on the match |
 | Q8 | Measures as windows over the matches (D 25255) | | **Differs on purpose**: only aggregates such as `median` and `list`. Navigation and simple aggregates are computed while matches are written |
+| Q9 | One long partition searched on several cores, each from a guessed start (as speculative parallel automata do) | A guess counts only from where the real search tries the same row | Built, `search_long` in `pkg/exec/match.blood`, from 262,144 rows. Not when conditions read the match number |
 
 ## Spilling to disk
 
