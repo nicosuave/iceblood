@@ -32,6 +32,8 @@ priv enum Want {
     Whole
     /// Only its length.
     Length
+    /// A [[Request]], whose answer comes back whatever its status.
+    Call
 }
 
 /// One request: `len` bytes at `off`, bound for `at` in its group's buffer.
@@ -55,6 +57,9 @@ priv struct Group {
     priv bytes: Vec<u8>,
     priv left: u64,
     priv status: i64,
+    /// Which of the loop's grants signs it, if any.
+    priv grant: Option<u64>,
+    priv call: Option<Request>,
 }
 
 priv struct Server {
@@ -94,6 +99,8 @@ priv struct Conn {
 
 pub struct Loop {
     priv cfg: StoreConfig,
+    /// Credentials by URL prefix. The first is `cfg`, for everything else.
+    priv grants: Vec<Grant>,
     priv poller: std.sys.Poller,
     priv events: Vec<std.sys.PollEvent>,
     priv servers: Vec<Server>,
@@ -119,6 +126,9 @@ priv const MAX_PAUSE_NS: u64 = 5_000_000_000
 /// Overload answers this close together are one event and slow the loop once.
 priv const THROTTLE_NS: u64 = 200_000_000
 priv const STALL_NS: u64 = 15_000_000_000
+/// A catalog may think for a while before it answers.
+priv const CALL_STALL_NS: u64 = 60_000_000_000
+priv const CALL_TRIES: u32 = 5
 priv const READ_CHUNK: u64 = 262_144
 /// Bytes one connection may deliver before others get a turn.
 priv const TURN_BYTES: u64 = 2_097_152
@@ -127,9 +137,33 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => fail .Http { url: "", status: FAULT_IO } }
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
-        cfg: cfg.clone(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
+        cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
         queue_at: 0, groups: [], free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, stats: TransportStats {},
     }
+}
+
+/// Uses `g` for objects under its prefix from now on.
+priv fn add_grant(mut l: Loop, g: Grant) {
+    for i in 1..l.grants.len() {
+        if l.grants[i].prefix == g.prefix {
+            l.grants[i] = g.clone()
+            return
+        }
+    }
+    l.grants.push(g.clone())
+}
+
+/// The grant for `url`. Only object reads are signed: other hosts must not see a session token.
+priv fn Loop.grant_for(l: Loop, url: str) -> Option<u64> {
+    let .Some(u) = s3_url(url) else {
+        let e: view str = l.cfg.endpoint
+        return if e.len() > 0 && url.starts_with(e) { .Some(0) } else { .None }
+    }
+    let best: u64 = 0
+    for i in 1..l.grants.len() {
+        if u.starts_with(l.grants[i].prefix) && l.grants[i].prefix.len() > l.grants[best].prefix.len() { best = i }
+    }
+    .Some(best)
 }
 
 /// Groups submitted and not yet returned by [[Loop.next]].
@@ -155,13 +189,30 @@ pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } 
     l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, tries: 0, not_before: 0 })
 }
 
+/// Sends `r`. Its answer's `status` is the HTTP status, or a fault if none came.
+pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } fails { StoreError } {
+    if !r.url.starts_with("http://") && !r.url.starts_with("https://") { fail .BadUrl { url: r.url.clone() } }
+    for (name, value) in r.headers {
+        for b in std.bytes.of_str("$name$value") { if b < ' ' || b == 127 { fail .BadUrl { url: r.url.clone() } } }
+    }
+    let g: u64 = add_group(mut l, id, r.url, 1, 0)?
+    let .Some(old) = std.mem.replace(mut l.groups[g], .None) else { return }
+    let made: Group = move old
+    made.grant = .None
+    made.call = .Some(r.clone())
+    l.groups[g] = .Some(move made)
+    l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, tries: 0, not_before: 0 })
+}
+
 priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64 needs { std.sys.Dns } fails { StoreError } {
-    let http: str = http_url(url, l.cfg)?
+    let grant: Option<u64> = l.grant_for(url)
+    let http: str = http_url(url, l.grants[grant ?? 0].cfg)?
     let a: Address = parse_address(http)?
     let target: str = a.target.clone()
     let host: u64 = server_for(mut l, move a)?
     let g = Group {
         id: id, host: host, target: move target, url: url.clone(), bytes: Vec<u8> { items: std.buf.filled<u8>(total, 0) }, left: parts, status: 0,
+        grant: grant, call: .None,
     }
     l.open += 1
     if l.free.try_pop() is .Some(k) {
@@ -206,7 +257,7 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     if later - l.swept_ns > 1_000_000_000 {
         l.swept_ns = later
         for i in 0..l.conns.len() {
-            if l.conns[i].job is .Some(_) && later - l.conns[i].alive_ns > STALL_NS { broken(mut l, i, FAULT_TIMEOUT) }
+            if l.conns[i].job is .Some(_) && later - l.conns[i].alive_ns > (if calling(l, i) { CALL_STALL_NS } else { STALL_NS }) { broken(mut l, i, FAULT_TIMEOUT) }
         }
     }
     l.done.try_pop()
@@ -403,19 +454,35 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     let .Some(g) = l.groups[p.group] else { return }
     let a: view Address = l.servers[l.conns[c].server].address
     let host: str = authority(a)
-    let verb: str = if p.want == .Length { "HEAD" } else { "GET" }
-    let range: str = if p.want == .Range { "bytes=${p.off}-${p.off + p.len - 1}" } else { "" }
-    let text: str = "$verb ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n"
-    if range.len() > 0 { text = "${text}Range: $range\r\n" }
-    if l.cfg.key.len() > 0 {
-        let q: u64 = g.target.find("?") ?? g.target.len()
-        let query: str = if q < g.target.len() { g.target[q + 1..g.target.len()].clone() } else { "" }
-        text = "$text${sign_v4(l.cfg, verb, host, g.target[0..q], query, range, std.sys.Clock.wall())}"
+    let q: u64 = g.target.find("?") ?? g.target.len()
+    let path: str = g.target[0..q].clone()
+    let query: str = if q < g.target.len() { g.target[q + 1..g.target.len()].clone() } else { "" }
+    let text: str = ""
+    let body: Vec<u8> = []
+    if g.call is .Some(r) {
+        text = "${r.method} ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept: application/json\r\nAccept-Encoding: gzip\r\n"
+        for (name, value) in r.headers { text = "$text$name: $value\r\n" }
+        if r.body.len() > 0 { text = "${text}Content-Length: ${r.body.len()}\r\n" }
+        if r.service.len() > 0 {
+            let cfg: StoreConfig = l.cfg.clone()
+            if r.region_name.len() > 0 { cfg.region_name = r.region_name.clone() }
+            text = "$text${sign_v4(cfg, r.service, r.method, host, path, query, "", hex(std.crypto.sha256(r.body)), std.sys.Clock.wall())}"
+        }
+        body = r.body.clone()
+    } else {
+        let verb: str = if p.want == .Length { "HEAD" } else { "GET" }
+        let range: str = if p.want == .Range { "bytes=${p.off}-${p.off + p.len - 1}" } else { "" }
+        text = "$verb ${g.target} HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n"
+        if range.len() > 0 { text = "${text}Range: $range\r\n" }
+        if g.grant is .Some(k) && l.grants[k].cfg.key.len() > 0 {
+            text = "$text${sign_v4(l.grants[k].cfg, "s3", verb, host, path, query, range, EMPTY_SHA, std.sys.Clock.wall())}"
+        }
     }
     let now: u64 = std.sys.Clock.now()
     l.conns[c].tx.clear()
     l.conns[c].tx_at = 0
     l.conns[c].tx.push_bytes("$text\r\n")
+    l.conns[c].tx.push_bytes(body)
     l.conns[c].rx.clear()
     l.conns[c].head = .None
     l.conns[c].got = 0
@@ -534,7 +601,13 @@ priv fn drive(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreError } 
         match got {
             .Blocked => return
             .Failed => return broken(mut l, c, FAULT_IO)
-            .Ended => return broken(mut l, c, FAULT_IO)
+            .Ended => {
+                // A body of unstated length ends with its connection.
+                if calling(l, c) && l.conns[c].head is .Some(h) && h.length == NO_LENGTH && !h.chunked {
+                    return answer_call(mut l, c, h, l.conns[c].rx.view_of().to_vec())
+                }
+                return broken(mut l, c, FAULT_IO)
+            }
             .Some => {
                 if !digest(mut l, c)? { return }
             }
@@ -597,6 +670,15 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
         if take_tunnel(mut l, c, head) { return false }
         // Informational responses precede the real one.
         if head.status >= 100 && head.status < 200 { return digest(mut l, c)? }
+        if p.want == .Call {
+            if head.status == 408 || head.status == 429 || (head.status >= 502 && head.status <= 504) {
+                broken(mut l, c, head.status.to_i64())
+                return false
+            }
+            if head.status == 204 || head.status == 304 { head.length = 0 }
+            l.conns[c].head = .Some(head)
+            return digest_call(mut l, c, head)
+        }
         if head.status >= 300 {
             refused(mut l, c, head.status)
             return false
@@ -605,6 +687,7 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
             .Range => head.length != p.len || (head.status != 206 && head.status != 200)
             .Whole => head.length == NO_LENGTH
             .Length => head.length == NO_LENGTH
+            .Call => false
         }
         if bad {
             broken(mut l, c, FAULT_PROTOCOL)
@@ -620,6 +703,7 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
         l.conns[c].head = .Some(head)
     }
     let .Some(head) = l.conns[c].head else { return true }
+    if p.want == .Call { return digest_call(mut l, c, head) }
     let want: u64 = if p.want == .Length { 0 } else { head.length }
     let n: u64 = l.conns[c].rx.len()
     if n > want - l.conns[c].got {
@@ -651,6 +735,51 @@ priv fn digest(mut l: Loop, c: u64) -> bool needs { objstore.Host } fails { Stor
         start_parts(mut l, now)?
     }
     false
+}
+
+priv fn calling(l: Loop, c: u64) -> bool {
+    match l.conns[c].job { .Some(p) => p.want == .Call, .None => false }
+}
+
+/// Waits for a call's whole body. Returns whether to keep reading.
+priv fn digest_call(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } {
+    let rx: [u8] = l.conns[c].rx.view_of()
+    let body: Option<Vec<u8>> = if head.chunked {
+        join_chunks(rx) catch { _ => {
+            broken(mut l, c, FAULT_PROTOCOL)
+            return false
+        } }
+    } else if head.length != NO_LENGTH && rx.len() >= head.length { .Some(rx[0..head.length].to_vec()) } else { .None }
+    let .Some(b) = body else {
+        if l.conns[c].rx.len() <= MAX_BODY { return true }
+        broken(mut l, c, FAULT_PROTOCOL)
+        return false
+    }
+    answer_call(mut l, c, head, b)
+    false
+}
+
+priv fn answer_call(mut l: Loop, c: u64, head: Head, body: Vec<u8>) needs { objstore.Host } {
+    let .Some(p) = l.conns[c].job else { return }
+    let out: Vec<u8> = []
+    if head.gzip {
+        let d: std.compress.gzip.Decoder = std.compress.gzip.Decoder.new()
+        let ok: bool = try {
+            let _ = d.push_bounded(body, MAX_BODY, mut out)?
+            let _ = d.finish_bounded(MAX_BODY, mut out)?
+            true
+        } catch { _ => false }
+        if !ok { return broken(mut l, c, FAULT_PROTOCOL) }
+    } else { out.push_bytes(body) }
+    let .Some(g) = std.mem.replace(mut l.groups[p.group], .None) else { return }
+    let h: Group = move g
+    h.bytes = move out
+    l.groups[p.group] = .Some(move h)
+    l.stats.bytes += body.len()
+    l.conns[c].rx.clear()
+    l.conns[c].served += 1
+    finish_part(mut l, c, head.status.to_i64())
+    if head.close || head.length == NO_LENGTH && !head.chunked { hang_up(mut l, c) }
 }
 
 /// Turns an accepted CONNECT into a TLS handshake.
@@ -716,7 +845,7 @@ priv fn broken(mut l: Loop, c: u64, why: i64) needs { std.sys.Net, std.sys.Poll,
     let .Some(p) = l.conns[c].job else { return }
     // A server may close an idle connection just as a request leaves, which says nothing about it.
     let tries: u32 = if reused { p.tries } else { p.tries + 1 }
-    if tries >= MAX_TRIES { return finish_part(mut l, c, why) }
+    if tries >= (if p.want == .Call { CALL_TRIES } else { MAX_TRIES }) { return finish_part(mut l, c, why) }
     l.conns[c].job = .None
     l.busy -= 1
     l.stats.retries += 1
