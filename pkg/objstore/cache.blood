@@ -49,18 +49,24 @@ priv struct Kept {
 pub struct Cache {
     priv state: std.sync.Mutex<Kept>,
     priv cap: u64,
+    /// Where what is read goes too: memory that processes share, a disk, or both in this order.
+    priv disk: Vec<Disk>,
 }
 
-pub fn Cache.new(cap: u64) -> Cache {
+pub fn Cache.new(cap: u64) -> Cache { Cache.over(cap, Vec.new_linear<Disk>()) }
+
+/// A cache whose bytes go to `disk` too, and come back from there.
+pub fn Cache.over(cap: u64, move disk: Vec<Disk>) -> Cache {
     let k = Kept {
         objects: Map.new(), entries: Vec.new_linear<Entry>(), free: [], once: Line { ids: [], head: 0 }, often: Line { ids: [], head: 0 },
         bytes: 0, often_bytes: 0, tick: 0,
     }
-    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: cap }
+    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: cap, disk: move disk }
 }
 
-pub fn Cache.close(move c: Cache) {
-    let Cache { state, cap: _ } = move c
+pub fn Cache.close(move c: Cache) needs { std.sys.Fs } {
+    let Cache { state, cap: _, disk } = move c
+    disk.drain_with(|move d: Disk| { d.close() })
     let Kept { entries, .. } = state.into_inner()
     entries.drain_with(|move e: Entry| {
         let Entry { bytes, .. } = move e
@@ -110,23 +116,65 @@ priv fn first_number(s: str) -> u64 {
     n
 }
 
-/// The most bytes it holds.
-pub fn Cache.limit(c: Cache) -> u64 { c.cap }
+/// The most bytes it holds, in its own memory or in that of all processes.
+pub fn Cache.limit(c: Cache) -> u64 { if c.disk.len() > 0 && c.disk[0].shared { std.num.max(c.cap, c.disk[0].limit) } else { c.cap } }
+
+/// How much of the limit is free for something else, in parts of a million.
+pub fn Cache.spare_ppm(c: Cache) -> u64 {
+    let (all, held) = if c.disk.len() > 0 && c.disk[0].shared { (c.disk[0].limit, c.disk[0].held_bytes()) } else { (c.cap, c.held()) }
+    if held < all { (all - held) / (all / 1_000_000 + 1) } else { 0 }
+}
+
+/// Leaves the disk alone while it is slower than `bps` bytes a second, at which the store sends, if that is known.
+pub fn Cache.rival(c: Cache, bps: u64) { if bps > 0 { for k in 0..c.disk.len() { c.disk[k].race(bps) } } }
+
+/// Whether another process that shares this memory is fetching any of `wanted` now, so that it's better to wait.
+pub fn Cache.is_coming(c: Cache, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } { c.disk.len() > 0 && c.disk[0].is_coming(url, wanted) }
+
+/// Tells those processes that this one fetches `at` now and will keep it here. False if one of them was first.
+pub fn Cache.claim(c: Cache, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } { c.disk.len() == 0 || c.disk[0].claim(url, at) }
+
+/// Finds out how much the processes that share memory have put there.
+pub fn Cache.catch_up(c: Cache) needs { std.sys.Fs } { if c.disk.len() > 0 && c.disk[0].shared { c.disk[0].catch_up() } }
+
+/// Bytes read from disk and written there.
+pub fn Cache.disk_traffic(c: Cache) -> (u64, u64) { if c.disk.len() > 0 { c.disk[c.disk.len() - 1].traffic() } else { (0, 0) } }
 
 /// Bytes held.
 pub fn Cache.held(c: Cache) -> u64 { c.state.with(|mut k: Kept| -> u64 { k.bytes }) }
 
+/// Bytes that stay where they are while a [[Look]] uses them.
+pub linear enum Pin {
+    Buffer(std.sync.Shared<Vec<u8>>)
+    /// A file in memory that processes share.
+    Mapped(std.ReadMap)
+}
+
+pub fn Pin.with<R>(p: Pin, body: |[u8]| -> R from {}) -> R {
+    match p {
+        .Buffer(b) => b.with(|x: Vec<u8>| -> R { body(x.view_of()) }),
+        .Mapped(m) => body(m.view_of()),
+    }
+}
+
+pub fn Pin.free(move p: Pin) {
+    match move p {
+        .Buffer(b) => std.sync.Shared.release<Vec<u8>>(move b),
+        .Mapped(m) => { let _: bool = try { m.close()?; true } catch { std.os.Errno { .. } => false } },
+    }
+}
+
 /// What a cache has of some ranges. Its bytes stay readable until [[Look.free]].
 pub linear struct Look {
     priv parts: Vec<Piece>,
-    priv pins: Vec<std.sync.Shared<Vec<u8>>>,
+    priv pins: Vec<Pin>,
     /// The ranges, or parts of one, that aren't there.
     pub missing: Vec<Range>,
 }
 
 pub fn Look.free(move l: Look) {
     let Look { pins, .. } = move l
-    pins.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
+    pins.drain_with(|move b: Pin| { b.free() })
 }
 
 /// Bytes found.
@@ -152,7 +200,7 @@ pub fn Look.layout(l: Look, fetched: ReadPlan) -> ReadPlan {
 pub fn Look.copy_to(l: Look, mut out: Vec<u8>, at: ReadPlan) {
     for p in l.parts {
         let .Some(to) = at.locate(p.off, p.len) else { continue }
-        l.pins[p.id].with(|b: Vec<u8>| { copy_into(mut out, to, b[p.at..p.at + p.len]) })
+        l.pins[p.id].with<()>(|b: [u8]| { copy_into(mut out, to, b[p.at..p.at + p.len]) })
     }
 }
 
@@ -166,7 +214,7 @@ pub fn Look.with<R>(l: Look, body: |[u8], ReadPlan| -> R from {}) -> R {
             at.ats.push(p.at)
             at.total += p.len
         }
-        return l.pins[0].with(|b: Vec<u8>| -> R { body(b.view_of(), at) })
+        return l.pins[0].with<R>(|b: [u8]| -> R { body(b, at) })
     }
     let none = ReadPlan { offs: [], lens: [], ats: [], total: 0, waste: 0 }
     let at: ReadPlan = l.layout(none)
@@ -182,10 +230,46 @@ pub fn copy_into(mut out: Vec<u8>, at: u64, from: [u8]) {
 }
 
 /// Finds what the cache has of `wanted`.
-pub fn Cache.look(c: Cache, url: str, wanted: Vec<Range>) -> Look {
+pub fn Cache.look(c: Cache, url: str, wanted: Vec<Range>) -> Look needs { std.sys.Fs, std.sys.Clock } {
+    let l: Look = c.in_memory(url, wanted)
+    if is_local(url) { return l }
+    for k in 0..c.disk.len() { if l.missing.len() > 0 { c.add_from(k, url, mut l) } }
+    l
+}
+
+/// Adds what the `k`th of the places in files has of what `l` misses. The places before it get that too.
+priv fn Cache.add_from(c: Cache, k: u64, url: str, mut l: Look) needs { std.sys.Fs, std.sys.Clock } {
+    let gaps: Vec<Range> = std.mem.take(mut l.missing)
+    let have: Vec<Piece> = []
+    let FromDisk { ranges, bodies } = c.disk[k].fetch(url, gaps)
+    bodies.drain_with(|move b: Pin| {
+        let r: Range = ranges[have.len()]
+        let at: ReadPlan = plan_reads([r], 0, std.u64.MAX)
+        have.push(Piece { off: r.off, len: r.len, at: 0, id: l.pins.len() })
+        for j in 0..k { b.with<()>(|x: [u8]| { c.disk[j].store(url, at, x) }) }
+        if b is .Buffer(x) { c.keep_shared(url, at, x.share()) }
+        l.pins.push_linear(move b)
+    })
+    have.sort_by { a, b => a.off.cmp(b.off) }
+    for g in gaps {
+        let from: u64 = g.off
+        for p in have {
+            let lo: u64 = std.num.max(from, p.off)
+            let hi: u64 = std.num.min(g.off + g.len, p.off + p.len)
+            if hi <= lo { continue }
+            if lo > from { l.missing.push(Range { off: from, len: lo - from }) }
+            l.parts.push(Piece { off: lo, len: hi - lo, at: lo - p.off, id: p.id })
+            from = hi
+        }
+        if from < g.off + g.len { l.missing.push(Range { off: from, len: g.off + g.len - from }) }
+    }
+    l.parts.sort_by { a, b => a.off.cmp(b.off) }
+}
+
+priv fn Cache.in_memory(c: Cache, url: str, wanted: Vec<Range>) -> Look {
     let rs: ReadPlan = plan_reads(wanted, 0, std.u64.MAX)
     c.state.with(|mut k: Kept| -> Look {
-        let l = Look { parts: [], pins: Vec.new_linear<std.sync.Shared<Vec<u8>>>(), missing: [] }
+        let l = Look { parts: [], pins: Vec.new_linear<Pin>(), missing: [] }
         let ids: Vec<u64> = []
         for i in 0..rs.offs.len() {
             let from: u64 = rs.offs[i]
@@ -207,7 +291,7 @@ pub fn Cache.look(c: Cache, url: str, wanted: Vec<Range>) -> Look {
             if from < end { l.missing.push(Range { off: from, len: end - from }) }
         }
         for id in ids {
-            if k.entries[id].bytes is .Some(b) { l.pins.push_linear(b.share()) }
+            if k.entries[id].bytes is .Some(b) { l.pins.push_linear(.Buffer(b.share())) }
             use_again(mut k, id, c.cap)
         }
         l
@@ -215,7 +299,18 @@ pub fn Cache.look(c: Cache, url: str, wanted: Vec<Range>) -> Look {
 }
 
 /// The bytes of `wanted` that aren't in the cache.
-pub fn Cache.missing(c: Cache, url: str, wanted: Vec<Range>) -> u64 {
+pub fn Cache.missing(c: Cache, url: str, wanted: Vec<Range>) -> u64 needs { std.sys.Fs } {
+    let n: u64 = c.not_in_memory(url, wanted)
+    if n == 0 || is_local(url) { return n }
+    let l: Look = c.in_memory(url, wanted)
+    // What one place has of it, and another of the rest, isn't put together here.
+    let there: u64 = 0
+    for k in 0..c.disk.len() { if there < n { there = std.num.max(there, c.disk[k].covers(url, l.missing)) } }
+    l.free()
+    n - std.num.min(n, there)
+}
+
+priv fn Cache.not_in_memory(c: Cache, url: str, wanted: Vec<Range>) -> u64 {
     let rs: ReadPlan = plan_reads(wanted, 0, std.u64.MAX)
     c.state.with(|mut k: Kept| -> u64 {
         let n: u64 = rs.total
@@ -250,10 +345,16 @@ pub fn Cache.stretches(c: Cache, url: str, r: Range) -> u64 {
 }
 
 /// Keeps `bytes`, read as `at` says. What the cache already has of them is left as it is.
-pub fn Cache.keep(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) {
-    let n: u64 = bytes.len()
-    if n == 0 || n > c.cap / 4 || at.total != n { return }
-    let whole: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move bytes)
+pub fn Cache.keep(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    if at.total != bytes.len() { return }
+    if !is_local(url) { for k in 0..c.disk.len() { c.disk[k].store(url, at, bytes) } }
+    c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(move bytes))
+}
+
+/// [[Cache.keep]] in memory only.
+priv fn Cache.keep_shared(c: Cache, url: str, at: ReadPlan, move whole: std.sync.Shared<Vec<u8>>) {
+    let n: u64 = at.total
+    if n == 0 || n > c.cap / 4 { return std.sync.Shared.release<Vec<u8>>(move whole) }
     // The lock isn't held while buffers are given back to the system.
     let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
         let dropped: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
@@ -290,16 +391,24 @@ pub fn Cache.keep(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) {
 }
 
 /// All of the object kept under `url` with [[Cache.put]].
-pub fn Cache.get(c: Cache, url: str) -> Option<Vec<u8>> {
-    let l: Look = c.look(url, [Range { off: 0, len: std.u64.MAX }])
+pub fn Cache.get(c: Cache, url: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } {
+    let l: Look = c.in_memory(url, [Range { off: 0, len: std.u64.MAX }])
     let out: Option<Vec<u8>> = if l.empty() { .None } else { .Some(l.with<Vec<u8>>(|b: [u8], _: ReadPlan| -> Vec<u8> { b.to_vec() })) }
     l.free()
-    out
+    if out is .Some(_) || is_local(url) { return out }
+    for k in 0..c.disk.len() {
+        let .Some((r, b)) = c.disk[k].longest(url) else { continue }
+        let at: ReadPlan = plan_reads([r], 0, std.u64.MAX)
+        for j in 0..k { c.disk[j].store(url, at, b) }
+        c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(b.clone()))
+        return .Some(b.clone())
+    }
+    .None
 }
 
 /// Keeps `bytes` under `url` as one value.
-pub fn Cache.put(c: Cache, url: str, bytes: [u8]) {
-    if bytes.len() <= c.cap / 4 { c.keep(url, ReadPlan.identity(bytes.len()), bytes.to_vec()) }
+pub fn Cache.put(c: Cache, url: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    if c.disk.len() > 0 || bytes.len() <= c.cap / 4 { c.keep(url, ReadPlan.identity(bytes.len()), bytes.to_vec()) }
 }
 
 /// Fills a free place. What was there is gone already.

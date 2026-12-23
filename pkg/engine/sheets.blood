@@ -1,0 +1,476 @@
+/// Metadata tables: `t.snapshots`, `t.files` and the others of Iceberg's `MetadataTableType`, with the columns that
+/// they have there. Their rows are made when a query opens them, and kept in memory.
+namespace engine
+
+/// Rows with what is needed to read them.
+pub struct Sheet {
+    priv n: u64 = 0,
+    /// What each column is made of, by its name.
+    priv shapes: Vec<Vec<iceberg.Part>>,
+    priv cols: Vec<exec.Col>,
+    /// The strings of each column whose values are such.
+    priv words: Vec<parquet.StrTable>,
+}
+
+/// The kinds, by the names that follow the table's.
+priv const SHEETS: Vec<str> = ["entries", "files", "data_files", "delete_files", "history", "metadata_log_entries", "snapshots", "refs", "manifests", "partitions", "all_data_files", "all_delete_files", "all_files", "all_manifests", "all_entries", DELETED_ROWS]
+
+/// The one that is a scan of files, not rows made here: see [[deleted_rows]].
+priv const DELETED_ROWS: str = "position_deletes"
+
+/// The table and the kind that `n` names: `t.files` as in Spark, or `t$files` as in Trino.
+priv fn sheet_name(n: Vec<str>) -> Option<(Vec<str>, str)> {
+    let last: str = n[n.len() - 1].clone()
+    let plain: Vec<str> = n[0..n.len() - 1].to_vec()
+    let at: u64 = last.rfind("$") catch { std.NotFound => 0 }
+    if at > 0 {
+        plain.push(last[0..at].clone())
+        last = last[at + 1..last.len()].clone()
+    }
+    let kind: str = std.text.lower(last)
+    if plain.len() == 0 || !SHEETS.contains(kind) { return .None }
+    .Some((plain, kind))
+}
+
+// ---- Values ----
+
+// A cell is what a value inside another one is: see pkg/scan/nested.blood.
+
+priv fn no_cell() -> Vec<u8> { [0] }
+
+priv fn long_cell(v: i64) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_u64_le(v.to_u64())
+    out
+}
+
+priv fn maybe_long(v: Option<i64>) -> Vec<u8> { if v is .Some(x) { long_cell(x) } else { no_cell() } }
+
+priv fn bytes_cell(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_u32_le(b.len().to_u32())
+    out.push_bytes(b)
+    out
+}
+
+priv fn maybe_text(s: Option<str>) -> Vec<u8> { if s is .Some(x) { bytes_cell(x) } else { no_cell() } }
+
+/// A list of these, or a map of which they are the keys and values in turn.
+priv fn list_cell(items: Vec<Vec<u8>>, each: u64 = 1) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    out.push_u32_le((items.len() / each).to_u32())
+    for i in items { out.push_bytes(i) }
+    out
+}
+
+priv fn struct_cell(fields: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    for f in fields { out.push_bytes(f) }
+    out
+}
+
+/// A value of type `t`, as partitions have it.
+priv fn datum_cell(t: iceberg.Type, d: iceberg.Datum) -> Vec<u8> {
+    if d == .Null { return no_cell() }
+    if t is .Decimal { .. } && (scan.is_long(t) || !(d is .Int(_))) {
+        let w: Vec<u8> = iceberg.wide_of(d)
+        w.reverse()
+        let out: Vec<u8> = [1]
+        out.push_bytes(if scan.is_long(t) { w[0..16] } else { w[0..8] })
+        return out
+    }
+    match d {
+        .Int(v) => long_cell(v),
+        .Text(b) | .Raw(b) => if t is .Float | .Double { maybe_long(iceberg.real_bits(b)) } else { bytes_cell(b) },
+        .Null => no_cell(),
+    }
+}
+
+/// The value of type `t` that a bound is.
+priv fn bound_datum(t: iceberg.Type, b: Option<Vec<u8>>) -> iceberg.Datum {
+    let .Some(x) = b else { return .Null }
+    if t is .Decimal { .. } | .Float | .Double || t.is_bytes() { .Raw(x.clone()) } else { iceberg.decode_value(t, x) ?? .Null }
+}
+
+priv fn single(name: str, t: iceberg.Type) -> Vec<iceberg.Part> { [iceberg.Part { form: .Value, name: name.clone(), typ: t }] }
+
+priv fn parts_within(name: str, form: iceberg.Form, inner: Vec<Vec<iceberg.Part>>) -> Vec<iceberg.Part> {
+    let out: Vec<iceberg.Part> = [iceberg.Part { form: form, name: name.clone() }]
+    for i in inner { out.append_cloned(i) }
+    out[0].size = out.len()
+    out
+}
+
+priv fn map_shape(name: str, key: iceberg.Type, value: iceberg.Type) -> Vec<iceberg.Part> { parts_within(name, .Map, [single("key", key), single("value", value)]) }
+
+priv fn list_shape(name: str, t: iceberg.Type) -> Vec<iceberg.Part> { parts_within(name, .List, [single("element", t)]) }
+
+pub fn Sheet.new(shapes: Vec<Vec<iceberg.Part>>) -> Sheet {
+    Sheet { shapes: shapes.clone(), cols: [exec.Col { typ: .Int, vals: [] } for _ in shapes], words: [parquet.StrTable.new() for _ in shapes] }
+}
+
+/// Adds a row of cells.
+pub fn Sheet.push(mut s: Sheet, cells: Vec<Vec<u8>>) {
+    for i in 0..cells.len() {
+        let b: view Vec<u8> = cells[i]
+        let c: view iceberg.Part = s.shapes[i][0]
+        let there: bool = b[0] != 0
+        let bytes: bool = c.form == .Value && c.typ.is_bytes()
+        let v: i64 = if !there { 0 } else if c.form != .Value { s.words[i].intern(b[1..b.len()]).to_i64() } else if bytes { s.words[i].intern(b[5..b.len()]).to_i64() } else { std.bytes.load_i64_le(b.view_of(), 1) }
+        s.cols[i].append([v], !there, [if there { 1u64 } else { 0 }], 1)
+    }
+    s.n += 1
+}
+
+/// The table that brings the rows of `s`.
+priv fn sheet_table(path: Vec<str>, move s: Sheet) -> TableInfo {
+    let fields: Vec<iceberg.Field> = []
+    for p in s.shapes {
+        let one: bool = p[0].form == .Value
+        fields.push(iceberg.Field { id: iceberg.PLAIN_ID - fields.len().to_i32(), name: p[0].name.clone(), typ: if one { p[0].typ } else { .Other }, required: false, initial: .Null, nested: if one { [] } else { p.clone() } })
+    }
+    TableInfo { path: path.clone(), table: scan.plain_table(path[path.len() - 1], fields, [], [], false), held: [move s] }
+}
+
+// ---- The tables ----
+
+/// The metadata table of `o` that is called `kind`, as `path`. What it reads itself goes to `out`.
+priv fn open_sheet(path: Vec<str>, o: ledger.Open, kind: str, pool: objstore.Pool, mut out: Vec<TableInfo>) -> TableInfo needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if kind == DELETED_ROWS { return deleted_rows(path, o, pool, mut out)? }
+    sheet_table(path, sheet_of(o, kind, pool)?)
+}
+
+/// Every row that a delete file or a deletion vector marks by its position. Files are read as the query runs, in one
+/// scan whose other columns have one value in each. Vectors, which are small, are opened here.
+priv fn deleted_rows(path: Vec<str>, o: ledger.Open, pool: objstore.Pool, mut out: Vec<TableInfo>) -> TableInfo needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let cs: Vec<PartColumn> = part_columns(o)?
+    let ds: Vec<ledger.Held> = if snap_now(o)? is .None { [] } else { [d.clone() for d in (ledger.contents(o, pool) catch { e => fail ledger_error(e) }).deletes if d.file.content == .PositionDeletes] }
+    // The columns that aren't in the files.
+    let told: Vec<(str, iceberg.Type)> = [("_part$i", cs[i].typ) for i in 0..cs.len()]
+    for (name, t) in [("spec_id", iceberg.Type.Long), ("delete_file_path", .Text), ("content_offset", .Long), ("content_size_in_bytes", .Long)] { told.push((name.clone(), t)) }
+    let fields: Vec<iceberg.Field> = delete_fields()
+    let ids: Vec<i32> = []
+    for i in 0..told.len() {
+        ids.push(FIRST_CONSTANT - i.to_i32())
+        fields.push(iceberg.Field { id: ids[i], name: told[i].0.clone(), typ: told[i].1, required: false, initial: .Null })
+    }
+    let shapes: Vec<Vec<iceberg.Part>> = [single(f.name, f.typ) for f in fields]
+    let marked = Sheet.new(shapes)
+    let files: Vec<iceberg.Entry> = []
+    let vectors: Vec<ledger.Held> = []
+    for d in ds {
+        if std.text.eq_ignore_ascii_case(d.file.format, "puffin") { vectors.push(d.clone()); continue }
+        let e: iceberg.Entry = entry_of(d)
+        e.spec_id = 0
+        e.partition = told_of(o, d, cs)
+        files.push(move e)
+    }
+    for d in vectors { if d.file.blob_at is .None || d.file.blob_len is .None { fail said("the deletion vector in ${d.file.url} has no place in its file") } }
+    let ranges: Vec<objstore.Range> = [objstore.Range { off: (d.file.blob_at ?? 0).to_u64(), len: (d.file.blob_len ?? 0).to_u64() } for d in vectors]
+    let blobs: Vec<Vec<u8>> = pool.read_frozen_ranges([d.file.url.clone() for d in vectors], ranges) catch { e => fail .Scan { error: .Store { error: e.clone() } } }
+    for i in 0..vectors.len() {
+        let same: Vec<Vec<u8>> = []
+        let values: Vec<iceberg.Datum> = told_of(o, vectors[i], cs)
+        for k in 0..told.len() { same.push(datum_cell(told[k].1, values[k])) }
+        for at in iceberg.parse_deletion_vector(blobs[i]) catch { e => fail said("the deletion vector in ${vectors[i].file.url} can't be read: $e") } {
+            let row: Vec<Vec<u8>> = [maybe_text(vectors[i].file.referenced), long_cell(at.to_i64())]
+            row.append_cloned(same)
+            marked.push(row)
+        }
+    }
+    let version: str = if o.table.snapshot is .Some(s) { "${s.id}" } else { "" }
+    let sides: Vec<str> = []
+    for (name, scanned) in [("files", true), ("vectors", false)] {
+        let at: Vec<str> = ["\0deletes", o.table.location.clone(), version.clone(), name.clone()]
+        if scanned && files.len() == 0 { continue }
+        if !out.any(|t: TableInfo| -> bool { t.path == at }) {
+            out.push(if scanned { TableInfo { path: at.clone(), table: scan.plain_table(name, fields, [], ids, false), files: files.clone() } } else { sheet_table(at, marked.clone()) })
+        }
+        let parts: str = std.text.join(["${text_cell(cs[i].name)}: _part$i" for i in 0..cs.len()], ", ")
+        let partition: str = if cs.len() > 0 { "{$parts} AS partition, " } else { "" }
+        let place: str = if o.table.version > 2 { ", content_offset, content_size_in_bytes" } else { "" }
+        sides.push("SELECT file_path, pos, ${partition}spec_id, delete_file_path$place FROM ${name_text(at)}")
+    }
+    let q: sql.Query = sql.parse(all_of(sides)) catch { sql.SyntaxError { what, .. } => fail said("$DELETED_ROWS: $what") }
+    TableInfo { path: path.clone(), table: scan.plain_table(DELETED_ROWS, [], [], [], false), instead: [move q] }
+}
+
+/// What [[deleted_rows]] has besides the rows of `d`.
+priv fn told_of(o: ledger.Open, d: ledger.Held, cs: Vec<PartColumn>) -> Vec<iceberg.Datum> {
+    let out: Vec<iceberg.Datum> = unified(o, d, cs)
+    out.push(.Int(d.spec.to_i64()))
+    out.push(.Text(std.bytes.of_str(d.file.url)))
+    for x in [d.file.blob_at, d.file.blob_len] { out.push(if x is .Some(v) { iceberg.Datum.Int(v) } else { .Null }) }
+    out
+}
+
+/// The metadata table of `o` that is called `kind`, whose rows are made here.
+priv fn sheet_of(o: ledger.Open, kind: str, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    try {
+        match kind {
+            "snapshots" => snapshot_sheet(o)?,
+            "history" => history_sheet(o)?,
+            "refs" => refs_sheet(o)?,
+            "metadata_log_entries" => log_sheet(o)?,
+            "manifests" => manifest_sheet(o, false, pool)?,
+            "all_manifests" => manifest_sheet(o, true, pool)?,
+            "partitions" => partition_sheet(o, pool)?,
+            _ => file_sheet(o, kind, pool)?,
+        }
+    } catch { e => fail e.clone() }
+}
+
+priv fn moment_cell(ms: i64) -> Vec<u8> { long_cell(ms * 1000) }
+
+/// A map of the text values in `d`, but for `but`.
+priv fn text_map(d: ledger.Doc, but: str) -> Vec<u8> {
+    let out: Vec<Vec<u8>> = []
+    for k in d.keys() {
+        if k == but { continue }
+        out.push(bytes_cell(k))
+        out.push(maybe_text(d.text(k)))
+    }
+    list_cell(out, 2)
+}
+
+priv fn snapshot_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new([single("committed_at", .TimestampTz), single("snapshot_id", .Long), single("parent_id", .Long), single("operation", .Text), single("manifest_list", .Text), map_shape("summary", .Text, .Text)])
+    for x in o.snaps() catch { e => fail ledger_error(e) } {
+        let told: bool = x.summary.keys().len() > 0
+        s.push([moment_cell(x.at), long_cell(x.id), maybe_long(x.parent), maybe_text(x.summary.text("operation")), if x.list.len() > 0 { bytes_cell(x.list) } else { no_cell() }, if told { text_map(x.summary, "operation") } else { no_cell() }])
+    }
+    s
+}
+
+priv fn history_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new([single("made_current_at", .TimestampTz), single("snapshot_id", .Long), single("parent_id", .Long), single("is_current_ancestor", .Bool)])
+    let ss: Vec<ledger.Snap> = o.snaps() catch { e => fail ledger_error(e) }
+    let line: Vec<i64> = ledger.lineage(ss, ledger.snapshot_id(o) ?? -1)
+    for (at, id) in ledger.current_at(o.doc) catch { _ => fail said("the table's history can't be read") } {
+        let parent: Option<i64> = if ledger.find_snap(ss, id) is .Some(x) { x.parent } else { .None }
+        s.push([moment_cell(at), long_cell(id), maybe_long(parent), long_cell(if line.contains(id) { 1 } else { 0 })])
+    }
+    s
+}
+
+priv fn refs_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new([single("name", .Text), single("type", .Text), single("snapshot_id", .Long), single("max_reference_age_in_ms", .Long), single("min_snapshots_to_keep", .Int), single("max_snapshot_age_in_ms", .Long)])
+    for r in o.refs() catch { e => fail ledger_error(e) } {
+        s.push([bytes_cell(r.name), bytes_cell((if r.branch { "BRANCH" } else { "TAG" })), long_cell(r.snapshot), maybe_long(r.ref_age), maybe_long(r.keep_count), maybe_long(r.keep_age)])
+    }
+    s
+}
+
+priv fn log_sheet(o: ledger.Open) -> Sheet fails { Error } {
+    let s = Sheet.new([single("timestamp", .TimestampTz), single("file", .Text), single("latest_snapshot_id", .Long), single("latest_schema_id", .Int), single("latest_sequence_number", .Long)])
+    let ss: Vec<ledger.Snap> = o.snaps() catch { e => fail ledger_error(e) }
+    let turns: Vec<(i64, i64)> = ledger.current_at(o.doc) catch { _ => fail said("the table's history can't be read") }
+    for (at, url) in o.metadata_files() catch { e => fail ledger_error(e) } {
+        let id: Option<i64> = .None
+        for (when, x) in turns { if when <= at { id = .Some(x) } }
+        let snap: Option<ledger.Snap> = if id is .Some(x) { ledger.find_snap(ss, x) } else { .None }
+        s.push([moment_cell(at), if url.len() > 0 { bytes_cell(url) } else { no_cell() }, maybe_long(id), if snap is .Some(x) && x.schema_id >= 0 { long_cell(x.schema_id) } else { no_cell() }, if snap is .Some(x) { long_cell(x.seq) } else { no_cell() }])
+    }
+    s
+}
+
+/// The snapshot that `o` is at.
+priv fn snap_now(o: ledger.Open) -> Option<ledger.Snap> fails { Error } {
+    let .Some(id) = ledger.snapshot_id(o) else { return .None }
+    ledger.find_snap(o.snaps() catch { e => fail ledger_error(e) }, id)
+}
+
+/// The manifests of one snapshot, or `all`: each as often as there are snapshots with it.
+priv fn manifest_sheet(o: ledger.Open, all: bool, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let shapes: Vec<Vec<iceberg.Part>> = [single("content", .Int), single("path", .Text), single("length", .Long), single("partition_spec_id", .Int), single("added_snapshot_id", .Long)]
+    for name in ["added_data_files_count", "existing_data_files_count", "deleted_data_files_count", "added_delete_files_count", "existing_delete_files_count", "deleted_delete_files_count"] { shapes.push(single(name, .Int)) }
+    shapes.push(parts_within("partition_summaries", .List, [parts_within("element", .Struct, [single("contains_null", .Bool), single("contains_nan", .Bool), single("lower_bound", .Text), single("upper_bound", .Text)])]))
+    if all { shapes.push(single("reference_snapshot_id", .Long)); shapes.push(single("key_metadata", .Binary)) }
+    let s = Sheet.new(shapes)
+    let from: Vec<ledger.Snap> = []
+    if all { from = o.snaps() catch { e => fail ledger_error(e) } } else if snap_now(o)? is .Some(x) { from.push(x.clone()) }
+    for snap in from {
+        for m in o.manifests(snap, pool) catch { e => fail ledger_error(e) } {
+            let counts: Vec<Vec<u8>> = [if n < 0 { no_cell() } else { long_cell(n) } for n in [m.added, m.existing, m.deleted]]
+            let zeros: Vec<Vec<u8>> = [long_cell(0) for _ in 0..3]
+            let row: Vec<Vec<u8>> = [long_cell(if m.deletes { 1 } else { 0 }), bytes_cell(m.url), long_cell(m.size), long_cell(m.spec_id.to_i64()), long_cell(m.snapshot)]
+            row.append_cloned(if m.deletes { zeros } else { counts })
+            row.append_cloned(if m.deletes { counts } else { zeros })
+            row.push(summaries(o, m))
+            if all { row.push(long_cell(snap.id)); row.push(if m.key is .Some(k) { bytes_cell(k) } else { no_cell() }) }
+            s.push(row)
+        }
+    }
+    s
+}
+
+priv fn summaries(o: ledger.Open, m: iceberg.ManifestRecord) -> Vec<u8> {
+    let .Some(spec) = o.table.spec(m.spec_id) else { return no_cell() }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..std.num.min(m.parts.len(), spec.fields.len()) {
+        let (p, f): (iceberg.PartSummary, iceberg.PartField) = (m.parts[i].clone(), spec.fields[i])
+        let t: iceberg.Type = iceberg.parted_type(f.transform, source_type(o, f.source_id))
+        out.push(struct_cell([long_cell(if p.has_null { 1 } else { 0 }), long_cell(if p.has_nan { 1 } else { 0 }), maybe_text(human(f.transform, t, bound_datum(t, p.lo))), maybe_text(human(f.transform, t, bound_datum(t, p.hi)))]))
+    }
+    list_cell(out)
+}
+
+priv fn source_type(o: ledger.Open, id: i32) -> iceberg.Type {
+    if o.table.field_by_id(id) is .Some(f) { return f.typ }
+    for f in o.table.past { if f.id == id { return f.typ } }
+    .Unknown
+}
+
+/// A partition value as Iceberg's `Transform.toHumanString` writes it.
+priv fn human(tr: iceberg.Transform, t: iceberg.Type, d: iceberg.Datum) -> Option<str> {
+    if d == .Null { return .None }
+    if t == .Text { match d { .Text(b) | .Raw(b) => return .Some(str.from_utf8_lossy(b)), _ => {} } }
+    if d is .Int(v) {
+        if tr == .Year { return .Some("${1970 + v}") }
+        if tr == .Month { return .Some("${std.i64.div_floor(v, 12) + 1970}-${two_digits(v - std.i64.div_floor(v, 12) * 12 + 1)}") }
+        if tr == .Hour { return .Some("${cell_text(.Date, long_cell(std.i64.div_floor(v, 24)))}-${two_digits(v - std.i64.div_floor(v, 24) * 24)}") }
+    }
+    let s: str = cell_text(t, datum_cell(t, d))
+    .Some(if t is .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs { s.replace(" ", "T").replace("+00", "+00:00") } else { s })
+}
+
+priv fn two_digits(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// How the value in a cell prints.
+priv fn cell_text(t: iceberg.Type, cell: Vec<u8>) -> str {
+    let whole: Vec<u8> = list_cell([cell.clone()])
+    let s: str = exec.show_nested(list_shape("", t), whole[1..whole.len()])
+    s[1..s.len() - 1].clone()
+}
+
+priv fn partition_sheet(o: ledger.Open, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let cs: Vec<PartColumn> = part_columns(o)?
+    let shapes: Vec<Vec<iceberg.Part>> = []
+    if cs.len() > 0 { shapes.push(part_shape(cs)); shapes.push(single("spec_id", .Int)) }
+    for (name, t) in [("record_count", iceberg.Type.Long), ("file_count", .Int), ("total_data_file_size_in_bytes", .Long), ("position_delete_record_count", .Long), ("position_delete_file_count", .Int), ("equality_delete_record_count", .Long), ("equality_delete_file_count", .Int), ("last_updated_at", .TimestampTz), ("last_updated_snapshot_id", .Long)] { shapes.push(single(name, t)) }
+    let s = Sheet.new(shapes)
+    if ledger.snapshot_id(o) is .None { return s }
+    let c: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+    let times: Map<i64, i64> = Map.new()
+    for x in o.snaps() catch { e => fail ledger_error(e) } { times.insert(x.id, x.at) }
+    for p in tally_parts(o, c, cs, times) {
+        let row: Vec<Vec<u8>> = []
+        if cs.len() > 0 { row.push(struct_cell([datum_cell(cs[i].typ, p.part[i]) for i in 0..cs.len()])); row.push(long_cell(p.spec.to_i64())) }
+        for n in [p.rows, p.files, p.bytes, p.position_rows, p.position_files + p.vectors, p.equality_rows, p.equality_files] { row.push(long_cell(n)) }
+        row.push(if p.by >= 0 { moment_cell(p.at) } else { no_cell() })
+        row.push(if p.by >= 0 { long_cell(p.by) } else { no_cell() })
+        s.push(row)
+    }
+    s
+}
+
+priv fn part_shape(cs: Vec<PartColumn>) -> Vec<iceberg.Part> { parts_within("partition", .Struct, [single(c.name, c.typ) for c in cs]) }
+
+/// A single value of the table's rows, which files have statistics of.
+priv struct Metered {
+    priv id: i32,
+    priv name: str,
+    priv typ: iceberg.Type,
+}
+
+priv fn metered(fields: Vec<iceberg.Field>) -> Vec<Metered> {
+    let out: Vec<Metered> = []
+    for f in fields {
+        if f.nested.len() == 0 || f.typ.is_rich() {
+            if f.typ != .Other { out.push(Metered { id: f.id, name: f.name.clone(), typ: f.typ }) }
+        } else if f.nested[0].form != .Struct { values_in(f.nested, 0, f.name, mut out) }
+    }
+    out.sort_by(|a: Metered, b: Metered| -> std.Ordering { a.name.cmp(b.name) })
+    out
+}
+
+/// The single values inside `parts[i]`, which is called `name`.
+priv fn values_in(parts: Vec<iceberg.Part>, i: u64, name: str, mut out: Vec<Metered>) {
+    if parts[i].form == .Value { return out.push(Metered { id: parts[i].id, name: name.clone(), typ: parts[i].typ }) }
+    for k in iceberg.parts_of(parts, i) { values_in(parts, k, "$name.${parts[k].name}", mut out) }
+}
+
+priv fn has_bounds(t: iceberg.Type) -> bool { !t.is_rich() && t != .Unknown && t != .Other }
+
+/// `files` and its kin, and `entries`, which have the same inside a struct.
+priv fn file_sheet(o: ledger.Open, kind: str, pool: objstore.Pool) -> Sheet needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let all: bool = kind.starts_with("all_")
+    let what: str = if all { kind[4..kind.len()].clone() } else { kind.clone() }
+    let entries: bool = what == "entries"
+    let cs: Vec<PartColumn> = part_columns(o)?
+    let ms: Vec<Metered> = metered(o.table.fields)
+    let of_file: Vec<Vec<iceberg.Part>> = [single("content", .Int), single("file_path", .Text), single("file_format", .Text), single("spec_id", .Int)]
+    if cs.len() > 0 { of_file.push(part_shape(cs)) }
+    for x in [single("record_count", .Long), single("file_size_in_bytes", .Long), map_shape("column_sizes", .Int, .Long), map_shape("value_counts", .Int, .Long), map_shape("null_value_counts", .Int, .Long), map_shape("nan_value_counts", .Int, .Long), map_shape("lower_bounds", .Int, .Binary), map_shape("upper_bounds", .Int, .Binary), single("key_metadata", .Binary), list_shape("split_offsets", .Long), list_shape("equality_ids", .Int), single("sort_order_id", .Int), single("first_row_id", .Long), single("referenced_data_file", .Text), single("content_offset", .Long), single("content_size_in_bytes", .Long)] { of_file.push(x.clone()) }
+    let metrics: Vec<Vec<iceberg.Part>> = []
+    for m in ms {
+        let each: Vec<Vec<iceberg.Part>> = [single("column_size", .Long), single("value_count", .Long), single("null_value_count", .Long), single("nan_value_count", .Long)]
+        if has_bounds(m.typ) { each.push(single("lower_bound", m.typ)); each.push(single("upper_bound", m.typ)) }
+        metrics.push(parts_within(m.name, .Struct, each))
+    }
+    let shapes: Vec<Vec<iceberg.Part>> = if entries { [single("status", .Int), single("snapshot_id", .Long), single("sequence_number", .Long), single("file_sequence_number", .Long), parts_within("data_file", .Struct, of_file)] } else { of_file }
+    shapes.push(parts_within("readable_metrics", .Struct, metrics))
+    let s = Sheet.new(shapes)
+
+    let from: Vec<iceberg.ManifestRecord> = []
+    if all { from = o.reachable(pool) catch { e => fail ledger_error(e) } } else if snap_now(o)? is .Some(x) { from = o.manifests(x, pool) catch { e => fail ledger_error(e) } }
+    from = [m.clone() for m in from if !(what == "data_files" && m.deletes) && !(what == "delete_files" && !m.deletes)]
+    o.each_manifest(from, pool, |m: iceberg.ManifestRecord, fs: Vec<iceberg.FileRecord>| {
+        for f in fs {
+            if f.status == .Deleted && !entries { continue }
+            let row: Vec<Vec<u8>> = [
+                long_cell(match f.content { .Data => 0, .PositionDeletes => 1, .EqualityDeletes => 2 }), bytes_cell(f.url), bytes_cell(f.format), long_cell(m.spec_id.to_i64()),
+            ]
+            if cs.len() > 0 {
+                let p: Vec<iceberg.Datum> = unified(o, ledger.Held { spec: m.spec_id, file: f.clone() }, cs)
+                row.push(struct_cell([datum_cell(cs[i].typ, p[i]) for i in 0..cs.len()]))
+            }
+            row.push(long_cell(f.rows))
+            row.push(long_cell(f.size))
+            for x in [f.sizes.view_of(), f.values.view_of(), f.nulls.view_of(), f.nans.view_of()] { row.push(counts_cell(x)) }
+            for x in [f.lows.view_of(), f.highs.view_of()] { row.push(bounds_cell(x)) }
+            row.push(if f.key is .Some(k) { bytes_cell(k) } else { no_cell() })
+            for x in [f.splits.view_of(), f.equality_ids.view_of()] { row.push(if x.len() == 0 { no_cell() } else { list_cell([long_cell(v) for v in x]) }) }
+            for x in [f.order, f.first_row] { row.push(maybe_long(x)) }
+            row.push(maybe_text(f.referenced))
+            for x in [f.blob_at, f.blob_len] { row.push(maybe_long(x)) }
+            let shown: Vec<Vec<u8>> = []
+            for c in ms {
+                let each: Vec<Vec<u8>> = [maybe_long(under(f.sizes, c.id)), maybe_long(under(f.values, c.id)), maybe_long(under(f.nulls, c.id)), maybe_long(under(f.nans, c.id))]
+                if has_bounds(c.typ) { for x in [f.lows.view_of(), f.highs.view_of()] { each.push(datum_cell(c.typ, bound_datum(c.typ, bytes_under(x, c.id)))) } }
+                shown.push(struct_cell(each))
+            }
+            if entries {
+                let status: i64 = match f.status { .Existing => 0, .Added => 1, .Deleted => 2 }
+                row = [long_cell(status), maybe_long(f.snapshot), maybe_long(f.seq), maybe_long(f.file_seq), struct_cell(row)]
+            }
+            row.push(struct_cell(shown))
+            s.push(row)
+        }
+    }) catch { e => fail ledger_error(e) }
+    s
+}
+
+priv fn under(xs: Vec<(i32, i64)>, id: i32) -> Option<i64> {
+    for (k, v) in xs { if k == id { return .Some(v) } }
+    .None
+}
+
+priv fn bytes_under(xs: [(i32, Vec<u8>)], id: i32) -> Option<Vec<u8>> {
+    for (k, v) in xs { if k == id { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn counts_cell(xs: [(i32, i64)]) -> Vec<u8> {
+    if xs.len() == 0 { return no_cell() }
+    let out: Vec<Vec<u8>> = []
+    for (k, v) in xs { out.push(long_cell(k.to_i64())); out.push(long_cell(v)) }
+    list_cell(out, 2)
+}
+
+priv fn bounds_cell(xs: [(i32, Vec<u8>)]) -> Vec<u8> {
+    if xs.len() == 0 { return no_cell() }
+    let out: Vec<Vec<u8>> = []
+    for (k, v) in xs { out.push(long_cell(k.to_i64())); out.push(bytes_cell(v)) }
+    list_cell(out, 2)
+}

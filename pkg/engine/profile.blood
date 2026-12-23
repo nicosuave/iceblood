@@ -1,0 +1,205 @@
+/// `EXPLAIN ANALYZE`: what each part of a query did, in the order they ran, beside what the planner expected.
+namespace engine
+
+/// One pipeline, or one operation over whole tables.
+pub struct Profile {
+    pub what: str,
+    pub stages: Vec<exec.Stage>,
+    /// What each scan in it read, by the branch of a union it is.
+    pub scans: Vec<(u64, scan.ScanStats)>,
+    pub rows: u64,
+    pub ns: u64,
+    /// What came over the network meanwhile.
+    pub bytes: u64,
+    pub requests: u64,
+}
+
+/// Where the clock and the network stood.
+@derive(Copy)
+priv struct Since {
+    priv ns: u64,
+    priv bytes: u64,
+    priv requests: u64,
+}
+
+priv fn since(pool: objstore.Pool) -> Since {
+    let s: objstore.TransportStats = pool.stats()
+    Since { ns: std.perf.now_ns(), bytes: s.bytes, requests: s.requests }
+}
+
+/// [[since]] when somebody asks.
+priv fn begun(r: Runner, pool: objstore.Pool) -> Since { if r.ctx.measure { since(pool) } else { Since { ns: 0, bytes: 0, requests: 0 } } }
+
+/// Notes what ran since `from` and left `rows` rows.
+priv fn noted(mut r: Runner, what: str, from: Since, rows: u64, move scans: Vec<(u64, scan.ScanStats)>, pool: objstore.Pool) {
+    if !r.ctx.measure { return }
+    let now: Since = since(pool)
+    let stages: Vec<exec.Stage> = r.ctx.take_stages(rows)
+    for s in mut stages { s.what = r.named(s.what) }
+    r.profile.push(Profile { what: r.named(what), stages: move stages, scans: move scans, rows: rows, ns: now.ns - from.ns, bytes: now.bytes - from.bytes, requests: now.requests - from.requests })
+}
+
+/// Notes that the last scan of `branch` is one of table `name`, of which `guess` rows were expected.
+priv fn expect_scan(mut r: Runner, branch: u64, name: str, guess: f64) {
+    if r.profile.len() == 0 { return }
+    let p: u64 = r.profile.len() - 1
+    for i in 0..r.profile[p].stages.len() {
+        if r.profile[p].stages[i].branch != branch || r.profile[p].stages[i].what != "scan" { continue }
+        r.profile[p].stages[i].what = "scan $name"
+        r.profile[p].stages[i].guess = .Some(guess)
+        return
+    }
+}
+
+/// Notes how many rows were expected of the last pipeline.
+priv fn expect_end(mut r: Runner, guess: f64) {
+    if r.profile.len() == 0 { return }
+    let p: u64 = r.profile.len() - 1
+    for i in 0..r.profile[p].stages.len() { if r.profile[p].stages[i].what.starts_with("into ") { r.profile[p].stages[i].guess = .Some(guess) } }
+}
+
+/// How many rows the planner expects of a scan by its own filters. The keys that earlier tables left for it come on top.
+priv fn scan_guess(r: Runner, d: ScanDraft) -> f64 { draft_rows(d, r.tables[d.table].table, r.stats[d.table], r.known) }
+
+/// How many rows the planner expects of `p`. Asking leaves no trace, so the query runs as it would have.
+priv fn quiet_guess(mut r: Runner, p: Plan) -> f64 {
+    let known: Map<u64, ColumnStats> = r.known.clone()
+    let (n, _) = estimate(mut r, p)
+    r.known = move known
+    n
+}
+
+/// `text` with the names of columns for their numbers, `#12`, where they have one.
+fn Runner.named(r: Runner, text: str) -> str {
+    let parts: Vec<str> = text.replace("Op.", "").split("#")
+    let out: str = parts[0].clone()
+    for p in parts[1..] {
+        let b: [u8] = std.bytes.of_str(p)
+        let n: u64 = 0
+        let id: u64 = 0
+        while n < b.len() && n < 9 && b[n] >= 48 && b[n] <= 57 {
+            id = id * 10 + (b[n] - 48).to_u64()
+            n += 1
+        }
+        let name: str = if n > 0 && id < r.columns.len() { r.columns[id].name.clone() } else { "" }
+        if name.len() > 0 {
+            out.push(name)
+            out.push(p[n..])
+        } else {
+            out.push("#")
+            out.push(p)
+        }
+    }
+    out
+}
+
+// ---- As text ----
+
+/// Labels longer than this are cut.
+priv const WIDEST_LABEL: u64 = 90
+
+priv fn shorter(s: str) -> str {
+    if s.len() <= WIDEST_LABEL { return s.clone() }
+    let end: u64 = WIDEST_LABEL - 3
+    let b: [u8] = std.bytes.of_str(s)
+    while end > 0 && b[end] & 0xc0 == 0x80 { end -= 1 }
+    "${s[..end]}..."
+}
+
+/// A whole number with commas between the thousands.
+priv fn grouped(n: u64) -> str {
+    let s: str = "$n"
+    let out: str = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push(",") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn thousandths(n: u64, unit: str) -> str { "${grouped(n / 1000)}.${n / 100 % 10}${n / 10 % 10} $unit" }
+
+priv fn shown_time(ns: u64) -> str { thousandths(ns / 1000, "ms") }
+
+priv fn shown_bytes(n: u64) -> str { if n < 1_000_000 { "${grouped(n)} bytes" } else { thousandths(n / 1000, "MB") } }
+
+priv fn over_net(bytes: u64, requests: u64) -> str { if requests == 0 { "" } else { ", ${shown_bytes(bytes)} in ${grouped(requests)} requests" } }
+
+priv fn rounded(f: f64) -> u64 { if f < 1e18 { f.to_u64() } else { std.u64.MAX } }
+
+priv fn to_right(s: str, n: u64) -> str { "${std.text.repeat(" ", std.u64.saturating_sub(n, s.len()))}$s" }
+
+/// What a scan left out, in a line.
+priv fn scan_line(s: scan.ScanStats) -> str {
+    let out: str = "read ${grouped(s.rows_in)} rows of ${grouped(s.files)} of ${grouped(s.files + s.files_pruned)} files, ${grouped(s.groups - std.num.min(s.groups, s.groups_pruned))} of ${grouped(s.groups)} row groups, ${grouped(s.cursors.pages)} pages with ${shown_bytes(s.cursors.bytes_read)}"
+    if s.pages_pruned + s.cursors.pages_skipped > 0 { out.push("; skipped ${grouped(s.pages_pruned + s.cursors.pages_skipped)} pages") }
+    if s.counted > 0 { out.push("; ${grouped(s.counted)} files counted from metadata") }
+    if s.past_bar > 0 { out.push("; ${grouped(s.past_bar)} parts were past the last row wanted") }
+    if s.bloom_pruned > 0 { out.push("; Bloom filters ruled out ${grouped(s.bloom_pruned)} row groups") }
+    if s.dict_pruned > 0 { out.push("; dictionaries ruled out ${grouped(s.dict_pruned)} parts") }
+    if s.searched > 0 { out.push("; ${grouped(s.searched)} files looked up in a text index") }
+    if s.memory_bytes > 0 { out.push("; ${shown_bytes(s.memory_bytes)} were in memory") }
+    out
+}
+
+/// The answer to `EXPLAIN ANALYZE`: a table of steps for each pipeline. `plan_ns` is what planning took.
+pub fn Answer.profile_text(a: Answer, plan_ns: u64) -> str {
+    let all: Vec<Profile> = a.runner.profile.clone()
+    let ns: u64 = plan_ns
+    let bytes: u64 = 0
+    let requests: u64 = 0
+    for p in all {
+        ns += p.ns
+        bytes += p.bytes
+        requests += p.requests
+    }
+    let wide: u64 = 4
+    for p in all { for s in p.stages { wide = std.num.max(wide, shorter(s.what).len()) } }
+    let out: Vec<str> = ["${grouped(a.rows())} rows in ${shown_time(ns)}, of which planning ${shown_time(plan_ns)}${over_net(bytes, requests)}"]
+    for k in 0..all.len() {
+        let p: view Profile = all[k]
+        out.push("")
+        out.push("${k + 1}. ${shorter(p.what)}: ${grouped(p.rows)} rows in ${shown_time(p.ns)}${over_net(p.bytes, p.requests)}")
+        for (b, s) in p.scans { out.push("   ${if p.scans.len() > 1 { "branch ${b + 1} " } else { "" }}${scan_line(s)}") }
+        if p.stages.len() == 0 { continue }
+        out.push("   step${std.text.repeat(" ", wide - 4)}${to_right("expected", 16)}${to_right("rows", 16)}${to_right("all workers", 14)}${to_right("elapsed", 14)}")
+        for s in p.stages {
+            let label: str = shorter(s.what)
+            let gap: str = std.text.repeat(" ", wide - label.len())
+            if s.is_alone() { out.push("   $label$gap${to_right("", 46)}${to_right(shown_time(s.alone_ns), 14)}") } else {
+                out.push("   $label$gap${to_right(if s.guess is .Some(g) { grouped(rounded(g)) } else { "" }, 16)}${to_right(grouped(s.rows), 16)}${to_right(shown_time(s.busy_ns), 14)}")
+            }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+// ---- As JSON ----
+
+priv fn json_scan(b: u64, s: scan.ScanStats) -> str {
+    let xs: [(str, u64); 17] = [
+        ("branch", b), ("files", s.files), ("files_skipped", s.files_pruned), ("manifests", s.manifests), ("manifests_skipped", s.manifests_pruned), ("row_groups", s.groups),
+        ("row_groups_skipped", s.groups_pruned), ("pages", s.cursors.pages), ("pages_skipped", s.pages_pruned + s.cursors.pages_skipped), ("page_bytes", s.cursors.bytes_read),
+        ("gap_bytes", s.gap_bytes), ("memory_bytes", s.memory_bytes), ("rows_read", s.rows_in), ("rows", s.rows_out), ("files_counted", s.counted), ("bloom_skipped", s.bloom_pruned),
+        ("past_bar", s.past_bar),
+    ]
+    "{${std.text.join(["\"$name\":$n" for (name, n) in xs], ",")}}"
+}
+
+priv fn json_stage(s: exec.Stage) -> str {
+    let what: str = std.json.encode<str>(s.what)
+    if s.is_alone() { return "{\"step\":$what,\"elapsed_ns\":${s.alone_ns}}" }
+    let guess: str = if s.guess is .Some(g) { ",\"expected_rows\":${rounded(g)}" } else { "" }
+    "{\"step\":$what,\"branch\":${s.branch}$guess,\"rows\":${s.rows},\"workers_ns\":${s.busy_ns}}"
+}
+
+/// [[Answer.profile_text]] as one JSON object.
+pub fn Answer.profile_json(a: Answer, plan_ns: u64) -> str {
+    let parts: Vec<str> = []
+    for p in a.runner.profile {
+        let scans: str = std.text.join([json_scan(b, s) for (b, s) in p.scans], ",")
+        let stages: str = std.text.join([json_stage(s) for s in p.stages], ",")
+        parts.push("{\"what\":${std.json.encode<str>(p.what)},\"rows\":${p.rows},\"elapsed_ns\":${p.ns},\"bytes\":${p.bytes},\"requests\":${p.requests},\"scans\":[$scans],\"steps\":[$stages]}")
+    }
+    "{\"rows\":${a.rows()},\"planning_ns\":$plan_ns,\"pipelines\":[${std.text.join(parts, ",")}]}"
+}

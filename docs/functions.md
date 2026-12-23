@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 459 of 564 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 480 of 564 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -24,6 +24,10 @@ and are [compared with it on random calls](../tests/functions).
   [`pkg/engine/numbers.blood`](../pkg/engine/numbers.blood). Sines, logarithms and the like are in [`pkg/reals`](../pkg/reals), whose tables
   [`real_tables.py`](../tests/functions/real_tables.py) writes.
 - One of dates and times that is arithmetic on up to three numbers is a [`Moment`](../pkg/exec/moments.blood), which runs a batch at a time.
+
+- One that gives something else each time is a [`Draw`](../pkg/exec/chance.blood). Two calls are never taken for one, and the planner keeps their
+  column where it is ([`chance.blood`](../pkg/engine/chance.blood)), so that everything that reads it sees the same values.
+- One that takes any number of arguments of any type, as `format` does, is a `Word` for which `gathers` is true.
 
 ## Where we differ on purpose
 
@@ -51,6 +55,15 @@ and are [compared with it on random calls](../tests/functions).
 - `j -> 'a' = 1` means `j -> ('a' = 1)`, as in DuckDB, since `->` was once its sign for lambdas. `->>` binds closer.
 - Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
   The session's time zone is always UTC.
+- `hash` gives DuckDB's numbers, but a column of INTEGER is hashed as the BIGINT it is here, which is another number below 0. Lists, structs,
+  maps and intervals can't be hashed. `md5_number` needs 128 bits without a sign, so there are only its two halves.
+- `random`, `uuid` and `uuidv7` draw from the same generator as DuckDB, each worker a sequence of its own. `setseed` holds for the calls after it in
+  its own statement, as in `select setseed(0.5), random()`, since a statement is all there is here. With one worker the numbers are then those that
+  DuckDB gives with one thread after a statement with `setseed`. With more, which rows get which numbers depends on timing. Without `setseed`
+  the seed comes from the operating system. The time in a `uuidv7` is when the query began.
+- `format` and `printf` write the digits that a number has. DuckDB's `{:f}` can make up those after about the 20th from 1e45 up, and with `#` it
+  writes the point twice when there is nothing after it. Dates, lists and the like are written as text.
+- `switch` takes maps whose values are columns too. `equi_width_bins` takes constant numbers, not dates or times.
 
 ## The list
 
@@ -84,18 +97,18 @@ Missing: `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arg_max_nu
 
 ### Numbers
 
-Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `round`, `round_even`, `roundbankers`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
+Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `random`, `round`, `round_even`, `roundbankers`, `setseed`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
 
-Missing: `bit_position`, `bitstring`, `equi_width_bins`, `get_bit`, `random`, `set_bit`, `setseed`.
+Missing: `bit_position`, `bitstring`, `get_bit`, `set_bit`.
 
 ### Text and bytes
 
-Built: `ascii`, `bar`, `base64`, `bin`, `char_length`, `character_length`, `concat`, `concat_ws`, `damerau_levenshtein`, `decode`, `editdist3`, `encode`, `ends_with`, `formatReadableDecimalSize`, `formatReadableSize`, `format_bytes`, `from_base64`, `from_binary`, `from_hex`, `hamming`, `hex`, `instr`, `jaccard`, `jaro_similarity`, `jaro_winkler_similarity`, `lcase`, `left`, `left_grapheme`, `length`, `length_grapheme`, `levenshtein`, `lower`, `lpad`, `ltrim`, `md5`, `mismatches`, `octet_length`, `ord`, `overlay`, `parse_dirname`, `parse_dirpath`, `parse_filename`, `parse_path`, `position`, `prefix`, `repeat`, `replace`, `reverse`, `right`, `right_grapheme`, `rpad`, `rtrim`, `sha1`, `sha256`, `split`, `split_part`, `starts_with`, `str_split`, `string_split`, `string_to_array`, `strlen`, `strpos`, `substr`, `substring`, `substring_grapheme`, `suffix`, `to_base64`, `to_binary`, `to_hex`, `translate`, `trim`, `ucase`, `unbin`, `unhex`, `unicode`, `upper`, `url_decode`, `url_encode`.
+Built: `ascii`, `bar`, `base64`, `bin`, `char_length`, `character_length`, `concat`, `concat_ws`, `damerau_levenshtein`, `decode`, `editdist3`, `encode`, `ends_with`, `format`, `formatReadableDecimalSize`, `formatReadableSize`, `format_bytes`, `from_base64`, `from_binary`, `from_hex`, `hamming`, `hash`, `hex`, `instr`, `jaccard`, `jaro_similarity`, `jaro_winkler_similarity`, `lcase`, `left`, `left_grapheme`, `length`, `length_grapheme`, `levenshtein`, `lower`, `lpad`, `ltrim`, `md5`, `md5_number_lower`, `md5_number_upper`, `mismatches`, `nfc_normalize`, `octet_length`, `ord`, `overlay`, `parse_dirname`, `parse_dirpath`, `parse_filename`, `parse_formatted_bytes`, `parse_path`, `position`, `prefix`, `printf`, `repeat`, `replace`, `reverse`, `right`, `right_grapheme`, `rpad`, `rtrim`, `sha1`, `sha256`, `split`, `split_part`, `starts_with`, `str_split`, `string_split`, `string_to_array`, `strip_accents`, `strlen`, `strpos`, `substr`, `substring`, `substring_grapheme`, `suffix`, `to_base64`, `to_binary`, `to_hex`, `translate`, `trim`, `ucase`, `unbin`, `unhex`, `unicode`, `upper`, `url_decode`, `url_encode`.
 
-Missing: `format`, `hash`, `md5_number`, `md5_number_lower`, `md5_number_upper`, `nfc_normalize`, `parse_formatted_bytes`, `printf`, `strip_accents`.
+Missing: `md5_number`.
 
 ### Other
 
-Built: `ago`, `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `typeof`, `version`.
+Built: `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
 
-Missing: `aggregate`, `assert_true`, `error`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`.
+Missing: `aggregate`, `lttb`.

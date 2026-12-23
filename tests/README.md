@@ -31,12 +31,13 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, and keys that run out during a query |
-| [lakekeeper](lakekeeper/README.md) | The same tables through a real Lakekeeper, by hand |
+| [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
+| [history](history/README.md) | Earlier states of tables, and metadata tables, against PyIceberg |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
