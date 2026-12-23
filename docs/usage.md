@@ -19,6 +19,26 @@ Otherwise a table is a directory under `--warehouse` (the current directory by d
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
 
+## Making and filling tables
+
+```sql
+create table sales.orders (id bigint not null, at timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
+  partitioned by (day(at), bucket(16, id)) with ('write.parquet.compression-codec' = 'zstd');
+insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
+insert into sales.orders by name select 3 as id, 'us' as region;
+```
+
+A table gets format version 2, or 3 if it has defaults or times in nanoseconds; `with ('format-version' = 3)` chooses.
+`location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
+table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
+
+An insert keeps its query's order within each partition, so `order by` in it gives files that filters skip well. It is
+one snapshot: readers see all of it or nothing. Several writers can insert into a table at once. In a directory each
+change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
+writing only if there is no object yet, as S3 does. A directory that a catalog manages is refused.
+
+The rows of one insert have to fit in memory.
+
 ## Geometries
 
 Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
@@ -123,7 +143,8 @@ curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > 
 
 A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
 Values for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
-[protocol.md](protocol.md) describes it all. To listen where other machines can connect, set
+[protocol.md](protocol.md) describes it all. It only reads, unless it is started with
+`--allow-writes`. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 A result is held in memory until it is read.
 
