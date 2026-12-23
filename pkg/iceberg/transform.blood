@@ -61,9 +61,10 @@ priv fn murmur3(b: [u8]) -> u32 {
 priv fn bucket_of(h: u32, n: u32) -> i64 { ((h & 0x7fff_ffff) % n).to_i64() }
 
 /// The hash of an integer-like value: decimals by their shortest big-endian bytes, everything
-/// else as a little-endian `long`.
+/// else as a little-endian `long`. Nanoseconds hash as the microsecond they are in.
 @overflow(wrap)
-priv fn hash_int(t: Type, v: i64) -> u32 {
+priv fn hash_int(t: Type, x: i64) -> u32 {
+    let v: i64 = if t == .TimestampNs { floor_div(x, 1000) } else { x }
     let b: Vec<u8> = []
     if t is .Decimal { .. } {
         let n: u64 = 1
@@ -130,23 +131,108 @@ priv fn overlaps(lo: i64, hi: i64, plo: Datum, phi: Datum) -> bool {
     true
 }
 
-/// How many distinct integers a filter may allow and still be tried bucket by bucket.
-priv const MAX_BUCKET_PROBES: i64 = 256
+/// How many values a filter may allow and still have each one's partition value worked out.
+priv const MAX_PROBES: u64 = 4096
+
+/// The partition values `tr` gives to the values `p` allows, or `.None` when they are too many or
+/// when a range says as much.
+@overflow(wrap)
+priv fn part_values(tr: Transform, t: Type, p: Pred) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    if p.names.len() > 0 {
+        let .Bucket { n } = tr else { return .None }
+        if p.names.len() > MAX_PROBES { return .None }
+        for s in p.names { out.push(bucket_of(murmur3(s), n)) }
+    } else {
+        if tr == .Identity || tr == .Void || tr == .Unknown || p.lo > p.hi { return .None }
+        if p.bits.len() == 0 {
+            if !(tr is .Bucket { .. }) || (p.hi - p.lo).to_u64() >= MAX_PROBES { return .None }
+            for i in 0..(p.hi - p.lo).to_u64() + 1 { add_part(tr, t, p.lo + i.to_i64(), mut out) }
+        } else {
+            let seen: u64 = 0
+            for w in 0..p.bits.len() {
+                let left: u64 = p.bits[w]
+                while left != 0 {
+                    let v: i64 = p.base + (w * 64 + std.u64.trailing_zeros(left)).to_i64()
+                    left = left & (left - 1)
+                    if v < p.lo || v > p.hi { continue }
+                    seen += 1
+                    if seen > MAX_PROBES { return .None }
+                    add_part(tr, t, v, mut out)
+                }
+            }
+        }
+    }
+    out.sort()
+    out.dedup()
+    .Some(out)
+}
+
+/// Adds the partition values a row with value `v` may be found under.
+priv fn add_part(tr: Transform, t: Type, v: i64, mut out: Vec<i64>) {
+    match tr {
+        .Bucket { n } => { out.push(bucket_of(hash_int(t, v), n)) }
+        .Truncate { width } => { out.push(truncated(v, width.to_i64())) }
+        .Year | .Month | .Day | .Hour => {
+            let x: i64 = time_part(tr, t, v)
+            out.push(x)
+            // Old writers rounded times before 1970 up.
+            if x < 0 { out.push(x + 1) }
+        }
+        .Identity | .Void | .Unknown => { out.push(v) }
+    }
+}
+
+/// `v` rounded down to a multiple of `w`, or `v` itself where that would overflow.
+priv fn truncated(v: i64, w: i64) -> i64 requires w > 0 {
+    if v < std.i64.MIN + w { v } else { floor_div(v, w) * w }
+}
+
+/// Works out the partition values of every filter for every transform that `t` partitions by.
+pub fn prepare(t: Table, mut preds: Vec<Pred>) {
+    for i in 0..preds.len() {
+        let .Some(src) = t.field_by_id(preds[i].field_id) else { continue }
+        for s in t.specs {
+            for f in s.fields {
+                if f.source_id != preds[i].field_id || cached(preds[i], f.transform) is .Some(_) { continue }
+                let .Some(vals) = part_values(f.transform, src.typ, preds[i]) else { continue }
+                preds[i].parts.push(PartValues { transform: f.transform, values: move vals })
+            }
+        }
+    }
+}
+
+priv fn cached(p: Pred, tr: Transform) -> Option<u64> {
+    for i in 0..p.parts.len() { if p.parts[i].transform == tr { return .Some(i) } }
+    .None
+}
+
+/// Whether one of the ascending `xs` can lie between the bounds.
+priv fn any_between(xs: Vec<i64>, lo: Datum, hi: Datum) -> bool {
+    let a: u64 = 0
+    if lo is .Int(l) {
+        let z: u64 = xs.len()
+        while a < z {
+            let mid: u64 = (a + z) / 2
+            if xs[mid] < l { a = mid + 1 } else { z = mid }
+        }
+    }
+    if a >= xs.len() { return false }
+    if hi is .Int(h) { xs[a] <= h } else { true }
+}
 
 /// Whether a partition whose values lie in `lo..=hi` can hold a row matching `p`, where the
 /// partition column is `tr` of a column of type `t`. A bound that isn't known is `.Raw`.
 pub fn may_match(tr: Transform, t: Type, p: Pred, lo: Datum, hi: Datum) -> bool {
     // A transform of null is null, and nulls never match.
     if lo == .Null || hi == .Null { return tr == .Void || tr == .Unknown }
+    if cached(p, tr) is .Some(i) { return any_between(p.parts[i].values, lo, hi) }
+    if part_values(tr, t, p) is .Some(xs) { return any_between(xs, lo, hi) }
     if p.names.len() > 0 {
         for n in p.names {
             let hit: bool = match tr {
                 .Identity => in_text(n, lo, hi),
                 .Truncate { width } => in_text(prefix(n, width), lo, hi),
-                .Bucket { n: k } => {
-                    let b: i64 = bucket_of(murmur3(n), k)
-                    overlaps(b, b, lo, hi)
-                }
                 _ => true,
             }
             if hit { return true }
@@ -154,27 +240,21 @@ pub fn may_match(tr: Transform, t: Type, p: Pred, lo: Datum, hi: Datum) -> bool 
         return false
     }
     match tr {
-        .Identity => overlaps(p.lo, p.hi, lo, hi),
-        .Truncate { width } => {
-            // Only the low end moves: a row at `lo` sits in the bucket that starts at or below it.
-            let w: i64 = width.to_i64()
-            let from: i64 = if p.lo < std.i64.MIN + w { p.lo } else { floor_div(p.lo, w) * w }
-            overlaps(from, p.hi, lo, hi)
-        }
-        .Bucket { n } => {
-            if p.lo < std.i64.MIN / 2 || p.hi > std.i64.MAX / 2 || p.hi - p.lo >= MAX_BUCKET_PROBES { return true }
-            for v in p.lo..p.hi + 1 {
-                let b: i64 = bucket_of(hash_int(t, v), n)
-                if overlaps(b, b, lo, hi) { return true }
-            }
-            false
-        }
+        .Identity => allows(p, lo, hi, 0),
+        .Truncate { width } => allows(p, lo, hi, width.to_i64() - 1),
         .Year | .Month | .Day | .Hour => {
             let a: i64 = if p.lo == std.i64.MIN { p.lo } else { time_part(tr, t, p.lo) }
             let b: i64 = if p.hi == std.i64.MAX { p.hi } else { time_part(tr, t, p.hi) }
             // Old writers rounded times before 1970 up, so allow one partition more there.
             overlaps(a, if b < 0 && b > std.i64.MIN { b + 1 } else { b }, lo, hi)
         }
-        .Void | .Unknown => true,
+        .Bucket { .. } | .Void | .Unknown => true,
     }
+}
+
+/// Whether `p` allows a value from `lo` to `more` past `hi`.
+priv fn allows(p: Pred, lo: Datum, hi: Datum, more: i64) -> bool {
+    let a: i64 = if lo is .Int(l) { std.num.max(l, p.lo) } else { p.lo }
+    let b: i64 = if hi is .Int(h) { std.num.min(std.i64.saturating_add(h, more), p.hi) } else { p.hi }
+    a <= b && (p.bits.len() == 0 || any_member(p.base, p.bits, a, b))
 }
