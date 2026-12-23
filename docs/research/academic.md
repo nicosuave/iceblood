@@ -220,6 +220,14 @@ Where the big table is sorted by such ids, a short list of keys does far more th
 | the lines of one customer's 8 orders | 324 ms, 122 MB read | 72 ms, 1.0 MB read |
 | the lines of the 2 most expensive orders | 276 ms, 87 MB read | 8 ms, 0.2 MB read |
 
+More keys than that pass on their least and greatest text (`text_ends`). It serves ids that begin with the time they were made, such as UUIDs of version 7 and ULIDs: rows written together have ids that lie together, so a filter on the date of one table limits the ids read from the other. Where the keys are random the ends say nothing, so a scan only looks at them if they leave under 70% of the table by the bounds of its files. With such ids and both tables in the order of their dates:
+
+| Query | Keys | Filter alone | With the ends |
+|---|---|---|---|
+| urgent orders of one month | 38,537 | 155 ms, 135 MB read | 15 ms, 2.0 MB read |
+| large orders of the last two weeks | 26,143 | 152 ms, 141 MB read | 11 ms, 1.4 MB read |
+| the orders of a year by priority | 2,275,919 | 550 ms, 131 MB read | 358 ms, 21 MB read |
+
 Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
 Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
