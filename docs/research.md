@@ -311,8 +311,8 @@ Nothing on main writes data files yet. These hold for what will.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | **Missing** |
-| W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | **Missing** |
+| W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | Built: a page of `pkg/pqwrite` ends at 16,384 rows, or before that at 1 MB of text, and every file has page indexes with exact bounds |
+| W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | Built: `INSERT` writes the query's rows in their order, partition by partition, each file from one stretch of them (`pkg/engine/fill.blood`). Workers encode row groups, never files |
 
 ## Bugs the sources fixed, as fixtures
 
