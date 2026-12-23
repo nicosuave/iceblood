@@ -29,7 +29,7 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
 `--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. The scan's buffers, the cache and the answer come on top. Rollups, joins
+the directory that `--temp` names. The scan's buffers, the cache and the answer come on top. Joins
 without an equality and windows without `PARTITION BY` still need their input in memory.
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
