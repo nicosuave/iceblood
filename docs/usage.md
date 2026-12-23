@@ -138,7 +138,19 @@ select count(*) from tickets where not hasToken(body, 'disk')           -- takes
 
 A word is a run of letters and digits, whatever their case. Everything else parts words, so
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
-constant. A null text is neither found nor not found. For now each search reads the text.
+constant. A null text is neither found nor not found.
+
+A search reads the text of every row, unless the column has an index:
+
+```sql
+create index on tickets using text (body)                              -- `with (positions = false)` makes it smaller
+reindex tickets                                                        -- after new data came in
+```
+
+An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
+its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. It serves
+filters whose words are in an eighth of the rows or fewer. Making one takes about eight times as much memory
+as the 128 MB of compressed text that go in a part of it at once.
 
 ## Iceberg REST catalogs
 
