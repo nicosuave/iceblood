@@ -16,7 +16,6 @@ import duckdb
 ICE = sys.argv[1]
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 ROWS = int(sys.argv[3]) if len(sys.argv) > 3 else 20000
-NUMBERS = {"i", "big", "d", "m", "few", "none"}
 QUERIES = [
     "from '{f}'",
     "select * exclude (l, st) from '{f}' where i > 0",
@@ -67,17 +66,17 @@ for q in QUERIES:
         for name, x, y in zip(names, a, b):
             if name == "column_type":
                 # A query's whole numbers are all BIGINT here.
-                ok = x == y or x == "BIGINT" and y in ("INTEGER", "HUGEINT") or x == "DOUBLE" or y == '"NULL"' or "BIGINT" in x
+                ok = x == y or x == y.replace("INTEGER", "BIGINT").replace("HUGEINT", "BIGINT")
             elif name == "approx_unique":
                 exact = db.execute(f'select count(distinct "{b[0]}") from ({q})').fetchone()[0]
                 ok = abs(int(x) - exact) <= max(0.1 * exact, 1)
             elif name in ("q25", "q50", "q75") and x != "NULL" and y != "NULL":
                 # The share of values below it has to be near the one asked for.
-                at = f"(select count(*) from ({q}) where \"{b[0]}\" {{}} try_cast('{x}' as typeof_col))"
                 kind = db.execute(f'select typeof("{b[0]}") from ({q}) limit 1').fetchone()[0]
-                below, upto = (db.execute("select " + at.format(op).replace("typeof_col", kind)).fetchone()[0] for op in ("<", "<="))
+                below, upto = (db.execute(f"select count(*) from ({q}) where \"{b[0]}\" {op} cast('{x}' as {kind})").fetchone()[0] for op in ("<", "<="))
                 n, want = int(a[10]) * (1 - float(a[11]) / 100), int(name[1:]) / 100
-                ok = below / n - 0.02 <= want <= upto / n + 0.02
+                slack = max(0.02, 1 / n)
+                ok = below / n - slack <= want <= upto / n + slack
             elif name in ("avg", "std"):
                 ok = close(x, y, 1e-9)
             else:

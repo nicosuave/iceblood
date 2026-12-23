@@ -168,7 +168,7 @@ decimal's point, and in version 3 `date` to `timestamp`), and nothing else. Data
 those of the table change. A default for a new column, which older rows then have too, takes version 3.
 
 `drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
-Outside a catalog tables can't be renamed, and those in a store can't be dropped yet.
+Outside a catalog tables can't be renamed.
 
 ```sql
 create view sales.recent (id, region) as select id, region from sales.orders where placed_at > timestamp '2026-01-01';
