@@ -6,6 +6,10 @@
 /// without it. Unlike there, a range is stored as it was read instead of in blocks of one size, and its
 /// file's name says all about it. So nothing is loaded at the start, and processes need no index in common.
 ///
+/// Many disks are slower than an object store read over many connections, and then this only slows queries
+/// down. So its speed is measured, and it is left alone while the store is faster, as with StarRocks'
+/// `skip_read_factor`. That is found out again from time to time.
+///
 /// The file is `DIR/ab/abcd.../OFFSET-LENGTH`, with `-r` at the end once it was read again. The directory's
 /// name is a hash of the store and the object. The file's time is when it was last used.
 namespace objstore
@@ -23,11 +27,16 @@ priv struct Known {
     priv objects: Map<str, Vec<Stored>>,
     /// Bytes written that the directory's count doesn't have yet.
     priv unsaid: u64,
-    /// Nothing is written until that many more bytes were passed over.
+    /// The disk is left alone until that many more bytes were passed over.
     priv pass: u64,
-    /// Bytes written since its speed was last judged, and the time that took.
+    /// Bytes written since that speed was last judged, and the time it took.
     priv timed: u64,
     priv timed_ns: u64,
+    /// The same for reading: time in which any thread was reading.
+    priv back: u64,
+    priv back_ns: u64,
+    priv reading: u64,
+    priv since: u64,
     priv broken: bool,
     priv read: u64,
     priv wrote: u64,
@@ -39,6 +48,8 @@ pub struct Disk {
     /// Goes into the name of every object: which store it is on, and which kind of cache it is for.
     priv salt: str,
     priv shelf: std.sync.Mutex<Known>,
+    /// Bytes a second that the store sends.
+    priv rival: std.sync.Atomic<u64>,
 }
 
 /// Bytes at the end of a file that hold the checksum of the rest.
@@ -47,11 +58,20 @@ priv const SUM_BYTES: u64 = 8
 /// Below this many bytes a second, writing holds queries up more than it helps later ones.
 priv const SLOW_DISK: u64 = 100_000_000
 
+/// What a store is taken to send in a second until that is measured.
+priv const USUAL_LINK: u64 = 500_000_000
+
 /// The disk's speed is judged over this many bytes at a time, since any one write may have to wait.
 priv const TELLING: u64 = 33_554_432
 
+/// The same for reads, which hold up a query that waits for them.
+priv const TELLING_BACK: u64 = 16_777_216
+
+/// A slow disk is tried again after this many times what was judged.
+priv const REST: u64 = 16
+
 pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk {
-    Disk { dir: dir.clone(), limit: limit, salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, broken: false, read: 0, wrote: 0 }) }
+    Disk { rival: std.sync.Atomic.new<u64>(USUAL_LINK), dir: dir.clone(), limit: limit, salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, broken: false, read: 0, wrote: 0 }) }
 }
 
 /// Bytes read from it and written to it by this process.
@@ -119,6 +139,7 @@ priv fn covering(have: Vec<Stored>, r: Range, mut out: Vec<Stored>) {
 
 /// How many bytes of `wanted`, which don't overlap, are on disk.
 pub fn Disk.covers(d: Disk, url: str, wanted: Vec<Range>) -> u64 needs { std.sys.Fs } {
+    if d.shelf.with(|mut s: Known| -> bool { s.pass > 0 }) { return 0 }
     let have: Vec<Stored> = d.known(url)
     if have.len() == 0 { return 0 }
     let n: u64 = 0
@@ -143,8 +164,9 @@ pub linear struct FromDisk {
 }
 
 /// Reads what there is of `wanted`. Whatever has a part of it is read whole.
-pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std.sys.Fs } {
+pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std.sys.Fs, std.sys.Clock } {
     let out = FromDisk { ranges: [], bodies: Vec.new_linear<std.sync.Shared<Vec<u8>>>() }
+    if d.shelf.with(|mut s: Known| -> bool { s.pass > 0 }) { return out }
     // Another process may have stored more since the last look, and asking the store takes far longer.
     let have: Vec<Stored> = d.list(url)
     let some: Vec<Stored> = []
@@ -152,7 +174,10 @@ pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std
     for i in 0..some.len() {
         let s: Stored = some[i]
         if i > 0 && some[i - 1].off == s.off && some[i - 1].len == s.len { continue }
-        match d.read(url, s) {
+        d.start_reading()
+        let got: Option<Vec<u8>> = d.read(url, s)
+        d.done_reading(s.len)
+        match move got {
             .Some(b) => {
                 out.ranges.push(Range { off: s.off, len: s.len })
                 out.bodies.push_linear(std.sync.Shared.new<Vec<u8>>(move b))
@@ -161,6 +186,33 @@ pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std
         }
     }
     out
+}
+
+/// Has the disk compete with a store that sends `bps` bytes a second.
+pub fn Disk.race(d: Disk, bps: u64) { d.rival.store(bps, .Release) }
+
+priv fn Disk.start_reading(d: Disk) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    d.shelf.with(|mut s: Known| {
+        if s.reading == 0 { s.since = now }
+        s.reading += 1
+    })
+}
+
+priv fn Disk.done_reading(d: Disk, n: u64) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let link: u64 = d.rival.load(.Acquire)
+    d.shelf.with(|mut s: Known| {
+        s.reading -= 1
+        s.back += n
+        s.back_ns += std.u64.saturating_sub(now, s.since)
+        s.since = std.num.max(s.since, now)
+        if s.back < TELLING_BACK { return }
+        // The store's bytes have to be decrypted too, so it has to be clearly faster.
+        if s.back * 1_000_000 / std.num.max(s.back_ns / 1000, 1) < link / 4 * 3 { s.pass = s.back * REST }
+        s.back = 0
+        s.back_ns = 0
+    })
 }
 
 /// The longest range of an object, for objects stored as one value.
@@ -201,14 +253,13 @@ pub fn Disk.store(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.
     let dir: str = d.place(url)
     for i in 0..at.offs.len() {
         let s = Stored { off: at.offs[i], len: at.lens[i], again: false }
-        if s.len == 0 || have.any(|h: Stored| -> bool { h.off <= s.off && h.off + h.len >= s.off + s.len }) { continue }
         let go: bool = d.shelf.with(|mut x: Known| -> bool {
             if x.broken { return false }
             if x.pass == 0 { return true }
             x.pass = std.u64.saturating_sub(x.pass, s.len)
             false
         })
-        if !go { continue }
+        if !go || s.len == 0 || have.any(|h: Stored| -> bool { h.off <= s.off && h.off + h.len >= s.off + s.len }) { continue }
         let from: u64 = at.ats[i]
         let t0: u64 = std.sys.Clock.now()
         let wrote: Result<(), std.sys.IoError> = try write_new(dir, s, bytes[from..from + s.len])
@@ -222,7 +273,7 @@ pub fn Disk.store(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.
             x.timed += s.len
             x.timed_ns += ns
             if x.timed >= TELLING {
-                if x.timed_ns / 1000 > x.timed * 1_000_000 / SLOW_DISK { x.pass = x.timed * 16 }
+                if x.timed_ns / 1000 > x.timed * 1_000_000 / SLOW_DISK { x.pass = x.timed * REST }
                 x.timed = 0
                 x.timed_ns = 0
             }

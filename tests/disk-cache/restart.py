@@ -4,6 +4,8 @@ and again from the full one. Compares the answers and prints the times.
     restart.py ICEBLOOD WAREHOUSE DIRECTORY_OF_SQL_FILES [--size MB] [--damage] [NAME ...]
 
 --size MB   a small limit makes entries come and go, and the size on disk is checked after each query
+--drop      writes the cache out and has Linux forget it before the last run, which then reads from the disk
+            itself. Without it that run mostly reads the system's file cache, which is memory
 --damage    changes a byte in every other file before the last run, which must not change the answer
 """
 import math
@@ -45,6 +47,14 @@ def files(top):
     return [os.path.join(d, f) for d, _, fs in os.walk(top) for f in fs]
 
 
+def drop(top):
+    for path in files(top):
+        fd = os.open(path, os.O_RDONLY)
+        os.fsync(fd)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+
+
 def damage(top):
     for path in random.Random(1).sample(sorted(files(top)), len(files(top)) // 2):
         with open(path, "r+b") as f:
@@ -62,8 +72,8 @@ def main():
         i = args.index("--size")
         size = int(args[i + 1])
         del args[i:i + 2]
-    hurt = "--damage" in args
-    args = [a for a in args if a != "--damage"]
+    hurt, cold = "--damage" in args, "--drop" in args
+    args = [a for a in args if a not in ("--damage", "--drop")]
     binary, warehouse, queries, *names = args
     sums, wrong = [0, 0, 0], 0
     with tempfile.TemporaryDirectory() as top:
@@ -78,6 +88,8 @@ def main():
             first, t1, io1 = run(disk)
             if hurt:
                 damage(where)
+            if cold:
+                drop(where)
             again, t2, io2 = run(disk)
             held = sum(os.path.getsize(f) for f in files(where)) if os.path.isdir(where) else 0
             ok = same(plain, first) and same(plain, again) and (size is None or held <= size * 1_000_000)
