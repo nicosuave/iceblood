@@ -88,7 +88,7 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 In SQL: `SUMMARIZE`, `PIVOT`, time travel, and reading CSV or JSON files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
-`{'a': 1}`, `(1, 'a')`, `map {'k': 1}`, `1::UNION(n INT, s TEXT)`), cast (`x::STRUCT(a INT, b TEXT)[]`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
+`{'a': 1}`, `(1, 'a')`, `map {'k': 1}`, `1::UNION(n INT, s TEXT)`), cast (`x::STRUCT(a INT, b TEXT)[]`), also from text (`'[1, 2]'::INT[]`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
 on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
 `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) gone through with lambdas (`list_transform`,
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
