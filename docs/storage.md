@@ -32,7 +32,7 @@ insert into dev.shop.orders select * from prod.shop.orders where placed_at >= '2
 
 | In `ATTACH` or `CREATE SECRET` | |
 |---|---|
-| `URI`, or `ENDPOINT` | The catalog's address, up to but not including `/v1` |
+| `URI` | The catalog's address, up to but not including `/v1`. DuckDB called it `ENDPOINT` before 2.0, which works too |
 | `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH2_SERVER_URI`, `OAUTH2_SCOPE` | Trades them for tokens (OAuth client credentials), at the catalog's own address by default. The scope is `catalog` unless you say another |
 | `TOKEN` | A bearer token |
 | `AUTHORIZATION_TYPE` | `oauth2`, `none`, or `sigv4` to sign requests with your [AWS credentials](#credentials-for-aws), with `SIGV4_SERVICE` and `SIGV4_REGION` |
@@ -42,6 +42,13 @@ insert into dev.shop.orders select * from prod.shop.orders where placed_at >= '2
 | `ACCESS_DELEGATION_MODE` | `none` uses your own credentials for storage instead of keys from the catalog |
 | `EXTRA_HTTP_HEADERS` | `MAP {'name': 'value'}`, sent with each request |
 | `STAGE_CREATE_TABLES`, `PURGE_REQUESTED` | `false` for a catalog that can't make a table together with its first rows, and `true` to have the files of a dropped table removed |
+
+What DuckDB's documentation tells you to run for a catalog works here unchanged, apart from this:
+
+- `LOAD` and `INSTALL` of its extensions for Iceberg and storage do nothing, since all of it is built in.
+- A secret of `TYPE s3` can only say `PROVIDER credential_chain`, with a `REGION`. Keys go into variables or a profile, see
+  [credentials](#credentials-for-aws).
+- Some settings only steer how DuckDB works and are ignored. Any other one, such as `READ_ONLY`, is an error that names it.
 
 ### For each catalog
 
