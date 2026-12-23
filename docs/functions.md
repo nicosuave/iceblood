@@ -53,7 +53,6 @@ and are [compared with it on random calls](../tests/functions).
 - `TRY_CAST` knows how much an INTEGER, SMALLINT or TINYINT holds, though what it gives is a BIGINT as everywhere. `CAST` doesn't check it.
 - `range` and `generate_series` give lists of up to 400 million elements, and tables of up to a trillion rows. A step of 0 gives no rows,
   where DuckDB refuses it for a table. Steps in time are constant intervals.
-- There is no negative zero: `-(0::double)` is `0.0`.
 
 ## The list
 
