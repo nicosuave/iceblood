@@ -163,6 +163,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L14 | Workers stop looking group keys up where few repeat, and leave it to the merge (D `RadixHTAdaptivity`, 2.0) | Never when spilling; tried again after a million rows | Built: `Worker.set_aside`, with D's 5% and its million rows. Not beside DISTINCT aggregates. While spilling it stays on, since what is written out is merged in any case. **Missing:** D's growing of a worker's table by a HyperLogLog of its keys; ours grows only while rows outnumber groups four to one |
 | L15 | Merge groups in pieces whose hash table fits the cache (D's radix partitions) | | Built: about 32,768 groups a piece, up to 128 pieces, and each worker's groups are laid out piece by piece first (`split_part`). With DISTINCT, four pieces a worker |
 | L16 | Sums skip the rows without a value, a word of them at a time (D `AggregateExecutor::UnaryFlatLoop`) | We add them as zeros when over a third of the rows have a value, since that runs without branches | Built, for whole numbers and decimals (`State.add_few`) |
+| L17 | Group and join by keys packed into fewer bytes (CH `keys128`, `packFixed`; D `CompressedMaterialization`, which stores a number less its smallest value) | CH packs by the types' sizes, up to 256 bits, with bits for nulls; D goes by statistics and leaves alone what has none | Built for large joins (`Groups.expect`) and for merging groups in pieces (`Packing`): each key less its smallest value, one after the other in one word. **Differs:** the ranges are measured from the rows in hand, not taken from statistics, so they can't be wrong; 0 stands for null; keys that need 64 bits or more together stay in their columns. **Missing:** the workers' own tables and grouping sets |
 
 ## Spilling to disk
 
@@ -205,6 +206,19 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
 | C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a sixth of a batch is left | Built |
 | C11 | Null levels and dictionary codes in short runs (D `RleBpDecoder::GetBatch` takes them run by run) | Ours: a null here and there makes runs of about 8, so runs with one-byte headers are decoded in one loop, null levels without branches; nulls are spread by copying what is between them | Built |
+
+## Data and delete files in Avro
+
+None of the four documents covers these. The source is Iceberg Java 1.10 with Avro 1.12.
+
+| Technique | Source | Here |
+|---|---|---|
+| Splitting | `AvroIterable` seeks to a sync marker (`DataFileReader.sync`) and stops at the first block past the split's end | Same: a block belongs to the part its marker starts in. A part reads 1 MB past its end for its last block, and more if that isn't enough |
+| Row positions | `AvroIO.findStartingRowPos` walks the block heads from the start of the file | Same in local files. A remote file whose row positions matter is read whole, as one part |
+| Columns | Each row is decoded into an object, unread fields are skipped | Rows are taken apart into a page of Parquet per wanted column, 65,536 rows at a time, and then go the same way as Parquet: filters, deletes, orders |
+| Skipping | None within a file | Same. Whole files are still skipped by the bounds in manifests |
+| Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
+| Unions of several types | Refused, except with null | Same, but only where the column is read |
 
 ## Bugs the sources fixed, as fixtures
 
