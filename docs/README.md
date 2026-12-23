@@ -14,6 +14,7 @@ Start with [Getting started](getting-started.md).
 | [Server and clients](server.md) | `iceblood serve`, Arrow over HTTP, ADBC |
 | [Performance](performance.md) | What a scan skips, `--explain` and `--stats`, caches and memory |
 | [How it is built](architecture.md) | Packages and the path of a query, for contributors |
+| [Writing Blood here](writing-blood.md) | Habits, traps and tests, for anyone changing the code |
 
 Reference and records: [HTTP protocol](protocol.md), [benchmarks](benchmarks/tpch-sf10.md),
 [research](research.md), [original design](design.md).

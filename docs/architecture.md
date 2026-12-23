@@ -53,6 +53,8 @@ A filter is part of a scan and not a step after it, because it decides which byt
 
 ## Working on it
 
+Read [Writing Blood here](writing-blood.md) before changing code.
+
 ```sh
 blood test pkg/<name>        # one package's tests
 tests/quick.sh ./iceblood    # random queries compared with DuckDB
