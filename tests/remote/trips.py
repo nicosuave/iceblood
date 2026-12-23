@@ -1,0 +1,69 @@
+"""How often a query waits for the store before it has read its first data, with a small store of its own that logs requests.
+
+usage: trips.py ICEBLOOD
+Needs pyiceberg. Checks answers too, also where the store refuses to list, where the newest manifest list isn't the
+table's, and where a table has more manifests than are read on a guess."""
+import os,shutil,subprocess,sys,tempfile,threading,time,urllib.parse
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+from xml.sax.saxutils import escape
+BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'); os.environ['ICEBLOOD_TESTS']=ROOT
+sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
+from fx import mk,pin,R,pa
+DELAY=.15; LOG=[]; LISTS=True
+class Store(BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def log_message(self,*a): pass
+    def answer(self,code,body,more={}):
+        time.sleep(DELAY); self.send_response(code)
+        for k,v in {'Content-Length':len(body),'ETag':'"1"',**more}.items(): self.send_header(k,str(v))
+        self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        LOG.append((time.monotonic(),self.path)); u=urllib.parse.urlparse(self.path); q=urllib.parse.parse_qs(u.query)
+        if 'list-type' in q:
+            if not LISTS: return self.answer(403,b'<Error><Code>AccessDenied</Code></Error>')
+            d=u.path.strip('/'); p=q['prefix'][0]; out=''
+            for n in sorted(os.listdir(f'{R}{d}/{p}')):
+                s=os.stat(f'{R}{d}/{p}{n}'); when=time.strftime('%Y-%m-%dT%H:%M:%S.000Z',time.gmtime(s.st_mtime))
+                out+=f'<Contents><Key>{escape(p+n)}</Key><LastModified>{when}</LastModified><ETag>"1"</ETag><Size>{s.st_size}</Size></Contents>'
+            return self.answer(200,f'<ListBucketResult>{out}</ListBucketResult>'.encode())
+        f=R+urllib.parse.unquote(u.path).strip('/')
+        if not os.path.isfile(f): return self.answer(404,b'')
+        b=open(f,'rb').read(); r=self.headers.get('Range')
+        if not r: return self.answer(200,b)
+        a,z=r[6:].split('-'); a,z=(len(b)-int(z),len(b)-1) if a=='' else (int(a),min(int(z or len(b)),len(b)-1)); a=max(a,0)
+        self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}'})
+class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
+srv=Server(('127.0.0.1',0),Store); srv.daemon_threads=True; threading.Thread(target=srv.serve_forever,daemon=True).start()
+def run(sql,*more):
+    LOG.clear(); r=subprocess.run([BIN,'--folder','s3://wh',*more,sql],capture_output=True,text=True,env={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'})
+    if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
+    # Requests that go out together are one wait.
+    waits=[]; last=0
+    for t,p in sorted(LOG):
+        if t-last>DELAY*.7: waits.append([]); last=t
+        waits[-1].append(p)
+    before=next(i for i,w in enumerate(waits) if any('/data/' in p for p in w))
+    return [l for l in r.stdout.split('\n') if l and not l.startswith('time_us')][1:],before,[p for w in waits for p in w]
+bad=0
+def check(name,got,want):
+    global bad; ok=got==want; bad+=not ok; print('ok  ' if ok else 'BAD ',name,got if ok else f'{got}, not {want}',flush=True)
+def table(name,commits,rows=1000):
+    t=mk(name,pa.table({'a':pa.array([0],pa.int64()),'b':['']}).slice(0,0))
+    for k in range(commits): t.append(pa.table({'a':pa.array(range(k*rows,(k+1)*rows),pa.int64()),'b':[f'x{i}' for i in range(rows)]}))
+    pin(t)
+    # Stores tell times in seconds, and these commits took less.
+    for i,s in enumerate(t.metadata.snapshots): os.utime(R+s.manifest_list[5:],(time.time()-1000+i,)*2)
+def total(n): return [f'{n*(n-1)//2},{n}']
+Q="select sum(a),count(b) from {} where b<>'q'"
+table('one',1); table('few',5); table('many',60)
+for n,rows,waits in ('one',1000,2),('few',5000,2),('many',60000,3):
+    a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
+a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,2)
+_,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),1)
+# A commit that lost, or that isn't the table's yet, left a newer list.
+d=R+'wh/few/metadata/'; snaps=sorted((os.path.getmtime(d+n),n) for n in os.listdir(d) if n.startswith('snap-')); shutil.copy(d+snaps[0][1],d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro')
+os.utime(d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro',(time.time()+60,)*2)
+a,w,_=run(Q.format('few')); check('a wrong newest list: answer',a,total(5000)); check('a wrong newest list: waits before data',w,3)
+LISTS=False
+for n,rows,waits in ('one',1000,3),('few',5000,4): a,w,_=run(Q.format(n)); check(f'{n} without listing: answer',a,total(rows)); check(f'{n} without listing: waits before data',w,waits)
+shutil.rmtree(ROOT); sys.exit(bad>0)

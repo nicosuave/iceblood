@@ -20,6 +20,7 @@ ROWS = 3_000_000
 WEB_PORT = 19999
 AZURE_ACCOUNT = "devstoreaccount1"
 AZURE_KEY = base64.b64encode(b"k" * 64).decode()
+GOOGLE_KEY, GOOGLE_SECRET = "GOOG1EXAMPLE", "goog/secret+1"
 QUERY = 'select count(*), sum(id), sum(k), min(s), max(s) from {}'
 LOCATIONS = {
     "s3": "s3://lake/wh/t x",

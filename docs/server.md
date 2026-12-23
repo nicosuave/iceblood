@@ -1,66 +1,81 @@
-# Server and clients
+# Server and ADBC
 
-`iceblood serve` answers SQL over HTTP with Apache Arrow streams, which any Arrow library reads:
+`iceblood serve` exposes SQL queries over HTTP using Apache Arrow IPC streams, consumable by any Arrow client or through the included ADBC driver.
+
+## Starting the server
 
 ```sh
-iceblood serve
-curl -s --data 'select count(*) from orders' http://127.0.0.1:8123/v1/query > result.arrows
+# Serves catalogs attached in ~/.iceblood/init.sql (or ICEBERG_CATALOG_URI)
+iceblood serve --listen 127.0.0.1:8123
+
+# Or serve a directory-backed warehouse without a catalog
+iceblood serve --listen 127.0.0.1:8123 --folder s3://bucket/warehouse
+
+# Query with curl
+curl -s --data 'SELECT count(*) FROM lineitem' http://127.0.0.1:8123/v1/query > result.arrows
 ```
 
-A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
-Values for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
-[The HTTP protocol](protocol.md) describes it all. It only reads, unless it is started with
-`--allow-writes`. To listen where other machines can connect, set
-`ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
-It serves every catalog that [`~/.iceblood/init.sql`](storage.md#iceberg-rest-catalogs) attaches, or the file that `--init` names.
-Queries can name only the tables in them. `--allow-paths` lets them name any path or URL that the
-server itself can read, [Parquet files](parquet.md) included. `COPY .. TO` needs both options.
-A result is held in memory until it is read.
+See the [HTTP protocol specification](protocol.md) for endpoints, parallel result streams, LZ4/Zstd compression, and Arrow-encoded query parameters (`?` / `$1`).
 
-Queries run in engine processes, which the server starts from its own program as it needs them, at most
-two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
-with it, and the unread results of any others that shared it, but not the server, which starts a new one.
+### Server options
 
-`--memory` and `--temp` work as for `iceblood`, for each query that runs, and the default is shared
-by the queries that may run at once. Only the user who runs the server
-can read the files. They go away with the query, and if an engine crashes or the server is killed, with
-that.
+| Option | Default | Description |
+|---|---|---|
+| `--listen ADDRESS` | `127.0.0.1:8123` | Bind address and port. Non-loopback addresses require `ICEBLOOD_TOKEN` |
+| `--init PATH` | `~/.iceblood/init.sql` | Startup SQL file attaching catalogs (also configurable via `ICEBLOOD_INIT`) |
+| `--no-init` | off | Skip loading `init.sql` |
+| `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
+| `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
+| `--workers N` | `4` | Worker threads per query |
+| `--queries N` | `2` | Maximum concurrent queries |
+| `--memory MB` | `(80% RAM - cache) / queries` | Per-query spill threshold |
+| `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |
+| `--disk-cache DIR` | off | Persistent local disk cache directory shared across engines and restarts |
+| `--disk-cache-size MB` | `10000` | Maximum disk cache size |
+| `--temp DIR` | system temp dir | Spill directory for temporary files |
+| `--cert PATH`, `--key PATH` | off | PEM certificate chain and private key for HTTPS |
+| `--allow-paths` | off | Allow queries to reference arbitrary paths/URLs (such as standalone Parquet/JSON files) |
+| `--allow-writes` | off | Allow DDL/DML write statements (`COPY ... TO` requires both `--allow-paths` and `--allow-writes`) |
 
-On Linux the engines share what they read of tables: `--cache-memory` is one cache for all of them, in `/dev/shm`. It is
-gone when the server ends, also when it is killed. Where `/dev/shm` holds less than a third of `--cache-memory`, as in
-Docker without `--shm-size`, and on macOS and Windows, each engine keeps its own share of `--cache-memory` instead, and
-engines then fetch the same data again.
+### Security and isolation
 
-## Reading results
+- **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
+- **Authentication & TLS**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). Pass `--cert` and `--key` for HTTPS:
 
-Any Arrow library reads them. From Python with `pyarrow`:
+```sh
+ICEBLOOD_TOKEN=secret ./iceblood serve --listen 0.0.0.0:8123 --cert cert.pem --key key.pem
+curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/v1/tables
+```
+
+> [!WARNING]
+> Built-in TLS uses Blood's unaudited TLS implementation. On untrusted networks, terminate TLS at a trusted reverse proxy in front of `iceblood serve`.
+
+- **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. Spill files are readable only by the server user and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
+- **Cross-process cache sharing**: On Linux, engine subprocesses share a single `--cache-memory` pool backed by `/dev/shm` (automatically unlinked on exit or crash). If `/dev/shm` has less than one-third of `--cache-memory` available (for example, Docker containers without `--shm-size`), or on macOS/Windows, each engine maintains an independent slice of `--cache-memory`.
+
+## Reading results over HTTP
+
+Any Arrow IPC library can read `/v1/query` responses directly. Example with Python and `pyarrow`:
 
 ```python
-import urllib.request, pyarrow as pa
+import urllib.request
+import pyarrow as pa
 
-reply = urllib.request.urlopen("http://127.0.0.1:8123/v1/query", data=b"select count(*) from notes")
+reply = urllib.request.urlopen("http://127.0.0.1:8123/v1/query", data=b"SELECT count(*) FROM notes")
 print(pa.ipc.open_stream(reply).read_all())
 ```
 
-An error is JSON with a status of 400 or more:
+Errors return HTTP status `>= 400` with a JSON body:
 
 ```json
 {"error":{"message":"there is no column nope","sqlstate":"42000","line":1,"column":8}}
 ```
 
-## With a token and HTTPS
+Large results can be fetched in parallel streams with LZ4 or Zstd compression, and bound parameters (`?`, `$1`) are sent out-of-band as Arrow batches rather than interpolated into SQL strings (see [HTTP protocol](protocol.md)).
 
-```sh
-ICEBLOOD_TOKEN=secret ./iceblood serve --listen 0.0.0.0:8123 --cert cert.pem --key key.pem
+## ADBC driver
 
-curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/v1/tables
-```
-
-The TLS is Blood's, which has not been audited. On a network you don't trust, put a proxy you do trust in front.
-
-## ADBC
-
-The [ADBC driver](../pkg/adbc/README.md) is a shared library that Python, Go, Rust, R and other ADBC clients load.
+The [ADBC driver](../pkg/adbc/README.md) compiles to a native shared library compatible with Python, Go, Rust, R, and other ADBC clients:
 
 ```sh
 blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
@@ -70,9 +85,13 @@ pip install adbc_driver_manager pyarrow
 ```python
 import adbc_driver_manager.dbapi as adbc
 
-options = {"uri": "https://localhost:8123", "adbc.iceblood.token": "secret", "adbc.iceblood.ca_file": "cert.pem"}
+options = {
+    "uri": "https://localhost:8123",
+    "adbc.iceblood.token": "secret",
+    "adbc.iceblood.ca_file": "cert.pem",
+}
 with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
     with conn.cursor() as cur:
-        cur.execute("select id, body from notes where id > ? order by id", [1])
+        cur.execute("SELECT id, body FROM notes WHERE id > ? ORDER BY id", [1])
         print(cur.fetch_arrow_table())
 ```

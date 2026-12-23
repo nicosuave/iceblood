@@ -13,6 +13,7 @@ scale factor 10.
 - Cold leaves out the statements that name each table in DuckDB and ClickHouse (Opening), though they already
   fetch its metadata. That favours those two.
 
+DuckDB is much closer when it is handed the Parquet files instead: [what the comparison depends on](conditions.md).
 [apps/bench](../../apps/bench/README.md) says what the columns mean and what this setup can't show. Treat gaps under
 10% as noise. How to run it again: [tests/benchmark](../../tests/benchmark/README.md).
 

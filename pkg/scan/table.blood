@@ -69,12 +69,17 @@ pub fn open_tables(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> ne
 pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let at: Vec<str> = []
     let hints: Vec<str> = []
+    // A directory is listed along with its first hint. That costs no time, and saves two waits: see [[early_reads]].
+    let dirs: Vec<str> = []
     for u in urls {
         let dir: str = if u.ends_with("/") { u[0..u.len() - 1].clone() } else { u.clone() }
-        if !u.ends_with(".json") { hints.push("$dir/metadata/version-hint.text") }
+        if !u.ends_with(".json") {
+            hints.push("$dir/metadata/version-hint.text")
+            if !objstore.is_local(dir) && pool.cache.get(listed_key(dir)) is .None && !dirs.contains("$dir/metadata") { dirs.push("$dir/metadata") }
+        }
         at.push(move dir)
     }
-    let found: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(hints) catch { e => fail .Store { error: e.clone() } }
+    let (found, lists): (Vec<Result<Vec<u8>, objstore.StoreError>>, Vec<Option<Vec<objstore.Found>>>) = pool.read_and_list(hints, dirs) catch { e => fail .Store { error: e.clone() } }
     let next: u64 = 0
     for i in 0..at.len() {
         let dir: str = at[i].clone()
@@ -84,7 +89,7 @@ pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)>
         let word: str = match hint {
             .Ok(b) => std.text.from_utf8_lossy(b).trim().clone(),
             .Err(e) => {
-                let names: Vec<str> = pool.list("$dir/metadata") catch { _ => fail .Store { error: e.clone() } }
+                let names: Vec<str> = names_of(dir, dirs, lists) ?? (pool.list("$dir/metadata") catch { _ => fail .Store { error: e.clone() } })
                 let .Some(newest) = newest_metadata(dir, names)? else { fail .Store { error: e.clone() } }
                 at[i] = "$dir/metadata/$newest"
                 continue
@@ -96,8 +101,86 @@ pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)>
         let counted: bool = number is .Some(_)
         at[i] = if counted { "$dir/metadata/v$word.metadata.json" } else { "$dir/metadata/$word.metadata.json" }
     }
-    let docs: Vec<Vec<u8>> = pool.read_all(at) catch { e => fail .Store { error: e.clone() } }
-    [(at[i].clone(), docs[i].clone()) for i in 0..at.len()]
+    let early: Vec<str> = early_reads(lists)
+    if early.len() == 0 {
+        let docs: Vec<Vec<u8>> = pool.read_all(at) catch { e => fail .Store { error: e.clone() } }
+        return [(at[i].clone(), docs[i].clone()) for i in 0..at.len()]
+    }
+    let all: Vec<str> = at.clone()
+    all.append_cloned(early)
+    let docs: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(all) catch { e => fail .Store { error: e.clone() } }
+    let out: Vec<(str, Vec<u8>)> = []
+    for i in 0..all.len() {
+        match docs[i] {
+            .Ok(b) => if i < at.len() { out.push((at[i].clone(), b.clone())) } else { pool.cache.put(all[i], b) },
+            .Err(e) => if i < at.len() { fail .Store { error: e.clone() } },
+        }
+    }
+    // Later queries find these files in memory, so the directory needn't be listed again.
+    for d in dirs { pool.cache.put(listed_key(d[0..d.len() - "/metadata".len()]), std.bytes.of_str("1")) }
+    out
+}
+
+/// What the cache has once the directory of table `dir` was listed.
+priv fn listed_key(dir: str) -> str { "$dir/metadata/#listed" }
+
+/// The names in the metadata directory of table `dir`, if it was listed.
+priv fn names_of(dir: str, dirs: Vec<str>, lists: Vec<Option<Vec<objstore.Found>>>) -> Option<Vec<str>> {
+    let own: str = "$dir/metadata"
+    for i in 0..dirs.len() { if dirs[i] == own && lists[i] is .Some(fs) { return .Some([f.url[own.len() + 1..f.url.len()].clone() for f in fs]) } }
+    .None
+}
+
+/// So many files are read early at most, over all tables of a query.
+priv const EARLY_FILES: u64 = 48
+/// And so many bytes of one table.
+priv const EARLY_BYTES: u64 = 2_097_152
+
+/// What to read together with the metadata files of tables whose metadata directories hold `lists`: the newest
+/// manifest list, which the metadata file most likely names, and the manifests, if they are few and small. That
+/// is a guess, and only what the metadata turns out to name is ever used. A manifest that no snapshot has any more, or
+/// only an old one, is read for nothing, but beside the others, so it takes no time.
+fn early_reads(lists: Vec<Option<Vec<objstore.Found>>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let more: Vec<Vec<str>> = []
+    for l in lists {
+        let .Some(fs) = l else { continue }
+        let newest: Option<objstore.Found> = .None
+        let rest: Vec<str> = []
+        let bytes: u64 = 0
+        for f in fs {
+            if !f.url.ends_with(".avro") { continue }
+            if !f.url[(f.url.rfind("/") ?? 0) + 1..f.url.len()].starts_with("snap-") {
+                rest.push(f.url.clone())
+                bytes = std.u64.saturating_add(bytes, f.size)
+                continue
+            }
+            if newest is .Some(n) && (n.changed ?? 0) > (f.changed ?? 0) { continue }
+            newest = .Some(f.clone())
+        }
+        let .Some(n) = newest else { continue }
+        if n.size <= EARLY_BYTES { out.push(n.url.clone()) }
+        if bytes <= EARLY_BYTES { more.push(move rest) }
+    }
+    // Tables with few manifests first. One of which only a part is there would wait for the others anyway.
+    more.sort_by { a, b => a.len().cmp(b.len()) }
+    for m in more { if out.len() + m.len() <= EARLY_FILES { out.append_cloned(m) } }
+    out
+}
+
+/// The first manifest that the commit of `s` wrote, going by the name of its list `snap-<id>-<attempt>-<uuid>.avro`, which
+/// Java, PyIceberg and what is built on them give it. It is named only when that commit wrote all data files of the
+/// table, because otherwise there are more manifests to wait for.
+pub fn likely_manifest(s: iceberg.Snapshot) -> Option<str> {
+    if !s.fresh || !s.list.ends_with(".avro") { return .None }
+    let from: u64 = (s.list.rfind("/") ?? 0) + 1
+    let start: str = "snap-${s.id}-"
+    let name: str = s.list[from..s.list.len() - ".avro".len()].clone()
+    if !name.starts_with(start) { return .None }
+    let parts: Vec<str> = name[start.len()..name.len()].clone().split("-")
+    let uuid: str = std.text.join(parts[1..parts.len()].to_vec(), "-")
+    if uuid.len() != 36 { return .None }
+    .Some("${s.list[0..from]}$uuid-m0.avro")
 }
 
 /// The metadata file of the highest version among the files `names` of a table's metadata directory.
@@ -379,9 +462,9 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, want
     if found.len() > 0 {
         let some: Vec<iceberg.Entry> = []
         for i in 0..data.len() {
-            if found[i] is .Some(f) {
+            if std.mem.replace(mut found[i], .None) is .Some(f) {
                 if f.rows.len() == 0 { stats.files_pruned += 1; continue }
-                hits.insert(data[i].url.clone(), f.clone())
+                hits.insert(data[i].url.clone(), move f)
             }
             some.push(data[i].clone())
         }
@@ -398,7 +481,7 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, want
         let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq }
         if format == .Json { f.form = json_form(e.format) }
         if opt.takes(.Counts) { set_same(mut f, e, t, spec) }
-        if hits.lookup(e.url) is .Some(h) {
+        if hits.get_view(e.url) is .Some(h) {
             f.keep = [x.to_u64() for x in h.rows]
             if stand_in(h, mut f, spec) { answered += 1 }
         }

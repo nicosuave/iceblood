@@ -8,6 +8,8 @@ files go in `fts` and `hn` in the temporary directory.
   writing of the word rules: by scanning, with an index, or with an index without positions.
 - `rank.py BIN SEED N [scan|index|fresh|holes]` compares the scores and the order of N random `bm25` searches over that table with the
   formula in Python. `fresh` is a table without deletes, whose totals the index knows; `holes` is one with position deletes alone.
+- `grow.py BIN SEED N` changes a table N times at random (rows added, deleted, updated, compacted, `REINDEX`) and compares searches
+  and rankings with the index and without after each change.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
   [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.
 - `s3.py` copies that table to a bucket, and `s3time.py BIN S3SIM` times the same searches, and rankings, over simulated S3 with
