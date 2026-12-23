@@ -7,6 +7,8 @@ Arrow library reads them, and `curl` is a working client:
 curl -s --data 'select 1 as x' http://localhost:8123/v1/query > result.arrows
 ```
 
+`iceblood serve` starts the server; `iceblood serve --help` lists its options.
+
 It follows Arrow's [conventions for Arrow over HTTP](https://github.com/apache/arrow-experiments/tree/main/http)
 where they say something.
 
@@ -17,10 +19,10 @@ where they say something.
 | `POST /v1/query`, SQL in the body | Runs a query. Stream 0 of the result |
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops at its next read or next step, which can take a moment |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
-| `GET /v1/tables?namespace=NAME` | `{"tables":[["sales","orders"]]}` |
+| `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
 | `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
@@ -59,21 +61,25 @@ batch (`BodyCompression`, `LZ4_FRAME` or `ZSTD`). There is never a `Content-Enco
 in the query's order, read one batch from each stream in turn, from stream 0, until one ends. A client
 that doesn't care about order can take batches as they come. Batches are of any size.
 
-**Each stream is read once.** The server frees a stream's data as it is sent, and the query once
-all its streams are read. It also drops a result whose streams nobody reads for 60 seconds.
+**Each stream is read once.** The server frees the result once all its streams are read, or when
+nobody has read a stream of it for 60 seconds.
 
 ### Types
 
 | SQL | Arrow |
 |---|---|
 | boolean | `Bool` |
-| integers | `Int64` |
+| integers | `Int64`, or `Decimal128(38, 0)` when a value of the column is past 64 bits |
 | decimal(p, s) | `Decimal128(p, s)` |
 | real, double | `Float64` |
 | date | `Date32` |
 | timestamp | `Timestamp(MICROSECOND)` without a time zone |
 | text | `Utf8` |
 | null | `Null` |
+
+A decimal column with a value past 64 bits, or past the precision it was declared with, has precision
+38. What `POST /v1/schema` says is
+therefore a forecast: these columns can differ in the result.
 
 Clients must follow the schema and not this table: later versions may send narrower integers,
 dictionaries or views to clients that say they can read them.
@@ -92,15 +98,21 @@ A failed request answers with a status of 400 or more and JSON:
 |---|---|---|
 | 400 | `42000` | The SQL is wrong |
 | 400 | `08P01` | The request is wrong |
-| 400 | `22003` | A number doesn't fit |
+| 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 401 | `28000` | The token is missing or wrong |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
+| 405 | `08P01` | The address takes another method |
 | 409 | `42710` | The query id is in use |
+| 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
+| 500 | `XX000` | The server failed |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 503 | `53300` | Too many queries at once. `Retry-After` says when to try again |
+
+The connection stays open after an error, except after a malformed request or one refused before its
+body was read, when the answer says `Connection: close`.
 
 **After a stream has started,** a failure can't change the status. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a
