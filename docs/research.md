@@ -255,6 +255,24 @@ None of the write-ups covers these. The source is Iceberg Java 1.10 with Avro 1.
 | Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
 | Unions of several types | Refused, except with null | Same, but only where the column is read |
 
+## Data and delete files in ORC
+
+None of the write-ups covers these either. The sources are ORC's specification, its Java library (1.9.7, which Iceberg Java 1.10 reads with) and its C++ library, which Arrow uses.
+
+| Technique | Source | Here |
+|---|---|---|
+| Skipping stripes | `RecordReaderImpl.SargApplier` checks a filter against each stripe's statistics | Built: a stripe is a row group to the scan, so filters, equality keys, join keys and top-N bars all skip stripes |
+| Skipping strides of rows | The row index has the statistics and positions of every 10,000 rows, and `RecordReaderUtils.planReadPartialDataStreams` reads only the chunks around the rows it wants | Built: a stride is a page to the scan. The stride's end is estimated as in `estimateRgEndOffset`, but never further than the second chunk known to start after it |
+| Which row indexes to read | Those of the columns read or filtered | **Differs:** the stripe's whole index section, in one request with its footer |
+| Bloom filters | Checked for `=` and `IN` | **Missing**: ORC's writer makes them only when asked, by column |
+| Statistics that can't be trusted | `OrcFile.WriterVersion`: text before HIVE_8732, times before ORC_135. Sums that are NaN | Same. Also short decimals from ORC_135 itself, whose bounds are wrong |
+| Files without row indexes | Java's writer then counts no values and no nulls, in the stripe's statistics and so in Iceberg's manifest too. Iceberg Java takes such a column to be all null | **Differs:** a count of no values without nulls says nothing, so no rows are lost |
+| Positions in runs | `RunLengthIntegerReaderV2.seek` goes on into the next run | Same, for integers and bytes |
+| Times | Written by the writer's clock. Java adds a second back below 1970, which can't be right for the last second before it | Same as Java, that second included. Zone rules are the system's (`/usr/share/zoneinfo`), and a dozen old names are known |
+| Decimals of Hive 0.11 | Java rounds them to the type's digits. Arrow reads them with the wrong number of digits | As Java |
+| Deletes, columns by field id | `iceberg.id` on each type, or the name mapping | Same code as for Parquet |
+| Decoding | Into column vectors | Into pages of Parquet, only for strides with a live row, and then the same way as Parquet |
+
 ## Full-text search
 
 The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
@@ -263,9 +281,9 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 |---|---|---|---|
 | T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
 | T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Partly: `pkg/puffin` writes files in pieces and reads footers, and `Table.statistics` lists our blobs of every snapshot. A blob's place is in its properties, so a search needs no footer. **Missing:** registering a file, matching data files |
-| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | **Missing** |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built in `pkg/fts`, not used yet: 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
 | T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
-| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | **Missing** |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built in `pkg/fts`, not used yet: blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
 | T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
 | T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
@@ -298,8 +316,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
 | N19 | A vector index per file or row group (DuckIR, arXiv 2608.05441) | Uncovered files are scanned | **Missing**, not planned: ours read 2.4 times more rows with 10 indexes |
 | N20 | Lists pruned by their distance from the nearest one (SPANN) | | **Missing**, not planned: worse than a fixed number in our test |
-| T11 | A document's exact length beside each posting (ParadeDB) | F3 | **Missing** |
-| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | **Missing** |
+| T11 | A document's exact length beside each posting (ParadeDB) | F3 | Built in `pkg/fts`, not used yet: exact lengths beside the counts, as differences from the shortest in the block |
+| T12 | Bitmaps for dense blocks or terms (Lucene, ParadeDB, Quickwit's Tantivy 3119) | | Built in `pkg/fts`, not used yet: a block of rows is a bitmap where that is shorter |
 | T13 | `LIKE '%word%'` by scanning the dictionary (CH) | CH: only where it should leave under 20% of the rows, 4 characters or more, at most 50 large posting lists | **Missing** |
 | T14 | A filter for absent terms, read in blocks (Doris) | CH dropped its own, so measure first | **Missing** |
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
@@ -311,8 +329,8 @@ Nothing on main writes data files yet. These hold for what will.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | **Missing** |
-| W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | **Missing** |
+| W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | Built: a page of `pkg/pqwrite` ends at 16,384 rows, or before that at 1 MB of text, and every file has page indexes with exact bounds |
+| W2 | One writer a stream, never streams mixed in one file (CH 138821) | Keeps each file's bounds narrow | Built: `INSERT` writes the query's rows in their order, partition by partition, each file from one stretch of them (`pkg/engine/fill.blood`). Workers encode row groups, never files |
 
 ## Bugs the sources fixed, as fixtures
 
