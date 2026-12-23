@@ -15,7 +15,8 @@ PLACES = {
     'alias before a cross join': T + 'select * from t {} cross join u order by all',
     'alias before a comma': T + 'select * from t {}, u order by all',
     'alias before columns': T + 'select * from t {} (a, b) order by all',
-    'alias before a number': T + 'select * from t {} 1 order by all',
+    # So many that a sample is the whole table.
+    'alias before a number': T + 'select * from t {} 1000 order by all',
     'alias before where': T + 'select * from t {} where x = 2',
     'alias before a condition': T + 'select * from t {} x = 2 order by all',
     'alias after a join': T + 'select * from t join u {} on t.x = 2 order by all',

@@ -7,6 +7,9 @@ from pyiceberg.typedef import Record
 N=int(sys.argv[1]) if len(sys.argv)>1 else 4000; F=8
 R=random.Random(5); D=os.path.join(tempfile.gettempdir(),'fts'); w=D+'/lake'; shutil.rmtree(D,ignore_errors=True); os.makedirs(w)
 V=[''.join(R.choice('abcdefghijklmnoprstuvwyz') for _ in range(R.randrange(1,9))) for _ in range(20000)]
+# Forms of words before them, for stems.
+E=random.Random(6)
+for i in range(50,20000,3): V[i]=V[E.randrange(i)]+E.choice(['s','es','ed','ing','ly','ness','ation','ational','y','ies','er'])
 V[3]='Éa'; V[7]='x1'; V[40]='東京'; V[90]='ケース'; V[300]='İz'; V[700]='ΣΟΦΙΑ'
 C=list(itertools.accumulate(1/(i+2) for i in range(len(V))))
 def word(): return V[bisect.bisect(C,R.random()*C[-1])]
