@@ -12,7 +12,7 @@ Needs Blood 0.0.19.
 
 ```sh
 blood build iceblood.main -o iceblood
-blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/client pkg/adbc
+blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc
 ```
 
 ## Use
@@ -31,6 +31,20 @@ set operations. All TPC-H and TPC-DS queries run.
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION` work as usual.
 `AWS_ENDPOINT_URL` selects R2 or another S3-compatible store, and `AWS_CA_BUNDLE` another set of
 certificates.
+
+### Server
+
+`iceblood serve` answers SQL over HTTP with Apache Arrow streams, which any Arrow library reads:
+
+```sh
+iceblood serve --listen 127.0.0.1:8123 --warehouse s3://bucket/warehouse
+curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
+```
+
+A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
+[docs/protocol.md](docs/protocol.md) describes it all. To listen where other machines can connect, set
+`ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
+A result is held in memory until it is read.
 
 ### Iceberg REST catalogs
 
@@ -64,6 +78,9 @@ blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
 | `pkg/sql` | Lexer, parser and syntax tree |
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
+| `pkg/server` | The HTTP server: connections, queries under way, cancelling |
+| `pkg/results` | A result's rows as Arrow record batches |
+| `pkg/arrow`, `pkg/lz4` | Arrow and LZ4 from Blood 0.0.19, with a writer of batches straight from columns |
 | `pkg/parquet` | Decodes Parquet: footers, page indexes, Bloom filters, every value encoding |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
 | `pkg/catalog` | Iceberg REST catalogs |
@@ -73,7 +90,7 @@ blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
 | `pkg/tpch` | TPC-H queries written straight on the scan |
 | `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |
-| `apps/iceblood` | `iceblood`, the command line |
+| `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
 
 ## Not supported yet
 

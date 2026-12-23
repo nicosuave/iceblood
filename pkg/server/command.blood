@@ -1,0 +1,139 @@
+/// The command line: `iceblood serve [options]`.
+namespace server
+
+priv const USAGE: str = "usage: iceblood serve [options]
+
+  --listen ADDRESS   where to listen (default 127.0.0.1:8123)
+  --warehouse URL    where tables are, one directory each (default . without a catalog)
+  --namespace NAME   the catalog's namespace for names without one (default `default`)
+  --workers N        threads for each query (default 4)
+  --queries N        queries that run at once (default 2)
+  --cert PATH        serve HTTPS with this PEM certificate chain
+  --key PATH         and this PEM private key
+  --allow-paths      let queries name any path or URL that the server can read, not only its tables
+
+Clients must send the token in ICEBLOOD_TOKEN, as `Authorization: Bearer`. Without one, the server
+listens only on this machine.
+
+With ICEBERG_CATALOG_URI set, and no --warehouse, names are looked up in that Iceberg REST catalog,
+which the same variables configure as for queries.
+"
+
+priv struct Args {
+    priv cfg: Config,
+    priv warehouse: str,
+    priv space: str,
+    priv cert: str,
+    priv key: str,
+    priv paths: bool,
+}
+
+priv struct BadArg { msg: str }
+
+priv fn number(x: str, v: str, most: u64) -> u64 fails { BadArg } {
+    let n: u64 = std.text.parse_u64(v) catch { _ => 0 }
+    if n == 0 || n > most { fail BadArg { msg: "$x takes a number from 1 to $most" } }
+    n
+}
+
+priv fn parse(xs: Vec<str>, token: str) -> Args fails { BadArg } {
+    let a = Args { cfg: Config { token: token.clone() }, warehouse: "", space: "default", cert: "", key: "", paths: false }
+    let i: u64 = 0
+    while i < xs.len() {
+        let x: str = xs[i].clone()
+        i += 1
+        if x == "--allow-paths" {
+            a.paths = true
+            continue
+        }
+        if i >= xs.len() { fail BadArg { msg: "$x isn't an option, or needs a value\n\n$USAGE" } }
+        let v: str = xs[i].clone()
+        i += 1
+        match x {
+            "--listen" => { a.cfg.address = move v }
+            "--warehouse" => { a.warehouse = if v.ends_with("/") { v[0..v.len() - 1].clone() } else { v } }
+            "--namespace" => { a.space = move v }
+            "--workers" => { a.cfg.workers = number(x, v, 256)? }
+            "--queries" => { a.cfg.queries = number(x, v, 32)? }
+            "--cert" => { a.cert = move v }
+            "--key" => { a.key = move v }
+            _ => fail BadArg { msg: "unknown option $x\n\n$USAGE" },
+        }
+    }
+    let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(a.cfg.address) catch { _ => fail BadArg { msg: "--listen takes an address and a port, like 0.0.0.0:8123" } }
+    let ip: str = at.with_port(0).text()
+    if token.len() == 0 && !ip.starts_with("127.") && !ip.starts_with("[::1]") { fail BadArg { msg: "set ICEBLOOD_TOKEN to listen on ${a.cfg.address}, which other machines can reach" } }
+    if (a.cert.len() == 0) != (a.key.len() == 0) { fail BadArg { msg: "--cert and --key go together" } }
+    a
+}
+
+priv fn open_lake(a: Args, pool: objstore.Pool) -> engine.Lake needs { objstore.Host, std.sys.Env } fails { catalog.CatalogError } {
+    let l: engine.Lake = if a.warehouse.len() > 0 { engine.Lake.folder(a.warehouse) } else if catalog.Config.from_env() is .Some(cfg) {
+        engine.Lake.rest(catalog.Catalog.open(cfg, pool)?, a.space.split("."))
+    } else { engine.Lake.folder(".") }
+    if a.paths { move l } else { l.closed() }
+}
+
+priv fn open_tls(a: Args) -> Option<tls.TlsServer> needs { std.sys.Fs } fails { BadArg } {
+    if a.cert.len() == 0 { return .None }
+    let chain: Vec<u8> = std.sys.Fs.read(a.cert) catch { _ => fail BadArg { msg: "can't read ${a.cert}" } }
+    let key: Vec<u8> = std.sys.Fs.read(a.key) catch { _ => fail BadArg { msg: "can't read ${a.key}" } }
+    let made: Result<tls.TlsServer, tls.ServerConfigError> = try {
+        let id: tls.ServerIdentity = tls.ServerIdentity.from_pem(chain, key, [])?
+        let ids: Vec<tls.ServerIdentity> = Vec.new_linear<tls.ServerIdentity>()
+        ids.push_linear(move id)
+        tls.TlsServer.from_config(tls.ServerConfig { identities: move ids, fallback: .Some(0), alpn: ["http/1.1"] })?
+    }
+    match move made {
+        .Ok(t) => .Some(move t),
+        .Err(e) => fail BadArg { msg: "can't use ${a.cert} with ${a.key}: $e" },
+    }
+}
+
+priv fn complain(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("iceblood: $msg") }
+
+/// Opens a slot for each query that may run at once.
+priv fn open_slots(a: Args) -> Vec<Slot> needs { objstore.Host, std.sys.Env } fails { BadArg } {
+    let slots: Vec<Slot> = Vec.new_linear<Slot>()
+    let bad: Option<str> = try {
+        for _ in 0..a.cfg.queries {
+            let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), a.cfg.workers)?
+            let lake: Result<engine.Lake, catalog.CatalogError> = try open_lake(a, pool)
+            match move lake {
+                .Ok(l) => slots.push_linear(Slot.new(move pool, move l)),
+                .Err(e) => {
+                    pool.close()
+                    fail e
+                }
+            }
+        }
+        .None
+    } catch { _ => .Some("can't open the catalog or the store") }
+    if bad is .Some(msg) {
+        Vec.drain_with<Slot>(move slots) { move s => s.close() }
+        fail BadArg { msg: msg.clone() }
+    }
+    slots
+}
+
+/// Runs `iceblood serve` with the options in `xs`. Returns the process's exit code, which it does
+/// only when it can't serve.
+pub fn command(xs: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, objstore.Host } {
+    try {
+        if xs.contains("--help") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 0
+        }
+        let a: Args = parse(xs, std.sys.Env.var("ICEBLOOD_TOKEN") ?? "")?
+        let secret: Option<tls.TlsServer> = open_tls(a)?
+        defer { if move secret is .Some(t) { t.close() } }
+        let slots: Vec<Slot> = open_slots(a)?
+        let scheme: str = if a.cert.len() > 0 { "https" } else { "http" }
+        let host: str = a.cfg.address[0..a.cfg.address.len() - a.cfg.address.split(":")[a.cfg.address.split(":").len() - 1].len()].clone()
+        serve(a.cfg, secret, move slots, |port: u16| { std.sys.Stdio.eprintln("iceblood: listening on $scheme://$host$port") })?
+        0
+    } catch {
+        BadArg { msg } => { complain(msg); 2 }
+        ServeError.Listen { why } => { complain("can't serve: $why"); 1 }
+    }
+}

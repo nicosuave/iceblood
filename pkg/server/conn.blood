@@ -1,0 +1,180 @@
+/// A client's connection, in the clear or over TLS. Its socket never blocks: a worker that must wait
+/// does so in its own poller, with a deadline.
+namespace server
+
+priv enum Sock {
+    Plain(std.os.Fd)
+    Shaking(tls.io.Handshake)
+    Secure(tls.io.Stream)
+    Gone
+}
+
+pub struct Conn {
+    priv sock: Sock,
+    /// Bytes received and not yet used.
+    priv rx: std.bytes.Bytes,
+    /// When it was last parked.
+    priv idle_ns: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lost {}
+
+/// How long a client may take to send the rest of a request, or to make room for more of an answer.
+priv const PATIENCE_NS: u64 = 60_000_000_000
+/// Plaintext sealed at a time.
+priv const SEAL: u64 = 262_144
+
+pub fn Conn.new(move sock: Sock) -> Conn { Conn { sock: move sock, rx: std.bytes.Bytes.new(), idle_ns: 0 } }
+
+/// Watches the socket in `p` as `token`.
+pub fn Conn.watch(c: Conn, mut p: std.sys.Poller, token: u64, how: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let t = std.sys.Token { raw: token }
+    match c.sock {
+        .Plain(fd) => (try std.sys.Poll.register_fd(mut p, fd.borrow(), t, how)).is_ok(),
+        .Shaking(h) => (try std.sys.Poll.register_fd(mut p, h.borrow_fd(), t, how)).is_ok(),
+        .Secure(s) => (try std.sys.Poll.register_fd(mut p, s.borrow_fd(), t, how)).is_ok(),
+        .Gone => false,
+    }
+}
+
+/// Stops watching it.
+pub fn Conn.unwatch(c: Conn, mut p: std.sys.Poller) needs { std.sys.Poll } {
+    match c.sock {
+        .Plain(fd) => std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? (),
+        .Shaking(h) => std.sys.Poll.deregister_fd(mut p, h.borrow_fd()) ?? (),
+        .Secure(s) => std.sys.Poll.deregister_fd(mut p, s.borrow_fd()) ?? (),
+        .Gone => {}
+    }
+}
+
+/// Puts the socket back after a step that took it.
+pub fn Conn.set(mut c: Conn, move s: Sock) needs { std.sys.Net } { close_sock(std.mem.replace(mut c.sock, move s)) }
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { sock, .. } = move c
+    close_sock(move sock)
+}
+
+priv fn close_sock(move s: Sock) needs { std.sys.Net } {
+    match move s {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Shaking(h) => h.close(),
+        .Secure(s) => { let _ = s.shutdown_write().close() }
+        .Gone => {}
+    }
+}
+
+/// Waits until the socket may have changed.
+priv fn wait(mut p: std.sys.Poller, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= until { fail Lost {} }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut p, mut events, .Some(until - now)) catch { _ => fail Lost {} }
+}
+
+/// Reads what has arrived without waiting. Returns whether anything had.
+pub fn Conn.receive(mut c: Conn) -> bool needs { std.sys.Net } fails { Lost } {
+    match std.mem.replace(mut c.sock, .Gone) {
+        .Plain(fd) => {
+            let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut c.rx, 65_536)
+            c.set(.Plain(move fd))
+            match got {
+                .Ok(n) => { if n == 0 { fail Lost {} } else { true } }
+                .Err(e) => { if e.kind is .WouldBlock { false } else { fail Lost {} } }
+            }
+        }
+        .Secure(s) => {
+            let (next, flow) = tls.io.Stream.read(move s, mut c.rx)
+            c.set(.Secure(move next))
+            match flow {
+                .Moved { .. } => true,
+                .Blocked => false,
+                _ => fail Lost {},
+            }
+        }
+        .Shaking(h) => {
+            let step: tls.io.Drive = h.advance() catch { _ => fail Lost {} }
+            match move step {
+                .Open { stream } => {
+                    c.set(.Secure(move stream))
+                    true
+                }
+                .Waiting { hs } => {
+                    c.set(.Shaking(move hs))
+                    false
+                }
+            }
+        }
+        .Gone => fail Lost {},
+    }
+}
+
+/// Reads until `rx` holds `n` bytes.
+pub fn Conn.fill(mut c: Conn, mut p: std.sys.Poller, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    while c.rx.len() < n { if !c.receive()? { wait(mut p, until)? } }
+}
+
+/// Sends `head` and then `body`.
+pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    match std.mem.replace(mut c.sock, .Gone) {
+        .Plain(fd) => {
+            let end: Result<(), Lost> = try send_plain(fd, mut p, head, body)
+            c.set(.Plain(move fd))
+            end?
+        }
+        .Secure(s) => {
+            let str: tls.io.Stream = move s
+            let ok: bool = true
+            let at: u64 = 0
+            // The head goes with the body's first piece.
+            loop {
+                let to: u64 = std.num.min(body.len(), at + SEAL)
+                let (next, flow) = tls.io.Stream.write_pair(move str, if at == 0 { head } else { head[0..0] }, body[at..to])
+                str = move next
+                ok = flow is .Moved { .. } && flushed(mut str, mut p)
+                at = to
+                if !ok || at == body.len() { break }
+            }
+            c.set(.Secure(move str))
+            if !ok { fail Lost {} }
+        }
+        .Shaking(h) => {
+            h.close()
+            fail Lost {}
+        }
+        .Gone => fail Lost {},
+    }
+}
+
+priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let sent: u64 = 0
+    let total: u64 = head.len() + body.len()
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    while sent < total {
+        let h: u64 = std.num.min(sent, head.len())
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, head[h..head.len()], body[sent - h..body.len()])
+        match got {
+            .Ok(n) => {
+                sent += n
+                if n > 0 { until = std.sys.Clock.now() + PATIENCE_NS }
+            }
+            .Err(e) => { if e.kind is .WouldBlock { wait(mut p, until)? } else { fail Lost {} } }
+        }
+    }
+}
+
+/// Waits until the socket has taken everything sealed so far.
+priv fn flushed(mut s: tls.io.Stream, mut p: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+    let left: u64 = s.pending_write()
+    while s.wants_write() {
+        if s.flush() is .Failed { .. } { return false }
+        if s.pending_write() < left {
+            left = s.pending_write()
+            until = std.sys.Clock.now() + PATIENCE_NS
+        } else if s.wants_write() { wait(mut p, until) catch { _ => return false } }
+    }
+    true
+}

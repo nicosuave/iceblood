@@ -1,0 +1,354 @@
+/// Requests and their answers.
+namespace server
+
+/// What a query runs with. One query uses it at a time, so queries on different slots don't wait for
+/// each other's connections.
+pub struct Slot {
+    priv pool: objstore.Pool,
+    priv lake: std.sync.Mutex<engine.Lake>,
+}
+
+pub fn Slot.new(move pool: objstore.Pool, move lake: engine.Lake) -> Slot { Slot { pool: move pool, lake: std.sync.Mutex.new<engine.Lake>(move lake) } }
+
+pub fn Slot.close(move s: Slot) needs { std.sys.Net, std.sys.Poll } {
+    let Slot { pool, lake } = move s
+    let _ = lake.into_inner()
+    pool.close()
+}
+
+/// Everything the workers share.
+pub struct Site {
+    priv cfg: Config,
+    priv slots: Vec<Slot>,
+    /// Slots not in use, the last used one last, since its caches are the warmest.
+    priv free: std.sync.Mutex<Vec<u64>>,
+    priv permits: std.sync.Semaphore,
+    priv waiting: std.sync.Atomic<u64>,
+    priv queries: std.sync.Mutex<Registry>,
+}
+
+pub const VERSION: str = "0.1.0"
+pub const MAX_STREAMS: u64 = 16
+priv const ARROW: str = "application/vnd.apache.arrow.stream"
+/// Queries that may wait for a slot, and for how long.
+priv const MAX_WAITING: u64 = 64
+priv const MAX_WAIT_S: i64 = 30
+
+/// A worker's own things: its poller, and memory to encode in.
+priv struct Desk {
+    priv poller: std.sys.Poller,
+    priv head: std.bytes.Bytes,
+    priv batches: Vec<Batch>,
+}
+
+priv struct Batch {
+    priv head: std.bytes.Bytes,
+    priv body: arrow.BatchBody,
+    priv failed: bool,
+}
+
+priv fn permitted(s: Site, r: Request) -> bool { s.cfg.token.len() == 0 || std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token)) }
+
+/// Answers one request, whose head is already taken from `rx`. Returns whether the connection can
+/// serve another.
+priv fn answer(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost }
+{
+    // A refused client's body isn't worth waiting for, and without it the connection can't go on.
+    if !permitted(s, r) {
+        send_fault(mut c, mut d, fault(401, "28000", "the token is missing or wrong"), r.close || r.body_len > 0)?
+        return !r.close && r.body_len == 0
+    }
+    if r.expects && c.rx.len() < r.body_len { c.send(mut d.poller, "HTTP/1.1 100 Continue\r\n\r\n", "")? }
+    c.fill(mut d.poller, r.body_len)?
+    let body: Vec<u8> = c.rx.view_range(0, r.body_len).to_vec()
+    c.rx.consume(r.body_len)
+    let whole: bool = try {
+        route(mut c, mut d, s, r, body)?
+    } catch {
+        Lost {} => fail Lost {},
+        f => {
+            send_fault(mut c, mut d, f, r.close)?
+            true
+        }
+    }
+    whole && !r.close
+}
+
+/// Returns whether the answer was sent to its end.
+priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+{
+    let p: view Vec<str> = r.path
+    if p.len() < 2 || p[0] != "v1" { fail fault(404, "08P01", "there is nothing here") }
+    if p.len() == 2 {
+        match p[1] {
+            "query" => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return query(mut c, mut d, s, r, text_of(body)?)?
+            }
+            "schema" => {
+                if !(r.method is .Post) { fail wrong_method() }
+                return schema(mut c, mut d, s, r, text_of(body)?)?
+            }
+            _ => {}
+        }
+        if !(r.method is .Get) { fail wrong_method() }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        match p[1] {
+            "server" => out.push_str("{\"name\":\"iceblood\",\"version\":\"$VERSION\",\"protocol\":1,\"codecs\":[\"lz4\",\"zstd\"],\"max_streams\":$MAX_STREAMS}"),
+            "namespaces" => push_names(mut out, "namespaces", list(s, r.param("parent"), false)?),
+            "tables" => push_names(mut out, "tables", list(s, r.param("namespace"), true)?),
+            _ => fail fault(404, "08P01", "there is nothing here"),
+        }
+        send_json(mut c, mut d, 200, out, r.close)?
+        return true
+    }
+    if p[1] != "query" || p.len() > 4 { fail fault(404, "08P01", "there is nothing here") }
+    let id: str = p[2].clone()
+    if p.len() == 4 {
+        if !(r.method is .Get) { fail wrong_method() }
+        let k: u64 = std.text.parse_u64(p[3]) catch { _ => fail fault(404, "02000", "there is no such stream") }
+        return stream(mut c, mut d, s, r, id, k)?
+    }
+    match r.method {
+        .Delete => {
+            let now: u64 = std.sys.Clock.now()
+            // Under the lock, so that the slot can't have gone on to another query.
+            s.queries.with(|mut q: Registry| { if q.cancel(id, now) is .Some(k) { s.slots[k].pool.stop() } })
+            c.send(mut d.poller, "HTTP/1.1 204 No Content\r\n${closing(r.close)}\r\n", "")?
+        }
+        .Get => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            if !s.queries.with(|mut q: Registry| -> bool { q.describe(id, mut out) }) { fail fault(404, "02000", "there is no query $id") }
+            send_json(mut c, mut d, 200, out, r.close)?
+        }
+        _ => fail wrong_method(),
+    }
+    true
+}
+
+priv fn wrong_method() -> Fault { fault(405, "08P01", "that address takes another method") }
+
+priv fn text_of(body: [u8]) -> str fails { Fault } { std.bytes.to_str(body) catch { _ => fail fault(400, "08P01", "the query isn't UTF-8 text") } }
+
+priv fn closing(close: bool) -> str { if close { "Connection: close\r\n" } else { "" } }
+
+priv fn send_json(mut c: Conn, mut d: Desk, status: u64, body: std.bytes.Bytes, close: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let more: str = if status == 503 { "Retry-After: 1\r\n" } else if status == 401 { "WWW-Authenticate: Bearer\r\n" } else { "" }
+    c.send(mut d.poller, "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n$more${closing(close)}\r\n", body)?
+}
+
+priv fn send_fault(mut c: Conn, mut d: Desk, f: Fault, close: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"error\":")
+    push_fault(mut out, f)
+    out.push_str("}")
+    send_json(mut c, mut d, f.status, out, close)?
+}
+
+/// `{"what":[["a","b"],...]}`
+priv fn push_names(mut out: std.bytes.Bytes, what: str, names: Vec<Vec<str>>) {
+    out.push_str("{\"$what\":[")
+    for i in 0..names.len() {
+        out.push_str(if i > 0 { ",[" } else { "[" })
+        for k in 0..names[i].len() {
+            if k > 0 { out.push_str(",") }
+            std.json.push_str(mut out, names[i][k])
+        }
+        out.push_str("]")
+    }
+    out.push_str("]}")
+}
+
+// ---- Slots ----
+
+/// Waits for a slot.
+priv fn enter(s: Site) -> u64 fails { Fault } {
+    if s.waiting.fetch_add(1, .AcqRel) >= MAX_WAITING {
+        let _ = s.waiting.fetch_sub(1, .AcqRel)
+        fail fault(503, "53300", "too many queries at once")
+    }
+    let got: bool = s.permits.acquire_timeout(1, std.time.seconds(MAX_WAIT_S))
+    let _ = s.waiting.fetch_sub(1, .AcqRel)
+    if !got { fail fault(503, "53300", "too many queries at once") }
+    s.free.with(|mut f: Vec<u64>| -> u64 { f.try_pop() ?? 0 })
+}
+
+priv fn leave(s: Site, k: u64) {
+    s.free.with(|mut f: Vec<u64>| { f.push(k) })
+    s.permits.release(1)
+}
+
+priv fn list(s: Site, name: str, tables: bool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Fault } {
+    let space: Vec<str> = if name.len() > 0 { name.split("\u{1f}") } else { [] }
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    let got: Result<Vec<Vec<str>>, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<Vec<Vec<str>>, engine.Error> {
+        try browse(mut l, space, tables, s.slots[k].pool)
+    })
+    if got is .Err(e) { fail fault_of(e, false) }
+    got.ok() ?? []
+}
+
+priv fn browse(mut l: engine.Lake, space: Vec<str>, tables: bool, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { engine.Error } {
+    if tables { l.tables(space, pool)? } else { l.namespaces(space, pool)? }
+}
+
+// ---- Queries ----
+
+priv fn codec_of(r: Request) -> arrow.IpcCompression {
+    for x in r.codecs {
+        if x == "zstd" { return .Zstd }
+        if x == "lz4" { return .Lz4Frame }
+    }
+    .None
+}
+
+priv fn prepare(s: Site, k: u64, text: str) -> engine.Prepared needs { std.sys.Fs, objstore.Host } fails { Fault } {
+    let got: Result<engine.Prepared, engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<engine.Prepared, engine.Error> {
+        try engine.prepare(text, mut l, s.slots[k].pool)
+    })
+    match move got { .Ok(p) => move p, .Err(e) => fail fault_of(e, true) }
+}
+
+priv fn schema(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, objstore.Host } fails { Lost, Fault }
+{
+    let (names, types) = plan_columns(s, text)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    results.write_schema(mut out, results.schema(names, types), .None) catch { e => fail fault(500, "XX000", "$e") }
+    arrow.write_end_of_stream(mut out)
+    c.send(mut d.poller, "HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nContent-Length: ${out.len()}\r\n${closing(r.close)}\r\n", out)?
+    true
+}
+
+priv fn plan_columns(s: Site, text: str) -> (Vec<str>, Vec<exec.Type>) needs { std.sys.Fs, objstore.Host } fails { Fault } {
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    prepare(s, k, text)?.columns()
+}
+
+priv fn query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Lost, Fault }
+{
+    let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { std.enc.hex_str(std.sys.Random.bytes(16) catch { _ => fail fault(500, "XX000", "no random numbers") }) }
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) { fail f.clone() }
+    let rows: std.sync.Shared<Rows> = run(s, r, id, text) catch { f => {
+        let at: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.end(id, f, at) })
+        fail f.clone()
+    } }
+    let streams: u64 = rows.with(|x: Rows| -> u64 { x.streams })
+    let at: u64 = std.sys.Clock.now()
+    if !s.queries.with(|mut q: Registry| -> bool { q.offer(id, rows, streams, at) }) {
+        rows.release()
+        fail cancelled()
+    }
+    let n: u64 = rows.with(|x: Rows| -> u64 { x.shape.rows })
+    send_stream(mut c, mut d, s, r, id, 0, move rows, "Iceblood-Query-Id: $id\r\nIceblood-Streams: $streams\r\nIceblood-Rows: $n\r\n")?
+}
+
+/// Runs a query to its end.
+priv fn run(s: Site, r: Request, id: str, text: str) -> std.sync.Shared<Rows> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Fault } {
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    defer s.queries.with(|mut q: Registry| { q.unslot(id) })
+    let go: bool = s.queries.with(|mut q: Registry| -> bool {
+        s.slots[k].pool.resume()
+        q.start(id, k)
+    })
+    if !go { fail cancelled() }
+    let p: engine.Prepared = prepare(s, k, text)?
+    let a: engine.Answer = p.run(s.slots[k].pool, scan.ScanOptions { workers: s.cfg.workers }) catch { e => fail fault_of(e, false) }
+    if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
+    let shape: results.Shape = results.Shape.of(a)
+    let streams: u64 = std.num.clamp(shape.batches(), 1, std.num.min(r.max_streams, MAX_STREAMS))
+    std.sync.Shared.new<Rows>(Rows { schema: results.schema(a.names, results.types_of(a)), answer: move a, shape: shape, compression: codec_of(r), streams: streams })
+}
+
+/// Answers with a stream other than the first.
+priv fn stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost, Fault }
+{
+    loop {
+        let got: Claim = s.queries.with(|mut q: Registry| -> Claim { q.claim(id, k) })
+        match move got {
+            .Yes(rows) => return send_stream(mut c, mut d, s, r, id, k, move rows, "Iceblood-Query-Id: $id\r\n")?,
+            .Later => std.sys.Clock.sleep(std.time.millis(2)),
+            .No(f) => fail f,
+        }
+    }
+}
+
+/// Sends stream `k`, which the caller has claimed. Returns whether all of it went out.
+priv fn send_stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, move rows: std.sync.Shared<Rows>, headers: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost }
+{
+    let sent: Result<bool, Lost> = try send_batches(mut c, mut d, s, r, id, k, rows, headers)
+    rows.release()
+    let now: u64 = std.sys.Clock.now()
+    let whole: bool = sent is .Ok(true)
+    s.queries.with(|mut q: Registry| { q.finish(id, whole, now) })
+    sent?
+}
+
+priv fn send_batches(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64, rows: std.sync.Shared<Rows>, headers: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Lost }
+{
+    let (streams, batches) = rows.with(|x: Rows| -> (u64, u64) { (x.streams, x.shape.batches()) })
+    d.head.clear()
+    let framing: str = if r.old { "" } else { "Transfer-Encoding: chunked\r\n" }
+    d.head.push_str("HTTP/1.1 200 OK\r\nContent-Type: $ARROW\r\nCache-Control: no-store\r\n$headers$framing${closing(r.close)}\r\n")
+    let first: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !rows.with(|x: Rows| -> bool { (try results.write_schema(mut first, x.schema, x.compression)).is_ok() }) { return false }
+    open_chunk(mut d.head, r, first.len())
+    d.head.push_bytes(first)
+    close_chunk(mut d.head, r)
+    // A result with few streams has cores to spare, so this one encodes several batches side by side.
+    let ahead: u64 = std.num.max(s.cfg.workers / streams, 1)
+    let b: u64 = k
+    while b < batches {
+        if s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { return false }
+        let n: u64 = std.num.min(ahead, (batches - b + streams - 1) / streams)
+        while d.batches.len() < n { d.batches.push(Batch { head: std.bytes.Bytes.new(), body: arrow.BatchBody.new(.None), failed: false }) }
+        let at: u64 = b
+        std.tasks.par_for_chunks_mut(mut d.batches.slice_mut(0, n), 1, |i: u64, mut one: [Batch]| {
+            rows.with(|x: Rows| { encode(x, at + i * streams, mut one[0]) })
+        })
+        for i in 0..n {
+            if d.batches[i].failed { return false }
+            open_chunk(mut d.head, r, d.batches[i].head.len() + d.batches[i].body.bytes().len())
+            d.head.push_bytes(d.batches[i].head)
+            c.send(mut d.poller, d.head, d.batches[i].body.bytes())?
+            d.head.clear()
+            close_chunk(mut d.head, r)
+        }
+        b += n * streams
+    }
+    let last: std.bytes.Bytes = std.bytes.Bytes.new()
+    arrow.write_end_of_stream(mut last)
+    open_chunk(mut d.head, r, last.len())
+    d.head.push_bytes(last)
+    close_chunk(mut d.head, r)
+    if !r.old { d.head.push_str("0\r\n\r\n") }
+    c.send(mut d.poller, d.head, "")?
+    true
+}
+
+priv fn encode(x: Rows, b: u64, mut out: Batch) {
+    out.head.clear()
+    out.body.compress(x.compression)
+    out.failed = (try results.encode(x.answer, x.shape, b, mut out.body, mut out.head)).is_err()
+}
+
+priv fn open_chunk(mut out: std.bytes.Bytes, r: Request, n: u64) {
+    if r.old { return }
+    out.push_hex(n, 1, .Lower)
+    out.push_str("\r\n")
+}
+
+priv fn close_chunk(mut out: std.bytes.Bytes, r: Request) { if !r.old { out.push_str("\r\n") } }
