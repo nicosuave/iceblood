@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 327 of 558 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 422 of 564 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -18,11 +18,21 @@ and are [compared with it on random calls](../tests/functions).
 - An aggregate that is arithmetic on others is a line of SQL in [`pkg/engine/mixes.blood`](../pkg/engine/mixes.blood). One that needs
   something of its own per group is an `AggKind`, with what it keeps in [`pkg/exec/state.blood`](../pkg/exec/state.blood) and the
   same for windows in `Running`. Merging two states must give what one pass gives.
+- One that is arithmetic on up to three numbers is a [`Maths`](../pkg/exec/numbers.blood), which runs a batch at a time, with its names in
+  [`pkg/engine/numbers.blood`](../pkg/engine/numbers.blood). Sines, logarithms and the like are in [`pkg/reals`](../pkg/reals), whose tables
+  [`real_tables.py`](../tests/functions/real_tables.py) writes.
 - One of dates and times that is arithmetic on up to three numbers is a [`Moment`](../pkg/exec/moments.blood), which runs a batch at a time.
 
 ## Where we differ on purpose
 
-- Whole numbers are BIGINT throughout, so functions that take an INTEGER in DuckDB (`chr`, `lpad`, `to_base`) take a BIGINT column too.
+- Whole numbers are BIGINT throughout, so functions that take an INTEGER in DuckDB (`chr`, `lpad`, `to_base`) take a BIGINT column too, and
+  `typeof(1)` is `BIGINT`. Results that need more than 64 bits have up to 128, so `<<`, `lcm`, `gcd`, `@` and `round_even` give the number where
+  DuckDB reports that it doesn't fit a BIGINT. `bit_count` of a negative number counts 64 bits, whatever its size.
+- `sin`, `ln`, `exp`, `pow` and their kin give the double nearest to the true answer (all but `lgamma` and, about once in 5,000 times, `pow`, which
+  can be the one next to it). DuckDB gives what the system's C library does. With glibc that is the same for nearly all `sin`, `cos`,
+  `exp` and `ln`, and 3 to 5 units off in the last place for some `sinh`, `cbrt`, `gamma` and others.
+- There is one zero and one NaN: `-0.0` shows as `0.0`, `signbit(-0.0)` is false, and NaN never has a sign.
+- `trunc` and `round_even` of a decimal need a constant number of places.
 - `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
   be moved freely.
 - `concat` and `concat_ws` don't take lists, and `repeat` takes texts and blobs only.
@@ -37,9 +47,9 @@ and are [compared with it on random calls](../tests/functions).
 
 ### Lists, maps and structs
 
-Built: `apply`, `array_agg`, `array_append`, `array_apply`, `array_cat`, `array_concat`, `array_contains`, `array_cosine_distance`, `array_cosine_similarity`, `array_distance`, `array_dot_product`, `array_extract`, `array_filter`, `array_has`, `array_inner_product`, `array_length`, `array_negative_dot_product`, `array_negative_inner_product`, `array_prepend`, `array_push_back`, `array_push_front`, `array_reduce`, `array_reverse`, `array_slice`, `array_transform`, `cardinality`, `contains`, `element_at`, `filter`, `flatten`, `len`, `list`, `list_append`, `list_apply`, `list_cat`, `list_concat`, `list_contains`, `list_cosine_distance`, `list_cosine_similarity`, `list_distance`, `list_dot_product`, `list_element`, `list_extract`, `list_filter`, `list_has`, `list_inner_product`, `list_negative_dot_product`, `list_negative_inner_product`, `list_pack`, `list_prepend`, `list_reduce`, `list_reverse`, `list_slice`, `list_transform`, `list_value`, `listagg`, `map`, `map_extract_value`, `map_keys`, `map_values`, `reduce`, `struct_extract`, `struct_pack`, `unnest`.
+Built: `apply`, `array_agg`, `array_aggr`, `array_aggregate`, `array_append`, `array_apply`, `array_cat`, `array_concat`, `array_contains`, `array_cosine_distance`, `array_cosine_similarity`, `array_distance`, `array_distinct`, `array_dot_product`, `array_extract`, `array_filter`, `array_grade_up`, `array_has`, `array_has_all`, `array_has_any`, `array_indexof`, `array_inner_product`, `array_intersect`, `array_length`, `array_negative_dot_product`, `array_negative_inner_product`, `array_pop_back`, `array_pop_front`, `array_position`, `array_prepend`, `array_push_back`, `array_push_front`, `array_reduce`, `array_resize`, `array_reverse`, `array_reverse_sort`, `array_select`, `array_slice`, `array_sort`, `array_to_string`, `array_transform`, `array_unique`, `array_where`, `cardinality`, `contains`, `element_at`, `filter`, `flatten`, `len`, `list`, `list_aggr`, `list_aggregate`, `list_any_value`, `list_append`, `list_apply`, `list_avg`, `list_bool_and`, `list_bool_or`, `list_cat`, `list_concat`, `list_contains`, `list_cosine_distance`, `list_cosine_similarity`, `list_count`, `list_distance`, `list_distinct`, `list_dot_product`, `list_element`, `list_extract`, `list_filter`, `list_first`, `list_grade_up`, `list_has`, `list_has_all`, `list_has_any`, `list_indexof`, `list_inner_product`, `list_intersect`, `list_last`, `list_max`, `list_min`, `list_negative_dot_product`, `list_negative_inner_product`, `list_pack`, `list_position`, `list_prepend`, `list_product`, `list_reduce`, `list_resize`, `list_reverse`, `list_reverse_sort`, `list_select`, `list_slice`, `list_sort`, `list_stddev_pop`, `list_stddev_samp`, `list_string_agg`, `list_sum`, `list_transform`, `list_unique`, `list_value`, `list_var_pop`, `list_var_samp`, `list_where`, `listagg`, `map`, `map_extract_value`, `map_keys`, `map_values`, `reduce`, `struct_extract`, `struct_pack`, `unnest`.
 
-Missing: `array_aggr`, `array_aggregate`, `array_cross_product`, `array_distinct`, `array_grade_up`, `array_has_all`, `array_has_any`, `array_indexof`, `array_intersect`, `array_pop_back`, `array_pop_front`, `array_position`, `array_resize`, `array_reverse_sort`, `array_select`, `array_sort`, `array_to_json`, `array_to_string`, `array_unique`, `array_value`, `array_where`, `array_zip`, `generate_series`, `generate_subscripts`, `grade_up`, `histogram`, `histogram_exact`, `list_aggr`, `list_aggregate`, `list_any_value`, `list_approx_count_distinct`, `list_avg`, `list_bit_and`, `list_bit_or`, `list_bit_xor`, `list_bool_and`, `list_bool_or`, `list_count`, `list_distinct`, `list_entropy`, `list_first`, `list_grade_up`, `list_has_all`, `list_has_any`, `list_histogram`, `list_indexof`, `list_intersect`, `list_kurtosis`, `list_kurtosis_pop`, `list_last`, `list_mad`, `list_max`, `list_median`, `list_min`, `list_mode`, `list_position`, `list_product`, `list_resize`, `list_reverse_sort`, `list_select`, `list_sem`, `list_skewness`, `list_sort`, `list_stddev_pop`, `list_stddev_samp`, `list_string_agg`, `list_sum`, `list_unique`, `list_var_pop`, `list_var_samp`, `list_where`, `list_zip`, `map_concat`, `map_contains`, `map_contains_entry`, `map_contains_value`, `map_entries`, `map_extract`, `map_from_entries`, `range`, `row`, `row_to_json`, `struct_concat`, `struct_contains`, `struct_extract_at`, `struct_has`, `struct_indexof`, `struct_insert`, `struct_keys`, `struct_position`, `struct_update`, `struct_values`, `union_extract`, `union_tag`, `union_value`, `unpivot_list`.
+Missing: `array_cross_product`, `array_to_json`, `array_value`, `array_zip`, `generate_series`, `generate_subscripts`, `grade_up`, `histogram`, `histogram_exact`, `list_approx_count_distinct`, `list_bit_and`, `list_bit_or`, `list_bit_xor`, `list_entropy`, `list_histogram`, `list_kurtosis`, `list_kurtosis_pop`, `list_mad`, `list_median`, `list_mode`, `list_sem`, `list_skewness`, `list_zip`, `map_concat`, `map_contains`, `map_contains_entry`, `map_contains_value`, `map_entries`, `map_extract`, `map_from_entries`, `range`, `row`, `row_to_json`, `struct_concat`, `struct_contains`, `struct_extract_at`, `struct_has`, `struct_indexof`, `struct_insert`, `struct_keys`, `struct_position`, `struct_update`, `struct_values`, `union_extract`, `union_tag`, `union_value`, `unpivot_list`.
 
 ### JSON and variants
 
@@ -67,9 +77,9 @@ Missing: `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arg_max_nu
 
 ### Numbers
 
-Built: `abs`, `bit_length`, `ceil`, `ceiling`, `exp`, `floor`, `greatest`, `isfinite`, `isinf`, `isnan`, `least`, `mod`, `pow`, `power`, `round`, `sqrt`, `to_base`.
+Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `binom`, `bit_count`, `bit_length`, `cbrt`, `ceil`, `ceiling`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `even`, `exp`, `factorial`, `fdiv`, `floor`, `fmod`, `gamma`, `gcd`, `greatest`, `greatest_common_divisor`, `isfinite`, `isinf`, `isnan`, `lcm`, `least`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `mod`, `multiply`, `nextafter`, `pi`, `pow`, `power`, `radians`, `round`, `round_even`, `roundbankers`, `sign`, `signbit`, `sin`, `sinh`, `sqrt`, `subtract`, `tan`, `tanh`, `to_base`, `trunc`, `xor`.
 
-Missing: `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`, `bit_count`, `bit_position`, `bitstring`, `cbrt`, `cos`, `cosh`, `cot`, `degrees`, `divide`, `equi_width_bins`, `even`, `factorial`, `gamma`, `gcd`, `greatest_common_divisor`, `lcm`, `least_common_multiple`, `lgamma`, `log`, `log10`, `log2`, `multiply`, `nextafter`, `pi`, `radians`, `random`, `round_even`, `roundbankers`, `set_bit`, `sign`, `signbit`, `sin`, `sinh`, `subtract`, `tan`, `tanh`, `trunc`, `xor`.
+Missing: `bit_position`, `bitstring`, `equi_width_bins`, `get_bit`, `random`, `set_bit`, `setseed`.
 
 ### Text and bytes
 
@@ -79,6 +89,6 @@ Missing: `format`, `hash`, `md5_number`, `md5_number_lower`, `md5_number_upper`,
 
 ### Other
 
-Built: `ago`, `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`.
+Built: `ago`, `if`, `nullif`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `typeof`, `version`.
 
-Missing: `aggregate`, `assert_true`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
+Missing: `aggregate`, `assert_true`, `error`, `gen_random_uuid`, `lttb`, `path_join`, `switch`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`.
