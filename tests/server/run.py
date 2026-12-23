@@ -4,7 +4,7 @@ import os, subprocess, sys, tempfile, time
 here = os.path.dirname(os.path.abspath(__file__))
 if len(sys.argv) < 2: sys.exit("usage: python run.py ICEBLOOD_BINARY [check ...]")
 binary = os.path.abspath(sys.argv[1])
-wanted = sys.argv[2:] or ["check", "wide", "params", "many_queries", "cancel_joins", "crash", "hard", "spill", "perf"]
+wanted = sys.argv[2:] or ["check", "wide", "intervals", "params", "many_queries", "cancel_joins", "crash", "hard", "spill", "perf"]
 tmp = tempfile.mkdtemp()
 cert, key = f"{tmp}/cert.pem", f"{tmp}/key.pem"
 subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",

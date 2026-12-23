@@ -60,7 +60,10 @@ priv fn coming_table(t: ledger.NewTable, filled: bool, mut lake: Lake, pool: obj
 
 /// The columns that `q` gives a table, the first ones called `given`. Those of a view may have any type.
 priv fn columns_from(j: Job, q: sql.Query, given: Vec<str>, view: bool, mut lake: Lake, pool: objstore.Pool) -> Vec<ledger.NewColumn> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let (names, types, shapes) = prepare_query(q, j.text, j.known, mut lake, pool)?.columns()
+    let p: Prepared = prepare_query(q, j.text, j.known, mut lake, pool)?
+    let (names, types, shapes) = p.columns()
+    // The engine has no floats and no whole numbers of 32 bits, but a column that comes as it is keeps its type.
+    let source: Map<u64, iceberg.Field> = if view { Map.new() } else { origins(p) }
     if given.len() > names.len() { fail said("the ${if view { "view" } else { "table" }} has more column names than the query has columns") }
     let out: Vec<ledger.NewColumn> = []
     for i in 0..names.len() {
@@ -72,7 +75,7 @@ priv fn columns_from(j: Job, q: sql.Query, given: Vec<str>, view: bool, mut lake
             free = "${name}_$k"
             k += 1
         }
-        let typ: Result<ledger.Shape, Error> = try shape_of_type(types[i], shapes)
+        let typ: Result<ledger.Shape, Error> = try shape_of_column(types[i], shapes, source.lookup(p.statement.output[i]))
         out.push(ledger.NewColumn { name: move free, typ: match typ {
             .Ok(s) => s.clone(),
             .Err(e) => if view { ledger.Shape.One { name: "string" } } else { fail e.clone() },
@@ -81,15 +84,34 @@ priv fn columns_from(j: Job, q: sql.Query, given: Vec<str>, view: bool, mut lake
     out
 }
 
+/// What the values of a query's column are stored as, which comes as it is from column `source` if that is one.
+priv fn shape_of_column(t: exec.Type, shapes: Vec<Vec<iceberg.Part>>, source: Option<iceberg.Field>) -> ledger.Shape fails { Error } {
+    if source is .Some(f) {
+        if f.nested.len() > 0 && t is .Nested(_) { return shape_of_part(f.nested, 0, true)? }
+        if short_name(f.typ) is .Some(name) && t is .Int | .Double { return .One { name: name } }
+    }
+    shape_of_type(t, shapes)?
+}
+
+/// Iceberg's name for a type of 32 bits that the engine keeps in 64.
+priv fn short_name(t: iceberg.Type) -> Option<str> {
+    match t {
+        .Int => .Some("int"),
+        .Float => .Some("float"),
+        _ => .None,
+    }
+}
+
 /// What the values of a query's column are stored as.
 priv fn shape_of_type(t: exec.Type, shapes: Vec<Vec<iceberg.Part>>) -> ledger.Shape fails { Error } {
-    if t is .Nested(k) { return shape_of_part(shapes[k.to_u64()], 0)? }
+    if t is .Nested(k) { return shape_of_part(shapes[k.to_u64()], 0, false)? }
     // A column of nulls is one of numbers in DuckDB, too.
     if t == .Null { return ledger.Shape.One { name: "int" } }
     .One { name: stored_name(sql.TypeName { name: if t is .Decimal { .. } { "decimal" } else { t.name() }, params: if t is .Decimal { precision, scale } { [precision.to_u64(), scale.to_u64()] } else { [] } }) catch { e => fail located("", e) } }
 }
 
-priv fn shape_of_part(parts: Vec<iceberg.Part>, i: u64) -> ledger.Shape fails { Error } requires i < parts.len() {
+/// The same for part `i` of `parts`. Those of a `stored` column keep their types; a query's values may not fit in them.
+priv fn shape_of_part(parts: Vec<iceberg.Part>, i: u64, stored: bool) -> ledger.Shape fails { Error } requires i < parts.len() {
     let inner: Vec<u64> = iceberg.parts_of(parts, i)
     if iceberg.is_tuple(parts, i) || iceberg.is_union(parts, i) { fail .Unsupported { what: "making columns of type ${exec.part_name(parts, i)}, which Iceberg doesn't have" } }
     match parts[i].form {
@@ -98,12 +120,13 @@ priv fn shape_of_part(parts: Vec<iceberg.Part>, i: u64) -> ledger.Shape fails { 
                 let kind: str = match parts[i].typ { .Geometry => "geometry", .Geography => "geography", _ => "variant" }
                 return .One { name: stored_shape(kind, if kind == "variant" { [] } else { parts[i].detail.split(",") }) catch { e => fail located("", e) } }
             }
+            if stored { if short_name(parts[i].typ) is .Some(name) { return .One { name: name } } }
             let .Some(t) = exec.type_of(parts[i].typ) else { fail .Unsupported { what: "making columns of type ${exec.part_name(parts, i)}" } }
             shape_of_type(t, [])?
         }
-        .List => .List { item: shape_of_part(parts, inner[0])? },
-        .Map => .Map { key: shape_of_part(parts, inner[0])?, value: shape_of_part(parts, inner[1])? },
-        .Struct => .Struct { names: [parts[k].name.clone() for k in inner], items: [shape_of_part(parts, k)? for k in inner] },
+        .List => .List { item: shape_of_part(parts, inner[0], stored)? },
+        .Map => .Map { key: shape_of_part(parts, inner[0], stored)?, value: shape_of_part(parts, inner[1], stored)? },
+        .Struct => .Struct { names: [parts[k].name.clone() for k in inner], items: [shape_of_part(parts, k, stored)? for k in inner] },
     }
 }
 
@@ -134,9 +157,24 @@ priv fn new_table(j: Job, c: sql.CreateTable, columns: Vec<ledger.NewColumn>, la
     for x in t.columns { if x.write.len() > 0 || needs_third(x.typ) { third = true } }
     if third && version == .Some(2) { fail said("defaults, nanoseconds, variants and geometries need a table of format version 3") }
     t.version = version ?? if third { 3 } else { 2 }
+    if t.columns.any(|x: ledger.NewColumn| -> bool { x.typ is .One { name } && name == "variant" }) {
+        // Iceberg's Spark can't read any column of a file with a shredded variant by its default reader, not even of its
+        // own files, so the table asks for the other one.
+        let split: str = given_prop(t.props, SHRED_KEY) ?? "true"
+        if given_prop(t.props, SHRED_KEY) is .None { t.props.push((SHRED_KEY, split.clone())) }
+        if std.text.lower(split) == "true" && given_prop(t.props, BATCH_KEY) is .None { t.props.push((BATCH_KEY, "false")) }
+    }
     t.parts = parts_of(j, c.parts)?
     if t.location.len() == 0 && !in_catalog(c.name, lake) { t.location = whole_path(folder_of(c.name, lake)?)? }
     t
+}
+
+/// Whether Spark reads the table's Parquet files a batch of rows at a time.
+priv const BATCH_KEY: str = "read.parquet.vectorization.enabled"
+
+priv fn given_prop(props: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in props { if k == name { return .Some(v.clone()) } }
+    .None
 }
 
 /// A local path from the root, since the table's metadata names files by it. URLs stay as they are.
