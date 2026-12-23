@@ -103,7 +103,8 @@ for _ in range(count):
         skipped += 1
         continue
     r = subprocess.run([binary, *(['--memory', '1'] if rng.random() < .2 else []), '--folder', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
-    got = sorted([norm(v) for v in row] for row in list(csv.reader(io.StringIO(r.stdout)))[1:])
+    # A lone empty text is an empty line.
+    got = sorted([norm(v) for v in row or ['']] for row in list(csv.reader(io.StringIO(r.stdout)))[1:])
     if r.returncode or got != want:
         bad += 1
         print('BAD', q, r.stderr[-300:], [x for x in got if x not in want][:2], [x for x in want if x not in got][:2], len(got), len(want), flush=True)
