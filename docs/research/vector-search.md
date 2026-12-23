@@ -414,8 +414,8 @@ Queries unlike the first set's data are harder, as the literature says. Of 100 e
 | A real one plus a random direction of the same length | .883 | .935 | .950 |
 | A random direction | .195 | .287 | .325 |
 
-For the last two more lists don't help enough: the right rows are looked at, but aren't among the 100 whose exact distance is
-measured. RaBitQ's answer, which we lack, is to measure every row whose bound allows it to be among the nearest. From a random
+For the last two even all lists find only .953 and .312: the right rows are looked at, but aren't among the 100 whose exact
+distance is measured. RaBitQ's answer, which we lack, is to measure every row whose bound allows it to be among the nearest. From a random
 direction all rows are about equally far, so that its nearest mean little.
 
 ## Build order
