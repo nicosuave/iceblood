@@ -100,7 +100,8 @@ REINDEX docs;                                                                 --
 
 The third argument is how many of the index's lists are looked at, 32 without it: more find more and take longer. The rows
 found are ranked by their exact distances, which are also what the function gives. Rows of data files that the index doesn't
-cover are all looked at, and deleted rows never show up. With a `WHERE`, the rows that pass are found first and the index
+cover are all looked at, and deleted rows never show up. They do take places among the rows that are ranked, so where most
+rows are deleted fewer of the nearest are found, until the table is compacted and reindexed. With a `WHERE`, the rows that pass are found first and the index
 chooses among those, looking at more lists the fewer they are. The answer is exact without an index for the metric, with a
 filter on the vectors or their distance, and above a join.
 

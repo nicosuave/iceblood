@@ -44,8 +44,8 @@ for i in range(N):
     true = dict(run(f'select id, {f}(v, {u}) from {T}{where}'))
     ok = len(got) == len(want) and len({r[0] for r in got}) == len(got) and all(r in true and same(x, true[r]) for r, x in got)
     xs = [x for _, x in got if x is not None and x == x]; ok = ok and xs == sorted(xs, reverse=way == 'desc')
-    # Every list, and every row a candidate. A null, and a distance of 0 / 0, no index knows of.
-    if 'v' in where or (lists == 5000 and max(100, 10 * (k + off)) >= len(true)):
+    # Every list, and every row a candidate, those deleted since too: the index still has them. A null, and a distance of 0 / 0, no index knows of.
+    if 'v' in where or (lists == 5000 and max(100, 10 * (k + off)) > at):
         full += 1; ok = ok and all(same(a[1], b[1]) for a, b in zip(got, want))
     elif want: hit[0] += len(set(got) & set(want)); hit[1] += len(want)
     if not ok: bad += 1; print('DIFF', S, f, way, k, off, lists, where, len(true), 'got', got[:3], len(got), 'want', want[:3], len(want), [(a, b) for a, b in zip(got, want) if not same(a[1], b[1])][:2])
