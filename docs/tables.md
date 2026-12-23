@@ -116,13 +116,14 @@ SHOW SCHEMAS FROM prod;
 SHOW TABLES;
 SHOW TABLES FROM sales;
 SHOW ALL TABLES;
+SHOW INDEXES FROM sales.orders;                -- search indexes and their coverage
 DESCRIBE sales.orders;
 DESCRIBE SELECT region, count(*) FROM sales.orders GROUP BY region;
 SUMMARIZE sales.orders;
 SUMMARIZE SELECT * FROM sales.orders WHERE region = 'eu';
 ```
 
-Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `BIGINT` for computed integers).
+Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `BIGINT` for computed integers). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
 
 `SUMMARIZE` computes per-column statistics in a single pass: min, max, approximate distinct count (exact up to 512 distinct values, ~2% standard error beyond), average, standard deviation, approximate quartiles, row count, and null percentage.
 
