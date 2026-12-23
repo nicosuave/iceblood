@@ -103,6 +103,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [Functions](docs/functions.md): which of DuckDB's are built, and how to add one
 - [HTTP protocol](docs/protocol.md)
+- [Writing Blood here](docs/writing-blood.md): habits, traps and tests, for anyone changing the code
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
   Read a technique's row before building it, and update it in the same pull request.
 - [Benchmarks](apps/bench/README.md)
