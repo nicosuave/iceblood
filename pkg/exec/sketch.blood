@@ -1,0 +1,279 @@
+/// Sketches: how many different values there were and where in their order a value stands, in a few kilobytes
+/// however many rows there are.
+///
+/// Different values are counted by HyperLogLog (Flajolet et al. 2007) with the estimator of Ertl (2017,
+/// "New cardinality estimation algorithms for HyperLogLog sketches"), as in DuckDB, but with 4096 registers where
+/// DuckDB has 64, so that it is off by 1.6% and not 13%. Up to 512 different values are counted exactly.
+///
+/// Quantiles are of a sample after KLL (Karnin, Lang and Liberty, FOCS 2016): a full buffer is sorted, and every
+/// other value of it goes on with twice the weight. DuckDB has a t-digest (`TDigest`). Between values it goes as
+/// DuckDB does, so that few rows give the same answer.
+namespace exec
+
+pub struct Distinct {
+    /// While there are few: their hashes, open addressing over a power of two. 0 is free.
+    priv few: Vec<u64> = [],
+    priv n: u64 = 0,
+    /// After that: for each start of a hash, the most zeros seen behind it, plus 1.
+    priv registers: Vec<u8> = [],
+}
+
+/// Bits of a hash that pick a register.
+priv const REGISTER_BITS: u64 = 12
+
+/// More different values than these go into registers.
+priv const FEW_VALUES: u64 = 512
+
+/// Every bit of `v` changes every bit of this (`splitmix64`).
+@inline
+@overflow(wrap)
+priv fn scatter(v: u64) -> u64 {
+    let x: u64 = v + 0x9e37_79b9_7f4a_7c15
+    x = (x ^ (x >> 30)) * 0xbf58_476d_1ce4_e5b9
+    x = (x ^ (x >> 27)) * 0x94d0_49bb_1331_11eb
+    x ^ (x >> 31)
+}
+
+pub fn Distinct.add(mut d: Distinct, hash: u64) {
+    if d.registers.len() > 0 { return d.note(hash) }
+    let h: u64 = std.num.max(hash, 1)
+    if d.few.len() == 0 { d.few = Vec.filled<u64>(16, 0) }
+    let mask: u64 = d.few.len() - 1
+    let i: u64 = h & mask
+    while d.few[i] != 0 {
+        if d.few[i] == h { return }
+        i = (i + 1) & mask
+    }
+    d.few[i] = h
+    d.n += 1
+    if d.n * 2 <= d.few.len() { return }
+    let old: Vec<u64> = std.mem.replace<Vec<u64>>(mut d.few, [])
+    if d.n > FEW_VALUES { d.registers = Vec.filled<u8>(1u64 << REGISTER_BITS, 0) } else { d.few = Vec.filled<u64>(old.len() * 2, 0) }
+    d.n = 0
+    for x in old { if x != 0 { d.add(x) } }
+}
+
+@inline
+priv fn Distinct.note(mut d: Distinct, hash: u64) {
+    let at: u64 = hash >> (64 - REGISTER_BITS)
+    let zeros: u64 = std.u64.leading_zeros((hash << REGISTER_BITS) | (1u64 << (REGISTER_BITS - 1))) + 1
+    if zeros.to_u8() > d.registers[at] { d.registers[at] = zeros.to_u8() }
+}
+
+pub fn Distinct.merge(mut d: Distinct, o: Distinct) {
+    for h in o.few { if h != 0 { d.add(h) } }
+    if o.registers.len() == 0 { return }
+    if d.registers.len() == 0 {
+        d.registers = o.registers.clone()
+        for h in std.mem.replace<Vec<u64>>(mut d.few, []) { if h != 0 { d.note(h) } }
+        return
+    }
+    for i in 0..o.registers.len() { d.registers[i] = std.num.max(d.registers[i], o.registers[i]) }
+}
+
+/// About how many different values there were.
+pub fn Distinct.value(d: Distinct) -> i64 {
+    if d.registers.len() == 0 { return d.n.to_i64() }
+    let q: u64 = 64 - REGISTER_BITS
+    let many: Vec<f64> = Vec.filled<f64>(q + 2, 0.0)
+    for r in d.registers { many[r.to_u64()] = many[r.to_u64()] + 1.0 }
+    let m: f64 = d.registers.len().to_f64()
+    let z: f64 = m * past_full(1.0 - many[q + 1] / m)
+    for k in 0..q { z = 0.5 * (z + many[q - k]) }
+    z = z + m * past_empty(many[0] / m)
+    (m * m / (2.0 * 0.693_147_180_559_945_3 * z)).round().to_i64()
+}
+
+/// Ertl's sigma, for the share of registers that saw nothing.
+priv fn past_empty(share: f64) -> f64 {
+    let (x, y, z): (f64, f64, f64) = (share, 1.0, share)
+    if x == 1.0 { return std.f64.INFINITY }
+    loop {
+        x = x * x
+        let before: f64 = z
+        z = z + x * y
+        y = y + y
+        if z == before { return z }
+    }
+}
+
+/// Ertl's tau, for the share of registers that aren't full.
+priv fn past_full(share: f64) -> f64 {
+    if share == 0.0 || share == 1.0 { return 0.0 }
+    let (x, y, z): (f64, f64, f64) = (share, 1.0, 1.0 - share)
+    loop {
+        x = x.sqrt()
+        let before: f64 = z
+        y = 0.5 * y
+        z = z - (1.0 - x) * (1.0 - x) * y
+        if z == before { return z / 3.0 }
+    }
+}
+
+pub struct Sample {
+    /// Values of weight 1, 2, 4 and so on.
+    priv levels: Vec<Vec<f64>> = [[]],
+    priv least: f64 = std.f64.INFINITY,
+    priv most: f64 = std.f64.NEG_INFINITY,
+    priv n: u64 = 0,
+    /// Of every `2^rate` values one is taken, the one that comes after `left` more, and the next such stretch starts
+    /// after `rest`.
+    priv rate: u64 = 0,
+    priv left: u64 = 0,
+    priv rest: u64 = 0,
+    priv dice: u64 = 0x2545_f491_4f6c_dd1d,
+}
+
+/// Values in a level before half of them go on.
+priv const LEVEL_VALUES: u64 = 4096
+
+/// From so many rows on, only every other, every fourth and so on is looked at. What that adds to the error is
+/// under a thousandth of the rows.
+priv const SAMPLED_FROM: u64 = 0x10_0000
+
+@overflow(wrap)
+priv fn Sample.roll(mut s: Sample) -> u64 {
+    s.dice ^= s.dice << 13
+    s.dice ^= s.dice >> 7
+    s.dice ^= s.dice << 17
+    s.dice
+}
+
+pub fn Sample.add(mut s: Sample, x: f64) {
+    // DuckDB leaves these out as well.
+    if !(x - x == 0.0) { return }
+    s.least = std.num.min(s.least, x)
+    s.most = std.num.max(s.most, x)
+    s.n += 1
+    if s.rate > 0 {
+        if s.left > 0 {
+            s.left -= 1
+            return
+        }
+        let at: u64 = s.roll() & ((1u64 << s.rate) - 1)
+        s.left = s.rest + at
+        s.rest = (1u64 << s.rate) - 1 - at
+    }
+    s.levels[s.rate].push(x)
+    if s.levels[s.rate].len() < LEVEL_VALUES { return }
+    s.settle()
+    let rate: u64 = 0
+    while s.n >> rate >= SAMPLED_FROM { rate += 1 }
+    if rate <= s.rate { return }
+    s.rate = rate
+    while s.levels.len() <= rate { s.levels.push([]) }
+    s.left = 0
+    s.rest = 0
+}
+
+/// Sends half of each full level on.
+priv fn Sample.settle(mut s: Sample) {
+    let k: u64 = 0
+    while k < s.levels.len() {
+        if s.levels[k].len() >= LEVEL_VALUES {
+            let all: Vec<f64> = std.mem.replace<Vec<f64>>(mut s.levels[k], [])
+            all.sort()
+            if k + 1 == s.levels.len() { s.levels.push([]) }
+            let i: u64 = s.roll() >> 63
+            // An odd one stays.
+            if all.len() % 2 == 1 { s.levels[k].push(all[all.len() - 1]) }
+            while i < all.len() / 2 * 2 {
+                s.levels[k + 1].push(all[i])
+                i += 2
+            }
+        }
+        k += 1
+    }
+}
+
+pub fn Sample.merge(mut s: Sample, o: Sample) {
+    if o.n == 0 { return }
+    s.least = std.num.min(s.least, o.least)
+    s.most = std.num.max(s.most, o.most)
+    s.n += o.n
+    while s.levels.len() < o.levels.len() { s.levels.push([]) }
+    for k in 0..o.levels.len() { s.levels[k].append_copy(o.levels[k]) }
+    s.settle()
+}
+
+/// The value with share `q` of the others below it, or `.None` over none.
+pub fn Sample.value(s: Sample, q: f64) -> Option<f64> {
+    let all: Vec<(f64, f64)> = []
+    for k in 0..s.levels.len() { for x in s.levels[k] { all.push((x, (1u64 << k).to_f64())) } }
+    all.sort()
+    between(all, s.least, s.most, q)
+}
+
+/// The same of sorted values with weights, as a t-digest has it: each stands in the middle of its weight, and
+/// what is between two is in proportion.
+priv fn between(all: [(f64, f64)], least: f64, most: f64, q: f64) -> Option<f64> {
+    if all.len() == 0 { return .None }
+    if all.len() == 1 { return .Some(all[0].0) }
+    let total: f64 = 0.0
+    for (_, w) in all { total = total + w }
+    let index: f64 = q * total
+    let (x, w) = all[0]
+    if index <= w / 2.0 { return .Some(least + 2.0 * index / w * (x - least)) }
+    let (before, below): (f64, f64) = (x, w / 2.0)
+    let sum: f64 = w
+    for i in 1..all.len() {
+        let (y, v) = all[i]
+        let here: f64 = sum + v / 2.0
+        if here >= index {
+            let (a, b): (f64, f64) = (here - index, index - below)
+            return .Some(std.num.clamp((before * a + y * b) / (a + b), before, y))
+        }
+        before = y
+        below = here
+        sum = sum + v
+    }
+    .Some(most)
+}
+
+/// `x` as a value of type `t`, the nearest it has.
+priv fn as_value(x: f64, t: Type) -> Wide {
+    if t == .Double { return Wide.of(unreal(x)) }
+    let most: Wide = match t {
+        .Decimal { precision, .. } => Wide.pow10(precision).unwrap_or(Wide.of(1)).sub(Wide.of(1)) ?? Wide.of(0),
+        .Time => Wide.of(86_400_000_000),
+        _ => Wide.of(std.i64.MAX),
+    }
+    let v: Wide = Wide.nearest(x, .Int) ?? if x < 0.0 { Wide { hi: std.i64.MIN, lo: 0 } } else { most }
+    if v.cmp(most) == .Greater { most } else if t is .Decimal { .. } && v.cmp(minus(most)) == .Less { minus(most) } else { v }
+}
+
+/// Adds rows to the sketches of their groups. Texts have become numbers.
+pub fn State.draw(mut s: State, r: Reg, gid: Vec<u32>, n: u64) {
+    let wide: bool = r.is_wide(n)
+    for i in 0..n {
+        if r.nulls && !bit(r.valid, i) { continue }
+        let v: i64 = r.vals[i]
+        let g: u64 = gid[i].to_u64()
+        if s.spec.kind == .Sample {
+            s.samples[g].add(if s.spec.real { real(v) } else if wide { r.at(i).to_real() } else { v.to_f64() })
+            continue
+        }
+        // Both zeros are one value.
+        let h: u64 = scatter((if s.spec.real && real(v) == 0.0 { 0i64 } else { v }).to_u64())
+        s.uniques[g].add(if wide && r.high[i] != v >> 63 { scatter(h ^ r.high[i].to_u64()) } else { h })
+    }
+}
+
+/// The column of an aggregate over sketches.
+pub fn State.sketched(s: State, kind: AggKind, arg: Type, n: u64, mut out: Col) {
+    for g in 0..n {
+        let v: Option<Wide> = if kind is .Near(q) { if s.samples[g].value(real(q)) is .Some(y) { .Some(as_value(y, arg)) } else { .None } } else { .Some(Wide.of(s.uniques[g].value())) }
+        if v is .Some(x) { out.put(g, x) } else { out.put_null(g) }
+    }
+}
+
+/// What the sketches take in memory.
+pub fn State.sketch_size(s: State) -> u64 {
+    let out: u64 = 0
+    for d in s.uniques { out += 80 + d.few.cap() * 8 + d.registers.cap() }
+    for x in s.samples { for l in x.levels { out += 40 + l.cap() * 8 } }
+    out
+}
+
+/// Clones of those of `xs` from `from` to `to` that there are.
+priv fn some_of<T: Clone>(xs: Vec<T>, from: u64, to: u64) -> Vec<T> { [x.clone() for x in xs[std.num.min(from, xs.len())..std.num.min(to, xs.len())]] }
