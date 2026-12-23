@@ -85,7 +85,11 @@ def query():
     if k in (2,3): return f"select {columns()}{one('',', id',f', {columns()}')} from a{one('',' where '+test(),' where columns(['+chr(39)+'g'+chr(39)+', '+chr(39)+'x'+chr(39)+']) > 1')} order by all"
     if k==4: return f"select {one('min','max','count','sum')}(columns({one('* exclude (s)',chr(39)+'x|y'+chr(39))})), count(*) as n from a {one('','group by g')} order by all"
     if k in (5,6):
-        c,cols=chain(); return f"select {', '.join(c)}{one(',','')} from a{one('',' where '+test(cols[5:]+A,0))} order by all"
+        
+        # An alias that stands for a subquery isn't known inside another subquery yet, so the test has only one kind.
+        c,cols=chain(); w=test(cols[5:]+A,0)
+        if 'select' in w: w=test(A)
+        return f"select {', '.join(c)}{one(',','')} from a{one('',' where '+w)} order by all"
     if k==7:
         return f"select {one('g','h','g % 2')} as k, sum(x) as total, total {one('+','*')} {one('2','count(*)','k')} as more from a group by {one('k','all','1')}{one('',' having total > 9')} order by all"
     if k==8: return windows()
