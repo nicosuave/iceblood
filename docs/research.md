@@ -57,7 +57,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
 | R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4. A 503 that stands alone takes an eighth, not half |
 | R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
-| R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Missing; comes with the data cache |
+| R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Built, more strictly: what is in memory is never read again to save a request, except inside a gap that a request reads through anyway. Where the filters are in memory the other columns are read after them, since that costs no extra round trip |
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree |
 | R20 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 
@@ -184,8 +184,8 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache is emptied instead of dropping what is oldest |
-| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | **Missing** |
+| C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache drops what was used longest ago, and what was read once before what was read again |
+| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | Built, a quarter of memory by default (`--cache-memory`). On purpose: no check of ETag or age, since only files that an Iceberg table names are kept and those never change; pieces count only with gaps between them, and only for row groups that aren't split, because our parts of one would each read the chunk; dropping follows ClickHouse's SLRU, so one large scan can't empty it. Not done: spilling it to disk, waiting for a range that another query is fetching, one cache for all of a server's engines |
 | C3 | Decoded columns (CH 124531) | File version and type in the key | **Missing** |
 | C4 | Decode short gaps and drop them (CH 131935, 128139) | 128 bytes of failing values at most, for values up to 8 bytes; never a page without survivors | **Missing** |
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
