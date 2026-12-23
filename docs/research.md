@@ -114,7 +114,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
 | I15 | Changes between two snapshots (DI 1372) | | **Missing** |
 | I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
-| I17 | Start scans while manifests are still being read (SR 73851) | | **Missing:** a query's manifests are all read before its first scan starts |
+| I17 | Start scans while manifests are still being read (SR 73851) | | **Partly:** where the scan has a limit that any rows meet, also behind a filter (`engine/turns.blood`): the files of the first manifests (two a worker) are scanned before the others are listed, then those of eight times as many, and so on. On purpose in turns instead of side by side, since a scan has to know its files. Not with deletes, which are matched to all files at once. Other queries read all manifests first: 50,000 files in 100 manifests take about 0.3 s of a cold 0.45 s query, of which three round trips would remain |
 | I18 | Never poll for planning's results (SR 81855) | | Built: planning waits for its reads. The scan's own scheduler sleeps 50 µs at one place when it has nothing to do |
 | I19 | Estimate a scan by the rows left after pruning (D 28793) | | Built: from the files that the filter leaves (`stats.blood`) |
 | I20 | Key ranges, not only distinct counts, once an earlier join has cut a dimension down (CH 137422) | | Different by design: such a join has run by then and its real size counts (J12). Inputs still to come are estimated by bounds and distinct counts |
