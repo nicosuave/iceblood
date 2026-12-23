@@ -56,14 +56,19 @@ def table(name,commits,rows=1000):
 def total(n): return [f'{n*(n-1)//2},{n}']
 Q="select sum(a),count(b) from {} where b<>'q'"
 table('one',1); table('few',5); table('many',60)
-for n,rows,waits in ('one',1000,2),('few',5000,2),('many',60000,3):
+for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
-a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,2)
-_,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),1)
+a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
+_,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
+# Files that aren't the table's are read early for nothing.
+d=R+'wh/few/data/'; one=[n for n in os.listdir(d) if n.endswith('.parquet')][0]
+shutil.copy(d+one,d+'left-over.parquet'); open(d+'broken.parquet','wb').write(b'PAR1'+bytes(range(256))*9+b'PAR1'); open(d+'empty.parquet','wb').close()
+a,w,p=run(Q.format('few')); check('files of nobody: answer',a,total(5000)); check('files of nobody: waits before data',w,1); check('files of nobody: read once at most',max(p.count(x) for x in p if 'left-over' in x or 'broken' in x),1)
+for n in 'left-over','broken','empty': os.remove(f'{d}{n}.parquet')
 # A commit that lost, or that isn't the table's yet, left a newer list.
 d=R+'wh/few/metadata/'; snaps=sorted((os.path.getmtime(d+n),n) for n in os.listdir(d) if n.startswith('snap-')); shutil.copy(d+snaps[0][1],d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro')
 os.utime(d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro',(time.time()+60,)*2)
-a,w,_=run(Q.format('few')); check('a wrong newest list: answer',a,total(5000)); check('a wrong newest list: waits before data',w,3)
+a,w,_=run(Q.format('few')); check('a wrong newest list: answer',a,total(5000)); check('a wrong newest list: waits before data',w,1)
 LISTS=False
 for n,rows,waits in ('one',1000,3),('few',5000,4): a,w,_=run(Q.format(n)); check(f'{n} without listing: answer',a,total(rows)); check(f'{n} without listing: waits before data',w,waits)
 shutil.rmtree(ROOT); sys.exit(bad>0)
