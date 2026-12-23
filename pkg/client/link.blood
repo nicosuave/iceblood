@@ -1,0 +1,214 @@
+/// Connections: one request and its answer at a time, never blocking.
+namespace client
+
+/// Everything the client asks of the machine.
+pub bundle client.Host = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live
+}
+
+priv const CONNECT_NS: u64 = 10_000_000_000
+/// Bytes asked of a socket at once: small enough that they stay in the L2 cache until they are copied.
+priv const READ_CHUNK: u64 = 262_144
+
+priv enum Wire {
+    Gone
+    Plain { fd: std.os.Fd }
+    Tls { s: tls.io.Stream }
+}
+
+/// An open connection and the exchange on it.
+pub struct Link {
+    priv wire: Wire,
+    priv tx: std.bytes.Bytes,
+    priv tx_at: u64,
+    /// The answer's head while it is incomplete.
+    priv rx: std.bytes.Bytes,
+    priv head: Option<Head>,
+    priv text: str,
+    priv body: Body,
+    /// Whether an earlier exchange used it, so the server may have hung up meanwhile.
+    priv reused: bool,
+    /// Whether any of the answer has arrived.
+    priv heard: bool,
+    priv token: u64,
+    priv watched: bool,
+    priv writing: bool,
+}
+
+priv fn new_link(move w: Wire) -> Link {
+    Link {
+        wire: move w, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, text: "",
+        body: Body { framing: .Length, phase: .Done, left: 0, digits: 0, ext: false, line: 0 },
+        reused: false, heard: false, token: 0, watched: false, writing: false,
+    }
+}
+
+/// Whether the whole answer is in.
+pub fn Link.finished(l: Link) -> bool { l.head is .Some(_) && l.body.phase == .Done }
+
+/// Whether another request can follow on this connection.
+pub fn Link.reusable(l: Link) -> bool {
+    match l.head { .Some(h) => !h.close && l.body.phase == .Done && !(l.wire is .Gone), .None => false }
+}
+
+pub fn Link.close(mut l: Link, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    l.unwatch(mut p)
+    drop_wire(l.take())
+}
+
+priv fn drop_wire(move w: Wire) needs { std.sys.Net } {
+    match move w {
+        .Gone => {}
+        .Plain { fd } => std.sys.Net.close_quiet(move fd)
+        .Tls { s } => s.close()
+    }
+}
+
+/// Puts a wire back where [[Link.take]] left nothing.
+pub fn Link.put(mut l: Link, move w: Wire) needs { std.sys.Net } { drop_wire(std.mem.replace<Wire>(mut l.wire, move w)) }
+
+pub fn Link.take(mut l: Link) -> Wire { std.mem.replace<Wire>(mut l.wire, .Gone) }
+
+priv fn interest(writing: bool) -> std.sys.Interest {
+    let r: std.sys.Interest = std.sys.Interest.of(.Readable)
+    if writing { r.with(.Writable) } else { r }
+}
+
+pub fn Link.watch(mut l: Link, mut p: std.sys.Poller, token: u64) needs { std.sys.Poll } fails { Error } {
+    if l.watched { return }
+    l.token = token
+    l.writing = false
+    l.watched = match l.wire {
+        .Gone => return
+        .Plain { fd } => (try std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: token }, interest(false))) is .Ok(_)
+        .Tls { s } => (try std.sys.Poll.register_fd(mut p, s.borrow_fd(), std.sys.Token { raw: token }, interest(false))) is .Ok(_)
+    }
+    if !l.watched { fail io("the connection can't be polled") }
+}
+
+pub fn Link.unwatch(mut l: Link, mut p: std.sys.Poller) needs { std.sys.Poll } {
+    if !l.watched { return }
+    l.watched = false
+    match l.wire {
+        .Gone => {}
+        .Plain { fd } => std.sys.Poll.deregister_fd(mut p, fd.borrow()) ?? ()
+        .Tls { s } => std.sys.Poll.deregister_fd(mut p, s.borrow_fd()) ?? ()
+    }
+}
+
+/// Asks for write readiness only while something waits to be written.
+pub fn Link.rewatch(mut l: Link, mut p: std.sys.Poller, writing: bool) needs { std.sys.Poll } {
+    if !l.watched || l.writing == writing { return }
+    l.writing = writing
+    match l.wire {
+        .Gone => {}
+        .Plain { fd } => std.sys.Poll.modify_fd(mut p, fd.borrow(), std.sys.Token { raw: l.token }, interest(writing)) ?? ()
+        .Tls { s } => std.sys.Poll.modify_fd(mut p, s.borrow_fd(), std.sys.Token { raw: l.token }, interest(writing)) ?? ()
+    }
+}
+
+/// Starts an exchange. The connection must be watched.
+pub fn Link.send(mut l: Link, mut p: std.sys.Poller, request: [u8]) needs { std.sys.Net, std.sys.Poll } {
+    l.tx.clear()
+    l.tx.push_bytes(request)
+    l.tx_at = 0
+    l.rx.clear()
+    l.head = .None
+    l.heard = false
+    l.flush(mut p)
+}
+
+/// Writes what the socket takes. A failure shows when the answer is read.
+pub fn Link.flush(mut l: Link, mut p: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    match l.take() {
+        .Gone => {}
+        .Plain { fd } => {
+            while l.tx_at < l.tx.len() {
+                let n: u64 = std.sys.Net.send_from(fd, l.tx, l.tx_at) catch { _ => break }
+                if n == 0 { break }
+                l.tx_at += n
+            }
+            l.put(Wire.Plain { fd: move fd })
+            l.rewatch(mut p, l.tx_at < l.tx.len())
+        }
+        .Tls { s } => {
+            let (t, flow): (tls.io.Stream, tls.io.Flow) = if l.tx_at < l.tx.len() { s.write(l.tx.view_of()) } else {
+                let _ = s.flush()
+                (move s, tls.io.Flow.Blocked)
+            }
+            if flow is .Moved { .. } { l.tx_at = l.tx.len() }
+            let more: bool = t.wants_write() || l.tx_at < l.tx.len()
+            l.put(Wire.Tls { s: move t })
+            l.rewatch(mut p, more)
+        }
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Got {
+    /// Bytes arrived, and `more` may be waiting.
+    Some { more: bool }
+    Blocked
+    /// The peer closed the connection, or it broke.
+    Ended
+}
+
+/// Buffers that every connection shares, so they stay in cache.
+pub struct Scratch {
+    priv cipher: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+}
+
+pub fn Scratch.new() -> Scratch { Scratch { cipher: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new() } }
+
+/// Reads the socket once into `scratch.plain`, replacing what was there.
+pub fn Link.receive(mut l: Link, mut p: std.sys.Poller, mut scratch: Scratch) -> Got needs { std.sys.Net, std.sys.Poll } {
+    scratch.plain.clear()
+    if l.writing || l.tx_at < l.tx.len() { l.flush(mut p) }
+    match l.take() {
+        .Gone => .Ended
+        .Plain { fd } => {
+            let got: Got = try {
+                let n: u64 = std.sys.Net.recv_upto(fd, mut scratch.plain, READ_CHUNK)?
+                if n == 0 { Got.Ended } else { Got.Some { more: n == READ_CHUNK } }
+            } catch { e => if e.kind is .WouldBlock { Got.Blocked } else { Got.Ended } }
+            l.put(.Plain { fd: move fd })
+            got
+        }
+        .Tls { s } => {
+            let b: tls.io.Bulk = s.read_bulk(mut scratch.cipher, mut scratch.plain, READ_CHUNK)
+            l.put(.Tls { s: move s })
+            match b.flow {
+                .Moved { .. } => Got.Some { more: b.more }
+                .Blocked => .Blocked
+                .Ended | .Failed { .. } => .Ended
+            }
+        }
+    }
+}
+
+/// Takes the answer's head out of `scratch.plain`, once it is complete. What follows it stays.
+/// Returns whether the head is known.
+pub fn Link.take_head(mut l: Link, mut scratch: Scratch) -> bool fails { Error } {
+    if l.head is .Some(_) { return true }
+    if scratch.plain.len() > 0 { l.heard = true }
+    l.rx.push_bytes(scratch.plain.view_of())
+    scratch.plain.clear()
+    loop {
+        let .Some(h) = parse_head(l.rx.view_of())? else { return false }
+        // Informational answers precede the real one.
+        if h.status < 200 {
+            l.rx.consume(h.size)
+            continue
+        }
+        l.text = std.bytes.to_str(l.rx.view_range(0, h.size)) catch { _ => fail protocol("the answer's head isn't text") }
+        l.body = body_of(h)
+        l.head = .Some(h)
+        scratch.plain.push_bytes(l.rx.view_range(h.size, l.rx.len()))
+        l.rx.clear()
+        return true
+    }
+}
+
+/// The value of one of the answer's headers.
+pub fn Link.header(l: Link, name: str) -> Option<str> { header_value(l.text, name) }
