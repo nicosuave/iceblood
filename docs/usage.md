@@ -110,15 +110,12 @@ writing only if there is no object yet, as S3, Google Cloud Storage and Azure do
 
 Each column of a row group gets the encoding that is cheapest to fetch and undo, judged on a sample: a dictionary,
 differences (`DELTA_BINARY_PACKED`), lengths before text (`DELTA_LENGTH_BYTE_ARRAY`) or plain values, with zstd only
-where it pays. The property `write.parquet.compression-codec` (`zstd`, `gzip`,
-`snappy`, `lz4` or `none`) sets one codec for all. Spark's
+where it pays. The property `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4` or `none`) sets one
+codec for all. A table made elsewhere that asks for `brotli` gets `zstd`, which other engines read as well. Spark's
 vectorized reader takes differences from Iceberg 1.10 on and such text from 1.11 on; for older ones, set
 `'iceblood.parquet.delta-encodings' = 'false'`.
 
 The rows of one insert have to fit in memory.
-
-A table
-made elsewhere that asks for `brotli` gets `zstd`, which other engines read as well.
 
 A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
