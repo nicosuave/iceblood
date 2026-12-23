@@ -1,0 +1,204 @@
+/// Shared queries that are unions, taken apart where each reader wants one side.
+namespace engine
+
+/// The sides of the unions at the top of `p`, each with its columns for `ids` of `p`.
+priv fn sides_of(p: Plan, ids: Vec<u64>) -> Vec<(Plan, Vec<u64>)> {
+    match p {
+        .Set { kind: .UnionAll, left, right, ids: mine, left_ids, right_ids } => {
+            let l: Vec<u64> = []
+            let r: Vec<u64> = []
+            for id in ids {
+                let .Some(at) = place_of(mine, id) else { return [(p.clone(), ids.clone())] }
+                l.push(left_ids[at])
+                r.push(right_ids[at])
+            }
+            let out: Vec<(Plan, Vec<u64>)> = sides_of(left, l)
+            for (q, to) in sides_of(right, r) { out.push((q.clone(), to.clone())) }
+            out
+        }
+        .Project { input, items } => {
+            let below: Vec<u64> = []
+            for id in ids {
+                for (to, e) in items { if to == id && e.op == .Col { below.push(e.v.to_u64()) } }
+            }
+            if below.len() == ids.len() {
+                let out: Vec<(Plan, Vec<u64>)> = sides_of(input, below)
+                if out.len() > 1 { return out }
+            }
+            [(p.clone(), ids.clone())]
+        }
+        _ => [(p.clone(), ids.clone())],
+    }
+}
+
+priv fn place_of(ids: Vec<u64>, id: u64) -> Option<u64> {
+    for i in 0..ids.len() { if ids[i] == id { return .Some(i) } }
+    .None
+}
+
+/// The constant that column `id` of `p` holds in every row.
+priv fn held_constant(p: Plan, id: u64) -> Option<exec.Ex> {
+    match p {
+        .Filter { input, .. } => held_constant(input, id),
+        .Project { input, items } => {
+            for (to, e) in items {
+                if to != id { continue }
+                if e.op == .Const { return .Some(e.clone()) }
+                return if e.op == .Col { held_constant(input, e.v.to_u64()) } else { .None }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// A place that reads a shared query, with the filters right above it.
+priv struct Reader {
+    priv query: u64,
+    priv ids: Vec<u64>,
+    priv from: Vec<u64>,
+    priv all: Vec<exec.Ex>,
+}
+
+priv fn readers(p: Plan, all: Vec<exec.Ex>, mut out: Vec<Reader>) {
+    match p {
+        .Filter { input, all: mine } => readers(input, mine, mut out),
+        .Shared { query, ids, from } => out.push(Reader { query: query, ids: ids.clone(), from: from.clone(), all: all.clone() }),
+        _ => { for i in p.inputs() { readers(i, [], mut out) } }
+    }
+}
+
+/// Whether filters `all` of a reader rule out a side whose column for base column `f` is `consts[f]`.
+priv fn ruled_out(r: Reader, base: Vec<u64>, consts: Vec<Option<exec.Ex>>) -> bool {
+    for e in r.all {
+        if e.op != .Eq { continue }
+        for k in 0..2u64 {
+            let c: view exec.Ex = e.args[k]
+            let v: view exec.Ex = e.args[1 - k]
+            if c.op != .Col || v.op != .Const { continue }
+            let .Some(i) = place_of(r.ids, c.v.to_u64()) else { continue }
+            let .Some(at) = place_of(base, r.from[i]) else { continue }
+            if consts[at] is .Some(x) {
+                if x.typ == v.typ && (x.typ is .Text | .Int | .Date | .Bool) && (x.v != v.v || x.w != v.w || x.s != v.s) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Reads side `to[i].1`'s query in place of those that `from[i]` names by their columns.
+priv fn point_at(p: Plan, moved: Vec<(Vec<u64>, u64, Vec<u64>)>) -> Plan {
+    if p is .Shared { ids, .. } {
+        for (mine, query, from) in moved { if mine == ids { return Plan.Shared { query: query, ids: ids.clone(), from: from.clone() } } }
+    }
+    p.over([point_at(q, moved) for q in p.inputs()])
+}
+
+/// The statement with each shared `UNION ALL` taken apart whose every reader wants one side of it, by a
+/// column that is a constant in each: `WHERE channel = 's'`. The sides are then shared queries of
+/// their own. One that is needed once goes in its place, one that nobody reads isn't run, and keys from
+/// the others can make a side cheaper, see `agreed_keys`.
+priv fn split_unions(s: Statement) -> Option<Statement> {
+    let any: bool = false
+    for q in s.shared { if sides_of(q, q.outputs()).len() > 1 { any = true } }
+    if !any { return .None }
+    let uses: Vec<u64> = uses_of(s)
+    let main: Vec<Reader> = []
+    readers(rewrite(inline(s.plan, uses, s.shared, s.columns), [], s.columns), [], mut main)
+    let out: Option<Statement> = .None
+    for q in 0..s.shared.len() {
+        let base: Vec<u64> = s.shared[q].outputs()
+        let sides: Vec<(Plan, Vec<u64>)> = sides_of(s.shared[q], base)
+        let mine: Vec<Reader> = []
+        for r in main { if r.query == q { mine.push(r.clone()) } }
+        // Readers elsewhere would come before the new queries.
+        if sides.len() < 2 || uses[q] < 2 || mine.len() != uses[q] { continue }
+        let consts: Vec<Vec<Option<exec.Ex>>> = []
+        for (side, ids) in sides { consts.push([held_constant(side, id) for id in ids]) }
+        let wants: Vec<u64> = []
+        for r in mine {
+            let left: Vec<u64> = [k for k in 0..sides.len() if !ruled_out(r, base, consts[k])]
+            if left.len() == 1 { wants.push(left[0]) }
+        }
+        if wants.len() < mine.len() { continue }
+        let new: Statement = match out { .Some(x) => x.clone(), .None => s.clone() }
+        let moved: Vec<(Vec<u64>, u64, Vec<u64>)> = []
+        for i in 0..mine.len() {
+            let from: Vec<u64> = []
+            for f in mine[i].from { if place_of(base, f) is .Some(at) { from.push(sides[wants[i]].1[at]) } }
+            moved.push((mine[i].ids.clone(), new.shared.len() + wants[i], move from))
+        }
+        new.plan = point_at(new.plan, moved)
+        for (side, _) in sides { new.shared.push(side.clone()) }
+        new.shared[q] = Plan.One
+        out = .Some(move new)
+    }
+    out
+}
+
+/// Whether only the main query reads each shared query, outside of anything that repeats. It then runs
+/// once, so what its readers agree on holds for good.
+priv fn read_once(p: Plan, uses: Vec<u64>) -> Vec<bool> {
+    let seen: Vec<u64> = [0 for _ in uses]
+    count_plain(p, mut seen)
+    [uses[i] > 0 && seen[i] == uses[i] for i in 0..uses.len()]
+}
+
+priv fn count_plain(p: Plan, mut seen: Vec<u64>) {
+    if p is .Recurse { .. } { return }
+    if p is .Shared { query, .. } { seen[query] += 1 }
+    for i in p.inputs() { count_plain(i, mut seen) }
+}
+
+/// The shared query that `p` reads, and for each column of `p` the query's own, when `p` only filters it.
+priv fn read_by(p: Plan) -> Option<(u64, Vec<(u64, u64)>)> {
+    match p {
+        .Filter { input, .. } => read_by(input),
+        .Project { input, items } => {
+            let .Some((q, below)) = read_by(input) else { return .None }
+            let out: Vec<(u64, u64)> = []
+            for (id, e) in items {
+                if e.op != .Col { continue }
+                for (from, f) in below { if from == e.v.to_u64() { out.push((id, f)) } }
+            }
+            .Some((q, move out))
+        }
+        .Shared { query, ids, from } => .Some((query, [(ids[i], from[i]) for i in 0..ids.len()])),
+        _ => .None,
+    }
+}
+
+/// The shared query behind input `i` and the keys that hold for all its readers, when all of them are
+/// joined here and must have equal values in the same column of it.
+priv fn agreed_keys(r: Runner, w: Work, i: u64) -> Option<(u64, Vec<Keys>)> {
+    if w.keys.len() == 0 { return .None }
+    let .Some((q, mine)) = read_by(w.inputs[i].plan) else { return .None }
+    if r.made[q] is .Some(_) || !r.once[q] { return .None }
+    let all: Vec<Vec<(u64, u64)>> = []
+    for x in w.inputs {
+        if read_by(x.plan) is .Some((other, columns)) {
+            if other != q { continue }
+            if x.join is .Some(_) { return .None }
+            all.push(columns.clone())
+        }
+    }
+    if all.len() != r.uses[q] { return .None }
+    let out: Vec<Keys> = []
+    for k in w.keys {
+        let .Some(c) = class_of(w, k.id) else { continue }
+        for (id, f) in mine {
+            if id != k.id { continue }
+            let agree: bool = true
+            for columns in all {
+                let found: bool = false
+                for (other, g) in columns { if g == f && w.classes[c].contains(other) { found = true } }
+                agree = agree && found
+            }
+            if !agree { continue }
+            let x: Keys = k.clone()
+            x.id = f
+            out.push(move x)
+        }
+    }
+    if out.len() == 0 { .None } else { .Some((q, move out)) }
+}
