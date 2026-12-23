@@ -181,11 +181,22 @@ See [above](#remembered-filters). [Predicate Caching](https://www.db.in.tum.de/~
 
 [RPT+](https://www.vldb.org/pvldb/vol19/p1278-qiao.pdf) passes filters forward and back over the join tree, bounds first and then Bloom filters. Over DuckDB it reports geometric means of 1.17 on TPC-H, 1.47 on JOB and 1.28 on SQLStorm. The worst query ran at 0.37 times the speed. It gives no TPC-DS numbers.
 
-Iceblood already passes the keys of each finished input to every later one (J21). What is missing are the paper's safeguards and its reach:
+Iceblood passes the keys of each finished input to every later one (J21). Past 65,536 scattered keys it passed only their range, which removes nothing, and then expected so few rows of the big table that it put that one in memory. Now such keys make a Bloom filter (J3), and only a filter lowers the estimate. The scan stops asking it where 90% of the rows pass (J9).
 
-- give up building a filter when over 35% of the rows pass before 60% of the input is read;
-- stop probing one that lets 90% through (J9);
-- a Bloom filter past 65,536 scattered keys (J3);
+Measured on a third of TPC-H SF10 (20 million rows of `lineitem`) with all keys hashed to 64 bits, local files, 4 threads, best of 10:
+
+| Query | Before | With the filter |
+|---|---|---|
+| `lineitem` joined with the 187,000 orders of one quarter | 982 ms | 115 ms |
+| TPC-H Q3 on those keys | 162 ms | 138 ms |
+
+DuckDB 2.0.1 takes 109 ms for the first one. TPC-H and TPC-DS themselves have dense keys and are neither faster nor slower.
+
+Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
+
+Still missing are two things:
+
+- giving up on a filter while it is built, when over 35% of the rows pass before 60% of the input is read;
 - the pass back.
 
 [TDSQL](https://www.vldb.org/pvldb/vol19/p4009-chu.pdf) switches filters off by a sliding window, so that a filter can come back when the data changes.
