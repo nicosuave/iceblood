@@ -1,0 +1,22 @@
+# Times over a store that is far away
+
+A simulated store (30 to 40 ms a request, 90 MB/s a connection, 600 in all) with nginx in front of it for HTTPS, on core 3 of four;
+queries run on cores 0 to 2. These are for looking into one query or two builds. The numbers that iceblood quotes come from `apps/bench`.
+Linux, with `nginx`, `openssl`, `taskset` and `curl`.
+
+```sh
+blood build s3sim_app.main --release -o s3sim && export S3SIM=$PWD/s3sim
+python lakemk.py tpch:1 wh 1000000                         # TPC-H, or a DuckDB file's tables, in the bucket wh
+./up.sh                                                    # NET='latency-us=5000' for other delays; ./up.sh stop
+python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql files
+```
+
+- `remote.py DIR BUCKET NAME=BIN.. [duck=duck]`: cold runs of every query, in random order: time, CPU, requests, bytes. Says when two
+  builds answer differently. DuckDB's time to create its views is given apart. `N` is the number of rounds, `Q=q01,q02` picks queries.
+- `warm.py DIR BUCKET NAME=BIN..`: each query repeated in one process, `R` times.
+- `ib.sh BIN BUCKET args`: one run.
+- `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
+- `tl.py BIN BUCKET FILE..`: cores in use and MB/s, every 50 ms.
+- `prof.sh BIN BUCKET FILE..`: `perf` over several queries. `PERF` names the program.
+
+The test certificates are made by `up.sh` and stay in `$ICEBLOOD_TESTS/tls`, or `iceblood-tests/tls` in the temporary directory.

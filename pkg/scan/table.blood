@@ -48,11 +48,11 @@ priv fn plan_relation(rel: Relation, spec: ScanSpec, pool: objstore.Pool, opt: S
     p
 }
 
-priv fn table_error(url: str, e: iceberg.Error) -> ScanError { .Table { url: url.clone(), error: e.clone() } }
+priv fn table_error(url: str, e: iceberg.Error) -> ScanError { .Table { url: objstore.plain_url(url), error: e.clone() } }
 
-priv fn bad_table(url: str, what: str) -> ScanError { .Table { url: url.clone(), error: .Corrupt { what: what.clone() } } }
+priv fn bad_table(url: str, what: str) -> ScanError { .Table { url: objstore.plain_url(url), error: .Corrupt { what: what.clone() } } }
 
-priv fn unsupported(url: str, what: str) -> ScanError { .Table { url: url.clone(), error: .Unsupported { what: what.clone() } } }
+priv fn unsupported(url: str, what: str) -> ScanError { .Table { url: objstore.plain_url(url), error: .Unsupported { what: what.clone() } } }
 
 /// Opens tables side by side. A URL names a `metadata.json`, or a table's directory. There
 /// `version-hint.text` tells the version. Without one it is the newest that the directory holds, as in
@@ -139,11 +139,15 @@ priv fn bind(spec: ScanSpec, t: iceberg.Table) -> ScanSpec fails { ScanError } {
             .Text | .Uuid | .Binary | .Geometry | .Geography => want.kind == .Str,
             .Float | .Double => want.kind == .Float,
             .Unknown => want.kind == .Int,
-            .Other | .Variant => want.kind == .Str && f.nested.len() > 0,
+            .Other | .Variant => if want.near is .Some(_) { want.kind == .Float && f.nested.len() == 2 && f.nested[0].form == .List } else { want.kind == .Str && f.nested.len() > 0 },
             _ => want.kind == .Int && want.scale == 0,
         }
         if !fits { fail .Column { name: want.name.clone(), why: "has type ${f.label}" } }
         out.columns[c].field_id = f.id
+        if f.id <= iceberg.PLAIN_ID {
+            out.columns[c].of = .Some(f.typ)
+            out.columns[c].needed = t.strict
+        }
         out.columns[c].aliases = t.aliases_of(f.id)
         if f.typ is .Other | .Variant {
             out.columns[c].nested = f.nested.clone()
@@ -161,6 +165,7 @@ priv fn ScanSpec.inside_of(s: ScanSpec, i: u64) -> iceberg.Inside { iceberg.Insi
 
 priv fn predicates(spec: ScanSpec, t: iceberg.Table) -> Vec<iceberg.Pred> {
     let out: Vec<iceberg.Pred> = []
+    if spec.blind { return out }
     for c in 0..spec.columns.len() {
         let col: view Column = spec.columns[c]
         if range_of(spec, c) is .Some(r) {
@@ -316,6 +321,7 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
 {
     check_filters(want)?
     let spec: ScanSpec = bind(want, t)?
+    spec.blind = !opt.takes(.Skip)
     let .Some(snap) = t.snapshot else { return Plan.new([], spec, opt) }
     let preds: Vec<iceberg.Pred> = predicates(spec, t)
     let stats = ScanStats {}
@@ -351,17 +357,17 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
     let data: Vec<iceberg.Entry> = []
     let deletes: Vec<iceberg.Entry> = []
     let files: Vec<DataFile> = []
-    let at_rows: Map<str, Vec<u64>> = Map.new()
+    let hits: Map<str, Found> = Map.new()
     for e in entries { if e.content == .Data { data.push(e.clone()) } else { deletes.push(e.clone()) } }
     if spec.only is .Some(only) { data = [e.clone() for e in data if only.any(|x: FileRows| -> bool { x.url == e.url })] }
     // Before the deletes, so that those of a file without a match aren't read.
-    let found: Vec<Option<Vec<u32>>> = if spec.only is .None { search_files(t, data, spec, pool, mut stats)? } else { [] }
+    let found: Vec<Option<Found>> = if spec.only is .None && opt.takes(.TextIndex) { search_files(t, data, spec, pool, mut stats)? } else { [] }
     if found.len() > 0 {
         let some: Vec<iceberg.Entry> = []
         for i in 0..data.len() {
-            if found[i] is .Some(rows) {
-                if rows.len() == 0 { stats.files_pruned += 1; continue }
-                at_rows.insert(data[i].url.clone(), [x.to_u64() for x in rows])
+            if found[i] is .Some(f) {
+                if f.rows.len() == 0 { stats.files_pruned += 1; continue }
+                hits.insert(data[i].url.clone(), f.clone())
             }
             some.push(data[i].clone())
         }
@@ -371,12 +377,17 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
         let by: Ordering = entry_places(t, a, spec, o).0.cmp(entry_places(t, b, spec, o).0)
         if by == .Equal { o.compare(entry_text(t, a, spec, o), entry_text(t, b, spec, o)) } else { by }
     } } }
+    let answered: u64 = 0
     for e in data {
         let .Some(format) = format_of(e.format) else { fail unsupported(e.url, "data files in ${e.format}") }
-        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: true, absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq }
-        set_same(mut f, e, t, spec)
-        if at_rows.lookup(e.url) is .Some(rows) { f.keep = rows.clone() }
-        if format == .Parquet { f.likely = likely_reads(t, e, spec, f.same) }
+        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq }
+        if opt.takes(.Counts) { set_same(mut f, e, t, spec) }
+        if hits.lookup(e.url) is .Some(h) {
+            f.keep = [x.to_u64() for x in h.rows]
+            if stand_in(h, mut f, spec) { answered += 1 }
+        }
+        // With few rows of a file wanted, most of a column may not be.
+        if format == .Parquet && f.keep.len() == 0 { f.likely = likely_reads(t, e, spec, f.same) }
         if spec.order is .Some(o) {
             let (best, worst) = entry_places(t, e, spec, o)
             f.best = best
@@ -386,6 +397,7 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
         files.push(move f)
     }
     let p: Plan = Plan.new(move files, spec, opt)
+    stats.answered = answered
     p.stats = stats
     count_files(mut p, t, data, deletes, preds)
     if data.len() == 0 || deletes.len() == 0 { return p }
@@ -418,17 +430,20 @@ pub fn likely_reads(t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec, same: Ve
 /// Finds the files that needn't be opened: metadata gives every column to deliver and shows that every row
 /// passes the filters, and no equality delete can apply. Position deletes come off the count later.
 priv fn count_files(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>) {
-    if p.spec.order is .Some(_) { return }
+    // A scan that skips nothing has no filters to compare with metadata.
+    if p.spec.order is .Some(_) || p.spec.blind || !p.opt.takes(.Counts) { return }
     if p.spec.only is .Some(_) { return }
     for i in 0..data.len() {
         let e: view iceberg.Entry = data[i]
-        if p.files[i].keep.len() > 0 { continue }
-        let .Some(blanks) = blanks_of(p.files[i], e, p.spec, deletes.len() == 0) else { continue }
+        // Which of the kept rows are deleted, or null, isn't known.
+        let some: bool = p.files[i].keep.len() > 0
+        if some && deletes.len() > 0 { continue }
+        let .Some(blanks) = blanks_of(p.files[i], e, p.spec, deletes.len() == 0 && !some) else { continue }
         if e.rows == 0 || !iceberg.entry_all_match(t, e, preds) { continue }
         let keyed: bool = false
         for d in deletes { if d.content == .EqualityDeletes && key_reaches(t, d, e) { keyed = true } }
         if keyed { continue }
-        p.files[i].live = .Some(e.rows)
+        p.files[i].live = .Some(if some { p.files[i].keep.len() } else { e.rows })
         p.files[i].blanks = move blanks
         for c in 0..p.spec.columns.len() { if p.spec.columns[c].counted && !p.files[i].same[c] { p.files[i].absent[c] = if p.spec.columns[c].kind == .Str { .Text([]) } else { .Int(0) } } }
     }

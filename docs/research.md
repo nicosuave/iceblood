@@ -7,10 +7,11 @@ Every technique from our research, with what the source engine really does, its 
 1. Before building something listed here, read the source's change and copy its safeguards, or say here why not.
 2. In the pull request, name the source and every deliberate difference.
 3. Change the row in that same pull request.
+4. A technique that skips work gets a name in `scan.SHORTCUTS`, so that `iceblood --without NAME` leaves it out. Its answers must be the same without it. A test in `pkg/engine` compares them.
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md) and [JIT and SQL functions](research/jit.md), [academic papers](research/academic.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -148,7 +149,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J9 | Turn off a filter that removes nothing (D 29476, 28515) | Count rows, not dictionary entries | **Missing** |
 | J10 | Prefetching probes past L2 (CH 135959) | | **Partly:** the first slot of every row in a batch is read before any key is compared, so that cache misses overlap (`first_guess`). No prefetch instructions, and later slots wait one by one |
 | J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing** past joins; see L4 for top-N |
-| J12 | Join order from real sizes (design 5) | Greedy past a budget | Built |
+| J12 | Join order from real sizes (design 5) | Greedy past a budget | Built. Costs count what must be read as well: a table whose scan waits for all build sides reads its filter columns whole and the others only by the page (`read_cost`). DuckDB counts rows only (`CostModel::ComputeCost`). Different: a join on several columns is taken to have at most as many keys as rows; DuckDB does so only up to 8 rows a value of one column (`CompositeJoinPairStats`), else it multiplies the columns, which TPC-DS Q17 would need |
 | J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
 | J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
 | J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
@@ -184,6 +185,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L18 | Aggregate only the keys that are needed (D 28579) | | **Partly:** what a filter says of the keys goes below a grouping. Whether join keys do in every shape isn't checked |
 | L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
+| L21 | Texts kept as they are, equal ones too (D `StringHeap`, `string_t`) | Ours are numbers in a dictionary, so whatever goes by the number needs equal texts to have one | Built (`exec/texts.blood`): looked up only for keys and comparisons. What is only read, or put together later, is stored without a look. Workers' dictionaries become one on every core, by shares of the hash (`StrTable.unite`), as groups do |
+| L22 | Year, month and day without division (Neri and Schneider; [JIT assessment](research/jit.md)) | Right only from March of year 0 to the end of 9999: a batch with any other day goes the old way | Built (`exec/dates.blood`), checked for every one of those days |
 
 ## Expressions and functions
 
@@ -197,6 +200,7 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
 | X5 | Edit distance with a word of bits per character of the shorter text ([Myers](https://doi.org/10.1145/316542.316550), Hyyrö) | Patterns up to a word long, else the plain table | Built for ASCII up to 64 characters (`levenshtein`), else the plain table, which is what DuckDB always does. 20 times faster than DuckDB over 3 million texts |
 | X6 | One table with each function's types, null handling and whether it can fail (DuckDB's `FunctionNullHandling` and `SetFallible`) | A function that may fail isn't run on rows the query would drop | Built: `pkg/engine/functions.blood` and `Func.traits`. [What is built and missing](functions.md) |
+| X7 | Variances, covariances and correlations as running means that merge, and sums with the error carried along (DuckDB, after [Welford](https://doi.org/10.1080/00401706.1962.10490022), Chan and Kahan) | Shares of several workers give what one pass gives | Built: `pkg/exec/spread.blood`. `fsum` and `favg` carry the error in Neumaier's form, which also holds when a term is larger than the sum |
 
 ## Spilling to disk
 
@@ -277,6 +281,21 @@ None of the write-ups covers these either. The sources are ORC's specification, 
 | Deletes, columns by field id | `iceberg.id` on each type, or the name mapping | Same code as for Parquet |
 | Decoding | Into column vectors | Into pages of Parquet, only for strides with a live row, and then the same way as Parquet |
 
+## Plain Parquet files
+
+Compared with DuckDB 2.0.1 and its httpfs extension by [tests/plain-parquet](../tests/plain-parquet), whose queries give the same answers, and whose files DuckDB and pyarrow read back.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| F1 | Patterns, `read_parquet` and its options (D `multi_file_reader.cpp`, `glob`) | One `**`; links to directories aren't followed below it | Built: `objstore/glob.blood`, `engine/files.blood`. **Differs:** `?` works in a store too, where httpfs takes it for the start of settings; a directory works there as it does on disk; a name with `%` in it is found, whose files httpfs leaves out; a later file with another type for a column is an error that names `union_by_name`, where D casts it. **More** than D: a list of files, and options in parentheses, right after `FROM` |
+| F2 | A flat listing first, then directory by directory where most names can't match (httpfs `S3FileSystem::Glob`) | Only when the first page is full | Built: `spreads` in `objstore/glob.blood` decides, 64 listings at a time |
+| F3 | Files left out by partition directories before they are opened (D `hive_partitioning.cpp`) | A directory's value is of a type only if all are; `01` stays text | Built: directories are identity partitions of a table made up for the files (`scan/plain.blood`), so everything that prunes an Iceberg table's files works on them |
+| F4 | Footers first, on every worker, for row counts, nulls and bounds (D reads the first footer, and all of them for `union_by_name`) | | Built, and more than D: up to 64 files that pass the filters have their footers read before the query is planned (`file_stats`), which gives joins real sizes and leaves files out. With more, each is opened as the scan gets to it |
+| F5 | One version of a file throughout (httpfs checks the ETag at each open) | A weak ETag proves nothing | Built: requests carry `If-Match`, and what is kept in memory is kept under the name and the ETag together (`objstore.pinned`). Without an ETag nothing is kept from one query to the next |
+| F6 | Size and footer in one request, by asking for the end of a file (Arrow, Polars) | Azure doesn't answer such requests | Built: `Pool.ends`; Azure is asked for the size first |
+| F7 | `COPY .. TO` and its options (D `bind_copy.cpp`, `physical_copy_to_file.cpp`, `filename_pattern.cpp`) | A directory with files in it is refused; what a failed statement created is removed; a value that is the name for nulls is escaped | Built: `engine/copy.blood`; the names of directories and files are D's. **Differs:** `OVERWRITE` works in stores too, removes the old files after the new ones are there and not before, and refuses a directory with an Iceberg table; missing directories are made; rows are in no order without `ORDER BY`; sums past 64 bits stay exact as `DECIMAL(38, 0)`, where D writes doubles. **Missing:** `RETURN_STATS`, `ROW_GROUP_SIZE_BYTES`, `COMPRESSION_LEVEL`, `FIELD_IDS`, `PARTITION_PATH`, `ORDER_BY`, limits on dictionaries, Bloom filters, Brotli, and results larger than memory |
+| F8 | Snappy as Google's `snappy.cc` compresses | Steps get longer where nothing repeats | Built: `pqwrite/snappy.blood`, for one page at a time |
+
 ## Full-text search
 
 The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
@@ -287,9 +306,9 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 | T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Built: `CREATE INDEX .. USING text`, `REINDEX`; `pkg/puffin`, `ledger.attach`, `scan/search.blood`. The new file has the blobs of the one before; over 16 MB of indexes stay where they are and an empty snapshot gives a free place. Files are matched by path and row count. An index file that is gone, or damaged, or made with other rules, counts as none |
 | T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built (`pkg/fts`): 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
 | T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | Built (`scan/search.blood`): heads once, then a round for all words and parts, then one for the lists. A frequent word beside a rare one isn't read |
-| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built (`pkg/fts`): blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
-| T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
-| T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built (`pkg/fts`): blocks of 128 rows, and the few large numbers of a block apart, as in PFOR, where that is shorter. Rows are checked to be as many as, and to end where, the directory says |
+| T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | Built (`scan/search.blood`): a column that only searches read isn't opened where the index is sure, and `count(*)` opens no file without deletes. `NOT` is left to the scan (F9), and files with deletes are still masked (F11). **Differs** from CH: a list is read for a word in over an eighth of the rows only if that saves reading the column |
+| T7 | Positions apart, read for candidates only (CH 125630, Doris) | | Built (`scan/search.blood`): positions are read in a third round, only for files that have candidates and only where that should be shorter than their text; else the candidates' text is read. A word's positions are read whole, not only the blocks with candidates |
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
 | T9 | Block-max MAXSCORE by windows (Lucene, turbopuffer) | F1, F2, F3 | **Missing** |
 | T10 | Merging postings by renumbering rows (CH, Doris) | Doris rebuilds when settings differ | **Missing** |
@@ -300,7 +319,7 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `exec/distance.blood`. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `vector/distance.blood`. Where nothing else is asked of the column, the scan sums the elements as they lie in the Parquet page (`scan/vectors.blood`, `parquet/vectors.blood`, `engine/near.blood`), without a list for each row, as DuckDB does for its arrays: 200,000 vectors of 768 floats take 0.4 s against DuckDB's 1.55 s, on 4 cores and a local disk, with the same bytes read. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
 | N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
 | N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
 | N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |

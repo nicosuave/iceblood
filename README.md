@@ -16,6 +16,7 @@ Blood. No C, C++ or Rust libraries.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
+- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
@@ -90,7 +91,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: dates, statistics, regular expressions, JSON and more.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
@@ -108,7 +109,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -117,6 +118,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
+| `pkg/vector` | Vector search: distances |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
 | `pkg/results` | A result's rows as Arrow record batches |
