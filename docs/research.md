@@ -184,6 +184,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L18 | Aggregate only the keys that are needed (D 28579) | | **Partly:** what a filter says of the keys goes below a grouping. Whether join keys do in every shape isn't checked |
 | L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
+| L21 | Texts kept as they are, equal ones too (D `StringHeap`, `string_t`) | Ours are numbers in a dictionary, so whatever goes by the number needs equal texts to have one | Built (`exec/texts.blood`): looked up only for keys and comparisons. What is only read, or put together later, is stored without a look. Workers' dictionaries become one on every core, by shares of the hash (`StrTable.unite`), as groups do |
+| L22 | Year, month and day without division (Neri and Schneider; [JIT assessment](research/jit.md)) | Right only from March of year 0 to the end of 9999: a batch with any other day goes the old way | Built (`exec/dates.blood`), checked for every one of those days |
 
 ## Expressions and functions
 
