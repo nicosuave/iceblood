@@ -10,7 +10,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md) and [table maintenance](research/table-maintenance.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md) and [JIT and SQL functions](research/jit.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -184,6 +184,17 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L18 | Aggregate only the keys that are needed (D 28579) | | **Partly:** what a filter says of the keys goes below a grouping. Whether join keys do in every shape isn't checked |
 | L19 | Turn a dictionary code straight into a group's number (design 1, [Oracle's key vectors](https://docs.oracle.com/en/database/oracle/oracle-database/26/inmem/optimizing-in-memory-aggregation.html)) | Codes never compare across chunks; build keys must be unique | **Missing:** codes are filtered (C6), then values are looked up row by row |
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
+
+## Expressions and functions
+
+From the [JIT assessment](research/jit.md), which also lists the functions we lack, most used first.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| X1 | Compile hot expressions, sums and sort keys to machine code (CH `compile_expressions`, Umbra, LingoDB) | CH only after 3 uses; a normal version of every function stays | **Missing, on purpose:** number and date expressions take 0.6% of CPU on TPC-H and 1.9% on TPC-DS. Look again when they take 20% to 30% in real queries |
+| X2 | Loops compiled ahead for common chains of steps (Redshift FastCompose) | Falls back to one loop per step | **Missing.** One tried by hand was as fast as generated AVX2 code |
+| X3 | Year and month from a date without divisions (Neri and Schneider) | Valid only in a range of days | **Missing.** Tried: 5 times faster on `sum(year * month)`, right for years 0 to 9999 |
+| X4 | Compile regular expressions (CH, since 26.7) | | **Missing:** we have no regular expressions yet |
 
 ## Spilling to disk
 
