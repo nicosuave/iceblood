@@ -73,7 +73,7 @@ try:
     same('select * from dev.work.items', '!there is no table dev.work.items')
     same('detach prod', '!current catalog'); same('detach dev; show databases', 'prod'); same('detach nobody', '!no catalog called nobody')
     same("attach '' as prod (type iceberg, uri 'http://x')", '!already')
-    same("attach '' as x (type iceberg, uri 'http://x', colour 'red')", '!1:47: ATTACH has no setting COLOUR')
+    same("attach '' as x (type iceberg, uri 'http://x', colour 'red')", '!1:47: the setting COLOUR isn\'t supported')
     same("attach '' as x (type iceberg)", "!give the catalog's address")
     same("attach '' as x (type iceberg, uri 'http://x', token getenv('NOT_SET'))", "!NOT_SET isn't set")
     # A folder of tables beside catalogs.
@@ -84,6 +84,14 @@ try:
     e = {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{B}'}
     same('select count(*) as n from prod.sales.orders; show schemas', '3|database_name,schema_name,current|iceberg,default,true', **e)
     same('show databases', 'iceberg', '--no-init', **e)
+    # What DuckDB's documentation tells its readers to run.
+    r2 = f"INSTALL iceberg; LOAD httpfs; CREATE SECRET r2_secret (TYPE iceberg, TOKEN 'x',); ATTACH '' AS r2 (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A}', SECRET r2_secret, SUPPORT_NESTED_NAMESPACES);"
+    same(r2 + 'select count(*) as n from r2.sales.orders', '3')
+    chain = "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'us-east-2');"
+    same(chain + "ATTACH '123456789012' AS glue_catalog (TYPE iceberg, URI 'glue.us-east-1.amazonaws.com/iceberg', AUTHORIZATION_TYPE 'sigv4'); ATTACH '123456789012' AS g (TYPE iceberg, ENDPOINT_TYPE 'glue'); show databases", 'prod|dev|glue_catalog|g', AWS_REGION='', AWS_DEFAULT_REGION='')
+    same("CREATE SECRET (TYPE s3, KEY_ID 'a', SECRET 'b')", "!a secret for S3 can't have KEY_ID")
+    same(f"ATTACH '' AS r (TYPE iceberg, URI 'http://127.0.0.1:{A}', READ_ONLY)", "!the setting READ_ONLY isn't supported")
+    same('LOAD spatial', '!the extension spatial')
     # No catalog is asked anything before something in it is needed.
     open(HOME + '/dead.sql', 'w').write(f"attach '' as gone (type iceberg, uri 'http://127.0.0.1:9'); {a}; use prod.sales")
     same('select count(*) as n from orders', '3', '--init', HOME + '/dead.sql')

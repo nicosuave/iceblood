@@ -14,13 +14,16 @@ def side(a):
     if p<.85: return f"(select id as j, s, k as n, m from {t}) {a}"
     return f"(select id as n, id as j, s, m from {t} where {R.choice(['id<0','k is not null','g=1'])}) {a}"
 def full():
-    on='a.j=b.j'+R.choice(['','',' and a.s=b.s',' and a.n=b.n'])
+    on='a.j=b.j'+R.choice(['','',' and a.s=b.s',' and a.n=b.n',' and a.n<b.n',' and a.n>2',' and b.m>10'])
     f=f"{side('a')} full join {side('b')} on {on}"
     p=R.random()
     w=R.choice(['','',' where a.j is null',' where b.j is null',' where a.n>3 or b.n>3',' where coalesce(a.s,b.s) is not null'])
     if p<.35: return f"select count(*), count(a.j), count(b.j), sum(case when a.j is not null and b.j is null then 1 else 0 end), sum(a.n), sum(b.m), min(a.s), max(b.s) from {f}{w}"
     if p<.6: return f"select coalesce(a.s,b.s), count(*), sum(a.n), count(b.j) from {f}{w} group by 1"
     if p<.75: return f"select count(*), sum(z.n), sum(c.id) from (select coalesce(a.j,b.j) as j, a.n as n from {f}{w}) z {R.choice(['join','left join','full join'])} {R.choice(T)} c on z.j=c.id"
+    if p<.87:
+        # Two joins to one table, side by side.
+        return f"with b as {side('')}, u as (select a.j as x, b.j as y, b.s as s from {side('a')} full join b on a.j=b.j union all select b.j, a.j, a.s from {side('a')} full join b on a.j=b.j) select x, count(*), count(y), min(s) from u group by x"
     return f"select a.j,b.j,a.s,b.s,a.n,b.m from {f}{w}"
 def top():
     x=R.choice(['s',"s||cast(k as varchar)","s||cast(id as varchar)","cast(id as varchar)","substring(s||cast(id*7919%10007 as varchar),2,5)","upper(s)"])
