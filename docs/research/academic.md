@@ -213,6 +213,13 @@ Text keys get the same filter over their hashes. It is asked once for each text 
 | the orders of ten days | 331 ms | 174 ms | 257 ms |
 | TPC-H Q3 | 943 ms | 404 ms | |
 
+Where the big table is sorted by such ids, a short list of keys does far more than the filter, since bounds rule out files, row groups and pages before they are read. Up to 1,024 different texts are passed that way (`few_texts`). With `lineitem` sorted by its MD5 key:
+
+| Query | Filter alone | With the list |
+|---|---|---|
+| the lines of one customer's 8 orders | 324 ms, 122 MB read | 72 ms, 1.0 MB read |
+| the lines of the 2 most expensive orders | 276 ms, 87 MB read | 8 ms, 0.2 MB read |
+
 Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
 Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
