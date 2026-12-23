@@ -161,6 +161,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | M5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
 | M6 | Windows and set operations in pieces | As M1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
 | M7 | One memory budget for the query | D shares it among operators and with its cache of pages; at most 90% of the free disk is used | **Partly:** covers tables, strings and hash tables, not the scan's buffers (R8) or the answer. No cap on disk use |
+| M8 | Keep only the strings that top rows and least or greatest values refer to | D rebuilds a top-N's strings once it holds enough rows too many (`TopNHeap::Reduce`), and copies a string only when it wins (`BaseMinMaxStringState`) | Built: `drop_strings`, also without a limit. **Differs:** a string is copied before it is compared, and losers are dropped once a worker holds 1 MB of them |
 
 ## Answers from metadata
 

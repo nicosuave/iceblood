@@ -56,9 +56,9 @@ Queries run in engine processes, which the server starts from its own program as
 two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
 with it, and the unread results of any others that shared it, but not the server, which starts a new one.
 
-`--memory` and `--temp` work as for `iceblood`, for each query that runs. Other users of the machine can
-read files in `/tmp`, so on a shared one point `--temp` at a directory of your own. The files go away with
-the query, and if an engine crashes or the server is killed, with that.
+`--memory` and `--temp` work as for `iceblood`, for each query that runs. Only the user who runs the server
+can read the files. They go away with the query, and if an engine crashes or the server is killed, with
+that.
 
 ### Iceberg REST catalogs
 
