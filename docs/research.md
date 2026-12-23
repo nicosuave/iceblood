@@ -205,6 +205,19 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a sixth of a batch is left | Built |
 | C11 | Null levels and dictionary codes in short runs (D `RleBpDecoder::GetBatch` takes them run by run) | Ours: a null here and there makes runs of about 8, so runs with one-byte headers are decoded in one loop, null levels without branches; nulls are spread by copying what is between them | Built |
 
+## Data and delete files in Avro
+
+None of the four documents covers these. The source is Iceberg Java 1.10 with Avro 1.12.
+
+| Technique | Source | Here |
+|---|---|---|
+| Splitting | `AvroIterable` seeks to a sync marker (`DataFileReader.sync`) and stops at the first block past the split's end | Same: a block belongs to the part its marker starts in. A part reads 1 MB past its end for its last block, and more if that isn't enough |
+| Row positions | `AvroIO.findStartingRowPos` walks the block heads from the start of the file | Same in local files. A remote file whose row positions matter is read whole, as one part |
+| Columns | Each row is decoded into an object, unread fields are skipped | Rows are taken apart into a page of Parquet per wanted column, 65,536 rows at a time, and then go the same way as Parquet: filters, deletes, orders |
+| Skipping | None within a file | Same. Whole files are still skipped by the bounds in manifests |
+| Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
+| Unions of several types | Refused, except with null | Same, but only where the column is read |
+
 ## Bugs the sources fixed, as fixtures
 
 | # | Trap | What must hold | iceblood |
