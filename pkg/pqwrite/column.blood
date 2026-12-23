@@ -1,0 +1,213 @@
+/// What a table's columns become in Parquet, as Iceberg's specification maps them.
+namespace pqwrite
+
+@derive(Eq, Show)
+pub enum WriteError {
+    /// Column `name` holds a value that its type can't.
+    Range { name: str, why: str }
+    /// A column that must have a value has a null.
+    Missing { name: str }
+    /// A type that can't be written.
+    Type { name: str, label: str }
+}
+
+/// How Parquet stores a value.
+@derive(Copy, Eq, Show)
+priv enum Phys {
+    Bool
+    I32
+    I64
+    F32
+    F64
+    Bytes
+    /// So many bytes.
+    Fixed(u32)
+}
+
+/// One column of single values in a file. A list, a map or a struct has one for each value in it.
+@derive(Eq, Show)
+pub struct Leaf {
+    /// The field's id, which manifests go by.
+    pub id: i32,
+    pub path: Vec<str>,
+    pub typ: iceberg.Type,
+    priv phys: Phys,
+    /// The definition level of a value, and how many lists and maps it is in.
+    priv most_def: u32,
+    priv most_rep: u32,
+    /// The type as Iceberg names it.
+    pub label: str,
+}
+
+/// A schema's columns, ready to write.
+pub struct Schema {
+    pub fields: Vec<iceberg.Field>,
+    pub leaves: Vec<Leaf>,
+    /// Where each field's leaves start.
+    priv first: Vec<u64>,
+    /// The footer's list of schema elements, written once.
+    priv elements: std.bytes.Bytes,
+    priv count: u64,
+}
+
+/// Bytes that a decimal of `precision` digits takes.
+@overflow(wrap)
+priv fn decimal_bytes(precision: u32) -> u32 {
+    // 10^p needs p * log2(10) bits, and one more for the sign.
+    let bits: u64 = precision.to_u64() * 3_321_929 / 1_000_000 + 2
+    ((bits + 7) / 8).to_u32()
+}
+
+priv fn phys_of(t: iceberg.Type, label: str) -> Option<Phys> {
+    match t {
+        .Bool => .Some(.Bool),
+        .Int | .Date => .Some(.I32),
+        .Long | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs => .Some(.I64),
+        .Float => .Some(.F32),
+        .Double => .Some(.F64),
+        .Text => .Some(.Bytes),
+        .Uuid => .Some(.Fixed(16)),
+        .Binary => {
+            if !label.starts_with("fixed[") || !label.ends_with("]") { return .Some(.Bytes) }
+            let n: u64 = std.text.parse_u64(label[6..label.len() - 1]) catch { _ => return .None }
+            if n == 0 || n > 0x7fff_ffff { .None } else { .Some(.Fixed(n.to_u32())) }
+        }
+        .Decimal { precision, .. } => .Some(if precision <= 9 { .I32 } else if precision <= 18 { .I64 } else { .Fixed(decimal_bytes(precision)) }),
+        .Unknown | .Other => .None,
+    }
+}
+
+pub fn Schema.new(fields: Vec<iceberg.Field>) -> Schema fails { WriteError } {
+    let s = Schema { fields: [], leaves: [], first: [], elements: std.bytes.Bytes.new(), count: 1 }
+    let t: Thrift = Thrift.new()
+    let tops: Vec<iceberg.Field> = [f.clone() for f in fields if !f.inside && f.typ != .Unknown]
+    t.element()
+    t.binary(4, "table")
+    t.int(5, tops.len().to_i64())
+    t.end()
+    for f in tops {
+        s.first.push(s.leaves.len())
+        if f.nested.len() == 0 {
+            let .Some(p) = phys_of(f.typ, f.label) else { fail .Type { name: f.name.clone(), label: f.label.clone() } }
+            s.leaves.push(Leaf { id: f.id, path: [f.name.clone()], typ: f.typ, phys: p, most_def: if f.required { 0 } else { 1 }, most_rep: 0, label: f.label.clone() })
+            put_value_element(mut t, s.leaves[s.leaves.len() - 1], f.name, f.required)
+            s.count += 1
+        } else {
+            add_part(mut s, mut t, f, 0, f.name, [], f.required, 0, 0)?
+        }
+        s.fields.push(f.clone())
+    }
+    s.elements = std.mem.replace<std.bytes.Bytes>(mut t.out, std.bytes.Bytes.new())
+    s
+}
+
+priv fn put_group(mut t: Thrift, name: str, id: i32, repetition: i64, kids: u64, form: Option<iceberg.Form>) {
+    t.element()
+    t.int(3, repetition)
+    t.binary(4, name)
+    t.int(5, kids.to_i64())
+    if form == .Some(.List) { t.int(6, 3) }
+    if form == .Some(.Map) { t.int(6, 1) }
+    if id >= 0 { t.int(9, id.to_i64()) }
+    if form == .Some(.List) || form == .Some(.Map) {
+        t.open(10)
+        t.mark(if form == .Some(.List) { 3 } else { 2 })
+        t.end()
+    }
+    t.end()
+}
+
+/// Adds part `i` of field `f`. `def` and `rep` are the levels of what it is in.
+priv fn add_part(mut s: Schema, mut t: Thrift, f: iceberg.Field, i: u64, name: str, within: Vec<str>, required: bool, def: u32, rep: u32) fails { WriteError } {
+    let p: view iceberg.Part = f.nested[i]
+    let path: Vec<str> = within.clone()
+    path.push(name.clone())
+    let id: i32 = if i == 0 { f.id } else { p.id }
+    let here: u32 = if required { def } else { def + 1 }
+    let inner: Vec<u64> = iceberg.parts_of(f.nested, i)
+    s.count += 1
+    match p.form {
+        .Value => {
+            let label: str = if p.typ == .Binary { "binary" } else { "" }
+            let .Some(ph) = phys_of(p.typ, label) else { fail .Type { name: f.name.clone(), label: f.label.clone() } }
+            s.leaves.push(Leaf { id: id, path: move path, typ: p.typ, phys: ph, most_def: here, most_rep: rep, label: move label })
+            put_value_element(mut t, s.leaves[s.leaves.len() - 1], name, required)
+        }
+        .Struct => {
+            put_group(mut t, name, id, if required { 0 } else { 1 }, inner.len(), .None)
+            for k in inner { add_part(mut s, mut t, f, k, f.nested[k].name, path, false, here, rep)? }
+        }
+        .List => {
+            put_group(mut t, name, id, if required { 0 } else { 1 }, 1, .Some(.List))
+            put_group(mut t, "list", -1, 2, 1, .None)
+            path.push("list")
+            s.count += 1
+            add_part(mut s, mut t, f, inner[0], "element", path, false, here + 1, rep + 1)?
+        }
+        .Map => {
+            put_group(mut t, name, id, if required { 0 } else { 1 }, 1, .Some(.Map))
+            put_group(mut t, "key_value", -1, 2, 2, .None)
+            path.push("key_value")
+            s.count += 1
+            add_part(mut s, mut t, f, inner[0], "key", path, true, here + 1, rep + 1)?
+            add_part(mut s, mut t, f, inner[1], "value", path, false, here + 1, rep + 1)?
+        }
+    }
+}
+
+priv fn phys_code(p: Phys) -> i64 {
+    match p { .Bool => 0, .I32 => 1, .I64 => 2, .F32 => 4, .F64 => 5, .Bytes => 6, .Fixed(_) => 7 }
+}
+
+priv fn put_value_element(mut t: Thrift, l: Leaf, name: str, required: bool) {
+    t.element()
+    t.int(1, phys_code(l.phys))
+    if l.phys is .Fixed(n) { t.int(2, n.to_i64()) }
+    t.int(3, if required { 0 } else { 1 })
+    t.binary(4, name)
+    match l.typ {
+        .Text => t.int(6, 0),
+        .Date => t.int(6, 6),
+        .Time => t.int(6, 8),
+        .Timestamp | .TimestampTz => t.int(6, 10),
+        .Decimal { precision, scale } => {
+            t.int(6, 5)
+            t.int(7, scale.to_i64())
+            t.int(8, precision.to_i64())
+        }
+        _ => {}
+    }
+    t.int(9, l.id.to_i64())
+    match l.typ {
+        .Text => { t.open(10); t.mark(1); t.end() }
+        .Decimal { precision, scale } => {
+            t.open(10)
+            t.open(5)
+            t.int(1, scale.to_i64())
+            t.int(2, precision.to_i64())
+            t.end()
+            t.end()
+        }
+        .Date => { t.open(10); t.mark(6); t.end() }
+        .Time => put_unit(mut t, 7, false, false),
+        .Timestamp => put_unit(mut t, 8, false, false),
+        .TimestampTz => put_unit(mut t, 8, true, false),
+        .TimestampNs => put_unit(mut t, 8, false, true),
+        .TimestampTzNs => put_unit(mut t, 8, true, true),
+        .Uuid => { t.open(10); t.mark(14); t.end() }
+        _ => {}
+    }
+    t.end()
+}
+
+/// The logical type of a time, field `kind` of the union.
+priv fn put_unit(mut t: Thrift, kind: i64, utc: bool, nanos: bool) {
+    t.open(10)
+    t.open(kind)
+    t.flag(1, utc)
+    t.open(2)
+    t.mark(if nanos { 3 } else { 2 })
+    t.end()
+    t.end()
+    t.end()
+}

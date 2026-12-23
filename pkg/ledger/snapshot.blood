@@ -1,0 +1,325 @@
+/// Snapshots: from the files a statement added and removed to manifests, a manifest list and a commit.
+namespace ledger
+
+/// What a statement did to a table's files.
+pub struct Work {
+    /// `append`, `overwrite` or `delete`, as the specification defines them.
+    pub operation: str,
+    /// New files, each with its partition by spec `spec_id`.
+    pub added: Vec<iceberg.FileRecord> = [],
+    pub spec_id: i32 = 0,
+    /// New delete files are about files of older specs too, so they say theirs.
+    pub deletes: Vec<(i32, iceberg.FileRecord)> = [],
+    /// Files that are gone, data and deletes alike, or all of them.
+    pub removed: Vec<str> = [],
+    pub all: bool = false,
+}
+
+/// How often an append is tried again when other writers get there first.
+priv const COMMIT_TRIES: u64 = 20
+/// The size that manifests are joined up to, and how many small ones it takes for that. Iceberg's defaults.
+priv const MANIFEST_BYTES: i64 = 8_388_608
+priv const MANY_MANIFESTS: u64 = 100
+
+/// A snapshot that is written but not yet committed.
+priv struct Draft {
+    priv updates: Vec<Update>,
+    /// The files written for it.
+    priv files: Vec<str>,
+}
+
+/// A new name that no other file has.
+pub fn fresh_name() -> str needs { std.sys.Random } fails { LedgerError } {
+    let id: std.Uuid = std.Uuid.v4() catch { _ => fail .Unsupported { what: "running without random numbers" } }
+    id.text()
+}
+
+/// A snapshot id: a random positive number.
+priv fn fresh_id() -> i64 needs { std.sys.Random } fails { LedgerError } {
+    let b: Vec<u8> = std.sys.Random.bytes(8) catch { _ => fail .Unsupported { what: "running without random numbers" } }
+    std.num.max((std.bytes.load_u64_le(b, 0) >> 1).to_i64(), 1)
+}
+
+/// Commits `w` on top of the newest version of `o`. A change that only adds files goes on top of whatever
+/// other writers did. One that removes rows was worked out from `o` as it is, so if the table's files have
+/// changed since, it fails with a conflict, and the caller works it out again.
+pub fn commit_work(mut o: Open, w: Work, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let adds: bool = w.removed.len() == 0 && w.deletes.len() == 0 && !w.all
+    let was: Option<i64> = snapshot_id(o)
+    for k in 0..COMMIT_TRIES {
+        if k > 0 {
+            o = o.again(mut cat, pool)?
+            if !adds && snapshot_id(o) != was { fail .Conflict { name: o.name.clone() } }
+        }
+        let d: Draft = write_snapshot(o, w, pool)?
+        let done: Result<(), LedgerError> = try commit(mut o, [.Main { snapshot: snapshot_id(o) }], d.updates, mut cat, pool)
+        match done {
+            .Ok(_) => return,
+            // Its files may be part of the table now.
+            .Err(.Unsure { name }) => fail .Unsure { name: name.clone() },
+            .Err(e) => {
+                pool.remove_all(d.files) ?? ()
+                if !(e is .Conflict { .. }) { fail e }
+            }
+        }
+        // Writers that got in each other's way shouldn't do so again in step.
+        std.sys.Clock.sleep(std.time.millis(fresh_id()? % 50 * (k + 1).to_i64()))
+    }
+    fail .Conflict { name: o.name.clone() }
+}
+
+pub fn snapshot_id(o: Open) -> Option<i64> { if o.table.snapshot is .Some(s) { .Some(s.id) } else { .None } }
+
+/// What goes into the head of the table's manifests for partition spec `id`.
+priv fn head_for(o: Open, id: i32, deletes: bool) -> iceberg.ManifestHead fails { LedgerError, std.json.Bad } {
+    let schema_id: i64 = o.doc.long("current-schema-id") ?? 0
+    let schema: str = ""
+    for s in o.doc.list("schemas")? { if (Doc.parse(s)?.long("schema-id") ?? 0) == schema_id { schema = s.clone() } }
+    let fields: str = ""
+    for s in o.doc.list("partition-specs")? {
+        let d: Doc = Doc.parse(s)?
+        if (d.long("spec-id") ?? 0) == id.to_i64() { fields = d.get("fields") ?? "[]" }
+    }
+    let h = iceberg.ManifestHead { version: o.table.version, schema: schema, schema_id: schema_id, spec: fields.clone(), spec_id: id, columns: [], deletes: deletes }
+    let .Some(spec) = o.table.spec(id) else { fail .Metadata { url: o.table.location.clone(), error: .Corrupt { what: "there is no partition spec $id" } } }
+    let i: u64 = 0
+    let it: std.json.Cursor = std.json.Cursor.new(fields)
+    while it.next_elem()? is .Some(f) {
+        let p: iceberg.PartField = spec.fields[i]
+        i += 1
+        let of: Option<iceberg.Field> = o.table.field_by_id(p.source_id)
+        let (t, label): (iceberg.Type, str) = match of { .Some(c) => (c.typ, c.label.clone()), .None => (.Int, "") }
+        h.columns.push(iceberg.PartColumn { name: f.field("name")?.as_str()?, id: p.field_id, typ: iceberg.parted_type(p.transform, t), label: label })
+    }
+    h
+}
+
+/// Counts of files and rows, for the snapshot's summary.
+priv struct Tally {
+    priv files: i64 = 0,
+    priv rows: i64 = 0,
+    priv bytes: i64 = 0,
+    priv delete_files: i64 = 0,
+    priv positions: i64 = 0,
+    priv equalities: i64 = 0,
+}
+
+priv fn count_file(mut t: Tally, f: iceberg.FileRecord) {
+    t.bytes += f.size
+    match f.content {
+        .Data => { t.files += 1; t.rows += f.rows }
+        .PositionDeletes => { t.delete_files += 1; t.positions += f.rows }
+        .EqualityDeletes => { t.delete_files += 1; t.equalities += f.rows }
+    }
+}
+
+/// Reads manifests side by side.
+priv fn read_all_records(o: Open, ms: Vec<iceberg.ManifestRecord>, pool: objstore.Pool) -> Vec<Vec<iceberg.FileRecord>> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let bodies: Vec<Vec<u8>> = pool.read_frozen([m.url.clone() for m in ms]) catch { e => fail store_error(e) }
+    let out: Vec<Vec<iceberg.FileRecord>> = []
+    for i in 0..ms.len() {
+        let spec: iceberg.PartSpec = o.table.spec(ms[i].spec_id) ?? iceberg.PartSpec { id: ms[i].spec_id, fields: [] }
+        out.push(iceberg.read_records(bodies[i], ms[i], spec) catch { e => fail .Metadata { url: ms[i].url.clone(), error: e.clone() } })
+    }
+    out
+}
+
+/// The table's manifests now, with every count known.
+priv fn manifests_of(o: Open, pool: objstore.Pool) -> Vec<iceberg.ManifestRecord> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let .Some(s) = o.table.snapshot else { return [] }
+    if s.list.len() == 0 { fail .Unsupported { what: "changing a table whose snapshot has no manifest list" } }
+    let body: Vec<u8> = (pool.read_frozen([s.list.clone()]) catch { e => fail store_error(e) })[0].clone()
+    let ms: Vec<iceberg.ManifestRecord> = iceberg.read_list(body) catch { e => fail .Metadata { url: s.list.clone(), error: e.clone() } }
+    for i in 0..ms.len() {
+        // The first version could leave counts out, which later ones can't.
+        if std.num.min(std.num.min(ms[i].added, ms[i].existing), std.num.min(ms[i].added_rows, ms[i].existing_rows)) >= 0 { continue }
+        let m: iceberg.ManifestRecord = ms[i].clone()
+        m.added = 0; m.existing = 0; m.deleted = 0; m.added_rows = 0; m.existing_rows = 0; m.deleted_rows = 0
+        for f in read_all_records(o, [m.clone()], pool)?[0] {
+            match f.status {
+                .Added => { m.added += 1; m.added_rows += f.rows }
+                .Existing => { m.existing += 1; m.existing_rows += f.rows }
+                .Deleted => { m.deleted += 1; m.deleted_rows += f.rows }
+            }
+        }
+        ms[i] = move m
+    }
+    ms
+}
+
+/// Writes all that a snapshot with `w` needs, up to the metadata itself.
+priv fn write_snapshot(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    if o.table.version < 2 { fail .Unsupported { what: "changing the rows of a table of format version 1; ALTER TABLE .. SET ('format-version' = '2') makes that possible" } }
+    draft(o, w, pool) catch {
+        std.json.Bad { .. } => fail bad_metadata(o.table.location)
+        e => fail e.clone()
+    }
+}
+
+priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+    let id: i64 = fresh_id()?
+    let seq: i64 = (o.doc.long("last-sequence-number") ?? 0) + 1
+    let base: str = "${o.metadata_dir()}/${fresh_name()?}"
+    // Each new manifest with its bytes, before those that stay.
+    let made: Vec<(iceberg.ManifestRecord, Vec<u8>)> = []
+    let kept: Vec<iceberg.ManifestRecord> = []
+    let (plus, minus): (Tally, Tally) = (Tally {}, Tally {})
+    if w.added.len() > 0 {
+        for f in w.added { count_file(mut plus, f) }
+        let (b, m) = iceberg.write_manifest(head_for(o, w.spec_id, false)?, stamped(w.added, id))
+        made.push((move m, move b))
+    }
+    let specs: Vec<i32> = [s for (s, _) in w.deletes]
+    specs.sort()
+    specs.dedup()
+    for s in specs {
+        let mine: Vec<iceberg.FileRecord> = [f.clone() for (k, f) in w.deletes if k == s]
+        for f in mine { count_file(mut plus, f) }
+        let (b, m) = iceberg.write_manifest(head_for(o, s, true)?, stamped(mine, id))
+        made.push((move m, move b))
+    }
+    let old: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_of(o, pool)? if m.added + m.existing > 0]
+    if w.all || w.removed.len() > 0 {
+        let gone: Map<str, bool> = Map.new()
+        for u in w.removed { gone.insert(u.clone(), true) }
+        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, old, pool)?
+        let left: u64 = w.removed.len()
+        for i in 0..old.len() {
+            let out: Vec<iceberg.FileRecord> = []
+            let hits: u64 = 0
+            for f in files[i] {
+                if f.status == .Deleted { continue }
+                let g: iceberg.FileRecord = f.clone()
+                g.status = .Existing
+                if w.all || gone.contains(removal_name(f)) {
+                    count_file(mut minus, f)
+                    hits += 1
+                    g.status = .Deleted
+                    g.snapshot = .Some(id)
+                }
+                out.push(move g)
+            }
+            if hits == 0 { kept.push(old[i].clone()); continue }
+            left = std.u64.saturating_sub(left, hits)
+            let (b, m) = iceberg.write_manifest(head_for(o, old[i].spec_id, old[i].deletes)?, out)
+            made.push((move m, move b))
+        }
+        if !w.all && left > 0 { fail .Conflict { name: o.name.clone() } }
+    } else { kept = old.clone() }
+    join_small(o, id, mut kept, mut made, pool)?
+    let things: Vec<(str, Vec<u8>)> = []
+    let list: Vec<iceberg.ManifestRecord> = []
+    for i in 0..made.len() {
+        let m: iceberg.ManifestRecord = made[i].0.clone()
+        m.url = "$base-m$i.avro"
+        m.seq = seq
+        m.min_seq = std.num.min(m.min_seq, seq)
+        m.snapshot = id
+        things.push((m.url.clone(), std.mem.take(mut made[i].1)))
+        list.push(move m)
+    }
+    for m in kept { list.push(m.clone()) }
+    // From version 3 on every row has an id, handed out manifest by manifest.
+    let first: i64 = o.doc.long("next-row-id") ?? 0
+    let next: i64 = first
+    if o.table.version >= 3 {
+        for i in 0..list.len() {
+            if list[i].deletes || list[i].first_row is .Some(_) { continue }
+            list[i].first_row = .Some(next)
+            next += list[i].added_rows + list[i].existing_rows
+        }
+    }
+    let url: str = "${o.metadata_dir()}/snap-$id-1-${base[base.len() - 36..base.len()]}.avro"
+    things.push((url.clone(), iceberg.write_list(o.table.version, id, snapshot_id(o), seq, list)))
+    let files: Vec<str> = [u.clone() for (u, _) in things]
+    pool.put_all(move things) catch { e => {
+        pool.remove_all(files) ?? ()
+        fail store_error(e)
+    } }
+    let when: i64 = std.num.max(objstore.wall_ms().to_i64(), o.doc.long("last-updated-ms") ?? 0)
+    let s = Doc {}
+    s.set("sequence-number", "$seq")
+    s.set("snapshot-id", "$id")
+    if snapshot_id(o) is .Some(p) { s.set("parent-snapshot-id", "$p") }
+    s.set("timestamp-ms", "$when")
+    s.set("summary", summary(o, w, plus, minus)?)
+    s.set_text("manifest-list", url)
+    s.set("schema-id", "${o.doc.long("current-schema-id") ?? 0}")
+    if o.table.version >= 3 {
+        s.set("first-row-id", "$first")
+        s.set("added-rows", "${next - first}")
+    }
+    Draft { updates: [.AddSnapshot { snapshot: s.encode() }, .SetMain { snapshot: id }], files: files }
+}
+
+/// How [[Work.removed]] names a file. Deletion vectors share a file, so theirs says which one.
+pub fn removal_name(f: iceberg.FileRecord) -> str { if f.blob_at is .Some(at) { "${f.url}#$at" } else { f.url.clone() } }
+
+/// New entries, which take their sequence number from the list.
+priv fn stamped(fs: Vec<iceberg.FileRecord>, id: i64) -> Vec<iceberg.FileRecord> {
+    let out: Vec<iceberg.FileRecord> = fs.clone()
+    for i in 0..out.len() {
+        out[i].status = .Added
+        out[i].snapshot = .Some(id)
+    }
+    out
+}
+
+/// Joins small manifests once there are many, as Iceberg's MergeAppend does, so that a table with many small
+/// inserts doesn't get slower and slower to plan.
+priv fn join_small(o: Open, id: i64, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec<(iceberg.ManifestRecord, Vec<u8>)>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+    let groups: Vec<(i32, bool)> = []
+    for m in kept { if !groups.contains((m.spec_id, m.deletes)) { groups.push((m.spec_id, m.deletes)) } }
+    for (spec, deletes) in groups {
+        let small: Vec<iceberg.ManifestRecord> = [m.clone() for m in kept if m.spec_id == spec && m.deletes == deletes && m.size < MANIFEST_BYTES]
+        if small.len() < MANY_MANIFESTS { continue }
+        kept = [m.clone() for m in kept if !(m.spec_id == spec && m.deletes == deletes && m.size < MANIFEST_BYTES)]
+        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, small, pool)?
+        let batch: Vec<iceberg.FileRecord> = []
+        let bytes: i64 = 0
+        for i in 0..small.len() {
+            for f in files[i] {
+                if f.status == .Deleted { continue }
+                let g: iceberg.FileRecord = f.clone()
+                g.status = .Existing
+                batch.push(move g)
+            }
+            bytes += small[i].size
+            if batch.len() == 0 || (bytes < MANIFEST_BYTES && i + 1 < small.len()) { continue }
+            let (b, m) = iceberg.write_manifest(head_for(o, spec, deletes)?, batch)
+            made.push((move m, move b))
+            batch.clear()
+            bytes = 0
+        }
+    }
+    let _ = id
+}
+
+/// The snapshot's summary, with the names that Iceberg's writers use.
+priv fn summary(o: Open, w: Work, plus: Tally, minus: Tally) -> str fails { std.json.Bad } {
+    let s = Doc {}
+    s.set_text("operation", w.operation)
+    s.set_text("engine-name", "iceblood")
+    let old = Doc {}
+    let was: Option<i64> = snapshot_id(o)
+    for t in o.doc.list("snapshots")? {
+        let d: Doc = Doc.parse(t)?
+        if was is .Some(_) && d.long("snapshot-id") == was { old = d.object("summary")? }
+    }
+    let changes: [(str, i64); 11] = [
+        ("added-data-files", plus.files), ("added-records", plus.rows), ("added-files-size", plus.bytes), ("added-delete-files", plus.delete_files),
+        ("added-position-deletes", plus.positions), ("deleted-data-files", minus.files), ("deleted-records", minus.rows), ("removed-files-size", minus.bytes),
+        ("removed-delete-files", minus.delete_files), ("removed-position-deletes", minus.positions), ("removed-equality-deletes", minus.equalities),
+    ]
+    for (k, n) in changes { if n > 0 { s.set_text(k, "$n") } }
+    let totals: [(str, i64); 6] = [
+        ("total-records", plus.rows - minus.rows), ("total-files-size", plus.bytes - minus.bytes), ("total-data-files", plus.files - minus.files),
+        ("total-delete-files", plus.delete_files - minus.delete_files), ("total-position-deletes", plus.positions - minus.positions), ("total-equality-deletes", plus.equalities - minus.equalities),
+    ]
+    for (k, n) in totals {
+        // Another writer may not have kept count, and then there is no going on from it.
+        let before: Option<i64> = if was is .None { .Some(0) } else if old.text(k) is .Some(x) { (try std.text.parse_i64(x)).ok() } else { .None }
+        if before is .Some(b) { s.set_text(k, "${std.num.max(b + n, 0)}") }
+    }
+    s.encode()
+}

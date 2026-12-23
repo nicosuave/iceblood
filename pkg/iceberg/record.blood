@@ -1,0 +1,462 @@
+/// Manifests and manifest lists read whole and written. A scan reads them with manifest.blood instead,
+/// which keeps only what pruning needs.
+namespace iceberg
+
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Existing
+    Added
+    Deleted
+}
+
+/// All that a manifest says about a file, so that it can be written again unchanged.
+@derive(Eq, Show)
+pub struct FileRecord {
+    pub status: Status = .Added,
+    /// The snapshot that added or deleted it, and its sequence numbers. `.None` is what the manifest list says.
+    pub snapshot: Option<i64> = .None,
+    pub seq: Option<i64> = .None,
+    pub file_seq: Option<i64> = .None,
+    pub content: Content = .Data,
+    pub url: str,
+    pub format: str = "PARQUET",
+    /// By the fields of its manifest's spec.
+    pub partition: Vec<Datum> = [],
+    pub rows: i64,
+    pub size: i64,
+    /// By column: bytes, values, nulls, NaNs and bounds.
+    pub sizes: Vec<(i32, i64)> = [],
+    pub values: Vec<(i32, i64)> = [],
+    pub nulls: Vec<(i32, i64)> = [],
+    pub nans: Vec<(i32, i64)> = [],
+    pub lows: Vec<(i32, Vec<u8>)> = [],
+    pub highs: Vec<(i32, Vec<u8>)> = [],
+    pub key: Option<Vec<u8>> = .None,
+    pub splits: Vec<i64> = [],
+    pub equality_ids: Vec<i64> = [],
+    pub order: Option<i64> = .None,
+    /// The id of its first row, in version 3.
+    pub first_row: Option<i64> = .None,
+    /// The data file that a delete file is about, and where a deletion vector lies.
+    pub referenced: Option<str> = .None,
+    pub blob_at: Option<i64> = .None,
+    pub blob_len: Option<i64> = .None,
+}
+
+/// All that a manifest list says about a manifest.
+@derive(Eq, Show)
+pub struct ManifestRecord {
+    pub url: str,
+    pub size: i64,
+    pub spec_id: i32,
+    pub deletes: bool = false,
+    pub seq: i64 = 0,
+    pub min_seq: i64 = 0,
+    pub snapshot: i64 = 0,
+    /// Files and rows, or -1 when unknown.
+    pub added: i64 = -1,
+    pub existing: i64 = -1,
+    pub deleted: i64 = -1,
+    pub added_rows: i64 = -1,
+    pub existing_rows: i64 = -1,
+    pub deleted_rows: i64 = -1,
+    pub parts: Vec<PartSummary> = [],
+    pub key: Option<Vec<u8>> = .None,
+    pub first_row: Option<i64> = .None,
+}
+
+/// How one spec's partitions are written: the name, id and type of each field.
+@derive(Eq, Show)
+pub struct PartColumn {
+    pub name: str,
+    pub id: i32,
+    pub typ: Type,
+    /// The type's name in metadata, which says how long a `fixed` is.
+    pub label: str = "",
+}
+
+/// What goes into a manifest's header.
+pub struct ManifestHead {
+    pub version: i64,
+    /// The schema and the spec's fields, as JSON.
+    pub schema: str,
+    pub schema_id: i64,
+    pub spec: str,
+    pub spec_id: i32,
+    pub columns: Vec<PartColumn>,
+    pub deletes: bool,
+}
+
+// ---- Reading ----
+
+priv fn read_pairs(a: Avro, node: u64, mut at: u64, mut longs: Vec<(i32, i64)>, mut runs: Vec<(i32, Vec<u8>)>) fails { Error } {
+    let k: u64 = branch(a, node, mut at)?
+    if a.nodes[k].shape != .Array { return skip_value(a, k, mut at, 0)? }
+    let r: view Node = a.nodes[record_in(a, a.nodes[k].kids[0])?]
+    if r.kids.len() != 2 { fail corrupt("a manifest map entry") }
+    let (kn, vn): (u64, u64) = (r.kids[0], r.kids[1])
+    let raw: bool = a.nodes[vn].shape is .Bytes | .Text
+    loop {
+        let n: u64 = read_block(a.data, mut at)?
+        if n == 0 { break }
+        for _ in 0..n {
+            let id: i32 = (read_opt_long(a, kn, mut at)? ?? -1).to_i32()
+            if raw { runs.push((id, copied(read_opt_bytes(a, vn, mut at)?) ?? [])) } else { longs.push((id, read_opt_long(a, vn, mut at)? ?? 0)) }
+        }
+    }
+}
+
+priv fn read_counts(a: Avro, node: u64, mut at: u64) -> Vec<(i32, i64)> fails { Error } {
+    let (out, none): (Vec<(i32, i64)>, Vec<(i32, Vec<u8>)>) = ([], [])
+    read_pairs(a, node, mut at, mut out, mut none)?
+    out
+}
+
+priv fn read_runs(a: Avro, node: u64, mut at: u64) -> Vec<(i32, Vec<u8>)> fails { Error } {
+    let (none, out): (Vec<(i32, i64)>, Vec<(i32, Vec<u8>)>) = ([], [])
+    read_pairs(a, node, mut at, mut none, mut out)?
+    out
+}
+
+priv fn read_longs(a: Avro, node: u64, mut at: u64) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    let k: u64 = branch(a, node, mut at)?
+    if a.nodes[k].shape != .Array {
+        skip_value(a, k, mut at, 0)?
+        return out
+    }
+    loop {
+        let n: u64 = read_block(a.data, mut at)?
+        if n == 0 { break }
+        for _ in 0..n { out.push(read_opt_long(a, a.nodes[k].kids[0], mut at)? ?? 0) }
+    }
+    out
+}
+
+priv fn read_file_record(a: Avro, node: u64, mut at: u64, spec: PartSpec, mut f: FileRecord) fails { Error } {
+    let r: view Node = a.nodes[record_in(a, node)?]
+    for i in 0..r.kids.len() {
+        let k: u64 = r.kids[i]
+        match r.ids[i] {
+            134 => { f.content = match read_opt_long(a, k, mut at)? ?? 0 { 0 => .Data, 1 => .PositionDeletes, 2 => .EqualityDeletes, _ => fail corrupt("a manifest entry's content") } }
+            100 => { f.url = required_text(a, k, mut at)? }
+            101 => { f.format = required_text(a, k, mut at)? }
+            102 => { f.partition = read_partition(a, k, mut at, spec)? }
+            103 => { f.rows = read_opt_long(a, k, mut at)? ?? 0 }
+            104 => { f.size = read_opt_long(a, k, mut at)? ?? 0 }
+            108 => { f.sizes = read_counts(a, k, mut at)? }
+            109 => { f.values = read_counts(a, k, mut at)? }
+            110 => { f.nulls = read_counts(a, k, mut at)? }
+            137 => { f.nans = read_counts(a, k, mut at)? }
+            125 => { f.lows = read_runs(a, k, mut at)? }
+            128 => { f.highs = read_runs(a, k, mut at)? }
+            131 => { f.key = copied(read_opt_bytes(a, k, mut at)?) }
+            132 => { f.splits = read_longs(a, k, mut at)? }
+            135 => { f.equality_ids = read_longs(a, k, mut at)? }
+            140 => { f.order = read_opt_long(a, k, mut at)? }
+            142 => { f.first_row = read_opt_long(a, k, mut at)? }
+            143 => { f.referenced = match read_opt_bytes(a, k, mut at)? { .Some(b) => .Some(text(b)), .None => .None } }
+            144 => { f.blob_at = read_opt_long(a, k, mut at)? }
+            145 => { f.blob_len = read_opt_long(a, k, mut at)? }
+            _ => skip_value(a, k, mut at, 0)?,
+        }
+    }
+}
+
+/// Every entry of the manifest `b`, which the list describes as `m`. What an entry leaves to the list is filled in.
+pub fn read_records(b: [u8], m: ManifestRecord, spec: PartSpec) -> Vec<FileRecord> fails { Error } {
+    let a: Avro = open_avro(b)?
+    let r: view Node = a.nodes[record_in(a, a.root)?]
+    let out: Vec<FileRecord> = []
+    let at: u64 = 0
+    // Rows are numbered through the added and existing files that don't have a number of their own.
+    let next: Option<i64> = m.first_row
+    for _ in 0..a.rows {
+        let f = FileRecord { url: "", rows: 0, size: 0 }
+        for i in 0..r.kids.len() {
+            let k: u64 = r.kids[i]
+            match r.ids[i] {
+                0 => { f.status = match read_opt_long(a, k, mut at)? ?? 0 { 0 => .Existing, 1 => .Added, 2 => .Deleted, _ => fail corrupt("a manifest entry's status") } }
+                1 => { f.snapshot = read_opt_long(a, k, mut at)? }
+                2 => read_file_record(a, k, mut at, spec, mut f)?,
+                3 => { f.seq = read_opt_long(a, k, mut at)? }
+                4 => { f.file_seq = read_opt_long(a, k, mut at)? }
+                _ => skip_value(a, k, mut at, 0)?,
+            }
+        }
+        if f.snapshot is .None { f.snapshot = .Some(m.snapshot) }
+        if f.seq is .None { f.seq = .Some(m.seq) }
+        if f.file_seq is .None { f.file_seq = .Some(m.seq) }
+        if next is .Some(x) && f.content == .Data && f.status != .Deleted && f.first_row is .None {
+            f.first_row = .Some(x)
+            next = .Some(x + f.rows)
+        }
+        out.push(move f)
+    }
+    out
+}
+
+/// A manifest list, whole.
+pub fn read_list(b: [u8]) -> Vec<ManifestRecord> fails { Error } {
+    let a: Avro = open_avro(b)?
+    let r: view Node = a.nodes[record_in(a, a.root)?]
+    let out: Vec<ManifestRecord> = []
+    let at: u64 = 0
+    for _ in 0..a.rows {
+        let m = ManifestRecord { url: "", size: 0, spec_id: 0 }
+        for i in 0..r.kids.len() {
+            let k: u64 = r.kids[i]
+            match r.ids[i] {
+                500 => { m.url = required_text(a, k, mut at)? }
+                501 => { m.size = read_opt_long(a, k, mut at)? ?? 0 }
+                502 => { m.spec_id = (read_opt_long(a, k, mut at)? ?? 0).to_i32() }
+                517 => { m.deletes = (read_opt_long(a, k, mut at)? ?? 0) == 1 }
+                515 => { m.seq = read_opt_long(a, k, mut at)? ?? 0 }
+                516 => { m.min_seq = read_opt_long(a, k, mut at)? ?? 0 }
+                503 => { m.snapshot = read_opt_long(a, k, mut at)? ?? 0 }
+                504 => { m.added = read_opt_long(a, k, mut at)? ?? -1 }
+                505 => { m.existing = read_opt_long(a, k, mut at)? ?? -1 }
+                506 => { m.deleted = read_opt_long(a, k, mut at)? ?? -1 }
+                512 => { m.added_rows = read_opt_long(a, k, mut at)? ?? -1 }
+                513 => { m.existing_rows = read_opt_long(a, k, mut at)? ?? -1 }
+                514 => { m.deleted_rows = read_opt_long(a, k, mut at)? ?? -1 }
+                507 => { m.parts = read_summaries(a, k, mut at)? }
+                519 => { m.key = copied(read_opt_bytes(a, k, mut at)?) }
+                520 => { m.first_row = read_opt_long(a, k, mut at)? }
+                _ => skip_value(a, k, mut at, 0)?,
+            }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+// ---- Writing ----
+
+priv fn required(name: str, typ: str, id: i32) -> str { "{\"name\":\"$name\",\"type\":$typ,\"field-id\":$id}" }
+
+priv fn optional(name: str, typ: str, id: i32) -> str { "{\"name\":\"$name\",\"type\":[\"null\",$typ],\"default\":null,\"field-id\":$id}" }
+
+priv fn pairs_type(key: i32, value: i32, item: str) -> str {
+    "{\"type\":\"array\",\"items\":{\"type\":\"record\",\"name\":\"k${key}_v$value\",\"fields\":[${required("key", "\"int\"", key)},${required("value", "\"$item\"", value)}]},\"logicalType\":\"map\"}"
+}
+
+priv fn longs_type(item: str, id: i32) -> str { "{\"type\":\"array\",\"items\":\"$item\",\"element-id\":$id}" }
+
+/// A name as Avro allows it. Others are escaped as Iceberg's Java library does.
+priv fn avro_name(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let x: u32 = c
+        let letter: bool = (x >= 65 && x <= 90) || (x >= 97 && x <= 122) || x == 95
+        let digit: bool = x >= 48 && x <= 57
+        if letter || (digit && out.len() > 0) { out.push_char(c) } else if digit { out = "_${x - 48}" } else { out = "${out}_x${std.text.upper(hex_of(x))}" }
+    }
+    out
+}
+
+priv fn hex_of(x: u32) -> str {
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let v: u32 = x
+    loop {
+        out = "${digits[(v & 15).to_u64()..(v & 15).to_u64() + 1]}$out"
+        v = v >> 4
+        if v == 0 { return out }
+    }
+}
+
+/// Bytes of a decimal of `precision` digits.
+@overflow(wrap)
+priv fn decimal_width(precision: u32) -> u64 { (precision.to_u64() * 3_321_929 / 1_000_000 + 2 + 7) / 8 }
+
+priv fn fixed_length(label: str) -> Option<u64> {
+    if !label.starts_with("fixed[") || !label.ends_with("]") { return .None }
+    (try std.text.parse_u64(label[6..label.len() - 1])).ok()
+}
+
+/// The Avro type of a partition column.
+priv fn part_avro(c: PartColumn) -> str {
+    match c.typ {
+        .Bool => "\"boolean\"",
+        .Int => "\"int\"",
+        .Date => "{\"type\":\"int\",\"logicalType\":\"date\"}",
+        .Time => "{\"type\":\"long\",\"logicalType\":\"time-micros\"}",
+        .Timestamp => "{\"type\":\"long\",\"logicalType\":\"timestamp-micros\",\"adjust-to-utc\":false}",
+        .TimestampTz => "{\"type\":\"long\",\"logicalType\":\"timestamp-micros\",\"adjust-to-utc\":true}",
+        .TimestampNs => "{\"type\":\"long\",\"logicalType\":\"timestamp-nanos\",\"adjust-to-utc\":false}",
+        .TimestampTzNs => "{\"type\":\"long\",\"logicalType\":\"timestamp-nanos\",\"adjust-to-utc\":true}",
+        .Float => "\"float\"",
+        .Double => "\"double\"",
+        .Text => "\"string\"",
+        .Uuid => "{\"type\":\"fixed\",\"name\":\"uuid_fixed_${c.id}\",\"size\":16,\"logicalType\":\"uuid\"}",
+        .Binary => if fixed_length(c.label) is .Some(n) { "{\"type\":\"fixed\",\"name\":\"fixed_${c.id}\",\"size\":$n}" } else { "\"bytes\"" },
+        .Decimal { precision, scale } => "{\"type\":\"fixed\",\"name\":\"decimal_${c.id}\",\"size\":${decimal_width(precision)},\"logicalType\":\"decimal\",\"precision\":$precision,\"scale\":$scale}",
+        .Long | .Unknown | .Other => "\"long\"",
+    }
+}
+
+priv fn put_part(mut b: std.bytes.Bytes, c: PartColumn, v: Datum) {
+    put_branch(mut b, v != .Null)
+    match v {
+        .Null => {}
+        .Int(x) => match c.typ {
+            .Bool => b.push_byte(if x != 0 { 1 } else { 0 }),
+            .Decimal { precision, .. } => { let w: Vec<u8> = wide_of(v); b.push_bytes(w[16 - decimal_width(precision)..16]) }
+            _ => put_long(mut b, x),
+        },
+        .Text(x) => put_run(mut b, x),
+        .Raw(x) => match c.typ {
+            .Decimal { precision, .. } => { let w: Vec<u8> = wide_of(v); b.push_bytes(w[16 - decimal_width(precision)..16]) }
+            .Binary => if fixed_length(c.label) is .Some(_) { b.push_bytes(x) } else { put_run(mut b, x) },
+            _ => b.push_bytes(x),
+        },
+    }
+}
+
+priv fn entry_schema(h: ManifestHead) -> str {
+    let parts: Vec<str> = []
+    for c in h.columns {
+        let name: str = avro_name(c.name)
+        // The name in metadata, where Avro doesn't allow it.
+        let own: str = if name == c.name { "" } else { ",\"iceberg-field-name\":${std.json.encode<str>(c.name)}" }
+        let f: str = optional(name, part_avro(c), c.id)
+        parts.push("${f[0..f.len() - 1]}$own}")
+    }
+    let fs: Vec<str> = [
+        required("content", "\"int\"", 134), required("file_path", "\"string\"", 100), required("file_format", "\"string\"", 101),
+        required("partition", "{\"type\":\"record\",\"name\":\"r102\",\"fields\":[${std.text.join(parts, ",")}]}", 102),
+        required("record_count", "\"long\"", 103), required("file_size_in_bytes", "\"long\"", 104),
+        optional("column_sizes", pairs_type(117, 118, "long"), 108), optional("value_counts", pairs_type(119, 120, "long"), 109),
+        optional("null_value_counts", pairs_type(121, 122, "long"), 110), optional("nan_value_counts", pairs_type(138, 139, "long"), 137),
+        optional("lower_bounds", pairs_type(126, 127, "bytes"), 125), optional("upper_bounds", pairs_type(129, 130, "bytes"), 128),
+        optional("key_metadata", "\"bytes\"", 131), optional("split_offsets", longs_type("long", 133), 132), optional("equality_ids", longs_type("int", 136), 135),
+        optional("sort_order_id", "\"int\"", 140),
+    ]
+    if h.version >= 3 { fs.push(optional("first_row_id", "\"long\"", 142)) }
+    fs.push(optional("referenced_data_file", "\"string\"", 143))
+    if h.version >= 3 {
+        fs.push(optional("content_offset", "\"long\"", 144))
+        fs.push(optional("content_size_in_bytes", "\"long\"", 145))
+    }
+    let outer: Vec<str> = [
+        required("status", "\"int\"", 0), optional("snapshot_id", "\"long\"", 1), optional("sequence_number", "\"long\"", 3), optional("file_sequence_number", "\"long\"", 4),
+        required("data_file", "{\"type\":\"record\",\"name\":\"r2\",\"fields\":[${std.text.join(fs, ",")}]}", 2),
+    ]
+    "{\"type\":\"record\",\"name\":\"manifest_entry\",\"fields\":[${std.text.join(outer, ",")}]}"
+}
+
+priv fn put_counts(mut b: std.bytes.Bytes, xs: Vec<(i32, i64)>) {
+    put_branch(mut b, xs.len() > 0)
+    if xs.len() == 0 { return }
+    put_long(mut b, xs.len().to_i64())
+    for (k, v) in xs {
+        put_long(mut b, k.to_i64())
+        put_long(mut b, v)
+    }
+    b.push_byte(0)
+}
+
+priv fn put_runs(mut b: std.bytes.Bytes, xs: Vec<(i32, Vec<u8>)>) {
+    put_branch(mut b, xs.len() > 0)
+    if xs.len() == 0 { return }
+    put_long(mut b, xs.len().to_i64())
+    for (k, v) in xs {
+        put_long(mut b, k.to_i64())
+        put_run(mut b, v)
+    }
+    b.push_byte(0)
+}
+
+priv fn put_record(mut b: std.bytes.Bytes, h: ManifestHead, f: FileRecord) {
+    put_long(mut b, match f.status { .Existing => 0, .Added => 1, .Deleted => 2 })
+    put_opt_long(mut b, f.snapshot)
+    put_opt_long(mut b, f.seq)
+    put_opt_long(mut b, f.file_seq)
+    put_long(mut b, match f.content { .Data => 0, .PositionDeletes => 1, .EqualityDeletes => 2 })
+    put_run(mut b, f.url)
+    put_run(mut b, std.text.upper(f.format))
+    for i in 0..h.columns.len() { put_part(mut b, h.columns[i], if i < f.partition.len() { f.partition[i].clone() } else { .Null }) }
+    put_long(mut b, f.rows)
+    put_long(mut b, f.size)
+    put_counts(mut b, f.sizes)
+    put_counts(mut b, f.values)
+    put_counts(mut b, f.nulls)
+    put_counts(mut b, f.nans)
+    put_runs(mut b, f.lows)
+    put_runs(mut b, f.highs)
+    put_opt_run(mut b, f.key)
+    put_longs(mut b, f.splits)
+    put_longs(mut b, f.equality_ids)
+    put_opt_long(mut b, f.order)
+    if h.version >= 3 { put_opt_long(mut b, f.first_row) }
+    put_opt_run(mut b, match f.referenced { .Some(u) => .Some(std.bytes.of_str(u)), .None => .None })
+    if h.version >= 3 {
+        put_opt_long(mut b, f.blob_at)
+        put_opt_long(mut b, f.blob_len)
+    }
+}
+
+/// Writes a manifest. Returns its bytes, and what the list says about it but its url and sequence number.
+pub fn write_manifest(h: ManifestHead, files: Vec<FileRecord>) -> (Vec<u8>, ManifestRecord) {
+    let m = ManifestRecord { url: "", size: 0, spec_id: h.spec_id, deletes: h.deletes, min_seq: std.i64.MAX, added: 0, existing: 0, deleted: 0, added_rows: 0, existing_rows: 0, deleted_rows: 0 }
+    let a = AvroOut { out: std.bytes.Bytes.new(), rows: 0 }
+    for f in files {
+        put_record(mut a.out, h, f)
+        a.rows += 1
+        match f.status {
+            .Added => { m.added += 1; m.added_rows += f.rows }
+            .Existing => { m.existing += 1; m.existing_rows += f.rows }
+            .Deleted => { m.deleted += 1; m.deleted_rows += f.rows }
+        }
+        if f.status != .Deleted && f.seq is .Some(s) { m.min_seq = std.num.min(m.min_seq, s) }
+    }
+    for i in 0..h.columns.len() { m.parts.push(summary_of(h.columns[i].typ, [f.partition[i].clone() for f in files if i < f.partition.len()])) }
+    let head: Vec<(str, str)> = [
+        ("schema", h.schema.clone()), ("schema-id", "${h.schema_id}"), ("partition-spec", h.spec.clone()), ("partition-spec-id", "${h.spec_id}"),
+        ("format-version", "${h.version}"), ("content", if h.deletes { "deletes" } else { "data" }),
+    ]
+    let out: Vec<u8> = a.finish(entry_schema(h), head)
+    m.size = out.len().to_i64()
+    (out, m)
+}
+
+priv fn list_schema(version: i64) -> str {
+    let part: str = "{\"type\":\"record\",\"name\":\"r508\",\"fields\":[${required("contains_null", "\"boolean\"", 509)},${optional("contains_nan", "\"boolean\"", 518)},${optional("lower_bound", "\"bytes\"", 510)},${optional("upper_bound", "\"bytes\"", 511)}]}"
+    let fs: Vec<str> = [
+        required("manifest_path", "\"string\"", 500), required("manifest_length", "\"long\"", 501), required("partition_spec_id", "\"int\"", 502), required("content", "\"int\"", 517),
+        required("sequence_number", "\"long\"", 515), required("min_sequence_number", "\"long\"", 516), required("added_snapshot_id", "\"long\"", 503),
+        required("added_files_count", "\"int\"", 504), required("existing_files_count", "\"int\"", 505), required("deleted_files_count", "\"int\"", 506),
+        required("added_rows_count", "\"long\"", 512), required("existing_rows_count", "\"long\"", 513), required("deleted_rows_count", "\"long\"", 514),
+        optional("partitions", "{\"type\":\"array\",\"items\":$part,\"element-id\":508}", 507), optional("key_metadata", "\"bytes\"", 519),
+    ]
+    if version >= 3 { fs.push(optional("first_row_id", "\"long\"", 520)) }
+    "{\"type\":\"record\",\"name\":\"manifest_file\",\"fields\":[${std.text.join(fs, ",")}]}"
+}
+
+/// Writes the manifest list of snapshot `id`.
+pub fn write_list(version: i64, id: i64, parent: Option<i64>, seq: i64, ms: Vec<ManifestRecord>) -> Vec<u8> {
+    let a = AvroOut { out: std.bytes.Bytes.new(), rows: ms.len().to_i64() }
+    for m in ms {
+        put_run(mut a.out, m.url)
+        for v in [m.size, m.spec_id.to_i64(), if m.deletes { 1 } else { 0 }, m.seq, m.min_seq, m.snapshot] { put_long(mut a.out, v) }
+        for v in [m.added, m.existing, m.deleted, m.added_rows, m.existing_rows, m.deleted_rows] { put_long(mut a.out, std.num.max(v, 0)) }
+        put_branch(mut a.out, m.parts.len() > 0)
+        if m.parts.len() > 0 {
+            put_long(mut a.out, m.parts.len().to_i64())
+            for p in m.parts {
+                a.out.push_byte(if p.has_null { 1 } else { 0 })
+                put_branch(mut a.out, true)
+                a.out.push_byte(if p.has_nan { 1 } else { 0 })
+                put_opt_run(mut a.out, p.lo)
+                put_opt_run(mut a.out, p.hi)
+            }
+            a.out.push_byte(0)
+        }
+        put_opt_run(mut a.out, m.key)
+        if version >= 3 { put_opt_long(mut a.out, m.first_row) }
+    }
+    let head: Vec<(str, str)> = [("snapshot-id", "$id"), ("sequence-number", "$seq"), ("format-version", "$version")]
+    if parent is .Some(p) { head.push(("parent-snapshot-id", "$p")) }
+    a.finish(list_schema(version), head)
+}
