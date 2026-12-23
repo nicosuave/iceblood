@@ -1,0 +1,392 @@
+/// Vector indexes: which rows of which files are likely nearest to a vector, and what making one takes.
+///
+/// What an index gives are candidates. Their distances are computed from the table's own data, and rows of
+/// files that no index covers, or whose index can't be read, are all looked at.
+namespace scan
+
+/// An index part of this table, and where its blob is.
+priv struct Region {
+    priv url: str,
+    priv at: u64,
+    priv part: vector.Part,
+    priv search: vector.Search,
+    /// For each of the part's files its number among the data files, if it is one, and that of its first row.
+    priv files: Vec<(Option<u64>, u64)>,
+    /// How many of the search's lists were looked through, and whether one was damaged.
+    priv seen: u64 = 0,
+    priv bad: bool = false,
+    /// A bit for each row that counts, or nothing if all do, and how many those are.
+    priv marks: Vec<u64> = [],
+    priv n: u64 = 0,
+    /// Whether those are so few that they are all candidates.
+    priv few: bool = false,
+}
+
+/// Up to this many rows are all measured: that reads about as much as the lists of a search do.
+priv const FEW: u64 = 1000
+
+/// Finds the rows of the files `data` that `spec.nearest` asks for: for each file its rows, ascending, or
+/// none where no index says. An index file that is gone counts as no index. Where an index has the vectors
+/// too, `fars` gets the rows' distances.
+priv fn nearest_rows(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool, mut stats: ScanStats, mut fars: Map<str, Vec<(u64, i64)>>) -> Vec<Option<Found>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let r: Result<Vec<Option<Found>>, ScanError> = try find_nearest(t, data, spec, pool, mut fars)
+    match move r {
+        .Ok(found) => {
+            for x in found { if x is .Some(_) { stats.searched += 1 } }
+            move found
+        }
+        .Err(e) => {
+            if !is_gone(e) { fail e }
+            let none: Vec<Option<Found>> = [.None for _ in data]
+            move none
+        }
+    }
+}
+
+priv fn find_nearest(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool, mut fars: Map<str, Vec<(u64, i64)>>) -> Vec<Option<Found>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Vec<Option<Found>> = [.None for _ in data]
+    let .Some(want) = spec.nearest else { return out }
+    let .Some(q) = spec.columns[want.col].near else { return out }
+    if data.len() == 0 || !q.has_length() { return out }
+    let regions: Vec<Region> = open_regions(t, data, spec.columns[want.col].field_id, q, want, pool)?
+    if spec.only is .Some(only) { for r in mut regions { r.mark(data, only, want.most) } }
+    look_through(mut regions, want, pool)?
+    // Estimates of different parts are of the same distance, so the best of all count.
+    let best: Vec<(f32, u64, u32)> = []
+    let rows: Vec<Vec<u32>> = [[] for _ in data]
+    let known: Vec<bool> = [false for _ in data]
+    let sure: Vec<(f32, u64, u32)> = []
+    for g in 0..regions.len() {
+        if regions[g].bad { continue }
+        for (f, _) in regions[g].files { if f is .Some(i) { known[i] = true } }
+        for r in regions[g].part.odd { if regions[g].counts(r) { put_row(mut rows, regions[g].files, r) } }
+        if regions[g].few {
+            for r in regions[g].marked() { sure.push((0.0, g, r)) }
+            continue
+        }
+        for (x, r) in regions[g].search.found() { best.push((x, g, r)) }
+    }
+    best.sort_by { (a: (f32, u64, u32), b: (f32, u64, u32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
+    best.truncate(std.num.min(want.most, best.len()))
+    best.append_copy(sure)
+    for (_, g, r) in best { put_row(mut rows, regions[g].files, r) }
+    for i in 0..out.len() {
+        if !known[i] { continue }
+        rows[i].sort()
+        // One without a code can also be among the few.
+        rows[i].dedup()
+        out[i] = .Some(Found { rows: std.mem.take(mut rows[i]) })
+    }
+    measure_found(regions, best, q, data, out, pool, mut fars)?
+    out
+}
+
+/// Reads the vectors of the rows `best` from the index and puts their distances in `fars`: for each file of
+/// which the index has those of all `rows` that are wanted.
+priv fn measure_found(regions: Vec<Region>, best: Vec<(f32, u64, u32)>, q: vector.Query, data: Vec<iceberg.Entry>, rows: Vec<Option<Found>>, pool: objstore.Pool, mut fars: Map<str, Vec<(u64, i64)>>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let urls: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    let of: Vec<(u64, u32)> = []
+    for (_, g, r) in best {
+        let .Some(s) = regions[g].part.vector_span(r) else { continue }
+        let (i, row) = place_in(regions[g].files, r)
+        if i >= data.len() { continue }
+        urls.push(regions[g].url.clone())
+        ranges.push(objstore.Range { off: regions[g].at + s.from, len: s.to - s.from })
+        of.push((i, row))
+    }
+    let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    let by_file: Vec<Vec<(u64, i64)>> = [[] for _ in data]
+    for k in 0..got.len() {
+        // One that is damaged is missing below, and then the file is read.
+        let .Some(v) = vector.checked(got[k]) else { continue }
+        if q.far(v, false) is .Real(x) { by_file[of[k].0].push((of[k].1.to_u64(), far_bits(x))) }
+    }
+    for i in 0..data.len() {
+        let .Some(want) = rows[i] else { continue }
+        if by_file[i].len() == 0 || by_file[i].len() != want.rows.len() { continue }
+        by_file[i].sort()
+        fars.insert(data[i].url.clone(), std.mem.take(mut by_file[i]))
+    }
+}
+
+/// Lets only the rows `only` count.
+@overflow(wrap)
+priv fn Region.mark(mut g: Region, data: Vec<iceberg.Entry>, only: Vec<FileRows>, most: u64) {
+    g.marks = Vec.filled<u64>(g.part.rows / 64 + 1, 0)
+    for (f, base) in g.files {
+        let .Some(i) = f else { continue }
+        for o in only {
+            if o.url != data[i].url { continue }
+            for r in o.rows { if r < data[i].rows { g.marks[(base + r) >> 6] |= 1u64 << ((base + r) & 63).to_u32() } }
+            g.n += o.rows.len()
+        }
+    }
+    g.few = g.n <= std.num.max(FEW, most)
+    // Without vectors of its own the index has nothing to say about them.
+    if g.few && !g.part.whole { g.bad = true }
+}
+
+priv fn Region.counts(g: Region, r: u32) -> bool { g.marks.len() == 0 || (g.marks[(r >> 6).to_u64()] >> (r & 63)) & 1 == 1 }
+
+priv fn Region.marked(g: Region) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in 0..g.marks.len() {
+        let bits: u64 = g.marks[w]
+        while bits != 0 {
+            out.push((w * 64 + std.u64.trailing_zeros(bits)).to_u32())
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+
+/// Looks through as many lists of each part as are asked for. Where only some rows count, more lists have as
+/// many of them. As long as too few are found, twice as many lists are looked at (Lance and DuckIR do so too).
+priv fn look_through(mut regions: Vec<Region>, want: Nearest, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    for g in 0..regions.len() {
+        if regions[g].marks.len() == 0 || regions[g].few { continue }
+        let all: u64 = regions[g].search.clusters()
+        // The nearest of fewer rows are farther away. Half as many again for each halving keeps what is found level.
+        let halvings: u64 = 63 - std.u64.leading_zeros(std.num.max(regions[g].part.rows / regions[g].n, 1))
+        regions[g].search.widen(std.num.min(std.num.max(want.lists * (2 + halvings) / 2, 2 * want.most * all / regions[g].n), all))
+    }
+    loop {
+        let urls: Vec<str> = []
+        let ranges: Vec<objstore.Range> = []
+        let of: Vec<(u64, u64)> = []
+        for g in 0..regions.len() {
+            if regions[g].bad || regions[g].few { continue }
+            for i in regions[g].seen..regions[g].search.lists.len() {
+                let s: vector.Span = regions[g].part.span(regions[g].search.lists[i].0)
+                urls.push(regions[g].url.clone())
+                ranges.push(objstore.Range { off: regions[g].at + s.from, len: s.to - s.from })
+                of.push((g, i))
+            }
+        }
+        if of.len() == 0 { return }
+        let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+        for k in 0..got.len() {
+            let (g, i) = of[k]
+            if !regions[g].bad && !looked(mut regions[g], i, got[k]) { regions[g].bad = true }
+        }
+        for g in 0..regions.len() {
+            if regions[g].bad || regions[g].few { continue }
+            regions[g].seen = regions[g].search.lists.len()
+            if regions[g].search.found().len() < want.least { regions[g].search.widen(std.num.min(regions[g].seen * 2, regions[g].search.clusters())) }
+        }
+    }
+}
+
+priv fn looked(mut g: Region, i: u64, bytes: Vec<u8>) -> bool {
+    let r: Result<(), vector.Damaged> = try g.search.look(g.part, i, bytes, g.marks)
+    r is .Ok(_)
+}
+
+/// The number of the file that row `r` of a part with `files` is in, or one past any if that isn't read,
+/// and its number there.
+priv fn place_in(files: Vec<(Option<u64>, u64)>, r: u32) -> (u64, u32) {
+    let (lo, hi): (u64, u64) = (0, files.len())
+    while hi - lo > 1 {
+        let mid: u64 = (lo + hi) / 2
+        if files[mid].1 <= r.to_u64() { lo = mid } else { hi = mid }
+    }
+    (files[lo].0 ?? std.u64.MAX, r - files[lo].1.to_u32())
+}
+
+/// Adds row `r` of a part, which has `files`, to the rows of its file.
+priv fn put_row(mut out: Vec<Vec<u32>>, files: Vec<(Option<u64>, u64)>, r: u32) {
+    let (i, row) = place_in(files, r)
+    if i < out.len() { out[i].push(row) }
+}
+
+/// The parts that cover any of `data`, with a search begun in each. A file is looked up in the first that has it.
+priv fn open_regions(t: iceberg.Table, data: Vec<iceberg.Entry>, field: i32, q: vector.Query, want: Nearest, pool: objstore.Pool) -> Vec<Region> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Vec<Region> = []
+    let (urls, ranges, blobs) = heads_of(t, vector.PART_TYPE, [field])
+    if urls.len() == 0 { return out }
+    let heads: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    let where_at: Map<str, u64> = Map.new()
+    for i in 0..data.len() { where_at.insert(data[i].url.clone(), i) }
+    let taken: Map<u64, bool> = Map.new()
+    for k in 0..heads.len() {
+        let .Ok(.Some(p)) = try vector.read_part(heads[k]) else { continue }
+        if p.field != field || !p.answers(q) { continue }
+        let files: Vec<(Option<u64>, u64)> = []
+        let base: u64 = 0
+        let any: bool = false
+        for f in p.files {
+            let mine: Option<u64> = .None
+            // A file of another length can't be the one that was indexed.
+            if where_at.lookup(f.path) is .Some(x) && data[x].rows == f.rows && f.rows > 0 && taken.lookup(x) is .None {
+                taken.insert(x, true)
+                mine = .Some(x)
+                any = true
+            }
+            files.push((mine, base))
+            base += f.rows
+        }
+        if !any { continue }
+        let s: vector.Search = p.search(q, want.lists, want.most)
+        out.push(Region { url: urls[k].clone(), at: blobs[k].offset, part: move p, search: move s, files: move files })
+    }
+    out
+}
+
+/// Whether `t` has an index of the vectors in column `field` for `q`, as far as its metadata tells.
+pub fn has_vector_index(t: iceberg.Table, field: i32, q: vector.Query) -> bool {
+    let (_, _, blobs) = heads_of(t, vector.PART_TYPE, [field])
+    blobs.any(|b: puffin.Blob| -> bool { b.prop("metric") == .Some(q.metric.name()) })
+}
+
+/// A vector index of a table's column, over all its parts.
+pub struct VectorIndex {
+    pub field: i32,
+    pub name: str,
+    /// The clusters that its newest part has.
+    pub model: vector.Model,
+    /// Whether it has the vectors too.
+    pub whole: bool,
+    /// The data files it covers.
+    pub covered: Map<str, bool>,
+}
+
+/// The vector indexes that `t` has: one for each column and metric.
+pub fn vector_indexes(t: iceberg.Table, pool: objstore.Pool) -> Vec<VectorIndex> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Vec<VectorIndex> = []
+    let (urls, ranges, blobs) = heads_of(t, vector.PART_TYPE, [])
+    let heads: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    for k in 0..heads.len() {
+        let .Ok(.Some(p)) = try vector.read_part(heads[k]) else { continue }
+        let whole: bool = p.whole
+        let paths: Vec<str> = [f.path.clone() for f in p.files]
+        let i: u64 = 0
+        while i < out.len() && (out[i].field != p.field || out[i].model.metric != p.model.metric) { i += 1 }
+        if i == out.len() { out.push(VectorIndex { field: p.field, name: blobs[k].prop("name") ?? "", model: move p.model, whole: whole, covered: Map.new() }) }
+        for x in move paths { out[i].covered.insert(x, true) }
+    }
+    out
+}
+
+/// The scan that a [[SampleSink]] and a [[VectorSink]] want: the vectors of all rows, deleted ones too, as an
+/// older snapshot may still have them.
+pub fn vector_spec(name: str, dims: u64) -> ScanSpec {
+    ScanSpec {
+        columns: [Column { field_id: -1, name: name.clone(), kind: .Int, flat: .Some(dims) }, Column { field_id: -1, name: "", kind: .Int }],
+        ranges: [], place: .Some(1), all_rows: true,
+    }
+}
+
+/// The rows of a batch that it still has.
+priv fn live_rows(b: Batch) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for w in 0..b.sel.len() {
+        let bits: u64 = b.sel[w]
+        while bits != 0 {
+            out.push(w * 64 + std.u64.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+
+/// Takes the vectors of about one row in `every`. Which ones depends on the row alone, not on the workers.
+pub struct SampleSink {
+    pub dims: u64,
+    pub every: u64,
+    pub taken: Vec<(i64, Vec<f32>)>,
+}
+
+impl Sink<()> for SampleSink {
+    fn batch(mut s: Self, _none: (), b: Batch, _names: [parquet.StrTable]) {
+        for i in live_rows(b) {
+            let k: i64 = b.ints[0][i]
+            let state: u64 = b.ints[1][i].to_u64()
+            if k < 0 || vector.next_random(mut state) % s.every != 0 { continue }
+            let at: u64 = k.to_u64() * s.dims
+            if vector.is_usable(b.flat[at..at + s.dims]) { s.taken.push((b.ints[1][i], b.flat[at..at + s.dims].to_vec())) }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { for x in move other.taken { s.taken.push(move x) } }
+    fn fork(s: Self) -> Self { SampleSink { dims: s.dims, every: s.every, taken: [] } }
+}
+
+/// The vectors taken, side by side, in an order that has nothing to do with where they were.
+pub fn SampleSink.finish(mut s: SampleSink) -> Vec<f32> {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..s.taken.len() {
+        let state: u64 = s.taken[i].0.to_u64() ^ 0x5bd1_e995
+        order.push((vector.next_random(mut state), i))
+    }
+    order.sort()
+    let out: Vec<f32> = Vec.with_capacity(s.taken.len() * s.dims)
+    for (_, i) in order { out.append_copy(s.taken[i].1) }
+    out
+}
+
+/// Puts the vectors in the clusters of a [[vector.Model]].
+pub struct VectorSink {
+    pub builder: vector.Builder,
+    /// Whether the index gets the vectors too.
+    pub whole: bool,
+    /// The number of each file's first row.
+    pub bases: Vec<u64>,
+}
+
+impl Sink<vector.Model> for VectorSink {
+    fn batch(mut s: Self, m: vector.Model, b: Batch, _names: [parquet.StrTable]) {
+        let d: u64 = m.centroids.dims
+        let rows: Vec<u32> = []
+        let xs: Vec<f32> = Vec.with_capacity(b.flat.len())
+        let live: Vec<u64> = live_rows(b)
+        if s.whole && live.len() > 0 {
+            // All rows of the files are read, so those of a batch are side by side.
+            let from: u64 = live[0]
+            let (file, row) = split_place(b.ints[1][from])
+            let size: u64 = vector.stored_size(d)
+            let bytes: Vec<u8> = Vec<u8> { items: std.buf.filled<u8>((live[live.len() - 1] - from + 1) * size, 0) }
+            for i in live {
+                if b.ints[0][i] < 0 { continue }
+                let at: u64 = b.ints[0][i].to_u64() * d
+                vector.store(b.flat[at..at + d], mut bytes.slice_mut((i - from) * size, (i - from + 1) * size))
+            }
+            s.builder.add_vectors((s.bases[file] + row).to_u32(), move bytes)
+        }
+        for i in live {
+            let k: i64 = b.ints[0][i]
+            if k == FLAT_NONE { continue }
+            let (file, row) = split_place(b.ints[1][i])
+            let r: u32 = (s.bases[file] + row).to_u32()
+            if k == FLAT_ODD { s.builder.add_odd(r); continue }
+            rows.push(r)
+            let at: u64 = k.to_u64() * d
+            for x in b.flat[at..at + d] { xs.push(x) }
+        }
+        m.metric.prepare(d, mut xs)
+        s.builder.add(m, xs, rows)
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.builder.merge(move other.builder) }
+    fn fork(s: Self) -> Self { VectorSink { builder: vector.Builder.new(), whole: s.whole, bases: s.bases.clone() } }
+}
+
+/// Finds how many elements the first vector has.
+@derive(Copy)
+pub struct LengthSink { pub dims: Option<u64> }
+
+/// The scan that a [[LengthSink]] wants.
+pub fn length_spec(name: str) -> ScanSpec {
+    ScanSpec { columns: [Column { field_id: -1, name: name.clone(), kind: .Str, loose: true }], ranges: [], all_rows: true, brief: true }
+}
+
+impl Sink<()> for LengthSink {
+    fn batch(mut s: Self, _none: (), b: Batch, names: [parquet.StrTable]) {
+        for i in live_rows(b) {
+            if b.ids[0][i] == parquet.NULL_ID || s.dims is .Some(_) { continue }
+            let n: u64 = std.bytes.load_u32_le(names[0].at(b.ids[0][i].to_u64()), 0).to_u64()
+            if n > 0 { s.dims = .Some(n) }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { if s.dims is .None { s.dims = other.dims } }
+    fn fork(_s: Self) -> Self { LengthSink { dims: .None } }
+    fn full(s: Self, _shared: ()) -> bool { s.dims is .Some(_) }
+}

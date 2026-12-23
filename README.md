@@ -21,7 +21,8 @@ Blood. No C, C++ or Rust libraries.
 - **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
   compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
 - **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
-- **Search**: full-text search with BM25 ranking and optional indexes, and exact nearest-neighbour search over vectors.
+- **Search**: full-text search with BM25 ranking and optional indexes, and nearest-neighbour search
+  over vectors, exact or through an index.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/performance.md#memory).
 - **A CLI and a server**: one binary, `iceblood`. The server streams Apache Arrow over HTTP, and there is an
   ADBC driver for Python and other languages.
