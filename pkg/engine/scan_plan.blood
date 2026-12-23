@@ -74,6 +74,7 @@ priv fn draft_scan(t: iceberg.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
         d.spec.columns[c].within = if col.within.len() == 0 { t.within.clone() } else { within_both(col.within, t.within) }
     }
     exclude(mut d, rest)
+    real_ranges(mut d, rest)
     // Twice, as one may limit a column to a year in which another then picks a month.
     for _ in 0..2 {
         for e in rest {
@@ -87,7 +88,7 @@ priv fn draft_scan(t: iceberg.Table, table: u64, ids: Vec<u64>, fields: Vec<u64>
 }
 
 /// The ranges its columns are limited to so far.
-priv fn ScanDraft.spans(d: ScanDraft) -> Vec<Span> { [Span { id: d.ids[r.col], lo: r.lo, hi: r.hi } for r in d.spec.ranges] }
+priv fn ScanDraft.spans(d: ScanDraft) -> Vec<Span> { [Span { id: d.ids[r.col], lo: r.lo, hi: r.hi } for r in d.spec.ranges if is_whole(d.types[r.col])] }
 
 priv fn ScanDraft.at(d: ScanDraft, id: u64) -> Option<u64> {
     for i in 0..d.ids.len() { if d.ids[i] == id { return .Some(i) } }
@@ -133,6 +134,53 @@ priv fn range_of(e: exec.Ex) -> Option<(u64, i64, i64)> {
     .None
 }
 
+/// The constant `e` as doubles are ranged by, if it is a double.
+priv fn real_of(e: exec.Ex) -> Option<i64> { if e.op == .Const && e.typ == .Double { .Some(iceberg.real_key(e.v)) } else { .None } }
+
+/// The values of a column of doubles for which a comparison with a constant holds, as
+/// [[iceberg.real_key]] numbers them.
+priv fn real_range(e: exec.Ex) -> Option<(u64, i64, i64)> {
+    if !(e.op is .Eq | .Less | .LessEq) || e.args.len() != 2 { return .None }
+    let (a, z): (view exec.Ex, view exec.Ex) = (e.args[0], e.args[1])
+    if a.op == .Col && a.typ == .Double && real_of(z) is .Some(k) {
+        let id: u64 = a.v.to_u64()
+        return match e.op {
+            .Eq => .Some((id, k, k)),
+            .LessEq => .Some((id, std.i64.MIN, k)),
+            // No double has the least number of all.
+            _ => .Some((id, std.i64.MIN, k - 1)),
+        }
+    }
+    if z.op == .Col && z.typ == .Double && real_of(a) is .Some(k) {
+        let id: u64 = z.v.to_u64()
+        return match e.op {
+            .Eq => .Some((id, k, k)),
+            .LessEq => .Some((id, k, std.i64.MAX)),
+            // Nothing is above NaN.
+            _ => if k == iceberg.NAN_KEY { .Some((id, 1, 0)) } else { .Some((id, k + 1, std.i64.MAX)) },
+        }
+    }
+    .None
+}
+
+/// Has the scan skip what `filter` rules out of columns of doubles. The filter still runs on what is read.
+priv fn real_ranges(mut d: ScanDraft, filter: Vec<exec.Ex>) {
+    let ranges: Vec<scan.IntRange> = [scan.IntRange { col: c, lo: std.i64.MIN, hi: std.i64.MAX } for c in 0..d.ids.len()]
+    for e in filter {
+        if real_range(e) is .Some((id, lo, hi)) {
+            let .Some(c) = d.at(id) else { continue }
+            ranges[c].lo = std.num.max(ranges[c].lo, lo)
+            ranges[c].hi = std.num.min(ranges[c].hi, hi)
+        }
+        if e.op != .In || e.args[0].op != .Col || e.args[0].typ != .Double || e.args.len() > MAX_BRANCHES { continue }
+        let .Some(c) = d.at(e.args[0].v.to_u64()) else { continue }
+        let one: Vec<Vec<scan.IntRange>> = []
+        for v in e.args[1..] { if real_of(v) is .Some(k) { one.push([scan.IntRange { col: c, lo: k, hi: k }]) } }
+        if one.len() == e.args.len() - 1 { d.spec.either.push(move one) }
+    }
+    for r in ranges { if r.lo > std.i64.MIN || r.hi < std.i64.MAX { d.spec.either.push([[r]]) } }
+}
+
 /// Whether the scan now applies all of `e`.
 priv fn apply(mut d: ScanDraft, e: exec.Ex) -> bool {
     if range_of(e) is .Some((id, lo, hi)) {
@@ -173,6 +221,11 @@ priv fn excluded(e: exec.Ex) -> Option<(u64, Vec<exec.Ex>)> {
     if !not_in && args[0].op == .Const { args.reverse() }
     let x: exec.Ex = args[0].clone()
     let values: Vec<exec.Ex> = args[1..].to_vec()
+    if x.op == .Col && x.typ == .Double {
+        let keys: Vec<exec.Ex> = []
+        for v in values { if real_of(v) is .Some(k) { keys.push(exec.Ex.int(k)) } else { return .None } }
+        return .Some((x.v.to_u64(), move keys))
+    }
     if x.op != .Col || !is_whole(x.typ) { return .None }
     for v in values {
         if v.op != .Const || is_wide(v) || is_whole(v.typ) != is_whole(x.typ) || v.typ.scale() != x.typ.scale() { return .None }
@@ -183,7 +236,7 @@ priv fn excluded(e: exec.Ex) -> Option<(u64, Vec<exec.Ex>)> {
 }
 
 /// Has the scan skip what holds only values that `filter` rules out. The filter still runs on what is
-/// read. Doubles are left alone, as their bounds may leave out NaN.
+/// read.
 priv fn exclude(mut d: ScanDraft, filter: Vec<exec.Ex>) {
     let out: Vec<Vec<i64>> = [[] for _ in d.ids]
     for e in filter {
@@ -243,16 +296,17 @@ priv fn split_or(mut d: ScanDraft, e: exec.Ex) {
             }
             all = all && here
         }
-        if all && (lo > std.i64.MIN || hi < std.i64.MAX) { narrow(mut d, c, lo, hi) }
+        if all && is_whole(d.types[c]) && (lo > std.i64.MIN || hi < std.i64.MAX) { narrow(mut d, c, lo, hi) }
     }
-    if lists.len() > 1 { d.spec.either.push(move lists) }
+    // A range on a double isn't one the scan can apply, so it goes here even when it is alone.
+    if lists.len() > 1 || lists[0].any(|r: scan.IntRange| -> bool { d.types[r.col] == .Double }) { d.spec.either.push(move lists) }
 }
 
 priv fn branches(e: exec.Ex, mut out: Vec<exec.Ex>) { if e.op == .Or { for a in e.args { branches(a, mut out) } } else { out.push(e.clone()) } }
 
 /// The range that `e` leaves each column it limits, or `.None` when no value is left.
 priv fn branch_ranges(d: ScanDraft, e: exec.Ex) -> Option<Vec<scan.IntRange>> {
-    let out = ScanDraft { table: d.table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: d.ids.clone(), types: [], shown: [] }
+    let out = ScanDraft { table: d.table, spec: scan.ScanSpec { columns: [], ranges: [] }, ids: d.ids.clone(), types: d.types.clone(), shown: [] }
     let cs: Vec<exec.Ex> = []
     e.conjuncts(mut cs)
     // Twice, for a month in the year that another part picks.
@@ -261,6 +315,7 @@ priv fn branch_ranges(d: ScanDraft, e: exec.Ex) -> Option<Vec<scan.IntRange>> {
         for s in out.spans() { spans.push(s) }
         for c in cs {
             let found: Option<(u64, i64, i64)> = range_of(c)
+            if found is .None { found = real_range(c) }
             if found is .None { if span_of(c, spans) is .Some(s) { found = .Some((s.id, s.lo, s.hi)) } }
             let .Some((id, lo, hi)) = found else { continue }
             if out.at(id) is .Some(i) { narrow(mut out, i, lo, hi) }

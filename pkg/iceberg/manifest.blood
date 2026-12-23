@@ -4,6 +4,8 @@ namespace iceberg
 @derive(Eq, Show)
 pub struct PartSummary {
     pub has_null: bool,
+    /// Whether a value may be NaN, which bounds leave out.
+    pub has_nan: bool = true,
     /// Bounds in single-value form, `.None` when not recorded.
     pub lo: Option<Vec<u8>>,
     pub hi: Option<Vec<u8>>,
@@ -39,6 +41,8 @@ pub struct Bounds {
     pub hi: Option<Vec<u8>>,
     pub values: i64,
     pub nulls: i64,
+    /// Values that are NaN, which the bounds leave out, or -1 when unknown.
+    pub nans: i64 = -1,
 }
 
 /// A live file of a snapshot.
@@ -124,6 +128,7 @@ priv fn read_summaries(a: Avro, node: u64, mut at: u64) -> Vec<PartSummary> fail
                 match r.ids[i] {
                     509 => { s.has_null = read_flag(a, f, mut at)? }
                     510 => { s.lo = copied(read_opt_bytes(a, f, mut at)?) }
+                    518 => { s.has_nan = read_flag(a, f, mut at)? }
                     511 => { s.hi = copied(read_opt_bytes(a, f, mut at)?) }
                     _ => { skip_value(a, f, mut at, 0)? }
                 }
@@ -191,6 +196,26 @@ priv fn bound_datum(t: Type, b: Option<Vec<u8>>) -> Datum {
     decode_value(t, x) ?? .Raw([])
 }
 
+/// The least and greatest value that bounds stand for. They leave NaN out, which comes after all others.
+priv fn ends(t: Type, lo: Option<Vec<u8>>, hi: Option<Vec<u8>>, nans: bool) -> (Datum, Datum) {
+    let (a, b): (Datum, Datum) = (bound_datum(t, lo), bound_datum(t, hi))
+    if !(t is .Float | .Double) { return (a, b) }
+    // Some old writers took NaN for a bound, which then says nothing.
+    (if a == .Int(NAN_KEY) { .Raw([]) } else { a }, if nans { .Int(NAN_KEY) } else { b })
+}
+
+/// Whether NaN matches a filter on a double. Where it doesn't, that there may be NaN beside the bounds
+/// changes nothing.
+priv fn Pred.takes_nan(p: Pred) -> bool { p.hi == NAN_KEY }
+
+priv fn Bounds.ends(b: Bounds, t: Type) -> (Datum, Datum) { ends(t, b.lo, b.hi, b.nans != 0) }
+
+/// A partition value as bounds have it. Doubles come from a manifest as their bytes.
+priv fn part_datum(t: Type, d: Datum) -> Datum {
+    if t is .Float | .Double && d is .Raw(x) { if real_bits(x) is .Some(v) { return .Int(real_key(v)) } }
+    d.clone()
+}
+
 /// Whether any file of `m` can hold a row matching every filter.
 pub fn manifest_may_match(t: Table, m: Manifest, preds: Vec<Pred>) -> bool {
     if m.files == 0 { return false }
@@ -205,9 +230,8 @@ pub fn manifest_may_match(t: Table, m: Manifest, preds: Vec<Pred>) -> bool {
         for p in preds {
             if p.field_id != pf.source_id { continue }
             // No bounds and a null: every value of the partition column is null.
-            let empty: bool = s.lo is .None && s.hi is .None && s.has_null
-            let lo: Datum = if empty { .Null } else { bound_datum(pt, s.lo) }
-            let hi: Datum = if empty { .Null } else { bound_datum(pt, s.hi) }
+            let empty: bool = s.lo is .None && s.hi is .None && s.has_null && !(pt is .Float | .Double && s.has_nan)
+            let (lo, hi): (Datum, Datum) = if empty { (.Null, .Null) } else { ends(pt, s.lo, s.hi, s.has_nan && p.takes_nan()) }
             if !may_match_or_null(pf.transform, src.typ, p, lo, hi, s.has_null) { return false }
         }
     }
@@ -247,7 +271,11 @@ priv fn read_metric(a: Avro, node: u64, mut at: u64, id: i32, mut e: Entry, all:
                 if id == 125 { e.bounds[i].lo = move b } else { e.bounds[i].hi = move b }
             } else {
                 let v: i64 = read_opt_long(a, vn, mut at)? ?? -1
-                if id == 109 { e.bounds[i].values = v } else { e.bounds[i].nulls = v }
+                match id {
+                    109 => { e.bounds[i].values = v }
+                    110 => { e.bounds[i].nulls = v }
+                    _ => { e.bounds[i].nans = v }
+                }
             }
         }
     }
@@ -302,7 +330,7 @@ priv fn read_file(a: Avro, node: u64, mut at: u64, spec: PartSpec, mut e: Entry,
             102 => { e.partition = read_partition(a, f, mut at, spec)? }
             103 => { e.rows = to_size(read_opt_long(a, f, mut at)?) }
             104 => { e.size = to_size(read_opt_long(a, f, mut at)?) }
-            109 | 110 | 125 | 128 => { read_metric(a, f, mut at, id, mut e, all, wanted)? }
+            109 | 110 | 125 | 128 | 137 => { read_metric(a, f, mut at, id, mut e, all, wanted)? }
             135 => { e.equality_ids = read_ids(a, f, mut at)? }
             143 => {
                 e.referenced = match read_opt_bytes(a, f, mut at)? {
@@ -323,7 +351,8 @@ priv fn bounds_may_match(t: Type, p: Pred, b: Bounds) -> bool {
     // A count of no nulls means something only where the values were looked at.
     let nulls: bool = b.nulls != 0 || b.lo is .None || b.hi is .None
     if p.only_null { return nulls }
-    may_match_or_null(.Identity, t, p, bound_datum(t, b.lo), bound_datum(t, b.hi), nulls)
+    let (lo, hi) = ends(t, b.lo, b.hi, b.nans != 0 && p.takes_nan())
+    may_match_or_null(.Identity, t, p, lo, hi, nulls)
 }
 
 /// Whether the column bounds of `e` alone allow a row that matches every filter on columns `ids`.
@@ -372,7 +401,8 @@ priv fn key_of(d: Datum) -> Option<i64> {
 pub fn extent(t: Table, e: Entry, id: i32) -> (Option<i64>, Option<i64>, bool) {
     let .Some(f) = t.field_by_id(id) else { return (.None, .None, true) }
     let .Some(b) = bounds_of(e, id) else { return (.None, .None, true) }
-    (key_of(bound_datum(f.typ, b.lo)), key_of(bound_datum(f.typ, b.hi)), b.nulls != 0)
+    let (lo, hi) = b.ends(f.typ)
+    (key_of(lo), key_of(hi), b.nulls != 0)
 }
 
 /// The least and greatest strings of column `id` in file `e`, or a bit beyond where they were cut
@@ -393,8 +423,8 @@ pub fn bounds_overlap(t: Table, a: Entry, b: Entry, ids: Vec<i32>) -> bool {
         let .Some(y) = bounds_of(b, id) else { continue }
         // Nulls equal nulls here and aren't in the bounds, so both sides must be known to have none.
         if x.nulls != 0 && y.nulls != 0 { continue }
-        let (xl, xh): (Datum, Datum) = (bound_datum(f.typ, x.lo), bound_datum(f.typ, x.hi))
-        let (yl, yh): (Datum, Datum) = (bound_datum(f.typ, y.lo), bound_datum(f.typ, y.hi))
+        let (xl, xh) = x.ends(f.typ)
+        let (yl, yh) = y.ends(f.typ)
         // Bounds the wrong way round say nothing.
         if below(xh, xl) || below(yh, yl) { continue }
         if below(xh, yl) || below(yh, xl) { return false }
@@ -421,7 +451,9 @@ pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) -> 
         let .Some(src) = t.field_by_id(p.field_id) else { continue }
         for i in 0..std.num.min(spec.fields.len(), e.partition.len()) {
             let pf: PartField = spec.fields[i]
-            if pf.source_id == p.field_id && !may_match(pf.transform, src.typ, p, e.partition[i], e.partition[i]) { return false }
+            if pf.source_id != p.field_id { continue }
+            let v: Datum = part_datum(src.typ, e.partition[i])
+            if !may_match(pf.transform, src.typ, p, v, v) { return false }
         }
         if !column_may_match(t, e, p) { return false }
     }
@@ -443,13 +475,16 @@ priv fn column_all_match(t: Table, e: Entry, p: Pred) -> bool {
     if t.spec(e.spec_id) is .Some(s) {
         for i in 0..std.num.min(s.fields.len(), e.partition.len()) {
             let pf: PartField = s.fields[i]
-            if pf.source_id == p.field_id && pf.transform == .Identity { return all_match(p, e.partition[i], e.partition[i]) }
+            if pf.source_id != p.field_id || pf.transform != .Identity { continue }
+            let v: Datum = part_datum(src.typ, e.partition[i])
+            return all_match(p, v, v)
         }
     }
     let .Some(b) = bounds_of(e, p.field_id) else { return false }
     // Bounds leave nulls out, and those never match.
     if b.nulls != 0 && !(b.nulls < 0 && src.required) { return false }
-    all_match(p, bound_datum(src.typ, b.lo), bound_datum(src.typ, b.hi))
+    let (lo, hi) = b.ends(src.typ)
+    all_match(p, lo, hi)
 }
 
 /// Adds the live files of manifest `m`, whose bytes are `b`, that can match `preds`. Bounds are kept
