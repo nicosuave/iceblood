@@ -28,6 +28,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [page-cache](page-cache/README.md) | Repeated queries on one server give the first answer again |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
 | [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
+| [file-skipping](file-skipping/README.md) | Files opened, bytes and answers for 73 filters and aggregates, against DuckDB, and partitions whose values wrap round |
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. Needs Java |
