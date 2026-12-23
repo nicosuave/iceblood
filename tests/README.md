@@ -15,6 +15,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | Folder | What it checks |
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 
