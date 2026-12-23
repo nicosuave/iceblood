@@ -1,0 +1,94 @@
+# Using iceblood
+
+`iceblood` runs SQL and prints the result as CSV. `iceblood --help` lists every option.
+
+```sh
+iceblood [options] "select ..."
+iceblood [options] --file query.sql
+iceblood --explain --file query.sql   # print the plan without running it
+iceblood --stats --file query.sql     # steps taken, and what each scan read and skipped
+iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
+```
+
+## Tables
+
+With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
+Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
+`sales.orders` for `sales/orders`. In double quotes a name can also be a path or an `s3://` or `http(s)://` URL.
+
+The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
+file in it counts, which on S3 takes a listing.
+
+## Geometries
+
+Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
+bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
+`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
+`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
+(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+Geometric computation, such as distances and areas, isn't there.
+
+## S3 and compatible stores
+
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION` work as usual.
+`AWS_ENDPOINT_URL` selects R2 or another S3-compatible store, and `AWS_CA_BUNDLE` another set of
+certificates.
+
+## Cache
+
+What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
+`--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
+
+## Memory
+
+`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
+the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
+scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
+Joins without an equality and windows without `PARTITION BY` still need their input in memory.
+
+## Iceberg REST catalogs
+
+```sh
+export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
+export ICEBERG_CATALOG_WAREHOUSE=sales
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
+iceblood "select count(*) from sales.lineitem"
+iceblood tables
+```
+
+`ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
+for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
+`ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
+hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
+new ones.
+
+A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
+round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
+answers as DuckDB.
+
+## Server
+
+`iceblood serve` answers SQL over HTTP with Apache Arrow streams, which any Arrow library reads:
+
+```sh
+iceblood serve --listen 127.0.0.1:8123 --warehouse s3://bucket/warehouse
+curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
+```
+
+A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
+Values for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
+[protocol.md](protocol.md) describes it all. To listen where other machines can connect, set
+`ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
+A result is held in memory until it is read.
+
+Queries run in engine processes, which the server starts from its own program as it needs them, at most
+two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
+with it, and the unread results of any others that shared it, but not the server, which starts a new one.
+
+`--memory` and `--temp` work as for `iceblood`, for each query that runs, and the default is shared
+by the queries that may run at once. Only the user who runs the server
+can read the files. They go away with the query, and if an engine crashes or the server is killed, with
+that.
+
+Each engine keeps its own share of `--cache-memory`.
