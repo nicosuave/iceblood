@@ -19,23 +19,47 @@ Before fetching data pages, each scan eliminates work in stages:
 `EXPLAIN <query>` prints the logical/physical plan without running it. `EXPLAIN ANALYZE <query>` executes the query and reports actual row counts, I/O volume, and operator timings:
 
 ```text
-7 rows in 131.79 ms, of which planning 41.68 ms, 2.14 MB in 9 requests
+7 rows in 91.73 ms, of which planning 32.58 ms, 1.39 MB in 17 requests
+before the first step: open tables 32.23 ms, bind 0.22 ms, optimize 0.09 ms, read statistics 0.62 ms
+network: 27 requests, 1.41 MB, first byte 15.33 ms median, 15.49 ms slowest
+memory: 1.96 MB at most in tables and groups
 
-2. scan lineitem: 7 rows in 48.35 ms, 2.09 MB in 7 requests
-   read 1,469,317 rows of 2 of 84 files, 2 of 2 row groups, 5 pages with 1.65 MB
-   step                                            expected            rows   all workers       elapsed
-   scan lineitem                                     46,730          46,068      74.35 ms
-   into groups by l_shipmode, aggregates: 1           1,000               7       0.42 ms
-   merge                                                                                        0.05 ms
+2. scan lineitem: 76,742 rows in 35.28 ms, 820,825 bytes in 5 requests
+   read 98,304 rows of 1 of 1 files, 1 of 23 row groups, 33 pages with 264,999 bytes; skipped 25 pages
+   workers decoded for 3.27 ms, waited for the network for 45.95 ms and took in what came for 1.03 ms
+   step                                                        expected            rows   all workers       elapsed
+   scan lineitem                                                 73,649          76,742      33.27 ms
+   into a table                                                                  76,742       1.67 ms
+   merge                                                                                                    0.01 ms
 ```
 
 Reading the output:
 - **Execution order**: Stages are printed in the order they executed; adaptive planning uses observed sizes of earlier stages to order subsequent joins.
 - **`expected` vs. `rows`**: Estimated vs. actual output rows per operator. For scans, `expected` reflects static scan predicates only (not runtime join keys pushed down from earlier stages). Blank estimates indicate unestimated operators.
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
+- **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. A high time to first byte points at the store, a long receive time at bandwidth.
+- **`workers decoded ... waited`**: Time summed over worker threads, so that slow storage and slow decoding can be told apart.
+- **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
 - **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
 
 Pass `EXPLAIN (ANALYZE, FORMAT JSON) <query>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema. Only `SELECT` queries are currently supported by `EXPLAIN`.
+
+### Statement profiles (`--profile` and `--profile-output`)
+
+`--profile` runs any statement, writes included, and prints its phases, stages, and operators with their times to `stderr`. The result still goes to `stdout`:
+
+```text
+SELECT                      8.45 ms
+  parse                     0.07 ms
+  open tables               0.15 ms
+  bind                      0.13 ms
+  optimize                  0.07 ms
+  run                       7.98 ms  peak 2,552 bytes
+    scan u                  1.19 ms  10 rows; decode 1.52 ms; held 824 bytes; 1 files; 1 row groups; 2 pages
+    ...
+```
+
+`--profile-output PATH` writes the same as JSON, one line per statement, with every storage request and with literals removed from the SQL. The server returns this [over HTTP](server.md#profiling-and-tracing), and [Tracing](tracing.md) exports it to OpenTelemetry.
 
 ## CLI diagnostics (`--explain` and `--stats`)
 

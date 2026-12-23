@@ -73,6 +73,17 @@ Errors return HTTP status `>= 400` with a JSON body:
 
 Large results can be fetched in parallel streams with LZ4 or Zstd compression, and bound parameters (`?`, `$1`) are sent out-of-band as Arrow batches rather than interpolated into SQL strings (see [HTTP protocol](protocol.md)).
 
+## Profiling and tracing
+
+Send `Iceblood-Profile: 1` and a query id with a query, then read its profile as JSON within a minute. It contains the phases, operators, and storage requests of the query, and its SQL without literals:
+
+```sh
+curl -s -H 'Iceblood-Profile: 1' -H 'Iceblood-Query-Id: q1' --data 'SELECT count(*) FROM lineitem' http://127.0.0.1:8123/v1/query > result.arrows
+curl -s http://127.0.0.1:8123/v1/query/q1/profile
+```
+
+To export a trace of every request to an OpenTelemetry Collector, set `OTEL_EXPORTER_OTLP_ENDPOINT` when starting the server. Spans join the trace of clients that send `traceparent`. See [Tracing](tracing.md).
+
 ## ADBC driver
 
 The [ADBC driver](../pkg/adbc/README.md) compiles to a native shared library compatible with Python, Go, Rust, R, and other ADBC clients:

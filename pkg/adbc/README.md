@@ -27,6 +27,7 @@ with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so",
 | `adbc.iceblood.ca_file` | database | PEM certificates to trust instead of the system's |
 | `adbc.iceblood.max_streams` | any | Connections that one result may be read from, 1 to 64. 8 by default |
 | `adbc.iceblood.compression` | any | `none`, `lz4`, `zstd`, or `auto`: by the round-trip time, none on the same machine, LZ4 in the same network and Zstd farther away |
+| `adbc.telemetry.trace_parent` | any | A W3C `traceparent`: the server's [traces](../../docs/tracing.md) of queries go under that span. Empty for none |
 
 ## What works
 
