@@ -60,6 +60,19 @@ the directory that `--temp` names. By default the limit is 80% of the machine's 
 scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
 Joins without an equality and windows without `PARTITION BY` still need their input in memory.
 
+## Searching text
+
+```sql
+select id, body from tickets where hasAllTokens(body, 'disk failure')   -- both words, anywhere
+select id, body from tickets where hasAnyTokens(body, 'disk ssd nvme')  -- one of them
+select id, body from tickets where hasPhrase(body, 'disk failure')      -- one right after the other
+select count(*) from tickets where not hasToken(body, 'disk')           -- takes a single word
+```
+
+A word is a run of letters and digits, whatever their case. Everything else parts words, so
+`node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
+constant. A null text is neither found nor not found. For now each search reads the text.
+
 ## Iceberg REST catalogs
 
 ```sh
