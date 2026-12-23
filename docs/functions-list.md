@@ -1,6 +1,6 @@
 # The list of functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 568 of 569 names, aliases included. Left out are collations, DuckDB's settings, files and
+Which of DuckDB 2.0.1's functions iceblood has: 569 of 569 names, aliases included. Left out are collations, DuckDB's settings, files and
 extensions, and Postgres catalog functions. [`list.py`](../tests/functions/list.py) writes this page by calling each name, so a
 function counts as built when some form of it is. Don't edit it, and leave it out of a pull request that adds functions: it is
 written again from main after those have merged.
@@ -31,9 +31,7 @@ Built: `abs`, `acos`, `acosh`, `add`, `asin`, `asinh`, `atan`, `atan2`, `atanh`,
 
 ### Text and bytes
 
-Built: `ascii`, `bar`, `base64`, `bin`, `char_length`, `character_length`, `concat`, `concat_ws`, `damerau_levenshtein`, `decode`, `editdist3`, `encode`, `ends_with`, `format`, `formatReadableDecimalSize`, `formatReadableSize`, `format_bytes`, `from_base64`, `from_binary`, `from_hex`, `hamming`, `hash`, `hex`, `instr`, `jaccard`, `jaro_similarity`, `jaro_winkler_similarity`, `lcase`, `left`, `left_grapheme`, `length`, `length_grapheme`, `levenshtein`, `lower`, `lpad`, `ltrim`, `md5`, `md5_number_lower`, `md5_number_upper`, `mismatches`, `nfc_normalize`, `octet_length`, `ord`, `overlay`, `parse_dirname`, `parse_dirpath`, `parse_filename`, `parse_formatted_bytes`, `parse_path`, `position`, `prefix`, `printf`, `repeat`, `replace`, `reverse`, `right`, `right_grapheme`, `rpad`, `rtrim`, `sha1`, `sha256`, `split`, `split_part`, `starts_with`, `str_split`, `string_split`, `string_to_array`, `strip_accents`, `strlen`, `strpos`, `substr`, `substring`, `substring_grapheme`, `suffix`, `to_base64`, `to_binary`, `to_hex`, `translate`, `trim`, `ucase`, `unbin`, `unhex`, `unicode`, `upper`, `url_decode`, `url_encode`.
-
-Missing: `md5_number`.
+Built: `ascii`, `bar`, `base64`, `bin`, `char_length`, `character_length`, `concat`, `concat_ws`, `damerau_levenshtein`, `decode`, `editdist3`, `encode`, `ends_with`, `format`, `formatReadableDecimalSize`, `formatReadableSize`, `format_bytes`, `from_base64`, `from_binary`, `from_hex`, `hamming`, `hash`, `hex`, `instr`, `jaccard`, `jaro_similarity`, `jaro_winkler_similarity`, `lcase`, `left`, `left_grapheme`, `length`, `length_grapheme`, `levenshtein`, `lower`, `lpad`, `ltrim`, `md5`, `md5_number`, `md5_number_lower`, `md5_number_upper`, `mismatches`, `nfc_normalize`, `octet_length`, `ord`, `overlay`, `parse_dirname`, `parse_dirpath`, `parse_filename`, `parse_formatted_bytes`, `parse_path`, `position`, `prefix`, `printf`, `repeat`, `replace`, `reverse`, `right`, `right_grapheme`, `rpad`, `rtrim`, `sha1`, `sha256`, `split`, `split_part`, `starts_with`, `str_split`, `string_split`, `string_to_array`, `strip_accents`, `strlen`, `strpos`, `substr`, `substring`, `substring_grapheme`, `suffix`, `to_base64`, `to_binary`, `to_hex`, `translate`, `trim`, `ucase`, `unbin`, `unhex`, `unicode`, `upper`, `url_decode`, `url_encode`.
 
 ### Other
 
