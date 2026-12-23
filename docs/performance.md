@@ -1,26 +1,24 @@
-# Performance
+# Performance and tuning
 
-A query on object storage mostly waits for bytes, so iceblood tries not to ask for them.
+Analytical queries over object storage are typically I/O-bound, so iceblood focuses on minimizing bytes fetched and request count before decoding or computing.
 
-## What a scan skips
+## Scan pruning pipeline
 
-In order, each step ruling out more before anything is fetched:
+Before fetching data pages, each scan eliminates work in stages:
 
-1. **Files**, by the partition values and column bounds in Iceberg's manifests.
-2. **Row groups and pages**, by Parquet's statistics, page indexes, dictionaries and Bloom filters.
-3. **Columns** the query doesn't name. Columns that aren't filtered may be read only for the rows that pass.
-4. Whole answers: `count(*)` and some other results come from metadata.
+1. **Manifest & file pruning**: Drops manifests and data files using Iceberg partition values and column min/max bounds.
+2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters.
+3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates.
+4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
+5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans.
 
-Joins help too: the keys found on one side filter the scan of the other.
+**Best practices**: Filter on partition columns when possible, sort data by common filter columns on `INSERT` or via `rewrite_data_files`, and compact small files so scans do not pay per-file request overhead.
 
-So filter on partition columns where you can, and when you write a table, `order by` the columns you filter on. Many
-small files cost a request or more each.
+## Profiling with `EXPLAIN` and `EXPLAIN ANALYZE`
 
-## Where the time goes
+`EXPLAIN <query>` prints the logical/physical plan without running it. `EXPLAIN ANALYZE <query>` executes the query and reports actual row counts, I/O volume, and operator timings:
 
-`EXPLAIN query` prints the plan. `EXPLAIN ANALYZE query` runs the query and prints what each step did instead of the answer:
-
-```
+```text
 7 rows in 131.79 ms, of which planning 41.68 ms, 2.14 MB in 9 requests
 
 2. scan lineitem: 7 rows in 48.35 ms, 2.09 MB in 7 requests
@@ -31,79 +29,73 @@ small files cost a request or more each.
    merge                                                                                        0.05 ms
 ```
 
-- Parts are listed in the order they ran. Small inputs come first, and what they turn out to be decides the rest of the plan.
-- `rows` is what a step let through, and `expected` what the planner thought. For a scan that counts the scan's own filters, not the keys that earlier tables left for it, which often keep far less. A step without a number wasn't estimated.
-- `all workers` is the time that the workers spent in a step, added up, so it can be more than the part took. For a scan it includes waiting for the network. `elapsed` is for work before and after the workers run.
-- The bytes in a heading came over the network, those of pages are compressed and may come from memory.
+Reading the output:
+- **Execution order**: Stages are printed in the order they executed; adaptive planning uses observed sizes of earlier stages to order subsequent joins.
+- **`expected` vs. `rows`**: Estimated vs. actual output rows per operator. For scans, `expected` reflects static scan predicates only (not runtime join keys pushed down from earlier stages). Blank estimates indicate unestimated operators.
+- **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
+- **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
 
-`EXPLAIN (ANALYZE, FORMAT JSON) query` gives the same as JSON. Over the server and ADBC the answer has DuckDB's columns `explain_key` and `explain_value`. Only queries can be explained so far.
+Pass `EXPLAIN (ANALYZE, FORMAT JSON) <query>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema. Only `SELECT` queries are currently supported by `EXPLAIN`.
 
-## Plan and counters on the command line
+## CLI diagnostics (`--explain` and `--stats`)
 
-`--explain` prints the plan without running it:
+- `--explain` prints the query plan without executing it:
 
-```
+```text
 sort 1 keys
   project #6 = #5, #7 = #4
     aggregate #5 = #2, #4 = sum(#3)
       scan 0 [#2 #3] Op.LessEq(2026-02-01 00:00:00, #1)
 ```
 
-`--stats` runs it and prints, after the result, each step's row counts and two records for diagnosis. The ones to look
-at first:
+- `--stats` executes the query and prints operator row counts plus scan and object-store counters to `stderr`:
 
-| Field | Meaning |
+| Counter | Description |
 |---|---|
-| `files`, `files_pruned` | Data files considered and skipped. `manifests_pruned`, `groups_pruned`, `pages_pruned`, `bloom_pruned` and `dict_pruned` likewise |
-| `early`, `late` | How often the other columns were read with the filtered ones, or after |
-| `counted`, `answered` | Rows that were counted or found without being read |
-| `requests`, `bytes` | What was fetched from the store |
-| `retries`, `throttles`, `timeouts`, `hedges` | Trouble with the store, and second requests sent when one was late |
+| `files`, `files_pruned` | Data files considered vs. skipped (also `manifests_pruned`, `groups_pruned`, `pages_pruned`, `bloom_pruned`, `dict_pruned`) |
+| `early`, `late` | Payload columns read eagerly alongside filter columns vs. lazily after filtering |
+| `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
+| `requests`, `bytes` | Object-store requests issued and bytes transferred |
+| `retries`, `throttles`, `timeouts`, `hedges` | Transient storage errors and speculative hedged requests issued for slow responses |
 
-## Options worth knowing
+## CLI tuning flags
 
-| Option | Effect |
-|---|---|
-| `--workers N` | Threads that decode and compute. 4 unless told otherwise, so raise it on a larger machine |
-| `--cache-memory MB` | What is kept of data files for the next read |
-| `--disk-cache DIR`, `--disk-cache-size MB` | Keeps it in files too, see [below](#cache) |
-| `--memory MB`, `--temp DIR` | When to move work to disk, and where |
-| `--fetch-memory N` | Fetched bytes each scan may hold at once |
-| `--payload early\|late` | Overrides when unfiltered columns are read. The default, `auto`, decides from the store's measured speed |
-| `--repeat N`, `--cold` | Time a query several times, with or without what the earlier runs kept |
-| `--without NAMES` | Turns shortcuts off, to check that an answer doesn't depend on one |
+| Flag | Default | Description |
+|---|---|---|
+| `--workers N` | `4` | Worker threads for decoding and execution (increase on larger machines) |
+| `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
+| `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
+| `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
+| `--memory MB` | `80% RAM - cache` | Query memory limit before spilling operators to disk |
+| `--temp DIR` | system temp dir | Directory for spilled temporary files |
+| `--fetch-memory N` | auto | Per-scan prefetch buffer size in bytes |
+| `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on measured store throughput), `early`, or `late` |
+| `--no-page-index` | off | Disable Parquet page index pruning |
+| `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `ranks`, `text-index`, `screen`, `whole-windows`) |
 
-## Cache
+## Caching
 
-What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
-`--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
-Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
+### In-memory cache
 
-`--disk-cache DIR` keeps what is read of tables, their manifests and footers included, in files there too. They last
-longer than the process, and all processes that name the same directory share them, on one machine. They take at most
-`--disk-cache-size MB`, 10,000 by default. What was read once and longest ago goes first. Everything read back is checked
-against a checksum, and queries go on without the directory when it is full or damaged.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
-It is off unless asked for, because it doesn't always help. Many connections to an object store together often send more
-than an SSD does, above all a network volume or one that other programs use too, and everything read has to be written
-once. It pays on a fast local disk, when the same data is read again by a new process, or when requests and traffic cost
-money. iceblood measures the disk and reads from the store while that is faster, trying the disk again from time to time,
-so a slow one costs little but gains nothing. A disk limited to 125 MB/s took five queries of TPC-H from 5.1 to 5.3
-seconds, and to 11.2 without that check.
+### Local disk cache (`--disk-cache`)
 
-- Only the user who runs the queries can read the files, but they aren't encrypted, and whoever can read them needs no
-  credentials for the store.
-- A file that a table's metadata names is taken to never change, as Iceberg demands. Empty the directory after replacing
-  such files in place.
+`--disk-cache DIR` persists fetched table blocks, manifests, and Parquet footers to local disk, shared across processes and restarts on the same machine up to `--disk-cache-size` (default: 10,000 MB).
+
+- **Eviction & integrity**: Evicts single-use and oldest entries first. Every read is checksum-verified; queries fall back cleanly to object storage if the disk is full or corrupted.
+- **When to enable**: Disabled by default because high-concurrency object storage often outpaces shared/network disks, and every miss incurs a write. Enable it on fast local NVMe/SSD when repeated cold processes read overlapping data or when request/egress costs matter.
+- **Automatic slow-disk bypass**: iceblood continuously measures disk vs. store throughput and bypasses the disk cache when the store is faster, re-probing periodically. On a disk throttled to 125 MB/s, five TPC-H queries ran in 5.3s (vs. 5.1s uncached and 11.2s without the throughput guard).
+- **Security & immutability**: Cache files are owner-readable only (`0600`) but unencrypted—anyone who can read the directory bypasses object-store credentials. Iceberg data files are assumed immutable; clear the cache directory if you ever overwrite files in place.
 
 ## Memory
 
-`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in the
-system's temporary directory or the one that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
-scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
-Joins without an equality and windows without `PARTITION BY` still need their input in memory.
+`--memory MB` caps query execution memory (default: 80% of system RAM minus `--cache-memory`) by spilling hash tables, aggregations, and sort runs to `--temp`.
 
-## Measurements
+- **Overhead**: Scan buffers, the cache, and the materialized query result sit outside `--memory`; leave ~100 MB of extra headroom for wide string columns.
+- **In-memory exceptions**: Non-equi joins (joins without an equality predicate) and window functions without `PARTITION BY` currently require their input to fit in memory.
 
-[TPC-H at scale factor 10](benchmarks/tpch-sf10.md) against DuckDB and ClickHouse, from a simulated store. The
-[benchmark harness](../apps/bench/README.md) says how to run it and what it can't show.
+## Benchmarks
+
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [comparison conditions](benchmarks/conditions.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.

@@ -52,7 +52,14 @@ Checked against Blood v0.0.19.
   and clock. Stalls of seconds take no time, and each run is the same. Use it for anything that waits, retries or times out.
 - **A disk that fails:** wrap `std.sys.Fs` in a layer that overrides one function and passes on the rest with `..`.
 - Temporary files go in `std.sys.temp_dir()`, and paths may have backslashes: the tests run on Windows too.
+- A new area gets a test file of its own beside the code, not more tests at the end of `sql_run_tests.blood`.
 - Random comparisons with other engines are in [tests/](../tests/README.md).
+
+## Working at the same time
+
+Many pull requests are open at once, and one that conflicts with main gets no checks. So keep new work in files of its own: an
+enum, its cases and its tests together, with one line where the rest of the engine meets it. Never put a generated page, such as
+the [list of functions](functions-list.md), in the same pull request as code. A list that everyone adds to has one entry a line.
 
 ## Before a pull request
 
