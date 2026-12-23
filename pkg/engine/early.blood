@@ -1,0 +1,106 @@
+/// Aggregates that only read the right side of a left join. Grouping that side by its join key first
+/// leaves one row a key to join and to aggregate again. DuckDB's `PartialAggregatePushdown` does this for the
+/// side whose rows a join keeps, here it is the side that a left join looks up.
+namespace engine
+
+/// How many rows a key must have, by the estimates, before grouping early is worth it.
+priv const EARLY_ROWS: f64 = 2.0
+
+/// Whether `e` can't fail, and is null whenever the columns it reads are.
+priv fn plain_value(e: exec.Ex) -> bool { e.column_list().len() > 0 && !can_fail(e) && null_with_columns(e) }
+
+priv fn null_with_columns(e: exec.Ex) -> bool {
+    match e.op {
+        .Col => true,
+        .Neg | .Add | .Sub | .Mul | .Cast => {
+            for a in e.args { if a.op != .Const && !null_with_columns(a) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The columns by which hung join `h` finds its rows, if it is a left join on nothing but equalities of them.
+priv fn early_keys(h: Hung, columns: Vec<ColumnInfo>) -> Option<Vec<(u64, exec.Ex)>> {
+    if h.join.kind != .Left || h.join.single || h.join.null_aware || h.join.on.len() == 0 { return .None }
+    let right: Vec<u64> = h.plan.outputs()
+    let out: Vec<(u64, exec.Ex)> = []
+    let seen: Vec<u64> = []
+    for e in h.join.on {
+        if e.op != .Eq { return .None }
+        let k: u64 = if e.args[0].touches(right) { 0 } else { 1 }
+        if e.args[k].op != .Col || e.args[1 - k].touches(right) { return .None }
+        let id: u64 = e.args[k].v.to_u64()
+        if !right.contains(id) { return .None }
+        if !seen.contains(id) {
+            seen.push(id)
+            out.push((id, exec.Ex.col(id, columns[id].typ)))
+        }
+    }
+    .Some(move out)
+}
+
+/// `reg` under the aggregates `agg` with its hung join `i` grouped by the join's keys first, and the
+/// aggregates that make up for it. A row without a match reads nulls, so whatever isn't null then can't be
+/// computed early.
+priv fn group_early(mut r: Runner, reg: Region, agg: AggInfo, i: u64) -> Option<(Region, AggInfo)> {
+    let h: Hung = reg.hung[i].clone()
+    let keys: Vec<(u64, exec.Ex)> = early_keys(h, r.columns)?
+    let right: Vec<u64> = h.plan.outputs()
+    for (_, e) in agg.keys { if e.touches(right) { return .None } }
+    for e in reg.all { if e.touches(right) { return .None } }
+    for k in 0..reg.hung.len() { if k != i { for e in reg.hung[k].join.on { if e.touches(right) { return .None } } } }
+    let first: Vec<exec.Agg> = []
+    let last: Vec<exec.Agg> = []
+    for a in agg.aggs {
+        if a.distinct || a.filter.len() > 0 { return .None }
+        let (kind, unmatched): (exec.AggKind, Option<i64>) = match a.kind {
+            .Count => (.Sum, .Some(if a.arg.len() == 0 { 1 } else { 0 })),
+            .Sum | .Min | .Max => (a.kind, .None),
+            _ => { return .None }
+        }
+        for e in a.arg {
+            if !e.within(right) || !plain_value(e) { return .None }
+            // A sum of these can overflow, and here it would add up rows that the join leaves out.
+            if a.kind == .Sum && e.typ is .Decimal { precision, .. } { if precision > 18 { return .None } }
+        }
+        let t: exec.Type = r.columns[a.id].typ
+        let id: u64 = new_id(mut r, t)
+        first.push(exec.Agg { id: id, kind: a.kind, arg: a.arg.clone() })
+        let part: exec.Ex = exec.Ex.col(id, t)
+        if unmatched is .Some(v) { part = exec.Ex.call2(.Coalesce, t, move part, exec.Ex.int(v)) }
+        last.push(exec.Agg { id: a.id, kind: kind, arg: [move part] })
+    }
+    let (rows, _) = estimate(mut r, h.plan)
+    let groups: f64 = 1.0
+    for (id, _) in keys { groups = groups * (if r.known.lookup(id) is .Some(c) { std.num.max(c.distinct, 1.0) } else { rows }) }
+    if rows < groups * EARLY_ROWS { return .None }
+    let out: Region = reg.clone()
+    out.ids = [id for id in reg.ids if !right.contains(id)]
+    for a in first { out.ids.push(a.id) }
+    out.hung[i].plan = Plan.Aggregate { input: h.plan.clone(), agg: AggInfo { keys: move keys, aggs: move first } }
+    .Some((move out, AggInfo { keys: agg.keys.clone(), aggs: move last }))
+}
+
+/// `input` and `agg` with a part of the aggregation done below a join, where that saves work.
+priv fn grouped_early(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo)> {
+    // Without keys an aggregate gives a row even over nothing, where a count is 0 but a sum is null.
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.aggs.len() == 0 { return .None }
+    let mine: AggInfo = agg.clone()
+    let below: Plan = input.clone()
+    if input is .Project { input: q, items } {
+        let from: Vec<u64> = [id for (id, _) in items]
+        let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+        mine.keys = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+        mine.aggs = [exec.Agg { id: a.id, kind: a.kind, arg: [e.replace(from, to) for e in a.arg], distinct: a.distinct, filter: [e.replace(from, to) for e in a.filter] } for a in agg.aggs]
+        below = q.clone()
+    }
+    let .Region { inner: reg } = below else { return .None }
+    for i in 0..reg.hung.len() {
+        if group_early(mut r, reg, mine, i) is .Some((x, y)) {
+            r.trace.push("the right side of a left join is grouped before it")
+            return .Some((Plan.Region { inner: x.clone() }, y.clone()))
+        }
+    }
+    .None
+}
