@@ -163,7 +163,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 |---|---|---|---|
 | S1 | Split both sides of a join by key and join piece by piece | Sizes are measured, not estimated; a piece that is still too large is split again, unless it has 80% of the rows, where splitting gains nothing | Built, with both. A piece of mostly one key is joined whole, as in D |
 | S2 | Join the pieces that fit while the other side is still being read | | **Differs:** the whole probe side is written first. Costs writes when a join is only just too large |
-| S3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it |
+| S3 | Merge groups piece by piece | Only as many pieces at once as fit; more pieces when memory is short | Built with the first. **Differs:** always 64 pieces, so groups past about 16 times the limit go over it. A rollup's sets are merged from the finest groups, and are split and spilled each on their own, as D's are; D also gathers each on its own, from every row |
 | S4 | Keep join filters when the build side spills | Built from every build row, not only from the pieces in memory | Built: bounds are kept with the files, and the exact key set is read back from the key column alone |
 | S5 | Sort larger than memory | D merges sorted runs, so equal keys don't matter | **Differs:** rows are split into ranges by the first key, and each is sorted alone. A range of one value is split by the next key |
 | S6 | Windows and set operations in pieces | As S1 | Built. Without `PARTITION BY`, a window's input is loaded whole |
