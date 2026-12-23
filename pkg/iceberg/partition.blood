@@ -1,0 +1,155 @@
+/// Values as tables store them: partition values of new rows, and bounds.
+namespace iceberg
+
+/// The type that `source`'s values have after `tr`. A day is a date, as Iceberg's Java library writes it.
+pub fn parted_type(tr: Transform, source: Type) -> Type {
+    match tr {
+        .Identity | .Truncate { .. } | .Void | .Unknown => source,
+        .Day => .Date,
+        .Bucket { .. } | .Year | .Month | .Hour => .Int,
+    }
+}
+
+/// Whether columns of type `t` can be partitioned by `tr`.
+pub fn Transform.takes(tr: Transform, t: Type) -> bool {
+    match tr {
+        .Identity | .Void => t != .Other && t != .Unknown,
+        .Bucket { .. } => !(t is .Bool | .Float | .Double | .Unknown | .Other),
+        .Truncate { .. } => t is .Int | .Long | .Decimal { .. } | .Text | .Binary,
+        .Year | .Month | .Day => t is .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs,
+        .Hour => t is .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs,
+        .Unknown => false,
+    }
+}
+
+/// What metadata calls it.
+pub fn Transform.text(tr: Transform) -> str {
+    match tr {
+        .Identity => "identity",
+        .Bucket { n } => "bucket[$n]",
+        .Truncate { width } => "truncate[$width]",
+        .Year => "year",
+        .Month => "month",
+        .Day => "day",
+        .Hour => "hour",
+        .Void => "void",
+        .Unknown => "unknown",
+    }
+}
+
+/// The partition value of a row whose value is `v`, of type `t`. Decimals past 64 bits are `Raw` with the
+/// highest byte first, and floats with the lowest.
+pub fn partition_value(tr: Transform, t: Type, v: Datum) -> Datum {
+    if v == .Null || tr == .Void { return .Null }
+    match tr {
+        .Bucket { n } => .Int(bucket_of(match v {
+            .Int(x) => hash_int(t, x),
+            .Text(b) | .Raw(b) => if t is .Decimal { .. } { murmur3(shortest(b)) } else { murmur3(b) },
+            .Null => 0,
+        }, n)),
+        .Truncate { width } => match v {
+            .Int(x) => .Int(truncated(x, std.num.max(width, 1).to_i64())),
+            .Text(b) => .Text(prefix(b, width).to_vec()),
+            .Raw(b) => if t is .Decimal { .. } { .Raw(shortest(round_down(b, std.num.max(width, 1)))) } else { .Raw(b[0..std.num.min(b.len(), width.to_u64())].to_vec()) },
+            .Null => .Null,
+        },
+        .Year | .Month | .Day | .Hour => if v is .Int(x) { .Int(time_part(tr, t, x)) } else { .Null },
+        .Identity | .Void | .Unknown => v.clone(),
+    }
+}
+
+/// The number whose bytes are `b`, highest first, in as few bytes as hold it and its sign.
+pub fn shortest(b: [u8]) -> Vec<u8> {
+    let from: u64 = 0
+    while from + 1 < b.len() && ((b[from] == 0 && b[from + 1] < 128) || (b[from] == 255 && b[from + 1] >= 128)) { from += 1 }
+    b[from..b.len()].to_vec()
+}
+
+/// `v` in bytes, highest first, as few as hold it.
+@overflow(wrap)
+pub fn number_bytes(v: i64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..8u64 { b.push(((v >> ((7 - i) * 8).to_i64()) & 255).to_u8()) }
+    shortest(b)
+}
+
+/// The number `b` rounded down to a multiple of `w`.
+priv fn round_down(b: [u8], w: u32) -> Vec<u8> {
+    let m: u64 = w.to_u64()
+    // Read as unsigned, a negative number is 256^n too much.
+    let (r, over): (u64, u64) = (0, 1 % m)
+    for x in b {
+        r = (r * 256 + x.to_u64()) % m
+        over = over * 256 % m
+    }
+    if b.len() > 0 && b[0] >= 128 { r = (r + m - over) % m }
+    let out: Vec<u8> = b.to_vec()
+    let i: u64 = out.len()
+    while i > 0 && r > 0 {
+        i -= 1
+        let (have, take): (u64, u64) = (out[i].to_u64(), r & 255)
+        r = r >> 8
+        if have < take { r += 1 }
+        out[i] = ((have + 256 - take) & 255).to_u8()
+    }
+    out
+}
+
+/// `v` as bounds store it: Iceberg's binary single-value serialization. `.None` for a null.
+pub fn encode_value(t: Type, v: Datum) -> Option<Vec<u8>> {
+    match v {
+        .Null => .None,
+        .Text(b) | .Raw(b) => .Some(if t is .Decimal { .. } { shortest(b) } else { b.clone() }),
+        .Int(x) => .Some(match t {
+            .Bool => [if x != 0 { 1u8 } else { 0u8 }],
+            .Int | .Date => low_first(x, 4),
+            .Decimal { .. } => number_bytes(x),
+            _ => low_first(x, 8),
+        }),
+    }
+}
+
+@overflow(wrap)
+priv fn low_first(v: i64, n: u64) -> Vec<u8> { [((v >> (i * 8).to_i64()) & 255).to_u8() for i in 0..n] }
+
+/// Whether `a` comes before `b`, two partition values of type `t` that aren't null.
+priv fn comes_before(t: Type, a: Datum, b: Datum) -> bool {
+    if a is .Int(x) && b is .Int(y) { return x < y }
+    if t is .Float | .Double && a is .Raw(x) && b is .Raw(y) { return real_key(real_bits(x) ?? 0) < real_key(real_bits(y) ?? 0) }
+    if t is .Decimal { .. } {
+        let (x, y): (Vec<u8>, Vec<u8>) = (wide_of(a), wide_of(b))
+        if (x[0] >= 128) != (y[0] >= 128) { return x[0] >= 128 }
+        return std.slice.cmp(x, y) == .Less
+    }
+    match (a, b) { (.Text(x) | .Raw(x), .Text(y) | .Raw(y)) => std.slice.cmp(x, y) == .Less, _ => false }
+}
+
+/// A decimal in 16 bytes, highest first.
+pub fn wide_of(d: Datum) -> Vec<u8> {
+    let b: Vec<u8> = match d { .Int(x) => number_bytes(x), .Text(b) | .Raw(b) => b.clone(), .Null => [0] }
+    let out: Vec<u8> = Vec.filled<u8>(16, if b.len() > 0 && b[0] >= 128 { 255 } else { 0 })
+    for i in 0..std.num.min(b.len(), 16) { out[15 - i] = b[b.len() - 1 - i] }
+    out
+}
+
+/// Whether `d` is a float's NaN.
+priv fn is_nan(t: Type, d: Datum) -> bool { t is .Float | .Double && d is .Raw(x) && real_key(real_bits(x) ?? 0) == NAN_KEY }
+
+/// Sums up partition values of one field, for a manifest list.
+pub fn summary_of(t: Type, vs: Vec<Datum>) -> PartSummary {
+    let s = PartSummary { has_null: false, has_nan: false, lo: .None, hi: .None }
+    let ends: Option<(Datum, Datum)> = .None
+    for v in vs {
+        if v == .Null { s.has_null = true; continue }
+        if is_nan(t, v) { s.has_nan = true; continue }
+        ends = .Some(match ends {
+            .None => (v.clone(), v.clone()),
+            .Some((lo, hi)) => (if comes_before(t, v, lo) { v.clone() } else { lo.clone() }, if comes_before(t, hi, v) { v.clone() } else { hi.clone() }),
+        })
+    }
+    if ends is .Some((lo, hi)) {
+        s.lo = encode_value(t, lo)
+        s.hi = encode_value(t, hi)
+    }
+    s
+}

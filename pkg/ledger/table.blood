@@ -1,0 +1,248 @@
+/// Tables open for a change, and commits.
+///
+/// In a table directory each version of the metadata is a file `vN.metadata.json`, and a commit is making
+/// the next one, which only one writer can: the store refuses to write a file that is there already. That is
+/// what Iceberg's own HadoopTableOperations does with a rename. A catalog decides by itself, from what the
+/// change says it needs.
+namespace ledger
+
+@derive(Eq, Show)
+pub enum LedgerError {
+    /// Another writer changed the table meanwhile.
+    Conflict { name: Vec<str> }
+    /// The name is taken.
+    Exists { name: Vec<str> }
+    NoTable { name: Vec<str> }
+    /// It isn't known whether the change was made.
+    Unsure { name: Vec<str> }
+    /// The change makes no sense for this table.
+    Wrong { what: str }
+    Unsupported { what: str }
+    Store { error: objstore.StoreError }
+    Catalog { error: catalog.CatalogError }
+    Metadata { url: str, error: iceberg.Error }
+}
+
+/// What such an error says.
+pub fn LedgerError.text(e: LedgerError) -> str {
+    match e {
+        .Conflict { name } => "another writer changed ${std.text.join(name, ".")} at the same time, so nothing was changed",
+        .Exists { name } => "${std.text.join(name, ".")} exists already",
+        .NoTable { name } => "there is no table ${std.text.join(name, ".")}",
+        .Unsure { name } => "the answer about ${std.text.join(name, ".")} was lost, so it may or may not have been changed",
+        .Wrong { what } => what.clone(),
+        .Unsupported { what } => "not supported yet: $what",
+        .Store { error } => "$error",
+        .Catalog { error } => "$error",
+        .Metadata { url, error } => "$url: $error",
+    }
+}
+
+fn store_error(e: objstore.StoreError) -> LedgerError { .Store { error: e.clone() } }
+
+fn catalog_error(e: catalog.CatalogError) -> LedgerError {
+    match e { .NoTable { name } => .NoTable { name: name.clone() }, _ => .Catalog { error: e.clone() } }
+}
+
+fn bad_metadata(what: str) -> LedgerError { .Metadata { url: what.clone(), error: .Corrupt { what: "table metadata" } } }
+
+/// Where a table's versions are kept.
+@derive(Eq, Show)
+pub enum Home {
+    /// In a directory. `version` is the newest metadata file's, or 0 before there is one.
+    Folder { dir: str, version: u64 }
+    /// In a catalog, under this name.
+    Catalog
+}
+
+/// A table as it was when it was opened.
+pub struct Open {
+    pub name: Vec<str>,
+    pub home: Home,
+    pub table: iceberg.Table,
+    pub doc: Doc,
+    /// The metadata file, where that is known.
+    priv url: str,
+}
+
+/// Opens the table that `cat` calls `name`.
+pub fn open_named(name: Vec<str>, mut cat: catalog.Catalog, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let h: catalog.Held = cat.hold(name, pool) catch { e => fail catalog_error(e) }
+    from_catalog(name, h)?
+}
+
+fn from_catalog(name: Vec<str>, h: catalog.Held) -> Open fails { LedgerError } {
+    Open { name: name.clone(), home: .Catalog, table: h.table.clone(), doc: Doc.parse(h.text) catch { _ => fail bad_metadata(std.text.join(name, ".")) }, url: "" }
+}
+
+/// Opens the table in directory `dir`, at its newest version.
+pub fn open_folder(name: Vec<str>, dir: str, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let .Some(first) = version_of(dir, pool)? else { fail .NoTable { name: name.clone() } }
+    let v: u64 = newest_after(dir, first, pool)?
+    // Some writers compress it, and don't agree on the name.
+    let urls: Vec<str> = [version_url(dir, v), "$dir/metadata/v$v.gz.metadata.json", "$dir/metadata/v$v.metadata.json.gz"]
+    let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(urls) catch { e => fail store_error(e) }
+    for i in 0..urls.len() {
+        let .Ok(b) = got[i] else { continue }
+        let plain: Vec<u8> = iceberg.plain_metadata(b) catch { e => fail .Metadata { url: urls[i].clone(), error: e.clone() } }
+        let t: iceberg.Table = iceberg.parse_metadata(plain, .None) catch { e => fail .Metadata { url: urls[i].clone(), error: e.clone() } }
+        return Open { name: name.clone(), home: .Folder { dir: dir.clone(), version: v }, table: move t, doc: Doc.parse(plain) catch { _ => fail bad_metadata(urls[i]) }, url: urls[i].clone() }
+    }
+    fail match got[0] { .Err(e) => store_error(e), .Ok(_) => LedgerError.NoTable { name: name.clone() } }
+}
+
+priv fn version_url(dir: str, v: u64) -> str { "$dir/metadata/v$v.metadata.json" }
+
+/// The version that the hint in `dir` tells, or the highest that is there. `.None` if this is no table.
+priv fn version_of(dir: str, pool: objstore.Pool) -> Option<u64> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each(["$dir/metadata/version-hint.text"]) catch { e => fail store_error(e) }
+    match got[0] {
+        .Ok(b) => {
+            let word: str = std.text.from_utf8_lossy(b).trim().clone()
+            let n: Option<u64> = try std.text.parse_u64(word)
+            if n is .None { fail foreign(dir) }
+            return n
+        }
+        .Err(.Http { status, .. }) => if status != 404 { fail store_error(.Http { url: dir.clone(), status: status }) },
+        .Err(_) => {}
+    }
+    let listed: Result<Vec<str>, objstore.StoreError> = try pool.list("$dir/metadata")
+    let names: Vec<str> = match listed {
+        .Ok(ns) => ns.clone(),
+        .Err(.Local { .. }) => return .None,
+        .Err(e) => fail store_error(e),
+    }
+    let best: Option<u64> = .None
+    for n in names {
+        if !n.contains(".metadata.json") && !n.contains(".gz.metadata") { continue }
+        if !n.starts_with("v") { fail foreign(dir) }
+        let number: Option<u64> = try std.text.parse_u64(n[1..n.find(".") ?? n.len()])
+        if number is .Some(v) { best = .Some(std.num.max(v, best ?? 0)) }
+    }
+    best
+}
+
+/// A directory whose files are named by a catalog. If this engine wrote there, the catalog wouldn't know.
+priv fn foreign(dir: str) -> LedgerError { .Unsupported { what: "changing $dir, whose metadata files a catalog has named, without going through that catalog" } }
+
+/// The newest version from `v` on. A hint may be behind: it is written after the version it tells of.
+priv fn newest_after(dir: str, v: u64, pool: objstore.Pool) -> u64 needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let at: u64 = v
+    loop {
+        let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([version_url(dir, at + 1)]) catch { e => fail store_error(e) }
+        match got[0] {
+            .Ok(_) => { at += 1 }
+            .Err(.Http { status, .. }) => { if status == 404 { return at }; fail store_error(.Http { url: version_url(dir, at + 1), status: status }) }
+            .Err(_) => return at,
+        }
+    }
+}
+
+/// Old metadata files that the metadata names, unless a property says how many.
+priv const OLD_FILES: u64 = 100
+
+/// Makes `updates`, if `needs_` still hold. The needs are those of the version that `o` is.
+pub fn commit(mut o: Open, needs_: Vec<Need>, updates: Vec<Update>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    match o.home.clone() {
+        .Catalog => {
+            let ns: Vec<Need> = needs_.clone()
+            if o.doc.text("table-uuid") is .Some(u) { if !ns.contains(.New) { ns.push(.Uuid { uuid: u }) } }
+            let done: catalog.Outcome = cat[0].commit(o.name, needs_json(ns), updates_json(updates), pool) catch { e => fail catalog_error(e) }
+            match done {
+                .Done => {}
+                .Conflict => fail .Conflict { name: o.name.clone() },
+                .Unknown => {
+                    // The snapshot's id tells whether it got there.
+                    let now: Open = open_named(o.name, mut cat[0], pool)?
+                    if !holds_all(now.doc, updates) { fail .Unsure { name: o.name.clone() } }
+                }
+            }
+        }
+        .Folder { dir, version } => {
+            let d: Doc = o.doc.clone()
+            let now: i64 = objstore.wall_ms().to_i64()
+            if version > 0 { log_version(mut d, o.url) catch { _ => fail bad_metadata(o.url) } }
+            apply(mut d, updates, now) catch { _ => fail bad_metadata(o.url) }
+            let url: str = version_url(dir, version + 1)
+            let text: str = d.encode()
+            if !(pool.put_new(url, std.bytes.of_str(text)) catch { e => fail store_error(e) }) { fail if version == 0 { LedgerError.Exists { name: o.name.clone() } } else { LedgerError.Conflict { name: o.name.clone() } } }
+            tell_version(dir, version + 1, pool)?
+            o.table = iceberg.parse_metadata(text, .None) catch { e => fail .Metadata { url: url.clone(), error: e.clone() } }
+            o.doc = move d
+            o.home = .Folder { dir: dir.clone(), version: version + 1 }
+            o.url = move url
+        }
+    }
+}
+
+/// Whether the snapshot among `updates` is in `d`. Without one there is no telling.
+priv fn holds_all(d: Doc, updates: Vec<Update>) -> bool {
+    for u in updates {
+        if u is .AddSnapshot { snapshot } {
+            let id: Option<i64> = try { Doc.parse(snapshot)?.long("snapshot-id") } catch { _ => .None }
+            let there: Vec<str> = d.list("snapshots") catch { _ => return false }
+            for s in there { if (try { Doc.parse(s)?.long("snapshot-id") } catch { _ => .None }) == id { return true } }
+        }
+    }
+    false
+}
+
+/// Notes the metadata file that is about to be replaced.
+priv fn log_version(mut d: Doc, url: str) fails { std.json.Bad } {
+    d.append("metadata-log", "{\"timestamp-ms\":${d.long("last-updated-ms") ?? 0},\"metadata-file\":${quoted(url)}}")
+    let said: Option<u64> = try std.text.parse_u64(d.object("properties")?.text("write.metadata.previous-versions-max") ?? "")
+    let most: u64 = std.num.max(said ?? OLD_FILES, 1)
+    let all: Vec<str> = d.list("metadata-log")?
+    if all.len() > most { d.set("metadata-log", "[${std.text.join(all[all.len() - most..all.len()].to_vec(), ",")}]") }
+}
+
+/// Writes the hint for version `v`. Another writer may already be further, whose hint this one could
+/// have replaced, so it looks for that afterwards.
+priv fn tell_version(dir: str, v: u64, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let at: u64 = v
+    loop {
+        // The version stands without its hint, which readers can do without.
+        pool.put("$dir/metadata/version-hint.text", std.bytes.of_str("$at")) catch { _ => return }
+        let newest: u64 = newest_after(dir, at, pool)?
+        if newest == at { return }
+        at = newest
+    }
+}
+
+/// What the table's own properties say, or `other`.
+pub fn Open.prop(o: Open, key: str, other: str) -> str {
+    let ps: Doc = o.doc.object("properties") catch { _ => return other.clone() }
+    ps.text(key) ?? other.clone()
+}
+
+priv fn trimmed(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
+/// Where new data files and new metadata go.
+pub fn Open.data_dir(o: Open) -> str { trimmed(o.prop("write.data.path", "${trimmed(o.table.location)}/data")) }
+
+pub fn Open.metadata_dir(o: Open) -> str { trimmed(o.prop("write.metadata.path", "${trimmed(o.table.location)}/metadata")) }
+
+/// The table at its newest version now.
+pub fn Open.again(o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Open needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    match o.home {
+        .Catalog => open_named(o.name, mut cat[0], pool)?,
+        .Folder { dir, .. } => open_folder(o.name, dir, pool)?,
+    }
+}
+
+/// The partition spec that new files get.
+pub fn Open.spec_id(o: Open) -> i32 { (o.doc.long("default-spec-id") ?? 0).to_i32() }
+
+/// What field `id` gets in new rows that don't say, as JSON.
+pub fn Open.write_default(o: Open, id: i32) -> Option<str> {
+    let now: i64 = o.doc.long("current-schema-id") ?? 0
+    for s in o.doc.list("schemas") catch { _ => return .None } {
+        let d: Doc = Doc.parse(s) catch { _ => return .None }
+        if (d.long("schema-id") ?? 0) != now { continue }
+        for f in d.list("fields") catch { _ => return .None } {
+            let g: Doc = Doc.parse(f) catch { _ => return .None }
+            if g.long("id") == .Some(id.to_i64()) { return g.get("write-default") }
+        }
+    }
+    .None
+}
