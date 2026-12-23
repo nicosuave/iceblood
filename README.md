@@ -78,13 +78,13 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 | ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
 - Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and 98 of 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md) (ClickHouse is faster on Q51 warm; ClickHouse cannot run 5 of the 99 queries).
-- **Direct Parquet vs. Iceberg metadata**: When DuckDB reads the underlying Parquet files directly (skipping Iceberg metadata), the gap narrows substantially—iceblood is 1.05x faster cold on TPC-H (slower on 12 of 22 queries) and 1.3x on TPC-DS (slower on 10 of 99), and roughly level at SF1. See [comparison conditions](docs/benchmarks/conditions.md).
+- **Direct Parquet vs. Iceberg metadata**: DuckDB is closer when it reads the underlying Parquet files directly and skips the Iceberg metadata. iceblood on its Iceberg tables is then 1.1x faster cold on TPC-H (slower on 9 of 22 queries, by up to 9%) and 1.4x on TPC-DS (slower on 2 of 99). At SF1 it is 1.3x on TPC-DS (slower on 17). See [comparison conditions](docs/benchmarks/conditions.md).
 - Similar speedups hold on [harder file layouts](docs/benchmarks/tpch-sf10-layouts.md) and under [up to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md).
-- **Caveat**: iceblood was tuned against this simulator, while DuckDB and ClickHouse were run with default settings. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
+- **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
 
 ## Current limitations
 
-- **SQL**: No `ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SET`, multi-statement transactions (`BEGIN`/`COMMIT`), CSV file readers (`read_csv`), subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
+- **SQL**: No `ASOF` joins, `USING SAMPLE`, `SET`, `CREATE MACRO`, temporary tables, multi-statement transactions (`BEGIN`/`COMMIT`), CSV file readers (`read_csv`), subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
 - **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 
 ## Documentation

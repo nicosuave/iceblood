@@ -17,4 +17,8 @@ compares with DuckDB, prints what each mode asked of the catalog, and ends with 
 `attach.py /path/to/iceblood` is about several catalogs at once: `init.sql`, `ATTACH`, `USE`, secrets, names with a catalog in
 them, views, `READ_ONLY`, a folder beside catalogs, and the server. It takes 20 seconds.
 
+`unchanged.py /path/to/iceblood` checks that a table that hasn't changed isn't sent again, in a session and in the server, and that a change
+by another process is seen by the next query, 40 times in a row. It takes 20 seconds. `time_unchanged.py OLD NEW` times it for a table
+with thousands of snapshots, without a network's delay.
+
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).

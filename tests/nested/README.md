@@ -19,7 +19,7 @@ and ends with an error when more differ than the known ones below.
 
 ## Tables
 
-- `nests.py BIN TABLES QUERIES SEED [options]`: random tables of nested columns, and queries on them. `UN=3` in the environment asks for more UNNEST, `S3=1` reads through a store.
+- `nests.py BIN TABLES QUERIES SEED [options]`: random tables of nested columns, and queries on them. `UN` in the environment asks for more of one kind: 1 for UNNEST, 2 for subqueries, 3 for lists that the query makes, and 4 for lambdas over stored lists. `S3=1` reads through a store.
 - `nestarrow.py BIN SEED..`: the tables of `nests.py` with those seeds, read through the server and the ADBC driver. Run `nests.py` with them first. `$ICEBLOOD_ADBC` names the driver, built with `blood build pkg/adbc --emit cdylib`.
 - `arrowlits.py BIN`: nested literals as Arrow from the server. Run `dflt.py` first.
 - `nestdel.py BIN`: nested columns with delete files.

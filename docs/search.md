@@ -47,7 +47,7 @@ ORDER BY score DESC, id
 LIMIT 10;
 ```
 
-- `column` must reference a base table column in the same `FROM` clause (not a view or subquery).
+- `column` must be a text column of a base table. Views, subqueries, CTEs, joins, and `UNION`s of one table may pass it on or rename it, but not compute it (`bm25(upper(body), ...)` is an error).
 - Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
 - Non-matching rows score `0`; `NULL` values return `NULL`.
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
