@@ -1,0 +1,221 @@
+/// Avro files. Their rows are taken apart into pages of Parquet in memory, a window of blocks at a time, and
+/// every window is then planned and run as the row group of a Parquet file would be.
+///
+/// Nothing in the format says where blocks start or what is in them, so a file is cut anywhere, and each part
+/// begins at the first sync marker after its cut.
+namespace scan
+
+/// A part of an Avro file.
+@derive(Eq)
+priv struct AvroPart {
+    /// `.None` when the part starts with it.
+    priv head: Option<avro.Header> = .None,
+    /// Blocks that start in `from..to` belong to the part, or with `cut` those whose sync marker before
+    /// them does.
+    priv from: u64,
+    priv to: u64,
+    priv cut: bool,
+    /// How much past `to` is read, for the end of the last block.
+    priv slack: u64,
+    /// The number of its first row in the file. It says nothing about a part that starts at a cut, where
+    /// no one asks.
+    priv row: u64,
+}
+
+/// How much of a file is read first for its header.
+priv const AVRO_HEAD: u64 = 65_536
+/// Most blocks are far shorter.
+priv const AVRO_SLACK: u64 = 1_048_576
+/// Rows, and bytes of one column, from which on a window is run.
+priv const WINDOW_ROWS: u64 = 65_536
+priv const WINDOW_BYTES: u64 = 8_388_608
+
+priv fn avro_error(url: str, e: avro.Error) -> ScanError { .Avro { url: url.clone(), error: e.clone() } }
+
+/// Whether it matters which row of the file a row is.
+priv fn asks_places(f: DataFile, spec: ScanSpec) -> bool { f.deleted.len() > 0 || f.keep.len() > 0 || spec.place is .Some(_) }
+
+priv fn avro_unit(file: u64, f: DataFile, move part: AvroPart) -> Unit {
+    Unit {
+        file: file, first: 0, rows: 0, live: [], columns: [], pass_ppm: 1000000, keyed: [], seq: f.seq, probes: [], hints: [],
+        places: ANY_PLACE, page_best: [], avro: .Some(move part),
+    }
+}
+
+/// What a part reads.
+priv fn avro_range(p: AvroPart, size: u64) -> objstore.Range { objstore.Range { off: p.from, len: std.num.min(std.u64.saturating_add(p.to, p.slack), size) - p.from } }
+
+/// The parts of a remote file whose header is `h`.
+priv fn avro_parts(i: u64, f: DataFile, h: avro.Header, opt: ScanOptions) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let n: u64 = (f.size - h.len) / opt.part + 1
+    let each: u64 = (f.size - h.len) / n + 1
+    let from: u64 = h.len
+    while from < f.size {
+        let to: u64 = std.num.min(from + each, f.size)
+        // The marker that ends the header is before the first block.
+        out.push(avro_unit(i, f, AvroPart { head: .Some(h.clone()), from: from, to: to, cut: from > h.len, slack: AVRO_SLACK, row: 0 }))
+        from = to
+    }
+    out
+}
+
+/// The parts of a local file, which is in memory as far as it needs to be, cut between blocks.
+priv fn avro_local(i: u64, f: DataFile, data: [u8], opt: ScanOptions, files: u64) -> Vec<Unit> fails { avro.Error } {
+    let h: avro.Header = avro.Header.read(data)?
+    let want: u64 = opt.workers / std.num.max(files, 1) + 1
+    let each: u64 = std.num.clamp((data.len() - h.len) / want, 1_048_576, opt.part)
+    let out: Vec<Unit> = []
+    let at: u64 = h.len
+    let row: u64 = 0
+    while at < data.len() {
+        let part = AvroPart { head: .Some(h.clone()), from: at, to: at, cut: false, slack: 0, row: row }
+        while at < data.len() && at - part.from < each {
+            let b: avro.Block = h.block_at(data, at)?
+            row += b.rows
+            at = b.next
+        }
+        part.to = at
+        out.push(avro_unit(i, f, move part))
+    }
+    out
+}
+
+/// Queues the parts of a file that is then done with as such.
+priv fn queue_parts(lock: std.sync.Mutex<State>, move units: Vec<Unit>) {
+    let q: Vec<Unit> = move units
+    q.reverse()
+    lock.with(|mut s: State| {
+        s.open += q.len()
+        s.footers -= 1
+        s.open -= 1
+        if q.len() == 0 { s.edge = std.i64.MAX }
+        while q.try_pop() is .Some(u) { s.ready.push(move u) }
+    })
+}
+
+priv fn start_avro(
+    mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, i: u64,
+) needs { std.sys.Fs, std.sys.Dns } fails { ScanError } {
+    let from: view Source = plan.src[i]
+    let f: view DataFile = plan.files[i]
+    if from.local {
+        let m: std.ReadMap = open_map(from.at)?
+        defer close_map(move m)
+        let units: Vec<Unit> = avro_local(i, f, m.view_of(), plan.opt, plan.files.len()) catch { e => fail avro_error(from.at, e) }
+        return queue_parts(lock, move units)
+    }
+    if f.size == 0 { fail .Store { error: .BadUrl { url: from.at.clone() } } }
+    if f.size <= plan.opt.part || asks_places(f, plan.spec) {
+        return queue_parts(lock, [avro_unit(i, f, AvroPart { from: 0, to: f.size, cut: false, slack: 0, row: 0 })])
+    }
+    fetch_head(mut io, mut net, lock, plan, i, AVRO_HEAD)?
+}
+
+priv fn fetch_head(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, i: u64, n: u64) needs { std.sys.Dns } fails { ScanError } {
+    let at: objstore.ReadPlan = objstore.plan_reads([objstore.Range { off: 0, len: std.num.min(n, plan.files[i].size) }], 0, MAX_REQUEST)
+    fetch(mut io, mut net, lock, plan.src[i].at, Parked { into: load(at), then: .Head { file: i } })?
+}
+
+priv fn head_landed(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, i: u64, bytes: [u8]) needs { std.sys.Dns } fails { ScanError } {
+    let f: view DataFile = plan.files[i]
+    let url: str = plan.src[i].at.clone()
+    let h: avro.Header = avro.Header.read(bytes) catch {
+        avro.Error.Short => {
+            if bytes.len() >= f.size { fail avro_error(url, .Short) }
+            return fetch_head(mut io, mut net, lock, plan, i, bytes.len() * 8)?
+        }
+        e => fail avro_error(url, e)
+    }
+    queue_parts(lock, avro_parts(i, f, h, plan.opt))
+}
+
+/// Runs a part, of which `at` lays out the bytes. Says whether that was all of it: where its last block
+/// goes on past them, the part is left with only that to do.
+priv fn run_avro<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let url: str = plan.src[i].at.clone()
+    let f: view DataFile = plan.files[i]
+    let r: objstore.Range = avro_range(p, if f.size == 0 { p.to } else { f.size })
+    let .Some(k) = at.locate(r.off, r.len) else { fail avro_error(url, .Short) }
+    let d: [u8] = bytes[k..k + r.len]
+    if p.head is .None {
+        let h: avro.Header = avro.Header.read(d) catch { e => fail avro_error(url, e) }
+        // Every place in the file is one in `d` too.
+        p.from = h.len
+        p.head = .Some(move h)
+        d = bytes[k + p.from..k + r.len]
+    }
+    let .Some(h) = p.head.clone() else { return true }
+    check_kinds(h.meta, f, plan.spec)?
+    let cols: Vec<Option<u64>> = resolve_columns(h.meta, f, plan.spec)
+    let leaves: Vec<u64> = []
+    for c in cols { if c is .Some(x) { leaves.push(x) } }
+    let rows: avro.Rows = avro.Rows.new(h, leaves) catch { e => fail avro_error(url, e) }
+    let start: u64 = p.from
+    let pos: u64 = 0
+    if p.cut {
+        // The marker may have begun before the cut, and then the block belongs to the part before it.
+        let .Some(first) = h.after_marker(d, 0) else {
+            // No block starts in this part, unless its marker is cut off too.
+            if r.off + r.len < f.size && r.len < p.to - p.from + 16 { fail avro_error(url, .Short) }
+            return true
+        }
+        pos = first
+        if start + pos - 16 >= p.to { return true }
+    }
+    // A block belongs to the part in which the marker before it starts.
+    let end: u64 = if p.to >= start + d.len() { d.len() } else { p.to - start + 16 }
+    let base: u64 = p.row
+    loop {
+        let more: bool = pos < d.len() && (if p.to < f.size && f.size > 0 { pos < end } else { true })
+        if more && plan.spec.brief && w.sink.full(shared) { return true }
+        if more {
+            let b: avro.Block = h.block_at(d, pos) catch {
+                avro.Error.Short => {
+                    if r.off + r.len >= f.size { fail avro_error(url, .Short) }
+                    run_window(mut w, shared, plan, i, h, mut rows, base)?
+                    p.from = start + pos
+                    p.cut = false
+                    p.slack = std.num.max(p.slack, 1) * 8
+                    p.row = 0
+                    return false
+                }
+                e => fail avro_error(url, e)
+            }
+            rows.add(h, d, b) catch { e => fail avro_error(url, e) }
+            pos = b.next
+        }
+        if !more || rows.count >= WINDOW_ROWS || rows.size() >= WINDOW_BYTES {
+            let n: u64 = rows.count
+            run_window(mut w, shared, plan, i, h, mut rows, base)?
+            base += n
+        }
+        if !more { return true }
+    }
+}
+
+/// Those of the sorted `xs` in `from..from + n`, counted from there.
+priv fn shifted(xs: Vec<u64>, from: u64, n: u64) -> Vec<u64> { [x - from for x in xs if x >= from && x < from + n] }
+
+/// Runs the rows gathered so far, the first of which is number `base`, and forgets them.
+priv fn run_window<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, h: avro.Header, mut rows: avro.Rows, base: u64) needs { std.sys.Fs } fails { ScanError } {
+    let n: u64 = rows.count
+    if n == 0 { return }
+    let f: DataFile = plan.files[i].clone()
+    f.deleted = shifted(f.deleted, base, n)
+    if f.keep.len() > 0 {
+        f.keep = shifted(f.keep, base, n)
+        if f.keep.len() == 0 { return rows.clear() }
+    }
+    let url: str = plan.src[i].at.clone()
+    let bytes: Vec<u8> = []
+    let meta: parquet.FileMetaData = rows.write(h, mut bytes) catch { e => fail parquet_error(url, e) }
+    rows.clear()
+    let at: objstore.ReadPlan = objstore.ReadPlan.identity(bytes.len())
+    let units: Vec<Unit> = plan_units(i, f, bytes.len(), meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(url, e) }
+    for given in move units {
+        let u: Unit = move given
+        u.first += base.to_i64()
+        run_unit(mut w, shared, plan.spec, plan.sets, mut u, bytes, at, bytes, at, .Whole) catch { e => fail parquet_error(url, e) }
+    }
+}

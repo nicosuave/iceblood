@@ -83,7 +83,8 @@ Of lists, maps and structs: aggregates that make a list, and lambdas. They can b
 put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`,
 `map_values`).
 
-In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
+In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC
+data files, and storage other than S3.
 
 ## Documentation
 
@@ -97,7 +98,7 @@ In tables: columns of the type variant. A query that names one, or `*` over a ta
 ## Development
 
 ```sh
-blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/avro pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -109,6 +110,7 @@ blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objs
 | `pkg/results` | A result's rows as Arrow record batches |
 | `pkg/arrow`, `pkg/lz4` | Arrow and LZ4 from Blood 0.0.19, with a writer of batches straight from columns |
 | `pkg/parquet` | Decodes Parquet: footers, page indexes, Bloom filters, every value encoding |
+| `pkg/avro` | Takes the rows of Avro data files apart into Parquet pages in memory, which the scan then reads |
 | `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
 | `pkg/catalog` | Iceberg REST catalogs |
 | `pkg/objstore` | HTTP and S3: one non-blocking network loop per worker, request merging, retries, signing |
