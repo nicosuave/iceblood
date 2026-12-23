@@ -18,8 +18,8 @@ Blood. No C, C++ or Rust libraries.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
-- **Writes and upkeep**: `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `MERGE`, snapshot expiry, orphan
-  file removal, rollback, tags and branches.
+- **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
+  snapshot expiry, orphan file removal, rollback, tags and branches.
 - **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Search**: full-text search with optional indexes, and exact nearest-neighbour search over vectors.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
@@ -85,8 +85,8 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`,
-the `EXPLAIN` statement (use `--explain`), `RETURNING`, `TRY_CAST`, `PIVOT`, time travel, and reading CSV or JSON files.
+In SQL: `SUMMARIZE`, `TRY_CAST`, `PIVOT`, time travel, the `EXPLAIN` statement (there is `--explain`), and reading
+CSV or JSON files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined

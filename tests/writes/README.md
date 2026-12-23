@@ -4,13 +4,20 @@
   tables (format versions 2 and 3; unpartitioned, by a column, by `bucket` and `truncate`), run in DuckDB too. The
   table is compared after every statement, and at the end PyIceberg and DuckDB's Iceberg extension read all six.
   350 steps take about 8 seconds. The same seed gives the same statements.
+- `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
+  changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
+  the end.
+- `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
+- `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
+  DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
+  written with the encodings chosen, with zstd throughout and without a codec.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
 - `large_table.py ICEBLOOD`: the same kinds of statements on 3 million rows, timed, with the results compared with
   DuckDB's.
 - `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
   so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
   with an error, as when the answer is lost.
-- `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py`.
+- `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
 update such a row is an error.
