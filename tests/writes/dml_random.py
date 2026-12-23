@@ -1,0 +1,81 @@
+"""Random INSERT, DELETE, UPDATE, MERGE and TRUNCATE through iceblood and through DuckDB, compared after each.
+dml_random.py ICEBLOOD SEED STEPS. At the end PyIceberg and DuckDB's iceberg extension read the tables too.
+The tables go in a temporary directory, which stays, with its place printed, if anything was wrong.
+Deliberate difference: rows matched several times count once, and MERGE refuses to update them."""
+import sys,random,subprocess,shutil,csv,io,tempfile,atexit,duckdb
+bin,seed,steps=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
+R=random.Random(seed); W=tempfile.mkdtemp(prefix=f"dml{seed}-"); good=False
+atexit.register(lambda: shutil.rmtree(W) if good else print("tables kept in",W))
+D=duckdb.connect()
+def ice(q):
+    r=subprocess.run([bin,"--warehouse",W,q],capture_output=True,text=True)
+    if r.returncode: return ("ERR",r.stderr.strip())
+    return ("OK",[l for l in csv.reader(io.StringIO(r.stdout)) if not l or not l[0].startswith("time_us")][1:])
+def duck(q):
+    try: return ("OK",[["NULL" if v is None else str(v) for v in r] for r in D.execute(q).fetchall()])
+    except Exception as e: return ("ERR",str(e).split("\n")[0])
+def both(q): return ice(q),duck(q)
+T=[]
+for v in (2,3):
+    for part in ("","partitioned by (g)","partitioned by (bucket(4, id), truncate(1, s))"):
+        n=f"t{v}{len(T)}"; T.append(n)
+        r=ice(f"create table {n} (id bigint, g int, x bigint, s varchar, d decimal(10,2), l int[]) {part} with ('format-version'='{v}')"); assert r[0]=="OK",r
+        D.execute(f"create table {n} (id bigint, g int, x bigint, s varchar, d decimal(10,2), l int[])")
+def val(): return f"({R.randint(0,60)},{R.choice([0,1,2,'null'])},{R.choice([R.randint(-50,50),'null'])},{R.choice(['null',repr(R.choice('abcd')+str(R.randint(0,9)))])},{R.randint(-999,999)/100},{R.choice(['null','[]','[1, 2]','[null, 3]'])})"
+def rows(n): return ", ".join(val() for _ in range(n))
+def cond(t,u=None):
+    c=[f"{t}.id < {R.randint(0,60)}",f"{t}.id = {R.randint(0,60)}",f"{t}.g = {R.randint(0,2)}",f"{t}.g is null",f"{t}.x > {R.randint(-50,50)}",f"{t}.s like '{R.choice('abcd')}%'",f"{t}.id % {R.randint(2,7)} = 0",
+       f"{t}.id in (select id from {R.choice(T)} where x > {R.randint(-20,60)})",f"exists (select 1 from {R.choice(T)} q where q.id = {t}.id and q.g = {R.randint(0,2)})",f"{t}.x = (select max(x) from {R.choice(T)})","true",f"not ({t}.g = 1)"]
+    if u: c+= [f"{u}.x > {t}.x",f"{u}.g = {t}.g"]
+    e=R.choice(c)
+    if R.random()<.35: e=f"({e} {R.choice(['and','or'])} {R.choice(c)})"
+    return e
+def sets(t,u=None):
+    o={"x":[f"{t}.x + 1","null","7",f"{t}.id * 2",f"(select count(*) from {R.choice(T)})"],"g":["1",f"{t}.g + 1","'2'"],"s":[f"{t}.s || 'z'","'q'","null","default"],"d":[f"{t}.d * 2","1.005",f"{t}.id"],"l":["[9]","null",f"{t}.l"]}
+    if u: o["x"]+= [f"{u}.x",f"{u}.x - {t}.x"]; o["s"].append(f"{u}.s"); o["l"].append(f"{u}.l")
+    k=R.sample(list(o),R.randint(1,3)); return ", ".join(f"{c} = {R.choice(o[c])}" for c in k)
+def src(uniq): 
+    u=R.choice(T)
+    return R.choice([f"(select id, max(g) g, max(x) x, max(s) s, max(d) d, max(l) l from {u} where {cond(u)} group by id)", f"(select id, max(g) g, max(x) x, max(s) s, max(d) d, max(l) l from (values {rows(5)}) v(id,g,x,s,d,l) group by id)"]) if uniq else R.choice([u,f"(values {rows(4)})"])
+def stmt():
+    t=R.choice(T); k=R.random()
+    if k<.2: return t,f"insert into {t} values {rows(R.randint(1,30))}"
+    if k<.27: return t,f"insert into {t} select id + {R.randint(1,9)}, g, x, s, d, l from {R.choice(T)} where {R.choice(['g','id'])} < 2"
+    if k<.42: return t,f"delete from {t} where {cond(t)}"
+    if k<.48: return t,f"delete from {t} using {R.choice(T)} u where {t}.id = u.id and {cond(t,'u')}"
+    if k<.65: return t,f"update {t} set {sets(t)} where {cond(t)}"
+    if k<.73: return t,f"update {t} set {sets(t,'u')} from {src(True)} u where {t}.id = u.id and {cond(t,'u')}"
+    if k<.75: return t,R.choice([f"truncate {t}",f"delete from {t}"])
+    w=[]
+    also=lambda *a: f" and {cond(*a)}" if R.random()<.5 else ""
+    for kind,a,acts in [("matched",("a","u"),["delete",f"update set {sets('a','u')}","do nothing","update set *","update by name"]),("not matched",("u",),["insert values (u.id, u.g, u.x, u.s, u.d, u.l)","insert (id, s) values (id, 'm')","insert *","insert by name","do nothing","insert (id, x) values (id + 1, default)"]),("not matched by source",("a",),["delete",f"update set {sets('a')}","do nothing"])]:
+        for _ in range(R.choice([0,1,1,2])):
+            c=also(*a); w.append(f"when {kind}{c} then {R.choice(acts)}")
+            if not c: break
+    if not w: w=["when matched then delete"]
+    return t,f"merge into {t} a using {src(True)} u on {R.choice(['a.id = u.id','a.id = u.id','a.id = u.id and a.g = u.g'])} {' '.join(w)}"
+bad=0; done=0; errs=0
+for i in range(steps):
+    t,q=stmt(); a,b=both(q)
+    if a[0]!=b[0] or (a[0]=="OK" and a[1]!=b[1] and not (q.startswith("delete") and " using " in q)):
+        bad+=1; print("ANSWER",i,q,"\n  ice",a,"\n  duck",b)
+        if a[0]!=b[0]:
+            if a[0]=="OK": break
+            sys.exit(1)
+    done+=a[0]=="OK"; errs+=a[0]!="OK"
+    o=f"select id,g,x,s,d,l::varchar l from {t} order by 1,2,3,4,5,6"
+    x,y=both(o)
+    if x!=y: bad+=1; print("ROWS",i,q,len(x[1]),len(y[1])); print([r for r in x[1] if r not in y[1]][:5],[r for r in y[1] if r not in x[1]][:5]); sys.exit(1)
+from pyiceberg.table import StaticTable
+import duckdb_ext_dir as X
+E=X.connect()
+for t in T:
+    v=int(open(f"{W}/{t}/metadata/version-hint.text").read()); m=f"{W}/{t}/metadata/v{v}.metadata.json"
+    want=D.execute(f"select id,g,x,s,d,l from {t} order by all").fetchall()
+    p=StaticTable.from_metadata(m).scan().to_arrow()
+    got=D.execute("select id,g,x,s,d,l from p order by all").fetchall()
+    if got!=want: bad+=1; print("PYICEBERG",t,len(got),len(want))
+    got=E.execute(f"select id,g,x,s,d,l from iceberg_scan('{m}') order by all").fetchall()
+    if got!=want: bad+=1; print("DUCKDB",t,len(got),len(want))
+print("seed",seed,"done",done,"refused by both",errs,"bad",bad)
+good=not bad; sys.exit(bad>0)
