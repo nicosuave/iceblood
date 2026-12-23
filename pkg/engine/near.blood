@@ -64,23 +64,28 @@ priv fn free_of(e: exec.Ex, id: u64) -> bool { !e.column_list().contains(id) }
 priv fn candidates(n: u64) -> u64 { std.num.max(100, n * 10) }
 
 /// The vector whose nearest rows `p` ends with, if the query lets an index find them, with how many lists to
-/// look at and how many rows to find. Every row has to count: with a filter, those found might all fail it.
-priv fn approx_order(p: Pipe, d: ScanDraft, end: exec.Finish) -> Option<(vector.Query, u64, u64)> {
+/// look at and how many rows to find. Filters are not its concern: see [[is_filtered]].
+priv fn approx_order(p: Pipe, d: ScanDraft, end: exec.Finish) -> Option<(vector.Query, scan.Nearest)> {
     let .Top { keys, limit, offset, .. } = end else { return .None }
     if keys.len() == 0 || keys[0].nulls_first || limit == 0 || limit > MOST_NEAREST || offset > MOST_NEAREST { return .None }
-    let s: view scan.ScanSpec = d.spec
-    if s.ranges.len() + s.members.len() + s.either.len() + s.search.len() + s.inside.len() + s.fields.len() > 0 || s.only is .Some(_) || s.columns.any(|c: scan.Column| -> bool { c.one_of.len() > 0 || c.within.len() > 0 || c.only_null }) { return .None }
+    if !p.steps.all(|s: exec.Step| -> bool { s is .Filter { .. } | .Compute { .. } }) { return .None }
     for step in p.steps {
-        let .Compute { items } = step else { return .None }
+        let .Compute { items } = step else { continue }
         for (id, e) in items {
             if id != keys[0].id || e.op != .Call(.Distance) || e.w == 0 || e.args.len() != 2 { continue }
             let m: vector.Metric = vector.Metric.of(e.v)
             // More similar is nearer.
             if keys[0].descending != (m is .Cosine | .Dot) { return .None }
-            for c in d.ids { if near_of(e, c) is .Some(q) { return .Some((move q, e.w.to_u64(), candidates(limit + offset))) } }
+            for c in 0..d.ids.len() { if near_of(e, d.ids[c]) is .Some(q) { return .Some((move q, scan.Nearest { col: c, lists: e.w.to_u64(), least: limit + offset, most: candidates(limit + offset) })) } }
         }
     }
     .None
+}
+
+/// Whether not all rows of its table come out of `p`. Those that an index found might then all be missing.
+priv fn is_filtered(p: Pipe, d: ScanDraft) -> bool {
+    let s: view scan.ScanSpec = d.spec
+    s.ranges.len() + s.members.len() + s.either.len() + s.search.len() + s.inside.len() > 0 || s.columns.any(|c: scan.Column| -> bool { c.one_of.len() > 0 || c.within.len() > 0 || c.only_null }) || p.steps.any(|s: exec.Step| -> bool { s is .Filter { .. } })
 }
 
 /// Where a query wants more rows than this, looking at all of them is as good.
@@ -91,7 +96,7 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Pipe {
     let .Scan(d) = p.source else { return p.clone() }
     let out: Pipe = p.clone()
     let u: ScanDraft = d.clone()
-    let approx: Option<(vector.Query, u64, u64)> = approx_order(p, d, end)
+    let approx: Option<(vector.Query, scan.Nearest)> = if is_filtered(p, d) { .None } else { approx_order(p, d, end) }
     let any: bool = false
     for c in 0..d.ids.len() {
         if !(d.types[c] is .Nested(_)) || !d.spec.columns[c].output || ends_with(end, d.ids[c]) { continue }
@@ -119,7 +124,7 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Pipe {
             let col: scan.Column = d.spec.columns[c].clone()
             col.kind = .Float
             col.near = .Some(found[i].clone())
-            if approx is .Some((q, lists, most)) && q == found[i] { u.spec.nearest = .Some(scan.Nearest { col: if i == 0 { c } else { u.ids.len() }, lists: lists, most: most }) }
+            if approx is .Some((q, want)) && q == found[i] { u.spec.nearest = .Some(scan.Nearest { col: if i == 0 { c } else { u.ids.len() }, ..want }) }
             if i == 0 {
                 u.ids[c] = now[i]
                 u.types[c] = .Int
@@ -136,11 +141,88 @@ priv fn near_data(mut r: Runner, p: Pipe, end: exec.Finish) -> Pipe {
     out
 }
 
-/// Whether `p`, which let an index choose its rows, gave fewer than the query wants.
-priv fn is_short(p: Pipe, end: exec.Finish, stats: scan.ScanStats, rows: u64) -> bool {
+/// The steps of `p` that decide which of its rows come out, and the columns those read.
+priv fn deciding(p: Pipe) -> (Vec<exec.Step>, Vec<u64>) {
+    let read: Vec<u64> = []
+    let steps: Vec<exec.Step> = []
+    for i in 0..p.steps.len() {
+        match p.steps[p.steps.len() - 1 - i] {
+            .Filter { all } => {
+                for e in all { want_ids(mut read, e.column_list()) }
+                steps.push(.Filter { all: all.clone() })
+            }
+            .Compute { items } => {
+                let some: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if read.contains(id)]
+                if some.len() == 0 { continue }
+                for (_, e) in some { want_ids(mut read, e.column_list()) }
+                steps.push(.Compute { items: move some })
+            }
+            _ => {}
+        }
+    }
+    steps.reverse()
+    (move steps, move read)
+}
+
+/// `p`, which ends with the rows nearest to a vector, without its filters and over only the rows that pass them,
+/// with how many those are. An index can then choose among these, which it couldn't do for the filters
+/// themselves. `.None` where no index would, or where the filters are about the vectors too.
+/// Filtering first is what ACORN and Lance call prefiltering.
+priv fn prefiltered(mut r: Runner, p: Pipe, end: exec.Finish, pool: objstore.Pool) -> Option<(Pipe, u64)>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Scan(d) = p.source else { return .None }
+    if d.spec.only is .Some(_) || !is_filtered(p, d) { return .None }
+    let .Some((q, want)) = approx_order(p, d, end) else { return .None }
+    if !scan.has_vector_index(r.tables[d.table].table, d.spec.columns[want.col].field_id, q) { return .None }
+    let (steps, read) = deciding(p)
+    if read.contains(d.ids[want.col]) { return .None }
+
+    let thin: ScanDraft = d.clone()
+    for c in 0..thin.ids.len() { thin.spec.columns[c].output = read.contains(thin.ids[c]) }
+    let place: u64 = 0
+    if d.spec.place is .Some(c) {
+        place = d.ids[c]
+        thin.spec.columns[c].output = true
+    } else {
+        place = new_id(mut r, .Int)
+        thin.spec.place = .Some(thin.ids.len())
+        thin.ids.push(place)
+        thin.types.push(.Int)
+        thin.spec.columns.push(scan.Column { field_id: -1, name: "", kind: .Int })
+    }
+    let t: u64 = run_pipe(mut r, Pipe { source: .Scan(move thin), steps: move steps }, .Collect { ids: [place] }, pool)?
+    r.ctx.load(t)?
+
+    let u: ScanDraft = d.clone()
+    u.spec.only = .Some(rows_by_file(r.ctx, t, place, place))
+    u.spec.ranges = []
+    u.spec.members = []
+    u.spec.either = []
+    u.spec.inside = []
+    u.spec.fields = []
+    u.spec.search = []
+    u.shown = []
+    let out = Pipe { source: .One, steps: [s.clone() for s in p.steps if s is .Compute { .. }] }
+    let later: Vec<u64> = []
+    for s in out.steps { if s is .Compute { items } { for (_, e) in items { want_ids(mut later, e.column_list()) } } }
+    for c in 0..u.ids.len() {
+        let was: scan.Column = u.spec.columns[c].clone()
+        u.spec.columns[c].one_of = []
+        u.spec.columns[c].within = []
+        u.spec.columns[c].within_or_null = false
+        u.spec.columns[c].only_null = false
+        u.spec.columns[c].output = was.output && (later.contains(u.ids[c]) || ends_with(end, u.ids[c]))
+    }
+    out.source = .Scan(move u)
+    .Some((move out, r.ctx.rows(t)))
+}
+
+/// Whether `p`, which let an index choose its rows, gave fewer than the query wants of the `n` there are.
+priv fn is_short(p: Pipe, end: exec.Finish, stats: scan.ScanStats, rows: u64, n: u64) -> bool {
     let .Scan(d) = p.source else { return false }
-    let .Top { limit, .. } = end else { return false }
-    d.spec.nearest is .Some(_) && stats.searched > 0 && rows < limit
+    let .Top { limit, offset, .. } = end else { return false }
+    d.spec.nearest is .Some(_) && stats.searched > 0 && rows < std.num.min(limit, n - std.num.min(n, offset))
 }
 
 /// `p` without an index.

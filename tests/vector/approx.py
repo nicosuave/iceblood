@@ -1,6 +1,6 @@
 # approx.py BIN LAKE SEED N: a random table that is filled, indexed, added to, deleted from and reindexed in turn, with N searches
 # through its vector indexes, each compared with the exact search (which mix.py compares with DuckDB). Whatever an index misses, a
-# search gives as many rows, in order, each with its right distance; and where every row is a candidate it gives the exact answer.
+# search gives as many rows, in order, each with its right distance and one that passes the filter; and where every row is a candidate it gives the exact answer.
 import os, sys, subprocess, csv, io, random, shutil
 B, L, S, N = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]); R = random.Random(S); T = f'approx{S}'
 shutil.rmtree(f'{L}/{T}', ignore_errors=True)
@@ -38,14 +38,14 @@ for i in range(N):
     elif q < .15: run(f'reindex {T}')
     elif q < .25: run(f'delete from {T} where id % {R.randint(2, 9)} = {R.randint(0, 3)}', True)
     f, way = R.choice(F); k = R.choice([1, 3, 10, 50, 400]); off = R.choice([0, 0, 0, 5]); lists = R.choice([1, 3, 20, 5000]); u = text(vec())
-    where = R.choice([''] * 4 + [' where id % 3 = 1', ' where v is not null'])
+    where = R.choice([''] * 4 + [' where id % 3 = 1', ' where v is not null', f' where id < {R.randint(0, at)}', f' where id between {at // 3} and {at // 3 + 20} and id % 2 = 0', f' where id % 7 <> 2 and id > {R.randint(0, at)}', f' where {f}(v, {u}) > 1'])
     got = run(f'select id, approx_{f}(v, {u}, {lists}) as x from {T}{where} order by x {way} nulls last limit {k} offset {off}')
     want = run(f'select id, {f}(v, {u}) as x from {T}{where} order by x {way} nulls last limit {k} offset {off}')
-    true = dict(run(f'select id, {f}(v, {u}) from {T}'))
-    ok = len(got) == len(want) and len({r[0] for r in got}) == len(got) and all(same(x, true[r]) for r, x in got)
+    true = dict(run(f'select id, {f}(v, {u}) from {T}{where}'))
+    ok = len(got) == len(want) and len({r[0] for r in got}) == len(got) and all(r in true and same(x, true[r]) for r, x in got)
     xs = [x for _, x in got if x is not None and x == x]; ok = ok and xs == sorted(xs, reverse=way == 'desc')
     # Every list, and every row a candidate. A null, and a distance of 0 / 0, no index knows of.
-    if where or (lists == 5000 and max(100, 10 * (k + off)) >= len(true)):
+    if 'v' in where or (lists == 5000 and max(100, 10 * (k + off)) >= len(true)):
         full += 1; ok = ok and all(same(a[1], b[1]) for a, b in zip(got, want))
     elif want: hit[0] += len(set(got) & set(want)); hit[1] += len(want)
     if not ok: bad += 1; print('DIFF', S, f, way, k, off, lists, where, len(true), 'got', got[:3], len(got), 'want', want[:3], len(want), [(a, b) for a, b in zip(got, want) if not same(a[1], b[1])][:2])

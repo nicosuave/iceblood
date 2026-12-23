@@ -12,7 +12,18 @@ priv struct Region {
     priv search: vector.Search,
     /// For each of the part's files its number among the data files, if it is one, and that of its first row.
     priv files: Vec<(Option<u64>, u64)>,
+    /// How many of the search's lists were looked through, and whether one was damaged.
+    priv seen: u64 = 0,
+    priv bad: bool = false,
+    /// A bit for each row that counts, or nothing if all do, and how many those are.
+    priv marks: Vec<u64> = [],
+    priv n: u64 = 0,
+    /// Whether those are so few that they are all candidates.
+    priv few: bool = false,
 }
+
+/// Up to this many rows are all measured: that reads about as much as the lists of a search do.
+priv const FEW: u64 = 1000
 
 /// Finds the rows of the files `data` that `spec.nearest` asks for: for each file its rows, ascending, or
 /// none where no index says. An index file that is gone counts as no index. Where an index has the vectors
@@ -38,36 +49,32 @@ priv fn find_nearest(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec,
     let .Some(q) = spec.columns[want.col].near else { return out }
     if data.len() == 0 || !q.has_length() { return out }
     let regions: Vec<Region> = open_regions(t, data, spec.columns[want.col].field_id, q, want, pool)?
-    let urls: Vec<str> = []
-    let ranges: Vec<objstore.Range> = []
-    for g in regions { for (k, _) in g.search.lists {
-        let s: vector.Span = g.part.span(k)
-        urls.push(g.url.clone())
-        ranges.push(objstore.Range { off: g.at + s.from, len: s.to - s.from })
-    } }
-    let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    if spec.only is .Some(only) { for g in 0..regions.len() { regions[g].mark(data, only, want.most) } }
+    look_through(mut regions, want, pool)?
     // Estimates of different parts are of the same distance, so the best of all count.
     let best: Vec<(f32, u64, u32)> = []
     let rows: Vec<Vec<u32>> = [[] for _ in data]
     let known: Vec<bool> = [false for _ in data]
-    let next: u64 = 0
+    let sure: Vec<(f32, u64, u32)> = []
     for g in 0..regions.len() {
-        let bad: bool = false
-        for i in 0..regions[g].search.lists.len() {
-            if !bad && !looked(mut regions[g], i, got[next + i]) { bad = true }
-        }
-        next += regions[g].search.lists.len()
-        if bad { continue }
+        if regions[g].bad { continue }
         for (f, _) in regions[g].files { if f is .Some(i) { known[i] = true } }
+        for r in regions[g].part.odd { if regions[g].counts(r) { put_row(mut rows, regions[g].files, r) } }
+        if regions[g].few {
+            for r in regions[g].marked() { sure.push((0.0, g, r)) }
+            continue
+        }
         for (x, r) in regions[g].search.found() { best.push((x, g, r)) }
-        for r in regions[g].part.odd { put_row(mut rows, regions[g].files, r) }
     }
     best.sort_by { (a: (f32, u64, u32), b: (f32, u64, u32)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } }
     best.truncate(std.num.min(want.most, best.len()))
+    best.append_copy(sure)
     for (_, g, r) in best { put_row(mut rows, regions[g].files, r) }
     for i in 0..out.len() {
         if !known[i] { continue }
         rows[i].sort()
+        // One without a code can also be among the few.
+        rows[i].dedup()
         out[i] = .Some(std.mem.take(mut rows[i]))
     }
     measure_found(regions, best, q, data, out, pool, mut fars)?
@@ -103,8 +110,76 @@ priv fn measure_found(regions: Vec<Region>, best: Vec<(f32, u64, u32)>, q: vecto
     }
 }
 
+/// Lets only the rows `only` count.
+@overflow(wrap)
+priv fn Region.mark(mut g: Region, data: Vec<iceberg.Entry>, only: Vec<FileRows>, most: u64) {
+    g.marks = Vec.filled<u64>(g.part.rows / 64 + 1, 0)
+    for (f, base) in g.files {
+        let .Some(i) = f else { continue }
+        for o in only {
+            if o.url != data[i].url { continue }
+            for r in o.rows { if r < data[i].rows { g.marks[(base + r) >> 6] |= 1u64 << ((base + r) & 63).to_u32() } }
+            g.n += o.rows.len()
+        }
+    }
+    g.few = g.n <= std.num.max(FEW, most)
+    // Without vectors of its own the index has nothing to say about them.
+    if g.few && !g.part.whole { g.bad = true }
+}
+
+priv fn Region.counts(g: Region, r: u32) -> bool { g.marks.len() == 0 || (g.marks[(r >> 6).to_u64()] >> (r & 63)) & 1 == 1 }
+
+priv fn Region.marked(g: Region) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in 0..g.marks.len() {
+        let bits: u64 = g.marks[w]
+        while bits != 0 {
+            out.push((w * 64 + std.u64.trailing_zeros(bits)).to_u32())
+            bits = bits & (bits - 1)
+        }
+    }
+    out
+}
+
+/// Looks through as many lists of each part as are asked for. Where only some rows count, more lists have as
+/// many of them. As long as too few are found, twice as many lists are looked at (Lance and DuckIR do so too).
+priv fn look_through(mut regions: Vec<Region>, want: Nearest, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    for g in 0..regions.len() {
+        if regions[g].marks.len() == 0 || regions[g].few { continue }
+        let all: u64 = regions[g].search.clusters()
+        // The nearest of fewer rows are farther away. Half as many again for each halving keeps what is found level.
+        let halvings: u64 = std.u64.ilog2(std.num.max(regions[g].part.rows / regions[g].n, 1)).to_u64()
+        regions[g].search.widen(std.num.min(std.num.max(want.lists * (2 + halvings) / 2, 2 * want.most * all / regions[g].n), all))
+    }
+    loop {
+        let urls: Vec<str> = []
+        let ranges: Vec<objstore.Range> = []
+        let of: Vec<(u64, u64)> = []
+        for g in 0..regions.len() {
+            if regions[g].bad || regions[g].few { continue }
+            for i in regions[g].seen..regions[g].search.lists.len() {
+                let s: vector.Span = regions[g].part.span(regions[g].search.lists[i].0)
+                urls.push(regions[g].url.clone())
+                ranges.push(objstore.Range { off: regions[g].at + s.from, len: s.to - s.from })
+                of.push((g, i))
+            }
+        }
+        if of.len() == 0 { return }
+        let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+        for k in 0..got.len() {
+            let (g, i) = of[k]
+            if !regions[g].bad && !looked(mut regions[g], i, got[k]) { regions[g].bad = true }
+        }
+        for g in 0..regions.len() {
+            if regions[g].bad || regions[g].few { continue }
+            regions[g].seen = regions[g].search.lists.len()
+            if regions[g].search.found().len() < want.least { regions[g].search.widen(std.num.min(regions[g].seen * 2, regions[g].search.clusters())) }
+        }
+    }
+}
+
 priv fn looked(mut g: Region, i: u64, bytes: Vec<u8>) -> bool {
-    let r: Result<(), vector.Damaged> = try g.search.look(g.part, i, bytes)
+    let r: Result<(), vector.Damaged> = try g.search.look(g.part, i, bytes, g.marks)
     r is .Ok(_)
 }
 
@@ -156,6 +231,12 @@ priv fn open_regions(t: iceberg.Table, data: Vec<iceberg.Entry>, field: i32, q: 
         out.push(Region { url: urls[k].clone(), at: blobs[k].offset, part: move p, search: move s, files: move files })
     }
     out
+}
+
+/// Whether `t` has an index of the vectors in column `field` for `q`, as far as its metadata tells.
+pub fn has_vector_index(t: iceberg.Table, field: i32, q: vector.Query) -> bool {
+    let (_, _, blobs) = heads_of(t, vector.PART_TYPE, [field])
+    blobs.any(|b: puffin.Blob| -> bool { b.prop("metric") == .Some(q.metric.name()) })
 }
 
 /// A vector index of a table's column, over all its parts.
