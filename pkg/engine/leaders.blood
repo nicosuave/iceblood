@@ -1,0 +1,164 @@
+/// The first row of each partition of a table, `row_number() OVER (PARTITION BY k ORDER BY t DESC) = 1`,
+/// without a sort. An aggregate finds where each one is, and a second scan reads the other columns of those
+/// rows alone. That is DuckDB's `TopNWindowElimination`, for one row and one sort key. DuckDB joins the
+/// rows found with a second scan of the table, by row number too, only for few partitions. A row whose sort
+/// key is null has a place in the order, which an aggregate of non-null keys would leave out.
+namespace engine
+
+/// How many rows a partition must have on average, for each one wanted of it, for reading those again to pay,
+/// with texts or many columns left to read.
+priv const LEADER_ROWS: f64 = 2.0
+/// The same with a few numbers, which cost little to take along: where that also saves a sort, and where not.
+priv const LIGHT_LEADERS: f64 = 8.0
+priv const LIGHT_ROWS: f64 = 64.0
+
+/// The rows of `below` that come first by `calls`, with their number, where the filters `all` want no others.
+/// `.None` when this can't find them.
+priv fn leaders(mut r: Runner, below: Plan, calls: Vec<exec.WindowCall>, all: Vec<exec.Ex>, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if calls.len() != 1 || calls[0].kind != .RowNumber || calls[0].order.len() != 1 || calls[0].partition.len() == 0 || most_wanted(calls, all) != .Some(1) { return .None }
+    let .Some(.Scan { table, ids, filter, .. }) = lone_scan(below) else { return .None }
+    let k: exec.SortKey = calls[0].order[0].clone()
+    let by: Vec<u64> = []
+    for id in calls[0].partition { if !by.contains(id) { by.push(id) } }
+    let typ: exec.Type = r.columns[k.id].typ
+    if by.contains(k.id) || !(typ.is_number() || typ.is_moment() || typ is .Date | .Time) { return .None }
+    // Zeros of either sign are one partition.
+    if by.any(|id: u64| -> bool { r.columns[id].typ == .Double || r.columns[id].typ is .Nested(_) }) { return .None }
+    let first: Vec<u64> = by.clone()
+    first.push(k.id)
+    let shared: Vec<Vec<u64>> = []
+    let thin: Plan = prune(below, first, mut shared)
+    let .Some(.Scan { ids: few, fields: few_fields, extra, .. }) = lone_scan(thin) else { return .None }
+    let (rows, _) = estimate(mut r, thin)
+    if rows < SMALL { return .None }
+
+    // Without other columns the groups are the answer.
+    let whole: bool = below.outputs().all(|id: u64| -> bool { first.contains(id) })
+    let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in by]
+    let heavy: bool = is_heavy([id for id in ids if !first.contains(id)], r.columns)
+    if !whole && quiet_guess(mut r, .Aggregate { input: thin.clone(), agg: AggInfo { keys: keys.clone(), aggs: [] } }) * (if heavy { LEADER_ROWS } else { LIGHT_LEADERS }) > rows { return .None }
+
+    let at: exec.Ex = exec.Ex.col(k.id, typ)
+    let (best, null_one, top, place): (u64, u64, u64, u64) = (new_id(mut r, .Int), new_id(mut r, .Int), new_id(mut r, typ), new_id(mut r, .Int))
+    let agg = AggInfo { keys: move keys, aggs: [exec.Agg { id: top, kind: if k.descending { .Max } else { .Min }, arg: [at.clone()] }] }
+    let read: Plan = thin.clone()
+    let mine: exec.Ex = exec.Ex.col(place, .Int)
+    if !whole || k.nulls_first { agg.aggs.push(exec.Agg { id: null_one, kind: .Any, arg: [mine.clone()], filter: [exec.Ex.call1(.IsNull, .Bool, at.clone())] }) }
+    if !whole { agg.aggs.push(exec.Agg { id: best, kind: if k.descending { .MostBy } else { .LeastBy }, arg: [mine.clone(), at.clone()] }) }
+    if !whole || k.nulls_first {
+        let (with, from): (Vec<u64>, Vec<u64>) = (few.clone(), few_fields.clone())
+        with.push(place)
+        from.push(PLACE)
+        read = over_leaf(thin, .Scan { table: table, ids: move with, fields: move from, filter: filter.clone(), extra: extra.clone() })
+    }
+    let p: Pipe = lower(mut r, read, [], pool)?
+    let t: u64 = finish(mut r, p, .Aggregate { keys: by.clone(), aggs: agg.aggs.clone(), sets: [], grouping: [] }, pool)?
+    r.ctx.load(t)?
+
+    let made: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in by]
+    let (null_at, best_at): (exec.Ex, exec.Ex) = (exec.Ex.col(null_one, .Int), exec.Ex.col(best, .Int))
+    // A null that comes first is the value, where there is one.
+    let value: exec.Ex = exec.Ex.col(top, typ)
+    made.push((k.id, if k.nulls_first { exec.Ex { op: .Case, typ: typ, args: [exec.Ex.call1(.IsNull, .Bool, null_at.clone()), move value, exec.Ex.null(typ)] } } else { value.clone() }))
+    if whole { return .Some(ranked_first(.Project { input: .Stored { table: t, ids: stored_ids(by, agg) }, items: move made }, calls[0].id, below.outputs(), r.columns)) }
+
+    let found: u64 = new_id(mut r, .Int)
+    made.push((found, if k.nulls_first { exec.Ex.call2(.Coalesce, .Int, move null_at, move best_at) } else { exec.Ex.call2(.Coalesce, .Int, move best_at, move null_at) }))
+    let kept: Vec<u64> = [id for (id, _) in made]
+    let which: Pipe = lower(mut r, .Project { input: .Stored { table: t, ids: stored_ids(by, agg) }, items: move made }, [], pool)?
+    let s: u64 = finish(mut r, which, .Collect { ids: kept.clone() }, pool)?
+    .Some(ranked_first(with_rest(mut r, below, s, kept, found, place, first, [], pool)?, calls[0].id, below.outputs(), r.columns))
+}
+
+/// The rows of `below` that rank low enough by `calls` for the filters `all`, with what `calls` gives them, where
+/// ranking the few columns this takes and reading the rest later saves enough. `most` is the highest rank wanted.
+priv fn ranked_late(mut r: Runner, below: Plan, calls: Vec<exec.WindowCall>, all: Vec<exec.Ex>, most: u64, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(.Scan { table, ids, filter, .. }) = lone_scan(below) else { return .None }
+    let first: Vec<u64> = []
+    for c in calls { for id in c.reads() { if !first.contains(id) { first.push(id) } } }
+    let shared: Vec<Vec<u64>> = []
+    let thin: Plan = prune(below, first, mut shared)
+    let .Some(.Scan { ids: few, fields: few_fields, extra, .. }) = lone_scan(thin) else { return .None }
+    let later: Vec<u64> = [id for id in ids if !few.contains(id) && !first.contains(id)]
+    if later.len() == 0 { return .None }
+    let (rows, _) = estimate(mut r, thin)
+    if rows < SMALL { return .None }
+    let keys: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, r.columns[id].typ)) for id in calls[0].partition]
+    let parts: f64 = if keys.len() == 0 { 1.0 } else { quiet_guess(mut r, .Aggregate { input: thin.clone(), agg: AggInfo { keys: move keys, aggs: [] } }) }
+    if parts * most.to_f64() * (if is_heavy(later, r.columns) { LEADER_ROWS } else { LIGHT_ROWS }) > rows { return .None }
+
+    let place: u64 = new_id(mut r, .Int)
+    let (with, from): (Vec<u64>, Vec<u64>) = (few.clone(), few_fields.clone())
+    with.push(place)
+    from.push(PLACE)
+    let read: Plan = over_leaf(thin, .Scan { table: table, ids: move with, fields: move from, filter: filter.clone(), extra: extra.clone() })
+    let kept: Vec<u64> = first.clone()
+    kept.push(place)
+    let source: Plan = .Project { input: move read, items: [(id, exec.Ex.col(id, r.columns[id].typ)) for id in kept] }
+    let p: Pipe = windowed(mut r, source, calls, .Some(most), pool)?
+    for c in calls { kept.push(c.id) }
+    // What the filters say of other columns waits until those are there.
+    with_filter(mut p, [e.clone() for e in all if e.within(kept)])
+    let s: u64 = finish(mut r, p, .Collect { ids: kept.clone() }, pool)?
+    let outs: Vec<u64> = below.outputs()
+    for c in calls { outs.push(c.id) }
+    .Some(.Project { input: with_rest(mut r, below, s, kept, place, place, first, [c.id for c in calls], pool)?, items: [(id, exec.Ex.col(id, r.columns[id].typ)) for id in outs] })
+}
+
+/// `below` over the rows of its scan that column `found` of table `s` names, joined with the other columns `kept`
+/// of `s`. `place` is the column a scan first gave the places in, `first` are columns that needn't be read, and
+/// `more` those of `s` to hand on.
+priv fn with_rest(mut r: Runner, below: Plan, s: u64, kept: Vec<u64>, found: u64, place: u64, first: Vec<u64>, more: Vec<u64>, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Some(.Scan { table, ids, fields, .. }) = lone_scan(below) else { fail wrong("a scan was expected") }
+    r.ctx.load(s)?
+    let later: Vec<u64> = [i for i in 0..ids.len() if !first.contains(ids[i])]
+    let (u, late): (u64, Vec<u64>) = fetch_rows(mut r, s, found, place, table, [ids[i] for i in later], [fields[i] for i in later], pool)?
+    let both = Region {
+        parts: [Plan.Stored { table: s, ids: kept.clone() }, Plan.Stored { table: u, ids: late.clone() }], hung: [],
+        all: [exec.Ex.eq(exec.Ex.col(found, .Int), exec.Ex.col(late[late.len() - 1], .Int))], ids: ids.clone(),
+    }
+    both.ids.append_copy(more)
+    // The filters above the scan hold for these rows and are cheap to run again.
+    carrying(below, .Region { inner: move both }, more, r.columns)
+}
+
+/// [[over_leaf]] where columns `more` of the leaf come out too.
+priv fn carrying(p: Plan, leaf: Plan, more: Vec<u64>, columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Scan { .. } => leaf.clone(),
+        .Project { input, items } => {
+            let all: Vec<(u64, exec.Ex)> = items.clone()
+            for id in more { all.push((id, exec.Ex.col(id, columns[id].typ))) }
+            .Project { input: carrying(input, leaf, more, columns), items: move all }
+        }
+        .Region { inner } => {
+            let out: Region = inner.clone()
+            out.parts = [carrying(inner.parts[0], leaf, more, columns)]
+            out.ids.append_copy(more)
+            .Region { inner: move out }
+        }
+        _ => p.over([carrying(i, leaf, more, columns) for i in p.inputs()]),
+    }
+}
+
+priv fn stored_ids(by: Vec<u64>, agg: AggInfo) -> Vec<u64> {
+    let out: Vec<u64> = by.clone()
+    for a in agg.aggs { out.push(a.id) }
+    out
+}
+
+/// The columns `ids` of `p`, and `id`, which is 1.
+priv fn ranked_first(p: Plan, id: u64, ids: Vec<u64>, columns: Vec<ColumnInfo>) -> Plan {
+    let items: Vec<(u64, exec.Ex)> = [(x, exec.Ex.col(x, columns[x].typ)) for x in ids]
+    items.push((id, exec.Ex.int(1)))
+    .Project { input: p.clone(), items: move items }
+}
+
+/// Whether keeping columns `ids` of every row costs much.
+priv fn is_heavy(ids: Vec<u64>, columns: Vec<ColumnInfo>) -> bool { ids.len() >= 4 || ids.any(|id: u64| -> bool { columns[id].typ.is_bytes() }) }
