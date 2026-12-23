@@ -1,0 +1,100 @@
+"""A small Iceberg REST catalog for tests that write, over any S3. Its metadata comes from pyiceberg, so a commit
+that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
+FLAKY=N in the environment: every Nth commit is made but answered with 500."""
+import sys,json,os,threading,uuid
+from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
+from urllib.parse import unquote,urlsplit
+import boto3
+from pyiceberg.schema import Schema
+from pyiceberg.partitioning import PartitionSpec
+from pyiceberg.table.sorting import SortOrder
+from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.update import update_table_metadata
+from pyiceberg.table import CommitTableRequest
+PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
+s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
+FLAKY=int(os.environ.get('FLAKY','0'))
+L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
+def store(m,loc):
+    u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
+    p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=m.model_dump_json().encode()); return u
+CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
+class H(BaseHTTPRequestHandler):
+    protocol_version='HTTP/1.1'
+    def log_message(s,*a): pass
+    def out(s,code,obj=None):
+        b=b'' if obj is None else (obj if isinstance(obj,bytes) else json.dumps(obj).encode())
+        s.send_response(code); s.send_header('Content-Type','application/json'); s.send_header('Content-Length',str(len(b))); s.end_headers(); s.wfile.write(b)
+    def err(s,code,typ,msg): print('ERR',code,typ,msg,flush=True); s.out(code,{'error':{'message':msg,'type':typ,'code':code}})
+    def table(s,k): u,m=T[k]; s.out(200,json.dumps({'metadata-location':u,'metadata':json.loads(m.model_dump_json()),'config':CFG}).encode())
+    def do(s):
+        n=int(s.headers.get('Content-Length') or 0); body=json.loads(s.rfile.read(n) or b'{}'); p=[unquote(x) for x in urlsplit(s.path).path.strip('/').split('/')]
+        with L:
+            try: s.go(s.command,p[1:],body)
+            except Exception as e: import traceback; traceback.print_exc(); s.err(400,'BadRequestException',repr(e)[:500])
+    do_GET=do_POST=do_DELETE=do_HEAD=do
+    def go(s,m,p,b):
+        if p==['config']: return s.out(200,{'defaults':{},'overrides':{}})
+        if p==['tables','rename'] or p==['views','rename']:
+            S=T if p[0]=='tables' else V
+            a,z=[tuple(b[k]['namespace'])+(b[k]['name'],) for k in('source','destination')]
+            if a not in S: return s.err(404,'NoSuchTableException','no')
+            if z in T or z in V: return s.err(409,'AlreadyExistsException','taken')
+            S[z]=S.pop(a); return s.out(204)
+        if p==['namespaces']:
+            if m=='GET': return s.out(200,{'namespaces':[list(k) for k in SPACES]})
+            k=tuple(b['namespace'])
+            if k in SPACES: return s.err(409,'AlreadyExistsException','there')
+            SPACES[k]={}; return s.out(200,{'namespace':list(k),'properties':{}})
+        ns=tuple(p[1].split('\x1f'))
+        if ns not in SPACES: return s.err(404,'NoSuchNamespaceException','no namespace')
+        if len(p)==2:
+            if m=='DELETE':
+                if any(k[:-1]==ns for k in list(T)+list(V)): return s.err(409,'NamespaceNotEmptyException','not empty')
+                del SPACES[ns]; return s.out(204)
+            return s.out(200,{'namespace':list(ns),'properties':{}})
+        S=T if p[2]=='tables' else V
+        if len(p)==3:
+            if m=='GET': return s.out(200,{'identifiers':[{'namespace':list(k[:-1]),'name':k[-1]} for k in S if k[:-1]==ns]})
+            k=ns+(b['name'],)
+            if k in T or k in V: return s.err(409,'AlreadyExistsException','there')
+            if S is V:
+                v={'view-uuid':str(uuid.uuid4()),'format-version':1,'location':b.get('location') or f"s3://{BUCKET}/{'/'.join(k)}",'current-version-id':b['view-version']['version-id'],'versions':[b['view-version']],'version-log':[{'timestamp-ms':b['view-version']['timestamp-ms'],'version-id':b['view-version']['version-id']}],'schemas':[b['schema']],'properties':b.get('properties',{})}
+                V[k]=v; return s.out(200,{'metadata-location':'s3://none','metadata':v,'config':{}})
+            pr={x:str(y) for x,y in b.get('properties',{}).items()}
+            md=new_table_metadata(Schema.model_validate(b['schema']),PartitionSpec.model_validate(b.get('partition-spec') or {'spec-id':0,'fields':[]}),SortOrder.model_validate(b.get('write-order') or {'order-id':0,'fields':[]}),b.get('location') or f"s3://{BUCKET}/{'/'.join(k)}-{uuid.uuid4().hex[:6]}",pr)
+            if b.get('stage-create'):
+                STAGED[k]=md; return s.out(200,json.dumps({'metadata':json.loads(md.model_dump_json()),'config':CFG}).encode())
+            T[k]=(store(md,None),md); return s.table(k)
+        k=ns+(p[3],)
+        if S is V:
+            if k not in V: return s.err(404,'NoSuchViewException','no view')
+            if m=='DELETE': del V[k]; return s.out(204)
+            if m=='POST':
+                for u in b['updates']:
+                    if u['action']=='add-schema': V[k]['schemas'].append(u['schema'])
+                    if u['action']=='add-view-version': V[k]['versions'].append(u['view-version'])
+                    if u['action']=='set-current-view-version': V[k]['current-version-id']=V[k]['versions'][-1]['version-id'] if u['view-version-id']==-1 else u['view-version-id']
+            return s.out(200,{'metadata-location':'s3://none','metadata':V[k],'config':{}})
+        if m=='POST':
+            new=any(r['type']=='assert-create' for r in b['requirements'])
+            if new:
+                if k in T: return s.err(409,'CommitFailedException','exists')
+                b['requirements']=[r for r in b['requirements'] if r['type']!='assert-create']
+                r=CommitTableRequest.model_validate({'identifier':{'namespace':list(ns),'name':p[3]},**b})
+                from pyiceberg.catalog import MetastoreCatalog as SqlCatalog
+                md=update_table_metadata(SqlCatalog._empty_table_metadata(),r.updates)
+                T[k]=(store(md,None),md); return s.table(k)
+            if k not in T: return s.err(404,'NoSuchTableException','no table')
+            r=CommitTableRequest.model_validate({'identifier':{'namespace':list(ns),'name':p[3]},**b})
+            u,md=T[k]
+            for q in r.requirements:
+                try: q.validate(md)
+                except Exception as e: return s.err(409,'CommitFailedException',str(e))
+            md=update_table_metadata(md,r.updates,metadata_location=u); T[k]=(store(md,None),md); N.append(1)
+            if FLAKY and len(N)%FLAKY==0: return s.err(500,'CommitStateUnknownException','lost')
+            return s.table(k)
+        if k not in T: return s.err(404,'NoSuchTableException','no table')
+        if m=='DELETE': del T[k]; return s.out(204)
+        s.table(k)
+ThreadingHTTPServer(('127.0.0.1',PORT),H).serve_forever()

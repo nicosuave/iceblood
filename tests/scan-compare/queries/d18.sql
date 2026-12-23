@@ -1,0 +1,1 @@
+select l_shipinstruct, l_shipmode, l_comment from lineitem where l_shipmode in ('RAIL','SHIP') and l_shipdate between date '1995-02-10' and date '1995-05-01' order by l_receiptdate desc, l_orderkey, l_linenumber limit 8

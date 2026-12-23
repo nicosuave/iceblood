@@ -39,6 +39,24 @@ writing only if there is no object yet, as S3 does. A directory that a catalog m
 
 The rows of one insert have to fit in memory.
 
+```sql
+update sales.orders set region = 'uk', at = default where id = 2;
+delete from sales.orders where id in (select id from returns);
+merge into sales.orders o using changes c on o.id = c.id
+  when matched and c.gone then delete
+  when matched then update set region = c.region
+  when not matched then insert (id, region) values (id, region);
+truncate sales.orders;
+```
+
+These leave data files as they are and write down which of their rows are gone: position delete files in version 2,
+deletion vectors in version 3. Changed rows go into new files, where version 3 keeps their row ids. A file with no rows
+left goes away whole. If another writer changes the table meanwhile, the statement runs again from the new state.
+
+`merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
+`by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
+`update .. from` or `delete .. using` meets several times counts once.
+
 ## Looking after tables
 
 Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
@@ -140,6 +158,7 @@ that checks signatures and the ends of keys. It has yet to run against AWS itsel
 
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
+Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
 
 ## Vector search
 
