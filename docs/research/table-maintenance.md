@@ -29,19 +29,19 @@ Read on 23 December 2026. Iceberg's code was read at `d9be96706`, Delta's skippi
 | O9 | Turn position delete files into deletion vectors | Iceberg (on a v3 table), DuckDB (open) | Missing |
 | O10 | Turn equality deletes into deletion vectors or position deletes | Iceberg's Flink module; Spark's was closed | Missing |
 | O11 | Drop deletes that no longer apply to anything | Iceberg (`remove-dangling-deletes`) | Missing |
-| O12 | `rewrite_manifests`, clustered by partition | Iceberg, Trino, StarRocks | Missing |
-| O13 | `expire_snapshots` | Iceberg, Trino, StarRocks, DuckDB, S3 Tables | Missing |
-| O14 | Remove unused schemas and partition specs | Iceberg, Trino (`clean_expired_metadata`) | Missing |
-| O15 | `remove_orphan_files` | Iceberg, Trino, StarRocks | Missing |
-| O16 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Iceberg, Trino, StarRocks | Missing |
-| O17 | `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Iceberg, StarRocks (first and last) | Missing |
-| O18 | Create, replace and drop branches and tags, with retention | Iceberg, StarRocks, DuckDB (open) | Missing |
+| O12 | `rewrite_manifests`, clustered by partition | Iceberg, Trino, StarRocks | Built |
+| O13 | `expire_snapshots` | Iceberg, Trino, StarRocks, DuckDB, S3 Tables | Built |
+| O14 | Remove unused schemas and partition specs | Iceberg, Trino (`clean_expired_metadata`) | Built (`clean_expired_metadata`) |
+| O15 | `remove_orphan_files` | Iceberg, Trino, StarRocks | Built |
+| O16 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Iceberg, Trino, StarRocks | Built |
+| O17 | `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Iceberg, StarRocks (first and last) | Built |
+| O18 | Create, replace and drop branches and tags, with retention | Iceberg, StarRocks, DuckDB (open) | Built |
 | O19 | `compute_table_stats`: distinct counts in Puffin | Iceberg, Trino (`ANALYZE`) | Missing |
 | O20 | `compute_partition_stats` | Iceberg | Missing |
 | O21 | Move to a newer format version | Iceberg (table property) | Missing |
 | O22 | Move old files to the current partition spec | Iceberg (`output-spec-id`, and compaction by default) | Missing |
 | O23 | `add_files`, `register_table`, `snapshot`, `migrate` | Iceberg; StarRocks has the first two | Missing |
-| O24 | `ancestors_of` | Iceberg | Missing |
+| O24 | `ancestors_of` | Iceberg | Built |
 | O25 | `create_changelog_view` | Iceberg | Missing |
 | O26 | `rewrite_table_path` | Iceberg | Missing |
 | O27 | `repair_table`: manifests that name missing or repeated files | Iceberg (new) | Missing |
@@ -178,3 +178,5 @@ Each comes from a bug or a safeguard above, and each has to have a test.
 | G14 | An equality delete is dropped while an older file it applies to is still live, in another partition when the delete's spec has none |
 | G15 | Files outside the table's own directories are removed |
 | G16 | `sort_order_id` claims an order that the file doesn't have |
+| G17 | A copy of a table, whose metadata still names the original: removing "its" files damages the original |
+| G18 | A REST catalog that is asked for `snapshots=refs` leaves snapshots out, and their files then look unused |
