@@ -186,10 +186,15 @@ which only iceblood looks for. Names without a schema mean what they meant when 
 ```sql
 show tables;  show tables from sales;  show all tables;  show schemas;
 describe sales.orders;  describe select region, count(*) from sales.orders group by region;
+summarize sales.orders;  summarize select * from sales.orders where region = 'eu';
 ```
 
 These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
 iceblood computes with, so `bigint` for every whole number.
+
+`summarize` reads all rows once and gives each column's least and greatest value, about how many different ones it has,
+its average, deviation and quartiles, and how many rows and nulls there are. Different values are counted exactly up to
+512 and to about 2% beyond; quartiles are estimates too.
 
 ## Looking after tables
 

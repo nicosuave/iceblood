@@ -11,6 +11,9 @@
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
+- `summarize.py ICEBLOOD [SEED [ROWS]]`: `SUMMARIZE` of a file of random columns and of queries over it, compared with
+  DuckDB's. Estimates are held against the exact values.
+- `store_drop.py ICEBLOOD BUCKET`: drops tables and views in a store without a catalog, and looks at what is left.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
 - `large_table.py ICEBLOOD`: the same kinds of statements on 3 million rows, timed, with the results compared with
   DuckDB's.
