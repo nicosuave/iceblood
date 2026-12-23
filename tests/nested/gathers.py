@@ -65,7 +65,7 @@ def query():
     return f'select a.g, {call("a")}, {call("b")} from t1 a join t2 b on a.id = b.id group by a.g'
 Q=[query() for _ in range(N)]
 def ask(s):
-    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--warehouse',f'{TESTS}/fuzz/lake',s],env={},capture_output=True,text=True,timeout=90)
+    try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--folder',f'{TESTS}/fuzz/lake',s],env={},capture_output=True,text=True,timeout=90)
     except subprocess.TimeoutExpired: return s,'TIMEOUT'
     return s,('ERR '+r.stderr.strip()[:300] if r.returncode else list(csv.reader(io.StringIO(r.stdout)))[1:])
 def norm(x):

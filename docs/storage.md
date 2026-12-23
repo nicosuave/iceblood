@@ -4,33 +4,93 @@ How iceblood finds a table, how it signs in to the store that holds it, and what
 
 ## Iceberg REST catalogs
 
-```sh
-export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
-iceblood "select count(*) from sales.lineitem"
-iceblood tables
+Catalogs are attached with SQL, in the syntax of DuckDB's Iceberg extension. Put the statements into
+`~/.iceblood/init.sql`, which runs before every command and when `iceblood serve` starts:
+
+```sql
+-- ~/.iceblood/init.sql
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+USE prod.shop;
 ```
 
-`ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
-for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
-`ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
-hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they run out.
+Each `ATTACH` gives a catalog a name, and a query can read from and write to several:
 
-A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
-round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
-answers as DuckDB.
+```sql
+insert into dev.shop.orders select * from prod.shop.orders where placed_at >= '2026-12-01';
+```
+
+- `USE catalog` or `USE catalog.namespace` chooses where other names are looked up. Without it, that is the first catalog attached.
+- `DETACH`, `DROP SECRET`, `SHOW DATABASES` and `SHOW SCHEMAS FROM catalog` do what they say.
+- Attaching contacts nobody. The first query that needs a catalog signs in, so one that is down is in nobody's way.
+- `getenv('NAME')` takes a value from a variable, to keep it out of the file. Otherwise see to it that only you can read the file.
+- `--init PATH` or `ICEBLOOD_INIT` names another file, and `--no-init` runs none. Only statements like these can be in it.
+- The statements also work in a query's text: `iceblood "attach ...; select ..."`. A server takes them only from its file,
+  and **its clients can read every catalog in there**.
+
+### Settings
+
+| In `ATTACH` or `CREATE SECRET` | |
+|---|---|
+| `URI` | The catalog's address, up to but not including `/v1`. DuckDB called it `ENDPOINT` before 2.0, which works too |
+| `CLIENT_ID`, `CLIENT_SECRET`, `OAUTH2_SERVER_URI`, `OAUTH2_SCOPE` | Trades them for tokens (OAuth client credentials), at the catalog's own address by default. The scope is `catalog` unless you say another |
+| `TOKEN` | A bearer token |
+| `AUTHORIZATION_TYPE` | `oauth2`, `none`, or `sigv4` to sign requests with your [AWS credentials](#credentials-for-aws), with `SIGV4_SERVICE` and `SIGV4_REGION` |
+| `ENDPOINT_TYPE` | `glue` or `s3_tables`, instead of a `URI` |
+| `SECRET` | Which secret to use. Without it, that is the only one, or the one without a name |
+| `DEFAULT_SCHEMA` | The namespace that `USE catalog` chooses, `default` by default |
+| `ACCESS_DELEGATION_MODE` | `none` uses your own credentials for storage instead of keys from the catalog |
+| `EXTRA_HTTP_HEADERS` | `MAP {'name': 'value'}`, sent with each request |
+| `STAGE_CREATE_TABLES`, `PURGE_REQUESTED` | `false` for a catalog that can't make a table together with its first rows, and `true` to have the files of a dropped table removed |
+
+What DuckDB's documentation tells you to run for a catalog works here unchanged, apart from this:
+
+- `LOAD` and `INSTALL` of its extensions for Iceberg and storage do nothing, since all of it is built in.
+- A secret of `TYPE s3` can only say `PROVIDER credential_chain`, with a `REGION`. Keys go into variables or a profile, see
+  [credentials](#credentials-for-aws).
+- Some settings only steer how DuckDB works and are ignored. Any other one, such as `READ_ONLY`, is an error that names it.
+
+### For each catalog
+
+```sql
+-- Apache Polaris
+CREATE SECRET polaris (TYPE iceberg, CLIENT_ID '...', CLIENT_SECRET '...', OAUTH2_SCOPE 'PRINCIPAL_ROLE:ALL');
+ATTACH 'catalog_name' AS polaris (TYPE iceberg, URI 'https://host/api/catalog', SECRET polaris);
+-- Lakekeeper
+CREATE SECRET lakekeeper (TYPE iceberg, CLIENT_ID '...', CLIENT_SECRET '...', OAUTH2_SCOPE 'lakekeeper', OAUTH2_SERVER_URI 'https://idp/token');
+ATTACH 'warehouse' AS lakekeeper (TYPE iceberg, URI 'https://host/catalog', SECRET lakekeeper);
+-- AWS Glue and S3 Tables, with your AWS credentials
+ATTACH '123456789012' AS glue (TYPE iceberg, ENDPOINT_TYPE glue, DEFAULT_REGION 'us-east-1');
+ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/name' AS tables (TYPE iceberg, ENDPOINT_TYPE s3_tables);
+-- Cloudflare R2 Data Catalog, with the address and warehouse that the bucket's settings show
+ATTACH 'account_bucket' AS r2 (TYPE iceberg, URI 'https://catalog.cloudflarestorage.com/account/bucket', TOKEN '...');
+```
+
+**Tested:** Apache Polaris 1.7.0 and Lakekeeper, both real servers over a stand-in for S3: reading, writing, views,
+branches, maintenance and writers that race ([tests/polaris](../tests/polaris), [tests/lakekeeper](../tests/lakekeeper)).
+**Not tested:** Glue, S3 Tables, R2, BigLake, Unity, Nessie and Gravitino. Those settings follow the services' documentation.
+
+### Variables
+
+A catalog can also come from variables, for a container or a script: `ICEBERG_CATALOG_URI`, `_WAREHOUSE`, `_CREDENTIAL`
+(`id:secret`) or `_TOKEN`, `_SCOPE`, `_OAUTH2_SERVER_URI`, `_AWS_SERVICE` (`glue` or `s3tables`) and `_AWS_REGION`. It is
+called `iceberg` and is the current one, whatever `init.sql` says.
+
+### Keys for storage
+
+Keys that the catalog hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they
+run out. A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
+round trip to it. If yours does neither, your own [credentials](#stores) are used.
 
 ## How a name becomes a table
 
-With `ICEBERG_CATALOG_URI` set, names are looked up in that [catalog](#iceberg-rest-catalogs), as `namespace.table`.
+- `orders` is in the current catalog and namespace, `shop.orders` in the current catalog, and `prod.shop.orders` in `prod`.
+- Namespaces can have levels: `a.b.orders`. If `a` is also the name of a catalog, the catalog is meant.
+- In quotes a name can also be a path or a URL, of a table's directory or of [Parquet files](parquet.md) that end in `.parquet`.
+- With `--folder PLACE`, `orders` and `shop.orders` are directories in that place, on disk or in a store, and no catalog
+  is involved. Attached catalogs are still there as `prod.shop.orders`.
 
-Without a catalog, or with `--warehouse`, a table is a directory under the one that `--warehouse` names (the current
-directory by default): `orders`, or
-`sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
-[Parquet files](parquet.md) that end in `.parquet`.
-
-The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
+In a folder, the directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
 
 ## Stores
@@ -83,12 +143,13 @@ stand-in for S3, STS, SSO, containers and EC2 that checks signatures and the end
 
 | Message | What to check |
 |---|---|
-| `there is no table at ...` | The directory has no `metadata` directory. Check `--warehouse`, and that `ICEBERG_CATALOG_URI` is set if the table is in a catalog. Files that no table knows need a path ending in `.parquet` or `read_parquet` |
+| `there is no table at ...` | The directory has no `metadata` directory. Check `--folder`. Files that no table knows need a path ending in `.parquet` or `read_parquet` |
+| `no catalog is attached` | There is no `~/.iceblood/init.sql` with an `ATTACH`. For tables in a folder give `--folder` |
 | `no files match ...` | The pattern matched nothing |
 | `status 403, and no AWS credentials were found: ...` | The rest of the message says each place that was looked in |
 | `status 403` | Credentials were found and refused, or don't cover this object. The first source that is there is used, so an old `AWS_ACCESS_KEY_ID` in the environment hides a good profile |
 | `status 400` | Often a session token missing or run out, or a region that doesn't match the endpoint |
-| `can't connect` | The address: `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, a proxy or a firewall |
+| `can't connect` | The address: the catalog's `URI`, `AWS_ENDPOINT_URL`, a proxy or a firewall |
 
 Certificates that your system doesn't trust, as of a self-hosted store, go in `AWS_CA_BUNDLE`.
 

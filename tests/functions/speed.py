@@ -16,10 +16,10 @@ Q=[] if len(sys.argv)>3 else ["max(bit_count(id::bigint::bit))","sum(bit_positio
 Q+=[l.strip() for l in open(sys.argv[3])] if len(sys.argv)>3 else []
 for e in Q:
     if only and not re.search(only,e): continue
-    q=f"select {e} from t"; o=e.replace('::int','')
+    q=f"select {e} from t"; o=re.sub(r'::int\b','',e)
     a=b=9e9
     for _ in range(3):
-        t=time.time(); r=subprocess.run([B,'--warehouse',w,f"select {o} from t"],capture_output=True,text=True); a=min(a,time.time()-t)
+        t=time.time(); r=subprocess.run([B,'--folder',w,f"select {o} from t"],capture_output=True,text=True); a=min(a,time.time()-t)
         t=time.time(); x=con.execute(q).fetchall(); b=min(b,time.time()-t)
     y=(r.stdout.strip().split('\n') or [''])[-1]
     same='' if y.strip('"')==str(x[0][0]) else f'  ours {y[:60]} duck {str(x[0][0])[:60]} {r.stderr[:80]}'

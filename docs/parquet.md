@@ -80,4 +80,5 @@ in all; for more, write several files. With many directories in a store, one may
 
 ## What isn't read
 
-Pages compressed with Brotli, LZO or the older `LZ4`, and encrypted files. CSV and JSON files aren't read at all.
+Pages compressed with Brotli, LZO or the older `LZ4`, and encrypted files. [JSON files](json.md) have a page of their own, and CSV files
+aren't read at all.

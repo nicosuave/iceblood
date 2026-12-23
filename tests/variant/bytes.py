@@ -33,7 +33,7 @@ try:
         out=[]; got=[]
         for who in (0,1):
             sim_('POST','reset'); t=time.time()
-            p=subprocess.run([B,'--warehouse','s3://lake','--file','/dev/stdin'],input=q+';',env=env,capture_output=True,text=True) if who==0 else subprocess.run([sys.executable,'-I','-c',D,q],env=env,capture_output=True,text=True)
+            p=subprocess.run([B,'--folder','s3://lake','--file','/dev/stdin'],input=q+';',env=env,capture_output=True,text=True) if who==0 else subprocess.run([sys.executable,'-I','-c',D,q],env=env,capture_output=True,text=True)
             s=json.loads(sim_('GET','stats')); got.append([tuple(x) for x in list(csv.reader(io.StringIO(p.stdout)))[1:]] if who==0 else eval(p.stdout or '[]')); out.append(s['bytes']/1e6)
             if p.returncode: print(p.stderr[-600:])
         same=got[0]==got[1]; bad+=not same

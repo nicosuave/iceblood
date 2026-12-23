@@ -52,14 +52,14 @@ def same(a, b):
     return a == b or (a != a and b != b) or abs(a - b) <= 1e-7 * max(1, abs(a), abs(b))
 bad = 0
 for i in range(N):
-    q = query(); p = subprocess.run([B, '--warehouse', L, q], capture_output=True, text=True)
+    q = query(); p = subprocess.run([B, '--folder', L, q], capture_output=True, text=True)
     want = [tuple(None if x is None else float(x) for x in r) for r in c.sql(q).fetchall()]
     if p.returncode: bad += 1; print('ERROR', q[:200], p.stderr[-300:]); continue
     got = [tuple(val(x) for x in r) for r in list(csv.reader(io.StringIO(p.stdout)))[1:]]
     if len(got) != len(want) or not all(same(x, y) for g, w in zip(got, want) for x, y in zip(g, w)): bad += 1; print('DIFF', q[:300], got[:3], want[:3])
 # Rows whose vectors are of other lengths fail the query, unless a filter drops them.
 if not all(mem['ok'].to_pylist()):
-    p = subprocess.run([B, '--warehouse', L, f'select sum(odd <-> {vec()}) from {name}'], capture_output=True, text=True)
+    p = subprocess.run([B, '--folder', L, f'select sum(odd <-> {vec()}) from {name}'], capture_output=True, text=True)
     if p.returncode == 0: bad += 1; print('NO ERROR', p.stdout)
 print(N, 'queries,', bad, 'bad, K', K, 'files', len(files))
 if not bad: shutil.rmtree(D)

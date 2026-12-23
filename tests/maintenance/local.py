@@ -12,7 +12,7 @@ WAREHOUSE = tempfile.mkdtemp(prefix="iceblood-maintenance-")
 
 
 def ice(q, warehouse=WAREHOUSE):
-    r = subprocess.run([BIN, "--warehouse", warehouse, q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", warehouse, q], capture_output=True, text=True)
     if r.returncode:
         raise SystemExit(f"FAILED {q}\n{r.stderr}{r.stdout}")
     return r.stdout

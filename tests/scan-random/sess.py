@@ -29,7 +29,7 @@ def q():
     return f"select {a} from {t} where {f}"
 def norm(rows): return sorted(tuple('' if v is None else (f'{float(v):.6g}' if re.fullmatch(r'-?\d+(\.\d+)?(e[-+]?\d+)?',str(v)) else str(v)) for v in r) for r in rows)
 sim=subprocess.Popen([S3SIM,'--port',P,DATA],stdout=subprocess.DEVNULL)
-sv=subprocess.Popen([B,'serve','--warehouse','s3://wh','--queries','1','--cache-memory',C,'--listen','127.0.0.1:'+L],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{P}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+sv=subprocess.Popen([B,'serve','--folder','s3://wh','--queries','1','--cache-memory',C,'--listen','127.0.0.1:'+L],env={'PATH':'/usr/bin','AWS_ENDPOINT_URL':f'http://127.0.0.1:{P}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'},stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
 bad=0; ms=0
 try:
     time.sleep(1)

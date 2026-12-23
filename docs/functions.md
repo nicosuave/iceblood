@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 561 of 569 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 568 of 569 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -42,6 +42,8 @@ and are [compared with it on random calls](../tests/functions).
 - `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
   be moved freely.
 - A bare `x::ENUM(..)` is refused, since no table has enums; functions of enums take it. `union_tag` gives text.
+- Text is cast to a list, a struct or a map as DuckDB reads it, quotes, backslashes and `(1, 'a')` for a struct included. Text in a list of
+  unions has to have a member that is text.
 - `element_at` takes lists as well as maps, and a cast to a STRUCT gives the fields the case that the type has them in.
 - `list_distinct` and `list_intersect` keep the order of the list, where DuckDB has that of its hash table.
 - `bit_and`, `bit_or` and `bit_xor` take numbers of up to 64 bits and refuse longer ones. `geomean`, `wavg` and the `regr_` aggregates
@@ -52,21 +54,26 @@ and are [compared with it on random calls](../tests/functions).
 - `fill` of whole numbers gives the number where DuckDB leaves a null because it leaves the column's type. `lttb` always gives DOUBLE for y.
 - Moments that leave the range of a TIMESTAMP in `date_trunc`, `date_diff`, `date_sub` or `time_bucket` stay at its end, where DuckDB
   gives an error. That is past the year 294,000. It leaves these unable to fail.
+- [Intervals](../pkg/exec/intervals.blood) are months, days and microseconds, and equal when they are as long with months of 30 days, as in
+  DuckDB. Of equal ones in a group, or for `min` and `greatest`, any may be shown. `avg` of them is right to the microsecond,
+  where DuckDB can be off by as many as there are values, and `greatest` and `least` are right where DuckDB compares months before days. They
+  can't be written to tables or Parquet files, and in JSON and variants they are text. `hash` doesn't take them. In Arrow they are `month_day_nano`.
+- `strptime` can't read names of time zones. The session's time zone is always UTC.
 - JSON follows DuckDB's own extension, its order of keys, its repeated keys and its error messages included. Where we differ:
   `json_pretty` indents numbers past 64 bits like the rest, a list with nulls becomes `[null]` where DuckDB writes `[NULL]` and can't read it
   back, `json_group_array` and its kin take `ORDER BY`, `DISTINCT` and `FILTER`, a wrong constant path is an error even when no row
   is read, functions that look at a whole document refuse one that is over 1,000 levels deep, and unsigned and 128-bit types in a structure given to
-  `from_json` are decimals. Intervals can't become JSON yet, FLOAT is a double here and so has fewer digits,
-  and `json_each` has no `rowid`.
+  `from_json` are decimals. FLOAT is a double here and so has fewer digits,
+  and `json_each` has no `rowid`. `read_json` and its kin are described in [JSON files](json.md).
 - `j -> 'a' = 1` means `j -> ('a' = 1)`, as in DuckDB, since `->` was once its sign for lambdas. `->>` binds closer.
-- Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
-  The session's time zone is always UTC.
 - Regular expressions are [our own](../pkg/regex), written after RE2, which DuckDB uses, and find the same matches. `\C` isn't there.
   A pattern that is wrong always fails, and `(?:)` before a text in a pattern changes nothing, where DuckDB then only finds it at the start.
-- `median`, `quantile`, `mode`, `mad`, `entropy` and `histogram` over groups gather a group's values and work on [the list](../pkg/exec/statistics.blood),
-  and so do over windows and as `list_median(l)`. Shares have to be constants. Equal counts in `mode` go to the value that comes first,
-  which in DuckDB depends on its threads, and `entropy` can differ in its last digit, since DuckDB adds up in the order of a hash table.
-- `histogram` with bins counts what is above them under 9223372036854775807 for an INTEGER too, and `mad` takes no dates.
+- `median`, `quantile` and `mad` over groups gather a group's values and work on [the list](../pkg/exec/statistics.blood). `mode`, `entropy`,
+  `histogram` and `approx_top_k` [count each value first](../pkg/engine/counts.blood) where the other aggregates of the query allow it, and are
+  slower beside `avg`, `stddev` or a DISTINCT. Shares have to be constants. Of values with equal counts `mode` gives any, as DuckDB does, or the
+  first if the rows are in order. `entropy` can differ in its last digit, since it adds up in the order of a hash table.
+- `is_histogram_other_bin(2147483647)` is false, as INTEGERs are BIGINTs here.
+- `histogram` with bins counts what is above them under 9223372036854775807 for an INTEGER too.
 - [`approx_count_distinct` and `approx_quantile`](../pkg/exec/sketch.blood) are nearer to the truth than DuckDB's: exact up to 512 different
   values and then off by about 1.6% (DuckDB: 13%), and within about 0.1% of the rows. `approx_top_k` and `reservoir_quantile` are exact.
 - `TRY_CAST` knows how much an INTEGER, SMALLINT or TINYINT holds, though what it gives is a BIGINT as everywhere. `CAST` doesn't check it.
@@ -98,15 +105,11 @@ Built: `ilike_escape`, `like_escape`, `not_ilike_escape`, `not_like_escape`, `re
 
 ### Dates and times
 
-Built: `century`, `current_date`, `current_localtime`, `current_localtimestamp`, `date_add`, `date_diff`, `date_part`, `date_sub`, `date_trunc`, `datediff`, `datepart`, `datesub`, `datetrunc`, `day`, `dayname`, `dayofmonth`, `dayofweek`, `dayofyear`, `days_in_month`, `decade`, `epoch`, `epoch_ms`, `epoch_ns`, `epoch_us`, `era`, `hour`, `isodow`, `isoyear`, `julian`, `last_day`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `make_timestamptz`, `microsecond`, `millennium`, `millisecond`, `minute`, `month`, `monthname`, `nanosecond`, `now`, `quarter`, `second`, `strftime`, `strptime`, `time_bucket`, `timezone`, `timezone_hour`, `timezone_minute`, `to_centuries`, `to_days`, `to_decades`, `to_hours`, `to_microseconds`, `to_millennia`, `to_milliseconds`, `to_minutes`, `to_months`, `to_quarters`, `to_seconds`, `to_timestamp`, `to_weeks`, `to_years`, `today`, `transaction_timestamp`, `try_strptime`, `week`, `weekday`, `weekofyear`, `year`, `yearweek`.
-
-Missing: `age`, `normalized_interval`.
+Built: `age`, `century`, `current_date`, `current_localtime`, `current_localtimestamp`, `date_add`, `date_diff`, `date_part`, `date_sub`, `date_trunc`, `datediff`, `datepart`, `datesub`, `datetrunc`, `day`, `dayname`, `dayofmonth`, `dayofweek`, `dayofyear`, `days_in_month`, `decade`, `epoch`, `epoch_ms`, `epoch_ns`, `epoch_us`, `era`, `hour`, `isodow`, `isoyear`, `julian`, `last_day`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `make_timestamptz`, `microsecond`, `millennium`, `millisecond`, `minute`, `month`, `monthname`, `nanosecond`, `normalized_interval`, `now`, `quarter`, `second`, `strftime`, `strptime`, `time_bucket`, `timezone`, `timezone_hour`, `timezone_minute`, `to_centuries`, `to_days`, `to_decades`, `to_hours`, `to_microseconds`, `to_millennia`, `to_milliseconds`, `to_minutes`, `to_months`, `to_quarters`, `to_seconds`, `to_timestamp`, `to_weeks`, `to_years`, `today`, `transaction_timestamp`, `try_strptime`, `week`, `weekday`, `weekofyear`, `year`, `yearweek`.
 
 ### Aggregates and windows
 
-Built: `any_value`, `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arbitrary`, `arg_max`, `arg_min`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `entropy`, `favg`, `fill`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `mad`, `max`, `max_by`, `mean`, `median`, `min`, `min_by`, `mode`, `nth_value`, `ntile`, `percent_rank`, `product`, `quantile`, `quantile_cont`, `quantile_disc`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `reservoir_quantile`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
-
-Missing: `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_last`.
+Built: `any_value`, `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arbitrary`, `arg_max`, `arg_max_null`, `arg_max_nulls_last`, `arg_min`, `arg_min_null`, `arg_min_nulls_last`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `entropy`, `favg`, `fill`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `lttb`, `mad`, `max`, `max_by`, `mean`, `median`, `min`, `min_by`, `mode`, `nth_value`, `ntile`, `percent_rank`, `product`, `quantile`, `quantile_cont`, `quantile_disc`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `reservoir_quantile`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
 
 ### Numbers
 
@@ -120,6 +123,4 @@ Missing: `md5_number`.
 
 ### Other
 
-Built: `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `lttb`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
-
-Missing: `aggregate`.
+Built: `aggregate`, `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.

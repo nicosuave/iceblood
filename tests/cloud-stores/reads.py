@@ -37,7 +37,7 @@ def check(name):
     with Server("stores.py", a.work, WEB_PORT if name == "web" else 0, **settings, **own) as s:
         here = f"http://127.0.0.1:{s.port}"
         env = {k: v.replace("@", here[len("http://"):] if k == "GCE_METADATA_HOST" else here) for k, v in env.items()}
-        got = run(a.iceblood, env, *(["--warehouse", warehouse] if warehouse else []), QUERY.format(table))
+        got = run(a.iceblood, env, *(["--folder", warehouse] if warehouse else []), QUERY.format(table))
         counts = s.counts()
     fine = answer in got and "LEAK" not in counts
     return fine, f"{'ok  ' if fine else 'FAIL'} {name:24} {counts}" + ("" if fine else f"\n     {one_line(got)}\n     {s.log}")

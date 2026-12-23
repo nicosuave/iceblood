@@ -49,7 +49,7 @@ env = dict(os.environ, AWS_ENDPOINT_URL=f"https://{a.store}", AWS_ACCESS_KEY_ID=
 for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
     env.pop(name, None)
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-server = subprocess.Popen(["taskset", "-c", a.cpus, a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--warehouse",
+server = subprocess.Popen(["taskset", "-c", a.cpus, a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--folder",
                            f"s3://{a.lake}", "--workers", str(a.threads), "--queries", "1", "--cache-memory",
                            str(a.cache_mb), "--memory", str(a.memory_mb)], env=env, start_new_session=True)
 

@@ -9,4 +9,4 @@ for n in 'xy':
     t=c.create_table('d.'+n,schema=a.schema); t.add_files([f'{W}/{n}.parquet']); t=c.load_table('d.'+n); m=t.metadata_location; open(os.path.dirname(m)+'/version-hint.text','w').write(os.path.basename(m)[:-14])
     print(t.inspect.files()['nan_value_counts'])
     for w in ('d>19000','d<19','d=5000','d in (3,20000)'):
-        r=subprocess.run([sys.argv[1],'--warehouse',W+'/d','--stats',f'select count(*) from {n} where {w}'],capture_output=True,text=True); print(n,w,r.stdout.split()[1:],re.findall(r'groups: \d+, groups_pruned: \d+, pages_pruned: \d+|bytes_read: \d+',r.stderr))
+        r=subprocess.run([sys.argv[1],'--folder',W+'/d','--stats',f'select count(*) from {n} where {w}'],capture_output=True,text=True); print(n,w,r.stdout.split()[1:],re.findall(r'groups: \d+, groups_pruned: \d+, pages_pruned: \d+|bytes_read: \d+',r.stderr))

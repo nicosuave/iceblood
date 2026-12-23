@@ -58,11 +58,11 @@ elif E=='iceblood':
     B=sys.argv[2]; m=D+'/hn/metadata'
     if new:
         os.makedirs(m); shutil.copy(sorted(glob.glob(SRC+'/metadata/*.metadata.json'))[-1],m+'/v1.metadata.json'); open(m+'/version-hint.text','w').write('1')
-        t=time.time(); subprocess.run([B,'--warehouse',D,'create index on hn using text (text)'],check=True,capture_output=True); told('index',t)
+        t=time.time(); subprocess.run([B,'--folder',D,'create index on hn using text (text)'],check=True,capture_output=True); told('index',t)
     # The table's own place is where it was made, so the index lies there.
     P=set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read())); print(f'index: {sum(map(os.path.getsize,P))/1e6:.0f} MB')
     def runs(name,sql):
-        r=subprocess.run([B,'--warehouse',D,'--repeat',str(K+1),sql],capture_output=True,text=True); x=r.stdout+r.stderr
+        r=subprocess.run([B,'--folder',D,'--repeat',str(K+1),sql],capture_output=True,text=True); x=r.stdout+r.stderr
         ts=[int(n)/1000 for n in re.findall(r'time_us=(\d+)',x)]; assert len(ts)==K+1,x
         print(f'{name}: {r.stdout.splitlines()[1].replace(","," ")} first {ts[0]:.0f} ms, then {min(ts[1:]):.1f} ms',flush=True)
     F={'any':'hasAnyTokens','all':'hasAllTokens','phrase':'hasPhrase'}

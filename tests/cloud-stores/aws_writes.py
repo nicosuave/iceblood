@@ -25,7 +25,7 @@ for name, (env, config, credentials, want) in CASES.items():
         home = f"{a.work}/homes/writes-{name}"
         make_home(home, address, config, credentials)
         e = environment(home, address, env)
-        said = [one_line(run(a.iceblood, e, "--warehouse", "s3://new/wh", text.replace("TABLE", name)), 400) for text in (
+        said = [one_line(run(a.iceblood, e, "--folder", "s3://new/wh", text.replace("TABLE", name)), 400) for text in (
             "create table TABLE (id bigint, s varchar)",
             "create table if not exists TABLE (id bigint, s varchar)",
             'insert into TABLE select id, s from "s3://lake/wh/t x"',

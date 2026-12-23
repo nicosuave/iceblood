@@ -27,7 +27,7 @@ def gen():
     return q+f' limit {lim}{off}'
 bad=ok=used=fell=0
 for i in range(N):
-    q=gen(); r=subprocess.run([B,*__import__('os').environ.get('OPTS','').split(),'--stats','--warehouse',f'{TESTS}/late/lake',q],capture_output=True,text=True)
+    q=gen(); r=subprocess.run([B,*__import__('os').environ.get('OPTS','').split(),'--stats','--folder',f'{TESTS}/late/lake',q],capture_output=True,text=True)
     want=[[fmt(v) for v in x] for x in c.execute(q).fetchall()]
     got=[x for x in csv.reader(io.StringIO(r.stdout))][1:]
     fell+='were to wait' in r.stderr+r.stdout; used+=(r.stderr+r.stdout).count('place')>0

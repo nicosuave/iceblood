@@ -1,0 +1,283 @@
+/// `ATTACH`, `DETACH`, `USE` and secrets: which REST catalogs a session knows. Settings have the names that
+/// DuckDB's Iceberg extension gives them.
+namespace engine
+
+/// What signs in to a catalog, kept under a name for `ATTACH`.
+priv struct Secret {
+    priv name: str,
+    priv settings: Vec<sql.Setting>,
+    /// Whether it is DuckDB's secret for S3 that stands for the AWS credentials of the machine, which are used anyway.
+    /// It adds at most a region.
+    priv aws: bool = false,
+}
+
+/// Where a session starts: options of the command line, or empty.
+pub struct Start {
+    /// A directory or URL of tables without a catalog, to look names up in.
+    pub folder: str = "",
+    /// The namespace of names without one.
+    pub space: str = "",
+    /// The file of statements that set up the session, instead of the user's own.
+    pub init: str = "",
+    /// Whether to read no such file.
+    pub bare: bool = false,
+}
+
+/// Knows no catalog and no folder yet, so only files can be read.
+pub fn Lake.empty() -> Lake { Lake { root: "", space: [], rest: [], open: true } }
+
+/// The lake of a new session: the catalogs of init.sql, then that of `ICEBERG_CATALOG_URI`, which becomes the current
+/// one, and then what `s` says. No catalog is contacted.
+pub fn Lake.start(s: Start) -> Lake needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let l: Lake = Lake.empty()
+    if !s.bare { read_init(mut l, s.init)? }
+    if catalog.Config.from_env() is .Some(cfg) { let _ = l.know(cfg, true, true) }
+    if s.folder.len() > 0 {
+        l.root = if s.folder.len() > 1 && s.folder.ends_with("/") { s.folder[0..s.folder.len() - 1].clone() } else { s.folder.clone() }
+        l.space = []
+    }
+    if s.space.len() > 0 && l.root.len() == 0 { l.space = s.space.split(".") }
+    l
+}
+
+/// Carries out the statements in `named`, or in the user's own file if it is there.
+priv fn read_init(mut l: Lake, named: str) needs { std.sys.Fs, std.sys.Env } fails { Error } {
+    let given: str = if named.len() > 0 { named.clone() } else { std.sys.Env.var("ICEBLOOD_INIT") ?? "" }
+    let home: str = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if given.len() == 0 && home.len() == 0 { return }
+    let path: str = if given.len() > 0 { given.clone() } else { "$home/.iceblood/init.sql" }
+    if given.len() == 0 && !(std.sys.Fs.exists(path) ?? false) { return }
+    let text: str = std.sys.Fs.read_text(path) catch { _ => fail said("can't read $path") }
+    for (at, s) in sql.split(text) catch { sql.SyntaxError { at, what } => fail in_file(path, text, 0, syntax_error(text, at, what)) } {
+        let done: Result<bool, Error> = try set_up(s, mut l)
+        match done {
+            .Ok(true) => {}
+            .Ok(false) => fail in_file(path, text, at, .Query { line: 1, column: 1, what: "only ATTACH, DETACH, USE, CREATE SECRET and DROP SECRET can be in this file" }),
+            .Err(e) => fail in_file(path, text, at, e),
+        }
+    }
+}
+
+/// `e`, which came of the statement at `at` of `text`, with its place in the file.
+priv fn in_file(path: str, text: str, at: u64, e: Error) -> Error {
+    if error_at_text(e, text, at) is .Query { line, column, what } { return said("$path:$line:$column: $what") }
+    e.clone()
+}
+
+/// `e` with the place in all of `text`, where it has the place in a statement that starts at `at`.
+pub fn error_at_text(e: Error, text: str, at: u64) -> Error {
+    let .Query { line, column, what } = e else { return e.clone() }
+    let (l, c) = sql.position(text, at)
+    // What has no place comes from the statement as a whole.
+    if line == 0 { return .Query { line: l, column: c, what: what.clone() } }
+    .Query { line: l + line - 1, column: if line == 1 { c + column - 1 } else { column }, what: what.clone() }
+}
+
+/// Carries out `text` if it is a statement that sets up the session, and returns whether it was.
+pub fn set_up(text: str, mut lake: Lake) -> bool needs { std.sys.Env } fails { Error } {
+    let .Some(step) = sql.parse_step(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } else { return false }
+    match step {
+        .Attach { place, name, replace, absent, settings, .. } => {
+            let cfg: catalog.Config = config_of(lake, place, name, settings) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+            if !lake.know(cfg, replace, false) && !absent { fail said("there is a catalog called ${cfg.name} already") }
+        }
+        .Detach { name, absent } => {
+            if lake.rest.len() > 0 && lake.rest[0].detach(name) { return true }
+            if lake.rest.len() > 0 && lake.rest[0].names().any(|n: str| -> bool { std.text.eq_ignore_ascii_case(n, name) }) { fail said("$name is the current catalog: USE another one first") }
+            if !absent { fail said("there is no catalog called $name") }
+        }
+        .Use { path } => {
+            if lake.rest.len() == 0 { fail no_catalog() }
+            if lake.rest[0].choose(path[0]) is .Some(usual) {
+                lake.space = if path.len() > 1 { path[1..path.len()].to_vec() } else { usual.clone() }
+                lake.root = ""
+            } else {
+                if lake.root.len() > 0 { fail said("there is no catalog called ${path[0]}") }
+                lake.space = path.clone()
+            }
+        }
+        .CreateSecret { name, replace, absent, settings, .. } => {
+            let kind: str = "iceberg"
+            for s in settings { if s.name == "type" { kind = std.text.lower(s.value) } }
+            let aws: bool = kind == "s3" || kind == "aws"
+            if !aws && kind != "iceberg" { fail .Unsupported { what: "secrets of the type $kind" } }
+            if aws { check_chain(settings) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) } }
+            let own: str = if aws && name.len() == 0 { "default for S3" } else { name.clone() }
+            let at: Option<u64> = lake.secret_called(own)
+            if at is .Some(_) && !replace {
+                if absent { return true }
+                fail said("there is a secret called ${secret_name(own)} already")
+            }
+            if at is .Some(i) { lake.forget_secret(i) }
+            lake.secrets.push(Secret { name: secret_name(own), settings: settings.clone(), aws: aws })
+        }
+        .DropSecret { name, absent } => {
+            if lake.secret_called(name) is .Some(i) { lake.forget_secret(i) } else if !absent { fail said("there is no secret called $name") }
+        }
+        // What these do is built in.
+        .Extension { name } => if !is_one_of(BUILT_IN, name) { fail .Unsupported { what: "the extension $name: iceblood has none" } },
+    }
+    true
+}
+
+/// Extensions of DuckDB's whose work iceblood does by itself.
+priv const BUILT_IN: [str; 9] = ["iceberg", "httpfs", "aws", "azure", "avro", "parquet", "json", "icu", "core_functions"]
+
+/// Fails unless the secret for S3 says no more than to use the AWS credentials that are found anyway.
+priv fn check_chain(settings: Vec<sql.Setting>) fails { sql.SyntaxError } {
+    let chain: bool = false
+    for s in settings {
+        match s.name {
+            "type" | "region" => {}
+            "provider" => { chain = std.text.lower(s.value) == "credential_chain" }
+            _ => fail sql.SyntaxError { at: s.at, what: "a secret for S3 can't have ${std.text.upper(s.name)}: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or a profile, and leave the secret out" },
+        }
+    }
+    if !chain { fail sql.SyntaxError { at: 0, what: "a secret for S3 can only have PROVIDER credential_chain, which uses your AWS credentials" } }
+}
+
+/// The region in an address of AWS, such as `https://glue.us-east-1.amazonaws.com/iceberg`, or else of a secret for S3.
+priv fn region_of(l: Lake, uri: str) -> str {
+    let host: str = std.text.lower(uri[(uri.find("://") ?? 0)..uri.len()])
+    for service in ["://glue.", "://s3tables."] {
+        if !host.starts_with(service) { continue }
+        let rest: str = host[service.len()..host.len()].clone()
+        if rest.contains(".amazonaws.") { return rest.split(".")[0].clone() }
+    }
+    for k in l.secrets { if k.aws { for s in k.settings { if s.name == "region" { return s.value.clone() } } } }
+    ""
+}
+
+/// What to do when a name needs a catalog and there is none.
+priv fn no_catalog() -> Error {
+    said("no catalog is attached. ATTACH one in ~/.iceblood/init.sql, as in: ATTACH 'warehouse' AS prod (TYPE iceberg, URI 'https://catalog.example.com', TOKEN '...'); USE prod.sales; For tables in a folder without a catalog, give --folder")
+}
+
+priv fn secret_name(name: str) -> str { if name.len() > 0 { name.clone() } else { "default" } }
+
+priv fn Lake.forget_secret(mut l: Lake, i: u64) { l.secrets = [l.secrets[k].clone() for k in 0..l.secrets.len() if k != i] }
+
+priv fn Lake.secret_called(l: Lake, name: str) -> Option<u64> {
+    for i in 0..l.secrets.len() { if std.text.eq_ignore_ascii_case(l.secrets[i].name, secret_name(name)) { return .Some(i) } }
+    .None
+}
+
+/// Attaches a catalog and says whether its name was free, or it could `replace` the one that had it. The first one is
+/// the current one, unless there is a folder, and so is one to `choose`.
+priv fn Lake.know(mut l: Lake, cfg: catalog.Config, replace: bool, choose: bool) -> bool {
+    if l.rest.len() == 0 {
+        l.rest = [catalog.Catalog.of(cfg)]
+        l.space = cfg.space.clone()
+        return true
+    }
+    if !l.rest[0].attach(cfg) {
+        if !replace { return false }
+        l.rest[0].put(cfg)
+        if std.text.eq_ignore_ascii_case(l.rest[0].current(), cfg.name) { l.space = cfg.space.clone() }
+    }
+    if choose { l.space = l.rest[0].choose(cfg.name) ?? [] }
+    true
+}
+
+/// Settings that are for how DuckDB goes about things, and change no answer here.
+priv const IGNORED: [str; 8] = [
+    "support_nested_namespaces", "disable_multi_table_commit", "skip_create_table_metadata_updates", "remove_files_on_delete", "encode_entire_prefix",
+    "max_table_staleness", "table_resolution", "use_metadata_location",
+]
+
+/// Settings that say who is asking. With one of them a secret is used only if it is named.
+priv const SIGN_IN: [str; 6] = ["client_id", "client_secret", "token", "authorization_type", "endpoint_type", "secret"]
+
+/// The catalog that `ATTACH` describes, with what its secret says first.
+priv fn config_of(l: Lake, place: str, name: str, settings: Vec<sql.Setting>) -> catalog.Config needs { std.sys.Env } fails { sql.SyntaxError } {
+    let all: Vec<sql.Setting> = []
+    let start: u64 = if settings.len() > 0 { settings[0].at } else { 0 }
+    let chosen: Option<u64> = .None
+    for s in settings {
+        if s.name != "secret" { continue }
+        chosen = l.secret_called(s.value)
+        if chosen is .None { fail sql.SyntaxError { at: s.at, what: "there is no secret called ${s.value}" } }
+    }
+    if !settings.any(|s: sql.Setting| -> bool { is_one_of(SIGN_IN, s.name) }) { 
+        // The one without a name, or the only one.
+        chosen = l.secret_called("")
+        let own: Vec<u64> = [i for i in 0..l.secrets.len() if !l.secrets[i].aws]
+        if chosen is .None && own.len() == 1 { chosen = .Some(own[0]) }
+    }
+    if chosen is .Some(i) { for s in l.secrets[i].settings {
+        if l.secrets[i].aws { continue }
+        all.push(sql.Setting { name: s.name.clone(), value: s.value.clone(), from_env: s.from_env, pairs: s.pairs.clone(), at: start }) } }
+    all.append_cloned(settings)
+
+    let c = catalog.Config { uri: "", warehouse: place.clone(), name: if name.len() > 0 { name.clone() } else { place.clone() } }
+    let (id, secret, kind, area, way): (str, str, str, str, str) = ("", "", "", "", "")
+    for s in all {
+        let v: str = if s.from_env { std.sys.Env.var(s.value) ?? fail sql.SyntaxError { at: s.at, what: "the variable ${s.value} isn't set" } } else { s.value.clone() }
+        match s.name {
+            "type" => if std.text.lower(v) != "iceberg" { fail sql.SyntaxError { at: s.at, what: "only catalogs of TYPE iceberg can be attached" } },
+            "secret" => {}
+            "uri" | "endpoint" => { c.uri = with_scheme(v) }
+            "client_id" => { id = v }
+            "client_secret" => { secret = v }
+            "token" => { c.token = v }
+            "oauth2_server_uri" => { c.oauth_uri = v }
+            "oauth2_scope" => { c.scope = v }
+            "oauth2_grant_type" => if v != "client_credentials" { fail sql.SyntaxError { at: s.at, what: "only the grant type client_credentials is supported" } },
+            "default_region" | "sigv4_region" => { area = v }
+            "sigv4_service" => { c.aws_service = v }
+            "default_schema" => { c.space = v.split(".") }
+            "endpoint_type" => {
+                kind = std.text.lower(v)
+                if kind != "glue" && kind != "s3_tables" { fail sql.SyntaxError { at: s.at, what: "ENDPOINT_TYPE is glue or s3_tables" } }
+            }
+            "authorization_type" => {
+                way = std.text.lower(v)
+                if way != "oauth2" && way != "sigv4" && way != "none" { fail sql.SyntaxError { at: s.at, what: "AUTHORIZATION_TYPE is oauth2, sigv4 or none" } }
+            }
+            "access_delegation_mode" => {
+                let mode: str = std.text.lower(v)
+                if mode != "none" && mode != "vended_credentials" { fail sql.SyntaxError { at: s.at, what: "ACCESS_DELEGATION_MODE is vended_credentials or none" } }
+                c.delegate = mode != "none"
+            }
+            "extra_http_headers" => { for (k, x) in s.pairs { c.headers.push((k.clone(), x.clone())) } }
+            "stage_create_tables" | "support_stage_create" => { c.stages = is_true(v, s.at)? }
+            "purge_requested" => { c.purge = is_true(v, s.at)? }
+            _ => if !is_one_of(IGNORED, s.name) { fail sql.SyntaxError { at: s.at, what: "the setting ${std.text.upper(s.name)} isn't supported" } },
+        }
+    }
+    if c.name.len() == 0 { fail sql.SyntaxError { at: 0, what: "give the catalog a name: ATTACH '...' AS name" } }
+    if kind.len() > 0 {
+        if c.uri.len() > 0 { fail sql.SyntaxError { at: start, what: "ENDPOINT_TYPE and URI don't go together" } }
+        // Statements that were set beat what the service usually needs.
+        let (stages, purge): (bool, bool) = (c.stages, c.purge)
+        if area.len() == 0 && kind == "glue" { area = region_of(l, "") }
+        if area.len() == 0 && kind == "glue" { area = std.sys.Env.var("AWS_REGION") ?? std.sys.Env.var("AWS_DEFAULT_REGION") ?? "" }
+        if !c.to_aws(kind == "s3_tables", area) { fail sql.SyntaxError { at: start, what: if kind == "glue" { "give the region: DEFAULT_REGION 'us-east-1', or the variable AWS_REGION" } else { "S3 Tables needs the ARN of a table bucket: ATTACH 'arn:aws:s3tables:region:account:bucket/name' AS name" } } }
+        if all.any(|s: sql.Setting| -> bool { s.name == "stage_create_tables" || s.name == "support_stage_create" }) { c.stages = stages }
+        if all.any(|s: sql.Setting| -> bool { s.name == "purge_requested" }) { c.purge = purge }
+        return c
+    }
+    if c.uri.len() == 0 { fail sql.SyntaxError { at: start, what: "give the catalog's address: URI 'https://...'" } }
+    if way == "sigv4" {
+        c.aws_region = if area.len() > 0 { move area } else { region_of(l, c.uri) }
+        if c.aws_service.len() == 0 { c.aws_service = if c.uri.contains("//s3tables.") { "s3tables" } else { "glue" } }
+    } else { c.aws_service = "" }
+    if way != "none" && way != "sigv4" { if secret.len() > 0 { c.credential = if id.len() > 0 { "$id:$secret" } else { move secret } } } else { c.token = "" }
+    c
+}
+
+/// DuckDB takes addresses without a scheme.
+priv fn with_scheme(uri: str) -> str { if uri.contains("://") || uri.len() == 0 { uri.clone() } else { "https://$uri" } }
+
+priv fn is_true(v: str, at: u64) -> bool fails { sql.SyntaxError } {
+    match std.text.lower(v) {
+        "true" | "1" => true,
+        "false" | "0" => false,
+        _ => fail sql.SyntaxError { at: at, what: "give true or false" },
+    }
+}
+
+priv fn is_one_of(names: [str], name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}

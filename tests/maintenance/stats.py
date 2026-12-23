@@ -18,7 +18,7 @@ ROWS = f"(select a.d + 10 * b.d + 100 * c.d + 1000 * e.d + 10000 * f.d n from {D
 
 
 def ice(q, ok=True, memory=None):
-    r = subprocess.run([BIN, "--warehouse", WAREHOUSE] + (["--memory", str(memory)] if memory else []) + [q], capture_output=True, text=True)
+    r = subprocess.run([BIN, "--folder", WAREHOUSE] + (["--memory", str(memory)] if memory else []) + [q], capture_output=True, text=True)
     if (r.returncode == 0) != ok:
         raise SystemExit(f"{'FAILED' if ok else 'DID NOT FAIL'} {q}\n{r.stderr}{r.stdout}")
     return r.stdout if ok else r.stderr
@@ -99,10 +99,8 @@ def check_partitions(t, version):
     assert got == want, f"{t}\n{got}\n{want}"
     order = [tuple((v is not None, v) for v in r["partition"].values()) for r in rows]
     assert order == sorted(order)
-    if all(r["total_record_count"] is not None for r in rows):
-        assert sum(r["total_record_count"] for r in rows) == table.scan().to_arrow().num_rows
-    else:
-        assert version == 2
+    # Iceberg's own writer would carry it over to later statistics without counting again.
+    assert all(r["total_record_count"] is None for r in rows)
     return len(rows)
 
 

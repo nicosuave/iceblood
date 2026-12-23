@@ -8,7 +8,7 @@ D = R.choice([1, 3, 8, 37, 64, 100, 200]); few = R.random() < .3; typ = R.choice
 centers = [[R.gauss(0, 4) for _ in range(D)] for _ in range(R.choice([1, 5, 30]))]
 def run(q, may=False):
     with open(f'{L}/{T}.sql', 'w') as f: f.write(q)
-    p = subprocess.run([B, '--warehouse', L, '--file', f'{L}/{T}.sql'], capture_output=True, text=True)
+    p = subprocess.run([B, '--folder', L, '--file', f'{L}/{T}.sql'], capture_output=True, text=True)
     if p.returncode:
         if may and 'not supported yet' in p.stderr: return None
         print('FAILED', q[:300], p.stderr[-300:]); sys.exit(1)
@@ -35,8 +35,8 @@ bad = 0; full = 0; hit = [0, 0]
 for i in range(N):
     q = R.random()
     if q < .1: insert()
-    elif q < .15: run(f'reindex {T}')
-    elif q < .25: run(f'delete from {T} where id % {R.randint(2, 9)} = {R.randint(0, 3)}', True)
+    elif q < .2: run(f'reindex {T}')
+    elif q < .3: run(f'delete from {T} where id % {R.randint(2, 9)} = {R.randint(0, 3)}', True)
     f, way = R.choice(F); k = R.choice([1, 3, 10, 50, 400]); off = R.choice([0, 0, 0, 5]); lists = R.choice([1, 3, 20, 5000]); u = text(vec())
     where = R.choice([''] * 4 + [' where id % 3 = 1', ' where v is not null', f' where id < {R.randint(0, at)}', f' where id between {at // 3} and {at // 3 + 20} and id % 2 = 0', f' where id % 7 <> 2 and id > {R.randint(0, at)}', f' where {f}(v, {u}) > 1'])
     got = run(f'select id, approx_{f}(v, {u}, {lists}) as x from {T}{where} order by x {way} nulls last limit {k} offset {off}')

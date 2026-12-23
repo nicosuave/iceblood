@@ -8,7 +8,7 @@ env=dict(os.environ,AWS_ENDPOINT_URL=U,AWS_ACCESS_KEY_ID='a',AWS_SECRET_ACCESS_K
 sim=subprocess.Popen([S,'--port',P,D],stdout=subprocess.DEVNULL); time.sleep(1)
 def ask(x,data=None): return urllib.request.urlopen(urllib.request.Request(U+'/_sim/'+x,data=data)).read()
 def run(sql,*o):
-    ask('reset',b''); t=time.time(); r=subprocess.run([B,'--warehouse','s3://hn',*o,sql],capture_output=True,text=True,env=env); t=time.time()-t
+    ask('reset',b''); t=time.time(); r=subprocess.run([B,'--folder','s3://hn',*o,sql],capture_output=True,text=True,env=env); t=time.time()-t
     if r.returncode: raise SystemExit(r.stderr)
     return t,r.stdout,json.loads(ask('stats'))
 try:
