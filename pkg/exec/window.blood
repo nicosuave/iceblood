@@ -51,7 +51,6 @@ priv const STRETCH_ROWS: u64 = 32_768
 
 /// Where the run of equal rows that each place is in starts and ends, with null equal to null. A run
 /// also ends where one of `outer` does.
-@overflow(wrap)
 priv fn runs(r: Rows, order: Vec<u32>, at: Vec<u64>, outer: Vec<u32>) -> (Vec<u32>, Vec<u32>) needs { std.tasks.Tasks } {
     let n: u64 = order.len()
     let from: Vec<u32> = Vec.filled<u32>(n, 0)
@@ -59,6 +58,14 @@ priv fn runs(r: Rows, order: Vec<u32>, at: Vec<u64>, outer: Vec<u32>) -> (Vec<u3
         for c in at { mark_steps(r.cols[c], order, k * STRETCH_ROWS, mut out) }
         if outer.len() > 0 { for i in 0..out.len() { if outer[k * STRETCH_ROWS + i].to_u64() == k * STRETCH_ROWS + i { out[i] = 1 } } }
     })
+    run_ends(move from)
+}
+
+/// The same from the places where a run starts, which aren't 0 in `starts`, whatever the first one is.
+@overflow(wrap)
+priv fn run_ends(move starts: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    let from: Vec<u32> = move starts
+    let n: u64 = from.len()
     let to: Vec<u32> = Vec.filled<u32>(n, 0)
     let end: u32 = n.to_u32()
     for t in 0..n {
@@ -80,7 +87,15 @@ priv fn make_lane(cx: Context, r: Rows, partition: Vec<u64>, order: Vec<SortKey>
     for _ in partition { keys.push(SortKey { id: 0, descending: false, nulls_first: true }) }
     for k in order { keys.push(k.clone()) }
     for c in order_at { at.push(c) }
-    let rows: Vec<u32> = sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers)
+    let sorted: Sorted = sort_marks(r, keys, at, cx.dicts, dict_names(r, at), cx.workers, partition.len())
+    let rows: Vec<u32> = std.mem.replace<Vec<u32>>(mut sorted.order, [])
+    if sorted.marks.len() > 0 {
+        // The sorted keys tell where they change, without another look at the rows.
+        let ends: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic<u8, (Vec<u32>, Vec<u32>)>([2u8, 1u8], 1, |bit: u8| -> (Vec<u32>, Vec<u32>) { run_ends([(m & bit).to_u32() for m in sorted.marks]) })
+        let (part, part_end) = std.mem.replace<(Vec<u32>, Vec<u32>)>(mut ends[0], ([], []))
+        let (peer, peer_end) = std.mem.replace<(Vec<u32>, Vec<u32>)>(mut ends[1], ([], []))
+        return Lane { order: move rows, part: move part, part_end: move part_end, peer: move peer, peer_end: move peer_end }
+    }
     let (part, part_end) = runs(r, rows, partition, [])
     let (peer, peer_end) = runs(r, rows, order_at, part)
     Lane { order: move rows, part: move part, part_end: move part_end, peer: move peer, peer_end: move peer_end }
@@ -397,6 +412,56 @@ pub fn Running.value(a: Running, kind: AggKind, arg: Type) -> Option<Wide> fails
     }
 }
 
+/// An aggregate over all rows from the partition's start up to this one, its peers or the end, when 64
+/// bits hold the numbers and every sum. `.None` for anything else.
+priv fn running_ints(l: Lane, c: WindowCall, kind: AggKind, col: Col, counts: bool, typ: Type, lo: u64, hi: u64) -> Option<Col> {
+    if !(c.from is .Start) || !(c.to is .Row(0) | .Peers | .End) || !(kind is .Count | .Sum | .Avg | .Min | .Max) { return .None }
+    if kind != .Count && (col.high.len() > 0 || col.typ.is_bytes() || col.typ == .Double) { return .None }
+    let out: Col = Col.new(typ, col.dict)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let unit: f64 = unit_of(col.typ.scale())
+    let count: i64 = 0
+    let total: i64 = 0
+    let i: u64 = lo
+    while i < hi {
+        if l.part[i].to_u64() == i {
+            count = 0
+            total = match kind {
+                .Min => std.i64.MAX,
+                .Max => std.i64.MIN,
+                _ => 0,
+            }
+        }
+        let to: u64 = match c.to {
+            .Peers => l.peer_end[i].to_u64(),
+            .End => l.part_end[i].to_u64(),
+            _ => i + 1,
+        }
+        for k in i..to {
+            let row: u64 = l.order[k].to_u64()
+            if counts && col.nulls && !bit(col.valid, row) { continue }
+            count += 1
+            if kind == .Count { continue }
+            let v: i64 = col.vals[row]
+            total = match kind {
+                .Min => std.num.min(total, v),
+                .Max => std.num.max(total, v),
+                _ => std.i64.checked_add(total, v) catch { _ => return .None },
+            }
+        }
+        if count == 0 && kind != .Count { for k in i..to { out.put_null(k - lo) } } else {
+            let v: i64 = match kind {
+                .Count => count,
+                .Avg => unreal(mean_of(Wide.of(total), count, unit)),
+                _ => total,
+            }
+            for k in i..to { out.vals[k - lo] = v }
+        }
+        i = to
+    }
+    .Some(move out)
+}
+
 priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, args: Vec<u64>, shared: Vec<parquet.StrTable>, lo: u64, hi: u64) -> Col fails { Error } {
     // Counting rows is counting a column without nulls, whose values nobody reads.
     let every: Col = Col.new(.Int, 0)
@@ -404,6 +469,7 @@ priv fn window_aggregate(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u
     let typ: Type = agg_type(kind, col.typ)
     let out: Col = Col.new(typ, col.dict)
     out.vals = Vec.filled<i64>(hi - lo, 0)
+    if running_ints(l, c, kind, col, args.len() > 0, typ, lo, hi) is .Some(x) { return x.clone() }
     // A frame that starts with the partition only grows from row to row, and one that ends with it
     // only grows going backward. Exact sums also slide; others are added up afresh.
     let forward: bool = c.from is .Start
