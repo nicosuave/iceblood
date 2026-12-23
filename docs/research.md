@@ -1,6 +1,6 @@
 # What the fastest engines do, and what iceblood does
 
-Every technique from our four research documents, with what the source engine really does, its safeguards, and where we stand. It exists because we once copied ClickHouse's bandwidth formula without the guard that makes it safe, and read up to four times what DuckDB did.
+Every technique from our research documents, with what the source engine really does, its safeguards, and where we stand. It exists because we once copied ClickHouse's bandwidth formula without the guard that makes it safe, and read up to four times what DuckDB did.
 
 **Using it**
 
@@ -219,6 +219,23 @@ None of the four documents covers these. The source is Iceberg Java 1.10 with Av
 | Skipping | None within a file | Same. Whole files are still skipped by the bounds in manifests |
 | Deletes | `file_path` and `pos`, or equality keys, by field id | Same code as for Parquet |
 | Unions of several types | Refused, except with null | Same, but only where the column is read |
+
+## Full-text search
+
+The whole write-up, with the sources and the engines one by one: [research/full-text-search.md](research/full-text-search.md). F1 to F14 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | **Missing** |
+| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | **Missing** |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | **Missing** |
+| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | **Missing** |
+| T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
+| T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
+| T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
+| T9 | Block-max MAXSCORE by windows (Lucene, turbopuffer) | F1, F2, F3 | **Missing** |
+| T10 | Merging postings by renumbering rows (CH, Doris) | Doris rebuilds when settings differ | **Missing** |
 
 ## Bugs the sources fixed, as fixtures
 
