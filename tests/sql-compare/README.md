@@ -42,6 +42,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `tiny.sh OUT`: builds iceblood as OUT from the working tree with tiny size limits, so that split merges, parallel sorts and packed keys run on the small random tables.
 - `joins.py BIN SEED N`: chains of joins of every kind, SEMI, ANTI and NATURAL ones too, with ON and USING.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
+- `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
 - `words.py BIN`: every word of DuckDB's grammar in every place where a name may stand. Fails when we read a query that DuckDB refuses, or read it differently.
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
 
@@ -49,7 +50,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 
 - `abn.py QDIR LAKE BIN...`: times of several builds, best of 9, taken in turns.
 - `cores.py BIN LAKE QDIR`: how many cores each query keeps busy. `profall.sh BIN LAKE QDIR [PERF]`: profiles all queries and adds the time up by function.
-- `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. Both against DuckDB, over the tables of mk.py.
+- `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. `truths.py BIN SEED N`: AND, OR and NOT with nulls, as filters, in CASE and as values. All against DuckDB, over the tables of mk.py.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).
