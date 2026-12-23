@@ -7,7 +7,7 @@ under `iceblood-functions` in the temporary directory.
 | Script | What it does |
 |---|---|
 | `make_tables.py [ROWS]` | Makes the table of random values that the next two read, 300 rows unless told otherwise. Run it first. |
-| `compare.py BINARY SEED N [SETS]` | Runs `N` random calls, nested ones included, through both and compares every row, nulls and errors too. `SETS` names groups in `KINDS`, such as `text`, `dates`, `numbers` and `odds`. Prints `BAD` with the first row that differs for each kind of call, then a count, and the calls that never worked in either. |
+| `compare.py BINARY SEED N [SETS]` | Runs `N` random calls, nested ones included, through both and compares every row, nulls and errors too. `SETS` names groups in `KINDS`, such as `text`, `dates`, `numbers`, `odds`, `bits` and `lines`. Prints `BAD` with the first row that differs for each kind of call, then a count, and the calls that never worked in either. |
 | `aggregates.py BINARY SEED N [big]` | The same for aggregates and windows: random groups, filters, `DISTINCT` and frames. `big` reads the 3 million rows of `speed.py`, which has to have run, so that workers merge their groups, half of the time with 60 MB of memory so that they go to disk. |
 | `statistics.py BINARY SEED N` | The same for medians, quantiles, modes, histograms and the like over groups, windows and lists. The approximate ones are compared with exact answers. |
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line. |

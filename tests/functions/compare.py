@@ -165,7 +165,31 @@ LISTS={
 }
 # Doubled braces are braces.
 LISTS={k:[re.sub(r'\{\{|\}\}|\{.\}',lambda m:{'{{':'\1','}}':'\2'}.get(m[0],m[0]),t) for t in v] for k,v in LISTS.items()}
-KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS}
+# Windows by keys that no two rows share, so that there is one order.
+KEYS=['id','-id','id*id','id*0.37','make_timestamp(id*1728000123456789)',"date '2020-01-01'+id::int",'case when id%9>0 then id end','case when id%11>1 then id-300.5 end','case when id%7=0 then null else id/7.0::double end',"case id when 5 then 'inf'::double when 6 then '-inf'::double else id*1.0::double end"]
+def over(d=1): return '('+R.choice(['','partition by id%7 ','partition by id%40 ','partition by m '])+'order by '+R.choice(KEYS)+R.choice(['',' desc',' nulls first'])+')'
+def bitty(d=1):
+    r=R.random()
+    if r<.35: return "(repeat('10',abs(n)::int%5)||bin(id))::bit"
+    if r<.6: return R.choice(['n::bigint::bit','id::bigint::bit','m::bigint::bit','d::double::bit','ok::bit'])
+    if r<.75: return R.choice(["(s||'a')::blob::bit","nullif(b,''::blob)::bit","encode(u||'é')::bit"])
+    if r<.8: return 'null::bit'
+    return q(''.join(R.choice('01') for _ in range(R.choice([1,2,3,8,9,17,64]))))+'::bit'
+def even(d=1): return R.choice(["bin(id+1024)::bit","bin(abs(n)%1000+1024)::bit","bin(abs(m)+1024)::bit","'10110011101'::bit","null::bit"])
+BITS={
+ 'w':['{1} & {1}','{1} | {1}','xor({1},{1})','{0} & {0}','~{0}','{0} << abs(m)','{0} << {k}','{0} >> {k}','bitstring({0},{k}+20)','bitstring(bin(id),{k}+8)','bitstring({t},8)','set_bit({0},{k},{k})','set_bit({0},0,abs(m)%2)','{0}','({0})::blob::bit',
+  'coalesce({0},{0})','greatest({1},{1})','{t}::bit','bin(id)::bit::blob::varchar','case when {0}<{0} then {0} end','({1})::varchar::bit','bit_or({1}) over (partition by m)','bit_and({1}) over (partition by m)','bit_xor({1}) over (partition by m)','bitstring_agg(id,0,600) over (partition by m)','min({0}) over (partition by m)','max({0}) over (partition by m)'],
+ 't':['({0})::varchar','{0}||{0}','{0}||s'],
+ 'i':['hash({0})','bit_count({0})','bit_length({0})','length({0})','octet_length({0})','len({0})','bit_position({0},{0})',"bit_position('01'::bit,{0})","bit_position('1'::bit,{0})",'get_bit({0},{k})','get_bit({0},0)','({0})::bigint','(id::bigint::bit)::bigint'],
+ 'o':['{0}={0}','{0}<{0}','{0}>={1}','{0} is distinct from {0}','right(bin(id),8)::bit::bool',"{0} in ('1'::bit,'101'::bit)"],
+}
+def gappy(d=1): return R.choice(['case when id%{0}<{1} then {2} end'.format(R.choice([3,5,8]),R.choice([1,2,3]),x) for x in ['n','m','w//1000','id*id',"d","e",'day','day2','ts','ts2','tz','tod','(n*1.25)::decimal(9,2)','(id*1.5)::decimal(18,3)','id::decimal(30,4)*1.5','n*1000000000000000000000::decimal(38,0)']]+['n','d','e','null::bigint'])
+def ends(d=1): return R.choice(['id','id*1.5','d','e','make_timestamp(id*id*86400000001)','to_timestamp(id*7)',"date '2020-01-01'+id::int",'n','case when id%5>0 then id end'])
+LINES={
+ 'w':['fill({2}) over {3}','fill({2}) over {3}','fill({2}) over {3}','fill({2} order by id) over (partition by m)','fill({2} order by -id) over (partition by m order by d)'],
+ 'l':["lttb({4},{5},{6} order by id) over (partition by id%7)","lttb({4},{5},{6} order by id) over (partition by id%3)"],
+}
+KINDS={'text':TEXT,'dates':DATES,'regex':REGEX,'numbers':NUMBERS,'others':OTHERS,'odds':ODDS,'lists':LISTS,'bits':BITS,'lines':LINES}
 def near(a,b):
     # As good as equal: the last digits of a double, and zeros of either sign.
     a,b=a.strip('<>'),b.strip('<>').replace('-nan','nan')
@@ -174,11 +198,12 @@ def near(a,b):
     except ValueError: return False
     return x==y or abs(x-y)<=4e-15*max(abs(x),abs(y))
 def same(k,o,d): return o==d or k in 'xd' and isinstance(o,list) and isinstance(d,list) and len(o)==len(d) and all(near(a,b) if k=='x' else a==b or (a.strip('<>'),b.strip('<>')) in (('0.0','-0.0'),('nan','-nan')) for a,b in zip(o,d))
-# What each letter of a template stands for, and what some stand for in ODDS and LISTS.
+# What each letter of a template stands for, and what some stand for in some of the sets.
 FILLS={'t':text,'i':num,'k':small,'r':dbl,'b':blob,'o':lambda:R.choice(['ok','true','false','null::boolean']),'w':when,'D':date,'s':span,'W':wild,'T':named,'Q':odd,'A':number,'E':step,'H':pace,'j':lambda:R.choice(['0','1','2','-1','-2','5','-9']),'B':big,'C':deci,'R':reading,'S':subject,'X':reg,'Z':rewrite,'O':flags,'G':gflags,'N':lambda:R.choice(['0','1','1','2','null','9']),'U':lambda:R.choice(UNITS),'V':lambda:R.choice(UNITS[5:10]),'P':lambda:R.choice(PARTS),'F':lambda:R.choice(FORMS),'p':lambda:R.choice(["'system'","'forward_slash'","'backslash'","'both_slash'","'x'","u"])}
 ODD_FILLS={'G':lambda:written(False),'Q':lambda:written(True),'A':accents,'Y':size,'H':bits,'J':piece,'q':lambda:q(R.choice(WORDS)),'E':lambda:R.choice(['0.0','1.0','0.5','-3.7','123.456','1e6','1e-9','2','-1e300','1e300','1.0','99.9','12345.678']),'K':lambda:str(R.choice([0,1,10,-7,100,1234,99999,5000000000,-123456789,4611686018427387904,17,-4611686018427387904])),'N':lambda:R.choice(['1','2','3','5','10','7','100','0']),'O':lambda:R.choice(['true','false'])}
 LIST_FILLS={'L':lambda:R.choice(['[n,m,3]','[n]','[m,null,n]','(case when ok then [n,m] end)','([]::bigint[])','[2,1,2,5]']),'Y':lambda:R.choice(['[s,t]','[u]','[s,null,\'b\']','(case when ok then [t] end)','([]::varchar[])']),'M':lambda:R.choice(['map{1:n,2:m}','map{2:n,3:null}','map{0:5}','map{coalesce(m,-9):n}','(case when ok then map{3:m,1:n} end)']),'q':lambda:R.choice(['row(n,s)','row(m,null::varchar)','row(1,t)','(case when ok then row(n,u) end)']),'g':lambda:R.choice(["{'a':n,'b':s}","{'a':m,'b':null::varchar}","(case when ok then {'a':1,'b':t} end)"]),'u':lambda:R.choice(['n::union(a bigint,b varchar)','s::union(a bigint,b varchar)','(case when ok then m::union(a bigint,b varchar) end)','union_value(b:=t)::union(a bigint,b varchar)'])}
-OWN_FILLS=[({t for v in s.values() for t in v},f) for s,f in ((ODDS,ODD_FILLS),(LISTS,LIST_FILLS))]
+POINT_FILLS={'0':bitty,'1':even,'2':gappy,'3':over,'4':ends,'5':lambda:R.choice(['d','e','n','m','id*id%17','case when id%4>0 then d end','id*1.1']),'6':lambda:R.choice(['2','3','4','5','10','25','200'])}
+OWN_FILLS=[({t for v in s.values() for t in v},f) for s,f in ((ODDS,ODD_FILLS),(LISTS,LIST_FILLS),(BITS,POINT_FILLS),(LINES,POINT_FILLS))]
 def fill(tpl):
     own=next((f for ones,f in OWN_FILLS if tpl in ones),{})
     out='';i=0
