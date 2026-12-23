@@ -91,7 +91,7 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 
 ## Not supported yet
 
-In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV files. Subqueries in a lambda and
+In SQL: `ASOF` joins, `PIVOT`, transactions, and reading CSV files. Subqueries in a lambda and
 aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [the list of functions](docs/functions-list.md)
 has the few of DuckDB's that aren't there.
 
