@@ -53,7 +53,8 @@ with Server("aws_stores.py", a.work) as s:
     uses("chain", f"CREATE SECRET (TYPE s3, PROVIDER credential_chain, {rest})", "staticE")
     uses("profile", f"CREATE SECRET (TYPE s3, PROVIDER credential_chain, PROFILE 'c', CHAIN 'config', {rest})", "staticC")
     uses("profile with a role", f"CREATE SECRET (TYPE s3, PROVIDER credential_chain, PROFILE 'r', {rest})", "staticD>one")
-    uses("r2", f"CREATE SECRET (TYPE r2, {key('B')}, ACCOUNT_ID 'abc', {rest})", "staticB", QUERY.format("'r2://lake/wh/t x'"))
+    uses("r2", f"CREATE SECRET (TYPE r2, {key('B')}, ACCOUNT_ID 'abc', {rest})", "staticB", QUERY.format("'r2://lake/wh/t x/data/*.parquet'"))
+    uses("r2, scope s3://", f"CREATE SECRET (TYPE r2, {key('B')}, ACCOUNT_ID 'abc', {rest}, SCOPE 's3://lake')", "staticB")
     # Keys for one never go to the other.
     before = s.counts()
     check("r2 without a secret", "r2:// needs a secret", run(a.iceblood, env | {"AWS_ENDPOINT_URL_S3": f"{at}/s3"}, f"CREATE SECRET (TYPE s3, {key('A')}, {rest}); " + QUERY.format("'r2://lake/wh/t x'")))
@@ -123,7 +124,7 @@ with Server("stores.py", a.work) as s, Server("stores.py", a.work, WRITE=1) as w
         ("google, hmac", f"CREATE SECRET (TYPE gcs, {pair}, {there})", google),
         ("google, chain", f"CREATE SECRET (TYPE gcs, PROVIDER credential_chain, {there})", google),
         ("azure, connection string", f"CREATE SECRET (TYPE azure, CONNECTION_STRING '{string}')", azure),
-        ("azure, scope az://", f"CREATE SECRET (TYPE azure, CONNECTION_STRING '{string}', SCOPE 'az://lake/')", QUERY.format("'az://lake/wh/t x'")),
+        ("azure, scope az://", f"CREATE SECRET (TYPE azure, CONNECTION_STRING '{string}', SCOPE 'az://lake/')", QUERY.format("'az://lake/wh/t x/data/*.parquet'")),
         ("azure, scope abfss://", f"CREATE SECRET (TYPE azure, CONNECTION_STRING '{string}', SCOPE '{account}')", azure),
         ("azure, an account's scope", f"CREATE SECRET (TYPE azure, CONNECTION_STRING '{string}', SCOPE 'az://{AZURE_ACCOUNT}.blob.core.windows.net/')", azure),
         ("azure, service principal", f"CREATE SECRET (TYPE azure, PROVIDER service_principal, TENANT_ID 'te n', CLIENT_ID 'cl/1', CLIENT_SECRET 's&c=', {az})", azure),

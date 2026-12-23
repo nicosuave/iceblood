@@ -37,9 +37,10 @@ a `TOKEN`. For AWS Glue, S3 Tables and others see [catalogs](storage.md#iceberg-
 
 No catalog is contacted until a query needs it.
 
-The catalog usually hands out keys for each table's files, or signs the requests for them. If yours does neither, set
-your store's own variables too, such as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION`
-([storage](storage.md#stores)).
+The catalog usually hands out keys for each table's files, or signs the requests for them. If yours does neither, your
+own credentials for the store are used: those that its command line tools find too, or a
+[secret](storage.md#keys-in-a-secret) such as `CREATE SECRET (TYPE s3, KEY_ID getenv('KEY'), SECRET getenv('SECRET'))`.
+Add `READ_ONLY` to `ATTACH` for a catalog that you only want to read.
 
 ## Query
 
