@@ -1,0 +1,271 @@
+/// The command line: `bench make` builds test lakes and `bench run` measures engines on them.
+namespace bench_app
+
+priv const USAGE: str = "usage: bench make [options] LAYOUT...
+       bench run [options] LAYOUT...
+
+LAYOUT is plain, weak, dated, deletes or small. Lakes are named BUCKET/SUITE-sfSF-LAYOUT.
+Both need DuckDB 2.0 with its iceberg, avro, httpfs, tpch and tpcds extensions, for the data and for
+reference answers. `run` also needs s3sim serving the same directory.
+
+  --suite NAME       tpch or tpcds (default tpch)
+  --sf N             scale factor (default 1)
+  --root DIR         the directory s3sim serves (default ./s3root)
+  --bucket NAME      default lake
+  --db DIR           where generated DuckDB databases are kept (default .)
+  --duckdb PATH, --clickhouse PATH, --iceblood PATH
+  --extensions DIR   DuckDB's extension directory
+  --threads N        iceblood's threads (default 4)
+  --other-threads N  DuckDB's and ClickHouse's (default 16): they are faster with several a core
+
+run only:
+  --queries LIST     query numbers or all (default 1,6,12)
+  --engines LIST     iceblood, duckdb, duckdb-nocache, clickhouse, clickhouse-nocache 
+                     (default all)
+  --rounds N         cold processes for each query and engine (default 5)
+  --again N          warm runs after the first, in one more process (default 5)
+  --cpus LIST        cores for the engines, as taskset takes them
+  --store HOST:PORT  default 127.0.0.1:9100
+  --tls HOST:PORT    a TLS server in front of the store, for the engines to read through
+  --ca FILE          the authority behind its certificate
+  --latency-us N, --jitter-us N, --conn-mbps N, --total-mbps N
+                     the network to simulate (default 20000, 0, 100, 1500)
+  --timeout N        seconds a process may take (default 300)
+  --out FILE         append every measurement to FILE as CSV
+"
+
+priv struct Args {
+    priv setup: bench.Setup = bench.Setup {},
+    priv words: Vec<str> = [],
+    priv sf: str = "1",
+    priv root: str = "s3root",
+    priv bucket: str = "lake",
+    priv db: str = ".",
+    priv queries: Vec<u64> = [1, 6, 12],
+    priv engines: Vec<bench.Engine> = [.Iceblood, .Duck, .DuckBare, .Click, .ClickBare],
+    priv rounds: u64 = 5,
+    priv again: u64 = 5,
+    priv latency_us: u64 = 20000,
+    priv jitter_us: u64 = 0,
+    priv conn_mbps: u64 = 100,
+    priv total_mbps: u64 = 1500,
+    priv out: str = "",
+}
+
+priv struct BadArg { msg: str }
+
+priv fn number(v: str, flag: str) -> u64 fails { BadArg } {
+    std.text.parse_u64(v) catch { _ => fail BadArg { msg: "$flag needs a number, not $v" } }
+}
+
+priv fn parse(xs: Vec<str>) -> Args fails { BadArg } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < xs.len() {
+        let x: str = xs[i].clone()
+        i += 1
+        if !x.starts_with("--") { a.words.push(move x); continue }
+        if i >= xs.len() { fail BadArg { msg: "$x needs a value" } }
+        let v: str = xs[i].clone()
+        i += 1
+        if x == "--sf" { a.sf = move v }
+        else if x == "--root" { a.root = move v }
+        else if x == "--bucket" { a.bucket = move v }
+        else if x == "--db" { a.db = move v }
+        else if x == "--duckdb" { a.setup.duckdb = move v }
+        else if x == "--clickhouse" { a.setup.clickhouse = move v }
+        else if x == "--iceblood" { a.setup.iceblood = move v }
+        else if x == "--extensions" { a.setup.extensions = move v }
+        else if x == "--suite" {
+            a.setup.suite = if v == "tpch" { .Tpch } else if v == "tpcds" { .Tpcds } else { fail BadArg { msg: "unknown suite $v" } }
+        }
+        else if x == "--cpus" { a.setup.cpus = move v }
+        else if x == "--store" { a.setup.store = move v }
+        else if x == "--out" { a.out = move v }
+        else if x == "--other-threads" { a.setup.other_threads = std.num.max(number(v, x)?, 1) }
+        else if x == "--tls" { a.setup.tls = move v }
+        else if x == "--ca" { a.setup.ca = move v }
+        else if x == "--threads" { a.setup.threads = std.num.max(number(v, x)?, 1) }
+        else if x == "--timeout" { a.setup.timeout_s = number(v, x)? }
+        else if x == "--rounds" { a.rounds = std.num.max(number(v, x)?, 1) }
+        else if x == "--again" { a.again = number(v, x)? }
+        else if x == "--latency-us" { a.latency_us = number(v, x)? }
+        else if x == "--jitter-us" { a.jitter_us = number(v, x)? }
+        else if x == "--conn-mbps" { a.conn_mbps = number(v, x)? }
+        else if x == "--total-mbps" { a.total_mbps = number(v, x)? }
+        else if x == "--queries" {
+            a.queries = []
+            if v == "all" { continue }
+            for q in v.split(",") { a.queries.push(number(q, x)?) }
+        }
+        else if x == "--engines" {
+            a.engines = []
+            for e in v.split(",") {
+                let .Some(k) = bench.Engine.of(e) else { fail BadArg { msg: "unknown engine $e" } }
+                a.engines.push(k)
+            }
+        }
+        else { fail BadArg { msg: "unknown option $x" } }
+    }
+    // Asked for by `all`. The suite may be named after it.
+    if a.queries.len() == 0 { for q in 1..=a.setup.suite.queries() { a.queries.push(q) } }
+    a
+}
+
+priv bundle Live = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Clock.Live }
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv fn lake_name(a: Args) -> str { "${a.setup.suite.label()}-sf${a.sf}" }
+
+priv fn db_path(a: Args) -> str { "${a.db}/${lake_name(a)}.duckdb" }
+
+priv fn make(a: Args, layouts: Vec<bench.Layout>) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { bench.MakeError } {
+    say("generating ${lake_name(a)}")
+    bench.generate(a.setup, db_path(a), a.sf)?
+    for l in layouts {
+        for t in a.setup.suite.tables() {
+            let name: str = "${lake_name(a)}-${l.label()}/$t"
+            let w: lake.Written = bench.make_table(a.setup, db_path(a), l, t, "${a.root}/${a.bucket}/$name", "s3://${a.bucket}/$name")?
+            say("$name: ${w.rows} rows, ${w.files} files, ${w.bytes / 1_000_000} MB")
+        }
+    }
+}
+
+/// One engine's measurements of one query.
+priv struct Row {
+    priv engine: bench.Engine,
+    priv cold: Vec<u64>,
+    priv warm: Vec<u64>,
+    /// The whole process of each cold run.
+    priv process: Vec<u64>,
+    /// Of the last cold run.
+    priv traffic: s3sim.Stats,
+    /// Of the whole warm process, its first run included.
+    priv warm_traffic: s3sim.Stats,
+    priv verdict: str,
+}
+
+priv fn ms(us: u64) -> str { "${(us + 500) / 1000}" }
+
+priv fn record(a: Args, line: str) needs { std.sys.Fs } {
+    if a.out.len() == 0 { return }
+    let fd: std.os.Fd = std.sys.Fs.open(a.out, std.sys.OpenHow.Append) catch { _ => return }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) ?? ()
+}
+
+priv fn measure(a: Args, l: bench.Layout) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock } fails { bench.RunError } {
+    let s: bench.Setup = bench.Setup { lake: "${a.bucket}/${lake_name(a)}-${l.label()}", ..a.setup.clone() }
+    let _: str = bench.ask(s.store, "POST", "/_sim/set?latency-us=${a.latency_us}&jitter-us=${a.jitter_us}&conn-mbps=${a.conn_mbps}&total-mbps=${a.total_mbps}&fail-every=0")?
+    std.sys.Stdio.write_out("\n### ${s.lake}\n\n| Query | Engine | Cold ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |\n|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---|\n") ?? ()
+    let seed: u64 = std.sys.Clock.now() | 1
+    for q in a.queries {
+        let name: str = "q$q"
+        let printed: str = bench.duck(s, "", "${bench.duck_prelude(s)}SELECT query FROM ${a.setup.suite.label()}_queries() WHERE query_nr = $q;")?
+        let sql: str = bench.fields(printed.trim(), ',')[0].trim()
+        if sql.ends_with(";") { sql = sql[0..sql.len() - 1].clone() }
+        let want: Vec<Vec<str>> = []
+        for line in bench.duck(s, db_path(a), "${l.mask(lake_name(a))}\n$sql;")?.lines() { if line.len() > 0 { want.push(bench.fields(line, ',')) } }
+        let rows: Vec<Row> = []
+        for e in a.engines { rows.push(Row { engine: e, cold: [], warm: [], process: [], traffic: s3sim.Stats {}, warm_traffic: s3sim.Stats {}, verdict: "" }) }
+        // Every round visits the engines in a new order, so drift in the machine hits all alike.
+        // The last round is the warm one.
+        for round in 0..a.rounds + 1 {
+            let order: Vec<u64> = []
+            for k in 0..rows.len() { order.push(k) }
+            for k in 0..order.len() {
+                seed = seed ^ ((seed & 0x7_ffff_ffff_ffff) << 13)
+                seed = seed ^ (seed >> 7)
+                seed = seed ^ ((seed & 0x7fff_ffff_ffff) << 17)
+                let j: u64 = k + seed % (order.len() - k)
+                let t: u64 = order[k]
+                order[k] = order[j]
+                order[j] = t
+            }
+            let warm: bool = round == a.rounds
+            if warm && a.again == 0 { break }
+            for k in order {
+                if rows[k].verdict.len() > 0 && rows[k].verdict != "matches" { continue }
+                let e: bench.Engine = rows[k].engine
+                let _: str = bench.ask(s.store, "POST", "/_sim/reset")?
+                let r: Result<bench.Trial, bench.RunError> = try bench.run(e, s, sql, if warm { a.again } else { 0 })
+                let net: s3sim.Stats = bench.traffic(s.store)?
+                match move r {
+                    .Err(err) => {
+                        rows[k].verdict = match err { .TimedOut => "timed out", .Failed { why } => "failed: $why" }
+                        record(a, "${s.lake},$name,${e.label()},$round,failed,0,0,0,0")
+                    }
+                    .Ok(t) => {
+                        rows[k].verdict = bench.difference(want, t.rows) ?? "matches"
+                        if warm {
+                            rows[k].warm_traffic = net
+                            for us in t.again_us {
+                                rows[k].warm.push(us)
+                                record(a, "${s.lake},$name,${e.label()},$round,warm,$us,,,")
+                            }
+                        } else {
+                            rows[k].cold.push(t.first_us)
+                            rows[k].process.push(t.process_us)
+                            rows[k].traffic = net
+                            record(a, "${s.lake},$name,${e.label()},$round,cold,${t.first_us},${requests(net)},${net.bytes},${t.process_us}")
+                        }
+                    }
+                }
+            }
+        }
+        for r in rows {
+            let cold: str = if r.cold.len() > 0 { "${ms(bench.median(r.cold))} | ${range(r.cold)}" } else { " | " }
+            let warm: str = if r.warm.len() > 0 { "${ms(bench.median(r.warm))} | ${range(r.warm)}" } else { " | " }
+            let process: str = if r.process.len() > 0 { ms(bench.median(r.process)) } else { "" }
+            // A warm run's share is what the process read beyond a cold run, over its repeats.
+            let runs: u64 = std.num.max(r.warm.len(), 1)
+            let more: u64 = beyond(requests(r.warm_traffic), requests(r.traffic)) / runs
+            let more_mb: u64 = beyond(r.warm_traffic.bytes, r.traffic.bytes) / runs / 1_000_000
+            std.sys.Stdio.write_out("| Q$q | ${r.engine.label()} | $cold | $warm | $process | ${requests(r.traffic)} | ${r.traffic.bytes / 1_000_000} | $more | $more_mb | ${r.verdict} |\n") ?? ()
+        }
+    }
+}
+
+priv fn requests(s: s3sim.Stats) -> u64 { s.gets + s.heads + s.lists }
+
+priv fn beyond(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn range(xs: Vec<u64>) -> str requires xs.len() > 0 {
+    let (lo, hi): (u64, u64) = (xs[0], xs[0])
+    for x in xs {
+        lo = std.num.min(lo, x)
+        hi = std.num.max(hi, x)
+    }
+    "${ms(lo)}-${ms(hi)}"
+}
+
+priv fn why(e: bench.RunError) -> str {
+    match e { .TimedOut => "timed out", .Failed { why } => why.clone() }
+}
+
+pub fn main() -> u8 {
+    provide { Live } {
+        try {
+            let a: Args = parse(std.os.args())?
+            if a.words.len() < 2 || (a.words[0] != "make" && a.words[0] != "run") {
+                say(USAGE)
+                return 2
+            }
+            let layouts: Vec<bench.Layout> = []
+            for i in 1..a.words.len() {
+                let .Some(l) = bench.Layout.of(a.words[i]) else { fail BadArg { msg: "unknown layout ${a.words[i]}" } }
+                layouts.push(l)
+            }
+            if a.words[0] == "make" { make(a, layouts)? } else { for l in layouts { measure(a, l)? } }
+            0
+        } catch {
+            BadArg { msg } => { say("bench: $msg"); 2 }
+            bench.MakeError.Sql { error } => { say("bench: ${why(error)}"); 1 }
+            bench.MakeError.Lake { error } => { say("bench: $error"); 1 }
+            bench.MakeError.Io { path } => { say("bench: can't use $path"); 1 }
+            bench.RunError.TimedOut => { say("bench: timed out"); 1 }
+            bench.RunError.Failed { why: w } => { say("bench: $w"); 1 }
+        }
+    }
+}

@@ -1,0 +1,289 @@
+/// The engines, each run as a separate process.
+namespace bench
+
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    Iceblood
+    Duck
+    /// DuckDB without its cache of file contents. File metadata stays cached.
+    DuckBare
+    Click
+    /// ClickHouse without its caches of file contents.
+    ClickBare
+}
+
+pub fn Engine.label(e: Engine) -> str {
+    match e {
+        .Iceblood => "iceblood", .Duck => "duckdb", .DuckBare => "duckdb-nocache", .Click => "clickhouse", .ClickBare => "clickhouse-nocache"
+    }
+}
+
+pub fn Engine.of(s: str) -> Option<Engine> {
+    for e in [Engine.Iceblood, .Duck, .DuckBare, .Click, .ClickBare] { if e.label() == s { return .Some(e) } }
+    .None
+}
+
+/// Where everything is.
+pub struct Setup {
+    pub duckdb: str = "duckdb",
+    /// A directory of DuckDB extensions, or empty for DuckDB's own.
+    pub extensions: str = "",
+    pub clickhouse: str = "clickhouse",
+    pub iceblood: str = "iceblood",
+    /// The store, as `host:port`.
+    pub store: str = "127.0.0.1:9100",
+    /// Something that speaks TLS in front of the store, as `host:port`, and the file of the authority
+    /// that signed its certificate. Empty to read over plain HTTP.
+    pub tls: str = "",
+    pub ca: str = "",
+    /// The lake's prefix, as `bucket/path`. Each table is a directory in it.
+    pub lake: str = "",
+    /// Cores for the engine, as taskset takes them, or empty for all.
+    pub cpus: str = "",
+    pub threads: u64 = 4,
+    /// DuckDB's and ClickHouse's threads. Theirs wait on reads, so they want more than one a core.
+    pub other_threads: u64 = 16,
+    pub suite: Suite = .Tpch,
+    pub timeout_s: u64 = 300,
+}
+
+/// One process's worth of runs.
+pub struct Trial {
+    /// Opening the tables plus the first run.
+    pub first_us: u64,
+    pub again_us: Vec<u64>,
+    /// The whole process by our own clock: starting it, loading extensions, and printing too.
+    pub process_us: u64,
+    pub rows: Vec<Vec<str>>,
+}
+
+@derive(Eq, Show)
+pub enum RunError {
+    Failed { why: str }
+    TimedOut
+}
+
+/// A benchmark's tables and queries. Both come from DuckDB's extensions.
+@derive(Copy, Eq, Show)
+pub enum Suite { Tpch, Tpcds }
+
+pub fn Suite.label(u: Suite) -> str { match u { .Tpch => "tpch", .Tpcds => "tpcds" } }
+
+/// How many queries there are, numbered from 1.
+pub fn Suite.queries(u: Suite) -> u64 { match u { .Tpch => 22, .Tpcds => 99 } }
+
+pub fn Suite.tables(u: Suite) -> Vec<str> {
+    match u {
+        .Tpch => ["lineitem", "orders", "customer", "part", "partsupp", "supplier", "nation", "region"]
+        .Tpcds => [
+            "call_center", "catalog_page", "catalog_returns", "catalog_sales", "customer", "customer_address", "customer_demographics", "date_dim",
+            "household_demographics", "income_band", "inventory", "item", "promotion", "reason", "ship_mode", "store", "store_returns", "store_sales",
+            "time_dim", "warehouse", "web_page", "web_returns", "web_sales", "web_site",
+        ]
+    }
+}
+
+/// Which of `names` `sql` mentions.
+pub fn tables_in(sql: str, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let low: str = std.text.ascii_lower_str(sql)
+    for t in names {
+        let from: u64 = 0
+        loop {
+            let at: u64 = low.find_from(t, from) catch { _ => break }
+            from = at + t.len()
+            if !is_word(low, at, false) && !is_word(low, from, true) { out.push(t.clone()); break }
+        }
+    }
+    out
+}
+
+/// Whether the character before `at`, or at it, continues a name.
+priv fn is_word(s: str, at: u64, after: bool) -> bool {
+    if !after && at == 0 { return false }
+    if after && at >= s.len() { return false }
+    let c: u8 = s.byte(if after { at } else { at - 1 })
+    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// What an engine printed, cut at its timings: `blocks[i]` came just before `times[i]`.
+@derive(Eq, Show)
+priv struct Printed {
+    priv times: Vec<u64>,
+    priv blocks: Vec<Vec<str>>,
+}
+
+priv fn seconds_to_us(s: str) -> u64 {
+    let v: f64 = std.num.parse_f64(s.trim()) ?? 0.0
+    (v * 1000000.0 + 0.5).to_u64()
+}
+
+priv fn split_duck(text: str) -> Printed {
+    let p = Printed { times: [], blocks: [] }
+    let block: Vec<str> = []
+    for line in text.lines() {
+        if line.starts_with("Run Time (s): real ") {
+            let words: Vec<str> = line.split(" ")
+            p.times.push(seconds_to_us(words[4]))
+            p.blocks.push(std.mem.take(mut block))
+        } else if line.len() > 0 { block.push(line.clone()) }
+    }
+    p
+}
+
+/// Where the engines find the store, as `host:port`.
+priv fn front(s: Setup) -> str { if s.tls.len() > 0 { s.tls.clone() } else { s.store.clone() } }
+
+priv fn front_url(s: Setup) -> str { "${if s.tls.len() > 0 { "https" } else { "http" }}://${front(s)}" }
+
+/// The DuckDB statements that load extensions and point at the store.
+pub fn duck_prelude(s: Setup) -> str {
+    let dir: str = if s.extensions.len() > 0 { "SET extension_directory='${s.extensions}';" } else { "" }
+    let trust: str = if s.tls.len() > 0 { "SET enable_server_cert_verification=true;\nSET ca_cert_file='${s.ca}';\n" } else { "" }
+    ".output /dev/null\n$dir\nLOAD avro;\nLOAD httpfs;\nLOAD iceberg;\nLOAD ${s.suite.label()};\nCREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '${front(s)}', URL_STYLE 'path', USE_SSL ${s.tls.len() > 0}, REGION 'us-east-1');\nSET threads=${s.other_threads};\n$trust.output\n"
+}
+
+priv fn command(s: Setup, program: str, args: Vec<str>) -> std.sys.Command {
+    let c: std.sys.Command = std.sys.command(if s.cpus.len() > 0 { "taskset" } else { program })
+    if s.cpus.len() > 0 { c.args = ["-c", s.cpus.clone(), program.clone()] }
+    for a in args { c.args.push(a.clone()) }
+    c.timeout_ns = s.timeout_s * 1_000_000_000
+    c
+}
+
+priv fn finish(c: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { RunError } {
+    let o: std.sys.Output = std.sys.Process.run_status(c) catch { e => fail .Failed { why: "$e" } }
+    if o.timed_out { fail .TimedOut }
+    if o.status != (std.sys.Exit.Code { code: 0 }) {
+        let said: str = "${o.stderr}\n${o.stdout}"
+        for l in said.lines() { if l.contains("rror") || l.contains("xception") { fail .Failed { why: l.clone() } } }
+        for l in o.stderr.lines() { if l.trim().len() > 0 { fail .Failed { why: l.clone() } } }
+        fail .Failed { why: "${o.status}" }
+    }
+    o
+}
+
+/// DuckDB's arguments for running `text`. The timer counts each `-c`,
+/// so every statement and every line that starts with a dot gets its own.
+priv fn duck_args(db: str, text: str) -> Vec<str> {
+    let args: Vec<str> = ["-no-agent", "-bail", "-csv", "-noheader"]
+    if db.len() > 0 { args.push(db.clone()) }
+    let sql: str = ""
+    for line in text.lines() {
+        if !line.starts_with(".") {
+            sql.push("$line\n")
+            if !line.ends_with(";") { continue }
+        }
+        if sql.trim().len() > 0 { args.append_move(["-c", sql.clone()]) }
+        sql = ""
+        if line.starts_with(".") { args.append_move(["-c", line.clone()]) }
+    }
+    if sql.trim().len() > 0 { args.append_move(["-c", move sql]) }
+    args
+}
+
+/// Runs SQL in DuckDB on `db`, or in memory when that is empty, and returns what it prints.
+pub fn duck(s: Setup, db: str, sql: str) -> str needs { std.sys.Process } fails { RunError } {
+    let args: Vec<str> = duck_args(db, sql)
+    // A copy of the setup without a core limit: this is preparation.
+    finish(command(Setup { cpus: "", extensions: "", duckdb: "", clickhouse: "", iceblood: "", store: "", tls: "", ca: "", lake: "", threads: s.threads, other_threads: s.threads, timeout_s: 7200 }, s.duckdb, args))?.stdout
+}
+
+/// Runs query `name`, whose text is `sql`, `1 + again` times in one new process.
+pub fn run(e: Engine, s: Setup, sql: str, again: u64) -> Trial needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { RunError } {
+    let start: u64 = std.sys.Clock.now()
+    let t: Trial = match e {
+        .Iceblood => run_iceblood(s, sql, again)?
+        .Duck | .DuckBare => run_duck(s, sql, again, e == .Duck)?
+        .Click | .ClickBare => run_click(s, sql, again, e == .Click)?
+    }
+    t.process_us = (std.sys.Clock.now() - start) / 1000
+    t
+}
+
+priv fn run_iceblood(s: Setup, sql: str, again: u64) -> Trial needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { RunError } {
+    let file: str = "/tmp/iceblood-bench-${std.sys.Clock.now()}.sql"
+    std.sys.Fs.write(file, std.bytes.of_str(sql)) catch { _ => fail .Failed { why: "can't write $file" } }
+    defer std.sys.Fs.remove(file) ?? ()
+    let c: std.sys.Command = command(s, s.iceblood, ["--warehouse", "s3://${s.lake}", "--workers", "${s.threads}", "--repeat", "${again + 1}", "--file", file.clone()])
+    c.env = .Some(store_env(s))
+    let o: std.sys.Output = finish(c)?
+    // The first line names the columns.
+    let rows: Vec<Vec<str>> = []
+    let lines: Vec<str> = o.stdout.lines()
+    for i in 1..lines.len() { if lines[i].len() > 0 { rows.push(fields(lines[i], ',')) } }
+    trial(blood_times(o.stderr), 0, again, move rows)?
+}
+
+priv fn store_env(s: Setup) -> Vec<str> {
+    let env: Vec<str> = ["AWS_ENDPOINT_URL=${front_url(s)}", "AWS_ACCESS_KEY_ID=k", "AWS_SECRET_ACCESS_KEY=s", "PATH=/usr/bin:/bin"]
+    if s.tls.len() > 0 { env.push("AWS_CA_BUNDLE=${s.ca}") }
+    env
+}
+
+/// The `time_us=` lines that our own programs print.
+priv fn blood_times(text: str) -> Vec<u64> {
+    let times: Vec<u64> = []
+    for l in text.lines() { if l.starts_with("time_us=") { times.push(std.text.parse_u64(l[8..l.len()]) ?? 0) } }
+    times
+}
+
+/// Cuts `times` into opening (`opens` statements), the first run and the rest.
+priv fn trial(times: Vec<u64>, opens: u64, again: u64, move rows: Vec<Vec<str>>) -> Trial fails { RunError } {
+    if times.len() != opens + 1 + again { fail .Failed { why: "${times.len()} timings, not ${opens + 1 + again}" } }
+    let t = Trial { first_us: 0, again_us: [], process_us: 0, rows: move rows }
+    for i in 0..times.len() { if i <= opens { t.first_us += times[i] } else { t.again_us.push(times[i]) } }
+    t
+}
+
+priv fn run_duck(s: Setup, sql: str, again: u64, cache: bool) -> Trial needs { std.sys.Process } fails { RunError } {
+    let text: str = duck_prelude(s)
+    if !cache { text.push("SET enable_external_file_cache=false;\n") }
+    text.push(".timer on\n")
+    let ts: Vec<str> = tables_in(sql, s.suite.tables())
+    for t in ts { text.push("CREATE VIEW $t AS FROM iceberg_scan('s3://${s.lake}/$t');\n") }
+    for _ in 0..again + 1 { text.push("$sql;\n") }
+    let c: std.sys.Command = command(s, s.duckdb, duck_args("", text))
+    let p: Printed = split_duck(finish(c)?.stdout)
+    let rows: Vec<Vec<str>> = []
+    if p.blocks.len() > ts.len() { for l in p.blocks[ts.len()] { rows.push(fields(l, ',')) } }
+    trial(p.times, ts.len(), again, move rows)?
+}
+
+priv fn run_click(s: Setup, sql: str, again: u64, cache: bool) -> Trial needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { RunError } {
+    let text: str = ""
+    let ts: Vec<str> = tables_in(sql, s.suite.tables())
+    for t in ts { text.push("CREATE TABLE $t ENGINE = IcebergS3('${front_url(s)}/${s.lake}/$t/', 'k', 's');\n") }
+    for _ in 0..again + 1 { text.push("$sql;\n") }
+    // The query condition cache keeps which row groups a filter matched, which is part of an answer.
+    // Tables and caches otherwise stay in the home directory from one process to the next.
+    let dir: str = "/tmp/iceblood-bench-${std.sys.Clock.now()}"
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    let config: str = "$dir.xml"
+    if s.tls.len() > 0 {
+        let text: str = "<clickhouse><openSSL><client><caConfig>${s.ca}</caConfig><loadDefaultCAFile>false</loadDefaultCAFile><verificationMode>strict</verificationMode></client></openSSL></clickhouse>"
+        std.sys.Fs.write(config, std.bytes.of_str(text)) catch { _ => fail .Failed { why: "can't write $config" } }
+    }
+    defer std.sys.Fs.remove(config) ?? ()
+    let args: Vec<str> = ["local", "--path", dir.clone(), "--time", "--format", "CSV", "--max_threads", "${s.other_threads}", "--use_query_condition_cache", "0"]
+    if s.tls.len() > 0 { args.append_move(["--config-file", config.clone()]) }
+    if !cache { args.append_move(["--use_page_cache_for_object_storage", "0", "--enable_filesystem_cache", "0"]) }
+    args.append_move(["--query", move text])
+    // clickhouse-local gives its cache of file contents no room by default, unlike a server.
+    if cache { args.append_move(["--", "--page_cache_max_size=4000000000"]) }
+    let o: std.sys.Output = finish(command(s, s.clickhouse, args))?
+    let times: Vec<u64> = []
+    for l in o.stderr.lines() { if (try std.num.parse_f64(l.trim())) is .Ok(_) { times.push(seconds_to_us(l)) } }
+    let lines: Vec<str> = []
+    for l in o.stdout.lines() { if l.len() > 0 { lines.push(l.clone()) } }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..lines.len() / (again + 1) { rows.push(fields(lines[i], ',')) }
+    trial(times, ts.len(), again, move rows)?
+}
+
+/// The middle value, or the lower of the middle two.
+pub fn median(xs: Vec<u64>) -> u64 requires xs.len() > 0 {
+    let ys: Vec<u64> = xs.clone()
+    ys.sort()
+    ys[(ys.len() - 1) / 2]
+}

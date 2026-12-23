@@ -1,0 +1,130 @@
+/// Test lakes: TPC-H and TPC-DS in several physical layouts. DuckDB generates the rows and writes the Parquet
+/// files; [[lake.create]] makes them Iceberg tables. Every engine then reads the same bytes.
+namespace bench
+
+/// How a lake is laid out. All of them use Zstandard level 3.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    /// The generator's order, files of about 128 MB, row groups of a million rows, page indexes.
+    Plain
+    /// `Plain` with no page indexes and no column bounds in the manifests.
+    Weak
+    /// Lineitem and orders partitioned by month and sorted by date. TPC-DS facts, whose dates are
+    /// keys of another table, are only sorted.
+    Dated
+    /// `Dated` with position deletes for 1% of lineitem and equality deletes for a few orders. TPC-DS
+    /// has no deletes yet.
+    Deletes
+    /// Files of about 2 MB with one row group each.
+    Small
+}
+
+pub fn Layout.label(l: Layout) -> str {
+    match l { .Plain => "plain", .Weak => "weak", .Dated => "dated", .Deletes => "deletes", .Small => "small" }
+}
+
+pub fn Layout.of(s: str) -> Option<Layout> {
+    for l in [Layout.Plain, .Weak, .Dated, .Deletes, .Small] { if l.label() == s { return .Some(l) } }
+    .None
+}
+
+pub enum MakeError {
+    Sql { error: RunError }
+    Lake { error: lake.LakeError }
+    Io { path: str }
+}
+
+/// Lineitem rows that position deletes remove.
+priv const BY_POSITION: str = "(l_orderkey * 7 + l_linenumber) % 100 = 0"
+/// Orders whose lineitems equality deletes remove.
+priv const BY_VALUE: str = "l_orderkey % 10007 = 1"
+
+/// Creates views that hide what `l`'s delete files remove, for checking against the generator's
+/// own tables, in the DuckDB database called `db`.
+pub fn Layout.mask(l: Layout, db: str) -> str {
+    if l == .Deletes && db.starts_with("tpch") { "CREATE TEMP VIEW lineitem AS FROM \"$db\".main.lineitem WHERE NOT ($BY_POSITION) AND NOT ($BY_VALUE);" } else { "" }
+}
+
+/// Generates the suite's tables at scale factor `sf` into the DuckDB database `db`, unless it exists.
+pub fn generate(s: Setup, db: str, sf: str) needs { std.sys.Process, std.sys.Fs } fails { MakeError } {
+    if std.sys.Fs.exists(db) ?? false { return }
+    let part: str = "$db.partial"
+    let _: str = duck(s, part, "${duck_prelude(s)}\nCALL ${if s.suite == .Tpch { "dbgen" } else { "dsdgen" }}(sf=$sf);\nCHECKPOINT;") catch { e => fail .Sql { error: e.clone() } }
+    std.sys.Fs.rename(part, db) catch { _ => fail .Io { path: db.clone() } }
+}
+
+priv fn writer_options(l: Layout, ids: str) -> str {
+    let o: str = "FORMAT parquet, COMPRESSION zstd, COMPRESSION_LEVEL 3, FIELD_IDS {$ids}, OVERWRITE_OR_IGNORE"
+    if l != .Weak { o.push(", WRITE_PAGE_INDEX true") }
+    o.push(if l == .Small { ", ROW_GROUP_SIZE 60000, ROW_GROUPS_PER_FILE 1" } else { ", ROW_GROUP_SIZE 1000000" })
+    o
+}
+
+/// Every Parquet file under `dir`, in name order, with its URL.
+priv fn found(dir: str, url: str, mut out: Vec<lake.Source>) needs { std.sys.Fs } fails { MakeError } {
+    let es: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => fail .Io { path: dir.clone() } }
+    es.sort_by() { (a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering => a.name.cmp(b.name) }
+    for e in es {
+        if e.kind is .Dir { found("$dir/${e.name}", "$url/${e.name}", mut out)? }
+        else if e.name.ends_with(".parquet") { out.push(lake.Source { path: "$dir/${e.name}", url: "$url/${e.name}" }) }
+    }
+}
+
+/// The column that says when a TPC-DS fact happened, or nothing.
+priv fn date_key(t: str) -> str {
+    if t == "store_sales" { "ss_sold_date_sk" } else if t == "catalog_sales" { "cs_sold_date_sk" } else if t == "web_sales" { "ws_sold_date_sk" }
+    else if t == "store_returns" { "sr_returned_date_sk" } else if t == "catalog_returns" { "cr_returned_date_sk" } else if t == "web_returns" { "wr_returned_date_sk" }
+    else if t == "inventory" { "inv_date_sk" } else { "" }
+}
+
+/// The month in a path like `.../month=1994-01/part-0.parquet`, counted from 1970-01.
+priv fn month_in(path: str) -> i32 {
+    let at: u64 = (path.find("month=") catch { _ => return 0 }) + 6
+    if at + 7 > path.len() { return 0 }
+    let y: i64 = std.text.parse_i64(path[at..at + 4]) ?? 1970
+    let m: i64 = std.text.parse_i64(path[at + 5..at + 7]) ?? 1
+    ((y - 1970) * 12 + m - 1).to_i32()
+}
+
+/// Writes table `t` of `db` as an Iceberg table in `dir`, whose URL is `url`.
+pub fn make_table(s: Setup, db: str, l: Layout, t: str, dir: str, url: str) -> lake.Written needs { std.sys.Process, std.sys.Fs } fails { MakeError } {
+    std.sys.Fs.make_dir_all("$dir/data") catch { _ => fail .Io { path: dir.clone() } }
+    let names: str = duck(s, db, "SELECT column_name FROM duckdb_columns() WHERE table_name = '$t' AND NOT internal ORDER BY column_index") catch { e => fail .Sql { error: e.clone() } }
+    let ids: str = ""
+    let k: u64 = 0
+    for n in names.lines() {
+        if n.len() == 0 { continue }
+        k += 1
+        ids.push("${if k > 1 { ", " } else { "" }}$n: $k")
+    }
+    let date: str = if l != .Dated && l != .Deletes { "" } else if t == "lineitem" { "l_shipdate" } else if t == "orders" { "o_orderdate" } else { "" }
+    let opts: str = writer_options(l, ids)
+    let from: str = if date.len() == 0 && (l == .Dated || l == .Deletes) && date_key(t).len() > 0 { "(FROM $t ORDER BY ${date_key(t)})" } else { t.clone() }
+    let sql: str = if date.len() > 0 {
+        "COPY (SELECT *, strftime($date, '%Y-%m') AS month FROM $t ORDER BY $date) TO '$dir/data' ($opts, PARTITION_BY (month), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN 'part-{i}')"
+    } else if l == .Small {
+        "COPY $from TO '$dir/data' ($opts)"
+    } else {
+        "COPY $from TO '$dir/data' ($opts, FILE_SIZE_BYTES '128MB')"
+    }
+    let _: str = duck(s, db, sql) catch { e => fail .Sql { error: e.clone() } }
+    let files: Vec<lake.Source> = []
+    found("$dir/data", "$url/data", mut files)?
+    if l == .Deletes && t == "lineitem" {
+        std.sys.Fs.make_dir_all("$dir/deletes") catch { _ => fail .Io { path: dir.clone() } }
+        let opts: str = "FORMAT parquet, COMPRESSION zstd, OVERWRITE_OR_IGNORE, PARTITION_BY (month), WRITE_PARTITION_COLUMNS false, FILENAME_PATTERN 'part-{i}'"
+        let month: str = "strftime(l_shipdate, '%Y-%m') AS month"
+        let by_pos: str = "COPY (SELECT replace(filename, '$dir', '$url') AS file_path, file_row_number AS pos, $month FROM read_parquet('$dir/data/**/*.parquet', filename = true, file_row_number = true, hive_partitioning = false) WHERE $BY_POSITION ORDER BY ALL) TO '$dir/deletes/position' ($opts, FIELD_IDS {file_path: 2147483546, pos: 2147483545})"
+        let by_value: str = "COPY (SELECT DISTINCT l_orderkey, $month FROM lineitem WHERE $BY_VALUE ORDER BY ALL) TO '$dir/deletes/equality' ($opts, FIELD_IDS {l_orderkey: 1})"
+        let _: str = duck(s, db, "$by_pos; $by_value") catch { e => fail .Sql { error: e.clone() } }
+        for kind in ["position", "equality"] {
+            let dels: Vec<lake.Source> = []
+            found("$dir/deletes/$kind", "$url/deletes/$kind", mut dels)?
+            for d in dels {
+                let (role, ids): (lake.Role, Vec<i32>) = if kind == "position" { (.PositionDeletes, []) } else { (.EqualityDeletes, [1]) }
+                files.push(lake.Source { path: d.path.clone(), url: d.url.clone(), role: role, equality_ids: move ids, month: month_in(d.path) })
+            }
+        }
+    }
+    lake.create(dir, url, files, lake.Options { stats: l != .Weak, month_of: date }) catch { e => fail .Lake { error: e.clone() } }
+}
