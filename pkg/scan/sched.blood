@@ -546,7 +546,8 @@ priv fn tail_length(io: objstore.Loop, size: u64, files: u64, opt: ScanOptions) 
 /// A file up to this long is kept whole once it has been read whole. Most are delete files.
 priv const KEEP_WHOLE: u64 = 1_048_576
 
-/// Keeps the part of a file from its first page index on.
+/// Keeps the part of a file from its first page index on, or what `bytes`, its end, has of that. Pieces of
+/// any length fit together, because each goes to where it is in the file.
 priv fn keep_footer(cache: objstore.Cache, url: str, size: u64, meta: parquet.FileMetaData, bytes: [u8]) {
     if bytes.len() == size && size <= KEEP_WHOLE { return cache.put(url, bytes) }
     let first: u64 = size - std.num.min(size, bytes.len())
@@ -557,7 +558,8 @@ priv fn keep_footer(cache: objstore.Cache, url: str, size: u64, meta: parquet.Fi
             if cc.column_index_length > 0 && cc.column_index_offset > 0 { from = std.num.min(from, cc.column_index_offset.to_u64()) }
         }
     }
-    if from >= first { cache.put(url, bytes[from - first..bytes.len()]) }
+    from = std.num.max(from, first)
+    cache.keep(url, objstore.plan_reads([objstore.Range { off: from, len: size - from }], 0, std.u64.MAX), bytes[from - first..bytes.len()].to_vec())
 }
 
 /// Does what was waiting for a fetch.
@@ -567,10 +569,12 @@ priv fn resume<C, S: Sink<C>>(
     let url: str = match p.then {
         .Work { run } => plan.src[run.u.file].at.clone(),
         .Blooms { file, .. } => plan.src[file].at.clone(),
+        .Index { file, .. } => if plan.files[file].frozen { index_key(plan.src[file].at) } else { "" },
         _ => "",
     }
+    let cache: view objstore.Cache = if p.then is .Index { .. } { pool.cache } else { pool.data }
     let fill: Option<Fill> = std.mem.replace(mut p.fill, .None)
-    let l: Loaded = settled(pool, url, move p.into, move fill)
+    let l: Loaded = settled(cache, url, move p.into, move fill)
     match move p.then {
         .Footer { file, had } => { footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, file, joined(l, had))? }
         .Keep { url, size } => {
@@ -578,6 +582,7 @@ priv fn resume<C, S: Sink<C>>(
             done_ahead(lock)
         }
         .Index { file, meta, had } => {
+            if l.keep { cache.keep(url, l.at, l.bytes.clone()) }
             let all: Loaded = joined(l, had)
             plan_file(mut w, shared, mut io, mut net, lock, plan, pool, file, plan.files[file].size, meta, all.bytes, all.at)?
         }
@@ -616,9 +621,13 @@ priv fn load(at: objstore.ReadPlan) -> Loaded {
     Loaded { bytes: [], at: at.clone() }
 }
 
-/// What is in memory of `wanted`, with room for the rest. `.None` when nothing is.
-priv fn recall(pool: objstore.Pool, url: str, wanted: Vec<objstore.Range>, plan_rest: |Vec<objstore.Range>| -> objstore.ReadPlan from {}) -> (Loaded, Option<Fill>) {
-    let l: objstore.Look = pool.data.look(url, wanted)
+/// Where a file's page indexes are kept that the first read of its end missed. They are apart from the end,
+/// because there may be a gap between them.
+priv fn index_key(url: str) -> str { "$url#index" }
+
+/// What `cache` has of `wanted`, with room for the rest. `.None` when it has nothing.
+priv fn recall(cache: objstore.Cache, url: str, wanted: Vec<objstore.Range>, plan_rest: |Vec<objstore.Range>| -> objstore.ReadPlan from {}) -> (Loaded, Option<Fill>) {
+    let l: objstore.Look = cache.look(url, wanted)
     let into: Loaded = load(plan_rest(l.missing))
     let fill: Option<Fill> = .None
     if !l.empty() {
@@ -633,7 +642,7 @@ priv fn recall(pool: objstore.Pool, url: str, wanted: Vec<objstore.Range>, plan_
 
 /// A read with everything in place. What was fetched goes to memory right away when it was copied,
 /// and otherwise once it has been used, so nothing is copied to be kept.
-priv fn settled(pool: objstore.Pool, url: str, move got: Loaded, move fill: Option<Fill>) -> Loaded {
+priv fn settled(cache: objstore.Cache, url: str, move got: Loaded, move fill: Option<Fill>) -> Loaded {
     let l: Loaded = move got
     let .Some(f) = move fill else {
         l.keep = url.len() > 0
@@ -644,7 +653,7 @@ priv fn settled(pool: objstore.Pool, url: str, move got: Loaded, move fill: Opti
         let from: u64 = l.at.ats[i]
         if whole.at.locate(l.at.offs[i], l.at.lens[i]) is .Some(to) { objstore.copy_into(mut whole.bytes, to, l.bytes[from..from + l.at.lens[i]]) }
     }
-    pool.data.keep(url, l.at, move l.bytes)
+    cache.keep(url, l.at, move l.bytes)
     let Fill { bytes, at } = move whole
     Loaded { bytes: move bytes, at: move at }
 }
@@ -714,9 +723,14 @@ priv fn footer_landed<C, S: Sink<C>>(
             // Bloom filters come along, since this round trip is made anyway.
             let wanted: Vec<objstore.Range> = blooms_with_index(meta, f, plan.spec, w.stats)
             for r in missing { wanted.push(r) }
-            let more: Loaded = load(objstore.plan_reads(objstore.ranges_before(wanted, from_end), REQUEST_COST, MAX_REQUEST))
-            w.stats.bloom_bytes += more.at.total - index
-            fetch(mut io, mut net, lock, from.at, Parked { into: move more, then: .Index { file: i, meta: move meta, had: l.clone() } })?
+            let before: Vec<objstore.Range> = objstore.ranges_before(wanted, from_end)
+            let next: Then = .Index { file: i, meta: move meta, had: l.clone() }
+            let (more, fill) = recall(pool.cache, index_key(from.at), before, |rs: Vec<objstore.Range>| -> objstore.ReadPlan { objstore.plan_reads(rs, REQUEST_COST, MAX_REQUEST) })
+            let n: u64 = more.at.total
+            w.stats.bloom_bytes += std.u64.saturating_sub(n, index)
+            let p = Parked { into: move more, then: move next, fill: move fill }
+            if n == 0 { return resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? }
+            fetch(mut io, mut net, lock, from.at, move p)?
         }
     }
 }
@@ -738,7 +752,7 @@ priv fn plan_file<C, S: Sink<C>>(
     let sure: Vec<Unit> = []
     for u in move units { if u.probes.len() > 0 { asking.push(move u) } else { sure.push(move u) } }
     queue_units(mut w, shared, lock, plan, i, move sure, bytes, at, false)?
-    let (more, fill) = recall(pool, from.at, wanted, |rs: Vec<objstore.Range>| -> objstore.ReadPlan { objstore.plan_reads(rs, REQUEST_COST, MAX_REQUEST) })
+    let (more, fill) = recall(pool.data, from.at, wanted, |rs: Vec<objstore.Range>| -> objstore.ReadPlan { objstore.plan_reads(rs, REQUEST_COST, MAX_REQUEST) })
     let n: u64 = more.at.total
     w.stats.bloom_bytes += n
     let p = Parked { into: move more, then: .Blooms { file: i, units: move asking }, fill: move fill }
@@ -947,7 +961,7 @@ priv fn read_run<C, S: Sink<C>>(
     wanted: Vec<objstore.Range>,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Run = move run
-    let (into, fill) = recall(pool, url, wanted, |rs: Vec<objstore.Range>| -> objstore.ReadPlan { unit_reads(io, net, rs) })
+    let (into, fill) = recall(pool.data, url, wanted, |rs: Vec<objstore.Range>| -> objstore.ReadPlan { unit_reads(io, net, rs) })
     let coming: u64 = into.at.total
     w.stats.gap_bytes += into.at.waste
     let n: u64 = coming
