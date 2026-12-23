@@ -128,6 +128,8 @@ priv struct Conn {
     priv first_at: u64,
     priv alive_at: u64,
     priv spare_at: u64,
+    /// The longest [[queue_time]] since bytes last moved.
+    priv queue_ns: u64,
     /// Bytes that came with the first, and the longest silence after them.
     priv first_n: u64,
     priv quiet_ns: u64,
@@ -179,6 +181,10 @@ pub struct Loop {
     priv left_ns: u64,
     /// When any connection last delivered, by the loop's clock.
     priv flow_at: u64,
+    /// Bytes a second over all connections lately, and the time and byte count it was last measured at.
+    priv rate: u64,
+    priv rate_at: u64,
+    priv rate_bytes: u64,
     /// Calls of [[Loop.next]].
     priv turn: u64,
     /// Time to the first byte, the longest silence within a body, and nanoseconds per MiB.
@@ -232,6 +238,8 @@ priv const CALM_NS: u64 = 1_000_000_000
 priv const FAIR_BYTES: u64 = 131_072
 /// The longest time between two looks at the connections.
 priv const LOOK_NS: u64 = 20_000_000
+/// The least time to measure the rate over.
+priv const RATE_NS: u64 = 50_000_000
 /// A catalog may think for a while before it answers.
 priv const CALL_STALL_NS: u64 = 60_000_000_000
 priv const CALL_TRIES: u32 = 5
@@ -253,7 +261,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
         cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], bufs: [], tags: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, turn: 0,
+        queue_at: 0, groups: [], bufs: [], tags: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, rate: 0, rate_at: 0, rate_bytes: 0, turn: 0,
         ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
         throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
@@ -475,13 +483,46 @@ priv fn lags_at(l: Loop, c: u64) -> u64 {
 /// no open request, so it is what helps when no duplicate may be sent. The patience is a multiple of
 /// what silences usually last and doubles with each one, so that a store that got slower isn't asked
 /// over and over for what it is already working on. On a busy link it is long from the start, because
-/// there every read waits for its turn.
-priv fn patience(l: Loop, p: Part, at: u64, busy: bool) -> u64 {
+/// there every read waits for its turn. See [[queue_time]] for the time a turn may take.
+priv fn patience(l: Loop, c: u64, p: Part, at: u64, busy: bool) -> u64 {
     if p.want == .Call { return CALL_STALL_NS }
     if busy && at <= l.flow_at + first_limit(l) { return MAX_STALL_NS }
-    let first: u64 = if busy { STALL_NS } else { std.num.clamp(8 * gap_limit(l), MIN_STALL_NS, STALL_NS) }
+    let usual: u64 = if busy { STALL_NS } else { std.num.clamp(8 * gap_limit(l), MIN_STALL_NS, STALL_NS) }
+    let first: u64 = std.num.max(usual, 4 * l.conns[c].queue_ns)
     std.num.min(first << std.num.min(p.silences, 4).to_u64(), MAX_STALL_NS)
 }
+
+/// How long it takes until all that was asked for has come, at the rate of late. A link serves its
+/// connections in no fair order, so until then a silent one may just not have had its turn. When the
+/// connections are what limits the rate, this is about what one read takes, and once few are left it is
+/// next to nothing, so it doesn't hold up the duplicates that a slow answer needs.
+priv fn queue_time(mut l: Loop, at: u64) -> u64 {
+    if l.rate_at == 0 {
+        l.rate_at = at
+        l.rate_bytes = l.stats.bytes
+    }
+    let (n, ns): (u64, u64) = (l.stats.bytes - l.rate_bytes, at - l.rate_at)
+    // Silence says that something is stuck, not that the link got slower, and a long time without a look
+    // that nothing was asked for.
+    if ns >= RATE_NS && ns < 4 * RATE_NS && n > 0 {
+        let bps: u64 = std.num.max(n * 1_000_000 / (ns / 1000), 1)
+        l.rate = if l.rate == 0 { bps } else { (3 * l.rate + bps) / 4 }
+    }
+    if ns >= RATE_NS {
+        l.rate_at = at
+        l.rate_bytes = l.stats.bytes
+    }
+    if l.rate == 0 { return 0 }
+    let left: u64 = 0
+    for c in l.conns {
+        let .Some(p) = c.job else { continue }
+        if p.want == .Range && !p.dup { left += p.len - std.num.min(p.skip + c.got, p.len) }
+    }
+    time_for(left, l.rate)
+}
+
+/// How long `n` bytes take at `bps` bytes a second, at most `MAX_STALL_NS`.
+priv fn time_for(n: u64, bps: u64) -> u64 { std.num.min(n * 1_000_000 / std.num.max(bps / 1000, 1), MAX_STALL_NS) }
 
 /// Whether the way to the store is busy rather than single connections stuck: more than a quarter of
 /// the reads are halfway to lagging, and either bytes keep coming or those are more than a few.
@@ -517,6 +558,7 @@ priv fn pass_others(mut l: Loop, c: u64, finished: bool) {
 /// Duplicates reads that lag and gives up on those that are stuck.
 priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     let at: u64 = own_time(l, now)
+    let queue: u64 = queue_time(mut l, at)
     let next: u64 = at + LOOK_NS
     let busy: bool = crowded(l, at)
     // Without a byte from anywhere, one duplicate finds out whether anything still moves.
@@ -524,16 +566,17 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     for c in 0..l.conns.len() { if l.conns[c].job is .Some(p) && p.dup { probe = false } }
     for c in 0..l.conns.len() {
         let .Some(p) = l.conns[c].job else { continue }
+        l.conns[c].queue_ns = std.num.max(l.conns[c].queue_ns, queue)
         let waits: bool = busy && !l.conns[c].passed
         // A connection that a duplicate just took is younger than `at`.
-        if at > l.conns[c].alive_at + patience(l, p, at, waits) {
+        if at > l.conns[c].alive_at + patience(l, c, p, at, waits) {
             l.stats.timeouts += 1
             if p.want != .Call && l.conns[c].first_ns == 0 { learn_late(mut l, at - l.conns[c].asked_at) }
             broken(mut l, c, FAULT_TIMEOUT)
             continue
         }
         if p.want == .Call || remote_signed(l, p) { continue }
-        let due: u64 = std.num.max(lags_at(l, c), l.conns[c].spare_at)
+        let due: u64 = std.num.max(std.num.max(lags_at(l, c), l.conns[c].spare_at), l.conns[c].alive_at + 2 * l.conns[c].queue_ns)
         if twin_of(l, c) is .Some(k) {
             // If both lag, the one that got less far makes room for a third.
             if k > c || due > at || lags_at(l, k) > at || waits || !may_hedge(l, now) { continue }
@@ -743,7 +786,7 @@ priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
     if c == l.conns.len() {
         l.conns.push(Conn {
             link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
-            sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, first_n: 0, quiet_ns: 0, passed: false, freed_turn: 0, served: 0, writing: false,
+            sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, queue_ns: 0, first_n: 0, quiet_ns: 0, passed: false, freed_turn: 0, served: 0, writing: false,
         })
     }
     l.conns[c].server = host
@@ -792,6 +835,7 @@ priv fn start_clock(mut l: Loop, c: u64, now: u64) {
     l.conns[c].first_ns = 0
     l.conns[c].asked_at = at
     l.conns[c].alive_at = at
+    l.conns[c].queue_ns = 0
     l.conns[c].spare_at = 0
     l.conns[c].first_n = 0
     l.conns[c].quiet_ns = 0
@@ -1077,6 +1121,7 @@ priv fn read_turn(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreErro
             }
             l.conns[c].passed = false
             l.conns[c].alive_at = at
+            l.conns[c].queue_ns = 0
             l.flow_at = at
         }
         match r.got {
