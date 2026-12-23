@@ -270,10 +270,33 @@ priv fn bounds_prove(spec: ScanSpec, c: u64, pt: parquet.PhysicalType, min: [u8]
 priv fn bounds_usable(leaf: parquet.LeafColumn, col: Column) -> bool {
     if leaf.is_unsigned || leaf.converts(col.unit) { return false }
     // Whatever an integer stands for, such as a decimal, its order is the number's.
-    if leaf.phys_type == .Int32 || leaf.phys_type == .Int64 { return true }
+    if leaf.phys_type is .Int32 | .Int64 | .Float | .Double { return true }
     // Decimals of a fixed length are compared as numbers too, not byte by byte. Writers disagree on
     // how the other values of a fixed length compare: some took UUIDs for pairs of signed numbers.
     leaf.has_type_defined_order && leaf.is_non_lex_bytes == (leaf.phys_type == .FixedLenByteArray)
+}
+
+/// The least and greatest value that recorded bounds stand for, as filters count. `nans` is whether NaN
+/// matters and there may be some, which bounds leave out and which comes after all other values.
+priv fn ends_of(min: [u8], max: [u8], pt: parquet.PhysicalType, nans: bool) -> Option<(i64, i64)> {
+    if !(pt is .Float | .Double) {
+        let .Some(a) = parquet.int_bound(min, pt) else { return .None }
+        let .Some(b) = parquet.int_bound(max, pt) else { return .None }
+        return .Some((a, b))
+    }
+    let .Some(a) = iceberg.real_bits(min) else { return .None }
+    let .Some(b) = iceberg.real_bits(max) else { return .None }
+    let lo: i64 = iceberg.real_key(a)
+    // Some old writers took NaN for a bound, which then says nothing.
+    if lo == iceberg.NAN_KEY { return .None }
+    .Some((lo, if nans { iceberg.NAN_KEY } else { iceberg.real_key(b) }))
+}
+
+/// Whether column `c` of a file may hold NaN where its own statistics say `n`. DuckDB takes a file that
+/// says nothing for one without.
+priv fn may_have_nans(df: DataFile, c: u64, n: Option<i64>) -> bool {
+    if n is .Some(k) { return k != 0 }
+    !(c < df.no_nans.len() && df.no_nans[c])
 }
 
 priv fn group_proves(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec, c: u64) -> bool {
@@ -412,7 +435,7 @@ priv fn plan_units(
         }
         prune_pages(meta, g, cols, bytes, at, spec, mut u, mut stats)?
         for c in 0..cols.len() { if spec.columns[c].within.len() > 0 || spec.columns[c].only_null { prune_text(meta, g, cols, bytes, at, spec, c, mut u, mut stats)? } }
-        for lists in spec.either { prune_either(meta, g, cols, bytes, at, spec, lists, mut u)? }
+        for lists in spec.either { prune_either(meta, g, cols, bytes, at, df, spec, lists, mut u)? }
         if !any_live(u.live, 0, rows) {
             stats.groups_pruned += 1
             continue
@@ -451,7 +474,7 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
     let pass: u64 = 1000000
     for r in spec.ranges {
         let .Some(k) = cols[r.col] else { continue }
-        let .Some(p) = group_range_ppm(meta, g, k, spec, r) else { continue }
+        let .Some(p) = group_range_ppm(meta, g, k, df, spec, r) else { continue }
         if p == 0 { return .None }
         pass = pass * p / 1000000
     }
@@ -463,19 +486,23 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
     .Some(pass)
 }
 
-/// Whether a row of row group `g` can have a value in `r`.
-priv fn group_may_reach(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
-    let .Some(k) = leaf else { return match absent_value(df, r.col) { .Int(x) => x >= r.lo && x <= r.hi, .Null => false, .Text(_) | .Long(_, _) | .Unread => true } }
-    group_range_ppm(meta, g, k, spec, r) != .Some(0)
+priv fn holds_key(c: Column, r: IntRange, x: i64) -> bool {
+    let v: i64 = if c.kind == .Float { iceberg.real_key(x) } else { x }
+    v >= r.lo && v <= r.hi
 }
 
-priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec, r: IntRange) -> Option<u64> {
+/// Whether a row of row group `g` can have a value in `r`.
+priv fn group_may_reach(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
+    let .Some(k) = leaf else { return match absent_value(df, r.col) { .Int(x) => holds_key(spec.columns[r.col], r, x), .Null => false, .Text(_) | .Long(_, _) | .Unread => true } }
+    group_range_ppm(meta, g, k, df, spec, r) != .Some(0)
+}
+
+priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, r: IntRange) -> Option<u64> {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
     let .Some(st) = cm.statistics else { return .None }
     if st.null_count is .Some(n) && n >= cm.num_values { return .Some(0) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
-    let .Some(min) = parquet.int_bound(st.min_value, cm.phys_type) else { return .None }
-    let .Some(max) = parquet.int_bound(st.max_value, cm.phys_type) else { return .None }
+    let .Some((min, max)) = ends_of(st.min_value, st.max_value, cm.phys_type, r.hi == iceberg.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
     .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
 }
 
@@ -633,7 +660,7 @@ priv fn prune_text(
 /// Clears the rows for which no list of `lists` can hold, going by page bounds. Within a list every
 /// range must reach a row, and one list that does is enough.
 priv fn prune_either(
-    meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, bytes: [u8], at: objstore.ReadPlan, spec: ScanSpec, lists: Vec<Vec<IntRange>>,
+    meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, bytes: [u8], at: objstore.ReadPlan, df: DataFile, spec: ScanSpec, lists: Vec<Vec<IntRange>>,
     mut u: Unit,
 ) fails { parquet.Error } {
     let index: Vec<Option<parquet.ColumnIndex>> = []
@@ -645,8 +672,12 @@ priv fn prune_either(
             let .Some(ci) = index[r.col] else { continue }
             let .Some(k) = cols[r.col] else { continue }
             let col: view UnitColumn = u.columns[r.col]
+            let plain: bool = bounds_usable(meta.leaves[k], spec.columns[r.col])
+            // A row group that says it has no NaN has none in any page.
+            let whole: Option<i64> = nan_count(meta, g, k)
             for i in 0..col.pages.len() {
-                if page_may_reach(ci, i, col.spec.phys_type, bounds_usable(meta.leaves[k], spec.columns[r.col]), r) { continue }
+                let nans: Option<i64> = if whole != .Some(0) && i < ci.nans.len() { .Some(ci.nans[i]) } else { whole }
+                if page_may_reach(ci, i, col.spec.phys_type, plain, r.hi == iceberg.NAN_KEY && may_have_nans(df, r.col, nans), r) { continue }
                 let (from, to) = page_rows(col, i, u.rows)
                 clear_rows(mut left, from, to)
             }
@@ -656,12 +687,17 @@ priv fn prune_either(
     u.live = move reached
 }
 
+priv fn nan_count(meta: parquet.FileMetaData, g: u64, k: u64) -> Option<i64> {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
+    let .Some(st) = cm.statistics else { return .None }
+    st.nan_count
+}
+
 /// Whether page `i` can hold a value in `r`.
-priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, pt: parquet.PhysicalType, plain: bool, r: IntRange) -> bool {
+priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, pt: parquet.PhysicalType, plain: bool, nans: bool, r: IntRange) -> bool {
     if ci.null_pages[i] { return false }
     if !plain { return true }
-    let .Some(min) = parquet.int_bound(ci.mins[i], pt) else { return true }
-    let .Some(max) = parquet.int_bound(ci.maxs[i], pt) else { return true }
+    let .Some((min, max)) = ends_of(ci.mins[i], ci.maxs[i], pt, nans) else { return true }
     overlap_ppm(min, max, r.lo, r.hi) > 0
 }
 
