@@ -13,10 +13,17 @@ pub struct Config {
     /// Queries that run side by side.
     pub queries: u64 = 2,
     pub max_conns: u64 = 4096,
+    /// The program that runs as an engine, with its arguments. Empty for a server that runs queries itself.
+    pub program: str = "",
+    pub engine_args: Vec<str> = [],
+    /// Whether this is an engine, which only another server talks to.
+    pub engine: bool = false,
 }
 
 @derive(Show)
 pub enum ServeError {
+    /// No engine starts.
+    Engine { why: str }
     /// Can't listen, or can't wait for connections.
     Listen { why: str }
 }
@@ -43,15 +50,22 @@ priv fn listen_error(e: std.sys.IoError) -> ServeError { .Listen { why: std.sys.
 /// Listens and serves. Each of `slots` runs one query at a time. `ready` is called with the port once
 /// clients can connect. Returns only by failing.
 pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, ready: |u16| -> ())
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { ServeError }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { ServeError }
 {
-    let n: u64 = slots.len_linear()
+    let fronts: bool = cfg.program.len() > 0
+    let n: u64 = if fronts { cfg.queries } else { slots.len_linear() }
+    let secret_word: str = if fronts { std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => {
+        Vec.drain_with<Slot>(move slots) { move x => x.close() }
+        fail .Engine { why: "no random numbers" }
+    } }) } else { "" }
     let s = Site {
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), permits: std.sync.Semaphore.new(n),
         waiting: std.sync.Atomic.new(0u64), queries: std.sync.Mutex.new<Registry>(Registry.new()),
+        fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n) } else { 0 })), secret: move secret_word,
     }
     let end: Result<(), ServeError> = try listen(s, secret, ready)
-    let Site { slots: old, queries, free, cfg: _, permits: _, waiting: _ } = move s
+    let Site { slots: old, queries, free, fleet, cfg: _, permits: _, waiting: _, secret: _ } = move s
+    fleet.into_inner().close()
     let _ = free.into_inner()
     queries.into_inner().close()
     Vec.drain_with<Slot>(move old) { move x => x.close() }
@@ -59,13 +73,18 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
 }
 
 priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { ServeError }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } fails { ServeError }
 {
     let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.address) catch { _ => fail .Listen { why: "${s.cfg.address} isn't an address and a port" } }
     let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true) catch { e => fail listen_error(e) }
     let port: u16 = std.sys.Net.local_port(listener) catch { e => fail listen_error(e) }
+    if s.cfg.program.len() > 0 {
+        // Finds out now if engines can't start, and has one ready for the first query.
+        let at: Seat = board(s) catch { f => fail .Engine { why: f.message } }
+        alight(s, at)
+    }
     let poller: std.sys.Poller = std.sys.Poll.open() catch { e => fail listen_error(e) }
     defer std.sys.Poll.close(mut poller) ?? ()
     std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) catch { e => fail listen_error(e) }
@@ -92,7 +111,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
 
 /// Waits on the listener and on every quiet connection.
 priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, hall: Hall)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError }
 {
     let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
     let end: Result<(), std.sys.IoError> = try {
@@ -118,7 +137,11 @@ priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut p
             let now: u64 = std.sys.Clock.now()
             if now < swept + 5_000_000_000 { continue }
             swept = now
-            s.queries.with(|mut q: Registry| { q.sweep(now) })
+            let held: Vec<Seat> = s.queries.with(|mut q: Registry| -> Vec<Seat> {
+                q.sweep(now)
+                q.held()
+            })
+            s.fleet.with(|mut f: Fleet| { f.tidy(s.cfg.queries, held, now) })
             for i in 0..conns.len_linear() {
                 let old: bool = if conns[i] is .Some(c) { now > c.idle_ns + IDLE_NS } else { false }
                 if !old { continue }
@@ -181,7 +204,7 @@ priv fn park(mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free:
 }
 
 /// Serves one connection after another until there are no more.
-priv fn work(s: Site, hall: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host } {
+priv fn work(s: Site, hall: Hall) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host } {
     let p: std.sys.Poller = std.sys.Poll.open() catch { _ => return }
     let d = Desk { poller: move p, head: std.bytes.Bytes.new(), batches: [] }
     loop {
@@ -201,7 +224,7 @@ priv const KEEP_BYTES: u64 = 4_194_304
 
 /// Answers what a connection asks until it goes quiet. Returns false once it should be closed.
 priv fn attend(mut c: Conn, mut d: Desk, s: Site) -> bool
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, objstore.Host }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host }
 {
     let both: std.sys.Interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
     if !c.watch(mut d.poller, 0, both) { return false }
