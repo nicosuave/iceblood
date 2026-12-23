@@ -338,6 +338,7 @@ Nothing on main writes data files yet. These hold for what will.
 | W7 | A table made from a query comes to be with its first snapshot (Iceberg's staged create, `assert-create`) | Nobody sees it empty, and a failed query leaves nothing | Built: `pkg/engine/create.blood`, `new_named` in `pkg/ledger/schema.blood`. A directory's first metadata file already has the snapshot |
 | W8 | Replacing a table keeps its history and never reuses column ids (Iceberg's replace transaction) | An old snapshot read with new columns of the same ids would show wrong values | Built: `replacing` in `pkg/ledger/schema.blood`. **Differs:** Iceberg keeps the ids of columns whose names stay; all are new here |
 | W9 | Columns are changed by their ids, and only widened (Iceberg's schema evolution) | Data files stay as they are | Built: `pkg/ledger/evolve.blood`. A column that the partitions, the order or the row's identity depend on can't be dropped. `SET NOT NULL` checks the rows first, and holds only for the snapshot that it checked |
+| W10 | Views keep the schema that their names are in, and are bound apart from the query around them (Iceberg's view specification, DuckDB's binder) | Otherwise a `WITH` query of the same name would get into the view | Built: `bind_view` in `pkg/engine/bind.blood`, `pkg/ledger/view.blood`. Looked for only once a name turns out not to be a table |
 
 ## Bugs the sources fixed, as fixtures
 

@@ -81,6 +81,25 @@ those of the table change. A default for a new column, which older rows then hav
 `drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
 Outside a catalog tables can't be renamed, and those in a store can't be dropped yet.
 
+```sql
+create view sales.recent (id, region) as select id, region from sales.orders where placed_at > timestamp '2026-01-01';
+create or replace view sales.recent as select * from sales.orders where region = 'eu';
+alter view sales.recent rename to european;
+drop view sales.european;
+```
+
+Views are kept as the Iceberg view specification says, with their query's dialect given as `duckdb`. A catalog that knows
+views gives them to its other clients too. Without a catalog a view is a directory with its metadata in `view/metadata`,
+which only iceblood looks for. Names without a schema mean what they meant when the view was made.
+
+```sql
+show tables;  show tables from sales;  show all tables;  show schemas;
+describe sales.orders;  describe select region, count(*) from sales.orders group by region;
+```
+
+These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
+iceblood computes with, so `bigint` for every whole number.
+
 ## Geometries
 
 Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
