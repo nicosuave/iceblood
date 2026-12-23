@@ -23,6 +23,9 @@ Blood. No C, C++ or Rust libraries.
 
 ## Quick start
 
+Linux on x86-64, macOS on Apple Silicon and Windows on x86-64 are built and tested on every change, and
+[each run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain) keeps its builds for a week.
+
 Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (on Linux it needs Clang 16 or newer), then build:
 
 ```sh
