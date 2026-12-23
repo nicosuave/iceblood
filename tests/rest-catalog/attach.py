@@ -66,6 +66,9 @@ try:
     same('alter table dev.work.items rename to things; select count(*) as n from dev.work.things', 'n|2')
     same('drop view dev.work.v; drop view dev.work.w; drop schema dev.work', "!1:45: schema dev.work isn't empty")
     same('drop schema dev.work cascade; show schemas from dev', 'database_name,schema_name,current|dev,default,false')
+    # DuckDB reserves `default`, but it is the usual name of a catalog's first namespace.
+    same('create table default.first (id int); insert into default.first values (7); select id from default.first; drop table default.first', 'Count|1|id|7|Success')
+    same('use dev.default; drop schema if exists default; create schema default', 'Success')
     # Mistakes.
     same('select * from dev.work.items', '!there is no table dev.work.items')
     same('detach prod', '!current catalog'); same('detach dev; show databases', 'prod'); same('detach nobody', '!no catalog called nobody')
