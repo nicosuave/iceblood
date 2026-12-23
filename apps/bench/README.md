@@ -3,23 +3,37 @@
 Runs the same queries on iceblood, DuckDB and ClickHouse over the same Iceberg tables, and checks every answer.
 
 ```sh
-blood build bench_app.main -o bench && blood build s3sim_app.main -o s3sim
+blood build bench_app.main --release -o bench && blood build s3sim_app.main --release -o s3sim
+blood build icesql.main --release -o icesql
 ./bench make --sf 1 --root s3root plain dated deletes
 ./s3sim s3root &
-./bench run --sf 1 plain dated deletes
+./bench run --sf 1 --queries all plain dated deletes
+./bench run --sf 1 --queries all --latency-us 50000 --conn-mbps 25 --total-mbps 100 plain
 ```
 
-`make` needs DuckDB 2.0 with its `iceberg`, `avro`, `httpfs` and `tpch` extensions. DuckDB generates the rows and the Parquet files, and `pkg/lake` writes the Iceberg metadata over them.
+`make` needs DuckDB 2.0 with its `iceberg`, `avro`, `httpfs` and `tpch` or `tpcds` extensions. DuckDB generates the rows and the Parquet files, and `pkg/lake` writes the Iceberg metadata over them.
 
 ## What is measured
 
+Every engine gets the same SQL text. iceblood parses and plans it like any other query, and its time includes that.
+
 - **Cold**: a new process opens the tables and runs the query once. The time covers both, but not starting the process or loading extensions. The files are in the operating system's memory on the store's side.
 - **Warm**: the same query again in one process, after its first run.
+- **Process**: a whole cold process by the harness's own clock, so with starting up, loading extensions and printing.
+- **Requests and MB**: what the store counted, for each engine alike. The last command above simulates a slower link, where reading more than a query needs costs the most.
+- **Threads**: iceblood and ClickHouse get `--threads`. DuckDB gets `--duck-threads`, because each of its threads waits on one read at a time and it is slower with one thread for each core.
 - **Engines ending in `-nocache`** keep file metadata between runs but not file contents. iceblood has no cache of file contents, so compare it with these when warm.
 - ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.
 - **Reference answers** come from DuckDB's own tables, not from the Iceberg ones. Numbers may differ by rounding in the last printed digit or by one part in 10^9.
 
 Rounds visit the engines in a new random order each time. Pin the engines with `--cpus` and run `s3sim` on another core with `taskset`, or the store takes time from the engine being measured.
+
+## What this can't show
+
+- `s3sim` speaks plain HTTP. Real stores use TLS, and Blood's AES-GCM is slower than the OpenSSL-class code in the other engines, so iceblood has more to lose there.
+- The simulated network is steady unless `--jitter-us` is set, and never drops a request.
+- iceblood is developed against this simulator. The other engines were not tuned for it.
+- iceblood refuses some queries. They are listed as failed, and a total over all queries must not leave them out silently.
 
 ## Layouts
 
