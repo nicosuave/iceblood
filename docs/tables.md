@@ -40,7 +40,7 @@ INSERT INTO sales.orders BY NAME SELECT 3 AS id, 'us' AS region;
 - **Concurrency**: Multiple concurrent writers are supported. In `--folder` mode, commits rely on conditional object creation (`PutIfAbsent`) for `vN.metadata.json` (supported by S3, GCS, and Azure). Writing directly to a catalog-managed directory is rejected.
 - **Adaptive Parquet encoding**: Per row group and column, iceblood samples data to pick the cheapest encoding (`RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `PLAIN`) and applies Zstd only when compression pays off. Set `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4`, or `none`) to force a uniform codec (tables requesting `brotli` fall back to `zstd`). For compatibility with older Spark vectorized readers (before Iceberg 1.10 for delta integers or 1.11 for delta strings), set `'iceblood.parquet.delta-encodings' = 'false'`.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
-- **Memory limit**: Rows produced by a single `INSERT` must fit in memory.
+- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. A query that has to gather its rows first (a join, a grouping, `ORDER BY`) or a partitioned table spills to disk past `--memory`, and its rows are written a piece at a time. With `RETURNING` the rows must fit in memory.
 
 ## `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`
 

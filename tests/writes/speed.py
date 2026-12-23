@@ -1,8 +1,8 @@
 """Times statements that write, in iceblood and in DuckDB, on tables in the same Iceberg REST catalog.
 
-    speed.py ICEBLOOD DIR [RUNS] [--only ENGINE] [--catalog NAME] [--store S3SIM_URL]
+    speed.py ICEBLOOD DIR [--only ENGINE] [--steps WORD] [--catalog NAME] [--store S3SIM_URL] [--memory GB]
 
-DIR has TPC-H's lineitem.parquet and orders.parquet. The catalog is that of ../polaris/up.sh. Each engine makes its
+DIR has TPC-H's lineitem.parquet and orders.parquet. The catalog is that of speed_catalog.sh. Each engine makes its
 own tables, and at the end both are asked about both, so that a fast wrong answer shows. Times are of the whole
 process for iceblood, and of the statement for DuckDB. With a simulator at S3SIM_URL its requests and bytes are
 counted; what was written is measured by the sizes of the new files.
@@ -11,7 +11,7 @@ import argparse, json, os, subprocess, tempfile, time, urllib.request
 from duckdb_ext_dir import connect
 
 a = argparse.ArgumentParser()
-a.add_argument("ice"); a.add_argument("dir"); a.add_argument("runs", type=int, nargs="?", default=1)
+a.add_argument("ice"); a.add_argument("dir");
 a.add_argument("--only"); a.add_argument("--steps", default=""); a.add_argument("--catalog", default="lake"); a.add_argument("--store"); a.add_argument("--memory", type=int, default=10)
 a = a.parse_args()
 URI = os.environ.get("POLARIS", "http://127.0.0.1:8191/api/catalog")
@@ -97,5 +97,5 @@ for what, sql in [x for x in STEPS if a.steps in x[0]]:
         line += f"{took:12.2f} {c.get('bytes', 0)/1e9:7.2f} {c.get('received', 0)/1e6:7.0f} {c.get('gets', 0)+c.get('heads', 0):5} {c.get('writes', 0):4} {e.peak:5.1f}"
     print(line, flush=True)
 for q in CHECKS:
-    got = {(r.name, w.name): [str(float(x)) for x in r.run(q.format(s=f"c.speed_{w.name}"))[0]] for r in engines for w in engines}
+    got = {(r.name, w.name): [str(float(x or 0)) if x != 'NULL' else '0.0' for x in r.run(q.format(s=f"c.speed_{w.name}"))[0]] for r in engines for w in engines}
     print("same" if len({tuple(v) for v in got.values()}) == 1 else f"DIFFERENT {got}", q[:60])
