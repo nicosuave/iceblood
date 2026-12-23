@@ -174,6 +174,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J30 | Join keys that all readers of a shared query agree on limit it (ours) | Only when all of them are inner inputs of one join in the main query | Built: `agreed_keys`. Inputs that must be finished anyway run in order of what they read |
 | J31 | Text join keys passed on by a semi join (ours; sideways information passing) | Only when at most half the rows are likely to stay | Built: `among_texts`. A scan can't take them, as each table numbers its texts its own way |
 | J32 | One look for duplicates in a chain of `UNION`s (D `SetOperationNode`, which has any number of children) | A `UNION ALL` between two plain ones must keep its own duplicates only above the last `UNION` | Built another way: `only_distinct` and `repeated` in `rewrite.blood` drop the inner steps, those of nested `SELECT DISTINCT` and of filters and columns between them too |
+| J33 | A `WITH` query read by several places, given to each instead of run once (D `CTEInlining`) | D copies where the query has a limit and never a grouping, a distinct or a window; views always | Built: `read_apart`, only for tables with cheap filters and renamed columns on top, with or without a limit. Scans that read the same are put together again (`twins.blood`, `fuse.blood`). Without it, plain Parquet files named in a `WITH` were kept in memory whole: TPC-DS SF10 Q88 took 2.0 s instead of 0.09 |
 
 ## Limits, order and aggregation
 

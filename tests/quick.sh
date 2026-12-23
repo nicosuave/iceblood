@@ -22,6 +22,7 @@ sql-compare/fuse.py 1 150
 sql-compare/joins.py 1 400
 sql-compare/words.py
 sql-compare/unions.py 1 200
+sql-compare/apart.py 1 100
 sql-compare/texts.py 1 150
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
