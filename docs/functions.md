@@ -45,6 +45,8 @@ Answers follow DuckDB's to the last digit, nulls and errors included, and are
 - `left`, `right` and `substring` take lengths past 4,294,967,295, which DuckDB refuses. They can't fail, so filters with them can
   be moved freely.
 - A bare `x::ENUM(..)` is refused, since no table has enums; functions of enums take it. `union_tag` gives text.
+- Text is cast to a list, a struct or a map as DuckDB reads it, quotes, backslashes and `(1, 'a')` for a struct included. Text in a list of
+  unions has to have a member that is text.
 - `element_at` takes lists as well as maps, and a cast to a STRUCT gives the fields the case that the type has them in.
 - `list_distinct` and `list_intersect` keep the order of the list, where DuckDB has that of its hash table.
 - `bit_and`, `bit_or` and `bit_xor` take numbers of up to 64 bits and refuse longer ones. `geomean`, `wavg` and the `regr_` aggregates
