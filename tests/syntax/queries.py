@@ -1,4 +1,4 @@
-# queries.py BINARY SEED N: random queries in DuckDB's own syntax (DISTINCT ON, COLUMNS, aliases, BY NAME, WINDOW, ANY and ALL, PIVOT and UNPIVOT and so on) through iceblood and DuckDB.
+# queries.py BINARY SEED N: random queries in DuckDB's own syntax (DISTINCT ON, COLUMNS, aliases, BY NAME, WINDOW, ANY and ALL, PIVOT and UNPIVOT, LATERAL, LIMIT with a percentage and so on) through iceblood and DuckDB.
 import csv,io,os,random,re,subprocess,sys,tempfile,duckdb
 from concurrent.futures import ThreadPoolExecutor
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); r=random.Random(SEED)
@@ -73,8 +73,30 @@ def unpivot():
     if k==1: return f"unpivot {src} on columns({one(chr(39)+'g|x'+chr(39),'['+', '.join(chr(39)+x+chr(39) for x in c)+']')}){one('',' + 1')} into name n value v order by all"
     if k==2: return f"unpivot {src} on (g, x) as a, ({c[0]}, y){one('',' as b')} into name n values v, w order by all"
     return f"from {src} unpivot {one('','include nulls ','exclude nulls ')}(v for n in ({', '.join(x+one('',' as c'+x) for x in c)})){one('',' as u')} where v > 1 or v is null order by all"
+def lateral():
+    # Queries in FROM that read the tables before them.
+    out=r.choice(A); cond=one(f'b.g = a.{one("g","h")}',f'b.id < a.{out}',f'b.id = a.id',f'b.z > a.{out} and b.g = a.g',f'b.g = a.g + {r.randint(0,2)}')
+    k=r.randrange(9); word=one('','lateral ')
+    if k==0: q=f"select z, b.id + a.{out} as w from b where {cond}"
+    elif k==1: q=f"select {one('count(*)','sum(z)','max(b.id)',f'sum(z + a.{out})','count(z)')} as w from b where {cond}{one('',' having count(*) > 1')}"
+    elif k==2: q=f"select b.g as z, {one('count(*)','min(z)')} as w from b where {cond} group by b.g"
+    elif k==3: q=f"select z, b.id as w from b where {cond} order by z {one('','desc')} nulls last, b.id limit {r.randint(1,3)}{one('',' offset 1')}"
+    elif k==4: q=f"select a.{out} + 1 as w, {test()} as v"
+    elif k==5: q=f"select distinct b.g as w from b where {cond}"
+    elif k==6: q=f"select * from (values (a.{out}), (a.id), (7)) v(w)"
+    elif k==7: q=f"select z, row_number() over (order by z, b.id) as w from b where {cond}"
+    else: q=f"select w from (select b.id as w, z from b where {cond}) c where w > {r.randint(0,20)} union all select a.{out}"
+    how=one(f'from a, {word}({q}) x',f'from a cross join {word}({q}) x',f'from a join {word}({q}) x on true',f'from a left join {word}({q}) x on true',f'from a left join {word}({q}) x on w > 3',f'from (select * from a where {test()}) a, {word}({q}) x')
+    return f"select a.id, x.* {how}{one('',' where w is not null',f' where {test()}')} order by all" if r.random()<.8 else f"select a.g, count(*) as n, sum(w) as s {how} group by a.g order by all"
+def cut():
+    n=one(f'{r.randint(0,100)}%',f'{r.randint(0,1000)/10} percent',f'(select {one("count(*)","max(z)","min(id)","null")} from b where z > {r.randint(0,9)})',f'({r.randint(1,99)}) %',f'(select {r.randint(1,99)}) %',str(r.randint(0,50)))
+    o=one('','',f' offset {r.randint(0,30)}',f' offset (select count(*) from b where z < {r.randint(0,6)})')
+    q=f"select {one('id','id, x','g, id','s, id')} from a{one('',' where '+test())} order by {one('x desc','g','s','h desc')} {one('','nulls first')}, id limit {n}{o}"
+    return one(q,f"select count(*) as n, sum(id) as s from ({q}) v",f"with v as ({q}) select * from v order by all",f"select id from b where id in (select id from ({q}) v) order by id")
 def query():
-    k=r.randrange(16)
+    k=r.randrange(21)
+    if k>18: return cut()
+    if k>15: return lateral()
     if k>13: return unpivot()
     if k>11: return pivot()
     if k==0:
@@ -100,7 +122,7 @@ def query():
     return f"select id from a where {test()} order by {one('id','columns(['+chr(39)+'g'+chr(39)+', '+chr(39)+'id'+chr(39)+'])','a.id,')}"
 def ours(q):
     p=subprocess.run([B,'--folder',D,q],capture_output=True,text=True,timeout=60)
-    return p.stderr.strip().split('\n')[0][:200] if p.returncode else list(csv.reader(io.StringIO(p.stdout)))
+    return p.stderr.strip().split('\n')[0][:200] if p.returncode else [x or [''] for x in csv.reader(io.StringIO(p.stdout))]
 def shown(v):
     if v is None: return 'NULL'
     if isinstance(v,bool): return str(v).lower()
