@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -23,7 +24,7 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
-from common import AZURE_ACCOUNT, AZURE_KEY, LOCATIONS, Uploads, cut
+from common import AZURE_ACCOUNT, AZURE_KEY, GOOGLE_KEY, GOOGLE_SECRET, LOCATIONS, Uploads, cut
 
 PORT, WORK = int(sys.argv[1]), sys.argv[2]
 SETTING = lambda name: float(os.environ.get(name, 0))
@@ -145,11 +146,32 @@ class Handler(BaseHTTPRequestHandler):
     do_HEAD = do_GET
 
     def google(self, u):
-        token = self.headers.get("Authorization", "")[len("Bearer "):]
+        given = self.headers.get("Authorization", "")
+        token = given[len("Bearer "):]
         path = unquote(u.path)[len("/gs/"):]
-        if not (account_token_fits(token) if token.count(".") == 2 else holds(token, "google", path)):
+        if given.startswith("GOOG4-HMAC-SHA256 "):
+            if not self.hmac_fits(given, u):
+                return self.answer(403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>")
+            count("hmac")
+        elif not (account_token_fits(token) if token.count(".") == 2 else holds(token, "google", path)):
             return self.answer(401, b"<Error>expired</Error>")
         self.serve("gs", path, u)
+
+    def hmac_fits(self, given, u):
+        """Whether an HMAC key signed this, by Google's rules: all its own headers are signed, and none are Amazon's."""
+        m = re.fullmatch(r"GOOG4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/auto/storage/goog4_request, SignedHeaders=([^,]+), Signature=(\w+)", given)
+        assert m and not any(k.lower().startswith("x-amz-") for k in self.headers)
+        key, day, names, signature = m.groups()
+        headers = names.split(";")
+        assert headers == sorted({"host"} | {k.lower() for k in self.headers if k.lower().startswith("x-goog-")})
+        date, sent = self.headers["x-goog-date"], self.headers["x-goog-content-sha256"]
+        assert date[:8] == day and sent in ("UNSIGNED-PAYLOAD", hashlib.sha256(getattr(self, "sent", b"")).hexdigest())
+        request = "\n".join([self.command, u.path, "&".join(sorted(u.query.split("&"))), *(f"{n}:{self.headers[n].strip()}" for n in headers), "", names, sent])
+        text = "\n".join(["GOOG4-HMAC-SHA256", date, f"{day}/auto/storage/goog4_request", hashlib.sha256(request.encode()).hexdigest()])
+        k = f"GOOG4{GOOGLE_SECRET}".encode()
+        for part in (day, "auto", "storage", "goog4_request", text):
+            k = hmac.new(k, part.encode(), hashlib.sha256).digest()
+        return key == GOOGLE_KEY and k.hex() == signature
 
     def azure(self, u):
         query = dict(parse_qsl(u.query, keep_blank_values=True))
