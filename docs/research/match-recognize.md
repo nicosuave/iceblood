@@ -64,6 +64,16 @@ So the work is linear for each match, whatever the pattern. DuckDB and DataFusio
 - After it has gone back over 64 rows it remembers what failed, by place, row, and what the later conditions can see of the way there: for `LAST(A.x)` that is a row number, for a sum its value. Different ways that look alike to them are tried once. DuckDB remembers failures only while nothing but the start matters to the conditions, and none otherwise.
 - If fewer than one in 16 of those entries helps, as when conditions see the first row and no two starts are alike, it stops remembering, until one search has gone back over more rows than there are at each place. That bounds what forgetting can cost.
 
+**Single rows.** These conditions run on one row at a time. The vectorised programs spend more on getting to an instruction than on a comparison, so `pkg/exec/single.blood` runs the same instructions on single numbers where they are simple: comparisons, `+`, `-`, `*`, `/`, truth values and shifts of dates. Anything that 64 bits may not hold goes back to the vectorised program.
+
+**Leaps over long runs.** In `(a b* c)` with `b AS ts < a.ts + INTERVAL 1 HOUR`, every start goes through its run of `b` and then back over it for a `c`. The bound is the same for the whole run. So the least and greatest `ts` of 64 rows, computed when first needed, tell whether all of them belong to the run, and those of what `c` reads tell whether one of them could end it. This is what zone maps do for a scan. We know of no other engine that does it here. Rows are looked at one by one only where that settles nothing. It begins after 32 rows of a run and applies when:
+
+- the variable is greedy and follows itself,
+- its condition and those of what may follow are joined by `AND`, and each part compares one column, perhaps after arithmetic with constants, with a value that stays the same in the run: from another variable, or from the match's first row,
+- no aggregate that the conditions read counts the run's rows.
+
+`OR`, `<>`, equality of text and `x - a.x < INTERVAL ..` don't qualify. `--without leaps` turns it off.
+
 **One long partition on several cores.** From 262,144 rows on, a partition is cut into stretches, four for each core. Each is searched from its first row, though a match that began before may cover that row. Afterwards the stretches are joined from the front: the search goes on from where it really arrives until it tries a row that the stretch's own search tried as well, and from there on both are the same. Match numbers are added then. The pass from the back stays on one core. The search is not split when conditions read `MATCH_NUMBER()`, or with unmatched rows unless `AFTER MATCH SKIP PAST LAST ROW`. An error in a stretch may come from a match that isn't one, so the partition is then searched again on one core.
 
 **Partitions left out before the sort** (DataFusion, and the join paper's filter in its simplest form). If every match needs a row of `A`, and the condition of `A` can be evaluated on unsorted rows and holds for fewer than one in 64, only partitions with such a row are sorted. `--without parts` turns it off.
@@ -104,14 +114,23 @@ One partition of 5 million rows before and after its search was split, 4 cores, 
 | V shape, all rows with a median | 1.98 to 2.23 | 1.74 to 1.89 |
 | `SKIP TO LAST` | 0.61 to 0.64 | 0.59 to 0.62 |
 
+Long runs, seconds, best of 2 for iceblood and one run for DuckDB 2.1 dev:
+
+| Query | Before | With both | DuckDB 2.1 dev |
+|---|---:|---:|---:|
+| A rise of 5% within an hour, from each of 200,000 rows in 200 partitions | 4.72 | 0.44 | 24.1 |
+| 20,000 falling rows, below the first and then above it | 5.35 | 0.055 | not run (1.38 for 5,000 rows) |
+| 20,000 rows, until a sum that is never reached | 35.9 | 30.8 | not run (26.1 for 2,000 rows) |
+
+2,400 random queries over runs like these (`compare.py .. runs`) gave the same with leaps and without.
+
 Answers: 9,000 random queries (`tests/match/compare.py`) gave no wrong one against a plain matcher written from the rules above, and none against DuckDB other than repetitions that take no row.
 
 ## Not built
 
 - **Joins before the matcher** (PVLDB 16). They pay when conditions are selective and a time window bounds the match. Our first pass already takes one lookup a row, so what is left to save is the sort and reading. A filter by partition gets part of that.
 - **Conditions pushed to the scan.** The partitions found by the rare condition could filter the scan of the other columns, as keys of a join do, and save reading them from a remote store.
-- **Absorbing starts** (PostgreSQL). For conditions that depend on the match, `A+ B` from each row is still quadratic in the length of a run when nothing matches.
-- **A faster evaluator for single rows.** Conditions that depend on the match run through the vectorised programs with one row at a time, which spends more on getting there than on the comparison.
+- **Long runs with aggregates over them.** `a+ b` with `a AS sum(x) < 1000` is still quadratic in the length of a run when nothing matches. Sums from the partition's start would let the leaps cover sums and counts of integers.
 - **Row patterns in windows** (`OVER (.. PATTERN ..)`), the standard's other half.
 
 ## Limits
