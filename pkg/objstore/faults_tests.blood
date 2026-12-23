@@ -438,3 +438,113 @@ test "a catalog that signs requests signs listings too" {
         assert s.signed.len() == 1 && s.signed[0].contains("\"method\":\"GET\"")
     }
 }
+priv const FAR: u64 = 60_000
+
+/// Turns until `l` has nothing left in flight at all, and takes in what landed on the side.
+priv fn settle_all(p: Pool, mut l: Loop, mut s: Fake) needs { objstore.Host, std.sys.Fs, std.sim.NetCtrl, std.sim.ClockCtrl } fails { StoreError } {
+    for _ in 0..1_000_000 {
+        if !l.is_busy() { break }
+        s.turn()
+        let _ = l.next(1)?
+        let _ = p.take_asides(mut l)
+    }
+    let _ = p.take_asides(mut l)
+}
+
+priv fn posts(l: Loop) -> u64 { Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 { b.coming.len() }) }
+
+test "a read on the side outlives the scan that asked for it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(start(1), 1)?
+        defer p.close()
+        p.loops[0].with(|mut l: Loop| {
+            let s: Fake = open_store([])?
+            s.rate = 100
+            let far = Range { off: 200_000, len: FAR }
+            p.read_aside(mut l, PLACE, plan_reads([far], 0, 20_000))?
+            l.submit(3, PLACE, one_read(50_000))?
+            for _ in 0..30 {
+                s.turn()
+                assert l.next(1)? is .None
+            }
+            // The other read is dropped with its scan.
+            assert l.in_flight() == 1 && l.is_busy() && !p.take_asides(mut l)
+            l.reset()
+            assert l.in_flight() == 0 && l.is_busy() && l.aside_bytes() == FAR
+            assert l.not_coming(PLACE, [far]).len() == 0 && l.not_coming("s3://bucket/other", [far]) == [far]
+            assert l.not_coming(PLACE, [Range { off: 190_000, len: 80_000 }]) == [Range { off: 190_000, len: 10_000 }, Range { off: 260_000, len: 10_000 }]
+            // Without its worker nobody would take it in.
+            l.tend(false)
+            assert l.not_coming(PLACE, [far]) == [far]
+            l.tend(true)
+            // Its id is free for the next scan.
+            l.submit(3, PLACE, one_read(1000))?
+            let f: Fetched = finish(mut l, mut s)?
+            assert f.id == 3 && f.bytes.len() == 1000 && holds(f.bytes, 1000, 0)
+            settle_all(p, mut l, mut s)?
+            assert posts(l) == 0 && l.aside_bytes() == 0 && l.not_coming(PLACE, [far]) == [far]
+            let got: Look = p.data.look(PLACE, [far])
+            assert got.missing.len() == 0
+            got.with<()>(|b: [u8], _: ReadPlan| { assert b.len() == FAR && holds(b, 200_000, 0) })
+            got.free()
+            assert s.asks.len() <= 7
+        })
+    }
+}
+
+test "a read on the side that fails is forgotten" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(start(1), 1)?
+        defer p.close()
+        p.loops[0].with(|mut l: Loop| {
+            let s: Fake = open_store([])?
+            s.then = .Refuse { status: 404, wait: 0 }
+            let r = Range { off: 1000, len: 1000 }
+            p.read_aside(mut l, PLACE, plan_reads([r], 0, 1000))?
+            settle_all(p, mut l, mut s)?
+            assert !l.is_busy() && posts(l) == 0 && l.not_coming(PLACE, [r]) == [r] && p.data.missing(PLACE, [r]) == 1000
+        })
+    }
+}
+
+test "whatever breaks, reads on the side end up right in memory or nowhere" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let (kept, lost): (u64, u64) = (0, 0)
+        for seed in 1..60 {
+            let p: Pool = Pool.open(start(seed), 1)?
+            defer p.close()
+            let random: std.Tape = std.tape.fresh(seed)
+            p.loops[0].with(|mut l: Loop| {
+                let deeds: Vec<Deed> = []
+                for _ in 0..random.pick(20) {
+                    let after: u64 = random.pick(30_000)
+                    deeds.push(match random.pick(6) { 0 | 1 => .Serve, 2 => .Cut { after: after }, 3 => .Stall { after: after }, 4 => .Reset, _ => .Refuse { status: [404u32, 500, 503][random.pick(3)], wait: 0 } })
+                }
+                let s: Fake = open_store(deeds)?
+                let asked: Vec<Range> = []
+                for k in 0..1 + random.pick(5) {
+                    let r = Range { off: 10_000 + k * 60_000, len: 1 + random.pick(50_000) }
+                    asked.push(r)
+                    p.read_aside(mut l, PLACE, plan_reads([r], 0, 20_000))?
+                    if random.pick(2) == 0 { l.submit(k, PLACE, one_read(1 + random.pick(50_000)))? }
+                    for _ in 0..random.pick(20) {
+                        s.turn()
+                        let _ = l.next(1)?
+                    }
+                    if random.pick(2) == 0 { l.reset() }
+                }
+                settle_all(p, mut l, mut s)?
+                assert !l.is_busy() && l.open == 0 && l.busy == 0 && l.aside == 0 && posts(l) == 0
+                for r in asked {
+                    let got: Look = p.data.look(PLACE, [r])
+                    if got.missing.len() == 0 {
+                        kept += 1
+                        got.with<()>(|b: [u8], _: ReadPlan| { assert b.len() == r.len && holds(b, r.off, 0) })
+                    } else { lost += 1 }
+                    got.free()
+                }
+            })
+        }
+        assert kept > 50 && lost > 5
+    }
+}

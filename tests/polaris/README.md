@@ -12,6 +12,7 @@ Runs iceblood against [Apache Polaris](https://polaris.apache.org), with moto as
 
 `storm.py` has many writers change one table through `lossy.py`, a proxy that loses, delays and refuses a third of all
 commits, while one writer in seven is killed. No row may be lost or doubled, and no file that the table names may be gone.
+Then the writers move money between accounts, in transactions over three tables that must agree at the end.
 Start `python3 lossy.py 8291 http://127.0.0.1:8191 0` first; `all.sh` does that itself. Its first run left a table that nobody
 could read: a commit whose answer got lost was taken for a failure, and its files were removed.
 
