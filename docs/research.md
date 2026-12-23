@@ -196,6 +196,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L20 | Reuse the plan of repeated point lookups (DataFusion) | | **Missing** |
 | L21 | Texts kept as they are, equal ones too (D `StringHeap`, `string_t`) | Ours are numbers in a dictionary, so whatever goes by the number needs equal texts to have one | Built (`exec/texts.blood`): looked up only for keys and comparisons. What is only read, or put together later, is stored without a look. Workers' dictionaries become one on every core, by shares of the hash (`StrTable.unite`), as groups do |
 | L22 | Year, month and day without division (Neri and Schneider; [JIT assessment](research/jit.md)) | Right only from March of year 0 to the end of 9999: a batch with any other day goes the old way | Built (`exec/dates.blood`), checked for every one of those days |
+| L23 | Group numbers read straight from an array where the keys span few values (D `PerfectAggregateHashTable`) | D goes by statistics and stops at 12 bits (`perfect_ht_threshold`) | Built: `Groups.refit`, up to 20 bits a worker (4 MiB), by the keys that come rather than statistics. Wider than D since the other choice is a hash table twice that size. Keys that move on, like order numbers, get 18 bits, as each new start clears the table |
 
 ## Expressions and functions
 
