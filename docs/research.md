@@ -60,7 +60,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries (13 for 503 and 429), no quota per host. Pauses grow with each try only while most tries fail. A cut-off read goes on where it stopped, under `If-Match`. A silent read is given up only after four times what everything on its way needs at the rate of late, since on a full link it may just wait its turn |
 | R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
 | R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4. A 503 that stands alone takes an eighth, not half |
-| R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
+| R18 | Refresh DNS (D httpfs 441, 5 s) | | Built, 5 s. **Differs:** each worker looks up for itself, when it opens a connection, and takes all addresses in turn. If the lookup fails, the old addresses stay |
 | R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Built, more strictly: what is in memory is never read again to save a request, except inside a gap that a request reads through anyway. Where the filters are in memory the other columns are read after them, since that costs no extra round trip |
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
@@ -184,9 +184,9 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | Built. **Differs:** position deletes are read and subtracted, which is exact too. A filter counts as passed by all rows only when identity partition values or column bounds without nulls prove it, each filter on its own, so SR's case doesn't arise. A file that an equality delete can reach is read |
-| M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | **Missing** |
+| M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | Built, for files that no delete can reach. **Differs:** manifests don't name the writer, so a count is trusted when it covers every row, and one of zero only beside bounds |
 | M3 | MIN and MAX (CH 124583) | Bounds may be loose or cut short: trust exact ones only | **Missing**. On purpose for Iceberg's bounds, until a file's own statistics say they are exact |
-| M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | **Missing** |
+| M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | Built, file by file, so each file goes by its own spec and only identity counts. A partition's value always comes from the manifest, as in Iceberg Java (`PartitionUtil.constantsMap`). **Differs:** a column whose bounds are equal and that has no nulls, or has nothing else, counts as one value too, except for doubles and for text of 16 bytes or more. StarRocks does that only for files it doesn't read at all. A file is opened if a filter isn't proven for all its rows |
 | M5 | DISTINCT from dictionaries (SR 73745) | Only writers that leave no unused entries | **Missing** |
 
 ## Caches and decoding
