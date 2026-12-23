@@ -85,7 +85,7 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 
 ## Current limitations
 
-- **SQL**: No `ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SET`, multi-statement transactions (`BEGIN`/`COMMIT`), CSV file readers (`read_csv`), subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
+- **SQL**: No `ASOF` joins, `USING SAMPLE`, `SET`, `CREATE MACRO`, temporary tables, multi-statement transactions (`BEGIN`/`COMMIT`), CSV file readers (`read_csv`), subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
 - **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
 
 ## Documentation

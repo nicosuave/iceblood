@@ -16,6 +16,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | Folder | What it checks |
 |---|---|
 | [sql-compare](sql-compare/README.md) | Random queries of many kinds, TPC-H and TPC-DS, and times, against DuckDB |
+| [syntax](syntax/README.md) | Every form of a query in DuckDB's documentation, and random ones in its own syntax, against DuckDB |
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
@@ -28,6 +29,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [page-cache](page-cache/README.md) | Repeated queries on one server give the first answer again |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
 | [scan-random](scan-random/README.md) | Random filters over strings, binaries, UUIDs, wide decimals, structs and time zones |
+| [file-skipping](file-skipping/README.md) | Files opened, bytes and answers for 73 filters and aggregates, against DuckDB, and partitions whose values wrap round |
 | [nested](nested/README.md) | Lists, structs, maps, lambdas, `UNNEST`, correlated subqueries, changed schemas, default values |
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. Needs Java |
