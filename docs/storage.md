@@ -2,10 +2,31 @@
 
 How iceblood finds a table, how it signs in to the store that holds it, and what to check when it can't.
 
+## Iceberg REST catalogs
+
+```sh
+export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
+export ICEBERG_CATALOG_WAREHOUSE=sales
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
+iceblood "select count(*) from sales.lineitem"
+iceblood tables
+```
+
+`ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
+for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
+`ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
+hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they run out.
+
+A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
+round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
+answers as DuckDB.
+
 ## How a name becomes a table
 
-With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
-Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
+With `ICEBERG_CATALOG_URI` set, names are looked up in that [catalog](#iceberg-rest-catalogs), as `namespace.table`.
+
+Without a catalog, or with `--warehouse`, a table is a directory under the one that `--warehouse` names (the current
+directory by default): `orders`, or
 `sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
 [Parquet files](parquet.md) that end in `.parquet`.
 
@@ -57,25 +78,6 @@ export-credentials --profile NAME` in a profile of their own.
 
 [tests/cloud-stores](../tests/cloud-stores) compares this with boto3 for over 1,000 mixtures of settings, against a
 stand-in for S3, STS, SSO, containers and EC2 that checks signatures and the ends of keys. It has yet to run against AWS itself.
-
-## Iceberg REST catalogs
-
-```sh
-export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
-iceblood "select count(*) from sales.lineitem"
-iceblood tables
-```
-
-`ICEBERG_CATALOG_SCOPE` and `ICEBERG_CATALOG_OAUTH2_SERVER_URI` adjust how the credential is traded
-for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` instead, and
-`ICEBERG_CATALOG_AWS_REGION` if it differs from `AWS_REGION`. Storage credentials that the catalog
-hands out, for S3, Google or Azure, are used for that table's objects only and renewed before they run out.
-
-A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
-round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
-answers as DuckDB.
 
 ## When it doesn't work
 

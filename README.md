@@ -42,50 +42,47 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Set the usual variables of AWS, Google Cloud or Azure for [your store](docs/storage.md#stores). Then query tables
-through an Iceberg REST catalog, with your own catalog's address and names:
+Then point it at your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs), with your own address and names:
 
 ```sh
 export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret
-./iceblood tables
-./iceblood "select count(*) from sales.lineitem"
+export ICEBERG_CATALOG_WAREHOUSE=sales      # which warehouse of the catalog, if it has several
+export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
+
+./iceblood tables                                  # the catalog's namespaces
+./iceblood tables shop                             # the tables in one
+./iceblood "select count(*) from shop.orders"
+./iceblood serve                                   # the same tables over HTTP
 ```
 
-Or point it straight at a directory of tables, local or in a store:
+For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs). Parquet files need no catalog:
 
 ```sh
-./iceblood --warehouse s3://bucket/warehouse "select l_shipmode, count(*) from lineitem group by 1"
+./iceblood "select * from 's3://bucket/logs/*.parquet' limit 10"
 ```
 
-Or run it as a server:
-
-```sh
-./iceblood serve --warehouse s3://bucket/warehouse
-
-# in another terminal
-curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
-```
+[Getting started](docs/getting-started.md) goes through both, and tables in plain folders.
 
 ## Speed
 
-TPC-H at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
-answers checked against DuckDB:
+TPC-H and TPC-DS at scale factor 10 over HTTPS, from a **simulated** S3 store on one small machine (2026-12-23), all
+answers checked against DuckDB. How many times faster iceblood is, by geometric mean:
 
-| Compared with | Cold | Warm |
-|---|---|---|
-| DuckDB 2.0.1 | 1.4x faster | 1.9x faster |
-| ClickHouse 26.12.4 | 2.6x faster | 2.0x faster |
+| Compared with | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
+|---|---|---|---|---|
+| DuckDB 2.0.1 | 1.4x | 1.9x | 2.1x | 2.8x |
+| ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
-iceblood is faster on all 22 queries, by as little as 9% on Q15 cold. [All numbers](docs/benchmarks/tpch-sf10.md).
-It is developed against
-this simulator, and the other engines were not tuned for it. [The benchmark harness](apps/bench/README.md)
-describes what is measured and what it can't show.
+- It is ahead on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and on all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md)
+  but one: ClickHouse is faster on Q51 warm. ClickHouse can't run five of the 99.
+- On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is the same, except that both are faster on
+  TPC-H Q9 when a few customers and parts have 40% of the rows.
+- It is developed against this simulator, and the other engines were not tuned for it.
+  [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `SUMMARIZE`, `TRY_CAST`, `PIVOT`, time travel, and reading CSV or JSON files.
+In SQL: `SUMMARIZE`, `PIVOT`, time travel, and reading CSV or JSON files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `(1, 'a')`, `map {'k': 1}`, `1::UNION(n INT, s TEXT)`), cast (`x::STRUCT(a INT, b TEXT)[]`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -95,8 +92,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`), put side by side and changed (`list_zip`,
 `map_concat`, `struct_insert`, `struct_update`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks include medians and quantiles, regular expressions,
-JSON and `range`.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks: JSON, functions of maps and structs, UUIDs and more.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
@@ -116,7 +112,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 [How it is built](docs/architecture.md) follows a query through the packages.
