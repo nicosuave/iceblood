@@ -45,7 +45,7 @@ column types.
 ```sql
 select [1, 2, 3][2:], {'a': 1}.a, map {'k': 1}['k'];
 select [x * 2 for x in [1, 2, 3] if x > 1], list_transform([1, 2], lambda x: x + 1);
-select unnest([1, 2]);
+select unnest([1, 2]), '[1, 2]'::int[], '{a: 1}'::struct(a int);
 ```
 
 They can be compared, sorted, grouped, joined on and unnested. A lambda can't hold a subquery.
