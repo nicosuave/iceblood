@@ -23,13 +23,19 @@ Blood. No C, C++ or Rust libraries.
 
 ## Quick start
 
-Build with Blood 0.0.19:
+Install [Blood](https://github.com/anomalyco/blood) 0.0.19 (on Linux it needs Clang 16 or newer), then build:
 
 ```sh
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.19
+export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Query tables through an Iceberg REST catalog:
+Set the usual `AWS_*` variables for [your store](docs/usage.md#s3-and-compatible-stores). Then query tables
+through an Iceberg REST catalog, with your own catalog's address and names:
 
 ```sh
 export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
@@ -49,6 +55,8 @@ Or run it as a server:
 
 ```sh
 ./iceblood serve --warehouse s3://bucket/warehouse
+
+# in another terminal
 curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > result.arrows
 ```
 
