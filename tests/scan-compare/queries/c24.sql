@@ -1,0 +1,1 @@
+select k, rn from (select l_orderkey k, row_number() over (partition by l_suppkey order by l_orderkey, l_linenumber) rn from lineitem where l_shipdate<date '1992-02-01') where k=1 or rn>9 order by k, rn limit 20

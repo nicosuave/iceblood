@@ -1,0 +1,15 @@
+# Checks of SQL functions
+
+These compare iceblood's functions with DuckDB 2.0.1's. They need Python with `duckdb==2.0.1`, `pyarrow` and
+`pyiceberg[sql-sqlite]`, and a build of iceblood (`blood build iceblood.main --release -o BINARY`). Everything they make goes
+under `iceblood-functions` in the temporary directory.
+
+| Script | What it does |
+|---|---|
+| `make_tables.py [ROWS]` | Makes the table of random values that the next two read, 300 rows unless told otherwise. Run it first. |
+| `compare.py BINARY SEED N [SETS]` | Runs `N` random calls, nested ones included, through both and compares every row, nulls and errors too. `SETS` names groups in `KINDS`, such as `text`. Prints `BAD` with the first row that differs for each kind of call, then a count, and the calls that never worked in either. |
+| `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line. |
+| `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions.md`](../../docs/functions.md). `groups.json` has the headings. |
+| `ask.py < FILE` | Prints DuckDB's answer, types or error for each line of expressions. |
+
+A new function gets a line in `KINDS` in `compare.py`. One difference is known: `repeat(null, 2)` has another type.
