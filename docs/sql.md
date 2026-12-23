@@ -22,7 +22,7 @@ One run takes one statement.
 | Tables | `create [or replace] table [as]`, `alter table`, `drop table`, `truncate` |
 | Rows | `insert`, `update`, `delete`, `merge`, with `returning` |
 | Views and schemas | `create`, `alter` and `drop view`, `create` and `drop schema` |
-| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `explain [analyze]` (of queries) |
+| Looking | `show tables`, `show all tables`, `show schemas`, `describe`, `summarize`, `explain [analyze]` (of queries) |
 | Files | `copy .. to`, `copy .. from` |
 | [Earlier states and changes](tables.md#earlier-states-of-a-table) | `version as of`, `timestamp as of`, `at (..)`, `table_changes('t')`, metadata tables such as `t.files` |
 | Upkeep | `call system.<procedure>(..)` |
@@ -59,7 +59,7 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 ## Not supported
 
-`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
+`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`,
 `SET`, transactions (`BEGIN`), and the table functions `read_csv` and `read_json`.
 
 ## Variants

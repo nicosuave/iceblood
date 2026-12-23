@@ -190,7 +190,7 @@ decimal's point, and in version 3 `date` to `timestamp`), and nothing else. Data
 those of the table change. A default for a new column, which older rows then have too, takes version 3.
 
 `drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
-Outside a catalog tables can't be renamed.
+Outside a catalog tables can't be renamed, and those in a store can't be dropped yet.
 
 ```sql
 create view sales.recent (id, region) as select id, region from sales.orders where placed_at > timestamp '2026-01-01';
@@ -206,15 +206,10 @@ which only iceblood looks for. Names without a schema mean what they meant when 
 ```sql
 show tables;  show tables from sales;  show all tables;  show schemas;
 describe sales.orders;  describe select region, count(*) from sales.orders group by region;
-summarize sales.orders;  summarize select * from sales.orders where region = 'eu';
 ```
 
 These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
 iceblood computes with, so `bigint` for every whole number.
-
-`summarize` reads all rows once and gives each column's least and greatest value, about how many different ones it has,
-its average, deviation and quartiles, and how many rows and nulls there are. Different values are counted exactly up to
-512 and to about 2% beyond; quartiles are estimates too.
 
 ## Looking after tables
 
