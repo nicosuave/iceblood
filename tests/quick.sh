@@ -23,6 +23,7 @@ scan-random/extremes.py 1 60
 sql-compare/joins.py 1 400
 syntax/queries.py 1 400
 syntax/samples.py
+syntax/session.py
 syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
 sql-compare/words.py

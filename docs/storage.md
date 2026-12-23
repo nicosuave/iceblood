@@ -32,7 +32,7 @@ ATTACH 'sandbox' AS dev (
 USE prod.shop;
 ```
 
-- **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, and `DROP SECRET` statements are permitted in `init.sql`.
+- **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, [session state](sql.md#session-state) (`SET`, `CREATE MACRO`, `PREPARE`), and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
 - **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, make sure that only you can read the file. Errors, plans, and logs never show the values in a secret.

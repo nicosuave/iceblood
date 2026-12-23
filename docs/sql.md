@@ -28,6 +28,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Category | Statements |
 |---|---|
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `PREPARE`, `EXECUTE`, `DEALLOCATE` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only) |
@@ -37,6 +38,34 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
 See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+
+## Session state
+
+```sql
+SET VARIABLE since = (SELECT max(day) FROM loads);
+CREATE MACRO margin(price, cost := 0) AS (price - cost) / price;
+CREATE MACRO top_customers(n) AS TABLE SELECT customer, sum(total) AS total FROM orders GROUP BY ALL ORDER BY total DESC LIMIT n;
+PREPARE recent AS SELECT * FROM orders WHERE day > getvariable('since') AND region = $region;
+
+SELECT margin(total, cost := 3) FROM top_customers(10);
+EXECUTE recent(region := 'eu');
+```
+
+- **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
+- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them.
+- **Macros**: A form for each number of parameters (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. An argument's columns are always those of the query that calls the macro.
+- **Views** can't use macros or variables, since other sessions and engines read them.
+
+| Option | Default | Description |
+|---|---|---|
+| `threads` | `--workers` | Threads for each query |
+| `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
+| `temp_directory` | `--temp` | Directory for spilled data |
+| `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
+| `schema`, `search_path` | | One schema, as with `USE` |
+| `TimeZone` | `UTC` | Only `UTC` |
+
+Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text. All other options are errors.
 
 ## Data types
 
@@ -157,7 +186,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
+- Temporary tables and views
 - `AT TIME ZONE`, `COLLATE`
 - `BIGNUM`
 - Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
