@@ -17,25 +17,137 @@ pub struct PlainFile {
     pub end: Vec<u8>,
 }
 
-/// Read of a file whose length isn't known, together with that length.
+/// Read of a file whose length isn't known, together with that length, where many files are read. Of few it is
+/// [[LONGEST_END]], as another round trip for a longer footer costs more than the bytes.
 priv const FIRST_END: u64 = 65_536
+
+/// What the ends of all files may come to before each gets less.
+priv const ALL_ENDS: u64 = 8_388_608
+
+/// Files of one table whose ends are read before anything is known of what the query wants.
+pub const EAGER_FILES: u64 = 64
 
 /// At most this much of a file's end is read before its footer's length is known.
 priv const LONGEST_END: u64 = 262_144
 
+/// What was found for names and patterns before the tables were made that they are for.
+pub struct Sighted {
+    priv names: Map<str, u64>,
+    priv ends: Vec<objstore.End>,
+    priv patterns: Map<str, u64>,
+    priv found: Vec<Vec<PlainFile>>,
+}
+
+pub fn Sighted.none() -> Sighted { Sighted { names: Map.new(), ends: [], patterns: Map.new(), found: [] } }
+
+/// Looks for the files of all tables of a query at once, each of which has the names and patterns of one of
+/// `sets`, and reads their ends, so that ten tables take no more round trips than one. What isn't there or
+/// fails is left for [[find_files]] to find out and tell. Files in directories such as `year=2026` aren't read
+/// yet, since the query may rule them out.
+pub fn look_ahead(sets: Vec<Vec<str>>, pool: objstore.Pool) -> Sighted needs { std.sys.Fs, objstore.Host } {
+    let out: Sighted = Sighted.none()
+    let singles: Vec<str> = []
+    let patterns: Vec<str> = []
+    for set in sets { for n in set {
+        if objstore.is_local(n) { continue }
+        if objstore.has_pattern(n) { if !patterns.contains(n) && !n.starts_with("http") { patterns.push(n.clone()) } } else if !singles.contains(n) { singles.push(n.clone()) }
+    } }
+    if singles.len() > 0 {
+        if (try pool.ends(singles, end_length(singles.len()))) is .Ok(ends) {
+            for i in 0..singles.len() {
+                let .Ok(e) = ends[i] else { continue }
+                out.names.insert(singles[i].clone(), out.ends.len())
+                out.ends.push(e.clone())
+            }
+        }
+    }
+    if patterns.len() > 0 {
+        if (try pool.glob_stores(patterns)) is .Ok(found) {
+            for i in 0..patterns.len() {
+                out.patterns.insert(patterns[i].clone(), out.found.len())
+                out.found.push([PlainFile { name: f.url.clone(), url: f.tag.clone(), size: f.size, end: [] } for f in found[i]])
+            }
+        }
+    }
+    complete(mut out, singles, pool)
+    out
+}
+
+/// How much of each of `files` files to read first when their lengths aren't known.
+priv fn end_length(files: u64) -> u64 { std.num.clamp(ALL_ENDS / std.num.max(files, 1), FIRST_END, LONGEST_END) }
+
+/// Reads the ends that are still missing, and then what is missing of footers.
+priv fn complete(mut s: Sighted, names: Vec<str>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let urls: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    // Where each goes: the pattern and the file's place there.
+    let at: Vec<(u64, u64)> = []
+    let few: u64 = 0
+    for k in 0..s.found.len() { if s.found[k].len() <= EAGER_FILES { few += s.found[k].len() } }
+    for k in 0..s.found.len() {
+        if s.found[k].len() > EAGER_FILES { continue }
+        for i in 0..s.found[k].len() {
+            let f: view PlainFile = s.found[k][i]
+            // Without a tag another version may be read later.
+            if f.size < 12 || f.url.len() == 0 || f.name.contains("=") || !f.name.ends_with(".parquet") { continue }
+            let len: u64 = std.num.min(f.size, end_length(few))
+            urls.push(objstore.pinned(f.name, f.url, 0))
+            ranges.push(objstore.Range { off: f.size - len, len: len })
+            at.push((k, i))
+        }
+    }
+    if urls.len() > 0 { if (try pool.read_ends_on(0, urls, ranges)) is .Ok(got) { for i in 0..at.len() { s.found[at[i].0][at[i].1].end = got[i].clone() } } }
+    urls.clear()
+    ranges.clear()
+    // One of the names now, or a file of a pattern.
+    let to: Vec<(Option<u64>, u64)> = []
+    for n in names {
+        let .Some(k) = s.names.lookup(n) else { continue }
+        let e: view objstore.End = s.ends[k]
+        if missing(e.bytes, e.size) is .Some(len) && e.tag.len() > 0 {
+            urls.push(objstore.pinned(n, e.tag, 0))
+            ranges.push(objstore.Range { off: e.size - len, len: len })
+            to.push((.None, k))
+        }
+    }
+    for (k, i) in at {
+        let f: view PlainFile = s.found[k][i]
+        if missing(f.end, f.size) is .Some(len) {
+            urls.push(objstore.pinned(f.name, f.url, 0))
+            ranges.push(objstore.Range { off: f.size - len, len: len })
+            to.push((.Some(k), i))
+        }
+    }
+    if urls.len() == 0 { return }
+    let .Ok(got) = (try pool.read_ends_on(0, urls, ranges)) else { return }
+    for i in 0..to.len() { if to[i].0 is .Some(k) { s.found[k][to[i].1].end = got[i].clone() } else { s.ends[to[i].1].bytes = got[i].clone() } }
+}
+
+/// The length of the footer of a file of `size` bytes, if `end` hasn't all of it.
+priv fn missing(end: Vec<u8>, size: u64) -> Option<u64> {
+    if end.len() < 8 { return .None }
+    let n: u64 = parquet.footer_length(end)
+    if n > end.len() && n <= size && std.text.from_utf8_lossy(end[end.len() - 4..end.len()].to_vec()) == "PAR1" { .Some(n) } else { .None }
+}
+
 /// The files that `wanted` stand for, in order: paths, URLs, and patterns as in [[objstore.Pool.glob]]. As in
 /// DuckDB, a name that isn't a file is taken for a directory, whose files that end in `ending` are meant, and one
 /// file may come several times. A name without files is an error unless `may_lack` any.
-pub fn find_files(wanted: Vec<str>, ending: str, may_lack: bool, pool: objstore.Pool) -> Vec<PlainFile> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+pub fn find_files(wanted: Vec<str>, ending: str, may_lack: bool, pool: objstore.Pool, seen: Sighted = Sighted.none()) -> Vec<PlainFile> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let names: Vec<str> = [if objstore.is_local(n) { objstore.slashed(n) } else { n.clone() } for n in wanted]
-    let singles: Vec<str> = [n.clone() for n in names if !objstore.has_pattern(n)]
+    let singles: Vec<str> = [n.clone() for n in names if !objstore.has_pattern(n) && seen.names.lookup(n) is .None]
     let ends: Vec<Result<objstore.End, objstore.StoreError>> = []
-    if singles.len() > 0 { ends = pool.ends(singles, FIRST_END) catch { e => fail .Store { error: e.clone() } } }
+    if singles.len() > 0 { ends = pool.ends(singles, end_length(singles.len())) catch { e => fail .Store { error: e.clone() } } }
     let out: Vec<PlainFile> = []
     let next: u64 = 0
     for n in names {
         let before: u64 = out.len()
-        if objstore.has_pattern(n) {
+        if seen.names.lookup(n) is .Some(k) {
+            let e: view objstore.End = seen.ends[k]
+            out.push(plain_file(n, e.size, e.tag, e.bytes))
+        } else if seen.patterns.lookup(n) is .Some(k) {
+            out.append_cloned(seen.found[k])
+        } else if objstore.has_pattern(n) {
             add_matches(n, pool, mut out)?
             // A file may have such a name itself.
             if out.len() == before && objstore.is_local(n) {
@@ -138,7 +250,14 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
             let r: Result<parquet.FileMetaData, u64> = parquet.read_metadata_tail(ends[j], f.size) catch { e => fail parquet_error(f.url, e) }
             match move r {
                 .Ok(m) => {
-                    if !objstore.may_change(f.url) { keep_footer(pool.cache, f.url, f.size, m, ends[j]) }
+                    if !objstore.may_change(f.url) {
+                        keep_footer(pool.cache, f.url, f.size, m, ends[j])
+                        // What comes before the footer are columns that the scan may want.
+                        let have: u64 = ends[j].len()
+                        if have > parquet.footer_length(ends[j]) && !(have == f.size && have <= KEEP_WHOLE) {
+                            pool.data.keep(f.url, objstore.plan_reads([objstore.Range { off: f.size - have, len: have }], 0, std.u64.MAX), ends[j].clone())
+                        }
+                    }
                     read[j] = .Some(move m)
                 }
                 .Err(len) => want.push((j, len)),
@@ -365,6 +484,7 @@ pub fn plain_table(name: str, fields: Vec<iceberg.Field>, aliases: Vec<(i32, Vec
 /// Notes in `e` what the footer of its file says about rows, nulls and bounds, as a manifest would.
 pub fn measure(t: iceberg.Table, meta: parquet.FileMetaData, mut e: iceberg.Entry) {
     e.rows = std.num.max(meta.num_rows, 0).to_u64()
+    e.sizes = leaf_sizes(t, meta)
     let of: Vec<iceberg.Field> = [f.clone() for f in t.fields if f.id <= iceberg.PLAIN_ID && f.nested.len() == 0 && f.typ != .Other]
     let columns: Vec<Column> = [Column { field_id: f.id, name: f.name.clone(), kind: kind_of(f.typ), aliases: t.aliases_of(f.id), unit: unit_of(f.typ) } for f in of]
     let cols: Vec<Option<u64>> = resolve_columns(meta, DataFile { url: "", size: 0 }, ScanSpec { columns: columns.clone(), ranges: [] })
@@ -374,6 +494,22 @@ pub fn measure(t: iceberg.Table, meta: parquet.FileMetaData, mut e: iceberg.Entr
         if cols[c] is .Some(k) && !reads_as(plain_type(leaves[k], of[c].typ == .Text), of[c].typ) { continue }
         if cols[c] is .Some(k) { e.bounds.push(bounds_in(meta, k, columns[c], of[c], e.rows)) } else if !t.strict { e.bounds.push(iceberg.Bounds { field_id: of[c].id, lo: .None, hi: .None, values: e.rows.to_i64(), nulls: e.rows.to_i64() }) }
     }
+}
+
+/// How many bytes each column takes, for [[iceberg.likely_ranges]]: in a file of one row group whose columns are
+/// all fields of `t`. Otherwise nothing.
+priv fn leaf_sizes(t: iceberg.Table, meta: parquet.FileMetaData) -> Vec<(i32, u64)> {
+    if meta.row_groups.len() != 1 || t.fields.any(|f: iceberg.Field| -> bool { f.id <= iceberg.PLAIN_ID && (f.nested.len() > 0 || f.inside) }) { return [] }
+    let own: Vec<i32> = [f.id for f in t.fields if f.id <= iceberg.PLAIN_ID]
+    let cs: view Vec<parquet.ColumnChunk> = meta.row_groups[0].columns
+    if own.len() != cs.len() || own.len() != meta.leaves.len() { return [] }
+    let out: Vec<(i32, u64)> = []
+    for i in 0..own.len() {
+        let .Some(m) = cs[i].meta_data else { return [] }
+        if i + 1 < own.len() && own[i + 1] >= own[i] { return [] }
+        out.push((own[i], std.num.max(m.total_compressed_size, 0).to_u64()))
+    }
+    out
 }
 
 /// [[measure]] for `files[i]` of each `i` in `which`, whose footers are read for it.
