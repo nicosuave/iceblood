@@ -11,31 +11,22 @@ and nothing else.
 Needs Blood 0.0.19.
 
 ```sh
-blood build icesql.main -o icesql
 blood build iceblood.main -o iceblood
 blood test pkg/sql pkg/exec pkg/engine pkg/parquet pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls
 ```
 
 ## Use
 
-`icesql` runs SQL and prints CSV. A table is a directory under the warehouse:
+`iceblood` runs SQL and prints CSV. A table is a directory under the warehouse:
 
 ```sh
-icesql --warehouse s3://bucket/warehouse "select l_shipmode, count(*) from lineitem group by 1"
-icesql --warehouse s3://bucket/warehouse --stats --file query.sql
-icesql --warehouse s3://bucket/warehouse --explain --file query.sql
+iceblood --warehouse s3://bucket/warehouse "select l_shipmode, count(*) from lineitem group by 1"
+iceblood --warehouse s3://bucket/warehouse --stats --file query.sql
+iceblood --warehouse s3://bucket/warehouse --explain --file query.sql
 ```
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
 set operations. All TPC-H and TPC-DS queries run.
-
-`iceblood` is a lower-level tool that runs a few fixed scans:
-
-```sh
-iceblood q6 --stats s3://bucket/warehouse/lineitem          # a table's directory or metadata.json
-iceblood q12 lineitem.parquet orders.parquet                # plain Parquet, local or remote
-iceblood sum 'l_quantity,l_orderkey:1:1000' s3://bucket/warehouse/lineitem
-```
 
 `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` and `AWS_REGION` work as usual.
 `AWS_ENDPOINT_URL` selects R2 or another S3-compatible store, and `AWS_CA_BUNDLE` another set of
@@ -47,7 +38,7 @@ certificates.
 export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
 export ICEBERG_CATALOG_WAREHOUSE=sales
 export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret   # or ICEBERG_CATALOG_TOKEN
-icesql "select count(*) from sales.lineitem"
+iceblood "select count(*) from sales.lineitem"
 iceblood tables
 ```
 
@@ -71,8 +62,7 @@ new ones.
 | `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
 | `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads in TLS |
 | `pkg/tpch` | TPC-H queries written straight on the scan |
-| `apps/sql` | `icesql`, the SQL command line |
-| `apps/iceblood` | Fixed scans and catalog listing |
+| `apps/iceblood` | `iceblood`, the command line |
 
 ## Not supported yet
 
