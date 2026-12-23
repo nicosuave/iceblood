@@ -13,11 +13,11 @@ tests/scan-compare/all.sh small
 ```
 
 - `generators/`: one script for each table. All but `d.py` start by running the beginning of `d.py`.
-- `queries/`: 351 queries. The first letter names a set, and `all.sh` says which tables each set is for. The sets b, e, f, h, n
+- `queries/`: 355 queries. The first letter names a set, and `all.sh` says which tables each set is for. The sets b, e, f, h, n
   and z are for TPC-H tables too and are not in `all.sh`.
 - `run.sh LAKE 'GLOB'`: runs queries on one lake in both engines and prints time and bytes for each.
 - `cmp.py DIR`: compares the answers that `run.sh` left in DIR, row by row in order.
-- `all.sh [small]`: all of it: 255 queries on the small tables in about 80 seconds, and 97 on TPC-H without `small`.
+- `all.sh [small]`: all of it: 255 queries on the small tables in about 80 seconds, and 101 on TPC-H without `small`.
 
 For the TPC-H sets, `apps/bench` makes the tables: `./bench make --sf 10 --root $S3_DIR dated deletes` and
 `./bench make --sf 1 --root $S3_DIR small`. `SF=1` uses scale factor 1 for all.
