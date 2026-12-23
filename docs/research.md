@@ -196,6 +196,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C6 | Dictionary filters by code (design 1, CH) | Codes never compare across chunks | Built |
 | C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
 | C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. Lists and maps aren't read |
+| C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
 
 ## Bugs the sources fixed, as fixtures
 
