@@ -81,6 +81,9 @@ alter table sales.orders add column items.element.price decimal(9, 2);
 alter table sales.orders rename column placed to placed_at;
 alter table sales.orders alter column note set not null;
 alter table sales.orders set partitioned by (month(placed_at));
+alter table sales.orders add partition field bucket(16, id) as shard;
+alter table sales.orders replace partition field shard with bucket(32, id);
+alter table sales.orders drop partition field bucket(32, id);
 alter table sales.orders set ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
 drop table if exists sales.top;
 create schema archive;
@@ -117,6 +120,65 @@ describe sales.orders;  describe select region, count(*) from sales.orders group
 These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
 iceblood computes with, so `bigint` for every whole number.
 
+## Earlier states of a table
+
+```sql
+select * from orders version as of 5781947118336215154;      -- a snapshot, or the name of a branch or a tag
+select * from orders timestamp as of '2026-12-01 09:00:00';  -- what was current then
+select * from orders at (tag => 'audit');                    -- or version, timestamp, branch
+select * from orders.branch_dev;                             -- or tag_x, snapshot_id_n, at_timestamp_ms
+```
+
+The first two are Spark's and Trino's, with or without `FOR` in front, the third is DuckDB's, and the last is Spark's too. A
+snapshot, a tag or a time is read with the columns that the table had then, a branch with those it has now. Times
+without a zone are in UTC. A number after `TIMESTAMP AS OF` counts seconds. Snapshots that have expired are gone.
+
+A branch can be written to like a table, with every statement that changes rows, and the rest of the table doesn't notice:
+
+```sql
+alter table orders create branch dev;
+insert into orders.branch_dev select * from incoming;
+update orders.branch_dev set region = 'eu' where region = 'EU';
+call system.fast_forward('orders', 'main', 'dev');           -- now the table has it too
+```
+
+## What changed between snapshots
+
+```sql
+select * from table_changes('orders', start_snapshot_id => 5781947118336215154);
+select * from table_changes('orders', start_timestamp => timestamp '2026-12-01', net_changes => true);
+select * from table_changes('orders.branch_dev', identifier_columns => ['id']);
+call system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
+```
+
+These give every row that a snapshot added or removed, with three more columns: `_change_type` is `INSERT` or `DELETE`,
+`_change_ordinal` counts the snapshots from 0, and `_commit_snapshot_id` says which it was. The start is left out and
+`end_snapshot_id` or `end_timestamp` is included. Without them it is everything until now. Rows that a change only copied to
+another file don't show, and neither does compaction.
+
+- `net_changes` leaves out rows that came and went in between.
+- With `identifier_columns`, a row removed and one added with the same values there are an update, `UPDATE_BEFORE` and
+  `UPDATE_AFTER`. If a snapshot has several of either with those values, they stay as they are.
+- `create_changelog_view` is Iceberg's procedure for Spark. It makes a view, called `orders_changes` unless `changelog_view`
+  says otherwise. The view stays, and without an end it shows later changes too.
+
+Tables with delete files work as well. All of it needs the snapshots to be there still: what an expired one had can't be told.
+
+## What a table says of itself
+
+`orders.snapshots` is a table with a row for each snapshot. The others are `history`, `refs`, `metadata_log_entries`,
+`manifests`, `partitions`, `files`, `data_files`, `delete_files` and `entries`, and for every snapshot at once
+`all_files`, `all_data_files`, `all_delete_files`, `all_entries` and `all_manifests`. Trino's `"orders$files"` works too.
+Columns are those of Iceberg, so that `readable_metrics` has the least and the greatest value of each column in a file:
+
+```sql
+select partition, count(*) files, sum(file_size_in_bytes) bytes from orders.data_files group by all order by files desc;
+select file_path, readable_metrics.at.lower_bound from orders.files where record_count < 1000;
+select * from orders.partitions version as of 5781947118336215154;
+```
+
+If there is a table that is really called `orders.files`, that is what the name means. `position_deletes` isn't there yet.
+
 ## Looking after tables
 
 Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
@@ -151,6 +213,7 @@ alter table sales.orders write ordered by region, placed desc;
 | `register_table` | Gives a table that is there already, by its metadata file, a name in the catalog |
 | `repair_table` | Corrects sizes and numbers of rows that aren't what the files have, and with `repair_column_metrics` counts and bounds of columns. `dry_run` only counts them |
 | `rewrite_table_path` | Prepares a move: writes the metadata again with `target_prefix` for `source_prefix`, and a list of files to copy, one `from,to` on each line. The table stays as it is. After the copy, `register_table` gives the new one its name. With `start_version`, the name of a metadata file, only what came after it. Search indexes need a `REINDEX` afterwards |
+| `maintenance_report` | Changes nothing. Lists what is worth doing, best first, with the reason and the call that does it |
 | `ancestors_of` | Lists the snapshots that the current one came from |
 
 Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
@@ -171,12 +234,14 @@ Which files are rewritten, and how large the new ones are, follows Iceberg's opt
 `target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`,
 `delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, and
 `partial-progress.enabled` with `partial-progress.max-commits`, which commits part by part so that a run that stops keeps
-what it did. `where` limits it to files that may have matching rows. Files of an older partition spec move to the newest.
+what it did. `where` limits it to files that may have matching rows. Files of an older partition spec move to the newest, or
+to the one that `output-spec-id` says.
+
+With `branch => 'dev'`, or as `orders.branch_dev`, this and the procedures for delete files and manifests work on a branch.
 
 Others can go on writing meanwhile. Rows that they delete from a file being rewritten are deleted from its successor. If
-they replace such a file themselves, the call gives way and leaves nothing behind. Row ids stay as they are.
-
-Not there yet: a branch other than `main`, and `output-spec-id`.
+they replace such a file themselves, the call gives way and leaves nothing behind. It also does if somebody deletes rows by
+value, as Flink does, while files move to another partition spec. Row ids stay as they are.
 
 ## Routine upkeep
 

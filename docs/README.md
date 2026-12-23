@@ -9,7 +9,7 @@ Start with [Getting started](getting-started.md).
 | [Functions](functions.md) | Which of DuckDB's functions there are |
 | [Storage and catalogs](storage.md) | S3, Google Cloud Storage, Azure, web servers, credentials, REST catalogs, errors |
 | [Parquet files](parquet.md) | Querying and writing files without a table |
-| [Writing and maintaining tables](tables.md) | Inserts to merges, views, `ALTER`, snapshot expiry and rollback |
+| [Writing and maintaining tables](tables.md) | Inserts to merges, views, `ALTER`, branches, earlier states, changes between snapshots, compaction, expiry and rollback |
 | [Search](search.md) | Full-text and vector search |
 | [Server and clients](server.md) | `iceblood serve`, Arrow over HTTP, ADBC |
 | [Performance](performance.md) | What a scan skips, `EXPLAIN ANALYZE`, caches and memory |
