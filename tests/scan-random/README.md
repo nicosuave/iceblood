@@ -11,6 +11,7 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `decpart.py BIN`: tables partitioned by such decimals.
 - `eqbyt.py BIN`: equality deletes on UUIDs, binaries and times. Reads through the simulated store: build it with
   `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
+- `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
 - `nest.py BIN N`: fields of structs, with nulls at each level.
 - `tz.py BIN N SEED`: timestamps with and without a zone, and partitions by year, month, day and hour.
 - `sess.py BIN N SEED [CACHE_MB [TABLES]]`: many queries on one server, so that later ones are answered from its caches. TPC-H at scale
