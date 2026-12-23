@@ -25,6 +25,10 @@ iceblood --warehouse s3://bucket/warehouse --stats --file query.sql
 iceblood --warehouse s3://bucket/warehouse --explain --file query.sql
 ```
 
+`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
+the directory that `--temp` names. The scan's buffers and the answer itself come on top. Rollups, joins
+without an equality and windows without `PARTITION BY` still need their input in memory.
+
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
 set operations. All TPC-H and TPC-DS queries run.
 
@@ -104,8 +108,7 @@ same pull request.
 
 ## Not supported yet
 
-In SQL: anything but queries, `ORDER BY` or `LIMIT` inside a recursive CTE, results over 64 bits, and
-spilling to disk.
+In SQL: anything but queries, `ORDER BY` or `LIMIT` inside a recursive CTE, and results over 64 bits.
 
 In tables: nested columns, decimals over 18 digits, ORC and Avro data files, Iceberg v1 tables without manifest
 lists, storage other than S3, and catalogs that only sign requests remotely.
