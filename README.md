@@ -29,8 +29,9 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 
 `--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
-the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The scan's buffers, the cache and the answer come on top. Joins
-without an equality and windows without `PARTITION BY` still need their input in memory.
+the directory that `--temp` names. By default the limit is 80% of the machine's memory less the cache. The
+scan's buffers, the cache and the answer come on top, so allow about 100 MB more for wide text columns.
+Joins without an equality and windows without `PARTITION BY` still need their input in memory.
 
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
 set operations. All TPC-H and TPC-DS queries run.
@@ -125,8 +126,7 @@ same pull request.
 
 In SQL: anything but queries, and `ORDER BY` or `LIMIT` inside a recursive CTE.
 
-In tables: lists, maps and whole structs (their fields can be read, as `a.b`), decimals over 18 digits, times, binary
-data and UUIDs. A query that names such a column, or `*` over a table with one, fails and says so. Also ORC and Avro data
+In tables: lists, maps and whole structs (their fields can be read, as `a.b`), times, binary data and UUIDs. A query that names such a column, or `*` over a table with one, fails and says so. Also ORC and Avro data
 files, Iceberg v1 tables without manifest lists, and storage other than S3.
 
 ## Benchmarks

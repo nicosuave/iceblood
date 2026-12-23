@@ -37,10 +37,27 @@ pub fn Context.finish_disk(mut cx: Context, move given: Vec<Worker>) -> Vec<u64>
 /// One piece's groups, in memory or on disk.
 pub struct Merged {
     priv n: u64,
+    /// The groups themselves, while they wait for the other passes.
+    priv part: Option<Part>,
     priv cols: Vec<Col>,
     priv own: Vec<parquet.StrTable>,
     priv chunks: Vec<Chunk>,
     priv error: Option<Error>,
+}
+
+/// One pass over a piece of the groups that were written out.
+@derive(Copy)
+pub struct MergeJob {
+    priv piece: u64,
+    priv pass: u64,
+    priv passes: u64,
+}
+
+/// What so many passes read of distinct values that take `pairs`, by their number of classes.
+priv fn read_by(pairs: [u64; 7], passes: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0..7 { out += pairs[k] * std.num.max(passes >> k, 1) }
+    out
 }
 
 /// Merges groups that were written out, a piece at a time.
@@ -79,32 +96,65 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u
         names.push(.None)
     }
     let place: Vec<u64> = Vec.filled<u64>(p.owns, 0)
-    let jobs: Vec<u64> = []
-    let count: u64 = GROUP_PIECES * std.num.max(p.sets_of.len(), 1)
-    for k in 0..count { jobs.push(k) }
     let c: view Context = cx
-    // Only as many pieces at once as fit, going by the largest.
+    let count: u64 = GROUP_PIECES * std.num.max(p.sets_of.len(), 1)
+    // What the groups of each piece take, and their distinct values.
     let sizes: Vec<u64> = Vec.filled<u64>(count, 0)
-    let largest: u64 = 1
+    let pairs: Vec<[u64; 7]> = Vec.filled<[u64; 7]>(count, [0u64; 7])
     for w in ws {
         for s in w.saved {
             sizes[s.piece] = sizes[s.piece] + s.size()
-            largest = std.num.max(largest, sizes[s.piece])
+            s.add_pairs(mut pairs[s.piece])
         }
     }
+    let all: u64 = 0
+    for x in pairs { for d in x { all += d } }
     let held: u64 = c.held()
-    let spare: u64 = std.num.max(cx.disk.memory / 2, if held < cx.disk.memory { cx.disk.memory - held } else { 0 })
-    // The groups of a piece are there twice: as they were read, and merged.
-    let fit: u64 = std.num.clamp(spare / (largest * 2), 1, GROUP_PIECES)
+    // What is read is there twice: as it was, and merged.
+    let spare: u64 = std.num.max(cx.disk.memory / 2, if held < cx.disk.memory { cx.disk.memory - held } else { 0 }) / 2
+    // A piece whose groups have many distinct values takes several passes over them, both to fit and
+    // to give every worker some.
+    let goal: u64 = std.num.max(std.num.min(spare, all / 4) / cx.workers, 65_536)
+    let jobs: Vec<MergeJob> = []
+    // Only as many at once as fit, going by the largest.
+    let largest: u64 = 1
+    for k in 0..count {
+        let g: u64 = sizes[k]
+        if g == 0 { continue }
+        let d: u64 = 0
+        for x in pairs[k] { d += x }
+        let passes: u64 = 1
+        // Values in fewer classes than there are passes are read by several, which has to stay worth it.
+        while passes < CLASSES && d > g && d / passes > goal && read_by(pairs[k], passes * 2) <= d * 3 { passes *= 2 }
+        for q in 0..passes { jobs.push(MergeJob { piece: k, pass: q, passes: passes }) }
+        largest = std.num.max(largest, g + d / passes)
+    }
+    let fit: u64 = std.num.max(spare / largest, 1)
     let done: Vec<Merged> = []
     while done.len() < jobs.len() {
-        let some: Vec<u64> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { count }))].to_vec()
-        let got: Vec<Merged> = std.tasks.par_map_dynamic<u64, Merged>(some, 1, |k: u64| -> Merged {
-            c.merge_saved(p, ws, k, specs, place, names, big) catch { e => Merged { n: 0, cols: [], own: [], chunks: [], error: .Some(e.clone()) } }
+        let some: Vec<MergeJob> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { jobs.len() }))].to_vec()
+        let got: Vec<Merged> = std.tasks.par_map_dynamic<MergeJob, Merged>(some, 1, |j: MergeJob| -> Merged {
+            c.merge_saved(p, ws, j, specs, place, names, big) catch { e => Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .Some(e.clone()) } }
         })
-        for m in move got { done.push(move m) }
+        for m in move got {
+            let x: Merged = move m
+            if x.error is .Some(e) { fail e.clone() }
+            let j: MergeJob = jobs[done.len()]
+            if j.pass > 0 {
+                let first: u64 = done.len() - j.pass
+                if std.mem.replace<Option<Part>>(mut done[first].part, .None) is .Some(before) && x.part is .Some(o) {
+                    let sum: Part = move before
+                    sum.add_pass(o, specs)
+                    if j.pass + 1 == j.passes {
+                        let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut done[first].own, [])
+                        done[first] = c.finish_merged(p, sum, move own, j.piece, place, names, big)?
+                    } else { done[first].part = .Some(move sum) }
+                }
+                x = Merged { n: 0, part: .None, cols: [], own: [], chunks: [], error: .None }
+            }
+            done.push(move x)
+        }
     }
-    for m in done { if m.error is .Some(e) { fail e.clone() } }
     if big {
         let r = Rows { n: 0, cols: [], chunks: [] }
         for t in types { r.cols.push(Col.new(t, 0)) }
@@ -120,6 +170,9 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u
         r.cols.push(Col.new(t, 0))
         dicts.push(parquet.StrTable.new())
     }
+    let n: u64 = 0
+    for m in done { n += m.n }
+    for k in 0..types.len() { r.cols[k].vals.reserve(n) }
     for x in move done {
         let m: Merged = move x
         if m.n == 0 { continue }
@@ -141,29 +194,39 @@ pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u
     cx.add(move r, p.out_ids)
 }
 
-pub fn Context.merge_saved(cx: Context, p: Prog, ws: Vec<Worker>, piece: u64, specs: Vec<StateSpec>, place: Vec<u64>, names: Vec<Names>, big: bool) -> Merged needs { std.sys.Fs } fails { Error } {
+pub fn Context.merge_saved(cx: Context, p: Prog, ws: Vec<Worker>, j: MergeJob, specs: Vec<StateSpec>, place: Vec<u64>, names: Vec<Names>, big: bool) -> Merged needs { std.sys.Fs } fails { Error } {
     let nk: u64 = p.outs.len()
     let own: Vec<parquet.StrTable> = []
     for _ in 0..nk + specs.len() { own.push(parquet.StrTable.new()) }
     let parts: Vec<Part> = []
     for w in ws {
         for s in w.saved {
-            if s.piece != piece { continue }
-            let x: Part = read_saved(s, nk, mut own)?
+            if s.piece != j.piece { continue }
+            let x: Part = read_saved(s, nk, j.pass, j.passes, mut own)?
             for i in 0..specs.len() { x.states[i].spec = specs[i] }
             parts.push(move x)
         }
     }
-    if parts.len() == 0 { return Merged { n: 0, cols: [], own: [], chunks: [], error: .None } }
+    let set: Option<view Vec<u64>> = if p.sets_of.len() > 0 { .Some(p.sets_of[j.piece / GROUP_PIECES]) } else { .None }
+    // The values are of this pass alone as they were read.
+    let x: Part = merge_parts(parts, [], 0, specs, nk, set, [], own, false, 0, 1)
+    // Distinct values are counted by now, and every pass has the same keys.
+    for d in 0..own.len() { if j.pass > 0 || (d >= nk && specs[d - nk].distinct) { own[d] = parquet.StrTable.new() } }
+    if j.passes > 1 { return Merged { n: x.n, part: .Some(move x), cols: [], own: move own, chunks: [], error: .None } }
+    parts.clear()
+    cx.finish_merged(p, x, move own, j.piece, place, names, big)?
+}
+
+/// A piece's final groups as columns, on disk if they are `big`.
+pub fn Context.finish_merged(cx: Context, p: Prog, x: Part, move own: Vec<parquet.StrTable>, piece: u64, place: Vec<u64>, names: Vec<Names>, big: bool) -> Merged needs { std.sys.Fs } fails { Error } {
     let set: Option<view Vec<u64>> = if p.sets_of.len() > 0 { .Some(p.sets_of[piece / GROUP_PIECES]) } else { .None }
-    let x: Part = merge_parts(parts, [], 0, specs, nk, set, [], own, false)
     let cols: Vec<Col> = cx.group_columns(p, x, set, place)?
-    if !big { return Merged { n: x.n, cols: move cols, own: move own, chunks: [], error: .None } }
+    if !big { return Merged { n: x.n, part: .None, cols: move cols, own: move own, chunks: [], error: .None } }
     let path: str = cx.new_path()
     let bytes: Vec<u8> = []
     let chunks: Vec<Chunk> = encode_rows(Rows { n: x.n, cols: move cols }, names, own, cx.dicts, path, mut bytes)
     save(path, move bytes)?
-    Merged { n: x.n, cols: [], own: [], chunks: move chunks, error: .None }
+    Merged { n: x.n, part: .None, cols: [], own: [], chunks: move chunks, error: .None }
 }
 
 // ---- Joins ----
