@@ -132,8 +132,25 @@ SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
 | `array_negative_inner_product`, `array_negative_dot_product` | | least for the best match, so it can be sorted by |
 
 All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
-null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Answers are always exact, by reading every
-vector. An index is being built.
+null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Their answers are always exact, by reading
+every vector.
+
+An index finds the nearest rows without that, and may miss some of them. It is used only where a query allows it, by `approx_`
+in front of a function's name, and only for `ORDER BY` one such distance from a constant, nearest first, with a `LIMIT`:
+
+```sql
+CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');          -- or l2, which is the default, or ip
+SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) LIMIT 10;
+SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33], 64) LIMIT 10;
+REINDEX docs;                                                                 -- after new data came in
+```
+
+The third argument is how many of the index's lists are looked at, 32 without it: more find more and take longer. The rows
+found are ranked by their exact distances, which are also what the function gives. Rows of data files that the index doesn't
+cover are all looked at, and deleted rows never show up. Without an index for the metric, or with a `WHERE`, the answer is
+exact. `WITH (lists = 1000)` sets how many clusters there are; otherwise there are twice the square root of the rows, or one
+for 200 rows if that is fewer. An index takes about 220 bytes for a vector of 768 floats, in a Puffin file beside the
+table's metadata.
 
 ## Memory
 

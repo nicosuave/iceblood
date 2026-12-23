@@ -298,19 +298,19 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 |---|---|---|---|
 | N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `vector/distance.blood`. Where nothing else is asked of the column, the scan sums the elements as they lie in the Parquet page (`scan/vectors.blood`, `parquet/vectors.blood`, `engine/near.blood`), without a list for each row, as DuckDB does for its arrays: 200,000 vectors of 768 floats take 0.4 s against DuckDB's 1.55 s, on 4 cores and a local disk, with the same bytes read. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
 | N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
-| N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
-| N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
-| N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |
+| N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | Built: `vector/clusters.blood`, `vector/part.blood`, `engine/clusters.blood`, `scan/nearest.blood`. k-means over 64 vectors a cluster, with fixed seeds. A part covers as many files as memory allows, and all parts have the same centroids. `tests/vector/approx.py` compares searches of every list with the exact answer |
+| N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | Built: `Centroids.second`, among the 24 nearest clusters, with λ = 1. A row found twice counts once, by its better estimate |
+| N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | Built: `vector/codes.blood`, with the rotation of the authors' library. A fixed number of candidates, 10 for each row wanted and 100 at least, is ranked by the exact distances. Sums are floats. Differs: codes are looked up a byte at a time and not packed for `pshufb`, as lists are short and requests cost far more |
 | N6 | Codes of a list in one request; raw vectors apart, at a fixed stride (Lance 12147) | V15 | **Missing** |
-| N7 | Separate `approx_*` functions, so that an index never changes an exact answer (SR) | V3, V11 | **Missing** |
-| N8 | Uncovered files scanned and merged with what the index finds (turbopuffer, Lance) | V8, V13 | **Missing** |
-| N9 | Filter first, and an exact search when few rows are left (SR, SIEVE, Lance 12696) | V4 | **Missing** |
+| N7 | Separate `approx_*` functions, so that an index never changes an exact answer (SR) | V3, V11 | Built: `engine/vectors.blood`, `engine/near.blood`. An index of another metric or length is not used. **Differs:** `--explain` doesn't say yet why an index isn't used |
+| N8 | Uncovered files scanned and merged with what the index finds (turbopuffer, Lance) | V8, V13 | Built: an index gives the rows to read of the files it covers, and all of the others are read, in one scan. Where deletes leave too few rows, the query runs again without the index |
+| N9 | Filter first, and an exact search when few rows are left (SR, SIEVE, Lance 12696) | V4 | **Differs:** with any filter the search is exact so far |
 | N10 | More lists probed for narrow filters, until k are found (Lance, DuckIR) | V4 | **Missing** |
-| N11 | Small indexes with shared centroids for appends, joined later (ours; Lance is the nearest) | V9 | **Missing** |
+| N11 | Small indexes with shared centroids for appends, joined later (ours; Lance is the nearest) | V9 | **Differs:** `REINDEX` puts new files in the clusters that there are, as a part of its own. Parts aren't joined yet |
 | N12 | Lists probed until a recall estimate is met (Quake, Lance) | V14; calibrated by metric and k | **Missing** |
 | N13 | Lists without a match for the filter skipped, by an index of the filter's column by list (turbopuffer, Curator) | None named in what we read | **Missing** |
 | N14 | Lists split, merged and rows reassigned as data changes (SPFresh, Quake) | Quake keeps a change only if it pays: recall fell from 90.5 to 66.2% without that; SPFresh numbers row versions | **Missing** |
-| N15 | 8-bit centroids, kept whole in memory (Elasticsearch, which also has a tree of up to two levels) | Ours at 4 bits lost 3 to 8 points of recall | **Missing** |
+| N15 | 8-bit centroids, kept whole in memory (Elasticsearch, which also has a tree of up to two levels) | Ours at 4 bits lost 3 to 8 points of recall | Built: a least number, a step and 8 bits for each number, in the head of a part. Codes are made from the rounded centroids, so rounding costs no accuracy |
 | N16 | Joining text and vector results: rank fusion, weighted sums, exact re-ranking (arXiv 2508.01405) | Fusion can fall below its better input | **Missing** as a function; plain SQL can express it |
 | N17 | Graphs: HNSW, DiskANN (CH, SR, Lucene, DuckDB vss) | V4, V5 | **Missing**, not planned: 7 to 43 rounds that wait for each other |
 | N18 | Product quantization (SR's IVFPQ, arXiv 2606.04196) | Needs a trained codebook | **Missing**, not planned: N5 instead |
