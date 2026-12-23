@@ -158,7 +158,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         codec: spec.codec,
         pt: spec.phys_type,
         optional: spec.optional,
-        width: if spec.phys_type == .Int32 { 4 } else if spec.phys_type == .Int64 { 8 } else { spec.type_length },
+        width: match spec.phys_type { .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, _ => spec.type_length },
         pos: 0,
         end: 0,
         rows_left: spec.rows,
@@ -276,7 +276,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
     let .Some(dh) = c.dict_hdr else { fail .InvalidDictionary }
     let blen: u64 = dh.compressed_page_size.to_u64()
     let body: [u8] = file[c.dict_body..c.dict_body + blen]
-    if c.pt == .FixedLenByteArray {
+    if c.pt == .FixedLenByteArray || c.pt == .Double || c.pt == .Float {
         let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
         let raw: u64 = dh.uncompressed_page_size.to_u64()
         let n: u64 = d.num_values.to_u64()
@@ -284,7 +284,7 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
         if n > raw / w { fail .InvalidDictionary }
         decompress_page_into(c.codec, body, raw, mut c.sc.zstd, mut c.sc.dict_buf)?
         c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
-        plain_be_i64(c.sc.dict_buf, w, n, mut c.sc.dict_i64.slice_mut(0, n))?
+        plain_values(c.pt, w, c.sc.dict_buf, n, mut c.sc.dict_i64.slice_mut(0, n))?
         c.dict_len = n
     } else {
         c.dict_len = load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)?
@@ -321,8 +321,32 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: [u8]) fails { Error } {
     c.in_buf = pp.in_page_buf
     c.val_at = if pp.in_page_buf { pp.val_start } else { c.body + pp.val_start }
     c.val_end = c.val_at + pp.val_len
-    if pp.encoding == .Plain {
+    if c.pt == .Boolean && (pp.encoding == .Plain || pp.encoding == .Rle) {
+        let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file[c.val_at..c.val_end] }
+        ints_from_bools(src, pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)?
+        c.mode = .Delta
+        c.val_at = 0
+        c.val_end = c.sc.delta_vals.len()
+    } else if pp.encoding == .Plain {
         c.mode = .Plain
+    } else if pp.encoding == .DeltaLengthByteArray || pp.encoding == .DeltaByteArray || pp.encoding == .ByteStreamSplit {
+        // Rewritten as plain values, which then replace the page in its buffer.
+        let plain: Vec<u8> = std.mem.take(mut c.sc.dict_buf)
+        let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file[c.val_at..c.val_end] }
+        if pp.encoding == .ByteStreamSplit {
+            plain_from_split(src, plain_width(c.pt, c.width)?, pp.non_null, mut plain)?
+        } else if c.pt != .ByteArray {
+            fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+        } else if pp.encoding == .DeltaLengthByteArray {
+            plain_from_delta_lengths(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
+        } else {
+            plain_from_delta_strings(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
+        }
+        c.sc.dict_buf = std.mem.replace(mut c.sc.page_buf, move plain)
+        c.mode = .Plain
+        c.in_buf = true
+        c.val_at = 0
+        c.val_end = c.sc.page_buf.len()
     } else if pp.encoding == .RleDictionary || pp.encoding == .PlainDictionary {
         c.mode = .Dict
         cursor_load_dict(mut c, file)?
@@ -399,12 +423,28 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: [u8], rows: u64) fails { E
     }
 }
 
-/// Integer columns: `INT32`, `INT64`, and decimals stored as fixed-length bytes.
+/// The size of one value of a column that reads as 64-bit words: integers, decimals stored as
+/// fixed-length bytes, floats and booleans.
 priv fn plain_width(pt: PhysicalType, width: u64) -> u64 fails { Error } {
-    if pt != .Int32 && pt != .Int64 && pt != .FixedLenByteArray || width == 0 {
-        fail .UnsupportedType { code: physical_type_code(pt) }
+    let ok: bool = match pt {
+        .Int32 | .Int64 | .FixedLenByteArray | .Double | .Float | .Boolean => width > 0,
+        _ => false,
     }
+    if !ok { fail .UnsupportedType { code: physical_type_code(pt) } }
     width
+}
+
+/// `n` plain values of `w` bytes as words: integers sign-extended, floats as the bits of a double.
+priv fn plain_values(pt: PhysicalType, w: u64, src: [u8], n: u64, mut out: [i64]) fails { Error } {
+    if w == 0 || n > out.len() || n > src.len() / w { fail .Truncated }
+    match pt {
+        .Int64 | .Double => plain_i64(src[0..n * w], mut out[0..n]),
+        .Int32 => plain_i32_i64(src[0..n * w], mut out[0..n]),
+        .Float => {
+            for i in 0..n { out[i] = std.f64.to_bits(std.f32.from_bits(std.bytes.load_u32_le(src, i * 4)).to_f64()).to_i64() }
+        }
+        _ => plain_be_i64(src, w, n, mut out)?,
+    }
 }
 
 /// Big-endian two's-complement values of `w` bytes, as decimals are stored. Fails `Overflow` for
@@ -498,7 +538,7 @@ priv fn cursor_ints(mut c: ColumnCursor, file: [u8], nn: u64, mut out: [i64]) fa
             if nn > (c.val_end - c.val_at) / w { fail .Truncated }
             let end: u64 = c.val_at + nn * w
             let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..end] } else { file[c.val_at..end] }
-            if c.pt == .Int64 { plain_i64(src, mut out) } else if c.pt == .Int32 { plain_i32_i64(src, mut out) } else { plain_be_i64(src, w, nn, mut out)? }
+            plain_values(c.pt, w, src, nn, mut out)?
             c.val_at = end
         }
     }
