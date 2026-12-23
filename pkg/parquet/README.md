@@ -49,7 +49,7 @@ Other entry points over `[u8]`:
 |---|---|---|
 | Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
 | Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
-| Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
+| Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders`, `ColumnIndex` / `OffsetIndex`, split-block Bloom filters | Encrypted footers |
 | Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
 | Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
 | Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
