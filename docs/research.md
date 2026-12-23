@@ -1,0 +1,197 @@
+# What the fastest engines do, and what iceblood does
+
+Every technique from our four research documents, with what the source engine really does, its safeguards, and where we stand. It exists because we once copied ClickHouse's bandwidth formula without the guard that makes it safe, and read up to four times what DuckDB did.
+
+**Using it**
+
+1. Before building something listed here, read the source's change and copy its safeguards, or say here why not.
+2. In the pull request, name the source and every deliberate difference.
+3. Change the row in that same pull request.
+
+**Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
+
+**Sources:** the design (`iceberg_engine.md`, in the project's files), [ClickHouse](https://claude.ai/artifact/69tNXaUjp9BccL9ZXv1MNN), [StarRocks](https://claude.ai/artifact/H1DwviezwAqvQ3bj1hnFYE) and [DuckDB](https://claude.ai/artifact/H3Lhb6CWXKjPxQrf9FULFe). Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+
+## Bytes read against DuckDB 2.0.1
+
+TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` with 20 ms to first byte. Single runs.
+
+| Query | iceblood MB | DuckDB MB | Cause |
+|---|---:|---:|---|
+| Q1, Q6, Q12 | 310, 43, 107 | 311, 43, 108 | |
+| Q12 with deletes | 107 | 108 | |
+| Q1, Q6, Q12 on small files | 431, 426, 393 | 1579, 1579, 1973 | |
+| `LIMIT 5` | **700** | 72 | L1 |
+| `ORDER BY l_shipdate DESC LIMIT 10` | **186** | 0.06 | L2, L3 |
+| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **1525** | 182 | L2, L4 |
+| `COUNT(*)` | **1.6** | 0.008 | M1 |
+| `date_trunc('month', l_shipdate) = …` | **47** | 0.7 | P1 |
+| `year(l_shipdate) = 1994` | **47** | 7.4 | P1 |
+| `CAST(l_shipdate AS TIMESTAMP) = …` | **47** | 0.7 | P1 |
+| OR of two date ranges, each with another filter | **97** | 3.2 | P3 |
+| `<>` with `NOT IN` | 231 | 233 | |
+| `l_orderkey = 12345`, every column | 186 | 475 | |
+| Join on one customer's orders | 278 | 668 | |
+
+## Requests and ranges
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| R1 | Read through gaps shorter than first-byte time × bandwidth (D 23003, CH 138293) | CH: the least first-byte time, slowly forgotten; 64 KiB floor. D: smoothed by half, 4 KiB to 32 MiB | **Differs.** `gap_now` also divides by the most requests ever in flight, and stops at 1 MiB. The division is on purpose, because parallel requests share the link, but it should use the requests in flight now. Gaps were about 2 MB of Q12's bytes. Needs a benchmark |
+| R2 | Register a range only after the pruning that could drop it (CH 126187) | | Built: `want_column` runs on pruned units |
+| R3 | Size the footer read by the file (D: size / 1000, 16 to 256 KiB; SR: fixed 48 KB) | | Built: `objstore.first_read` |
+| R4 | Read a small file whole (D 26096) | | Built, stricter than D: only when it takes no longer than another trip shared by the files read beside it. D reads whole files that need few columns |
+| R5 | When the footer guess is short, read only the rest | | **Differs, not on purpose:** the second read starts over and adds up to 256 KiB |
+| R6 | Keep the bytes that came with the footer (CH 138139) | | **Partly.** Page indexes and Bloom filters are reused. Column data is reused only when it covers all the file needs |
+| R7 | No HEAD requests (CH 127099) | | Built: 0 in every run |
+| R8 | Fetch ahead while decoding, under a memory budget (CH 126368, D 25183) | An eighth of memory; given back when the scan runs dry (D 28687) | Built with a fixed 512 MB. **Missing:** a share of real memory |
+| R9 | Fetch later files' footers early, at low priority (CH 129495, SR 74239) | Only with spare slots | Built: up to 64, after units |
+| R10 | Concurrency grows with waiting, not CPU count (CH 138259) | | Built: up to 256 connections whatever the workers |
+| R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built |
+| R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
+| R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
+| R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | **Missing**, see L1 |
+| R15 | Retries: full jitter, 20 s cap, `Retry-After`, a quota per host (D 26947) | Quota stops retry storms | **Differs:** half to full jitter, 5 s cap, 10 tries, no quota |
+| R16 | Retry S3's 400 RequestTimeout | Other 400s are final | Built, once |
+| R17 | Halve concurrency on a 503 | Once a round trip | Built: once in 200 ms, never under 4 |
+| R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
+| R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Missing; comes with the data cache |
+| R20 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
+
+## Pruning by predicates
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | **Missing** |
+| P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | **Missing** |
+| P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | | **Partly.** An OR gives each column the hull of its branches; two far-apart branches prune nothing |
+| P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | **Missing.** No loss in the run above, since it pays only when one value fills a file |
+| P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | **Missing:** text is pruned by equality and IN only |
+| P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | **Missing:** a scan takes no filter on a double |
+| P7 | Skip filters that statistics prove, with their columns (CH 137090) | Nulls | Built: `drop_proven`. See B7 |
+| P8 | Bloom filters last, only for equality, in merged reads (D 28199, 28095, 29105) | 32 MiB a column, an eighth of memory | Built, and only when they should save time. `REQUEST_COST` is a fixed 64 KiB |
+| P9 | Bloom filter before dictionary (CH 120907) | | Built. Skipping by the dictionary alone is missing (scanner has it in progress) |
+| P10 | Sort and hash an IN set once a query (CH 129502) | | Built: `sort_names`, `iceberg.prepare` |
+| P11 | IN sets with far-apart values | | **Missing:** past a span of 1,000,000 only the range prunes |
+| P12 | Page index into row intervals (design 4) | Check it starts at row 0 (CH 114530) | Built and checked |
+| P13 | Strict bounds stepped before the transform (DI 1861) | | Built: ranges are inclusive |
+| P14 | Adaptive filter order (CH 136498) | Trial over 130K rows, keep at 3% cheaper, keep apart from the switch that turns filters off (3.07x slower otherwise) | **Missing** |
+| P15 | Remember blocks without a match, per file and filter (CH 124154) | Never for a filter that depends on another table (CH 119823) | **Missing** |
+
+## Iceberg planning
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| I1 | Read and decode manifests in parallel (CH 127100, DI 1755) | Up to 64 at once | Built for the scan. **Missing** for statistics: `engine/stats.blood` reads them over one worker's connections and decodes them on one thread |
+| I2 | One pass over manifests for statistics and files (design 3) | | **Missing:** they are decoded twice, the first time unpruned with every column's bounds |
+| I3 | Prune while decoding, before building entries (CH 139477) | | **Partly:** an entry is built and then dropped; only the filters' bounds are kept |
+| I4 | Cache decoded manifests column by column (SR 82139, DI 1741) | About 25 bytes a column and file; 100 columns at most; `first_row_id` in the key (SR 83903) | **Missing:** only their bytes are cached |
+| I5 | Typed statistics (CH 138394) | | **Partly:** bounds stay bytes until compared |
+| I6 | Build a pruner once a spec (CH 133243) | | Built: `iceberg.prepare` |
+| I7 | Metadata from the REST catalog's answer (CH 139175) | | Built |
+| I8 | Load a query's tables together (DI 1646) | | Built |
+| I9 | Keep metadata apart from credentials (DI 1739) | | Built: credentials live in the pool |
+| I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
+| I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | **Missing** |
+| I12 | Split offsets (CH 141711) | Check against the footer | **Missing** |
+| I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | **Missing** (our idea) |
+| I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
+| I15 | Changes between two snapshots (DI 1372) | | **Missing** |
+| I16 | V4 tables | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
+
+## Deletes
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
+| D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
+| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns |
+| D4 | Position deletes by `file_path` bounds (DI 1752, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
+| D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
+| D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
+| D7 | Walk deleted positions, not rows (CH 113437) | | Built: cleared once a row group |
+| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737) | Only position deletes and vectors can be shared; key by object, offset and size | **Missing** |
+
+## Joins and runtime filters
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| J1 | Prune by the exact key set: manifests, partitions, files, groups, pages (DI 1600, CH 128145, 129717, 130906) | The set must be complete; count distinct values, not rows (D 28106) | Built: `Members` |
+| J2 | Wait for a tiny build side (D 28768) | | Built, always: small inputs finish first |
+| J3 | Choose the filter after the build: none, exact set, bitmap, Bloom (CH 131934) | | **Partly:** a bitmap for close keys, otherwise the range alone. No Bloom filter for scattered keys |
+| J4 | Sparse bitmap for clustered keys (CH 143320) | | **Missing** |
+| J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
+| J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | **Missing** |
+| J7 | Text join keys tested on the dictionary once (SR's limit) | | **Missing** for join keys, built for constants |
+| J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | **Missing** |
+| J9 | Turn off a filter that removes nothing (D 29476) | Count rows, not dictionary entries | **Missing** |
+| J10 | Prefetching probes past L2 (CH 135959) | | **Missing** |
+| J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing**, see L4 |
+| J12 | Join order from real sizes (design 5) | Greedy past a budget | Built |
+| J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
+| J14 | Aggregate below joins (D 28790) | | **Missing** |
+
+## Limits, order and aggregation
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | **Missing** |
+| L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | **Partly:** a bar for each worker, checked on rows after decoding |
+| L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | **Missing** |
+| L4 | Fetch other columns only for the winners (SR 70412) | | **Missing** |
+| L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
+| L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
+| L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
+| L8 | INTERSECT and EXCEPT by hash (CH 129089) | | Built |
+| L9 | Skip merging clustered groups (design 5) | Reconcile boundary groups | Built: `Zones` |
+| L10 | Spill, or fill tables denser first (CH 134419) | | **Missing** |
+
+## Answers from metadata
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | **Missing** (scanner has it in progress) |
+| M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | **Missing** |
+| M3 | MIN and MAX (CH 124583) | Bounds may be loose or cut short: trust exact ones only | **Missing**. On purpose for Iceberg's bounds, until a file's own statistics say they are exact |
+| M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | **Missing** |
+| M5 | DISTINCT from dictionaries (SR 73745) | Only writers that leave no unused entries | **Missing** |
+
+## Caches and decoding
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| C1 | Footer with page indexes (CH 129430, 133099) | Immutable files only | Built. A full cache is emptied instead of dropping what is oldest |
+| C2 | Data by exact ranges (D 26096) | Whole chunks once four pieces are cached (D 27772); no request for a cached file (D 30455) | **Missing** |
+| C3 | Decoded columns (CH 124531) | File version and type in the key | **Missing** |
+| C4 | Decode short gaps and drop them (CH 131935, 128139) | 128 bytes of failing values at most, for values up to 8 bytes; never a page without survivors | **Missing** |
+| C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
+| C6 | Dictionary filters by code (design 1, CH) | Codes never compare across chunks | Built |
+| C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
+| C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Not needed yet: nested columns aren't read |
+
+## Bugs the sources fixed, as fixtures
+
+| # | Trap | What must hold | iceblood |
+|---|---|---|---|
+| B1 | A lower bound above its upper bound (CH 116604) | Ignore the pair | Right, tested |
+| B2 | The same on a delete file's `file_path` (CH 118181) | Read the file, or deleted rows return | Right, tested |
+| B3 | A column name reused (CH 128679) | Go by field id | Right |
+| B4 | A null among a manifest's partitions (CH 129929) | Check the flag | Right: no filter that prunes matches nulls |
+| B5 | Offset index not from row 0 (CH 114530) | Refuse it | Right, tested |
+| B6 | Unknown column order, or UUIDs (D 30382, CH 118387) | Ignore bounds | Right: `bounds_usable` |
+| B7 | Old parquet-mr undercounts nulls (SR 78329) | A null count alone proves nothing | **Open:** `group_proves` trusts it |
+| B8 | A row group without bounds (SR 86277) | Its bounds are unknown | Right: groups are judged one by one |
+| B9 | Partitions read with today's spec (SR 81789) | The file's own spec | Right |
+| B10 | Equality delete reaching other partitions (SR 81139) | Same partition unless unpartitioned | Right: `other_partition` |
+| B11 | Position delete from another spec (DI 1863) | Doesn't apply | Right: `part_key` |
+| B12 | Dropped partition field and source (DI 1885) | Old deletes still apply | Right by reading |
+| B13 | Widened columns (DI 1711, 1839) | Compare in the new type | Right by reading |
+| B14 | Several vectors in one Puffin file (DI 1450) | The offset names the vector | Right |
+| B15 | Partitions +0.0 and -0.0, NaN (DI 1819, 1715) | Different partitions; keep the manifest | Right by reading: compared as bytes, never pruned |
+| B16 | Integer truncate at the type's minimum (DI 1916) | No wraparound | Right: `truncated` |
+| B17 | Text bounds cut inside a character (DI 1418) | Compare as bytes | Right |
+| B18 | Manifest without a content header (DI 1892) | The list's value | Right |
+| B19 | Delete files without field ids (DI 1896) | Name mapping | Not checked |
+| B20 | Row ids (DI 1765, SR 83903) | | Not supported yet |
+
+"By reading" means no test covers it yet.

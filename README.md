@@ -92,6 +92,12 @@ blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |
 | `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
 
+## Following the research
+
+[docs/research.md](docs/research.md) lists every technique we took from ClickHouse, StarRocks and DuckDB, the safeguards each
+needs, and whether it is built, differs on purpose, or is missing. Read its row before building one, and update it in the
+same pull request.
+
 ## Not supported yet
 
 In SQL: anything but queries, `ORDER BY` or `LIMIT` inside a recursive CTE, results over 64 bits, and
