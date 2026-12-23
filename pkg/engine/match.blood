@@ -1,0 +1,541 @@
+/// Binds `MATCH_RECOGNIZE`.
+///
+/// What conditions and measures say about a match, such as `LAST(a.x)`, `sum(b.x)` or `CLASSIFIER()`, becomes a
+/// numbered column each ([[exec.Cell]]). The rest of the expression around them is bound like any other, over those
+/// columns. What they read of one row is computed below the match, for all rows at once.
+namespace engine
+
+/// Which row of a match something is about: the `n`-th from the first or the last of some rows, and `by` rows on.
+@derive(Copy)
+priv struct Spot {
+    priv last: bool,
+    priv n: u64,
+    priv by: i64,
+}
+
+/// What binding one `MATCH_RECOGNIZE` has gathered so far.
+priv struct Matcher {
+    /// The variables, and the names for several of them.
+    priv names: Vec<str>,
+    priv subsets: Vec<(str, Vec<bool>)>,
+    /// Columns to compute from each row of the input.
+    priv below: Vec<(u64, exec.Ex)>,
+    priv shifts: Vec<(u64, u64, i64)>,
+    priv cells: Vec<exec.Cell>,
+    /// The variable whose condition is being bound. Measures have none.
+    priv now: Option<u64>,
+    /// Whether what is being bound sees the whole match, and what is around it that says which row is meant.
+    priv whole: bool,
+    priv spot: Option<Spot>,
+    /// Whether an aggregate needs all rows of the matches, as it is computed like a window.
+    priv deep: bool,
+    /// The parameters of the lambdas around.
+    priv params: Vec<str>,
+}
+
+priv fn bind_match(mut b: Binder, m: sql.Match) -> Plan fails { exec.Error } {
+    let top: u64 = b.scopes.len() - 1
+    let beside: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, [])
+    let input: Plan = bind_table_ref(mut b, m.input)?
+    let waiting: u64 = b.pending.len()
+    b.calls.push(new_calls("MATCH_RECOGNIZE"))
+    let r = Matcher { names: [], subsets: [], below: [], shifts: [], cells: [], now: .None, whole: false, spot: .None, deep: false, params: [] }
+    let pattern: exec.Pattern = pattern_of(mut r, m.pattern)?
+    if r.names.len() == 0 { fail at_error(m.at, "a row pattern needs a variable") }
+    for (name, of) in m.subsets {
+        if set_named(r, name) is .Some(_) { fail at_error(m.at, "$name is defined twice in MATCH_RECOGNIZE") }
+        let all: Vec<bool> = [false for _ in r.names]
+        for v in of { all[variable_named(r, v, m.at)?] = true }
+        r.subsets.push((name.clone(), move all))
+    }
+    let p = exec.Matching {
+        partition: [], order: [], pattern: move pattern, names: r.names.clone(), shifts: [], tests: [[] for _ in r.names], later: [[] for _ in r.names], cells: [], keep: [], made: [],
+        skip: .PastLast, one: m.rows == .One, empty: m.rows is .Empty | .Unmatched, unmatched: m.rows == .Unmatched, hidden: false,
+    }
+    p.skip = match m.skip {
+        .PastLast => .PastLast,
+        .NextRow => .NextRow,
+        .First(v) => .ToFirst(known_set(r, v, m.at)?),
+        .Last(v) => .ToLast(known_set(r, v, m.at)?),
+    }
+    if p.unmatched && has_hidden(m.pattern) { fail at_error(m.at, "`{- .. -}` can't be used WITH UNMATCHED ROWS") }
+    // The columns that the result has first.
+    let front: Vec<Output> = []
+    for i in m.partition {
+        let x: exec.Ex = bind_expr(mut b, i.expr)?
+        if p.one || i.expr is .Column { .. } { front.push(Output { id: input_column(mut b, mut r, x), name: item_name(i) }) }
+        p.partition.push(input_column(mut b, mut r, key_of(b, x)))
+    }
+    if p.one { p.keep = [o.id for o in front] }
+    for o in m.order {
+        let x: exec.Ex = bind_expr(mut b, o.expr)?
+        if !p.one && o.expr is .Column { path, .. } && !front.any(|f: Output| -> bool { x.op == .Col && f.id == x.v.to_u64() }) { front.push(Output { id: input_column(mut b, mut r, x), name: path[path.len() - 1].clone() }) }
+        p.order.push(sort_key(b, input_column(mut b, mut r, order_of(x)), o)?)
+    }
+    let defined: Vec<u64> = []
+    for (name, e) in m.defines {
+        let v: u64 = variable_named(r, name, m.at)?
+        if defined.contains(v) { fail at_error(m.at, "$name is defined twice in MATCH_RECOGNIZE") }
+        defined.push(v)
+        r.now = .Some(v)
+        let all: Vec<exec.Ex> = []
+        condition(mut b, about_match(mut b, mut r, e)?)?.conjuncts(mut all)
+        let made: Vec<u64> = [c.id for c in r.cells]
+        for x in all { if x.is_true() { continue } else if x.touches(made) { p.later[v].push(x.clone()) } else { p.tests[v].push(x.clone()) } }
+    }
+    p.cells = std.mem.replace(mut r.cells, [])
+    if b.pending.len() > waiting { fail unsupported("a subquery that reads the rows of MATCH_RECOGNIZE") }
+    // Measures. Only here aggregates may be windows.
+    b.calls[b.calls.len() - 1].refuse = ""
+    r.now = .None
+    let measures: Vec<(u64, exec.Ex)> = []
+    let named: Vec<Output> = []
+    for (e, name) in m.measures {
+        if named.any(|o: Output| -> bool { same_name(o.name, name) }) { fail at_error(m.at, "two measures are called $name") }
+        r.whole = p.one
+        let x: exec.Ex = bind_expr(mut b, about_match(mut b, mut r, e)?)?
+        if p.unmatched && !(x.op == .Col && r.cells.any(|c: exec.Cell| -> bool { c.id == x.v.to_u64() })) {
+            // Rows outside of matches have no measures, not even constant ones.
+            x = choose([is_null(col(b, cell(mut b, mut r, .Number, [], false, .Int))), exec.Ex.null(x.typ), move x])?
+        }
+        let id: u64 = new_column(mut b, name, x.typ)
+        measures.push((id, x))
+        named.push(Output { id: id, name: name.clone() })
+    }
+    if p.one && front.len() + named.len() == 0 { fail at_error(m.at, "ONE ROW PER MATCH needs MEASURES or PARTITION BY to have any columns") }
+    if b.pending.len() > waiting { fail unsupported("a subquery that reads the rows of MATCH_RECOGNIZE") }
+    let calls: Calls = b.calls[b.calls.len() - 1].clone()
+    b.calls.truncate(b.calls.len() - 1)
+    let out: Vec<Output> = front.clone()
+    out.append_cloned(named)
+    let theirs: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, move beside)
+    if !p.one {
+        for c in theirs { if !c.inside && !c.merged && c.unread.len() == 0 && !front.any(|f: Output| -> bool { f.id == c.id }) { out.push(Output { id: c.id, name: c.name.clone() }) } }
+        for o in out { if !named.any(|n: Output| -> bool { n.id == o.id }) && !p.keep.contains(o.id) { p.keep.push(o.id) } }
+    }
+    let shown: Option<u64> = .None
+    if r.deep {
+        // All rows are there while windows are computed, and those that were asked for are left after.
+        shown = .Some(cell(mut b, mut r, if p.one { .Ends } else { .Shown }, [], false, .Bool))
+        p.empty = p.empty || p.one
+        p.one = false
+        p.hidden = true
+    }
+    p.made = move r.cells
+    p.shifts = move r.shifts
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in input.outputs()]
+    items.append_cloned(r.below)
+    let plan: Plan = Plan.Match { input: if r.below.len() > 0 { Plan.Project { input: move input, items: move items } } else { move input }, spec: move p }
+    if calls.windows.len() > 0 {
+        let pass: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in plan.outputs()]
+        pass.append_cloned(calls.inputs)
+        plan = Plan.Project { input: move plan, items: move pass }
+        if calls.ranks.len() > 0 { plan = Plan.Window { input: move plan, calls: calls.ranks.clone() } }
+        plan = Plan.Window { input: move plan, calls: calls.windows.clone() }
+    }
+    if shown is .Some(id) { plan = Plan.Filter { input: move plan, all: [col(b, id)] } }
+    let last: Vec<(u64, exec.Ex)> = move measures
+    for o in out { if !named.any(|n: Output| -> bool { n.id == o.id }) { last.push((o.id, col(b, o.id))) } }
+    add_columns(mut b, m.alias, out, m.columns)?
+    Plan.Project { input: move plan, items: move last }
+}
+
+// ---- The pattern ----
+
+/// More parts than this in any order are too many orders.
+priv const MOST_PERMUTED: u64 = 7
+
+priv fn pattern_of(mut r: Matcher, p: sql.RowPattern) -> exec.Pattern fails { exec.Error } {
+    match p {
+        .Row(name) => {
+            for i in 0..r.names.len() { if same_name(r.names[i], name) { return .Row(i) } }
+            r.names.push(name.clone())
+            .Row(r.names.len() - 1)
+        }
+        .Front => .Front,
+        .Back => .Back,
+        .Seq(parts) => if parts.len() == 0 { .Empty } else { .Seq(patterns_of(mut r, parts)?) },
+        .Either(parts) => .Either(patterns_of(mut r, parts)?),
+        .Hidden(q) => .Hidden(pattern_of(mut r, q)?),
+        .Repeat { of, least, most, lazy } => .Repeat { of: pattern_of(mut r, of)?, least: least, most: most, lazy: lazy },
+        .Permute(parts) => {
+            if parts.len() > MOST_PERMUTED { fail unsupported("PERMUTE of more than $MOST_PERMUTED parts") }
+            in_any_order(patterns_of(mut r, parts)?)
+        }
+    }
+}
+
+priv fn patterns_of(mut r: Matcher, parts: Vec<sql.RowPattern>) -> Vec<exec.Pattern> fails { exec.Error } {
+    let out: Vec<exec.Pattern> = []
+    for q in parts { out.push(pattern_of(mut r, q)?) }
+    out
+}
+
+/// `parts` in every order. Orders that begin alike share that beginning.
+priv fn in_any_order(parts: Vec<exec.Pattern>) -> exec.Pattern {
+    if parts.len() == 1 { return parts[0].clone() }
+    let all: Vec<exec.Pattern> = []
+    for i in 0..parts.len() { all.push(.Seq([parts[i].clone(), in_any_order([parts[k].clone() for k in 0..parts.len() if k != i])])) }
+    .Either(move all)
+}
+
+priv fn has_hidden(p: sql.RowPattern) -> bool {
+    match p {
+        .Hidden(_) => true,
+        .Seq(parts) | .Either(parts) | .Permute(parts) => parts.any(|q: sql.RowPattern| -> bool { has_hidden(q) }),
+        .Repeat { of, .. } => has_hidden(of),
+        _ => false,
+    }
+}
+
+priv fn variable_named(r: Matcher, name: str, at: u64) -> u64 fails { exec.Error } {
+    for i in 0..r.names.len() { if same_name(r.names[i], name) { return i } }
+    fail at_error(at, "the row pattern has no variable $name")
+}
+
+/// The variables that a name stands for.
+priv fn set_named(r: Matcher, name: str) -> Option<Vec<bool>> {
+    for i in 0..r.names.len() { if same_name(r.names[i], name) { return .Some([k == i for k in 0..r.names.len()]) } }
+    for (s, of) in r.subsets { if same_name(s, name) { return .Some(of.clone()) } }
+    .None
+}
+
+priv fn known_set(r: Matcher, name: str, at: u64) -> Vec<bool> fails { exec.Error } {
+    if set_named(r, name) is .Some(of) { return of.clone() }
+    fail at_error(at, "the row pattern has no variable $name")
+}
+
+// ---- Expressions about a match ----
+
+/// Column `id` as SQL.
+priv fn known_column(id: u64) -> sql.Expr { .Column { path: ["#$id"], at: 0 } }
+
+/// `x` as a column of the match's input.
+priv fn input_column(mut b: Binder, mut r: Matcher, x: exec.Ex) -> u64 {
+    if x.op == .Col { return x.v.to_u64() }
+    for (id, e) in r.below { if e == x { return id } }
+    let id: u64 = new_column(mut b, "", x.typ)
+    r.below.push((id, x.clone()))
+    id
+}
+
+priv fn cell(mut b: Binder, mut r: Matcher, kind: exec.CellKind, of: Vec<bool>, whole: bool, t: exec.Type) -> u64 {
+    for c in r.cells { if c.kind == kind && c.of == of && c.whole == whole { return c.id } }
+    let id: u64 = new_column(mut b, "", t)
+    r.cells.push(exec.Cell { id: id, kind: kind.clone(), of: of.clone(), whole: whole })
+    id
+}
+
+/// Whether the last of the rows `of` is the one that is being tried.
+priv fn is_current(r: Matcher, of: Vec<bool>) -> bool { if r.now is .Some(v) { of.len() == 0 || of[v] } else { false } }
+
+/// Column `id` of the input at the row that `s` means among the rows `of`.
+priv fn at_spot(mut b: Binder, mut r: Matcher, id: u64, of: Vec<bool>, s: Spot) -> sql.Expr {
+    let t: exec.Type = b.columns[id].typ
+    if !s.last || s.n > 0 || !is_current(r, of) { return known_column(cell(mut b, mut r, .At { col: id, last: s.last, n: s.n, by: s.by }, of, r.whole, t)) }
+    if s.by == 0 { return known_column(id) }
+    for (made, from, by) in r.shifts { if from == id && by == s.by { return known_column(made) } }
+    let made: u64 = new_column(mut b, "", t)
+    r.shifts.push((made, id, s.by))
+    known_column(made)
+}
+
+/// `e`, which may read the match, over columns that have what it reads.
+priv fn about_match(mut b: Binder, mut r: Matcher, e: sql.Expr) -> sql.Expr fails { exec.Error } {
+    match e {
+        .Column { path, at } => {
+            if path.len() == 1 && r.params.contains(std.text.lower(path[0])) { return e.clone() }
+            let (of, rest) = of_which(r, path)
+            let id: u64 = input_column(mut b, mut r, bind_expr(mut b, .Column { path: rest, at: at })?)
+            at_spot(mut b, mut r, id, of, r.spot ?? Spot { last: true, n: 0, by: 0 })
+        }
+        .Star { .. } => fail wrong("`*` can't be used here"),
+        .Exists { .. } | .Scalar { .. } | .InQuery { .. } if r.now is .Some(_) => fail unsupported("a subquery in DEFINE"),
+        .Lambda { params, body } => {
+            let before: u64 = r.params.len()
+            for p in params { r.params.push(std.text.lower(p)) }
+            let x: sql.Expr = about_match(mut b, mut r, body)?
+            r.params.truncate(before)
+            .Lambda { params: params.clone(), body: move x }
+        }
+        .Call { call } => call_about(mut b, mut r, call)?,
+        _ => {
+            let all: Vec<sql.Expr> = []
+            for x in operands(e) { all.push(about_match(mut b, mut r, x)?) }
+            with_operands(e, all)
+        }
+    }
+}
+
+/// The rows that a column's name is about, and the name without that. None is all rows.
+priv fn of_which(r: Matcher, path: Vec<str>) -> (Vec<bool>, Vec<str>) {
+    if path.len() > 1 { if set_named(r, path[0]) is .Some(of) { return (of.clone(), [path[i].clone() for i in 1..path.len()]) } }
+    ([], path.clone())
+}
+
+priv fn call_about(mut b: Binder, mut r: Matcher, c: sql.Call) -> sql.Expr fails { exec.Error } {
+    if c.over.len() > 0 { fail at_error(c.at, "a window call can't be used in MATCH_RECOGNIZE") }
+    match c.name {
+        "match_number" => {
+            if c.args.len() > 0 { fail at_error(c.at, "MATCH_NUMBER takes no arguments") }
+            return known_column(cell(mut b, mut r, .Number, [], false, .Int))
+        }
+        "classifier" => { return classifier(mut b, mut r, c)? }
+        "running" | "final" if c.args.len() == 1 => {
+            if r.now is .Some(_) && c.name == "final" { fail at_error(c.at, "FINAL can't be used in DEFINE") }
+            if !(c.args[0] is .Call { call } && (call.name is "first" | "last" || is_aggregate(call))) { fail at_error(c.at, "${std.text.upper(c.name)} goes before FIRST, LAST or an aggregate") }
+            let before: bool = r.whole
+            // From a match's last row they are the same.
+            r.whole = r.whole || c.name == "final"
+            let out: sql.Expr = about_match(mut b, mut r, c.args[0])?
+            r.whole = before
+            return out
+        }
+        "first" | "last" | "prev" | "next" | "lag" | "lead" if c.order.len() == 0 && c.filter.len() == 0 && !c.distinct && c.args.len() is 1 | 2 => { return navigate(mut b, mut r, c)? }
+        _ => {}
+    }
+    if mix_called(c.name) is .Some(m) { return about_match(mut b, mut r, mixed(c, m)?)? }
+    if is_aggregate(c) { return aggregate_about(mut b, mut r, c)? }
+    let all: Vec<sql.Expr> = []
+    let e: sql.Expr = .Call { call: c.clone() }
+    for x in operands(e) { all.push(about_match(mut b, mut r, x)?) }
+    with_operands(e, all)
+}
+
+priv fn is_aggregate(c: sql.Call) -> bool { aggregate_named(c.name) is .Some(_) || statistic_named(c.name) is .Some(_) || gathers(c, false) || mix_called(c.name) is .Some(_) }
+
+priv fn classifier(mut b: Binder, mut r: Matcher, c: sql.Call) -> sql.Expr fails { exec.Error } {
+    let of: Vec<bool> = []
+    if c.args.len() > 1 { fail at_error(c.at, "CLASSIFIER takes one variable") }
+    if c.args.len() == 1 {
+        let .Column { path, at } = c.args[0] else { fail at_error(c.at, "CLASSIFIER takes one variable") }
+        if path.len() != 1 { fail at_error(at, "CLASSIFIER takes one variable") }
+        of = known_set(r, path[0], at)?
+    }
+    let s: Spot = r.spot ?? Spot { last: true, n: 0, by: 0 }
+    if r.now is .Some(v) && is_current(r, of) && s.last && s.n == 0 && s.by == 0 { return .Text { value: r.names[v].clone() } }
+    known_column(cell(mut b, mut r, .NameAt { last: s.last, n: s.n, by: s.by }, of, r.whole, .Text))
+}
+
+/// `FIRST`, `LAST`, `PREV` and `NEXT`, and the first two inside the others.
+priv fn navigate(mut b: Binder, mut r: Matcher, c: sql.Call) -> sql.Expr fails { exec.Error } {
+    if r.spot is .Some(_) { fail at_error(c.at, "${std.text.upper(c.name)} can't be used inside another such call") }
+    let s = Spot { last: true, n: 0, by: 0 }
+    let arg: sql.Expr = c.args[0].clone()
+    let whole: bool = r.whole
+    if c.name is "first" | "last" {
+        s.last = c.name == "last"
+        s.n = how_far(mut b, c, 0)?
+    } else {
+        let far: i64 = how_far(mut b, c, 1)?.to_i64()
+        s.by = if c.name is "prev" | "lag" { 0 - far } else { far }
+        if arg is .Call { call } && call.name is "running" | "final" && call.args.len() == 1 {
+            if call.name == "final" && r.now is .Some(_) { fail at_error(call.at, "FINAL can't be used in DEFINE") }
+            whole = whole || call.name == "final"
+            arg = call.args[0].clone()
+        }
+        if arg is .Call { call } && call.name is "first" | "last" && call.args.len() is 1 | 2 {
+            s.last = call.name == "last"
+            s.n = how_far(mut b, call, 0)?
+            arg = call.args[0].clone()
+        }
+    }
+    let (sets, named): (Vec<Vec<bool>>, bool) = ([], false)
+    about_which(r, arg, mut sets, mut named)
+    let of: Vec<bool> = one_set(sets, c)?
+    let before: bool = r.whole
+    r.whole = whole
+    let out: sql.Expr = .Null
+    if !named {
+        let id: u64 = input_column(mut b, mut r, bind_expr(mut b, plain_row(r, arg))?)
+        out = at_spot(mut b, mut r, id, of, s)
+    } else {
+        // What a row is isn't known before it is matched, so each part looks at that row by itself.
+        r.spot = .Some(s)
+        let x: sql.Expr = about_match(mut b, mut r, arg)?
+        r.spot = .None
+        let one: u64 = input_column(mut b, mut r, exec.Ex.int(1))
+        out = .Case { operand: [], whens: [.IsNull { arg: at_spot(mut b, mut r, one, of, s), negated: true }, move x], other: [] }
+    }
+    r.whole = before
+    out
+}
+
+/// The second argument of a navigation, or `usual` when it isn't there.
+priv fn how_far(mut b: Binder, c: sql.Call, usual: u64) -> u64 fails { exec.Error } {
+    if c.args.len() < 2 { return usual }
+    let x: exec.Ex = bind_expr(mut b, c.args[1])?
+    if x.op != .Const || x.typ != .Int || x.v < 0 { fail at_error(c.at, "${std.text.upper(c.name)} needs a constant number of rows that isn't negative") }
+    x.v.to_u64()
+}
+
+/// The sets of rows that `e` is about, and whether it asks what variable a row is.
+priv fn about_which(r: Matcher, e: sql.Expr, mut sets: Vec<Vec<bool>>, mut named: bool) {
+    let mine: Vec<bool> = []
+    match e {
+        .Column { path, .. } => { mine = of_which(r, path).0 }
+        .Star { table, .. } => { if set_named(r, table) is .Some(of) { mine = of.clone() } }
+        .Call { call } if call.name == "classifier" => {
+            named = true
+            if call.args.len() == 1 && call.args[0] is .Column { path, .. } { if set_named(r, path[0]) is .Some(of) { mine = of.clone() } }
+        }
+        _ => {
+            for x in operands(e) { about_which(r, x, mut sets, mut named) }
+            return
+        }
+    }
+    if !sets.contains(mine) { sets.push(move mine) }
+}
+
+priv fn one_set(sets: Vec<Vec<bool>>, c: sql.Call) -> Vec<bool> fails { exec.Error } {
+    if sets.len() > 1 { fail at_error(c.at, "${std.text.upper(c.name)} reads rows of different variables") }
+    if sets.len() == 1 { sets[0].clone() } else { [] }
+}
+
+/// `e` without the variables that its columns are qualified with.
+priv fn plain_row(r: Matcher, e: sql.Expr) -> sql.Expr {
+    if e is .Column { path, at } { return .Column { path: of_which(r, path).1, at: at } }
+    with_operands(e, [plain_row(r, x) for x in operands(e)])
+}
+
+/// An aggregate over some rows of the match.
+priv fn aggregate_about(mut b: Binder, mut r: Matcher, c: sql.Call) -> sql.Expr fails { exec.Error } {
+    if r.spot is .Some(_) { fail at_error(c.at, "${c.name} can't be used inside FIRST, LAST, PREV or NEXT") }
+    let (sets, named): (Vec<Vec<bool>>, bool) = ([], false)
+    let all: Vec<sql.Expr> = c.args.clone()
+    all.append_cloned(c.filter)
+    for o in c.order { all.push(o.expr.clone()) }
+    for e in all { about_which(r, e, mut sets, mut named) }
+    let of: Vec<bool> = one_set(sets, c)?
+    let kind: Option<exec.AggKind> = aggregate_named(c.name)
+    let star: bool = c.star || c.args.len() == 1 && c.args[0] is .Star { .. }
+    if star && c.name != "count" { fail at_error(c.at, "`*` is only for count") }
+    let simple: bool = !named && c.order.len() == 0 && !gathers(c, false) && statistic_named(c.name) is .None && kind is .Some(k) && !(k is .AboutDistinct | .Near(_)) && !k.takes_two() && !(c.distinct && k.minds_repeats())
+    if !simple { return deep_aggregate(mut b, mut r, c, of, star)? }
+    let k: exec.AggKind = kind ?? .Count
+    let args: Vec<exec.Ex> = []
+    if !star { for e in c.args { args.push(bind_expr(mut b, plain_row(r, e))?) } }
+    takes_enough(c, k, args)?
+    if args.len() > 0 {
+        args = aggregate_args(mut b, c, k, args)?
+        // Those are put in another form, which windows know about.
+        if args[0].typ is .Nested(_) && k is .Min | .Max || args[0].typ == .Bit { return deep_aggregate(mut b, mut r, c, of, star)? }
+        if args[0].op == .Const && k == .Count { args = [] }
+    }
+    let t: exec.Type = aggregate_type(k, if args.len() > 0 { args[0].typ } else { .Int })?
+    if args.len() > 0 && args[0].typ == .Null { args[0] = exec.Ex.null(t) }
+    if c.filter.len() > 0 {
+        // None of these count nulls.
+        if args.len() == 0 { args.push(exec.Ex.int(1)) }
+        args[0] = choose([truth(mut b, bind_expr(mut b, plain_row(r, c.filter[0]))?)?, args[0].clone(), exec.Ex.null(args[0].typ)])?
+    }
+    let arg: Option<u64> = if args.len() > 0 { .Some(input_column(mut b, mut r, args[0])) } else { .None }
+    known_column(cell(mut b, mut r, .Fold { kind: k, col: arg }, of, r.whole, t))
+}
+
+/// An aggregate that is computed as a window over the rows of the match.
+priv fn deep_aggregate(mut b: Binder, mut r: Matcher, c: sql.Call, of: Vec<bool>, star: bool) -> sql.Expr fails { exec.Error } {
+    if r.now is .Some(_) { fail unsupported("${c.name} of this kind in DEFINE") }
+    r.deep = true
+    let whole: bool = std.mem.replace<bool>(mut r.whole, false)
+    let out: sql.Call = c.clone()
+    // Each row speaks for itself.
+    out.args = []
+    out.star = star
+    if !star { for e in c.args { out.args.push(about_match(mut b, mut r, plain_match(r, e))?) } }
+    let keep: sql.Expr = known_column(cell(mut b, mut r, .Among, of, false, .Bool))
+    for e in c.filter { keep = .Binary { op: .And, left: move keep, right: about_match(mut b, mut r, plain_match(r, e))? } }
+    for i in 0..out.order.len() { out.order[i].expr = about_match(mut b, mut r, plain_match(r, c.order[i].expr))? }
+    r.whole = whole
+    let key: sql.Expr = known_column(cell(mut b, mut r, .Key, [], false, .Int))
+    let place: sql.Expr = known_column(cell(mut b, mut r, .Place, [], false, .Int))
+    out.filter = [move keep]
+    out.over = [sql.Window { partition: [move key], order: [sql.OrderItem { expr: move place, descending: false, nulls_first: .None }], frame: sql.Frame { given: true, unit: .Rows, from: .Start, to: if whole { .End } else { .Current } } }]
+    if !out.distinct || gathers(out, false) || statistic_named(c.name) is .Some(_) { return .Call { call: move out } }
+    // Windows have no DISTINCT but for lists.
+    let many: str = match c.name {
+        "count" => "len",
+        "sum" => "list_sum",
+        "avg" | "mean" => "list_avg",
+        _ => fail unsupported("DISTINCT in ${c.name} in MATCH_RECOGNIZE"),
+    }
+    out.name = "list"
+    out.filter = [.Binary { op: .And, left: out.filter[0].clone(), right: .IsNull { arg: out.args[0].clone(), negated: true } }]
+    let list: sql.Expr = .Call { call: sql.Call { name: many.clone(), args: [.Call { call: move out }], at: c.at } }
+    if many == "len" { .Call { call: sql.Call { name: "coalesce", args: [move list, .Number { text: "0" }], at: c.at } } } else { list }
+}
+
+/// [[plain_row]] for what is bound with [[about_match]]: `CLASSIFIER(a)` of a row that is an `a` is that of the row.
+priv fn plain_match(r: Matcher, e: sql.Expr) -> sql.Expr {
+    if e is .Call { call } && call.name == "classifier" { return .Call { call: sql.Call { name: call.name.clone(), args: [], at: call.at } } }
+    if e is .Column { path, at } { return .Column { path: of_which(r, path).1, at: at } }
+    with_operands(e, [plain_match(r, x) for x in operands(e)])
+}
+
+// ---- Walking through SQL ----
+
+/// The expressions directly in `e`, other than those in queries.
+priv fn operands(e: sql.Expr) -> Vec<sql.Expr> {
+    match e {
+        .Column { .. } | .Star { .. } | .Number { .. } | .Text { .. } | .Bool(_) | .Null | .Parameter { .. } | .Exists { .. } | .Scalar { .. } => [],
+        .Interval { amount: x, .. } | .Not(x) | .Negate(x) | .IsNull { arg: x, .. } | .Cast { arg: x, .. } | .InQuery { arg: x, .. } | .Lambda { body: x, .. } => [x.clone()],
+        .Binary { left, right, .. } => [left.clone(), right.clone()],
+        .Between { arg, lo, hi, .. } => [arg.clone(), lo.clone(), hi.clone()],
+        .Like { arg, pattern, .. } => [arg.clone(), pattern.clone()],
+        .InList { arg, items, .. } => {
+            let out: Vec<sql.Expr> = [arg.clone()]
+            out.append_cloned(items)
+            out
+        }
+        .Case { operand, whens, other } => {
+            let out: Vec<sql.Expr> = operand.clone()
+            out.append_cloned(whens)
+            out.append_cloned(other)
+            out
+        }
+        .Row { items } => items.clone(),
+        .Call { call } => {
+            let out: Vec<sql.Expr> = call.args.clone()
+            for (_, x) in call.named { out.push(x.clone()) }
+            for o in call.order { out.push(o.expr.clone()) }
+            out.append_cloned(call.filter)
+            out
+        }
+    }
+}
+
+/// `e` with other expressions in place of its [[operands]].
+priv fn with_operands(e: sql.Expr, new: Vec<sql.Expr>) -> sql.Expr {
+    match e {
+        .Column { .. } | .Star { .. } | .Number { .. } | .Text { .. } | .Bool(_) | .Null | .Parameter { .. } | .Exists { .. } | .Scalar { .. } => e.clone(),
+        .Interval { unit, .. } => .Interval { amount: new[0].clone(), unit: unit.clone() },
+        .Not(_) => .Not(new[0].clone()),
+        .Negate(_) => .Negate(new[0].clone()),
+        .IsNull { negated, .. } => .IsNull { arg: new[0].clone(), negated: negated },
+        .Cast { to, .. } => .Cast { arg: new[0].clone(), to: to.clone() },
+        .InQuery { query, negated, .. } => .InQuery { arg: new[0].clone(), query: query.clone(), negated: negated },
+        .Lambda { params, .. } => .Lambda { params: params.clone(), body: new[0].clone() },
+        .Binary { op, .. } => .Binary { op: op, left: new[0].clone(), right: new[1].clone() },
+        .Between { negated, .. } => .Between { arg: new[0].clone(), lo: new[1].clone(), hi: new[2].clone(), negated: negated },
+        .Like { escape, fold, negated, .. } => .Like { arg: new[0].clone(), pattern: new[1].clone(), escape: escape.clone(), fold: fold, negated: negated },
+        .InList { negated, .. } => .InList { arg: new[0].clone(), items: [new[i].clone() for i in 1..new.len()], negated: negated },
+        .Case { operand, whens, other } => {
+            let a: u64 = operand.len()
+            let z: u64 = a + whens.len()
+            .Case { operand: [new[i].clone() for i in 0..a], whens: [new[i].clone() for i in a..z], other: [new[i].clone() for i in z..z + other.len()] }
+        }
+        .Row { .. } => .Row { items: new.clone() },
+        .Call { call } => {
+            let out: sql.Call = call.clone()
+            let k: u64 = 0
+            for i in 0..out.args.len() { out.args[i] = new[k + i].clone() }
+            k += out.args.len()
+            for i in 0..out.named.len() { out.named[i].1 = new[k + i].clone() }
+            k += out.named.len()
+            for i in 0..out.order.len() { out.order[i].expr = new[k + i].clone() }
+            k += out.order.len()
+            for i in 0..out.filter.len() { out.filter[i] = new[k + i].clone() }
+            .Call { call: move out }
+        }
+    }
+}
