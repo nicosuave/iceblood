@@ -37,6 +37,12 @@ one snapshot: readers see all of it or nothing. Several writers can insert into 
 change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
 writing only if there is no object yet, as S3 does. A directory that a catalog manages is refused.
 
+Each column of a row group gets the encoding that is cheapest to fetch and undo, judged on a sample: a dictionary,
+differences (`DELTA_BINARY_PACKED`), lengths before text (`DELTA_LENGTH_BYTE_ARRAY`) or plain values, with zstd only
+where it pays. The property `write.parquet.compression-codec` (`zstd`, `gzip` or `none`) sets one codec for all. Spark's
+vectorized reader takes differences from Iceberg 1.10 on and such text from 1.11 on; for older ones, set
+`'iceblood.parquet.delta-encodings' = 'false'`.
+
 The rows of one insert have to fit in memory.
 
 ```sql

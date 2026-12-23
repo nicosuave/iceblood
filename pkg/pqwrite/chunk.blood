@@ -14,6 +14,8 @@ pub struct Entries {
 
 @derive(Copy, Eq, Show)
 pub enum Codec {
+    /// Zstd for the chunks where it pays, and none for the others.
+    Auto
     None
     Zstd
     Gzip
@@ -21,7 +23,9 @@ pub enum Codec {
 
 @derive(Copy, Eq, Show)
 pub struct Options {
-    pub codec: Codec = .Zstd,
+    pub codec: Codec = .Auto,
+    /// Whether numbers and strings may be written as differences, which some older readers can't take.
+    pub deltas: bool = true,
     /// Rows in a page and in a row group, at most.
     pub page_rows: u64 = 16_384,
     pub group_rows: u64 = 262_144,
@@ -54,6 +58,8 @@ priv struct PageInfo {
 /// An encoded chunk and what the footer says about it.
 pub struct Chunk {
     priv bytes: std.bytes.Bytes,
+    priv coding: Coding,
+    priv codec: Codec,
     priv plain_size: u64,
     priv entries: u64,
     priv dict_size: u64,
@@ -70,6 +76,8 @@ priv const PAGE_DICT: i64 = 2
 priv const ENC_PLAIN: i64 = 0
 priv const ENC_RLE: i64 = 3
 priv const ENC_DICT: i64 = 8
+priv const ENC_DELTA: i64 = 5
+priv const ENC_LENGTHS: i64 = 6
 
 /// Most distinct values and bytes that a dictionary may have.
 priv const DICT_VALUES: u64 = 65_536
@@ -157,17 +165,17 @@ priv fn fail_range(l: Leaf, why: str) -> WriteError { .Range { name: std.text.jo
 /// Encodes a chunk. A string's id is its number in `words`.
 pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, mut sc: Scratch) -> Chunk fails { WriteError } {
     if l.most_def == 0 && e.defs.len() > 0 { fail .Missing { name: std.text.join(l.path, ".") } }
-    let c = Chunk { bytes: std.bytes.Bytes.new(), plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
     let dict: Option<Dict> = dict_for(l, e, words)
+    let (coding, codec): (Coding, Codec) = choose(l, e, words, dict, opt, mut sc)?
+    let c = Chunk { bytes: std.bytes.Bytes.new(), coding: coding, codec: codec, plain_size: 0, entries: 0, dict_size: 0, pages: [], nulls: 0, nans: 0, lo: .None, hi: .None }
     let codes: Vec<u32> = []
-    let width: u32 = 0
-    if dict is .Some(d) {
+    let width: u32 = dict_width(dict)
+    if coding == .Dict && dict is .Some(d) {
         sc.page.clear()
         put_values(mut sc.page, l, d.values, [], words)?
-        put_page(mut c, mut sc, opt.codec, d.values.len(), true, false)
+        put_page(mut c, mut sc, d.values.len(), true, ENC_PLAIN)
         c.dict_size = c.bytes.len()
         codes = d.codes.clone()
-        width = width_of(d.values.len() - 1)
     }
     let whole = Extent { any: false, lo: 0, hi: 0, lo_high: 0, hi_high: 0 }
     let row: u64 = 0
@@ -175,18 +183,20 @@ pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, 
     let value: u64 = 0
     while row < e.rows {
         // Where the page ends, in rows, entries and values.
-        let (to, entry_to, value_to): (u64, u64, u64) = page_end(l, e, words, dict is .Some(_), opt.page_rows, row, entry, value)
+        let (to, entry_to, value_to): (u64, u64, u64) = page_end(l, e, words, coding == .Dict, opt.page_rows, row, entry, value)
         sc.page.clear()
         if l.most_rep > 0 { put_levels(mut sc.page, e.reps[entry..entry_to], l.most_rep) }
         if l.most_def > 0 {
             if e.defs.len() > 0 { put_levels(mut sc.page, e.defs[entry..entry_to], l.most_def) } else { put_level_run(mut sc.page, entry_to - entry, l.most_def) }
         }
-        if dict is .Some(_) {
-            sc.page.push_byte(width.to_u8())
-            put_hybrid(mut sc.page, codes[value..value_to], width)
-        } else {
+        // Iceberg's Java reader before August 2026 fails on a page of differences without a value.
+        let here: Coding = if value == value_to && coding != .Dict { .Plain } else { coding }
+        if here == .Plain {
             let high: [i64] = if e.high.len() > 0 { e.high[value..value_to] } else { [] }
             put_values(mut sc.page, l, e.vals[value..value_to], high, words)?
+        } else {
+            let some: [u32] = if coding == .Dict { codes[value..value_to] } else { [] }
+            put_coded(mut sc.page, l, here, e.vals[value..value_to], some, width, words)?
         }
         let (x, nans): (Extent, u64) = extent_of(l, e, words, value, value_to)
         let p = PageInfo { at: c.bytes.len(), size: 0, first_row: row, nulls: (entry_to - entry) - (value_to - value), nans: nans, extent: x, lo_bytes: [], hi_bytes: [] }
@@ -194,7 +204,7 @@ pub fn encode_chunk(l: Leaf, e: Entries, words: parquet.StrTable, opt: Options, 
             p.lo_bytes = bound_bytes(l, x.lo, x.lo_high, words, false)
             p.hi_bytes = bound_bytes(l, x.hi, x.hi_high, words, true)
         }
-        put_page(mut c, mut sc, opt.codec, entry_to - entry, false, dict is .Some(_))
+        put_page(mut c, mut sc, entry_to - entry, false, encoding_of(here))
         p.size = c.bytes.len() - p.at
         c.entries += entry_to - entry
         c.nulls += p.nulls
@@ -260,15 +270,23 @@ priv fn set_length(mut b: std.bytes.Bytes, at: u64) {
     std.bytes.store_u32_le_slice(mut dst, 0, n.to_u32())
 }
 
-/// Compresses the page in the scratch memory and appends it with its header.
-priv fn put_page(mut c: Chunk, mut sc: Scratch, codec: Codec, n: u64, is_dict: bool, coded: bool) {
-    let plain: u64 = sc.page.len()
-    sc.packed.clear()
+/// Appends `bytes`, compressed, to the scratch memory's `packed`.
+priv fn pack(bytes: [u8], codec: Codec, mut sc: Scratch) {
     match codec {
-        .None => {}
-        .Zstd => { let _ = std.compress.zstd.compress_with_scratch_into(sc.page.view_of(), mut sc.zstd, mut sc.packed) }
-        .Gzip => { let _ = std.compress.gzip.compress_into(sc.page.view_of(), mut sc.packed) }
+        .None | .Auto => {}
+        .Zstd => { let _ = std.compress.zstd.compress_with_scratch_into(bytes, mut sc.zstd, mut sc.packed) }
+        .Gzip => { let _ = std.compress.gzip.compress_into(bytes, mut sc.packed) }
     }
+}
+
+/// Compresses the page in the scratch memory and appends it with its header.
+priv fn put_page(mut c: Chunk, mut sc: Scratch, n: u64, is_dict: bool, encoding: i64) {
+    let plain: u64 = sc.page.len()
+    let codec: Codec = c.codec
+    sc.packed.clear()
+    let page: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut sc.page, std.bytes.Bytes.new())
+    pack(page.view_of(), codec, mut sc)
+    sc.page = move page
     let stored: u64 = if codec == .None { plain } else { sc.packed.len() }
     let t: Thrift = Thrift.new()
     t.int(1, if is_dict { PAGE_DICT } else { PAGE_DATA })
@@ -276,7 +294,7 @@ priv fn put_page(mut c: Chunk, mut sc: Scratch, codec: Codec, n: u64, is_dict: b
     t.int(3, stored.to_i64())
     t.open(if is_dict { 7 } else { 5 })
     t.int(1, n.to_i64())
-    t.int(2, if coded { ENC_DICT } else { ENC_PLAIN })
+    t.int(2, encoding)
     if !is_dict {
         t.int(3, ENC_RLE)
         t.int(4, ENC_RLE)

@@ -1,0 +1,128 @@
+/// Which encoding and codec a chunk gets: those that a reader's core needs least time to fetch and undo,
+/// judged on a sample. After Zeng et al., "An Empirical Evaluation of Columnar Storage Formats" (VLDB
+/// 2023), who find that block compression often costs more to undo than it saves.
+namespace pqwrite
+
+@derive(Copy, Eq, Show)
+priv enum Coding {
+    Plain
+    Dict
+    /// DELTA_BINARY_PACKED.
+    Delta
+    /// DELTA_LENGTH_BYTE_ARRAY.
+    Lengths
+}
+
+priv fn encoding_of(c: Coding) -> i64 {
+    match c { .Plain => ENC_PLAIN, .Dict => ENC_DICT, .Delta => ENC_DELTA, .Lengths => ENC_LENGTHS }
+}
+
+/// Values in each of the two stretches that are tried.
+priv const STRETCH: u64 = 8_192
+/// Bytes of a dictionary that are tried.
+priv const DICT_SAMPLE: u64 = 65_536
+
+/// Time that a core needs per byte, in units of 1/3 ns: 0.3 GB of network a second reach it, and it
+/// undoes 1 GB of zstd a second.
+priv const FETCH: u64 = 10
+priv const UNDO: u64 = 3
+
+/// The stretches of `n` values that stand for all of them.
+priv fn stretches(n: u64) -> Vec<(u64, u64)> {
+    if n <= 2 * STRETCH { return [(0u64, n)] }
+    let a: u64 = n / 4 - STRETCH / 2
+    let b: u64 = n / 4 * 3 - STRETCH / 2
+    [(a, a + STRETCH), (b, b + STRETCH)]
+}
+
+/// The time that `plain` bytes take with the better codec of those allowed, and that codec.
+priv fn cost_of(plain: u64, bytes: [u8], codec: Codec, mut sc: Scratch) -> (u64, Codec) {
+    let bare: u64 = plain * FETCH
+    if codec != .Auto { return (packed_size(bytes, codec, mut sc) * FETCH, codec) }
+    let packed: u64 = packed_size(bytes, .Zstd, mut sc) * FETCH + plain * UNDO
+    if packed < bare { (packed, .Zstd) } else { (bare, .None) }
+}
+
+priv fn packed_size(bytes: [u8], codec: Codec, mut sc: Scratch) -> u64 {
+    if codec == .None { return bytes.len() }
+    sc.packed.clear()
+    pack(bytes, codec, mut sc)
+    sc.packed.len()
+}
+
+/// Picks a chunk's encoding and codec. `dict` is its dictionary, where one makes it smaller than plain.
+@overflow(wrap)
+priv fn choose(l: Leaf, e: Entries, words: parquet.StrTable, dict: Option<Dict>, opt: Options, mut sc: Scratch) -> (Coding, Codec) fails { WriteError } {
+    let n: u64 = e.vals.len()
+    let coded: Coding = if dict is .Some(_) { .Dict } else { .Plain }
+    let whole: Codec = if opt.codec == .Auto { .Zstd } else { opt.codec }
+    if n == 0 { return (coded, if opt.codec == .Auto { .None } else { whole }) }
+    let tried: Vec<Coding> = [coded]
+    if coded != .Plain { tried.push(.Plain) }
+    if opt.deltas && e.high.len() == 0 {
+        if l.phys == .I32 || l.phys == .I64 { tried.push(.Delta) }
+        if l.phys == .Bytes { tried.push(.Lengths) }
+    }
+    if tried.len() == 1 && opt.codec != .Auto { return (coded, whole) }
+    let parts: Vec<(u64, u64)> = stretches(n)
+    let seen: u64 = 0
+    for p in parts { seen += p.1 - p.0 }
+    let best: (Coding, Codec) = (coded, whole)
+    let least: u64 = std.u64.MAX
+    let page: std.bytes.Bytes = std.bytes.Bytes.new()
+    for t in tried {
+        page.clear()
+        // A dictionary's cost is shared by all values, so the sample carries its part.
+        let extra: u64 = 0
+        if t == .Dict && dict is .Some(d) {
+            let some: u64 = dict_sample(l, d, words)
+            put_values(mut page, l, d.values[0..some], [], words)?
+            let (c, _): (u64, Codec) = cost_of(page.len(), page.view_of(), opt.codec, mut sc)
+            extra = c * d.values.len() / some * seen / n
+            page.clear()
+        }
+        for p in parts {
+            let codes: [u32] = if dict is .Some(d) { d.codes[p.0..p.1] } else { [] }
+            put_coded(mut page, l, t, e.vals[p.0..p.1], codes, dict_width(dict), words)?
+        }
+        let (c, codec): (u64, Codec) = cost_of(page.len(), page.view_of(), opt.codec, mut sc)
+        if c + extra < least {
+            least = c + extra
+            best = (t, codec)
+        }
+    }
+    best
+}
+
+priv fn dict_width(dict: Option<Dict>) -> u32 { if dict is .Some(d) { width_of(d.values.len() - 1) } else { 0 } }
+
+/// How many of a dictionary's first values to try.
+priv fn dict_sample(l: Leaf, d: Dict, words: parquet.StrTable) -> u64 {
+    let size: u64 = 0
+    let i: u64 = 0
+    while i < d.values.len() && size < DICT_SAMPLE {
+        size += if l.phys == .Bytes { words.at(d.values[i].to_u64()).len() + 4 } else { width_in(l.phys) }
+        i += 1
+    }
+    i
+}
+
+/// Appends values in encoding `t`. `codes` are their numbers in the dictionary, if there is one.
+priv fn put_coded(mut b: std.bytes.Bytes, l: Leaf, t: Coding, vals: [i64], codes: [u32], width: u32, words: parquet.StrTable) fails { WriteError } {
+    match t {
+        .Plain => put_values(mut b, l, vals, [], words)?,
+        .Dict => {
+            b.push_byte(width.to_u8())
+            put_hybrid(mut b, codes, width)
+        }
+        .Delta => {
+            if l.phys == .I32 { check_short(l, vals)? }
+            put_deltas(mut b, vals, l.phys == .I32)
+        }
+        .Lengths => put_lengths(mut b, vals, words),
+    }
+}
+
+priv fn check_short(l: Leaf, vals: [i64]) fails { WriteError } {
+    for v in vals { if v < -2_147_483_648 || v > 2_147_483_647 { fail fail_range(l, "$v doesn't fit in 32 bits") } }
+}
