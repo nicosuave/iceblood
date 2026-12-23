@@ -25,7 +25,7 @@ The order is our judgement: how much less would be read, and how common such que
 | 1 | `MIN` and `MAX` of a column, also under a filter | 19 to 26 MB: the column in all 20 files | The same | Asked for in [1176](https://github.com/duckdb/duckdb-iceberg/issues/1176). [1173](https://github.com/duckdb/duckdb-iceberg/pull/1173) was closed unmerged |
 | 2 | `x IS NOT NULL` where no value is null | 21 MB for `count(*)`, 53 MB for a sum of another column, which needs 32 | The same | [1833](https://github.com/duckdb/duckdb-iceberg/issues/1833), open |
 | 3 | `x IS NULL OR d = 3` where no `x` is null | 22 MB, all 20 files; one is enough | 53 MB | [1833](https://github.com/duckdb/duckdb-iceberg/issues/1833), open |
-| 4 | The first groups by key: `GROUP BY x ORDER BY x LIMIT 10` | 21 MB, every group is made | The same | Merged after 2.0.1: [28809](https://github.com/duckdb/duckdb/pull/28809) |
+| 4 | The first groups by key: `GROUP BY x ORDER BY x LIMIT 10` | Every group was made; now only the first ones (L24) | 21 MB, every group is made | Merged after 2.0.1: [28809](https://github.com/duckdb/duckdb/pull/28809) |
 | 5 | Several days: `ts::DATE IN (a, b)` | 18.5 MB, 16 files between the two days; 2 are enough | 52 MB | None found |
 | 6 | Functions that keep a range: `coalesce(x, 0) < 10`, `greatest(x, 5) < 10`, `round(x / c) = 3` | 20.9, 20.9 and 24.0 MB | **0.5, 3.0 and 5.6 MB** | In 2.0.1 |
 | 7 | Reuse of a table's metadata from the catalog when nothing changed (`If-None-Match`) | One full `LoadTable` a table for each process | Asks with the ETag | In 2.0.1: [1724](https://github.com/duckdb/duckdb-iceberg/pull/1724). [1841](https://github.com/duckdb/duckdb-iceberg/pull/1841), open, renews keys that ran out |

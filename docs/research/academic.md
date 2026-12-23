@@ -98,7 +98,7 @@ Over 17 TPC-DS queries the trial was 5% slower, and 4% slower over five of them 
 
 ### Distinct counts
 
-Without a Puffin sketch, iceblood takes a text column to have at most 1,000 distinct values, and a number to have as many as its bounds allow. [Zero-Cost NDV](https://arxiv.org/abs/2603.24606) gets a count from a footer: a chunk with a dictionary takes `d × width + rows × ⌈log2 d⌉ / 8` bytes, so its size gives `d`.
+Without a Puffin sketch, iceblood took a text column to have at most 1,000 distinct values, and a number to have as many as its bounds allow. [Zero-Cost NDV](https://arxiv.org/abs/2603.24606) gets a count from a footer: a chunk with a dictionary takes `d × width + rows × ⌈log2 d⌉ / 8` bytes, so its size gives `d`.
 
 We took the largest estimate of a column's chunks, or their sum where row groups don't overlap, and capped it by the rows and the bounds. Against true counts over 194 columns of 13 TPC-H and TPC-DS tables, by the factor of error:
 
@@ -159,6 +159,19 @@ Queries rewritten by hand in SQL, so that the fact table is grouped by its join 
 
 It pays with very many rows a key (inventory by item) and loses with few (sales by customer). That agrees with what J14 records at SF1.
 
+### Sparse batches
+
+[Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) merges batches that filters and joins have left nearly empty, which gave DuckDB 6.1% on TPC-DS. We counted how many rows each instruction of a pipeline sees, over all 99 queries at SF10:
+
+| Rows | Runs of an instruction |
+|---|---:|
+| under 16 | 1.18 million |
+| 16 to 63 | 0.96 million |
+| 64 to 255 | 0.84 million |
+| 256 to 4,096 | 3.25 million |
+
+One run costs about 50 ns however few its rows, measured with 200 more instructions on batches of one or two rows. So all runs under 64 rows cost 0.1 of 60 seconds of CPU time. A join already gathers its pairs into full batches (`pass_pairs`). There is nothing to win.
+
 ## The papers
 
 ### 1. Encoding and codec chosen per column
@@ -191,6 +204,23 @@ Measured on a third of TPC-H SF10 (20 million rows of `lineitem`) with all keys 
 | TPC-H Q3 on those keys | 162 ms | 138 ms |
 
 DuckDB 2.0.1 takes 109 ms for the first one. TPC-H and TPC-DS themselves have dense keys and are neither faster nor slower.
+
+Text keys get the same filter over their hashes. It is asked once for each text of a dictionary, and before a text is copied. With the keys as MD5 texts of 32 characters:
+
+| Query | Before | With the filter | DuckDB 2.0.1 |
+|---|---|---|---|
+| the orders of one quarter | 382 ms | 242 ms | 303 ms |
+| the orders of ten days | 331 ms | 174 ms | 257 ms |
+| TPC-H Q3 | 943 ms | 404 ms | |
+
+Where the big table is sorted by such ids, a short list of keys does far more than the filter, since bounds rule out files, row groups and pages before they are read. Up to 1,024 different texts are passed that way (`few_texts`). With `lineitem` sorted by its MD5 key:
+
+| Query | Filter alone | With the list |
+|---|---|---|
+| the lines of one customer's 8 orders | 324 ms, 122 MB read | 72 ms, 1.0 MB read |
+| the lines of the 2 most expensive orders | 276 ms, 87 MB read | 8 ms, 0.2 MB read |
+
+Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
 Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
 
@@ -261,7 +291,7 @@ See [above](#totals-before-the-join). [Partial Partial Aggregates](https://arxiv
 | [Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf) | Joins that degrade gently past memory | Our spilling follows DuckDB, where this comes from |
 | [CrocSort](https://www.vldb.org/pvldb/vol19/p2978-otaki.pdf), [F5](https://arif-arman.github.io/papers/F5_icde_26.pdf) | External sort; 226 million keys a second with AVX-512 | Sorting isn't a leading cost in our profiles |
 | [Selective late materialization](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/slm-vldb25.pdf) | Chosen per column, 10.9% on TPC-DS | Partly there (R11, C10). Next in line after the ranking, with J11 |
-| [Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) | Merge sparse batches, 6.1% on TPC-DS | Next in line; first measure how sparse ours get |
+| [Data chunk compaction](https://yimingqiao.github.io/files/data-chunk-compaction-sigmod25.pdf) | Merge sparse batches, 6.1% on TPC-DS | Measured, see [sparse batches](#sparse-batches): nothing to win |
 | [LIKE matching](https://arxiv.org/abs/2608.23307), token tables for strings | Faster wildcards | C9 already searches whole columns; passed to the search work |
 | [Automatic liquid clustering](https://www.vldb.org/pvldb/vol19/p4023-liang.pdf) | Chooses clustering keys from 30 days of scans; half of 10,000 tables improved, 3% got worse | Needs a service that watches queries. Relevant to U5 and U6 |
 
