@@ -35,6 +35,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
+- `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
 
 ## Large-data paths on small tables
 

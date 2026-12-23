@@ -118,7 +118,9 @@ For text the footers were closer on 52 columns and never worse. For numbers they
 - **Never proof.** These are estimates and must not make a key count as unique.
 - **Cost.** Planning needs a footer or two for each table, which the scan reads anyway.
 
-A dictionary page's header also states its number of values exactly. That would avoid the formula, for one small read a column. We haven't tried it. Nor have we checked what the better estimates do to join orders, which is what counts in the end.
+A dictionary page's header also states its number of values exactly. That would avoid the formula, for one small read a column. We haven't tried it. 
+
+**What better counts are worth.** Next to nothing here. With a count of every column written by `compute_table_stats`, which is as good as an estimate gets, TPC-H SF10 took 11.1 s against 10.7 s without and TPC-DS SF10 26.2 s against 26.8 s, best of six runs each on a busy machine, all from local files. No query changed by more than the noise, but for Q09 of TPC-H, which chose a worse order and took 1.9 s instead of 1.5 s. Join keys are numbers, whose bounds are close already, and the order is weighed again from true sizes after each build side (J12). So we don't read footers for this.
 
 ### Remembered filters
 
@@ -208,7 +210,7 @@ For Iceberg a proven dependency holds for its snapshot, so it can be kept beside
 - filters on a window's result become filters below it;
 - windows with related bounds are evaluated together.
 
-There are no TPC-DS numbers. The second is built: filters on partition columns go below the window, and those on a rank through L13. The first is missing: `sum(..) over (partition by k)` under a `DISTINCT` carries every row through the window. Each is a small change in the planner.
+There are no TPC-DS numbers. The second is built: filters on partition columns go below the window, and those on a rank through L13. The first is built where repeated rows don't count (`pkg/engine/whole.blood`): over TPC-DS SF10, distinct totals by store and item, 5.2 million of 28.8 million rows, went from 3.5 to 1.1 seconds, and those by item, 102,000, from 2.5 to 0.25.
 
 ### 8. Estimates clipped to bounds, and sizes remembered
 

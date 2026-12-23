@@ -1,4 +1,4 @@
-# list.py BINARY: brings docs/functions.md up to date: which of DuckDB's functions iceblood has, asking it for each name.
+# list.py BINARY: brings docs/functions-list.md up to date: which of DuckDB's functions iceblood has, asking it for each name.
 import duckdb,subprocess,sys,os,tempfile,re,json
 from concurrent.futures import ThreadPoolExecutor
 B=sys.argv[1]; con=duckdb.connect(); LAKE=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/lake'; HERE=os.path.dirname(os.path.abspath(__file__))
@@ -27,8 +27,8 @@ def group(n):
     return 'Other'
 out={}
 for n in names: out.setdefault(group(n),([],[]))[0 if ok[n] else 1].append(n)
-built=sum(ok.values()); doc=os.path.join(HERE,'..','..','docs','functions.md')
-text=open(doc).read(); text=text[:text.index('## The list')]+'## The list\n\n'
+built=sum(ok.values()); doc=os.path.join(HERE,'..','..','docs','functions-list.md')
+text=open(doc).read(); text=text[:text.index('### ')]
 text=re.sub(r'\d+ of \d+ names',f'{built} of {len(names)} names',text)
 for g,_ in GROUPS+[['Other','']]:
     if g not in out: continue
