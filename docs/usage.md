@@ -99,7 +99,7 @@ insert into sales.orders (id, at) values (1, timestamp '2026-01-01 10:00:00'), (
 insert into sales.orders by name select 3 as id, 'us' as region;
 ```
 
-A table gets format version 2, or 3 if it has defaults or times in nanoseconds; `with ('format-version' = 3)` chooses.
+A table gets format version 2, or 3 if it has defaults, times in nanoseconds, variants or geometries; `with ('format-version' = 3)` chooses.
 `location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
 table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
 
@@ -119,8 +119,6 @@ The rows of one insert have to fit in memory.
 
 A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
 floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
-
-`CREATE TABLE` doesn't make columns of the types variant, geometry and geography yet.
 
 ```sql
 update sales.orders set region = 'uk', at = default where id = 2;
@@ -225,6 +223,11 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 `st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
 (`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
 
+In `CREATE TABLE` the types are `geometry`, `geometry('EPSG:3857')`, `geography` and `geography('OGC:CRS84', 'karney')`,
+the last saying how edges run. Without a reference system they have Iceberg's own, longitude and latitude. Files and
+manifests get the box around all geometries; for geographies only when they are points, since an edge on the globe can
+leave the box around its ends. `&&` with a constant skips files and row groups by those boxes.
+
 Geometric computation, such as distances and areas, isn't there.
 
 ## Variants
@@ -244,8 +247,13 @@ There are `variant_extract`, `variant_extract_string`, `variant_exists`, `varian
 
 Variant columns are read from Parquet, ORC and Avro, inside structs, lists and maps too. A shredded one is put together
 from whatever columns each file has for it. A query that takes only fields of it (`v.a`, `v.b.c::date`, `v.l[1].x`) reads
-only the columns those are in, and a filter on such a field skips what the bounds of its column rule out. In Arrow they are the extension type `arrow.parquet.variant`: a struct of
-`metadata` and `value`.
+only the columns those are in, and a filter on such a field skips what the bounds of its column rule out.
+In Arrow they are the extension type `arrow.parquet.variant`: a struct of `metadata` and `value`.
+
+A variant column that is written is shredded by what the rows hold, chosen anew for each insert: a field that a tenth of
+the objects have gets a column of the type that most of its values have, up to 300 columns. Those get bounds, in the
+manifest too where all values are of that type. Whole numbers of several sizes in one field then come back in the
+widest. Variants inside lists and structs are written whole.
 
 ## Storage
 
