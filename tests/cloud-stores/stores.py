@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlsplit
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 
-from common import AZURE_ACCOUNT, AZURE_KEY, LOCATIONS
+from common import AZURE_ACCOUNT, AZURE_KEY, LOCATIONS, Uploads, cut
 
 PORT, WORK = int(sys.argv[1]), sys.argv[2]
 SETTING = lambda name: float(os.environ.get(name, 0))
@@ -33,7 +33,7 @@ ROOT = f"{WORK}/written" if "WRITE" in os.environ else f"{WORK}/lake"
 ACCOUNT_KEY = serialization.load_pem_public_key(open(f"{WORK}/account.pub", "rb").read())
 BASE = f"http://127.0.0.1:{PORT}"
 LOCK = threading.Lock()
-TOKENS, COUNTS, SEEN = {}, {}, [0]
+TOKENS, COUNTS, SEEN, UPLOADS = {}, {}, [0], Uploads()
 
 
 def count(what):
@@ -105,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.shutdown(2)
 
     def do_POST(self):
+        if self.path.startswith("/gs/"):
+            return self.do_PUT()
         form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode(), strict_parsing=True).items()}
         if self.path != "/te%20n/oauth2/v2.0/token":
             return self.answer(404)
@@ -126,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         query = dict(parse_qsl(u.query))
         if u.path == "/counts":
-            return self.answer(200, COUNTS)
+            return self.answer(200, COUNTS | {"uploads left": UPLOADS.left()} if UPLOADS.left() else COUNTS)
         if u.path == "/computeMetadata/v1/instance/service-accounts/default/token":
             if self.headers.get("Metadata-Flavor") != "Google":
                 return self.answer(403)
@@ -198,8 +200,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def serve(self, store, path, u):
         query = dict(parse_qsl(u.query))
-        if self.command in ("PUT", "DELETE"):
-            return self.write(store, path)
+        if self.command in ("PUT", "POST", "DELETE"):
+            return self.write(store, path, dict(parse_qsl(u.query, keep_blank_values=True)))
         if query.get("comp") == "list" or query.get("list-type") == "2":
             return self.list(store, query)
         file = f"{ROOT}/{store}/{path}"
@@ -222,9 +224,12 @@ class Handler(BaseHTTPRequestHandler):
             count("resume")
         asked = self.headers.get("Range")
         if asked:
-            a, b = asked[len("bytes="):].split("-")
-            body = body[int(a):int(b) + 1]
+            # Azure doesn't know ranges that count from the end.
+            assert store != "az" or not asked.startswith("bytes=-")
+            body, place = cut(body, asked)
         self.send_response(206 if asked else 200)
+        if asked:
+            self.send_header("Content-Range", place)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("ETag", tag)
         self.end_headers()
@@ -248,45 +253,60 @@ class Handler(BaseHTTPRequestHandler):
         text = lambda n: n.replace("&", "&amp;")
         if store == "az":
             assert query["restype"] == "container"
-            blobs = "".join(f"<Blob><Name>{text(n)}</Name></Blob>" for n in page)
+            blobs = "".join(f"<Blob><Name>{text(n)}</Name><Properties><Content-Length>{os.path.getsize(top + n)}</Content-Length></Properties></Blob>" for n in page)
             end = f"<NextMarker>{page[-1]}</NextMarker>" if more else "<NextMarker />"
             return self.answer(200, f'<?xml version="1.0"?><EnumerationResults><Blobs>{blobs}</Blobs>{end}</EnumerationResults>'.encode())
-        keys = "".join(f"<Contents><Key>{text(n)}</Key></Contents>" for n in page)
+        keys = "".join(f"<Contents><Key>{text(n)}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in page)
         end = f"<IsTruncated>true</IsTruncated><NextContinuationToken>{page[-1]}</NextContinuationToken>" if more else "<IsTruncated>false</IsTruncated>"
         self.answer(200, f"<ListBucketResult>{end}{keys}</ListBucketResult>".encode())
 
-    def write(self, store, path):
-        """Each store's rules for an object sent in one request. The other's headers are a mistake."""
+    def write(self, store, path, query):
+        """Each store's rules for an object sent in one request or in parts. The other's headers are a mistake."""
         google, h, file = store == "gs", self.headers, f"{ROOT}/{store}/{path}"
         assert path.startswith("lake/") and ".." not in path
         ours, others = ("x-goog-if-generation-match", "If-None-Match") if google else ("If-None-Match", "x-goog-if-generation-match")
         assert h.get(ours) in (None, "0" if google else "*") and h.get(others) is None and not any(k.lower().startswith("x-amz") for k in h)
-        if not google:
+        in_parts = query.keys() & {"uploads", "uploadId", "blockid", "comp"}
+        if in_parts:
+            assert h.get("x-ms-blob-type") is None and h.get("x-ms-delete-snapshots") is None and h.get(ours) is None
+        elif not google:
             assert h["x-ms-delete-snapshots"] == "include" if self.command == "DELETE" else h["x-ms-blob-type"] == "BlockBlob"
         n = self.next()
-        count(self.command)
+        count(f"part {self.command}" if in_parts else self.command)
         time.sleep(SLOW)
         if FAIL and n % FAIL == 0:
             return self.answer(503, b"busy")
-        body = b""
+        body, headers = b"", {}
         with LOCK:
             there = os.path.exists(file)
-            if self.command == "DELETE":
+            if in_parts:
+                if google:
+                    (status, body, tag), made = UPLOADS.ask(self.command, path, query, self.sent)
+                    headers = {"ETag": tag} if tag else {}
+                else:
+                    (status, body), made = UPLOADS.ask_azure(path, query, self.sent)
+                body = body.encode()
+                if made is not None:
+                    self.keep(file, made)
+            elif self.command == "DELETE":
                 if there:
                     os.remove(file)
                 status = (204 if google else 202) if there else 404
             elif h.get(ours) and there:
                 status, body = (412, b"<Error><Code>PreconditionFailed</Code></Error>") if google else (409, b"<Error><Code>BlobAlreadyExists</Code></Error>")
             else:
-                os.makedirs(os.path.dirname(file), exist_ok=True)
-                with open(f"{file}~", "wb") as f:
-                    f.write(self.sent)
-                os.rename(f"{file}~", file)
+                self.keep(file, self.sent)
                 status = 200 if google else 201
         if CUT and n % CUT == 0:
             count("cut write")
             return self.hang_up()
-        self.answer(status, body)
+        self.answer(status, body, headers)
+
+    def keep(self, file, body):
+        os.makedirs(os.path.dirname(file), exist_ok=True)
+        with open(f"{file}~", "wb") as f:
+            f.write(body)
+        os.rename(f"{file}~", file)
 
     def catalog(self, u):
         parts = u.path[len("/cat/v1/"):].split("/")
