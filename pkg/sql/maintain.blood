@@ -1,0 +1,263 @@
+/// Statements that keep a table in shape: Iceberg's procedures as Spark calls them, and Spark's `ALTER TABLE`
+/// for branches, tags and the order of rows.
+namespace sql
+
+pub enum Upkeep {
+    /// `CALL system.name(..)`. The table is among the arguments.
+    Call { call: ProcCall }
+    MakeRef { make: MakeRef }
+    DropRef { name: Vec<str>, branch: bool, ref: str, absent: bool }
+    /// `WRITE ORDERED BY`, or `WRITE UNORDERED` without keys.
+    Order { name: Vec<str>, keys: Vec<OrderKey> }
+}
+
+pub struct ProcCall {
+    pub name: str,
+    /// Without a name an argument goes by its place.
+    pub args: Vec<ProcArg>,
+    pub at: u64,
+}
+
+pub struct ProcArg {
+    pub name: str,
+    pub value: ArgValue,
+    pub at: u64,
+}
+
+@derive(Eq, Show)
+pub enum ArgValue {
+    Null
+    Text { text: str }
+    Number { text: str }
+    Flag { on: bool }
+    List { items: Vec<str> }
+    Pairs { items: Vec<(str, str)> }
+}
+
+/// A branch or a tag to make or to move. Times are in milliseconds.
+pub struct MakeRef {
+    pub name: Vec<str>,
+    pub branch: bool,
+    pub ref: str,
+    /// `CREATE OR REPLACE`, or `REPLACE` alone, which needs it to be there.
+    pub create: bool,
+    pub replace: bool,
+    pub absent: bool,
+    /// The current snapshot, unless it says.
+    pub snapshot: Option<i64>,
+    pub ref_age: Option<i64>,
+    pub keep_count: Option<i64>,
+    pub keep_age: Option<i64>,
+}
+
+/// A column, or a partition transform of one, that rows are sorted by.
+@derive(Eq, Show)
+pub struct OrderKey {
+    pub part: PartDef,
+    pub descending: bool,
+    pub nulls_first: bool,
+}
+
+/// How rows are to be laid out.
+@derive(Eq, Show)
+pub enum Layout {
+    Sorted { keys: Vec<OrderKey> }
+    /// Along a curve through these columns.
+    ZOrder { columns: Vec<str> }
+    Hilbert { columns: Vec<str> }
+}
+
+priv fn parser_of(text: str) -> Parser fails { SyntaxError } { Parser { text: text.clone(), tokens: tokens(text)?, i: 0, depth: 0 } }
+
+/// Reads `a DESC NULLS LAST, bucket(8, b)`, `zorder(a, b)` or `hilbert(a, b)`.
+pub fn parse_layout(text: str) -> Layout fails { SyntaxError } {
+    let p: Parser = parser_of(text)?
+    let curve: bool = (p.is_word("zorder") || p.is_word("hilbert")) && p.symbol_at(1, "(")
+    if !curve {
+        let keys: Vec<OrderKey> = p.order_keys()?
+        if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the order") }
+        return .Sorted { keys: keys }
+    }
+    let z: bool = p.is_word("zorder")
+    p.i += 2
+    let cs: Vec<str> = [p.field_name()?]
+    while p.take_symbol(",") { cs.push(p.field_name()?) }
+    p.expect_symbol(")")?
+    if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the order, as a curve can't be combined with other keys,") }
+    if z { .ZOrder { columns: cs } } else { .Hilbert { columns: cs } }
+}
+
+/// Reads a filter by itself.
+pub fn parse_condition(text: str) -> Expr fails { SyntaxError } {
+    let p: Parser = parser_of(text)?
+    let e: Expr = p.expr()?
+    if p.tokens[p.i].kind != .End { fail p.unexpected("the end of the filter") }
+    e
+}
+
+/// Reads a table's name as an argument gives it: `db.t`, or a path.
+pub fn parse_name(text: str) -> Vec<str> {
+    if text.contains("/") { return [text.clone()] }
+    try {
+        let p: Parser = parser_of(text)?
+        let out: Vec<str> = p.path()?
+        if p.tokens[p.i].kind != .End { [text.clone()] } else { out }
+    } catch { _ => [text.clone()] }
+}
+
+fn Parser.order_keys(mut p: Parser) -> Vec<OrderKey> fails { SyntaxError } {
+    let out: Vec<OrderKey> = []
+    loop {
+        let paren: bool = p.is_symbol("(")
+        let part: PartDef = if paren { p.part_defs()?[0].clone() } else { p.part_def()? }
+        let down: bool = p.take_word("desc")
+        if !down { let _ = p.take_word("asc") }
+        // Iceberg's own default: nulls count as the least.
+        let first: bool = !down
+        if p.take_word("nulls") {
+            first = p.take_word("first")
+            if !first { p.expect_word("last")? }
+        }
+        out.push(OrderKey { part: part, descending: down, nulls_first: first })
+        if !p.take_symbol(",") { return out }
+    }
+}
+
+fn Parser.call_statement(mut p: Parser) -> Statement fails { SyntaxError } {
+    let at: u64 = p.tokens[p.i].at
+    let path: Vec<str> = p.path()?
+    let c = ProcCall { name: std.text.lower(path[path.len() - 1]), args: [], at: at }
+    p.expect_symbol("(")?
+    if !p.take_symbol(")") {
+        loop {
+            let from: u64 = p.tokens[p.i].at
+            let name: str = ""
+            if p.symbol_at(1, "=") && p.symbol_at(2, ">") || p.symbol_at(1, ":") && p.symbol_at(2, "=") {
+                name = p.any_name("an argument's name")?
+                p.i += 2
+            }
+            if name.len() == 0 && c.args.len() > 0 && c.args[c.args.len() - 1].name.len() > 0 { fail p.unexpected("a name, as those before have one,") }
+            c.args.push(ProcArg { name: std.text.lower(name), value: p.arg_value()?, at: from })
+            if !p.take_symbol(",") { break }
+        }
+        p.expect_symbol(")")?
+    }
+    Statement.Maintain { task: .Call { call: move c } }
+}
+
+fn Parser.arg_value(mut p: Parser) -> ArgValue fails { SyntaxError } {
+    if p.take_word("null") { return .Null }
+    if p.take_word("true") { return .Flag { on: true } }
+    if p.take_word("false") { return .Flag { on: false } }
+    if p.is_word("array") && p.symbol_at(1, "(") {
+        p.i += 2
+        return .List { items: p.words_until(")")? }
+    }
+    if p.is_word("array") && p.symbol_at(1, "[") { p.i += 1 }
+    if p.take_symbol("[") { return .List { items: p.words_until("]")? } }
+    if p.is_word("map") && p.symbol_at(1, "(") {
+        p.i += 2
+        let all: Vec<str> = p.words_until(")")?
+        if all.len() % 2 != 0 { fail p.unexpected("a value for each key") }
+        return .Pairs { items: [(all[2 * i].clone(), all[2 * i + 1].clone()) for i in 0..all.len() / 2] }
+    }
+    if p.is_word("map") && p.symbol_at(1, "{") { p.i += 1 }
+    if p.take_symbol("{") {
+        let items: Vec<(str, str)> = []
+        while !p.take_symbol("}") {
+            let k: str = p.one_word()?
+            p.expect_symbol(":")?
+            items.push((k, p.one_word()?))
+            if !p.take_symbol(",") { p.expect_symbol("}")?; break }
+        }
+        return .Pairs { items: items }
+    }
+    if p.is_word("timestamp") || p.is_word("timestamptz") || p.is_word("date") { p.i += 1 }
+    let number: bool = p.tokens[p.i].kind == .Number || p.is_symbol("-")
+    let s: str = p.one_word()?
+    if number { .Number { text: s } } else { .Text { text: s } }
+}
+
+fn Parser.words_until(mut p: Parser, close: str) -> Vec<str> fails { SyntaxError } {
+    let out: Vec<str> = []
+    if p.take_symbol(close) { return out }
+    loop {
+        out.push(p.one_word()?)
+        if !p.take_symbol(",") { break }
+    }
+    p.expect_symbol(close)?
+    out
+}
+
+/// A constant as text.
+fn Parser.one_word(mut p: Parser) -> str fails { SyntaxError } {
+    let less: bool = p.take_symbol("-")
+    let t: view Token = p.tokens[p.i]
+    if !(t.kind is .Text | .Number) && !p.is_word("true") && !p.is_word("false") { fail p.unexpected("a constant") }
+    let s: str = if less { "-${t.text}" } else { t.text.clone() }
+    p.i += 1
+    s
+}
+
+fn Parser.whole_id(mut p: Parser) -> i64 fails { SyntaxError } {
+    let at: u64 = p.tokens[p.i].at
+    std.text.parse_i64(p.one_word()?) catch { _ => fail SyntaxError { at: at, what: "this should be a snapshot's number" } }
+}
+
+/// What `ALTER TABLE name` does, if it is one of these.
+fn Parser.alter_upkeep(mut p: Parser, name: Vec<str>) -> Option<Upkeep> fails { SyntaxError } {
+    if p.is_word("write") {
+        p.i += 1
+        if p.take_word("unordered") { return .Some(.Order { name: name.clone(), keys: [] }) }
+        let _ = p.take_word("locally")
+        p.expect_word("ordered")?
+        p.expect_word("by")?
+        return .Some(.Order { name: name.clone(), keys: p.order_keys()? })
+    }
+    let drops: bool = p.is_word("drop") && (p.word_at(1, "branch") || p.word_at(1, "tag"))
+    if drops && (p.tokens[p.i + 2].kind is .Word | .Quoted | .Text) {
+        let branch: bool = p.word_at(1, "branch")
+        p.i += 2
+        let absent: bool = p.if_exists()?
+        return .Some(.DropRef { name: name.clone(), branch: branch, ref: p.ref_name()?, absent: absent })
+    }
+    if !p.is_word("create") && !p.is_word("replace") { return .None }
+    let m = MakeRef { name: name.clone(), branch: true, ref: "", create: p.take_word("create"), replace: false, absent: false, snapshot: .None, ref_age: .None, keep_count: .None, keep_age: .None }
+    if m.create { if p.take_word("or") { p.expect_word("replace")?; m.replace = true } } else { p.i += 1; m.replace = true }
+    m.branch = p.take_word("branch")
+    if !m.branch { p.expect_word("tag")? }
+    m.absent = p.if_not_exists()
+    m.ref = p.ref_name()?
+    if p.take_word("as") {
+        p.expect_word("of")?
+        p.expect_word("version")?
+        m.snapshot = .Some(p.whole_id()?)
+    }
+    if p.take_word("retain") { m.ref_age = .Some(p.span_ms()?) }
+    if m.branch && p.take_word("with") {
+        p.expect_word("snapshot")?
+        p.expect_word("retention")?
+        loop {
+            if p.tokens[p.i].kind != .Number { break }
+            if p.word_at(1, "snapshots") || p.word_at(1, "snapshot") {
+                m.keep_count = .Some(p.whole()?.to_i64())
+                p.i += 1
+            } else { m.keep_age = .Some(p.span_ms()?) }
+        }
+        if m.keep_count is .None && m.keep_age is .None { fail p.unexpected("a number of snapshots or of days") }
+    }
+    .Some(.MakeRef { make: move m })
+}
+
+/// A branch's name keeps its case only in quotes, as other names do.
+fn Parser.ref_name(mut p: Parser) -> str fails { SyntaxError } {
+    if p.tokens[p.i].kind == .Text { p.i += 1; return p.tokens[p.i - 1].text.clone() }
+    p.any_name("a name")?
+}
+
+fn Parser.span_ms(mut p: Parser) -> i64 fails { SyntaxError } {
+    let n: i64 = p.whole()?.to_i64()
+    let unit: i64 = if p.take_word("days") || p.take_word("day") { 86_400_000 } else if p.take_word("hours") || p.take_word("hour") { 3_600_000 } else if p.take_word("minutes") || p.take_word("minute") { 60_000 } else { fail p.unexpected("DAYS, HOURS or MINUTES") }
+    if n > 100_000_000 { fail p.unexpected("a shorter time") }
+    n * unit
+}

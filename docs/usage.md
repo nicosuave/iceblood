@@ -114,6 +114,32 @@ describe sales.orders;  describe select region, count(*) from sales.orders group
 These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
 iceblood computes with, so `bigint` for every whole number.
 
+## Looking after tables
+
+Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
+
+```sql
+call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
+call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+call system.rewrite_manifests('sales.orders');
+call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
+alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
+alter table sales.orders create branch if not exists dev;
+alter table sales.orders write ordered by region, at desc;
+```
+
+| Procedure | What it does |
+|---|---|
+| `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
+| `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
+| `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
+| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
+| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
+| `ancestors_of` | Lists the snapshots that the current one came from |
+
+Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
+`gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
+
 ## Geometries
 
 Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
