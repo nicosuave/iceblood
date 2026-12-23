@@ -8,7 +8,7 @@ D=os.path.join(tempfile.gettempdir(),'fts'); lake=D+'/lake'
 def stats(x): return [int(k) for k in re.findall(r'searched: (\d+)',x)]
 if how!='scan': lake,drop=index.over(B,D,how)
 R=random.Random(seed); rows=pq.read_table(D+'/docs.parquet').to_pylist(); V=json.load(open(D+'/vocab.json'))
-W={r['id']:(None if r['s'] is None else ref.words(r['s'])) for r in rows}
+WS={by:{r['id']:(None if r['s'] is None else ref.stems(r['s'],by)) for r in rows} for by in (None,'english')}; W=WS[None]
 S={r['id']:r['s'] or '' for r in rows}
 C=list(itertools.accumulate(1/(i+2) for i in range(len(V))))
 def some():
@@ -19,27 +19,29 @@ def piece():
     if not x: return some()
     i=R.randrange(len(x)); return ' '.join(x[i:i+R.randrange(1,5)])
 def pred():
+    # Of words, or of stems.
+    by=R.choice([None,None,'english']); more='' if by is None else f", '{by}'"
     k=R.choice(['any','all','phrase','phrase','one'])
     if k=='one':
         q=some()
         while len(ref.words(q))!=1: q=some()
-        return f"hasToken(s, '{q}')",q,'any'
+        return f"hasToken(s, '{q}'{more})",q,'any',by
     q=piece() if k=='phrase' or R.random()<.5 else ' '.join(some() for _ in range(R.randrange(1,4)))
     if R.random()<.2: q=q.upper() if q.isascii() else q
-    return f"{dict(any='hasAnyTokens',all='hasAllTokens',phrase='hasPhrase')[k]}(s, '{q}')",q,k
-def ev(ws,q,k):
+    return f"{dict(any='hasAnyTokens',all='hasAllTokens',phrase='hasPhrase')[k]}(s, '{q}'{more})",q,k,by
+def ev(ws,q,k,by):
     if ws is None: return None
-    b=ref.words(q)
+    b=ref.stems(q,by)
     if not b: return False
     if k=='any': return any(x in ws for x in b)
     if k=='all': return all(x in ws for x in b)
     return any(ws[i:i+len(b)]==b for i in range(len(ws)))
 bad=0; hits=0; served=0
 for i in range(n):
-    p1,q1,k1=pred(); form=R.choice(['one','one','and','or','not','g','andnot','and','like'])
-    p2,q2,k2=pred()
-    a={r['id']:ev(W[r['id']],q1,k1) for r in rows}; g={r['id']:r['g'] for r in rows}
-    b={r['id']:ev(W[r['id']],q2,k2) for r in rows} if form in('and','or','andnot') else None
+    p1,q1,k1,b1=pred(); form=R.choice(['one','one','and','or','not','g','andnot','and','like'])
+    p2,q2,k2,b2=pred()
+    a={r['id']:ev(WS[b1][r['id']],q1,k1,b1) for r in rows}; g={r['id']:r['g'] for r in rows}
+    b={r['id']:ev(WS[b2][r['id']],q2,k2,b2) for r in rows} if form in('and','or','andnot') else None
     if form=='one': cond,want=p1,[x for x in a if a[x]]
     elif form=='and': cond,want=f'{p1} and {p2}',[x for x in a if a[x] and b[x]]
     elif form=='or': cond,want=f'{p1} or {p2}',[x for x in a if a[x] or b[x]]

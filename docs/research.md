@@ -406,6 +406,7 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | T14 | A filter for absent terms, read in blocks (Doris) | CH dropped its own, so measure first | **Missing** |
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
 | T16 | A layer above the indexes that says which of them have a rare term (design 6) | A missing entry means unknown, unless coverage is whole (F6) | **Missing** |
+| T17 | Stemming by [Snowball](https://github.com/snowballstem/snowball) 3.2 (Lucene, Tantivy, PostgreSQL, DuckDB) | F10 | Built, English (`pkg/fts/english.blood`). **Differs:** the search names the stemmer, not the index, so a table without an index answers the same. An index's head names its rules and their version; one of other rules is passed over. No stop words are dropped, as Lucene's and PostgreSQL's English do. Only words that start like a stem that is looked for are stemmed in a scan |
 
 ## Writing files
 
