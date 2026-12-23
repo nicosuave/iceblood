@@ -138,6 +138,7 @@ priv fn bind(spec: ScanSpec, t: iceberg.Table) -> ScanSpec fails { ScanError } {
             .Decimal { scale, .. } => want.kind == .Int && scale == want.scale,
             .Text | .Uuid | .Binary => want.kind == .Str,
             .Float | .Double => want.kind == .Float,
+            .Unknown => want.kind == .Int,
             .Other => want.kind == .Str && f.nested.len() > 0,
             _ => want.kind == .Int && want.scale == 0,
         }
@@ -257,6 +258,26 @@ priv fn read_share(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<icebe
     out
 }
 
+/// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
+/// partition, as Iceberg's own readers do (`PartitionUtil.constantsMap`), or the one both bounds agree on.
+priv fn set_same(mut f: DataFile, e: iceberg.Entry, t: iceberg.Table, spec: ScanSpec) {
+    f.same = [false for _ in spec.columns]
+    for c in 0..spec.columns.len() {
+        let col: view Column = spec.columns[c]
+        if col.nested.len() > 0 || col.part is .Some(_) || spec.place == .Some(c) { continue }
+        let .Some(of) = t.field_by_id(col.field_id) else { continue }
+        if of.typ == .Unknown || iceberg.is_partition(t, e, of) { f.same[c] = f.absent[c] != .Unread; continue }
+        let v: Const = match iceberg.only_value(of, e) {
+            .Some(.Null) => .Null,
+            .Some(.Int(x)) => .Int(x),
+            .Some(.Text(x)) => .Text(x),
+            _ => continue,
+        }
+        f.absent[c] = move v
+        f.same[c] = true
+    }
+}
+
 /// Which of the scan's columns `e` has no NaN in, going by the manifest.
 priv fn no_nans(e: iceberg.Entry, spec: ScanSpec) -> Vec<bool> { [c.kind == .Float && e.bounds.any(|b: iceberg.Bounds| -> bool { b.field_id == c.field_id && b.nans == 0 }) for c in spec.columns] }
 
@@ -276,7 +297,8 @@ priv fn entry_text(t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec, o: ScanOr
     o.first_text(lo, hi, nulls)
 }
 
-priv fn order_ids(spec: ScanSpec) -> Vec<i32> { if spec.order is .Some(o) { [spec.columns[o.col].field_id] } else { [] } }
+/// The columns whose bounds are worth keeping: those that are delivered may have one value all through a file.
+priv fn delivered_ids(spec: ScanSpec) -> Vec<i32> { [c.field_id for c in spec.columns if c.output] }
 
 /// Plans a scan of `t`: manifest list, then every manifest that can matter, then the deletes that
 /// touch a surviving file. Data manifests aren't read when the files are `known`.
@@ -303,10 +325,10 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
     }
     stats.manifests = ms.len() + later.len()
     if known is .None { for m in later { ms.push(m.clone()) } }
-    let ordering: Vec<i32> = order_ids(spec)
+    let kept: Vec<i32> = delivered_ids(spec)
     let ps = iceberg.PruneStats {}
     let entries: Vec<iceberg.Entry> = if known is .Some(es) { es.clone() } else { [] }
-    if ms.len() > 0 { for r in read_manifests(t, ms, preds, ordering, pool) {
+    if ms.len() > 0 { for r in read_manifests(t, ms, preds, kept, pool) {
         match r {
             .Err(e) => fail e.clone(),
             .Ok(part) => {
@@ -328,6 +350,7 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
     for e in data {
         if e.format != "parquet" { fail unsupported(e.url, "data files in ${e.format}") }
         let f = DataFile { url: e.url.clone(), size: e.size, frozen: true, absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq }
+        set_same(mut f, e, t, spec)
         if spec.order is .Some(o) {
             let (best, worst) = entry_places(t, e, spec, o)
             f.best = best
@@ -346,18 +369,37 @@ pub fn plan_table(t: iceberg.Table, known: Option<Vec<iceberg.Entry>>, want: Sca
     p
 }
 
-/// Finds the files that the scan needs only a row count of: it delivers no columns, metadata shows that
-/// every row passes the filters, and no equality delete can apply. Position deletes come off later.
+/// Finds the files that needn't be opened: metadata gives every column to deliver and shows that every row
+/// passes the filters, and no equality delete can apply. Position deletes come off the count later.
 priv fn count_files(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>) {
     if p.spec.order is .Some(_) { return }
-    for c in p.spec.columns { if c.output { return } }
+    if p.spec.only is .Some(_) { return }
     for i in 0..data.len() {
         let e: view iceberg.Entry = data[i]
+        let .Some(blanks) = blanks_of(p.files[i], e, p.spec, deletes.len() == 0) else { continue }
         if e.rows == 0 || !iceberg.entry_all_match(t, e, preds) { continue }
         let keyed: bool = false
         for d in deletes { if d.content == .EqualityDeletes && key_reaches(t, d, e) { keyed = true } }
-        if !keyed { p.files[i].live = .Some(e.rows) }
+        if keyed { continue }
+        p.files[i].live = .Some(e.rows)
+        p.files[i].blanks = move blanks
+        for c in 0..p.spec.columns.len() { if p.spec.columns[c].counted && !p.files[i].same[c] { p.files[i].absent[c] = if p.spec.columns[c].kind == .Str { .Text([]) } else { .Int(0) } } }
     }
+}
+
+/// How many nulls each column of `f` that is delivered has, if that and the one value of the others is all
+/// there is to know. A delete could take away nulls or values, so then no column may have both.
+priv fn blanks_of(f: DataFile, e: iceberg.Entry, spec: ScanSpec, whole: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for c in 0..spec.columns.len() {
+        let known: bool = c < f.same.len() && f.same[c]
+        if known || !spec.columns[c].output { out.push(0); continue }
+        if !spec.columns[c].counted { return .None }
+        let .Some(n) = iceberg.null_count(e, spec.columns[c].field_id) else { return .None }
+        if n > 0 && !whole { return .None }
+        out.push(n)
+    }
+    .Some(out)
 }
 
 /// Whether equality delete `d` could delete a row of data file `e`.
@@ -722,7 +764,11 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         cols.push(p.spec.columns.len())
         p.spec.columns.push(move c)
     }
-    for i in 0..data.len() { p.files[i].absent = absent_values(data[i], t, p.spec)? }
+    for i in 0..data.len() {
+        let all: Vec<Const> = absent_values(data[i], t, p.spec)?
+        // What is known of the columns that were there before stands.
+        for c in p.files[i].absent.len()..all.len() { p.files[i].absent.push(all[c].clone()) }
+    }
     let n: u64 = kf.words.len()
     for g in 0..r.sink.rows.len() {
         let rows: view Vec<i64> = r.sink.rows[g]

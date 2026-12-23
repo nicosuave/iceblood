@@ -184,9 +184,9 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | Built. **Differs:** position deletes are read and subtracted, which is exact too. A filter counts as passed by all rows only when identity partition values or column bounds without nulls prove it, each filter on its own, so SR's case doesn't arise. A file that an equality delete can reach is read |
-| M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | **Missing** |
+| M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | Built, for files that no delete can reach. **Differs:** manifests don't name the writer, so a count is trusted when it covers every row, and one of zero only beside bounds |
 | M3 | MIN and MAX (CH 124583) | Bounds may be loose or cut short: trust exact ones only | **Missing**. On purpose for Iceberg's bounds, until a file's own statistics say they are exact |
-| M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | **Missing** |
+| M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | Built, file by file, so each file goes by its own spec and only identity counts. A partition's value always comes from the manifest, as in Iceberg Java (`PartitionUtil.constantsMap`). **Differs:** a column whose bounds are equal and that has no nulls, or has nothing else, counts as one value too, except for doubles and for text of 16 bytes or more. StarRocks does that only for files it doesn't read at all. A file is opened if a filter isn't proven for all its rows |
 | M5 | DISTINCT from dictionaries (SR 73745) | Only writers that leave no unused entries | **Missing** |
 
 ## Caches and decoding
