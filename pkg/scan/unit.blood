@@ -67,7 +67,7 @@ priv fn index_ranges(meta: parquet.FileMetaData, cols: [Option<u64>], spec: Scan
             if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
                 out.push(objstore.Range { off: cc.offset_index_offset.to_u64(), len: cc.offset_index_length.to_u64() })
             }
-            if (is_filtered(spec, c) || is_ordering(spec, c) || is_in_either(spec, c) || spec.columns[c].within.len() > 0 || spec.columns[c].none_of.len() > 0) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
+            if (is_filtered(spec, c) || is_ordering(spec, c) || is_in_either(spec, c) || spec.columns[c].within.len() > 0 || spec.columns[c].only_null) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
                 out.push(objstore.Range { off: cc.column_index_offset.to_u64(), len: cc.column_index_length.to_u64() })
             }
         }
@@ -276,7 +276,7 @@ priv fn group_proves(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec,
     let .Some(st) = cm.statistics else { return false }
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return false }
-    if leaf.repetition != .Required && st.null_count != .Some(0) { return false }
+    if may_have_nulls(meta, k, st) { return false }
     bounds_prove(spec, c, cm.phys_type, st.min_value, st.max_value)
 }
 
@@ -299,9 +299,19 @@ priv fn keys_reach(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, d
         let .Some(a) = parquet.int_bound(st.min_value, cm.phys_type) else { continue }
         let .Some(b) = parquet.int_bound(st.max_value, cm.phys_type) else { continue }
         if a > b { continue }
-        if !s.reaches(i, a, b, meta.leaves[k].repetition != .Required && st.null_count != .Some(0)) { return false }
+        if !s.reaches(i, a, b, may_have_nulls(meta, k, st)) { return false }
     }
     true
+}
+
+/// Whether a row group's chunk of leaf `k`, with statistics `st`, may hold nulls.
+priv fn may_have_nulls(meta: parquet.FileMetaData, k: u64, st: parquet.Statistics) -> bool {
+    meta.leaves[k].repetition != .Required && !(meta.counts_nulls && st.null_count == .Some(0))
+}
+
+/// The same for page `i` by its column index.
+priv fn page_nulls(meta: parquet.FileMetaData, k: u64, ci: parquet.ColumnIndex, i: u64) -> bool {
+    meta.leaves[k].repetition != .Required && !(meta.counts_nulls && i < ci.nulls.len() && ci.nulls[i] == 0)
 }
 
 priv fn absent_value(df: DataFile, c: u64) -> Const { if c < df.absent.len() { df.absent[c].clone() } else { .Null } }
@@ -394,8 +404,7 @@ priv fn plan_units(
             u.columns[o.col].used = true
         }
         prune_pages(meta, g, cols, bytes, at, spec, mut u, mut stats)?
-        for c in 0..cols.len() { if spec.columns[c].within.len() > 0 { prune_text(meta, g, cols, bytes, at, spec, c, mut u, mut stats)? } }
-        prune_none_of(meta, g, cols, bytes, at, spec, mut u)?
+        for c in 0..cols.len() { if spec.columns[c].within.len() > 0 || spec.columns[c].only_null { prune_text(meta, g, cols, bytes, at, spec, c, mut u, mut stats)? } }
         for lists in spec.either { prune_either(meta, g, cols, bytes, at, spec, lists, mut u)? }
         if !any_live(u.live, 0, rows) {
             stats.groups_pruned += 1
@@ -417,7 +426,14 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
         if cols[c] is .None {
             let v: Const = absent_value(df, c)
             if !const_passes(spec, c, v) { return .None }
-            if spec.columns[c].within.len() > 0 && !(v is .Text(x) && iceberg.any_text(spec.columns[c].within, x, x)) { return .None }
+            let col: view Column = spec.columns[c]
+            let hit: bool = match v {
+                .Null => col.within.len() == 0 || col.within_or_null,
+                .Text(x) => !col.only_null && (col.within.len() == 0 || iceberg.any_text(col.within, x, x)),
+                .Int(_) => !col.only_null,
+                .Unread => true,
+            }
+            if !hit { return .None }
         }
     }
     for lists in spec.either {
@@ -433,22 +449,9 @@ priv fn group_pass_ppm(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>
         pass = pass * p / 1000000
     }
     for c in 0..cols.len() {
-        if spec.columns[c].one_of.len() == 0 && spec.columns[c].within.len() == 0 { continue }
+        if spec.columns[c].one_of.len() == 0 && spec.columns[c].within.len() == 0 && !spec.columns[c].only_null { continue }
         let .Some(k) = cols[c] else { continue }
         if !group_may_have(meta, g, k, spec.columns[c]) { return .None }
-    }
-    for c in 0..cols.len() {
-        let names: [Vec<u8>] = spec.columns[c].none_of
-        if names.len() == 0 { continue }
-        let .Some(k) = cols[c] else {
-            match absent_value(df, c) {
-                .Null => { return .None }
-                .Text(x) => { if holds(names, x) { return .None } }
-                .Int(_) | .Unread => {}
-            }
-            continue
-        }
-        if group_is_one_of(meta, g, k, names) { return .None }
     }
     .Some(pass)
 }
@@ -469,14 +472,6 @@ priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSp
     .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
 }
 
-/// Whether row group `g` has nothing but nulls and one of `names` in column `k`.
-priv fn group_is_one_of(meta: parquet.FileMetaData, g: u64, k: u64, names: [Vec<u8>]) -> bool {
-    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
-    let .Some(st) = cm.statistics else { return false }
-    if st.null_count is .Some(n) && n >= cm.num_values { return true }
-    st.has_min_value && st.has_max_value && bounds_usable(meta.leaves[k]) && all_one(names, st.min_value, st.max_value)
-}
-
 /// Whether bounds show that all values are the same one of `names`. Truncating can only pull bounds
 /// apart, so equal bounds are the exact value.
 priv fn all_one(names: [Vec<u8>], min: [u8], max: [u8]) -> bool { std.slice.cmp(min, max) == .Equal && holds(names, min) }
@@ -484,8 +479,13 @@ priv fn all_one(names: [Vec<u8>], min: [u8], max: [u8]) -> bool { std.slice.cmp(
 priv fn group_may_have(meta: parquet.FileMetaData, g: u64, k: u64, col: Column) -> bool {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return true }
     let .Some(st) = cm.statistics else { return true }
-    if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k]) { return true }
-    may_be_text(col, st.min_value, st.max_value)
+    if st.null_count is .Some(n) && n >= cm.num_values { return col.one_of.len() == 0 && (col.within.len() == 0 || col.within_or_null) }
+    // A count of no nulls means something only where the values were looked at.
+    if !st.has_min_value || !st.has_max_value { return true }
+    let nulls: bool = may_have_nulls(meta, k, st)
+    if col.only_null && !nulls { return false }
+    if !bounds_usable(meta.leaves[k]) { return true }
+    (col.one_of.len() == 0 || any_between(col, st.min_value, st.max_value)) && (col.within.len() == 0 || (nulls && col.within_or_null) || iceberg.any_text(col.within, st.min_value, st.max_value))
 }
 
 /// Whether text from `min` to `max` may pass what `col` is filtered by.
@@ -564,7 +564,7 @@ priv fn prune_pages(
         let dense: u64 = members_ppm(spec, c)
         if ordering && spec.order is .Some(o) {
             for i in 0..np {
-                let nulls: bool = leaf.repetition != .Required && !(i < ci.nulls.len() && ci.nulls[i] == 0)
+                let nulls: bool = page_nulls(meta, k, ci, i)
                 let (first, _) = if ci.null_pages[i] { o.null_places() }
                     else if plain { o.places(order_bound(ci.mins[i], pt), order_bound(ci.maxs[i], pt), nulls) }
                     else { ANY_PLACE }
@@ -574,8 +574,7 @@ priv fn prune_pages(
         }
         if !is_filtered(spec, c) { continue }
         for i in 0..np {
-            let no_nulls: bool = leaf.repetition == .Required || (i < ci.nulls.len() && ci.nulls[i] == 0)
-            u.columns[c].proven.push(plain && no_nulls && !ci.null_pages[i] && bounds_prove(spec, c, pt, ci.mins[i], ci.maxs[i]))
+            u.columns[c].proven.push(plain && !page_nulls(meta, k, ci, i) && !ci.null_pages[i] && bounds_prove(spec, c, pt, ci.mins[i], ci.maxs[i]))
             let (from, to) = page_rows(u.columns[c], i, u.rows)
             let ppm: u64 = 1000000
             if ci.null_pages[i] {
@@ -602,16 +601,20 @@ priv fn prune_pages(
     if any { u.pass_ppm = std.num.max(est, 1) }
 }
 
-/// Clears the rows of every page that has no text in the ranges of column `c`.
+/// Clears the rows of every page that has no text in the ranges of column `c`, or no null where only
+/// those matter.
 priv fn prune_text(
     meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, bytes: [u8], at: objstore.ReadPlan, spec: ScanSpec, c: u64, mut u: Unit, mut stats: ScanStats,
 ) fails { parquet.Error } {
     let np: u64 = u.columns[c].pages.len()
     let .Some(ci) = column_index(meta, g, cols[c], bytes, at, np)? else { return }
     let .Some(k) = cols[c] else { return }
-    if !bounds_usable(meta.leaves[k]) { return }
+    let plain: bool = bounds_usable(meta.leaves[k])
+    let col: view Column = spec.columns[c]
     for i in 0..np {
-        if !ci.null_pages[i] && iceberg.any_text(spec.columns[c].within, ci.mins[i], ci.maxs[i]) { continue }
+        let nulls: bool = ci.null_pages[i] || page_nulls(meta, k, ci, i)
+        let hit: bool = col.within.len() == 0 || (nulls && col.within_or_null) || (!ci.null_pages[i] && (!plain || iceberg.any_text(col.within, ci.mins[i], ci.maxs[i])))
+        if hit && (nulls || !col.only_null) { continue }
         let (from, to) = page_rows(u.columns[c], i, u.rows)
         stats.pages_pruned += 1
         clear_rows(mut u.live, from, to)
@@ -642,24 +645,6 @@ priv fn prune_either(
         for w in 0..reached.len() { reached[w] = reached[w] | left[w] }
     }
     u.live = move reached
-}
-
-/// Clears the pages that hold nothing but nulls and one of the strings that don't matter.
-priv fn prune_none_of(
-    meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, bytes: [u8], at: objstore.ReadPlan, spec: ScanSpec, mut u: Unit,
-) fails { parquet.Error } {
-    for c in 0..cols.len() {
-        let names: [Vec<u8>] = spec.columns[c].none_of
-        if names.len() == 0 { continue }
-        let .Some(k) = cols[c] else { continue }
-        let np: u64 = u.columns[c].pages.len()
-        let .Some(ci) = column_index(meta, g, cols[c], bytes, at, np)? else { continue }
-        for i in 0..np {
-            if !(ci.null_pages[i] || (bounds_usable(meta.leaves[k]) && all_one(names, ci.mins[i], ci.maxs[i]))) { continue }
-            let (from, to) = page_rows(u.columns[c], i, u.rows)
-            clear_rows(mut u.live, from, to)
-        }
-    }
 }
 
 /// Whether page `i` can hold a value in `r`.
@@ -704,7 +689,7 @@ priv fn group_places(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>,
     let .Some(st) = cm.statistics else { return ANY_PLACE }
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return ANY_PLACE }
-    let nulls: bool = leaf.repetition != .Required && st.null_count != .Some(0)
+    let nulls: bool = may_have_nulls(meta, k, st)
     o.places(order_bound(st.min_value, cm.phys_type), order_bound(st.max_value, cm.phys_type), nulls)
 }
 
@@ -717,7 +702,7 @@ priv fn group_text(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, d
     let .Some(st) = cm.statistics else { return [] }
     let leaf: view parquet.LeafColumn = meta.leaves[k]
     if !st.has_min_value || !st.has_max_value || !bounds_usable(leaf) { return [] }
-    o.first_text(st.min_value, st.max_value, leaf.repetition != .Required && st.null_count != .Some(0))
+    o.first_text(st.min_value, st.max_value, may_have_nulls(meta, k, st))
 }
 
 /// Clears the rows of `u` known to be past `bar` in the scan's order, and says whether any is left.
