@@ -19,6 +19,16 @@ Otherwise a table is a directory under `--warehouse` (the current directory by d
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
 
+## Geometries
+
+Columns of the types geometry and geography hold well-known binary. They print as text (`POINT (1 2)`), become text and
+bytes and come from them by a cast, and can be compared, sorted, grouped and joined on as bytes, as in DuckDB. There are
+`st_astext`, `st_aswkb`, `st_asgeojson`, `st_geomfromtext`, `st_geomfromwkb`, `st_geomfromgeojson`, `st_point`, `st_x` to
+`st_m`, `st_xmin` to `st_mmax`, `st_geometrytype`, `st_crs`, `st_setcrs`, `vertex_extract` and `&&`
+(`st_intersects_extent`). In Arrow they are GeoArrow's `geoarrow.wkb` with the column's reference system.
+
+Geometric computation, such as distances and areas, isn't there.
+
 ## Storage
 
 Tables can be in any of these stores, and are read in the same way from each:
