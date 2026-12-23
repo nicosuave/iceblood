@@ -14,6 +14,8 @@ queries over TPC-H's `lineitem` that want the first rows, groups or values of so
 python tests/exec/against_duckdb.py ./iceblood /data/tpch_sf1 lineitem tests/exec/first
 ```
 
+`large_pages.py BIN LAKE QUERIES` adds up what a folder of queries takes with and without large memory pages.
+
 The checks of the answers are in [sql-compare](../sql-compare/README.md). Build with its `tiny.sh` for them:
 tables large enough for every core's paths would take too long to compare.
 
