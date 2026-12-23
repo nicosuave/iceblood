@@ -1,0 +1,136 @@
+/// What a ranking has to know of a whole table before a text index can answer it: the data files, which of their
+/// rows are deleted, and what the files that no index covers add to the totals.
+///
+/// An index numbers rows, so all deletes are turned into row numbers first. Those of equality deletes aren't
+/// written down anywhere: a scan of the key columns alone tells which rows are left.
+namespace scan
+
+/// The data files of a table, and which of their rows are deleted, ascending: a list for each file.
+pub struct WholeTable {
+    priv data: Vec<iceberg.Entry>,
+    priv gone: Vec<Vec<u64>>,
+}
+
+/// Those of `t`. `.None` if its deletes can't be read, as `opt` has no unit to scan with.
+pub fn whole_table(t: iceberg.Table, pool: objstore.Pool, opt: ScanOptions) -> Option<WholeTable> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+    let all: Vec<iceberg.Manifest> = manifests_of(t, pool)?
+    let deletes: Vec<iceberg.Entry> = []
+    for r in read_manifests(t, [m.clone() for m in all if m.deletes], [], [], pool) {
+        match r {
+            .Err(e) => fail e.clone(),
+            .Ok(part) => { for e in part.entries { deletes.push(e.clone()) } }
+        }
+    }
+    let keyed: Vec<iceberg.Entry> = [d.clone() for d in deletes if d.content == .EqualityDeletes]
+    let ids: Vec<i32> = []
+    for d in keyed { for id in d.equality_ids { if !ids.contains(id) { ids.push(id) } } }
+    let data: Vec<iceberg.Entry> = data_in(t, all, ids, pool)?
+    // Without a part to scan with, the deletes wouldn't be read.
+    if deletes.len() > 0 && data.len() > 0 && opt.part == 0 { return .None }
+    let hit: Vec<u64> = [i for i in 0..data.len() if keyed.any(|d: iceberg.Entry| -> bool { key_reaches(t, d, data[i]) })]
+    if hit.len() == data.len() && data.len() > 0 { return .Some(WholeTable { gone: rows_without(t, data, hit, pool, opt)?, data: move data }) }
+    let (gone, _) = deleted_rows(data, [d.clone() for d in deletes if d.content != .EqualityDeletes], pool, opt)?
+    // A scan of these files leaves out what any delete takes, so its answer replaces the one above.
+    if hit.len() > 0 {
+        let found: Vec<Vec<u64>> = rows_without(t, data, hit, pool, opt)?
+        for i in hit { gone[i] = found[i].clone() }
+    }
+    .Some(WholeTable { data: move data, gone: move gone })
+}
+
+/// The rows that a scan of the files `some` of `data` doesn't deliver, for each of `data`, ascending. It reads the columns
+/// of equality deletes only, and those only where a key may be.
+priv fn rows_without(t: iceberg.Table, data: Vec<iceberg.Entry>, some: Vec<u64>, pool: objstore.Pool, opt: ScanOptions) -> Vec<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 && opt.part > 0 {
+    let spec = ScanSpec { columns: [Column { field_id: -1, name: "", kind: .Int }], ranges: [], place: .Some(0) }
+    let r: ScanResult<LiveRows> = run<(), LiveRows>(.Listed { table: t.clone(), files: [data[i].clone() for i in some], seen: some.len() }, spec, pool, opt, (), LiveRows {})?
+    let of: Map<str, u64> = Map.new()
+    for k in 0..r.urls.len() { of.insert(r.urls[k].clone(), k) }
+    let out: Vec<Vec<u64>> = [[] for _ in data]
+    for i in some {
+        let none: Vec<u64> = []
+        let live: view Vec<u64> = if of.lookup(data[i].url) is .Some(k) && k < r.sink.files.len() { r.sink.files[k] } else { none }
+        for w in 0..(data[i].rows + 63) / 64 {
+            let dead: u64 = if w < live.len() { ~live[w] } else { std.u64.MAX }
+            while dead != 0 {
+                let row: u64 = w * 64 + std.u64.trailing_zeros(dead)
+                dead = dead & (dead - 1)
+                if row < data[i].rows { out[i].push(row) }
+            }
+        }
+    }
+    out
+}
+
+/// The rows that a scan delivers, a bit for each, by file. The spec's one column is the row's place.
+priv struct LiveRows {
+    priv files: Vec<Vec<u64>> = [],
+}
+
+/// Makes room for `words` words of bits of file `file`.
+priv fn LiveRows.reach(mut s: LiveRows, file: u64, words: u64) {
+    if s.files.len() <= file { for _ in s.files.len()..file + 1 { s.files.push([]) } }
+    let n: u64 = s.files[file].len()
+    if n < words { s.files[file].append_copy(Vec.filled(words - n, 0)) }
+}
+
+impl Sink<()> for LiveRows {
+    fn batch(mut s: Self, _none: (), b: Batch, _names: [parquet.StrTable]) {
+        for w in 0..b.sel.len() {
+            let bits: u64 = b.sel[w]
+            while bits != 0 {
+                let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
+                bits = bits & (bits - 1)
+                let (file, row) = split_place(b.ints[0][i])
+                s.reach(file, row / 64 + 1)
+                s.files[file][row / 64] |= 1u64 << (row % 64)
+            }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) {
+        for f in 0..other.files.len() {
+            s.reach(f, other.files[f].len())
+            for w in 0..other.files[f].len() { s.files[f][w] |= other.files[f][w] }
+        }
+    }
+    fn fork(_s: Self) -> Self { LiveRows {} }
+}
+
+/// Adds to `out` what the rows of the files `loose` have that aren't deleted, by reading their texts.
+priv fn add_loose(mut out: WordTotals, t: iceberg.Table, field: i32, loose: Vec<iceberg.Entry>, words: Vec<Vec<u8>>, pool: objstore.Pool, opt: ScanOptions) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 && opt.part > 0 {
+    let .Some(f) = t.field_by_id(field) else { return }
+    let spec = ScanSpec { columns: [Column { field_id: -1, name: f.name.clone(), kind: .Str, loose: true }], ranges: [] }
+    let n: u64 = loose.len()
+    let r: ScanResult<Counted> = run<Vec<Vec<u8>>, Counted>(.Listed { table: t.clone(), files: loose.clone(), seen: n }, spec, pool, opt, words.clone(), Counted { totals: WordTotals { having: [0 for _ in words] } })?
+    out.add(r.sink.totals)
+}
+
+priv fn WordTotals.add(mut t: WordTotals, more: WordTotals) {
+    t.texts += more.texts
+    t.words += more.words
+    for w in 0..more.having.len() { t.having[w] += more.having[w] }
+}
+
+/// Counts the words of the texts that a scan of their column delivers.
+priv struct Counted {
+    priv totals: WordTotals,
+}
+
+impl Sink<Vec<Vec<u8>>> for Counted {
+    fn batch(mut s: Self, words: Vec<Vec<u8>>, b: Batch, names: [parquet.StrTable]) {
+        for w in 0..b.sel.len() {
+            let bits: u64 = b.sel[w]
+            while bits != 0 {
+                let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
+                bits = bits & (bits - 1)
+                let id: u32 = b.ids[0][i]
+                if id == parquet.NULL_ID { continue }
+                let text: [u8] = names[0].at(id.to_u64())
+                s.totals.texts += 1
+                s.totals.words += fts.count_words(text, [])
+                for k in 0..words.len() { if fts.has_words(text, [words[k].clone()], .Any) { s.totals.having[k] += 1 } }
+            }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.totals.add(other.totals) }
+    fn fork(s: Self) -> Self { Counted { totals: WordTotals { having: [0 for _ in s.totals.having] } } }
+}
