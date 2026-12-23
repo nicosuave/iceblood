@@ -1,0 +1,618 @@
+/// A pattern as a tree. What is allowed and what it means follow RE2's parser (parse.cc), which DuckDB uses.
+namespace regex
+
+/// Why a pattern is refused, in RE2's words.
+@derive(Eq, Show)
+pub struct BadPattern {
+    pub what: str,
+}
+
+@derive(Copy, Eq)
+pub struct Options {
+    /// Letters match in either case.
+    pub fold: bool = false,
+    /// `.` also matches the end of a line.
+    pub dot_all: bool = false,
+    /// The pattern is a plain text.
+    pub literal: bool = false,
+    /// The whole text has to match.
+    pub whole: bool = false,
+}
+
+/// What a place in the text must be like.
+@derive(Copy, Eq)
+pub enum Place {
+    TextStart
+    TextEnd
+    LineStart
+    LineEnd
+    WordEdge
+    NoWordEdge
+}
+
+pub enum Node {
+    Empty
+    /// One character of these runs, which are in order and apart. None at all never matches.
+    Chars { runs: Vec<(u32, u32)> }
+    /// Any one byte.
+    Byte
+    At(Place)
+    Group { index: u32, of: Node }
+    Each { of: Vec<Node> }
+    Either { of: Vec<Node> }
+    /// `most` is `.None` without a limit. `counted` is one written with braces.
+    Loop { of: Node, least: u32, most: Option<u32>, lazy: bool, counted: bool }
+}
+
+priv const LAST_CHAR: u32 = 0x10ffff
+/// No repetition may copy what it repeats more often than this, nested ones multiplied.
+priv const MOST_REPEATS: u32 = 1000
+/// How deep groups may be nested, so that reading them doesn't run out of stack.
+priv const DEEPEST: u64 = 500
+
+pub struct Reader {
+    priv s: Vec<u8>,
+    priv at: u64,
+    priv fold: bool,
+    priv dot_all: bool,
+    /// Whether `^` and `$` also match at line ends.
+    priv lines: bool,
+    priv lazy: bool,
+    priv groups: u32,
+    priv deep: u64,
+}
+
+priv fn bad(what: str) -> BadPattern { BadPattern { what: what.clone() } }
+
+pub fn Reader.left(r: Reader) -> u64 { r.s.len() - r.at }
+
+/// The byte `k` further on, or 0.
+pub fn Reader.peek(r: Reader, k: u64) -> u8 { if r.at + k < r.s.len() { r.s[r.at + k] } else { 0 } }
+
+pub fn Reader.text(r: Reader, from: u64) -> str { std.text.from_utf8_lossy(r.s[from..r.at]) }
+
+/// The next character, of which there must be one.
+@overflow(wrap)
+pub fn Reader.char(mut r: Reader) -> u32 {
+    if r.at >= r.s.len() { return 0 }
+    let b: u32 = r.s[r.at].to_u32()
+    r.at += 1
+    if b < 0xc0 { return b }
+    let more: u64 = if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+    let c: u32 = b & (0x3fu32 >> more.to_u32())
+    for _ in 0..more {
+        if r.at >= r.s.len() { break }
+        c = (c << 6) | (r.s[r.at].to_u32() & 0x3f)
+        r.at += 1
+    }
+    c
+}
+
+/// Reads `pattern`, and says how many groups it has.
+priv fn read_pattern(pattern: str, o: Options) -> (Node, u32) fails { BadPattern } {
+    let r = Reader { s: std.bytes.of_str(pattern), at: 0, fold: o.fold, dot_all: o.dot_all, lines: false, lazy: false, groups: 0, deep: 0 }
+    if o.literal {
+        let all: Vec<Node> = []
+        while r.left() > 0 {
+            let c: u32 = r.char()
+            all.push(r.one(c))
+        }
+        return (.Each { of: move all }, 0)
+    }
+    let out: Node = r.choices()?
+    if r.left() > 0 { fail bad("unexpected ): $pattern") }
+    (move out, r.groups)
+}
+
+/// Exactly `c`, in either case where that is asked for.
+pub fn Reader.one(r: Reader, c: u32) -> Node {
+    if !r.fold { return .Chars { runs: [(c, c)] } }
+    let runs: Vec<(u32, u32)> = []
+    add_folded(mut runs, c, c)
+    .Chars { runs: tidy(runs) }
+}
+
+/// Parts between `|`, up to a closing bracket or the end.
+pub fn Reader.choices(mut r: Reader) -> Node fails { BadPattern } {
+    let all: Vec<Node> = []
+    loop {
+        all.push(r.row()?)
+        if r.left() == 0 || r.peek(0) != '|' { break }
+        r.at += 1
+    }
+    if all.len() == 1 { all[0].clone() } else { .Either { of: move all } }
+}
+
+/// Parts one after the other.
+pub fn Reader.row(mut r: Reader) -> Node fails { BadPattern } {
+    let all: Vec<Node> = []
+    // Where the last repetition began, if nothing came after it.
+    let repeated: Option<u64> = .None
+    while r.left() > 0 {
+        let from: u64 = r.at
+        let again: Option<u64> = .None
+        match r.peek(0) {
+            '|' | ')' => { break }
+            '(' => { if r.group()? is .Some(x) { all.push(x.clone()) } }
+            '^' => {
+                r.at += 1
+                all.push(.At(if r.lines { .LineStart } else { .TextStart }))
+            }
+            '$' => {
+                r.at += 1
+                all.push(.At(if r.lines { .LineEnd } else { .TextEnd }))
+            }
+            '.' => {
+                r.at += 1
+                all.push(.Chars { runs: if r.dot_all { [(0, LAST_CHAR)] } else { [(0, 9), (11, LAST_CHAR)] } })
+            }
+            '[' => { all.push(r.set()?) }
+            '*' | '+' | '?' | '{' => {
+                let limits: Option<(u32, Option<u32>)> = match r.peek(0) {
+                    '*' => .Some((0, .None)),
+                    '+' => .Some((1, .None)),
+                    '?' => .Some((0, .Some(1))),
+                    _ => r.limits(),
+                }
+                let counted: bool = r.peek(0) == '{'
+                let Some((least, most)) = limits else {
+                    r.at += 1
+                    all.push(r.one('{'))
+                    repeated = .None
+                    continue
+                }
+                if counted { r.at = r.brace_end() } else { r.at += 1 }
+                let lazy: bool = r.lazy
+                if r.peek(0) == '?' {
+                    r.at += 1
+                    lazy = !lazy
+                }
+                if repeated is .Some(k) { fail bad("bad repetition operator: ${r.text(k)}") }
+                if counted && (least > MOST_REPEATS || (most is .Some(m) && (m > MOST_REPEATS || m < least))) { fail bad("invalid repetition size: ${r.text(from)}") }
+                if all.len() == 0 { fail bad("no argument for repetition operator: ${r.text(from)}") }
+                let last: Node = all.pop() ?? .Empty
+                let whole: Node = repeat(last, least, most, lazy, counted)
+                if counted && (least >= 2 || (most ?? 0) >= 2) && repeats_left(whole, MOST_REPEATS) == 0 { fail bad("invalid repetition size: ${r.text(from)}") }
+                all.push(move whole)
+                again = .Some(from)
+            }
+            '\\' => { r.escaped(mut all)? }
+            _ => {
+                let c: u32 = r.char()
+                all.push(r.one(c))
+            }
+        }
+        repeated = again
+    }
+    if all.len() == 0 { return .Empty }
+    if all.len() == 1 { all[0].clone() } else { .Each { of: move all } }
+}
+
+/// `x` repeated. A repetition of a repetition of the same kind is one of both.
+priv fn repeat(x: Node, least: u32, most: Option<u32>, lazy: bool, counted: bool) -> Node {
+    if !counted && x is .Loop { of, least: l, most: m, lazy: z, counted: false } && z == lazy {
+        if l == least && m == most { return x.clone() }
+        return .Loop { of: of.clone(), least: 0, most: .None, lazy: lazy, counted: false }
+    }
+    .Loop { of: x.clone(), least: least, most: most, lazy: lazy, counted: counted }
+}
+
+/// How often `x` could still be copied, of `left` times.
+priv fn repeats_left(x: Node, left: u32) -> u32 {
+    match x {
+        .Loop { of, least, most, counted, .. } => {
+            let m: u32 = most ?? least
+            repeats_left(of, if counted && m > 0 { left / m } else { left })
+        }
+        .Group { of, .. } => repeats_left(of, left),
+        .Each { of } | .Either { of } => {
+            let out: u32 = left
+            for y in of { out = std.num.min(out, repeats_left(y, left)) }
+            out
+        }
+        _ => left,
+    }
+}
+
+/// A number at `at`, without leading zeros.
+pub fn Reader.number(r: Reader, mut at: u64) -> Option<u32> {
+    let from: u64 = at
+    let n: u32 = 0
+    while at < r.s.len() && r.s[at] >= '0' && r.s[at] <= '9' {
+        if n >= 100_000_000 || (at > from && r.s[from] == '0') { return .None }
+        n = n * 10 + (r.s[at] - '0').to_u32()
+        at += 1
+    }
+    if at == from { .None } else { .Some(n) }
+}
+
+/// What braces at the reader's place say, or `.None` if they are no repetition.
+pub fn Reader.limits(r: Reader) -> Option<(u32, Option<u32>)> {
+    let at: u64 = r.at + 1
+    let least: u32 = r.number(mut at)?
+    let most: Option<u32> = .Some(least)
+    if at < r.s.len() && r.s[at] == ',' {
+        at += 1
+        most = if at < r.s.len() && r.s[at] == '}' { .None } else { .Some(r.number(mut at)?) }
+    }
+    if at < r.s.len() && r.s[at] == '}' { .Some((least, most)) } else { .None }
+}
+
+pub fn Reader.brace_end(r: Reader) -> u64 {
+    let at: u64 = r.at
+    while at < r.s.len() && r.s[at] != '}' { at += 1 }
+    std.num.min(at + 1, r.s.len())
+}
+
+/// A group, or `.None` for one that only sets flags for what follows.
+pub fn Reader.group(mut r: Reader) -> Option<Node> fails { BadPattern } {
+    let from: u64 = r.at
+    let (fold, dot_all, lines, lazy): (bool, bool, bool, bool) = (r.fold, r.dot_all, r.lines, r.lazy)
+    r.at += 1
+    let index: Option<u32> = .None
+    if r.peek(0) == '?' {
+        r.at += 1
+        if r.peek(0) == 'P' && r.peek(1) == '<' && r.left() > 2 {
+            r.at += 2
+            let start: u64 = r.at
+            while r.left() > 0 && r.peek(0) != '>' { r.at += 1 }
+            let name: str = r.text(start)
+            if r.left() == 0 { fail bad("invalid named capture group: ${r.text(from)}") }
+            r.at += 1
+            if !names_well(name) { fail bad("invalid named capture group: ${r.text(from)}") }
+            r.groups += 1
+            index = .Some(r.groups)
+        } else if !r.flags(from)? { return .None }
+    } else {
+        r.groups += 1
+        index = .Some(r.groups)
+    }
+    r.deep += 1
+    if r.deep > DEEPEST { fail bad("groups are nested too deep") }
+    let inside: Node = r.choices()?
+    r.deep -= 1
+    if r.left() == 0 { fail bad("missing ): ${std.text.from_utf8_lossy(r.s)}") }
+    r.at += 1
+    r.fold = fold
+    r.dot_all = dot_all
+    r.lines = lines
+    r.lazy = lazy
+    .Some(if index is .Some(i) { .Group { index: i, of: move inside } } else { inside })
+}
+
+/// Flags after `(?`. Whether a group follows them.
+pub fn Reader.flags(mut r: Reader, from: u64) -> bool fails { BadPattern } {
+    let on: bool = true
+    let some: bool = true
+    let (fold, dot_all, lines, lazy): (bool, bool, bool, bool) = (r.fold, r.dot_all, r.lines, r.lazy)
+    loop {
+        if r.left() == 0 { fail bad("invalid perl operator: ${r.text(from)}") }
+        let c: u32 = r.char()
+        match c {
+            'i' => { fold = on }
+            'm' => { lines = on }
+            's' => { dot_all = on }
+            'U' => { lazy = on }
+            '-' if on => {
+                on = false
+                some = false
+                continue
+            }
+            ':' | ')' if some => {
+                r.fold = fold
+                r.dot_all = dot_all
+                r.lines = lines
+                r.lazy = lazy
+                return c == ':'
+            }
+            _ => { fail bad("invalid perl operator: ${r.text(from)}") }
+        }
+        some = true
+    }
+}
+
+/// Whether `s` can name a group.
+priv fn names_well(s: str) -> bool {
+    let r = Reader { s: std.bytes.of_str(s), at: 0, fold: false, dot_all: false, lines: false, lazy: false, groups: 0, deep: 0 }
+    if r.left() == 0 { return false }
+    let plain: bool = true
+    for b in r.s { plain = plain && (b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_') }
+    if plain { return true }
+    let runs: Vec<(u32, u32)> = []
+    for k in ["Lu", "Ll", "Lt", "Lm", "Lo", "Nl", "Mn", "Mc", "Nd", "Pc"] { runs.append_copy(class_named(k) ?? []) }
+    runs = tidy(runs)
+    while r.left() > 0 {
+        let c: u32 = r.char()
+        if !holds_char(runs, c) { return false }
+    }
+    true
+}
+
+priv fn holds_char(runs: Vec<(u32, u32)>, c: u32) -> bool {
+    for (a, b) in runs { if c >= a && c <= b { return true } }
+    false
+}
+
+/// What a backslash outside of brackets begins.
+pub fn Reader.escaped(mut r: Reader, mut all: Vec<Node>) fails { BadPattern } {
+    let next: u8 = r.peek(1)
+    let place: Option<Place> = match next {
+        'b' => .Some(.WordEdge),
+        'B' => .Some(.NoWordEdge),
+        'A' => .Some(.TextStart),
+        'z' => .Some(.TextEnd),
+        _ => .None,
+    }
+    if place is .Some(p) {
+        r.at += 2
+        all.push(.At(p))
+        return
+    }
+    if next == 'C' {
+        r.at += 2
+        all.push(.Byte)
+        return
+    }
+    if next == 'Q' {
+        r.at += 2
+        while r.left() > 0 {
+            if r.peek(0) == '\\' && r.peek(1) == 'E' {
+                r.at += 2
+                break
+            }
+            let c: u32 = r.char()
+            all.push(r.one(c))
+        }
+        return
+    }
+    let runs: Vec<(u32, u32)> = []
+    if r.class(mut runs)? {
+        all.push(.Chars { runs: tidy(runs) })
+        return
+    }
+    let c: u32 = r.escape()?
+    all.push(r.one(c))
+}
+
+/// Adds the class that `\d`, `\pL` or their like at the reader's place name. Whether there was one.
+pub fn Reader.class(mut r: Reader, mut runs: Vec<(u32, u32)>) -> bool fails { BadPattern } {
+    if r.peek(0) != '\\' { return false }
+    let from: u64 = r.at
+    let kind: u8 = r.peek(1)
+    if kind == 'p' || kind == 'P' {
+        r.at += 2
+        if r.left() == 0 { fail bad("invalid character class range: ${r.text(from)}") }
+        let start: u64 = r.at
+        let name: str = ""
+        if r.char() == '{' {
+            start = r.at
+            while r.left() > 0 && r.peek(0) != '}' { r.at += 1 }
+            if r.left() == 0 { fail bad("invalid character class range: ${r.text(from)}") }
+            name = r.text(start)
+            r.at += 1
+        } else { name = r.text(start) }
+        let not: bool = kind == 'P'
+        if name.starts_with("^") {
+            not = !not
+            name = name[1..name.len()].clone()
+        }
+        let Some(have) = class_named(name) else { fail bad("invalid character class range: ${r.text(from)}") }
+        r.add_class(have, not, mut runs)
+        return true
+    }
+    let name: str = match kind {
+        'd' | 'D' => "digit",
+        's' | 'S' => "perl_space",
+        'w' | 'W' => "word",
+        _ => return false,
+    }
+    r.at += 2
+    r.add_class(ascii_class(name) ?? [], kind < 'a', mut runs)
+    true
+}
+
+/// Adds a class or, with `not`, everything outside it.
+pub fn Reader.add_class(r: Reader, have: Vec<(u32, u32)>, not: bool, mut runs: Vec<(u32, u32)>) {
+    let mine: Vec<(u32, u32)> = have.clone()
+    if r.fold {
+        mine = []
+        for (a, b) in have { add_folded(mut mine, a, b) }
+    }
+    runs.append_copy(if not { others(tidy(mine)) } else { mine })
+}
+
+/// A character written with a backslash.
+@overflow(wrap)
+pub fn Reader.escape(mut r: Reader) -> u32 fails { BadPattern } {
+    let from: u64 = r.at
+    r.at += 1
+    if r.left() == 0 { fail bad("trailing \\") }
+    let c: u32 = r.char()
+    match c {
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            // One digit alone other than 0 would refer to a group, which can't be matched in one pass.
+
+            if c != '0' && !is_octal(r.peek(0)) { fail bad("invalid escape sequence: ${r.text(from)}") }
+            let n: u32 = c - '0'
+            for _ in 0..2 {
+                if !is_octal(r.peek(0)) { break }
+                n = n * 8 + (r.peek(0) - '0').to_u32()
+                r.at += 1
+            }
+            return n
+        }
+        'x' => {
+            let n: u32 = 0
+            let digits: u64 = 0
+            let braces: bool = r.peek(0) == '{'
+            if braces { r.at += 1 }
+            while r.left() > 0 && (braces || digits < 2) {
+                let d: u32 = hex_digit(r.peek(0)) ?? { break }
+                n = n * 16 + d
+                r.at += 1
+                digits += 1
+                if n > LAST_CHAR { fail bad("invalid escape sequence: ${r.text(from)}") }
+            }
+            if braces {
+                if r.peek(0) != '}' || digits == 0 { fail bad("invalid escape sequence: ${r.text(from)}") }
+                r.at += 1
+            } else if digits < 2 { fail bad("invalid escape sequence: ${r.text(from)}") }
+            return n
+        }
+        'n' => { return 10 }
+        'r' => { return 13 }
+        't' => { return 9 }
+        'a' => { return 7 }
+        'f' => { return 12 }
+        'v' => { return 11 }
+        _ => {}
+    }
+    let word: bool = c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'
+    if c >= 0x80 || word { fail bad("invalid escape sequence: ${r.text(from)}") }
+    c
+}
+
+priv fn is_octal(b: u8) -> bool { b >= '0' && b <= '7' }
+
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// Characters in brackets.
+pub fn Reader.set(mut r: Reader) -> Node fails { BadPattern } {
+    let from: u64 = r.at
+    r.at += 1
+    let not: bool = r.peek(0) == '^'
+    if not { r.at += 1 }
+    let runs: Vec<(u32, u32)> = []
+    let first: bool = true
+    while r.left() > 0 && (r.peek(0) != ']' || first) {
+        first = false
+        if r.peek(0) == '[' && r.peek(1) == ':' && r.left() > 2 {
+            let start: u64 = r.at + 2
+            let end: u64 = start
+            while end + 1 < r.s.len() && !(r.s[end] == ':' && r.s[end + 1] == ']') { end += 1 }
+            if end + 1 < r.s.len() {
+                let name: str = std.text.from_utf8_lossy(r.s[start..end])
+                r.at = end + 2
+                let inverse: bool = name.starts_with("^")
+                let Some(have) = ascii_class(if inverse { name[1..name.len()].clone() } else { name.clone() }) else { fail bad("invalid character class range: ${r.text(start - 2)}") }
+                r.add_class(have, inverse, mut runs)
+                continue
+            }
+        }
+        if r.class(mut runs)? { continue }
+        let start: u64 = r.at
+        let a: u32 = r.set_char(from)?
+        let b: u32 = a
+        if r.peek(0) == '-' && r.left() >= 2 && r.peek(1) != ']' {
+            r.at += 1
+            b = r.set_char(from)?
+            if b < a { fail bad("invalid character class range: ${r.text(start)}") }
+        }
+        if r.fold { add_folded(mut runs, a, b) } else { runs.push((a, b)) }
+    }
+    if r.left() == 0 { fail bad("missing ]: ${r.text(from)}") }
+    r.at += 1
+    runs = tidy(runs)
+    .Chars { runs: if not { others(runs) } else { runs } }
+}
+
+pub fn Reader.set_char(mut r: Reader, from: u64) -> u32 fails { BadPattern } {
+    if r.left() == 0 { fail bad("missing ]: ${r.text(from)}") }
+    if r.peek(0) == '\\' { r.escape()? } else { r.char() }
+}
+
+/// Runs in order, those that touch joined.
+priv fn tidy(runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let all: Vec<(u32, u32)> = runs.clone()
+    all.sort_by(|a: (u32, u32), b: (u32, u32)| -> Ordering { a.0.cmp(b.0) })
+    let out: Vec<(u32, u32)> = []
+    for (a, b) in all {
+        if out.len() > 0 && a <= out[out.len() - 1].1 + 1 { out[out.len() - 1].1 = std.num.max(out[out.len() - 1].1, b) } else { out.push((a, b)) }
+    }
+    out
+}
+
+/// Every character outside tidy `runs`.
+priv fn others(runs: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let next: u32 = 0
+    for (a, b) in runs {
+        if a > next { out.push((next, a - 1)) }
+        next = b + 1
+    }
+    if next <= LAST_CHAR { out.push((next, LAST_CHAR)) }
+    out
+}
+
+/// A class of Unicode's, by its short name or a script's.
+priv fn class_named(name: str) -> Option<Vec<(u32, u32)>> {
+    if name == "Any" { return .Some([(0, LAST_CHAR)]) }
+    for (n, runs) in CLASSES {
+        if n != name { continue }
+        let out: Vec<(u32, u32)> = []
+        let at: u32 = 0
+        for run in runs.split(" ") {
+            let (gap, more): (u32, u32) = (0, 0)
+            let after: bool = false
+            for b in std.bytes.of_str(run) {
+                if b == '+' { after = true } else if after { more = more * 16 + (hex_digit(b) ?? 0) } else { gap = gap * 16 + (hex_digit(b) ?? 0) }
+            }
+            out.push((at + gap, at + gap + more))
+            at += gap + more + 1
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+/// POSIX's classes, which are of ASCII only.
+priv fn ascii_class(name: str) -> Option<Vec<(u32, u32)>> {
+    .Some(match name {
+        "alnum" => [('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => [('A', 'Z'), ('a', 'z')],
+        "ascii" => [(0, 127)],
+        "blank" => [(9, 9), (32, 32)],
+        "cntrl" => [(0, 31), (127, 127)],
+        "digit" => [('0', '9')],
+        "graph" => [(33, 126)],
+        "lower" => [('a', 'z')],
+        "print" => [(32, 126)],
+        "punct" => [(33, 47), (58, 64), (91, 96), (123, 126)],
+        "space" => [(9, 13), (32, 32)],
+        // Without the vertical tab.
+        "perl_space" => [(9, 10), (12, 13), (32, 32)],
+        "upper" => [('A', 'Z')],
+        "word" => [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+        "xdigit" => [('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return .None,
+    })
+}
+
+/// Adds `a..b` and every character that is one of them in another case.
+@overflow(wrap)
+priv fn add_folded(mut runs: Vec<(u32, u32)>, a: u32, b: u32) {
+    for (x, y) in runs { if a >= x && b <= y { return } }
+    runs.push((a, b))
+    for (lo, hi, way, by) in FOLDS {
+        if hi < a { continue }
+        if lo > b { return }
+        let (x, y): (u32, u32) = (std.num.max(a, lo), std.num.min(b, hi))
+        match way {
+            0 => add_folded(mut runs, x + by.to_u32(), y + by.to_u32()),
+            1 => add_folded(mut runs, x & 0xffff_fffe, y | 1),
+            2 => add_folded(mut runs, (x - 1) | 1, if y % 2 == 1 { y + 1 } else { y }),
+            _ => {
+                for c in x..y + 1 {
+                    if (c - lo) % 2 == 1 { continue }
+                    let other: u32 = if (c % 2 == 0) == (way == 3) { c + 1 } else { c - 1 }
+                    add_folded(mut runs, other, other)
+                }
+            }
+        }
+    }
+}

@@ -59,12 +59,8 @@ They can be compared, sorted, grouped, joined on and unnested. A lambda can't ho
 
 ## Not supported
 
-`ASOF` joins, `PIVOT`, `TRY_CAST`, `DISTINCT ON`, `NATURAL` and `SEMI` joins, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
-`SET`, transactions (`BEGIN`), and table functions such as `range`, `generate_series` and
-`read_csv`.
-
-**`ANTI JOIN` gives wrong answers:** `from a anti join b using (id)` reads `anti` as another name for `a` and runs an
-inner join. Use `where not exists (..)`. `asof join .. using` is misread the same way.
+`ASOF` joins, `PIVOT`, `DISTINCT ON`, `UNION BY NAME`, `USING SAMPLE`, `SUMMARIZE`,
+`SET`, transactions (`BEGIN`), and the table function `read_csv`.
 
 ## Variants
 
