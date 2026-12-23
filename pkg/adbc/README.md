@@ -52,8 +52,11 @@ timestamps and nulls. Binding by name isn't supported.
 
 ## Limits
 
-Not there yet: partitioned results and statistics. iceblood only reads, so there is no
-ingestion, and there are no transactions: autocommit can't be turned off.
+`INSERT`, `UPDATE`, `DELETE` and other statements that change tables work when the server runs with
+`--allow-writes`, and answer with the number of rows.
+
+Not there yet: partitioned results, statistics and bulk ingestion. There are no transactions: autocommit can't
+be turned off.
 
 ## Inside
 

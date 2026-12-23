@@ -90,6 +90,28 @@ type. Whole numbers that a query computes are `BIGINT`, unsigned ones of 64 bits
 
 `COPY .. FROM` fills a table's columns by place, like `insert into .. from read_parquet(..)`, which has more options.
 
+## Where the time goes
+
+`EXPLAIN query` prints the plan. `EXPLAIN ANALYZE query` runs the query and prints what each step did instead of the answer:
+
+```
+7 rows in 131.79 ms, of which planning 41.68 ms, 2.14 MB in 9 requests
+
+2. scan lineitem: 7 rows in 48.35 ms, 2.09 MB in 7 requests
+   read 1,469,317 rows of 2 of 84 files, 2 of 2 row groups, 5 pages with 1.65 MB
+   step                                            expected            rows   all workers       elapsed
+   scan lineitem                                     46,730          46,068      74.35 ms
+   into groups by l_shipmode, aggregates: 1           1,000               7       0.42 ms
+   merge                                                                                        0.05 ms
+```
+
+- Parts are listed in the order they ran. Small inputs come first, and what they turn out to be decides the rest of the plan.
+- `rows` is what a step let through, and `expected` what the planner thought. For a scan that counts the scan's own filters, not the keys that earlier tables left for it, which often keep far less. A step without a number wasn't estimated.
+- `all workers` is the time that the workers spent in a step, added up, so it can be more than the part took. For a scan it includes waiting for the network. `elapsed` is for work before and after the workers run.
+- The bytes in a heading came over the network, those of pages are compressed and may come from memory.
+
+`EXPLAIN (ANALYZE, FORMAT JSON) query` gives the same as JSON. Over the server and ADBC the answer has DuckDB's columns `explain_key` and `explain_value`. Only queries can be explained so far.
+
 ## Making and filling tables
 
 ```sql
@@ -347,6 +369,23 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
 
+`--disk-cache DIR` keeps what is read of tables, their manifests and footers included, in files there too. They
+last longer than the process, and all processes that name the same directory share them, on one machine. They take
+at most `--disk-cache-size MB`, 10,000 by default. What was read once and longest ago goes first. Everything read
+back is checked against a checksum, and queries go on without the directory when it is full or damaged.
+
+It is off unless asked for, because it doesn't always help. Many connections to an object store together often
+send more than an SSD does, above all a network volume or one that other programs use too, and everything read has
+to be written once. It pays on a fast local disk, when the same data is read again by a new process, or when requests
+and traffic cost money. iceblood measures the disk and reads from the store while that is faster, trying the disk
+again from time to time, so a slow one costs little but gains nothing. A disk limited to 125 MB/s took five queries of
+TPC-H from 5.1 to 5.3 seconds, and to 11.2 without that check.
+
+- Only the user who runs the queries can read the files, but they aren't encrypted, and whoever can read them needs
+  no credentials for the store.
+- A file that a table's metadata names is taken to never change, as Iceberg demands. Empty the directory after
+  replacing such files in place.
+
 ## Vector search
 
 Vectors are columns of `list<float>` or `list<double>`. The nearest ones are found by sorting:
@@ -387,8 +426,8 @@ A word is a run of letters and digits, whatever their case. Everything else part
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
 constant. A null text is neither found nor not found.
 
-`bm25` ranks. It takes a text column of a table and the words to look for, and gives more to texts that have
-them often, are short, or have the rarer ones:
+`bm25` ranks. It takes a text column of a table in the same `from`, not of a view or a subquery, and the words to
+look for, and gives more to texts that have them often, are short, or have the rarer ones:
 
 ```sql
 select id, bm25(body, 'disk failure') as score from tickets where hasAnyTokens(body, 'disk failure')
@@ -459,4 +498,4 @@ by the queries that may run at once. Only the user who runs the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
-Each engine keeps its own share of `--cache-memory`.
+Each engine keeps its own share of `--cache-memory`. With `--disk-cache` they share what they read.
