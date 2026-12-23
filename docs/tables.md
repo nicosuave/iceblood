@@ -257,5 +257,3 @@ call system.rewrite_manifests('sales.orders');
 
 Run `remove_orphan_files` again without `dry_run` once the list looks right. Expired snapshots can't be read or
 rolled back to. Compaction alone frees no space: the old files go when their snapshots expire.
-
-iceblood can't query an older snapshot, a tag or a branch yet (no `AT` or `VERSION AS OF`). It can roll the table back.
