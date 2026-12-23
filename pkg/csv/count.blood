@@ -1,0 +1,446 @@
+/// Finding how a file is written: every likely way is tried on its first rows, and the one that gives the most rows with
+/// the same number of values wins. Candidates, counting and preferences are those of DuckDB
+/// (execution/operator/csv_scanner/sniffer/dialect_detection.cpp and scanner/column_count_scanner.cpp), whose order
+/// matters: each candidate is held against the best before it.
+namespace csv
+
+/// Rows that are looked at in one go.
+pub const CHUNK: u64 = 2048
+
+/// What is known about a file's dialect. `.None` has to be found.
+@derive(Eq, Show)
+pub struct Given {
+    pub delim: Option<Vec<u8>> = .None,
+    /// Here 0 is none, as in [[Dialect]].
+    pub quote: Option<u8> = .None,
+    pub escape: Option<u8> = .None,
+    pub comment: Option<u8> = .None,
+    pub newline: Option<Newline> = .None,
+    pub strict: bool = true,
+    pub skip: Option<u64> = .None,
+    /// How many columns there are, if the query says.
+    pub columns: Option<u64> = .None,
+    /// Whether rows may have too few values, and whether bad ones are left out.
+    pub pad: bool = false,
+    pub lax: bool = false,
+    /// Chunks that may be looked at.
+    pub chunks: u64 = 10,
+    pub longest: u64 = 2_000_000,
+}
+
+/// A dialect that fits a file.
+pub struct Fit {
+    pub machine: Machine,
+    /// Rows before the header or the first row, and values in each.
+    pub skip: u64,
+    pub columns: u64,
+}
+
+/// No way of writing fits a file.
+@derive(Copy, Eq, Show)
+pub struct NoDialect {
+    /// How many columns the query says there are, and the most that were found.
+    pub columns: Option<u64>,
+    pub found: u64,
+}
+
+@derive(Copy)
+priv struct Counted {
+    priv columns: u64,
+    /// Whether there is nothing after the last delimiter, here and in all rows after it.
+    priv trailing: bool = true,
+    priv comment: bool = false,
+    priv late_comment: bool = false,
+    /// Empty lines before it.
+    priv blank: u64 = 0,
+}
+
+/// A dialect that is being tried.
+priv struct Trial {
+    priv machine: Machine,
+    priv at: u64,
+    priv was: u8 = START,
+    priv now: u8 = START,
+    priv rows: Vec<Counted> = [],
+    priv columns: u64 = 0,
+    priv blank: u64 = 0,
+    /// Where the row at hand starts.
+    priv last: u64,
+    priv commented: bool = false,
+    priv starts: bool = false,
+    priv quoted: bool = false,
+    priv escaped: bool = false,
+    priv failed: bool = false,
+    priv done: bool = false,
+    /// What was found: rows to skip and columns.
+    priv skip: u64 = 0,
+    priv wide: u64 = 0,
+}
+
+/// Ends a row before `at`.
+@inline
+priv fn Trial.add_row(mut t: Trial, at: u64, longest: u64) {
+    if at - t.last > longest { t.failed = true }
+    t.last = at
+    t.rows.push(Counted { columns: t.columns + 1, blank: t.blank })
+    t.columns = 0
+    if !(t.was == DELIM && (t.now == ROW || t.now == CR) || t.was == PLAIN && t.now == DELIM) {
+        let i: u64 = t.rows.len()
+        while i > 0 && t.rows[i - 1].trailing {
+            t.rows[i - 1].trailing = false
+            i -= 1
+        }
+    }
+}
+
+priv fn Trial.end_row(mut t: Trial, at: u64, longest: u64) {
+    t.add_row(at, longest)
+    if !t.commented { return }
+    let i: u64 = t.rows.len() - 1
+    if t.starts { t.rows[i].comment = true } else { t.rows[i].late_comment = true }
+    t.commented = false
+    t.starts = false
+}
+
+/// Counts the values of the next rows of `b`, up to a chunk of them.
+@overflow(wrap)
+priv fn Trial.count(mut t: Trial, b: [u8], longest: u64) {
+    t.rows.clear()
+    let d: Dialect = t.machine.dialect.clone()
+    let i: u64 = t.at
+    while i < b.len() {
+        t.was = t.now
+        let c: u8 = b[i]
+        t.now = t.machine.next[t.was.to_u64() * 256 + c.to_u64()]
+        i += 1
+        match t.now {
+            PLAIN => {
+                // Most bytes are a part of a value.
+                while i < b.len() && t.machine.next[b[i].to_u64()] == PLAIN { i += 1 }
+            }
+            DELIM => { t.columns += 1 }
+            INVALID => { t.failed = true; t.at = i; return }
+            ROW | CR => {
+                if t.was == ROW || t.was == START { t.blank += 1 } else if t.was != CR {
+                    t.end_row(i, longest)
+                    if t.rows.len() == CHUNK { t.at = i; return }
+                }
+            }
+            QUOTED => {
+                if (t.was == CLOSED || t.was == MAYBE_CLOSED) && d.escape != 0 { t.escaped = true }
+                if (t.was == ESCAPED || t.was == ESCAPED_CR || t.was == BARE_ESCAPE) && (c == d.quote || !d.strict) { t.escaped = true }
+                t.quoted = true
+                while i < b.len() && t.machine.next[QUOTED.to_u64() * 256 + b[i].to_u64()] == QUOTED { i += 1 }
+            }
+            CLOSED => { if t.was == MAYBE_CLOSED { t.escaped = true } }
+            COMMENT => {
+                if !(t.was == PLAIN || t.was == DELIM) { t.starts = true }
+                t.commented = true
+                while i < b.len() && b[i] != '\n' && b[i] != '\r' { i += 1 }
+            }
+            _ => {}
+        }
+    }
+    t.at = i
+    t.done = true
+    if t.now == QUOTED || t.now == QUOTED_LINE { t.failed = true; return }
+    if t.now == ROW || t.now == CR || t.now == START { return }
+    // The last line, which nothing ends. It may be as long as it is.
+    t.end_row(i, std.u64.MAX)
+}
+
+/// The best so far.
+priv struct Best {
+    priv kept: Vec<Trial> = [],
+    priv rows: u64 = 0,
+    priv padded: u64 = 0,
+    priv ignored: u64 = 0,
+    priv wide: u64 = 0,
+    /// The most columns of any, also of those that didn't fit.
+    priv widest: u64 = 0,
+}
+
+/// Whether so many columns can't be, as the query says how many there are.
+priv fn Given.refuses(g: Given, columns: u64, trailing: bool) -> bool {
+    let .Some(n) = g.columns else { return false }
+    !g.lax && !(columns == n || trailing && columns == n + 1) && !(g.pad && columns > n)
+}
+
+/// Whether the comments in `rows` look like some.
+priv fn Given.comments_fit(g: Given, d: Dialect, rows: Vec<Counted>, columns: u64) -> bool {
+    if g.comment is .Some(_) { return true }
+    let (all, fit): (u64, u64) = (0, 0)
+    let lines: bool = false
+    for r in rows {
+        if !r.comment && !r.late_comment { continue }
+        all += 1
+        if r.columns != columns && r.comment { lines = true; fit += 1 }
+        if (r.columns == columns || r.columns <= columns && g.pad) && r.late_comment { fit += 1 }
+    }
+    if fit == 0 || !lines { return d.comment == 0 }
+    // Three of five.
+    fit * 5 >= all * 3
+}
+
+/// The number of values that most rows have, and of those the largest.
+priv fn most_common(rows: Vec<Counted>) -> u64 {
+    let seen: Map<u64, u64> = Map.new()
+    let (best, times): (u64, u64) = (1, 0)
+    for r in rows {
+        let n: u64 = (seen.lookup(r.columns) ?? 0) + 1
+        seen.insert(r.columns, n)
+        if n > times || n == times && r.columns > best { best = r.columns; times = n }
+    }
+    best
+}
+
+/// What the rows of a trial come to.
+@derive(Copy)
+priv struct Tallied {
+    priv columns: u64,
+    priv fit: u64 = 0,
+    priv padded: u64 = 0,
+    priv comments: u64 = 0,
+    priv ignored: u64 = 0,
+    /// Rows and empty lines before the first good one, and the latter alone.
+    priv before: u64 = 0,
+    priv blank: u64 = 0,
+    priv before_clean: u64 = 0,
+}
+
+priv fn Given.tally(g: Given, t: Trial) -> Option<Tallied> {
+    let common: bool = g.lax && !g.pad
+    let out = Tallied { columns: if t.rows.len() == 0 { 1 } else if common { most_common(t.rows) } else { t.rows[0].columns } }
+    if g.refuses(out.columns, t.rows.len() == 0 || t.rows[0].trailing) { return .None }
+    let head: u64 = 0
+    let valid: bool = false
+    for i in 0..t.rows.len() {
+        let r: Counted = t.rows[i]
+        if g.refuses(r.columns, r.trailing) { return .None }
+        if r.comment { out.comments += 1 } else if r.trailing && r.columns == t.rows[head].columns + 1 {
+            // The header may lack the last delimiter.
+            out.fit += 1
+        } else if out.columns < r.columns && (g.skip is .None || out.comments > 0) && (g.columns is .None || g.pad) && (!valid || !common) {
+            valid = true
+            out.padded = 0
+            out.columns = r.columns
+            out.before = i + r.blank
+            out.blank = r.blank
+            out.before_clean = out.before - out.comments
+            head = i
+            out.fit = 1
+        } else if r.columns == out.columns || common {
+            if !valid {
+                valid = true
+                out.before = i + r.blank
+                out.blank = r.blank
+                out.before_clean = out.before - out.comments
+                out.columns = r.columns
+            }
+            if r.columns != out.columns { out.ignored += 1 }
+            out.fit += 1
+        } else if out.columns >= r.columns { out.padded += 1 }
+    }
+    out.fit += out.padded
+    .Some(out)
+}
+
+/// Holds `t` against the best so far.
+@overflow(wrap)
+priv fn Best.weigh(mut s: Best, move trial: Trial, g: Given) {
+    let t: Trial = move trial
+    if t.failed { return }
+    for r in t.rows { s.widest = std.num.max(s.widest, r.columns) }
+    let .Some(x) = g.tally(t) else { return }
+    let skip: u64 = g.skip ?? 0
+    let n: u64 = t.rows.len()
+    let more: bool = x.fit > s.rows && x.columns >= s.wide || x.fit == s.rows && x.columns > s.wide
+    let single: bool = s.wide < 2 && x.columns > s.wide * s.kept.len()
+    let steady: bool = x.fit + (x.before_clean - skip) + x.comments - x.blank == n - skip
+    let start_good: bool = s.kept.len() > 0 && x.before <= s.kept[0].skip
+    let quoted: bool = t.quoted && t.machine.dialect.quote != 0
+    let trailing: bool = n == 0 || t.rows[0].trailing
+    let named: bool = if g.columns is .Some(c) { x.columns == c || x.columns == c + 1 && trailing } else { true }
+    if !named || x.padded > 0 && !g.pad || !g.comments_fit(t.machine.dialect, t.rows, x.columns) { return }
+    let strict: bool = t.machine.dialect.strict
+    let less_padding: bool = x.columns > 1 && x.padded < s.padded
+    t.wide = x.columns
+    if (steady || g.columns is .Some(_) && g.lax) && (single || more && x.padded <= s.padded || less_padding || quoted && (x.comments == 0 || g.comment is .Some(_))) {
+        if s.kept.len() > 0 && g.columns == .Some(s.wide) && x.fit <= s.rows && (s.kept[0].quoted || !t.quoted) { return }
+        if s.kept.len() > 0 && s.kept[0].quoted {
+            if !t.quoted || !t.escaped && s.kept[0].escaped && strict { return }
+            if s.rows == x.fit && x.columns >= s.wide {
+                // This may be settled by later rows.
+                if g.skip is .Some(k) {
+                    if x.before != 0 && !g.pad && !g.lax { return }
+                    t.skip = k
+                } else if !g.pad { t.skip = x.before }
+                s.wide = x.columns
+                s.kept.push(move t)
+                return
+            }
+        }
+        if s.wide == x.columns && x.ignored > s.ignored { return }
+        if s.wide > 1 && x.columns > s.wide && x.fit < s.rows / 2 && (g.pad || g.lax) { return }
+        if quoted && x.columns < s.wide {
+            let both: bool = t.escaped && strict
+            for k in s.kept { if k.quoted && (!both || k.escaped) { return } }
+        }
+        s.rows = x.fit
+        s.wide = x.columns
+        s.padded = x.padded
+        s.ignored = x.ignored
+        if g.skip is .Some(k) {
+            if x.before != x.blank && !g.pad && !g.lax && x.comments == 0 { return }
+            t.skip = k
+        } else if !g.pad { t.skip = x.before_clean }
+        s.kept = [move t]
+        return
+    }
+    if x.fit > 1 && x.columns > 1 && start_good && steady && x.padded <= s.padded && x.columns == s.wide {
+        if g.skip is .Some(k) {
+            if x.before != 0 && !g.pad && !g.lax { return }
+            t.skip = k
+        } else if !g.pad { t.skip = x.before }
+        s.kept.push(move t)
+    }
+}
+
+/// Whether the next rows of `b` are as those before them.
+priv fn Given.still_fits(g: Given, mut t: Trial, b: [u8], wide: u64) -> bool {
+    t.count(b, g.longest)
+    if t.failed { return false }
+    for r in t.rows {
+        if g.columns is .Some(_) { return !g.refuses(r.columns, r.trailing) }
+        if r.columns != wide && !g.pad && !g.lax && !r.comment { return false }
+    }
+    true
+}
+
+priv const DELIMS: [u8; 4] = [',', '|', ';', '\t']
+priv const PAIRS: [(u8, u8); 9] = [(0, 0), ('"', 0), ('"', '"'), ('"', '\''), ('"', '\\'), ('\'', 0), ('\'', '\''), ('\'', '"'), ('\'', '\\')]
+
+/// The quotes and escapes to try.
+priv fn Given.pairs(g: Given) -> Vec<(u8, u8)> {
+    if g.quote is .Some(q) {
+        if g.escape is .Some(e) { return [(q, e)] }
+        let out: Vec<(u8, u8)> = [p for p in PAIRS if p.0 == q]
+        return if out.len() > 0 { out } else { [(q, q), (q, 0), (q, '\\'), (q, '"'), (q, '\'')] }
+    }
+    if g.escape is .Some(e) {
+        let out: Vec<(u8, u8)> = [p for p in PAIRS if p.1 == e]
+        return if out.len() > 0 { out } else { [(e, e), ('"', e), ('\'', e)] }
+    }
+    PAIRS[..].to_vec()
+}
+
+/// What ends the first line of `b`.
+pub fn newline_of(b: [u8]) -> Newline {
+    for i in 0..b.len() {
+        if b[i] == '\n' { return .Lf }
+        if b[i] == '\r' {
+            let j: u64 = i
+            while byte_at(b, j) == '\r' { j += 1 }
+            return if byte_at(b, j) == '\n' { .CrLf } else { .Cr }
+        }
+    }
+    .Lf
+}
+
+/// Where the text goes on after `n` rows from `from` on.
+pub fn past_rows(m: Machine, b: [u8], from: u64, n: u64) -> u64 {
+    let (was, now): (u8, u8) = (START, START)
+    let left: u64 = n
+    let (commented, starts): (bool, bool) = (false, false)
+    let i: u64 = from
+    while i < b.len() && left > 0 {
+        was = now
+        now = m.next[was.to_u64() * 256 + b[i].to_u64()]
+        i += 1
+        if now == COMMENT && was != COMMENT {
+            if was != PLAIN { starts = true }
+            commented = true
+        }
+        if now != ROW && now != CR || was == CR && now == ROW { continue }
+        if was == ROW || was == START || !commented || !starts { left -= 1 }
+        commented = false
+        starts = false
+    }
+    if now == CR && byte_at(b, i) == '\n' { i += 1 }
+    i
+}
+
+/// How `b`, the first bytes of a file or with `whole` all of it, may be written: at least one way, with those that the
+/// types of the columns have to decide on in order. `.None` stands for that it takes more of the file to tell.
+pub fn find_dialects(b: [u8], whole: bool, g: Given) -> Option<Result<Vec<Fit>, NoDialect>> {
+    let line: Newline = g.newline ?? newline_of(b)
+    let start: u64 = text_start(b)
+    let s = Best {}
+    if g.columns is .Some(n) { s.wide = n }
+    let delims: Vec<Vec<u8>> = if g.delim is .Some(d) { [d.clone()] } else { [[c] for c in DELIMS] }
+    let comments: Vec<u8> = if g.comment is .Some(c) { [c] } else { [0, '#'] }
+    let from: Option<u64> = .None
+    let hash: bool = g.comment is .Some(_) || b.any(|x: u8| -> bool { x == 35 })
+    for c in comments {
+        // Without one in the text the second round has nothing new, and never wins.
+        if c != 0 && !hash { continue }
+        for (q, e) in g.pairs() {
+            for d in delims {
+                let m: Machine = Machine.new(Dialect { delim: d.clone(), quote: q, escape: e, comment: c, newline: line, strict: g.strict })
+                if from is .None { from = .Some(if (g.skip ?? 0) > 0 { past_rows(m, b, start, g.skip ?? 0) } else { start }) }
+                let t = Trial { machine: move m, at: from ?? start, last: from ?? start }
+                t.count(b, g.longest)
+                if t.done && !whole { return .None }
+                s.weigh(move t, g)
+            }
+        }
+    }
+    let kept: Vec<Trial> = std.mem.take(mut s.kept)
+    if kept.len() > 1 && !kept[0].done {
+        for i in 1..=g.chunks {
+            let last: bool = i == g.chunks
+            let left: Vec<Trial> = []
+            let done: bool = kept.len() == 0
+            for t in move kept {
+                let x: Trial = move t
+                if x.done || last {
+                    if !x.failed { left.push(move x) }
+                    done = true
+                    continue
+                }
+                let ok: bool = g.still_fits(mut x, b, s.wide)
+                if x.done && !whole { return .None }
+                if ok { left.push(move x) }
+            }
+            kept = move left
+            if done { break }
+        }
+        if preferred(kept) is .Some(i) {
+            let one: Vec<Trial> = []
+            let j: u64 = 0
+            for t in move kept {
+                if j == i { one.push(move t) }
+                j += 1
+            }
+            kept = move one
+        }
+    }
+    if kept.len() == 0 { return .Some(.Err(NoDialect { columns: g.columns, found: s.widest })) }
+    .Some(.Ok([Fit { machine: t.machine.clone(), skip: t.skip, columns: t.wide } for t in kept]))
+}
+
+/// Which of `kept` is the best: one whose quotes were escaped, else one with quotes, and of several one that doubles
+/// its quotes.
+priv fn preferred(kept: Vec<Trial>) -> Option<u64> {
+    if kept.len() == 0 { return .None }
+    for i in 0..kept.len() { if kept[i].quoted && kept[i].escaped { return .Some(i) } }
+    let any: bool = kept.any(|t: Trial| -> bool { t.quoted })
+    let first: Option<u64> = .None
+    for i in 0..kept.len() {
+        if any && !kept[i].quoted { continue }
+        if first is .None { first = .Some(i) }
+        let d: view Dialect = kept[i].machine.dialect
+        if d.quote == d.escape { return .Some(i) }
+    }
+    first
+}
