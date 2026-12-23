@@ -97,7 +97,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P17 | `IS NOT NULL` proven, and `IS NULL` in an OR ruled out, by null counts or a required column (DI 1833) | Null counts of old writers (B7) | **Missing** |
 | P18 | `ts::DATE IN (..)` as a set of ranges | As P1 | **Missing:** the scan gets the range from the first day to the last |
 | P19 | Ranges through functions that don't go one way, or aren't computed exactly: `coalesce`, `greatest`, `round`, `abs`, `CASE`, `IS NOT DISTINCT FROM` (D 2.0.1 for the first three) | As P1 | **Missing** |
-| P20 | Two columns compared by their bounds (D 24805, 25294), and before other columns are read (D 30369) | Nulls | The second is built. The first is **missing** |
+| P20 | Two columns compared by their bounds (D 24805, 25294), and before other columns are read (D 30369) | Nulls | The second is built. The first is dropped: `l_commitdate < l_receiptdate` would skip none of the 6,002 stretches of 1,000 rows in TPC-H's `lineitem` sorted by ship date, `l_shipdate < l_commitdate` 12. What pays is that limits carry over, `a < b and b < 5` to `a < 5`, as D does: `engine/chained.blood`. **Differs:** it only skips, while D tests rows for it too; that made Q12 a quarter slower here. 0.05 MB read, not 18 MB, where the table is sorted by `a` (`tests/sql-compare/chained.py --bytes`) |
 | P21 | `(a, b) > (x, y)` implies `a >= x` | The filter still runs | **Missing**, and the comparison itself is slow |
 
 ## Iceberg planning
@@ -136,17 +136,17 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
-| D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
-| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone. A numeric key that the query reads anyway, and doesn't filter, is read once for both (`delivered`). A decimal over 18 digits takes two words of the key; floats and doubles as keys are refused, as the spec forbids them |
+| D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included. The filters on an equality delete's own columns also drop its rows while it is read |
+| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone. A numeric key that the query reads anyway, and doesn't filter, is read once for both (`delivered`). A decimal over 18 digits takes two words of the key; floats and doubles as keys are refused, as the spec forbids them. Rows are first looked up in bits that fit a processor's cache: exact ones for numbers close together, which then need no hash table where every delete is newer than the data, and a Bloom filter for others. Ours, found while measuring D8: with a million keys deleted from 10 million rows, a repeated sum took 155 ms, not 596 (DuckDB 338) and a filter on a thousand keys 82 ms, not 239 (DuckDB 177) (`tests/nested/key_deletes.py`, 35 ms a round trip) |
 | D4 | Position deletes by `file_path` bounds (DI 1752, 1754, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
 | D7 | Walk deleted positions, not rows (CH 113437, DI 1840) | | Built: cleared once a row group |
-| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | **Missing** |
+| D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | Dropped after measuring: their bytes are cached, and making the index from them took about 30 ms of a repeated query for 2 million deleted positions and nothing measurable for vectors. Equality deletes took half a second, but most of it was looking rows up, which no cache saves: see D3 |
 | D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
 | D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
 | D11 | Of a shared position-delete file, only the rows for this scan's files (DI 1869) | | Built |
-| D12 | A change that covers whole files drops them without listing their rows (DI 1260, 1990) | Bounds and partition must prove the filter for every live row | **Partly:** the files are dropped, but their rows are listed first. Without a filter only metadata is read |
+| D12 | A change that covers whole files drops them without listing their rows (DI 1260, 1990) | Bounds and partition must prove the filter for every live row | A `DELETE` whose filter metadata proves for all of a file drops it unread, and takes the count from the manifest less the rows deleted before: half of 10 million rows in 295 ms, not 840, with 24 MB of memory, not 380 (`tests/remote/delete_files.py`). An `UPDATE` reads the rows anyway, as it writes them again. **Built** |
 
 ## Joins and runtime filters
 

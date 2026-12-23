@@ -56,7 +56,7 @@ MERGE INTO sales.orders o USING changes c ON o.id = c.id
 TRUNCATE sales.orders;
 ```
 
-- **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely.
+- **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Optimistic retries**: If another writer commits concurrently, the statement automatically retries against the new snapshot.
 - **`MERGE` features & semantics**: Supports `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING`, `ERROR`, `UPDATE SET *`, `INSERT *`, and `BY NAME` (matching DuckDB). Unlike DuckDB, `MERGE` errors if multiple source rows match the same target row, and `UPDATE ... FROM` / `DELETE ... USING` modify each target row at most once.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
