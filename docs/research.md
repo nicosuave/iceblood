@@ -10,7 +10,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md) and [vector search](research/vector-search.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md) and [table maintenance](research/table-maintenance.md). The design they build on isn't in this repository; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -332,3 +332,27 @@ Nothing on main writes data files yet. These hold for what will.
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Table maintenance
+
+The whole write-up, with a list of every operation (O1 to O28) and who has it: [research/table-maintenance.md](research/table-maintenance.md). G1 to G16 there are the traps that each part has to pass.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| U1 | Files to rewrite chosen by size and deletes, in groups by partition (Iceberg `SizeBasedFileRewritePlanner`) | The last file is spread over the others when it would be small; a file of an old spec counts as unpartitioned (G13) | **Missing** |
+| U2 | Replaced files' successors keep the sequence number the rewrite started from (Iceberg) | G2 | **Missing** |
+| U3 | Deletes that land on a replaced file during the rewrite are carried over to the new one (Commutative Compaction) | G1; Iceberg fails instead | **Missing** |
+| U4 | Each group is planned on the newest snapshot and commits by itself (Iceberg's mailing list, `partial-progress`) | At most 10 commits; what is done stays done | **Missing** |
+| U5 | Sorted rewrites (Iceberg, Trino) | `sort_order_id` only for the table's own order (G16) | **Missing** |
+| U6 | Values ranked by quantiles, then mixed by z-order or Hilbert (Delta) | One column is sorted plainly | **Missing** |
+| U7 | Files of a large finished cluster are left alone (Databricks) | A changed set of keys starts over | **Missing** |
+| U8 | Row ids and their sequence numbers kept through a rewrite (Iceberg v3) | G11 | **Missing** |
+| U9 | Position deletes merged, and turned into deletion vectors in v3 (Iceberg, DI 1871) | Positions of files that are gone are dropped | **Missing** |
+| U10 | Equality deletes turned into deletion vectors or position deletes (Iceberg's Flink module) | Only rows with a lower sequence number | **Missing** |
+| U11 | Deletes that no longer apply dropped (Iceberg 17205) | G14 | **Missing** |
+| U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | **Missing** |
+| U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Missing** |
+| U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Missing** |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | **Missing** |
+| U16 | Table and partition statistics written (Iceberg) | Entries of other blobs in the same snapshot are kept (G9) | **Missing** |
+| U17 | Tables and partitions ranked by what a rewrite would save (AutoComp, [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite | **Missing** |
