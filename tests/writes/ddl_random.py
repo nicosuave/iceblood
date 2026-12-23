@@ -3,7 +3,8 @@ rows are compared after each statement. At the end PyIceberg and DuckDB's iceber
 
     ddl_random.py ICEBLOOD SEED STEPS [--catalog]
 
-With --catalog the tables are in the REST catalog that ICEBERG_CATALOG_URI names, such as writecat.py's.
+With --catalog the tables are in the REST catalog that ICEBERG_CATALOG_URI names, such as rest_catalog.py's. They
+go in the namespace `default`, which has to be there.
 """
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
@@ -183,7 +184,10 @@ if catalog:
     from pyiceberg.catalog import load_catalog
 
     env = os.environ
-    s3 = {"s3.endpoint": env["AWS_ENDPOINT_URL"], "s3.access-key-id": env["AWS_ACCESS_KEY_ID"], "s3.secret-access-key": env["AWS_SECRET_ACCESS_KEY"], "s3.region": env["AWS_REGION"]}
+    # A catalog that hands out storage keys needs none from us.
+    s3 = {} if "AWS_ENDPOINT_URL" not in env else {"s3.endpoint": env["AWS_ENDPOINT_URL"], "s3.access-key-id": env["AWS_ACCESS_KEY_ID"], "s3.secret-access-key": env["AWS_SECRET_ACCESS_KEY"], "s3.region": env["AWS_REGION"]}
+    if "ICEBERG_CATALOG_WAREHOUSE" in env:
+        s3["warehouse"] = env["ICEBERG_CATALOG_WAREHOUSE"]
     held = load_catalog("c", uri=env["ICEBERG_CATALOG_URI"], **s3)
 for name, (version, columns, _) in tables.items():
     items = ", ".join(columns)

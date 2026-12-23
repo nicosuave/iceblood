@@ -1,19 +1,21 @@
 # A real Lakekeeper
 
-Reads tables of a [Lakekeeper](https://github.com/lakekeeper/lakekeeper) catalog with iceblood and DuckDB, and compares. It takes a build
-of Lakekeeper, Postgres, and moto as the store, so it is run by hand.
+Runs iceblood against a [Lakekeeper](https://github.com/lakekeeper/lakekeeper) catalog: reads are compared with DuckDB, changes with
+DuckDB and PyIceberg. It takes a build of Lakekeeper, Postgres, and moto as the store, so it is run by hand.
 
-1. Build Lakekeeper: `SQLX_OFFLINE=true cargo build -p lakekeeper-bin` (about 50 minutes on 4 cores). Commit 015778e was used.
-2. Postgres 16 on port 5544, and the store: `pip install -r ../requirements.txt`, `moto_server -p 9200`.
-3. `. ./env.sh; lakekeeper migrate; LAKEKEEPER__SKIP_STORAGE_VALIDATION=true lakekeeper serve`. The storage check has to be off because moto
-   doesn't enforce the narrowed policies that Lakekeeper tests for. Then `POST /management/v1/bootstrap` with `{"accept-terms-of-use": true}`.
-4. `python mkwh.py` makes a warehouse with temporary keys, `strict`, and one that only signs, `sign`. `python load.py strict` and
-   `python load.py sign` fill them; the second needs `pip install s3fs`. `python duck.py more` adds tables with delete files to `strict`.
-5. Turn on moto's signature checks: `POST /moto-api/reset-auth` with body `0` and content type text/plain.
-6. `python cmp.py strict BIN` and `python cmp.py sign BIN` compare 32 queries each, and end with an error when one differs.
+1. Build Lakekeeper: `SQLX_OFFLINE=true CARGO_PROFILE_DEV_DEBUG=0 cargo build -p lakekeeper-bin` (13 minutes). Commit c51c4a4 was used.
+2. Install Postgres 16, and `pip install -r ../requirements.txt s3fs pyjwt`.
+3. `./up.sh path/to/lakekeeper` starts and fills everything, and stays until you interrupt it. It uses ports 5544, 8181, 8199, 8281 and 9200.
+4. When it says "ready", run `./all.sh path/to/iceblood` in another shell. It takes 4 minutes and ends with an error if a check fails.
 
-`oidc.py` is a small identity provider for a second Lakekeeper with `LAKEKEEPER__OPENID_PROVIDER_URI=http://127.0.0.1:8199`. It needs
-`pip install pyjwt`. Pass iceblood its settings as `ICEBERG_CATALOG_...=..`, and DuckDB a token as `TOK=..`, after the arguments of `cmp.py`.
+There are two warehouses: `strict` hands out temporary keys, `sign` only signs requests. Moto checks every signature. `all.sh` runs:
 
-All of it passed on 2026-12-23. The scripts have since been tidied for the repository (four loaders became `load.py`, and TPC-H is made by
-DuckDB), and in this form steps 4 to 6 have not been run again.
+- `cmp.py WAREHOUSE ICEBLOOD`: 32 queries, over partitions, deleted rows, delete files and a namespace of two levels.
+- `changes.py WAREHOUSE ICEBLOOD`: views, tags and branches, the maintenance procedures, `CREATE TABLE AS`, renaming and dropping.
+- both again through the second Lakekeeper, which wants OAuth tokens from `oidc.py`, a small identity provider.
+- `dml_random.py`, `ddl_random.py` and `writers_race.py` of [../writes](../writes/README.md), with `--catalog`.
+
+To pass iceblood other settings, add them as `ICEBERG_CATALOG_...=..` after the arguments of `cmp.py` or `changes.py`, and a token for DuckDB
+and PyIceberg as `TOK=..`. Lakekeeper's own check of the storage is off, because moto doesn't enforce the narrowed policies it tests for.
+
+@@STATE@@

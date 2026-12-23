@@ -31,7 +31,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [cloud-stores](cloud-stores/README.md) | Google Cloud Storage, Azure, web servers, and where AWS credentials come from |
 | [formats](formats/README.md) | ORC and Avro files and version 1 tables, against the same rows in Parquet. The one folder that needs Java |
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, and keys that run out during a query |
-| [lakekeeper](lakekeeper/README.md) | The same tables through a real Lakekeeper, by hand |
+| [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
