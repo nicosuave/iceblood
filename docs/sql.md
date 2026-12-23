@@ -18,6 +18,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
 - `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
 - Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. A column goes before a name
+- Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
@@ -126,6 +127,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Integer arithmetic**: Computed integers are `BIGINT` and automatically widen to 128-bit arithmetic instead of overflowing at 64 bits (for example, `9223372036854775807 + 1` evaluates to `9223372036854775808`).
 - **Intervals**: `INTERVAL` values work in queries and expressions, but cannot be stored as table or Parquet column types.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
+- **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
 
 See [Functions](functions.md#intentional-differences-from-duckdb) for function-level differences.
@@ -135,7 +137,6 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
 - `SET` and variables, `CREATE MACRO`, temporary tables, `PREPARE`
-- `EXCLUDE`, `GROUPS`, and `IGNORE NULLS` in windows
 - `AT TIME ZONE`, `COLLATE`
 - Multi-statement transactions (`BEGIN`, `COMMIT`, `ROLLBACK`)
 - CSV file reader (`read_csv`)

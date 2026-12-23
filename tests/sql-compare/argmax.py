@@ -1,4 +1,4 @@
-"""argmax.py BIN SEED N: arg_min and arg_max against DuckDB, by numbers of every size, dates, times and texts.
+"""argmax.py BIN SEED N: arg_min, arg_max and first, last and any_value in an order against DuckDB, by numbers of every size, dates, times and texts.
 
 Where several rows tie, either engine may take any of them. So what is asked for either depends on nothing but what it goes
 by, or goes by something that no two rows share. The tables are those of mk.py."""
@@ -47,9 +47,33 @@ def call():
     return f'{name}({x}, {y}){keep}'
 
 
+def ordered():
+    """The first or last value by something. Rows without it tie, so then the value depends on nothing else."""
+    if rng.random() < .6:
+        y = unique()
+        while y.startswith('case'):
+            y = unique()
+        x = rng.choice([value(), value(), 'nullif(a.g, 2)', "case when a.id % 3 = 0 then a.s end"])
+    else:
+        y = shared()
+        x = rng.choice([y, f'cast({y} as varchar)', f'case when {y} is null then 1 else 2 end', f'case when {y} is not null then 5 end'])
+    keep = rng.choice(['', '', '', ' filter (where a.g = 2)', ' filter (where a.b)', ' filter (where a.id < 0)'])
+    order = y + rng.choice(['', ' desc']) + rng.choice(['', '', ' nulls first', ' nulls last'])
+    return f"{rng.choice(['first', 'last', 'any_value'])}({x} order by {order}){keep}"
+
+
+def several():
+    """Calls that all want the first few values by the same keys, the last of which no two rows share."""
+    if rng.random() < .5:
+        x, name = rng.choice(['a.k', 'a.id', 'a.m', 'a.g']), rng.choice(['min', 'max'])
+        return ', '.join(f'cast({name}({x}, {rng.choice([1, 2, 3, 7])}) as varchar)' for _ in range(rng.randrange(1, 3)))
+    order = f"{shared()}{rng.choice(['', ' desc'])}{rng.choice(['', ' nulls first', ' nulls last'])}, a.id{rng.choice(['', ' desc'])}"
+    return ', '.join(f"{rng.choice(['first', 'any_value'])}({value()} order by {order})" for _ in range(rng.randrange(1, 3)))
+
+
 def query():
-    calls = ', '.join(call() for _ in range(rng.randrange(1, 4)))
-    calls += rng.choice(['', ', count(*)', ', sum(a.k), max(a.s)', ', count(distinct a.k)'])
+    calls = several() if rng.random() < .3 else ', '.join(ordered() if rng.random() < .4 else call() for _ in range(rng.randrange(1, 4)))
+    calls += rng.choice(['', '', ', count(*)', ', sum(a.k), max(a.s)', ', count(distinct a.k)'])
     where = rng.choice(['', '', ' where a.k > 3', ' where a.id < 0'])
     t = rng.choice(TABLES)
     keys = rng.choice(['', '', 'a.g', 'a.k', 'a.s', 'a.id % 1000', 'a.g, a.b', 'a.id'])
