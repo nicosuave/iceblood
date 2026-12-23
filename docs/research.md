@@ -25,12 +25,13 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | `ORDER BY l_shipdate DESC LIMIT 10` | 0.06 | 0.06 | |
 | `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **260** | 182 | L4 |
 | `COUNT(*)` | **1.6** | 0.008 | M1 |
-| `date_trunc('month', l_shipdate) = …` | **47** | 0.7 | P1 |
-| `year(l_shipdate) = 1994` | **47** | 7.4 | P1 |
-| `CAST(l_shipdate AS TIMESTAMP) = …` | **47** | 0.7 | P1 |
+| `date_trunc('month', l_shipdate) = …` | 0.7 | 0.7 | |
+| `year(l_shipdate) = 1994` | 7.2 | 7.4 | |
+| `CAST(l_shipdate AS TIMESTAMP) = …` | 0.7 | 0.7 | |
 | OR of two date ranges, each with another filter | 0.4 | 3.2 | |
 | OR of two key ranges, with an OR of two dates | 122 | 484 | |
 | `<>` with `NOT IN` | 231 | 233 | |
+| `l_orderkey IN` three far-apart values | 191 | 233 | |
 | `l_orderkey = 12345`, every column | 186 | 475 | |
 | Join on one customer's orders | 278 | 668 | |
 
