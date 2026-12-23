@@ -125,8 +125,9 @@ same pull request.
 
 In SQL: anything but queries, and `ORDER BY` or `LIMIT` inside a recursive CTE.
 
-In tables: nested columns, decimals over 18 digits, ORC and Avro data files, Iceberg v1 tables without manifest
-lists, storage other than S3, and catalogs that only sign requests remotely.
+In tables: lists, maps and whole structs (their fields can be read, as `a.b`), decimals over 18 digits, times, binary
+data and UUIDs. A query that names such a column, or `*` over a table with one, fails and says so. Also ORC and Avro data
+files, Iceberg v1 tables without manifest lists, and storage other than S3.
 
 ## Benchmarks
 

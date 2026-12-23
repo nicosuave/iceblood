@@ -23,8 +23,10 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | Q1, Q6, Q12 on small files | 431, 426, 393 | 1579, 1579, 1973 | |
 | `LIMIT 5` | 5 | 72 | |
 | `ORDER BY l_shipdate DESC LIMIT 10` | 0.06 | 0.06 | |
-| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **260** | 182 | L4 |
-| `COUNT(*)` | 0.004 (SF1) | 0.008 | |
+| `ORDER BY l_extendedprice DESC LIMIT 5`, every column | **247** to 290 | 139 to 185 | L2 |
+| `ORDER BY l_quantity DESC, l_orderkey LIMIT 5`, every column | 276 | 335 | |
+| `ORDER BY l_comment LIMIT 4`, every column | **741** | 298 | L2 |
+| `COUNT(*)` | 0.05 | 0.005 | |
 | `date_trunc('month', l_shipdate) = …` | 0.7 | 0.7 | |
 | `year(l_shipdate) = 1994` | 7.2 | 7.4 | |
 | `CAST(l_shipdate AS TIMESTAMP) = …` | 0.7 | 0.7 | |
@@ -59,7 +61,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R18 | Refresh DNS (D httpfs 441, 5 s) | | **Missing:** kept for the pool's life |
 | R19 | Coalesce separately for data already local (CH 133103, 8 KiB) | | Built, more strictly: what is in memory is never read again to save a request, except inside a gap that a request reads through anyway. Where the filters are in memory the other columns are read after them, since that costs no extra round trip |
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the four documents. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree |
-| R20 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
+| R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 
 ## Pruning by predicates
 
@@ -145,7 +147,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L1 | A plain LIMIT stops the scan (D 30615, CH 127624) | Not above UNNEST or a computed OFFSET (D 29015) | Built: `ScanSpec.brief`. The first pieces are small and grow with what is done, so little is read ahead of the limit. Only a LIMIT straight over a scan and its joins; not one above a sort, a grouping or a union |
 | L2 | One top-N bar for all workers, checked by file, group, page and row (CH 124829, 139969, 131143, DataFusion 22450) | Ties: only strictly worse is skipped (DI 1774); nulls; NaN | Built for numbers, dates and times: `ScanSpec.order`, `Sink.bar`, `within_bar`, `keep_places`. Unlike the sources, the scan also finds a bar itself from the ordering column alone, before other columns are read. Ties pass while there are further keys, nulls follow NULLS FIRST or LAST, unknown and inverted bounds leave a file in. No bar for text, nor for doubles, whose bounds may leave out NaN |
 | L3 | Take files in the order of their bounds (CH 139722, DI 1089, 1779) | As L2; files without bounds are read | Built: `entry_places`. Files without bounds come first and are always read |
-| L4 | Fetch other columns only for the winners (SR 70412) | | **Partly.** A row's other columns wait until every unit was looked at, then only pages with a row within the bar are fetched. That is not the winners alone: on a scattered key about 1.4 times DuckDB's bytes |
+| L4 | Fetch other columns only for the winners (SR 70412, D `LateMaterialization`) | D: up to 50 rows, only over filters and projections, never with a volatile expression; sorts again at the end | Built: `winners`, which finds the rows from the columns that order and filter them, then reads the others for those rows alone, by file and row number (`ScanSpec.place`, `ScanSpec.only`). **Differs:** up to 1,024 rows; the second scan doesn't read the first one's columns again, nor any deletes; not when the filters leave under 100,000 rows. Not above a join |
 | L5 | Drop the sort when files are sorted and don't overlap (DataFusion) | Check bounds, not only the declared order | **Missing** |
 | L6 | Freeze small hash tables, partition the misses (CH 123531) | Back to normal when misses repeat | **Missing** |
 | L7 | ROLLUP levels merged in parallel (CH 132919) | | Built with the general merge; not timed against the source |
@@ -191,7 +193,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C5 | Nullable values decoded densely, then spread (SR 81535) | | Built |
 | C6 | Dictionary filters by code (design 1, CH) | Codes never compare across chunks | Built |
 | C7 | Dictionary text kept through joins (D 23360) | | Built: text is ids until output |
-| C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Not needed yet: nested columns aren't read |
+| C8 | Skip nested fields nobody asked for (DataFusion 24090) | | Built: a struct's fields are columns of their own, and only those a query names are read. Lists and maps aren't read |
 
 ## Bugs the sources fixed, as fixtures
 
