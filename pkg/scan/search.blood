@@ -2,6 +2,8 @@
 ///
 /// An index may leave rows in that don't match, never the other way round, and the filter still runs on
 /// what is read. So where a file isn't in an index, or the index can't be read, its rows are all looked at.
+/// Where the index is sure, and nothing else reads the text, the filter gets one that passes instead of the
+/// row's own, which then isn't read. ClickHouse calls that a direct read from the index.
 namespace scan
 
 /// Keeps rows whose text in `columns[col]` has these words. `words` are split already.
@@ -10,6 +12,15 @@ pub struct WordFilter {
     pub col: u64,
     pub mode: fts.Mode,
     pub words: Vec<Vec<u8>>,
+}
+
+/// What an index says of a data file.
+@derive(Eq)
+priv struct Found {
+    /// The rows that may pass, ascending.
+    priv rows: Vec<u32>,
+    /// For each of the scan's lists of filters, whether all of these rows pass.
+    priv sure: Vec<bool>,
 }
 
 /// An index part of this table, and where its blob is.
@@ -28,7 +39,10 @@ priv struct Ask {
     priv group: u64,
     priv leaf: u64,
     priv shelf: u64,
-    priv entries: Vec<fts.Entry>,
+    /// Each with its number among the words.
+    priv entries: Vec<(u64, fts.Entry)>,
+    /// Whether the entries are of all words.
+    priv whole: bool = true,
     /// Whether it can't tell, or tells that nothing matches.
     priv lost: bool = false,
     priv none: bool = false,
@@ -40,15 +54,18 @@ priv const COMMON: u64 = 8
 /// How many bytes of a list are worth reading to rule out one row, which saves about a page.
 priv const ROW_WORTH: u64 = 16_384
 
-/// Finds the rows of the files `data` that the filters `spec.search` leave: for each file its rows,
-/// ascending, or none where no index says. An index file that is gone counts as no index.
-priv fn search_files(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool, mut stats: ScanStats) -> Vec<Option<Vec<u32>>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
-    let r: Result<Vec<Option<Vec<u32>>>, ScanError> = try find_rows(t, data, spec, pool, mut stats)
+/// Finds what is known of the files `data` for the filters `spec.search`. An index file that is gone counts
+/// as no index.
+priv fn search_files(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool, mut stats: ScanStats) -> Vec<Option<Found>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let r: Result<Vec<Option<Found>>, ScanError> = try find_rows(t, data, spec, pool)
     match move r {
-        .Ok(found) => move found,
+        .Ok(found) => {
+            for x in found { if x is .Some(_) { stats.searched += 1 } }
+            move found
+        }
         .Err(e) => {
             if !is_gone(e) { fail e }
-            let none: Vec<Option<Vec<u32>>> = [.None for _ in data]
+            let none: Vec<Option<Found>> = [.None for _ in data]
             move none
         }
     }
@@ -56,8 +73,8 @@ priv fn search_files(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec,
 
 priv fn is_gone(e: ScanError) -> bool { if e is .Store { error: .Http { status, .. } } { status == 404 } else { false } }
 
-priv fn find_rows(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool, mut stats: ScanStats) -> Vec<Option<Vec<u32>>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
-    let out: Vec<Option<Vec<u32>>> = [.None for _ in data]
+priv fn find_rows(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, pool: objstore.Pool) -> Vec<Option<Found>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let out: Vec<Option<Found>> = [.None for _ in data]
     if spec.search.len() == 0 || data.len() == 0 { return out }
     let shelves: Vec<Shelf> = open_shelves(t, data, spec, pool)?
     if shelves.len() == 0 { return out }
@@ -69,20 +86,60 @@ priv fn find_rows(t: iceberg.Table, data: Vec<iceberg.Entry>, spec: ScanSpec, po
         }
     }
     look_up(mut asks, shelves, spec, pool)?
-    let found: Vec<Vec<Vec<Option<Vec<u32>>>>> = [[[.None for _ in data] for _ in leaves] for leaves in spec.search]
+    // For each filter and file, the rows, and whether they are sure to pass.
+    let found: Vec<Vec<Vec<Option<(Vec<u32>, bool)>>>> = [[[.None for _ in data] for _ in leaves] for leaves in spec.search]
     list_rows(asks, shelves, spec, pool, mut found)?
-    for g in found {
+    for g in 0..found.len() {
         for i in 0..data.len() {
             // All sides of an OR must say, and each AND can only take rows away.
             let any: Vec<u32> = []
-            let known: bool = g.len() > 0
-            for leaf in g { match leaf[i] { .Some(rows) => { any = if any.len() == 0 { rows.clone() } else { either(any, rows) } }, .None => { known = false } } }
+            let (known, sure): (bool, bool) = (true, true)
+            for leaf in found[g] {
+                match leaf[i] {
+                    .Some((rows, s)) => {
+                        any = if any.len() == 0 { rows.clone() } else { either(any, rows) }
+                        sure = sure && s
+                    }
+                    .None => { known = false }
+                }
+            }
             if !known { continue }
-            out[i] = .Some(match out[i] { .Some(before) => both(before, any), .None => move any })
+            let f = Found { rows: any.clone(), sure: [false for _ in found] }
+            if out[i] is .Some(before) { f = Found { rows: both(before.rows, any), sure: before.sure.clone() } }
+            f.sure[g] = sure
+            out[i] = .Some(move f)
         }
     }
-    for x in out { if x is .Some(_) { stats.searched += 1 } }
     out
+}
+
+/// Has the columns of `f` that are only searched read as a text that passes every filter on them, where all
+/// rows that are left do. Returns whether there was any.
+fn stand_in(h: Found, mut f: DataFile, spec: ScanSpec) -> bool {
+    let any: bool = false
+    for c in 0..spec.columns.len() {
+        if !spec.columns[c].sought { continue }
+        let text: Vec<u8> = []
+        let words: Vec<Vec<u8>> = []
+        let sure: bool = true
+        for g in 0..spec.search.len() {
+            for w in spec.search[g] {
+                if w.col != c { continue }
+                if !h.sure[g] { sure = false }
+                for x in w.words {
+                    text.push_bytes(x)
+                    text.push(' ')
+                    words.push(x.clone())
+                }
+            }
+        }
+        // The filters will split it again.
+        if !sure || words.len() == 0 || fts.words_of(text) != words { continue }
+        f.absent[c] = .Text(move text)
+        f.same[c] = true
+        any = true
+    }
+    any
 }
 
 /// Where the heads of all text index parts of `t` are, or of those for columns `fields`, with their blobs.
@@ -150,6 +207,7 @@ priv fn look_up(mut asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: o
             if !s.part.knows(f.words[w]) {
                 // Rows with this word aren't listed. If the others are asked for too, they still are.
                 if any { asks[a].lost = true }
+                asks[a].whole = false
                 continue
             }
             match s.part.block_of(f.words[w]) {
@@ -168,78 +226,134 @@ priv fn look_up(mut asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: o
         let f: view WordFilter = spec.search[asks[a].group][asks[a].leaf]
         let r: Result<Option<fts.Entry>, fts.Damaged> = try shelves[asks[a].shelf].part.find(got[k], f.words[w])
         match move r {
-            .Ok(.Some(e)) => { asks[a].entries.push(move e) }
+            .Ok(.Some(e)) => { asks[a].entries.push((w, move e)) }
             .Ok(.None) => { if f.mode != .Any { asks[a].none = true } }
             .Err(_) => { asks[a].lost = true }
         }
     }
     for a in 0..asks.len() {
         let f: view WordFilter = spec.search[asks[a].group][asks[a].leaf]
-        asks[a].weigh(f.mode == .Any, shelves[asks[a].shelf].part.rows)
+        asks[a].weigh(f.mode == .Any, shelves[asks[a].shelf].part.rows, spec.columns[f.col].sought)
     }
 }
 
-/// Drops the lists that aren't worth reading. `rows` is how many the part has.
-priv fn Ask.weigh(mut a: Ask, any: bool, rows: u64) {
+/// Drops the lists that aren't worth reading. `rows` is how many the part has. A column that is only
+/// `sought` needn't be read at all if the index answers, so then no word is too common.
+priv fn Ask.weigh(mut a: Ask, any: bool, rows: u64, sought: bool) {
     if a.lost || a.none { return }
-    let most: u64 = std.num.max(rows / COMMON, 64)
+    let most: u64 = if sought { rows } else { std.num.max(rows / COMMON, 64) }
     if any {
         let n: u64 = 0
-        for e in a.entries { n += e.n }
-        if n > most { a.lost = true }
+        for (_, e) in a.entries { n += e.n }
+        if n > most && !sought { a.lost = true }
         return
     }
     if a.entries.len() == 0 { a.lost = true; return }
-    a.entries.sort_by { (x: fts.Entry, y: fts.Entry) -> Ordering => x.n.cmp(y.n) }
-    let least: u64 = a.entries[0].n
+    a.entries.sort_by { (x: (u64, fts.Entry), y: (u64, fts.Entry)) -> Ordering => x.1.n.cmp(y.1.n) }
+    let least: u64 = a.entries[0].1.n
     if least > most { a.lost = true; return }
     // A frequent word beside a rare one rules out little for its length. The filter does that.
-    let kept: Vec<fts.Entry> = [e.clone() for e in a.entries if e.size() <= std.num.max(least, 4) * ROW_WORTH]
-    if kept.len() == 0 { kept.push(a.entries[0].clone()) }
+    let kept: Vec<(u64, fts.Entry)> = []
+    for i in 0..a.entries.len() { if i == 0 || a.entries[i].1.size() <= std.num.max(least, 4) * ROW_WORTH { kept.push(a.entries[i].clone()) } else { a.whole = false } }
     a.entries = move kept
 }
 
-/// Reads the lists that `asks` need, in one round of requests, and notes which rows they leave.
-priv fn list_rows(asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: objstore.Pool, mut found: Vec<Vec<Vec<Option<Vec<u32>>>>>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
-    let urls: Vec<str> = []
-    let ranges: Vec<objstore.Range> = []
-    for a in asks {
-        if a.lost || a.none { continue }
-        let s: view Shelf = shelves[a.shelf]
-        for e in a.entries { if e.rows_at() is .Some(x) {
-            urls.push(s.url.clone())
-            ranges.push(objstore.Range { off: s.at + x.from, len: x.to - x.from })
-        } }
-    }
-    let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+/// The lists of an ask, and the rows that all or any of them have.
+priv struct Listing {
+    priv lists: Vec<Vec<u8>>,
+    priv rows: Vec<u32>,
+    priv sure: bool,
+    priv bad: bool,
+}
+
+/// Reads the lists that `asks` need, in one round of requests, and notes which rows they leave. Another
+/// round reads the positions for phrases, where that saves reading the text.
+priv fn list_rows(asks: Vec<Ask>, shelves: Vec<Shelf>, spec: ScanSpec, pool: objstore.Pool, mut found: Vec<Vec<Vec<Option<(Vec<u32>, bool)>>>>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let wanted: Vec<(u64, fts.Span)> = []
+    for a in asks { if !a.lost && !a.none { for (_, e) in a.entries { if e.rows_at() is .Some(x) { wanted.push((a.shelf, x)) } } } }
+    let got: Vec<Vec<u8>> = read_spans(wanted, shelves, pool)?
     let next: u64 = 0
+    let all: Vec<Listing> = []
+    let more: Vec<(u64, fts.Span)> = []
     for a in asks {
-        if a.lost { continue }
+        let f: view WordFilter = spec.search[a.group][a.leaf]
+        let l = Listing { lists: [], rows: [], sure: a.none || (a.whole && f.mode != .Phrase) || (a.whole && f.words.len() == 1), bad: a.lost }
+        if a.lost || a.none { all.push(move l); continue }
         let s: view Shelf = shelves[a.shelf]
-        let any: bool = spec.search[a.group][a.leaf].mode == .Any
-        let rows: Vec<u32> = []
-        let bad: bool = false
-        if !a.none { for i in 0..a.entries.len() {
+        for i in 0..a.entries.len() {
+            let e: view fts.Entry = a.entries[i].1
             let bytes: Vec<u8> = []
-            if a.entries[i].rows_at() is .Some(_) {
+            if e.rows_at() is .Some(_) {
                 bytes = std.mem.take(mut got[next])
                 next += 1
             }
-            let r: Result<Vec<u32>, fts.Damaged> = try a.entries[i].rows(s.part, bytes)
+            let r: Result<Vec<u32>, fts.Damaged> = try e.rows(s.part, bytes)
             match move r {
-                .Ok(xs) => { rows = if i == 0 { move xs } else if any { either(rows, xs) } else { both(rows, xs) } }
-                .Err(_) => { bad = true }
+                .Ok(xs) => { l.rows = if i == 0 { move xs } else if f.mode == .Any { either(l.rows, xs) } else { both(l.rows, xs) } }
+                .Err(_) => { l.bad = true }
             }
-        } }
-        if bad { continue }
+            if f.mode == .Phrase { l.lists.push(move bytes) }
+        }
+        if wants_places(a, l, f, s, spec) { for (_, e) in a.entries { if e.places_at() is .Some(x) { more.push((a.shelf, x)) } } } else { l.lists = [] }
+        all.push(move l)
+    }
+    let places: Vec<Vec<u8>> = read_spans(more, shelves, pool)?
+    next = 0
+    for i in 0..asks.len() {
+        let a: view Ask = asks[i]
+        if all[i].lists.len() > 0 { check_phrase(a, mut all[i], shelves[a.shelf].part, places, mut next) }
+        if all[i].bad { continue }
+        let s: view Shelf = shelves[a.shelf]
+        let rows: view Vec<u32> = all[i].rows
         let k: u64 = 0
         for f in 0..s.files.len() {
             let from: u64 = k
             while k < rows.len() && rows[k].to_u64() < s.bases[f + 1] { k += 1 }
             let base: u32 = s.bases[f].to_u32()
-            if s.files[f] is .Some(i) { found[a.group][a.leaf][i] = .Some([x - base for x in rows[from..k]]) }
+            if s.files[f] is .Some(d) { found[a.group][a.leaf][d] = .Some(([x - base for x in rows[from..k]], all[i].sure)) }
         }
     }
+}
+
+priv fn read_spans(wanted: Vec<(u64, fts.Span)>, shelves: Vec<Shelf>, pool: objstore.Pool) -> Vec<Vec<u8>> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    pool.read_frozen_ranges([shelves[s].url.clone() for (s, _) in wanted], [objstore.Range { off: shelves[s].at + x.from, len: x.to - x.from } for (s, x) in wanted]) catch { e => fail .Store { error: e.clone() } }
+}
+
+/// Whether the positions of a phrase's words are worth reading: they save the text, and are shorter.
+priv fn wants_places(a: Ask, l: Listing, f: WordFilter, s: Shelf, spec: ScanSpec) -> bool {
+    if f.mode != .Phrase || l.sure || l.bad || !a.whole || !s.part.places || !spec.columns[f.col].sought || l.rows.len() == 0 { return false }
+    let n: u64 = 0
+    for (_, e) in a.entries { if e.places_at() is .Some(x) { n += x.to - x.from } }
+    n <= std.num.max(l.rows.len(), 4) * ROW_WORTH
+}
+
+/// Leaves the rows of `l` that have the phrase. `next` is the next of `places` that wasn't looked at.
+priv fn check_phrase(a: Ask, mut l: Listing, p: fts.Part, places: Vec<Vec<u8>>, mut next: u64) {
+    let words: Vec<(Vec<u32>, Vec<u32>)> = [([], []) for _ in a.entries]
+    for i in 0..a.entries.len() {
+        let (w, e): (u64, view fts.Entry) = (a.entries[i].0, a.entries[i].1)
+        let bytes: Vec<u8> = []
+        if e.places_at() is .Some(_) {
+            bytes = places[next].clone()
+            next += 1
+        }
+        let r: Result<(Vec<u32>, Vec<u32>), fts.Damaged> = try { e.places(p, l.lists[i], bytes, numbers_in(e.rows(p, l.lists[i])?, l.rows))? }
+        match move r { .Ok(x) => { words[w] = move x }, .Err(_) => { l.bad = true } }
+    }
+    if l.bad { return }
+    l.rows = fts.with_phrase(l.rows, words)
+    l.sure = true
+}
+
+/// Where in `all` each of `some` is. Both ascend, and all of `some` are there.
+priv fn numbers_in(all: Vec<u32>, some: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let k: u64 = 0
+    for x in some {
+        while k < all.len() && all[k] < x { k += 1 }
+        out.push(k.to_u32())
+    }
+    out
 }
 
 /// The numbers that `a` and `b`, both ascending, share.
