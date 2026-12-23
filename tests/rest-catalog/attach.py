@@ -73,7 +73,7 @@ try:
     same('select * from dev.work.items', '!there is no table dev.work.items')
     same('detach prod', '!current catalog'); same('detach dev; show databases', 'prod'); same('detach nobody', '!no catalog called nobody')
     same("attach '' as prod (type iceberg, uri 'http://x')", '!already')
-    same("attach '' as x (type iceberg, uri 'http://x', colour 'red')", '!1:47: the setting COLOUR isn\'t supported')
+    same("attach '' as x (type iceberg, uri 'http://x', colour 'red')", "!1:47: this setting isn't supported")
     same("attach '' as x (type iceberg)", "!give the catalog's address")
     same("attach '' as x (type iceberg, uri 'http://x', token getenv('NOT_SET'))", "!NOT_SET isn't set")
     # A folder of tables beside catalogs.
@@ -89,8 +89,31 @@ try:
     same(r2 + 'select count(*) as n from r2.sales.orders', '3')
     chain = "CREATE SECRET (TYPE s3, PROVIDER credential_chain, REGION 'us-east-2');"
     same(chain + "ATTACH '123456789012' AS glue_catalog (TYPE iceberg, URI 'glue.us-east-1.amazonaws.com/iceberg', AUTHORIZATION_TYPE 'sigv4'); ATTACH '123456789012' AS g (TYPE iceberg, ENDPOINT_TYPE 'glue'); show databases", 'prod|dev|glue_catalog|g', AWS_REGION='', AWS_DEFAULT_REGION='')
-    same("CREATE SECRET (TYPE s3, KEY_ID 'a', SECRET 'b')", "!a secret for S3 can't have KEY_ID")
-    same(f"ATTACH '' AS r (TYPE iceberg, URI 'http://127.0.0.1:{A}', READ_ONLY)", "!the setting READ_ONLY isn't supported")
+    # A catalog that is for reading only: every statement that changes something is refused, before it does anything.
+    ro = f"ATTACH '' AS r (TYPE iceberg, URI 'http://127.0.0.1:{A}', READ_ONLY); "
+    same(ro + 'select count(*) as n from r.sales.orders', '3')
+    same(ro + 'show tables from r.sales', 'orders')
+    before = run("select id, item from prod.sales.orders order by id; select snapshot_id from prod.sales.orders.snapshots")[0]
+    calls = {'rollback_to_snapshot': ', snapshot_id => 1', 'rollback_to_timestamp': ", timestamp => TIMESTAMP '2020-01-01'", 'set_current_snapshot': ', snapshot_id => 1', 'cherrypick_snapshot': ', snapshot_id => 1',
+        'publish_changes': ", wap_id => 'x'", 'fast_forward': ", branch => 'main', to => 'x'", 'expire_snapshots': '', 'remove_orphan_files': '', 'rewrite_data_files': '', 'rewrite_position_delete_files': '',
+        'convert_equality_deletes': '', 'rewrite_manifests': '', 'compute_table_stats': '', 'compute_partition_stats': '', 'add_files': ", source_table => '`parquet`.`/tmp/none`'", 'register_table': ", metadata_file => 's3://lake/x.json'",
+        'repair_table': '', 'rewrite_table_path': ", source_prefix => 'a', target_prefix => 'b'"}
+    refused = ['create table T2 (a int)', 'create or replace table T as select 1 as a', 'create table if not exists T2 as select 1 as a', 'create schema r.more', 'drop schema r.sales cascade', 'drop schema if exists r.sales',
+        'create view r.sales.v as select 1 as a', 'drop view r.sales.v', 'alter view r.sales.v rename to w', 'drop table T', 'drop table if exists T', 'alter table T rename to other', 'alter table T add column x int', 'alter table T drop column item',
+        "alter table T set ('a' = 'b')", 'alter table T create branch b', 'alter table T create tag x', 'alter table T drop branch b', 'alter table T write ordered by id', 'insert into T values (9, \'x\')', 'insert into T select * from T returning id',
+        'insert into T.branch_main values (9, \'x\')', 'with q as (select 1 as i) insert into T select i, \'x\' from q', 'delete from T', 'delete from T where id = 1', 'update T set item = \'x\'', 'truncate table T',
+        'merge into T using (select 1 as id) s on T.id = s.id when matched then delete', 'create index i on T using fts (item)', 'reindex T', "copy T from 's3://lake/none.parquet'"]
+    for s in refused: same(ro + s.replace('T2', 'r.sales.new').replace('T.id', 'orders.id').replace('T', 'r.sales.orders'), '!the catalog r is attached READ_ONLY')
+    for c, more in calls.items(): same(ro + f"call system.{c}(table => 'r.sales.orders'{more})", '!the catalog r is attached READ_ONLY')
+    same(ro + "use r.sales; insert into orders values (9, 'x')", '!the catalog r is attached READ_ONLY'); same(ro + "use r.sales; call system.expire_snapshots('orders')", '!the catalog r is attached READ_ONLY')
+    n += 1
+    if before.count("|") < 5 or before != run("select id, item from prod.sales.orders order by id; select snapshot_id from prod.sales.orders.snapshots")[0]: bad += 1; print('FAIL a READ_ONLY catalog changed')
+    for c in ["ancestors_of(table => 'r.sales.orders')", "maintenance_report(table => 'r.sales.orders')", "remove_orphan_files(table => 'r.sales.orders', dry_run => true)", "repair_table(table => 'r.sales.orders', dry_run => true)"]:
+        n += 1; out, err = run(ro + 'call system.' + c)
+        if 'time_us' not in err or 'READ_ONLY' in err: bad += 1; print('FAIL', c, err[:300])
+    # Its rows can go elsewhere, and it can be attached for writing again.
+    same(ro + "create table prod.sales.copied as select * from r.sales.orders; select count(*) as n from prod.sales.copied; drop table prod.sales.copied", '3|n|3|Success')
+    same(ro.replace('READ_ONLY', 'READ_ONLY false') + 'create schema r.more; drop schema r.more', 'Success'); same(ro.replace('READ_ONLY', 'READ_WRITE') + 'create schema r.more; drop schema r.more', 'Success')
     same('LOAD spatial', '!the extension spatial')
     # No catalog is asked anything before something in it is needed.
     open(HOME + '/dead.sql', 'w').write(f"attach '' as gone (type iceberg, uri 'http://127.0.0.1:9'); {a}; use prod.sales")
@@ -99,14 +122,16 @@ try:
     same('select 1', '!bad.sql:1:1: no catalog is attached', '--init', HOME + '/bad.sql')
     same('select 1', "!can't read", '--init', HOME + '/none.sql')
     # The server reads the same file, and its clients can't attach anything.
-    start(BIN, 'serve', '--listen', f'127.0.0.1:{SERVE}', env=env); up(SERVE)
+    open(INIT, 'a').write(ro)
+    start(BIN, 'serve', '--allow-writes', '--listen', f'127.0.0.1:{SERVE}', env=env); up(SERVE)
     import urllib.request, urllib.error, pyarrow as pa
     def ask(q):
         try: return pa.ipc.open_stream(urllib.request.urlopen(f'http://127.0.0.1:{SERVE}/v1/query', q.encode()).read()).read_all().to_pylist()
         except urllib.error.HTTPError as x: return x.read().decode()
-    for q, want in [('select count(*) as n from orders', "[{'n': 3}]"), ('select count(*) as n from prod.sales.orders', "[{'n': 3}]"), ("attach '' as x (type iceberg, uri 'http://x')", 'init.sql'), ('use dev', 'init.sql')]:
+    for q, want in [('select count(*) as n from orders', "[{'n': 3}]"), ('select count(*) as n from prod.sales.orders', "[{'n': 3}]"), ("attach '' as x (type iceberg, uri 'http://x')", 'init.sql'), ('use dev', 'init.sql'),
+        ("create secret (type s3, key_id 'k', secret 'tok-en/123')", 'init.sql'), ("insert into r.sales.orders values (9, 'x')", 'the catalog r is attached READ_ONLY')]:
         n += 1; got = str(ask(q))
-        if want not in got: bad += 1; print('FAIL server', q, got[:300])
+        if want not in got or 'tok-en/123' in got: bad += 1; print('FAIL server', q, got[:300])
 finally:
     for p in procs: p.kill()
 print(n, 'checks,', bad, 'wrong'); sys.exit(bool(bad))

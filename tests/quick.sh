@@ -24,6 +24,7 @@ sql-compare/words.py
 sql-compare/unions.py 1 200
 sql-compare/apart.py 1 100
 sql-compare/texts.py 1 150
+sql-compare/truths.py 1 100
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300
@@ -33,6 +34,7 @@ reals/check.py 1 60
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
+remote/trips.py
 history/past.py
 history/metadata.py
 history/branches.py 1 30

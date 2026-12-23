@@ -1,22 +1,30 @@
 # Documentation
 
-Start with [Getting started](getting-started.md).
+Start with [Getting started](getting-started.md) to build iceblood and run your first queries.
 
-| Page | What is in it |
+## User guides and reference
+
+| Page | Description |
 |---|---|
-| [Getting started](getting-started.md) | Build, and first queries through a catalog, on Parquet files and on plain folders |
-| [SQL](sql.md) | Statements, types, variants and geometries, differences from DuckDB, what is missing |
-| [Functions](functions.md) | How functions are built and how to add one |
-| [The list of functions](functions-list.md) | Which of DuckDB's functions there are |
-| [Storage and catalogs](storage.md) | S3, Google Cloud Storage, Azure, web servers, credentials, REST catalogs, errors |
-| [Parquet files](parquet.md) | Querying and writing files without a table |
-| [JSON files](json.md) | Querying JSON files: options, how columns and types are found |
-| [Writing and maintaining tables](tables.md) | Inserts to merges, views, `ALTER`, branches, earlier states, changes between snapshots, compaction, expiry and rollback |
-| [Search](search.md) | Full-text and vector search |
-| [Server and clients](server.md) | `iceblood serve`, Arrow over HTTP, ADBC |
-| [Performance](performance.md) | What a scan skips, `EXPLAIN ANALYZE`, caches and memory |
-| [How it is built](architecture.md) | Packages and the path of a query, for contributors |
-| [Writing Blood here](writing-blood.md) | Habits, traps and tests, for anyone changing the code |
+| [Getting started](getting-started.md) | Build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
+| [SQL reference](sql.md) | Supported statements, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
+| [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
+| [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (568/569) |
+| [Storage and catalogs](storage.md) | `ATTACH`, `CREATE SECRET`, `init.sql`, REST catalogs, AWS Glue/S3 Tables, cloud credentials, and troubleshooting |
+| [Parquet files](parquet.md) | Querying standalone Parquet files (`read_parquet`, globs, Hive partitioning) and writing with `COPY` |
+| [JSON files](json.md) | Querying JSON and NDJSON files (`read_json`, `read_ndjson`), schema inference, and options |
+| [Tables and maintenance](tables.md) | DDL, DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), views, time travel, changelogs, metadata tables, and compaction |
+| [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
+| [Server and ADBC](server.md) | `iceblood serve`, Arrow IPC over HTTP, TLS/bearer auth, and the ADBC driver |
+| [Performance and tuning](performance.md) | Scan pruning, `EXPLAIN ANALYZE`, `--stats`, CLI flags, caching, and memory/spilling |
 
-Reference and records: [HTTP protocol](protocol.md), [benchmarks](benchmarks/tpch-sf10.md),
-[research](research.md), [original design](design.md).
+## Internals and reference
+
+| Page | Description |
+|---|---|
+| [Architecture](architecture.md) | Query execution lifecycle, package map, and testing overview |
+| [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
+| [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
+| [Benchmarks](benchmarks/tpch-sf10.md) | TPC-H, TPC-DS, layout, and concurrent stream benchmark reports |
+| [Research](research.md) | Engine optimization tracker and technique notes |
+| [Original design](design.md) | Initial design document written before implementation |
