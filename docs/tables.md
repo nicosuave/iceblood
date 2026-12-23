@@ -90,7 +90,7 @@ CREATE SCHEMA archive;
 DROP SCHEMA archive CASCADE;
 ```
 
-- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed integer expressions become `BIGINT` and computed non-decimal floating-point expressions become `DOUBLE`; `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
+- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **`ALTER TABLE`**: Metadata-only operation. Type widening supports `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`. Existing data files keep their original partition spec when partitioning evolves. Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
 - **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
 
@@ -123,7 +123,7 @@ SUMMARIZE sales.orders;
 SUMMARIZE SELECT * FROM sales.orders WHERE region = 'eu';
 ```
 
-Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `BIGINT` for computed integers). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
+Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `ENUM('a')` where the table stores `VARCHAR`). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
 
 `SUMMARIZE` computes per-column statistics in a single pass: min, max, approximate distinct count (exact up to 512 distinct values, ~2% standard error beyond), average, standard deviation, approximate quartiles, row count, and null percentage.
 
