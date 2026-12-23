@@ -198,22 +198,22 @@ Read at 4cdf0da. Ordinary tables and SQL.
 
 | Search | iceblood | ClickHouse | DuckDB | Tantivy |
 |---|---|---|---|---|
-| `clickhouse`, 193 rows | 6.9 | 6.5 | 620 | under 0.1 |
-| `postgres` and `vacuum`, 17 rows | 4.0 | 5.4 | 722 | under 0.1 |
-| phrase `garbage collector`, 689 rows | 8.2 | 134 | none | 0.1 |
-| `python`, 34,744 rows | 8.3 | 9.6 | 598 | 0.4 |
-| `the`, 2.4 million rows | 46.5 | 11.0 | 1813 | 17.2 |
-| a word that isn't there | 1.5 | 3.9 | 447 | under 0.1 |
-| top 10 for `garbage collector` | 203 | none | 804 | 0.3 |
-| top 10 for `the best database` | 575 | none | 2256 | 20.6 |
-| top 10 for `the` | 348 | none | 1911 | 12.5 |
+| `clickhouse`, 193 rows | 7.6 | 6.5 | 620 | under 0.1 |
+| `postgres` and `vacuum`, 17 rows | 4.1 | 5.4 | 722 | under 0.1 |
+| phrase `garbage collector`, 689 rows | 8.7 | 134 | none | 0.1 |
+| `python`, 34,744 rows | 8.8 | 9.6 | 598 | 0.4 |
+| `the`, 2.4 million rows | 45.6 | 11.0 | 1813 | 17.2 |
+| a word that isn't there | 1.3 | 3.9 | 447 | under 0.1 |
+| top 10 for `garbage collector` | 126 | none | 804 | 0.3 |
+| top 10 for `the best database` | 519 | none | 2256 | 20.6 |
+| top 10 for `the` | 340 | none | 1911 | 12.5 |
 | Size of the index, MB | 521 | 182 | 151 | 589 |
 | Time to make it, seconds | 16 | 20 | 45 | 30 |
 
 - Tantivy's searches count rows, the others also look up the largest id. Tantivy is a library called in a process with the index open, the others plan SQL each time. It was filled through Python, which takes part of its 30 seconds.
 - ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 280 MB are positions.
 - The best row is the same everywhere, and Tantivy's scores are ours times 2.2, the factor `k1 + 1` that Lucene left out. DuckDB's have that factor too and take the logarithm to base 10: turned into ours, they agree to within 0.01%. The counts of `the` differ by up to 0.02%, since words are split by ASCII there and by Unicode here.
-- We are behind where every row is scored (T9 is what Tantivy has and we don't), and in handing over long lists of rows.
+- We are behind in ranking: Tantivy skips blocks of rows by their best possible score (T9), and keeps the table's statistics ready, where we count them for each query. We are also behind ClickHouse in handing over long lists of rows.
 
 ## Build order
 
