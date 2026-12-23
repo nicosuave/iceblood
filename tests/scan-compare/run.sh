@@ -9,7 +9,7 @@ EXT=$(python3 -c "import glob,sys; print(glob.glob(sys.prefix+'/lib/python3*/sit
 b(){ curl -s localhost:$P/_sim/stats | grep -oE '"bytes":[0-9]*' | cut -d: -f2; }
 for f in $2; do f=${f%.sql}; o=$OUT/$L.$f
 curl -sf -XPOST localhost:$P/_sim/reset >/dev/null || { echo "no simulated store on port $P"; exit 2; }
-timeout 60 "$BIN" --warehouse s3://lake/$L --stats --file $f.sql > $o.i 2> $o.err; rc=$?; ib=$(b)
+timeout 60 "$BIN" --folder s3://lake/$L --stats --file $f.sql > $o.i 2> $o.err; rc=$?; ib=$(b)
 curl -s -XPOST localhost:$P/_sim/reset >/dev/null
 { echo "SET extension_directory='$EXT'; LOAD avro; LOAD httpfs; LOAD iceberg; CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '127.0.0.1:$P', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1'); SET threads=4;"
 for t in lineitem orders customer part; do [ -d "$S3/lake/$L/$t" ] && echo "CREATE VIEW $t AS FROM iceberg_scan('s3://lake/$L/$t', allow_moved_paths=true);"; done; cat $f.sql; } > $o.dsql

@@ -48,7 +48,7 @@ def count():
     return ['approx_count_distinct'],k,f'approx_count_distinct({x})',f"from f{f' group by {k} order by 1' if k else ''}",f'count(distinct {x})'
 work=[R.choice([about,count])() if R.random()<.1 else make() for _ in range(N)]
 def ours(w):
-    p=subprocess.run([B,'--warehouse',LAKE,f"select {w[1]+',' if w[1] else ''}{w[2]} {w[3]}"],capture_output=True,timeout=300)
+    p=subprocess.run([B,'--folder',LAKE,f"select {w[1]+',' if w[1] else ''}{w[2]} {w[3]}"],capture_output=True,timeout=300)
     return 'ERR '+p.stderr.decode()[:200] if p.returncode else [r or [''] for r in list(csv.reader(io.StringIO(p.stdout.decode(),newline='')))[1:]]
 NUM=re.compile(r'-?\d+(?:\.\d+)?(?:e[+-]?\d+)?')
 def same(o,d):

@@ -40,7 +40,7 @@ for v in range(6):
     for x in xs:
         for wh in('1=1','id%5=1'):
             q=f'select id,{x} as x from t{v} where {wh} order by id'; n+=1
-            r=subprocess.run([BIN,'--warehouse',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True); want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]
+            r=subprocess.run([BIN,'--folder',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True); want=[['NULL' if z is None else str(z) for z in y] for y in con.execute(q).fetchall()]
             got=list(csv.reader(io.StringIO(r.stdout,newline='')))[1:]
             if got!=want:
                 bad+=1

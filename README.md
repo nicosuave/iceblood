@@ -17,7 +17,7 @@ Blood. No C, C++ or Rust libraries.
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
-  REST catalogs with vended credentials or remote signing.
+  any number of REST catalogs, with vended credentials or remote signing.
 - **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
   compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
 - **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
@@ -43,19 +43,25 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Then point it at your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs), with your own address and names:
+Attach your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs) once, in a file that iceblood runs before
+everything else. The statements are DuckDB's:
+
+```sql
+-- ~/.iceblood/init.sql
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+USE prod.shop;
+```
+
+Then just query:
 
 ```sh
-export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales      # which warehouse of the catalog, if it has several
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
-
-./iceblood tables                                  # the catalog's namespaces
-./iceblood tables shop                             # the tables in one
-./iceblood "select count(*) from shop.orders"
+./iceblood "show tables"
+./iceblood "select count(*) from orders"           # prod.shop.orders
 ./iceblood serve                                   # the same tables over HTTP
 ```
 
+Attach as many catalogs as you like, and join across them as `catalog.namespace.table`.
 For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs). Parquet files need no catalog:
 
 ```sh
@@ -85,7 +91,7 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 
 ## Not supported yet
 
-In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV or JSON files. Subqueries in a lambda and
+In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV files. Subqueries in a lambda and
 aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [functions](docs/functions.md)
 lists the few of DuckDB's that aren't there.
 

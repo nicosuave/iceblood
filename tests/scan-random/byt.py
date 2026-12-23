@@ -58,7 +58,7 @@ for i in range(Q):
     elif k==6: q=f"select count(*) from (select {x} from {nm} where {w} {rnd.choice(['union','intersect','except','union all'])} select {x} from {rnd.choice(names)} where id<5000)"
     elif k==7: q=f"select id,{x},lag({x}) over (partition by {y} order by id),max({x}) over (partition by {y} order by id) from {nm} where id<3000 and {w} order by id limit 30"
     else: q=f"select hour(m),minute(m),count(*),max(second(m)),min((timestamp '2024-01-01 10:11:12.5')::time) from {nm} where {w} group by 1,2 order by 1 nulls last,2 limit 20"
-    a=[sys.argv[1],'--warehouse',W+'/d',q]
+    a=[sys.argv[1],'--folder',W+'/d',q]
     if rnd.random()<.3: a[1:1]=['--memory','1']
     r=subprocess.run(a,env={'PATH':'/usr/bin'},capture_output=True)
     try:

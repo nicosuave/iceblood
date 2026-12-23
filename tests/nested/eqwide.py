@@ -21,7 +21,7 @@ w.finish()
 W='not exists(from d1 where d1.q is not distinct from t.q) and not exists(from d2 where d2.q is not distinct from t.q and d2.k is not distinct from t.k)'
 S3=store(); bad=0
 for s in ['select count(*),sum(id),count(q),count(k) from T','select count(*),sum(id) from T where q>0','select q,count(*) c,sum(id) from T group by 1 order by 1 nulls last','select id from T where k=2 order by id']:
-    r=subprocess.run([sys.argv[1],'--warehouse','s3://wh',s.replace('from T','from eqw')],env=S3,capture_output=True,text=True)
+    r=subprocess.run([sys.argv[1],'--folder','s3://wh',s.replace('from T','from eqw')],env=S3,capture_output=True,text=True)
     g=[l for l in r.stdout.split('\n')[1:] if l and not l.startswith('time_us')]; e=[','.join('NULL' if x is None else format(x,'f') if isinstance(x,D) else str(x) for x in y) for y in con.execute(s.replace('from T','from (select * from t where '+W+')')).fetchall()]
     bad+=g!=e; print(g==e,len(e),r.stderr[:200] if r.returncode else '' if g==e else [(a,b) for a,b in zip(g,e) if a!=b][:3])
 sys.exit(bool(bad))

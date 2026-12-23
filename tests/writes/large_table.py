@@ -11,7 +11,7 @@ db = duckdb.connect()
 
 def run(sql):
     t = time.time()
-    p = subprocess.run([ice, "--warehouse", dir, sql], capture_output=True, text=True)
+    p = subprocess.run([ice, "--folder", dir, sql], capture_output=True, text=True)
     if p.returncode:
         sys.exit(f"{sql[:200]}\n{p.stderr}")
     return [x for x in p.stdout.splitlines() if "time_us" not in x][1:], time.time() - t

@@ -32,7 +32,7 @@ for i in range(Q):
     if rnd.random()<.5: q=f"select count(*),"+','.join(f'count({x}),min({x}),max({x})' for x in rnd.sample(cols,3))+f" from {nm} where {w}"
     elif rnd.random()<.5: q=f"select {','.join(rnd.sample(cols,3))},id from {nm} where {w} order by id limit 20"
     else: q=f"select st.s,count(*),sum(st.a),sum(z) from {nm} x where {w} group by 1 order by 1 nulls last"
-    r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
+    r=subprocess.run([sys.argv[1],'--folder',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True)
     want=[['NULL' if x is None else str(x) for x in y] for y in con.execute(q).fetchall()]; got=[l.split(',') for l in r.stdout.strip().split('\n')[1:]]
     if got!=want: bad+=1; print('BAD',q,'\n',want[:2],got[:2],r.stderr[:200]) if bad<6 else 0
 print(Q,'queries',bad,'wrong')
