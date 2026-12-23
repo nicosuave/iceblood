@@ -87,7 +87,33 @@ Notes:
 - Variables without a `DEFINE` condition match any row.
 - `MEASURES` expressions require `AS`.
 - Patterns are limited to 64 variables, and `PERMUTE` to 7 elements.
-- Subqueries in `DEFINE` and row patterns in window functions are not supported.
+- Subqueries in `DEFINE` are not supported.
+
+### Row patterns in window functions
+
+A window with a `PATTERN` limits its frame to the match that begins at the current row:
+
+```sql
+SELECT ts, price, count(*) OVER w AS n, last_value(price) OVER w AS last_price, low OVER w
+FROM ticks
+WINDOW w AS (
+  PARTITION BY symbol ORDER BY ts
+  MEASURES last(down.price) AS low
+  ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+  AFTER MATCH SKIP PAST LAST ROW
+  PATTERN (top down+ up+)
+  DEFINE down AS price < PREV(price), up AS price > PREV(price)
+);
+```
+
+| Topic | Behavior |
+|---|---|
+| Frame | `ROWS BETWEEN CURRENT ROW AND` `UNBOUNDED FOLLOWING`, `n FOLLOWING` or `CURRENT ROW`. A match has to fit in the frame |
+| Rows without a match | Empty frame: `count` is 0, other aggregates, `first_value`, `last_value`, `nth_value` and measures are `NULL`. The same goes for rows skipped by an earlier match |
+| Measures | `name OVER w` |
+| Ranking functions, `lag`, `lead` | Ignore the frame and the pattern |
+| `PREV`, `NEXT` | Reach any row of the partition, as in PostgreSQL's proposed patch. In Trino they stop at the frame |
+| Unsupported | `SEEK`, `MATCH_NUMBER()`, `^`, `$`, `{- a -}`, and aggregates such as `median` and `list` |
 
 See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algorithm and benchmarks.
 
