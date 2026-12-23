@@ -1,0 +1,391 @@
+/// An index of vectors: clusters with a code for each row in them ("inverted file"). A part covers some data
+/// files of a table. Its blob has the lists, one after the other, and then the head. A search needs the head,
+/// whose length is in the blob's properties, and the lists of the clusters nearest to the query: two rounds
+/// of requests, or one when the head is known. It reads no files itself.
+///
+/// A list of `n` rows has their codes, then their factors `times` and `add` as floats, then the rows' numbers
+/// in 32 bits, and a checksum. A row's number counts through the part's files.
+namespace vector
+
+/// What a part's blob is called, with the version of all that is in it: the layout, the rotation and the
+/// meaning of the codes.
+pub const PART_TYPE: str = "iceblood-ivf-v1"
+
+/// The property of the blob that has the head's length.
+pub const HEAD: str = "head"
+
+/// What the random rotation is made from.
+const SEED: u64 = 20240521
+
+pub struct Damaged { pub what: str }
+
+/// A data file that a part covers.
+@derive(Eq, Show)
+pub struct Covered { pub path: str, pub rows: u64 }
+
+/// What the rows of an index have in common.
+pub struct Model {
+    /// One of [[Metric.Line]], [[Metric.Angle]] and [[Metric.NegDot]].
+    pub metric: Metric,
+    pub centroids: Centroids,
+    rotation: Rotation,
+    /// The centroids, rotated.
+    turned: Vec<f32>,
+    /// The centroids as they are stored: the least number of each, a step, and 8 bits for each number.
+    small: Vec<u8>,
+}
+
+/// The metric whose index finds the same rows as `m`.
+pub fn Metric.of_index(m: Metric) -> Metric { match m { .Cosine => .Angle, .Dot => .NegDot, _ => m } }
+
+pub fn Metric.name(m: Metric) -> str { match m { .Line => "l2", .Angle | .Cosine => "cosine", .Dot | .NegDot => "ip" } }
+
+/// Takes `c` as the clusters of an index. They are rounded to 8 bits first, so that a search measures from
+/// the same places as the codes.
+@overflow(wrap)
+pub fn Model.new(metric: Metric, c: Centroids) -> Model {
+    let small: Vec<u8> = Vec.with_capacity(c.n * (c.dims + 8))
+    for k in 0..c.n {
+        let x: [f32] = c.at(k)
+        let (lo, hi): (f32, f32) = (std.f32.INFINITY, 0.0f32 - std.f32.INFINITY)
+        for v in x { if v < lo { lo = v }; if v > hi { hi = v } }
+        let step: f32 = (hi - lo) / 255.0
+        push_u32(mut small, std.f32.to_bits(lo))
+        push_u32(mut small, std.f32.to_bits(step))
+        for v in x { small.push(if step > 0.0 { ((v - lo) / step + 0.5).to_u64().to_u8() } else { 0 }) }
+    }
+    model_of(metric, c.dims, move small)
+}
+
+@overflow(wrap)
+fn model_of(metric: Metric, dims: u64, move small: Vec<u8>) -> Model {
+    let n: u64 = small.len() / (dims + 8)
+    let vals: Vec<f32> = Vec.with_capacity(n * dims)
+    for k in 0..n {
+        let b: [u8] = small[k * (dims + 8)..(k + 1) * (dims + 8)]
+        let lo: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, 0))
+        let step: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, 4))
+        for i in 0..dims { vals.push(lo + step * b[8 + i].to_f32()) }
+    }
+    Model { metric: metric, centroids: Centroids.new(dims, move vals), rotation: Rotation.new(dims, SEED), turned: [], small: move small }
+}
+
+/// Readies the model for [[Builder.add]].
+pub fn Model.ready(mut m: Model) {
+    let out: Vec<f32> = []
+    m.turned.clear()
+    for k in 0..m.centroids.n {
+        m.rotation.turn(m.centroids.at(k), mut out)
+        m.turned.append_copy(out)
+    }
+}
+
+/// Makes the length of each vector in `xs` 1 where only angles count. Those without one stay as they are.
+@overflow(wrap)
+pub fn Metric.prepare(m: Metric, dims: u64, mut xs: Vec<f32>) {
+    if m != .Angle { return }
+    for i in 0..xs.len() / dims {
+        let len: f32 = dot_f32(xs[i * dims..(i + 1) * dims], xs[i * dims..(i + 1) * dims]).sqrt()
+        if len > 0.0 { scale(mut xs.slice_mut(i * dims, (i + 1) * dims), 1.0f32 / len) }
+    }
+}
+
+fn scale(mut xs: [f32], by: f32) { for i in 0..xs.len() { xs[i] = xs[i] * by } }
+
+/// Gathers the rows of a part. Each worker has one.
+pub struct Builder {
+    lists: Vec<u32>,
+    rows: Vec<u32>,
+    factors: Vec<Factors>,
+    codes: Vec<u8>,
+    /// Rows that have a vector which can't be coded.
+    odd: Vec<u32>,
+}
+
+pub fn Builder.new() -> Builder { Builder { lists: [], rows: [], factors: [], codes: [], odd: [] } }
+
+/// Adds the vectors `xs`, which lie side by side and are prepared, of `rows`.
+@overflow(wrap)
+pub fn Builder.add(mut b: Builder, m: Model, xs: [f32], rows: [u32]) {
+    let d: u64 = m.centroids.dims
+    let wide: u64 = m.rotation.wide
+    let off: Vec<f32> = Vec<f32> { items: std.buf.filled<f32>(d, 0.0) }
+    let turned: Vec<f32> = []
+    let all: Vec<Vec<u32>> = []
+    m.centroids.scores(xs, |_i: u64, s: [f32]| { all.push(least_of(s, SECOND_AMONG)) })
+    for i in 0..rows.len() {
+        let x: [f32] = xs[i * d..(i + 1) * d]
+        let near: [u32] = all[i][0..all[i].len()]
+        // Numbers so large that squares overflow, or that aren't any.
+        if near.len() == 0 || !(dot_f32(x, x) < 1.0e30) { b.odd.push(rows[i]); continue }
+        let places: Vec<u32> = [near[0]]
+        if m.centroids.second(x, near) is .Some(k) { places.push(k) }
+        for k in places {
+            let c: u64 = k.to_u64()
+            less(x, m.centroids.at(c), mut off.slice_mut(0, d))
+            m.rotation.turn(off, mut turned)
+            b.factors.push(encode(turned, m.turned[c * wide..(c + 1) * wide], mut b.codes))
+            b.lists.push(k)
+            b.rows.push(rows[i])
+        }
+    }
+}
+
+pub fn Builder.add_odd(mut b: Builder, row: u32) { b.odd.push(row) }
+
+pub fn Builder.merge(mut b: Builder, move o: Builder) {
+    b.lists.append_copy(o.lists)
+    b.rows.append_copy(o.rows)
+    b.factors.append_copy(o.factors)
+    b.codes.append_copy(o.codes)
+    b.odd.append_copy(o.odd)
+}
+
+pub struct Built { pub lists: Vec<u8>, pub head: Vec<u8> }
+
+/// The part's bytes. `files` are those that the rows are numbered through.
+@overflow(wrap)
+pub fn Builder.finish(mut b: Builder, m: Model, field: i32, files: Vec<Covered>) -> Built {
+    let k: u64 = m.centroids.n
+    let size: u64 = m.rotation.wide / 8
+    let counts: Vec<u64> = Vec.filled<u64>(k, 0)
+    for l in b.lists { counts[l.to_u64()] += 1 }
+    let order: Vec<(u64, u64)> = [((b.lists[i].to_u64() << 32) | b.rows[i].to_u64(), i) for i in 0..b.lists.len()]
+    order.sort()
+    let out: Vec<u8> = Vec.with_capacity(b.lists.len() * (size + 12) + k * 4)
+    let at: u64 = 0
+    for n in counts {
+        let start: u64 = out.len()
+        for (_, i) in order[at..at + n] { out.push_bytes(b.codes[i * size..(i + 1) * size]) }
+        for (_, i) in order[at..at + n] { push_u32(mut out, std.f32.to_bits(b.factors[i].times)) }
+        for (_, i) in order[at..at + n] { push_u32(mut out, std.f32.to_bits(b.factors[i].add)) }
+        for (_, i) in order[at..at + n] { push_u32(mut out, b.rows[i]) }
+        let sum: u32 = std.hash.crc32c(out[start..out.len()])
+        push_u32(mut out, sum)
+        at += n
+    }
+    b.odd.sort()
+    let head: Vec<u8> = []
+    // Features a reader has to know. There are none yet.
+    push_u32(mut head, 0)
+    push_u32(mut head, m.metric.code().to_u64().to_u32())
+    push_u32(mut head, field.to_u32())
+    push_u32(mut head, m.centroids.dims.to_u32())
+    push_u32(mut head, k.to_u32())
+    push_u32(mut head, files.len().to_u32())
+    for f in files {
+        put_text(mut head, f.path)
+        push_u32(mut head, f.rows.to_u32())
+    }
+    push_u32(mut head, b.odd.len().to_u32())
+    for r in b.odd { push_u32(mut head, r) }
+    for n in counts { push_u32(mut head, n.to_u32()) }
+    head.push_bytes(m.small)
+    let sum: u32 = std.hash.crc32c(head)
+    push_u32(mut head, sum)
+    Built { lists: move out, head: move head }
+}
+
+fn push_u32(mut out: Vec<u8>, v: u32) { for i in 0..4u32 { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+fn put_text(mut out: Vec<u8>, s: [u8]) {
+    push_u32(mut out, s.len().to_u32())
+    out.push_bytes(s)
+}
+
+pub struct Part {
+    pub field: i32,
+    pub model: Model,
+    pub files: Vec<Covered>,
+    /// How many rows all files have.
+    pub rows: u64,
+    /// Rows that no list has, because their vectors can't be coded.
+    pub odd: Vec<u32>,
+    counts: Vec<u64>,
+    starts: Vec<u64>,
+}
+
+/// Reads bytes one number after the other. Past the end it gives zeros, and says so in the end.
+struct Reader { at: u64, short: bool }
+
+@overflow(wrap)
+fn Reader.next(mut r: Reader, b: [u8]) -> u64 {
+    if r.short || b.len() - r.at < 4 { r.short = true; return 0 }
+    r.at += 4
+    std.bytes.load_u32_le(b, r.at - 4).to_u64()
+}
+
+@overflow(wrap)
+fn Reader.bytes(mut r: Reader, b: [u8], n: u64) -> [u8] from { b } {
+    if r.short || b.len() - r.at < n { r.short = true; return b[0..0] }
+    r.at += n
+    b[r.at - n..r.at]
+}
+
+/// What `b` has before its checksum, if that is right.
+fn checked(b: [u8]) -> Option<[u8]> from { b } {
+    if b.len() < 4 { return .None }
+    let n: u64 = b.len() - 4
+    if std.hash.crc32c(b[0..n]) != std.bytes.load_u32_le(b, n) { return .None }
+    .Some(b[0..n])
+}
+
+/// Reads the head. Of a part with features that this engine doesn't know there is nothing to read.
+@overflow(wrap)
+pub fn read_part(head: [u8]) -> Option<Part> fails { Damaged } {
+    let .Some(b) = checked(head) else { fail Damaged { what: "the head's checksum" } }
+    let r = Reader { at: 0, short: false }
+    if r.next(b) != 0 { return .None }
+    let code: u64 = r.next(b)
+    if !(code is 0 | 1 | 4) { return .None }
+    let (field, dims, k, nf): (u64, u64, u64, u64) = (r.next(b), r.next(b), r.next(b), r.next(b))
+    let files: Vec<Covered> = []
+    let rows: u64 = 0
+    for _ in 0..nf {
+        let n: u64 = r.next(b)
+        let path: str = std.text.from_utf8_lossy(r.bytes(b, n))
+        let f = Covered { path: move path, rows: r.next(b) }
+        if r.short { break }
+        rows += f.rows
+        files.push(move f)
+    }
+    let odd: Vec<u32> = []
+    for _ in 0..r.next(b) {
+        if r.short { break }
+        odd.push(r.next(b).to_u32())
+    }
+    let counts: Vec<u64> = []
+    let starts: Vec<u64> = [0]
+    let size: u64 = (dims + 63) / 64 * 8 + 12
+    for i in 0..k {
+        if r.short { break }
+        counts.push(r.next(b))
+        starts.push(starts[i] + counts[i] * size + 4)
+    }
+    let small: Vec<u8> = r.bytes(b, k * (dims + 8)).to_vec()
+    if r.short || r.at != b.len() || dims == 0 || field > 0x7fff_ffff || rows > 0xffff_ffff || !all_below(odd, rows) { fail Damaged { what: "the head" } }
+    .Some(Part { field: field.to_i32(), model: model_of(Metric.of(code.to_i64()), dims, move small), files: move files, rows: rows, odd: move odd, counts: move counts, starts: move starts })
+}
+
+fn all_below(xs: Vec<u32>, n: u64) -> bool {
+    for x in xs { if x.to_u64() >= n { return false } }
+    true
+}
+
+/// How many bytes all lists take, which is where the head begins.
+pub fn Part.lists_end(p: Part) -> u64 { p.starts[p.starts.len() - 1] }
+
+/// A range of the blob.
+@derive(Copy, Eq, Show)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// A search of one part.
+pub struct Search {
+    /// The clusters by how near the query is, with its score for each: what is to be added to estimates.
+    pub lists: Vec<(u32, f32)>,
+    lookup: Lookup,
+    /// The best rows so far, the worst on top. A row can be in it twice.
+    best: Vec<(f32, u32)>,
+    most: u64,
+}
+
+/// Starts a search for the rows nearest to `query`, which looks at the `lists` nearest clusters and finds
+/// `most` rows to be ranked by their exact distances. The query's length must be the part's.
+@overflow(wrap)
+pub fn Part.search(p: Part, query: Query, lists: u64, most: u64) -> Search {
+    let q: Vec<f32> = [std.f64.from_bits(std.bytes.load_u64_le(query.vals, i * 8)).to_f32() for i in 0..query.n]
+    p.model.metric.prepare(p.model.centroids.dims, mut q)
+    let own: f32 = dot_f32(q, q)
+    let scores: Vec<f32> = []
+    let ip: bool = p.model.metric == .NegDot
+    for k in 0..p.model.centroids.n {
+        let x: f32 = dot_f32(q, p.model.centroids.at(k))
+        scores.push(if ip { 0.0f32 - x } else { std.num.max(own + p.model.centroids.squares[k] - 2.0 * x, 0.0) })
+    }
+    let turned: Vec<f32> = []
+    p.model.rotation.turn(q, mut turned)
+    Search { lists: [(k, scores[k.to_u64()]) for k in nearest_lists(scores, lists)], lookup: Lookup.new(turned), best: [], most: 2 * most }
+}
+
+fn nearest_lists(scores: Vec<f32>, n: u64) -> Vec<u32> {
+    if n < 256 { return least_of(scores, n) }
+    let all: Vec<(i64, u32)> = [(ordered(scores[i]), i.to_u32()) for i in 0..scores.len()]
+    all.sort()
+    [k for (_, k) in all[0..std.num.min(n, all.len())]]
+}
+
+/// A number that orders as `x` does.
+fn ordered(x: f32) -> i64 {
+    let b: i64 = std.f32.to_bits(x).to_i64()
+    if b >= 0x8000_0000 { 0x8000_0000 - b } else { b }
+}
+
+/// Where list `k` is.
+@overflow(wrap)
+pub fn Part.span(p: Part, k: u32) -> Span { Span { from: p.starts[k.to_u64()], to: p.starts[k.to_u64() + 1] } }
+
+/// Looks through the bytes of the search's list number `i`.
+@overflow(wrap)
+pub fn Search.look(mut s: Search, p: Part, i: u64, bytes: [u8]) fails { Damaged } {
+    let (k, score) = s.lists[i]
+    let n: u64 = p.counts[k.to_u64()]
+    let size: u64 = p.model.rotation.wide / 8
+    let .Some(b) = checked(bytes) else { fail Damaged { what: "a list's checksum" } }
+    if b.len() != n * (size + 12) { fail Damaged { what: "a list's length" } }
+    let ip: bool = p.model.metric == .NegDot
+    let (times, add, rows): (u64, u64, u64) = (n * size, n * (size + 4), n * (size + 8))
+    for r in 0..n {
+        let t: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, times + r * 4))
+        let sum: f32 = s.lookup.sum(b[r * size..(r + 1) * size])
+        let far: f32 = if ip { score - 0.5 * t * sum } else { score + std.f32.from_bits(std.bytes.load_u32_le(b, add + r * 4)) - t * sum }
+        if s.best.len() == s.most && !(far < s.best[0].0) { continue }
+        let row: u32 = std.bytes.load_u32_le(b, rows + r * 4)
+        if row.to_u64() >= p.rows { fail Damaged { what: "a row's number" } }
+        s.keep(far, row)
+    }
+}
+
+/// A heap with the worst on top.
+@overflow(wrap)
+fn Search.keep(mut s: Search, far: f32, row: u32) {
+    if s.best.len() < s.most {
+        s.best.push((far, row))
+        let i: u64 = s.best.len() - 1
+        while i > 0 && s.best[(i - 1) / 2].0 < s.best[i].0 {
+            swap(mut s.best, i, (i - 1) / 2)
+            i = (i - 1) / 2
+        }
+        return
+    }
+    s.best[0] = (far, row)
+    let i: u64 = 0
+    loop {
+        let k: u64 = 2 * i + 1
+        if k >= s.best.len() { return }
+        if k + 1 < s.best.len() && s.best[k + 1].0 > s.best[k].0 { k += 1 }
+        if !(s.best[k].0 > s.best[i].0) { return }
+        swap(mut s.best, i, k)
+        i = k
+    }
+}
+
+fn swap(mut xs: Vec<(f32, u32)>, i: u64, k: u64) {
+    let x: (f32, u32) = xs[i]
+    xs[i] = xs[k]
+    xs[k] = x
+}
+
+/// The rows found, the best first and each once, with their estimates.
+pub fn Search.found(s: Search) -> Vec<(f32, u32)> {
+    let all: Vec<(i64, u32)> = [(ordered(x), r) for (x, r) in s.best]
+    all.sort()
+    let out: Vec<(f32, u32)> = []
+    let seen: Map<u32, bool> = Map.new()
+    for (_, r) in all {
+        if seen.lookup(r) is .Some(_) { continue }
+        seen.insert(r, true)
+        out.push((0.0, r))
+        if out.len() * 2 >= s.most { break }
+    }
+    out
+}
