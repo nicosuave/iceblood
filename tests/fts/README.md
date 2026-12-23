@@ -1,6 +1,6 @@
 # Checks of full-text search
 
-They need `pip install duckdb "pyiceberg[sql-sqlite,pyarrow]" pyiceberg-core`. `BIN` is the built `iceblood`. All
+They need `pip install duckdb "pyiceberg[sql-sqlite,pyarrow]" pyiceberg-core snowballstemmer`. `BIN` is the built `iceblood`. All
 files go in `fts` and `hn` in the temporary directory.
 
 - `mk.py [ROWS_PER_FILE]` makes a table of eight files, with common and rare words, nulls, and position and
@@ -10,6 +10,8 @@ files go in `fts` and `hn` in the temporary directory.
   formula in Python. `fresh` is a table without deletes, whose totals the index knows; `holes` is one with position deletes alone.
 - `grow.py BIN SEED N` changes a table N times at random (rows added, deleted, updated, compacted, `REINDEX`) and compares searches
   and rankings with the index and without after each change.
+- `stems.py BIN SEED [TEXTFILE]` compares every stemmer with the original (`pip install snowballstemmer`), on the words of a file
+  and 200,000 made of the stemmer's own endings.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
   [index]` times six searches over it. Our numbers are from `hn.py 4000000 8`.
 - `s3.py` copies that table to a bucket, and `s3time.py BIN S3SIM` times the same searches, and rankings, over simulated S3 with
