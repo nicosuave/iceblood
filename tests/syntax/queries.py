@@ -1,4 +1,4 @@
-# queries.py BINARY SEED N: random queries in DuckDB's own syntax (DISTINCT ON, COLUMNS, aliases, BY NAME, WINDOW, ANY and ALL and so on) through iceblood and DuckDB.
+# queries.py BINARY SEED N: random queries in DuckDB's own syntax (DISTINCT ON, COLUMNS, aliases, BY NAME, WINDOW, ANY and ALL, PIVOT and UNPIVOT and so on) through iceblood and DuckDB.
 import csv,io,os,random,re,subprocess,sys,tempfile,duckdb
 from concurrent.futures import ThreadPoolExecutor
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); r=random.Random(SEED)
@@ -44,14 +44,39 @@ def chain():
     # Aliases that later items use.
     out=[];cols=list(A)
     for i in range(r.randint(2,4)):
-        n=f'v{i}'; e=num(cols); out.append(one(f'{e} as {n}',f'{n}: {e}')); cols+=[n,n]
+        n=one('v','v','V','vV')+str(i); e=num(cols); out.append(one(f'{e} as {n}',f'{n}: {e}')); cols+=[n,n]
     return out,cols
 def windows():
     names={'w1':f"(partition by {one('g','h','g, h')})",'w2':f"(partition by h order by {one('x','y desc')}, id)",'w3':'(w1 order by id)'}
     use=[f"{one('sum','min','max','count','avg')}({num()}) over {one('w1','W2','w3','(w1)','(w1 order by id)','(w2 rows between 1 preceding and 1 following)','(w3 rows 2 preceding)')} as f{i}" for i in range(r.randint(1,3))]
     return f"select id, {', '.join(use)} from a window {', '.join(f'{n} as {w}' for n,w in names.items())}{one('',' qualify row_number() over w3 <= 2')} order by all"
+def total():
+    f=one('sum','max','min','count','avg','first'); c=one('x','y','id')
+    a='count(*)' if r.random()<.15 else f'first({c} order by id)' if f=='first' else f'{f}({c})'
+    if r.random()<.15: a+=f' filter ({one("x > 3","s is not null","id < 20")})'
+    if r.random()<.15: a=one(f'coalesce({a}, 0)',f'{a} + 1')
+    return a
+def pivot():
+    # With no GROUP BY the rows are those of the columns that nothing reads.
+    src=one('a','a','(select g, h, x, y, id from a)','(select g, h, s, x, y, id % 3 as id from a where '+test()+')'); keys=['g','h']+['s']*(src[0]!='(' or 'h, s' in src)
+    k=r.sample(keys,r.randint(1,2)); some={'g':['0','1','2','3','null'],'h':['0','1','2'],'s':["'a'","'b'","''","'none'"]}; by=[c for c in keys if c not in k]
+    made=[total() for _ in range(r.randint(1,2))]; made=[m+(f' as m{i}' if len(made)>1 or r.random()<.3 else '') for i,m in enumerate(made)]
+    group=f' group by {", ".join(by)}' if by and r.random()<.8 else ''
+    if r.random()<.4:
+        ins=' '.join(f"{c} in ({', '.join(v+one('',f' as {c}{i}') for i,v in enumerate(r.sample(some[c],2)))})" for c in k)
+        return f"from {src} pivot ({', '.join(made)} for {ins}{group}) order by all"
+    on=[one(c,c,f"{c} in ({', '.join(r.sample(some[c],2))})",f'({c} is null)') if len(k)>1 or r.random()<.7 else one(f'x % {r.choice([3,40])}',f"{c} || '!'",'y') for c in k]
+    return f"pivot {src} on {', '.join(on)} using {', '.join(made)}{group} order by all"
+def unpivot():
+    c=r.sample(['g','h','x','y'],r.randint(1,4)); k=r.randrange(5); src=one('a','(select id, g, h, x, y from a where '+test()+')','(select id, g, h, x, y, x as X from a)')
+    if k==0: return f"unpivot {src} on {', '.join(c)}{one('',' into name n value v')} order by all"
+    if k==1: return f"unpivot {src} on columns({one(chr(39)+'g|x'+chr(39),'['+', '.join(chr(39)+x+chr(39) for x in c)+']')}){one('',' + 1')} into name n value v order by all"
+    if k==2: return f"unpivot {src} on (g, x) as a, ({c[0]}, y){one('',' as b')} into name n values v, w order by all"
+    return f"from {src} unpivot {one('','include nulls ','exclude nulls ')}(v for n in ({', '.join(x+one('',' as c'+x) for x in c)})){one('',' as u')} where v > 1 or v is null order by all"
 def query():
-    k=r.randrange(12)
+    k=r.randrange(16)
+    if k>13: return unpivot()
+    if k>11: return pivot()
     if k==0:
         on=one('g','h','g, h','x % 3','1','s','x is null','g + h')
         return f"select distinct on ({on}) {one('g','x','x % 3')} as k, id, {num()} as v from a{one('',' where '+test())} order by {one('g','x desc','k','v nulls first')}, {one('id','id desc')}{one('',' limit 5')}"

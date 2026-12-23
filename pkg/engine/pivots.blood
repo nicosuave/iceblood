@@ -1,0 +1,309 @@
+/// `PIVOT` and `UNPIVOT`, written out as grouping with `FILTER` and as a row for each column. As DuckDB's `bind_pivot.cpp`
+/// has it, whose names of columns these are.
+namespace engine
+
+/// The table that is what `Binder.ready` holds.
+priv const READY: str = "\0ready"
+
+/// The call `(x, v)` that is true where `x` written as text is the constant text `v`.
+priv const IS_VALUE: str = "\0is_value"
+
+/// With more columns than this, the groups of every value are made first and then laid side by side.
+priv const FEW_VALUES: u64 = 20
+
+/// DuckDB's limit for the columns that one `PIVOT` makes.
+priv const MOST_PIVOTS: u64 = 100000
+
+/// A value of `PIVOT`, or a combination of them: the name that columns have from it, and where it holds.
+priv struct PivotValue {
+    priv name: str,
+    priv holds: sql.Expr,
+}
+
+/// `a AND z`, where `a` may be the start of a chain, which is `true`.
+priv fn also(a: sql.Expr, z: sql.Expr) -> sql.Expr { if a is .Bool(true) { z.clone() } else { .Binary { op: .And, left: a.clone(), right: z.clone() } } }
+
+priv fn call_named(name: str, args: Vec<sql.Expr>) -> sql.Expr { .Call { call: sql.Call { name: name.clone(), args: args.clone(), at: 0 } } }
+
+priv fn column_named(name: str) -> sql.Expr { .Column { path: [name.clone()], at: 0 } }
+
+priv fn is_aggregate(c: sql.Call) -> bool { c.over.len() == 0 && (statistic_named(c.name) is .Some(_) || mix_called(c.name) is .Some(_) || gathers(c, false) || aggregate_named(c.name) is .Some(_)) }
+
+/// The aggregates in `e`. A column anywhere else in it is refused.
+priv fn aggregates_in(e: sql.Expr, mut out: Vec<sql.Call>) fails { exec.Error } {
+    match e {
+        .Call { call } if is_aggregate(call) => { out.push(call.clone()) }
+        .Call { call } if call.over.len() > 0 => fail wrong("what PIVOT computes can't be a window function"),
+        .Scalar { .. } | .Exists { .. } | .InQuery { .. } => fail wrong("what PIVOT computes can't have a subquery"),
+        .Column { path, at } => fail at_error(at, "PIVOT can read ${path_text(path)} only inside an aggregate"),
+        _ => { for x in sql.inside(e) { aggregates_in(x, mut out)? } }
+    }
+}
+
+/// Adds the columns that `e` reads to `out`, once each.
+priv fn note_columns(e: sql.Expr, mut out: Vec<str>) fails { exec.Error } {
+    for p in sql.paths_in(e) {
+        if p.len() > 1 { fail wrong("PIVOT and UNPIVOT take the names of columns alone, not ${path_text(p)}") }
+        if !out.any(|n: str| -> bool { same_name(n, p[0]) }) { out.push(p[0].clone()) }
+    }
+}
+
+/// The query for the values of `o` when it doesn't list them.
+priv fn values_of(o: sql.PivotOn, source: sql.TableRef, with: Vec<sql.Cte>) -> sql.Query {
+    let q: sql.Query = if o.query.len() > 0 { o.query[0].clone() } else {
+        let e: sql.Expr = if o.on.len() == 1 { o.on[0].clone() } else { .Row { items: o.on.clone() } }
+        // Each value is written as text only once.
+        let each: sql.Query = sql.select_from([sql.SelectItem { expr: e.clone(), alias: "", text: "" }], [source.clone()], [.IsNull { arg: move e, negated: true }])
+        if each.body is .Select { select } { each.body = .Select { select: sql.Select { distinct: true, ..select.clone() } } }
+        let text: sql.Expr = .Cast { arg: column_named("v"), to: sql.TypeName { name: "varchar", params: [] } }
+        let q: sql.Query = sql.select_from([sql.SelectItem { expr: move text, alias: "", text: "" }], [.Derived { query: move each, alias: "", columns: ["v"] }], [])
+        q.order = [sql.OrderItem { expr: .Number { text: "1" }, descending: false, nulls_first: .None }]
+        q
+    }
+    let around: Vec<sql.Cte> = with.clone()
+    around.append_cloned(q.with)
+    q.with = move around
+    q
+}
+
+/// Reads the values of each `PIVOT` in `names` that doesn't list them from `tables`.
+priv fn find_pivots(names: Names, tables: Vec<TableInfo>, text: str, known: Vec<exec.Ex>, pool: objstore.Pool, opt: scan.ScanOptions) -> Vec<(u64, Vec<str>)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let out: Vec<(u64, Vec<str>)> = []
+    for (at, q) in names.pivots {
+        let s: Statement = bind(q, tables, known, out) catch { e => fail located(text, e) }
+        let p = Prepared { statement: optimize(s, opt), tables: tables.clone() }
+        let a: Answer = p.run(pool, opt)?
+        let found: Vec<str> = []
+        let seen: Map<str, bool> = Map.new()
+        for i in 0..a.rows() {
+            let v: str = a.show(i, 0)
+            if seen.contains(v) { continue }
+            seen.insert(v.clone(), true)
+            found.push(move v)
+        }
+        a.close()
+        out.push((at, move found))
+    }
+    out
+}
+
+/// What the constant `e` is as text, or nothing where it is null.
+priv fn pivot_text(mut b: Binder, e: sql.Expr) -> Option<str> fails { exec.Error } {
+    // A name is a text here.
+    if e is .Column { path, .. } {
+        if path.len() > 1 { fail wrong("PIVOT takes a value, not ${path_text(path)}") }
+        return .Some(path[0].clone())
+    }
+    let x: exec.Ex = refold(cast_any(mut b, bind_expr(mut b, e)?, .Text)?)?
+    if x.op == .Null { return .None }
+    if x.op != .Const { fail wrong("the values of PIVOT have to be constant") }
+    .Some(x.s.clone())
+}
+
+/// Where each of `on` is the text of `values` at its place.
+priv fn holds_at(on: Vec<sql.Expr>, values: Vec<Option<str>>) -> sql.Expr {
+    let out: sql.Expr = .Bool(true)
+    for i in 0..on.len() {
+        let one: sql.Expr = if values[i] is .Some(v) { call_named(IS_VALUE, [on[i].clone(), .Text { value: v.clone() }]) } else { .IsNull { arg: on[i].clone(), negated: false } }
+        out = also(out, one)
+    }
+    out
+}
+
+/// The values of `o`, where `on` is what to compare with them.
+priv fn values_on(mut b: Binder, o: sql.PivotOn, on: Vec<sql.Expr>) -> Vec<PivotValue> fails { exec.Error } {
+    let out: Vec<PivotValue> = []
+    if o.values.len() == 0 {
+        for (at, found) in b.pivots {
+            if at != o.at || b.viewing.len() > 0 { continue }
+            for v in found { out.push(PivotValue { name: v.clone(), holds: holds_at(on, [.Some(v.clone())]) }) }
+            return out
+        }
+        fail at_error(o.at, "PIVOT can't look for its values here, so list them: `IN (value, ..)`")
+    }
+    for v in o.values {
+        let parts: Vec<sql.Expr> = if v.expr is .Row { items } { items.clone() } else { [v.expr.clone()] }
+        if parts.len() != on.len() { fail at_error(o.at, "PIVOT compares ${on.len()} values with a list of ${parts.len()}") }
+        let texts: Vec<Option<str>> = [pivot_text(mut b, p)? for p in parts]
+        let name: str = if v.alias.len() > 0 { v.alias.clone() } else { std.text.join([t.clone() ?? "NULL" for t in texts], "_") }
+        out.push(PivotValue { name: move name, holds: holds_at(on, texts) })
+    }
+    out
+}
+
+/// Every combination of `a` and `z`, those with the first of `a` first.
+priv fn combined(a: Vec<PivotValue>, z: Vec<PivotValue>) -> Vec<PivotValue> fails { exec.Error } {
+    if a.len() * z.len() >= MOST_PIVOTS { fail wrong("PIVOT would make more than $MOST_PIVOTS columns") }
+    let out: Vec<PivotValue> = []
+    for x in a { for y in z { out.push(PivotValue { name: if x.name.len() > 0 { "${x.name}_${y.name}" } else if y.name.len() == 0 { "''" } else { y.name.clone() }, holds: also(x.holds, y.holds) }) } }
+    out
+}
+
+/// What the aggregate `c` is for no rows when that isn't null: `.Some(true)` is 0. `.None` stands for one that isn't known here.
+priv fn zero_without_rows(c: sql.Call) -> Option<bool> {
+    match c.name {
+        "count" | "count_star" | "count_if" | "countif" | "approx_count_distinct" => .Some(true),
+        "sum" | "min" | "max" | "avg" | "mean" | "any_value" | "first" | "last" | "arbitrary" | "stddev" | "stddev_samp" | "variance" | "var_samp" | "median" | "mode" | "list" | "array_agg" | "string_agg" | "product" | "bool_and" | "bool_or" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// `PIVOT` as `SELECT group, made FILTER (WHERE on = value) .. FROM source GROUP BY group`.
+priv fn pivot_query(mut b: Binder, source: sql.TableRef, on: Vec<sql.PivotOn>, made: Vec<sql.SelectItem>, group: Vec<str>) -> sql.Query fails { exec.Error } {
+    let read: Vec<str> = []
+    let calls: Vec<sql.Call> = []
+    for i in made {
+        let before: u64 = calls.len()
+        aggregates_in(i.expr, mut calls)?
+        if calls.len() != before + 1 { fail wrong("each value that PIVOT computes has to have one aggregate, not ${calls.len() - before}") }
+        note_columns(.Call { call: calls[before].clone() }, mut read)?
+    }
+    for o in on { for e in o.on { note_columns(e, mut read)? } }
+    let rows: Vec<sql.SelectItem> = if group.len() > 0 { [sql.SelectItem { expr: column_named(g), alias: "", text: "" } for g in group] }
+        else { [sql.SelectItem { expr: .Star { table: "", drop: [[n.clone()] for n in read], swap: [], rename: [] }, alias: "", text: "" }] }
+    let many: u64 = 1
+    for o in on {
+        let n: u64 = o.values.len()
+        if n == 0 { for (at, found) in b.pivots { if at == o.at { n = found.len() } } }
+        many = std.num.min(many * n, MOST_PIVOTS)
+    }
+    let staged: bool = many > FEW_VALUES && calls.all(|c: sql.Call| -> bool { zero_without_rows(c) is .Some(_) })
+    let from: sql.TableRef = source.clone()
+    let hidden: Vec<Vec<str>> = []
+    if staged {
+        let first: Vec<sql.SelectItem> = rows.clone()
+        for i in 0..on.len() { for k in 0..on[i].on.len() {
+            hidden.push(["\0on${i}_$k"])
+            first.push(sql.SelectItem { expr: on[i].on[k].clone(), alias: "\0on${i}_$k", text: "" })
+        } }
+        for i in 0..calls.len() {
+            hidden.push(["\0made$i"])
+            first.push(sql.SelectItem { expr: .Call { call: calls[i].clone() }, alias: "\0made$i", text: "" })
+        }
+        from = .Derived { query: grouped_by_all(first, source), alias: "", columns: [] }
+        if group.len() == 0 { rows = [sql.SelectItem { expr: .Star { table: "", drop: hidden.clone(), swap: [], rename: [] }, alias: "", text: "" }] }
+    }
+    let values: Vec<PivotValue> = [PivotValue { name: "", holds: .Bool(true) }]
+    for i in 0..on.len() {
+        let o: sql.PivotOn = on[i].clone()
+        let terms: Vec<sql.Expr> = if staged { [column_named("\0on${i}_$k") for k in 0..o.on.len()] } else { o.on.clone() }
+        values = combined(values, values_on(mut b, o, terms)?)?
+    }
+    for v in values {
+        for i in 0..made.len() {
+            let c: sql.Call = calls[i].clone()
+            let some: sql.Expr = if staged {
+                let one: sql.Expr = .Call { call: sql.Call { name: "any_value", args: [column_named("\0made$i")], at: 0, filter: [v.holds.clone()] } }
+                if zero_without_rows(c) == .Some(true) { call_named("coalesce", [move one, .Number { text: "0" }]) } else { one }
+            } else {
+                let filter: sql.Expr = also(if c.filter.len() > 0 { c.filter[0].clone() } else { .Bool(true) }, v.holds)
+                .Call { call: sql.Call { filter: [move filter], ..c.clone() } }
+            }
+            let swap = sql.Swap { calls: [(c.at, move some)] }
+            let more: str = if made[i].alias.len() > 0 { "_${made[i].alias}" } else if made.len() > 1 { "_${made[i].text}" } else { "" }
+            rows.push(sql.SelectItem { expr: swap.over(made[i].expr), alias: "${v.name}$more", text: "" })
+        }
+    }
+    grouped_by_all(rows, from)
+}
+
+priv fn grouped_by_all(items: Vec<sql.SelectItem>, from: sql.TableRef) -> sql.Query {
+    let q: sql.Query = sql.select_from(items.clone(), [from.clone()], [])
+    if q.body is .Select { select } { q.body = .Select { select: sql.Select { group: [.All], ..select.clone() } } }
+    q
+}
+
+/// Whether `x` as text is the constant `v`. Where a value of `x`'s own type says the same, that is compared.
+priv fn is_value(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
+    let x: exec.Ex = bind_expr(mut b, c.args[0])?
+    let v: exec.Ex = bind_expr(mut b, c.args[1])?
+    if x.typ is .Int | .Bool | .Date | .Decimal { .. } {
+        let own: Option<exec.Ex> = try { refold(cast(v.clone(), x.typ)?)? }
+        if own is .Some(o) && o.op == .Const {
+            let back: exec.Ex = refold(cast(o.clone(), .Text)?)?
+            if back.op == .Const && back.s == v.s { return compare(.Same, x, o.clone())? }
+        }
+    }
+    compare(.Same, cast_any(mut b, x, .Text)?, v)?
+}
+
+/// What one of the rows that `UNPIVOT` makes of a row has.
+priv struct Unpivoted {
+    priv name: str,
+    priv values: Vec<sql.Expr>,
+}
+
+/// The columns that `e` lists: a name, or several in parentheses. `.None` when it is anything else.
+priv fn listed_columns(e: sql.Expr) -> Option<Vec<str>> {
+    match e {
+        .Column { path, .. } if path.len() == 1 => .Some([path[0].clone()]),
+        .Text { value } | .Number { text: value } => .Some([value.clone()]),
+        .Row { items } => {
+            let out: Vec<str> = []
+            for i in items { out.append_cloned(listed_columns(i)?) }
+            .Some(move out)
+        }
+        _ => .None,
+    }
+}
+
+/// `UNPIVOT` as `SELECT others, CASE n WHEN 0 THEN 'a' .. END, CASE n WHEN 0 THEN a .. END FROM source, UNNEST([0, ..]) n`.
+priv fn unpivot_query(mut b: Binder, source: sql.TableRef, items: Vec<sql.SelectItem>, name: str, values: Vec<str>, nulls: bool) -> sql.Query fails { exec.Error } {
+    b.scopes.push(empty_scope())
+    let plan: Plan = bind_table_ref(mut b, source)?
+    let read: Vec<str> = []
+    let made: Vec<Unpivoted> = []
+    for i in items {
+        let some: Vec<sql.SelectItem> = [i.clone()]
+        let listed: Option<Vec<str>> = listed_columns(i.expr)
+        if listed is .None { some = expand_item(mut b, i)? }
+        let all: Vec<ScopeColumn> = b.scopes[b.scopes.len() - 1].columns.clone()
+        for s in some {
+            let es: Vec<sql.Expr> = if listed is .Some(names) { [column_named(n) for n in names] } else { [s.expr.clone()] }
+            let names: Vec<str> = []
+            for e in es {
+                let paths: Vec<Vec<str>> = sql.paths_in(e)
+                if paths.len() != 1 { fail wrong("each value of UNPIVOT has to read one column, not ${paths.len()}") }
+                let one: str = paths[0][paths[0].len() - 1].clone()
+                // It has the name that the table gives it.
+                let known: Option<str> = .None
+                for c in all { if !c.inside && (same_name(c.name, one) || one == "#${c.id}") { known = .Some(c.name.clone()) } }
+                let .Some(k) = known else { fail wrong("UNPIVOT names $one, which isn't among the columns here") }
+                names.push(k.clone())
+                if !read.any(|n: str| -> bool { same_name(n, k) }) { read.push(k.clone()) }
+            }
+            if es.len() != values.len() { fail wrong("UNPIVOT has ${es.len()} columns for the ${values.len()} values ${std.text.join(values, ", ")}") }
+            made.push(Unpivoted { name: if i.alias.len() > 0 { s.alias.clone() } else { std.text.join(names, "_") }, values: move es })
+        }
+    }
+    if made.len() == 0 { fail wrong("UNPIVOT has no column") }
+    let columns: Vec<ScopeColumn> = b.scopes[b.scopes.len() - 1].columns.clone()
+    b.scopes.truncate(b.scopes.len() - 1)
+    b.ready = .Some((move plan, move columns))
+    let which: str = "\0which"
+    let drop: Vec<Vec<str>> = [[n.clone()] for n in read]
+    drop.push([which.clone()])
+    let out: Vec<sql.SelectItem> = [sql.SelectItem { expr: .Star { table: "", drop: move drop, swap: [], rename: [] }, alias: "", text: "" }]
+    let names: Vec<sql.Expr> = [.Text { value: m.name.clone() } for m in made]
+    out.push(sql.SelectItem { expr: chosen_by(which, names), alias: name.clone(), text: "" })
+    let filter: sql.Expr = .Bool(true)
+    for i in 0..values.len() {
+        let e: sql.Expr = chosen_by(which, [m.values[i].clone() for m in made])
+        let given: sql.Expr = .IsNull { arg: e.clone(), negated: true }
+        if !nulls { filter = also(filter, given) }
+        out.push(sql.SelectItem { expr: move e, alias: values[i].clone(), text: "" })
+    }
+    let numbers: Vec<sql.Expr> = [.Number { text: "$i" } for i in 0..made.len()]
+    let rows: sql.TableRef = .Unnest { args: [call_named("list_value", numbers)], ordinal: false, alias: "\0rows", columns: [which.clone()], at: 0 }
+    sql.select_from(move out, [.Table { path: [READY.clone()], alias: "", columns: [], at: 0 }, move rows], [move filter])
+}
+
+/// The one of `es` whose number is in the column `which`.
+priv fn chosen_by(which: str, es: Vec<sql.Expr>) -> sql.Expr {
+    let whens: Vec<sql.Expr> = []
+    for i in 0..es.len() {
+        whens.push(.Number { text: "$i" })
+        whens.push(es[i].clone())
+    }
+    .Case { operand: [column_named(which)], whens: move whens, other: [] }
+}
