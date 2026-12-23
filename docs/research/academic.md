@@ -2,13 +2,13 @@
 
 As of 23 December 2026. We went through every title of PVLDB volumes 18 and 19 and of SIGMOD 2025 and 2026, the CIDR 2027 programme, and arXiv by topic, then read about 40 papers. What is built is tracked in [research.md](../research.md#academic-papers), not here.
 
-**In short.** Four ideas were tried on iceblood itself, on TPC-H and TPC-DS at scale factor 10. Three hold up:
+**In short.** Five ideas were tried on iceblood itself, on TPC-H and TPC-DS at scale factor 10. Three hold up:
 
 - **Better encodings in the files we write** make all 22 TPC-H queries together 38% faster locally and 24% faster cold over simulated S3, while reading 26% fewer bytes.
 - **Letting a worker's grouping table grow while it runs** takes a grouping of 133 million rows from 6.5 to 1.4 seconds. It cost other queries about 4%, which has to go first.
 - **Distinct counts worked out from Parquet footers** are typically 1.3 times off for text, where today's guess is 143 times off.
 
-The fourth, totals made before the join, helps one TPC-DS query by 2.4 times and slows three others.
+Remembering which rows passed a filter makes repeated queries 5% to 7% faster, and a few TPC-DS queries 1.5 to 2 times. Totals made before the join help one TPC-DS query by 2.4 times and slow three others.
 
 - [Ranking](#ranking)
 - [What we measured](#what-we-measured)
@@ -27,12 +27,12 @@ By likely gain for iceblood against effort. "Measured" means here; the rest is j
 | 1 | [Encoding and codec per column](#1-encoding-and-codec-chosen-per-column), when writing and compacting | Measured: 38% local, 24% cold, 26% fewer bytes | Small to medium: delta encodings in the writer, and a choice | Network is far slower than decoding, so that size alone counts; other readers may decode deltas slowly |
 | 2 | [Grouping tables that grow](#2-grouping-tables-that-grow-while-running) | Measured: 4.7 times on one shape | Small, trial exists | Few keys repeat, and the larger table no longer fits the cache |
 | 3 | [Distinct counts from footers](#3-distinct-counts-from-footers) | Measured as estimates, not as plans | Small | Values come in runs; dictionaries that overflowed |
-| 4 | [Remember which blocks passed a filter](#4-remember-which-blocks-passed-a-filter), joins included | Up to 10 times on repeated filters | Medium | Uniform data; filters that never repeat |
+| 4 | [Remember which rows passed a filter](#4-remember-which-rows-passed-a-filter), joins included | Measured: 5% to 7% on repeated queries, twice on the best | Small, trial exists | Filters that never repeat: about 2% to 3% slower the first time |
 | 5 | [Drop filters that don't pay, and pass them back too](#5-predicate-transfer-with-an-off-switch) | 1.17 times on TPC-H, 1.47 on JOB | Medium | Filters that drop little: 0.37 times at worst |
 | 6 | [Rewrites from data dependencies](#6-rewrites-from-data-dependencies) | 25% on TPC-DS, 9% on TPC-H in Hyrise | Medium | Nothing, once a dependency is proven; proving costs |
 | 7 | [Window rewrites](#7-window-rewrites) | Up to 40.7 times on single queries | Small each | Shapes that TPC-DS may not have |
 | 8 | [Estimates clipped to bounds, sizes remembered](#8-estimates-clipped-to-bounds-and-sizes-remembered) | Median 25% on repeated queries | Small, then medium | Data or constants change |
-| 9 | [Row groups that match in full](#9-row-groups-that-match-in-full) give LIMIT and top-N a bar at once | Bytes, for selective top-N | Small | No group matches in full |
+| 9 | [Row groups that match in full](#9-row-groups-that-match-in-full) come first for a LIMIT | Bytes, for LIMIT with a filter few rows pass | Small | No group matches in full |
 | 10 | [A cache that weighs size and latency](#10-a-cache-that-weighs-size-and-latency) | Remote and larger than memory only | Small | Everything fits |
 | 11 | [Totals before the join](#11-totals-before-the-join), switched off while running | Measured: 2.4 times on Q22, losses elsewhere | Medium | Few rows a key |
 | 12 | [Partial totals kept in Puffin](#12-partial-totals-kept-in-puffin) | Very large where it applies | Large | Any filter or grouping finer than the totals |
@@ -120,6 +120,27 @@ For text the footers were closer on 52 columns and never worse. For numbers they
 
 A dictionary page's header also states its number of values exactly. That would avoid the formula, for one small read a column. We haven't tried it. Nor have we checked what the better estimates do to join orders, which is what counts in the end.
 
+### Remembered filters
+
+Iceberg's data files never change, so whether a row passes a filter never changes either. That allows more than the paper does. The trial keeps a bit for every row, not every block: a repeated filter then leaves exactly the right rows, and its columns aren't read unless the query needs their values. That can pay on uniform data too, where every block has a match.
+
+An entry is found by the data file, the row group and a hash of the filters. Join keys are part of the hash as values, so the build side and its snapshot need not be tracked: another build with the same keys finds the same entry. An entry also says which rows were asked about, and is used only if they include every row that is live now. Deletes, page pruning and scans cut short by a LIMIT are then safe without special cases.
+
+| Queries repeated in one process, main at 597b489 | Without | With |
+|---|---:|---:|
+| TPC-H, local | 12.3 s | 11.4 s |
+| TPC-DS, local | 23.8 s | 22.5 s |
+| TPC-H, simulated S3, 1 MB of page cache | 28.4 s | 26.3 s |
+| A brand, a container and a size of `part` joined to `lineitem` | 339 ms | 221 ms |
+| TPC-H, first run | 12.2 s | 12.6 s |
+| 12 TPC-DS queries, first run | 1.90 s | 1.94 s |
+
+All answers were equal. The most gained TPC-DS Q96 (50 to 25 ms), Q54 (101 to 59) and Q49 (287 to 189), and TPC-H Q20 (428 to 306) and Q19 (428 to 334). Over S3, Q6 read 23% fewer bytes over its three runs and Q20 17%, and all 22 queries 5% fewer. Each figure comes from one round of three runs, so single queries within 10% say nothing.
+
+**Why no more.** Most of these queries spend their time on the columns that they return, and matches are spread evenly, so few pages are left out. Tables sorted by what is filtered, dashboards that ask one filter for many figures, and data larger than the page cache should gain more. We haven't measured those.
+
+**Before it is built.** It takes two bits a row for each filter: 15 MB for `lineitem` at SF10. One is enough where a whole group was asked, and sparse ones pack well. The trial forgets everything when 256 MB are full, where it should drop the oldest. It matches filters by a 128-bit hash. It has had no unit tests or random comparisons, deletes included. It is [remember-filters.patch](../../tests/academic/remember-filters.patch).
+
 ### Totals before the join
 
 Queries rewritten by hand in SQL, so that the fact table is grouped by its join key first. This tests the idea, not the planner. Answers were equal.
@@ -150,13 +171,9 @@ See [above](#grouping-tables-that-grow). The academic alternative is one shared 
 
 See [above](#distinct-counts). The paper also estimates from how many different minima and maxima the row groups have. Its authors lost their data, so its accuracy claims can't be checked. On sorted columns per-group dictionaries undercount, which the sum over disjoint groups repairs.
 
-### 4. Remember which blocks passed a filter
+### 4. Remember which rows passed a filter
 
-[Predicate Caching](https://www.db.in.tum.de/~schmidt/papers/predicate-caching-slides.pdf) (Redshift, SIGMOD 2024) keeps, per filter, the row ranges or a bit a block that had matches. It includes filters that came from joins. The next query with that filter reads only those blocks. The authors report up to 10 times, and nothing on uniform data.
-
-It suits Iceberg better than most, since data files never change: an entry stays true for its file, and a new snapshot only adds files without entries. Ours would extend P15.
-
-**Safeguards.** The key needs the file, the filter and, for join filters, the build side's whole definition with its snapshot. Deletes added later only make an entry too generous. Never cache a scan that a LIMIT stopped.
+See [above](#remembered-filters). [Predicate Caching](https://www.db.in.tum.de/~schmidt/papers/predicate-caching-slides.pdf) (Redshift, SIGMOD 2024) keeps, per filter, the row ranges or a bit a block that had matches. It includes filters that came from joins. The next query with that filter reads only those blocks. The authors report up to 10 times, and nothing on uniform data.
 
 ### 5. Predicate transfer with an off switch
 
@@ -191,7 +208,7 @@ For Iceberg a proven dependency holds for its snapshot, so it can be kept beside
 - filters on a window's result become filters below it;
 - windows with related bounds are evaluated together.
 
-There are no TPC-DS numbers. Each is a small change in the planner. L13 covers the case of the first N rows.
+There are no TPC-DS numbers. The second is built: filters on partition columns go below the window, and those on a rank through L13. The first is missing: `sum(..) over (partition by k)` under a `DISTINCT` carries every row through the window. Each is a small change in the planner.
 
 ### 8. Estimates clipped to bounds, and sizes remembered
 
@@ -203,7 +220,7 @@ There are no TPC-DS numbers. Each is a small change in the planner. L13 covers t
 
 ### 9. Row groups that match in full
 
-[Pruning in Snowflake](https://arxiv.org/abs/2504.11540) also marks partitions where every row matches. A LIMIT can then stop after those alone, and a top-N has a bar before it reads anything. We prove filters per file and group already (P7), so the facts are at hand. **Safeguard.** Rows removed by deletes don't count.
+[Pruning in Snowflake](https://arxiv.org/abs/2504.11540) also marks partitions where every row matches. A LIMIT can then stop after those alone, and a top-N has a bar before it reads anything. Our top-N already reads its most promising page first and has a bar after that, so it would save one page. A LIMIT doesn't yet start with the groups that P7 proves to match in full. **Safeguard.** Rows removed by deletes don't count.
 
 ### 10. A cache that weighs size and latency
 
