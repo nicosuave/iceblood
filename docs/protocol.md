@@ -57,7 +57,7 @@ The stream has one row, and its column `k` is parameter `k`, whatever the column
 | Decimal128 with a scale of 0 or more | A decimal of that precision and scale |
 | Float32, Float64 | A double |
 | Date32, Date64 | A date. A Date64 with a time of day is an error (`22003`) |
-| Timestamp without a time zone, in any unit | A timestamp in microseconds. One that would lose digits is an error (`22003`) |
+| Timestamp in any unit | A timestamp in microseconds, with a time zone if the parameter has one. One that would lose digits is an error (`22003`) |
 
 Any other type is refused with 501 `0A000`. `"parameters":true` in `/v1/server` says that the server takes
 parameters.
@@ -98,6 +98,7 @@ nobody has read a stream of it for 60 seconds.
 | real, double | `Float64` |
 | date | `Date32` |
 | timestamp | `Timestamp(MICROSECOND)` without a time zone |
+| timestamptz | `Timestamp(MICROSECOND)` with the time zone `UTC` |
 | text | `Utf8` |
 | null | `Null` |
 
