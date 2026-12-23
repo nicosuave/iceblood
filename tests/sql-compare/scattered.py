@@ -5,19 +5,19 @@ import sys,random,subprocess,duckdb,csv,io,os
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect()
 D=f'{TESTS}/scattered'; os.makedirs(D,exist_ok=True)
 # `h` is a random whole number, `i` one of 32 bits, `m` a decimal, `t` a moment, `s` a text, `u` a UUID, `l` a list and
-# `w` one of few texts. All but the last are null for some rows, and all are made from `n`, so that tables meet in them.
+# `w` one of few texts. `o` is a text that sorts by `n`, as ids do that begin with a time. All but the last are null for some rows, and all are made from `n`, so that tables meet in them.
 MADE="""select n, case when n%11<>0 then (hash(n)>>1)::bigint*(case when n%2=0 then 1 else -1 end) end h, case when n%7<>1 then (hash(n)%4000000000)::bigint::integer-0 end i,
- case when n%13<>2 then ((hash(n)%99999999999999)::bigint/100.0)::decimal(18,2) end m, case when n%9<>3 then make_timestamp((hash(n)%4000000000000000)::bigint) end t, case when n%10<>4 then md5(n::varchar) end s, case when n%8<>5 then md5((n+1)::varchar)::uuid end u, case when n%6<>0 then [n, n%7] end l, 'w'||(n%40) w, v, g
+ case when n%13<>2 then ((hash(n)%99999999999999)::bigint/100.0)::decimal(18,2) end m, case when n%9<>3 then make_timestamp((hash(n)%4000000000000000)::bigint) end t, case when n%10<>4 then md5(n::varchar) end s, case when n%12<>5 then concat('id-',lpad(n::varchar,6,'0'),md5(n::varchar)) end o, case when n%8<>5 then md5((n+1)::varchar)::uuid end u, case when n%6<>0 then [n, n%7] end l, 'w'||(n%40) w, v, g
  from (select {n} n, r v, r%5 g from range({rows}) x(r)) {order}""".replace('(hash(n)%4000000000)::bigint::integer-0','((hash(n)%4000000000)::bigint-2000000000)::integer')
-T={'big':(9000,'(hash(r)%3000)::bigint',''),'mid':(1500,'(hash(r+7)%3000)::bigint','order by h'),'few':(300,'r*7',''),'one':(12,'r*91',''),'far':(700,'r*5+1','order by v desc'),'nil':(0,'r','')}
+T={'big':(9000,'(hash(r)%3000)::bigint',''),'mid':(1500,'(hash(r+7)%3000)::bigint','order by h'),'few':(300,'r*7',''),'one':(12,'r*91',''),'far':(700,'r*5+1','order by v desc'),'nil':(0,'r',''),'old':(9000,'r//2','order by n'),'part':(400,'r+1000','')}
 for t,(rows,n,order) in T.items():
     c.execute(f"copy ({MADE.format(rows=rows,n=n,order=order)}) to '{D}/{t}.parquet' (row_group_size 2048, compression zstd)")
     c.execute(f"create view {t} as from '{D}/{t}.parquet'")
-K=['h','h','h','i','m','t','s','s','s','u','l','w','n']
+K=['h','h','h','i','m','t','s','s','s','o','o','o','u','l','w','n']
 def side(t,a):
-    w=R.choice(['','','g<2','v%3=0','g=1','v<100','h>0','n%2=0']); return f"(select * from {t}{' where '+w if w else ''}) {a}" if R.random()<.8 else f'{t} {a}'
+    w=R.choice(['','','g<2','v%3=0','n<300','n between 1100 and 1300','g=1','v<100','h>0','n%2=0']); return f"(select * from {t}{' where '+w if w else ''}) {a}" if R.random()<.8 else f'{t} {a}'
 def gen():
-    names=[R.choice(['big','big','mid','few','far']),R.choice(list(T))]+([R.choice(list(T))] if R.random()<.4 else [])
+    names=[R.choice(['big','big','old','old','mid','few','far','part']),R.choice(list(T))]+([R.choice(list(T))] if R.random()<.4 else [])
     q=side(names[0],'a'); seen=['a']
     for i,t in enumerate(names[1:]):
         x='bc'[i]; ks=R.sample(K,1 if R.random()<.8 else 2)
