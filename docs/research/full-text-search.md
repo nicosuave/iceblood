@@ -198,24 +198,24 @@ Read at 4cdf0da. Ordinary tables and SQL.
 
 | Search | iceblood | ClickHouse | DuckDB | Tantivy |
 |---|---|---|---|---|
-| `clickhouse`, 193 rows | 7.6 | 6.5 | 620 | under 0.1 |
-| `postgres` and `vacuum`, 17 rows | 4.1 | 5.4 | 722 | under 0.1 |
-| phrase `garbage collector`, 689 rows | 8.7 | 134 | none | 0.1 |
-| `python`, 34,744 rows | 8.8 | 9.6 | 598 | 0.4 |
-| `the`, 2.4 million rows | 45.6 | 11.0 | 1813 | 17.2 |
-| a word that isn't there | 1.3 | 3.9 | 447 | under 0.1 |
-| top 10 for `garbage collector` | 19.2 | none | 804 | 0.3 |
-| top 10 for `the best database` | 26.4 | none | 2256 | 20.6 |
-| top 10 for `the` | 33.9 | none | 1911 | 12.5 |
+| `clickhouse`, 193 rows | 7.0 | 6.5 | 620 | under 0.1 |
+| `postgres` and `vacuum`, 17 rows | 3.3 | 5.4 | 722 | under 0.1 |
+| phrase `garbage collector`, 689 rows | 7.2 | 134 | none | 0.1 |
+| `python`, 34,744 rows | 8.0 | 9.6 | 598 | 0.4 |
+| `the`, 2.4 million rows | 31.0 | 11.0 | 1813 | 17.2 |
+| a word that isn't there | 1.0 | 3.9 | 447 | under 0.1 |
+| top 10 for `garbage collector` | 7.1 | none | 804 | 0.3 |
+| top 10 for `the best database` | 11.8 | none | 2256 | 20.6 |
+| top 10 for `the` | 15.6 | none | 1911 | 12.5 |
 | Size of the index, MB | 481 | 182 | 151 | 589 |
-| Time to make it, seconds | 16 | 20 | 45 | 30 |
+| Time to make it, seconds | 10 | 20 | 45 | 30 |
 
 - Tantivy's searches count rows, the others also look up the largest id. Tantivy is a library called in a process with the index open, the others plan SQL each time. It was filled through Python, which takes part of its 30 seconds.
 - ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 241 MB are positions. They were 280 MB while each block of them had its rows' counts too, which the list has already; a phrase search now reads those from there, which takes as many bytes and no longer. Little more can be won: the fewest bytes that could say where the words are, given each text's length and the counts, are 76% of what is left, and only with arithmetic coding. The rest is 155 MB of rows (137 is the least for rows in random order), 39 of counts, 12 of directories, 30 of dictionary and 4 of the texts' lengths.
 - The best row is the same everywhere, and Tantivy's scores are ours times 2.2, the factor `k1 + 1` that Lucene left out. DuckDB's have that factor too and take the logarithm to base 10: turned into ours, they agree to within 0.01%. The counts of `the` differ by up to 0.02%, since words are split by ASCII there and by Unicode here.
-- The rankings are of a later build than the searches. They took 126, 519 and 340 ms before the index chose the best rows by itself (T9).
+- Our numbers are of a later build than the others'. The rankings took 126, 519 and 340 ms before the index chose the best rows by itself (T9), and 19, 26 and 34 ms before it unpacked only the texts' lengths it needs, a block of 128 at a time, looked only at rows that got a score, unpacked eight numbers at once, and copied what it read with `memcpy`.
 - With every 50th row deleted the rankings take 36, 65 and 72 ms: the deleted rows are looked up in the index too, to take them off the statistics.
-- We are still behind Tantivy in ranking, most of all for rare words: we unpack the lengths of all texts near a row that is scored, and open the table and plan the query each time. We are also behind ClickHouse in handing over long lists of rows.
+- Of the rankings `the best database` is faster than in Tantivy, on 4 cores against its one. We are still behind for rare words: of the 7 ms about a third goes to reading the ten rows from the table, and one or two to opening the table and planning the query each time. We are also behind ClickHouse in handing over long lists of rows.
 
 ## Build order
 
