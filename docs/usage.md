@@ -49,13 +49,28 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 
 Geometric computation, such as distances and areas, isn't there.
 
+## Variants
+
+A variant holds a value of any type, and is written as in Parquet and Iceberg. It comes from a cast of anything
+(`{'a': 1}::variant`) or from JSON (`'{"a": 1}'::json::variant`, `parse_json(..)`), and is taken apart by field (`v.a.b`,
+`v['a']`, in the case that the data has) and by element (`v[1]`). What isn't there is null. A cast gives a value back as a
+type: `v.a::bigint`, `v.l::varchar[]`. `v::json` and `to_json(v)` write JSON.
+
+Variants of different kinds are never equal, and sort by kind: truth values, whole numbers with decimals, doubles, text,
+bytes, UUIDs, moments, times, arrays and objects. `GROUP BY` and `DISTINCT` show equal values in their shortest form, so
+`1.50` as `1.5`. Beside a number in a calculation, a variant is taken as that number's type, and `sum` takes whole numbers,
+all as in DuckDB: write the cast where it matters.
+
+There are `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`,
+`variant_array_length`, `variant_type` and `variant_typeof`.
+
 ## Storage
 
 Tables can be in any of these stores, and are read in the same way from each:
 
 | Store | URLs | Credentials, the first that is there |
 |---|---|---|
-| S3 and compatible stores | `s3://bucket/key` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, with `AWS_REGION` |
+| S3 and compatible stores | `s3://bucket/key` | the ones that AWS's own tools would find, see [below](#credentials-for-aws) |
 | Google Cloud Storage | `gs://bucket/key` | `CLOUDSDK_AUTH_ACCESS_TOKEN`; a service account's or gcloud user's file, named by `GOOGLE_APPLICATION_CREDENTIALS` or where gcloud keeps it; the machine's service account at Google |
 | Azure Blob Storage and Data Lake Storage Gen2 | `abfss://container@account.dfs.core.windows.net/key`, `az://container/key` | `AZURE_STORAGE_CONNECTION_STRING`; `AZURE_STORAGE_ACCOUNT` with `AZURE_STORAGE_SAS_TOKEN` or `AZURE_STORAGE_KEY`; `AZURE_STORAGE_TOKEN`; `AZURE_TENANT_ID` and `AZURE_CLIENT_ID` with `AZURE_CLIENT_SECRET` or `AZURE_FEDERATED_TOKEN_FILE`; the machine's managed identity at Azure |
 | Any web server that serves ranges | `https://host/path` | none. Redirects are followed |
@@ -68,10 +83,57 @@ Google and Azure were run against the emulators fake-gcs-server and Azurite, and
 signatures, tokens and their ends. They have yet to run against the real services. Google's workload
 identity federation (`external_account` files) isn't supported.
 
+### Credentials for AWS
+
+They are looked for where the AWS CLI and boto3 look, in the same order. The first that is there is used, and if it
+fails, so does the query: nothing further down is tried, so a query never runs as somebody else.
+
+1. `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`
+2. The profile's `role_arn` with `source_profile` or `credential_source`, also when that profile assumes a role itself
+3. A web identity, as on EKS: `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, or the same in the profile
+4. The profile's SSO account and role, with the token that `aws sso login` left behind, which is refreshed as long as it can be
+5. Keys in `~/.aws/credentials`
+6. The profile's `credential_process`
+7. Keys in `~/.aws/config`
+8. A container's credentials, as on ECS and with EKS Pod Identity
+9. The role of the EC2 machine, by IMDSv2 only
+
+`AWS_PROFILE` chooses the profile, `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` the files. The region comes from
+`AWS_REGION`, `AWS_DEFAULT_REGION`, the profile or the EC2 machine, in this order, and a bucket elsewhere is still found.
+Addresses can be set as for AWS's tools, with `AWS_ENDPOINT_URL_S3`, `endpoint_url` or a `services` section. All of it
+goes for the catalogs of Glue and S3 Tables too. Credentials that end are renewed during a query, and an error
+says where they were looked for.
+
+Profiles that ask for an MFA code, and those of `aws login`, need `credential_process = aws configure
+export-credentials --profile NAME` in a profile of their own.
+
+This was compared with boto3 for about 1,100 mixtures of settings, against a stand-in for S3, STS, SSO, containers and EC2
+that checks signatures and the ends of keys. It has yet to run against AWS itself.
+
 ## Cache
 
 What a query reads of data files stays in memory, up to a quarter of the machine's (`--cache-memory MB`), so
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
+
+## Vector search
+
+Vectors are columns of `list<float>` or `list<double>`. The nearest ones are found by sorting:
+
+```sql
+SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
+```
+
+| Function | Operator | |
+|---|---|---|
+| `array_distance` | `<->` | straight-line distance |
+| `array_cosine_distance` | `<=>` | 1 less the cosine of the angle |
+| `array_cosine_similarity` | | the cosine |
+| `array_inner_product`, `array_dot_product` | | |
+| `array_negative_inner_product`, `array_negative_dot_product` | | least for the best match, so it can be sorted by |
+
+All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
+null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Answers are always exact, by reading every
+vector. An index is being built.
 
 ## Memory
 
@@ -91,7 +153,19 @@ select count(*) from tickets where not hasToken(body, 'disk')           -- takes
 
 A word is a run of letters and digits, whatever their case. Everything else parts words, so
 `node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
-constant. A null text is neither found nor not found. For now each search reads the text.
+constant. A null text is neither found nor not found.
+
+A search reads the text of every row, unless the column has an index:
+
+```sql
+create index on tickets using text (body)                              -- `with (positions = false)` makes it smaller
+reindex tickets                                                        -- after new data came in
+```
+
+An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
+its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. It serves
+filters whose words are in an eighth of the rows or fewer. Making one takes about eight times as much memory
+as the 128 MB of compressed text that go in a part of it at once.
 
 ## Iceberg REST catalogs
 
