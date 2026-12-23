@@ -11,6 +11,7 @@
   the end. With `--catalog` the catalog needs a namespace `default`.
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
+- `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
