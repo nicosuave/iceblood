@@ -1,0 +1,130 @@
+/// Indexes and statistics: blobs in a Puffin file that the table's metadata names.
+///
+/// The metadata has room for one such file per snapshot, and a new one takes the place of the old. So what
+/// the old one has is copied, unless that is a large index. Then a snapshot is made that changes nothing, and
+/// the file goes with that one. Readers look at the files of all snapshots.
+namespace ledger
+
+/// A blob to be written. Its bytes come in pieces.
+pub struct Piece {
+    pub blob: puffin.Blob,
+    pub bytes: Vec<Vec<u8>>,
+    /// What the blob's place is a multiple of.
+    pub align: u64 = 1,
+}
+
+/// The most bytes of indexes that are copied from one file to the next.
+priv const MOST_COPIED: u64 = 16_777_216
+/// How often it is tried when other writers get there first.
+priv const ATTACH_TRIES: u64 = 20
+
+/// The table's statistics entry for snapshot `id`.
+priv fn entry_for(d: Doc, id: i64) -> Option<Doc> fails { std.json.Bad } {
+    for s in d.list("statistics")? {
+        let e: Doc = Doc.parse(s)?
+        if e.long("snapshot-id") == .Some(id) { return .Some(move e) }
+    }
+    .None
+}
+
+/// Writes `pieces` and names them in the metadata of `o`, which is then at its newest version.
+pub fn attach(mut o: Open, move pieces: Vec<Piece>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    o = o.again(mut cat, pool)?
+    let lost: LedgerError = bad_metadata(o.table.location)
+    if snapshot_id(o) is .None { empty_snapshot(mut o, mut cat, pool)? }
+    let old: Option<Doc> = entry_for(o.doc, snapshot_id(o) ?? 0) catch { _ => fail lost.clone() }
+    let all: Vec<Piece> = []
+    if old is .Some(e) {
+        let (more, whole) = carried(e, pool)?
+        all = move more
+        if !whole {
+            empty_snapshot(mut o, mut cat, pool)?
+            old = .None
+        }
+    }
+    for p in move pieces { all.push(move p) }
+    let w: puffin.Writer = puffin.Writer.new()
+    for p in all {
+        w.start(p.blob, p.align)
+        for b in p.bytes { w.add(b) }
+    }
+    all.clear()
+    let made: puffin.Made = w.finish()
+    let url: str = "${o.metadata_dir()}/${fresh_name()?}.puffin"
+    pool.put_all([(url.clone(), w.take())]) catch { e => fail store_error(e) }
+    commit_entry(mut o, made, url, old, mut cat, pool) catch {
+        LedgerError.Unsure { name } => fail .Unsure { name: name.clone() }
+        e => {
+            pool.remove_all([url.clone()]) ?? ()
+            fail e.clone()
+        }
+    }
+}
+
+/// Names `url` for the current snapshot, in the place of `old`, or for a new one if another writer took that
+/// place meanwhile. A catalog has no way to say that the place must still be as it was, so there the last
+/// of two that write at the same moment wins.
+priv fn commit_entry(mut o: Open, made: puffin.Made, url: str, old: Option<Doc>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let lost: LedgerError = bad_metadata(o.table.location)
+    let was: Option<str> = if old is .Some(e) { e.text("statistics-path") } else { .None }
+    let at: i64 = snapshot_id(o) ?? 0
+    for k in 0..ATTACH_TRIES {
+        if k > 0 {
+            std.sys.Clock.sleep(std.time.millis(fresh_id()? % 50 * k.to_i64()))
+            o = o.again(mut cat, pool)?
+            let now: Option<Doc> = entry_for(o.doc, at) catch { _ => fail lost.clone() }
+            let path: Option<str> = if now is .Some(e) { e.text("statistics-path") } else { .None }
+            if snapshot_id(o) != .Some(at) || path != was {
+                empty_snapshot(mut o, mut cat, pool)?
+                at = snapshot_id(o) ?? 0
+                was = .None
+            }
+        }
+        let done: Result<(), LedgerError> = try commit(mut o, [.Main { snapshot: .Some(at) }], [.SetStats { entry: made.entry(url, at) }], mut cat, pool)
+        match done {
+            .Ok(_) => {
+                if o.home == .Catalog { o = o.again(mut cat, pool)? }
+                return
+            }
+            .Err(.Conflict { .. }) => {}
+            .Err(e) => fail e.clone(),
+        }
+    }
+    fail .Conflict { name: o.name.clone() }
+}
+
+/// Makes a snapshot with the same files as the one before.
+priv fn empty_snapshot(mut o: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    commit_work(mut o, Work { operation: "replace" }, mut cat, pool)?
+    o = o.again(mut cat, pool)?
+}
+
+/// The blobs that a new file has to have from the one of entry `e`, and whether those are all: a large
+/// index stays where it is.
+priv fn carried(e: Doc, pool: objstore.Pool) -> (Vec<Piece>, bool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let url: str = e.text("statistics-path") ?? ""
+    let size: u64 = std.num.max(e.long("file-size-in-bytes") ?? 0, 0).to_u64()
+    let need: u64 = std.num.min(std.num.max(e.long("file-footer-size-in-bytes") ?? 0, 4096).to_u64(), size)
+    let blobs: Vec<puffin.Blob> = []
+    for _ in 0..3 {
+        let end: Vec<Vec<u8>> = pool.read_frozen_ranges([url.clone()], [objstore.Range { off: size - need, len: need }]) catch { x => fail store_error(x) }
+        match puffin.read_footer(end[0], size) catch { x => fail .Wrong { what: "$url: $x" } } {
+            .Ok(bs) => { blobs = bs.clone(); break }
+            .Err(n) => { need = n }
+        }
+    }
+    let ours: u64 = 0
+    for b in blobs { if b.typ.starts_with(iceberg.OUR_BLOBS) { ours += b.length } }
+    let whole: bool = ours <= MOST_COPIED
+    let kept: Vec<puffin.Blob> = [b.clone() for b in blobs if whole || !b.typ.starts_with(iceberg.OUR_BLOBS)]
+    let got: Vec<Vec<u8>> = pool.read_frozen_ranges([url.clone() for _ in kept], [objstore.Range { off: b.offset, len: b.length } for b in kept]) catch { x => fail store_error(x) }
+    let out: Vec<Piece> = []
+    for i in 0..kept.len() {
+        let b: puffin.Blob = kept[i].clone()
+        // The new place is told anew.
+        b.props = [(k.clone(), v.clone()) for (k, v) in b.props if k != puffin.OFFSET && k != puffin.LENGTH]
+        // As aligned as it was, up to a page.
+        out.push(Piece { blob: move b, bytes: [std.mem.take(mut got[i])], align: std.num.min(kept[i].offset & (~kept[i].offset + 1), 4096) })
+    }
+    (move out, whole)
+}

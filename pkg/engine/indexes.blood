@@ -1,0 +1,103 @@
+/// `CREATE INDEX` and `REINDEX`, and which filters an index can help with.
+namespace engine
+
+/// Compressed bytes of text that go in one part of an index. A part is made in memory, which takes about
+/// eight times as much.
+priv const PART_BYTES: u64 = 134_217_728
+
+/// The words that `e` asks columns of `d` for, one of which a row must have for `e` to hold. `.None` if
+/// rows without any might do too.
+priv fn searches(d: ScanDraft, e: exec.Ex) -> Option<Vec<scan.WordFilter>> {
+    let sides: Vec<exec.Ex> = []
+    branches(e, mut sides)
+    let out: Vec<scan.WordFilter> = []
+    for s in sides { if one_search(d, s) is .Some(w) { out.push(move w) } else { return .None } }
+    .Some(out)
+}
+
+priv fn one_search(d: ScanDraft, e: exec.Ex) -> Option<scan.WordFilter> {
+    // Of several that must all hold, one is enough to go by.
+    if e.op == .And { for a in e.args { if one_search(d, a) is .Some(w) { return .Some(w) } } }
+    if e.op != .Call(.HasWords) || e.args[0].op != .Col { return .None }
+    let c: u64 = 0
+    while c < d.ids.len() && d.ids[c] != e.args[0].v.to_u64() { c += 1 }
+    if c == d.ids.len() { return .None }
+    let mode: fts.Mode = if e.v == 0 { .Any } else if e.v == 1 { .All } else { .Phrase }
+    let words: Vec<Vec<u8>> = []
+    for a in e.args[1..] { words.push(exec.bytes_of(a.typ, a.s)) }
+    .Some(scan.WordFilter { col: c, mode: mode, words: move words })
+}
+
+priv fn scan_error(e: scan.ScanError) -> Error { .Scan { error: e.clone() } }
+
+/// Makes an index of a column that has none.
+priv fn create_index(j: Job, make: sql.CreateIndex, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if make.method != "text" { fail .Unsupported { what: "indexes of kind ${make.method}; there is `text`" } }
+    let places: bool = true
+    for (k, v) in make.options {
+        if k != "positions" || !(v is "true" | "false") { fail said("a text index has the option positions, which is true or false, and not $k = $v") }
+        places = v == "true"
+    }
+    let o: ledger.Open = open_target(make.table, mut lake, pool)?
+    let .Some(f) = o.table.field(make.column) else { fail said("the table has no column ${make.column}") }
+    if f.typ != .Text { fail said("a text index needs text, and column ${f.name} has type ${f.label}") }
+    for x in scan.text_indexes(o.table, pool) catch { e => fail scan_error(e) } {
+        if x.field != f.id { continue }
+        if make.absent { return }
+        fail said("column ${f.name} has a text index already; REINDEX adds the data that it lacks")
+    }
+    let files: Vec<iceberg.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
+    let ps: Vec<ledger.Piece> = text_parts(j, o, f, if make.name.len() > 0 { make.name.clone() } else { "${make.table[make.table.len() - 1]}_${f.name}_idx" }, places, files, pool)?
+    ledger.attach(mut o, move ps, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+}
+
+/// Adds the data files that the table's indexes don't cover.
+priv fn reindex(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let o: ledger.Open = open_target(name, mut lake, pool)?
+    let all: Vec<ledger.Piece> = []
+    let files: Vec<iceberg.Entry> = scan.data_files(o.table, pool) catch { e => fail scan_error(e) }
+    for x in scan.text_indexes(o.table, pool) catch { e => fail scan_error(e) } {
+        let .Some(f) = o.table.field_by_id(x.field) else { continue }
+        let more: Vec<iceberg.Entry> = [e.clone() for e in files if !x.covered.contains(e.url)]
+        if more.len() == 0 { continue }
+        for p in move text_parts(j, o, f, x.name, x.places, more, pool)? { all.push(move p) }
+    }
+    if all.len() == 0 { return }
+    ledger.attach(mut o, move all, mut lake.rest, pool) catch { e => fail ledger_error(e) }
+}
+
+/// Makes index parts for column `f` of data files `files`. Without a file there is still one part, which
+/// says that the column has an index.
+priv fn text_parts(j: Job, o: ledger.Open, f: iceberg.Field, name: str, places: bool, files: Vec<iceberg.Entry>, pool: objstore.Pool) -> Vec<ledger.Piece>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let out: Vec<ledger.Piece> = []
+    let most: u64 = std.num.max(std.num.min(PART_BYTES, j.limits.memory / 16), 1)
+    let from: u64 = 0
+    loop {
+        let mine: Vec<iceberg.Entry> = []
+        let bytes: u64 = 0
+        while from < files.len() && (mine.len() == 0 || bytes < most) {
+            let size: u64 = files[from].size
+            for (id, n) in files[from].sizes { if id == f.id { size = n } }
+            bytes += size
+            mine.push(files[from].clone())
+            from += 1
+        }
+        let b: fts.Builder = fts.Builder.new(places, [(e.url.clone(), e.rows) for e in mine])
+        if mine.len() > 0 {
+            let urls: Vec<str> = [e.url.clone() for e in mine]
+            let n: u64 = mine.len()
+            let r: scan.ScanResult<scan.TextSink> = scan.run<(), scan.TextSink>(.Listed { table: o.table.clone(), files: move mine, seen: n }, scan.text_spec(f.name), pool, j.limits.scan, (), scan.TextSink { builder: move b }) catch { e => fail scan_error(e) }
+            // Rows go by their file's number, so the scan must number them the same way.
+            if r.urls != urls { fail said("the table's data files were listed twice") }
+            b = move r.sink.builder
+        }
+        if b.over() { fail .Unsupported { what: "a text index of a data file with four billion words or more" } }
+        let t: fts.Built = b.finish(f.id)
+        let blob = puffin.Blob { typ: fts.PART_TYPE, fields: [f.id], props: [(fts.HEAD, "${t.head.len()}"), ("name", name.clone())] }
+        if o.table.snapshot is .Some(s) { blob.snapshot = s.id; blob.seq = std.num.max(o.doc.long("last-sequence-number") ?? 0, 0) }
+        out.push(ledger.Piece { blob: move blob, bytes: [std.mem.take(mut t.lists), std.mem.take(mut t.places), std.mem.take(mut t.words), std.mem.take(mut t.head)] })
+        if from >= files.len() { return out }
+    }
+}
