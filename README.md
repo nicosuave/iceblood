@@ -81,6 +81,10 @@ for a token. For AWS, set `ICEBERG_CATALOG_AWS_SERVICE` to `glue` or `s3tables` 
 hands out are used for that table's objects only. A scan that outlives them fails; the next query gets
 new ones.
 
+A catalog that hands out none but offers remote signing signs each storage request instead, which costs a
+round trip to it. Both ways were run against Lakekeeper, with and without OAuth, and 32 queries gave the same
+answers as DuckDB.
+
 ### From Python and other clients
 
 Any [ADBC](https://arrow.apache.org/adbc/) client can query an iceblood server and get Arrow data, through
