@@ -1,117 +1,109 @@
-# Search
+# Full-text and vector search
 
-Full-text search over text columns, with an optional index, and nearest-neighbour search over vectors,
-exact or through an index.
+iceblood supports full-text search with BM25 ranking (optionally accelerated by inverted indexes) and exact or IVF-indexed approximate nearest-neighbor vector search. Both can be combined in hybrid queries.
 
-## A small example
+## Quick example
 
 ```sql
-create table notes (id bigint, body varchar, embedding float[3]);
-insert into notes values
+CREATE TABLE notes (id BIGINT, body VARCHAR, embedding FLOAT[3]);
+INSERT INTO notes VALUES
   (1, 'disk failure on node-7',      [0.9, 0.1, 0.0]),
   (2, 'new ssd installed in node-3', [0.1, 0.9, 0.1]),
   (3, 'network failure, disk fine',  [0.5, 0.2, 0.8]);
 
-create index on notes using text (body);
+CREATE INDEX ON notes USING text (body);
 
-select id from notes where hasAllTokens(body, 'disk failure');      -- 1 and 3
-select id from notes where hasPhrase(body, 'disk failure');         -- 1
-select id, bm25(body, 'disk failure') score from notes order by score desc, id;
-select id from notes order by embedding <=> [1, 0, 0] limit 2;      -- 1 then 3
-select id from notes where hasAnyTokens(body, 'disk ssd')
-order by embedding <-> [0, 1, 0] limit 1;                           -- 2: a text filter, ranked by vector
+SELECT id FROM notes WHERE hasAllTokens(body, 'disk failure');            -- 1, 3
+SELECT id FROM notes WHERE hasPhrase(body, 'disk failure');               -- 1
+SELECT id, bm25(body, 'disk failure') AS score FROM notes ORDER BY score DESC, id;
+SELECT id FROM notes ORDER BY embedding <=> [1, 0, 0] LIMIT 2;            -- 1, 3
+SELECT id FROM notes WHERE hasAnyTokens(body, 'disk ssd')
+  ORDER BY embedding <-> [0, 1, 0] LIMIT 1;                               -- 2 (hybrid search)
 ```
 
-Run one statement at a time.
+## Full-text search
 
-## Text
+### Predicates and tokenization
 
 ```sql
-select id, body from tickets where hasAllTokens(body, 'disk failure');  -- both words, anywhere
-select id, body from tickets where hasAnyTokens(body, 'disk ssd nvme'); -- one of them
-select id, body from tickets where hasPhrase(body, 'disk failure');     -- one right after the other
-select count(*) from tickets where not hasToken(body, 'disk');          -- takes a single word
+SELECT id, body FROM tickets WHERE hasAllTokens(body, 'disk failure');    -- all tokens anywhere
+SELECT id, body FROM tickets WHERE hasAnyTokens(body, 'disk ssd nvme');   -- any token
+SELECT id, body FROM tickets WHERE hasPhrase(body, 'disk failure');       -- adjacent tokens in order
+SELECT count(*) FROM tickets WHERE NOT hasToken(body, 'disk');            -- single token
 ```
 
-A word is a run of letters and digits, whatever their case. Everything else parts words, so
-`node-7` is two. Chinese characters and hiragana count as a word each. The words to look for must be
-constant. A null text is neither found nor not found.
+- **Tokenization**: Case-insensitive alphanumeric runs separated by any non-alphanumeric character (`node-7` tokenizes as `node` and `7`). Han (CJK) characters and hiragana are each emitted as individual tokens.
+- **Constraints**: Query strings must be compile-time constants. `NULL` strings evaluate to `NULL` (neither matching nor non-matching).
 
-`bm25` ranks. It takes a text column of a table in the same `from`, not of a view or a subquery, and the words to
-look for, and gives more to texts that have them often, are short, or have the rarer ones:
+### BM25 ranking
+
+`bm25(column, query)` scores rows using Lucene's BM25 formula ($k_1 = 1.2$, $b = 0.75$):
 
 ```sql
-select id, bm25(body, 'disk failure') as score from tickets where hasAnyTokens(body, 'disk failure')
-order by score desc, id limit 10
+SELECT id, bm25(body, 'disk failure') AS score
+FROM tickets
+WHERE hasAnyTokens(body, 'disk failure')
+ORDER BY score DESC, id
+LIMIT 10;
 ```
 
-The formula is Lucene's, with k1 = 1.2 and b = 0.75. How rare a word is, and how long texts are on average, is
-taken from the whole table, whatever else the query asks for. A text without the words has 0, a null has null.
-Without an index it reads every text of the table for that. With one it reads the index, and the texts only of files
-that the index doesn't cover.
+- `column` must reference a base table column in the same `FROM` clause (not a view or subquery).
+- Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
+- Non-matching rows score `0`; `NULL` values return `NULL`.
+- Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
 
-A search or a ranking reads the text of every row, unless the column has an index:
+### Inverted text indexes
 
 ```sql
-create index on tickets using text (body);                             -- `with (positions = false)` makes it smaller
-reindex tickets;                                                       -- after new data came in
+CREATE INDEX ON tickets USING text (body);                          -- WITH (positions = false) omits phrase positions
+REINDEX tickets;                                                    -- update index after new writes or compaction
 ```
 
-An index is optional and never changes an answer. It is a Puffin file beside the table's metadata, named in
-its `statistics`, which other engines ignore. Data files that it doesn't cover are read as before. A text
-that is only searched, and not shown, isn't read at all where the index can tell. `not` still reads the text.
-On 4 million comments of Hacker News (586 MB compressed) an index took 12 seconds and 1.5 GB of memory to make
-with 4 cores, and is 521 MB, of which positions are 280.
+- **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
+- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction.
+- **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
+- **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
+- **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results; re-create the index with `CREATE INDEX`.
+- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. Stemming and `DROP INDEX` are not yet supported.
 
-There is no stemming and no `drop index` yet. New rows are found without
-`reindex`, only more slowly. After compaction, run `reindex` too. Iceberg keeps one statistics file
-for each snapshot, so Spark's `compute_table_stats` on the snapshot that has an index drops the index, and so does its
-`expire_snapshots` when that snapshot goes. Searches still give the same answers, and `create index` makes it again. `--stats` shows `searched` and `answered` for a scan that used an index.
+## Vector search
 
-## Vectors
+### Exact nearest-neighbor search
 
-Vectors are columns of `list<float>` or `list<double>`. The nearest ones are found by sorting:
+Vector columns use `FLOAT[]` (`LIST<FLOAT>`), `DOUBLE[]` (`LIST<DOUBLE>`), or fixed-length `FLOAT[N]`.
 
 ```sql
-SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
+SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10;
 ```
 
-| Function | Operator | |
+| Function | Operator | Metric |
 |---|---|---|
-| `array_distance` | `<->` | straight-line distance |
-| `array_cosine_distance` | `<=>` | 1 less the cosine of the angle |
-| `array_cosine_similarity` | | the cosine |
-| `array_inner_product`, `array_dot_product` | | |
-| `array_negative_inner_product`, `array_negative_dot_product` | | least for the best match, so it can be sorted by |
+| `array_distance` | `<->` | Euclidean (L2) distance |
+| `array_cosine_distance` | `<=>` | Cosine distance (`1 - cosine_similarity`) |
+| `array_cosine_similarity` | | Cosine similarity |
+| `array_inner_product`, `array_dot_product` | | Inner (dot) product |
+| `array_negative_inner_product`, `array_negative_dot_product` | | Negative inner product (smaller = closer, for ascending `ORDER BY`) |
 
-All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
-null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Their answers are always exact, by reading
-every vector.
+All functions also have `list_*` aliases and match DuckDB semantics: vectors must have equal lengths with no `NULL` elements, and a `NULL` vector produces a `NULL` distance. Exact functions always scan every vector.
 
-An index finds the nearest rows without that, and may miss some of them. It is used only where a query allows it, by `approx_`
-in front of a function's name, and only for `ORDER BY` one such distance from a constant, nearest first, with a `LIMIT`:
+### Approximate nearest-neighbor search (IVF index)
+
+Build an IVF index to avoid full vector scans, and opt in to approximate search with the `approx_` function prefix in an ascending `ORDER BY ... LIMIT` query against a constant vector:
 
 ```sql
-CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');          -- or l2, which is the default, or ip
+CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');        -- metric: 'l2' (default), 'cosine', or 'ip'
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) LIMIT 10;
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33], 64) LIMIT 10;
-REINDEX docs;                                                                 -- after new data came in
+REINDEX docs;                                                               -- update after new writes or compaction
 ```
 
-The third argument is how many of the index's lists are looked at, 32 without it: more find more and take longer. The rows
-found are ranked by their exact distances, which are also what the function gives. Rows of data files that the index doesn't
-cover are all looked at, and deleted rows never show up. They do take places among the rows that are ranked, so where most
-rows are deleted fewer of the nearest are found, until the table is compacted and reindexed. With a `WHERE`, the rows that pass are found first and the index
-chooses among those, looking at more lists the fewer they are. The answer is exact without an index for the metric, with a
-filter on the vectors or their distance, and above a join.
-
-`WITH (lists = 1000)` sets how many clusters there are; otherwise there are twice the square root of the rows, or one for 200
-rows if that is fewer. An index keeps a copy of the vectors, so that a search reads the few hundred it needs and not the pages
-of the table that they are in. For 768 floats that is 3.3 KB a row; `WITH (vectors = false)`
-leaves them out, which makes it 0.2 KB. Columns of doubles are never copied. All of it is in Puffin files beside the table's
-metadata. Making an index holds up to half of the memory limit; a large table gets several files.
-
-`REINDEX` indexes the data files that are new, and does nothing when there are none. It joins them with the parts of the
-index that have at most twice as many rows, so an index that grows bit by bit keeps few parts. When that takes in every
-part, the index gets new clusters, as many as suit the rows by then. Parts mostly of data files that are gone are made
-again without those. The old Puffin files stay for older snapshots until these expire.
+- **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
+- **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances.
+- **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. They still take up candidate places, so recall drops where most rows are deleted, until the table is compacted and reindexed.
+- **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high.
+- **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance, or if the `ORDER BY` is above a join.
+- **Index options & storage**:
+  - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
+  - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
+  - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
+- **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.

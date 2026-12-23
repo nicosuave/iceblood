@@ -1,265 +1,259 @@
-# Writing and maintaining tables
+# Tables and maintenance
 
-iceblood writes ordinary Iceberg tables, in directories or through a REST catalog. A catalog that manages a directory
-must be used to change it.
+iceblood reads and writes standard Apache Iceberg tables (format versions 2 and 3), either through a REST catalog or in directory-backed `--folder` storage. Catalog-managed tables must be modified through their catalog.
 
-## Which statement
+## Statement overview
 
-| To | Use |
+| Task | Statement |
 |---|---|
-| Add rows | `insert`, or `copy table from 'files.parquet'` |
-| Change or remove some rows | `update`, `delete` |
-| Apply a batch of changes by key | `merge` |
-| Remove every row | `truncate` |
-| Rebuild a table from a query | `create or replace table .. as` |
-| Change columns or partitioning without rewriting data | `alter table` |
-| Join small files, or sort a table again | `call system.rewrite_data_files` |
-| Undo | `call system.rollback_to_snapshot` |
+| Append rows | `INSERT`, or `COPY table FROM 'files.parquet'` |
+| Modify or remove rows | `UPDATE`, `DELETE` |
+| Upsert / sync by key | `MERGE` |
+| Delete all rows | `TRUNCATE` |
+| Rebuild table from a query | `CREATE OR REPLACE TABLE ... AS` |
+| Evolve schema or partitioning (metadata-only) | `ALTER TABLE` |
+| Compact small files or re-sort data | `CALL system.rewrite_data_files(...)` |
+| Roll back to a previous snapshot | `CALL system.rollback_to_snapshot(...)` |
 
-Every statement is one snapshot: it happens whole or not at all.
+Every write statement commits atomically as a single Iceberg snapshot.
 
-## Making and changing
-
-```sql
-create table sales.orders (id bigint not null, placed timestamp, region varchar default 'eu', items struct(sku varchar, n int)[])
-  partitioned by (day(placed), bucket(16, id)) with ('write.metadata.previous-versions-max' = '20');
-insert into sales.orders (id, placed) values (1, timestamp '2026-01-01 10:00:00'), (2, default);
-insert into sales.orders by name select 3 as id, 'us' as region;
-```
-
-A table gets format version 2, or 3 if it has defaults, times in nanoseconds, variants or geometries; `with ('format-version' = 3)` chooses.
-`location` in the same place says where a catalog's table goes, and everything else there becomes a property of the
-table. Partitions are columns, or `year`, `month`, `day`, `hour`, `bucket(n, ..)` and `truncate(n, ..)` of them.
-
-An insert keeps its query's order within each partition, so `order by` in it gives files that filters skip well. It is
-one snapshot: readers see all of it or nothing. Several writers can insert into a table at once. In a directory each
-change is a new `vN.metadata.json`, which the store itself lets only one writer make, so the store has to support
-writing only if there is no object yet, as S3, Google Cloud Storage and Azure do. A directory that a catalog manages is refused.
-
-Each column of a row group gets the encoding that is cheapest to fetch and undo, judged on a sample: a dictionary,
-differences (`DELTA_BINARY_PACKED`), lengths before text (`DELTA_LENGTH_BYTE_ARRAY`) or plain values, with zstd only
-where it pays. The property `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4` or `none`) sets one
-codec for all. A table made elsewhere that asks for `brotli` gets `zstd`, which other engines read as well. Spark's
-vectorized reader takes differences from Iceberg 1.10 on and such text from 1.11 on; for older ones, set
-`'iceblood.parquet.delta-encodings' = 'false'`.
-
-The rows of one insert have to fit in memory.
-
-A column of the type `FLOAT[3]` takes only lists of 3 elements. Iceberg's lists have no fixed length, so it is a list of
-floats to other engines, and the 3 is in the table property `iceblood.list-length.<column id>`, which only iceblood checks.
+## Creating tables and inserting data
 
 ```sql
-update sales.orders set region = 'uk', placed = default where id = 2;
-delete from sales.orders where id in (select id from returns);
-merge into sales.orders o using changes c on o.id = c.id
-  when matched and c.gone then delete
-  when matched then update set region = c.region
-  when not matched then insert (id, region) values (id, region);
-truncate sales.orders;
+CREATE TABLE sales.orders (
+    id BIGINT NOT NULL,
+    placed_at TIMESTAMP,
+    region VARCHAR DEFAULT 'eu',
+    items STRUCT(sku VARCHAR, n INT)[]
+)
+PARTITIONED BY (day(placed_at), bucket(16, id))
+WITH ('write.metadata.previous-versions-max' = '20');
+
+INSERT INTO sales.orders (id, placed_at) VALUES (1, TIMESTAMP '2026-01-01 10:00:00'), (2, DEFAULT);
+INSERT INTO sales.orders BY NAME SELECT 3 AS id, 'us' AS region;
 ```
 
-These leave data files as they are and write down which of their rows are gone: position delete files in version 2,
-deletion vectors in version 3. Changed rows go into new files, where version 3 keeps their row ids. A file with no rows
-left goes away whole. If another writer changes the table meanwhile, the statement runs again from the new state.
+- **Format version**: Tables default to Iceberg v2, automatically upgrading to v3 when using column defaults, `TIMESTAMP_NS`, `VARIANT`, `GEOMETRY`, or `GEOGRAPHY`. Set explicitly with `WITH ('format-version' = '3')`.
+- **Properties & location**: `WITH ('location' = '...')` sets a catalog table's storage root; all other `WITH` entries become Iceberg table properties.
+- **Partition transforms**: Identity columns, `year`, `month`, `day`, `hour`, `bucket(n, col)`, and `truncate(n, col)`.
+- **Sort preservation**: `INSERT ... ORDER BY ...` preserves row ordering within each partition, improving Parquet min/max pruning for subsequent queries.
+- **Concurrency**: Multiple concurrent writers are supported. In `--folder` mode, commits rely on conditional object creation (`PutIfAbsent`) for `vN.metadata.json` (supported by S3, GCS, and Azure). Writing directly to a catalog-managed directory is rejected.
+- **Adaptive Parquet encoding**: Per row group and column, iceblood samples data to pick the cheapest encoding (`RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `PLAIN`) and applies Zstd only when compression pays off. Set `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4`, or `none`) to force a uniform codec (tables requesting `brotli` fall back to `zstd`). For compatibility with older Spark vectorized readers (before Iceberg 1.10 for delta integers or 1.11 for delta strings), set `'iceblood.parquet.delta-encodings' = 'false'`.
+- **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
+- **Memory limit**: Rows produced by a single `INSERT` must fit in memory.
 
-`merge` also has `when not matched by source`, `do nothing`, `error`, `update set *` and `insert *` (by place), and
-`by name`, as in DuckDB. Unlike there, it is an error if several rows of the source update one row, and a row that
-`update .. from` or `delete .. using` meets several times counts once.
+## `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`
 
 ```sql
-with old as (select id from archive.orders) delete from sales.orders o using old where o.id = old.id;
-update sales.orders set region = 'us' where id = 3 returning id, upper(region) as region;
+UPDATE sales.orders SET region = 'uk', placed_at = DEFAULT WHERE id = 2;
+DELETE FROM sales.orders WHERE id IN (SELECT id FROM returns);
+
+MERGE INTO sales.orders o USING changes c ON o.id = c.id
+  WHEN MATCHED AND c.gone THEN DELETE
+  WHEN MATCHED THEN UPDATE SET region = c.region
+  WHEN NOT MATCHED THEN INSERT (id, region) VALUES (id, region);
+
+TRUNCATE sales.orders;
 ```
 
-`insert`, `update`, `delete` and `merge` can have queries named before them, and `returning` answers with the rows that
-they changed: as they are now, or as they were if they were deleted. For `merge`, `merge_action` says which it was.
+- **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely.
+- **Optimistic retries**: If another writer commits concurrently, the statement automatically retries against the new snapshot.
+- **`MERGE` features & semantics**: Supports `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING`, `ERROR`, `UPDATE SET *`, `INSERT *`, and `BY NAME` (matching DuckDB). Unlike DuckDB, `MERGE` errors if multiple source rows match the same target row, and `UPDATE ... FROM` / `DELETE ... USING` modify each target row at most once.
+- **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
 
 ```sql
-create or replace table sales.top partitioned by (region) as select region, count(*) n from sales.orders group by region;
-alter table sales.orders add column note varchar;
-alter table sales.orders add column items.element.price decimal(9, 2);
-alter table sales.orders rename column placed to placed_at;
-alter table sales.orders alter column note set not null;
-alter table sales.orders set partitioned by (month(placed_at));
-alter table sales.orders add partition field bucket(16, id) as shard;
-alter table sales.orders replace partition field shard with bucket(32, id);
-alter table sales.orders drop partition field bucket(32, id);
-alter table sales.orders set ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
-drop table if exists sales.top;
-create schema archive;
-drop schema archive cascade;
+WITH old AS (SELECT id FROM archive.orders)
+DELETE FROM sales.orders o USING old WHERE o.id = old.id;
+
+UPDATE sales.orders SET region = 'us' WHERE id = 3 RETURNING id, upper(region) AS region;
 ```
 
-A table made from a query gets its columns' types from it. A column that comes as it is from a table or a file keeps its
-type, the elements of its lists included. Other whole numbers are stored as a `bigint`, and other fractions that aren't
-decimals as a `double`. Variants and geometries keep their types, reference systems included. The table is there with its rows or not at all. A replaced table keeps its history, so
-its older snapshots stay readable, but its columns are new ones.
-
-`alter table` writes only metadata. A column can become wider (`int` to `bigint`, `float` to `double`, more digits before a
-decimal's point, and in version 3 `date` to `timestamp`), and nothing else. Data that is there keeps its partitions when
-those of the table change. A default for a new column, which older rows then have too, takes version 3.
-
-`drop table` removes a table's directory. A catalog only forgets the table, and decides by itself about the files.
-Outside a catalog tables can't be renamed.
+## Schema, partition, and catalog DDL
 
 ```sql
-create view sales.recent (id, region) as select id, region from sales.orders where placed_at > timestamp '2026-01-01';
-create or replace view sales.recent as select * from sales.orders where region = 'eu';
-alter view sales.recent rename to european;      -- only in a catalog
-drop view sales.recent;
+CREATE OR REPLACE TABLE sales.top PARTITIONED BY (region) AS
+  SELECT region, count(*) AS n FROM sales.orders GROUP BY region;
+
+ALTER TABLE sales.orders ADD COLUMN note VARCHAR;
+ALTER TABLE sales.orders ADD COLUMN items.element.price DECIMAL(9, 2);
+ALTER TABLE sales.orders RENAME COLUMN placed TO placed_at;
+ALTER TABLE sales.orders ALTER COLUMN note SET NOT NULL;
+ALTER TABLE sales.orders SET PARTITIONED BY (month(placed_at));
+ALTER TABLE sales.orders ADD PARTITION FIELD bucket(16, id) AS shard;
+ALTER TABLE sales.orders REPLACE PARTITION FIELD shard WITH bucket(32, id);
+ALTER TABLE sales.orders DROP PARTITION FIELD bucket(32, id);
+ALTER TABLE sales.orders SET ('format-version' = '3', 'write.metadata.previous-versions-max' = '20');
+
+DROP TABLE IF EXISTS sales.top;
+CREATE SCHEMA archive;
+DROP SCHEMA archive CASCADE;
 ```
 
-Views are kept as the Iceberg view specification says, with their query's dialect given as `duckdb`. A catalog that knows
-views gives them to its other clients too. Without a catalog a view is a directory with its metadata in `view/metadata`,
-which only iceblood looks for. Names without a schema mean what they meant when the view was made.
+- **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed integer expressions become `BIGINT` and computed non-decimal floating-point expressions become `DOUBLE`; `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
+- **`ALTER TABLE`**: Metadata-only operation. Type widening supports `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`. Existing data files keep their original partition spec when partitioning evolves. Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
+- **`DROP TABLE` / `RENAME`**: In a catalog, `DROP TABLE` unregisters the table (file deletion depends on the catalog and `PURGE_REQUESTED`). In `--folder` mode, `DROP TABLE` removes the table directory on local disk or object storage (renaming tables without a catalog is not supported).
+
+## Views
 
 ```sql
-show tables;  show tables from sales;  show all tables;  show schemas;
-describe sales.orders;  describe select region, count(*) from sales.orders group by region;
-summarize sales.orders;  summarize select * from sales.orders where region = 'eu';
+CREATE VIEW sales.recent (id, region) AS
+  SELECT id, region FROM sales.orders WHERE placed_at > TIMESTAMP '2026-01-01';
+CREATE OR REPLACE VIEW sales.recent AS
+  SELECT * FROM sales.orders WHERE region = 'eu';
+ALTER VIEW sales.recent RENAME TO european;   -- catalog only
+DROP VIEW sales.european;
 ```
 
-These answer with DuckDB's columns. A table's columns are described as it stores them. Those of a query have the types that
-iceblood computes with, so `bigint` for every whole number.
+Views follow the Apache Iceberg View specification with dialect set to `duckdb` (interoperable with catalogs that support Iceberg views). In `--folder` mode, view metadata is stored under `<view>/view/metadata` (iceblood-specific). Unqualified table references inside a view resolve against the catalog and namespace active at view creation time.
 
-`summarize` reads all rows once and gives each column's least and greatest value, about how many different ones it has,
-its average, deviation and quartiles, and how many rows and nulls there are. Different values are counted exactly up to
-512 and to about 2% beyond; quartiles are estimates too.
-
-## Earlier states of a table
+## Introspection
 
 ```sql
-select * from orders version as of 5781947118336215154;      -- a snapshot, or the name of a branch or a tag
-select * from orders timestamp as of '2026-12-01 09:00:00';  -- what was current then
-select * from orders at (tag => 'audit');                    -- or version, timestamp, branch
-select * from orders.branch_dev;                             -- or tag_x, snapshot_id_n, at_timestamp_ms
+SHOW DATABASES;
+SHOW SCHEMAS;
+SHOW SCHEMAS FROM prod;
+SHOW TABLES;
+SHOW TABLES FROM sales;
+SHOW ALL TABLES;
+DESCRIBE sales.orders;
+DESCRIBE SELECT region, count(*) FROM sales.orders GROUP BY region;
+SUMMARIZE sales.orders;
+SUMMARIZE SELECT * FROM sales.orders WHERE region = 'eu';
 ```
 
-The first two are Spark's and Trino's, with or without `FOR` in front, the third is DuckDB's, and the last is Spark's too. A
-snapshot, a tag or a time is read with the columns that the table had then, a branch with those it has now. Times
-without a zone are in UTC. A number after `TIMESTAMP AS OF` counts seconds. Snapshots that have expired are gone.
+Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `BIGINT` for computed integers).
 
-A branch can be written to like a table, with every statement that changes rows, and the rest of the table doesn't notice:
+`SUMMARIZE` computes per-column statistics in a single pass: min, max, approximate distinct count (exact up to 512 distinct values, ~2% standard error beyond), average, standard deviation, approximate quartiles, row count, and null percentage.
+
+## Time travel and branching
+
+Query historical snapshots, tags, or branches using Spark, Trino, or DuckDB syntax:
 
 ```sql
-alter table orders create branch dev;
-insert into orders.branch_dev select * from incoming;
-update orders.branch_dev set region = 'eu' where region = 'EU';
-call system.fast_forward('orders', 'main', 'dev');           -- now the table has it too
+SELECT * FROM orders VERSION AS OF 5781947118336215154;        -- snapshot ID, branch, or tag
+SELECT * FROM orders TIMESTAMP AS OF '2026-12-01 09:00:00';    -- snapshot current at timestamp (UTC)
+SELECT * FROM orders AT (TAG => 'audit');                      -- VERSION, TIMESTAMP, BRANCH, or TAG
+SELECT * FROM orders.branch_dev;                               -- also .tag_<name>, .snapshot_id_<id>, .at_timestamp_ms_<ms>
 ```
 
-## What changed between snapshots
+- `FOR` before `VERSION AS OF` / `TIMESTAMP AS OF` is optional. Numeric timestamps are interpreted as Unix seconds; string timestamps without a zone default to UTC.
+- Queries against a snapshot ID, tag, or timestamp use the schema active at that snapshot; branch queries use the table's current schema. Expired snapshots cannot be read.
+- **Write-Audit-Publish (WAP) branching**: Any DML statement can target a branch directly without affecting `main`, then promote changes with `fast_forward`:
 
 ```sql
-select * from table_changes('orders', start_snapshot_id => 5781947118336215154);
-select * from table_changes('orders', start_timestamp => timestamp '2026-12-01', net_changes => true);
-select * from table_changes('orders.branch_dev', identifier_columns => ['id']);
-call system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
+ALTER TABLE orders CREATE BRANCH dev;
+INSERT INTO orders.branch_dev SELECT * FROM incoming;
+UPDATE orders.branch_dev SET region = 'eu' WHERE region = 'EU';
+CALL system.fast_forward('orders', 'main', 'dev');
 ```
 
-These give every row that a snapshot added or removed, with three more columns: `_change_type` is `INSERT` or `DELETE`,
-`_change_ordinal` counts the snapshots from 0, and `_commit_snapshot_id` says which it was. The start is left out and
-`end_snapshot_id` or `end_timestamp` is included. Without them it is everything until now. Rows that a change only copied to
-another file don't show, and neither does compaction.
+## Incremental changelogs (CDC)
 
-- `net_changes` leaves out rows that came and went in between.
-- With `identifier_columns`, a row removed and one added with the same values there are an update, `UPDATE_BEFORE` and
-  `UPDATE_AFTER`. If a snapshot has several of either with those values, they stay as they are.
-- `create_changelog_view` is Iceberg's procedure for Spark. It makes a view, called `orders_changes` unless `changelog_view`
-  says otherwise. The view stays, and without an end it shows later changes too.
-
-Tables with delete files work as well. All of it needs the snapshots to be there still: what an expired one had can't be told.
-
-## What a table says of itself
-
-`orders.snapshots` is a table with a row for each snapshot. The others are `history`, `refs`, `metadata_log_entries`,
-`manifests`, `partitions`, `files`, `data_files`, `delete_files` and `entries`, and for every snapshot at once
-`all_files`, `all_data_files`, `all_delete_files`, `all_entries` and `all_manifests`. Trino's `"orders$files"` works too.
-Columns are those of Iceberg, so that `readable_metrics` has the least and the greatest value of each column in a file:
+Read row-level changes between snapshots using `table_changes` or a persistent changelog view:
 
 ```sql
-select partition, count(*) files, sum(file_size_in_bytes) bytes from orders.data_files group by all order by files desc;
-select file_path, readable_metrics.at.lower_bound from orders.files where record_count < 1000;
-select * from orders.partitions version as of 5781947118336215154;
+SELECT * FROM table_changes('orders', start_snapshot_id => 5781947118336215154);
+SELECT * FROM table_changes('orders', start_timestamp => TIMESTAMP '2026-12-01', net_changes => true);
+SELECT * FROM table_changes('orders.branch_dev', identifier_columns => ['id']);
+CALL system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
 ```
 
-If there is a table that is really called `orders.files`, that is what the name means. `orders.position_deletes` has
-every row that is marked as deleted by its place in a file.
+- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`.
+- Ranges are half-open: `(start_snapshot_id, end_snapshot_id]` (defaulting to current snapshot if end is omitted). Compaction and file-rewrite snapshots are skipped.
+- `net_changes => true` cancels out rows inserted and deleted within the range.
+- `identifier_columns => [...]` pairs a single `DELETE` and `INSERT` with matching key values in the same snapshot into `UPDATE_BEFORE` / `UPDATE_AFTER` (ambiguous multi-row matches remain `DELETE`/`INSERT`).
+- `create_changelog_view` (Iceberg Spark procedure) creates a persistent view (`<table>_changes` by default, or `changelog_view => '...'`). Without an end snapshot, the view tracks new commits automatically.
+- Works on tables with delete files; requires all snapshots in the range to remain unexpired.
 
-## Looking after tables
+## Metadata tables
 
-Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
+Inspect Iceberg table metadata using dot syntax (`orders.<meta>`) or Trino dollar syntax (`"orders$<meta>"`):
+
+- **Current snapshot**: `snapshots`, `history`, `refs`, `metadata_log_entries`, `manifests`, `partitions`, `files`, `data_files`, `delete_files`, `entries`, `position_deletes`
+- **All snapshots**: `all_files`, `all_data_files`, `all_delete_files`, `all_entries`, `all_manifests`
+
+Columns match the Apache Iceberg metadata table specification (including `readable_metrics` for per-column bounds):
 
 ```sql
-call system.rewrite_data_files('sales.orders');
-call system.rewrite_data_files(table => 'sales.orders', sort_order => 'hilbert(region, customer)', where => 'day >= ''2026-12-01''',
-    options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true'));
-call system.rewrite_position_delete_files('sales.orders');
-call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
-call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
-call system.rewrite_manifests('sales.orders');
-call system.rollback_to_snapshot('sales.orders', 5781947118336215154);
-alter table sales.orders create tag audit as of version 5781947118336215154 retain 180 days;
-alter table sales.orders create branch if not exists dev;
-alter table sales.orders write ordered by region, placed desc;
+SELECT partition, count(*) AS files, sum(file_size_in_bytes) AS bytes
+FROM orders.data_files GROUP BY ALL ORDER BY files DESC;
+
+SELECT file_path, readable_metrics.placed_at.lower_bound
+FROM orders.files WHERE record_count < 1000;
+
+SELECT * FROM orders.partitions VERSION AS OF 5781947118336215154;
 ```
 
-| Procedure | What it does |
+If an actual table exists with the same qualified name (e.g. schema `orders`, table `files`), the real table takes precedence.
+
+## Table maintenance procedures
+
+Maintenance procedures follow Iceberg's Spark `CALL system.<procedure>(...)` syntax with positional or named (`arg => value`) arguments:
+
+```sql
+CALL system.rewrite_data_files('sales.orders');
+CALL system.rewrite_data_files(
+    table => 'sales.orders',
+    sort_order => 'hilbert(region, customer)',
+    where => 'day >= ''2026-12-01''',
+    options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true')
+);
+CALL system.rewrite_position_delete_files('sales.orders');
+CALL system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2026-12-01', retain_last => 5);
+CALL system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+CALL system.rewrite_manifests('sales.orders');
+CALL system.rollback_to_snapshot('sales.orders', 5781947118336215154);
+
+ALTER TABLE sales.orders CREATE TAG audit AS OF VERSION 5781947118336215154 RETAIN 180 DAYS;
+ALTER TABLE sales.orders CREATE BRANCH IF NOT EXISTS dev;
+ALTER TABLE sales.orders WRITE ORDERED BY region, placed_at DESC;
+```
+
+| Procedure | Description |
 |---|---|
-| `rewrite_data_files` | Compaction: joins small files, splits large ones, and leaves deleted rows out. See [below](#compaction) |
-| `rewrite_position_delete_files` | Merges the delete files of a partition into one for each data file, or on version 3 into deletion vectors |
-| `convert_equality_deletes` | Turns deletes by equality into deletes by position, so that reads needn't compare keys. Not one of Spark's |
-| `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
-| `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
-| `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
-| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
-| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
-| `compute_table_stats` | Counts about how many different values each column has, or each of `columns`, for the planner here and in other engines. For the newest snapshot, or `snapshot_id` |
-| `compute_partition_stats` | Writes how many rows, files and deletes each partition has, and when it last changed |
-| `add_files` | Makes Parquet files part of the table where they lie: one file, or all in a directory, `source_table => '`parquet`.`s3://bucket/dir`'`. Partition values come from directories called `day=2026-12-01`, or else from the footers. Columns are matched by field id, or by name in files without ids |
-| `register_table` | Gives a table that is there already, by its metadata file, a name in the catalog |
-| `repair_table` | Corrects sizes and numbers of rows that aren't what the files have, and with `repair_column_metrics` counts and bounds of columns. `dry_run` only counts them |
-| `rewrite_table_path` | Prepares a move: writes the metadata again with `target_prefix` for `source_prefix`, and a list of files to copy, one `from,to` on each line. The table stays as it is. After the copy, `register_table` gives the new one its name. With `start_version`, the name of a metadata file, only what came after it. Search indexes need a `REINDEX` afterwards |
-| `maintenance_report` | Changes nothing. Lists what is worth doing, best first, with the reason and the call that does it |
-| `ancestors_of` | Lists the snapshots that the current one came from |
+| `rewrite_data_files` | Compacts small files, splits oversized files, applies deletes, and optionally sorts rows (see [Compaction](#compaction)) |
+| `rewrite_position_delete_files` | Consolidates position delete files per partition (or upgrades them to deletion vectors on v3) |
+| `convert_equality_deletes` | Converts equality delete files into position deletes to avoid key-lookup overhead at read time (iceblood extension) |
+| `expire_snapshots` | Expires old snapshots and deletes unreferenced files (default: older than 5 days; preserves current snapshot and all branch/tag targets). `clean_expired_metadata` also prunes unused schemas and partition specs |
+| `remove_orphan_files` | Deletes files under the table root unreferenced by any snapshot and older than 3 days (intervals <24h are rejected to protect in-flight writers). Pass `dry_run => true` to preview |
+| `rewrite_manifests` | Rewrites manifest files grouped/sorted by partition (or `sort_by`) to minimize manifest reads during planning |
+| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Reset the table's current snapshot to an earlier state |
+| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Promote staged snapshots or advance branches |
+| `compute_table_stats` | Computes approximate distinct counts (NDV) for all columns (or `columns => [...]`) as Puffin statistics for query planning |
+| `compute_partition_stats` | Computes per-partition row counts, file counts, delete counts, and last-modified timestamps |
+| `add_files` | In-place registration of existing Parquet files (`source_table => '`parquet`.`s3://bucket/dir`'`). Infers partitions from Hive directories or footers; matches columns by Iceberg field ID or name |
+| `register_table` | Registers an existing table metadata JSON file in the catalog |
+| `repair_table` | Fixes mismatched file sizes/row counts in metadata (`repair_column_metrics` repairs column counts/bounds; `dry_run` reports issues only) |
+| `rewrite_table_path` | Rewrites metadata paths from `source_prefix` to `target_prefix` and outputs a `from,to` copy list without modifying the source table (follow with copy + `register_table`; supports `start_version` for incremental migration; run `REINDEX` afterward for search indexes) |
+| `maintenance_report` | Read-only diagnostic recommending prioritized maintenance actions with ready-to-run `CALL` statements |
+| `ancestors_of` | Lists ancestor snapshots of the current snapshot |
 
-Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
-`gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
+Safety guards: File deletion is strictly restricted to the table's own root directory, refuses tables with `gc.enabled = 'false'` or shallow-copied tables, and preserves active search index Puffin files when their originating snapshots expire.
 
 ### Compaction
 
-Without `strategy` or `sort_order`, rows keep the order they are in (`binpack`). `strategy => 'sort'` sorts by the table's
-own order, set with `ALTER TABLE .. WRITE ORDERED BY`. `sort_order` says another:
+Default strategy is `binpack` (preserves row order). Use `strategy => 'sort'` to apply the table's `WRITE ORDERED BY` spec, or pass an explicit `sort_order`:
 
-| `sort_order` | Good for |
+| `sort_order` | Best for |
 |---|---|
-| `a, day(b) desc nulls last` | Filters on the first column |
-| `hilbert(a, b)` | Filters on either column or both. Any number up to 16, though each more makes the others weaker |
-| `zorder(a, b)` | The same, a little less close |
+| `a, day(b) DESC NULLS LAST` | Range/equality filters on leading column(s) |
+| `hilbert(a, b)` | Multi-dimensional filters across up to 16 columns (effectiveness decreases with higher dimensionality) |
+| `zorder(a, b)` | Multi-dimensional clustering (slightly less locality than Hilbert) |
 
-Which files are rewritten, and how large the new ones are, follows Iceberg's options and defaults:
-`target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`,
-`delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, and
-`partial-progress.enabled` with `partial-progress.max-commits`, which commits part by part so that a run that stops keeps
-what it did. `where` limits it to files that may have matching rows. Files of an older partition spec move to the newest, or
-to the one that `output-spec-id` says.
+- **Options** (standard Iceberg defaults): `target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`, `delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, `partial-progress.enabled`, `partial-progress.max-commits`, and `output-spec-id`.
+- **Filtering & partition evolution**: `where` restricts compaction to matching files. Files written under older partition specs are migrated to the current spec (or `output-spec-id`).
+- **Branches**: Pass `branch => 'dev'` (or target `orders.branch_dev`) for `rewrite_data_files`, `rewrite_position_delete_files`, and `rewrite_manifests`.
+- **Concurrent writers**: Safe alongside active writers—concurrent row deletes against a file being compacted are re-applied to the compacted output (and v3 row IDs are preserved). If a concurrent commit replaces a target file or introduces equality deletes during a partition-spec migration, compaction aborts cleanly without corrupting the table.
 
-With `branch => 'dev'`, or as `orders.branch_dev`, this and the procedures for delete files and manifests work on a branch.
+### Recommended maintenance schedule
 
-Others can go on writing meanwhile. Rows that they delete from a file being rewritten are deleted from its successor. If
-they replace such a file themselves, the call gives way and leaves nothing behind. It also does if somebody deletes rows by
-value, as Flink does, while files move to another partition spec. Row ids stay as they are.
-
-## Routine upkeep
-
-Each write adds a snapshot and files. A reasonable routine for a table that is written often:
+For frequently updated tables:
 
 ```sql
-call system.rewrite_data_files('sales.orders');
-call system.expire_snapshots(table => 'sales.orders', retain_last => 10);
-call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
-call system.rewrite_manifests('sales.orders');
+CALL system.rewrite_data_files('sales.orders');
+CALL system.expire_snapshots(table => 'sales.orders', retain_last => 10);
+CALL system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+CALL system.rewrite_manifests('sales.orders');
 ```
 
-Run `remove_orphan_files` again without `dry_run` once the list looks right. Expired snapshots can't be read or
-rolled back to. Compaction alone frees no space: the old files go when their snapshots expire.
+Re-run `remove_orphan_files` without `dry_run` after reviewing the preview output. Note that compaction alone does not reclaim object storage until old snapshots are expired, and expired snapshots can no longer be queried via time travel or rolled back to.
