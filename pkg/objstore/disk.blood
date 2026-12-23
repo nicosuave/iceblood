@@ -14,6 +14,10 @@
 /// reads don't copy: they map the file, which stays readable when it is removed meanwhile. Checksums and
 /// speed don't matter there, and the directory is gone with the server.
 ///
+/// There a process also says what it is fetching, by an empty file `OFFSET-LENGTH-w`. Others that want the same
+/// do something else first and look again later, as with the downloader of a file segment in ClickHouse. After
+/// [[PATIENCE_NS]] they no longer wait, since the process may be stuck or gone.
+///
 /// The file is `DIR/ab/abcd.../OFFSET-LENGTH`, with `-r` at the end once it was read again. The directory's
 /// name is a hash of the store and the object. The file's time is when it was last used.
 namespace objstore
@@ -43,6 +47,8 @@ priv struct Known {
     priv since: u64,
     /// Nothing is written until that many more bytes were passed over, because writing failed.
     priv full: u64,
+    /// The files that say what this process is fetching.
+    priv claims: Map<str, bool>,
     priv read: u64,
     priv wrote: u64,
 }
@@ -76,6 +82,9 @@ priv const TELLING: u64 = 33_554_432
 /// The same for reads, which hold up a query that waits for them.
 priv const TELLING_BACK: u64 = 16_777_216
 
+/// How long to wait for another process's fetch.
+priv const PATIENCE_NS: i64 = 3_000_000_000
+
 /// A slow disk is tried again after this many times what was judged.
 priv const REST: u64 = 16
 
@@ -85,7 +94,7 @@ pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit,
 pub fn Disk.shared_memory(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, true) }
 
 priv fn new_disk(dir: str, limit: u64, salt: str, shared: bool) -> Disk {
-    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), dir: dir.clone(), limit: limit, salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, read: 0, wrote: 0 }) }
+    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), dir: dir.clone(), limit: limit, salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
 }
 
 /// Bytes read from it and written to it by this process.
@@ -295,6 +304,11 @@ priv fn Disk.read(d: Disk, url: str, s: Stored) -> Option<Vec<u8>> needs { std.s
 
 /// Stores `bytes`, read as `at` says, except for ranges that are there.
 pub fn Disk.store(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    d.write(url, at, bytes)
+    if d.shared { for i in 0..at.offs.len() { d.unclaim("${d.place(url)}/${at.offs[i]}-${at.lens[i]}-w") } }
+}
+
+priv fn Disk.write(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
     if bytes.len() > d.limit / 16 { return }
     let have: Vec<Stored> = d.known(url)
     let dir: str = d.place(url)
@@ -401,13 +415,66 @@ priv fn Disk.say(d: Disk, n: u64) needs { std.sys.Fs } {
     d.held.store(held, .Release)
 }
 
+/// Whether another process is fetching any of `wanted` for the shared memory now.
+pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !d.shared { return false }
+    let dir: str = d.place(url)
+    for e in listed(dir) {
+        if !e.name.ends_with("-w") { continue }
+        let .Some(s) = stored(e.name[0..e.name.len() - 2]) else { continue }
+        if !wanted.any(|r: Range| -> bool { r.off < s.off + s.len && s.off < r.off + r.len }) { continue }
+        let path: str = "$dir/${e.name}"
+        if d.shelf.with(|mut k: Known| -> bool { k.claims.lookup(path) is .Some(_) }) { continue }
+        let st: std.sys.Stat = std.sys.Fs.stat(path) catch { _ => continue }
+        if std.sys.Clock.wall().ns - st.modified.ns < PATIENCE_NS { return true }
+        std.sys.Fs.remove(path) ?? ()
+    }
+    false
+}
+
+/// Says that this process fetches `at` now, until it stores that. False if another said so for a part first.
+pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } {
+    if !d.shared { return true }
+    let dir: str = d.place(url)
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let mine: Vec<str> = []
+    for i in 0..at.offs.len() {
+        let path: str = "$dir/${at.offs[i]}-${at.lens[i]}-w"
+        match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
+            .Ok(fd) => {
+                std.sys.Fs.close_quiet(move fd)
+                d.shelf.with(|mut k: Known| { k.claims.insert(path.clone(), true) })
+                mine.push(path)
+            }
+            .Err(e) => {
+                if !(e.kind is .Exists) || d.shelf.with(|mut k: Known| -> bool { k.claims.lookup(path) is .Some(_) }) { continue }
+                for p in mine { d.unclaim(p) }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn Disk.unclaim(d: Disk, path: str) needs { std.sys.Fs } {
+    if d.shelf.with(|mut k: Known| -> bool { k.claims.remove(path) is .Some(_) }) { std.sys.Fs.remove(path) ?? () }
+}
+
+/// Takes back what this process said it would fetch and didn't store, such as when a query failed.
+priv fn Disk.unclaim_all(d: Disk) needs { std.sys.Fs } {
+    let all: Map<str, bool> = d.shelf.with(|mut k: Known| -> Map<str, bool> { std.mem.replace(mut k.claims, Map.new()) })
+    for p in all.keys_view() { std.sys.Fs.remove(p) ?? () }
+}
+
 /// Looks at how much is there now.
 pub fn Disk.catch_up(d: Disk) needs { std.sys.Fs } {
+    d.unclaim_all()
     let b: Vec<u8> = std.sys.Fs.read("${d.dir}/count") catch { _ => return }
     if b.len() == 16 { d.held.store(std.bytes.load_u64_le(b, 0), .Release) }
 }
 
 pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
+    d.unclaim_all()
     let n: u64 = d.shelf.with(|mut s: Known| -> u64 { std.mem.replace(mut s.unsaid, 0) })
     if n > 0 { d.say(n) }
     let Disk { shelf, .. } = move d
@@ -443,11 +510,11 @@ priv fn sweep(dir: str, limit: u64) -> u64 needs { std.sys.Fs } {
                 if stored(f.name) is .Some(s) {
                     files.push(Old { path: path, size: st.len, used: st.modified.ns, again: s.again })
                     total += st.len
-                } else if f.name.starts_with(".") { parts.push(Old { path: path, size: st.len, used: st.modified.ns, again: false }) }
+                } else if f.name.starts_with(".") || f.name.ends_with("-w") { parts.push(Old { path: path, size: st.len, used: st.modified.ns, again: false }) }
             }
         }
     }
-    // What a process left half written when it was killed.
+    // What a process left half written, or said it would fetch, when it was killed.
     for p in parts { if p.used < newest - 3_600_000_000_000 { std.sys.Fs.remove(p.path) ?? () } }
     let most: u64 = limit - limit / 8
     if total <= most { return total }
