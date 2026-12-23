@@ -57,21 +57,26 @@ Answers follow DuckDB's to the last digit, nulls and errors included, and are
 - `fill` of whole numbers gives the number where DuckDB leaves a null because it leaves the column's type. `lttb` always gives DOUBLE for y.
 - Moments that leave the range of a TIMESTAMP in `date_trunc`, `date_diff`, `date_sub` or `time_bucket` stay at its end, where DuckDB
   gives an error. That is past the year 294,000. It leaves these unable to fail.
+- [Intervals](../pkg/exec/intervals.blood) are months, days and microseconds, and equal when they are as long with months of 30 days, as in
+  DuckDB. Of equal ones in a group, or for `min` and `greatest`, any may be shown. `avg` of them is right to the microsecond,
+  where DuckDB can be off by as many as there are values, and `greatest` and `least` are right where DuckDB compares months before days. They
+  can't be written to tables or Parquet files, and in JSON and variants they are text. `hash` doesn't take them. In Arrow they are `month_day_nano`.
+- `strptime` can't read names of time zones. The session's time zone is always UTC.
 - JSON follows DuckDB's own extension, its order of keys, its repeated keys and its error messages included. Where we differ:
   `json_pretty` indents numbers past 64 bits like the rest, a list with nulls becomes `[null]` where DuckDB writes `[NULL]` and can't read it
   back, `json_group_array` and its kin take `ORDER BY`, `DISTINCT` and `FILTER`, a wrong constant path is an error even when no row
   is read, functions that look at a whole document refuse one that is over 1,000 levels deep, and unsigned and 128-bit types in a structure given to
-  `from_json` are decimals. Intervals can't become JSON yet, FLOAT is a double here and so has fewer digits,
+  `from_json` are decimals. FLOAT is a double here and so has fewer digits,
   and `json_each` has no `rowid`. `read_json` and its kin are described in [JSON files](json.md).
 - `j -> 'a' = 1` means `j -> ('a' = 1)`, as in DuckDB, since `->` was once its sign for lambdas. `->>` binds closer.
-- Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
-  The session's time zone is always UTC.
 - Regular expressions are [our own](../pkg/regex), written after RE2, which DuckDB uses, and find the same matches. `\C` isn't there.
   A pattern that is wrong always fails, and `(?:)` before a text in a pattern changes nothing, where DuckDB then only finds it at the start.
-- `median`, `quantile`, `mode`, `mad`, `entropy` and `histogram` over groups gather a group's values and work on [the list](../pkg/exec/statistics.blood),
-  and so do over windows and as `list_median(l)`. Shares have to be constants. Equal counts in `mode` go to the value that comes first,
-  which in DuckDB depends on its threads, and `entropy` can differ in its last digit, since DuckDB adds up in the order of a hash table.
-- `histogram` with bins counts what is above them under 9223372036854775807 for an INTEGER too, and `mad` takes no dates.
+- `median`, `quantile` and `mad` over groups gather a group's values and work on [the list](../pkg/exec/statistics.blood). `mode`, `entropy`,
+  `histogram` and `approx_top_k` [count each value first](../pkg/engine/counts.blood) where the other aggregates of the query allow it, and are
+  slower beside `avg`, `stddev` or a DISTINCT. Shares have to be constants. Of values with equal counts `mode` gives any, as DuckDB does, or the
+  first if the rows are in order. `entropy` can differ in its last digit, since it adds up in the order of a hash table.
+- `is_histogram_other_bin(2147483647)` is false, as INTEGERs are BIGINTs here.
+- `histogram` with bins counts what is above them under 9223372036854775807 for an INTEGER too.
 - [`approx_count_distinct` and `approx_quantile`](../pkg/exec/sketch.blood) are nearer to the truth than DuckDB's: exact up to 512 different
   values and then off by about 1.6% (DuckDB: 13%), and within about 0.1% of the rows. `approx_top_k` and `reservoir_quantile` are exact.
 - `TRY_CAST` knows how much an INTEGER, SMALLINT or TINYINT holds, though what it gives is a BIGINT as everywhere. `CAST` doesn't check it.

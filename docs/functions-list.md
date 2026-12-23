@@ -1,6 +1,6 @@
 # The list of functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 561 of 569 names, aliases included. Left out are collations, DuckDB's settings, files and
+Which of DuckDB 2.0.1's functions iceblood has: 568 of 569 names, aliases included. Left out are collations, DuckDB's settings, files and
 extensions, and Postgres catalog functions. [`list.py`](../tests/functions/list.py) writes this page by calling each name, so a
 function counts as built when some form of it is. Don't edit it, and leave it out of a pull request that adds functions: it is
 written again from main after those have merged.
@@ -19,15 +19,11 @@ Built: `ilike_escape`, `like_escape`, `not_ilike_escape`, `not_like_escape`, `re
 
 ### Dates and times
 
-Built: `century`, `current_date`, `current_localtime`, `current_localtimestamp`, `date_add`, `date_diff`, `date_part`, `date_sub`, `date_trunc`, `datediff`, `datepart`, `datesub`, `datetrunc`, `day`, `dayname`, `dayofmonth`, `dayofweek`, `dayofyear`, `days_in_month`, `decade`, `epoch`, `epoch_ms`, `epoch_ns`, `epoch_us`, `era`, `hour`, `isodow`, `isoyear`, `julian`, `last_day`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `make_timestamptz`, `microsecond`, `millennium`, `millisecond`, `minute`, `month`, `monthname`, `nanosecond`, `now`, `quarter`, `second`, `strftime`, `strptime`, `time_bucket`, `timezone`, `timezone_hour`, `timezone_minute`, `to_centuries`, `to_days`, `to_decades`, `to_hours`, `to_microseconds`, `to_millennia`, `to_milliseconds`, `to_minutes`, `to_months`, `to_quarters`, `to_seconds`, `to_timestamp`, `to_weeks`, `to_years`, `today`, `transaction_timestamp`, `try_strptime`, `week`, `weekday`, `weekofyear`, `year`, `yearweek`.
-
-Missing: `age`, `normalized_interval`.
+Built: `age`, `century`, `current_date`, `current_localtime`, `current_localtimestamp`, `date_add`, `date_diff`, `date_part`, `date_sub`, `date_trunc`, `datediff`, `datepart`, `datesub`, `datetrunc`, `day`, `dayname`, `dayofmonth`, `dayofweek`, `dayofyear`, `days_in_month`, `decade`, `epoch`, `epoch_ms`, `epoch_ns`, `epoch_us`, `era`, `hour`, `isodow`, `isoyear`, `julian`, `last_day`, `make_date`, `make_time`, `make_timestamp`, `make_timestamp_ms`, `make_timestamp_ns`, `make_timestamptz`, `microsecond`, `millennium`, `millisecond`, `minute`, `month`, `monthname`, `nanosecond`, `normalized_interval`, `now`, `quarter`, `second`, `strftime`, `strptime`, `time_bucket`, `timezone`, `timezone_hour`, `timezone_minute`, `to_centuries`, `to_days`, `to_decades`, `to_hours`, `to_microseconds`, `to_millennia`, `to_milliseconds`, `to_minutes`, `to_months`, `to_quarters`, `to_seconds`, `to_timestamp`, `to_weeks`, `to_years`, `today`, `transaction_timestamp`, `try_strptime`, `week`, `weekday`, `weekofyear`, `year`, `yearweek`.
 
 ### Aggregates and windows
 
-Built: `any_value`, `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arbitrary`, `arg_max`, `arg_min`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `entropy`, `favg`, `fill`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `mad`, `max`, `max_by`, `mean`, `median`, `min`, `min_by`, `mode`, `nth_value`, `ntile`, `percent_rank`, `product`, `quantile`, `quantile_cont`, `quantile_disc`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `reservoir_quantile`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
-
-Missing: `arg_max_null`, `arg_max_nulls_last`, `arg_min_null`, `arg_min_nulls_last`.
+Built: `any_value`, `approx_count_distinct`, `approx_quantile`, `approx_top_k`, `arbitrary`, `arg_max`, `arg_max_null`, `arg_max_nulls_last`, `arg_min`, `arg_min_null`, `arg_min_nulls_last`, `argmax`, `argmin`, `avg`, `bit_and`, `bit_or`, `bit_xor`, `bitstring_agg`, `bool_and`, `bool_or`, `corr`, `count`, `count_if`, `count_star`, `countif`, `covar_pop`, `covar_samp`, `cume_dist`, `dense_rank`, `entropy`, `favg`, `fill`, `first`, `first_value`, `fsum`, `geomean`, `geometric_mean`, `group_concat`, `kahan_sum`, `kurtosis`, `kurtosis_pop`, `lag`, `last`, `last_value`, `lead`, `lttb`, `mad`, `max`, `max_by`, `mean`, `median`, `min`, `min_by`, `mode`, `nth_value`, `ntile`, `percent_rank`, `product`, `quantile`, `quantile_cont`, `quantile_disc`, `rank`, `rank_dense`, `regr_avgx`, `regr_avgy`, `regr_count`, `regr_intercept`, `regr_r2`, `regr_slope`, `regr_sxx`, `regr_sxy`, `regr_syy`, `reservoir_quantile`, `row_number`, `sem`, `skewness`, `stddev`, `stddev_pop`, `stddev_samp`, `string_agg`, `sum`, `sumkahan`, `var_pop`, `var_samp`, `variance`, `wavg`, `weighted_avg`.
 
 ### Numbers
 
@@ -41,6 +37,4 @@ Missing: `md5_number`.
 
 ### Other
 
-Built: `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `lttb`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
-
-Missing: `aggregate`.
+Built: `aggregate`, `ago`, `assert_true`, `error`, `gen_random_uuid`, `if`, `nullif`, `path_join`, `st_asbinary`, `st_asgeojson`, `st_astext`, `st_aswkb`, `st_aswkt`, `st_crs`, `st_geomfromgeojson`, `st_geomfromwkb`, `st_intersects_extent`, `st_setcrs`, `switch`, `typeof`, `uuid`, `uuid_extract_timestamp`, `uuid_extract_version`, `uuidv4`, `uuidv7`, `version`.
