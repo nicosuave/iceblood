@@ -415,4 +415,7 @@ by the queries that may run at once. Only the user who runs the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
-Each engine keeps its own share of `--cache-memory`. With `--disk-cache` they share what they read.
+On Linux the engines share what they read of tables: `--cache-memory` is one cache for all of them, in `/dev/shm`. It is
+gone when the server ends, also when it is killed. Where `/dev/shm` holds less than a third of `--cache-memory`, as in
+Docker without `--shm-size`, and on macOS and Windows, each engine keeps its own share of `--cache-memory` instead, and
+engines then fetch the same data again.
