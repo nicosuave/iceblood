@@ -6,7 +6,9 @@ Usage: concurrent.py ENGINE STREAMS [options]     ENGINE is iceblood, duckdb or 
 Each stream runs all 22 queries in its own order, one after another, as in TPC-H's throughput test. The
 engine is one process (one server, for iceblood and ClickHouse) that starts empty. A second pass over the
 same streams then shows it with its caches filled. Prints seconds for each pass, the middle and the
-95th-percentile time of a query, and any answer that differs from DuckDB's own tables.
+95th-percentile time of a query, what was read from the store, and any answer that differs from DuckDB's
+own tables. Every engine gets the same limit on its memory: by default they take 80% or more of the
+machine's, which is too much beside the files that pin.py holds.
 
 Needs the Python packages duckdb and pyarrow, a lake from `bench make`, and `s3sim` behind a TLS server
 (see README.md here). Set the network with bench's options first: whatever `bench run` set last stays.
@@ -14,6 +16,7 @@ Needs the Python packages duckdb and pyarrow, a lake from `bench make`, and `s3s
 import argparse
 import datetime
 import decimal
+import json
 import os
 import random
 import signal
@@ -43,6 +46,8 @@ ap.add_argument("--threads", type=int, default=3, help="iceblood's workers for e
 ap.add_argument("--other-threads", type=int, default=12)
 ap.add_argument("--at-once", type=int, default=0, help="queries iceblood runs at once (default: as many as streams)")
 ap.add_argument("--cache-mb", type=int, default=4000)
+ap.add_argument("--memory-mb", type=int, default=10000, help="what the engine may use in all, its cache included")
+ap.add_argument("--sim", default="http://localhost:9100", help="s3sim itself, to ask what was read")
 ap.add_argument("--passes", type=int, default=2)
 a = ap.parse_args()
 
@@ -135,7 +140,8 @@ if a.engine == "iceblood":
     import pyarrow.ipc
 
     start([a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--warehouse", f"s3://{a.lake}", "--workers", str(a.threads),
-           "--queries", str(a.at_once or a.streams), "--cache-memory", str(a.cache_mb)], "http://127.0.0.1:8123/")
+           "--queries", str(a.at_once or a.streams), "--cache-memory", str(a.cache_mb),
+           "--memory", str((a.memory_mb - a.cache_mb) // (a.at_once or a.streams))], "http://127.0.0.1:8123/")
 
     def run(sql):
         with pyarrow.ipc.open_stream(post("http://127.0.0.1:8123/v1/query", sql)) as r:
@@ -147,6 +153,7 @@ elif a.engine == "clickhouse":
         f.write(f"""<clickhouse><logger><level>error</level><console>1</console></logger><http_port>8124</http_port>
 <listen_host>127.0.0.1</listen_host><path>{work.name}/data/</path><tmp_path>{work.name}/tmp/</tmp_path>
 <page_cache_max_size>{a.cache_mb * 1000000}</page_cache_max_size><mark_cache_size>500000000</mark_cache_size>
+<max_server_memory_usage>{a.memory_mb * 1000000}</max_server_memory_usage>
 <users><default><password></password><networks><ip>127.0.0.1</ip></networks><profile>default</profile><quota>default</quota></default></users>
 <profiles><default><max_threads>{a.other_threads}</max_threads><join_use_nulls>1</join_use_nulls>
 <use_query_condition_cache>0</use_query_condition_cache><use_page_cache_for_object_storage>1</use_page_cache_for_object_storage></default></profiles>
@@ -163,8 +170,8 @@ else:
     os.sched_setaffinity(0, cores(a.cpus))
     con = duckdb.connect()
     load(con)
-    for s in ["LOAD avro", "LOAD httpfs", "LOAD iceberg", "SET enable_server_cert_verification=true",
-              f"SET ca_cert_file='{a.ca}'", f"SET threads={a.other_threads}",
+    for s in ["LOAD avro", "LOAD httpfs", "LOAD iceberg", "SET GLOBAL enable_server_cert_verification=true",
+              f"SET GLOBAL ca_cert_file='{a.ca}'", f"SET threads={a.other_threads}", f"SET memory_limit='{a.memory_mb}MB'",
               f"CREATE SECRET s (TYPE s3, KEY_ID 'k', SECRET 's', ENDPOINT '{a.store}', URL_STYLE 'path', REGION 'us-east-1')"]:
         con.execute(s)
     for t in TABLES:
@@ -177,6 +184,12 @@ else:
         return local.con.execute(sql).fetchall()
 
 wrong = {}
+
+
+def sent():
+    with opener.open(a.sim + "/_sim/stats") as r:
+        return json.load(r)["bytes"]
+
 
 
 def stream(k, times):
@@ -195,10 +208,13 @@ def stream(k, times):
             wrong.setdefault(n, why)
 
 
+print("| Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |")
+print("|---|---:|---:|---:|---:|---:|---:|---:|---:|", flush=True)
 try:
     for p in range(a.passes):
         times = []
         threads = [threading.Thread(target=stream, args=(k, times)) for k in range(a.streams)]
+        before = sent()
         t0 = time.monotonic()
         for t in threads:
             t.start()
@@ -207,7 +223,7 @@ try:
         took = time.monotonic() - t0
         times.sort()
         print(f"| {a.engine} | {a.streams} | {p + 1} | {took:.1f} | {len(times) * 3600 / took:.0f} | "
-              f"{times[len(times) // 2]:.2f} | {times[int(len(times) * 0.95)]:.2f} | {len(wrong)} |", flush=True)
+              f"{times[len(times) // 2]:.2f} | {times[int(len(times) * 0.95)]:.2f} | {(sent() - before) / 1e9:.1f} | {len(wrong)} |", flush=True)
     for n, why in sorted(wrong.items()):
         print(f"{a.engine} Q{n}: {why}")
 finally:
