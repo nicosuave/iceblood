@@ -98,7 +98,7 @@ Over 17 TPC-DS queries the trial was 5% slower, and 4% slower over five of them 
 
 ### Distinct counts
 
-Without a Puffin sketch, iceblood takes a text column to have at most 1,000 distinct values, and a number to have as many as its bounds allow. [Zero-Cost NDV](https://arxiv.org/abs/2603.24606) gets a count from a footer: a chunk with a dictionary takes `d × width + rows × ⌈log2 d⌉ / 8` bytes, so its size gives `d`.
+Without a Puffin sketch, iceblood took a text column to have at most 1,000 distinct values, and a number to have as many as its bounds allow. [Zero-Cost NDV](https://arxiv.org/abs/2603.24606) gets a count from a footer: a chunk with a dictionary takes `d × width + rows × ⌈log2 d⌉ / 8` bytes, so its size gives `d`.
 
 We took the largest estimate of a column's chunks, or their sum where row groups don't overlap, and capped it by the rows and the bounds. Against true counts over 194 columns of 13 TPC-H and TPC-DS tables, by the factor of error:
 
@@ -191,6 +191,16 @@ Measured on a third of TPC-H SF10 (20 million rows of `lineitem`) with all keys 
 | TPC-H Q3 on those keys | 162 ms | 138 ms |
 
 DuckDB 2.0.1 takes 109 ms for the first one. TPC-H and TPC-DS themselves have dense keys and are neither faster nor slower.
+
+Text keys get the same filter over their hashes. It is asked once for each text of a dictionary, and before a text is copied. With the keys as MD5 texts of 32 characters:
+
+| Query | Before | With the filter | DuckDB 2.0.1 |
+|---|---|---|---|
+| the orders of one quarter | 388 ms | 253 ms | 303 ms |
+| the orders of ten days | 337 ms | 182 ms | 257 ms |
+| TPC-H Q3 | 558 ms | 439 ms | |
+
+Q3 also needed a better guess of how many keys there are. The planner now reads that from the bytes a row takes: ids take 60 bits and more, the names of 1,000 brands at most 10.
 
 Exact sets and ranges have no switch. Turning all of them off, query by query at SF10, made no query of TPC-H faster and two of TPC-DS, Q51 by 58 ms and Q09 by 34 ms, which is about the noise. So there is little to win.
 
