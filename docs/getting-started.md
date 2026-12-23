@@ -42,7 +42,8 @@ USE prod.shop;
 - The string after `ATTACH` (`'sales'`) is the warehouse identifier expected by the catalog (pass `''` if the catalog has a single default warehouse).
 - For bearer tokens, pass `TOKEN 'your-token'` or `TOKEN getenv('MY_TOKEN')` instead of client credentials.
 - For AWS Glue and S3 Tables, or configuring a catalog via environment variables (`ICEBERG_CATALOG_URI`, etc.), see [Storage and catalogs](storage.md).
-- Most REST catalogs vend temporary storage credentials or provide remote signing. If your catalog does neither, configure your cloud store credentials (for example, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`; see [Object stores](storage.md#object-stores)).
+- Most REST catalogs vend temporary storage credentials or provide remote signing. If your catalog does neither, configure your cloud store credentials (for example, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and `AWS_REGION`, or a [storage secret](storage.md#storage-secrets); see [Object stores](storage.md#object-stores)).
+- Add `READ_ONLY` to `ATTACH` to refuse every statement that would change the catalog.
 
 ## Query tables
 
