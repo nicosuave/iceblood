@@ -1,0 +1,218 @@
+/// Computing several totals over the same tables in one go. A query that asks for the sales of five price
+/// ranges, or of eight half hours, reads the sales once for each. When such totals join the same tables on the
+/// same columns and differ only in what else they ask of a row, one reading does: of rows that any of them
+/// wants, each total takes its own.
+///
+/// After "Optimizing Queries with Approximate Common Subexpressions" (Bruno, Galindo-Legaria, Joshi, PVLDB 20):
+/// conditions that all have in common stay, the rest become an OR below and a filter of each aggregate. They
+/// also fuse groupings, outer joins and unions, and let costs decide; here it is totals without groups only,
+/// and only of those that filter by the same columns, see [[joins_alike]]. DuckDB's `CommonSubplanOptimizer`
+/// shares only parts that are the same throughout.
+namespace engine
+
+/// Totals over inner joins of whole tables.
+pub struct Totals {
+    priv tables: Vec<u64>,
+    /// Each column read, as the table's place in `tables`, its field, and its number.
+    priv cols: Vec<(u64, u64, u64)>,
+    priv all: Vec<exec.Ex>,
+    priv aggs: Vec<exec.Agg>,
+}
+
+/// More totals than this in one reading would ask each row too many questions.
+priv const MOST_FUSED: u64 = 64
+
+/// Fuses what can be all over the statement.
+priv fn fuse_all(mut s: Statement) {
+    s.plan = fuse_parts(s.plan, s.columns)
+    for i in 0..s.shared.len() { s.shared[i] = fuse_parts(s.shared[i], s.columns) }
+    for i in 0..s.params.len() { s.params[i].plan = fuse_parts(s.params[i].plan, s.columns) }
+    fuse_params(mut s)
+}
+
+/// Fuses totals that are combined into one row.
+priv fn fuse_parts(p: Plan, columns: Vec<ColumnInfo>) -> Plan {
+    let q: Plan = p.over([fuse_parts(i, columns) for i in p.inputs()])
+    let .Region { inner } = q else { return q }
+    let r: Region = inner.clone()
+    for group in fusible([totals_of(x) for x in r.parts], columns) {
+        r.parts[group[0]] = fused([totals_of(r.parts[i]) for i in group], columns)
+        for i in group[1..] { r.parts[i] = Plan.One }
+    }
+    let left: Vec<Plan> = [x.clone() for x in r.parts if !(x is .One)]
+    if left.len() == r.parts.len() || left.len() == 0 { return Plan.Region { inner: move r } }
+    if left.len() == 1 && r.hung.len() == 0 { return filter_over(left[0], r.all) }
+    r.parts = move left
+    Plan.Region { inner: move r }
+}
+
+/// Fuses subqueries used as values, into a query that they share.
+priv fn fuse_params(mut s: Statement) {
+    let each: Vec<Option<Totals>> = []
+    for p in s.params { each.push(if p.inner || p.id is .None { .None } else { totals_of(below_values(p.plan)) }) }
+    for group in fusible(each, s.columns) {
+        let ids: Vec<u64> = []
+        for i in group { if each[i] is .Some(t) { ids.append_copy([a.id for a in t.aggs]) } }
+        let query: u64 = s.shared.len()
+        s.shared.push(fused([each[i].clone() for i in group], s.columns))
+        for i in group {
+            let .Some(t) = each[i] else { continue }
+            let mine: Vec<u64> = [a.id for a in t.aggs]
+            let row = Plan.Shared { query: query, ids: mine.clone(), from: move mine }
+            let old: Plan = s.params[i].plan.clone()
+            s.params[i].plan = if old is .Project { .. } { old.over([move row]) } else { move row }
+        }
+    }
+}
+
+/// The totals that a value is computed from.
+priv fn below_values(p: Plan) -> Plan { if p is .Project { input, .. } { input.clone() } else { p.clone() } }
+
+/// `p` as totals, if nothing else is in it and every filter can be asked of any row.
+priv fn totals_of(p: Plan) -> Option<Totals> {
+    let .Aggregate { input, agg } = p else { return .None }
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    let t = Totals { tables: [], cols: [], all: [], aggs: agg.aggs.clone() }
+    // Without filters, counts and extremes may come from metadata.
+    if !take_apart(input, mut t) || t.all.len() == 0 { return .None }
+    for e in t.all { if can_fail(e) || has_any_param(e) { return .None } }
+    for a in t.aggs {
+        for e in a.arg { if has_any_param(e) { return .None } }
+        for e in a.filter { if can_fail(e) || has_any_param(e) { return .None } }
+    }
+    .Some(move t)
+}
+
+priv fn take_apart(p: Plan, mut t: Totals) -> bool {
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            let at: u64 = t.tables.len()
+            t.tables.push(table)
+            for i in 0..ids.len() { t.cols.push((at, fields[i], ids[i])) }
+            for (id, field) in extra { t.cols.push((at, field, id)) }
+            t.all.append_cloned(filter)
+            true
+        }
+        .Filter { input, all } => {
+            if !take_apart(input, mut t) { return false }
+            t.all.append_cloned(all)
+            true
+        }
+        .Region { inner } => {
+            if inner.hung.len() > 0 { return false }
+            for x in inner.parts { if !(x is .Scan { .. }) || !take_apart(x, mut t) { return false } }
+            t.all.append_cloned(inner.all)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The column of table `at` that `id` is, among those of `t`.
+pub fn Totals.place(t: Totals, id: u64) -> Option<u64> {
+    for (at, _, i) in t.cols { if i == id { return .Some(at) } }
+    .None
+}
+
+/// Whether `e` reads columns of more than one table.
+pub fn Totals.crosses(t: Totals, e: exec.Ex) -> bool {
+    let first: Option<u64> = .None
+    for id in e.column_list() {
+        let at: Option<u64> = t.place(id)
+        if at is .None || (first is .Some(_) && first != at) { return true }
+        first = at
+    }
+    false
+}
+
+/// `t` with the numbers that `cols` gives the same columns. Adds those that `cols` lacks.
+pub fn Totals.renumbered(t: Totals, mut cols: Vec<(u64, u64, u64)>, columns: Vec<ColumnInfo>) -> Totals {
+    let from: Vec<u64> = []
+    let to: Vec<exec.Ex> = []
+    for (at, field, id) in t.cols {
+        let known: Option<u64> = .None
+        for (a, f, i) in cols { if a == at && f == field { known = .Some(i) } }
+        if known is .None { cols.push((at, field, id)) }
+        from.push(id)
+        to.push(exec.Ex.col(known ?? id, columns[id].typ))
+    }
+    let out: Totals = t.clone()
+    out.cols = cols.clone()
+    out.all = [e.replace(from, to) for e in t.all]
+    for i in 0..out.aggs.len() {
+        out.aggs[i].arg = [e.replace(from, to) for e in t.aggs[i].arg]
+        out.aggs[i].filter = [e.replace(from, to) for e in t.aggs[i].filter]
+    }
+    out
+}
+
+/// Whether `a` and `b` join the same tables in the same way and filter by the same columns. A reading for
+/// filters on different columns would have to decode all of those for most rows, where each filter alone rules
+/// most rows out by one column: that took up to three times as long.
+priv fn joins_alike(a: Totals, b: Totals, columns: Vec<ColumnInfo>) -> bool {
+    if a.tables != b.tables { return false }
+    let cols: Vec<(u64, u64, u64)> = a.cols.clone()
+    let c: Totals = b.renumbered(mut cols, columns)
+    if filtered_by(a) != filtered_by(c) { return false }
+    let x: Vec<exec.Ex> = [e.clone() for e in a.all if a.crosses(e)]
+    let y: Vec<exec.Ex> = [e.clone() for e in c.all if c.crosses(e)]
+    for e in x { if !y.contains(e) { return false } }
+    for e in y { if !x.contains(e) { return false } }
+    true
+}
+
+/// The columns that the filters of `t` read, ascending.
+priv fn filtered_by(t: Totals) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in t.all { for id in e.column_list() { if !out.contains(id) { out.push(id) } } }
+    out.sort()
+    out
+}
+
+/// The places in `each` of totals that can be fused, two or more at a time.
+priv fn fusible(each: Vec<Option<Totals>>, columns: Vec<ColumnInfo>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..each.len() {
+        let .Some(t) = each[i] else { continue }
+        let at: Option<u64> = .None
+        for g in 0..out.len() {
+            if at is .Some(_) || out[g].len() == MOST_FUSED { continue }
+            if each[out[g][0]] is .Some(first) { if joins_alike(first, t, columns) { at = .Some(g) } }
+        }
+        if at is .Some(g) { out[g].push(i) } else { out.push([i]) }
+    }
+    [g.clone() for g in out if g.len() > 1]
+}
+
+/// One grouping that computes all of `each`, which join alike.
+priv fn fused(each: Vec<Option<Totals>>, columns: Vec<ColumnInfo>) -> Plan {
+    let cols: Vec<(u64, u64, u64)> = []
+    let ts: Vec<Totals> = []
+    for e in each { if e is .Some(t) { ts.push(t.renumbered(mut cols, columns)) } }
+    let common: Vec<exec.Ex> = [e.clone() for e in ts[0].all if ts.all(|t: Totals| -> bool { t.all.contains(e) })]
+    let any: Vec<exec.Ex> = []
+    let aggs: Vec<exec.Agg> = []
+    let need: Vec<u64> = []
+    for t in ts {
+        let own: Vec<exec.Ex> = [e.clone() for e in t.all if !common.contains(e)]
+        let mine: exec.Ex = exec.Ex.all(own.clone())
+        if !any.contains(mine) { any.push(move mine) }
+        for a in t.aggs {
+            let b: exec.Agg = a.clone()
+            b.filter.append_cloned(own)
+            need.push(b.id)
+            aggs.push(move b)
+        }
+    }
+    // One that asks nothing more wants all the rows.
+    if !any.any(|e: exec.Ex| -> bool { e.is_true() }) { common.push(tidy(exec.Ex { op: .Or, typ: .Bool, args: move any })) }
+    let input: Plan = Plan.One
+    for at in 0..ts[0].tables.len() {
+        let mine: Vec<(u64, u64)> = [(id, field) for (a, field, id) in cols if a == at]
+        let scan = Plan.Scan { table: ts[0].tables[at], ids: [id for (id, _) in mine], fields: [f for (_, f) in mine], filter: [], extra: [] }
+        input = if at == 0 { move scan } else { Plan.Join { left: move input, right: move scan, join: JoinInfo { kind: .Inner, on: [] } } }
+    }
+    let whole = Plan.Aggregate { input: filter_over(input, common), agg: AggInfo { keys: [], aggs: move aggs } }
+    let shared: Vec<Vec<u64>> = []
+    prune(rewrite(whole, [], columns), need, mut shared)
+}
