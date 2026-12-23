@@ -1,0 +1,178 @@
+/// The queries clients can still ask about, and the results waiting to be read.
+namespace server
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Running
+    Ready
+    Done
+    Failed
+    Cancelled
+}
+
+/// A finished query's rows. Every stream of it reads the same ones.
+pub struct Rows {
+    priv answer: engine.Answer,
+    priv shape: results.Shape,
+    priv schema: arrow.Schema,
+    priv compression: arrow.IpcCompression,
+    priv streams: u64,
+}
+
+pub struct Entry {
+    priv id: str,
+    priv state: State,
+    /// The slot that runs it.
+    priv slot: Option<u64>,
+    priv rows: Option<std.sync.Shared<Rows>>,
+    /// Which streams a client has asked for, and how many aren't finished.
+    priv taken: Vec<bool>,
+    priv left: u64,
+    /// Streams being sent now.
+    priv readers: u64,
+    priv fault: Option<Fault>,
+    /// When something last happened to it.
+    priv touched_ns: u64,
+}
+
+pub struct Registry { priv entries: Vec<Entry> }
+
+/// How long a result waits for its readers, and an ended query for questions.
+priv const KEEP_NS: u64 = 60_000_000_000
+/// Queries remembered at once.
+priv const MAX_ENTRIES: u64 = 1024
+
+pub fn Registry.new() -> Registry { Registry { entries: Vec.new_linear<Entry>() } }
+
+pub fn Entry.free(mut e: Entry) {
+    if std.mem.replace(mut e.rows, .None) is .Some(r) { std.sync.Shared.release<Rows>(move r) }
+}
+
+priv fn drop_entry(move e: Entry) {
+    let Entry { rows, .. } = move e
+    if move rows is .Some(r) { std.sync.Shared.release<Rows>(move r) }
+}
+
+pub fn Registry.find(r: Registry, id: str) -> Option<u64> {
+    for i in 0..r.entries.len() { if r.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Lets go of results nobody reads and of queries that ended long ago.
+pub fn Registry.sweep(mut r: Registry, now: u64) {
+    let i: u64 = 0
+    while i < r.entries.len() {
+        if r.entries[i].state is .Running || r.entries[i].readers > 0 || now < r.entries[i].touched_ns + KEEP_NS {
+            i += 1
+            continue
+        }
+        if r.entries.try_remove(i) is .Some(e) { drop_entry(move e) }
+    }
+}
+
+pub fn Registry.add(mut r: Registry, id: str, now: u64) fails { Fault } {
+    r.sweep(now)
+    if r.find(id) is .Some(_) { fail fault(409, "42710", "the query id $id is in use") }
+    if r.entries.len() >= MAX_ENTRIES { fail fault(503, "53300", "too many queries at once") }
+    r.entries.push_linear(Entry { id: id.clone(), state: .Running, slot: .None, rows: .None, taken: [], left: 0, readers: 0, fault: .None, touched_ns: now })
+}
+
+/// Ends a query that ran into `f`, unless a client cancelled it first.
+pub fn Registry.end(mut r: Registry, id: str, f: Fault, now: u64) {
+    let .Some(i) = r.find(id) else { return }
+    if !(r.entries[i].state is .Cancelled) { r.entries[i].state = if f.status == 499 { .Cancelled } else { .Failed } }
+    r.entries[i].slot = .None
+    r.entries[i].touched_ns = now
+    r.entries[i].fault = .Some(f.clone())
+}
+
+/// Records which slot runs the query. Returns false if it was cancelled while it waited for one.
+pub fn Registry.start(mut r: Registry, id: str, slot: u64) -> bool {
+    let .Some(i) = r.find(id) else { return false }
+    if !(r.entries[i].state is .Running) { return false }
+    r.entries[i].slot = .Some(slot)
+    true
+}
+
+/// Forgets which slot ran the query, before the slot goes on to another.
+pub fn Registry.unslot(mut r: Registry, id: str) { if r.find(id) is .Some(i) { r.entries[i].slot = .None } }
+
+/// Offers the rows to the query's readers and takes stream 0 for the caller. Returns false if the
+/// query was cancelled.
+pub fn Registry.offer(mut r: Registry, id: str, rows: std.sync.Shared<Rows>, streams: u64, now: u64) -> bool {
+    let .Some(i) = r.find(id) else { return false }
+    r.entries[i].slot = .None
+    if !(r.entries[i].state is .Running) { return false }
+    r.entries[i].state = .Ready
+    if std.mem.replace(mut r.entries[i].rows, .Some(rows.share())) is .Some(old) { old.release() }
+    r.entries[i].taken = [k == 0 for k in 0..streams]
+    r.entries[i].left = streams
+    r.entries[i].readers = 1
+    r.entries[i].touched_ns = now
+    true
+}
+
+pub enum Claim {
+    Yes(std.sync.Shared<Rows>)
+    /// The query is still running.
+    Later
+    No(Fault)
+}
+
+/// Takes stream `k` for a reader.
+pub fn Registry.claim(mut r: Registry, id: str, k: u64) -> Claim {
+    let .Some(i) = r.find(id) else { return .No(fault(404, "02000", "there is no query $id")) }
+    if r.entries[i].state is .Running { return .Later }
+    if r.entries[i].fault is .Some(f) { return .No(f.clone()) }
+    if k >= r.entries[i].taken.len() { return .No(fault(404, "02000", "query $id has ${r.entries[i].taken.len()} streams")) }
+    if r.entries[i].taken[k] { return .No(fault(404, "02000", "stream $k was read already")) }
+    let got: std.sync.Shared<Rows> = match r.entries[i].rows {
+        .Some(rows) => rows.share(),
+        .None => return .No(fault(404, "02000", "the result is gone")),
+    }
+    r.entries[i].taken[k] = true
+    r.entries[i].readers += 1
+    .Yes(move got)
+}
+
+/// Ends a stream, and the query with its last one.
+pub fn Registry.finish(mut r: Registry, id: str, whole: bool, now: u64) {
+    let .Some(i) = r.find(id) else { return }
+    r.entries[i].readers -= 1
+    r.entries[i].left -= 1
+    r.entries[i].touched_ns = now
+    if !(r.entries[i].state is .Ready) { return }
+    if !whole && r.entries[i].fault is .None { r.entries[i].fault = .Some(fault(499, "08006", "the client stopped reading")) }
+    if r.entries[i].left > 0 { return }
+    r.entries[i].state = if r.entries[i].fault is .None { .Done } else { .Failed }
+    r.entries[i].free()
+}
+
+/// Cancels a query, and returns the slot that must stop.
+pub fn Registry.cancel(mut r: Registry, id: str, now: u64) -> Option<u64> {
+    let i: u64 = r.find(id)?
+    if r.entries[i].state is .Done | .Failed | .Cancelled { return .None }
+    r.entries[i].state = .Cancelled
+    r.entries[i].fault = .Some(cancelled())
+    r.entries[i].touched_ns = now
+    r.entries[i].free()
+    r.entries[i].slot
+}
+
+pub fn Registry.is_cancelled(r: Registry, id: str) -> bool { if r.find(id) is .Some(i) { r.entries[i].state is .Cancelled } else { true } }
+
+/// The query's state as JSON.
+pub fn Registry.describe(r: Registry, id: str, mut out: std.bytes.Bytes) -> bool {
+    let .Some(i) = r.find(id) else { return false }
+    let e: view Entry = r.entries[i]
+    let name: str = match e.state { .Running => "running", .Ready => "ready", .Done => "done", .Failed => "failed", .Cancelled => "cancelled" }
+    out.push_str("{\"id\":\"$id\",\"state\":\"$name\"")
+    if e.fault is .Some(f) {
+        out.push_str(",\"error\":")
+        push_fault(mut out, f)
+    }
+    out.push_str("}")
+    true
+}
+
+pub fn Registry.close(move r: Registry) { Vec.drain_with<Entry>(move r.entries) { move e => drop_entry(move e) } }

@@ -19,7 +19,7 @@ where they say something.
 | `POST /v1/query`, SQL in the body | Runs a query. Stream 0 of the result |
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops at its next read or next step, which can take a moment |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |

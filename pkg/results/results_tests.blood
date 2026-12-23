@@ -1,0 +1,120 @@
+/// Results read back with the Arrow package's own reader.
+namespace results
+
+priv fn run(text: str) -> engine.Answer needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.tasks.Tasks, objstore.Host, std.sys.Env } fails { engine.Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig.from_env(), 2)?
+    defer pool.close()
+    let lake: engine.Lake = engine.Lake.folder(".")
+    engine.prepare(text, mut lake, pool)?.run(pool, scan.ScanOptions { workers: 2 })?
+}
+
+priv fn stream(a: engine.Answer, s: Shape, compression: arrow.IpcCompression) -> std.bytes.Bytes fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_schema(mut out, schema(a.names, types_of(a)), compression)?
+    let body: arrow.BatchBody = arrow.BatchBody.new(compression)
+    for b in 0..s.batches() {
+        encode(a, s, b, mut body, mut out)?
+        out.push_bytes(body.bytes())
+    }
+    arrow.write_end_of_stream(mut out)
+    out
+}
+
+priv fn int_at(a: arrow.Array, i: u64) -> i64 {
+    match a {
+        .Primitive(x) => x.i64_at(i)
+        _ => {
+            assert false
+            0
+        }
+    }
+}
+
+priv fn wide_at(a: arrow.Array, i: u64) -> exec.Wide {
+    match a {
+        .FixedSizeBinary(x) => {
+            let v: [u8] = x.view().bytes_at(i)
+            exec.Wide { hi: std.bytes.load_u64_le(v, 8).to_i64(), lo: std.bytes.load_u64_le(v, 0) }
+        }
+        .Primitive(x) => {
+            let v: [u8] = x.view().raw_values()
+            exec.Wide { hi: std.bytes.load_u64_le(v, i * 16 + 8).to_i64(), lo: std.bytes.load_u64_le(v, i * 16) }
+        }
+        _ => {
+            assert false
+            exec.Wide.of(0)
+        }
+    }
+}
+
+priv fn text_at(a: arrow.Array, i: u64) -> str {
+    match a {
+        .Binary(x) => std.text.from_utf8_lossy(x.view().bytes_at(i))
+        _ => "not text"
+    }
+}
+
+test "every type survives, with and without compression" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let a: engine.Answer = run("select * from (values (1, -1.25, true, date '1969-12-31', timestamp '2020-02-29 12:00:00.5', 'é', 0.5e0, null), (null, null, null, null, null, null, null, null), (-3, 7.50, false, date '2020-02-29', timestamp '1960-01-01', '', -2e9, null)) t(i, d, b, day, at, s, f, n)")?
+        for c in [arrow.IpcCompression.None, arrow.IpcCompression.Lz4Frame, arrow.IpcCompression.Zstd] {
+            let bytes: std.bytes.Bytes = stream(a, Shape.of(a), c)?
+            let (sch, batches) = arrow.read_stream(bytes)?
+            assert sch == schema(a.names, types_of(a))
+            assert batches.len() == 1 && batches[0].num_rows() == 3
+            for k in 0..8 { assert batches[0].column(k).null_count() == (if k == 7 { 3 } else { 1 }) }
+            assert int_at(batches[0].column(0), 0) == 1 && int_at(batches[0].column(0), 2) == -3
+            assert text_at(batches[0].column(5), 0) == "é" && text_at(batches[0].column(5), 2) == ""
+        }
+    }
+}
+
+test "batches cover the rows once and in order" {
+    let s = Shape { rows: 200, batch_rows: 64 }
+    assert s.batches() == 4
+    let next: u64 = 0
+    for b in 0..s.batches() {
+        let (from, to) = s.span(b)
+        assert from == next && to > from
+        next = to
+    }
+    assert next == 200
+    assert (Shape { rows: 0, batch_rows: 64 }).batches() == 0
+}
+
+test "a batch in the middle keeps its own nulls and strings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let ten: str = "(values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9))"
+        let a: engine.Answer = run("select n, case when n % 7 = 0 then null else n * 2 end m, case when n % 3 = 0 then null else 'x' || cast(n as varchar) end s from (select a.v * 100 + b.v * 10 + c.v n from $ten a(v), $ten b(v), $ten c(v)) t order by n")?
+        let (_, batches) = arrow.read_stream(stream(a, Shape { rows: a.rows(), batch_rows: 64 }, .Lz4Frame)?)?
+        assert batches.len() == 16
+        let row: i64 = 0
+        for b in batches {
+            for i in 0..b.num_rows() {
+                assert int_at(b.column(0), i) == row
+                assert b.column(1).is_null(i) == (row % 7 == 0) && b.column(2).is_null(i) == (row % 3 == 0)
+                if row % 7 != 0 { assert int_at(b.column(1), i) == row * 2 }
+                if row % 3 != 0 { assert text_at(b.column(2), i) == "x$row" }
+                row += 1
+            }
+        }
+        assert row == 1000
+    }
+}
+
+test "numbers past 64 bits are decimals of 38 digits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host, std.tasks.PoolTasks } {
+        let a: engine.Answer = run("select sum(x) s, sum(d) m, -sum(x) z, max(x) small from (values (9223372036854775807, 9000000000000000.25), (9223372036854775807, 9000000000000000.25), (null, null)) t(x, d)")?
+        assert too_wide(a) is .None
+        let (sch, batches) = arrow.read_stream(stream(a, Shape.of(a), .Zstd)?)?
+        assert sch.fields[0].data_type == .Decimal128 { precision: 38, scale: 0 } && sch.fields[1].data_type == .Decimal128 { precision: 38, scale: 2 }
+        assert sch.fields[3].data_type == .Int64 && int_at(batches[0].column(3), 0) == std.i64.MAX
+        assert wide_at(batches[0].column(0), 0) == exec.Wide { hi: 0, lo: 0xffff_ffff_ffff_fffe }
+        assert wide_at(batches[0].column(2), 0) == exec.Wide { hi: -1, lo: 2 }
+        assert wide_at(batches[0].column(1), 0) == exec.Wide.of(1800000000000000050)
+        let loose: engine.Answer = run("select cast(12345 as decimal(3, 1)) a, cast(99.9 as decimal(3, 1)) b")?
+        assert types_of(loose) == [exec.Type.Decimal { precision: 38, scale: 1 }, exec.Type.Decimal { precision: 3, scale: 1 }]
+        let huge: engine.Answer = run("select 1 a, sum(x) * 9223372036854775807 b from (values (9223372036854775807), (9223372036854775807)) t(x)")?
+        assert too_wide(huge) == .Some(1)
+    }
+}
