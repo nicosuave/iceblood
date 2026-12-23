@@ -1,7 +1,7 @@
 # SQL
 
 iceblood follows DuckDB's dialect. This page lists what works, what doesn't and where answers differ.
-[Functions](functions.md) has every function by name.
+[The list of functions](functions-list.md) has every one by name.
 
 ## Queries
 
