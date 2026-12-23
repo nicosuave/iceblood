@@ -1,0 +1,267 @@
+/// Columns inside lists, maps and structs, read with their levels, from which [[RowCursor]]'s caller
+/// puts the rows together. See "Nested Encoding" in Parquet's documentation, and the paper it
+/// follows: "Dremel: Interactive Analysis of Web-Scale Datasets" (2010).
+namespace parquet
+
+/// The levels of `n` values in `src`, none above `most`.
+priv fn read_levels(src: [u8], n: u64, most: u32, mut out: Vec<u32>) fails { Error } {
+    out.clear()
+    let width: u64 = (32 - most.leading_zeros()).to_u64()
+    let _ = decode_rle_u32(src, width, n, mut out)?
+    if out.len() < n { fail .InvalidRle }
+    for i in 0..n { if out[i] > most { fail .InvalidRle } }
+}
+
+/// The run of levels that starts at `at` in a V1 page: where its bytes are.
+priv fn level_run(raw: [u8], at: u64) -> (u64, u64) fails { Error } {
+    if at > raw.len() || raw.len() - at < 4 { fail .Truncated }
+    let n: u64 = std.bytes.load_u32_le(raw, at).to_u64()
+    if n > raw.len() - at - 4 { fail .Truncated }
+    (at + 4, at + 4 + n)
+}
+
+/// As [[prepare_data_page]], keeping both kinds of levels in `sc`.
+priv fn prepare_leveled_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, repeats: u32, mut sc: QueryScratch) -> PreparedPage fails { Error } {
+    let n: u64 = data_page_num_values(hdr)?
+    if n > MAX_PAGE_VALUES { fail .SizeLimit }
+    let size: u64 = hdr.uncompressed_page_size.to_u64()
+    let reps: Vec<u32> = std.mem.take(mut sc.repeat_codes)
+    let defs: Vec<u32> = std.mem.take(mut sc.level_codes)
+    let encoding: Encoding = .Plain
+    let in_buf: bool = false
+    let from: u64 = 0
+    let to: u64 = 0
+    if hdr.data_v1 is .Some(h) {
+        if (repeats > 0 && h.rep_level_encoding != .Rle) || (sc.levels > 0 && h.def_level_encoding != .Rle) { fail .UnsupportedEncoding { code: encoding_code(h.def_level_encoding) } }
+        encoding = h.encoding
+        in_buf = codec != .Uncompressed
+        if in_buf { decompress_page_into(codec, body, size, mut sc.zstd, mut sc.page_buf)? } else if body.len() != size { fail .InvalidPage }
+        let raw: [u8] = if in_buf { sc.page_buf[0..size] } else { body }
+        if repeats > 0 {
+            let (a, z) = level_run(raw, 0)?
+            read_levels(raw[a..z], n, repeats, mut reps)?
+            from = z
+        }
+        if sc.levels > 0 {
+            let (a, z) = level_run(raw, from)?
+            read_levels(raw[a..z], n, sc.levels, mut defs)?
+            from = z
+        }
+        to = size
+    } else if hdr.data_v2 is .Some(h) {
+        encoding = h.encoding
+        let a: u64 = h.rep_levels_byte_length.to_u64()
+        let z: u64 = a + h.def_levels_byte_length.to_u64()
+        if z > body.len() || z > size { fail .InvalidPage }
+        if repeats > 0 { read_levels(body[0..a], n, repeats, mut reps)? }
+        if sc.levels > 0 { read_levels(body[a..z], n, sc.levels, mut defs)? }
+        in_buf = h.is_compressed && codec != .Uncompressed
+        if in_buf {
+            decompress_page_into(codec, body[z..body.len()], size - z, mut sc.zstd, mut sc.page_buf)?
+            to = size - z
+        } else {
+            if body.len() != size { fail .InvalidPage }
+            from = z
+            to = size
+        }
+    } else {
+        fail .InvalidPage
+    }
+    if repeats == 0 { zeros(mut reps, n) }
+    if sc.levels == 0 { zeros(mut defs, n) }
+    let there: u64 = 0
+    bitset_reset(mut sc.def_bits, n, false)?
+    for i in 0..n {
+        if defs[i] != sc.levels { continue }
+        sc.def_bits[i >> 6] = sc.def_bits[i >> 6] | (1u64 << (i & 63))
+        there += 1
+    }
+    sc.repeat_codes = move reps
+    sc.level_codes = move defs
+    PreparedPage { num_values: n, non_null: there, all_valid: there == n, encoding: encoding, in_page_buf: in_buf, val_start: from, val_len: to - from }
+}
+
+priv fn zeros(mut out: Vec<u32>, n: u64) {
+    out.clear()
+    for _ in 0..n { out.push(0) }
+}
+
+/// What to read of each value.
+@derive(Copy, Eq, Show)
+pub enum Want {
+    Numbers
+    Strings
+    /// Only its levels.
+    Levels
+}
+
+/// Reads a column in rows of any number of entries. An entry is a value, a null, or a sign that
+/// something around the value is null or empty, which its levels tell apart.
+pub struct RowCursor {
+    priv cur: ColumnCursor,
+    priv want: Want,
+    /// Rows not read yet, and those of them that `reps` has the start of, from `at` on.
+    priv rows_left: u64,
+    /// The entries of the pages that aren't used up. Those before `at` are.
+    pub reps: Vec<u32> = [],
+    pub defs: Vec<u32> = [],
+    /// Each entry's value: a number, whose second word is in `high` when any needs one, or a string's
+    /// id in the table given to [[RowCursor.read]].
+    pub words: Vec<i64> = [],
+    pub high: Vec<i64> = [],
+    /// Where the rows that [[RowCursor.read]] gave start and end.
+    pub at: u64 = 0,
+    pub end: u64 = 0,
+    priv ids: Vec<u32>,
+    priv valid: Vec<u64>,
+}
+
+/// Makes `c`, opened with a [[leveled_spec]], read rows.
+pub fn RowCursor.new(move c: ColumnCursor, rows: u64, want: Want) -> RowCursor {
+    RowCursor {
+        cur: move c, want: want, rows_left: rows,
+        ids: Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) }, valid: Vec<u64> { items: std.buf.filled<u64>(BATCH_WORDS, 0) },
+    }
+}
+
+pub fn RowCursor.stats(c: RowCursor) -> CursorStats { c.cur.stats }
+
+/// Passes over the next `n` rows.
+@overflow(wrap)
+pub fn RowCursor.skip(mut c: RowCursor, file: [u8], n: u64, mut names: StrTable) fails { Error } {
+    if n > c.rows_left { fail .Truncated }
+    let left: u64 = n
+    // The rows already decoded, then whole pages when their rows are known.
+    left -= c.pass(left)
+    while left > 0 && c.at == c.reps.len() && c.cur.pages.len() > 0 {
+        let k: u64 = c.cur.page_at
+        while k < c.cur.pages.len() && c.cur.pages[k].rows == 0 { k += 1 }
+        if k == c.cur.pages.len() { fail .Truncated }
+        let p: PageRef = c.cur.pages[k]
+        if p.rows > left { break }
+        c.cur.page_at = k + 1
+        c.cur.stats.pages += 1
+        c.cur.stats.pages_skipped += 1
+        c.cur.stats.bytes_skipped += p.len
+        left -= p.rows
+        c.rows_left -= p.rows
+    }
+    while left > 0 {
+        let k: u64 = std.num.min(left, BATCH)
+        c.read(file, k, mut names)?
+        left -= k
+    }
+}
+
+/// Moves past up to `n` rows that are decoded to their end, and returns how many.
+@overflow(wrap)
+priv fn RowCursor.pass(mut c: RowCursor, n: u64) -> u64 {
+    // The last row may go on in the next page unless an index says that pages start with a row.
+    let whole: bool = c.cur.pages.len() > 0 || c.cur.rows_left == 0
+    let k: u64 = 0
+    let i: u64 = c.at
+    while k < n && i < c.reps.len() {
+        let j: u64 = i + 1
+        while j < c.reps.len() && c.reps[j] != 0 { j += 1 }
+        if j == c.reps.len() && !whole { break }
+        i = j
+        k += 1
+    }
+    c.at = i
+    c.end = i
+    c.rows_left -= k
+    k
+}
+
+/// Reads the next `n` rows, whose entries are then `at..end`. Strings go into `names`, and their ids
+/// stay good for as long as the table keeps them.
+@overflow(wrap)
+pub fn RowCursor.read(mut c: RowCursor, file: [u8], n: u64, mut names: StrTable) fails { Error } {
+    if n > c.rows_left { fail .Truncated }
+    c.at = c.end
+    let i: u64 = c.at
+    let k: u64 = 0
+    while true {
+        // On to the start of the row after the last one wanted.
+        while i < c.reps.len() {
+            if c.reps[i] == 0 {
+                if k == n { break }
+                k += 1
+            }
+            i += 1
+        }
+        if i < c.reps.len() || (k == n && (c.cur.pages.len() > 0 || c.cur.rows_left == 0)) { break }
+        let used: u64 = c.at
+        c.next_page(file, mut names)?
+        i -= used
+    }
+    c.end = i
+    c.rows_left -= n
+}
+
+/// Decodes one more page, after dropping the entries that are used up.
+@overflow(wrap)
+priv fn RowCursor.next_page(mut c: RowCursor, file: [u8], mut names: StrTable) fails { Error } {
+    if c.at > 0 {
+        drop_front(mut c.reps, c.at)
+        drop_front(mut c.defs, c.at)
+        drop_front(mut c.words, c.at)
+        if c.high.len() > 0 { drop_front(mut c.high, c.at) }
+        c.at = 0
+        c.end = 0
+    }
+    let first: bool = c.reps.len() == 0
+    cursor_next_page(mut c.cur, file)?
+    cursor_materialize(mut c.cur, file)?
+    let n: u64 = c.cur.page_left
+    if c.cur.mode == .Absent {
+        // Rows that nobody asks for, one entry each.
+        for _ in 0..n {
+            c.reps.push(0)
+            c.defs.push(0)
+            c.words.push(0)
+            if c.high.len() > 0 { c.high.push(0) }
+        }
+        c.cur.page_left = 0
+        return
+    }
+    if n > 0 && c.cur.sc.repeat_codes[0] != 0 && (first || c.cur.pages.len() > 0) { fail .InvalidPage }
+    if c.cur.pages.len() > 0 {
+        let rows: u64 = 0
+        for i in 0..n { if c.cur.sc.repeat_codes[i] == 0 { rows += 1 } }
+        if rows != c.cur.pages[c.cur.page_at - 1].rows { fail .InvalidPage }
+    }
+    c.reps.reserve(n)
+    c.defs.reserve(n)
+    for i in 0..n {
+        c.reps.push(c.cur.sc.repeat_codes[i])
+        c.defs.push(c.cur.sc.level_codes[i])
+    }
+    let done: u64 = 0
+    while done < n {
+        let k: u64 = std.num.min(BATCH, n - done)
+        let at: u64 = c.words.len()
+        if c.want == .Levels {
+            for _ in 0..k { c.words.push(0) }
+            c.cur.page_left -= k
+            c.cur.rows_left -= k
+        } else if c.want == .Strings {
+            cursor_read_ids(mut c.cur, file, k, mut names, mut c.ids.slice_mut(0, k))?
+            for i in 0..k { c.words.push(c.ids[i].to_i64()) }
+        } else {
+            for _ in 0..k { c.words.push(0) }
+            let _ = cursor_read_i64(mut c.cur, file, k, mut c.words.slice_mut(at, at + k), mut c.valid)?
+            let high: [i64] = cursor_high(c.cur)
+            if high.len() > 0 || c.high.len() > 0 {
+                while c.high.len() < at { c.high.push(c.words[c.high.len()] >> 63) }
+                for i in 0..k { c.high.push(if high.len() > 0 { high[i] } else { c.words[at + i] >> 63 }) }
+            }
+        }
+        done += k
+    }
+}
+
+priv fn drop_front<T: Copy>(mut xs: Vec<T>, n: u64) {
+    let rest: Vec<T> = xs[n..xs.len()].to_vec()
+    xs = move rest
+}
