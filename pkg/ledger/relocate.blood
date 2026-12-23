@@ -1,0 +1,234 @@
+/// A table's metadata for another place: every path that starts with one prefix gets another. Everything goes to a
+/// staging directory, with a list of what to copy where, and the table stays as it is. After Iceberg's
+/// `RewriteTablePathSparkAction`.
+namespace ledger
+
+/// What to move, and where.
+pub struct Move {
+    pub from: str,
+    pub to: str,
+    /// Where the new files are written.
+    pub staging: str,
+    /// The names or paths of the versions after and up to which, or empty for all.
+    pub start: str = "",
+    pub end: str = "",
+}
+
+/// What a move takes, once the table has been looked through.
+pub struct Moving {
+    pub by: Move,
+    /// The metadata files to write again, newest first, with their contents.
+    priv versions: Vec<(str, Doc)>,
+    /// The table as of the newest of them.
+    priv newest: Open,
+    priv snaps: Vec<Snap>,
+    priv manifests: Vec<iceberg.ManifestRecord>,
+    /// Snapshots and the sequence number that the other place has already.
+    priv old_snaps: Vec<i64>,
+    priv old_seq: i64,
+    /// Files of the old statistics, which the other place has.
+    priv old_stats: Vec<str>,
+    /// Files with deletes by position, each once. They name data files, so they are written again.
+    pub deletes: Vec<iceberg.FileRecord> = [],
+}
+
+/// What came of it.
+pub struct Moved {
+    pub latest: str,
+    pub manifests: u64,
+    /// From where to where to copy.
+    pub plan: Vec<(str, str)>,
+}
+
+/// `url` in the new place. Fails if it isn't in the old one.
+pub fn Move.path(m: Move, url: str) -> str fails { LedgerError } {
+    let from: str = trimmed(m.from)
+    if url == from || url == "$from/" { return "${trimmed(m.to)}${url[from.len()..url.len()]}" }
+    if !url.starts_with("$from/") { fail .Wrong { what: "$url isn't under ${m.from}" } }
+    "${trimmed(m.to)}${url[from.len()..url.len()]}"
+}
+
+/// Where the new form of `url` is staged.
+pub fn Move.staged(m: Move, url: str) -> str fails { LedgerError } {
+    let from: str = trimmed(m.from)
+    if !url.starts_with("$from/") { fail .Wrong { what: "$url isn't under ${m.from}" } }
+    "${trimmed(m.staging)}${url[from.len()..url.len()]}"
+}
+
+priv fn file_name(url: str) -> str { if (try url.rfind("/")).ok() is .Some(i) { url[i + 1..url.len()].clone() } else { url.clone() } }
+
+priv fn doc_at(url: str, pool: objstore.Pool) -> Doc needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let b: Vec<u8> = (pool.read_all([url.clone()]) catch { e => fail store_error(e) })[0].clone()
+    let plain: Vec<u8> = iceberg.plain_metadata(b) catch { e => fail .Metadata { url: url.clone(), error: e.clone() } }
+    Doc.parse(plain) catch { _ => fail bad_metadata(url) }
+}
+
+/// The metadata files that `d`, itself at `url`, knows of, oldest first.
+priv fn versions_of(d: Doc, url: str) -> Vec<str> fails { LedgerError } {
+    try {
+        let out: Vec<str> = []
+        for e in d.list("metadata-log")? { if Doc.parse(e)?.text("metadata-file") is .Some(p) { out.push(p) } }
+        out.push(url.clone())
+        out
+    } catch { _ => fail bad_metadata(url) }
+}
+
+priv fn find_version(all: Vec<str>, name: str) -> str fails { LedgerError } {
+    for u in all { if u == name || file_name(u) == name { return u.clone() } }
+    fail .Wrong { what: "the table has no metadata file $name" }
+}
+
+/// Looks through the table for what has to be written again.
+pub fn plan_move(o: Open, by: Move, pool: objstore.Pool) -> Moving needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    if o.url.len() == 0 { fail .Unsupported { what: "moving a table whose catalog doesn't tell where its metadata is" } }
+    if trimmed(by.from) == trimmed(by.to) { fail .Wrong { what: "the source prefix and the target prefix are the same" } }
+    let known: Vec<str> = versions_of(o.doc, o.url)?
+    let end: str = if by.end.len() > 0 { find_version(known, by.end)? } else { o.url.clone() }
+    let start: str = if by.start.len() > 0 { find_version(known, by.start)? } else { "" }
+    let d: Doc = doc_at(end, pool)?
+    let newest = Open { name: o.name.clone(), home: o.home.clone(), table: iceberg.parse_metadata(d.encode(), .None) catch { e => fail .Metadata { url: end.clone(), error: e.clone() } }, doc: d.clone(), url: end.clone(), whole: true }
+    if newest.table.version < 2 { fail .Unsupported { what: "moving a table of format version 1" } }
+    let out = Moving { by: by.clone(), versions: [], newest: newest.clone(), snaps: [], manifests: [], old_snaps: [], old_seq: 0, old_stats: [] }
+    let paths: Vec<str> = versions_of(d, end)?
+    paths.reverse()
+    if start == end { return out }
+    let met: bool = start.len() == 0
+    for u in paths {
+        if u == start { met = true; break }
+        out.versions.push((u.clone(), if u == end { d.clone() } else { doc_at(u, pool)? }))
+    }
+    if !met { fail .Wrong { what: "${by.start} doesn't come before ${file_name(end)}" } }
+    if start.len() > 0 {
+        let s: Doc = doc_at(start, pool)?
+        out.old_snaps = [x.id for x in snaps_in(s) catch { _ => fail bad_metadata(start) }]
+        out.old_seq = s.long("last-sequence-number") ?? 0
+        out.old_stats = statistics_files(s)?
+    }
+    // Older versions may name snapshots that are gone since. Their files may be gone too, so those stay behind.
+    out.snaps = [s.clone() for s in newest.snaps()? if !out.old_snaps.contains(s.id)]
+    for m in all_manifests(newest, out.snaps, pool)? { if m.seq > out.old_seq || out.old_seq == 0 { out.manifests.push(m.clone()) } }
+    let seen: Map<str, bool> = Map.new()
+    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in out.manifests if m.deletes]
+    for fs in read_all_records(newest, ms, pool)? {
+        for f in fs {
+            // Older ones too, when a manifest names them again: it has to say how large they are in the other place.
+            if f.status == .Deleted || f.content != .PositionDeletes || seen.contains(f.url) { continue }
+            seen.insert(f.url.clone(), true)
+            out.deletes.push(f.clone())
+        }
+    }
+    out
+}
+
+/// Whether the other place lacks the file of an entry.
+priv fn Moving.comes_new(m: Moving, f: iceberg.FileRecord) -> bool { m.old_snaps.len() == 0 || !(if f.snapshot is .Some(s) { m.old_snaps.contains(s) } else { false }) && (f.file_seq ?? f.seq ?? std.i64.MAX) > m.old_seq }
+
+/// Writes the metadata to the staging directory. `sizes` has the new sizes of [[Moving.deletes]], which are there already.
+pub fn finish_move(m: Moving, sizes: Map<str, i64>, pool: objstore.Pool) -> Moved needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let by: view Move = m.by
+    let plan: Map<str, str> = Map.new()
+    for f in m.deletes { plan.insert(by.path(f.url)?, by.staged(f.url)?) }
+    let lengths: Map<str, i64> = Map.new()
+    let at: u64 = 0
+    while at < m.manifests.len() {
+        let some: Vec<iceberg.ManifestRecord> = m.manifests[at..std.num.min(at + MANIFEST_BATCH, m.manifests.len())].to_vec()
+        at += some.len()
+        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(m.newest, some, pool)?
+        let things: Vec<(str, Vec<u8>)> = []
+        for i in 0..some.len() {
+            let head: iceberg.ManifestHead = head_for(m.newest, some[i].spec_id, some[i].deletes) catch {
+                std.json.Bad { .. } => fail bad_metadata(m.newest.url)
+                e => fail e.clone()
+            }
+            let out: Vec<iceberg.FileRecord> = []
+            for f in files[i] {
+                let g: iceberg.FileRecord = moved_entry(by, f, sizes)?
+                if f.status != .Deleted && m.comes_new(f) && !plan.contains(g.url) { plan.insert(g.url.clone(), f.url.clone()) }
+                out.push(move g)
+            }
+            let (b, _) = iceberg.write_manifest(head, out)
+            lengths.insert(some[i].url.clone(), b.len().to_i64())
+            plan.insert(by.path(some[i].url)?, by.staged(some[i].url)?)
+            things.push((by.staged(some[i].url)?, move b))
+        }
+        pool.put_all(move things) catch { e => fail store_error(e) }
+    }
+    for s in m.snaps {
+        if s.list.len() == 0 { fail .Unsupported { what: "moving a table with snapshots that have no manifest list" } }
+        let ms: Vec<iceberg.ManifestRecord> = listed_in(s.list, pool)?
+        for i in 0..ms.len() {
+            ms[i].size = lengths.lookup(ms[i].url) ?? ms[i].size
+            ms[i].url = by.path(ms[i].url)?
+        }
+        let seq: i64 = 0
+        for x in m.newest.doc.list("snapshots") catch { _ => fail bad_metadata(m.newest.url) } {
+            let d: Doc = Doc.parse(x) catch { _ => fail bad_metadata(m.newest.url) }
+            if d.long("snapshot-id") == .Some(s.id) { seq = d.long("sequence-number") ?? 0 }
+        }
+        let to: str = by.staged(s.list)?
+        pool.put(to, iceberg.write_list(m.newest.table.version, s.id, s.parent, seq, ms)) catch { e => fail store_error(e) }
+        plan.insert(by.path(s.list)?, to)
+    }
+    for (url, d) in m.versions {
+        let text: Vec<u8> = std.bytes.of_str(moved_doc(by, d)?.encode())
+        if url.contains(".gz") {
+            let b: Vec<u8> = []
+            let _ = std.compress.gzip.compress_into(text, mut b)
+            text = move b
+        }
+        let to: str = by.staged(url)?
+        pool.put(to, text) catch { e => fail store_error(e) }
+        plan.insert(by.path(url)?, to)
+    }
+    if m.versions.len() > 0 { for u in statistics_files(m.newest.doc)? { if !m.old_stats.contains(u) { plan.insert(by.path(u)?, u.clone()) } } }
+    let pairs: Vec<(str, str)> = [(plan.lookup(to) ?? "", to.clone()) for to in plan.keys_view()]
+    Moved { latest: file_name(m.newest.url), manifests: m.manifests.len(), plan: move pairs }
+}
+
+/// An entry with its paths changed.
+priv fn moved_entry(by: Move, f: iceberg.FileRecord, sizes: Map<str, i64>) -> iceberg.FileRecord fails { LedgerError } {
+    let g: iceberg.FileRecord = f.clone()
+    g.url = by.path(f.url)?
+    if f.content == .Data { return g }
+    g.size = sizes.lookup(f.url) ?? f.size
+    if f.referenced is .Some(u) { g.referenced = .Some(by.path(u)?) }
+    g.lows = moved_bounds(by, f.lows)
+    g.highs = moved_bounds(by, f.highs)
+    g
+}
+
+/// Bounds of the names of data files. One that was cut within the prefix can't be told any more.
+priv fn moved_bounds(by: Move, bs: Vec<(i32, Vec<u8>)>) -> Vec<(i32, Vec<u8>)> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    for (id, b) in bs {
+        if id != iceberg.DELETE_PATH_ID { out.push((id, b.clone())); continue }
+        let p: Option<str> = (try by.path(std.text.from_utf8_lossy(b))).ok()
+        if p is .Some(x) { out.push((id, std.bytes.of_str(x))) }
+    }
+    out
+}
+
+/// A table's metadata with its paths changed.
+priv fn moved_doc(by: Move, d: Doc) -> Doc fails { LedgerError } {
+    let out: Doc = d.clone()
+    try {
+        out.set_text("location", by.path(d.text("location") ?? "")?)
+        for (key, field) in [("snapshots", "manifest-list"), ("metadata-log", "metadata-file"), ("statistics", "statistics-path"), ("partition-statistics", "statistics-path")] {
+            if d.get(key) is .None { continue }
+            let items: Vec<str> = []
+            for t in d.list(key)? {
+                let e: Doc = Doc.parse(t)?
+                if e.text(field) is .Some(p) { e.set_text(field, by.path(p)?) }
+                items.push(e.encode())
+            }
+            out.set(key, "[${std.text.join(items, ",")}]")
+        }
+        let ps: Doc = d.object("properties")?
+        for k in ["write.object-storage.path", "write.folder-storage.path", "write.data.path", "write.metadata.path"] { if ps.text(k) is .Some(p) { ps.set_text(k, by.path(p)?) } }
+        if d.get("properties") is .Some(_) { out.set("properties", ps.encode()) }
+    } catch {
+        std.json.Bad { .. } => fail bad_metadata("the table's metadata")
+        e => fail e.clone()
+    }
+    out
+}

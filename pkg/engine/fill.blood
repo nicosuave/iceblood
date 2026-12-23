@@ -19,7 +19,7 @@ priv struct Batch {
 
 /// A query's rows by partition: row `order[i]` comes `i`th, or row `i` when `order` is empty. Partition `k`
 /// ends before `ends[k]`.
-priv struct Spread {
+pub struct Spread {
     priv order: Vec<u32>,
     priv ends: Vec<u64>,
     priv parts: Vec<Vec<iceberg.Datum>>,
@@ -41,22 +41,31 @@ priv fn codec_named(name: str) -> Option<pqwrite.Codec> fails { Error } {
         "zstd" => .Some(.Zstd),
         "gzip" => .Some(.Gzip),
         "none" | "uncompressed" => .Some(.None),
-        "snappy" | "lz4" | "brotli" => .None,
-        _ => fail said("$name isn't a compression codec: $CODEC_KEY is zstd, gzip or uncompressed"),
+        "snappy" => .Some(.Snappy),
+        "lz4" => .Some(.Lz4),
+        "brotli" => .None,
+        _ => fail said("$name isn't a compression codec: $CODEC_KEY is zstd, gzip, snappy, lz4 or uncompressed"),
     }
 }
 
-/// A table made elsewhere can ask for a codec that isn't written here. Zstandard is read everywhere.
-priv fn codec_of(o: ledger.Open) -> pqwrite.Codec fails { Error } { codec_named(o.prop(CODEC_KEY, "zstd"))? ?? .Zstd }
+/// How a table's files are written. A codec that the table names is used for all its columns. A table made elsewhere
+/// can ask for one that isn't written here, and gets Zstandard, which is read everywhere.
+priv fn options_of(o: ledger.Open) -> pqwrite.Options fails { Error } {
+    let name: str = o.prop(CODEC_KEY, "")
+    let codec: pqwrite.Codec = if name.len() == 0 { .Auto } else { codec_named(name)? ?? .Zstd }
+    pqwrite.Options { codec: codec, deltas: std.text.lower(o.prop("iceblood.parquet.delta-encodings", "true")) != "false" }
+}
 
 /// Which rows of an answer go into files, and what goes there besides its columns.
-priv struct Picked {
+pub struct Picked {
     /// Where the table's columns start among the answer's.
     priv base: u64 = 0,
     /// The rows, or none for all of them.
     priv rows: Vec<u32> = [],
     /// What rows that move here had as their ids, for each row of the answer.
     priv ids: Option<exec.Col> = .None,
+    /// The sequence numbers of their last changes, likewise.
+    priv seqs: Option<exec.Col> = .None,
 }
 
 /// The column in which a data file keeps the ids of rows that come from other files.
@@ -64,73 +73,69 @@ priv fn row_id_field(name: str) -> iceberg.Field { iceberg.Field { id: ROW_ID, n
 
 priv const ROW_ID: i32 = 2147483540
 
+/// The column with the sequence numbers of their last changes.
+priv fn row_seq_field(name: str) -> iceberg.Field { iceberg.Field { id: ROW_SEQ, name: name.clone(), typ: .Long, required: false, initial: .Null, label: "long" } }
+
+priv const ROW_SEQ: i32 = 2147483539
+
 /// Writes the rows of `a` that `p` picks, whose columns are `fields`, as data files of `o`. If it fails, none stay.
 priv fn write_rows(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64) -> Vec<iceberg.FileRecord>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if a.rows() == 0 { return [] }
-    let sent: Vec<str> = []
-    write_files(a, p, fields, o, pool, workers, mut sent) catch { e => {
-        pool.remove_all(sent) ?? ()
-        fail e.clone()
+    let k: FileSink = FileSink.new(Layout { base: base_name(o)?, opt: options_of(o)?, most_bytes: target_bytes(o) }, fields, p)?
+    let done: Result<Vec<iceberg.FileRecord>, Error> = try {
+        k.add(a, p, spread_rows(a, p, fields, o)?, pool, workers)?
+        k.finish(pool)?
+    }
+    match move done { .Ok(fs) => move fs, .Err(e) => {
+        pool.remove_all(k.sent) ?? ()
+        fail e
     } }
 }
 
-priv fn write_files(a: Answer, p: Picked, fields: Vec<iceberg.Field>, o: ledger.Open, pool: objstore.Pool, workers: u64, mut sent: Vec<str>) -> Vec<iceberg.FileRecord>
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
-{
+/// What new data files of `o` are called, up to their number.
+priv fn base_name(o: ledger.Open) -> str needs { std.sys.Random } fails { Error } { "${o.data_dir()}/${ledger.fresh_name() catch { e => fail .Ledger { error: e.clone() } }}" }
+
+priv fn target_bytes(o: ledger.Open) -> u64 { (try std.text.parse_u64(o.prop("write.target-file-size-bytes", ""))).ok() ?? FILE_BYTES }
+
+/// The schema of files with `fields` and what `p` adds to them. `shapes` has the columns that variants get.
+priv fn schema_of(fields: Vec<iceberg.Field>, p: Picked, shapes: Vec<Option<pqwrite.Shape>>) -> pqwrite.Schema fails { Error } {
     let all: Vec<iceberg.Field> = fields.clone()
     if p.ids is .Some(_) { all.push(row_id_field("_row_id")) }
-    let s: pqwrite.Schema = pqwrite.Schema.new(all) catch { e => fail write_error(e) }
-    let opt = pqwrite.Options { codec: codec_of(o)? }
-    let target: u64 = (try std.text.parse_u64(o.prop("write.target-file-size-bytes", ""))).ok() ?? FILE_BYTES
-    let spread: Spread = spread_rows(a, p, fields, o)?
-    let batches: Vec<Batch> = []
-    let at: u64 = 0
-    for k in 0..spread.ends.len() {
-        while at < spread.ends[k] {
-            let to: u64 = std.num.min(at + opt.group_rows, spread.ends[k])
-            batches.push(Batch { part: k, from: at, to: to })
-            at = to
-        }
-    }
-    let out: Vec<iceberg.FileRecord> = []
-    let ready: Vec<(str, Vec<u8>)> = []
-    let base: str = "${o.data_dir()}/${ledger.fresh_name() catch { e => fail .Ledger { error: e.clone() } }}"
-    let f: pqwrite.File = pqwrite.File.new(s)
-    let i: u64 = 0
-    while i < batches.len() {
-        let wave: Vec<Batch> = batches[i..std.num.min(i + std.num.max(workers, 1) * 2, batches.len())].to_vec()
-        let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map<Batch, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, |b: Batch| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
-            try encode_batch(a, p, s, spread.order, b, opt)
-        })
-        for k in 0..wave.len() {
-            match made[k] {
-                .Ok(chunks) => f.add_group(s, wave[k].to - wave[k].from, chunks, opt),
-                .Err(e) => fail write_error(e),
-            }
-            i += 1
-            if i < batches.len() && batches[i].part == wave[k].part && f.bytes.len() < target { continue }
-            let whole: pqwrite.File = std.mem.replace<pqwrite.File>(mut f, pqwrite.File.new(s))
-            whole.finish(s, opt)
-            let url: str = "$base-${padded(out.len() + 1)}.parquet"
-            out.push(record_of(whole, s, url, spread.parts[wave[k].part]))
-            ready.push((move url, whole.bytes.view_of().to_vec()))
-        }
-        let waiting: u64 = 0
-        for (_, b) in ready { waiting += b.len() }
-        if waiting >= SEND_BYTES || i == batches.len() {
-            for (u, _) in ready { sent.push(u.clone()) }
-            pool.put_all(std.mem.take(mut ready)) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
-        }
-    }
-    out
+    if p.seqs is .Some(_) { all.push(row_seq_field("_last_updated_sequence_number")) }
+    pqwrite.Schema.shaped(all, shapes) catch { e => fail write_error(e) }
 }
 
 priv fn padded(n: u64) -> str {
     let s: str = "$n"
     while s.len() < 5 { s = "0$s" }
     s
+}
+
+/// Rows that the columns of variants are chosen by. Spark takes the first 4096; these are spread over all.
+priv const SURVEY_ROWS: u64 = 4096
+
+/// The columns that the variants in the rows of `a` that `p` picks get, for each of `fields`.
+priv fn shapes_of(a: Answer, p: Picked, fields: Vec<iceberg.Field>) -> Vec<Option<pqwrite.Shape>> {
+    let out: Vec<Option<pqwrite.Shape>> = [.None for _ in fields]
+    let c: u64 = 0
+    for i in 0..fields.len() {
+        if fields[i].inside || fields[i].typ == .Unknown { continue }
+        c += 1
+        if fields[i].typ != .Variant { continue }
+        let x: view exec.Col = a.column(p.base + c - 1)
+        let words: view parquet.StrTable = a.words(p.base + c - 1)
+        let s: pqwrite.Survey = pqwrite.Survey.new()
+        let all: u64 = if p.rows.len() > 0 { p.rows.len() } else { a.rows() }
+        let n: u64 = std.num.min(all, SURVEY_ROWS)
+        for k in 0..n {
+            let r: u64 = row_at(p.rows, k * all / n)
+            if x.has(r) { s.add(words.at(x.vals[r].to_u64())) }
+        }
+        out[i] = .Some(s.shape())
+    }
+    out
 }
 
 /// Encodes a row group, a chunk for each single value of each column.
@@ -143,9 +148,22 @@ priv fn encode_batch(a: Answer, p: Picked, s: pqwrite.Schema, order: Vec<u32>, b
             if p.ids is .Some(x) { out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), none, opt, mut sc)?) }
             continue
         }
+        if s.fields[c].id == ROW_SEQ {
+            if p.seqs is .Some(x) { out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), none, opt, mut sc)?) }
+            continue
+        }
         let x: view exec.Col = a.column(p.base + c)
         let words: view parquet.StrTable = if a.types[p.base + c].is_bytes() { a.words(p.base + c) } else { none }
-        if s.fields[c].nested.len() == 0 {
+        if s.is_split(c) {
+            let sp: pqwrite.Splitter = s.splitter(c)
+            for i in b.from..b.to {
+                let r: u64 = row_at(order, i)
+                sp.add(s, c, if x.has(r) { .Some(words.at(x.vals[r].to_u64())) } else { .None })?
+            }
+            for k in 0..sp.entries.len() { out.push(pqwrite.encode_chunk(s.leaves[out.len()], sp.entries[k], sp.words[k], opt, mut sc)?) }
+            continue
+        }
+        if s.fields[c].nested.len() == 0 || s.fields[c].typ.is_rich() {
             out.push(pqwrite.encode_chunk(s.leaves[out.len()], entries_of_rows(x, order, b), words, opt, mut sc)?)
             continue
         }
@@ -302,16 +320,37 @@ priv fn part_codes(x: exec.Col, words: parquet.StrTable, rows: Vec<u32>, n: u64,
 /// What the manifest says about a finished file.
 priv fn record_of(f: pqwrite.File, s: pqwrite.Schema, url: str, part: Vec<iceberg.Datum>) -> iceberg.FileRecord {
     let r = iceberg.FileRecord { url: url.clone(), partition: part.clone(), rows: f.rows.to_i64(), size: f.bytes.len().to_i64(), splits: [x.to_i64() for x in f.splits], order: .Some(0) }
+    // A variant has the bytes of all its leaves, and the rest from its metadata.
+    let parts: Vec<u64> = []
+    let column: u64 = 0
     for i in 0..f.totals.len() {
         let t: view pqwrite.Total = f.totals[i]
         let l: view pqwrite.Leaf = s.leaves[i]
+        if l.role is .Rest | .Own { .. } {
+            parts.push(i)
+            let k: u64 = r.sizes.len() - 1
+            r.sizes[k] = (t.id, r.sizes[k].1 + t.bytes.to_i64())
+            if i + 1 < s.leaves.len() && s.leaves[i + 1].role is .Rest | .Own { .. } { continue }
+            if column <= BOUND_COLUMNS && f.variant_bounds(s, parts, BOUND_COLUMNS, BOUND_BYTES) is .Some((lo, hi)) {
+                r.lows.push((t.id, move lo))
+                r.highs.push((t.id, move hi))
+            }
+            parts.clear()
+            continue
+        }
         r.sizes.push((t.id, t.bytes.to_i64()))
-        if i >= BOUND_COLUMNS { continue }
+        column += 1
+        if column > BOUND_COLUMNS { continue }
         r.values.push((t.id, t.values.to_i64()))
         r.nulls.push((t.id, t.nulls.to_i64()))
         if t.nans >= 0 { r.nans.push((t.id, t.nans)) }
         // Inside a list or a map bounds aren't of the rows.
-        if l.repeats() { continue }
+        if l.repeats() || l.role == .Metadata { continue }
+        if t.area is .Some(x) {
+            if x.corner(l.typ, false) is .Some(p) { r.lows.push((t.id, move p)) }
+            if x.corner(l.typ, true) is .Some(p) { r.highs.push((t.id, move p)) }
+            continue
+        }
         if t.lo is .Some(b) && bound_of(l, b, false) is .Some(x) { r.lows.push((t.id, move x)) }
         if t.hi is .Some(b) && bound_of(l, b, true) is .Some(x) { r.highs.push((t.id, move x)) }
     }

@@ -44,9 +44,21 @@ pub struct Amending {
     priv f: Filling,
     /// Whether a row may be changed only once. Otherwise one of several changes counts.
     priv once: bool = false,
+    /// What the statement returns of each row. It sees the row's new values, or the old ones of a deleted row.
+    priv returned: Returned,
 }
 
 fn Amending.writes(m: Amending) -> bool { m.branches.any(|b: Branch| -> bool { b.act is .Update | .Insert }) }
+
+/// Whether the query has the table's columns.
+fn Amending.shows(m: Amending) -> bool { m.writes() || m.returned.items.len() > 0 }
+
+/// Where the columns that the statement returns start: after the leading ones, the table's and the messages.
+fn Amending.end(m: Amending) -> u64 {
+    let n: u64 = LEAD + if m.shows() { m.f.fields.len() } else { 0 }
+    for b in m.branches { if b.message is .Some(_) { n += 1 } }
+    n
+}
 
 fn Amending.ask(mut m: Amending, e: sql.Expr) -> u64 {
     m.items.push(named_item(e, ""))
@@ -69,13 +81,18 @@ priv fn together(all: Vec<sql.Expr>) -> sql.Expr {
 /// What the statement calls the table `path`.
 priv fn called(path: Vec<str>, alias: str) -> str { if alias.len() > 0 { alias.clone() } else { path[path.len() - 1].clone() } }
 
-/// Carries out a DELETE, an UPDATE or a MERGE, and returns how many rows it changed.
-priv fn amend(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let name: Vec<str> = match s { .Delete { name, .. } | .Update { name, .. } => name.clone(), .Merge { merge } => merge.name.clone(), _ => fail .Unsupported { what: "this statement" } }
+priv fn target_of(s: sql.Statement) -> Vec<str> fails { Error } {
+    match s { .Delete { name, .. } | .Update { name, .. } => name.clone(), .Merge { merge } => merge.name.clone(), _ => fail .Unsupported { what: "this statement" } }
+}
+
+/// Carries out a DELETE, an UPDATE or a MERGE.
+priv fn amend(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Done needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let name: Vec<str> = target_of(s)?
     for k in 0..AMEND_TRIES {
-        let done: Result<u64, Error> = try amend_once(j, s, name, mut lake, pool)
+        let d = Done {}
+        let done: Result<(), Error> = try amend_once(j, s, name, mut d, mut lake, pool)
         match done {
-            .Ok(n) => return n,
+            .Ok(_) => return d,
             .Err(.Ledger { error: .Conflict { .. } }) => ledger.wait_turn(k) catch { e => fail ledger_error(e) },
             .Err(e) => fail e.clone(),
         }
@@ -83,14 +100,31 @@ priv fn amend(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> 
     fail .Ledger { error: .Conflict { name: name.clone() } }
 }
 
-priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut d: Done, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let o: ledger.Open = open_target(name, mut lake, pool)?
-    if s is .Delete { using, filter, .. } { if using.len() + filter.len() == 0 { return drop_rows(j, name, mut o, mut lake, pool)? } }
-    // Only the third version keeps track of rows that move.
-    let rows: bool = o.table.version >= 3
+    if s is .Delete { using, filter, .. } { if using.len() + filter.len() + j.returning.len() == 0 { d.count = drop_rows(j, name, mut o, mut lake, pool)?; return } }
+    let rows: bool = tracks(o)
+    let (p, m) = prepare_amend(j, s, name, o, mut lake, pool)?
+    let made: Option<u64> = place_id(p.statement.plan)
+    for q in p.statement.shared { if made is .None { made = place_id(q) } }
+    let a: Answer = j.run(p, pool)?
+    let urls: Vec<str> = if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
+    let c: Changes = changes_in(a, m, urls)?
+    if c.count > 0 { write_changes(j, a, m, c, urls, rows, mut o, mut lake, pool)? }
+    d.count = c.count
+    if j.returning.len() > 0 { d.rows.push(a.from(m.end()).only(c.told)) }
+}
+
+/// Whether `o` keeps track of rows that move. Only the third version does.
+priv fn tracks(o: ledger.Open) -> bool { o.table.version >= 3 }
+
+/// The query that finds the rows of `o` to change, and what to do with them.
+priv fn prepare_amend(j: Job, s: sql.Statement, name: Vec<str>, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> (Prepared, Amending) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let rows: bool = tracks(o)
     let given: Vec<str> = if s is .Merge { merge } { columns_of_source(merge, j, mut lake, pool)? } else { [] }
-    let m: Amending = amending(s, name, o, rows, given) catch { e => fail located(j.text, e) }
+    let m: Amending = amending(s, name, o, rows, given, j.returning) catch { e => fail located(j.text, e) }
     let q: sql.Query = m.query.clone()
+    q.with = j.with.clone()
     if q.body is .Select { select } {
         let all: sql.Select = select.clone()
         all.items = m.items.clone()
@@ -106,12 +140,11 @@ priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut lake: Lake, poo
     if rows { t.fields[t.fields.len() - 1].inside = true }
     tables.push(TableInfo { path: [TARGET], table: move t, placed: true })
     let b: Statement = optimize(bind_amending(q, tables, j.known, m, std.sys.Clock.wall().ns / 1000, chance()) catch { e => fail located(j.text, e) })
-    let made: Option<u64> = place_id(b.plan)
-    for p in b.shared { if made is .None { made = place_id(p) } }
-    let a: Answer = j.run(Prepared { statement: move b, tables: move tables }, pool)?
-    let urls: Vec<str> = if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
-    let c: Changes = changes_in(a, m, urls)?
-    if c.count == 0 { return 0 }
+    (Prepared { statement: move b, tables: move tables }, move m)
+}
+
+/// Writes what `c` says of the rows of `a`, and commits it.
+priv fn write_changes(j: Job, a: Answer, m: Amending, c: Changes, urls: Vec<str>, rows: bool, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let w = ledger.Work { operation: if c.kept.len() == 0 { "delete" } else if c.gone.len() == 0 { "append" } else { "overwrite" }, spec_id: o.spec_id(), pinned: true }
     let e: Erased = erase(o, c.gone, pool, j.limits)?
     w.deletes = e.deletes.clone()
@@ -128,7 +161,6 @@ priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut lake: Lake, poo
         }
     }
     commit_files(mut o, w, mut lake, pool)?
-    c.count
 }
 
 /// The column that the scan of the changed table gives places in.
@@ -140,7 +172,7 @@ priv fn place_id(p: Plan) -> Option<u64> {
 
 /// Takes all rows out of `name`.
 priv fn empty_table(j: Job, name: Vec<str>, mut lake: Lake, pool: objstore.Pool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    amend(j, sql.Statement.Delete { name: name.clone(), alias: "", using: [], filter: [] }, mut lake, pool)?
+    amend(j, sql.Statement.Delete { name: name.clone(), alias: "", using: [], filter: [] }, mut lake, pool)?.count
 }
 
 /// The same for a table that is open. Its files are only listed, not read.
@@ -157,13 +189,9 @@ priv fn drop_rows(j: Job, name: Vec<str>, mut o: ledger.Open, mut lake: Lake, po
 
 // ---- From statements to queries ----
 
-priv fn amending(s: sql.Statement, name: Vec<str>, o: ledger.Open, rows: bool, given: Vec<str>) -> Amending fails { exec.Error } {
-    let f = Filling { fields: columns_in(o), others: [], lengths: [], named: [], by_name: false }
-    for x in f.fields {
-        f.others.push(default_of(o, x))
-        f.lengths.push(o.list_length(x.id))
-    }
-    if s is .Merge { merge } { return merging(merge, f, rows, given)? }
+priv fn amending(s: sql.Statement, name: Vec<str>, o: ledger.Open, rows: bool, given: Vec<str>, returning: Vec<sql.SelectItem>) -> Amending fails { exec.Error } {
+    let f: Filling = filling(o, [], false)
+    if s is .Merge { merge } { return merging(merge, f, rows, given, returning)? }
     let (alias, sets, from, filter): (str, Vec<sql.Assign>, Vec<sql.TableRef>, Vec<sql.Expr>) = match s {
         .Delete { alias, using, filter, .. } => (alias.clone(), [], using.clone(), filter.clone()),
         .Update { alias, sets, from, filter, .. } => (alias.clone(), sets.clone(), from.clone(), filter.clone()),
@@ -172,11 +200,14 @@ priv fn amending(s: sql.Statement, name: Vec<str>, o: ledger.Open, rows: bool, g
     let t: str = called(name, alias)
     let every: Vec<sql.TableRef> = [target_ref(t)]
     every.append_cloned(from)
-    let m = Amending { query: sql.select_from([], move every, move filter), items: leading(sql.Expr.Number { text: "1" }, t, rows), branches: [], f: move f }
+    let m = Amending { query: sql.select_from([], move every, move filter), items: leading(sql.Expr.Number { text: "1" }, t, rows), branches: [], f: move f, returned: Returned { items: returning.clone(), table: t.clone() } }
     if s is .Update { .. } {
         let cells: Vec<Option<u64>> = set_cells(mut m, sets, t, .None)?
         m.branches.push(Branch { act: .Update, cells: move cells })
-    } else { m.branches.push(Branch { act: .Delete }) }
+    } else {
+        let cells: Vec<Option<u64>> = old_cells(mut m, t)?
+        m.branches.push(Branch { act: .Delete, cells: move cells })
+    }
     m
 }
 
@@ -213,6 +244,9 @@ priv fn set_cells(mut m: Amending, sets: Vec<sql.Assign>, t: str, when: Option<s
     out
 }
 
+/// The values of a deleted row, if the statement returns any.
+priv fn old_cells(mut m: Amending, t: str) -> Vec<Option<u64>> fails { exec.Error } { if m.returned.items.len() > 0 { set_cells(mut m, [], t, .None)? } else { [] } }
+
 /// `e` where `when` holds, or else null.
 priv fn guarded(e: sql.Expr, when: Option<sql.Expr>) -> sql.Expr { if when is .Some(w) { sql.Expr.Case { operand: [], whens: [w.clone(), e.clone()], other: [] } } else { e.clone() } }
 
@@ -231,7 +265,7 @@ fn Side.ask(mut s: Side, e: sql.Expr) -> sql.Expr {
 
 /// A MERGE joins the table with its source, and picks for each row the first WHEN that fits. What a row that
 /// only one side has gives is computed on that side, so that names there can't mean the other one.
-priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>) -> Amending fails { exec.Error } {
+priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>, returning: Vec<sql.SelectItem>) -> Amending fails { exec.Error } {
     let t: str = called(g.name, g.alias)
     let u: str = match g.source { .Table { path, alias, .. } => called(path, alias), .Function { name, alias, .. } => if alias.len() > 0 { alias.clone() } else { name.clone() }, .Derived { alias, .. } | .Unnest { alias, .. } => alias.clone(), .Join { .. } => "" }
     if u.len() == 0 { fail unsupported("MERGE from a source without a name") }
@@ -242,7 +276,7 @@ priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>) -> Amendi
     for x in f.fields { mine.items.push(named_item(column_at([t.clone(), x.name.clone()]), x.name)) }
     let own: u64 = mine.items.len()
     let (here, there): (sql.Expr, sql.Expr) = (column_at([t.clone(), PLACE_NAME]), column_at([u.clone(), MARK_NAME]))
-    let m = Amending { query: sql.select_from([], [], []), items: leading(sql.Expr.Null, t, rows), branches: [], f: f.clone(), once: true }
+    let m = Amending { query: sql.select_from([], [], []), items: leading(sql.Expr.Null, t, rows), branches: [], f: f.clone(), once: true, returned: Returned { items: returning.clone(), table: t.clone() } }
     let picks: Vec<sql.Expr> = []
     let (left, right): (bool, bool) = (false, false)
     let closed: Vec<sql.MatchKind> = []
@@ -261,7 +295,10 @@ priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>) -> Amendi
         let b = Branch { act: .Skip, label: match w.kind { .Matched => "WHEN MATCHED", .NotByTarget => "WHEN NOT MATCHED", .NotBySource => "WHEN NOT MATCHED BY SOURCE" } }
         match w.act {
             .Nothing => {}
-            .Delete => { b.act = .Delete }
+            .Delete => {
+                b.act = .Delete
+                b.cells = old_cells(mut m, t)?
+            }
             .Error { message } => {
                 b.act = .Error
                 for e in message { b.message = .Some(m.ask(match w.kind { .Matched => guarded(e, .Some(when.clone())), .NotByTarget => theirs.ask(e), .NotBySource => mine.ask(e) })) }
@@ -302,6 +339,7 @@ priv fn merging(g: sql.Merge, f: Filling, rows: bool, given: Vec<str>) -> Amendi
 priv fn columns_of_source(g: sql.Merge, j: Job, mut lake: Lake, pool: objstore.Pool) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if !g.whens.any(|w: sql.When| -> bool { match w.act { .Update { sets, .. } => sets.len() == 0, .Insert { values, .. } => values.len() == 0, _ => false } }) { return [] }
     let q: sql.Query = sql.select_from([named_item(sql.every_column(), "")], [g.source.clone()], [])
+    q.with = j.with.clone()
     let tables: Vec<TableInfo> = open_all(names_in(q), j.text, j.known, mut lake, pool)?
     let s: Statement = bind(q, tables, j.known) catch { e => fail located(j.text, e) }
     s.names.clone()
@@ -340,16 +378,17 @@ priv fn bind_amending(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>
         items.push((id, move x))
         out.push(Output { id: id, name: "" })
     }
-    if m.writes() {
+    if m.shows() {
         for i in 0..m.f.fields.len() {
             let args: Vec<exec.Ex> = []
             for k in 0..m.branches.len() {
-                if !(m.branches[k].act is .Update | .Insert) { continue }
+                if m.branches[k].cells.len() == 0 { continue }
                 let x: exec.Ex = match m.branches[k].cells[i] { .Some(c) => col(b, ids[c]), .None => m.f.other(i) }
                 args.push(exec.Ex.eq(act.clone(), exec.Ex.int(k.to_i64() + 1)))
                 args.push(as_field(mut b, x, m.f.fields[i], m.f.lengths[i])?)
             }
-            let y: exec.Ex = if m.branches.len() == 1 { args[1].clone() } else {
+            let y: exec.Ex = if m.branches.len() == 1 && args.len() > 0 { args[1].clone() } else {
+                if args.len() == 0 { args.push(exec.Ex.truth(false)); args.push(as_field(mut b, exec.Ex.null(.Null), m.f.fields[i], .None)?) }
                 args.push(exec.Ex.null(.Null))
                 choose_any(mut b, args)?
             }
@@ -365,16 +404,32 @@ priv fn bind_amending(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>
         items.push((id, move x))
         out.push(Output { id: id, name: "" })
     }
+    let r: Returned = m.returned.clone()
+    if m.once && r.items.len() > 0 {
+        let args: Vec<exec.Ex> = []
+        for k in 0..m.branches.len() {
+            args.push(exec.Ex.eq(act.clone(), exec.Ex.int(k.to_i64() + 1)))
+            args.push(exec.Ex.text(match m.branches[k].act { .Update => "UPDATE", .Insert => "INSERT", _ => "DELETE" }))
+        }
+        args.push(exec.Ex.null(.Null))
+        let x: exec.Ex = choose_any(mut b, args)?
+        let id: u64 = new_column(mut b, "merge_action", x.typ)
+        items.push((id, move x))
+        r.action = .Some(id)
+    }
     let some: Plan = if m.once { Plan.Filter { input: move base, all: [compare(.Less, exec.Ex.int(0), act)?] } } else { move base }
-    let whole: Plan = independent(mut b, compute_over(some, items, b.columns))?
-    finished(b, move whole, out)
+    let mine: Vec<Output> = if m.shows() { out[LEAD..LEAD + m.f.fields.len()].to_vec() } else { [] }
+    let whole: Plan = bind_returned(mut b, compute_over(some, items, b.columns), mine, mut out, r)?
+    finished(b, independent(mut b, whole)?, out)
 }
 
 /// What a statement does to rows: which go out of their files, and which rows of the answer go into new ones.
 priv struct Changes {
     priv gone: Vec<Gone> = [],
     priv kept: Vec<u32> = [],
-    /// How many rows of the table were changed or added.
+    /// Rows of the answer that stand for a row that was changed, added or deleted.
+    priv told: Vec<u32> = [],
+    /// How many of those there are.
     priv count: u64 = 0,
 }
 
@@ -394,6 +449,7 @@ priv fn changes_in(a: Answer, m: Amending, urls: Vec<str>) -> Changes fails { Er
         }
     }
     c.count = kept.len()
+    c.told = kept.clone()
     old.sort_by { (x: u32, y: u32) -> Ordering => {
         let by: Ordering = places.vals[x.to_u64()].cmp(places.vals[y.to_u64()])
         if by == .Equal { x.cmp(y) } else { by }
@@ -414,15 +470,17 @@ priv fn changes_in(a: Answer, m: Amending, urls: Vec<str>) -> Changes fails { Er
         let g: u64 = c.gone.len() - 1
         c.gone[g].rows.push(row)
         c.count += 1
+        c.told.push(old[i])
         if update { kept.push(old[i]) }
     }
     kept.sort()
+    c.told.sort()
     c.kept = move kept
     c
 }
 
 priv fn error_text(a: Answer, m: Amending, k: u64, row: u64) -> str {
-    let at: u64 = LEAD + if m.writes() { m.f.fields.len() } else { 0 }
+    let at: u64 = LEAD + if m.shows() { m.f.fields.len() } else { 0 }
     for i in 0..k { if m.branches[i].message is .Some(_) { at += 1 } }
     if m.branches[k].message is .Some(_) { "${m.branches[k].label}: ${a.show(row, at)}" } else { "a row met the error of ${m.branches[k].label}" }
 }

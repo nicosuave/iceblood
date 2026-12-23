@@ -11,7 +11,7 @@ if indexed:
     if r.returncode: sys.exit('no index: '+r.stderr)
     u=resource.getrusage(resource.RUSAGE_CHILDREN)
     files=set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read()))
-    print(f'index: {time.time()-t:.1f} s, {u.ru_utime+u.ru_stime:.1f} s of CPU, {sum(map(os.path.getsize,files))/1e6:.0f} MB')
+    print(f'index: {time.time()-t:.1f} s, {u.ru_utime+u.ru_stime:.1f} s of CPU, {sum(map(os.path.getsize,files))/1e6:.0f} MB, {u.ru_maxrss/1e6:.1f} GB of memory')
 for q in ["hasToken(text, 'clickhouse')","hasAllTokens(text, 'postgres vacuum')","hasPhrase(text, 'garbage collector')","hasToken(text, 'python')","hasToken(text, 'the')","hasToken(text, 'zzzznever')"]:
     ts=[]
     for _ in range(3):
