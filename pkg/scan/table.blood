@@ -110,6 +110,44 @@ priv fn absent_values(e: iceberg.Entry, t: iceberg.Table, spec: ScanSpec) -> Vec
     out
 }
 
+/// One worker's share of a table's manifests, read.
+priv struct Listed {
+    priv entries: Vec<iceberg.Entry>,
+    priv stats: iceberg.PruneStats,
+}
+
+/// Reads manifests on every worker, each over its own connections. A manifest is mostly compressed
+/// file bounds, so a large table's take real time to decode.
+priv fn read_manifests(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, pool: objstore.Pool) -> Vec<Result<Listed, ScanError>>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } requires pool.workers() > 0
+{
+    let n: u64 = std.num.min(pool.workers(), std.num.max(ms.len(), 1))
+    // Equality deletes prune by the bounds of columns only their entries name, so data files keep
+    // the bounds of every column when there are deletes.
+    let deletes: bool = false
+    for m in ms { if m.deletes { deletes = true } }
+    std.tasks.run_workers<Result<Listed, ScanError>>(n, |k: u64| -> Result<Listed, ScanError> { try read_share(t, ms, preds, pool, k, n, deletes) })
+}
+
+priv fn read_share(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<iceberg.Pred>, pool: objstore.Pool, k: u64, n: u64, all: bool) -> Listed
+    needs { std.sys.Fs, objstore.Host } fails { ScanError }
+{
+    let mine: Vec<iceberg.Manifest> = []
+    let urls: Vec<str> = []
+    for i in 0..ms.len() {
+        if i % n != k { continue }
+        mine.push(ms[i].clone())
+        urls.push(ms[i].url.clone())
+    }
+    let bodies: Vec<Vec<u8>> = pool.read_frozen_on(k, urls) catch { e => fail .Store { error: e.clone() } }
+    let out = Listed { entries: [], stats: iceberg.PruneStats {} }
+    for i in 0..mine.len() {
+        let m: view iceberg.Manifest = mine[i]
+        iceberg.read_manifest(bodies[i], t, m, preds, all, mut out.stats, mut out.entries) catch { e => fail table_error(m.url, e) }
+    }
+    out
+}
+
 /// Plans a scan of `t`: manifest list, then every manifest that can matter, then the deletes that
 /// touch a surviving file.
 pub fn plan_table(t: iceberg.Table, want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Plan
@@ -124,24 +162,26 @@ pub fn plan_table(t: iceberg.Table, want: ScanSpec, pool: objstore.Pool, opt: Sc
     let lists: Vec<Vec<u8>> = pool.read_frozen([snap.list.clone()]) catch { e => fail .Store { error: e.clone() } }
     let all: Vec<iceberg.Manifest> = iceberg.parse_manifest_list(lists[0]) catch { e => fail table_error(snap.list, e) }
     let ms: Vec<iceberg.Manifest> = []
-    let urls: Vec<str> = []
+    let later: Vec<iceberg.Manifest> = []
     for m in all {
         // A delete manifest's partitions are those of the data it applies to, except that an
         // unpartitioned one is for every file. It has no summaries, so it is kept.
-        if !iceberg.manifest_may_match(t, m, preds) {
-            stats.manifests_pruned += 1
-            continue
-        }
-        urls.push(m.url.clone())
-        ms.push(m.clone())
+        if !iceberg.manifest_may_match(t, m, preds) { stats.manifests_pruned += 1 }
+        else if m.deletes { ms.push(m.clone()) }
+        else { later.push(m.clone()) }
     }
+    for m in later { ms.push(m.clone()) }
     stats.manifests = ms.len()
-    let bodies: Vec<Vec<u8>> = pool.read_frozen(urls) catch { e => fail .Store { error: e.clone() } }
     let ps = iceberg.PruneStats {}
     let entries: Vec<iceberg.Entry> = []
-    for i in 0..ms.len() {
-        let m: view iceberg.Manifest = ms[i]
-        iceberg.read_manifest(bodies[i], t, m, preds, [], mut ps, mut entries) catch { e => fail table_error(m.url, e) }
+    for r in read_manifests(t, ms, preds, pool) {
+        match r {
+            .Err(e) => fail e.clone(),
+            .Ok(part) => {
+                ps.files_pruned += part.stats.files_pruned
+                for e in part.entries { entries.push(e.clone()) }
+            }
+        }
     }
     stats.files_pruned = ps.files_pruned
     let data: Vec<iceberg.Entry> = []
@@ -398,7 +438,12 @@ priv fn apply_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, dele
         if d.format != "parquet" { fail unsupported(d.url, "delete files in ${d.format}") }
         if d.equality_ids.len() == 0 || d.equality_ids.len() > 60 { fail bad_table(d.url, "an equality delete's columns") }
         let hits: bool = false
-        for e in data { if e.seq < d.seq && !other_partition(t, d, e) { hits = true } }
+        for e in data {
+            if e.seq < d.seq && !other_partition(t, d, e) && iceberg.bounds_overlap(t, d, e, d.equality_ids) {
+                hits = true
+                break
+            }
+        }
         // Keys outside the query's own filter delete only rows the filter drops anyway.
         let mine: Vec<iceberg.Pred> = []
         for q in preds { if d.equality_ids.contains(q.field_id) { mine.push(q.clone()) } }
