@@ -1,0 +1,527 @@
+/// Operators whose input is too large for memory: it is split into pieces that rows can only meet
+/// within, and each piece is worked on by itself.
+namespace exec
+
+/// Numbers for the join keys that a split works out.
+priv const KEY_ID: u64 = 0x7fff_ffff_fffe_0000
+
+// ---- What workers wrote ----
+
+/// The tables of what a pipeline's workers gathered, when some of it is on disk.
+pub fn Context.finish_disk(mut cx: Context, move given: Vec<Worker>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let ws: Vec<Worker> = move given
+    for k in 0..ws.len() {
+        ws[k].flush(cx)
+        scan.write_due<Work, Worker>(mut ws[k])
+        if ws[k].error is .Some(e) { fail e.clone() }
+    }
+    let p: Prog = std.mem.replace<Prog>(mut cx.prog, Prog.empty())
+    if p.sink is .Group { return [cx.finish_saved(p, move ws)?] }
+    let pieces: u64 = if p.cut is .Some(c) { c.pieces() } else { 1 }
+    let out: Vec<u64> = []
+    for k in 0..pieces {
+        let r = Rows { n: 0, cols: [], chunks: [] }
+        for c in 0..p.out_ids.len() { r.cols.push(Col.new(p.meta[p.outs[c].to_u64()].typ, 0)) }
+        for w in ws {
+            for (q, x) in w.chunks {
+                if q != k { continue }
+                r.n += x.n
+                r.chunks.push(x.clone())
+            }
+        }
+        out.push(cx.add(move r, p.out_ids))
+    }
+    out
+}
+
+/// One piece's groups, in memory or on disk.
+pub struct Merged {
+    priv n: u64,
+    priv cols: Vec<Col>,
+    priv own: Vec<parquet.StrTable>,
+    priv chunks: Vec<Chunk>,
+    priv error: Option<Error>,
+}
+
+/// Merges groups that were written out, a piece at a time.
+pub fn Context.finish_saved(mut cx: Context, p: Prog, move ws: Vec<Worker>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let nk: u64 = p.outs.len()
+    let total: u64 = 0
+    for w in ws { for s in w.saved { total += s.groups.n * group_bytes(p) } }
+    let big: bool = total > cx.disk.memory / 4
+    let specs: Vec<StateSpec> = []
+    for s in 0..p.states.len() { specs.push(StateSpec { names: if p.states[s].names == .None { .None } else { .Shared(nk + s) }, ..p.states[s] }) }
+    // Where each column's strings are.
+    let names: Vec<Names> = []
+    let types: Vec<Type> = []
+    for f in p.keys {
+        match f {
+            .Key(k) => {
+                let t: Type = p.meta[p.outs[k].to_u64()].typ
+                types.push(t)
+                names.push(if t == .Text { .Own(k) } else { .None })
+            }
+            .Row { store, col, .. } => {
+                let t: Type = cx.stores[store].cols[col].typ
+                let d: u64 = cx.stores[store].cols[col].dict
+                types.push(t)
+                names.push(if t == .Text { .Shared(d) } else { .None })
+            }
+        }
+    }
+    for a in p.aggs {
+        let t: Type = agg_type(a.kind, a.arg)
+        types.push(t)
+        names.push(if t != .Text { .None } else if a.state is .Some(s) { .Own(nk + s) } else { .None })
+    }
+    let place: Vec<u64> = Vec.filled<u64>(p.owns, 0)
+    let jobs: Vec<u64> = []
+    for k in 0..GROUP_PIECES { jobs.push(k) }
+    let c: view Context = cx
+    // Only as many pieces at once as fit, going by the largest.
+    let sizes: Vec<u64> = Vec.filled<u64>(GROUP_PIECES, 0)
+    let largest: u64 = 1
+    for w in ws {
+        for s in w.saved {
+            sizes[s.piece] = sizes[s.piece] + s.size()
+            largest = std.num.max(largest, sizes[s.piece])
+        }
+    }
+    let held: u64 = c.held()
+    let spare: u64 = std.num.max(cx.disk.memory / 2, if held < cx.disk.memory { cx.disk.memory - held } else { 0 })
+    // The groups of a piece are there twice: as they were read, and merged.
+    let fit: u64 = std.num.clamp(spare / (largest * 2), 1, GROUP_PIECES)
+    let done: Vec<Merged> = []
+    while done.len() < jobs.len() {
+        let some: Vec<u64> = jobs[done.len()..std.num.min(jobs.len(), done.len() + (if fit < cx.workers { fit } else { GROUP_PIECES }))].to_vec()
+        let got: Vec<Merged> = std.tasks.par_map_dynamic<u64, Merged>(some, 1, |k: u64| -> Merged {
+            c.merge_saved(p, ws, k, specs, place, names, big) catch { e => Merged { n: 0, cols: [], own: [], chunks: [], error: .Some(e.clone()) } }
+        })
+        for m in move got { done.push(move m) }
+    }
+    for m in done { if m.error is .Some(e) { fail e.clone() } }
+    if big {
+        let r = Rows { n: 0, cols: [], chunks: [] }
+        for t in types { r.cols.push(Col.new(t, 0)) }
+        for m in done {
+            r.n += m.n
+            for x in m.chunks { r.chunks.push(x.clone()) }
+        }
+        return cx.add(move r, p.out_ids)
+    }
+    let r = Rows { n: 0, cols: [] }
+    let dicts: Vec<parquet.StrTable> = []
+    for t in types {
+        r.cols.push(Col.new(t, 0))
+        dicts.push(parquet.StrTable.new())
+    }
+    for x in move done {
+        let m: Merged = move x
+        if m.n == 0 { continue }
+        for k in 0..types.len() {
+            if names[k] is .Own(d) { adopt(mut m.cols[k], m.own[d], mut dicts[k]) }
+            r.cols[k].join(m.cols[k])
+        }
+        r.n += m.n
+    }
+    let k: u64 = 0
+    for d in move dicts {
+        r.cols[k].dict = match names[k] {
+            .Own(_) => cx.add_dict(move d),
+            .Shared(s) => s,
+            _ => 0,
+        }
+        k += 1
+    }
+    cx.add(move r, p.out_ids)
+}
+
+pub fn Context.merge_saved(cx: Context, p: Prog, ws: Vec<Worker>, piece: u64, specs: Vec<StateSpec>, place: Vec<u64>, names: Vec<Names>, big: bool) -> Merged needs { std.sys.Fs } fails { Error } {
+    let nk: u64 = p.outs.len()
+    let own: Vec<parquet.StrTable> = []
+    for _ in 0..nk + specs.len() { own.push(parquet.StrTable.new()) }
+    let parts: Vec<Part> = []
+    for w in ws {
+        for s in w.saved {
+            if s.piece != piece { continue }
+            let x: Part = read_saved(s, nk, mut own)?
+            for i in 0..specs.len() { x.states[i].spec = specs[i] }
+            parts.push(move x)
+        }
+    }
+    if parts.len() == 0 { return Merged { n: 0, cols: [], own: [], chunks: [], error: .None } }
+    let x: Part = merge_parts(parts, [], 0, specs, nk, .None, own)
+    let cols: Vec<Col> = cx.group_columns(p, x, .None, place)?
+    if !big { return Merged { n: x.n, cols: move cols, own: move own, chunks: [], error: .None } }
+    let path: str = cx.new_path()
+    let bytes: Vec<u8> = []
+    let chunks: Vec<Chunk> = encode_rows(Rows { n: x.n, cols: move cols }, names, own, cx.dicts, path, mut bytes)
+    save(path, move bytes)?
+    Merged { n: x.n, cols: [], own: [], chunks: move chunks, error: .None }
+}
+
+// ---- Joins ----
+
+/// The first join whose build side is on disk and can be split by key.
+pub fn Context.join_apart(cx: Context, p: Pipeline) -> Option<u64> {
+    for i in 0..p.steps.len() {
+        if p.steps[i] is .Join { join } && cx.on_disk(join.build) && join.probe.len() > 0 && !join.null_aware { return .Some(i) }
+    }
+    .None
+}
+
+/// Makes room before a pipeline runs, by moving to disk what it doesn't read and the build sides that
+/// it had better join in pieces.
+pub fn Context.make_room(mut cx: Context, p: Pipeline) needs { std.sys.Fs } fails { Error } {
+    if cx.disk.memory == std.u64.MAX { return }
+    let keep: Vec<u64> = []
+    if p.source is .Table { table } { keep.push(table) }
+    for s in p.steps {
+        if s is .Join { join } {
+            keep.push(join.build)
+            if cx.disk.pinned == .Some(join.build) { continue }
+            if join.probe.len() > 0 && !join.null_aware && cx.too_large(join.build) && !cx.on_disk(join.build) { cx.evict(join.build)? }
+        }
+    }
+    cx.settle(keep)?
+}
+
+/// Brings into memory the build sides that are to be read whole.
+pub fn Context.load_builds(mut cx: Context, p: Pipeline) needs { std.sys.Fs } fails { Error } {
+    for s in p.steps { if s is .Join { join } { cx.load(join.build)? } }
+}
+
+priv fn note_columns(e: Ex, mut out: Vec<u64>) {
+    if e.op == .Col {
+        if !out.contains(e.v.to_u64()) { out.push(e.v.to_u64()) }
+        return
+    }
+    for a in e.args { note_columns(a, mut out) }
+}
+
+/// The columns that steps from `from` on and the end of the pipeline read.
+priv fn read_after(p: Pipeline, from: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in from..p.steps.len() {
+        match p.steps[i] {
+            .Filter { all } => { for e in all { note_columns(e, mut out) } }
+            .Compute { items } => { for (_, e) in items { note_columns(e, mut out) } }
+            .Join { join } => {
+                for e in join.probe { note_columns(e, mut out) }
+                for e in join.residual { note_columns(e, mut out) }
+            }
+        }
+    }
+    let more: Vec<u64> = []
+    match p.finish {
+        .Collect { ids } => { more = ids.clone() }
+        .Aggregate { keys, aggs, .. } => {
+            more = keys.clone()
+            for a in aggs {
+                for e in a.arg { note_columns(e, mut out) }
+                for e in a.filter { note_columns(e, mut out) }
+            }
+        }
+        .Top { ids, keys, .. } => {
+            more = ids.clone()
+            for k in keys { more.push(k.id) }
+        }
+    }
+    for m in more { if !out.contains(m) { out.push(m) } }
+    out
+}
+
+/// The columns there are before step `to`.
+pub fn Context.columns_before(cx: Context, p: Pipeline, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match p.source {
+        .Scan { ids, .. } => { for i in ids { if i is .Some(x) { out.push(x) } } }
+        .Table { table } => { out = cx.tables[table].ids.clone() }
+        .One => {}
+    }
+    for i in 0..to {
+        match p.steps[i] {
+            .Filter { .. } => {}
+            .Compute { items } => { for (id, _) in items { out.push(id) } }
+            .Join { join } => {
+                if join.kind is .BuildSemi | .BuildAnti | .BuildMark { out.clear() }
+                if !(join.kind is .Semi | .Anti | .Mark) { for id in cx.tables[join.build].ids { out.push(id) } }
+                if join.kind is .Mark | .BuildMark { out.push(join.mark) }
+            }
+        }
+    }
+    out
+}
+
+priv fn both(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> { [x for x in a if b.contains(x) && x != NO_NAME] }
+
+/// The pipeline up to join `i`, which collects what the join and later steps need, split by the
+/// join's keys.
+pub fn Context.before_join(cx: Context, p: Pipeline, i: u64) -> (Pipeline, Option<Cut>) fails { Error } {
+    let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
+    let steps: Vec<Step> = p.steps[0..i].to_vec()
+    let ids: Vec<u64> = both(read_after(p, i), cx.columns_before(p, i))
+    let items: Vec<(u64, Ex)> = []
+    let cols: Vec<u64> = []
+    for k in 0..join.probe.len() {
+        let to: Type = cx.type_of(join.build, join.built[k])?
+        let e: Ex = join.probe[k].clone()
+        // As the join would convert it, since equal keys must go to equal pieces.
+        let same: bool = to == e.typ || (to != .Text && e.typ != .Text && (to == .Double) == (e.typ == .Double) && to.scale() == e.typ.scale())
+        items.push((KEY_ID + k, if same { move e } else { Ex.call1(.Cast, to, move e) }))
+        cols.push(ids.len())
+        ids.push(KEY_ID + k)
+    }
+    steps.push(.Compute { items: move items })
+    let bytes: u64 = cx.size(join.build) + cx.rows(join.build) * 16
+    (Pipeline { source: p.source.clone(), steps: move steps, finish: .Collect { ids: move ids } }, .Some(.Hash { cols: move cols, pieces: cx.pieces(bytes), level: 0 }))
+}
+
+/// Joins each piece in `probes` with the build rows of the same piece, and runs what follows over all
+/// of it.
+pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, given: Vec<u64>, cut: Option<Cut>, halt: std.sync.Atomic<bool>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
+    let ids: Vec<u64> = both(read_after(p, i + 1), cx.columns_before(p, i + 1))
+    let probes: Vec<u64> = given.clone()
+    let swapped: bool = join.kind is .BuildSemi | .BuildAnti | .BuildMark
+    let whole: u64 = cx.size(join.build)
+    let builds: Vec<u64> = cx.split(join.build, join.built, probes.len(), 0)?
+    let keys: Vec<u64> = []
+    for q in 0..join.probe.len() { keys.push(KEY_ID + q) }
+    let old: Vec<u64> = cx.refine(mut builds, join.built, mut probes, keys, false, whole)?
+    let made: Vec<u64> = []
+    for k in 0..probes.len() {
+        // Without rows here, only the pieces that others give matter, but one must say what columns there are.
+        if made.len() > 0 && cx.rows(probes[k]) == 0 && (cx.rows(builds[k]) == 0 || !swapped) { continue }
+        cx.load(builds[k])?
+        let probe: Vec<Ex> = []
+        for q in 0..join.probe.len() { probe.push(Ex.col(KEY_ID + q, cx.type_of(probes[k], KEY_ID + q)?)) }
+        let one = Join { build: builds[k], probe: move probe, ..join.clone() }
+        cx.disk.pinned = .Some(builds[k])
+        made.push(run_until(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: [.Join { join: move one }], finish: .Collect { ids: ids.clone() } }, halt)?)
+        cx.empty(builds[k])
+        cx.ease(made)?
+    }
+    let all: u64 = cx.stack(made)?
+    for t in probes { cx.discard(t) }
+    for t in builds { cx.discard(t) }
+    for t in old { cx.discard(t) }
+    run_cut(mut cx, Pipeline { source: .Table { table: all }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone() }, cut, halt)?
+}
+
+/// Splits a table so that rows with equal values in columns `by` end up in the same piece.
+pub fn Context.split(mut cx: Context, table: u64, by: Vec<u64>, pieces: u64, level: u64) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let ids: Vec<u64> = both(cx.tables[table].ids.clone(), cx.tables[table].ids)
+    let cols: Vec<u64> = []
+    for b in by {
+        let at: u64 = 0
+        while at < ids.len() && ids[at] != b { at += 1 }
+        if at == ids.len() { fail wrong("table $table has no column #$b") }
+        cols.push(at)
+    }
+    run_cut(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Collect { ids: move ids } }, .Some(.Hash { cols: move cols, pieces: pieces, level: level }), std.sync.Atomic.new(false))?
+}
+
+/// How often a piece may be split again.
+priv const MAX_LEVEL: u64 = 4
+
+/// Splits those pieces in `xs` again that are still too large, with the pieces of the same rows in
+/// `ys`, which count too when `both_sides`. A piece with most of what was split has rows that are
+/// mostly equal, so that splitting it further would gain nothing. Returns the pieces replaced.
+pub fn Context.refine(mut cx: Context, mut xs: Vec<u64>, x_by: Vec<u64>, mut ys: Vec<u64>, y_by: Vec<u64>, both_sides: bool, whole: u64) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let old: Vec<u64> = []
+    // Each piece's level, and the size of what it was split from.
+    let from: Vec<(u64, u64)> = [(0u64, whole) for _ in xs]
+    let k: u64 = 0
+    while k < xs.len() {
+        let (level, parent) = from[k]
+        let size: u64 = cx.size(xs[k]) + (if both_sides { cx.size(ys[k]) } else { 0 })
+        let large: bool = cx.too_large(xs[k]) || (both_sides && cx.too_large(ys[k]))
+        if !large || level == MAX_LEVEL || size > parent / 5 * 4 {
+            k += 1
+            continue
+        }
+        let n: u64 = cx.pieces(size + cx.rows(xs[k]) * 16)
+        let x: u64 = xs[k]
+        let more: Vec<u64> = cx.split(x, x_by, n, level + 1)?
+        old.push(x)
+        let others: Vec<u64> = []
+        if ys.len() > 0 {
+            let y: u64 = ys[k]
+            others = cx.split(y, y_by, n, level + 1)?
+            old.push(y)
+        }
+        xs[k] = more[0]
+        from[k] = (level + 1, size)
+        if ys.len() > 0 { ys[k] = others[0] }
+        for q in 1..more.len() {
+            xs.push(more[q])
+            from.push((level + 1, size))
+            if ys.len() > 0 { ys.push(others[q]) }
+        }
+    }
+    old
+}
+
+/// Moves finished pieces to disk once tables take up much of the memory.
+pub fn Context.ease(mut cx: Context, made: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+    if cx.held() <= cx.disk.memory / 4 { return }
+    for t in made { if !cx.on_disk(t) { cx.evict(t)? } }
+}
+
+// ---- Sorting ----
+
+/// Sorts a table on disk: its rows are split into ranges by the first key, and each is sorted alone.
+pub fn Context.sort_apart(mut cx: Context, table: u64, keys: Vec<SortKey>, limit: Option<u64>, offset: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let ids: Vec<u64> = both(cx.tables[table].ids.clone(), cx.tables[table].ids)
+    let col: u64 = cx.column(table, keys[0].id)?
+    let store: u64 = cx.tables[table].store
+    let want: Vec<bool> = Vec.filled<bool>(cx.stores[store].cols.len(), false)
+    want[col] = true
+    // Some rows of some stretches tell roughly how the key is spread.
+    let words: Vec<i64> = []
+    let chunks: u64 = cx.stores[store].chunks.len()
+    let step: u64 = std.num.max(chunks / 32, 1)
+    let i: u64 = 0
+    while i < chunks {
+        let (r, names) = read_chunk(cx.stores[store].chunks[i], .Some(want))?
+        let t: Option<view parquet.StrTable> = if r.cols[col].typ == .Text { .Some(names[col]) } else { .None }
+        let j: u64 = 0
+        while j < r.n {
+            if r.cols[col].has(j) { words.push(sort_word(r.cols[col], j, t, keys[0].descending)) }
+            j += 61
+        }
+        i += step
+    }
+    words.sort()
+    let whole: u64 = cx.size(table)
+    let pieces: u64 = cx.pieces(whole + cx.rows(table) * 16)
+    let bounds: Vec<i64> = []
+    for k in 1..pieces {
+        if words.len() == 0 { break }
+        let w: i64 = words[k * words.len() / pieces]
+        if bounds.len() == 0 || bounds[bounds.len() - 1] < w { bounds.push(w) }
+    }
+    let at: u64 = 0
+    while ids[at] != keys[0].id { at += 1 }
+    let parts: Vec<u64> = run_cut(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Collect { ids: move ids } }, .Some(.Range { col: at, key: keys[0].clone(), bounds: move bounds }), std.sync.Atomic.new(false))?
+    let made: Vec<u64> = []
+    let skip: u64 = offset
+    let left: u64 = limit ?? std.u64.MAX
+    for t in parts {
+        let n: u64 = cx.rows(t)
+        if n == 0 || left == 0 { continue }
+        if skip >= n {
+            skip -= n
+            continue
+        }
+        let s: u64 = if cx.too_large(t) && cx.one_value(t, keys[0].id)? {
+            // The first key says nothing here, so the others split the piece.
+            if keys.len() > 1 { sort(mut cx, t, keys[1..].to_vec(), .Some(left), skip)? } else { cx.slice(t, left, skip)? }
+        } else {
+            // Splitting the range of the first key again helps as long as pieces get smaller.
+            if !cx.too_large(t) || cx.size(t) > whole / 5 * 4 { cx.load(t)? }
+            sort(mut cx, t, keys, .Some(left), skip)?
+        }
+        skip = 0
+        left -= std.num.min(left, cx.rows(s))
+        made.push(s)
+        cx.empty(t)
+        cx.ease(made)?
+    }
+    if made.len() == 0 { made.push(sort(mut cx, parts[0], keys, .Some(0), 0)?) }
+    let out: u64 = cx.stack(made)?
+    for t in parts { cx.discard(t) }
+    out
+}
+
+/// Whether a column on disk has the same value in every row, or null in every row. Text and numbers
+/// past 64 bits aren't looked at.
+priv fn Context.one_value(cx: Context, table: u64, id: u64) -> bool fails { Error } {
+    let at: u64 = cx.column(table, id)?
+    let lo: i64 = std.i64.MAX
+    let hi: i64 = std.i64.MIN
+    let nulls: bool = false
+    for k in cx.stores[cx.tables[table].store].chunks {
+        let s: Seg = k.segs[at]
+        if s.typ == .Text || s.high { return false }
+        lo = std.num.min(lo, s.lo)
+        hi = std.num.max(hi, s.hi)
+        nulls = nulls || s.nulls
+    }
+    lo > hi || (lo == hi && !nulls)
+}
+
+/// Some rows of a table, whichever come first.
+priv fn Context.slice(mut cx: Context, table: u64, limit: u64, offset: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let ids: Vec<u64> = both(cx.tables[table].ids.clone(), cx.tables[table].ids)
+    if offset == 0 && limit >= cx.rows(table) { return run_tables(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Collect { ids: move ids } })? }
+    run_tables(mut cx, Pipeline { source: .Table { table: table }, steps: [], finish: .Top { ids: move ids, keys: [], limit: limit, offset: offset } })?
+}
+
+// ---- Windows and set operations ----
+
+/// Windows over a table on disk: calls that agree on partitions share a split.
+pub fn Context.window_apart(mut cx: Context, table: u64, calls: Vec<WindowCall>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let now: u64 = table
+    let done: Vec<bool> = Vec.filled<bool>(calls.len(), false)
+    for i in 0..calls.len() {
+        if done[i] { continue }
+        let mine: Vec<WindowCall> = []
+        for j in i..calls.len() {
+            if done[j] || calls[j].partition != calls[i].partition { continue }
+            done[j] = true
+            mine.push(calls[j].clone())
+        }
+        if calls[i].partition.len() == 0 {
+            // One partition has every row.
+            cx.load(now)?
+            now = window(mut cx, now, mine)?
+            continue
+        }
+        let bytes: u64 = cx.size(now) + cx.rows(now) * (mine.len() * 8 + 16)
+        let parts: Vec<u64> = cx.split(now, calls[i].partition, cx.pieces(bytes), 0)?
+        let none: Vec<u64> = []
+        let old: Vec<u64> = cx.refine(mut parts, calls[i].partition, mut none, [], false, cx.size(now))?
+        let made: Vec<u64> = []
+        for t in parts {
+            if cx.rows(t) == 0 && made.len() > 0 { continue }
+            cx.load(t)?
+            made.push(window(mut cx, t, mine)?)
+            cx.empty(t)
+            cx.ease(made)?
+        }
+        now = cx.stack(made)?
+        for t in parts { cx.discard(t) }
+        for t in old { cx.discard(t) }
+    }
+    now
+}
+
+/// A set operation with a side on disk.
+pub fn Context.set_apart(mut cx: Context, kind: SetKind, a: u64, b: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let whole: u64 = cx.size(a) + cx.size(b)
+    let bytes: u64 = whole + (cx.rows(a) + cx.rows(b)) * 16
+    let pieces: u64 = if kind == .UnionAll { 1 } else { cx.pieces(bytes) }
+    let by_a: Vec<u64> = both(cx.tables[a].ids, cx.tables[a].ids)
+    let by_b: Vec<u64> = both(cx.tables[b].ids, cx.tables[b].ids)
+    let left: Vec<u64> = cx.split(a, by_a, pieces, 0)?
+    let right: Vec<u64> = cx.split(b, by_b, pieces, 0)?
+    if kind == .UnionAll { return cx.stack([left[0], right[0]])? }
+    let old: Vec<u64> = cx.refine(mut left, by_a, mut right, by_b, true, whole)?
+    let made: Vec<u64> = []
+    for k in 0..left.len() {
+        if cx.rows(left[k]) == 0 && made.len() > 0 { continue }
+        cx.load(left[k])?
+        cx.load(right[k])?
+        made.push(set_op(mut cx, kind, left[k], right[k])?)
+        cx.empty(left[k])
+        cx.empty(right[k])
+        cx.ease(made)?
+    }
+    let out: u64 = cx.stack(made)?
+    for t in left { cx.discard(t) }
+    for t in right { cx.discard(t) }
+    for t in old { cx.discard(t) }
+    out
+}

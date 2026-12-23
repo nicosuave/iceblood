@@ -25,6 +25,10 @@ iceblood --warehouse s3://bucket/warehouse --stats --file query.sql
 iceblood --warehouse s3://bucket/warehouse --explain --file query.sql
 ```
 
+`--memory 2000` keeps a query near 2,000 MB by moving what it gathers to temporary files, in `/tmp` or
+the directory that `--temp` names. The scan's buffers and the answer itself come on top. Rollups, joins
+without an equality and windows without `PARTITION BY` still need their input in memory.
+
 The dialect follows DuckDB: joins of every kind, correlated subqueries, CTEs, windows, grouping sets and
 set operations. All TPC-H and TPC-DS queries run.
 
@@ -42,6 +46,8 @@ curl -s --data 'select count(*) from lineitem' http://127.0.0.1:8123/v1/query > 
 ```
 
 A client can read a large result as several streams at once, compressed with LZ4 or Zstandard.
+Values
+for `?` or `$1` in a query travel beside it as Arrow, never as part of its text.
 [docs/protocol.md](docs/protocol.md) describes it all. To listen where other machines can connect, set
 `ICEBLOOD_TOKEN`, which clients then send as a bearer token, and give `--cert` and `--key` for HTTPS.
 A result is held in memory until it is read.
@@ -49,6 +55,10 @@ A result is held in memory until it is read.
 Queries run in engine processes, which the server starts from its own program as it needs them, at most
 two for each query that may run at once (`--queries`) and two more. A query that crashes takes its engine
 with it, and the unread results of any others that shared it, but not the server, which starts a new one.
+
+`--memory` and `--temp` work as for `iceblood`, for each query that runs. Other users of the machine can
+read files in `/tmp`, so on a shared one point `--temp` at a directory of your own. The files go away with
+the query, and if an engine crashes or the server is killed, with that.
 
 ### Iceberg REST catalogs
 
@@ -104,8 +114,7 @@ same pull request.
 
 ## Not supported yet
 
-In SQL: anything but queries, `ORDER BY` or `LIMIT` inside a recursive CTE, results over 64 bits, and
-spilling to disk.
+In SQL: anything but queries, `ORDER BY` or `LIMIT` inside a recursive CTE, and results over 64 bits.
 
 In tables: nested columns, decimals over 18 digits, ORC and Avro data files, Iceberg v1 tables without manifest
 lists, storage other than S3, and catalogs that only sign requests remotely.
