@@ -1,0 +1,180 @@
+/// Partition transforms, turned around: given a filter on a column, which partition values can
+/// hold a matching row.
+namespace iceberg
+
+@derive(Copy, Eq, Show)
+pub enum Transform {
+    Identity
+    Bucket { n: u32 }
+    Truncate { width: u32 }
+    Year
+    Month
+    Day
+    Hour
+    Void
+    /// One this reader doesn't know, which prunes nothing.
+    Unknown
+}
+
+priv fn parse_transform(s: str) -> Transform {
+    if s == "identity" { return .Identity }
+    if s == "year" { return .Year }
+    if s == "month" { return .Month }
+    if s == "day" { return .Day }
+    if s == "hour" { return .Hour }
+    if s == "void" { return .Void }
+    let bucket: bool = s.starts_with("bucket[")
+    if (bucket || s.starts_with("truncate[")) && s.ends_with("]") {
+        let from: u64 = if bucket { 7 } else { 9 }
+        let n: u64 = std.text.parse_u64(s[from..s.len() - 1]) catch { _ => 0 }
+        if n > 0 && n <= 0x7fff_ffff { return if bucket { .Bucket { n: n.to_u32() } } else { .Truncate { width: n.to_u32() } } }
+    }
+    .Unknown
+}
+
+@inline
+@overflow(wrap)
+priv fn rotl(x: u32, r: u32) -> u32 { (x << r) | (x >> (32 - r)) }
+
+@overflow(wrap)
+priv fn mix(k: u32) -> u32 { rotl(k * 0xcc9e_2d51, 15) * 0x1b87_3593 }
+
+/// 32-bit Murmur3 with seed 0, which Iceberg buckets by.
+@overflow(wrap)
+priv fn murmur3(b: [u8]) -> u32 {
+    let h: u32 = 0
+    let n: u64 = b.len() / 4 * 4
+    let i: u64 = 0
+    while i < n {
+        h = rotl(h ^ mix(std.bytes.load_u32_le(b, i)), 13) * 5 + 0xe654_6b64
+        i += 4
+    }
+    let k: u32 = 0
+    for j in n..b.len() { k |= b[j].to_u32() << ((j - n) * 8).to_u32() }
+    if n < b.len() { h ^= mix(k) }
+    h ^= b.len().to_u32()
+    h = (h ^ (h >> 16)) * 0x85eb_ca6b
+    h = (h ^ (h >> 13)) * 0xc2b2_ae35
+    h ^ (h >> 16)
+}
+
+priv fn bucket_of(h: u32, n: u32) -> i64 { ((h & 0x7fff_ffff) % n).to_i64() }
+
+/// The hash of an integer-like value: decimals by their shortest big-endian bytes, everything
+/// else as a little-endian `long`.
+@overflow(wrap)
+priv fn hash_int(t: Type, v: i64) -> u32 {
+    let b: Vec<u8> = []
+    if t is .Decimal { .. } {
+        let n: u64 = 1
+        while n < 8 && (v >> (n * 8 - 1).to_i64()) != 0 && (v >> (n * 8 - 1).to_i64()) != -1 { n += 1 }
+        for i in 0..n { b.push(((v >> ((n - 1 - i) * 8).to_i64()) & 255).to_u8()) }
+    } else {
+        for i in 0..8 { b.push(((v >> (i * 8).to_i64()) & 255).to_u8()) }
+    }
+    murmur3(b)
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 requires b > 0 {
+    let q: i64 = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+/// Months since 1970-01 of a day since 1970-01-01.
+priv fn month_of(day: i64) -> i64 {
+    // Civil-from-days, counting years from March so that leap days fall at the end.
+    let z: i64 = day + 719_468
+    let era: i64 = floor_div(z, 146_097)
+    let doe: i64 = z - era * 146_097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let year: i64 = yoe + era * 400 + (if mp >= 10 { 1 } else { 0 })
+    let month: i64 = if mp < 10 { mp + 2 } else { mp - 10 }
+    (year - 1970) * 12 + month
+}
+
+/// `v`'s partition value under a time transform.
+priv fn time_part(tr: Transform, t: Type, v: i64) -> i64 {
+    let hour: i64 = if t == .TimestampNs { 3_600_000_000_000 } else { 3_600_000_000 }
+    if tr == .Hour { return floor_div(v, hour) }
+    // Beyond this a day isn't a date anyone wrote, and the arithmetic would overflow.
+    let day: i64 = std.num.max(std.num.min(if t == .Date { v } else { floor_div(v, hour * 24) }, 1_000_000_000_000), -1_000_000_000_000)
+    if tr == .Day { return day }
+    if tr == .Month { return month_of(day) }
+    floor_div(month_of(day), 12)
+}
+
+/// The first `width` code points of `s`.
+priv fn prefix(s: str, width: u32) -> [u8] from { s } {
+    let b: [u8] = s
+    let seen: u32 = 0
+    for i in 0..b.len() {
+        if (b[i] & 0xc0) != 0x80 {
+            if seen == width { return b[0..i] }
+            seen += 1
+        }
+    }
+    b
+}
+
+priv fn in_text(v: [u8], lo: Datum, hi: Datum) -> bool {
+    if lo is .Text(l) && std.slice.cmp(v, l) == .Less { return false }
+    if hi is .Text(h) && std.slice.cmp(v, h) == .Greater { return false }
+    true
+}
+
+priv fn overlaps(lo: i64, hi: i64, plo: Datum, phi: Datum) -> bool {
+    if phi is .Int(h) && lo > h { return false }
+    if plo is .Int(l) && hi < l { return false }
+    true
+}
+
+/// How many distinct integers a filter may allow and still be tried bucket by bucket.
+priv const MAX_BUCKET_PROBES: i64 = 256
+
+/// Whether a partition whose values lie in `lo..=hi` can hold a row matching `p`, where the
+/// partition column is `tr` of a column of type `t`. A bound that isn't known is `.Raw`.
+pub fn may_match(tr: Transform, t: Type, p: Pred, lo: Datum, hi: Datum) -> bool {
+    // A transform of null is null, and nulls never match.
+    if lo == .Null || hi == .Null { return tr == .Void || tr == .Unknown }
+    if p.names.len() > 0 {
+        for n in p.names {
+            let hit: bool = match tr {
+                .Identity => in_text(n, lo, hi),
+                .Truncate { width } => in_text(prefix(n, width), lo, hi),
+                .Bucket { n: k } => {
+                    let b: i64 = bucket_of(murmur3(n), k)
+                    overlaps(b, b, lo, hi)
+                }
+                _ => true,
+            }
+            if hit { return true }
+        }
+        return false
+    }
+    match tr {
+        .Identity => overlaps(p.lo, p.hi, lo, hi),
+        .Truncate { width } => {
+            // Only the low end moves: a row at `lo` sits in the bucket that starts at or below it.
+            let w: i64 = width.to_i64()
+            let from: i64 = if p.lo < std.i64.MIN + w { p.lo } else { floor_div(p.lo, w) * w }
+            overlaps(from, p.hi, lo, hi)
+        }
+        .Bucket { n } => {
+            if p.lo < std.i64.MIN / 2 || p.hi > std.i64.MAX / 2 || p.hi - p.lo >= MAX_BUCKET_PROBES { return true }
+            for v in p.lo..p.hi + 1 {
+                let b: i64 = bucket_of(hash_int(t, v), n)
+                if overlaps(b, b, lo, hi) { return true }
+            }
+            false
+        }
+        .Year | .Month | .Day | .Hour => {
+            let a: i64 = if p.lo == std.i64.MIN { p.lo } else { time_part(tr, t, p.lo) }
+            let b: i64 = if p.hi == std.i64.MAX { p.hi } else { time_part(tr, t, p.hi) }
+            // Old writers rounded times before 1970 up, so allow one partition more there.
+            overlaps(a, if b < 0 && b > std.i64.MIN { b + 1 } else { b }, lo, hi)
+        }
+        .Void | .Unknown => true,
+    }
+}

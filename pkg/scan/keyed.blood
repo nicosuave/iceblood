@@ -1,0 +1,133 @@
+/// Equality deletes as hash sets. Keys of every delete file with the same columns and partition go
+/// in one set that remembers the newest delete of each key, so a row costs one lookup however many
+/// delete files there are.
+namespace scan
+
+/// One set of deleted keys over the scan's columns `cols`.
+pub struct KeySet {
+    pub cols: Vec<u64>,
+    /// `cols.len() + 2` words a key: its values, a bit per null value, and the sequence number of its
+    /// newest delete.
+    priv keys: Vec<i64>,
+    /// Open addressing over a power of two: a key's number plus 1, or 0.
+    priv slots: Vec<u32>,
+    /// Bounds of each column over all keys, and whether any key has a null there.
+    priv lo: Vec<i64>,
+    priv hi: Vec<i64>,
+    priv nulls: Vec<bool>,
+    pub newest: i64 = std.i64.MIN,
+}
+
+pub fn KeySet.new(cols: Vec<u64>) -> KeySet {
+    let n: u64 = cols.len()
+    KeySet {
+        cols: cols.clone(), keys: [], slots: Vec<u32> { items: std.buf.filled<u32>(16, 0) },
+        lo: Vec<i64> { items: std.buf.filled<i64>(n, std.i64.MAX) },
+        hi: Vec<i64> { items: std.buf.filled<i64>(n, std.i64.MIN) },
+        nulls: Vec<bool> { items: std.buf.filled<bool>(n, false) },
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_values(k: [i64], n: u64) -> u64 requires n < k.len() {
+    let h: u64 = k[n].to_u64()
+    for i in 0..n {
+        h = (h ^ k[i].to_u64()) * 0x9e37_79b9_7f4a_7c15
+        h ^= h >> 32
+    }
+    h
+}
+
+/// The number of the key equal to `k`'s values and nulls, or the free slot where it belongs.
+@inline
+@overflow(wrap)
+pub fn KeySet.probe(s: KeySet, k: [i64]) -> (Option<u64>, u64) requires k.len() > s.cols.len() {
+    let n: u64 = s.cols.len()
+    let mask: u64 = s.slots.len() - 1
+    let i: u64 = hash_values(k, n) & mask
+    loop {
+        let e: u64 = s.slots[i].to_u64()
+        if e == 0 { return (.None, i) }
+        let from: u64 = (e - 1) * (n + 2)
+        let same: bool = true
+        for j in 0..n + 1 { if s.keys[from + j] != k[j] { same = false } }
+        if same { return (.Some(e - 1), i) }
+        i = (i + 1) & mask
+    }
+}
+
+/// Adds a key: `k` holds its values, 0 for a null, and then the null bits.
+pub fn KeySet.add(mut s: KeySet, k: [i64], seq: i64) requires k.len() == s.cols.len() + 1 {
+    let n: u64 = s.cols.len()
+    s.newest = std.num.max(s.newest, seq)
+    let (old, slot) = s.probe(k)
+    if old is .Some(e) {
+        let at: u64 = e * (n + 2) + n + 1
+        s.keys[at] = std.num.max(s.keys[at], seq)
+        return
+    }
+    for i in 0..n {
+        if ((k[n] >> i.to_i64()) & 1) != 0 { s.nulls[i] = true; continue }
+        s.lo[i] = std.num.min(s.lo[i], k[i])
+        s.hi[i] = std.num.max(s.hi[i], k[i])
+    }
+    for v in k { s.keys.push(v) }
+    s.keys.push(seq)
+    let count: u64 = s.keys.len() / (n + 2)
+    s.slots[slot] = count.to_u32()
+    if count * 2 > s.slots.len() { s.grow() }
+}
+
+pub fn KeySet.grow(mut s: KeySet) {
+    let w: u64 = s.cols.len() + 2
+    s.slots = Vec<u32> { items: std.buf.filled<u32>(s.slots.len() * 4, 0) }
+    for e in 0..s.keys.len() / w {
+        let key: Vec<i64> = s.keys[e * w..e * w + w - 1].to_vec()
+        let (_, slot) = s.probe(key)
+        s.slots[slot] = (e + 1).to_u32()
+    }
+}
+
+pub fn KeySet.len(s: KeySet) -> u64 { s.keys.len() / (s.cols.len() + 2) }
+
+/// Whether a file or row group with column `i` of the key in `lo..=hi`, and nulls or not, could hold
+/// a deleted row.
+pub fn KeySet.reaches(s: KeySet, i: u64, lo: i64, hi: i64, nulls: bool) -> bool {
+    (nulls && s.nulls[i]) || (s.lo[i] <= hi && s.hi[i] >= lo)
+}
+
+/// Clears the batch's live rows whose key was deleted after `seq`. `key` is scratch space.
+pub fn KeySet.clear_deleted(s: KeySet, mut b: Batch, kinds: Vec<Column>, seq: i64, mut key: Vec<i64>) {
+    let n: u64 = s.cols.len()
+    while key.len() < n + 1 { key.push(0) }
+    for w in 0..b.sel.len() {
+        let bits: u64 = b.sel[w]
+        let keep: u64 = bits
+        while bits != 0 {
+            let j: u64 = std.u64.trailing_zeros(bits)
+            let i: u64 = w * 64 + j
+            bits = bits & (bits - 1)
+            let nulls: i64 = 0
+            for k in 0..n {
+                let c: u64 = s.cols[k]
+                let v: i64 = 0
+                let null: bool = false
+                if kinds[c].kind == .Str {
+                    let id: u32 = b.ids[c][i]
+                    null = id == parquet.NULL_ID
+                    v = id.to_i64()
+                } else {
+                    null = b.has_nulls[c] && ((b.valid[c][w] >> j) & 1) == 0
+                    v = b.ints[c][i]
+                }
+                key[k] = if null { 0 } else { v }
+                if null { nulls = nulls | (1i64 << k.to_i64()) }
+            }
+            key[n] = nulls
+            let (hit, _) = s.probe(key[0..n + 1])
+            if hit is .Some(e) && s.keys[e * (n + 2) + n + 1] > seq { keep = keep & ((1u64 << j) ^ std.u64.MAX) }
+        }
+        b.sel[w] = keep
+    }
+}

@@ -1,0 +1,573 @@
+/// Planning: from a footer to self-contained units of work, one per surviving row group, each
+/// knowing its live rows and the byte ranges its columns need.
+namespace scan
+
+/// One column of a unit.
+priv struct UnitColumn {
+    /// The file has no such column, so every row reads as `absent`.
+    priv missing: bool,
+    priv absent: Const,
+    priv spec: parquet.ChunkSpec,
+    priv start: u64,
+    priv len: u64,
+    /// `(offset, len)` of the bytes before the first data page: the dictionary page, if any.
+    priv dict: objstore.Range,
+    /// Empty when the file has no offset index; then the chunk is read whole.
+    priv pages: Vec<parquet.PageLocation>,
+    /// Whether a filter or an equality delete reads the column.
+    priv filter: bool,
+    /// Whether anything does. A filter that statistics proved true for every row needs no bytes.
+    priv used: bool,
+    /// Pages whose every row passes the column's filter.
+    priv proven: Vec<bool>,
+}
+
+/// One row group left after pruning, or a part of one.
+priv struct Unit {
+    priv file: u64,
+    priv rows: u64,
+    /// A bit per row: set when neither page bounds nor deletes rule it out.
+    priv live: Vec<u64>,
+    priv columns: Vec<UnitColumn>,
+    /// The share of live rows expected to pass the filters, in millionths.
+    priv pass_ppm: u64,
+    /// The equality deletes that may hit it, and the sequence number its rows were written at.
+    priv keyed: Vec<u64>,
+    priv seq: i64,
+}
+
+/// A page index still to be fetched, because it lay outside the bytes read with the footer.
+priv fn index_ranges(meta: parquet.FileMetaData, cols: [Option<u64>], spec: ScanSpec) -> Vec<objstore.Range> {
+    let out: Vec<objstore.Range> = []
+    for rg in meta.row_groups {
+        for c in 0..cols.len() {
+            let .Some(k) = cols[c] else { continue }
+            if k >= rg.columns.len() { continue }
+            let cc: view parquet.ColumnChunk = rg.columns[k]
+            if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
+                out.push(objstore.Range { off: cc.offset_index_offset.to_u64(), len: cc.offset_index_length.to_u64() })
+            }
+            if is_filtered(spec, c) && cc.column_index_length > 0 && cc.column_index_offset > 0 {
+                out.push(objstore.Range { off: cc.column_index_offset.to_u64(), len: cc.column_index_length.to_u64() })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_filtered(spec: ScanSpec, col: u64) -> bool {
+    if spec.columns[col].one_of.len() > 0 { return true }
+    for r in spec.ranges {
+        if r.col == col { return true }
+    }
+    false
+}
+
+/// The leaf of `meta` holding each spec column, matched by field id, or by name in a file whose
+/// schema has no field ids at all. Only top-level columns match.
+priv fn resolve_columns(meta: parquet.FileMetaData, spec: ScanSpec) -> Vec<Option<u64>> {
+    let has_ids: bool = false
+    for i in 1..meta.schema.len() {
+        if meta.schema[i].field_id is .Some(_) { has_ids = true }
+    }
+    let out: Vec<Option<u64>> = []
+    for want in spec.columns {
+        let found: Option<u64> = .None
+        let leaf: u64 = 0
+        // How many elements of the enclosing group remain; nested fields are skipped.
+        let nested: i64 = 0
+        for i in 1..meta.schema.len() {
+            let e: view parquet.SchemaElement = meta.schema[i]
+            let kids: i64 = (e.num_children ?? 0).to_i64()
+            let top: bool = nested == 0
+            if nested > 0 { nested -= 1 }
+            nested += kids
+            if kids > 0 { continue }
+            let hit: bool = if has_ids && want.field_id >= 0 { e.field_id == .Some(want.field_id) } else { e.name == want.name || want.aliases.contains(e.name) }
+            if top && hit { found = .Some(leaf) }
+            leaf += 1
+        }
+        out.push(found)
+    }
+    out
+}
+
+priv fn check_kinds(meta: parquet.FileMetaData, spec: ScanSpec) fails { ScanError } {
+    let cols: Vec<Option<u64>> = resolve_columns(meta, spec)
+    for c in 0..cols.len() {
+        if cols[c] is .Some(k) { check_kind(meta, k, spec.columns[c])? }
+    }
+}
+
+priv fn check_kind(meta: parquet.FileMetaData, leaf: u64, want: Column) fails { ScanError } {
+    let pt: parquet.PhysicalType = meta.leaves[leaf].phys_type
+    let ok: bool = match want.kind {
+        .Int => pt == .Int32 || pt == .Int64 || pt == .FixedLenByteArray,
+        .Str => pt == .ByteArray,
+    }
+    if !ok { fail .Column { name: want.name.clone(), why: "stored as ${pt.label()}" } }
+}
+
+/// The part of `lo..=hi` that values in `min..=max` can reach, in millionths of `min..=max`,
+/// taking values as spread evenly.
+@overflow(wrap)
+priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64) -> u64 {
+    if max < lo || min > hi || max < min { return 0 }
+    let a: i64 = if lo > min { lo } else { min }
+    let b: i64 = if hi < max { hi } else { max }
+    let all: f64 = (max - min).to_u64().to_f64() + 1.0
+    let part: f64 = (b - a).to_u64().to_f64() + 1.0
+    std.num.min((part / all * 1000000.0).to_u64() + 1, 1000000)
+}
+
+/// Whether some of `names` could lie in `min..=max`. Truncated bounds are still bounds.
+priv fn any_between(names: [str], min: [u8], max: [u8]) -> bool {
+    for n in names {
+        let b: [u8] = n
+        if std.slice.cmp(b, min) != .Less && std.slice.cmp(b, max) != .Greater { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn clear_rows(mut live: Vec<u64>, from: u64, to: u64) {
+    let i: u64 = from
+    while i < to {
+        if (i & 63) == 0 && to - i >= 64 {
+            live[i >> 6] = 0
+            i += 64
+        } else {
+            live[i >> 6] = live[i >> 6] & ((1u64 << (i & 63)) ^ std.u64.MAX)
+            i += 1
+        }
+    }
+}
+
+/// Whether any of rows `from..to` is live.
+@overflow(wrap)
+priv fn any_live(live: [u64], from: u64, to: u64) -> bool {
+    if from >= to { return false }
+    let a: u64 = from >> 6
+    let b: u64 = (to - 1) >> 6
+    let lo: u64 = std.u64.MAX << (from & 63)
+    let hi: u64 = std.u64.MAX >> (63 - ((to - 1) & 63))
+    if a == b { return (live[a] & lo & hi) != 0 }
+    if (live[a] & lo) != 0 || (live[b] & hi) != 0 { return true }
+    for w in a + 1..b {
+        if live[w] != 0 { return true }
+    }
+    false
+}
+
+priv fn holds(names: [str], x: [u8]) -> bool {
+    for n in names {
+        let b: [u8] = n
+        if std.slice.cmp(b, x) == .Equal { return true }
+    }
+    false
+}
+
+/// Whether every row reading as `v` passes column `c`'s filter.
+priv fn const_passes(spec: ScanSpec, c: u64, v: Const) -> bool {
+    match v {
+        .Null => !is_filtered(spec, c),
+        .Int(x) => match range_of(spec, c) {
+            .Some(r) => x >= r.lo && x <= r.hi,
+            .None => true,
+        },
+        .Text(x) => {
+            let names: [str] = spec.columns[c].one_of
+            names.len() == 0 || holds(names, x)
+        }
+    }
+}
+
+/// Whether bounds prove that every value passes column `c`'s filter. The caller rules out nulls.
+priv fn bounds_prove(spec: ScanSpec, c: u64, pt: parquet.PhysicalType, min: [u8], max: [u8]) -> bool {
+    let names: [str] = spec.columns[c].one_of
+    if names.len() > 0 {
+        // Truncating can only pull bounds apart, so equal bounds are the exact value.
+        if std.slice.cmp(min, max) != .Equal { return false }
+        return holds(names, min)
+    }
+    let .Some(r) = range_of(spec, c) else { return false }
+    let .Some(a) = parquet.int_bound(min, pt) else { return false }
+    let .Some(b) = parquet.int_bound(max, pt) else { return false }
+    a >= r.lo && b <= r.hi
+}
+
+priv fn group_proves(meta: parquet.FileMetaData, g: u64, k: u64, spec: ScanSpec, c: u64) -> bool {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !st.has_min_value || !st.has_max_value || leaf.is_unsigned || leaf.is_non_lex_bytes { return false }
+    if leaf.repetition != .Required && st.null_count != .Some(0) { return false }
+    bounds_prove(spec, c, cm.phys_type, st.min_value, st.max_value)
+}
+
+/// Whether set `s` could hold the key of a row in group `g`.
+priv fn keys_reach(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, s: KeySet) -> bool {
+    for i in 0..s.cols.len() {
+        let c: u64 = s.cols[i]
+        let .Some(k) = cols[c] else {
+            match absent_value(df, c) {
+                .Null => { if !s.reaches(i, std.i64.MAX, std.i64.MIN, true) { return false } }
+                .Int(v) => { if !s.reaches(i, v, v, false) { return false } }
+                .Text(_) => {}
+            }
+            continue
+        }
+        let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { continue }
+        let .Some(st) = cm.statistics else { continue }
+        // Text keys are ids, which have no bounds to compare.
+        if !st.has_min_value || !st.has_max_value || cm.phys_type == .ByteArray || meta.leaves[k].is_unsigned { continue }
+        let .Some(a) = parquet.int_bound(st.min_value, cm.phys_type) else { continue }
+        let .Some(b) = parquet.int_bound(st.max_value, cm.phys_type) else { continue }
+        if !s.reaches(i, a, b, meta.leaves[k].repetition != .Required && st.null_count != .Some(0)) { return false }
+    }
+    true
+}
+
+priv fn absent_value(df: DataFile, c: u64) -> Const { if c < df.absent.len() { df.absent[c].clone() } else { .Null } }
+
+/// A page's bytes and rows: `(first row, one past its last)`.
+@inline
+priv fn page_rows(c: UnitColumn, i: u64, rows: u64) -> (u64, u64) {
+    (c.pages[i].first_row, if i + 1 < c.pages.len() { c.pages[i + 1].first_row } else { rows })
+}
+
+/// Plans the row groups of one file. `bytes` holds everything the page indexes need, at the
+/// places `at` gives.
+priv fn plan_units(
+    file: u64,
+    df: DataFile,
+    file_len: u64,
+    meta: parquet.FileMetaData,
+    bytes: [u8],
+    at: objstore.ReadPlan,
+    spec: ScanSpec,
+    sets: Vec<KeySet>,
+    opt: ScanOptions,
+    mut stats: ScanStats,
+) -> Vec<Unit> fails { parquet.Error } {
+    let cols: Vec<Option<u64>> = resolve_columns(meta, spec)
+    let out: Vec<Unit> = []
+    let first_row: u64 = 0
+    let del: u64 = 0
+    for g in 0..meta.row_groups.len() {
+        let rows: u64 = meta.row_groups[g].num_rows.to_u64()
+        let base: u64 = first_row
+        first_row += rows
+        // This group's slice of the deleted positions.
+        let del_from: u64 = del
+        while del < df.deleted.len() && df.deleted[del] < first_row { del += 1 }
+        stats.groups += 1
+        let pass: u64 = 1000000
+        let keep: bool = rows > 0
+        for c in 0..cols.len() {
+            if cols[c] is .None && !const_passes(spec, c, absent_value(df, c)) { keep = false }
+        }
+        for r in spec.ranges {
+            let .Some(k) = cols[r.col] else { continue }
+            let .Some(p) = group_range_ppm(meta, g, k, r) else { continue }
+            pass = pass * p / 1000000
+            if p == 0 { keep = false; break }
+        }
+        if keep {
+            for c in 0..cols.len() {
+                if spec.columns[c].one_of.len() == 0 { continue }
+                let .Some(k) = cols[c] else { continue }
+                if !group_may_have(meta, g, k, spec.columns[c].one_of) { keep = false; break }
+            }
+        }
+        if !keep {
+            stats.groups_pruned += 1
+            continue
+        }
+        let u = Unit {
+            file: file,
+            rows: rows,
+            live: Vec<u64> { items: std.buf.filled<u64>((rows + 63) / 64, 0) },
+            columns: [],
+            pass_ppm: std.num.max(pass, 1),
+            keyed: [],
+            seq: df.seq,
+        }
+        parquet.sel_all(rows, mut u.live.slice_mut(0, u.live.len()))
+        for i in del_from..del { clear_rows(mut u.live, df.deleted[i] - base, df.deleted[i] - base + 1) }
+        for c in 0..cols.len() {
+            let filter: bool = is_filtered(spec, c)
+            if filter && (match cols[c] { .Some(k) => group_proves(meta, g, k, spec, c), .None => true }) {
+                filter = false
+                stats.proven += 1
+            }
+            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, opt)?
+            col.used = filter || spec.columns[c].output
+            col.absent = absent_value(df, c)
+            u.columns.push(move col)
+        }
+        for k in df.keyed {
+            let set: view KeySet = sets[k]
+            if !keys_reach(meta, g, cols, df, set) { continue }
+            u.keyed.push(k)
+            for c in set.cols {
+                u.columns[c].filter = true
+                u.columns[c].used = true
+            }
+        }
+        prune_pages(meta, g, cols, bytes, at, spec, mut u, mut stats)?
+        if !any_live(u.live, 0, rows) {
+            stats.groups_pruned += 1
+            continue
+        }
+        out.push(move u)
+    }
+    move out
+}
+
+priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, r: IntRange) -> Option<u64> {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
+    let .Some(st) = cm.statistics else { return .None }
+    if st.null_count is .Some(n) && n >= cm.num_values { return .Some(0) }
+    if !st.has_min_value || !st.has_max_value || meta.leaves[k].is_unsigned { return .None }
+    let .Some(min) = parquet.int_bound(st.min_value, cm.phys_type) else { return .None }
+    let .Some(max) = parquet.int_bound(st.max_value, cm.phys_type) else { return .None }
+    .Some(overlap_ppm(min, max, r.lo, r.hi))
+}
+
+priv fn group_may_have(meta: parquet.FileMetaData, g: u64, k: u64, names: Vec<str>) -> bool {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return true }
+    let .Some(st) = cm.statistics else { return true }
+    if !st.has_min_value || !st.has_max_value || meta.leaves[k].is_non_lex_bytes { return true }
+    any_between(names, st.min_value, st.max_value)
+}
+
+priv fn plan_column(
+    meta: parquet.FileMetaData,
+    g: u64,
+    leaf: Option<u64>,
+    file_len: u64,
+    bytes: [u8],
+    at: objstore.ReadPlan,
+    filter: bool,
+    opt: ScanOptions,
+) -> UnitColumn fails { parquet.Error } {
+    let none = objstore.Range { off: 0, len: 0 }
+    let .Some(k) = leaf else {
+        return UnitColumn {
+            missing: true,
+            absent: .Null,
+            spec: parquet.ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: true, rows: 0 },
+            start: 0,
+            len: 0,
+            dict: none,
+            pages: [],
+            filter: filter,
+            used: filter,
+            proven: [],
+        }
+    }
+    let cs: parquet.ChunkSpec = parquet.chunk_spec(meta, g, k)?
+    let (start, len) = parquet.chunk_span(meta, g, k, file_len)?
+    let c = UnitColumn { missing: false, absent: .Null, spec: cs, start: start, len: len, dict: none, pages: [], filter: filter, used: filter, proven: [] }
+    let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
+    if !opt.page_index || cc.offset_index_length <= 0 || cc.offset_index_offset <= 0 { return c }
+    let n: u64 = cc.offset_index_length.to_u64()
+    let .Some(p) = at.locate(cc.offset_index_offset.to_u64(), n) else { return c }
+    let pages: Vec<parquet.PageLocation> = parquet.parse_offset_index(bytes[p..p + n], cs.rows, file_len)?
+    // Everything in the chunk before its first data page is the dictionary. An index that
+    // disagrees with the footer is ignored, not trusted.
+    if pages.len() == 0 || pages[0].offset < start || pages[0].offset > start + len { return c }
+    let last: parquet.PageLocation = pages[pages.len() - 1]
+    if last.offset + last.len > start + len { return c }
+    c.dict = objstore.Range { off: start, len: pages[0].offset - start }
+    c.pages = move pages
+    c
+}
+
+/// Clears the rows of every page whose bounds exclude a filter. Pages of different columns needn't
+/// line up: rows are the common coordinate.
+priv fn prune_pages(
+    meta: parquet.FileMetaData,
+    g: u64,
+    cols: Vec<Option<u64>>,
+    bytes: [u8],
+    at: objstore.ReadPlan,
+    spec: ScanSpec,
+    mut u: Unit,
+    mut stats: ScanStats,
+) fails { parquet.Error } {
+    let est: u64 = 1000000
+    let any: bool = false
+    for c in 0..cols.len() {
+        let .Some(k) = cols[c] else { continue }
+        if !u.columns[c].filter || !is_filtered(spec, c) || u.columns[c].pages.len() == 0 { continue }
+        let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
+        if cc.column_index_length <= 0 || cc.column_index_offset <= 0 { continue }
+        let n: u64 = cc.column_index_length.to_u64()
+        let .Some(p) = at.locate(cc.column_index_offset.to_u64(), n) else { continue }
+        let np: u64 = u.columns[c].pages.len()
+        let ci: parquet.ColumnIndex = parquet.parse_column_index(bytes[p..p + n], np)?
+        let pt: parquet.PhysicalType = u.columns[c].spec.phys_type
+        let col_est: u64 = 0
+        let leaf: view parquet.LeafColumn = meta.leaves[k]
+        let plain: bool = !leaf.is_unsigned && !leaf.is_non_lex_bytes
+        for i in 0..np {
+            let no_nulls: bool = leaf.repetition == .Required || (i < ci.nulls.len() && ci.nulls[i] == 0)
+            u.columns[c].proven.push(plain && no_nulls && !ci.null_pages[i] && bounds_prove(spec, c, pt, ci.mins[i], ci.maxs[i]))
+            let (from, to) = page_rows(u.columns[c], i, u.rows)
+            let ppm: u64 = 1000000
+            if ci.null_pages[i] {
+                ppm = 0
+            } else {
+                for r in spec.ranges {
+                    if r.col != c || meta.leaves[k].is_unsigned { continue }
+                    let .Some(min) = parquet.int_bound(ci.mins[i], pt) else { continue }
+                    let .Some(max) = parquet.int_bound(ci.maxs[i], pt) else { continue }
+                    ppm = std.num.min(ppm, overlap_ppm(min, max, r.lo, r.hi))
+                }
+                let names: [str] = spec.columns[c].one_of
+                if names.len() > 0 && !meta.leaves[k].is_non_lex_bytes && !any_between(names, ci.mins[i], ci.maxs[i]) { ppm = 0 }
+            }
+            if ppm == 0 {
+                stats.pages_pruned += 1
+                clear_rows(mut u.live, from, to)
+            }
+            col_est += ppm * (to - from) / u.rows
+        }
+        any = true
+        est = est * col_est / 1000000
+    }
+    if any { u.pass_ppm = std.num.max(est, 1) }
+}
+
+/// Adds the ranges column `c` needs for the rows still live: its dictionary and every page with a
+/// live row, or the whole chunk when its pages aren't indexed. Returns the bytes left out.
+priv fn want_column(u: Unit, c: u64, mut out: Vec<objstore.Range>) -> u64 {
+    let col: view UnitColumn = u.columns[c]
+    if col.missing || !col.used { return 0 }
+    if col.pages.len() == 0 {
+        out.push(objstore.Range { off: col.start, len: col.len })
+        return 0
+    }
+    let left_out: u64 = 0
+    let any: bool = false
+    for i in 0..col.pages.len() {
+        let (from, to) = page_rows(col, i, u.rows)
+        if any_live(u.live, from, to) {
+            out.push(objstore.Range { off: col.pages[i].offset, len: col.pages[i].len })
+            any = true
+        } else {
+            left_out += col.pages[i].len
+        }
+    }
+    if any && col.dict.len > 0 { out.push(col.dict) }
+    left_out
+}
+
+/// Drops the filters that page bounds prove true for every row still live.
+priv fn drop_proven(mut u: Unit, spec: ScanSpec, mut stats: ScanStats) {
+    for c in 0..u.columns.len() {
+        if !u.columns[c].filter || !is_filtered(spec, c) || u.columns[c].proven.len() == 0 { continue }
+        let all: bool = true
+        for i in 0..u.columns[c].pages.len() {
+            let (from, to) = page_rows(u.columns[c], i, u.rows)
+            if !u.columns[c].proven[i] && any_live(u.live, from, to) { all = false }
+        }
+        if !all { continue }
+        u.columns[c].filter = false
+        u.columns[c].used = spec.columns[c].output
+        stats.proven += 1
+    }
+}
+
+/// The share of `u`'s live payload bytes expected to be needed once the filters have run, in
+/// millionths, if matches fall independently: a page of `r` rows is needed unless all `r` miss.
+priv fn expected_coverage_ppm(u: Unit) -> u64 {
+    let bytes: f64 = 0.0
+    let need: f64 = 0.0
+    let miss: f64 = 1.0 - u.pass_ppm.to_f64() / 1000000.0
+    for c in u.columns {
+        if c.filter || c.missing || !c.used { continue }
+        for i in 0..c.pages.len() {
+            let (from, to) = page_rows(c, i, u.rows)
+            if !any_live(u.live, from, to) { continue }
+            bytes += c.pages[i].len.to_f64()
+            need += c.pages[i].len.to_f64() * (1.0 - std.f64.pow(miss, (to - from).to_f64()))
+        }
+    }
+    if bytes == 0.0 { 1000000 } else { (need / bytes * 1000000.0).to_u64() }
+}
+
+/// Opens column `c` over bytes laid out by `at`.
+priv fn open_column(u: Unit, c: u64, bytes: [u8], at: objstore.ReadPlan) -> parquet.ColumnCursor fails { parquet.Error } {
+    let col: view UnitColumn = u.columns[c]
+    if col.pages.len() == 0 {
+        let .Some(p) = at.locate(col.start, col.len) else { fail .Truncated }
+        return parquet.cursor_open(bytes, col.spec, p, col.len)?
+    }
+    let refs: Vec<parquet.PageRef> = Vec.with_capacity(col.pages.len())
+    for i in 0..col.pages.len() {
+        let (from, to) = page_rows(col, i, u.rows)
+        let where_at: Option<u64> = at.locate(col.pages[i].offset, col.pages[i].len)
+        let wanted: bool = where_at is .Some(_) && any_live(u.live, from, to)
+        refs.push(parquet.PageRef { rows: to - from, at: where_at ?? 0, len: col.pages[i].len, fetched: wanted })
+    }
+    // A column with no live page has no dictionary to read either.
+    let dict: (u64, u64) = match at.locate(col.dict.off, col.dict.len) {
+        .Some(p) => (p, col.dict.len),
+        .None => (0, 0),
+    }
+    parquet.cursor_open_pages(bytes, col.spec, dict, move refs)?
+}
+
+/// Bytes of pages holding a live row, over the columns of one side.
+priv fn live_bytes(u: Unit, filter: bool) -> u64 {
+    let n: u64 = 0
+    for c in u.columns {
+        if c.filter != filter || c.missing || !c.used { continue }
+        if c.pages.len() == 0 { n += c.len }
+        for i in 0..c.pages.len() {
+            let (from, to) = page_rows(c, i, u.rows)
+            if any_live(u.live, from, to) { n += c.pages[i].len }
+        }
+    }
+    n
+}
+
+/// Cuts a unit into up to `parts` with about equal bytes, at page starts of its largest column, so
+/// that one big row group keeps several workers busy. Each part keeps the whole row group's rows
+/// and has only its own share live.
+priv fn split_unit(move u: Unit, parts: u64) -> Vec<Unit> {
+    let widest: u64 = 0
+    for c in 0..u.columns.len() {
+        if u.columns[c].missing || !u.columns[c].used { continue }
+        // Without an index every part would read the whole chunk.
+        if u.columns[c].pages.len() == 0 { return [move u] }
+        if !u.columns[widest].used || u.columns[widest].missing || u.columns[c].len > u.columns[widest].len { widest = c }
+    }
+    if parts < 2 || u.columns[widest].pages.len() < 2 { return [move u] }
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..u.columns[widest].pages.len() {
+        let (from, to) = page_rows(u.columns[widest], i, u.rows)
+        let n: u64 = if any_live(u.live, from, to) { u.columns[widest].pages[i].len } else { 0 }
+        sizes.push(n)
+        total += n
+    }
+    let cuts: Vec<u64> = [0]
+    let seen: u64 = 0
+    for i in 0..sizes.len() {
+        if seen * parts >= total * cuts.len() && seen > 0 && cuts.len() < parts { cuts.push(u.columns[widest].pages[i].first_row) }
+        seen += sizes[i]
+    }
+    cuts.push(u.rows)
+    let out: Vec<Unit> = []
+    for k in 0..cuts.len() - 1 {
+        let p: Unit = u.clone()
+        clear_rows(mut p.live, 0, cuts[k])
+        clear_rows(mut p.live, cuts[k + 1], u.rows)
+        if any_live(p.live, 0, u.rows) { out.push(move p) }
+    }
+    out
+}

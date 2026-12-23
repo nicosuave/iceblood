@@ -1,0 +1,667 @@
+/// Typed, batch-at-a-time column cursors over one row group: the general materialization API the
+/// upstream reader lacks. A cursor walks page headers without decompressing, so rows skipped in
+/// whole pages cost a header parse, and it loads its dictionary only when a page needs one.
+///
+/// Rows are addressed in row-group order. Callers pull at most [[BATCH]] rows per call.
+namespace parquet
+
+/// The most rows one cursor call decodes.
+pub const BATCH: u64 = 4096
+/// `BATCH / 64`: the words in a batch's selection or validity bitmap.
+pub const BATCH_WORDS: u64 = 64
+/// The id [[cursor_read_ids]] gives a null, or a string missing from a fixed [[StrTable]].
+pub const NO_ID: u32 = 0xffff_ffff
+/// The id of a null.
+pub const NULL_ID: u32 = 0xffff_fffe
+
+@derive(Copy, Eq)
+priv enum PageMode {
+    Plain
+    Dict
+    Delta
+    /// The page wasn't fetched: its rows read as zeros that match nothing.
+    Absent
+}
+
+/// What a cursor did, for `EXPLAIN ANALYZE`-style accounting.
+@derive(Copy, Eq, Show)
+pub struct CursorStats {
+    pub pages: u64 = 0,
+    pub pages_skipped: u64 = 0,
+    pub bytes_read: u64 = 0,
+    pub bytes_skipped: u64 = 0,
+    pub bytes_decoded: u64 = 0,
+}
+
+pub fn CursorStats.add(mut a: CursorStats, b: CursorStats) {
+    a.pages += b.pages
+    a.pages_skipped += b.pages_skipped
+    a.bytes_read += b.bytes_read
+    a.bytes_skipped += b.bytes_skipped
+    a.bytes_decoded += b.bytes_decoded
+}
+
+/// Strings interned to dense ids. A fixed table answers [[NO_ID]] for strings it doesn't hold.
+pub struct StrTable {
+    priv ids: Map<Vec<u8>, u32>,
+    priv fixed: bool,
+}
+
+pub fn StrTable.new() -> StrTable { StrTable { ids: Map.new(), fixed: false } }
+
+/// A table holding exactly `names`, where `names[i]` has id `i`.
+pub fn StrTable.fixed(names: [str]) -> StrTable {
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    for i in 0..names.len() { ids.insert(std.bytes.of_str(names[i]), i.to_u32()) }
+    StrTable { ids: move ids, fixed: true }
+}
+
+pub fn StrTable.len(t: StrTable) -> u64 { t.ids.len() }
+/// The interned strings, in id order.
+pub fn StrTable.names(t: StrTable) -> [Vec<u8>] { t.ids.keys_view() }
+
+/// The id of `s`, adding it to a table that isn't fixed.
+pub fn StrTable.intern(mut t: StrTable, s: [u8]) -> u32 {
+    let at: Option<u64> = (try t.ids.index_of_slice(s)).ok()
+    if at is .Some(i) { return i.to_u32() }
+    if t.fixed { return NO_ID }
+    let id: u32 = t.ids.len().to_u32()
+    let key: Vec<u8> = []
+    key.push_bytes(s)
+    t.ids.insert(move key, id)
+    id
+}
+
+/// One data page of a chunk, located by an offset index: `len` bytes, header included, at `at`
+/// in the bytes the caller hands the cursor. The caller has no use for the rows of a page it didn't
+/// fetch: they read as 0 or [[NO_ID]] and match no range.
+@derive(Copy, Eq, Show)
+pub struct PageRef {
+    pub rows: u64,
+    pub at: u64,
+    pub len: u64,
+    pub fetched: bool,
+}
+
+/// What decoding a chunk needs to know from the footer.
+@derive(Copy, Eq, Show)
+pub struct ChunkSpec {
+    pub codec: CompressionCodec,
+    pub phys_type: PhysicalType,
+    pub optional: bool,
+    pub rows: u64,
+    /// Bytes per value of a `FIXED_LEN_BYTE_ARRAY`.
+    pub type_length: u64 = 0,
+}
+
+/// A read position in one column chunk.
+pub struct ColumnCursor {
+    priv codec: CompressionCodec,
+    priv pt: PhysicalType,
+    priv optional: bool,
+    priv width: u64,
+    priv pos: u64,
+    priv end: u64,
+    priv rows_left: u64,
+    // Set when an offset index located the pages; otherwise `pos..end` is walked by header.
+    priv pages: Vec<PageRef>,
+    priv page_at: u64,
+    // The current data page. `pending` means only its header has been read.
+    priv page_left: u64,
+    priv page_row: u64,
+    priv pending: bool,
+    priv hdr: Option<PageHeader>,
+    priv body: u64,
+    priv body_len: u64,
+    priv mode: PageMode,
+    priv all_valid: bool,
+    priv in_buf: bool,
+    priv val_at: u64,
+    priv val_end: u64,
+    priv rle: RleState,
+    // The chunk's dictionary, decoded on first use.
+    priv dict_hdr: Option<PageHeader>,
+    priv dict_body: u64,
+    priv dict_loaded: bool,
+    priv dict_len: u64,
+    priv lut: Vec<u8>,
+    priv lut_lo: i64,
+    priv lut_hi: i64,
+    priv lut_ready: bool,
+    priv remap: Vec<u32>,
+    priv remap_ready: bool,
+    priv codes: Vec<u32>,
+    priv dense: Vec<i64>,
+    priv hit: Vec<u8>,
+    priv sc: QueryScratch,
+    pub stats: CursorStats,
+}
+
+/// The footer facts for column `col` of row group `rg`.
+pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Error } {
+    check_col_index(meta, col)?
+    if rg >= meta.row_groups.len() || col >= meta.row_groups[rg].columns.len() { fail .InvalidPage }
+    let rep: RepetitionType = meta.leaves[col].repetition
+    if rep == .Repeated { fail .UnsupportedSchema { msg: "repeated columns are not supported" } }
+    let .Some(cm) = meta.row_groups[rg].columns[col].meta_data else { fail .InvalidPage }
+    ChunkSpec {
+        codec: cm.codec,
+        phys_type: meta.leaves[col].phys_type,
+        optional: rep == .Optional,
+        rows: meta.row_groups[rg].num_rows.to_u64(),
+        type_length: if meta.leaves[col].type_length > 0 { meta.leaves[col].type_length.to_u64() } else { 0 },
+    }
+}
+
+priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
+    ColumnCursor {
+        codec: spec.codec,
+        pt: spec.phys_type,
+        optional: spec.optional,
+        width: if spec.phys_type == .Int32 { 4 } else if spec.phys_type == .Int64 { 8 } else { spec.type_length },
+        pos: 0,
+        end: 0,
+        rows_left: spec.rows,
+        pages: [],
+        page_at: 0,
+        page_left: 0,
+        page_row: 0,
+        pending: false,
+        hdr: .None,
+        body: 0,
+        body_len: 0,
+        mode: .Plain,
+        all_valid: true,
+        in_buf: false,
+        val_at: 0,
+        val_end: 0,
+        rle: RleState { pos: 0, bw: 0, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 },
+        dict_hdr: .None,
+        dict_body: 0,
+        dict_loaded: false,
+        dict_len: 0,
+        lut: [],
+        lut_lo: 0,
+        lut_hi: 0,
+        lut_ready: false,
+        remap: [],
+        remap_ready: false,
+        codes: Vec<u32> { items: std.buf.filled<u32>(BATCH, 0) },
+        dense: Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) },
+        hit: Vec<u8> { items: std.buf.filled<u8>(BATCH, 0) },
+        sc: QueryScratch.new(),
+        stats: CursorStats {},
+    }
+}
+
+/// Opens a chunk with no offset index: `bytes[start..start + len]` is the whole chunk. Every
+/// later call on the cursor takes the same `bytes`.
+pub fn cursor_open(bytes: [u8], spec: ChunkSpec, start: u64, len: u64) -> ColumnCursor fails { Error } {
+    if start > bytes.len() || len > bytes.len() - start { fail .Truncated }
+    let c = cursor_new(spec)
+    c.pos = start
+    c.end = start + len
+    c
+}
+
+/// Opens a chunk whose pages an offset index located. `dict` is the `(at, len)` of the dictionary
+/// page in `bytes`, with `len == 0` when there is none.
+pub fn cursor_open_pages(bytes: [u8], spec: ChunkSpec, dict: (u64, u64), move pages: Vec<PageRef>) -> ColumnCursor fails { Error } {
+    let rows: u64 = 0
+    for p in pages {
+        if p.fetched && (p.at > bytes.len() || p.len > bytes.len() - p.at) { fail .Truncated }
+        if p.rows > MAX_RG_ROWS - rows { fail .SizeLimit }
+        rows += p.rows
+    }
+    if rows != spec.rows { fail .InvalidPage }
+    let c = cursor_new(spec)
+    let (at, len) = dict
+    if len > 0 {
+        if at > bytes.len() || len > bytes.len() - at { fail .Truncated }
+        let (hdr, body) = parse_page_header(bytes[0..at + len], at)?
+        if hdr.page_type != .DictionaryPage { fail .InvalidDictionary }
+        c.dict_hdr = .Some(move hdr)
+        c.dict_body = body
+    }
+    c.pages = move pages
+    c
+}
+
+/// Reads headers up to the next data page, leaving that page undecoded.
+@overflow(wrap)
+priv fn cursor_next_page(mut c: ColumnCursor, file: [u8]) fails { Error } {
+    if c.pages.len() > 0 {
+        while c.page_at < c.pages.len() && c.pages[c.page_at].rows == 0 { c.page_at += 1 }
+        if c.page_at >= c.pages.len() { fail .Truncated }
+        let p: PageRef = c.pages[c.page_at]
+        c.page_at += 1
+        // The header is parsed only if the page is decoded.
+        c.hdr = .None
+        c.body = p.at
+        c.body_len = p.len
+        c.page_left = p.rows
+        c.page_row = 0
+        c.pending = true
+        c.stats.pages += 1
+        return
+    }
+    loop {
+        if c.pos >= c.end { fail .Truncated }
+        let (hdr, body) = parse_page_header(file[0..c.end], c.pos)?
+        let blen: u64 = hdr.compressed_page_size.to_u64()
+        c.pos = body + blen
+        if hdr.page_type == .DictionaryPage {
+            if c.dict_hdr is .Some(_) { fail .InvalidDictionary }
+            c.dict_hdr = .Some(move hdr)
+            c.dict_body = body
+            continue
+        }
+        if hdr.page_type == .IndexPage { continue }
+        let rows: u64 = data_page_num_values(hdr)?
+        if rows > c.rows_left { fail .InvalidPage }
+        if rows == 0 { continue }
+        c.hdr = .Some(move hdr)
+        c.body = body
+        c.body_len = blen
+        c.page_left = rows
+        c.page_row = 0
+        c.pending = true
+        c.stats.pages += 1
+        return
+    }
+}
+
+priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
+    if c.dict_loaded { return }
+    let .Some(dh) = c.dict_hdr else { fail .InvalidDictionary }
+    let blen: u64 = dh.compressed_page_size.to_u64()
+    let body: [u8] = file[c.dict_body..c.dict_body + blen]
+    if c.pt == .FixedLenByteArray {
+        let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
+        let raw: u64 = dh.uncompressed_page_size.to_u64()
+        let n: u64 = d.num_values.to_u64()
+        let w: u64 = plain_width(c.pt, c.width)?
+        if n > raw / w { fail .InvalidDictionary }
+        decompress_page_into(c.codec, body, raw, mut c.sc.zstd, mut c.sc.dict_buf)?
+        c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+        plain_be_i64(c.sc.dict_buf, w, n, mut c.sc.dict_i64.slice_mut(0, n))?
+        c.dict_len = n
+    } else {
+        c.dict_len = load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)?
+    }
+    c.stats.bytes_read += blen
+    c.dict_loaded = true
+}
+
+/// Decompresses the current page and positions the value stream at `c.page_row`.
+@overflow(wrap)
+priv fn cursor_materialize(mut c: ColumnCursor, file: [u8]) fails { Error } {
+    if !c.pending { return }
+    if c.hdr is .None {
+        let p: PageRef = c.pages[c.page_at - 1]
+        if !p.fetched {
+            c.pending = false
+            c.all_valid = true
+            c.mode = .Absent
+            return
+        }
+        let (h, body) = parse_page_header(file[0..p.at + p.len], p.at)?
+        if data_page_num_values(h)? != p.rows { fail .InvalidPage }
+        c.body = body
+        c.body_len = h.compressed_page_size.to_u64()
+        c.hdr = .Some(move h)
+    }
+    let .Some(hdr) = c.hdr else { fail .InvalidPage }
+    let body: [u8] = file[c.body..c.body + c.body_len]
+    let pp: PreparedPage = prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)?
+    c.pending = false
+    c.stats.bytes_read += c.body_len
+    c.stats.bytes_decoded += hdr.uncompressed_page_size.to_u64()
+    c.all_valid = pp.all_valid
+    c.in_buf = pp.in_page_buf
+    c.val_at = if pp.in_page_buf { pp.val_start } else { c.body + pp.val_start }
+    c.val_end = c.val_at + pp.val_len
+    if pp.encoding == .Plain {
+        c.mode = .Plain
+    } else if pp.encoding == .RleDictionary || pp.encoding == .PlainDictionary {
+        c.mode = .Dict
+        cursor_load_dict(mut c, file)?
+        if pp.val_len == 0 {
+            if pp.non_null > 0 { fail .Truncated }
+        } else {
+            let bw: u64 = (if c.in_buf { c.sc.page_buf[c.val_at] } else { file[c.val_at] }).to_u64()
+            if bw > 32 { fail .InvalidBitWidth { width: bw } }
+            c.rle = RleState { pos: c.val_at + 1, bw: bw, run_left: 0, run_val: 0, lit_left: 0, lit_idx: 0 }
+        }
+    } else if pp.encoding == .DeltaBinaryPacked && (c.pt == .Int32 || c.pt == .Int64) {
+        c.mode = .Delta
+        let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file[c.val_at..c.val_end] }
+        let _ = decode_delta_binary_packed_i64(src, pp.non_null, c.pt == .Int32, mut c.sc.delta_vals)?
+        c.val_at = 0
+        c.val_end = c.sc.delta_vals.len()
+    } else {
+        fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
+    }
+    if c.page_row > 0 {
+        let r: u64 = c.page_row
+        c.page_row = 0
+        cursor_drop_values(mut c, file, r)?
+        c.page_row = r
+    }
+}
+
+/// How many of the page's rows `c.page_row..c.page_row + rows` hold a value.
+@overflow(wrap)
+priv fn cursor_non_null(c: ColumnCursor, rows: u64) -> u64 {
+    if c.all_valid { return rows }
+    let n: u64 = 0
+    let at: u64 = c.page_row
+    let left: u64 = rows
+    while left > 0 {
+        let take: u64 = if left < 64 { left } else { 64 }
+        n += popcount64(bits_at(c.sc.def_bits, at, take))
+        at += take
+        left -= take
+    }
+    n
+}
+
+/// Moves the value stream past the next `rows` rows of a materialized page.
+@overflow(wrap)
+priv fn cursor_drop_values(mut c: ColumnCursor, file: [u8], rows: u64) fails { Error } {
+    let nn: u64 = cursor_non_null(c, rows)
+    match c.mode {
+        .Dict => {
+            if c.in_buf { rle_skip(c.sc.page_buf[0..c.val_end], mut c.rle, nn)? } else { rle_skip(file[0..c.val_end], mut c.rle, nn)? }
+        }
+        .Delta => {
+            if nn > c.val_end - c.val_at { fail .Truncated }
+            c.val_at += nn
+        }
+        .Absent => {}
+        .Plain => {
+            if c.pt == .ByteArray {
+                let src: [u8] = if c.in_buf { c.sc.page_buf[0..c.val_end] } else { file[0..c.val_end] }
+                let p: u64 = c.val_at
+                for _ in 0..nn {
+                    if c.val_end - p < 4 { fail .Truncated }
+                    let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
+                    if sl > c.val_end - p - 4 { fail .Truncated }
+                    p += 4 + sl
+                }
+                c.val_at = p
+            } else {
+                let w: u64 = plain_width(c.pt, c.width)?
+                if nn > (c.val_end - c.val_at) / w { fail .Truncated }
+                c.val_at += nn * w
+            }
+        }
+    }
+}
+
+/// Integer columns: `INT32`, `INT64`, and decimals stored as fixed-length bytes.
+priv fn plain_width(pt: PhysicalType, width: u64) -> u64 fails { Error } {
+    if pt != .Int32 && pt != .Int64 && pt != .FixedLenByteArray || width == 0 {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+    width
+}
+
+/// Big-endian two's-complement values of `w` bytes, as decimals are stored. Fails `Overflow` for
+/// one that needs more than 64 bits.
+@overflow(wrap)
+priv fn plain_be_i64(src: [u8], w: u64, n: u64, mut out: [i64]) fails { Error } requires w > 0 && n <= out.len() && n * w <= src.len() {
+    for i in 0..n {
+        let p: u64 = i * w
+        let v: i64 = if src[p] >= 128 { -1 } else { 0 }
+        for k in 0..w {
+            if k + 8 < w && src[p + k] != (if src[p] >= 128 { 255u8 } else { 0u8 }) { fail .Overflow }
+            v = (v << 8) | src[p + k].to_i64()
+        }
+        if (v < 0) != (src[p] >= 128) { fail .Overflow }
+        out[i] = v
+    }
+}
+
+/// Skips `n` rows. Pages skipped whole are never decompressed.
+@overflow(wrap)
+pub fn cursor_skip(mut c: ColumnCursor, file: [u8], n: u64) fails { Error } {
+    let left: u64 = n
+    while left > 0 {
+        if c.page_left == 0 { cursor_next_page(mut c, file)? }
+        let take: u64 = if left < c.page_left { left } else { c.page_left }
+        if c.pending {
+            if c.page_row == 0 && take == c.page_left {
+                c.stats.pages_skipped += 1
+                c.stats.bytes_skipped += c.body_len
+                c.pending = false
+            }
+        } else {
+            cursor_drop_values(mut c, file, take)?
+        }
+        c.page_row += take
+        c.page_left -= take
+        c.rows_left -= take
+        left -= take
+    }
+}
+
+/// Readies the page holding the next row and returns how many of `want` rows it covers.
+@inline
+priv fn cursor_segment(mut c: ColumnCursor, file: [u8], want: u64) -> u64 fails { Error } {
+    if c.page_left == 0 { cursor_next_page(mut c, file)? }
+    cursor_materialize(mut c, file)?
+    if want < c.page_left { want } else { c.page_left }
+}
+
+@inline
+@overflow(wrap)
+priv fn cursor_advance(mut c: ColumnCursor, rows: u64) {
+    c.page_row += rows
+    c.page_left -= rows
+    c.rows_left -= rows
+}
+
+/// Unpacks `nn` dictionary codes into `c.codes[0..nn]`, each checked against the dictionary.
+priv fn cursor_codes(mut c: ColumnCursor, file: [u8], nn: u64) fails { Error } {
+    let dst: [u32] = c.codes.slice_mut(0, nn)
+    if c.in_buf {
+        rle_fill(c.sc.page_buf[0..c.val_end], mut c.rle, nn, mut dst)?
+    } else {
+        rle_fill(file[0..c.val_end], mut c.rle, nn, mut dst)?
+    }
+    if nn > 0 && codes_max(dst).to_u64() >= c.dict_len { fail .InvalidDictionary }
+}
+
+/// Decodes `nn` consecutive integers into `out`, sign-extending `INT32`.
+@overflow(wrap)
+priv fn cursor_ints(mut c: ColumnCursor, file: [u8], nn: u64, mut out: [i64]) fails { Error } {
+    match c.mode {
+        .Dict => {
+            cursor_codes(mut c, file, nn)?
+            if c.pt != .Int32 {
+                gather_i64(c.codes[0..nn], c.sc.dict_i64, mut out)
+            } else {
+                gather_i32_i64(c.codes[0..nn], c.sc.dict_i32, mut out)
+            }
+        }
+        .Delta => {
+            if nn > c.val_end - c.val_at { fail .Truncated }
+            for i in 0..nn { out[i] = c.sc.delta_vals[c.val_at + i] }
+            c.val_at += nn
+        }
+        .Absent => {
+            for i in 0..nn { out[i] = 0 }
+        }
+        .Plain => {
+            let w: u64 = plain_width(c.pt, c.width)?
+            if nn > (c.val_end - c.val_at) / w { fail .Truncated }
+            let end: u64 = c.val_at + nn * w
+            let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..end] } else { file[c.val_at..end] }
+            if c.pt == .Int64 { plain_i64(src, mut out) } else if c.pt == .Int32 { plain_i32_i64(src, mut out) } else { plain_be_i64(src, w, nn, mut out)? }
+            c.val_at = end
+        }
+    }
+}
+
+/// Reads the next `n` integers (`INT32` or `INT64`, so also dates and decimals up to 18 digits)
+/// into `out`. Returns whether any is null; then `valid` has a bit per row and nulls read as 0.
+@overflow(wrap)
+pub fn cursor_read_i64(mut c: ColumnCursor, file: [u8], n: u64, mut out: [i64], mut valid: [u64]) -> bool fails { Error }
+    requires n <= BATCH && n <= out.len() && valid.len() >= BATCH_WORDS
+{
+    let _ = plain_width(c.pt, c.width)?
+    let nulls: bool = false
+    let at: u64 = 0
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        if c.all_valid {
+            cursor_ints(mut c, file, rows, mut out[at..at + rows])?
+        } else {
+            if !nulls {
+                for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
+                nulls = true
+            }
+            let nn: u64 = cursor_non_null(c, rows)
+            let tmp: Vec<i64> = std.mem.take(mut c.dense)
+            cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
+            let k: u64 = 0
+            for i in 0..rows {
+                if bitset_test(c.sc.def_bits, c.page_row + i) {
+                    out[at + i] = tmp[k]
+                    k += 1
+                } else {
+                    out[at + i] = 0
+                    bitset_clear(mut valid, at + i)
+                }
+            }
+            c.dense = move tmp
+        }
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+    nulls
+}
+
+/// Clears the bits of `sel` for the next `n` rows whose value is null or outside `lo..=hi`.
+/// Dictionary pages test each distinct value once. One cursor serves one range.
+@overflow(wrap)
+pub fn cursor_and_range(mut c: ColumnCursor, file: [u8], n: u64, lo: i64, hi: i64, mut sel: [u64]) fails { Error }
+    requires n <= BATCH && sel.len() >= BATCH_WORDS && lo <= hi
+{
+    let _ = plain_width(c.pt, c.width)?
+    let at: u64 = 0
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        let nn: u64 = cursor_non_null(c, rows)
+        if c.mode == .Dict {
+            if !c.lut_ready || c.lut_lo != lo || c.lut_hi != hi {
+                c.lut.clear()
+                for i in 0..c.dict_len {
+                    let v: i64 = if c.pt != .Int32 { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
+                    c.lut.push(if v >= lo && v <= hi { 1 } else { 0 })
+                }
+                c.lut_lo = lo
+                c.lut_hi = hi
+                c.lut_ready = true
+            }
+            cursor_codes(mut c, file, nn)?
+            gather_u8(c.codes[0..nn], c.lut, mut c.hit.slice_mut(at, at + nn))
+        } else if c.mode == .Absent {
+            for i in 0..nn { c.hit[at + i] = 0 }
+        } else {
+            let tmp: Vec<i64> = std.mem.take(mut c.dense)
+            cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
+            range_hits(tmp[0..nn], lo, hi, mut c.hit.slice_mut(at, at + nn))
+            c.dense = move tmp
+        }
+        if !c.all_valid {
+            // Spread the dense hits over their rows, last row first so none is overwritten early.
+            let k: u64 = nn
+            for j in 0..rows {
+                let i: u64 = rows - 1 - j
+                if bitset_test(c.sc.def_bits, c.page_row + i) {
+                    k -= 1
+                    c.hit[at + i] = c.hit[at + k]
+                } else {
+                    c.hit[at + i] = 0
+                }
+            }
+        }
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+    and_hits(c.hit, n, mut sel)
+}
+
+/// Reads the next `n` strings as ids in `names`. Each chunk dictionary is translated once.
+/// One cursor serves one table.
+@overflow(wrap)
+pub fn cursor_read_ids(mut c: ColumnCursor, file: [u8], n: u64, mut names: StrTable, mut out: [u32]) fails { Error }
+    requires n <= BATCH && n <= out.len()
+{
+    if c.pt != .ByteArray { fail .UnsupportedType { code: physical_type_code(c.pt) } }
+    let at: u64 = 0
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        let nn: u64 = cursor_non_null(c, rows)
+        if c.mode == .Dict {
+            if !c.remap_ready {
+                for i in 0..c.dict_len {
+                    c.remap.push(names.intern(c.sc.dict_str_data[c.sc.dict_str_off[i]..c.sc.dict_str_off[i + 1]]))
+                }
+                c.remap_ready = true
+            }
+            cursor_codes(mut c, file, nn)?
+            gather_u32(c.codes[0..nn], c.remap, mut out[at..at + nn])
+        } else if c.mode == .Absent {
+            for i in 0..nn { out[at + i] = NO_ID }
+        } else {
+            let src: [u8] = if c.in_buf { c.sc.page_buf[0..c.val_end] } else { file[0..c.val_end] }
+            let p: u64 = c.val_at
+            for i in 0..nn {
+                if c.val_end - p < 4 { fail .Truncated }
+                let sl: u64 = std.bytes.load_u32_le(src, p).to_u64()
+                if sl > c.val_end - p - 4 { fail .Truncated }
+                out[at + i] = names.intern(src[p + 4..p + 4 + sl])
+                p += 4 + sl
+            }
+            c.val_at = p
+        }
+        if !c.all_valid {
+            let k: u64 = nn
+            for j in 0..rows {
+                let i: u64 = rows - 1 - j
+                if bitset_test(c.sc.def_bits, c.page_row + i) {
+                    k -= 1
+                    out[at + i] = out[at + k]
+                } else {
+                    out[at + i] = NULL_ID
+                }
+            }
+        }
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+}
+
+/// The `(start, len)` of a column chunk in its file.
+pub fn chunk_span(meta: FileMetaData, rg: u64, col: u64, file_len: u64) -> (u64, u64) fails { Error } {
+    let (_, _, start, len) = resolve_chunk_loc(meta, rg, col, file_len)?
+    (start, len)
+}
+
+/// Parses a footer from the last bytes of a file. `.Err(n)` means it takes the last `n` bytes.
+pub fn read_metadata_tail(tail: [u8], file_len: u64) -> Result<FileMetaData, u64> fails { Error } {
+    let n: u64 = tail.len()
+    if n < 8 || file_len < 12 { fail .Truncated }
+    let len: u64 = parse_footer_len(tail[n - 8..n], file_len)?
+    if len + 8 > n { return .Err(len + 8) }
+    .Ok(parse_file_metadata(tail[n - 8 - len..n - 8])?)
+}
+
+/// Bytes from the start of a file's footer to its end, given at least the last 8 bytes.
+pub fn footer_length(tail: [u8]) -> u64 {
+    if tail.len() < 8 { return tail.len() }
+    std.bytes.load_u32_le(tail, tail.len() - 8).to_u64() + 8
+}

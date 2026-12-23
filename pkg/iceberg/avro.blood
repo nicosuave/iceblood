@@ -1,0 +1,299 @@
+/// Avro object container files. Records are read field by field straight from the bytes, by Iceberg
+/// field id, so a manifest's unused columns are skipped rather than built.
+namespace iceberg
+
+@derive(Copy, Eq, Show)
+priv enum Shape {
+    Null
+    Bool
+    Int
+    Long
+    Float
+    Double
+    Bytes
+    Text
+    Fixed
+    Enum
+    Record
+    Array
+    Map
+    Union
+}
+
+/// A schema node. `kids` are a record's fields, a union's branches, or an array's or map's item.
+@derive(Eq)
+priv struct Node {
+    priv shape: Shape,
+    priv size: u64 = 0,
+    priv decimal: bool = false,
+    priv kids: Vec<u64> = [],
+    /// Field ids, for a record: `ids[i]` belongs to `kids[i]`, -1 for none.
+    priv ids: Vec<i32> = [],
+}
+
+priv struct Avro {
+    priv nodes: Vec<Node>,
+    priv root: u64,
+    /// Every block's records, one after another.
+    priv data: Vec<u8>,
+    priv rows: u64,
+}
+
+priv const MAX_DEPTH: u64 = 64
+/// More than any sane manifest holds, and a limit on what a hostile one can make us allocate.
+priv const MAX_BLOCK: u64 = 1_073_741_824
+
+priv fn corrupt(what: str) -> Error { .Corrupt { what: what.clone() } }
+
+/// Avro's zigzag varint, which it uses for `int` and `long` alike.
+@overflow(wrap)
+priv fn read_long(d: [u8], mut at: u64) -> i64 fails { Error } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= d.len() || shift > 63 { fail corrupt("Avro integer") }
+        let b: u64 = d[at].to_u64()
+        at += 1
+        v |= (b & 127) << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    (v >> 1).to_i64() ^ (0 - (v & 1).to_i64())
+}
+
+/// A length-prefixed run of bytes.
+priv fn read_bytes(d: [u8], mut at: u64) -> [u8] from { d } fails { Error } {
+    let n: i64 = read_long(d, mut at)?
+    if n < 0 || n.to_u64() > d.len() - at { fail corrupt("Avro bytes") }
+    let from: u64 = at
+    at += n.to_u64()
+    d[from..at]
+}
+
+/// The next block of an array or map: its item count, 0 at the end.
+priv fn read_block(d: [u8], mut at: u64) -> u64 fails { Error } {
+    let n: i64 = read_long(d, mut at)?
+    if n >= 0 { return n.to_u64() }
+    // A negative count is followed by the block's size in bytes.
+    let _ = read_long(d, mut at)?
+    if n == std.i64.MIN { fail corrupt("Avro block") }
+    (0 - n).to_u64()
+}
+
+/// Follows a union to the branch written, returning its node.
+priv fn branch(a: Avro, node: u64, mut at: u64) -> u64 fails { Error } {
+    let n: view Node = a.nodes[node]
+    if n.shape != .Union { return node }
+    let k: i64 = read_long(a.data, mut at)?
+    if k < 0 || k.to_u64() >= n.kids.len() { fail corrupt("Avro union") }
+    n.kids[k.to_u64()]
+}
+
+priv fn skip_value(a: Avro, node: u64, mut at: u64, depth: u64) fails { Error } {
+    if depth > MAX_DEPTH { fail corrupt("Avro nesting") }
+    let n: view Node = a.nodes[node]
+    match n.shape {
+        .Null => {}
+        .Bool => { take(a, mut at, 1)? }
+        .Int | .Long | .Enum => { let _ = read_long(a.data, mut at)? }
+        .Float => { take(a, mut at, 4)? }
+        .Double => { take(a, mut at, 8)? }
+        .Fixed => { take(a, mut at, n.size)? }
+        .Bytes | .Text => { let _ = read_bytes(a.data, mut at)? }
+        .Record => { for k in n.kids { skip_value(a, k, mut at, depth + 1)? } }
+        .Union => {
+            let k: u64 = branch(a, node, mut at)?
+            skip_value(a, k, mut at, depth + 1)?
+        }
+        .Array | .Map => {
+            loop {
+                let count: u64 = read_block(a.data, mut at)?
+                if count == 0 { break }
+                for _ in 0..count {
+                    let before: u64 = at
+                    if n.shape == .Map { let _ = read_bytes(a.data, mut at)? }
+                    skip_value(a, n.kids[0], mut at, depth + 1)?
+                    // Items of no size would let a tiny file claim endless work.
+                    if at == before { fail corrupt("Avro array of nothing") }
+                }
+            }
+        }
+    }
+}
+
+priv fn take(a: Avro, mut at: u64, n: u64) fails { Error } {
+    if at > a.data.len() || n > a.data.len() - at { fail corrupt("Avro value") }
+    at += n
+}
+
+/// An integer field, `.None` when null.
+priv fn read_opt_long(a: Avro, node: u64, mut at: u64) -> Option<i64> fails { Error } {
+    let k: u64 = branch(a, node, mut at)?
+    match a.nodes[k].shape {
+        .Null => .None,
+        .Int | .Long => .Some(read_long(a.data, mut at)?),
+        _ => fail corrupt("Avro field that should be an integer"),
+    }
+}
+
+/// A string or bytes field, `.None` when null.
+priv fn read_opt_bytes(a: Avro, node: u64, mut at: u64) -> Option<[u8]> from { a } fails { Error } {
+    let k: u64 = branch(a, node, mut at)?
+    match a.nodes[k].shape {
+        .Null => .None,
+        .Bytes | .Text => .Some(read_bytes(a.data, mut at)?),
+        _ => fail corrupt("Avro field that should be bytes"),
+    }
+}
+
+/// A partition value of any primitive type.
+priv fn read_datum(a: Avro, node: u64, mut at: u64) -> Datum fails { Error } {
+    let k: u64 = branch(a, node, mut at)?
+    let n: view Node = a.nodes[k]
+    let from: u64 = at
+    match n.shape {
+        .Null => .Null,
+        .Int | .Long => .Int(read_long(a.data, mut at)?),
+        .Text => .Text(read_bytes(a.data, mut at)?.to_vec()),
+        .Bytes | .Fixed => {
+            let b: Vec<u8> = []
+            if n.shape == .Bytes {
+                b.push_bytes(read_bytes(a.data, mut at)?)
+            } else {
+                take(a, mut at, n.size)?
+                b.push_bytes(a.data[from..at])
+            }
+            if n.decimal && int_be(b) is .Some(v) { return .Int(v) }
+            .Raw(b)
+        }
+        _ => {
+            skip_value(a, k, mut at, 0)?
+            .Raw(a.data[from..at].to_vec())
+        }
+    }
+}
+
+priv struct Names {
+    priv names: Map<str, u64>,
+}
+
+priv fn shape_of(name: str) -> Option<Shape> {
+    if name == "null" { return .Some(.Null) }
+    if name == "boolean" { return .Some(.Bool) }
+    if name == "int" { return .Some(.Int) }
+    if name == "long" { return .Some(.Long) }
+    if name == "float" { return .Some(.Float) }
+    if name == "double" { return .Some(.Double) }
+    if name == "bytes" { return .Some(.Bytes) }
+    if name == "string" { return .Some(.Text) }
+    .None
+}
+
+/// Adds the schema at `c` to `nodes` and returns its index.
+priv fn parse_schema(c: std.json.Cursor, mut nodes: Vec<Node>, mut seen: Names, depth: u64) -> u64 fails { std.json.Bad, Error } {
+    if depth > MAX_DEPTH { fail corrupt("Avro schema nesting") }
+    let kind: std.json.Kind = c.kind()?
+    if kind == .Str {
+        let name: str = c.as_str()?
+        if shape_of(name) is .Some(s) {
+            nodes.push(Node { shape: s })
+            return nodes.len() - 1
+        }
+        let known: Option<u64> = seen.names.lookup(name)
+        let .Some(i) = known else { fail .Corrupt { what: "unknown Avro type $name" } }
+        return i
+    }
+    let me: u64 = nodes.len()
+    if kind == .Array {
+        nodes.push(Node { shape: .Union })
+        let it: std.json.Cursor = c
+        while it.next_elem()? is .Some(b) {
+            let k: u64 = parse_schema(b, mut nodes, mut seen, depth + 1)?
+            nodes[me].kids.push(k)
+        }
+        return me
+    }
+    if kind != .Object { fail corrupt("Avro schema") }
+    let t: std.json.Cursor = c.field("type")?
+    if t.kind()? != .Str { return parse_schema(t, mut nodes, mut seen, depth + 1)? }
+    let name: str = t.as_str()?
+    let named: Option<str> = c.opt_str("name")?
+    if name == "record" {
+        nodes.push(Node { shape: .Record })
+        if named is .Some(n) { seen.names.insert(n.clone(), me) }
+        let it: std.json.Cursor = c.field("fields")?
+        while it.next_elem()? is .Some(f) {
+            let k: u64 = parse_schema(f.field("type")?, mut nodes, mut seen, depth + 1)?
+            nodes[me].kids.push(k)
+            nodes[me].ids.push((f.opt_i64("field-id")? ?? -1).to_i32())
+        }
+        return me
+    }
+    if name == "array" || name == "map" {
+        nodes.push(Node { shape: if name == "map" { .Map } else { .Array } })
+        let k: u64 = parse_schema(c.field(if name == "map" { "values" } else { "items" })?, mut nodes, mut seen, depth + 1)?
+        nodes[me].kids.push(k)
+        return me
+    }
+    let decimal: bool = (c.opt_str("logicalType")? ?? "") == "decimal"
+    if name == "fixed" || name == "enum" {
+        nodes.push(Node { shape: if name == "enum" { .Enum } else { .Fixed }, size: c.opt_u64("size")? ?? 0, decimal: decimal })
+        if named is .Some(n) { seen.names.insert(n.clone(), me) }
+        return me
+    }
+    let .Some(s) = shape_of(name) else { return parse_schema(t, mut nodes, mut seen, depth + 1)? }
+    nodes.push(Node { shape: s, decimal: decimal })
+    me
+}
+
+priv fn unpack(codec: str, b: [u8], mut out: Vec<u8>) fails { Error } {
+    if codec == "null" { out.push_bytes(b); return }
+    if codec == "deflate" {
+        let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: MAX_BLOCK, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("deflated Avro block") }
+        return
+    }
+    if codec == "zstandard" {
+        let _ = std.compress.zstd.decompress_into(b, MAX_BLOCK, mut out) catch { _ => fail corrupt("Zstandard Avro block") }
+        return
+    }
+    fail .Unsupported { what: "Avro codec $codec" }
+}
+
+/// Reads a whole container file.
+priv fn open_avro(b: [u8]) -> Avro fails { Error } {
+    if b.len() < 4 || std.slice.cmp(b[0..4], "Obj\u{1}") != .Equal { fail corrupt("not an Avro file") }
+    let at: u64 = 4
+    let codec: str = "null"
+    let a = Avro { nodes: [], root: 0, data: [], rows: 0 }
+    loop {
+        let n: u64 = read_block(b, mut at)?
+        if n == 0 { break }
+        for _ in 0..n {
+            let key: [u8] = read_bytes(b, mut at)?
+            let val: [u8] = read_bytes(b, mut at)?
+            if std.slice.cmp(key, "avro.codec") == .Equal { codec = std.text.from_utf8_lossy(val) }
+            if std.slice.cmp(key, "avro.schema") == .Equal {
+                let seen = Names { names: Map.new() }
+                a.root = parse_schema(std.json.Cursor.new(val), mut a.nodes, mut seen, 0) catch {
+                    std.json.Bad { .. } => fail corrupt("Avro schema JSON")
+                    Error.Corrupt { what } => fail .Corrupt { what: what.clone() }
+                    Error.Unsupported { what } => fail .Unsupported { what: what.clone() }
+                }
+            }
+        }
+    }
+    if a.nodes.len() == 0 { fail corrupt("Avro file without a schema") }
+    if b.len() - at < 16 { fail corrupt("Avro header") }
+    let sync: [u8] = b[at..at + 16]
+    at += 16
+    while at < b.len() {
+        let rows: i64 = read_long(b, mut at)?
+        let body: [u8] = read_bytes(b, mut at)?
+        if rows < 0 || b.len() - at < 16 { fail corrupt("Avro block") }
+        if std.slice.cmp(b[at..at + 16], sync) != .Equal { fail corrupt("Avro sync marker") }
+        at += 16
+        unpack(codec, body, mut a.data)?
+        a.rows += rows.to_u64()
+    }
+    a
+}

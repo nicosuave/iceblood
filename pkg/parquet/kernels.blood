@@ -1,0 +1,263 @@
+/// Decode and filter kernels behind the column cursors. AVX2-width explicit SIMD where Blood has
+/// the lanes for it; plain loops shaped for LLVM's vectorizer where it doesn't (Blood 0.0.19 has
+/// no 64-bit integer lanes and no gathers).
+namespace parquet
+
+/// A resumable position in an RLE/bit-packed hybrid stream.
+@derive(Copy)
+priv struct RleState {
+    priv pos: u64,
+    priv bw: u64,
+    priv run_left: u64,
+    priv run_val: u32,
+    /// Values left in the current bit-packed run, whose bytes start at `pos`.
+    priv lit_left: u64,
+    priv lit_idx: u64,
+}
+
+/// `n <= 64` bits of `bits` starting at bit `at`, in the low bits of the result.
+@inline(always)
+@overflow(wrap)
+priv fn bits_at(bits: [u64], at: u64, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let w: u64 = at >> 6
+    let s: u64 = at & 63
+    let v: u64 = bits[w] >> s
+    if s != 0 && s + n > 64 { v |= bits[w + 1] << (64 - s) }
+    if n == 64 { v } else { v & ((1u64 << n) - 1) }
+}
+
+/// Reads the next run header, checking that its payload is inside `src`.
+@overflow(wrap)
+priv fn rle_next_run(src: [u8], mut st: RleState) fails { Error } {
+    let (hdr, p) = read_uleb128(src, st.pos)?
+    let left: u64 = src.len() - p
+    if (hdr & 1) == 0 {
+        let bytes: u64 = (st.bw + 7) / 8
+        if (hdr >> 1) == 0 || bytes > left { fail .InvalidRle }
+        st.run_left = hdr >> 1
+        st.run_val = read_rle_val(src, p, bytes)
+        st.pos = p + bytes
+    } else {
+        let groups: u64 = hdr >> 1
+        if groups == 0 || groups > left / st.bw { fail .InvalidRle }
+        st.lit_left = groups * 8
+        st.lit_idx = 0
+        st.pos = p
+    }
+}
+
+/// Uses `take` values of the bit-packed run, stepping past its bytes once it is finished.
+@inline(always)
+@overflow(wrap)
+priv fn rle_use_literals(mut st: RleState, take: u64) {
+    st.lit_idx += take
+    st.lit_left -= take
+    if st.lit_left == 0 { st.pos += st.lit_idx / 8 * st.bw }
+}
+
+@overflow(wrap)
+priv fn rle_skip(src: [u8], mut st: RleState, n: u64) fails { Error } {
+    if st.bw == 0 { return }
+    let left: u64 = n
+    while left > 0 {
+        if st.run_left > 0 {
+            let take: u64 = if left < st.run_left { left } else { st.run_left }
+            st.run_left -= take
+            left -= take
+        } else if st.lit_left > 0 {
+            let take: u64 = if left < st.lit_left { left } else { st.lit_left }
+            rle_use_literals(mut st, take)
+            left -= take
+        } else {
+            rle_next_run(src, mut st)?
+        }
+    }
+}
+
+/// One `w`-bit value whose first bit is bit `bit` of `src[base..]`.
+@inline(always)
+@overflow(wrap)
+priv fn unpack1(src: [u8], base: u64, bit: u64, w: u64) -> u32 {
+    let p: u64 = base + (bit >> 3)
+    let v: u64 = 0
+    if src.len() - p >= 8 {
+        v = std.bytes.load_u64_le(src, p)
+    } else {
+        for k in 0..src.len() - p { v |= src[p + k].to_u64() << (k * 8) }
+    }
+    ((v >> (bit & 7)) & ((1u64 << w) - 1)).to_u32()
+}
+
+/// Unpacks `groups` groups of 8 values of `w <= 25` bits. Each 128-bit half shuffles its four
+/// values into 32-bit lanes, then every lane shifts by its own bit offset.
+@inline(never)
+@overflow(wrap)
+priv fn unpack_groups(src: [u8], at: u64, w: u64, groups: u64, mut out: [u32], out_at: u64)
+    requires w > 0 && w <= 25 && at + groups * w + 28 <= src.len() && out_at + groups * 8 <= out.len()
+{
+    let sh: [u8; 32] = [0u8; 32]
+    let sf: [u32; 8] = [0u32; 8]
+    let hi_off: u64 = w / 2
+    for i in 0..8u64 {
+        let bit: u64 = if i < 4 { i * w } else { i * w - hi_off * 8 }
+        for k in 0..4u64 { sh[i * 4 + k] = (bit / 8 + k).to_u8() }
+        sf[i] = (bit & 7).to_u32()
+    }
+    let shuf = std.simd.u8x32.from_array(sh)
+    let shift = std.simd.u32x8.from_array(sf)
+    let mask = std.simd.u32x8.splat((1u32 << w.to_u32()) - 1)
+    for g in 0..groups {
+        let p: u64 = at + g * w
+        let a: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p))
+        let b: [u8; 16] = std.simd.u8x16.to_array(std.simd.u8x16.load(src, p + hi_off))
+        let j: simd<u8, 32> = std.simd.u8x32.from_array([
+            a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+        ])
+        let t: [u8; 32] = std.simd.u8x32.to_array(std.simd.u8x32.swizzle(j, shuf))
+        std.simd.u32x8.store_slice((std.simd.u32x8.load(t[0..32], 0) >> shift) & mask, mut out, out_at + g * 8)
+    }
+}
+
+@overflow(wrap)
+priv fn fill_u32(mut out: [u32], v: u32) {
+    for i in 0..out.len() { out[i] = v }
+}
+
+/// Decodes the next `n` values into `out`.
+@overflow(wrap)
+priv fn rle_fill(src: [u8], mut st: RleState, n: u64, mut out: [u32]) fails { Error } requires n <= out.len() {
+    if st.bw == 0 {
+        for i in 0..n { out[i] = 0 }
+        return
+    }
+    let w: u64 = st.bw
+    let done: u64 = 0
+    while done < n {
+        if st.run_left > 0 {
+            let take: u64 = if n - done < st.run_left { n - done } else { st.run_left }
+            let v: u32 = st.run_val
+            fill_u32(mut out[done..done + take], v)
+            st.run_left -= take
+            done += take
+            continue
+        }
+        if st.lit_left == 0 {
+            rle_next_run(src, mut st)?
+            continue
+        }
+        let take: u64 = if n - done < st.lit_left { n - done } else { st.lit_left }
+        let base: u64 = st.pos
+        let idx: u64 = st.lit_idx
+        let k: u64 = 0
+        while k < take && ((idx + k) & 7) != 0 {
+            out[done + k] = unpack1(src, base, (idx + k) * w, w)
+            k += 1
+        }
+        if w <= 25 {
+            let at: u64 = base + (idx + k) / 8 * w
+            let room: u64 = if src.len() - at > 28 { (src.len() - at - 28) / w } else { 0 }
+            let want: u64 = (take - k) / 8
+            let g: u64 = if want < room { want } else { room }
+            if g > 0 {
+                unpack_groups(src, at, w, g, mut out, done + k)
+                k += g * 8
+            }
+        }
+        while k < take {
+            out[done + k] = unpack1(src, base, (idx + k) * w, w)
+            k += 1
+        }
+        rle_use_literals(mut st, take)
+        done += take
+    }
+}
+
+@overflow(wrap)
+priv fn codes_max(codes: [u32]) -> u32 {
+    let m: u32 = 0
+    for i in 0..codes.len() { m = if codes[i] > m { codes[i] } else { m } }
+    m
+}
+
+@overflow(wrap)
+priv fn gather_i64(codes: [u32], dict: [i64], mut out: [i64]) requires codes.len() <= out.len() {
+    for i in 0..codes.len() { out[i] = dict[codes[i].to_u64()] }
+}
+
+@overflow(wrap)
+priv fn gather_i32_i64(codes: [u32], dict: [i32], mut out: [i64]) requires codes.len() <= out.len() {
+    for i in 0..codes.len() { out[i] = dict[codes[i].to_u64()].to_i64() }
+}
+
+@overflow(wrap)
+priv fn gather_u32(codes: [u32], dict: [u32], mut out: [u32]) requires codes.len() <= out.len() {
+    for i in 0..codes.len() { out[i] = dict[codes[i].to_u64()] }
+}
+
+@overflow(wrap)
+priv fn gather_u8(codes: [u32], dict: [u8], mut out: [u8]) requires codes.len() <= out.len() {
+    for i in 0..codes.len() { out[i] = dict[codes[i].to_u64()] }
+}
+
+@overflow(wrap)
+priv fn plain_i64(src: [u8], mut out: [i64]) requires src.len() / 8 <= out.len() {
+    for i in 0..src.len() / 8 { out[i] = std.bytes.load_i64_le(src, i * 8) }
+}
+
+@overflow(wrap)
+priv fn plain_i32_i64(src: [u8], mut out: [i64]) requires src.len() / 4 <= out.len() {
+    for i in 0..src.len() / 4 { out[i] = std.bytes.load_i32_le(src, i * 4).to_i64() }
+}
+
+/// `hit[i] = 1` where `lo <= xs[i] <= hi`, else 0.
+@overflow(wrap)
+priv fn range_hits(xs: [i64], lo: i64, hi: i64, mut hit: [u8]) requires xs.len() <= hit.len() {
+    let span: u64 = (hi - lo).to_u64()
+    for i in 0..xs.len() {
+        // One unsigned comparison covers both bounds: values below `lo` wrap past `span`.
+        hit[i] = if (xs[i] - lo).to_u64() <= span { 1 } else { 0 }
+    }
+}
+
+/// Clears bit `i` of `sel` where `hit[i] == 0`, for `i < n`.
+@overflow(wrap)
+priv fn and_hits(hit: [u8], n: u64, mut sel: [u64]) requires n <= hit.len() && (n + 63) / 64 <= sel.len() {
+    let zero = std.simd.u8x32.splat(0)
+    for w in 0..n / 64 {
+        let a: u64 = (std.simd.u8x32.load(hit, w * 64) != zero).bitmask().to_u64()
+        let b: u64 = (std.simd.u8x32.load(hit, w * 64 + 32) != zero).bitmask().to_u64()
+        sel[w] = sel[w] & (a | (b << 32))
+    }
+    for i in n / 64 * 64..n {
+        if hit[i] == 0 { bitset_clear(mut sel, i) }
+    }
+}
+
+/// Clears the bits of `sel` for the first `n` values of `xs` outside `lo..=hi`.
+@overflow(wrap)
+pub fn and_range_i64(xs: [i64], n: u64, lo: i64, hi: i64, mut sel: [u64]) requires n <= BATCH && n <= xs.len() && sel.len() >= BATCH_WORDS {
+    let hit: [u8; 4096] = [0u8; 4096]
+    range_hits(xs[0..n], lo, hi, mut hit[0..n])
+    and_hits(hit[0..4096], n, mut sel)
+}
+
+/// Sets the first `n` bits of `sel` and clears the rest.
+@overflow(wrap)
+pub fn sel_all(n: u64, mut sel: [u64]) requires n <= sel.len() * 64 {
+    for w in 0..sel.len() {
+        let base: u64 = w * 64
+        sel[w] = if base + 64 <= n { std.u64.MAX } else if base >= n { 0 } else { (1u64 << (n - base)) - 1 }
+    }
+}
+
+pub fn sel_any(sel: [u64]) -> bool {
+    let m: u64 = 0
+    for w in 0..sel.len() { m |= sel[w] }
+    m != 0
+}
+
+pub fn sel_and(mut sel: [u64], other: [u64]) requires sel.len() <= other.len() {
+    for w in 0..sel.len() { sel[w] = sel[w] & other[w] }
+}

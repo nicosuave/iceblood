@@ -1,0 +1,226 @@
+/// Decoding: runs one unit whose bytes are in memory, batch by batch, into a worker's sink.
+namespace scan
+
+/// What one worker reuses across units.
+priv struct Worker<S> {
+    priv sink: S,
+    priv tables: Vec<parquet.StrTable>,
+    priv batch: Batch,
+    priv scratch: Vec<i64>,
+    /// An equality delete's key.
+    priv key: Vec<i64>,
+    priv stats: ScanStats,
+}
+
+priv fn new_worker<S>(spec: ScanSpec, move sink: S) -> Worker<S> {
+    let tables: Vec<parquet.StrTable> = []
+    for c in spec.columns {
+        tables.push(if c.one_of.len() > 0 { parquet.StrTable.fixed(c.one_of) } else if c.known.len() > 0 { parquet.StrTable.fixed(c.known) } else { parquet.StrTable.new() })
+    }
+    Worker<S> {
+        sink: move sink,
+        tables: move tables,
+        batch: Batch.for_spec(spec),
+        scratch: Vec<i64> { items: std.buf.filled<i64>(parquet.BATCH, 0) },
+        key: [],
+        stats: ScanStats {},
+    }
+}
+
+/// Which part of a unit a pass does.
+@derive(Copy, Eq)
+priv enum Pass {
+    /// Filter and deliver.
+    Whole
+    /// Only narrow the unit's live rows.
+    Filter
+    /// Deliver rows that were filtered already.
+    Deliver
+}
+
+priv const NO_CURSOR: u64 = 0xffff_ffff_ffff_ffff
+
+/// Bytes in memory and where the file's ranges are in them.
+priv struct Loaded {
+    priv bytes: Vec<u8>,
+    priv at: objstore.ReadPlan,
+}
+
+/// Runs `pass` over `u`. `early` holds the filter columns' bytes and `late` the rest; a
+/// single-stage unit passes the same bytes twice.
+@overflow(wrap)
+priv fn run_unit<C, S: Sink<C>>(
+    mut w: Worker<S>,
+    shared: C,
+    spec: ScanSpec,
+    sets: Vec<KeySet>,
+    mut u: Unit,
+    early: [u8],
+    early_at: objstore.ReadPlan,
+    late: [u8],
+    late_at: objstore.ReadPlan,
+    pass: Pass,
+) fails { parquet.Error } {
+    let nc: u64 = spec.columns.len()
+    let cur: Vec<parquet.ColumnCursor> = []
+    // Each column's cursor in `cur`, or `NO_CURSOR` for one the file lacks or this pass doesn't read.
+    let slot: Vec<u64> = []
+    let lag: Vec<u64> = []
+    for c in 0..nc {
+        let col: view UnitColumn = u.columns[c]
+        let used: bool = !col.missing && match pass {
+            .Whole => col.used,
+            .Filter => col.filter,
+            .Deliver => spec.columns[c].output,
+        }
+        slot.push(if used { cur.len() } else { NO_CURSOR })
+        if used { cur.push(if col.filter { open_column(u, c, early, early_at)? } else { open_column(u, c, late, late_at)? }) }
+        lag.push(0)
+    }
+    // The batch, by the row after it, whose values of a key column are in `w.batch`.
+    let key_read: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(nc, 0) }
+    w.batch.file = u.file
+    let base: u64 = 0
+    while base < u.rows {
+        let n: u64 = std.num.min(parquet.BATCH, u.rows - base)
+        let w0: u64 = base >> 6
+        copy_words(u.live, w0, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        base += n
+        let any: bool = parquet.sel_any(w.batch.sel)
+        if any && pass != .Deliver {
+            w.stats.rows_in += count_bits(w.batch.sel)
+            for c in 0..nc {
+                if !u.columns[c].filter || !is_filtered(spec, c) { continue }
+                // Later filters needn't look at a batch the earlier ones emptied.
+                if !any { break }
+                filter_column(mut w, spec, c, mut cur, slot[c], early, mut lag[c], n, pass)?
+                any = parquet.sel_any(w.batch.sel)
+            }
+        }
+        if any && pass != .Deliver && u.keyed.len() > 0 {
+            for s in u.keyed {
+                let set: view KeySet = sets[s]
+                // Sets over the same columns read them once.
+                for c in set.cols {
+                    if key_read[c] == base { continue }
+                    key_read[c] = base
+                    read_column(mut w, spec.columns[c].kind, c, u.columns[c].absent, mut cur, slot[c], early, mut lag[c], n)?
+                }
+                set.clear_deleted(mut w.batch, spec.columns, u.seq, mut w.key)
+            }
+            any = parquet.sel_any(w.batch.sel)
+        }
+        if pass == .Filter {
+            let k: u64 = std.num.min(parquet.BATCH_WORDS, u.live.len() - w0)
+            copy_words(w.batch.sel, 0, mut u.live.slice_mut(w0, w0 + k))
+        } else if any {
+            for c in 0..nc {
+                if !spec.columns[c].output || (pass == .Whole && u.columns[c].filter) { continue }
+                read_column(mut w, spec.columns[c].kind, c, u.columns[c].absent, mut cur, slot[c], if u.columns[c].filter { early } else { late }, mut lag[c], n)?
+            }
+            w.batch.n = n
+            w.stats.rows_out += count_bits(w.batch.sel)
+            w.sink.batch(shared, w.batch, w.tables)
+        }
+        // Columns this batch didn't touch owe it a skip.
+        for c in 0..nc { lag[c] += n }
+    }
+    for c in cur { w.stats.cursors.add(c.stats) }
+}
+
+/// Fills `out` with `from[at..]`, then zeros.
+priv fn copy_words(from: [u64], at: u64, mut out: [u64]) {
+    for i in 0..out.len() { out[i] = if at + i < from.len() { from[at + i] } else { 0 } }
+}
+
+@inline
+priv fn count_bits(xs: [u64]) -> u64 {
+    let n: u64 = 0
+    for x in xs { n += std.u64.popcount(x) }
+    n
+}
+
+/// Moves a cursor past the rows it was owed. `lag` counts whole batches up to the current one, and
+/// goes negative by one batch once that is read, which the caller's `+= n` cancels.
+@inline
+@overflow(wrap)
+priv fn catch_up(mut c: parquet.ColumnCursor, bytes: [u8], mut lag: u64, n: u64) fails { parquet.Error } {
+    if lag > 0 { parquet.cursor_skip(mut c, bytes, lag)? }
+    lag = 0 - n
+}
+
+@overflow(wrap)
+priv fn filter_column<S>(
+    mut w: Worker<S>, spec: ScanSpec, c: u64, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: [u8], mut lag: u64, n: u64, pass: Pass,
+) fails { parquet.Error } {
+    if k == NO_CURSOR {
+        std.slice.fill(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), 0)
+        return
+    }
+    catch_up(mut cur[k], bytes, mut lag, n)?
+    if spec.columns[c].kind == .Str {
+        parquet.cursor_read_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n))?
+        and_ids(w.batch.ids[c], n, mut w.batch.sel)
+        return
+    }
+    let .Some(r) = range_of(spec, c) else { return }
+    if pass == .Whole && spec.columns[c].output {
+        let nulls: bool = parquet.cursor_read_i64(mut cur[k], bytes, n, mut w.batch.ints[c].slice_mut(0, n), mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))?
+        w.batch.has_nulls[c] = nulls
+        parquet.and_range_i64(w.batch.ints[c], n, r.lo, r.hi, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))
+        if nulls { parquet.sel_and(mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS), w.batch.valid[c]) }
+    } else {
+        parquet.cursor_and_range(mut cur[k], bytes, n, r.lo, r.hi, mut w.batch.sel.slice_mut(0, parquet.BATCH_WORDS))?
+    }
+}
+
+/// Clears rows whose string isn't one of the filter's.
+@overflow(wrap)
+priv fn and_ids(ids: [u32], n: u64, mut sel: Vec<u64>) requires n <= ids.len() {
+    let i: u64 = 0
+    while i < n {
+        let m: u64 = 0
+        let k: u64 = std.num.min(64, n - i)
+        for j in 0..k { m = m | ((if ids[i + j] < parquet.NULL_ID { 1u64 } else { 0u64 }) << j) }
+        sel[i >> 6] = sel[i >> 6] & m
+        i += k
+    }
+}
+
+@overflow(wrap)
+priv fn read_column<S>(
+    mut w: Worker<S>, kind: ColKind, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: [u8], mut lag: u64, n: u64,
+) fails { parquet.Error } {
+    if k == NO_CURSOR {
+        // A column added to the table after this file was written, or kept only in the partition.
+        if kind == .Str {
+            let id: u32 = if absent is .Text(t) { w.tables[c].intern(t) } else { parquet.NULL_ID }
+            std.slice.fill(mut w.batch.ids[c].slice_mut(0, n), id)
+        } else {
+            let v: Option<i64> = if absent is .Int(x) { .Some(x) } else { .None }
+            std.slice.fill(mut w.batch.ints[c].slice_mut(0, n), v ?? 0)
+            std.slice.fill(mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS), if v is .Some(_) { std.u64.MAX } else { 0 })
+            w.batch.has_nulls[c] = v is .None
+        }
+        return
+    }
+    catch_up(mut cur[k], bytes, mut lag, n)?
+    if kind == .Str {
+        parquet.cursor_read_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n))?
+    } else {
+        w.batch.has_nulls[c] = parquet.cursor_read_i64(mut cur[k], bytes, n, mut w.batch.ints[c].slice_mut(0, n), mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))?
+    }
+}
+
+/// The intersection of every range on column `c`.
+priv fn range_of(spec: ScanSpec, c: u64) -> Option<IntRange> {
+    let out: Option<IntRange> = .None
+    for r in spec.ranges {
+        if r.col != c { continue }
+        out = .Some(match out {
+            .None => r,
+            .Some(o) => IntRange { col: c, lo: std.num.max(o.lo, r.lo), hi: std.num.min(o.hi, r.hi) },
+        })
+    }
+    out
+}
