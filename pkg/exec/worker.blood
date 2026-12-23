@@ -44,6 +44,14 @@ pub struct Worker {
     priv states: Vec<State>,
     priv rows: Vec<i64>,
     priv parts: Vec<Part>,
+    /// What those take, in bytes.
+    priv parted: u64,
+    /// The stretch being read, when the source is on disk.
+    priv chunk: Rows,
+    /// What was written out: rows with their piece, and groups. `outbox` has files yet to be written.
+    priv chunks: Vec<(u64, Chunk)>,
+    priv saved: Vec<Saved>,
+    priv outbox: Vec<scan.Write>,
     /// Groups at which the table is set aside and a new one started, and rows since the last time.
     priv limit: u64,
     priv fed: u64,
@@ -66,22 +74,12 @@ pub fn Worker.new(cx: Context) -> Worker {
     let w = Worker {
         regs: [], own: [], caches: [], rooms: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
         buf: [], touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.outs.len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
-        limit: LOCAL_GROUPS, fed: 0, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
+        parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: true,
     }
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
-    for f in p.fixed {
-        let v: Option<i64> = f.v
-        if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(std.bytes.of_str(s)).to_i64()) }
-        let r: Reg = Reg.splat(v)
-        if f.typ != .Text && f.s is .Some(s) && parse_wide(s) is .Some((x, _)) {
-            r = Reg.splat(.Some(x.lo.to_i64()))
-            r.widen()
-            std.slice.fill<i64>(mut r.high.slice_mut(0, BATCH), x.hi)
-        }
-        w.regs[f.reg.to_u64()] = move r
-    }
+    w.fix(cx)
     for _ in p.joins { w.rooms.push(PairRoom { pair: [], row: [], saved: [], hit: [] }) }
     for i in p.ins {
         if !(i.op is .Pairs(_)) { continue }
@@ -99,6 +97,22 @@ pub fn Worker.new(cx: Context) -> Worker {
         for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
     }
     w
+}
+
+/// Sets the registers of constants.
+pub fn Worker.fix(mut w: Worker, cx: Context) {
+    let p: view Prog = cx.prog
+    for f in p.fixed {
+        let v: Option<i64> = f.v
+        if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(std.bytes.of_str(s)).to_i64()) }
+        let r: Reg = Reg.splat(v)
+        if f.typ != .Text && f.s is .Some(s) && parse_wide(s) is .Some((x, _)) {
+            r = Reg.splat(.Some(x.lo.to_i64()))
+            r.widen()
+            std.slice.fill<i64>(mut r.high.slice_mut(0, BATCH), x.hi)
+        }
+        w.regs[f.reg.to_u64()] = move r
+    }
 }
 
 priv fn too_big() -> Error { .Overflow { what: "a value is out of range for its type, or a division by zero" } }
@@ -353,6 +367,11 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
                 if c.high.len() > 0 { d.fetch_high(c.high, regs[a], n) }
             }
+            .Chunk => {
+                let c: view Col = w.chunk.cols[col]
+                d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
+                if c.high.len() > 0 { d.fetch_high(c.high, regs[a], n) }
+            }
             .Reg(r) => { d.pick(regs[r.to_u64()], regs[a], n) }
             .Codes(k) => { d.fetch(cx.prog.codes[k].codes, false, [], regs[a], n, false) }
         },
@@ -435,12 +454,11 @@ priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u6
     }
     d.reset()
     let ids: [u32] = b.ids[col]
-    let top: u32 = 0
-    for i in 0..n {
-        let id: u32 = ids[at.vals[i].to_u64()]
-        top = if id > top { id } else { top }
-        d.vals[i] = id.to_i64()
-    }
+    if n == 0 { return }
+    let top: u32 = if is_run(at.vals, n) {
+        let from: u64 = at.vals[0].to_u64()
+        widen_ids(ids[from..from + n], mut d.vals.slice_mut(0, n))
+    } else { gather_ids(ids, at.vals, n, mut d.vals.slice_mut(0, n)) }
     if top < parquet.NULL_ID { return }
     for i in 0..n { if d.vals[i] >= parquet.NULL_ID.to_i64() { d.set_null(i) } }
 }
@@ -686,6 +704,28 @@ pub fn Worker.arg_text(w: Worker, cx: Context, names: [parquet.StrTable], g: Tex
     g.s
 }
 
+/// Whether each of the first `n` strings `ids` is below `lasting` and has a value in the cache.
+@overflow(wrap)
+priv fn all_known(ids: [i64], n: u64, state: [u8], lasting: u64) -> bool requires n <= ids.len() {
+    let top: i64 = 0
+    for i in 0..n { top |= ids[i] }
+    // The OR is at least as large as the largest, so this may say no too often, never yes.
+    if top < 0 || top.to_u64() >= std.num.min(lasting, state.len()) { return all_known_exactly(ids, n, state, lasting) }
+    let miss: u8 = 0
+    for i in 0..n { miss |= state[ids[i].to_u64()] ^ 1 }
+    miss == 0
+}
+
+@overflow(wrap)
+priv fn all_known_exactly(ids: [i64], n: u64, state: [u8], lasting: u64) -> bool requires n <= ids.len() {
+    let end: u64 = std.num.min(lasting, state.len())
+    for i in 0..n {
+        let id: u64 = ids[i].to_u64()
+        if id >= end || state[id] != 1 { return false }
+    }
+    true
+}
+
 /// Runs a call that depends on one string only, once per string.
 pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, mut d: Reg, n: u64) {
     let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
@@ -699,6 +739,11 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         size = std.num.max(size, cache.state.len() * 2)
         while cache.state.len() < size { cache.state.push(0) }
         grow_to(mut cache.vals, size)
+    }
+    if !d.nulls && !d.wide && all_known(w.regs[r].vals, n, cache.state, lasting) {
+        gather(cache.vals, w.regs[r].vals, n, mut d.vals.slice_mut(0, n))
+        w.caches[t] = move cache
+        return
     }
     for i in 0..n {
         if d.nulls && !bit(d.valid, i) { continue }
@@ -815,6 +860,8 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context) {
     part.states = std.mem.replace<Vec<State>>(mut w.states, [])
     for s in cx.prog.states { w.states.push(State.new(s)) }
     w.groups.clear(n)
+    w.parted += n * group_bytes(cx.prog)
+    for s in part.states { for g in s.seen { w.parted += g.n * 24 } }
     w.parts.push(move part)
 }
 
@@ -828,6 +875,7 @@ impl scan.Sink<Work> for Worker {
         let before: u64 = s.fed
         let _ = s.exec(shared.cx, shared.halt, b, names, 0, shared.cx.prog.ins.len(), n)
         if shared.cx.prog.sink is .Top { s.share_goal(shared.cx.prog, shared.rows, shared.bar, s.fed - before) }
+        s.relieve(shared.cx)
     }
     fn full(_s: Self, shared: Work) -> bool {
         has_enough(shared.cx.prog, shared.rows)
@@ -835,6 +883,8 @@ impl scan.Sink<Work> for Worker {
     fn bar(_s: Self, shared: Work) -> Option<i64> {
         known_bar(shared.bar)
     }
+    fn due(mut s: Self) -> Option<scan.Write> { s.outbox.try_pop() }
+    fn undone(mut s: Self, why: str) { s.stop(.Disk { what: why.clone() }) }
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.
     fn fork(_s: Self) -> Self { Worker.blank() }
@@ -867,6 +917,6 @@ pub fn Worker.share_goal(mut w: Worker, p: Prog, gathered: std.sync.Atomic<u64>,
 pub fn Worker.blank() -> Worker {
     Worker {
         regs: [], own: [], caches: [], rooms: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
-        rows: [], parts: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: false,
+        rows: [], parts: [], parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, room: BAR_ROOM, error: .None, others: [], ready: false,
     }
 }
