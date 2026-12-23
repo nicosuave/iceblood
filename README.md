@@ -77,7 +77,7 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: statements other than queries, `CREATE TABLE` and `INSERT`. `CREATE TABLE AS` is missing too.
+In SQL: statements other than queries, `CREATE TABLE`, `INSERT`, `CREATE INDEX` and `REINDEX`. `CREATE TABLE AS` is missing too.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -91,7 +91,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
 
-- [Usage](docs/usage.md): options, tables, storage and credentials, memory, catalogs and the server
+- [Usage](docs/usage.md): options, tables, vector search, storage and credentials, memory, catalogs and the server
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [HTTP protocol](docs/protocol.md)
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
