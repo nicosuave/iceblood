@@ -93,7 +93,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 
 [Functions](docs/functions.md) that DuckDB has and iceblood lacks: dates, statistics, regular expressions, JSON and more.
 
-In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
+In tables: writing columns of the types variant, geometry and geography. They are read.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
