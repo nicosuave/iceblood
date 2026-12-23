@@ -31,8 +31,26 @@ def call(over='',lists=False):
     if g in('quantile_cont','quantile_disc','quantile'): return g,(f"list_aggregate({x},'{g}',{shares()})" if lists else f'{g}({d}{x},{shares()}){t}')
     if g=='reservoir_quantile': return g,f'{g}({d}{x if x not in("ok","b","s","t","l","[n%3]","n%2=0") and x[0]!="{" and x not in("day","ts","tz","tod") else "n"},{shares(True)}){t}'
     return g,(f'list_{g}({x})' if lists else f'{g}({d}{x}){t}')
+def mixed():
+    # One list for several, with aggregates of other kinds beside it, after which they are filtered.
+    x=R.choice([y for y in ANY if y[0]!='{']); all=[f'entropy({x})',f'histogram({x})',f'list_count(list({x}))','count(*)','count(d)','sum(n)','min(s)','max(ts)','count(*) filter (where n>1)','bool_or(ok)','sum(e)','avg(n)','count(distinct m)','bit_xor(n)','sum(distinct n)']
+    k=R.choice(['','m','n','m,n','ok','id%50']); w=R.choice(['','','where n>1','where id<0']); some=R.sample(all[:2],R.choice([1,2]))+R.sample(all[2:],R.randrange(5)); R.shuffle(some)
+    h=R.choice(['','','having count(*)>2',f'having entropy({x})>0.5'])
+    return ['mixed'],k,'['+','.join(f'({y})::varchar' for y in some)+']',f"from f {w}{f' group by {k} {h} order by '+','.join(str(i+1) for i in range(k.count(',')+1)) if k else ''}"
+def lines():
+    # Orders without ties, as DuckDB takes any of the equal rows.
+    k=R.choice(['','m','ok']); by=R.choice(['id','-id','id*1.5','case when id%7<>0 then id end','id*id*1000003','cast(id as decimal(20,3))'])
+    x=R.choice([y for y in WAY if y!='tod']); x=R.choice([x,x,f'case when id%{R.choice([2,3,5])}=0 then {x} end',f'case when id%{R.choice([11,40])}=0 then {x} end']); q=R.random()
+    if q<.4: return ['fill'],'id',f"fill({x}) over ({f'partition by {k} ' if k else ''}order by {by} {R.choice(['','desc','nulls first'])})",'from f order by 1'
+    g=f" from f{f' group by {k} order by 1' if k else ''}"
+    if q<.6: return ['lttb'],k,f"lttb({R.choice(['id','ts','day','n','d*0+id'])},{R.choice(['n','m','w','id%7','e'])},{R.choice([2,3,4,7,20,1000])} order by id)",g
+    f=R.choice(['arg_min_null','arg_max_null','arg_min_nulls_last','arg_max_nulls_last']); n=f",{R.randrange(1,6)}" if f.endswith('last') and R.random()<.5 else ''
+    # Of several orders that are null, too, any row.
+    return [f],k,f"{f}({R.choice(ANY)},{R.choice(['id','-id',f'nullif(id,{R.randrange(60)})'])}{n})",g
 def make():
     r=R.random()
+    if r>.7 and r<=.85: return lines()
+    if r>.85: return mixed()
     if r<.2:
         g,x=call(R.choice([' over (partition by m)',' over (order by id rows between 3 preceding and 2 following)',' over (partition by ok order by id)',' over ()']))
         return [g],'id',x,'from f order by 1'
