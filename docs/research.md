@@ -11,7 +11,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -72,6 +72,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R22 | Manifest work of each query in its own lane, and cached metadata on its own CPU pool, so that a light query doesn't wait for heavy ones (SR 85402, 85611) | | Different by design: on a server each running query has an engine process of its own, with its own workers and connections. Not measured under load |
 | R23 | Reuse connections (D httpfs 343) | | Built |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
+| R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Missing.** Not seen here, as we never ran on real S3 |
 
 ## Pruning by predicates
 
@@ -93,6 +94,11 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P14 | Adaptive filter order (CH 136498, D `AdaptiveFilter`) | Both try swaps and time them; we count what each filter keeps and compare pairs by cost, so nothing is tried or timed. A pair swaps at a tenth cheaper | Built (`scan/order.blood`) |
 | P15 | Remember blocks without a match, per file and filter (CH 124154) | Never for a filter that depends on another table (CH 119823) | **Missing** |
 | P16 | Bloom filters through casts that keep the value (D 28550) | | Built where a column was widened after files were written: the value is hashed as the file stores it (`bloom_hash_int`). A cast in the query is missing |
+| P17 | `IS NOT NULL` proven, and `IS NULL` in an OR ruled out, by null counts or a required column (DI 1833) | Null counts of old writers (B7) | **Missing** |
+| P18 | `ts::DATE IN (..)` as a set of ranges | As P1 | **Missing:** the scan gets the range from the first day to the last |
+| P19 | Ranges through functions that don't go one way, or aren't computed exactly: `coalesce`, `greatest`, `round`, `abs`, `CASE`, `IS NOT DISTINCT FROM` (D 2.0.1 for the first three) | As P1 | **Missing** |
+| P20 | Two columns compared by their bounds (D 24805, 25294), and before other columns are read (D 30369) | Nulls | The second is built. The first is **missing** |
+| P21 | `(a, b) > (x, y)` implies `a >= x` | The filter still runs | **Missing**, and the comparison itself is slow |
 
 ## Iceberg planning
 
@@ -110,7 +116,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
 | I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | Built: the `ndv` that a theta sketch's writer leaves in the metadata, for the very snapshot that is read, as D does. The Puffin file isn't opened. Estimates only |
 | I12 | Split offsets (CH 141711) | Check against the footer | **Missing** |
-| I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | Built, for files of one row group: the sizes also tell where each column should lie, so a small file's columns are asked for together with its footer (`iceberg.likely_ranges`). At most a round trip's worth of bytes a table: when not all columns fit, filtered ones come first, then numbers, which join keys may filter, then the rest. Never for a scan with a limit or an order. A wrong guess costs bytes only, because the footer decides what is used. No engine we read does this |
+| I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | Built, for files of one row group: the sizes also tell where each column should lie, so a small file's columns are asked for together with its footer (`iceberg.likely_ranges`). At most two round trips' worth of one connection's bytes a table (with four, queries whose join keys then rule out most pages lost up to 40% on a 100 MB/s link): when not all columns fit, filtered ones come first, then numbers, which join keys may filter, then the rest. Never for a scan with a limit or an order. A wrong guess costs bytes only, because the footer decides what is used. No engine we read does this |
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Missing** |
 | I15 | Changes between two snapshots (DI 1372) | | **Missing** |
 | I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
@@ -122,6 +128,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I22 | A table's own distinct counts only when newer than the engine's (SR 87248) | | Not needed: we keep none of our own |
 | I23 | Skip manifests without live files (DI 1769) | | Built |
 | I24 | Overlap the waits for metadata file, manifest list and manifests (ours; not compared with what DI and CH do) | A guess is only ever a read ahead; what the metadata names is what counts | Built: a table's metadata directory is listed along with its version hint. Its newest manifest list, and its manifests when a query has at most 48 and a table at most 2 MB of them, are read with the metadata file (`scan/table.blood`), so data comes in the third round trip instead of the fifth. From a catalog, the first manifest of a commit that wrote all files is read with the list, going by the names that Java and PyIceberg give them. Costs one listing a table and process, and manifests that turn out not to be needed. [tests/remote/trips.py](../tests/remote/trips.py) counts the waits |
+| I25 | A table's metadata asked for with its ETag, and kept when it hasn't changed (DI 1724) | Storage keys in the kept answer may have run out (DI 1841) | **Missing** |
 
 ## Deletes
 
@@ -138,6 +145,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
 | D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
 | D11 | Of a shared position-delete file, only the rows for this scan's files (DI 1869) | | Built |
+| D12 | A change that covers whole files drops them without listing their rows (DI 1260, 1990) | Bounds and partition must prove the filter for every live row | **Partly:** the files are dropped, but their rows are listed first. Without a filter only metadata is read |
 
 ## Joins and runtime filters
 
@@ -154,7 +162,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J9 | Turn off a filter that removes nothing (D 29476, 28515) | Count rows, not dictionary entries | **Missing** |
 | J10 | Prefetching probes past L2 (CH 135959) | | **Partly:** the first slot of every row in a batch is read before any key is compared, so that cache misses overlap (`first_guess`). No prefetch instructions, and later slots wait one by one |
 | J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing** past joins; see L4 for top-N |
-| J12 | Join order from real sizes (design 5) | Greedy past a budget | Built. Costs count what must be read as well: a table whose scan waits for all build sides reads its filter columns whole and the others only by the page (`read_cost`). DuckDB counts rows only (`CostModel::ComputeCost`). Different: a join on several columns is taken to have at most as many keys as rows; DuckDB does so only up to 8 rows a value of one column (`CompositeJoinPairStats`), else it multiplies the columns, which TPC-DS Q17 would need. The rest is weighed again after each build side, as one input of known size (`settle_order`), after [Kabra and DeWitt](https://www.engineering.upenn.edu/~zives/03s/cis650/P106.PDF). They look again only if times were off by 20%, since their optimizer is slow and they write what was made to disk. We always look, and what was made stays in memory. They take any cheaper plan. A new order here has to cost less than 0.7 of the old one, because the sizes further on are still guesses: TPC-DS Q25 lost 80% to an order that seemed 20% cheaper. DuckDB doesn't reorder once it runs |
+| J12 | Join order from real sizes (design 5) | Greedy past a budget | Built. Costs count what must be read as well: a table whose scan waits for all build sides reads its filter columns whole and the others only by the page (`read_cost`). A row that is kept counts as eight lookups in a small table (`build_cost`), after measuring TPC-H Q9: storing and indexing 12 million rows took 160 ns each, looking them up in a table of 100,000 took 6. DuckDB's cost is the rows that come out of the joins (and those of a left join's right side), whichever side is kept. DuckDB counts rows only (`CostModel::ComputeCost`). Different: a join on several columns is taken to have at most as many keys as rows; DuckDB does so only up to 8 rows a value of one column (`CompositeJoinPairStats`), else it multiplies the columns, which TPC-DS Q17 would need. The rest is weighed again after each build side, as one input of known size (`settle_order`), after [Kabra and DeWitt](https://www.engineering.upenn.edu/~zives/03s/cis650/P106.PDF). They look again only if times were off by 20%, since their optimizer is slow and they write what was made to disk. We always look, and what was made stays in memory. They take any cheaper plan. A new order here has to cost less than 0.7 of the old one, because the sizes further on are still guesses: TPC-DS Q25 lost 80% to an order that seemed 20% cheaper. DuckDB doesn't reorder once it runs |
 | J13 | Filters between joins don't hide a subtree (CH 135820) | | Not checked |
 | J15 | Filters pushed into a shared query when every reader has one (D CTEFilterPusher, CTEJoinFilterPusher) | | Built in PR 13, which lists the differences |
 | J16 | A join that only tests for a match becomes a semi join (D 28880) | | Built in PR 13 |
@@ -199,6 +207,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | L21 | Texts kept as they are, equal ones too (D `StringHeap`, `string_t`) | Ours are numbers in a dictionary, so whatever goes by the number needs equal texts to have one | Built (`exec/texts.blood`): looked up only for keys and comparisons. What is only read, or put together later, is stored without a look. Workers' dictionaries become one on every core, by shares of the hash (`StrTable.unite`), as groups do |
 | L22 | Year, month and day without division (Neri and Schneider; [JIT assessment](research/jit.md)) | Right only from March of year 0 to the end of 9999: a batch with any other day goes the old way | Built (`exec/dates.blood`), checked for every one of those days |
 | L23 | Group numbers read straight from an array where the keys span few values (D `PerfectAggregateHashTable`) | D goes by statistics and stops at 12 bits (`perfect_ht_threshold`) | Built: `Groups.refit`, up to 20 bits a worker (4 MiB), by the keys that come rather than statistics. Wider than D since the other choice is a hash table twice that size. Keys that move on, like order numbers, get 18 bits, as each new start clears the table |
+| L24 | The first n groups by key: rows past the nth key are dropped before they are grouped (D 28809) | Not with `HAVING` or grouping sets, nor when an aggregate orders first | **Missing** |
 
 ## Expressions and functions
 
@@ -222,6 +231,21 @@ From the [JIT assessment](research/jit.md), which also lists the functions we la
 | X14 | Tests on how a text starts read its first bytes as a number (the idea behind the 4-byte prefix that D and Umbra keep in each `string_t`; D also turns `LIKE 'x%'` into `prefix`) | The constants need as many characters as the substring, and no zero bytes | Built for `substring(s, 1, n)` against constants, `LIKE 'x%'` and `starts_with`, up to 8 bytes: `Do.Head`, `Compiler.starts`. **Differs:** nothing is kept beside the strings, the bytes are read from where they lie, a batch at a time. Constants of several lengths go the old way. TPC-H Q22 at SF10: 210 to 83 ms |
 | X15 | AND and OR in a filter needn't tell false from unknown (D's `ConjunctionExpression` has a `Select` that only finds the rows where it is true, beside the `Execute` that makes a value) | Only where nobody asks for the value: filters, conditions of CASE, filters of aggregates, and the parts of such an AND or OR | Built: `Do.All`, `Do.Any`, `Compiler.find_plain`. **Differs:** D narrows its rows part by part and reorders the parts as it learns which drop most; ours computes every part of a nested condition for the whole batch without a branch, and only the parts of a filter's outermost AND narrow the rows. Where a part failed, unknown is still told apart, as it decides whether the failure counts. TPC-DS Q28 at SF10: a quarter less CPU |
 
+## Row patterns
+
+`MATCH_RECOGNIZE`. The whole write-up: [research/match-recognize.md](research/match-recognize.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| Q1 | Conditions that don't depend on the match are evaluated once for every row, in vectors (D 25255, DataFusion) | Those that do are told apart by what they read | Built, `Context.mask_rows` in `pkg/exec/match.blood`. **Goes further**: `AND` is split, so only the dependent part waits |
+| Q2 | One pass from the back finds where a match can still be completed, and the pass from the front never goes back (Frisch and Cardelli), with automaton states made when first met (RE2) | Perl's preference is kept; a round that takes no row ends a repetition | Built, `Ahead` in `pkg/exec/pattern.blood`. **Differs on purpose** from D, which remembers failures by place and row, and DataFusion, which carries all ways along |
+| Q3 | Failures remembered, so that no way is tried twice (D 25255) | Only as long as the conditions allow; otherwise a limit on states | Built for conditions that depend on the match, `pkg/exec/retrace.blood`. **Goes further**: keyed by what later conditions can see, and given up while it doesn't help. No limit on states |
+| Q4 | Partitions without a row that every match needs are dropped before the sort (DataFusion) | Not with unmatched rows or patterns that may be empty | Built, `--without parts`, when under one in 64 rows meets the condition |
+| Q5 | Joins of up to three variables find the stretches that can match ([joins](https://www.vldb.org/pvldb/vol16/p1181-zhu.pdf)) | Chosen by cost; at worst 1.3 times slower | **Missing.** Q1 and Q2 leave less to save |
+| Q6 | The partitions of Q4 filter the scan of the other columns | | **Missing** |
+| Q7 | A start is absorbed by an earlier one that must do as well (PostgreSQL's patch) | Only for patterns and conditions where that is certain | **Missing.** Q2 does it when no condition depends on the match |
+| Q8 | Measures as windows over the matches (D 25255) | | **Differs on purpose**: only aggregates such as `median` and `list`. Navigation and simple aggregates are computed while matches are written |
+
 ## Spilling to disk
 
 The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `radix_partitioned_hashtable.cpp`) and the paper behind it, [Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf).
@@ -244,7 +268,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 |---|---|---|---|
 | M1 | `COUNT(*)` (CH 124583, DI 1852) | Exact only without position or equality deletes; vectors subtract exactly; no filter over two partition columns (SR 86816) | Built. **Differs:** position deletes are read and subtracted, which is exact too. A filter counts as passed by all rows only when identity partition values or column bounds without nulls prove it, each filter on its own, so SR's case doesn't arise. A file that an equality delete can reach is read |
 | M2 | `COUNT(col)` from null counts, file by file (SR 79690) | Old writers undercount nulls | Built, for files that no delete can reach. **Differs:** manifests don't name the writer, so a count is trusted when it covers every row, and one of zero only beside bounds |
-| M3 | MIN and MAX (CH 124583) | Bounds may be loose or cut short: trust exact ones only | **Missing**. On purpose for Iceberg's bounds, until a file's own statistics say they are exact |
+| M3 | MIN and MAX (CH 124583, DI 1173) | Bounds may be loose or cut short: trust exact ones only | **Missing**. Iceberg's bounds can't be the answer, but they can choose the files, as for `ORDER BY x LIMIT 1` (L2, L3): [how](research/duckdb-iceberg.md#how-to-do-the-first-five) |
 | M4 | Partition-only queries and grouping (CH 141914) | Identity in every spec, not only today's (SR 86339); not with `bucket(k)` under a filter on `k` (SR 84993) | Built, file by file, so each file goes by its own spec and only identity counts. A partition's value always comes from the manifest, as in Iceberg Java (`PartitionUtil.constantsMap`). **Differs:** a column whose bounds are equal and that has no nulls, or has nothing else, counts as one value too, except for doubles and for text of 16 bytes or more. StarRocks does that only for files it doesn't read at all. A file is opened if a filter isn't proven for all its rows |
 | M5 | DISTINCT from dictionaries (SR 73745) | Only writers that leave no unused entries | **Missing** |
 
@@ -384,6 +408,7 @@ Nothing on main writes data files yet. These hold for what will.
 | W9 | Columns are changed by their ids, and only widened (Iceberg's schema evolution) | Data files stay as they are | Built: `pkg/ledger/evolve.blood`. A column that the partitions, the order or the row's identity depend on can't be dropped. `SET NOT NULL` checks the rows first, and holds only for the snapshot that it checked |
 | W10 | Views keep the schema that their names are in, and are bound apart from the query around them (Iceberg's view specification, DuckDB's binder) | Otherwise a `WITH` query of the same name would get into the view | Built: `bind_view` in `pkg/engine/bind.blood`, `pkg/ledger/view.blood`. Looked for only once a name turns out not to be a table |
 | W11 | Encoding and codec per column, by what a core needs to fetch and undo it ([Zeng et al.](https://arxiv.org/abs/2304.05028)) | Ours: decided on a sample of each chunk; a codec that the table names is kept; a page without a value stays plain, since Iceberg's Java reader failed on such pages of lengths ([17017](https://github.com/apache/iceberg/pull/17017)) | Built: `pkg/pqwrite/choose.blood`, with a fetch of 0.3 GB a second and zstd at 1 GB a second for each core. TPC-H SF1 as we write it, local: 1.10 s for the 22 queries instead of 1.87 s, 211 MB instead of 226; TPC-DS SF1: 3.48 s for the 99 instead of 4.58 s, 267 MB instead of 282; writing takes a fifth less time (`tests/writes/encodings_speed.py`). Not tried: `BYTE_STREAM_SPLIT` for doubles, `DELTA_BYTE_ARRAY` for sorted text |
+| W12 | Bloom filters by Iceberg's `write.parquet.bloom-filter-*` properties (DI 1031), folded to fit (D 28038) | | **Missing**, for plain Parquet too |
 
 ## Bugs the sources fixed, as fixtures
 
@@ -404,7 +429,7 @@ Nothing on main writes data files yet. These hold for what will.
 | B13 | Widened columns (DI 1711, 1839) | Compare in the new type | Right by reading |
 | B14 | Several vectors in one Puffin file (DI 1450) | The offset names the vector | Right |
 | B15 | Partitions +0.0 and -0.0, NaN (DI 1819, 1715) | Different partitions; keep the manifest | Right by reading: compared as bytes, never pruned |
-| B16 | Integer truncate at the type's minimum (DI 1916) | No wraparound | Right: `truncated` |
+| B16 | Integer truncate at the type's minimum (DI 1916) | Writers wrap round, so its partition comes after all others | Right, tested, since December 23: `wrapped`. Before, a filter such as `k < 0` lost those rows. Written as Java does (`truncated_int`) |
 | B17 | Text bounds cut inside a character (DI 1418) | Compare as bytes | Right |
 | B18 | Manifest without a content header (DI 1892) | The list's value | Right |
 | B19 | Delete files without field ids (DI 1896) | Name mapping | Not checked |
