@@ -6,7 +6,8 @@ Start with [Getting started](getting-started.md).
 |---|---|
 | [Getting started](getting-started.md) | Build, and first queries through a catalog, on Parquet files and on plain folders |
 | [SQL](sql.md) | Statements, types, variants and geometries, differences from DuckDB, what is missing |
-| [Functions](functions.md) | Which of DuckDB's functions there are |
+| [Functions](functions.md) | How functions are built and how to add one |
+| [The list of functions](functions-list.md) | Which of DuckDB's functions there are |
 | [Storage and catalogs](storage.md) | S3, Google Cloud Storage, Azure, web servers, credentials, REST catalogs, errors |
 | [Parquet files](parquet.md) | Querying and writing files without a table |
 | [JSON files](json.md) | Querying JSON files: options, how columns and types are found |

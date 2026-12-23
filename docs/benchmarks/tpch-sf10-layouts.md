@@ -13,6 +13,7 @@ scale factor 10.
 - Cold leaves out the statements that name each table in DuckDB and ClickHouse (Opening), though they already
   fetch its metadata. That favours those two.
 
+DuckDB is much closer when it is handed the Parquet files instead: [what the comparison depends on](conditions.md).
 [apps/bench](../../apps/bench/README.md) says what the columns mean and what this setup can't show. Treat gaps under
 10% as noise. How to run it again: [tests/benchmark](../../tests/benchmark/README.md).
 
@@ -34,6 +35,17 @@ How many times faster iceblood is (geometric mean), and on how many queries it i
   DuckDB, on `skewed` (0.96) and `snappy` (0.98).
 - All of iceblood's answers match. ClickHouse's Q8 differs on each layout, because its decimal division keeps four
   digits.
+
+## Q9 on skewed data, again
+
+Workers now share the pairs of common join keys (#158). With iceblood at a81b905, two cold processes and three warm runs,
+Q9 is ahead of both, warm by 1.5 and 1.4 times:
+
+| Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
+|---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
+| Q9 | iceblood | 3769 | 0 | 3769-3939 | 2116 | 2012-2861 | 3825 | 461 | 675 | 3 | 0 | matches |
+| Q9 | duckdb | 4447 | 532 | 4447-4726 | 3229 | 3069-3346 | 5302 | 508 | 675 | 18 | 0 | matches |
+| Q9 | clickhouse | 5242 | 768 | 5242-5473 | 2923 | 2905-3183 | 6177 | 169 | 812 | 6 | 0 | matches |
 
 ## snappy
 
