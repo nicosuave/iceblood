@@ -107,7 +107,7 @@ def run(engine, sql):
             f.write(sql)
             f.flush()
             t0 = time.monotonic()
-            r = subprocess.run(["taskset", "-c", a.cpus, a.iceblood, "--warehouse", f"s3://{a.lake}", "--workers", "3", "--file", f.name],
+            r = subprocess.run(["taskset", "-c", a.cpus, a.iceblood, "--no-init", "--folder", f"s3://{a.lake}", "--workers", "3", "--file", f.name],
                                env=env, capture_output=True, text=True)
             took = time.monotonic() - t0
     else:

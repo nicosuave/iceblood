@@ -1,0 +1,108 @@
+/// `ASOF` joins: a left row gets the one right row that comes nearest by an inequality, among those that match by
+/// the equalities.
+///
+/// DuckDB sorts both sides by the equalities and then by the inequality, and merges them (`PhysicalAsOfJoin`). Here
+/// only the right side is put in order, within each key of the usual join index, and each left row looks its place up
+/// by halving. The left side then needs no memory and no order. The rules for what `ON` may say are DuckDB's
+/// (`LogicalComparisonJoin::CreateJoin`).
+namespace engine
+
+/// Fails unless exactly one of the conditions compares a value of one side with one of the other by `<` or `<=`.
+priv fn check_nearest(on: Vec<exec.Ex>, left: Vec<u64>, right: Vec<u64>) fails { exec.Error } {
+    let n: u64 = 0
+    for e in on {
+        if !(e.op is .Less | .LessEq) || !compares_sides(e, left, right) { continue }
+        n += 1
+        let t: exec.Type = e.args[0].typ
+        if !is_whole(t) && t != .Double && t != .Null { fail unsupported("an ASOF JOIN by a ${t.name()}") }
+    }
+    if n == 0 { fail wrong("Missing ASOF JOIN inequality") }
+    if n > 1 { fail wrong("Multiple ASOF JOIN inequalities") }
+}
+
+/// Whether `e` compares something of one side with something of the other.
+priv fn compares_sides(e: exec.Ex, left: Vec<u64>, right: Vec<u64>) -> bool {
+    if e.args.len() != 2 || e.args[0].column_list().len() == 0 || e.args[1].column_list().len() == 0 { return false }
+    e.args[0].within(left) && e.args[1].within(right) || e.args[0].within(right) && e.args[1].within(left)
+}
+
+/// The join of `l` and `r`, of which `merged` are columns that both sides have together.
+priv fn nearest_join(mut b: Binder, l: Plan, r: Plan, kind: sql.JoinKind, given: JoinInfo, merged: Vec<(u64, exec.Ex)>) -> Plan fails { exec.Error } {
+    let (left, right): (Vec<u64>, Vec<u64>) = (l.outputs(), r.outputs())
+    let j: JoinInfo = given.clone()
+    j.kind = if kind is .Left | .Full { .Left } else { .Inner }
+    j.nearest = true
+    j.lone = kind is .Right | .Full
+    j.on = []
+    let (first, second): (Vec<exec.Ex>, Vec<exec.Ex>) = ([], [])
+    let picky: bool = false
+    for e in given.on {
+        let some: bool = e.column_list().len() > 0
+        // Of the right side only the rows that pass can come near.
+        if some && !j.lone && e.within(right) { second.push(e.clone()) }
+        else if some && kind == .Inner && e.within(left) { first.push(e.clone()) }
+        else {
+            if j.lone && !(e.op is .Eq | .Same | .Less | .LessEq && compares_sides(e, left, right)) { fail unsupported("an ASOF RIGHT or FULL JOIN with a condition that isn't a comparison of both sides") }
+            picky = picky || e.touches(left) && e.touches(right) && !(e.op is .Eq | .Same | .Less | .LessEq && compares_sides(e, left, right))
+            j.on.push(e.clone())
+        }
+    }
+    let (a, z): (Plan, Plan) = (only_with(l, first), only_with(r, second))
+    let p: Plan = if picky { nearest_of_all(mut b, a, z, j) } else { Plan.Join { left: move a, right: move z, join: move j } }
+    if merged.len() == 0 { return p }
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
+    items.append_cloned(merged)
+    Plan.Project { input: move p, items: move items }
+}
+
+/// The join where a condition has to be asked of each pair, so that the nearest row may not do: the first of all the
+/// pairs of each left row, as DuckDB plans it too (`PlanAsOfLoopJoin`).
+priv fn nearest_of_all(mut b: Binder, l: Plan, r: Plan, given: JoinInfo) -> Plan {
+    let (left, right): (Vec<u64>, Vec<u64>) = (l.outputs(), r.outputs())
+    let row: u64 = new_column(mut b, "", .Int)
+    let rank: u64 = new_column(mut b, "", .Int)
+    let order: Vec<exec.SortKey> = []
+    let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in right]
+    for e in given.on {
+        let some: Option<(exec.Ex, exec.Ex, bool, bool)> = near_by(e, right)
+        if some is .Some((_, z, below, _)) {
+            let id: u64 = new_column(mut b, "", z.typ)
+            items.push((id, z.clone()))
+            order.push(exec.SortKey { id: id, descending: below, nulls_first: false })
+        }
+    }
+    let numbers = exec.WindowCall { id: row, kind: .RowNumber, args: [], partition: [], order: [], from: .Start, to: .End }
+    let ranks = exec.WindowCall { id: rank, kind: .RowNumber, args: [], partition: [row], order: move order, from: .Start, to: .End }
+    let all: Plan = Plan.Join {
+        left: Plan.Window { input: l.clone(), calls: [move numbers] },
+        right: Plan.Project { input: r.clone(), items: move items },
+        join: JoinInfo { nearest: false, ..given.clone() },
+    }
+    let one: exec.Ex = exec.Ex.int(1)
+    let first: Plan = Plan.Filter { input: Plan.Window { input: move all, calls: [move ranks] }, all: [exec.Ex.eq(col(b, rank), one)] }
+    let out: Vec<u64> = left.clone()
+    out.append_copy(right)
+    Plan.Project { input: move first, items: [(id, col(b, id)) for id in out] }
+}
+
+priv fn only_with(p: Plan, all: Vec<exec.Ex>) -> Plan { if all.len() == 0 { p.clone() } else { Plan.Filter { input: p.clone(), all: all.clone() } } }
+
+/// What of `e` is on the probing side and what on the built one, whose columns are `ids`, whether the built value
+/// is the lesser, and whether they may not be equal. `.None` when `e` isn't the inequality.
+priv fn near_by(e: exec.Ex, ids: Vec<u64>) -> Option<(exec.Ex, exec.Ex, bool, bool)> {
+    if !(e.op is .Less | .LessEq) || e.args[0].column_list().len() == 0 || e.args[1].column_list().len() == 0 { return .None }
+    let strict: bool = e.op == .Less
+    if e.args[0].within(ids) && !e.args[1].touches(ids) { return .Some((e.args[1].clone(), e.args[0].clone(), true, strict)) }
+    if e.args[1].within(ids) && !e.args[0].touches(ids) { return .Some((e.args[0].clone(), e.args[1].clone(), false, strict)) }
+    .None
+}
+
+priv fn asof(mut r: Runner, left: Plan, right: Plan, join: JoinInfo, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if join.lone { return full_join(mut r, left, right, join, pool)? }
+    let ids: Vec<u64> = right.outputs()
+    let build: Pipe = lower(mut r, right, [], pool)?
+    let probe: Pipe = lower(mut r, left, [], pool)?
+    joined(mut r, move probe, move build, ids, if join.kind == .Left { .Left } else { .Inner }, join, pool)?
+}
