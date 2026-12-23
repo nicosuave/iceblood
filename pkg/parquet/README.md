@@ -1,59 +1,22 @@
-# `parquet` — Read-only Apache Parquet in Blood
+# parquet
 
-Pure-Blood, byte-slice Apache Parquet columnar reader (`namespace parquet`) with Thrift
-TCompactProtocol metadata decoding, row-group statistics pruning, and bounded allocation guards.
+Reads Apache Parquet from byte slices, in Blood. It does no I/O: [pkg/scan](../scan) fetches the bytes and
+[pkg/pqwrite](../pqwrite) writes files. It began as the reader in Blood's repository and has grown well past it.
 
-**Status:** early (alpha) · `caps: []` (no host I/O) · zero `unsafe` · zero FFI · promoted from
-the Blood Parquet benchmark reader
+| Files | What they do |
+|---|---|
+| `thrift.blood`, `meta.blood` | Footers and page headers |
+| `page_index.blood`, `bloom.blood` | Page indexes and Bloom filters, to skip reading what a filter rules out |
+| `cursor.blood`, `pick.blood`, `keep.blood` | A column a batch at a time, decoding only the rows still wanted, and filtering dictionary codes |
+| `nested.blood`, `vectors.blood` | Structs, lists and maps, and lists of floats |
+| `strings.blood`, `unite.blood`, `dictionary.blood` | Strings as numbers, and dictionaries |
+| `encoding/`, `kernels.blood`, `snappy.blood` | Every value encoding, SIMD kernels and decompression |
+| `make.blood` | Pages made in memory, which ORC and Avro files are read through |
+| `reader.blood`, `reader/` | The original reader over a whole file in memory |
 
-## Usage
+Pages can be uncompressed or compressed with Snappy, Zstandard, gzip or `LZ4_RAW`. Brotli, LZO, the older `LZ4`
+and encrypted files aren't read.
 
-Callers supply the file bytes as a `[u8]` slice (for example, read or memory-mapped via
-`std.sys.Fs` in the calling application). Only the requested columns' chunks are decoded.
-
-```blood
-fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult fails { parquet.Error } {
-    let meta = parquet.read_metadata_slice(file)?
-    let region_col = parquet.find_column(meta, "region")?
-    let price_col = parquet.find_column(meta, "price")?
-    let preds: Vec<parquet.Predicate> = Vec.new()
-    preds.push(parquet.Predicate {
-        col_index: region_col,
-        op: .Eq,
-        value: .Int { v: region_id },
-    })
-    let sum_cols: Vec<u64> = Vec.new()
-    sum_cols.push(price_col)
-    parquet.filter_sum_slice(file, meta, preds, sum_cols)?
-}
+```sh
+blood test pkg/parquet
 ```
-
-Other entry points over `[u8]`:
-
-- `parquet.read_metadata_slice(file)` — validates header/trailer `PAR1` magic and parses the Thrift footer without reading data pages.
-- `parquet.sum_column_slice(file, meta, col_idx)` — exact 128-bit signed sum (`I128`), non-null count, and null count for `INT32` / `INT64` columns.
-- `parquet.stats_column_slice(file, meta, col_idx)` — exact count, nulls, and min/max across `INT32`, `INT64`, `DOUBLE`, and `BYTE_ARRAY` columns.
-- `parquet.row_group_can_match(meta, rg_idx, preds)` / `parquet.stats_can_match(st, num_rows, leaf, pred)` — conservative row-group pruning checks.
-
-## Modules
-
-- `thrift.blood` — `Error`, exact two's-complement `I128`, allocation bounds (`MAX_THRIFT_DEPTH`, `MAX_FOOTER_BYTES`, `MAX_PAGE_BYTES`, `MAX_RG_ROWS`, `MAX_PAGE_VALUES`, `MAX_LIST_LEN`), and TCompactProtocol cursor/decoder.
-- `meta.blood` — Parquet Thrift metadata types (`FileMetaData`, `RowGroup`, `ColumnChunk`, `PageHeader`, `Statistics`, `LeafColumn`) and footer/page-header parsers.
-- `snappy.blood` — pure-Blood raw Snappy block decompressor (with 22x expansion-ratio guard) and page codec dispatch reusing `std.compress.zstd` and `std.compress.gzip`.
-- `encoding.blood` — selection/null bitsets, RLE/Bit-Packed hybrid decoder, SWAR dictionary-code filter and sum kernels, and `DELTA_BINARY_PACKED` decoder.
-- `reader.blood` — pure byte-slice reader (`read_metadata_slice`, `sum_column_slice`, `stats_column_slice`, `filter_sum_slice`), dictionary pushdown, late materialization, and row-group pruning.
-
-## Supported vs Missing
-
-| Area | Supported | Missing |
-|---|---|---|
-| Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
-| Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
-| Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders`, `ColumnIndex` / `OffsetIndex`, split-block Bloom filters | Encrypted footers |
-| Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
-| Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
-| Encodings | `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, `RLE` and legacy `BIT_PACKED` def levels, `DELTA_BINARY_PACKED` (`INT32`/`INT64`) | `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` |
-| Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
-| Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
-| Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification, modular encryption |
-| Query API | Metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum` | General row or column-vector materialization API |

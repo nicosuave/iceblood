@@ -3,7 +3,7 @@
 > [!WARNING]
 > **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
 >
-> `tls.io` wraps [Blood's TLS 1.3 implementation](../README.md). See the [security policy](../../../.github/SECURITY.md).
+> `tls.io` wraps [pkg/tls](../README.md), a copy of Blood's TLS 1.3 implementation.
 
 `tls.io` connects the sans-I/O TLS state machines in `pkg/tls` to non-blocking sockets. It owns each `std.os.Fd` until the handshake or stream closes.
 
