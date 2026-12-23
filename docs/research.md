@@ -280,10 +280,10 @@ The whole write-up, with the sources and the engines one by one: [research/full-
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | T1 | Searches for words and phrases by scanning, with the tokenizer that the index uses (Pinot on Iceberg, Lance) | F9, F10 | Built: `hasToken`, `hasAnyTokens`, `hasAllTokens`, `hasPhrase` (`pkg/fts`), named as in CH. **Differs** from CH: words ignore case and are split by Unicode letters and digits, where CH's default splits at ASCII only and keeps case; Chinese characters and hiragana are a word each, as in Lucene. As in CH, a search without words finds nothing. The words of each distinct text in a dictionary are looked at once |
-| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Partly: `pkg/puffin` writes files in pieces and reads footers, and `Table.statistics` lists our blobs of every snapshot. A blob's place is in its properties, so a search needs no footer. **Missing:** registering a file, matching data files |
-| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built in `pkg/fts`, not used yet: 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
-| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | **Missing** |
-| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built in `pkg/fts`, not used yet: blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
+| T2 | Index in Puffin files named in `statistics`, matched to data files by path (ours; Rottnest and IndexTables record coverage in tables of their own) | F4, F6; carry over the blobs that a snapshot's statistics already have | Built: `CREATE INDEX .. USING text`, `REINDEX`; `pkg/puffin`, `ledger.attach`, `scan/search.blood`. The new file has the blobs of the one before; over 16 MB of indexes stay where they are and an empty snapshot gives a free place. Files are matched by path and row count. An index file that is gone, or damaged, or made with other rules, counts as none |
+| T3 | First terms in memory, front-coded dictionary blocks, rare terms' postings in the dictionary (Doris 66052, CH) | F7, F8, F12 | Built (`pkg/fts`): 32 KB blocks, each with a checksum; a list of up to 128 bytes is in the dictionary. Checksums per block and per part of a list, so that damage is noticed (F8, F12) |
+| T4 | Lookups and postings each in one round of requests (Doris 66052, Quickwit) | F13 | Built (`scan/search.blood`): heads once, then a round for all words and parts, then one for the lists. A frequent word beside a rare one isn't read |
+| T5 | Bit-packed posting blocks with a directory (Lucene, CH 127489) | F7: row numbers must ascend (CH 138969) | Built (`pkg/fts`): blocks of 128 rows. Rows are checked to be as many as, and to end where, the directory says |
 | T6 | The index answers the filter and the text isn't read (CH direct read) | F9, F11 | **Missing** |
 | T7 | Positions apart, read for candidates only (CH 125630, Doris) | | **Missing** |
 | T8 | BM25 with statistics of the whole table, taken first (Pinot on Iceberg) | F5, F14 | **Missing** |
@@ -296,8 +296,8 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | **Missing** |
-| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | **Missing** |
+| N1 | Exact distance functions with SIMD, by DuckDB's names and rules (DuckDB) | Different lengths and nulls inside a vector are errors | Built: `exec/distance.blood`. Differs on purpose: columns of floats are summed as doubles, which DuckDB does in 32 bits, and there is no array type, so `FLOAT[3]` is a list whose length is checked |
+| N2 | Exact top-k that reads the vector column first and the rest for the winners (DuckDB, CH) | V6 | Built: a distance is a sort key like any other, so `engine/winners.blood` finds the rows by it and reads the rest for them alone |
 | N3 | One cluster index over many files (turbopuffer, CH 134719, open) | V5, V10 | **Missing** |
 | N4 | A second copy of each row, placed by SOAR (ScaNN, Elasticsearch) | V2 | **Missing** |
 | N5 | 1-bit RaBitQ codes choose candidates, exact distances rank them (turbopuffer, Lance, Elasticsearch) | V1, V7, V12 | **Missing** |

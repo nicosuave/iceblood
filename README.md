@@ -91,7 +91,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
 
-- [Usage](docs/usage.md): options, tables, storage and credentials, memory, catalogs and the server
+- [Usage](docs/usage.md): options, tables, vector search, storage and credentials, memory, catalogs and the server
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [HTTP protocol](docs/protocol.md)
 - [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
