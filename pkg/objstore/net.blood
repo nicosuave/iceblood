@@ -47,9 +47,25 @@ priv struct Part {
     /// How many of its first bytes the buffer already holds, from a try that was cut off. Only bytes
     /// of the version that the group's tag names count: see [[Loop]]'s `tags`.
     priv skip: u64,
+    /// Whether the object changed under an earlier try. Then no try continues another any more.
+    priv fickle: bool,
     priv tries: u32,
+    /// How many tries ended because nothing came.
+    priv silences: u32,
     /// Not before this time, after a failure.
     priv not_before: u64,
+    /// Whether another connection is fetching the same part, and whether this is the later of the two.
+    /// Parts in the queue have no twin.
+    priv twin: bool,
+    priv dup: bool,
+}
+
+/// A running mean and mean deviation, as TCP keeps of round trips.
+@derive(Copy)
+priv struct Meter {
+    priv mean: u64,
+    priv dev: u64,
+    priv n: u64,
 }
 
 priv struct Group {
@@ -100,8 +116,20 @@ priv struct Conn {
     priv tagged: bool,
     priv sent_ns: u64,
     priv first_ns: u64,
-    /// The last time bytes moved.
-    priv alive_ns: u64,
+    /// The next four are times by the loop's own clock, see [[own_time]]: when the request left or
+    /// dialing began, when the first byte came, when bytes last moved, and until when not to hedge.
+    priv asked_at: u64,
+    priv first_at: u64,
+    priv alive_at: u64,
+    priv spare_at: u64,
+    /// Bytes that came with the first, and the longest silence after them.
+    priv first_n: u64,
+    priv quiet_ns: u64,
+    /// Whether a request that left well after this one last moved has overtaken it, see [[pass_others]]. On a busy link
+    /// reads wait their turn, so one that is passed over is stuck.
+    priv passed: bool,
+    /// The turn in which another request's end freed this slot, whose event may still be pending.
+    priv freed_turn: u64,
     priv served: u64,
     priv writing: bool,
 }
@@ -136,7 +164,24 @@ pub struct Loop {
     priv free: Vec<u64>,
     priv done: Vec<Fetched>,
     priv open: u64,
-    priv swept_ns: u64,
+    /// When to look for connections that lag or are stuck.
+    priv check_ns: u64,
+    /// How long the worker has been away from this loop in all, and since when it is now.
+    priv away_ns: u64,
+    priv left_ns: u64,
+    /// When any connection last delivered, by the loop's clock.
+    priv flow_at: u64,
+    /// Calls of [[Loop.next]].
+    priv turn: u64,
+    /// Time to the first byte, the longest silence within a body, and nanoseconds per MiB.
+    priv ttfb: Meter,
+    priv gap: Meter,
+    priv pace: Meter,
+    /// What is left to spend on duplicates: each request adds 1 and each duplicate takes `HEDGE_COST`.
+    priv credit: u64,
+    /// How often the wait before a duplicate is doubled: one more after each that lost, one less after
+    /// each that won. When a whole link is busy all its connections lag, and duplicates only add to it.
+    priv caution: u32,
     priv throttled_ns: u64,
     /// The share of recent tries that failed, in 1024ths. See [[strained]].
     priv trouble: u64,
@@ -146,6 +191,8 @@ pub struct Loop {
 }
 
 priv const MAX_TRIES: u32 = 10
+/// Tries while the store says it is overloaded, which passes.
+priv const THROTTLE_TRIES: u32 = 13
 /// The longest pause before a retry.
 priv const MAX_PAUSE_NS: u64 = 5_000_000_000
 /// A pause before a retry is at most `FIRST_PAUSE_NS` and doubles from there.
@@ -154,7 +201,29 @@ priv const FIRST_PAUSE_NS: u64 = 20_000_000
 priv const PATIENT_TRIES: u32 = 7
 /// Overload answers this close together are one event and slow the loop once.
 priv const THROTTLE_NS: u64 = 200_000_000
-priv const STALL_NS: u64 = 15_000_000_000
+/// The least and the most a read may stay silent before its first retry. See [[patience]].
+priv const MIN_STALL_NS: u64 = 500_000_000
+priv const STALL_NS: u64 = 4_000_000_000
+/// The most it may before any retry.
+priv const MAX_STALL_NS: u64 = 15_000_000_000
+/// One duplicate for this many requests, so about 5% more, with at most `MAX_CREDIT` saved up.
+priv const HEDGE_COST: u64 = 20
+priv const MAX_CREDIT: u64 = 160
+/// No duplicate leaves sooner than this. With fewer than `WARM` measurements the least is
+/// `COOL_HEDGE_NS`, and with none it is `COLD_HEDGE_NS`.
+priv const HEDGE_NS: u64 = 50_000_000
+priv const COOL_HEDGE_NS: u64 = 250_000_000
+priv const COLD_HEDGE_NS: u64 = 1_000_000_000
+priv const WARM: u64 = 4
+/// The time a MiB is taken to need until one has been measured.
+priv const COLD_PACE_NS: u64 = 100_000_000
+priv const MAX_CAUTION: u32 = 4
+/// No duplicate leaves this soon after the store refused something.
+priv const CALM_NS: u64 = 1_000_000_000
+/// Two connections that share a link each get their turn before the other gets this much.
+priv const FAIR_BYTES: u64 = 131_072
+/// The longest time between two looks at the connections.
+priv const LOOK_NS: u64 = 20_000_000
 /// A catalog may think for a while before it answers.
 priv const CALL_STALL_NS: u64 = 60_000_000_000
 priv const CALL_TRIES: u32 = 5
@@ -176,7 +245,9 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
         cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], bufs: [], tags: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
+        queue_at: 0, groups: [], bufs: [], tags: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, turn: 0,
+        ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
+        throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
 }
 
@@ -211,20 +282,20 @@ pub fn Loop.in_flight(l: Loop) -> u64 { l.open + l.done.len() }
 pub fn Loop.submit(mut l: Loop, id: u64, url: str, plan: ReadPlan) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, plan.offs.len(), plan.total)?
     for i in 0..plan.offs.len() {
-        l.queue.push(Part { group: g, want: .Range, off: plan.offs[i], len: plan.lens[i], at: plan.ats[i], skip: 0, tries: 0, not_before: 0 })
+        l.queue.push(Part { group: g, want: .Range, off: plan.offs[i], len: plan.lens[i], at: plan.ats[i], skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
     }
 }
 
 /// Reads the whole object.
 pub fn Loop.submit_whole(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 0)?
-    l.queue.push(Part { group: g, want: .Whole, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Whole, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Asks for the object's length, delivered as eight little-endian bytes.
 pub fn Loop.submit_length(mut l: Loop, id: u64, url: str) needs { std.sys.Dns } fails { StoreError } {
     let g: u64 = add_group(mut l, id, url, 1, 8)?
-    l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Length, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 /// Sends `r`. Its answer's `status` is the HTTP status, or a fault if none came.
@@ -239,7 +310,7 @@ pub fn Loop.submit_call(mut l: Loop, id: u64, r: Request) needs { std.sys.Dns } 
     made.grant = .None
     made.call = .Some(r.clone())
     l.groups[g] = .Some(move made)
-    l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, skip: 0, tries: 0, not_before: 0 })
+    l.queue.push(Part { group: g, want: .Call, off: 0, len: 0, at: 0, skip: 0, fickle: false, tries: 0, silences: 0, not_before: 0, twin: false, dup: false })
 }
 
 priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64) -> u64 needs { std.sys.Dns } fails { StoreError } {
@@ -295,20 +366,20 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     if l.done.try_pop() is .Some(f) { return .Some(move f) }
     if l.open == 0 { return .None }
     let now: u64 = std.sys.Clock.now()
+    if l.left_ns > 0 { l.away_ns += now - l.left_ns }
+    l.left_ns = 0
+    l.turn += 1
     start_parts(mut l, now)?
     let wait: u64 = if l.done.len() > 0 { 0 } else { timeout_ms * 1_000_000 }
     if l.soonest_ns != std.u64.MAX { wait = std.num.min(wait, std.num.max(l.soonest_ns, now) - now + 500_000) }
+    if l.busy > 0 { wait = std.num.min(wait, std.num.max(l.check_ns, now) - now) }
     let evs: Vec<std.sys.PollEvent> = std.mem.take(mut l.events)
     let _: u64 = std.sys.Poll.wait(mut l.poller, mut evs, .Some(wait)) catch { _ => fail .Http { url: "", status: FAULT_IO } }
     for e in evs { drive(mut l, e.token.raw)? }
     l.events = move evs
     let later: u64 = std.sys.Clock.now()
-    if later - l.swept_ns > 1_000_000_000 {
-        l.swept_ns = later
-        for i in 0..l.conns.len() {
-            if l.conns[i].job is .Some(_) && later - l.conns[i].alive_ns > (if calling(l, i) { CALL_STALL_NS } else { STALL_NS }) { broken(mut l, i, FAULT_TIMEOUT) }
-        }
-    }
+    if later >= l.check_ns { look_over(mut l, later) }
+    l.left_ns = std.sys.Clock.now()
     l.done.try_pop()
 }
 
@@ -340,6 +411,214 @@ pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Poll.close(mut poller) ?? ()
 }
 
+/// The time by a clock that stands still while the worker is away decoding. Bytes that wait in a
+/// socket meanwhile are not late, so lateness is judged by this clock.
+priv fn own_time(l: Loop, now: u64) -> u64 { now - l.away_ns }
+
+priv fn note(mut m: Meter, x: u64) {
+    if m.n == 0 {
+        m.mean = x
+        m.dev = x / 2
+    } else {
+        let off: u64 = if x > m.mean { x - m.mean } else { m.mean - x }
+        m.dev = (m.dev * 3 + off) / 4
+        m.mean = (m.mean * 7 + x) / 8
+    }
+    m.n += 1
+}
+
+/// What few measurements exceed.
+priv fn high_mark(m: Meter) -> u64 { 2 * m.mean + 4 * m.dev }
+
+/// How long a first byte may take before a duplicate is worth sending.
+priv fn first_limit(l: Loop) -> u64 {
+    std.num.max(high_mark(l.ttfb), if l.ttfb.n == 0 { COLD_HEDGE_NS } else if l.ttfb.n < WARM { COOL_HEDGE_NS } else { HEDGE_NS })
+}
+
+/// Notes that a request was given up `waited` after it left without a first byte. If the measurements
+/// never learnt of those, a store that got slower would look faster than it is for good. A stuck one
+/// says little about the rest, so one of them counts as twice the limit at most.
+priv fn learn_late(mut l: Loop, waited: u64) { note(mut l.ttfb, std.num.min(waited, 2 * first_limit(l))) }
+
+/// [[first_limit]] for a silence within a body.
+priv fn gap_limit(l: Loop) -> u64 { std.num.max(first_limit(l), if l.gap.n < WARM { 0 } else { high_mark(l.gap) }) }
+
+/// When, by the loop's clock, connection `c` lags enough for a duplicate to be worth sending: its
+/// first byte is overdue, its body has gone silent, or it comes at under an eighth of the usual pace.
+priv fn lags_at(l: Loop, c: u64) -> u64 {
+    let k: view Conn = l.conns[c]
+    if k.first_ns == 0 {
+        // Connecting takes a few round trips more.
+        let up: bool = k.link is .Plain { .. } || k.link is .Tls { .. }
+        return k.asked_at + ((if up { 1 } else { 2 }) * first_limit(l) << l.caution.to_u64())
+    }
+    let limit: u64 = gap_limit(l) << l.caution.to_u64()
+    let silent: u64 = k.alive_at + limit
+    let pace: u64 = if l.pace.n == 0 { COLD_PACE_NS } else { l.pace.mean }
+    std.num.min(silent, k.first_at + limit + 8 * (k.got >> 10) * (pace >> 10))
+}
+
+/// How long a read may stay silent before it is given up and tried again. Unlike a duplicate, that adds
+/// no open request, so it is what helps when no duplicate may be sent. The patience is a multiple of
+/// what silences usually last and doubles with each one, so that a store that got slower isn't asked
+/// over and over for what it is already working on. On a busy link it is long from the start, because
+/// there every read waits for its turn.
+priv fn patience(l: Loop, p: Part, at: u64, busy: bool) -> u64 {
+    if p.want == .Call { return CALL_STALL_NS }
+    if busy && at <= l.flow_at + first_limit(l) { return MAX_STALL_NS }
+    let first: u64 = if busy { STALL_NS } else { std.num.clamp(8 * gap_limit(l), MIN_STALL_NS, STALL_NS) }
+    std.num.min(first << std.num.min(p.silences, 4).to_u64(), MAX_STALL_NS)
+}
+
+/// Whether the way to the store is busy rather than single connections stuck: more than a quarter of
+/// the reads are halfway to lagging, and either bytes keep coming or those are more than a few.
+/// Duplicates would only add to that.
+priv fn crowded(l: Loop, at: u64) -> bool {
+    let late: u64 = 0
+    for c in 0..l.conns.len() {
+        let .Some(p) = l.conns[c].job else { continue }
+        if p.want == .Call || p.dup { continue }
+        let since: u64 = if l.conns[c].first_ns == 0 { l.conns[c].asked_at } else { l.conns[c].alive_at }
+        if 2 * at >= since + lags_at(l, c) { late += 1 }
+    }
+    let few: u64 = if at > l.flow_at + first_limit(l) { 4 } else { 1 }
+    late > few && late * 4 > l.busy
+}
+
+/// Marks the requests that `c`, which left well after they last moved, has overtaken: those without a
+/// first byte when `c` gets its own, and those within a body when `c` has brought as much as they still
+/// needed, or enough to have shared the link with them. A head alone says nothing about a body, since it
+/// is small enough to slip past a queue.
+priv fn pass_others(mut l: Loop, c: u64, finished: bool) {
+    let since: u64 = l.conns[c].asked_at
+    let brought: u64 = l.conns[c].got
+    let margin: u64 = first_limit(l) / 2
+    for k in 0..l.conns.len() {
+        if l.conns[k].job is .None || l.conns[k].alive_at + margin >= since { continue }
+        let left: u64 = match l.conns[k].head { .Some(h) => h.length - std.num.min(l.conns[k].got, h.length), .None => FAIR_BYTES }
+        let over: bool = if finished { l.conns[k].first_ns > 0 && brought >= std.num.min(left, FAIR_BYTES) } else { l.conns[k].first_ns == 0 }
+        if over { l.conns[k].passed = true }
+    }
+}
+
+/// Duplicates reads that lag and gives up on those that are stuck.
+priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
+    let at: u64 = own_time(l, now)
+    let next: u64 = at + LOOK_NS
+    let busy: bool = crowded(l, at)
+    // Without a byte from anywhere, one duplicate finds out whether anything still moves.
+    let probe: bool = busy && at > l.flow_at + first_limit(l)
+    for c in 0..l.conns.len() { if l.conns[c].job is .Some(p) && p.dup { probe = false } }
+    for c in 0..l.conns.len() {
+        let .Some(p) = l.conns[c].job else { continue }
+        let waits: bool = busy && !l.conns[c].passed
+        // A connection that a duplicate just took is younger than `at`.
+        if at > l.conns[c].alive_at + patience(l, p, at, waits) {
+            l.stats.timeouts += 1
+            if p.want != .Call && l.conns[c].first_ns == 0 { learn_late(mut l, at - l.conns[c].asked_at) }
+            broken(mut l, c, FAULT_TIMEOUT)
+            continue
+        }
+        if p.want == .Call { continue }
+        let due: u64 = std.num.max(lags_at(l, c), l.conns[c].spare_at)
+        if twin_of(l, c) is .Some(k) {
+            // If both lag, the one that got less far makes room for a third.
+            if k > c || due > at || lags_at(l, k) > at || waits || !may_hedge(l, now) { continue }
+            let worse: u64 = if reached(l, c) < reached(l, k) { c } else { k }
+            let better: u64 = if worse == c { k } else { c }
+            abandon(mut l, worse)
+            part_twins(mut l, better)
+            if l.conns[better].job is .Some(q) { hedge(mut l, better, q) }
+            continue
+        }
+        if due > at { next = std.num.min(next, due) } else if (!waits || probe) && may_hedge(l, now) {
+            hedge(mut l, c, p)
+            probe = false
+        }
+    }
+    l.check_ns = now + (next - at)
+}
+
+/// Whether the store can take a duplicate: it refused nothing lately, there is credit, and the window
+/// has room.
+priv fn may_hedge(l: Loop, now: u64) -> bool {
+    l.credit >= HEDGE_COST && l.busy < l.cap && !strained(l) && (l.throttled_ns == 0 || now - l.throttled_ns > CALM_NS)
+}
+
+/// Sends `c`'s part once more on another connection. The first to finish wins. Both may write the
+/// part's place in the buffer, each counting its own progress, because [[claim]] sees to it that they
+/// carry the same bytes.
+priv fn hedge(mut l: Loop, c: u64, p: Part) needs { objstore.Host } {
+    let .Some(g) = l.groups[p.group] else { return }
+    let host: u64 = g.host
+    let a: Part = p
+    a.twin = true
+    l.conns[c].job = .Some(a)
+    a.dup = true
+    if p.want == .Range && l.conns[c].tagged && !p.fickle { a.skip += l.conns[c].got }
+    l.credit -= HEDGE_COST
+    l.stats.hedges += 1
+    launch(mut l, a, host)
+}
+
+/// The connection with the other request for `c`'s part.
+priv fn twin_of(l: Loop, c: u64) -> Option<u64> {
+    let .Some(p) = l.conns[c].job else { return .None }
+    if !p.twin { return .None }
+    for k in 0..l.conns.len() {
+        if k == c { continue }
+        if l.conns[k].job is .Some(q) && q.twin && q.group == p.group && q.at == p.at && q.off == p.off { return .Some(k) }
+    }
+    .None
+}
+
+/// How much of its part connection `c` has behind it.
+priv fn reached(l: Loop, c: u64) -> u64 { l.conns[c].got + (match l.conns[c].job { .Some(p) => p.skip, .None => 0 }) }
+
+/// Ends connection `c`'s request, whose part its twin has or will deliver.
+priv fn abandon(mut l: Loop, c: u64) needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut l, c)
+    l.conns[c].job = .None
+    l.conns[c].freed_turn = l.turn
+    l.busy -= 1
+    l.stats.hedge_waste += l.conns[c].got
+}
+
+/// Leaves `c`'s part to its twin, if it has one. The twin may get another duplicate, but not at once.
+priv fn leave_to_twin(mut l: Loop, c: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(k) = twin_of(l, c) else { return false }
+    abandon(mut l, c)
+    part_twins(mut l, k)
+    l.conns[k].spare_at = own_time(l, std.sys.Clock.now()) + first_limit(l)
+    true
+}
+
+/// `k`'s request is alone again.
+priv fn part_twins(mut l: Loop, k: u64) {
+    let .Some(p) = l.conns[k].job else { return }
+    let q: Part = p
+    q.twin = false
+    q.dup = false
+    l.conns[k].job = .Some(q)
+}
+
+/// Decides, when `c`'s response begins, whether it may write to the buffer next to its twin. Two may
+/// write only if both responses carry the group's tag, which makes their bytes the same. Otherwise one
+/// of them has to go: the twin if it lags or has yet to answer, or else `c`. Returns whether `c` stays.
+priv fn claim(mut l: Loop, c: u64, p: Part, head: Head) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(k) = twin_of(l, c) else { return true }
+    let kept: u64 = match l.conns[k].job { .Some(q) => q.skip, .None => 0 }
+    let same: bool = l.conns[c].tagged && (match l.conns[k].head { .Some(h) => l.conns[k].tagged && (p.want == .Range || h.length == head.length), .None => true })
+    if same || (l.conns[k].head is .None && kept == 0) { return true }
+    if l.conns[k].head is .Some(_) && lags_at(l, k) > own_time(l, std.sys.Clock.now()) {
+        let _: bool = leave_to_twin(mut l, c)
+        return false
+    }
+    abandon(mut l, k)
+    part_twins(mut l, c)
+    true
+}
+
 /// Gives queued parts to idle connections, then to new ones.
 priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { StoreError } {
     l.soonest_ns = std.u64.MAX
@@ -362,31 +641,7 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
             continue
         }
         let host: u64 = g.host
-        let idle: Option<u64> = .None
-        let gone: Option<u64> = .None
-        for c in 0..l.conns.len() {
-            if l.conns[c].link is .Free { gone = .Some(c) }
-            else if l.conns[c].job is .None && l.conns[c].server == host { idle = .Some(c); break }
-        }
-        l.busy += 1
-        l.stats.max_inflight = std.num.max(l.stats.max_inflight, l.busy)
-        if idle is .Some(c) {
-            l.conns[c].job = .Some(p)
-            send_request(mut l, c)
-            flush_plain(mut l, c)
-        } else {
-            let c: u64 = gone ?? l.conns.len()
-            if c == l.conns.len() {
-                l.conns.push(Conn {
-                    link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
-                    sent_ns: 0, first_ns: 0, alive_ns: 0, served: 0, writing: false,
-                })
-            }
-            l.conns[c].server = host
-            l.conns[c].served = 0
-            l.conns[c].job = .Some(p)
-            dial(mut l, c)
-        }
+        launch(mut l, p, host)
     }
     if l.queue_at == l.queue.len() {
         l.queue.clear()
@@ -394,12 +649,42 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host } fails { Store
     }
 }
 
+/// Sends `p` on an idle connection to its server, or on a new one.
+priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
+    let idle: Option<u64> = .None
+    let gone: Option<u64> = .None
+    for c in 0..l.conns.len() {
+        if l.conns[c].link is .Free {
+            if l.conns[c].job is .None && l.conns[c].freed_turn != l.turn { gone = .Some(c) }
+        } else if l.conns[c].job is .None && l.conns[c].server == host { idle = .Some(c); break }
+    }
+    l.busy += 1
+    l.stats.max_inflight = std.num.max(l.stats.max_inflight, l.busy)
+    if idle is .Some(c) {
+        l.conns[c].job = .Some(p)
+        send_request(mut l, c)
+        flush_plain(mut l, c)
+        return
+    }
+    let c: u64 = gone ?? l.conns.len()
+    if c == l.conns.len() {
+        l.conns.push(Conn {
+            link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
+            sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, first_n: 0, quiet_ns: 0, passed: false, freed_turn: 0, served: 0, writing: false,
+        })
+    }
+    l.conns[c].server = host
+    l.conns[c].served = 0
+    l.conns[c].job = .Some(p)
+    dial(mut l, c)
+}
+
 priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
     let h: u64 = l.conns[c].server
     let k: u64 = l.servers[h].next_addr
     l.servers[h].next_addr = (k + 1) % l.servers[h].addrs.len()
     let to: std.sys.SocketAddr = l.servers[h].addrs[k]
-    l.conns[c].alive_ns = std.sys.Clock.now()
+    start_clock(mut l, c, std.sys.Clock.now())
     l.conns[c].rx.clear()
     l.conns[c].tx.clear()
     l.conns[c].tx_at = 0
@@ -407,7 +692,6 @@ priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
     l.conns[c].head = .None
     l.conns[c].got = 0
     l.conns[c].tagged = false
-    l.conns[c].first_ns = 0
     let started: Option<std.os.TcpConnectStart> = (try std.sys.Net.connect_start(to)).ok()
     match move started {
         .None => broken(mut l, c, FAULT_CONNECT)
@@ -426,6 +710,19 @@ priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
             }
         }
     }
+}
+
+/// Starts timing connection `c`'s request.
+priv fn start_clock(mut l: Loop, c: u64, now: u64) {
+    let at: u64 = own_time(l, now)
+    l.conns[c].sent_ns = now
+    l.conns[c].first_ns = 0
+    l.conns[c].asked_at = at
+    l.conns[c].alive_at = at
+    l.conns[c].spare_at = 0
+    l.conns[c].first_n = 0
+    l.conns[c].quiet_ns = 0
+    l.conns[c].passed = false
 }
 
 priv fn interest(writing: bool) -> std.sys.Interest {
@@ -513,6 +810,7 @@ priv fn step_shake(mut l: Loop, c: u64) needs { objstore.Host } {
                 .None => if lasting { hopeless(mut l, c, why) } else { broken(mut l, c, why) }
                 .Some(d) => match move d {
                     .Waiting { hs: again } => {
+                        l.conns[c].alive_at = own_time(l, std.sys.Clock.now())
                         rewatch(mut l, c, again.borrow_fd(), again.wants_write())
                         put_link(mut l, c, Link.Shaking { hs: move again })
                     }
@@ -576,10 +874,9 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     l.conns[c].head = .None
     l.conns[c].got = 0
     l.conns[c].tagged = false
-    l.conns[c].sent_ns = now
-    l.conns[c].alive_ns = now
-    l.conns[c].first_ns = 0
+    start_clock(mut l, c, now)
     l.stats.requests += 1
+    l.credit = std.num.min(l.credit + 1, MAX_CREDIT)
     if l.stats.first_submit_ns == 0 { l.stats.first_submit_ns = now }
     flush_tls(mut l, c)
 }
@@ -694,8 +991,17 @@ priv fn read_turn(mut l: Loop, c: u64) needs { objstore.Host } fails { StoreErro
             // Even a turn of nothing but unfinished records must end.
             turn += r.n + 1
             let now: u64 = std.sys.Clock.now()
-            l.conns[c].alive_ns = now
-            if r.n > 0 && l.conns[c].first_ns == 0 { l.conns[c].first_ns = now }
+            let at: u64 = own_time(l, now)
+            if l.conns[c].first_ns > 0 { l.conns[c].quiet_ns = std.num.max(l.conns[c].quiet_ns, at - l.conns[c].alive_at) }
+            else if r.n > 0 {
+                l.conns[c].first_ns = now
+                l.conns[c].first_at = at
+                l.conns[c].first_n = r.n
+                pass_others(mut l, c, false)
+            }
+            l.conns[c].passed = false
+            l.conns[c].alive_at = at
+            l.flow_at = at
         }
         match r.got {
             .Blocked => return
@@ -854,7 +1160,10 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
             start_over(mut l, c)
             return false
         }
-        if l.groups[p.group] is .Some(_) { size_group(mut l, p, head) }
+        if !claim(mut l, c, p, head) { return false }
+        // A twin that is writing has sized the buffer already.
+        let shared: bool = match twin_of(l, c) { .Some(k) => l.conns[k].head is .Some(_), .None => false }
+        if !shared { size_group(mut l, p, head) }
         l.conns[c].head = .Some(head)
     }
     let .Some(head) = l.conns[c].head else { return true }
@@ -879,6 +1188,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
         let bps: u64 = want * 1_000_000 / ((now - l.conns[c].first_ns) / 1000 + 1)
         l.stats.conn_bps = if l.stats.conn_bps == 0 { bps } else { (l.stats.conn_bps * 7 + bps) / 8 }
     }
+    measure(mut l, c, now)
     l.stats.last_done_ns = now
     l.conns[c].served += 1
     l.trouble = after_try(l.trouble, false)
@@ -891,6 +1201,20 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
         start_parts(mut l, now)?
     }
     false
+}
+
+/// Learns from `c`'s finished read what to expect of others.
+priv fn measure(mut l: Loop, c: u64, now: u64) {
+    let k: view Conn = l.conns[c]
+    let took: u64 = now - k.first_ns
+    // By the clock that lateness is judged by.
+    let first: u64 = k.first_at - k.asked_at
+    let quiet: u64 = k.quiet_ns
+    let rest: u64 = if k.got > k.first_n { k.got - k.first_n } else { 0 }
+    note(mut l.ttfb, first)
+    pass_others(mut l, c, true)
+    if rest > 0 { note(mut l.gap, quiet) }
+    if rest >= 262_144 { note(mut l.pace, took * 1024 / (rest >> 10)) }
 }
 
 priv fn calling(l: Loop, c: u64) -> bool {
@@ -1006,6 +1330,7 @@ priv fn follow(mut l: Loop, c: u64, head: Head) -> bool needs { objstore.Host } 
         l.groups[p.group] = .Some(move h)
     }
     // Otherwise another part of the group moved it while this one was on its way.
+    if leave_to_twin(mut l, c) { return true }
     hang_up(mut l, c)
     l.conns[c].job = .None
     l.busy -= 1
@@ -1071,6 +1396,7 @@ priv fn start_over(mut l: Loop, c: u64) needs { std.sys.Net, std.sys.Poll, std.s
     let .Some(p) = l.conns[c].job else { return }
     let q: Part = p
     q.skip = 0
+    q.fickle = true
     l.conns[c].job = .Some(q)
     broken(mut l, c, FAULT_PROTOCOL)
 }
@@ -1080,12 +1406,13 @@ priv fn broken(mut l: Loop, c: u64, why: i64) needs { std.sys.Net, std.sys.Poll,
 
 /// [[broken]], with at least `least` nanoseconds before the next try.
 priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if leave_to_twin(mut l, c) { return }
     let reused: bool = l.conns[c].served > 0 && l.conns[c].first_ns == 0
     hang_up(mut l, c)
     let .Some(p) = l.conns[c].job else { return }
     let q: Part = p
     // What arrived needn't be asked for again.
-    let kept: u64 = if p.want == .Range && l.conns[c].tagged { l.conns[c].got } else { 0 }
+    let kept: u64 = if p.want == .Range && l.conns[c].tagged && !p.fickle { l.conns[c].got } else { 0 }
     q.skip += kept
     if kept > 0 {
         l.stats.resumes += 1
@@ -1095,12 +1422,14 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
     // is it a failed try if a good share of the bytes came, and that can't go on forever.
     let gained: bool = kept > 0 && kept >= (p.len - p.skip) / 4
     let tries: u32 = if reused || gained { p.tries } else { p.tries + 1 }
-    let most: u32 = if p.want == .Call { CALL_TRIES } else if l.servers[l.conns[c].server].reached { MAX_TRIES } else { REACH_TRIES }
+    let most: u32 = if p.want == .Call { CALL_TRIES } else if why == 429 || why == 503 { THROTTLE_TRIES }
+        else if l.servers[l.conns[c].server].reached { MAX_TRIES } else { REACH_TRIES }
     if tries >= most { return finish_part(mut l, c, why) }
     l.conns[c].job = .None
     l.busy -= 1
     l.stats.retries += 1
     q.tries = tries
+    if why == FAULT_TIMEOUT && !gained { q.silences += 1 }
     let now: u64 = std.sys.Clock.now()
     if !reused { l.trouble = after_try(l.trouble, !gained) }
     // A connection that breaks says nothing about load the first time, so that retry needn't wait.
@@ -1114,12 +1443,23 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
 }
 
 /// Gives up on a request that would fail the same way again.
-priv fn hopeless(mut l: Loop, c: u64, why: i64) needs { std.sys.Net, std.sys.Poll } {
+priv fn hopeless(mut l: Loop, c: u64, why: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if leave_to_twin(mut l, c) { return }
     hang_up(mut l, c)
     finish_part(mut l, c, why)
 }
 
-priv fn finish_part(mut l: Loop, c: u64, status: i64) {
+/// Ends `c`'s request and its twin's, if it has one.
+priv fn finish_part(mut l: Loop, c: u64, status: i64) needs { std.sys.Net, std.sys.Poll } {
+    if twin_of(l, c) is .Some(k) {
+        if l.conns[k].first_ns == 0 && l.conns[c].first_at > l.conns[k].asked_at && status == 0 { learn_late(mut l, l.conns[c].first_at - l.conns[k].asked_at) }
+        if status == 0 {
+            let won: bool = match l.conns[c].job { .Some(p) => p.dup, .None => false }
+            if won { l.stats.hedge_wins += 1 }
+            l.caution = if !won { std.num.min(l.caution + 1, MAX_CAUTION) } else if l.caution > 0 { l.caution - 1 } else { 0 }
+        }
+        abandon(mut l, k)
+    }
     let .Some(p) = std.mem.replace(mut l.conns[c].job, .None) else { return }
     l.busy -= 1
     settle(mut l, p, status)
