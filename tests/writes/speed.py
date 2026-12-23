@@ -12,7 +12,7 @@ from duckdb_ext_dir import connect
 
 a = argparse.ArgumentParser()
 a.add_argument("ice"); a.add_argument("dir"); a.add_argument("runs", type=int, nargs="?", default=1)
-a.add_argument("--only"); a.add_argument("--catalog", default="lake"); a.add_argument("--store"); a.add_argument("--memory", type=int, default=10)
+a.add_argument("--only"); a.add_argument("--steps", default=""); a.add_argument("--catalog", default="lake"); a.add_argument("--store"); a.add_argument("--memory", type=int, default=10)
 a = a.parse_args()
 URI = os.environ.get("POLARIS", "http://127.0.0.1:8191/api/catalog")
 SCOPE = "PRINCIPAL_ROLE:ALL"
@@ -67,6 +67,8 @@ class Duck:
     def __init__(s):
         s.db = connect()
         s.db.execute(f"set memory_limit='{a.memory}GB'")
+        # Each statement of iceblood is a process of its own, so what DuckDB read for the last one doesn't count either.
+        s.db.execute("set enable_external_file_cache=false")
         s.db.execute("load httpfs") if a.store else None
         s.db.execute("create secret (type s3, key_id 'test', secret 'test', region 'us-east-1', endpoint '" + a.store.split("//")[1] + "', url_style 'path', use_ssl false)") if a.store else None
         s.db.execute(f"attach '{a.catalog}' as c (type iceberg, endpoint '{URI}', token '{token()}', access_delegation_mode 'none')")
@@ -83,7 +85,7 @@ for s in ("speed_iceblood", "speed_duckdb"):
     for t in ("lineitem", "sorted"): ice.run(f"create table c.{s}.{t} ({COLS})")
 engines = [e for e in (ice, Duck()) if a.only in (None, e.name)]
 print(f"{'':32}" + "".join(f"{e.name:>12} s  GB in  MB out  gets puts  peak" for e in engines))
-for what, sql in STEPS:
+for what, sql in [x for x in STEPS if a.steps in x[0]]:
     line = f"{what:32}"
     for e in engines:
         store("reset"); t = time.time()
