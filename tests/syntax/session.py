@@ -66,17 +66,51 @@ SAME=[
  f"set default_null_order to 'nulls_first'; reset default_null_order; select x from {T} order by x limit 4",
  "set threads = 2; select current_setting('threads')", "set threads to 3; set global threads = 1; select current_setting('worker_threads')", "pragma threads=2; select current_setting('threads')",
  "set enable_progress_bar = false; pragma disable_progress_bar; set preserve_insertion_order = false; set global memory_limit = '1GB'; set timezone = 'UTC'; set time zone 'UTC'; select 1",
+ f"create temp table x as select id, g, s from {T}; select count(*), sum(x.id), max(X.s) from x",
+ "create temp table x (a integer, b varchar default 'q'); insert into x values (1, 'a'), (2, 'b'); insert into x (a) values (3); update x set b = b || '!' where x.a > 1; delete from x where a = 1; select x.a, b from x order by a",
+ "create temporary table x as select 1 as a; create or replace temp table x as select a + 1 as a from x; select * from temp.x",
+ "create temp table x as select 1 as a; create temp table if not exists x as select 2 as a; insert into temp.x select a + 5 from x; select a from x order by a",
+ "create temp table x as select 1 as a; with x as (select a + 10 as a from x) select a from x",
+ "create temp table x as select 1 as a; with y as (select a + 10 as a from x), x as (select 7 as a) select x.a, y.a from x, y",
+ "create temp table x as select 1 as a; with recursive x(n) as (select 1 union all select n + 1 from x where n < 4) select sum(n) from x",
+ "create temp table x as select 1 as a, 2 as b; merge into x using (values (1, 5), (2, 6)) s(a, b) on x.a = s.a when matched then update set b = s.b when not matched then insert values (s.a, s.b); select * from x order by a",
+ "create temp table x as select 1 as a; alter table x add column c varchar; alter table x rename to y; update y set c = 'k'; select y.* from y",
+ "create temp table x as select 1 as a; drop table x; create temp table x as select 2 as a; truncate x; select count(*) from x",
+ "create temp table x as select i as a from range(5) r(i); create macro n(k) as (select count(*) from x where a < k); create macro f(k) as table select a from x where a > k; select n(3), (select sum(a) from f(2))",
+ "create temp table x as select i as a from range(5) r(i); create temp table y as select a, a * 2 as b from x; select x.a, y.b from x join y using (a) where x.a in (select a from y where b > 4) order by 1",
+ "create temp table x as select 1 as a; prepare q as select a + ? as v from x; execute q(10)",
+ f"create temp view v as select id, x from {T} where g = 1; select count(*), sum(v.x) from v",
+ f"create temp table x as select 1 as a; create temp view v as select a from x; insert into x values (2); select sum(a) from v",
+ f"create temp table x as select 1 as a; create temp view v as select a from x; with x as (select 50 as a) select v.a, x.a from v, x",
+ f"create temp view v(p, q) as select id, x from {T} where g = 1; create temp view w as select p from v where q is not null; select sum(p) from w where p > (select min(p) from v)",
+ f"set variable k = 1; create temp view v as select count(*) as n from {T} where g < getvariable('k'); set variable k = 2; select n from v",
+ "create temp view v as select 1 as a; create or replace temp view v as select 2 as a; create temp view if not exists v as select 3 as a; select a from v",
+ "create temp table x as select 1 as a; begin; insert into x values (2); update x set a = a * 10; create temp table y as select 7 as b; rollback; create temp table y as select sum(a) as b from x; select b from y",
+ "create temp table x as select 1 as a; begin; insert into x values (2); create temp table y as select sum(a) as b from x; insert into y select b + 1 from y; commit; select b from y union all select a from x order by 1",
+ "create temp table x as select 1 as a; begin; drop table x; create temp table x as select 'k' as b; create temp view v as select b from x; rollback; select a from x",
+ "create temp table x as select 1 as a; begin; create or replace temp table x as select a + 1 as a from x; alter table x rename to z; commit; select a from z",
+ "create macro f(a) as a + 1; begin; create or replace macro f(a) as a + 2; rollback; select f(1)",
+ "set variable k = 1; prepare q as select getvariable('k') as v; begin; set variable k = 2; rollback; execute q",
+ "create temp view v as select 1 as a; drop view v; create temp table v as select 2 as a; select a from v",
+ "create temp table x as select [1, 2] as l, {'a': 1} as s, map {'k': 1} as m, date '2024-01-02' as d, 1.5::decimal(5,2) as n, true as b; select l, s, m, d, n, b from x",
  "select $$it's$$, $tag$a $$ b$tag$, $$$$",
 ]
-FAIL=["select getvariable(s) from (values ('a')) t(s)","create macro f(a) as a; create macro f(a) as a","create macro f(a) as a; select f(1, 2)","create macro f(a) as f2(a); create macro f2(a) as f(a); select f(1)","drop macro nothing","create macro f(a, a) as a","create macro f(a := 1, b) as a","create macro f(a) as table select a; select f(1)","set no_such_option = 1","select current_setting('no_such_option')","execute nothing","prepare q as select ?; execute q","prepare q as select ?; execute q(1, 2)","select $name","set threads = 0","set memory_limit = 'lots'","create macro f(a) as a; select f(distinct 1)","deallocate nothing","set default_null_order = 'middle'","create macro f(a) as a; drop macro f; select f(1)"]
+FAIL=["create temp table x as select 1 as a; create temp table x as select 1 as a","create temp view v as select nope","create temp view v as select 1 as a; drop view v; from v","create temp table x as select 1 as a; drop table x; from x","create temp view v as select 1 as a; insert into v values (1)","create temp table a.b.c as select 1 as x","select getvariable(s) from (values ('a')) t(s)","create macro f(a) as a; create macro f(a) as a","create macro f(a) as a; select f(1, 2)","create macro f(a) as f2(a); create macro f2(a) as f(a); select f(1)","drop macro nothing","create macro f(a, a) as a","create macro f(a := 1, b) as a","create macro f(a) as table select a; select f(1)","set no_such_option = 1","select current_setting('no_such_option')","execute nothing","prepare q as select ?; execute q","prepare q as select ?; execute q(1, 2)","select $name","set threads = 0","set memory_limit = 'lots'","create macro f(a) as a; select f(distinct 1)","deallocate nothing","set default_null_order = 'middle'","create macro f(a) as a; drop macro f; select f(1)"]
 def text(v):
     if v is None: return 'NULL'
     if isinstance(v,bool): return str(v).lower()
     try: return '%.10g'%float(v)
     except (ValueError,TypeError): return str(v)
+def marked(q):
+    # Everything before the last statement may print too, so a mark goes in front of that one.
+    last=duckdb.extract_statements(q)[-1].query.strip().rstrip(';'); i=q.rindex(last)
+    return q[:i]+"select 'the last' as mark; "+q[i:]
+def after(rows):
+    # What follows the mark, without the names of the columns.
+    return rows[rows.index(['the last'])+2:] if ['the last'] in rows else rows[1:]
 def ours(q):
     p=subprocess.run([B,q],capture_output=True,text=True,encoding='utf-8')
-    return p.returncode,[[text(None if v=='NULL' else v) for v in r] for r in list(csv.reader(io.StringIO(p.stdout)))[1:]],p.stderr.strip().split('\n')[0]
+    return p.returncode,[[text(None if v=='NULL' else v) for v in r] for r in after(list(csv.reader(io.StringIO(p.stdout))))],p.stderr.strip().split('\n')[0]
 def shown(q):
     c=duckdb.connect(); ss=duckdb.extract_statements(q)
     for s in ss[:-1]: c.execute(s)
@@ -88,7 +122,7 @@ bad=0
 for q in SAME:
     try: want=shown(q)
     except Exception as e: print('DUCKDB REFUSES',q[:150],str(e)[:150]); bad+=1; continue
-    code,got,err=ours(q)
+    code,got,err=ours(marked(q))
     if code or got!=want: bad+=1; print('DIFFERENT',q.replace(D,'')[:200],'\n   duckdb',str(want)[:200],'\n   ours  ',str(got)[:200],err[:200])
 for q in FAIL:
     try: shown(q); print('DUCKDB TAKES',q); bad+=1
