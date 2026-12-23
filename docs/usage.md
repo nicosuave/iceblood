@@ -194,6 +194,10 @@ iceblood computes with, so `bigint` for every whole number.
 Statements and names are those of Iceberg's Spark procedures. Arguments go by name or by place.
 
 ```sql
+call system.rewrite_data_files('sales.orders');
+call system.rewrite_data_files(table => 'sales.orders', sort_order => 'hilbert(region, customer)', where => 'day >= ''2026-12-01''',
+    options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true'));
+call system.rewrite_position_delete_files('sales.orders');
 call system.expire_snapshots(table => 'sales.orders', older_than => timestamp '2026-12-01', retain_last => 5);
 call system.remove_orphan_files(table => 'sales.orders', dry_run => true);
 call system.rewrite_manifests('sales.orders');
@@ -205,15 +209,46 @@ alter table sales.orders write ordered by region, at desc;
 
 | Procedure | What it does |
 |---|---|
+| `rewrite_data_files` | Compaction: joins small files, splits large ones, and leaves deleted rows out. See [below](#compaction) |
+| `rewrite_position_delete_files` | Merges the delete files of a partition into one for each data file, or on version 3 into deletion vectors |
+| `convert_equality_deletes` | Turns deletes by equality into deletes by position, so that reads needn't compare keys. Not one of Spark's |
 | `expire_snapshots` | Forgets old snapshots and removes the files that only they had. By default those older than 5 days, but never the newest, nor those that branches and tags are at. `clean_expired_metadata` also forgets schemas and partition specs that nothing uses |
 | `remove_orphan_files` | Removes files in the table's directory that nothing in the table names, once they are 3 days old. Less than 24 hours is refused, because a writer may be about to commit them. `dry_run` only lists them |
 | `rewrite_manifests` | Writes the manifests again in order of the partitions, or of those in `sort_by`, so that planning reads fewer of them |
 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Go back to an earlier state |
 | `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Bring a staged snapshot or a branch into another |
+| `compute_table_stats` | Counts about how many different values each column has, or each of `columns`, for the planner here and in other engines. For the newest snapshot, or `snapshot_id` |
+| `compute_partition_stats` | Writes how many rows, files and deletes each partition has, and when it last changed |
+| `add_files` | Makes Parquet files part of the table where they lie: one file, or all in a directory, `source_table => '`parquet`.`s3://bucket/dir`'`. Partition values come from directories called `day=2026-12-01`, or else from the footers. Columns are matched by field id, or by name in files without ids |
+| `register_table` | Gives a table that is there already, by its metadata file, a name in the catalog |
+| `repair_table` | Corrects sizes and numbers of rows that aren't what the files have, and with `repair_column_metrics` counts and bounds of columns. `dry_run` only counts them |
+| `rewrite_table_path` | Prepares a move: writes the metadata again with `target_prefix` for `source_prefix`, and a list of files to copy, one `from,to` on each line. The table stays as it is. After the copy, `register_table` gives the new one its name. With `start_version`, the name of a metadata file, only what came after it. Search indexes need a `REINDEX` afterwards |
 | `ancestors_of` | Lists the snapshots that the current one came from |
 
 Files are only ever removed from the table's own directories. A table that was copied from elsewhere, or one with
 `gc.enabled` set to false, is refused. Search indexes stay with the table when their snapshot expires.
+
+### Compaction
+
+Without `strategy` or `sort_order`, rows keep the order they are in (`binpack`). `strategy => 'sort'` sorts by the table's
+own order, set with `ALTER TABLE .. WRITE ORDERED BY`. `sort_order` says another:
+
+| `sort_order` | Good for |
+|---|---|
+| `a, day(b) desc nulls last` | Filters on the first column |
+| `hilbert(a, b)` | Filters on either column or both. Any number up to 16, though each more makes the others weaker |
+| `zorder(a, b)` | The same, a little less close |
+
+Which files are rewritten, and how large the new ones are, follows Iceberg's options and defaults:
+`target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`,
+`delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, and
+`partial-progress.enabled` with `partial-progress.max-commits`, which commits part by part so that a run that stops keeps
+what it did. `where` limits it to files that may have matching rows. Files of an older partition spec move to the newest.
+
+Others can go on writing meanwhile. Rows that they delete from a file being rewritten are deleted from its successor. If
+they replace such a file themselves, the call gives way and leaves nothing behind. Row ids stay as they are.
+
+Not there yet: a branch other than `main`, and `output-spec-id`.
 
 ## Geometries
 

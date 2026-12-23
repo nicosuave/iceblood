@@ -1,139 +1,317 @@
-/// Columns that ranking reads only for how often words are in them. An index can tell that, so such reads get
-/// a column of their own, beside the one with the text: whether something else reads the text too then
-/// doesn't matter. See pkg/scan/tally.blood.
+/// Statistics that planners read: about how many different values columns have, and what each partition holds.
+/// After Iceberg's `ComputeTableStatsSparkAction` and `ComputePartitionStatsSparkAction`.
 namespace engine
 
-/// A column of a table whose words are counted, and the new one for that.
-priv struct Counted {
-    priv id: u64,
-    priv new: u64,
-    /// The table and the field.
-    priv from: (u64, u64),
-    priv words: Vec<Vec<u8>>,
-}
+/// Rows to hash in one go.
+priv const TALLY_ROWS: u64 = 262_144
 
-/// Gives every text column of a table in `s` whose words are counted a second number for that, all over the
-/// statement. Runs before anything is moved about; what isn't read is dropped later.
-priv fn count_apart(mut s: Statement) {
-    let all: Vec<Counted> = []
-    note_counted(s.plan, mut all)
-    for p in s.shared { note_counted(p, mut all) }
-    for p in s.params { note_counted(p.plan, mut all) }
-    if all.len() == 0 { return }
-    // Only a table's own columns, and not those that rows are grouped by, which are gone afterwards.
-    let scanned: Vec<(u64, (u64, u64))> = []
-    let grouped: Vec<u64> = []
-    sort_out(s.plan, mut scanned, mut grouped)
-    for p in s.shared { sort_out(p, mut scanned, mut grouped) }
-    for p in s.params { sort_out(p.plan, mut scanned, mut grouped) }
-    let own: Vec<Counted> = []
-    for c in all { for (id, from) in scanned { if id == c.id && !grouped.contains(id) { own.push(Counted { from: from, ..c.clone() }) } } }
-    // One list of words for all readers of a column, so that their scans can be fused.
-    all = own.clone()
-    for i in 0..all.len() { for c in own { if c.from == all[i].from { for w in c.words { if !all[i].words.contains(w) { all[i].words.push(w.clone()) } } } } }
-    for i in 0..all.len() { all[i].words.sort() }
-    for i in 0..all.len() {
-        all[i].new = s.columns.len()
-        let info: ColumnInfo = s.columns[all[i].id].clone()
-        info.tally = if all[i].words.len() == 0 { [[]] } else { all[i].words.clone() }
-        s.columns.push(move info)
+/// Carries out `compute_table_stats`: a Theta sketch for each column, in a Puffin file. Returns its name, or
+/// nothing for a table without rows.
+priv fn table_stats(j: Job, g: CallArgs, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let at: Option<i64> = g.number("snapshot_id")?
+    let t: ledger.Open = if at is .Some(id) { ledger.as_of(o, id) catch { e => fail ledger_error(e) } } else { o.clone() }
+    let fields: Vec<iceberg.Field> = []
+    for c in g.list("columns")? {
+        let .Some(f) = t.table.field(c) else { fail said("there is no column $c") }
+        if !can_tally(f) { fail said("the different values of ${f.name}, a column of type ${f.label}, can't be counted") }
+        if !fields.any(|x: iceberg.Field| -> bool { x.id == f.id }) { fields.push(f) }
     }
-    s.plan = counted_apart(s.plan, all)
-    for i in 0..s.shared.len() { s.shared[i] = counted_apart(s.shared[i], all) }
-    for i in 0..s.params.len() { s.params[i].plan = counted_apart(s.params[i].plan, all) }
-}
-
-priv fn note_counted(p: Plan, mut all: Vec<Counted>) {
-    for e in own_expressions(p) { note_counts(e, mut all) }
-    for i in p.inputs() { note_counted(i, mut all) }
-}
-
-priv fn note_counts(e: exec.Ex, mut all: Vec<Counted>) {
-    if e.op == .Call(.CountWords) && e.args[0].op == .Col {
-        let id: u64 = e.args[0].v.to_u64()
-        let i: u64 = 0
-        while i < all.len() && all[i].id != id { i += 1 }
-        if i == all.len() { all.push(Counted { id: id, new: 0, from: (0, 0), words: [] }) }
-        for a in e.args[1..] {
-            let w: Vec<u8> = exec.bytes_of(a.typ, a.s)
-            if !all[i].words.contains(w) { all[i].words.push(move w) }
-        }
-        return
+    if !g.has("columns") { fields = [f.clone() for f in t.table.fields if can_tally(f)] }
+    let .Some(snap) = t.table.snapshot else { return .None }
+    if fields.len() == 0 { fail said("the table has no column whose different values can be counted") }
+    let c: ledger.Contents = ledger.contents(t, pool) catch { e => fail ledger_error(e) }
+    let all: Vec<puffin.Theta> = [puffin.Theta.new() for _ in fields]
+    for w in windows(c.data, fields.len(), j.limits, false) { tally_window(j, t, w, fields, mut all, pool)? }
+    let ps: Vec<ledger.Piece> = []
+    for i in 0..fields.len() {
+        let n: u64 = all[i].count()
+        ps.push(ledger.Piece { blob: puffin.Blob { typ: puffin.THETA, fields: [fields[i].id], snapshot: snap.id, seq: snap.seq, props: [("ndv", "$n")] }, bytes: [all[i].encode()] })
     }
-    for a in e.args { note_counts(a, mut all) }
+    let now: ledger.Open = o.clone()
+    .Some(ledger.attach_stats(mut now, snap.id, move ps, mut lake.rest, pool) catch { e => fail ledger_error(e) })
 }
 
-priv fn sort_out(p: Plan, mut scanned: Vec<(u64, (u64, u64))>, mut grouped: Vec<u64>) {
-    match p {
-        .Scan { table, ids, fields, .. } => { for i in 0..ids.len() { scanned.push((ids[i], (table, fields[i]))) } }
-        .Aggregate { agg, .. } => { for (id, _) in agg.keys { grouped.push(id) } }
-        _ => {}
+priv fn can_tally(f: iceberg.Field) -> bool { !f.inside && f.nested.len() == 0 && !f.typ.is_rich() && f.typ != .Other && f.typ != .Unknown }
+
+/// Adds the live rows of `fs` to the sketches.
+priv fn tally_window(j: Job, o: ledger.Open, fs: Vec<ledger.Held>, fields: Vec<iceberg.Field>, mut all: Vec<puffin.Theta>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let q: sql.Query = sql.select_from([named_item(column_at(["t", f.name.clone()]), "") for f in fields], [target_ref("t")], [])
+    let tables: Vec<TableInfo> = [TableInfo { path: [TARGET], table: o.table.clone(), only: .Some([entry_of(f) for f in fs]) }]
+    let s: Statement = optimize(bind(q, tables, []) catch { e => fail located("", e) })
+    let a: Answer = Prepared { statement: move s, tables: move tables }.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)?
+    let done: Result<(), Error> = try {
+        let here = Piece {}
+        while a.open_piece(mut here)? {
+            let n: u64 = a.rows()
+            if n == 0 { continue }
+            // Few parts, so that few sketches wait to be joined.
+            let each: u64 = std.num.max(TALLY_ROWS, n / std.num.max(j.limits.scan.workers, 1) + 1)
+            let parts: Vec<(u64, u64)> = []
+            for c in 0..fields.len() { for k in 0..(n + each - 1) / each { parts.push((c, k * each)) } }
+            let made: Vec<puffin.Theta> = std.tasks.par_map<(u64, u64), puffin.Theta>(parts, |p: (u64, u64)| -> puffin.Theta { tally_rows(a, p.0, p.1, std.num.min(p.1 + each, n), fields[p.0].typ) })
+            for i in 0..parts.len() { all[parts[i].0].join(made[i]) }
+        }
     }
-    for i in p.inputs() { sort_out(i, mut scanned, mut grouped) }
+    a.close()
+    done?
 }
 
-/// `p` with the words counted in the new columns, which come along wherever the old ones do.
-priv fn counted_apart(p: Plan, all: Vec<Counted>) -> Plan {
-    let q: Plan = p.over([counted_apart(i, all) for i in p.inputs()])
-    match q {
-        .Scan { table, ids, fields, filter, extra } => {
-            let (is, fs): (Vec<u64>, Vec<u64>) = (ids.clone(), fields.clone())
-            for c in all { for i in 0..ids.len() { if ids[i] == c.id { is.push(c.new); fs.push(fields[i]) } } }
-            Plan.Scan { table: table, ids: move is, fields: move fs, filter: [moved_counts(e, all) for e in filter], extra: extra.clone() }
+/// A sketch of rows `from` to `to` of column `c`. Values are hashed as Iceberg stores single ones.
+priv fn tally_rows(a: Answer, c: u64, from: u64, to: u64, t: iceberg.Type) -> puffin.Theta {
+    let out: puffin.Theta = puffin.Theta.new()
+    let x: view exec.Col = a.column(c)
+    let nulls: bool = x.any_null()
+    if a.types[c].is_bytes() {
+        let words: view parquet.StrTable = a.words(c)
+        // Each word once.
+        let seen: Vec<u64> = Vec.filled<u64>(words.len() / 64 + 1, 0)
+        for r in from..to {
+            if nulls && !x.has(r) { continue }
+            let w: u64 = x.vals[r].to_u64()
+            let (at, bit): (u64, u64) = (w >> 6, 1u64 << (w & 63))
+            if seen[at] & bit != 0 { continue }
+            seen[at] = seen[at] | bit
+            out.add(words.at(w))
         }
-        .Filter { input, all: es } => Plan.Filter { input: input.clone(), all: [moved_counts(e, all) for e in es] },
-        .Unnest { input, lists, ids, place, keep } => Plan.Unnest { input: input.clone(), lists: [moved_counts(e, all) for e in lists], ids: ids.clone(), place: place, keep: keep },
-        .Project { input, items } => {
-            let out: Vec<(u64, exec.Ex)> = []
-            for (id, e) in items {
-                out.push((id, moved_counts(e, all)))
-                for c in all { if id == c.id && e.op == .Col && e.v.to_u64() == c.id { out.push((c.new, exec.Ex.col(c.new, e.typ))) } }
-            }
-            Plan.Project { input: input.clone(), items: move out }
-        }
-        .Join { left, right, join } => {
-            let j: JoinInfo = join.clone()
-            j.on = [moved_counts(e, all) for e in join.on]
-            Plan.Join { left: left.clone(), right: right.clone(), join: move j }
-        }
-        .Region { inner } => {
-            let r: Region = inner.clone()
-            r.all = [moved_counts(e, all) for e in inner.all]
-            for c in all { if r.ids.contains(c.id) { r.ids.push(c.new) } }
-            for i in 0..r.hung.len() { r.hung[i].join.on = [moved_counts(e, all) for e in inner.hung[i].join.on] }
-            Plan.Region { inner: move r }
-        }
-        .Aggregate { input, agg } => {
-            let a: AggInfo = agg.clone()
-            for i in 0..a.keys.len() { a.keys[i].1 = moved_counts(agg.keys[i].1, all) }
-            for i in 0..a.aggs.len() {
-                a.aggs[i].arg = [moved_counts(e, all) for e in agg.aggs[i].arg]
-                a.aggs[i].filter = [moved_counts(e, all) for e in agg.aggs[i].filter]
-            }
-            Plan.Aggregate { input: input.clone(), agg: move a }
-        }
-        _ => q.clone(),
-    }
-}
-
-/// `e` with the words counted in the new columns. Beside a count, whether the text is null is asked there too.
-priv fn moved_counts(e: exec.Ex, all: Vec<Counted>) -> exec.Ex {
-    let out: exec.Ex = e.clone()
-    for c in all { if counts_in(e, c.id) { out = moved(out, c) } }
-    out
-}
-
-priv fn counts_in(e: exec.Ex, id: u64) -> bool {
-    if e.op == .Call(.CountWords) && e.args[0].op == .Col && e.args[0].v.to_u64() == id { return true }
-    e.args.any(|a: exec.Ex| -> bool { counts_in(a, id) })
-}
-
-priv fn moved(e: exec.Ex, c: Counted) -> exec.Ex {
-    let out: exec.Ex = e.clone()
-    if (e.op == .Call(.CountWords) || e.op == .IsNull) && e.args[0].op == .Col && e.args[0].v.to_u64() == c.id {
-        out.args[0] = exec.Ex.col(c.new, e.args[0].typ)
         return out
     }
-    for i in 0..e.args.len() { out.args[i] = moved(e.args[i], c) }
+    let size: u64 = match t { .Bool => 1, .Int | .Date => 4, .Float | .Decimal { .. } => 0, _ => 8 }
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let last: i64 = 0
+    let any: bool = false
+    for r in from..to {
+        if nulls && !x.has(r) { continue }
+        let v: i64 = x.vals[r]
+        if any && v == last && x.high.len() == 0 { continue }
+        any = true
+        last = v
+        if size > 0 { out.add_word(if size == 8 { v.to_u64() } else { v.to_u64() & ((1u64 << (size * 8)) - 1) }, size) } else if iceberg.encode_value(t, datum_at(x, none, r, t)) is .Some(b) { out.add(b) }
+    }
     out
+}
+
+// ---- Partitions ----
+
+/// A field of the struct that has every partition field a table ever had.
+priv struct PartColumn {
+    priv id: i32,
+    priv name: str,
+    priv typ: iceberg.Type,
+    priv label: str,
+}
+
+/// What one partition of one spec holds.
+priv struct PartTally {
+    priv part: Vec<iceberg.Datum>,
+    priv spec: i32,
+    priv rows: i64 = 0,
+    priv files: i64 = 0,
+    priv bytes: i64 = 0,
+    priv position_rows: i64 = 0,
+    priv position_files: i64 = 0,
+    priv equality_rows: i64 = 0,
+    priv equality_files: i64 = 0,
+    priv vectors: i64 = 0,
+    /// Rows that deletion vectors took out.
+    priv gone: i64 = 0,
+    /// Whether deletes are such that only reading them tells how many rows are left.
+    priv unsure: bool = false,
+    /// When it last changed, and by which snapshot, as far as the snapshots are still there.
+    priv at: i64 = -1,
+    priv by: i64 = -1,
+}
+
+/// Every partition field of the table's specs by its number, named and typed as in the newest spec that has it.
+priv fn part_columns(o: ledger.Open) -> Vec<PartColumn> fails { Error } {
+    let bad: Error = said("the table's partition specs can't be read")
+    let out: Vec<PartColumn> = []
+    let specs: Vec<str> = o.doc.list("partition-specs") catch { _ => fail bad.clone() }
+    let docs: Vec<(i64, ledger.Doc)> = []
+    for s in specs {
+        let d: ledger.Doc = ledger.Doc.parse(s) catch { _ => fail bad.clone() }
+        docs.push((d.long("spec-id") ?? 0, move d))
+    }
+    docs.sort_by(|a: (i64, ledger.Doc), b: (i64, ledger.Doc)| -> std.Ordering { b.0.cmp(a.0) })
+    for (id, d) in docs {
+        let .Some(spec) = o.table.spec(id.to_i32()) else { continue }
+        for x in d.list("fields") catch { _ => fail bad.clone() } {
+            let f: ledger.Doc = ledger.Doc.parse(x) catch { _ => fail bad.clone() }
+            let number: i32 = (f.long("field-id") ?? -1).to_i32()
+            let name: str = f.text("name") ?? ""
+            for p in spec.fields {
+                if p.field_id != number || p.transform == .Void || out.any(|c: PartColumn| -> bool { c.id == number }) { continue }
+                let from: Option<iceberg.Field> = o.table.field_by_id(p.source_id)
+                if from is .None { for y in o.table.past { if y.id == p.source_id { from = .Some(y.clone()) } } }
+                let .Some(source) = from else { fail .Unsupported { what: "statistics of partitions by a column that is unknown" } }
+                let t: iceberg.Type = iceberg.parted_type(p.transform, source.typ)
+                out.push(PartColumn { id: number, name: name.clone(), typ: t, label: if t == source.typ { source.label.clone() } else { "" } })
+            }
+        }
+    }
+    out.sort_by(|a: PartColumn, b: PartColumn| -> std.Ordering { a.id.cmp(b.id) })
+    out
+}
+
+/// Carries out `compute_partition_stats`: a Parquet file with a row for each partition. Returns its name, or
+/// nothing for a table without a snapshot.
+priv fn partition_stats(g: CallArgs, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Option<str> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let at: Option<i64> = g.number("snapshot_id")?
+    let t: ledger.Open = if at is .Some(id) { ledger.as_of(o, id) catch { e => fail ledger_error(e) } } else { o.clone() }
+    let cs: Vec<PartColumn> = part_columns(o)?
+    if cs.len() == 0 { fail said("the table isn't partitioned") }
+    let .Some(snap) = t.table.snapshot else { return .None }
+    let c: ledger.Contents = ledger.contents(t, pool) catch { e => fail ledger_error(e) }
+    let times: Map<i64, i64> = Map.new()
+    for s in o.snaps() catch { e => fail ledger_error(e) } { times.insert(s.id, s.at) }
+    let parts: Vec<PartTally> = tally_parts(t, c, cs, times)
+    let v3: bool = t.table.version >= 3
+    let f: pqwrite.File = part_file(cs, parts, v3) catch { e => fail write_error(e) }
+    let url: str = "${o.metadata_dir()}/partition-stats-${snap.id}-${ledger.fresh_name() catch { e => fail ledger_error(e) }}.parquet"
+    let b: Vec<u8> = f.bytes.view_of().to_vec()
+    let entry: str = "{\"snapshot-id\":${snap.id},\"statistics-path\":${ledger.quoted(url)},\"file-size-in-bytes\":${b.len()}}"
+    pool.put_all([(url.clone(), move b)]) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
+    let now: ledger.Open = o.clone()
+    ledger.set_part_stats(mut now, snap.id, entry, mut lake.rest, pool) catch { e => {
+        if !(e is .Unsure { .. }) { pool.remove_all([url.clone()]) ?? () }
+        fail ledger_error(e)
+    } }
+    .Some(url)
+}
+
+/// What each partition holds, in the order of their values.
+priv fn tally_parts(o: ledger.Open, c: ledger.Contents, cs: Vec<PartColumn>, times: Map<i64, i64>) -> Vec<PartTally> {
+    let out: Vec<PartTally> = []
+    let known: Map<str, u64> = Map.new()
+    let live: Map<str, bool> = Map.new()
+    let wide: Vec<i32> = o.wide_specs()
+    let everywhere: bool = false
+    for f in c.data { live.insert(f.file.url.clone(), true) }
+    for hs in [c.data.view_of(), c.deletes.view_of()] {
+        for h in hs {
+            let key: str = ledger.partition_key(h)
+            let k: u64 = known.lookup(key) ?? out.len()
+            if k == out.len() {
+                known.insert(key, k)
+                out.push(PartTally { part: unified(o, h, cs), spec: h.spec })
+            }
+            let r: view iceberg.FileRecord = h.file
+            if r.content == .Data {
+                out[k].rows += r.rows
+                out[k].files += 1
+                out[k].bytes += r.size
+            } else if r.content == .EqualityDeletes {
+                out[k].equality_rows += r.rows
+                out[k].equality_files += 1
+                out[k].unsure = true
+                if wide.contains(h.spec) { everywhere = true }
+            } else {
+                out[k].position_rows += r.rows
+                if r.blob_at is .Some(_) {
+                    out[k].vectors += 1
+                    if r.referenced is .Some(u) && live.contains(u) { out[k].gone += r.rows }
+                } else {
+                    out[k].position_files += 1
+                    out[k].unsure = true
+                }
+            }
+            if r.snapshot is .Some(id) && times.lookup(id) is .Some(ms) && ms > out[k].at { out[k].at = ms; out[k].by = id }
+        }
+    }
+    if everywhere { for i in 0..out.len() { out[i].unsure = true } }
+    out.sort_by(|a: PartTally, b: PartTally| -> std.Ordering {
+        for i in 0..cs.len() {
+            if a.part[i] == b.part[i] { continue }
+            if a.part[i] == .Null { return .Less }
+            if b.part[i] == .Null { return .Greater }
+            return if iceberg.comes_before(cs[i].typ, a.part[i], b.part[i]) { .Less } else { .Greater }
+        }
+        a.spec.cmp(b.spec)
+    })
+    out
+}
+
+/// The partition of `h` over the fields of all specs.
+priv fn unified(o: ledger.Open, h: ledger.Held, cs: Vec<PartColumn>) -> Vec<iceberg.Datum> {
+    let out: Vec<iceberg.Datum> = [iceberg.Datum.Null for _ in cs]
+    let .Some(spec) = o.table.spec(h.spec) else { return out }
+    for i in 0..std.num.min(spec.fields.len(), h.file.partition.len()) {
+        for k in 0..cs.len() { if cs[k].id == spec.fields[i].field_id && spec.fields[i].transform != .Void { out[k] = h.file.partition[i].clone() } }
+    }
+    out
+}
+
+/// The file, with the columns that Iceberg's specification gives it.
+priv fn part_file(cs: Vec<PartColumn>, ps: Vec<PartTally>, v3: bool) -> pqwrite.File fails { pqwrite.WriteError } {
+    let nested: Vec<iceberg.Part> = [iceberg.Part { form: .Struct, id: 1, size: cs.len() + 1 }]
+    for c in cs { nested.push(iceberg.Part { form: .Value, id: c.id, name: c.name.clone(), typ: c.typ }) }
+    let fields: Vec<iceberg.Field> = [iceberg.Field { id: 1, name: "partition", typ: .Other, required: true, initial: .Null, label: "struct", nested: move nested }]
+    let columns: Vec<(i32, str, iceberg.Type, bool, Vec<i64>)> = [
+        (2, "spec_id", .Int, true, [p.spec.to_i64() for p in ps]),
+        (3, "data_record_count", .Long, true, [p.rows for p in ps]),
+        (4, "data_file_count", .Int, true, [p.files for p in ps]),
+        (5, "total_data_file_size_in_bytes", .Long, true, [p.bytes for p in ps]),
+        (6, "position_delete_record_count", .Long, v3, [p.position_rows for p in ps]),
+        (7, "position_delete_file_count", .Int, v3, [p.position_files for p in ps]),
+        (8, "equality_delete_record_count", .Long, v3, [p.equality_rows for p in ps]),
+        (9, "equality_delete_file_count", .Int, v3, [p.equality_files for p in ps]),
+        // Below zero where it isn't known.
+        (10, "total_record_count", .Long, false, [if p.unsure { -1i64 } else { p.rows - p.gone } for p in ps]),
+        (11, "last_updated_at", .Long, false, [p.at for p in ps]),
+        (12, "last_updated_snapshot_id", .Long, false, [p.by for p in ps]),
+    ]
+    if v3 { columns.push((13, "dv_count", .Int, true, [p.vectors for p in ps])) }
+    for (id, name, typ, required, _) in columns { fields.push(iceberg.Field { id: id, name: name.clone(), typ: typ, required: required, initial: .Null, label: if typ == .Int { "int" } else { "long" } }) }
+    let s: pqwrite.Schema = pqwrite.Schema.new(fields)?
+    let f: pqwrite.File = pqwrite.File.new(s)
+    let opt = pqwrite.Options {}
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let from: u64 = 0
+    while from < ps.len() {
+        let to: u64 = std.num.min(from + opt.group_rows, ps.len())
+        let chunks: Vec<pqwrite.Chunk> = []
+        for i in 0..cs.len() {
+            let words: parquet.StrTable = parquet.StrTable.new()
+            let e: pqwrite.Entries = entries_of_data([p.part[i].clone() for p in ps[from..to]], cs[i].typ, mut words)
+            chunks.push(pqwrite.encode_chunk(s.leaves[chunks.len()], e, words, opt, mut sc)?)
+        }
+        for (_, _, _, required, vals) in columns {
+            let e = pqwrite.Entries { rows: to - from }
+            for v in vals[from..to] {
+                let there: bool = required || v >= 0
+                if !required { e.defs.push(if there { 1 } else { 0 }) }
+                if there { e.vals.push(v) }
+            }
+            chunks.push(pqwrite.encode_chunk(s.leaves[chunks.len()], e, none, opt, mut sc)?)
+        }
+        f.add_group(s, to - from, chunks, opt)
+        from = to
+    }
+    f.finish(s, opt)
+    f
+}
+
+/// Single values as a leaf that can be null.
+priv fn entries_of_data(ds: Vec<iceberg.Datum>, t: iceberg.Type, mut words: parquet.StrTable) -> pqwrite.Entries {
+    let e = pqwrite.Entries { rows: ds.len() }
+    let wide: bool = t is .Decimal { precision, .. } && precision > 18
+    for d in ds {
+        e.defs.push(if d == .Null { 0 } else { 1 })
+        match d {
+            .Null => {}
+            .Int(v) => { e.vals.push(v); if wide { e.high.push(v >> 63) } }
+            .Text(b) | .Raw(b) => match t {
+                .Double => e.vals.push(std.bytes.load_u64_le(b, 0).to_i64()),
+                .Float => e.vals.push(std.f64.to_bits(std.f32.from_bits(std.bytes.load_u32_le(b, 0)).to_f64()).to_i64()),
+                .Decimal { .. } => {
+                    let w: Vec<u8> = iceberg.wide_of(d)
+                    w.reverse()
+                    e.vals.push(std.bytes.load_u64_le(w, 0).to_i64())
+                    if wide { e.high.push(std.bytes.load_u64_le(w, 8).to_i64()) }
+                }
+                _ => e.vals.push(words.intern(b).to_i64()),
+            },
+        }
+    }
+    e
 }
