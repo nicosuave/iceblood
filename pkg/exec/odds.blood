@@ -1,0 +1,209 @@
+/// Functions of strings that belong with no others: hashes of text, sizes in bytes as people write them, paths put together, and
+/// what a UUID says about itself. After DuckDB's `src/common/types/hash.cpp`, `StringUtil::ParseFormattedBytes`, `src/common/path.cpp` and
+/// `extension/core_functions/scalar/random/random.cpp`.
+namespace exec
+
+/// What `HASH` gives for a null.
+pub const NULL_HASH: Wide = Wide { hi: 0, lo: 0xbf58_476d_1ce4_e5b9 }
+
+/// `MurmurHash64`.
+@inline
+@overflow(wrap)
+priv fn mixed_up(v: u64) -> u64 {
+    let x: u64 = (v ^ (v >> 32)) * 0xd6e8_feb8_6659_fd93
+    x = (x ^ (x >> 32)) * 0xd6e8_feb8_6659_fd93
+    x ^ (x >> 32)
+}
+
+/// The hash of several values from that of the first ones and of the next.
+@inline
+@overflow(wrap)
+priv fn hash_with(a: u64, b: u64) -> u64 { ((a ^ (a >> 32)) * 0xd6e8_feb8_6659_fd93) ^ b }
+
+@overflow(wrap)
+priv fn hash_bytes(s: [u8]) -> u64 {
+    let h: u64 = 0xe17a_1465 ^ (s.len() * 0xc6a4_a793_5bd1_e995)
+    let i: u64 = 0
+    while i + 8 <= s.len() {
+        h = (h ^ std.bytes.load_u64_le(s, i)) * 0xd6e8_feb8_6659_fd93
+        i += 8
+    }
+    if i < s.len() {
+        let last: u64 = 0
+        for k in i..s.len() { last |= s[k].to_u64() << ((k - i) * 8) }
+        h = (h ^ last) * 0xd6e8_feb8_6659_fd93
+    }
+    mixed_up(h)
+}
+
+/// The two halves of a UUID, or of 16 other bytes, the first one on top.
+priv fn halves(s: [u8]) -> (u64, u64) { if s.len() == 16 { (std.bytes.load_u64_be(s, 0), std.bytes.load_u64_be(s, 8)) } else { (0, 0) } }
+
+/// DuckDB keeps a UUID with its first bit turned over.
+priv fn hash_uuid(s: [u8]) -> u64 {
+    let (a, b) = halves(s)
+    mixed_up(b) ^ mixed_up(a ^ 0x8000_0000_0000_0000)
+}
+
+/// A number without a sign, which may need more than 64 bits here.
+priv fn unsigned(v: u64) -> Outcome { if v >> 63 == 0 { .Num(v.to_i64()) } else { .Big(Wide { hi: 0, lo: v }) } }
+
+/// The 128 bits of the MD5 of `s` as two numbers, the first byte on top.
+priv fn md5_half(s: [u8], upper: bool) -> Outcome {
+    let h = std.crypto.md5(s)
+    unsigned(std.bytes.load_u64_le(h, if upper { 8 } else { 0 }))
+}
+
+/// How many bytes a text such as `1.5 GiB` stands for.
+priv fn parse_size(s: [u8]) -> Outcome {
+    let i: u64 = 0
+    while is_blank(peek(s, i)) { i += 1 }
+    let start: u64 = i
+    let whole: bool = true
+    while is_digit(peek(s, i)) || peek(s, i) is '.' | 'e' | 'E' | '-' {
+        if !is_digit(s[i]) { whole = false }
+        i += 1
+    }
+    if i == start { return .Fail }
+    let number: str = std.text.from_utf8_lossy(s[start..i])
+    let v: f64 = std.num.parse_f64(number) catch { _ => return .Fail }
+    while is_blank(peek(s, i)) { i += 1 }
+    let from: u64 = i
+    while i < s.len() && !is_blank(s[i]) { i += 1 }
+    let unit: u64 = match std.text.lower(std.text.from_utf8_lossy(s[from..i])) {
+        "byte" | "bytes" | "b" => 1,
+        "kilobyte" | "kilobytes" | "kb" | "k" => 1_000,
+        "megabyte" | "megabytes" | "mb" | "m" => 1_000_000,
+        "gigabyte" | "gigabytes" | "gb" | "g" => 1_000_000_000,
+        "terabyte" | "terabytes" | "tb" | "t" => 1_000_000_000_000,
+        "kib" => 1024,
+        "mib" => 1048576,
+        "gib" => 1073741824,
+        "tib" => 1099511627776,
+        _ => { return .Fail }
+    }
+    if v < 0.0 || v != v { return .Fail }
+    if whole {
+        // A double would lose digits past 2^53.
+        let .Some((n, _)) = parse_wide(number) else { return .Fail }
+        let .Some(all) = n.mul(Wide.of(unit.to_i64())) else { return .Fail }
+        return if all.hi == 0 { unsigned(all.lo) } else { .Fail }
+    }
+    let all: f64 = v * unit.to_f64()
+    if all < 18446744073709551616.0 { unsigned(all.to_u64()) } else { .Fail }
+}
+
+/// A path in its pieces.
+priv struct Road {
+    /// Such as `s3://`, in small letters.
+    scheme: str = "",
+    host: Vec<u8> = [],
+    rooted: bool = false,
+    parts: Vec<Vec<u8>> = [],
+    /// Whether it ends in a separator.
+    open: bool = false,
+}
+
+priv fn is_up(part: [u8]) -> bool { part.len() == 2 && part[0] == '.' && part[1] == '.' }
+
+/// `parts` without what would go up from the root.
+priv fn below_root(parts: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let i: u64 = 0
+    while i < parts.len() && is_up(parts[i]) { i += 1 }
+    parts[i..].to_vec()
+}
+
+/// Adds `part`, where `..` takes the one before it away.
+priv fn add_part(mut parts: Vec<Vec<u8>>, part: [u8]) {
+    let up: bool = is_up(part)
+    if up && parts.len() > 0 && !is_up(parts[parts.len() - 1]) { parts.truncate(parts.len() - 1) }
+    else { parts.push(part.to_vec()) }
+}
+
+/// `Path::FromString` as it is outside Windows. Gives nothing for a file on another machine.
+priv fn road_of(s: [u8]) -> Option<Road> {
+    let r: Road = Road {}
+    let from: u64 = 0
+    let slash: u64 = std.bytes.find_byte(s, 0, s.len(), '/')
+    let mark: u64 = find_bytes(s, "://", 0) ?? s.len()
+    let file: bool = s.starts_with("file:/")
+    if file && s.starts_with("file:///") {
+        r.scheme = "file://"
+        r.rooted = true
+        from = 8
+    } else if file && !s.starts_with("file://") {
+        r.scheme = "file:"
+        r.rooted = true
+        from = 6
+    } else if file || mark < s.len() && mark > 1 && mark < slash {
+        let host: u64 = mark + 3
+        let end: u64 = std.bytes.find_byte(s, host, s.len(), '/')
+        r.scheme = std.text.lower(std.text.from_utf8_lossy(s[0..host]))
+        r.host = s[host..end].to_vec()
+        r.rooted = true
+        from = std.num.min(end + 1, s.len())
+        if file && std.text.lower(std.text.from_utf8_lossy(r.host)) != "localhost" { return .None }
+    }
+    if from < s.len() && s[from] is '/' | 92 && (r.scheme.len() == 0 || file) {
+        r.rooted = true
+        from += 1
+    }
+    let start: u64 = from
+    for i in from..s.len() + 1 {
+        if i < s.len() && !(s[i] is '/' | 92) { continue }
+        let part: [u8] = s[start..i]
+        if part.len() > 0 && !(part.len() == 1 && part[0] == '.') { add_part(mut r.parts, part) }
+        start = i + 1
+    }
+    if r.rooted { r.parts = below_root(r.parts) }
+    r.open = s.len() > 0 && s[s.len() - 1] is '/' | 92
+    .Some(r)
+}
+
+/// `Path::Join`. Gives nothing if `b` starts somewhere that isn't in `a`.
+priv fn roads_joined(mut a: Road, b: Road) -> bool {
+    if !b.rooted {
+        let all: Vec<Vec<u8>> = []
+        for p in a.parts { add_part(mut all, p) }
+        for p in b.parts { add_part(mut all, p) }
+        if a.rooted { all = below_root(all) }
+        a.parts = move all
+    } else {
+        if a.scheme != b.scheme || a.host != b.host || !a.rooted || b.parts.len() < a.parts.len() { return false }
+        for i in 0..a.parts.len() { if a.parts[i] != b.parts[i] { return false } }
+        a.parts = b.parts.clone()
+    }
+    a.open = b.open
+    true
+}
+
+/// Writes the paths in `texts`, of which each one's end is in `ends`, as one.
+priv fn join_paths(texts: [u8], ends: [u64], mut out: Vec<u8>) -> Outcome {
+    let .Some(all) = road_of(texts[0..ends[0]]) else { return .Fail }
+    for i in 1..ends.len() {
+        let .Some(next) = road_of(texts[ends[i - 1]..ends[i]]) else { return .Fail }
+        if !roads_joined(mut all, next) { return .Fail }
+    }
+    out.push_bytes(std.bytes.of_str(all.scheme))
+    out.push_bytes(all.host)
+    if all.rooted { out.push('/') }
+    for i in 0..all.parts.len() {
+        if i > 0 { out.push('/') }
+        out.push_bytes(all.parts[i])
+    }
+    if all.open && all.parts.len() > 0 { out.push('/') }
+    if out.len() == 0 { out.push('.') }
+    .Text
+}
+
+/// The version of a UUID, and the moment in one of version 7, in microseconds.
+priv fn uuid_version(s: [u8]) -> i64 {
+    // DuckDB takes the digit as a character, so those past 9 start at 49.
+    let v: i64 = if s.len() == 16 { (s[6] >> 4).to_i64() } else { 0 }
+    if v > 9 { v + 39 } else { v }
+}
+
+priv fn uuid_moment(s: [u8]) -> Outcome {
+    let (a, _) = halves(s)
+    if (a >> 12) & 15 == 7 { .Num((a.to_i64() >> 16) * 1000) } else { .Fail }
+}
