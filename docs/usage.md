@@ -80,7 +80,7 @@ S3-compatible store, `STORAGE_EMULATOR_HOST` and `AZURE_STORAGE_ENDPOINT` select
 `AWS_CA_BUNDLE` another set of certificates, for every store. Tokens that run out are renewed during a scan.
 
 Google and Azure were run against the emulators fake-gcs-server (reads only, since it lacks the XML API's uploads) and Azurite, and against a stand-in that checks
-signatures, tokens and their ends. They have yet to run against the real services. Google's workload
+signatures, tokens and their ends, all in [tests/cloud-stores](../tests/cloud-stores). They have yet to run against the real services. Google's workload
 identity federation (`external_account` files) isn't supported.
 
 ### Credentials for AWS
@@ -107,8 +107,8 @@ says where they were looked for.
 Profiles that ask for an MFA code, and those of `aws login`, need `credential_process = aws configure
 export-credentials --profile NAME` in a profile of their own.
 
-This was compared with boto3 for about 1,100 mixtures of settings, against a stand-in for S3, STS, SSO, containers and EC2
-that checks signatures and the ends of keys. It has yet to run against AWS itself.
+[tests/cloud-stores](../tests/cloud-stores) compares this with boto3 for over 1,000 mixtures of settings, against a
+stand-in for S3, STS, SSO, containers and EC2 that checks signatures and the ends of keys. It has yet to run against AWS itself.
 
 ## Cache
 
