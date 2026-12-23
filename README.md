@@ -84,8 +84,8 @@ Of lists, maps and structs: aggregates that make a list, and lambdas. They can b
 put together (`||`, `list_append`) and taken apart (`l[1]`, `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`,
 `map_values`).
 
-In tables: columns of the types variant, geometry and geography. A query that names one, or `*` over a table with one, fails
-and says so. Also ORC data files.
+In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so. Also ORC
+data files.
 
 ## Documentation
 
