@@ -103,6 +103,12 @@ pub struct ColumnCursor {
     priv remap_ready: bool,
     priv codes: Vec<u32>,
     priv dense: Vec<i64>,
+    // Second words of values past 64 bits, which decimals of over 8 bytes can be. `high` belongs to
+    // the values `cursor_ints` gave last, and to a whole batch after `cursor_read_i64`; `over` says
+    // whether any of them needs it. `dict_high` is empty when no value of the dictionary does.
+    priv high: Vec<i64> = [],
+    priv over: bool = false,
+    priv dict_high: Vec<i64> = [],
     priv hit: Vec<u8>,
     priv sc: QueryScratch,
     pub stats: CursorStats,
@@ -257,7 +263,12 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: [u8]) fails { Error } {
         if n > raw / w { fail .InvalidDictionary }
         decompress_page_into(c.codec, body, raw, mut c.sc.zstd, mut c.sc.dict_buf)?
         c.sc.dict_i64 = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
-        plain_values(c.pt, w, c.sc.dict_buf, n, mut c.sc.dict_i64.slice_mut(0, n))?
+        if is_wide(c) {
+            c.dict_high = Vec<i64> { items: std.buf.filled<i64>(n, 0) }
+            if !plain_be_words(c.sc.dict_buf[0..n * w], w, n, mut c.sc.dict_i64.slice_mut(0, n), mut c.dict_high.slice_mut(0, n)) { c.dict_high.clear() }
+        } else {
+            plain_values(c.pt, w, c.sc.dict_buf, n, mut c.sc.dict_i64.slice_mut(0, n))?
+        }
         c.dict_len = n
     } else {
         c.dict_len = load_dictionary_page(dh, body, c.codec, c.pt, mut c.sc)?
@@ -436,6 +447,40 @@ priv fn plain_be_i64(src: [u8], w: u64, n: u64, mut out: [i64]) fails { Error } 
     }
 }
 
+@inline
+priv fn is_wide(c: ColumnCursor) -> bool { c.pt == .FixedLenByteArray && c.width > 8 && c.width <= 16 }
+
+/// The same values of 9 to 16 bytes as two words each, `high * 2^64 + out` with `out` read as
+/// unsigned. Returns whether any needs the second.
+@overflow(wrap)
+priv fn plain_be_words(src: [u8], w: u64, n: u64, mut out: [i64], mut high: [i64]) -> bool
+    requires w > 8 && w <= 16 && n <= out.len() && n <= high.len() && n * w <= src.len()
+{
+    let any: i64 = 0
+    for i in 0..n {
+        let p: u64 = i * w
+        let h: i64 = if src[p] >= 128 { -1 } else { 0 }
+        for k in 0..w - 8 { h = (h << 8) | src[p + k].to_i64() }
+        let v: i64 = std.bytes.load_u64_be(src, p + w - 8).to_i64()
+        out[i] = v
+        high[i] = h
+        any = any | (h ^ (v >> 63))
+    }
+    any != 0
+}
+
+/// The second words of the values that the last [[cursor_read_i64]] read, or nothing when all of
+/// them fit in 64 bits.
+pub fn cursor_high(c: ColumnCursor) -> [i64] from { c } { if c.over { c.high } else { c.high[0..0] } }
+
+/// Whether a value of the dictionary takes more than 64 bits.
+pub fn cursor_dictionary_wide(c: ColumnCursor) -> bool { c.dict_high.len() > 0 }
+
+/// Whether a value past 64 bits with `high` as its second word is in `lo..=hi`, where the ends of
+/// 64 bits stand for no limit.
+@inline
+pub fn in_wide_range(high: i64, lo: i64, hi: i64) -> bool { if high < 0 { lo == std.i64.MIN } else { hi == std.i64.MAX } }
+
 /// Skips `n` rows. Pages skipped whole are never decompressed.
 @overflow(wrap)
 pub fn cursor_skip(mut c: ColumnCursor, file: [u8], n: u64) fails { Error } {
@@ -489,11 +534,17 @@ priv fn cursor_codes(mut c: ColumnCursor, file: [u8], nn: u64) fails { Error } {
 /// Decodes `nn` consecutive integers into `out`, sign-extending `INT32`.
 @overflow(wrap)
 priv fn cursor_ints(mut c: ColumnCursor, file: [u8], nn: u64, mut out: [i64]) fails { Error } {
+    c.over = false
     match c.mode {
         .Dict => {
             cursor_codes(mut c, file, nn)?
             if c.pt != .Int32 {
                 gather_i64(c.codes[0..nn], c.sc.dict_i64, mut out)
+                if c.dict_high.len() > 0 {
+                    c.over = true
+                    if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
+                    gather_i64(c.codes[0..nn], c.dict_high, mut c.high.slice_mut(0, nn))
+                }
             } else {
                 gather_i32_i64(c.codes[0..nn], c.sc.dict_i32, mut out)
             }
@@ -511,19 +562,25 @@ priv fn cursor_ints(mut c: ColumnCursor, file: [u8], nn: u64, mut out: [i64]) fa
             if nn > (c.val_end - c.val_at) / w { fail .Truncated }
             let end: u64 = c.val_at + nn * w
             let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..end] } else { file[c.val_at..end] }
-            plain_values(c.pt, w, src, nn, mut out)?
+            if is_wide(c) {
+                if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
+                c.over = plain_be_words(src, w, nn, mut out, mut c.high.slice_mut(0, nn))
+            } else {
+                plain_values(c.pt, w, src, nn, mut out)?
+            }
             c.val_at = end
         }
     }
 }
 
-/// Reads the next `n` integers (`INT32` or `INT64`, so also dates and decimals up to 18 digits)
-/// into `out`. Returns whether any is null; then `valid` has a bit per row and nulls read as 0.
+/// Reads the next `n` integers, so also dates and decimals, into `out`. What doesn't fit in 64 bits
+/// has its second word in [[cursor_high]]. Returns whether any is null; then `valid` has a bit per row and nulls read as 0.
 @overflow(wrap)
 pub fn cursor_read_i64(mut c: ColumnCursor, file: [u8], n: u64, mut out: [i64], mut valid: [u64]) -> bool fails { Error }
     requires n <= BATCH && n <= out.len() && valid.len() >= BATCH_WORDS
 {
     let _ = plain_width(c.pt, c.width)?
+    if is_wide(c) { return read_words(mut c, file, n, mut out, mut valid)? }
     let nulls: bool = false
     let at: u64 = 0
     while at < n {
@@ -556,7 +613,53 @@ pub fn cursor_read_i64(mut c: ColumnCursor, file: [u8], n: u64, mut out: [i64], 
     nulls
 }
 
-/// Clears the bits of `sel` for the next `n` rows whose value is null or outside `lo..=hi`.
+/// [[cursor_read_i64]] for decimals of over 8 bytes.
+@overflow(wrap)
+priv fn read_words(mut c: ColumnCursor, file: [u8], n: u64, mut out: [i64], mut valid: [u64]) -> bool fails { Error }
+    requires n <= BATCH && n <= out.len() && valid.len() >= BATCH_WORDS
+{
+    let nulls: bool = false
+    let over: bool = false
+    let whole: Vec<i64> = []
+    let at: u64 = 0
+    while at < n {
+        let rows: u64 = cursor_segment(mut c, file, n - at)?
+        if !c.all_valid && !nulls {
+            for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
+            nulls = true
+        }
+        let nn: u64 = cursor_non_null(c, rows)
+        let tmp: Vec<i64> = std.mem.take(mut c.dense)
+        cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
+        if c.over && !over {
+            over = true
+            whole = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) }
+            for i in 0..at { whole[i] = out[i] >> 63 }
+        }
+        let k: u64 = 0
+        for i in 0..rows {
+            if c.all_valid || bitset_test(c.sc.def_bits, c.page_row + i) {
+                let v: i64 = tmp[k]
+                out[at + i] = v
+                if over { whole[at + i] = if c.over { c.high[k] } else { v >> 63 } }
+                k += 1
+            } else {
+                out[at + i] = 0
+                if over { whole[at + i] = 0 }
+                bitset_clear(mut valid, at + i)
+            }
+        }
+        c.dense = move tmp
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+    c.over = over
+    if over { c.high = move whole }
+    nulls
+}
+
+/// Clears the bits of `sel` for the next `n` rows whose value is null or outside `lo..=hi`. The ends of
+/// 64 bits stand for no limit, for decimals that go past them.
 /// Dictionary pages test each distinct value once. One cursor serves one range.
 @overflow(wrap)
 pub fn cursor_and_range(mut c: ColumnCursor, file: [u8], n: u64, lo: i64, hi: i64, mut sel: [u64]) fails { Error }
@@ -572,7 +675,8 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: [u8], n: u64, lo: i64, hi: i6
                 c.lut.clear()
                 for i in 0..c.dict_len {
                     let v: i64 = if c.pt != .Int32 { c.sc.dict_i64[i] } else { c.sc.dict_i32[i].to_i64() }
-                    c.lut.push(if v >= lo && v <= hi { 1 } else { 0 })
+                    let far: bool = c.dict_high.len() > 0 && c.dict_high[i] != v >> 63
+                    c.lut.push(if (if far { in_wide_range(c.dict_high[i], lo, hi) } else { v >= lo && v <= hi }) { 1 } else { 0 })
                 }
                 c.lut_lo = lo
                 c.lut_hi = hi
@@ -586,6 +690,7 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: [u8], n: u64, lo: i64, hi: i6
             let tmp: Vec<i64> = std.mem.take(mut c.dense)
             cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
             range_hits(tmp[0..nn], lo, hi, mut c.hit.slice_mut(at, at + nn))
+            if c.over { for i in 0..nn { if c.high[i] != tmp[i] >> 63 { c.hit[at + i] = if in_wide_range(c.high[i], lo, hi) { 1 } else { 0 } } } }
             c.dense = move tmp
         }
         if !c.all_valid {
