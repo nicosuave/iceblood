@@ -133,8 +133,8 @@ Of lists, maps and structs: writing one in a query (`[1, 2]`), slices, ordering 
 of a list from more than one query further out. They can be read, compared, grouped, joined on, unnested and taken apart
 (`l[1]`, `m['k']`, `s.a`, `len`, `list_contains`, `map_keys`, `map_values`).
 
-In tables: timestamps in nanoseconds. A query that names such a column, or `*` over a table with one, fails and says so.
-Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
+In tables: columns of the types variant, geometry and geography. A query that names one, or `*` over a table with one, fails
+and says so. Also ORC and Avro data files, Iceberg v1 tables without manifest lists, and storage other than S3.
 
 ## Benchmarks
 
