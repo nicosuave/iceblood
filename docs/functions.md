@@ -1,6 +1,6 @@
 # Functions
 
-Which of DuckDB 2.0.1's functions iceblood has: 327 of 558 names, aliases included. Left out are collations, DuckDB's
+Which of DuckDB 2.0.1's functions iceblood has: 340 of 558 names, aliases included. Left out are collations, DuckDB's
 settings, files and extensions, and Postgres catalog functions. The list is made by [calling each name](../tests/functions), so a function
 counts as built when some form of it is. Answers follow DuckDB's to the last digit, nulls and errors included,
 and are [compared with it on random calls](../tests/functions).
@@ -33,6 +33,9 @@ and are [compared with it on random calls](../tests/functions).
 - Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
   The session's time zone is always UTC.
 
+- Regular expressions are [our own](../pkg/regex), written after RE2, which DuckDB uses, and find the same matches. `\C` isn't there.
+  A pattern that is wrong always fails, and `(?:)` before a text in a pattern changes nothing, where DuckDB then only finds it at the start.
+
 ## The list
 
 ### Lists, maps and structs
@@ -49,9 +52,7 @@ Missing: `from_json`, `from_json_strict`, `json`, `json_array`, `json_array_leng
 
 ### Regular expressions
 
-Built: `regexp_escape`.
-
-Missing: `ilike_escape`, `like_escape`, `not_ilike_escape`, `not_like_escape`, `regexp_extract`, `regexp_extract_all`, `regexp_full_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table`, `str_split_regex`, `string_split_regex`.
+Built: `ilike_escape`, `like_escape`, `not_ilike_escape`, `not_like_escape`, `regexp_escape`, `regexp_extract`, `regexp_extract_all`, `regexp_full_match`, `regexp_matches`, `regexp_replace`, `regexp_split_to_array`, `regexp_split_to_table`, `str_split_regex`, `string_split_regex`.
 
 ### Dates and times
 

@@ -88,7 +88,7 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) and gone through with lambdas (`list_transform`,
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, JSON and more.
 
 In tables: columns of the type variant. A query that names one, or `*` over a table with one, fails and says so.
 
@@ -108,7 +108,7 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 ## Development
 
 ```sh
-blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
+blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/scan pkg/objstore pkg/catalog pkg/tls pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
 | Package | What it does |
@@ -117,6 +117,7 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/exec pkg/engine
 | `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
 | `pkg/puffin` | Iceberg's container for statistics and indexes |
 | `pkg/fts` | Full-text search: words and matching |
+| `pkg/regex` | Regular expressions |
 | `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
 | `pkg/server` | The HTTP server: connections, queries under way, cancelling |
 | `pkg/results` | A result's rows as Arrow record batches |
