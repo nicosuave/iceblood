@@ -1,0 +1,132 @@
+/// Window calls that put the values of a frame together: into a list, or into one text. Grouping by a list
+/// aggregate is this over whole groups. DuckDB keeps a linked list of values for each group instead (`list_segment`)
+/// and sorts what is in it where the call has an order (`sorted_aggregate_function`).
+namespace exec
+
+/// What a gathering call reads, as columns of the rows.
+priv struct Gathering {
+    priv of: u64,
+    /// A row counts where this is true.
+    priv keep: Option<u64>,
+    /// The rows' place in the order that the call has of its own.
+    priv rank: Option<u64>,
+}
+
+/// Adds a value to a list, with the byte before it that says whether it is null.
+@overflow(wrap)
+priv fn push_value(c: Col, row: u64, shared: Vec<parquet.StrTable>, mut out: Vec<u8>) {
+    if c.typ == .Null || !c.has(row) {
+        out.push(0)
+        return
+    }
+    out.push(1)
+    if c.typ is .Nested(_) { out.push_bytes(shared[c.dict].at(c.vals[row].to_u64())) }
+    else if c.typ.is_bytes() {
+        let s: [u8] = shared[c.dict].at(c.vals[row].to_u64())
+        push_count(mut out, s.len())
+        out.push_bytes(s)
+    } else if c.typ is .Decimal { precision, .. } && precision > 18 {
+        let v: Wide = c.at(row)
+        push_word(mut out, v.lo.to_i64())
+        push_word(mut out, v.hi)
+    } else { push_word(mut out, c.vals[row]) }
+}
+
+/// Whether two rows have the same value, with null the same as null.
+priv fn same_value(c: Col, x: u64, y: u64, shared: Vec<parquet.StrTable>) -> bool {
+    if c.typ == .Null { return true }
+    if c.has(x) != c.has(y) { return false }
+    if !c.has(x) || c.vals[x] == c.vals[y] && c.high.len() == 0 { return true }
+    if c.typ.is_bytes() { return same_bytes(shared[c.dict].at(c.vals[x].to_u64()), shared[c.dict].at(c.vals[y].to_u64())) }
+    if c.typ == .Double { return real(c.vals[x]) == real(c.vals[y]) }
+    c.at(x) == c.at(y)
+}
+
+/// The column of call `c` for places `lo..hi`, and the values it has.
+@overflow(wrap)
+priv fn put_together(r: Rows, l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), g: Gathering, shared: Vec<parquet.StrTable>, lo: u64, hi: u64) -> (Col, parquet.StrTable) {
+    let out: Col = Col.new(c.typ, 0)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let names: parquet.StrTable = parquet.StrTable.new()
+    let x: view Col = r.cols[g.of]
+    let most: u64 = std.num.max(c.n, 0).to_u64()
+    let last: (u64, u64) = (0, 0)
+    let value: Option<i64> = .None
+    let rows: Vec<u32> = []
+    let ranked: Vec<(i64, u32)> = []
+    let bytes: Vec<u8> = []
+    for i in lo..hi {
+        let (from, to) = frame(l, c, near, lo, i)
+        if i == lo || (from, to) != last || from == to {
+            last = (from, to)
+            rows.clear()
+            for k in from..to {
+                let row: u32 = l.order[k]
+                if g.keep is .Some(f) { if r.cols[f].vals[row.to_u64()] == 0 || !r.cols[f].has(row.to_u64()) { continue } }
+                if c.kind == .Join && !x.has(row.to_u64()) { continue }
+                rows.push(row)
+            }
+            if g.rank is .Some(k) {
+                ranked.clear()
+                for row in rows { ranked.push((r.cols[k].vals[row.to_u64()], row)) }
+                ranked.sort()
+                rows.clear()
+                for (_, row) in ranked { rows.push(row) }
+            }
+            value = if rows.len() == 0 { .None } else {
+                bytes.clear()
+                gather_rows(c, x, rows, most, shared, mut bytes)
+                .Some(names.intern(bytes).to_i64())
+            }
+        }
+        if value is .Some(v) { out.vals[i - lo] = v } else { out.put_null(i - lo) }
+    }
+    (move out, move names)
+}
+
+priv fn gather_rows(c: WindowCall, x: Col, rows: Vec<u32>, most: u64, shared: Vec<parquet.StrTable>, mut out: Vec<u8>) {
+    let list: bool = c.kind == .List
+    if list { push_count(mut out, 0) }
+    let n: u64 = 0
+    let before: Option<u64> = .None
+    for one in rows {
+        if n == most { break }
+        let row: u64 = one.to_u64()
+        // In the call's order, equal values stand together.
+        if c.distinct { if before is .Some(b) { if same_value(x, b, row, shared) { continue } } }
+        before = .Some(row)
+        if list { push_value(x, row, shared, mut out) } else {
+            if n > 0 { out.push_bytes(std.bytes.of_str(c.between)) }
+            out.push_bytes(shared[x.dict].at(x.vals[row].to_u64()))
+        }
+        n += 1
+    }
+    if list { set_count(mut out, 0, n) }
+}
+
+/// One dictionary for the pieces of each gathering call, as numbers `first` and up. The pieces' values become
+/// its numbers.
+priv fn join_names(calls: Vec<WindowCall>, spans: Vec<(u64, u64, u64)>, mut pieces: Vec<(Col, parquet.StrTable)>, first: u64) -> Vec<parquet.StrTable> {
+    let out: Vec<parquet.StrTable> = []
+    for i in 0..calls.len() {
+        if !(calls[i].kind is .List | .Join) { continue }
+        let all: parquet.StrTable = parquet.StrTable.gone()
+        let any: bool = false
+        for k in 0..spans.len() {
+            if spans[k].0 != i { continue }
+            pieces[k].0.dict = first + out.len()
+            let mine: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut pieces[k].1, parquet.StrTable.gone())
+            if !any {
+                all = move mine
+                any = true
+                continue
+            }
+            let to: Vec<i64> = []
+            let every: Vec<u64> = [id for id in 0..mine.len()]
+            all.intern_from(mine, every, mut to)
+            for j in 0..pieces[k].0.vals.len() { if pieces[k].0.has(j) { pieces[k].0.vals[j] = to[pieces[k].0.vals[j].to_u64()] } }
+        }
+        out.push(move all)
+    }
+    out
+}
