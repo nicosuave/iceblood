@@ -51,7 +51,7 @@ LIMIT 10;
 - Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
 - Non-matching rows score `0`; `NULL` values return `NULL`.
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
-- With `ORDER BY` on the score and a `LIMIT`, a text index that covers every data file finds the best rows by itself, and only those rows are read from the table. Position deletes and deletion vectors are taken into account; with equality deletes, or filters that read the text itself, matching rows are scored one by one.
+- **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index that covers every data file, then materializes only the selected rows. Position deletes and deletion vectors are supported; equality deletes and filters that read the text column fall back to scoring every matching row.
 
 ### Inverted text indexes
 
@@ -62,7 +62,7 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 ```
 
 - **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
-- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction; it merges small index parts with the new data, so an index that grows bit by bit stays in few pieces.
+- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction; it also merges small index parts, keeping the part count low.
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.

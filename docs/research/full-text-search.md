@@ -211,7 +211,7 @@ Read at 4cdf0da. Ordinary tables and SQL.
 | Time to make it, seconds | 16 | 20 | 45 | 30 |
 
 - Tantivy's searches count rows, the others also look up the largest id. Tantivy is a library called in a process with the index open, the others plan SQL each time. It was filled through Python, which takes part of its 30 seconds.
-- ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 280 MB are positions.
+- ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 280 MB are positions. Little can be won there: on a sample of 4 million words the packed gaps take 86% of that and each row's count, kept a second time, 14%. The fewest bytes that could say where the words are, given each text's length and the counts, are 76% of the gaps', and only with arithmetic coding.
 - The best row is the same everywhere, and Tantivy's scores are ours times 2.2, the factor `k1 + 1` that Lucene left out. DuckDB's have that factor too and take the logarithm to base 10: turned into ours, they agree to within 0.01%. The counts of `the` differ by up to 0.02%, since words are split by ASCII there and by Unicode here.
 - The rankings are of a later build than the searches. They took 126, 519 and 340 ms before the index chose the best rows by itself (T9).
 - With every 50th row deleted the rankings take 36, 65 and 72 ms: the deleted rows are looked up in the index too, to take them off the statistics.
