@@ -44,6 +44,14 @@ pub struct Worker {
     priv states: Vec<State>,
     priv rows: Vec<i64>,
     priv parts: Vec<Part>,
+    /// What those take, in bytes.
+    priv parted: u64,
+    /// The stretch being read, when the source is on disk.
+    priv chunk: Rows,
+    /// What was written out: rows with their piece, and groups. `outbox` has files yet to be written.
+    priv chunks: Vec<(u64, Chunk)>,
+    priv saved: Vec<Saved>,
+    priv outbox: Vec<scan.Write>,
     /// Groups at which the table is set aside and a new one started, and rows since the last time.
     priv limit: u64,
     priv fed: u64,
@@ -64,22 +72,12 @@ pub fn Worker.new(cx: Context) -> Worker {
     let w = Worker {
         regs: [], own: [], caches: [], rooms: [], idx: Vec.filled<u32>(BATCH, 0), codes: Vec.filled<u64>(BATCH, 0), gid: Vec.filled<u32>(BATCH, 0),
         buf: [], touched: [], cols: [], groups: Groups.new(if p.sink is .Group { p.outs.len() } else { 0 }, LOCAL_BITS), states: [], rows: [], parts: [],
-        limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: true,
+        parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: true,
     }
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
-    for f in p.fixed {
-        let v: Option<i64> = f.v
-        if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(std.bytes.of_str(s)).to_i64()) }
-        let r: Reg = Reg.splat(v)
-        if f.typ != .Text && f.s is .Some(s) && parse_wide(s) is .Some((x, _)) {
-            r = Reg.splat(.Some(x.lo.to_i64()))
-            r.widen()
-            std.slice.fill<i64>(mut r.high.slice_mut(0, BATCH), x.hi)
-        }
-        w.regs[f.reg.to_u64()] = move r
-    }
+    w.fix(cx)
     for _ in p.joins { w.rooms.push(PairRoom { pair: [], row: [], saved: [], hit: [] }) }
     for i in p.ins {
         if !(i.op is .Pairs(_)) { continue }
@@ -97,6 +95,22 @@ pub fn Worker.new(cx: Context) -> Worker {
         for r in p.outs { w.cols.push(Col.new(p.meta[r.to_u64()].typ, 0)) }
     }
     w
+}
+
+/// Sets the registers of constants.
+pub fn Worker.fix(mut w: Worker, cx: Context) {
+    let p: view Prog = cx.prog
+    for f in p.fixed {
+        let v: Option<i64> = f.v
+        if f.s is .Some(s) && p.meta[f.reg.to_u64()].names is .Own(d) { v = .Some(w.own[d].intern(std.bytes.of_str(s)).to_i64()) }
+        let r: Reg = Reg.splat(v)
+        if f.typ != .Text && f.s is .Some(s) && parse_wide(s) is .Some((x, _)) {
+            r = Reg.splat(.Some(x.lo.to_i64()))
+            r.widen()
+            std.slice.fill<i64>(mut r.high.slice_mut(0, BATCH), x.hi)
+        }
+        w.regs[f.reg.to_u64()] = move r
+    }
 }
 
 priv fn too_big() -> Error { .Overflow { what: "a value is out of range for its type, or a division by zero" } }
@@ -348,6 +362,11 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
             .Batch => { fetch_batch(mut d, b, cx.prog.meta[at].typ, col, regs[a], n) }
             .Store(s) => {
                 let c: view Col = cx.stores[s].cols[col]
+                d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
+                if c.high.len() > 0 { d.fetch_high(c.high, regs[a], n) }
+            }
+            .Chunk => {
+                let c: view Col = w.chunk.cols[col]
                 d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
                 if c.high.len() > 0 { d.fetch_high(c.high, regs[a], n) }
             }
@@ -839,6 +858,8 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context) {
     part.states = std.mem.replace<Vec<State>>(mut w.states, [])
     for s in cx.prog.states { w.states.push(State.new(s)) }
     w.groups.clear(n)
+    w.parted += n * group_bytes(cx.prog)
+    for s in part.states { for g in s.seen { w.parted += g.n * 24 } }
     w.parts.push(move part)
 }
 
@@ -850,7 +871,10 @@ impl scan.Sink<Work> for Worker {
         s.regs[at].reset()
         let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
         let _ = s.exec(shared.cx, shared.halt, b, names, 0, shared.cx.prog.ins.len(), n)
+        s.relieve(shared.cx)
     }
+    fn due(mut s: Self) -> Option<scan.Write> { s.outbox.try_pop() }
+    fn undone(mut s: Self, why: str) { s.stop(.Disk { what: why.clone() }) }
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.
     fn fork(_s: Self) -> Self { Worker.blank() }
@@ -859,6 +883,6 @@ impl scan.Sink<Work> for Worker {
 pub fn Worker.blank() -> Worker {
     Worker {
         regs: [], own: [], caches: [], rooms: [], idx: [], codes: [], gid: [], buf: [], touched: [], cols: [], groups: Groups.blank(), states: [],
-        rows: [], parts: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: false,
+        rows: [], parts: [], parted: 0, chunk: Rows { n: 0, cols: [] }, chunks: [], saved: [], outbox: [], limit: LOCAL_GROUPS, fed: 0, bar: .None, error: .None, others: [], ready: false,
     }
 }
