@@ -111,3 +111,8 @@ rows if that is fewer. An index keeps a copy of the vectors, so that a search re
 of the table that they are in. For 768 floats that is 3.3 KB a row; `WITH (vectors = false)`
 leaves them out, which makes it 0.2 KB. Columns of doubles are never copied. All of it is in Puffin files beside the table's
 metadata. Making an index holds up to half of the memory limit; a large table gets several files.
+
+`REINDEX` indexes the data files that are new, and does nothing when there are none. It joins them with the parts of the
+index that have at most twice as many rows, so an index that grows bit by bit keeps few parts. When that takes in every
+part, the index gets new clusters, as many as suit the rows by then. Parts mostly of data files that are gone are made
+again without those. The old Puffin files stay for older snapshots until these expire.

@@ -17,10 +17,10 @@ for nm,tr in [('i',IdentityTransform()),('bk',BucketTransform(4)),('tr',Truncate
         for op in ['=','<=','>','<>','in']:
             w=f'b {op} {v:f}' if op!='in' else f'b in ({v:f},0.99)'
             q=f'select count(*),sum(id),min(b),count(b) from {nm} where {w}'
-            r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',q],env={},capture_output=True,text=True); g=(r.stdout.strip().split('\n')[1:] or [r.stderr[:150]])[0]
+            r=subprocess.run([sys.argv[1],'--folder',W+'/d',q],env={},capture_output=True,text=True); g=(r.stdout.strip().split('\n')[1:] or [r.stderr[:150]])[0]
             e=','.join('NULL' if x is None else format(x,'f') if isinstance(x,D) else str(x) for x in con.execute(q.replace(f'from {nm}','from t')).fetchone())
             if g!=e: bad+=1; print(nm,w,g,'|',e) if bad<8 else 0
-    r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',f'select b,count(*) from {nm} group by b order by b nulls last'],env={},capture_output=True,text=True).stdout.strip().split('\n')[1:]
+    r=subprocess.run([sys.argv[1],'--folder',W+'/d',f'select b,count(*) from {nm} group by b order by b nulls last'],env={},capture_output=True,text=True).stdout.strip().split('\n')[1:]
     e=[f"{'NULL' if a is None else format(a,'f')},{k}" for a,k in con.execute('select b,count(*) from t group by b order by b nulls last').fetchall()]
     print(nm,r==e)
 print('bad',bad)

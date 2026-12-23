@@ -49,7 +49,7 @@ for i in range(n):
     else: cond,want=f'g = 3 and {p1}',[x for x in a if a[x] and g[x]==3]
     cols=R.choice(['id','id, s','count'])
     sql=f'select count(*) from docs where {cond}' if cols=='count' else f'select {cols} from docs where {cond} order by id'
-    r=subprocess.run([B,'--warehouse',lake,'--stats',sql],capture_output=True,text=True)
+    r=subprocess.run([B,'--folder',lake,'--stats',sql],capture_output=True,text=True)
     import csv,io
     csv.field_size_limit(10**9); got=[x[0] for x in csv.reader(io.StringIO(r.stdout))][1:]
     exp=[str(len(want))] if cols=='count' else [str(x) for x in sorted(want)]

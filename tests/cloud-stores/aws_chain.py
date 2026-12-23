@@ -78,7 +78,7 @@ def check(job):
         if catalog:
             got = run(a.iceblood, e | {"ICEBERG_CATALOG_URI": f"{address}/glue", "ICEBERG_CATALOG_AWS_SERVICE": "glue"}, QUERY.format('n."t x"'))
         else:
-            got = run(a.iceblood, e, "--warehouse", "s3://lake/wh", QUERY.format('"t x"'))
+            got = run(a.iceblood, e, "--folder", "s3://lake/wh", QUERY.format('"t x"'))
         counts = s.counts()
     if want[0] == "!":
         fine = want[1:] in got and answer not in got and (theirs is None or theirs[0] == "!")

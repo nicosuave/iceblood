@@ -29,7 +29,7 @@ for _ in range(n):
     if by!=1: f=f'{by} * {f}'
     sql=f"select id, {f} as r from docs where {where} order by "+('id' if form=='all' else f'r desc nulls last, id limit {k} offset {skip}')
     if form=='all': want.sort(key=lambda x:x[1])
-    r=subprocess.run([B,'--warehouse',lake,'--stats',sql],capture_output=True,text=True)
+    r=subprocess.run([B,'--folder',lake,'--stats',sql],capture_output=True,text=True)
     got=[(int(x[0]),float(x[1])) for x in list(csv.reader(io.StringIO(r.stdout)))[1:]] if r.returncode==0 else []
     # The last digits may differ, so rows that close may change places.
     ok=r.returncode==0 and len(got)==len(want) and all(abs(g[1]+w[0])<1e-9 and abs(by*score(g[0],q)-g[1])<1e-9 for g,w in zip(got,want)) and len({g[0] for g in got})==len(got)
@@ -44,7 +44,7 @@ for _ in range(n):
            (f"select count(*), sum({f}), sum(length(s)), sum(bm25(s, '{t2}')) from docs where s like '%{bit}%'",[(len(S),sum(score(r['id'],q) for r in S),sum(len(r['s']) for r in S),sum(score(r['id'],q2) for r in S))]),
            (f"select g, max({f}), max(s) from docs where hasAnyTokens(s, '{text} {t2}') group by g order by g",
             [(g,max(score(r['id'],q) for r in rs),max((r['s'] for r in rs),key=str.encode)) for g in range(10) for rs in [[r for r in rows if r['s'] is not None and r['g']==g and any(docs[r['id']][w] for w in q+q2)]] if rs])]
-    sql2,want2=R.choice(extra); r2=subprocess.run([B,'--warehouse',lake,sql2],capture_output=True,text=True)
+    sql2,want2=R.choice(extra); r2=subprocess.run([B,'--folder',lake,sql2],capture_output=True,text=True)
     got2=list(csv.reader(io.StringIO(r2.stdout,newline='')))[1:]
     def same(a,b): return a==b if isinstance(b,str) else abs(float(a)-b)<=1e-9*max(1,abs(b))
     if r2.returncode or len(got2)!=len(want2) or not all(len(a)==len(b) and all(map(same,a,b)) for a,b in zip(got2,want2)): ok=False; print('ALSO',sql2,str(got2)[:300],str(want2)[:300],r2.stderr[:200])

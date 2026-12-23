@@ -7,7 +7,7 @@ if indexed:
     lake=tempfile.mkdtemp(prefix='hn-'); m=lake+'/hn/metadata'; os.makedirs(m)
     last=sorted(f for f in os.listdir(D+'/lake/hn/metadata') if f.endswith('.metadata.json'))[-1]
     shutil.copy(D+'/lake/hn/metadata/'+last,m+'/v1.metadata.json'); open(m+'/version-hint.text','w').write('1')
-    t=time.time(); r=subprocess.run([B,'--warehouse',lake,'create index on hn using text (text)'],capture_output=True,text=True)
+    t=time.time(); r=subprocess.run([B,'--folder',lake,'create index on hn using text (text)'],capture_output=True,text=True)
     if r.returncode: sys.exit('no index: '+r.stderr)
     u=resource.getrusage(resource.RUSAGE_CHILDREN)
     files=set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read()))
@@ -15,7 +15,7 @@ if indexed:
 for q in ["hasToken(text, 'clickhouse')","hasAllTokens(text, 'postgres vacuum')","hasPhrase(text, 'garbage collector')","hasToken(text, 'python')","hasToken(text, 'the')","hasToken(text, 'zzzznever')"]:
     ts=[]
     for _ in range(3):
-        t=time.time(); r=subprocess.run([B,'--warehouse',lake,'--stats',f'select count(*), max(id) from hn where {q}'],capture_output=True,text=True); ts.append(round((time.time()-t)*1000))
+        t=time.time(); r=subprocess.run([B,'--folder',lake,'--stats',f'select count(*), max(id) from hn where {q}'],capture_output=True,text=True); ts.append(round((time.time()-t)*1000))
         if r.returncode: sys.exit(r.stderr)
     x=r.stdout+r.stderr; read=re.search(r'bytes_read: (\d+)',x); print(q,r.stdout.split('\n')[1],ts,'ms,',round(int(read[1])/1e6,1),'MB of data files')
 if indexed:
