@@ -1,0 +1,402 @@
+/// JSON files. Each value at the top is a row, and of its keys those that are asked for become columns of JSON
+/// text, a window of rows at a time in pages of Parquet as for Avro. What the text is taken for is up to the query.
+///
+/// A file with a row on each line is cut anywhere, and a part has the lines that start right after a newline in it.
+/// Others are read from their start to their end.
+namespace scan
+
+priv const JSON_FORMAT: str = "json\0"
+
+/// How a compressed file is packed.
+@derive(Copy, Eq, Show)
+pub enum Packing {
+    None
+    Gzip
+    Zstd
+}
+
+/// How to read a JSON file.
+@derive(Eq, Show)
+pub struct JsonForm {
+    pub layout: json.Layout = .Auto,
+    pub packing: Packing = .None,
+    /// Whether what is wrong with a row makes it null instead of ending the query.
+    pub lax: bool = false,
+    /// Whether keys are the same in any case.
+    pub any_case: bool = false,
+    /// Whether each row has to be an object. Otherwise only [[json_row]] can be asked for.
+    pub records: bool = false,
+    /// All keys that a row may have, or empty if others don't matter.
+    pub known: Vec<str> = [],
+    /// About how many bytes a row takes.
+    pub width: u64 = 200,
+}
+
+/// What the name of every column begins with. Without a key it is all of a row.
+pub const JSON_ROW: str = "\0json"
+
+/// The name of the column for `key`, which is number `i`, as `a`. A table's names have to differ in more than their case.
+pub fn json_column(i: u64, a: JsonAs, key: str) -> str { "$JSON_ROW$i${letter_of(a)}:$key" }
+
+/// The same for all of the row.
+pub fn json_row(a: JsonAs) -> str { "$JSON_ROW${letter_of(a)}" }
+
+/// The form as the format of an [[iceberg.Entry]].
+pub fn JsonForm.name(f: JsonForm) -> str {
+    let pack: str = match f.packing { .None => "", .Gzip => "gzip", .Zstd => "zstd" }
+    let out: str = "$JSON_FORMAT${f.layout.name()}\0$pack\0${if f.lax { "l" } else { "" }}${if f.any_case { "c" } else { "" }}${if f.records { "r" } else { "" }}\0${f.width}"
+    for k in f.known { out.push("\0$k") }
+    out
+}
+
+priv fn json_form(name: str) -> JsonForm {
+    let parts: Vec<str> = name.split("\0")
+    if parts.len() < 5 { return JsonForm {} }
+    JsonForm {
+        layout: json.layout_called(parts[1]) ?? .Auto,
+        packing: match parts[2] { "gzip" => .Gzip, "zstd" => .Zstd, _ => .None },
+        lax: parts[3].contains("l"), any_case: parts[3].contains("c"), records: parts[3].contains("r"),
+        known: [parts[k].clone() for k in 5..parts.len()], width: std.text.parse_u64(parts[4]) ?? 200,
+    }
+}
+
+/// About how many rows a file that nothing is known about has, if its format says that.
+pub fn rows_guessed(e: iceberg.Entry) -> Option<u64> {
+    if !e.format.starts_with(JSON_FORMAT) { return .None }
+    let f: JsonForm = json_form(e.format)
+    // Text packs to about a sixth.
+    .Some((if f.packing == .None { e.size } else { std.u64.saturating_mul(e.size, 6) }) / std.num.max(f.width, 1) + 1)
+}
+
+/// More than a sane file unpacks to.
+priv const MOST_UNPACKED: u64 = 1 << 34
+
+/// What is in the packed file `b`.
+pub fn unpack_file(url: str, how: Packing, b: [u8]) -> Vec<u8> fails { ScanError } {
+    let out: Vec<u8> = []
+    let ok: bool = match how {
+        .None => { out.push_bytes(b); true }
+        .Gzip => (try std.compress.gzip.decompress_into(b, MOST_UNPACKED, mut out)) is .Ok(_),
+        .Zstd => (try std.compress.zstd.decompress_into(b, MOST_UNPACKED, mut out)) is .Ok(_),
+    }
+    if !ok { fail .Json { url: objstore.plain_url(url), line: 0, row: 0, at: 0, what: "it isn't packed with ${if how == .Gzip { "gzip" } else { "Zstandard" }}, or is damaged" } }
+    out
+}
+
+/// The parts of file `i`.
+priv fn start_json(lock: std.sync.Mutex<State>, plan: Plan, i: u64) {
+    let f: view DataFile = plan.files[i]
+    if f.size == 0 { return queue_parts(lock, []) }
+    let out: Vec<Unit> = []
+    let whole: bool = f.form.layout != .Lines || f.form.packing != .None || asks_places(f, plan.spec)
+    let each: u64 = plan.opt.part
+    if plan.src[i].local { each = std.num.clamp(f.size / (plan.opt.workers * 4 / std.num.max(plan.files.len(), 1) + 1), 1_048_576, each) }
+    let n: u64 = if whole { 1 } else { (f.size - 1) / each + 1 }
+    for k in 0..n {
+        let to: u64 = if k + 1 == n { f.size } else { (k + 1) * each }
+        out.push(avro_unit(i, f, AvroPart { from: k * each, to: to, cut: k > 0, slack: if to == f.size { 0 } else { JSON_SLACK }, row: 0 }))
+    }
+    queue_parts(lock, move out)
+}
+
+/// Most rows are far shorter.
+priv const JSON_SLACK: u64 = 65_536
+
+/// Something that is looked for in each row, and the pages that get it: `raw`, and `kinds` for what it is there.
+priv struct Sought {
+    priv key: Vec<u8>,
+    priv raw: Option<u64> = .None,
+    priv kinds: Vec<(JsonAs, u64)> = [],
+}
+
+/// Rows gathered as columns.
+priv struct JsonRows {
+    priv sought: Vec<Sought>,
+    /// First the keys of `sought`, and then others that rows have. `strict` if these are all that they may have.
+    priv keys: Vec<Vec<u8>>,
+    priv strict: bool,
+    /// Which of `sought` is all of the row.
+    priv row: Option<u64>,
+    priv pages: Vec<parquet.PageMaker>,
+    priv meta: parquet.FileMetaData,
+    priv count: u64 = 0,
+    priv size: u64 = 0,
+    /// Which of `keys` the last row had at each place, since the next most likely has the same.
+    priv guess: Vec<u64> = [],
+    /// Where the row at hand has each of them.
+    priv spans: Vec<json.Span> = [],
+}
+
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// Of keys that nothing is asked of, only so many are remembered.
+priv const MOST_KEYS: u64 = 100
+
+priv fn JsonRows.new(spec: ScanSpec, form: JsonForm) -> JsonRows fails { parquet.Error } {
+    let schema: Vec<parquet.SchemaElement> = [json_element("root", .None, .None)]
+    let sought: Vec<Sought> = []
+    let places: Vec<str> = []
+    let row: Option<u64> = .None
+    for c in spec.columns {
+        if !c.name.starts_with(JSON_ROW) { continue }
+        if schema.any(|e: parquet.SchemaElement| -> bool { e.name == c.name }) { continue }
+        // The number, the letter of [[JsonAs]] and the key.
+        let rest: str = c.name[JSON_ROW.len()..].clone()
+        let from: u64 = 0
+        while from < rest.len() && rest.byte(from) >= '0' && rest.byte(from) <= '9' { from += 1 }
+        let end: u64 = from
+        while end < rest.len() && rest.byte(end) != ':' { end += 1 }
+        let place: str = rest[..from].clone()
+        let k: u64 = 0
+        while k < places.len() && places[k] != place { k += 1 }
+        if k == places.len() {
+            places.push(place.clone())
+            sought.push(Sought { key: if end < rest.len() { std.bytes.of_str(rest[end + 1..]).clone() } else { [] } })
+            if from == 0 { row = .Some(k) }
+        }
+        let a: JsonAs = json_as(rest[from..end].clone())
+        let page: u64 = schema.len() - 1
+        if a == .Raw { sought[k].raw = .Some(page) } else { sought[k].kinds.push((a, page)) }
+        schema.push(element_as(a, c.name))
+    }
+    let keys: Vec<Vec<u8>> = [x.key.clone() for x in sought]
+    for k in form.known { if !sought.any(|x: Sought| -> bool { std.bytes.eq(x.key, k) }) { keys.push(std.bytes.of_str(k).clone()) } }
+    let n: u64 = schema.len() - 1
+    schema[0].num_children = .Some(n.to_i32())
+    JsonRows {
+        row: row, pages: [parquet.PageMaker.new(1, 0) for _ in 0..n], meta: parquet.make_metadata(schema)?, spans: [json.Span { from: 0, to: 0 } for _ in sought],
+        keys: move keys, strict: form.known.len() > 0, sought: move sought,
+    }
+}
+
+priv fn is_entry(e: json.Entry, b: [u8], name: [u8], any_case: bool) -> bool {
+    e.is_named(b, name) || any_case && e.plain && std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(b[e.key.from..e.key.to]), std.text.from_utf8_lossy(name))
+}
+
+/// Which of `names` the key of `e` is, where the last row had `guess` at place `k`.
+priv fn find_key(e: json.Entry, b: [u8], names: Vec<Vec<u8>>, any_case: bool, k: u64, mut guess: Vec<u64>) -> u64 {
+    if k < guess.len() && guess[k] != NOWHERE && e.is_named(b, names[guess[k]]) { return guess[k] }
+    let hit: u64 = NOWHERE
+    for j in 0..names.len() { if is_entry(e, b, names[j], any_case) { hit = j; break } }
+    if k == guess.len() { guess.push(hit) } else if k < guess.len() { guess[k] = hit }
+    hit
+}
+
+priv fn JsonRows.absent(mut r: JsonRows) {
+    r.count += 1
+    for p in mut r.pages { p.defs.push(0) }
+}
+
+/// Adds the value `v` of `b` as what is sought under `k`. `.None` is a null.
+priv fn JsonRows.put(mut r: JsonRows, k: u64, b: [u8], v: Option<json.Span>) {
+    let taken: bool = false
+    for (a, page) in r.sought[k].kinds {
+        if v is .Some(s) {
+            if b[s.from] != 'n' && put_as(mut r.pages[page], a, b, s) {
+                taken = true
+                r.size = std.num.max(r.size, r.pages[page].plain.len())
+                continue
+            }
+        }
+        r.pages[page].defs.push(0)
+    }
+    let .Some(page) = r.sought[k].raw else { return }
+    if v is .Some(s) {
+        if !taken {
+            let _ = put_as(mut r.pages[page], .Raw, b, s)
+            r.size = std.num.max(r.size, r.pages[page].plain.len())
+            return
+        }
+    }
+    r.pages[page].defs.push(0)
+}
+
+/// Takes in the row at `s`, whose entries are in `d`. What comes back is what is wrong with it.
+priv fn JsonRows.add(mut r: JsonRows, b: [u8], s: json.Span, d: json.Doc, form: JsonForm) -> str {
+    if !form.records {
+        r.count += 1
+        for k in 0..r.sought.len() { r.put(k, b, if r.row == .Some(k) { .Some(s) } else { .None }) }
+        return ""
+    }
+    if b[s.from] != '{' {
+        if r.sought.len() > 0 && b[s.from] != 'n' && !form.lax { return "Expected OBJECT, but got ${json_word(b[s.from])}: ${shown(b, s)}" }
+        r.absent()
+        return ""
+    }
+    for x in mut r.spans { x.to = 0 }
+    let i: u64 = 0
+    // A query for nothing in the rows doesn't mind what they have.
+    if r.sought.len() > 0 { for e in d.entries {
+        let k: u64 = find_key(e, b, r.keys, form.any_case, i, mut r.guess)
+        if k < r.spans.len() {
+            if r.spans[k].to == 0 { r.spans[k] = e.value } else if !form.lax {
+                return "Object ${shown(b, s)} has duplicate key \"${std.text.from_utf8_lossy(r.keys[k])}\""
+            }
+        } else if k == NOWHERE && !r.strict && r.keys.len() < MOST_KEYS {
+            // The next row most likely has it too, and then it is known at once.
+            if e.plain { r.keys.push(b[e.key.from..e.key.to].to_vec()) }
+        } else if k == NOWHERE && r.strict {
+            return "Object ${shown(b, s)} has unknown key \"${std.text.from_utf8_lossy(b[e.key.from..e.key.to])}\""
+        }
+        i += 1
+    } }
+    r.count += 1
+    for k in 0..r.spans.len() {
+        let v: json.Span = r.spans[k]
+        r.put(k, b, if v.to == 0 || b[v.from] == 'n' { .None } else { .Some(v) })
+    }
+    ""
+}
+
+priv fn json_word(c: u8) -> str { match c { '[' => "ARRAY", '"' => "VARCHAR", 't' | 'f' => "BOOLEAN", '-' => "BIGINT", _ => "UBIGINT" } }
+
+priv fn shown(b: [u8], s: json.Span) -> str {
+    if s.to - s.from > 50 { "${std.text.from_utf8_lossy(b[s.from..s.from + 47])}..." } else { std.text.from_utf8_lossy(b[s.from..s.to]) }
+}
+
+/// The `n` rows of `pages` as a file, one page to a column, and to `g` where those are. `pages` are empty afterwards.
+priv fn write_pages(mut pages: Vec<parquet.PageMaker>, n: u64, mut g: parquet.RowGroup) -> Vec<u8> fails { parquet.Error } {
+    let out: Vec<u8> = []
+    // No chunk starts at 0 in a file.
+    out.push_bytes("PAR1")
+    let chunks: Vec<parquet.ColumnChunk> = []
+    for k in 0..pages.len() {
+        let from: u64 = out.len()
+        pages[k].rows = n
+        pages[k].write(mut out)?
+        pages[k].clear()
+        if k >= g.columns.len() { continue }
+        let c: parquet.ColumnChunk = g.columns[k].clone()
+        if c.meta_data is .Some(had) {
+            let m: parquet.ColumnMetaData = had.clone()
+            m.data_page_offset = from.to_i64()
+            m.total_compressed_size = (out.len() - from).to_i64()
+            m.total_uncompressed_size = m.total_compressed_size
+            c.meta_data = .Some(move m)
+        }
+        chunks.push(move c)
+    }
+    g.columns = move chunks
+    out
+}
+
+/// Runs the rows gathered so far, the first of which is number `base`, and forgets them.
+priv fn run_json_window<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut r: JsonRows, base: u64) needs { std.sys.Fs } fails { ScanError } {
+    if r.count == 0 { return }
+    let n: u64 = r.count
+    let url: str = plan.src[i].at.clone()
+    let meta: parquet.FileMetaData = r.meta.clone()
+    let g: parquet.RowGroup = parquet.make_group(meta, n)
+    let out: Vec<u8> = write_pages(mut r.pages, n, mut g) catch { e => fail parquet_error(url, e) }
+    meta.num_rows = n.to_i64()
+    meta.row_groups = [move g]
+    r.count = 0
+    r.size = 0
+    run_made(mut w, shared, plan, i, n, base, meta, out)?
+}
+
+/// Runs a part, of which `at` lays out the bytes. Says whether that was all of it: where its last row goes on past
+/// them, the part is left with only that to do.
+priv fn run_json<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, bytes: [u8], at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let url: str = plan.src[i].at.clone()
+    let f: view DataFile = plan.files[i]
+    let form: JsonForm = f.form.clone()
+    let r: objstore.Range = avro_range(p, f.size)
+    let .Some(k) = at.locate(r.off, r.len) else { fail .Json { url: objstore.plain_url(url), line: 0, row: 0, at: 0, what: "it is shorter than it was" } }
+    if form.packing != .None {
+        let b: Vec<u8> = unpack_file(url, form.packing, bytes[k..k + r.len])?
+        p.to = b.len()
+        return run_json_part(mut w, shared, plan, i, mut p, form, b, true, b)?
+    }
+    let before: [u8] = if at.locate(0, r.off + r.len) is .Some(from) { bytes[from..from + r.off + r.len] } else { "" }
+    run_json_part(mut w, shared, plan, i, mut p, form, bytes[k..k + r.len], r.off + r.len >= f.size, before)?
+}
+
+/// The same once the bytes are at hand. `b` starts at the part's start, and after it the file ends if `whole`. `all`
+/// is the file up to the end of `b`, or empty if that isn't at hand.
+priv fn run_json_part<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, mut p: AvroPart, form: JsonForm, b: [u8], whole: bool, all: [u8]) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let url: str = plan.src[i].at.clone()
+    let from: u64 = if p.from == 0 { json.text_start(b) } else { 0 }
+    let layout: json.Layout = if form.layout == .Auto { json.layout_of(b, true) ?? .Values } else { form.layout }
+    if p.cut {
+        from = json.line_end(b, 0) + 1
+        // Its only line may have begun in the part before, and then it belongs to that.
+        if from > b.len() || p.from + from > p.to { return true }
+    }
+    let rows: json.Rows = json.Rows.new(layout, from, true)
+    let made: JsonRows = JsonRows.new(plan.spec, form) catch { e => fail parquet_error(url, e) }
+    let d: json.Doc = json.Doc.new()
+    let base: u64 = p.row
+    let seen: u64 = 0
+    loop {
+        // A line belongs to the part that has the newline before it.
+        let more: bool = p.from + rows.at <= p.to
+        if more && plan.spec.brief && w.sink.full(shared) { return true }
+        let start: u64 = rows.at
+        if more { match rows.next(b, whole, mut d) {
+            .Value(s) => {
+                seen += 1
+                // Blank lines may have been passed on the way to one of the next part.
+                if layout == .Lines && p.from + s.from > p.to && json.line_start(b, start, s.from) + p.from > p.to { more = false } else {
+                    let why: str = made.add(b, s, d, form)
+                    if why.len() > 0 { fail json_error(url, layout, all, b, s.from, seen, 0, why) }
+                }
+            }
+            .Wrong(s) => {
+                seen += 1
+                if layout == .Lines && p.from + s.from > p.to && json.line_start(b, start, s.from) + p.from > p.to { more = false }
+                else if form.lax && layout == .Lines { made.absent() } else {
+                    let (place, what) = d.fault.said()
+                    fail json_error(url, layout, all, b, s.from, seen, place + 1, "$what${if form.lax { ". Errors can only be ignored in files with a row on each line" } else { "" }}")
+                }
+            }
+            .Short => {
+                run_json_window(mut w, shared, plan, i, mut made, base)?
+                p.from += rows.at
+                p.cut = false
+                p.slack = std.num.max(p.slack, 1) * 8
+                p.row = 0
+                return false
+            }
+            .End => { more = false }
+        } }
+        if !more || made.count >= WINDOW_ROWS || made.size >= WINDOW_BYTES {
+            let n: u64 = made.count
+            run_json_window(mut w, shared, plan, i, mut made, base)?
+            base += n
+        }
+        if !more { return true }
+    }
+}
+
+/// What is wrong with the row at `at` of `b`, which is number `row` of those that were seen. `all` is the file up to
+/// the end of `b`, or empty if that isn't at hand, and `place` where in the row it is, or 0.
+pub fn json_error(url: str, layout: json.Layout, all: [u8], b: [u8], at: u64, row: u64, place: u64, what: str) -> ScanError {
+    let line: u64 = 0
+    if layout == .Lines && all.len() >= b.len() {
+        line = 1
+        for c in all[..all.len() - b.len() + at] { if c == '\n' { line += 1 } }
+    }
+    .Json { url: objstore.plain_url(url), line: line, row: if layout == .Lines { 0 } else { row }, at: place, what: what.clone() }
+}
+
+/// The first `n` bytes of a file, or all of a shorter one, read by worker `k`.
+pub fn read_head(k: u64, f: PlainFile, n: u64, pool: objstore.Pool) -> Vec<u8> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let len: u64 = std.num.min(n, f.size)
+    if len == 0 { return [] }
+    if objstore.is_local(f.url) {
+        let m: std.ReadMap = open_map(objstore.local_path(f.url).clone())?
+        defer close_map(move m)
+        let b: [u8] = m.view_of()
+        return b[..std.num.min(len, b.len())].to_vec()
+    }
+    if f.end.len() == f.size { return f.end[..len].to_vec() }
+    let got: Vec<Vec<u8>> = pool.read_ends_on(k, [f.url.clone()], [objstore.Range { off: 0, len: len }]) catch { e => fail .Store { error: e.clone() } }
+    got[0].clone()
+}
+
+/// A message for an error of JSON files.
+pub fn json_error_text(url: str, line: u64, row: u64, at: u64, what: str) -> str {
+    let place: str = if line > 0 { " in line $line" } else if row > 0 { " in row $row" } else { "" }
+    if at > 0 { "malformed JSON in $url, at byte $at$place: $what" } else { "JSON in $url$place: $what" }
+}
