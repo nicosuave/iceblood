@@ -1,0 +1,262 @@
+/// Taking over what is there already: files that another engine wrote, and tables that a catalog doesn't know.
+/// After Iceberg's `AddFilesProcedure`, `RegisterTableProcedure` and `RepairTableSparkAction`.
+namespace engine
+
+/// What a directory called `day=` says for a null.
+priv const NO_VALUE: str = "__HIVE_DEFAULT_PARTITION__"
+
+/// A file to add, and what its path says about its rows.
+priv struct Offered {
+    priv url: str,
+    priv size: u64,
+    priv keys: Vec<(str, str)>,
+}
+
+/// Where the files are that `source_table` names: a path, alone or as `` `parquet`.`path` ``.
+priv fn source_place(text: str) -> str fails { Error } {
+    let s: str = text.trim().clone()
+    let low: str = std.text.lower(s)
+    for f in ["orc", "avro"] { if low.starts_with("$f.") || low.starts_with("`$f`.") { fail .Unsupported { what: "adding files other than Parquet" } } }
+    for head in ["`parquet`.", "parquet."] { if low.starts_with(head) { s = s[head.len()..s.len()].clone(); break } }
+    if s.len() > 1 && s.starts_with("`") && s.ends_with("`") { s = s[1..s.len() - 1].clone() }
+    if !s.contains("/") { fail said("source_table should be the path of Parquet files, as in '`parquet`.`s3://bucket/dir`', not $text") }
+    while s.len() > 1 && s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+/// The files under `at`, without hidden ones and those that `only` rules out.
+priv fn offered_files(at: str, only: Vec<(str, str)>, pool: objstore.Pool) -> Vec<Offered> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let out: Vec<Offered> = []
+    if std.text.lower(at).ends_with(".parquet") {
+        let size: Vec<u64> = pool.sizes([at.clone()]) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
+        return [Offered { url: at.clone(), size: size[0], keys: [] }]
+    }
+    for f in pool.list_tree(at) catch { e => fail .Ledger { error: .Store { error: e.clone() } } } {
+        let rest: str = f.url[at.len() + 1..f.url.len()].clone()
+        let steps: Vec<str> = [s.clone() for s in rest.split("/")]
+        if f.size == 0 || steps.any(|s: str| -> bool { s.starts_with(".") || s.starts_with("_") && !s.contains("=") }) { continue }
+        let keys: Vec<(str, str)> = []
+        for k in 0..steps.len() - 1 {
+            let s: str = steps[k].clone()
+            let .Some(i) = (try s.find("=")).ok() else { continue }
+            let (name, value): (str, str) = (s[0..i].clone(), s[i + 1..s.len()].clone())
+            keys.push((unescaped(name), unescaped(value)))
+        }
+        for (k, _) in only { if !keys.any(|x: (str, str)| -> bool { same_name(x.0, k) }) { fail said("partition_filter names $k, which isn't in the path of ${f.url}") } }
+        if only.all(|p: (str, str)| -> bool { keys.any(|x: (str, str)| -> bool { same_name(x.0, p.0) && x.1 == p.1 }) }) { out.push(Offered { url: f.url.clone(), size: f.size, keys: move keys }) }
+    }
+    out.sort_by(|a: Offered, b: Offered| -> std.Ordering { a.url.cmp(b.url) })
+    out
+}
+
+/// Undoes `%3A` and the like.
+priv fn unescaped(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let b: [u8] = s
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let (hi, lo): (u8, u8) = if b[i] == '%' && i + 2 < b.len() { (hex_digit(b[i + 1]), hex_digit(b[i + 2])) } else { (16, 16) }
+        if hi < 16 && lo < 16 { out.push(hi * 16 + lo); i += 3 } else { out.push(b[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn hex_digit(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 } }
+
+/// Text in a path as a value of field `f`.
+priv fn value_of_text(j: Job, f: iceberg.Field, text: str, pool: objstore.Pool) -> iceberg.Datum needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if text == NO_VALUE { return .Null }
+    if f.typ == .Text { return .Text(std.bytes.of_str(text)) }
+    let kind: str = match f.typ {
+        .Bool => "BOOLEAN", .Int => "INTEGER", .Long => "BIGINT", .Date => "DATE", .Double => "DOUBLE", .Float => "REAL", .Uuid => "UUID",
+        .Timestamp => "TIMESTAMP", .TimestampTz => "TIMESTAMPTZ", .Decimal { precision, scale } => "DECIMAL($precision, $scale)",
+        _ => fail .Unsupported { what: "values of ${f.name}, of type ${f.label}, in the names of directories" },
+    }
+    let a: Answer = answer_to(j, "SELECT CAST('${text.replace("'", "''")}' AS $kind)", pool)?
+    let d: iceberg.Datum = if a.types[0].is_bytes() { datum_at(a.column(0), a.words(0), 0, f.typ) } else { datum_at(a.column(0), parquet.StrTable.new(), 0, f.typ) }
+    a.close()
+    d
+}
+
+/// The partition that all rows of a file are in, from its path or else from its bounds. Fails if there is none.
+priv fn partition_of(o: ledger.Open, spec: iceberg.PartSpec, f: Offered, m: Measured, known: Vec<(i32, iceberg.Datum)>) -> Vec<iceberg.Datum> fails { Error } {
+    let out: Vec<iceberg.Datum> = []
+    for p in spec.fields {
+        if p.transform == .Void { out.push(.Null); continue }
+        let .Some(c) = o.table.field_by_id(p.source_id) else { fail .Unsupported { what: "adding files to a table partitioned by a column that is gone" } }
+        let (lo, hi): (Option<iceberg.Datum>, Option<iceberg.Datum>) = (of_id(m.lows, c.id), of_id(m.highs, c.id))
+        let nulls: Option<i64> = of_id(m.nulls, c.id)
+        if of_id(known, c.id) is .Some(v) {
+            // Readers believe the file where it has the column.
+            if m.has.contains(c.id) && (v != .Null && (lo is .Some(x) && iceberg.comes_before(c.typ, v, x) || hi is .Some(y) && iceberg.comes_before(c.typ, y, v)) || v == .Null && lo is .Some(_)) { fail said("${f.url} has other values of ${c.name} than its path says") }
+            out.push(iceberg.partition_value(p.transform, c.typ, v))
+            continue
+        }
+        if nulls == of_id(m.values, c.id) && nulls is .Some(_) || !m.has.contains(c.id) && c.initial == .Null { out.push(.Null); continue }
+        let one: Option<iceberg.Datum> = .None
+        if lo is .Some(x) && hi is .Some(y) && nulls == .Some(0) && m.exact.contains(c.id) {
+            // Only of transforms that keep the order do the ends speak for what is between them.
+            let (a, b): (iceberg.Datum, iceberg.Datum) = (iceberg.partition_value(p.transform, c.typ, x), iceberg.partition_value(p.transform, c.typ, y))
+            if x == y || a == b && !(p.transform is .Bucket { .. }) { one = .Some(a) }
+        }
+        out.push(one ?? fail said("${f.url} may have rows of several partitions of the table: neither its path nor its footer gives one value of ${p.transform.text()} of ${c.name}"))
+    }
+    out
+}
+
+/// Fails if a column of the file can't be read as the table has it, or if its path has a column that would get lost.
+priv fn check_offered(o: ledger.Open, spec: iceberg.PartSpec, f: Offered, m: Measured) fails { Error } {
+    for (k, _) in f.keys {
+        let .Some(c) = o.table.field(k) else { continue }
+        if m.has.contains(c.id) || spec.fields.any(|p: iceberg.PartField| -> bool { p.source_id == c.id && p.transform == .Identity }) { continue }
+        fail said("${f.url} has ${c.name} in its path only, and the table isn't partitioned by it, so its values would get lost")
+    }
+    for c in o.table.fields {
+        if c.required && !m.has.contains(c.id) && c.nested.len() == 0 && !c.inside && !spec.fields.any(|p: iceberg.PartField| -> bool { p.source_id == c.id && p.transform == .Identity }) { fail said("${f.url} has no column ${c.name}, which can't be null") }
+    }
+}
+
+/// Carries out `add_files`. Returns how many files were added, and to how many partitions.
+priv fn add_files(j: Job, g: CallArgs, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> (i64, i64) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let at: str = whole_path(source_place(g.wanted_text("source_table")?)?)?
+    let check: bool = if g.has("check_duplicate_files") { g.flag("check_duplicate_files")? } else { true }
+    let fs: Vec<Offered> = offered_files(at, g.pairs("partition_filter")?, pool)?
+    if fs.len() == 0 { return (0, 0) }
+    let .Some(spec) = o.table.spec(o.spec_id()) else { fail said("the table has no partition spec") }
+    let ms: Vec<Result<Measured, Error>> = measure_files([(f.url.clone(), f.size) for f in fs], o.table, pool)
+    let w = ledger.Work { operation: "append", spec_id: spec.id }
+    let read: Map<str, iceberg.Datum> = Map.new()
+    let parts: Map<str, bool> = Map.new()
+    let named: bool = false
+    for i in 0..fs.len() {
+        let m: Measured = match ms[i] { .Ok(m) => m.clone(), .Err(e) => fail e.clone() }
+        check_offered(o, spec, fs[i], m)?
+        if !m.ids { named = true }
+        let known: Vec<(i32, iceberg.Datum)> = []
+        for (k, v) in fs[i].keys {
+            let .Some(c) = o.table.field(k) else { continue }
+            let key: str = "${c.id}=$v"
+            if !read.contains(key) { read.insert(key.clone(), value_of_text(j, c, v, pool)?) }
+            known.push((c.id, read.lookup(key) ?? .Null))
+        }
+        let r = iceberg.FileRecord { url: fs[i].url.clone(), rows: 0, size: fs[i].size.to_i64(), partition: partition_of(o, spec, fs[i], m, known)?, order: .Some(0) }
+        take_measures(mut r, m, o.table)
+        parts.insert("${r.partition}", true)
+        w.added.push(move r)
+    }
+    // Others read files without field ids by the names in this property alone.
+    if named && o.prop("schema.name-mapping.default", "") == "" { ledger.set_props(mut o, [("schema.name-mapping.default", name_mapping(o.table))], mut lake.rest, pool) catch { e => fail ledger_error(e) } }
+    w.pinned = check
+    for n in 0..AMEND_TRIES {
+        if n > 0 {
+            ledger.wait_turn(n) catch { e => fail ledger_error(e) }
+            o = o.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+        }
+        if check {
+            let there: Map<str, bool> = Map.new()
+            for h in (ledger.contents(o, pool) catch { e => fail ledger_error(e) }).data { there.insert(ledger.name_of_file(h.file.url), true) }
+            for r in w.added { if there.contains(ledger.name_of_file(r.url)) { fail said("${r.url} is in the table already") } }
+        }
+        let went: Result<(), ledger.LedgerError> = try ledger.commit_work(mut o, w, mut lake.rest, pool)
+        match went {
+            .Ok(_) => return (fs.len().to_i64(), parts.len().to_i64()),
+            .Err(.Conflict { .. }) => {}
+            .Err(e) => fail ledger_error(e),
+        }
+    }
+    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}
+
+/// The names of the table's fields as Iceberg's name mapping has them.
+priv fn name_mapping(t: iceberg.Table) -> str {
+    let out: Vec<str> = []
+    for f in t.fields { if !f.inside { out.push(if f.nested.len() > 0 { mapped_part(f.nested, 0, f.id, f.name) } else { name_entry(f.id, f.name, []) }) } }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn name_entry(id: i32, name: str, kids: Vec<str>) -> str { "{\"field-id\":$id,\"names\":[${ledger.quoted(name)}]${if kids.len() > 0 { ",\"fields\":[${std.text.join(kids, ",")}]" } else { "" }}}" }
+
+priv fn mapped_part(ps: Vec<iceberg.Part>, i: u64, id: i32, name: str) -> str { name_entry(id, name, [mapped_part(ps, k, ps[k].id, ps[k].name) for k in iceberg.parts_of(ps, i)]) }
+
+// ---- Tables ----
+
+/// Carries out `register_table`.
+priv fn register_table(j: Job, g: CallArgs, mut lake: Lake, pool: objstore.Pool) -> Vec<Vec<str>> needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let name: Vec<str> = sql.parse_name(g.wanted_text("table")?)
+    let file: str = whole_path(g.wanted_text("metadata_file")?)?
+    let o: ledger.Open = if in_catalog(name, lake) { ledger.register(full_name(name, lake), file, mut lake.rest[0], pool) catch { e => fail ledger_error(e) } } else {
+        let dir: str = whole_path(folder_of(name, lake)?)?
+        ledger.register_folder(name, dir, file, pool) catch { e => fail ledger_error(e) }
+    }
+    let said: ledger.Doc = ledger.Doc {}
+    for s in o.snaps() catch { e => fail ledger_error(e) } { if ledger.snapshot_id(o) == .Some(s.id) { said = s.summary.clone() } }
+    [[maybe_cell(ledger.snapshot_id(o)), maybe_cell((try std.text.parse_i64(said.text("total-records") ?? "")).ok()), maybe_cell((try std.text.parse_i64(said.text("total-data-files") ?? "")).ok())]]
+}
+
+// ---- Repair ----
+
+/// Carries out `repair_table`: manifest entries whose size or number of rows isn't what the file has, and with
+/// `repair_column_metrics` any whose counts and bounds differ. Returns how many manifests and entries.
+priv fn repair_table(g: CallArgs, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> (i64, i64) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let (dry, metrics): (bool, bool) = (g.flag("dry_run")?, g.flag("repair_column_metrics")?)
+    // Files don't change, so what was measured holds for every try.
+    let seen: Map<str, (i64, Option<Measured>)> = Map.new()
+    for n in 0..AMEND_TRIES {
+        if n > 0 {
+            ledger.wait_turn(n) catch { e => fail ledger_error(e) }
+            o = o.again(mut lake.rest, pool) catch { e => fail ledger_error(e) }
+        }
+        let c: ledger.Contents = ledger.contents(o, pool) catch { e => fail ledger_error(e) }
+        let fresh: Vec<(str, bool)> = []
+        for hs in [c.data.view_of(), c.deletes.view_of()] { for h in hs { if h.file.blob_at is .None && !seen.contains(h.file.url) { fresh.push((h.file.url.clone(), std.text.upper(h.file.format) == "PARQUET")) } } }
+        look_at_files(fresh, o.table, mut seen, pool)
+        let fixed: Vec<(str, iceberg.FileRecord)> = []
+        for hs in [c.data.view_of(), c.deletes.view_of()] { for h in hs { if h.file.blob_at is .None { if seen.lookup(h.file.url) is .Some(x) { if repaired(h.file, x.0, x.1, metrics, o.table) is .Some(r) { fixed.push((h.file.url.clone(), move r)) } } } } }
+        if fixed.len() == 0 { return (0, 0) }
+        let went: Result<u64, ledger.LedgerError> = try ledger.replace_entries(mut o, fixed, dry, mut lake.rest, pool)
+        match went {
+            .Ok(manifests) => return (manifests.to_i64(), fixed.len().to_i64()),
+            .Err(.Conflict { .. }) => {}
+            .Err(e) => fail ledger_error(e),
+        }
+    }
+    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}
+
+/// Finds out the sizes and counts of files. One that can't be read is left out, as in Iceberg.
+priv fn look_at_files(files: Vec<(str, bool)>, t: iceberg.Table, mut seen: Map<str, (i64, Option<Measured>)>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
+    let at: u64 = 0
+    while at < files.len() {
+        let some: Vec<(str, bool)> = files[at..std.num.min(at + TAIL_BATCH, files.len())].to_vec()
+        at += some.len()
+        let all: Result<Vec<u64>, objstore.StoreError> = try pool.sizes([u.clone() for (u, _) in some])
+        let sized: Vec<(str, u64)> = []
+        for i in 0..some.len() {
+            let n: Option<u64> = match all { .Ok(ns) => .Some(ns[i]), .Err(_) => match (try pool.sizes([some[i].0.clone()])) { .Ok(ns) => .Some(ns[0]), .Err(_) => .None } }
+            let .Some(size) = n else { continue }
+            if some[i].1 { sized.push((some[i].0.clone(), size)) } else { seen.insert(some[i].0.clone(), (size.to_i64(), .None)) }
+        }
+        let ms: Vec<Result<Measured, Error>> = measure_files(sized, t, pool)
+        for i in 0..sized.len() { if ms[i] is .Ok(m) { seen.insert(sized[i].0.clone(), (sized[i].1.to_i64(), .Some(m.clone()))) } }
+    }
+}
+
+/// `f` as it should be, or `.None` if it is.
+priv fn repaired(f: iceberg.FileRecord, size: i64, m: Option<Measured>, metrics: bool, t: iceberg.Table) -> Option<iceberg.FileRecord> {
+    let r: iceberg.FileRecord = f.clone()
+    r.size = size
+    if m is .Some(x) {
+        r.rows = x.rows
+        // The columns of deletes by position aren't the table's.
+        if metrics && f.content != .PositionDeletes { take_measures(mut r, x, t) }
+    }
+    if same_counts(r.sizes, f.sizes) && same_counts(r.values, f.values) && same_counts(r.nulls, f.nulls) && same_bounds(r.lows, f.lows) && same_bounds(r.highs, f.highs) && r.rows == f.rows && r.size == f.size { return .None }
+    // In version 3 rows go by numbers from the first one's on. More of them would run into the next file's.
+    if r.rows > f.rows { r.first_row = .None }
+    .Some(r)
+}
+
+priv fn same_counts(a: Vec<(i32, i64)>, b: Vec<(i32, i64)>) -> bool { a.len() == b.len() && a.all(|x: (i32, i64)| -> bool { b.contains(x) }) }
+
+priv fn same_bounds(a: Vec<(i32, Vec<u8>)>, b: Vec<(i32, Vec<u8>)>) -> bool { a.len() == b.len() && a.all(|x: (i32, Vec<u8>)| -> bool { b.contains(x) }) }
