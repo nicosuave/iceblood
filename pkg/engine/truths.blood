@@ -1,0 +1,127 @@
+/// Filters said more plainly. A filter only asks whether its condition is true, so `CASE WHEN d = 3 THEN true ELSE
+/// false END` is `d = 3`, and `d::VARCHAR = '3'` is too. Columns compared with constants skip files, row groups and
+/// pages, become keys of joins and cost less for each row.
+namespace engine
+
+/// Has every filter of `p` say it plainly.
+priv fn plainly(p: Plan) -> Plan {
+    let below: Vec<Plan> = [plainly(i) for i in p.inputs()]
+    let out: Plan = if below.len() > 0 { p.over(below) } else { p.clone() }
+    if out is .Filter { input, all } {
+        let new: Vec<exec.Ex> = []
+        for e in all { truth_of(e).conjuncts(mut new) }
+        return Plan.Filter { input: input.clone(), all: move new }
+    }
+    out
+}
+
+/// A condition that is true where `e` is, and nowhere else. It may be null where `e` is false, or the other way round.
+priv fn truth_of(e: exec.Ex) -> exec.Ex {
+    match e.op {
+        .And => {
+            let out: exec.Ex = exec.Ex.truth(true)
+            for a in e.args { out = both(move out, truth_of(a)) }
+            out
+        }
+        .Or => {
+            let out: exec.Ex = exec.Ex.truth(false)
+            for a in e.args { out = either(move out, truth_of(a)) }
+            out
+        }
+        .Coalesce if e.typ == .Bool && e.args.len() == 2 && e.args[1].is_false() => truth_of(e.args[0]),
+        .Case if e.args.len() == 3 => {
+            if !all_plain(e) { return e.clone() }
+            either_arm(e.args[0], truth_of(e.args[1]), truth_of(e.args[2])) ?? e.clone()
+        }
+        .Eq | .Less | .LessEq => compared_plainly(e) ?? e.clone(),
+        .In => listed_plainly(e) ?? e.clone(),
+        _ => e.clone(),
+    }
+}
+
+/// Whether nothing in `e` can fail or come out differently the next time, so that it may be computed for more rows
+/// and more than once.
+priv fn all_plain(e: exec.Ex) -> bool {
+    e.op is .Const | .Null | .Col | .Eq | .NotEq | .Less | .LessEq | .IsNull | .And | .Or | .Not | .Case && e.args.all(|a: exec.Ex| -> bool { all_plain(a) })
+}
+
+/// Where `if c then a else b` is true, if one of the two is a constant and there is something to gain.
+priv fn either_arm(c: exec.Ex, move a: exec.Ex, move b: exec.Ex) -> Option<exec.Ex> {
+    if b.is_false() { return .Some(both(truth_of(c), move a)) }
+    if !(a.is_const() || b.is_const()) { return .None }
+    let other: exec.Ex = not_true(c)?
+    if a.is_false() { return .Some(both(move other, move b)) }
+    .Some(either(both(truth_of(c), move a), both(move other, move b)))
+}
+
+/// Where `c` is false or null.
+priv fn not_true(c: exec.Ex) -> Option<exec.Ex> {
+    if c.op == .IsNull || c.op == .Not && c.args[0].op == .IsNull { return .Some(negate(c.clone())) }
+    // These are null only where one of their columns is.
+    if !(c.op is .Eq | .NotEq | .Less | .LessEq && c.args.all(|a: exec.Ex| -> bool { a.op is .Col | .Const })) { return .None }
+    let out: exec.Ex = negate(c.clone())
+    for a in c.args { if a.op == .Col { out = either(move out, exec.Ex.call1(.IsNull, .Bool, a.clone())) } }
+    .Some(move out)
+}
+
+/// A comparison of something computed with a constant, as one of what it is computed from.
+priv fn compared_plainly(e: exec.Ex) -> Option<exec.Ex> {
+    let flipped: bool = e.args[0].op == .Const
+    let (x, k): (exec.Ex, exec.Ex) = if flipped { (e.args[1].clone(), e.args[0].clone()) } else { (e.args[0].clone(), e.args[1].clone()) }
+    if k.op != .Const || x.op == .Const { return .None }
+    if e.op == .Eq && k.typ == .Text { if unwritten(x, k) is .Some((of, v)) { return if v is .Some(w) { (try compare(.Eq, of, w)).ok() } else { .Some(exec.Ex.truth(false)) } } }
+    if x.op == .Case && x.args.len() == 3 && all_plain(x) {
+        let arms: Vec<exec.Ex> = []
+        for a in x.args[1..] { let r: Result<exec.Ex, exec.Error> = if flipped { try compare(e.op, k.clone(), a.clone()) } else { try compare(e.op, a.clone(), k.clone()) }; arms.push(r.ok()?) }
+        return either_arm(x.args[0], arms[0].clone(), arms[1].clone())
+    }
+    if x.op == .Call(.Abs) { return within_or_past(e.op, x.args[0], k, flipped) }
+    .None
+}
+
+/// `abs(x) op k`, or `k op abs(x)` if `flipped`.
+priv fn within_or_past(op: exec.Op, x: exec.Ex, k: exec.Ex, flipped: bool) -> Option<exec.Ex> {
+    if !k.typ.is_number() { return .None }
+    // A constant below 0 is left alone.
+    if !(((try compare(.LessEq, exec.Ex.int(0), k.clone())).ok()?).is_true()) { return .None }
+    let low: exec.Ex = (try minus(k.clone())).ok()?
+    let (a, b): (exec.Ex, exec.Ex) = if op == .Eq { ((try compare(op, x.clone(), low)).ok()?, (try compare(op, x.clone(), k.clone())).ok()?) }
+        else if flipped { ((try compare(op, x.clone(), low)).ok()?, (try compare(op, k.clone(), x.clone())).ok()?) }
+        else { ((try compare(op, low, x.clone())).ok()?, (try compare(op, x.clone(), k.clone())).ok()?) }
+    .Some(if op == .Eq || flipped { either(move a, move b) } else { both(move a, move b) })
+}
+
+/// Of `x`, which writes a value as text: the value, and the one that is written as `k`, if any is.
+priv fn unwritten(x: exec.Ex, k: exec.Ex) -> Option<(exec.Ex, Option<exec.Ex>)> {
+    if x.op == .Cast && x.typ == .Text {
+        let of: exec.Ex = x.args[0].clone()
+        if !(of.typ is .Int | .Decimal { .. } | .Date | .Timestamp) { return .None }
+        let v: Option<exec.Ex> = (try cast(k.clone(), of.typ)).ok()
+        if v is .Some(w) { if (try cast(w.clone(), .Text)).ok() is .Some(t) { if t.s == k.s { return .Some((of, v)) } } }
+        return .Some((of, .None))
+    }
+    if x.op == .Call(.Word(.WriteMoment)) && x.args[2].op == .Const && x.args[2].s == "%Y-%m-%d" && x.args[1].v == 0 {
+        // Years of four digits are written like dates.
+        let d: exec.Ex = (try cast(k.clone(), .Date)).ok()?
+        if k.s.len() != 10 || k.s.byte(0) < '1' || k.s.byte(0) > '9' || ((try cast(d.clone(), .Text)).ok()?).s != k.s { return .None }
+        let of: exec.Ex = x.args[0].clone()
+        // A date was made a moment to be written.
+        if of.op == .Cast && of.args[0].typ == .Date { return .Some((of.args[0].clone(), .Some(d))) }
+        return .Some(((try cast(of, .Date)).ok()?, .Some(d)))
+    }
+    .None
+}
+
+/// `x::VARCHAR IN ('1', '2')` as a list of numbers.
+priv fn listed_plainly(e: exec.Ex) -> Option<exec.Ex> {
+    let args: Vec<exec.Ex> = []
+    for k in e.args[1..] {
+        if k.op != .Const || k.typ != .Text { return .None }
+        let (of, v) = unwritten(e.args[0], k)?
+        if args.len() == 0 { args.push(of.clone()) }
+        if v is .Some(w) { args.push(w.clone()) }
+    }
+    if args.len() < 2 { return if args.len() == 1 { .Some(exec.Ex.truth(false)) } else { .None } }
+    if args.len() == 2 { return (try compare(.Eq, args[0].clone(), args[1].clone())).ok() }
+    .Some(exec.Ex { op: .In, typ: .Bool, args: move args })
+}
