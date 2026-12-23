@@ -2,10 +2,12 @@
 /// count and column bounds, so counting the files a filter leaves is often close to exact.
 namespace engine
 
-/// The data files of a table's snapshot.
+/// The data files of a table's snapshot, but for those in manifests that no scan of it can want.
 priv struct TableStats {
+    /// Of the whole table.
     priv rows: f64,
     priv files: Vec<iceberg.Entry>,
+    priv unread: Vec<iceberg.Manifest> = [],
 }
 
 /// What is known of one column: its bounds, and about how many distinct values it has.
@@ -22,51 +24,104 @@ priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Stor
 
 priv fn table_error(url: str, e: iceberg.Error) -> exec.Error { .Scan { error: .Table { url: url.clone(), error: e.clone() } } }
 
-/// Reads the manifests of every table at once. The scans that follow find them cached.
-priv fn read_stats(tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<TableStats> needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
-    let out: Vec<TableStats> = []
+/// What the scans of one table read: the filters of each, and every column.
+priv struct Wants {
+    priv specs: Vec<scan.ScanSpec>,
+    priv ids: Vec<i32>,
+}
+
+priv fn note_scans(p: Plan, tables: Vec<TableInfo>, columns: Vec<ColumnInfo>, mut out: Vec<Wants>) {
+    if p is .Scan { table, ids, fields, filter, extra } {
+        let rest: Vec<exec.Ex> = []
+        let t: view iceberg.Table = tables[table].table
+        let mine: Vec<i32> = []
+        let d: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, columns, mut rest)
+        for f in fields { mine.push(t.fields[f].id) }
+        for (_, f) in extra { mine.push(t.fields[f].id) }
+        out[table].ids.append_copy(mine)
+        out[table].specs.push(d.spec.clone())
+    }
+    for i in p.inputs() { note_scans(i, tables, columns, mut out) }
+}
+
+/// Reads the manifests of every table at once, for what they say about sizes and for the scans that
+/// follow. A manifest that no scan of `s` can want is left out when the list gives its rows.
+priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
+    note_scans(s.plan, tables, s.columns, mut wants)
+    for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
+    for q in s.shared { note_scans(q, tables, s.columns, mut wants) }
+    let out: Vec<TableStats> = [TableStats { rows: 0.0, files: [] } for _ in tables]
     let lists: Vec<str> = []
     let at: Vec<u64> = []
     for i in 0..tables.len() {
-        out.push(TableStats { rows: 0.0, files: [] })
         let .Some(s) = tables[i].table.snapshot else { continue }
         if s.list.len() == 0 { continue }
         lists.push(s.list.clone())
         at.push(i)
     }
+    if lists.len() == 0 { return out }
+    if pool.workers() == 0 { fail wrong("a scan needs workers") }
     let bodies: Vec<Vec<u8>> = pool.read_frozen(lists) catch { e => fail store_error(e) }
-    let manifests: Vec<iceberg.Manifest> = []
-    let urls: Vec<str> = []
-    let of: Vec<u64> = []
+    let kept: Vec<Option<Vec<i32>>> = [.Some(w.ids.clone()) for w in wants]
+    let all: Vec<scan.ToList> = []
     for i in 0..lists.len() {
-        let table: u64 = at[i]
-        for m in data_manifests(lists[i], bodies[i])? {
-            urls.push(m.url.clone())
-            manifests.push(m.clone())
-            of.push(table)
-        }
+        let k: u64 = at[i]
+        let ms: Vec<iceberg.Manifest> = manifests_in(lists[i], bodies[i])?
+        // Equality deletes are matched to files by the bounds of any column.
+        if ms.any(|m: iceberg.Manifest| -> bool { m.deletes }) { kept[k] = .None }
+        out[k] = pick_manifests(tables[k].table, wants[k].specs, ms, k, mut all)
     }
-    let found: Vec<Vec<u8>> = pool.read_frozen(urls) catch { e => fail store_error(e) }
-    for k in 0..out.len() {
-        let mine: Vec<iceberg.Entry> = []
-        for i in 0..manifests.len() {
-            if of[i] == k { add_files(tables[k].table, manifests[i], found[i], mut mine)? }
+    let whole: Vec<iceberg.Table> = [t.table.clone() for t in tables]
+    let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, pool) catch { e => fail .Scan { error: e.clone() } }
+    add_found(all, found, mut out)
+    out
+}
+
+priv fn manifests_in(url: str, body: Vec<u8>) -> Vec<iceberg.Manifest> fails { exec.Error } { iceberg.parse_manifest_list(body) catch { e => fail table_error(url, e) } }
+
+priv fn add_found(all: Vec<scan.ToList>, found: Vec<Vec<iceberg.Entry>>, mut out: Vec<TableStats>) {
+    for i in 0..all.len() {
+        let files: view Vec<iceberg.Entry> = found[i]
+        out[all[i].table].add(files)
+    }
+}
+
+/// Adds the manifests of table `k` to read to `all`, and gives what the list says of the others.
+priv fn pick_manifests(t: iceberg.Table, specs: Vec<scan.ScanSpec>, ms: Vec<iceberg.Manifest>, k: u64, mut all: Vec<scan.ToList>) -> TableStats {
+    let out = TableStats { rows: 0.0, files: [] }
+    for m in ms {
+        let hit: bool = specs.any(|s: scan.ScanSpec| -> bool { scan.may_list(t, s, [m.clone()]) })
+        if hit || (m.rows < 0 && !m.deletes) { all.push(scan.ToList { table: k, manifest: m.clone() }) } else if !m.deletes {
+            out.rows += m.rows.to_f64()
+            out.unread.push(m.clone())
         }
-        let rows: f64 = 0.0
-        for f in mine { rows += f.rows.to_f64() }
-        out[k] = TableStats { rows: rows, files: move mine }
     }
     out
 }
 
-priv fn data_manifests(url: str, body: Vec<u8>) -> Vec<iceberg.Manifest> fails { exec.Error } {
-    let all: Vec<iceberg.Manifest> = iceberg.parse_manifest_list(body) catch { e => fail table_error(url, e) }
-    [m.clone() for m in all if !m.deletes]
+priv fn TableStats.add(mut st: TableStats, files: Vec<iceberg.Entry>) {
+    for f in files {
+        st.rows += f.rows.to_f64()
+        st.files.push(f.clone())
+    }
 }
 
-priv fn add_files(t: iceberg.Table, m: iceberg.Manifest, body: Vec<u8>, mut out: Vec<iceberg.Entry>) fails { exec.Error } {
-    let skipped = iceberg.PruneStats {}
-    iceberg.read_manifest(body, t, m, [], .None, true, mut skipped, mut out) catch { e => fail table_error(m.url, e) }
+/// Whether the files read hold every row that `d` can want.
+priv fn covers(st: TableStats, t: iceberg.Table, d: ScanDraft) -> bool { st.unread.len() == 0 || !scan.may_list(t, d.spec, st.unread) }
+
+/// The table of `d` as it is to be scanned: with its files, where they were read.
+priv fn relation(r: Runner, d: ScanDraft) -> scan.Relation {
+    let t: view iceberg.Table = r.tables[d.table].table
+    let st: view TableStats = r.stats[d.table]
+    if d.spec.only is .Some(only) {
+        // An earlier scan found these.
+        let some: Vec<iceberg.Entry> = [e.clone() for e in st.files if only.any(|x: scan.FileRows| -> bool { x.url == e.url })]
+        if some.len() == only.len() { return .Listed { table: t.to_owned(), files: move some, seen: st.files.len() } }
+        return .Table(t.to_owned())
+    }
+    if t.snapshot is .None || !covers(st, t, d) { return .Table(t.to_owned()) }
+    .Listed { table: t.to_owned(), files: scan.files_for(t, d.spec, st.files), seen: st.files.len() }
 }
 
 /// A file's bounds of a field, when both are known and are integers.
@@ -81,9 +136,11 @@ priv fn file_bounds(e: iceberg.Entry, f: iceberg.Field) -> Option<(i64, i64)> {
     .None
 }
 
-priv fn column_stats(t: TableStats, f: iceberg.Field) -> ColumnStats {
+/// What is known of a column in a scan that wants only rows of the files read if they are `all`.
+priv fn column_stats(t: TableStats, f: iceberg.Field, all: bool) -> ColumnStats {
     let out = ColumnStats { distinct: t.rows, bounded: true, lo: std.i64.MAX, hi: std.i64.MIN }
     if f.typ is .Text { return ColumnStats { distinct: std.num.min(t.rows, 1000.0), bounded: false, lo: 0, hi: 0 } }
+    if !all { return ColumnStats { distinct: t.rows, bounded: false, lo: 0, hi: 0 } }
     for e in t.files {
         let .Some((lo, hi)) = file_bounds(e, f) else { return ColumnStats { distinct: t.rows, bounded: false, lo: 0, hi: 0 } }
         out.lo = std.num.min(out.lo, lo)

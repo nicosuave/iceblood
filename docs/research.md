@@ -88,8 +88,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| I1 | Read and decode manifests in parallel (CH 127100, DI 1755) | Up to 64 at once | Built for the scan. **Missing** for statistics: `engine/stats.blood` reads them over one worker's connections and decodes them on one thread |
-| I2 | One pass over manifests for statistics and files (design 3) | | **Missing:** they are decoded twice, the first time unpruned with every column's bounds |
+| I1 | Read and decode manifests in parallel (CH 127100, DI 1755) | Up to 64 at once | Built: every worker, for all tables of a query at once (`scan/listing.blood`) |
+| I2 | One pass over manifests for statistics and files (design 3) | | Built: the files read for statistics are handed to the scans, with the bounds of the query's columns only. A manifest that no scan in the query can want isn't read; the list gives its rows. A scan that wants more than was read reads its manifests itself |
 | I3 | Prune while decoding, before building entries (CH 139477) | | **Partly:** an entry is built and then dropped; only the filters' bounds are kept |
 | I4 | Cache decoded manifests column by column (SR 82139, DI 1741) | About 25 bytes a column and file; 100 columns at most; `first_row_id` in the key (SR 83903) | **Missing:** only their bytes are cached |
 | I5 | Typed statistics (CH 138394) | | **Partly:** bounds stay bytes until compared |
