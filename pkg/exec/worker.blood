@@ -123,7 +123,7 @@ priv fn large_key() -> Error { unsupported("grouping, joining or comparing rows 
 
 /// Runs the instructions from `pc` up to `stop` over `n` rows, and the end of the pipeline when `stop`
 /// is past the last. Returns how many rows are left.
-pub fn Worker.exec(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
+pub fn Worker.exec(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], pc: u64, stop: u64, rows: u64) -> u64 {
     let n: u64 = rows
     let p: view Prog = cx.prog
     let i: u64 = pc
@@ -146,7 +146,7 @@ pub fn Worker.exec(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 return 0
             }
             .Pairs(j) => {
-                w.pair_up(cx, b, names, x, i, j, n, p.ins.len())
+                w.pair_up(cx, halt, b, names, x, i, j, n, p.ins.len())
                 let kind: JoinKind = p.joins[j].kind
                 if !(kind is .Semi | .Anti | .Mark) { return 0 }
                 i = x.end
@@ -208,7 +208,7 @@ pub fn Worker.touch(mut w: Worker, cx: Context, x: Ins, j: u64, n: u64) {
 priv const MAX_PAIRS: u64 = 65_536
 
 @overflow(wrap)
-pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
+pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
     let run: view JoinRun = cx.prog.joins[j]
     let ix: view Index = cx.indexes[run.index]
     let exists: bool = !(run.kind is .Inner | .Left)
@@ -231,6 +231,9 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet
     let last: u64 = 0
     // Fills the pair registers, checks them, and keeps what passes.
     while i < n || next < last {
+        // One batch can have billions of pairs.
+        if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+        if w.error is .Some(_) { break }
         while k < BATCH && (i < n || next < last) {
             if next == last {
                 let g: i64 = key[i]
@@ -252,7 +255,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet
         w.regs[rr].reset()
         let cond: Option<u64> = .None
         if x.cond is .Some(r) {
-            if w.exec(cx, b, names, pc, x.end, k) == 0 { break }
+            if w.exec(cx, halt, b, names, pc, x.end, k) == 0 { break }
             w.check(r, k)
             cond = .Some(r.to_u64())
         }
@@ -271,7 +274,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet
             room.row.push(row)
         }
         k = 0
-        if room.pair.len() >= MAX_PAIRS { w.pass_pairs(cx, b, names, x, mut room, pr, rr, end) }
+        if room.pair.len() >= MAX_PAIRS { w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end) }
     }
     if run.kind == .Left {
         for t in 0..n {
@@ -280,7 +283,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet
             room.row.push(-1)
         }
     }
-    if !exists { w.pass_pairs(cx, b, names, x, mut room, pr, rr, end) } else {
+    if !exists { w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end) } else {
         let d: Reg = std.mem.replace<Reg>(mut w.regs[x.dst.to_u64()], Reg.empty())
         d.reset()
         let _ = std.slice.copy_from<i64>(mut d.vals.slice_mut(0, n), room.hit[0..n])
@@ -290,7 +293,7 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet
 }
 
 /// Runs what follows the join over the pairs gathered so far.
-pub fn Worker.pass_pairs(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, mut room: PairRoom, pr: u64, rr: u64, end: u64) {
+pub fn Worker.pass_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, mut room: PairRoom, pr: u64, rr: u64, end: u64) {
     let live: view Vec<u32> = x.live
     for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
     let from: u64 = 0
@@ -305,7 +308,7 @@ pub fn Worker.pass_pairs(mut w: Worker, cx: Context, b: scan.Batch, names: [parq
             d.pick(room.saved[t], w.regs[pr], k)
             w.regs[live[t].to_u64()] = move d
         }
-        let _ = w.exec(cx, b, names, x.end, end, k)
+        let _ = w.exec(cx, halt, b, names, x.end, end, k)
         from += k
     }
     for t in 0..live.len() { std.mem.swap<Reg>(mut room.saved[t], mut w.regs[live[t].to_u64()]) }
@@ -813,14 +816,14 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context) {
     w.parts.push(move part)
 }
 
-impl scan.Sink<Context> for Worker {
-    fn batch(mut s: Self, shared: Context, b: scan.Batch, names: [parquet.StrTable]) {
+impl scan.Sink<Work> for Worker {
+    fn batch(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable]) {
         if s.error is .Some(_) { return }
-        if !s.ready { s = Worker.new(shared) }
-        let at: u64 = shared.prog.rows.to_u64()
+        if !s.ready { s = Worker.new(shared.cx) }
+        let at: u64 = shared.cx.prog.rows.to_u64()
         s.regs[at].reset()
         let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
-        let _ = s.exec(shared, b, names, 0, shared.prog.ins.len(), n)
+        let _ = s.exec(shared.cx, shared.halt, b, names, 0, shared.cx.prog.ins.len(), n)
     }
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) { s.others.push(move other) }
     // It sets itself up at its first batch, when it sees the program.
