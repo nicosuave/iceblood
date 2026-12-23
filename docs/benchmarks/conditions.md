@@ -4,7 +4,7 @@ The other results in this folder have every engine read the same **Iceberg table
 TPC-H and TPC-DS query there. DuckDB is much closer when it is **handed the Parquet files** instead, because it then has
 no Iceberg metadata to fetch.
 
-How many times faster iceblood is, cold, by geometric mean, and on how many queries it is behind:
+How many times faster iceblood is than DuckDB with its default settings, cold, by geometric mean, and on how many queries it is behind:
 
 | Queries | Both on Iceberg | iceblood on Iceberg, DuckDB on the files | Both on the files |
 |---|---|---|---|
@@ -18,6 +18,11 @@ behind by more than 4%.
 
 - Handing over the files is right only for a table without deletes, and someone has to know which files are current.
 - It favours DuckDB in one more way: creating its views reads a footer before its clock starts.
+- **DuckDB's metadata caches are off, as they are by default.** With `enable_http_metadata_cache` and
+  `parquet_metadata_cache` on, creating its views already fetches every file's size and footers, before the clock starts,
+  and DuckDB is ahead. On ten TPC-DS queries at scale factor 1 (1, 3, 7, 19, 41, 42, 49, 55, 76 and 97), iceblood on
+  Iceberg is 0.57x as fast and behind on all ten, and with both on the files it is 0.71x and behind on eight. With the time to
+  create the views counted, iceblood is 1.63x and 2.02x faster. A full run is still to be done.
 - Gaps of a few percent are noise. Which of the closest queries are behind changes from run to run.
 
 Earlier the same day, iceblood on Iceberg against DuckDB on the files, and both on the files:
@@ -40,7 +45,8 @@ factor 10, 3.56x and 1.02x on TPC-DS at scale factor 1. It hasn't been run again
 
 Each time is a new process: the median of two rounds (the lower one), or one round for TPC-DS at scale factor 10. Three
 cores for the engine and one for the simulated store, HTTPS, 20 ms to the first byte, 100 MB/s a connection and 600 in all,
-2026-12-23. iceblood is main at af3b2f3, and DuckDB is 2.0.1 with 12 threads. The files reach iceblood through a
+2026-12-23. iceblood is main at af3b2f3, and DuckDB is 2.0.1 with 12 threads and otherwise default settings.
+Requests in the tables below are GETs only, and leave out the HEAD that DuckDB sends for each file. The files reach iceblood through a
 WITH clause and DuckDB through views. This script doesn't check answers; `bench run` does, for the Iceberg tables. To run
 it: `conditions.py` in [tests/benchmark](../../tests/benchmark/README.md).
 
