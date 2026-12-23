@@ -56,7 +56,7 @@ for _ in range(N):
     q = query()
     try: want = sorted([plain(v) for v in x] for x in db.execute(q).fetchall())
     except duckdb.Error as e: skipped += 1; continue
-    p = subprocess.run([BIN, *os.environ.get('OPTS', '').split(), '--warehouse', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
+    p = subprocess.run([BIN, *os.environ.get('OPTS', '').split(), '--folder', f'{TESTS}/fuzz/lake', q], capture_output=True, text=True)
     got = sorted([plain(v) for v in x] or ['NULL'] for x in list(csv.reader(io.StringIO(p.stdout)))[1:])
     if p.returncode or got != want:
         bad += 1

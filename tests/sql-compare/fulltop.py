@@ -44,7 +44,7 @@ for i in range(N):
     try: want=sorted([norm(v) for v in x] for x in c.execute(q).fetchall())
     except duckdb.Error as e: err+=1; continue
     if len(want)>150000: continue
-    r=subprocess.run([B,*os.environ.get('OPTS','').split(),'--warehouse',f'{TESTS}/fuzz/lake',q],capture_output=True,text=True)
+    r=subprocess.run([B,*os.environ.get('OPTS','').split(),'--folder',f'{TESTS}/fuzz/lake',q],capture_output=True,text=True)
     got=sorted([norm(v) for v in (x or [''])] for x in [x for x in csv.reader(io.StringIO(r.stdout))][1:])
     if r.returncode or got!=want: bad+=1; print('BAD',q,r.stderr[-900:-300],[x for x in got if x not in want][:2],[x for x in want if x not in got][:2],len(got),len(want),flush=True)
     else: ok+=1

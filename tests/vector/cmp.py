@@ -29,7 +29,7 @@ def same(a, b):
 bad = 0
 for i in range(N):
     q = query()
-    p = subprocess.run([B, '--warehouse', L, q], capture_output=True, text=True)
+    p = subprocess.run([B, '--folder', L, q], capture_output=True, text=True)
     try: want = [tuple(None if x is None else float(x) for x in r) for r in c.sql(q).fetchall()]
     except Exception as e: want = str(e)
     if p.returncode or isinstance(want, str):

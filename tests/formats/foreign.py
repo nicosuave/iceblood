@@ -24,7 +24,7 @@ for f in FILES:
     except Exception as e: print('SKIP',n,type(e).__name__,str(e)[:150])
 r=subprocess.run(['java','-cp',CP,'Wrap',W],input='\n'.join(lines)+'\n',capture_output=True,text=True); print('\n'.join(l for l in r.stderr.split('\n') if 'SKIP' in l or 'rror' in l))
 def ask(q):
-    r=subprocess.run([BIN,'--warehouse',W,q],env={'PATH':'/usr/bin'},capture_output=True,text=True); return sorted(r.stdout.split('\n')) if r.returncode==0 else 'ERR '+r.stderr.strip()
+    r=subprocess.run([BIN,'--folder',W,q],env={'PATH':'/usr/bin'},capture_output=True,text=True); return sorted(r.stdout.split('\n')) if r.returncode==0 else 'ERR '+r.stderr.strip()
 def lit(v,t):
     if pa.types.is_string(t): return "'"+v.replace("'","''")+"'"
     if pa.types.is_date(t) or pa.types.is_timestamp(t): return "'"+str(v).replace('+00:00','')+"'"

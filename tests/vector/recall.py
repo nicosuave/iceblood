@@ -23,7 +23,7 @@ else:
 def ask(i, n):
     v = '[' + ','.join(repr(float(x)) for x in q[i]) + ']'
     how = f'list_cosine_distance(emb, {v})' if n == 0 else f'approx_list_cosine_distance(emb, {v}, {n})'
-    p = subprocess.run([B, '--warehouse', L, '--stats', f'select id from {T}{only} order by {how} limit {K}'], capture_output=True, text=True)
+    p = subprocess.run([B, '--folder', L, '--stats', f'select id from {T}{only} order by {how} limit {K}'], capture_output=True, text=True)
     if p.returncode: sys.exit(p.stderr)
     o = p.stdout + p.stderr
     got = [int(x) for x in p.stdout.split('\n')[1:] if re.fullmatch(r'-?\d+', x)]

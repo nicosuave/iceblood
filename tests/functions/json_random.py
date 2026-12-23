@@ -84,7 +84,7 @@ def sql(e,row=None):
     if e.startswith('select '): return e if row is None else e.replace('from f','from (select * from f where id=%d) f'%row).replace('join f b','join (select * from f) b')
     return f"select id, case when x is null then 'null' else '<'||hex(x::varchar)||'>' end from (select id, {e} as x from f{'' if row is None else f' where id={row}'}) order by id"
 def ours(e,row=None):
-    p=subprocess.run([B,'--warehouse',w,sql(e,row)],capture_output=True,timeout=60)
+    p=subprocess.run([B,'--folder',w,sql(e,row)],capture_output=True,timeout=60)
     if p.returncode or not p.stdout: return 'ERR '+p.stderr.decode()[:300]
     rows=list(csv.reader(io.StringIO(p.stdout.decode(),newline='')))[1:]
     return ['|'.join(r) for r in rows] if e.startswith('select ') else [r[1] for r in rows]

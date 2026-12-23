@@ -47,7 +47,7 @@ for i in range(Q):
     elif k==3: q=f"select count(*),sum(t.id),min(u.{x}) from {nm} t join {rnd.choice(names)} u on t.{x}=u.{x} where t.id<3000 and {pred('u.')}"
     elif k==4: q=f"select count(*),sum(id) from {nm} where {x} in (select {x} from {rnd.choice(names)} where id<500 and {w})"
     else: q=f"select {x}+{y},{x}-1,-{x},{x}*2,id from {nm} where {w} order by id limit 10"
-    a=[sys.argv[1],'--warehouse',W+'/d',q]
+    a=[sys.argv[1],'--folder',W+'/d',q]
     if rnd.random()<.3: a[1:1]=['--memory','1']
     r=subprocess.run(a,env={'PATH':'/usr/bin'},capture_output=True,text=True)
     try: want=[['NULL' if x is None else format(x,'f') if isinstance(x,D) else str(x) for x in l] for l in con.execute(q).fetchall()]

@@ -17,7 +17,7 @@ Blood. No C, C++ or Rust libraries.
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
-  REST catalogs with vended credentials or remote signing.
+  any number of REST catalogs, with vended credentials or remote signing.
 - **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
   compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
 - **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
@@ -43,19 +43,25 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Then point it at your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs), with your own address and names:
+Attach your [Iceberg REST catalog](docs/storage.md#iceberg-rest-catalogs) once, in a file that iceblood runs before
+everything else. The statements are DuckDB's:
+
+```sql
+-- ~/.iceblood/init.sql
+CREATE SECRET (TYPE iceberg, CLIENT_ID 'id', CLIENT_SECRET getenv('CATALOG_SECRET'));
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog');
+USE prod.shop;
+```
+
+Then just query:
 
 ```sh
-export ICEBERG_CATALOG_URI=https://catalog.example.com/api/catalog
-export ICEBERG_CATALOG_WAREHOUSE=sales      # which warehouse of the catalog, if it has several
-export ICEBERG_CATALOG_CREDENTIAL=client_id:client_secret    # or ICEBERG_CATALOG_TOKEN
-
-./iceblood tables                                  # the catalog's namespaces
-./iceblood tables shop                             # the tables in one
-./iceblood "select count(*) from shop.orders"
+./iceblood "show tables"
+./iceblood "select count(*) from orders"           # prod.shop.orders
 ./iceblood serve                                   # the same tables over HTTP
 ```
 
+Attach as many catalogs as you like, and join across them as `catalog.namespace.table`.
 For AWS Glue and S3 Tables, see [catalogs](docs/storage.md#iceberg-rest-catalogs). Parquet files need no catalog:
 
 ```sh
@@ -79,23 +85,15 @@ answers checked against DuckDB. How many times faster iceblood is, by geometric 
 - On [harder files](docs/benchmarks/tpch-sf10-layouts.md) the picture is much the same. The exception is TPC-H Q9 where
   a few customers and parts have 40% of the rows: warm, both are faster than iceblood.
 - With [several streams at once](docs/benchmarks/tpch-sf10-streams.md) it is ahead of both with four, and level with DuckDB
-  with eight. In both cases it reads far more than they do, because its processes don't share a cache yet.
+  with eight. Those runs are from before the server's processes shared a cache, so it read far more than the others did.
 - It is developed against this simulator, and the other engines were not tuned for it.
   [The benchmark harness](apps/bench/README.md) describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `SUMMARIZE`, `PIVOT`, time travel, and reading CSV or JSON files.
-
-Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
-`{'a': 1}`, `(1, 'a')`, `map {'k': 1}`, `1::UNION(n INT, s TEXT)`), cast (`x::STRUCT(a INT, b TEXT)[]`), also from text (`'[1, 2]'::INT[]`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
-on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together (`||`, `list_append`), taken apart (`l[1]`,
-`m['k']`, `s.a`, `s.*`, `len`, `list_contains`, `map_keys`, `map_values`) gone through with lambdas (`list_transform`,
-`list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
-`list_intersect`, `list_has_any`, `list_select`, `list_resize`), put side by side and changed (`list_zip`,
-`map_concat`, `struct_insert`, `struct_update`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
-
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: JSON, functions of maps and structs, UUIDs and more.
+In SQL: `ASOF` joins, `PIVOT`, `SUMMARIZE`, transactions, and reading CSV files. Subqueries in a lambda and
+aggregates that make a map are missing too. [SQL](docs/sql.md) has the details, and [functions](docs/functions.md)
+lists the few of DuckDB's that aren't there.
 
 In ORC data files: LZO and Brotli compression, union columns, and encryption.
 

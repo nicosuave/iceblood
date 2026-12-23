@@ -10,11 +10,11 @@ atexit.register(lambda: shutil.rmtree(W) if good else print("tables kept in",W))
 D=duckdb.connect(); CAT="--catalog" in sys.argv; NS=f"dml{seed}_{os.getpid()}"
 if CAT:
     from pyiceberg.catalog import load_catalog
-    C=load_catalog("c",type="rest",uri=os.environ["ICEBERG_CATALOG_URI"],**{k:os.environ[v] for k,v in (("warehouse","ICEBERG_CATALOG_WAREHOUSE"),("credential","ICEBERG_CATALOG_CREDENTIAL"),("token","ICEBERG_CATALOG_TOKEN")) if v in os.environ})
+    C=load_catalog("c",type="rest",uri=os.environ["ICEBERG_CATALOG_URI"],**{k:os.environ[v] for k,v in (("warehouse","ICEBERG_CATALOG_WAREHOUSE"),("credential","ICEBERG_CATALOG_CREDENTIAL"),("token","ICEBERG_CATALOG_TOKEN"),("scope","ICEBERG_CATALOG_SCOPE")) if v in os.environ})
     C.create_namespace(NS)
 def ice(q):
     if CAT: q=re.sub(r"\b(from|into|update|table|truncate|using) (t\d+)\b",rf"\1 {NS}.\2",q)
-    r=subprocess.run([bin,*([] if CAT else ["--warehouse",W]),q],capture_output=True,text=True)
+    r=subprocess.run([bin,*([] if CAT else ["--folder",W]),q],capture_output=True,text=True)
     if r.returncode: return ("ERR",r.stderr.strip())
     return ("OK",[l for l in csv.reader(io.StringIO(r.stdout)) if not l or not l[0].startswith("time_us")][1:])
 def duck(q):

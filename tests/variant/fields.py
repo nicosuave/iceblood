@@ -83,7 +83,7 @@ def query():
     return f"select id, {', '.join(item() for _ in range(R.randint(1,3)))} from t where {w} order by id limit 60"
 Q=[query() for _ in range(M)]
 def run(x):
-    p=subprocess.run([B,'--warehouse',W,'--stats','--file','/dev/stdin'],input=x+';',capture_output=True,text=True)
+    p=subprocess.run([B,'--folder',W,'--stats','--file','/dev/stdin'],input=x+';',capture_output=True,text=True)
     if p.returncode: return 'ERR '+p.stderr[:300],''
     return [tuple(y) for y in list(csv.reader(io.StringIO(p.stdout)))[1:]],p.stderr
 pruned=0; errs=0

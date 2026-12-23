@@ -250,7 +250,7 @@ picks=[ALL[i%len(ALL)] for i in range(N)]
 exprs=[(k,t,fill(t)) for k,t in picks]
 def sql(k,e): return f"select id, case when x is null then 'null' else '<'||{'hex(x)' if k=='b' else 'hex(x)' if k=='t' else '(round(x,6)+0)::varchar' if k=='r' else 'x::varchar'}||'>' end from (select id, {e} as x from f) order by id"
 def ours(x):
-    p=subprocess.run([B,'--warehouse',LAKE,sql(x[0],x[2])],capture_output=True,timeout=60)
+    p=subprocess.run([B,'--folder',LAKE,sql(x[0],x[2])],capture_output=True,timeout=60)
     if p.returncode: return 'ERR '+p.stderr.decode()[:200]
     if not p.stdout: return "ERR no output "+p.stderr.decode()[:200]
     return [r[1] if len(r)>1 else r for r in csv.reader(io.StringIO(p.stdout.decode(),newline=''))][1:]

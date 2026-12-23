@@ -7,7 +7,7 @@ exec(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),'cmp.py')).rea
 S='skip counts ahead keys bar winners joined-winners early-groups fuse semi share ranks text-index screen'.split()
 rnd=random.Random(seed); runs=bad=0; moved=collections.Counter()
 def go(q,off):
-    p=subprocess.run([b,'--warehouse',lake,'--stats',*(['--without',','.join(off)] if off else []),q],capture_output=True,text=True,timeout=120)
+    p=subprocess.run([b,'--folder',lake,'--stats',*(['--without',','.join(off)] if off else []),q],capture_output=True,text=True,timeout=120)
     if p.returncode or 'time_us' not in p.stderr: raise Exception(p.stderr.strip()[-300:] or f'rc {p.returncode}')
     t=re.sub(r'time_us=\d+','',p.stderr); t='\n'.join(re.sub(r'ScanStats.*',' '.join(re.findall(r'(?:files|files_pruned|groups_pruned|pages_pruned|proven|past_bar): \d+',l)),l) for l in t.split('\n') if 'Transport' not in l)
     return [r for r in csv.reader(io.StringIO(p.stdout))][1:],t

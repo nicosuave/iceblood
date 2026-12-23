@@ -15,7 +15,7 @@ for k,fid,ty,vals in [('u',2,pa.binary(16),U[:40]),('b',3,pa.binary(),B[:20]),('
     d=pa.table([pa.array(vals,ty)],schema=ids([k],[ty],[fid])); con.register('d_'+k,d)
     q,sz=w.put(f'eq-{k}.parquet',d); w.commit([w.dele(DataFileContent.EQUALITY_DELETES,q,sz,len(vals),Record(),equality_ids=[fid])]); P.append(k)
 w.finish()
-S3=store(); r=subprocess.run([sys.argv[1],'--warehouse','s3://wh','select count(*),sum(id),count(u),count(b),count(m) from eqb'],env=S3,capture_output=True,text=True)
+S3=store(); r=subprocess.run([sys.argv[1],'--folder','s3://wh','select count(*),sum(id),count(u),count(b),count(m) from eqb'],env=S3,capture_output=True,text=True)
 W=' and '.join(f"({k} is null or {k}{'::blob' if k=='u' else ''} not in (select {k} from d_{k}))" for k in P).replace('u::blob','unhex(replace(u::varchar,\'-\',\'\'))')
 want=[str(v) for v in con.execute(f'select count(*),sum(id),count(u),count(b),count(m) from t where {W}').fetchone()]; got=r.stdout.split()[1:2]
 bad=got!=[','.join(want)]; print('DIFFERENT' if bad else 'same',got,want,r.stderr[:300]); sys.exit(bad)

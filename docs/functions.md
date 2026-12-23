@@ -59,7 +59,7 @@ and are [compared with it on random calls](../tests/functions).
   back, `json_group_array` and its kin take `ORDER BY`, `DISTINCT` and `FILTER`, a wrong constant path is an error even when no row
   is read, functions that look at a whole document refuse one that is over 1,000 levels deep, and unsigned and 128-bit types in a structure given to
   `from_json` are decimals. Intervals can't become JSON yet, FLOAT is a double here and so has fewer digits,
-  and `json_each` has no `rowid`.
+  and `json_each` has no `rowid`. `read_json` and its kin are described in [JSON files](json.md).
 - `j -> 'a' = 1` means `j -> ('a' = 1)`, as in DuckDB, since `->` was once its sign for lambdas. `->>` binds closer.
 - Intervals are constants only, so `to_days` and its kin take constants, and there is no `age`. `strptime` can't read names of time zones.
   The session's time zone is always UTC.

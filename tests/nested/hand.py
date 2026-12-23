@@ -9,7 +9,7 @@ con=duckdb.connect(); con.execute(f"create view t as from '{PATH}'")
 Q=eval('['+re.search(r'for q in \[(.*)\]:\n',open(os.path.dirname(os.path.abspath(__file__))+'/u.py').read(),re.S).group(1)+']')+sys.argv[2:]; bad=0
 for q in Q:
     q=q.replace('order by all','order by 1,2')
-    r=subprocess.run([sys.argv[1],'--warehouse',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout,newline='')))[1:]
+    r=subprocess.run([sys.argv[1],'--folder',W+'/d',q],env={'PATH':'/usr/bin'},capture_output=True,text=True); got=list(csv.reader(io.StringIO(r.stdout,newline='')))[1:]
     try:
         w=con.execute(q).fetchall(); n=len(w[0]) if w else 0
         want=[['NULL' if x is None else ('true' if x is True else str(x)) for x in y] for y in w]

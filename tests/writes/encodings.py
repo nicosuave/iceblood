@@ -106,7 +106,7 @@ def column(r, n, name):
 
 
 def run(home, sql):
-    p = subprocess.run([ICE, "--warehouse", home, sql], capture_output=True, text=True)
+    p = subprocess.run([ICE, "--folder", home, sql], capture_output=True, text=True)
     if p.returncode:
         sys.exit(f"{sql[:300]}\n{p.stderr}")
     return p.stdout.splitlines()
