@@ -15,7 +15,7 @@ iceblood tables [NAMESPACE]           # list a catalog's namespaces or tables
 With `ICEBERG_CATALOG_URI` set and no `--warehouse`, names are looked up in that [catalog](#iceberg-rest-catalogs).
 Otherwise a table is a directory under `--warehouse` (the current directory by default): `orders`, or
 `sales.orders` for `sales/orders`. In quotes a name can also be a path or a URL, of a table's directory or of
-[Parquet files](#parquet-files).
+[Parquet files](#parquet-files) that end in `.parquet`.
 
 The directory's `metadata/version-hint.text` tells the table's version. Without one, the newest metadata
 file in it counts, which in a store takes a listing.
@@ -38,7 +38,8 @@ them, and `**` for any number of directories. A web server can't list its files,
 directory stands for every `.parquet` file in it. Directories such as `year=2026` become columns, and a filter on one
 leaves out its files before they are opened.
 
-A path stands anywhere a table can, and reads as `read_parquet` does. A list of paths, and options in parentheses after
+A path or pattern that ends in `.parquet` stands anywhere a table can, and reads as `read_parquet` does. A directory, or
+a pattern that ends otherwise, needs `read_parquet`. A list of paths, and options in parentheses after
 either, can also follow `FROM` directly, as in the fourth query. DuckDB has only `read_parquet` for those two.
 
 The options are:
@@ -262,7 +263,7 @@ SELECT id, title FROM docs ORDER BY embedding <=> [0.12, -0.5, 0.33] LIMIT 10
 
 All of them also exist as `list_…`. They follow DuckDB: both vectors must have the same length and no nulls in them, and a
 null vector has a null distance. `FLOAT[3]` is a list that must have 3 elements. Answers are always exact, by reading every
-vector. An index is being built.
+vector. There is no vector index yet.
 
 ## Memory
 

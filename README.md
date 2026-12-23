@@ -16,9 +16,12 @@ Blood. No C, C++ or Rust libraries.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
-- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
+- **Writes and upkeep**: `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE` and `MERGE`, snapshot expiry, orphan
+  file removal, rollback, tags and branches.
+- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
+- **Search**: full-text search with optional indexes, and exact nearest-neighbour search over vectors.
 - **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
 - **A CLI and a server**: one binary, `iceblood`. The server streams Apache Arrow over HTTP, and there is an
   ADBC driver for Python and other languages.
@@ -82,7 +85,8 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`, `EXPLAIN` and `RETURNING`.
+In SQL: `CREATE TABLE AS`, `CREATE OR REPLACE`, `DROP`, most of `ALTER TABLE`, schemas, views, `SHOW`, `DESCRIBE`,
+the `EXPLAIN` statement (use `--explain`), `RETURNING`, `TRY_CAST`, `PIVOT`, time travel, and reading CSV or JSON files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -91,7 +95,8 @@ on, unnested (a struct into columns), sliced (`l[2:]`, `l[:-:-1]`), put together
 `list_filter`, `list_reduce`, `[x + 1 for x in l if x > 2]`), sorted, compared and cut (`list_sort`, `list_distinct`,
 `list_intersect`, `list_has_any`, `list_select`, `list_resize`) and added up (`list_sum`, `list_aggregate(l, 'max')`).
 
-[Functions](docs/functions.md) that DuckDB has and iceblood lacks: statistics, regular expressions, JSON and more.
+[Functions](docs/functions.md) that DuckDB has and iceblood lacks include medians and quantiles, regular expressions,
+JSON, `range` and most math.
 
 In tables: writing columns of the types variant, geometry and geography. They are read.
 
@@ -99,7 +104,8 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
 
-- [Usage](docs/usage.md): options, tables, vector search, storage and credentials, memory, catalogs and the server
+- [Usage](docs/usage.md): tables and files, writes and upkeep, search, variants and geometries, storage and
+  credentials, memory, catalogs and the server
 - [ADBC driver](pkg/adbc/README.md): Python and other clients
 - [Functions](docs/functions.md): which of DuckDB's are built, and how to add one
 - [HTTP protocol](docs/protocol.md)
@@ -141,4 +147,5 @@ blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/puffin pkg/vector pkg/exec
 | `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
 | `pkg/adbc` | The ADBC driver, a shared library with a C interface |
 | `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
-| `apps/bench`, `apps/s3sim` | Benchmarks, and the simulated S3 store they read from |
+| `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmarks, and the Iceberg tables they are run on |
+| `apps/s3sim`, `pkg/s3sim` | The simulated S3 store |
