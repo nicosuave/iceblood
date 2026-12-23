@@ -299,6 +299,16 @@ What a query reads of data files stays in memory, up to a quarter of the machine
 `--repeat` runs and later queries on a server don't download it again. `--cold` turns that off between runs.
 Pages that queries read again are also kept decompressed, in what that leaves of the same memory.
 
+`--disk-cache DIR` keeps what is read of tables, their manifests and footers included, in files there too. They
+last longer than the process, and all processes that name the same directory share them, on one machine. They take
+at most `--disk-cache-size MB`, 10,000 by default. What was read once and longest ago goes first. Everything read
+back is checked against a checksum, and queries go on without the directory when it is full or damaged.
+
+- Only the user who runs the queries can read the files, but they aren't encrypted, and whoever can read them needs
+  no credentials for the store.
+- A file that a table's metadata names is taken to never change, as Iceberg demands. Empty the directory after
+  replacing such files in place.
+
 ## Vector search
 
 Vectors are columns of `list<float>` or `list<double>`. The nearest ones are found by sorting:
@@ -398,4 +408,4 @@ by the queries that may run at once. Only the user who runs the server
 can read the files. They go away with the query, and if an engine crashes or the server is killed, with
 that.
 
-Each engine keeps its own share of `--cache-memory`.
+Each engine keeps its own share of `--cache-memory`. With `--disk-cache` they share what they read.
