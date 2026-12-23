@@ -1,0 +1,327 @@
+/// Variant columns. A file keeps a variant as a group of `metadata`, `value` and, where it is shredded, `typed_value`:
+/// a column of its own for what most rows have there, down to the fields of objects and the elements of arrays. What
+/// doesn't fit those columns is in the `value` beside each. The rules are those of Parquet's VariantShredding.md.
+///
+/// Each file may be shredded in its own way, so these columns aren't the scan's. They come after its columns in a unit,
+/// and a variant is put together again from them, as its metadata followed by its value.
+namespace scan
+
+/// What a column of single values holds.
+@derive(Copy, Eq, Show)
+priv enum Kept {
+    Bool
+    /// A number of so many bytes.
+    Int(u64)
+    Float
+    Double
+    /// A decimal's scale and bytes, or 0 where each value takes as many as it needs.
+    Decimal(u32, u64)
+    Date
+    Moment(variant.Kind)
+    Text
+    Bytes
+    Uuid
+}
+
+@derive(Copy, Eq, Show)
+priv enum Typed {
+    /// There is no such column.
+    None
+    Single(Kept)
+    Object
+    Array
+    /// Something that no variant has.
+    Unfit
+}
+
+/// A group that holds a variant, or a field or an element of one.
+@derive(Eq, Show)
+priv struct Piece {
+    /// The field's name.
+    priv name: str,
+    /// The leaf of `value` among those of the nest's variants, and the definition level from which it isn't null.
+    priv value: Option<(u64, u32)> = .None,
+    priv typed: Typed = .None,
+    /// The first leaf in `typed_value`, and the level from which that isn't null.
+    priv leaf: u64 = 0,
+    priv def: u32 = 0,
+    /// Of an array: the level from which it has an element, and the repetition level of those after the first.
+    priv item: u32 = 0,
+    priv rep: u32 = 0,
+    /// The fields of an object, or the element of an array.
+    priv kids: Vec<u64> = [],
+    /// All leaves of the piece.
+    priv from: u64,
+    priv to: u64 = 0,
+}
+
+/// A leaf that a variant is read from, besides its metadata.
+@derive(Copy, Eq, Show)
+priv struct Shred {
+    priv leaf: u64,
+    priv text: bool,
+    priv unit: parquet.TimeUnit,
+}
+
+/// What leaf `e` holds, as a variant has it.
+priv fn kept_as(e: parquet.SchemaElement) -> Typed {
+    let .Some(pt) = e.phys_type else { return .Unfit }
+    if e.is_unsigned { return .Unfit }
+    let l: parquet.Logical = e.logical
+    if l.kind == parquet.LOGICAL_DECIMAL {
+        let scale: i32 = e.scale ?? 0
+        if scale < 0 || scale > 38 { return .Unfit }
+        return .Single(.Decimal(scale.to_u32(), match pt { .Int32 => 4, .Int64 => 8, .ByteArray => 0, _ => 16 }))
+    }
+    match pt {
+        .Boolean => .Single(.Bool),
+        .Int32 => if l.kind == parquet.LOGICAL_DATE { .Single(.Date) } else if l.kind == parquet.LOGICAL_TIME { .Single(.Moment(.Time)) } else { .Single(.Int(if l.bits is 8 | 16 { l.bits.to_u64() / 8 } else { 4 })) },
+        .Int64 => if l.kind == parquet.LOGICAL_TIME { .Single(.Moment(.Time)) } else if l.kind == parquet.LOGICAL_TIMESTAMP {
+            .Single(.Moment(if e.unit == .Nanos { if l.utc { .NanosTz } else { .Nanos } } else if l.utc { .MicrosTz } else { .Micros }))
+        } else { .Single(.Int(8)) },
+        .Int96 => .Single(.Moment(.Micros)),
+        .Float => .Single(.Float),
+        .Double => .Single(.Double),
+        .ByteArray => if l.kind == parquet.LOGICAL_STRING { .Single(.Text) } else { .Single(.Bytes) },
+        .FixedLenByteArray => if l.kind == parquet.LOGICAL_UUID && e.type_length == .Some(16) { .Single(.Uuid) } else { .Unfit },
+    }
+}
+
+/// What a leaf counts its times in once it is read.
+priv fn read_unit(k: Kept) -> parquet.TimeUnit {
+    match k {
+        .Moment(.Nanos | .NanosTz) => .Nanos,
+        .Moment(_) => .Micros,
+        _ => .None,
+    }
+}
+
+/// Finds what group `e` of the file holds, whose name in an object is `name`, and returns its number in `n.pieces`.
+priv fn find_piece(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64, name: str, mut n: Nest) -> u64 {
+    let id: u64 = n.pieces.len()
+    n.pieces.push(Piece { name: name.clone(), from: n.shreds.len() })
+    let typed: Option<u64> = .None
+    for k in children_of(es, e) {
+        if schema[k].name == "value" && es[k].size == 1 {
+            n.pieces[id].value = .Some((n.shreds.len(), es[k].def))
+            n.shreds.push(Shred { leaf: es[k].leaf, text: true, unit: .None })
+        } else if schema[k].name == "typed_value" { typed = .Some(k) }
+    }
+    if typed is .Some(k) {
+        n.pieces[id].leaf = n.shreds.len()
+        n.pieces[id].def = es[k].def
+        let what: Typed = .Unfit
+        if es[k].size == 1 {
+            what = kept_as(schema[k])
+            if what is .Single(x) { n.shreds.push(Shred { leaf: es[k].leaf, text: x is .Text | .Bytes | .Uuid | .Decimal(_, 0), unit: read_unit(x) }) }
+        } else if list_within(schema, es, k) is .Some((r, x)) && schema[k].logical.kind != 0 || schema[k].converted_type == .Some(3) {
+            if list_within(schema, es, k) is .Some((r, x)) && es[x].size > 1 {
+                what = .Array
+                n.pieces[id].item = es[r].def
+                n.pieces[id].rep = es[r].rep
+                let kid: u64 = find_piece(schema, es, x, "", mut n)
+                n.pieces[id].kids.push(kid)
+            }
+        } else {
+            what = .Object
+            for f in children_of(es, k) {
+                if es[f].size == 1 || schema[f].repetition == .Some(.Repeated) { what = .Unfit; break }
+                let kid: u64 = find_piece(schema, es, f, schema[f].name, mut n)
+                n.pieces[id].kids.push(kid)
+            }
+        }
+        // Without a column nothing says whether it is there.
+        if what != .Unfit && n.shreds.len() == n.pieces[id].leaf { what = .Unfit }
+        n.pieces[id].typed = what
+    }
+    n.pieces[id].to = n.shreds.len()
+    id
+}
+
+/// The `metadata` of group `e`, if it is a variant.
+priv fn metadata_of(schema: Vec<parquet.SchemaElement>, es: Vec<Element>, e: u64) -> Option<u64> {
+    let kids: Vec<u64> = children_of(es, e)
+    if !kids.any(|k: u64| -> bool { schema[k].name is "value" | "typed_value" }) { return .None }
+    for k in kids { if schema[k].name == "metadata" && es[k].size == 1 && schema[k].phys_type == .Some(.ByteArray) { return .Some(k) } }
+    .None
+}
+
+/// Puts variants together again.
+priv struct Rebuilder {
+    priv make: variant.Maker,
+    /// The metadata at hand, which every `value` is read with, and then such a value.
+    priv bytes: Vec<u8>,
+    priv names: variant.Names,
+    /// Which string of which leaf that metadata is.
+    priv of: Option<(u64, i64)>,
+}
+
+priv fn new_rebuilder() -> Rebuilder { Rebuilder { make: variant.Maker.new(), bytes: [17, 0, 0], names: variant.names_of([17u8, 0, 0]), of: .None } }
+
+/// Takes up metadata `b`, which is string `id` of leaf `k`.
+priv fn Rebuilder.take(mut r: Rebuilder, b: [u8], k: u64, id: i64) fails { parquet.Error } {
+    if r.of == .Some((k, id)) { return }
+    r.bytes.clear()
+    r.bytes.push_bytes(b)
+    // With a null for its value.
+    r.bytes.push(0)
+    if !variant.is_sound(r.bytes) { fail .InvalidPage }
+    r.names = variant.names_of(r.bytes)
+    r.of = .Some((k, id))
+}
+
+/// Reads `v` with the metadata, and returns where it starts.
+priv fn Rebuilder.value(mut r: Rebuilder, v: [u8]) -> u64 fails { parquet.Error } {
+    let at: u64 = r.names.end
+    r.bytes.truncate(at)
+    r.bytes.push_bytes(v)
+    if !variant.is_sound_value(r.bytes, r.names, at) { fail .InvalidPage }
+    at
+}
+
+/// Passes over the entry that leaf `k` is at, and all after it that repeat deeper than `rep`.
+@overflow(wrap)
+fn Joiner.pass_leaf(mut j: Joiner, k: u64, rep: u32) {
+    let at: u64 = j.leaves[k].at + 1
+    while at < j.leaves[k].end && j.leaves[k].reps[at] > rep { at += 1 }
+    j.leaves[k].at = at
+}
+
+/// The definition level of the entry that leaf `k` is at.
+fn Joiner.def_at(j: Joiner, k: u64) -> u32 fails { parquet.Error } {
+    let c: view parquet.RowCursor = j.leaves[k]
+    if c.at >= c.end { fail .InvalidPage }
+    c.defs[c.at]
+}
+
+/// The bytes that leaf `k` is at.
+fn Joiner.string_at(j: Joiner, own: Vec<parquet.StrTable>, k: u64) -> [u8] from { own } { own[k - singles_of(j.nest)].at(j.leaves[k].words[j.leaves[k].at].to_u64()) }
+
+/// Appends the variant whose metadata leaf `k` is at to `out`, and returns whether it is one other than null.
+fn Joiner.variant(mut j: Joiner, names: Vec<parquet.StrTable>, own: Vec<parquet.StrTable>, root: u64, k: u64, rep: u32, mut out: Vec<u8>) -> bool fails { parquet.Error } {
+    let id: i64 = j.leaves[k].words[j.leaves[k].at]
+    let first: u64 = singles_of(j.nest)
+    let r: Rebuilder = std.mem.replace<Rebuilder>(mut j.build, new_rebuilder())
+    r.take(names[j.nest.from + k].at(id.to_u64()), k, id)?
+    j.pass_leaf(k, rep)
+    let there: bool = false
+    let p: view Piece = j.nest.pieces[root]
+    if p.typed == .None {
+        // It is there as it was written.
+        if p.value is .Some((v, def)) {
+            if j.def_at(first + v)? >= def {
+                let at: u64 = r.value(j.string_at(own, first + v))?
+                there = r.bytes[at] != 0
+                if there { out.push_bytes(r.bytes) }
+            }
+            j.pass_leaf(first + v, rep)
+        }
+    } else {
+        r.make.clear()
+        there = j.piece(own, mut r, root, rep)? && !r.make.is_null()
+        if there { r.make.finish(mut out) }
+    }
+    j.build = move r
+    there
+}
+
+/// Whether piece `i` is there, which the leaves are at.
+fn Joiner.has_piece(j: Joiner, i: u64) -> bool fails { parquet.Error } {
+    let p: view Piece = j.nest.pieces[i]
+    let first: u64 = singles_of(j.nest)
+    if p.typed != .None { if j.def_at(first + p.leaf)? >= p.def { return true } }
+    let .Some((v, def)) = p.value else { return false }
+    j.def_at(first + v)? >= def
+}
+
+/// Appends piece `i` to what is being made, and moves its leaves on. Returns false, having appended nothing, when it
+/// isn't there.
+@overflow(wrap)
+fn Joiner.piece(mut j: Joiner, own: Vec<parquet.StrTable>, mut r: Rebuilder, i: u64, rep: u32) -> bool fails { parquet.Error } {
+    let p: Piece = j.nest.pieces[i].clone()
+    let first: u64 = singles_of(j.nest)
+    let rest: Option<u64> = .None
+    if p.value is .Some((v, def)) { if j.def_at(first + v)? >= def { rest = .Some(first + v) } }
+    let typed: bool = false
+    if p.typed != .None { typed = j.def_at(first + p.leaf)? >= p.def }
+    if !typed {
+        if rest is .Some(k) {
+            let at: u64 = r.value(j.string_at(own, k))?
+            r.make.add_copy(r.bytes, r.names, at)
+        }
+        for k in p.from..p.to { j.pass_leaf(first + k, rep) }
+        return rest is .Some(_)
+    }
+    match p.typed {
+        .Single(kept) => {
+            if rest is .Some(_) { fail .InvalidPage }
+            j.single(own, mut r.make, kept, first + p.leaf)
+            for k in p.from..p.to { j.pass_leaf(first + k, rep) }
+        }
+        .Object => {
+            r.make.start()
+            for q in p.kids {
+                if j.has_piece(q)? {
+                    r.make.field(std.bytes.of_str(j.nest.pieces[q].name))
+                    let _ = j.piece(own, mut r, q, rep)?
+                } else { for k in j.nest.pieces[q].from..j.nest.pieces[q].to { j.pass_leaf(first + k, rep) } }
+            }
+            if rest is .Some(k) {
+                let at: u64 = r.value(j.string_at(own, k))?
+                if variant.value_at(r.bytes, at).kind != .Object { fail .InvalidPage }
+                // What the columns say of a field counts, also that it isn't there. They may be all that a query reads.
+                r.make.add_others(r.bytes, r.names, at, [j.nest.pieces[q].name.clone() for q in p.kids])
+            }
+            if p.value is .Some((v, _)) { j.pass_leaf(first + v, rep) }
+            r.make.end_object()
+        }
+        .Array => {
+            if rest is .Some(_) { fail .InvalidPage }
+            r.make.start()
+            if j.def_at(first + p.leaf)? < p.item {
+                for k in p.leaf..p.to { j.pass_leaf(first + k, rep) }
+            } else {
+                loop {
+                    r.make.item()
+                    // An element that isn't there reads as null, as the rules have it.
+                    if !j.piece(own, mut r, p.kids[0], p.rep)? { r.make.null() }
+                    let c: view parquet.RowCursor = j.leaves[first + p.leaf]
+                    if c.at >= c.end || c.reps[c.at] < p.rep { break }
+                }
+            }
+            if p.value is .Some((v, _)) { j.pass_leaf(first + v, rep) }
+            r.make.end_array()
+        }
+        _ => fail .InvalidPage,
+    }
+    true
+}
+
+/// Appends the value that leaf `k` is at.
+fn Joiner.single(j: Joiner, own: Vec<parquet.StrTable>, mut m: variant.Maker, kept: Kept, k: u64) {
+    let c: view parquet.RowCursor = j.leaves[k]
+    let v: i64 = c.words[c.at]
+    match kept {
+        .Bool => m.bool(v != 0),
+        .Int(width) => m.int(v, width),
+        .Float => m.float(std.f32.to_bits(std.f64.from_bits(v.to_u64()).to_f32())),
+        .Double => m.double(v.to_u64()),
+        .Decimal(scale, 0) => {
+            // The highest byte comes first.
+            let s: [u8] = j.string_at(own, k)
+            let lo: u64 = if s.len() > 0 && s[0] >= 128 { std.u64.MAX } else { 0 }
+            let hi: u64 = lo
+            for b in s {
+                hi = (hi << 8) | (lo >> 56)
+                lo = (lo << 8) | b.to_u64()
+            }
+            m.decimal(hi.to_i64(), lo, scale, 16)
+        }
+        .Decimal(scale, width) => m.decimal(if c.high.len() > 0 { c.high[c.at] } else { v >> 63 }, v.to_u64(), scale, width),
+        .Date => m.date(v),
+        .Moment(kind) => m.moment(kind, v),
+        .Text => m.text(j.string_at(own, k)),
+        .Bytes => m.bytes(j.string_at(own, k)),
+        .Uuid => m.uuid(j.string_at(own, k)),
+    }
+}
