@@ -207,7 +207,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | B3 | A column name reused (CH 128679) | Go by field id | Right |
 | B4 | A null among a manifest's partitions (CH 129929) | Check the flag | Right: no filter that prunes matches nulls |
 | B5 | Offset index not from row 0 (CH 114530) | Refuse it | Right, tested |
-| B6 | Unknown column order, or UUIDs (D 30382, CH 118387) | Ignore bounds | Right, tested: `bounds_usable`. Decimals count, stored as integers or, where the file says how it ordered them, at a fixed length; until PR 49 all bounds of decimals were ignored, which no source asks for |
+| B6 | Unknown column order, or UUIDs (D 30382, CH 118387) | Ignore bounds | Right, tested: `bounds_usable`. Decimals count, stored as integers or, where the file says how it ordered them, at a fixed length; until PR 49 all bounds of decimals were ignored, which no source asks for. UUIDs, and other values of a fixed length, are read as bytes and their bounds are ignored in manifests, row groups and pages; Bloom filters, dictionaries and partitions still rule files out for them |
 | B7 | Old parquet-mr undercounts nulls (SR 78329) | A null count alone proves nothing | **Open:** `group_proves` trusts it |
 | B8 | A row group without bounds (SR 86277) | Its bounds are unknown | Right: groups are judged one by one |
 | B9 | Partitions read with today's spec (SR 81789) | The file's own spec | Right |
