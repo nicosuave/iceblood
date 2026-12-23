@@ -1,0 +1,386 @@
+/// Requests that engines answer: passed on, and the answers passed back as they come.
+namespace server
+
+/// An engine's answer, whose body hasn't been read yet.
+priv struct Reply {
+    priv link: Conn,
+    priv status: u64,
+    /// The header lines, but for those about the connection.
+    priv lines: Vec<str>,
+    priv body: Frames,
+}
+
+/// Where a body's framing stands.
+@derive(Copy, Eq, Show)
+pub struct Frames {
+    priv chunked: bool,
+    /// Bytes left of the body, or of the chunk and the line end after it.
+    priv left: u64,
+    /// The size read so far, while in a size line.
+    priv size: u64,
+    /// Whether the chunk is the last.
+    priv last: bool,
+    priv done: bool,
+}
+
+pub fn Frames.new(chunked: bool, length: u64) -> Frames { Frames { chunked: chunked, left: if chunked { 0 } else { length }, size: 0, last: false, done: !chunked && length == 0 } }
+
+/// The next stretch of `rx` from `at` on, which moves past it: data to keep, from the first number to the
+/// second. Engines are ours, so what their chunks look like is known.
+@overflow(wrap)
+pub fn Frames.next(mut f: Frames, rx: [u8], mut at: u64) -> (u64, u64) {
+    while at < rx.len() && !f.done {
+        if f.left == 0 {
+            let c: u8 = rx[at]
+            at += 1
+            if std.enc.hex_nibble(c) is .Some(h) { f.size = f.size * 16 + h.to_u64() }
+            if c != '\n' { continue }
+            f.last = f.size == 0
+            f.left = f.size + 2
+            f.size = 0
+            continue
+        }
+        let from: u64 = at
+        let n: u64 = std.num.min(rx.len() - at, f.left)
+        // The last two bytes of a chunk are its line end.
+        let data: u64 = if !f.chunked { n } else if f.left > 2 { std.num.min(n, f.left - 2) } else { 0 }
+        at += n
+        f.left -= n
+        if f.left == 0 { f.done = !f.chunked || f.last }
+        if data > 0 { return (from, from + data) }
+    }
+    (at, at)
+}
+
+/// Gathered from an engine before it goes on to the client.
+priv const GATHER: u64 = 262_144
+
+/// Tokens in a worker's poller. The client's connection is 0.
+priv const LINK: u64 = 1
+priv const SIDE_LINK: u64 = 2
+
+/// Waits until `link` has more.
+priv fn hear(mut link: Conn, mut d: Desk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    while !link.receive()? { wait(mut d.poller, std.sys.Clock.now() + 1_000_000_000)? }
+}
+
+/// Says what became of an engine that hung up, and clears it away if it crashed.
+priv fn hung_up(s: Site, at: Seat) -> Fault needs { std.sys.Net, std.sys.Clock, std.sys.Process } {
+    // Its connections close a little before its process is gone.
+    for _ in 0..100 {
+        if !s.fleet.with(|mut f: Fleet| -> bool { f.is(at) && f.alive(at.engine) }) {
+            lose(s, at)
+            return crashed()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fault(500, "XX000", "the engine that has the query hung up")
+}
+
+/// The request for an engine.
+priv fn ask_text(s: Site, r: Request, id: str, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(match r.method { .Get => "GET", .Delete => "DELETE", _ => "POST" })
+    out.push_str(" ")
+    for p in r.path {
+        out.push_str("/")
+        push_encoded(mut out, p)
+    }
+    for i in 0..r.query.len() {
+        out.push_str(if i == 0 { "?" } else { "&" })
+        push_encoded(mut out, r.query[i].0)
+        out.push_str("=")
+        push_encoded(mut out, r.query[i].1)
+    }
+    out.push_str(" HTTP/1.1\r\nAuthorization: Bearer ${s.secret}\r\nContent-Length: ${body.len()}\r\nIceblood-Max-Streams: ${r.max_streams}\r\n")
+    if id.len() > 0 { out.push_str("Iceblood-Query-Id: $id\r\n") }
+    let codec: str = match codec_of(r) { .Zstd => "zstd", .Lz4Frame => "lz4", _ => "" }
+    if codec.len() > 0 { out.push_str("Accept: $ARROW; codecs=$codec\r\n") }
+    out.push_str("\r\n")
+    out
+}
+
+priv fn push_encoded(mut out: std.bytes.Bytes, s: str) {
+    for c in std.bytes.of_str(s) {
+        let l: u8 = std.text.ascii_lower(c)
+        if (l >= 'a' && l <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
+            out.push_byte(c)
+            continue
+        }
+        out.push_str("%")
+        out.push_hex(c.to_u64(), 2, .Upper)
+    }
+}
+
+/// Sends a request to an engine, over a connection that the worker's poller then watches.
+priv fn send_ask(mut d: Desk, s: Site, at: Seat, r: Request, id: str, body: [u8], token: u64) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault }
+{
+    let text: std.bytes.Bytes = ask_text(s, r, id, body)
+    let l: Conn = link_to(s, at)?
+    let ok: bool = l.watch(mut d.poller, token, std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)) && (try l.send(mut d.poller, text, body)).is_ok()
+    if ok { return l }
+    l.close()
+    fail hung_up(s, at)
+}
+
+/// Reads the head of an engine's answer.
+priv fn reply(mut d: Desk, s: Site, at: Seat, move link: Conn) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let l: Conn = move link
+    let end: u64 = 0
+    let got: bool = true
+    while got && end == 0 {
+        end = head_end(l.rx.view_of())
+        if end == 0 { got = (try hear(mut l, mut d)).is_ok() }
+    }
+    if !got {
+        l.close()
+        fail hung_up(s, at)
+    }
+    let all: Vec<str> = std.text.from_utf8_lossy(l.rx.view_range(0, end)).split("\r\n")
+    l.rx.consume(end)
+    let status: u64 = std.text.parse_u64(all[0].split(" ")[1]) catch { _ => 500 }
+    let lines: Vec<str> = []
+    let chunked: bool = false
+    let length: u64 = 0
+    for i in 1..all.len() {
+        if all[i].len() == 0 || all[i].starts_with("Connection:") { continue }
+        if all[i].starts_with("Transfer-Encoding:") { chunked = true }
+        if all[i].starts_with("Content-Length: ") { length = std.text.parse_u64(all[i][16..all[i].len()]) catch { _ => 0 } }
+        lines.push(all[i].clone())
+    }
+    Reply { link: move l, status: status, lines: move lines, body: Frames.new(chunked, length) }
+}
+
+/// Where the head in `rx` ends, after its blank line, or 0 if it hasn't all come.
+priv fn head_end(rx: [u8]) -> u64 {
+    let i: u64 = 4
+    while i <= rx.len() {
+        if rx[i - 1] == '\n' && rx[i - 2] == '\r' && rx[i - 3] == '\n' { return i }
+        i += 1
+    }
+    0
+}
+
+/// The number in header `name`, or 0.
+priv fn Reply.number(p: Reply, name: str) -> u64 {
+    for l in p.lines { if l.starts_with("$name: ") { return std.text.parse_u64(l[name.len() + 2..l.len()]) catch { _ => 0 } } }
+    0
+}
+
+@derive(Copy, Eq, Show)
+priv enum Passed {
+    Whole
+    /// The client stopped reading.
+    Client
+    /// The engine stopped sending.
+    Engine
+}
+
+/// Passes an answer on to the client.
+priv fn pass(mut c: Conn, mut d: Desk, s: Site, at: Seat, r: Request, move p: Reply) -> Passed needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Reply { link, status, lines, body } = move p
+    let l: Conn = move link
+    let f: Frames = body
+    let plain: bool = r.old && f.chunked
+    d.head.clear()
+    d.head.push_str("HTTP/1.1 $status ${reason(status)}\r\n")
+    for x in lines { if !(plain && x.starts_with("Transfer-Encoding:")) { d.head.push_str("$x\r\n") } }
+    d.head.push_str("${closing(r.close)}\r\n")
+    let end: Option<Passed> = .None
+    while end is .None {
+        let used: u64 = 0
+        if plain {
+            while used < l.rx.len() && !f.done {
+                let (from, to) = f.next(l.rx.view_of(), mut used)
+                d.head.push_bytes(l.rx.view_range(from, to))
+            }
+        } else { while used < l.rx.len() && !f.done { let _ = f.next(l.rx.view_of(), mut used) } }
+        if d.head.len() > 0 || used > 0 {
+            if (try c.send(mut d.poller, d.head, if plain { "" } else { l.rx.view_range(0, used) })).is_err() {
+                end = .Some(.Client)
+                break
+            }
+            d.head.clear()
+            l.rx.consume(used)
+        }
+        if f.done {
+            end = .Some(.Whole)
+            break
+        }
+        let ok: bool = try {
+            hear(mut l, mut d)?
+            while l.rx.len() < GATHER && l.receive()? {}
+            true
+        } catch { Lost {} => l.rx.len() > 0 }
+        if !ok { end = .Some(.Engine) }
+    }
+    l.unwatch(mut d.poller)
+    if end == .Some(.Whole) { put_link(s, at, move l) } else { l.close() }
+    end ?? .Engine
+}
+
+/// The failure that an engine's answer tells of.
+priv fn told(mut d: Desk, s: Site, at: Seat, move p: Reply) -> Fault needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let Reply { link, status, body, .. } = move p
+    let l: Conn = move link
+    let ok: bool = true
+    while ok && l.rx.len() < body.left { ok = (try hear(mut l, mut d)).is_ok() }
+    if !ok {
+        l.close()
+        return hung_up(s, at)
+    }
+    let f: Fault = read_fault(status, l.rx.view_range(0, body.left))
+    l.rx.consume(body.left)
+    l.unwatch(mut d.poller)
+    put_link(s, at, move l)
+    f
+}
+
+/// Undoes [[push_fault]].
+priv fn read_fault(status: u64, body: [u8]) -> Fault {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(body)
+        let e: std.json.Cursor = c.field("error")?
+        Fault {
+            status: status, sqlstate: e.str_or("sqlstate", "XX000")?, message: e.str_or("message", "the engine failed")?,
+            line: e.u64_or("line", 0)?, column: e.u64_or("column", 0)?,
+        }
+    } catch { _ => fault(status, "XX000", "the engine failed") }
+}
+
+/// Runs a query on an engine.
+priv fn front_query(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost, Fault }
+{
+    let id: str = if r.query_id.len() > 0 { r.query_id.clone() } else { new_id()? }
+    let now: u64 = std.sys.Clock.now()
+    if s.queries.with(|mut q: Registry| -> Option<Fault> { (try q.add(id, now)).err() }) is .Some(f) { fail f.clone() }
+    let (at, p) = run_on_engine(mut c, mut d, s, r, id, text) catch { f => {
+        let end: u64 = std.sys.Clock.now()
+        s.queries.with(|mut q: Registry| { q.end(id, f, end) })
+        fail f
+    } }
+    let streams: u64 = p.number("Iceblood-Streams")
+    let ready: u64 = std.sys.Clock.now()
+    if !s.queries.with(|mut q: Registry| -> bool { q.open(id, streams, ready) }) {
+        // Cancelled only now, which the engine hears from whoever did it.
+        let Reply { link, .. } = move p
+        link.close()
+        fail cancelled()
+    }
+    let how: Passed = pass(mut c, mut d, s, at, r, move p)
+    finish_stream(s, at, id, how)?
+}
+
+/// Waits for an engine, and then until the query is done there.
+priv fn run_on_engine(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, text: str) -> (Seat, Reply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault }
+{
+    let at: Seat = board(s)?
+    let got: Result<Reply, Fault> = try {
+        if !s.queries.with(|mut q: Registry| -> bool { q.seat(id, at) }) { fail cancelled() }
+        let l: Conn = send_ask(mut d, s, at, r, id, std.bytes.of_str(text), LINK)?
+        watch_client(mut l, mut c, mut d, s, id)
+        reply(mut d, s, at, move l)?
+    }
+    alight(s, at)
+    let p: Reply = got?
+    if p.status == 200 { return (at, move p) }
+    fail told(mut d, s, at, move p)
+}
+
+/// Waits for the engine's answer, and cancels the query if the client leaves before it.
+priv fn watch_client(mut l: Conn, mut c: Conn, mut d: Desk, s: Site, id: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let there: bool = true
+    let _ = try {
+        while !l.receive()? {
+            // What it sends meanwhile is its next request, of which there needn't be much.
+            if there && c.rx.len() < 65_536 {
+                there = (try c.receive()).is_ok()
+                if !there { front_cancel(mut d, s, id) }
+            }
+            wait(mut d.poller, std.sys.Clock.now() + 1_000_000_000)?
+        }
+    }
+}
+
+/// Counts a stream as read.
+priv fn finish_stream(s: Site, at: Seat, id: str, how: Passed) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Process } fails { Lost } {
+    if how == .Engine { let _ = hung_up(s, at) }
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| { q.finish(id, how == .Whole, now) })
+    if how == .Client { fail Lost {} }
+    how == .Whole
+}
+
+/// Passes on a stream other than the first.
+priv fn front_stream(mut c: Conn, mut d: Desk, s: Site, r: Request, id: str, k: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    let at = Seat { engine: 0, life: 0 }
+    loop {
+        match s.queries.with(|mut q: Registry| -> Turn { q.take(id, k) }) {
+            .Yes(i) => {
+                at = s.queries.with(|mut q: Registry| -> Option<Seat> { q.seat_of(id) }) ?? at
+                let _ = i
+                break
+            }
+            .Later => std.sys.Clock.sleep(std.time.millis(2)),
+            .No(f) => fail f,
+        }
+    }
+    let got: Result<Reply, Fault> = try {
+        let l: Conn = send_ask(mut d, s, at, r, "", "", LINK)?
+        let p: Reply = reply(mut d, s, at, move l)?
+        if p.status != 200 { fail told(mut d, s, at, move p) }
+        move p
+    }
+    match move got {
+        .Ok(p) => {
+            let how: Passed = pass(mut c, mut d, s, at, r, move p)
+            finish_stream(s, at, id, how)?
+        }
+        .Err(f) => {
+            let now: u64 = std.sys.Clock.now()
+            s.queries.with(|mut q: Registry| { q.finish(id, false, now) })
+            fail f
+        }
+    }
+}
+
+/// Passes on a request that has nothing to do with a query under way.
+priv fn front_pass(mut c: Conn, mut d: Desk, s: Site, r: Request, text: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    let at: Seat = board(s)?
+    let got: Result<Reply, Fault> = try {
+        let l: Conn = send_ask(mut d, s, at, r, "", std.bytes.of_str(text), LINK)?
+        reply(mut d, s, at, move l)?
+    }
+    alight(s, at)
+    let p: Reply = got?
+    if p.status != 200 { fail told(mut d, s, at, move p) }
+    let how: Passed = pass(mut c, mut d, s, at, r, move p)
+    if how == .Client { fail Lost {} }
+    how == .Whole
+}
+
+/// Cancels a query here and on its engine.
+priv fn front_cancel(mut d: Desk, s: Site, id: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    let at: Option<Seat> = s.queries.with(|mut q: Registry| -> Option<Seat> {
+        let _ = q.cancel(id, now)
+        q.seat_of(id)
+    })
+    let .Some(there) = at else { return }
+    let r: Request = parse_request(std.bytes.of_str("DELETE /v1/query/$id HTTP/1.1\r\n\r\n")) catch { _ => return } ?? { return }
+    let _ = try {
+        let l: Conn = send_ask(mut d, s, there, r, "", "", SIDE_LINK)?
+        let p: Reply = reply(mut d, s, there, move l)?
+        let Reply { link, .. } = move p
+        let done: Conn = move link
+        done.unwatch(mut d.poller)
+        put_link(s, there, move done)
+    }
+}

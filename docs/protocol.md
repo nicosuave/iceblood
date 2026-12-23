@@ -19,7 +19,7 @@ where they say something.
 | `POST /v1/query`, SQL in the body | Runs a query. Stream 0 of the result |
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first. A client that disconnects before its answer starts cancels its query too |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
@@ -106,7 +106,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
-| 500 | `XX000` | The server failed |
+| 500 | `XX000` | The server failed, or the engine that ran the query crashed. Other queries carry on |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 503 | `53300` | Too many queries at once. `Retry-After` says when to try again |
