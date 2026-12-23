@@ -117,7 +117,7 @@ pub struct Loop {
     priv servers: Vec<Server>,
     priv conns: Vec<Conn>,
     priv busy: u64,
-    /// Open requests allowed. Halves when the store throttles and creeps back.
+    /// Open requests allowed. Shrinks when the store throttles and creeps back.
     priv cap: u64,
     priv cap_max: u64,
     priv queue: Vec<Part>,
@@ -138,6 +138,8 @@ pub struct Loop {
     priv open: u64,
     priv swept_ns: u64,
     priv throttled_ns: u64,
+    /// The share of recent tries that failed, in 1024ths. See [[strained]].
+    priv trouble: u64,
     /// When the first request that waits for a retry may go.
     priv soonest_ns: u64,
     pub stats: TransportStats,
@@ -146,6 +148,10 @@ pub struct Loop {
 priv const MAX_TRIES: u32 = 10
 /// The longest pause before a retry.
 priv const MAX_PAUSE_NS: u64 = 5_000_000_000
+/// A pause before a retry is at most `FIRST_PAUSE_NS` and doubles from there.
+priv const FIRST_PAUSE_NS: u64 = 20_000_000
+/// From this try on, pauses double each time however the store treats other requests.
+priv const PATIENT_TRIES: u32 = 7
 /// Overload answers this close together are one event and slow the loop once.
 priv const THROTTLE_NS: u64 = 200_000_000
 priv const STALL_NS: u64 = 15_000_000_000
@@ -170,7 +176,7 @@ pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll 
     let cap: u64 = std.num.max(max_conns, 1)
     Loop {
         cfg: cfg.clone(), grants: [Grant { prefix: "", cfg: cfg.clone() }], regions: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], bufs: [], tags: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
+        queue_at: 0, groups: [], bufs: [], tags: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, swept_ns: 0, throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
 }
 
@@ -870,6 +876,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host }
     }
     l.stats.last_done_ns = now
     l.conns[c].served += 1
+    l.trouble = after_try(l.trouble, false)
     if l.cap < l.cap_max { l.cap += 1 }
     finish_part(mut l, c, 0)
     if head.close {
@@ -919,6 +926,7 @@ priv fn answer_call(mut l: Loop, c: u64, head: Head, body: Vec<u8>) needs { objs
     l.stats.bytes += body.len()
     l.conns[c].rx.clear()
     l.conns[c].served += 1
+    l.trouble = after_try(l.trouble, false)
     finish_part(mut l, c, head.status.to_i64())
     if head.close || head.length == NO_LENGTH && !head.chunked { hang_up(mut l, c) }
 }
@@ -1007,7 +1015,8 @@ priv fn refused(mut l: Loop, c: u64, status: u32, pause: u64) needs { objstore.H
         let now: u64 = std.sys.Clock.now()
         if now - l.throttled_ns > THROTTLE_NS {
             l.throttled_ns = now
-            l.cap = std.num.min(l.cap, std.num.max(l.cap / 2, 4))
+            let less: u64 = if strained(l) { l.cap / 2 } else { l.cap - l.cap / 8 }
+            l.cap = std.num.min(l.cap, std.num.max(less, 4))
         }
     }
     // S3 also answers 400 when a request took too long to arrive, so that gets one more try.
@@ -1015,6 +1024,22 @@ priv fn refused(mut l: Loop, c: u64, status: u32, pause: u64) needs { objstore.H
     if status == 408 || status == 429 || status >= 500 || (status == 400 && first) { return try_again(mut l, c, status.to_i64(), pause) }
     finish_part(mut l, c, status.to_i64())
     hang_up(mut l, c)
+}
+
+/// Whether most requests fail of late. Then the store, or the way there, is overloaded or down, and
+/// slowing down helps. A store that refuses some and answers the rest isn't helped by long pauses, and
+/// a query waits for the unluckiest of its requests, so those pauses are what it would spend its time on.
+priv fn strained(l: Loop) -> bool { l.trouble > 640 }
+
+/// `trouble` after one more try.
+priv fn after_try(trouble: u64, failed: bool) -> u64 { if failed { trouble + (1024 - trouble) / 8 } else { trouble - trouble / 8 } }
+
+/// The longest pause after `tries` failed tries. It doubles with each when `patient`, or else with
+/// every other one.
+priv fn pause_after(tries: u32, patient: bool) -> u64 {
+    if tries == 0 { return 0 }
+    let doublings: u32 = if patient || tries >= PATIENT_TRIES { tries } else { tries / 2 }
+    std.num.min(FIRST_PAUSE_NS << std.num.min(doublings.to_u64(), 16), MAX_PAUSE_NS)
 }
 
 /// The pause a `Retry-After` header asks for, no longer than `MAX_PAUSE_NS`. Its other form, a
@@ -1072,7 +1097,10 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
     l.stats.retries += 1
     q.tries = tries
     let now: u64 = std.sys.Clock.now()
-    let pause: u64 = if tries == 0 { 0 } else { std.num.min(20_000_000u64 << tries.to_u64(), MAX_PAUSE_NS) }
+    if !reused { l.trouble = after_try(l.trouble, !gained) }
+    // A connection that breaks says nothing about load the first time, so that retry needn't wait.
+    let lost: bool = why == FAULT_IO || why == FAULT_PROTOCOL || why == FAULT_TIMEOUT
+    let pause: u64 = if gained || (lost && tries == 1) { 0 } else { pause_after(tries, p.want == .Call || why == FAULT_CONNECT || strained(l)) }
     // Between half the pause and all of it, so requests that failed together don't return together.
     let spread: u64 = pause / 2 + (if pause > 1 { (now ^ (l.stats.retries << 17)) % (pause / 2) } else { 0 })
     // A pause the store asked for is kept in full, and spread out by a little.
