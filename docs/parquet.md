@@ -55,6 +55,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `file_size_bytes`, `row_groups_per_file`, `per_thread_output` | File-splitting controls: rotate after a target size (e.g. `'500MB'`), after a row-group count, or emit one file per worker thread |
 | `overwrite`, `overwrite_or_ignore`, `append` | Directory conflict modes (non-empty target directories error by default): replace **all** files in the directory, replace only colliding filenames, or add uniquely named files |
 | `filename_pattern`, `file_extension`, `hive_file_pattern` | Customize output filenames (`{i}` = sequence number, `{uuid}` = random UUID). Set `hive_file_pattern false` to write flat files without partition directories |
+| `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters unless set to `false`; share of absent values one may let through (default `0.01`) |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`) |
 | `return_files` | Include written file paths in the statement result |
 | `write_empty_file` | Set `false` to skip writing a file when the query produces zero rows |

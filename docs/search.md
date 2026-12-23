@@ -65,21 +65,23 @@ LIMIT 10;
 - Corpus statistics (document frequency and average document length) are computed over the entire table regardless of other filters.
 - Non-matching rows score `0`; `NULL` values return `NULL`.
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
-- **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index that covers every data file, then materializes only the selected rows. Position deletes and deletion vectors are supported; equality deletes and filters that read the text column fall back to scoring every matching row.
+- **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index, then materializes only the selected rows. Data files not yet covered are scored by reading them. All kinds of deletes are supported; equality deletes add a scan of their key columns. Filters that read the text column fall back to scoring every matching row.
 
 ### Inverted text indexes
 
 ```sql
 CREATE INDEX ON tickets USING text (body);                          -- WITH (positions = false) omits phrase positions
-REINDEX tickets;                                                    -- update index after new writes or compaction
+REINDEX tickets;                                                    -- cover all data files now
 DROP INDEX tickets_body_idx ON tickets;                             -- the default name is <table>_<column>_idx
 ```
 
 - **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
-- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`. Run `REINDEX` after large inserts or compaction; it also merges small index parts, keeping the part count low.
+- **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`, which also merges small index parts, keeping the part count low.
+- **Automatic updates**: iceblood's own writes update text and IVF indexes after their commit. Compaction (`rewrite_data_files`) indexes every file it writes. `INSERT`, `UPDATE`, `MERGE`, `COPY`, and `add_files` index new files once 16 of them, or 8 MiB of the indexed column, are uncovered. Rows added inside a transaction are covered by the first update after it. A failed update never fails the statement; its files are scanned until the next update. Set the table property `iceblood.index.follow = 'false'` to turn this off. Files written by other engines are covered by the next update or `REINDEX`.
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 521 MB Puffin index (280 MB for token positions).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
+- **PyIceberg interop**: PyIceberg 0.12.0 rejects table metadata with statistics of kinds it doesn't know, so it can't open a table that has a text or IVF index. Its main branch accepts them.
 - **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`.
 
 ## Vector search
@@ -110,7 +112,7 @@ Build an IVF index to avoid full vector scans, and opt in to approximate search 
 CREATE INDEX ON docs USING ivf (embedding) WITH (metric = 'cosine');        -- metric: 'l2' (default), 'cosine', or 'ip'
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) LIMIT 10;
 SELECT id, title FROM docs ORDER BY approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33], 64) LIMIT 10;
-REINDEX docs;                                                               -- update after new writes or compaction
+REINDEX docs;                                                               -- cover all data files now
 DROP INDEX docs_embedding_idx ON docs;                                      -- drops all indexes of that name, whatever their metric
 ```
 
@@ -137,4 +139,4 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 | `files`, `files_indexed` | Data files in the table, and how many of them the index covers |
 | `rows`, `rows_indexed` | The same in rows, including deleted rows that are still stored |
 
-If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.
+If `files_indexed` is lower than `files`, the remaining files are scanned at query time until the next automatic update or `REINDEX`. An index with 0 parts was dropped by another engine; `REINDEX` rebuilds it.

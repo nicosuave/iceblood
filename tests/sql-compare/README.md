@@ -28,6 +28,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `tl.py BIN LAKE QUERY.sql`: timeline of busy workers and the top functions.
 - `tpch_sf10_mk.py`: TPC-H at SF10 as Iceberg tables in lake/h10, a tenth at a time (2 minutes).
 - `suite_vs_duckdb.py QUERIES LAKE BIN`: times against DuckDB on the lake's own data files, 4 threads, best of 3, and where we are furthest behind.
+- `pair_joins.py ICEBLOOD QUERIES TABLES`: what joins on several keys cost over a set of queries, and how many rows they drop.
 - `chained.py BIN SEED N`: random filters that compare columns with each other and with constants, against DuckDB. `chained.py BIN --bytes` shows what two of them read.
 - `repeated.py BIN SEED N`: random queries that write the same grouping out twice, or almost, against DuckDB. Needs the tables of mk.py.
 - `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py.

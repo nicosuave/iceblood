@@ -19,6 +19,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
   `pyiceberg`. `$ICEBLOOD_TESTS/buckets h10 lineitem many 100 500` makes 50,000 files. Its counts are those of the copies.
 - `many_files.py NAME=BIN..`: repeated queries of tables with 50,000 files and with 5,000 files of 100 columns, which it makes with that script.
 - `delete_files.py NAME=BIN..`: `DELETE` of whole files of a table that it makes before each run, with the memory that takes.
+- `id_lookup.py ICEBLOOD..`: one row by its id with and without Bloom filters, and DuckDB on the same tables.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
