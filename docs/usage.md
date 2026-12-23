@@ -75,6 +75,21 @@ bytes and come from them by a cast, and can be compared, sorted, grouped and joi
 
 Geometric computation, such as distances and areas, isn't there.
 
+## Variants
+
+A variant holds a value of any type, and is written as in Parquet and Iceberg. It comes from a cast of anything
+(`{'a': 1}::variant`) or from JSON (`'{"a": 1}'::json::variant`, `parse_json(..)`), and is taken apart by field (`v.a.b`,
+`v['a']`, in the case that the data has) and by element (`v[1]`). What isn't there is null. A cast gives a value back as a
+type: `v.a::bigint`, `v.l::varchar[]`. `v::json` and `to_json(v)` write JSON.
+
+Variants of different kinds are never equal, and sort by kind: truth values, whole numbers with decimals, doubles, text,
+bytes, UUIDs, moments, times, arrays and objects. `GROUP BY` and `DISTINCT` show equal values in their shortest form, so
+`1.50` as `1.5`. Beside a number in a calculation, a variant is taken as that number's type, and `sum` takes whole numbers,
+all as in DuckDB: write the cast where it matters.
+
+There are `variant_extract`, `variant_extract_string`, `variant_exists`, `variant_contains`, `variant_keys`,
+`variant_array_length`, `variant_type` and `variant_typeof`.
+
 ## Storage
 
 Tables can be in any of these stores, and are read in the same way from each:
