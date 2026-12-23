@@ -1,0 +1,537 @@
+/// The server: one thread, one readiness loop, non-blocking sockets.
+///
+/// One thread keeps every limit exact and leaves the other cores to the engine being measured.
+/// Bodies go out with sendfile, so the store's own work stays small.
+namespace s3sim
+
+/// What the network looks like. Zero means no wait or no limit.
+@derive(Copy, Eq, Show)
+pub struct Knobs {
+    /// From a whole request to the response's first byte.
+    pub latency_us: u64 = 0,
+    pub jitter_us: u64 = 0,
+    pub conn_mbps: u64 = 0,
+    pub total_mbps: u64 = 0,
+    /// Every how many reads one is refused with 503.
+    pub fail_every: u64 = 0,
+}
+
+/// Sets the knob called `name`. Returns false if there is none.
+pub fn Knobs.set(mut k: Knobs, name: str, value: u64) -> bool {
+    if name == "latency-us" { k.latency_us = value }
+    else if name == "jitter-us" { k.jitter_us = value }
+    else if name == "conn-mbps" { k.conn_mbps = value }
+    else if name == "total-mbps" { k.total_mbps = value }
+    else if name == "fail-every" { k.fail_every = value }
+    else { return false }
+    true
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    pub gets: u64 = 0,
+    pub heads: u64 = 0,
+    pub lists: u64 = 0,
+    pub writes: u64 = 0,
+    /// Reads answered 404 or 416.
+    pub misses: u64 = 0,
+    pub refused: u64 = 0,
+    /// Body bytes sent.
+    pub bytes: u64 = 0,
+    pub connections: u64 = 0,
+    /// The most requests open at once.
+    pub max_open: u64 = 0,
+}
+
+priv enum Sock { Free, Open { fd: std.os.Fd } }
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Reading a request's head.
+    Head
+    /// Receiving a body that goes to a file.
+    Store
+    /// A response is ready but not yet due.
+    Hold
+    Send
+}
+
+priv struct Conn {
+    priv sock: Sock,
+    priv phase: Phase,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv tx_at: u64,
+    /// The object being sent or stored.
+    priv file: Sock,
+    priv file_at: u64,
+    priv file_left: u64,
+    /// When this connection's bandwidth allows its next piece.
+    priv next_ns: u64,
+    priv close: bool,
+    priv writing: bool,
+    priv request: Option<Request>,
+    /// Where a stored body waits until it is complete.
+    priv partial: str,
+}
+
+pub struct Server {
+    priv root: str,
+    priv poller: std.sys.Poller,
+    priv timers: std.sys.TimerHeap,
+    priv conns: Vec<Conn>,
+    priv knobs: Knobs,
+    priv stats: Stats,
+    priv open: u64,
+    priv reads: u64,
+    priv seq: u64,
+    priv random: u64,
+    /// When the shared bandwidth allows the next piece.
+    priv next_ns: u64,
+}
+
+priv const LISTENER: u64 = 0x1_0000_0000
+/// Bytes sent before another connection gets a turn. Also the grain of the bandwidth limits.
+priv const PIECE: u64 = 131_072
+/// Bodies up to this size leave in one write with their head.
+priv const SMALL: u64 = 65_536
+priv const LATE_NS: u64 = 3_000_000
+priv const PARTIAL: str = ".sim-"
+
+pub fn is_partial(name: str) -> bool { name.starts_with(PARTIAL) }
+
+pub bundle s3sim.Host = { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live }
+
+/// Serves `root` on 127.0.0.1 until the process ends.
+pub fn serve(root: str, port: u16, knobs: Knobs) needs { s3sim.Host, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1024 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let s = Server {
+        root: root.clone(), poller: std.sys.Poll.open()?, timers: std.sys.TimerHeap.new(), conns: [], knobs: knobs, stats: Stats {}, open: 0,
+        reads: 0, seq: 0, random: 0x9e37_79b9_7f4a_7c15, next_ns: 0,
+    }
+    defer s.shut()
+    s.run(listener)?
+}
+
+/// Closes every connection and the poller.
+priv fn Server.shut(move s: Server) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let Server { poller, conns, .. } = move s
+    for k in move conns { k.drop() }
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+priv fn Server.run(mut s: Server, listener: std.os.Fd) needs { s3sim.Host, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut s.poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.eprintln("s3sim: serving ${s.root} on http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    let events: Vec<std.sys.PollEvent> = []
+    while true {
+        let _: u64 = std.sys.Poll.wait_timers(mut s.poller, mut s.timers, mut events, .None)?
+        for e in events {
+            if e.token.raw == LISTENER { s.admit(listener); continue }
+            if e.token.timer_slot() is .Some(c) {
+                if s.timers.take_fired(c) { s.pump(c) }
+                continue
+            }
+            let c: u64 = e.token.raw
+            if e.readable || e.hangup || e.error { s.hear(c) }
+            if e.writable { s.pump(c) }
+        }
+    }
+}
+
+priv fn Server.admit(mut s: Server, listener: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    loop {
+        let r: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        let fd: std.os.Fd = match move r { .Ok(f) => move f, .Err(_) => return }
+        let c: u64 = s.conns.len()
+        for i in 0..s.conns.len() { if s.conns[i].sock is .Free { c = i; break } }
+        if (try std.sys.Poll.register_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: c }, std.sys.Interest.of(.Readable))) is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let k = Conn {
+            sock: Sock.Open { fd: move fd }, phase: .Head, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0, file: .Free,
+            file_at: 0, file_left: 0, next_ns: 0, close: false, writing: false, request: .None, partial: "",
+        }
+        if c == s.conns.len() { s.conns.push(move k) } else {
+            let old: Conn = std.mem.replace<Conn>(mut s.conns[c], move k)
+            old.drop()
+        }
+        s.stats.connections += 1
+    }
+}
+
+/// Fills an empty slot. Whatever was there is closed.
+priv fn put_sock(mut slot: Sock, move k: Sock) needs { std.sys.Net } {
+    let old: Sock = std.mem.replace<Sock>(mut slot, move k)
+    if move old is .Open { fd } { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn put_file(mut slot: Sock, move k: Sock) needs { std.sys.Fs } {
+    let old: Sock = std.mem.replace<Sock>(mut slot, move k)
+    if move old is .Open { fd } { std.sys.Fs.close_quiet(move fd) }
+}
+
+/// Lets go of a slot's old connection, whose descriptors are already closed.
+priv fn Conn.drop(move k: Conn) needs { std.sys.Net, std.sys.Fs } {
+    let Conn { sock, file, .. } = move k
+    if move sock is .Open { fd } { std.sys.Net.close_quiet(move fd) }
+    if move file is .Open { fd } { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn Server.hang_up(mut s: Server, c: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    s.timers.set(c, .None)
+    if s.conns[c].phase == .Hold || s.conns[c].phase == .Send { s.open -= 1 }
+    s.conns[c].phase = .Head
+    let f: Sock = std.mem.replace<Sock>(mut s.conns[c].file, .Free)
+    if move f is .Open { fd } { std.sys.Fs.close_quiet(move fd) }
+    let k: Sock = std.mem.replace<Sock>(mut s.conns[c].sock, .Free)
+    if move k is .Open { fd } {
+        std.sys.Poll.deregister_fd(mut s.poller, fd.borrow()) ?? ()
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Reads what a connection has sent.
+priv fn Server.hear(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
+    if c >= s.conns.len() { return }
+    for _ in 0..16 {
+        let k: Sock = std.mem.replace<Sock>(mut s.conns[c].sock, .Free)
+        let n: Option<u64> = .Some(0)
+        match move k {
+            .Free => return
+            .Open { fd } => {
+                n = try { .Some(std.sys.Net.recv_upto(fd, mut s.conns[c].rx, 1_048_576)?) } catch {
+                    e => if e.kind is .WouldBlock { .None } else { .Some(0) }
+                }
+                put_sock(mut s.conns[c].sock, Sock.Open { fd: move fd })
+            }
+        }
+        let .Some(got) = n else { return }
+        if got == 0 { return s.hang_up(c) }
+        s.digest(c)
+    }
+}
+
+/// Acts on the bytes received so far.
+priv fn Server.digest(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
+    if s.conns[c].phase == .Head {
+        let r: Option<Request> = Request.parse(s.conns[c].rx.view_of()) catch {
+            _ => { s.conns[c].close = true; return s.refuse(c, 400, "InvalidRequest") }
+        }
+        let .Some(q) = r else { return }
+        s.conns[c].rx.consume(q.size)
+        s.conns[c].close = q.close
+        if q.coded { s.conns[c].close = true; return s.refuse(c, 501, "NotImplemented") }
+        if q.method == "PUT" || q.length > 0 { return s.receive(c, move q) }
+        s.answer(c, q)
+    } else if s.conns[c].phase == .Store {
+        s.store(c)
+    }
+}
+
+/// Starts taking a body into a file of its own.
+priv fn Server.receive(mut s: Server, c: u64, move q: Request) needs { s3sim.Host, std.sys.Fs } {
+    s.seq += 1
+    let path: str = "${s.root}/$PARTIAL${s.seq}"
+    let f: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Truncate)
+    match move f {
+        .Err(_) => { s.conns[c].close = true; return s.refuse(c, 500, "InternalError") }
+        .Ok(fd) => { put_file(mut s.conns[c].file, Sock.Open { fd: move fd }) }
+    }
+    s.conns[c].partial = move path
+    s.conns[c].file_left = q.length
+    if q.expects {
+        let k: Sock = std.mem.replace<Sock>(mut s.conns[c].sock, .Free)
+        if move k is .Open { fd } {
+            std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")) ?? ()
+            put_sock(mut s.conns[c].sock, Sock.Open { fd: move fd })
+        }
+    }
+    s.conns[c].request = .Some(move q)
+    s.conns[c].phase = .Store
+    s.store(c)
+}
+
+priv fn Server.store(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
+    let n: u64 = std.num.min(s.conns[c].rx.len(), s.conns[c].file_left)
+    let ok: bool = true
+    let f: Sock = std.mem.replace<Sock>(mut s.conns[c].file, .Free)
+    if move f is .Open { fd } {
+        if n > 0 { ok = (try std.sys.Fs.write_all(fd, s.conns[c].rx.view_of()[0..n])) is .Ok(_) }
+        put_file(mut s.conns[c].file, Sock.Open { fd: move fd })
+    }
+    s.conns[c].rx.consume(n)
+    s.conns[c].file_left -= n
+    if ok && s.conns[c].file_left > 0 { return }
+    let done: Sock = std.mem.replace<Sock>(mut s.conns[c].file, .Free)
+    if move done is .Open { fd } { std.sys.Fs.close_quiet(move fd) }
+    let .Some(q) = std.mem.replace(mut s.conns[c].request, .None) else { return }
+    if !ok { s.conns[c].close = true; return s.refuse(c, 500, "InternalError") }
+    s.answer(c, q)
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 404 => "Not Found",
+        416 => "Range Not Satisfiable", 501 => "Not Implemented", 503 => "Slow Down", _ => "Error"
+    }
+}
+
+/// Queues a response with a body in memory.
+priv fn Server.reply(mut s: Server, c: u64, status: u64, headers: str, body: str) needs { s3sim.Host, std.sys.Fs } {
+    s.conns[c].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nServer: s3sim\r\nContent-Length: ${body.len()}\r\n$headers\r\n$body")
+    s.schedule(c)
+}
+
+priv fn Server.refuse(mut s: Server, c: u64, status: u64, code: str) needs { s3sim.Host, std.sys.Fs } {
+    s.reply(c, status, "Content-Type: application/xml\r\n", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>$code</Code><Message>$code</Message></Error>")
+}
+
+/// Holds the queued response until the simulated latency has passed.
+priv fn Server.schedule(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
+    s.open += 1
+    s.stats.max_open = std.num.max(s.stats.max_open, s.open)
+    let wait: u64 = s.knobs.latency_us
+    if s.knobs.jitter_us > 0 {
+        s.random = s.random ^ (s.random << 13)
+        s.random = s.random ^ (s.random >> 7)
+        s.random = s.random ^ (s.random << 17)
+        wait += s.random % s.knobs.jitter_us
+    }
+    s.conns[c].phase = .Hold
+    if wait == 0 { return s.pump(c) }
+    s.timers.set(c, .Some(std.sys.Clock.now() + wait * 1000))
+}
+
+/// Answers a complete request.
+priv fn Server.answer(mut s: Server, c: u64, q: Request) needs { s3sim.Host, std.sys.Fs } {
+    s.conns[c].tx.clear()
+    s.conns[c].tx_at = 0
+    s.conns[c].file_left = 0
+    if q.path.starts_with("/_sim/") { return s.control(c, q) }
+    let .Some(path) = place(s.root, q.path) else { return s.refuse(c, 400, "InvalidRequest") }
+    if q.method == "GET" || q.method == "HEAD" { return s.read(c, q, path) }
+    s.stats.writes += 1
+    let partial: str = std.mem.take(mut s.conns[c].partial)
+    let upload: Option<str> = q.param("uploadId")
+    if q.method == "PUT" {
+        let to: str = match (upload, q.param("partNumber")) {
+            (.Some(id), .Some(n)) => part_path(s.root, id, std.text.parse_u64(n) ?? 0)
+            _ => path.clone()
+        }
+        if (try move_into(partial, to)) is .Err(_) { return s.refuse(c, 500, "InternalError") }
+        return s.reply(c, 200, "ETag: \"${s.seq}\"\r\n", "")
+    }
+    if partial.len() > 0 { std.sys.Fs.remove(partial) ?? () }
+    if q.method == "DELETE" {
+        if upload is .None { std.sys.Fs.remove(path) ?? () }
+        return s.reply(c, 204, "", "")
+    }
+    if q.method == "POST" && q.param("uploads") is .Some(_) {
+        s.seq += 1
+        return s.reply(c, 200, "Content-Type: application/xml\r\n", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<InitiateMultipartUploadResult><UploadId>u${s.seq}-${std.sys.Clock.now()}</UploadId></InitiateMultipartUploadResult>")
+    }
+    if q.method == "POST" && upload is .Some(id) {
+        if (try join_parts(s.root, id, path)) is .Err(_) { return s.refuse(c, 500, "InternalError") }
+        return s.reply(c, 200, "Content-Type: application/xml\r\n", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<CompleteMultipartUploadResult><ETag>&quot;$id&quot;</ETag></CompleteMultipartUploadResult>")
+    }
+    s.refuse(c, 501, "NotImplemented")
+}
+
+priv fn Server.control(mut s: Server, c: u64, q: Request) needs { s3sim.Host, std.sys.Fs } {
+    let before: Knobs = s.knobs
+    // Control requests are instant.
+    s.knobs = Knobs {}
+    if q.path == "/_sim/stats" { s.reply(c, 200, "Content-Type: application/json\r\n", std.json.encode(s.stats)) }
+    else if q.path == "/_sim/reset" { s.stats = Stats {}; s.reads = 0; s.reply(c, 200, "", "") }
+    else if q.path == "/_sim/set" {
+        let ok: bool = true
+        for p in q.query { ok = before.set(p.0, std.text.parse_u64(p.1) ?? 0) && ok }
+        s.reply(c, if ok { 200 } else { 400 }, "", "")
+    } else { s.refuse(c, 404, "NoSuchKey") }
+    s.knobs = before
+}
+
+priv fn Server.read(mut s: Server, c: u64, q: Request, path: str) needs { s3sim.Host, std.sys.Fs } {
+    let head: bool = q.method == "HEAD"
+    s.reads += 1
+    if s.knobs.fail_every > 0 && s.reads % s.knobs.fail_every == 0 {
+        s.stats.refused += 1
+        return if head { s.reply(c, 503, "", "") } else { s.refuse(c, 503, "SlowDown") }
+    }
+    // A bucket on its own, or with a trailing slash, is a listing.
+    let slash: u64 = q.path[1..q.path.len()].find("/") ?? q.path.len()
+    if !head && slash + 2 >= q.path.len() {
+        s.stats.lists += 1
+        let bucket: str = q.path.replace("/", "")
+        let prefix: str = q.param("prefix") ?? ""
+        let after: str = q.param("continuation-token") ?? (q.param("start-after") ?? "")
+        let max: u64 = std.num.clamp(std.text.parse_u64(q.param("max-keys") ?? "1000") ?? 1000, 1, 1000)
+        let l: Listing = list("${s.root}/$bucket", prefix, q.param("delimiter") ?? "", after, max)
+        return s.reply(c, 200, "Content-Type: application/xml\r\n", l.xml(bucket, prefix))
+    }
+    if head { s.stats.heads += 1 } else { s.stats.gets += 1 }
+    let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
+    let size: u64 = 0
+    let when = std.time.Timestamp { ns: 0 }
+    let found: bool = false
+    if st is .Some(t) { size = t.len; when = t.modified; found = t.kind is .File }
+    if !found {
+        s.stats.misses += 1
+        return if head { s.reply(c, 404, "", "") } else { s.refuse(c, 404, "NoSuchKey") }
+    }
+    let (off, len): (u64, u64) = (0, size)
+    let status: u64 = 200
+    let extra: str = ""
+    if q.range is .Some(sp) {
+        let .Some(r) = sp.resolve(size) else {
+            s.stats.misses += 1
+            return s.refuse(c, 416, "InvalidRange")
+        }
+        off = r.0
+        len = r.1
+        status = 206
+        extra = "Content-Range: bytes $off-${off + len - 1}/$size\r\n"
+    }
+    let date: str = std.time.format_civil(std.time.utc(when), "%a, %d %b %Y %H:%M:%S GMT")
+    s.conns[c].tx.push_str("HTTP/1.1 $status ${reason(status)}\r\nServer: s3sim\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nLast-Modified: $date\r\nETag: \"${etag(size, when)}\"\r\nContent-Length: $len\r\n$extra\r\n")
+    if !head && len > 0 {
+        let f: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.Read)
+        match move f {
+            .Err(_) => { s.conns[c].tx.clear(); return s.refuse(c, 500, "InternalError") }
+            .Ok(fd) => {
+                if len <= SMALL {
+                    // One write, so a small response costs one packet and one system call.
+                    std.sys.Fs.read_at(fd, off, len, mut s.conns[c].tx) ?? 0
+                    std.sys.Fs.close_quiet(move fd)
+                } else {
+                    put_file(mut s.conns[c].file, Sock.Open { fd: move fd })
+                    s.conns[c].file_at = off
+                    s.conns[c].file_left = len
+                }
+            }
+        }
+        s.stats.bytes += len
+    }
+    s.schedule(c)
+}
+
+/// Sends as much of the response as the socket and the bandwidth allow.
+priv fn Server.pump(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
+    if c >= s.conns.len() || (s.conns[c].phase != .Hold && s.conns[c].phase != .Send) { return }
+    // A writable event can't cut a wait short.
+    if s.timers.due_of(c) is .Some(_) { return }
+    s.conns[c].phase = .Send
+    let k: Sock = std.mem.replace<Sock>(mut s.conns[c].sock, .Free)
+    let f: Sock = std.mem.replace<Sock>(mut s.conns[c].file, .Free)
+    let state: Pumped = .Failed
+    match move k {
+        .Free => {}
+        .Open { fd } => {
+            state = s.push(c, fd, f)
+            put_sock(mut s.conns[c].sock, Sock.Open { fd: move fd })
+        }
+    }
+    put_file(mut s.conns[c].file, move f)
+    match state {
+        .Failed => return s.hang_up(c)
+        .Later => return s.watch(c, false)
+        .Blocked => return s.watch(c, true)
+        .Done => {}
+    }
+    let old: Sock = std.mem.replace<Sock>(mut s.conns[c].file, .Free)
+    if move old is .Open { fd } { std.sys.Fs.close_quiet(move fd) }
+    s.watch(c, false)
+    if s.conns[c].close { return s.hang_up(c) }
+    s.open -= 1
+    s.conns[c].phase = .Head
+    s.conns[c].tx.clear()
+    s.conns[c].tx_at = 0
+    if s.conns[c].rx.len() > 0 { s.digest(c) }
+}
+
+@derive(Copy, Eq)
+priv enum Pumped { Done, Blocked, Later, Failed }
+
+priv fn Server.push(mut s: Server, c: u64, fd: std.os.Fd, file: Sock) -> Pumped needs { s3sim.Host, std.sys.Fs } {
+    while s.conns[c].tx_at < s.conns[c].tx.len() {
+        let n: u64 = try { std.sys.Net.send_from(fd, s.conns[c].tx, s.conns[c].tx_at)? } catch {
+            e => return if e.kind is .WouldBlock { .Blocked } else { .Failed }
+        }
+        s.conns[c].tx_at += n
+        s.charge(c, n)
+    }
+    if s.conns[c].file_left == 0 { return .Done }
+    let .Open { fd: from } = file else { return .Failed }
+    let now: u64 = std.sys.Clock.now()
+    let due: u64 = std.num.max(s.conns[c].next_ns, s.next_ns)
+    if due > now {
+        s.timers.set(c, .Some(due))
+        return .Later
+    }
+    let n: u64 = try { std.sys.Net.sendfile(fd, from, s.conns[c].file_at, std.num.min(s.conns[c].file_left, PIECE))? } catch {
+        e => return if e.kind is .WouldBlock { .Blocked } else { .Failed }
+    }
+    if n == 0 { return .Failed }
+    s.conns[c].file_at += n
+    s.conns[c].file_left -= n
+    s.charge(c, n)
+    if s.conns[c].file_left == 0 { return .Done }
+    // The rest waits for the next event, so other connections get their turn.
+    let next: u64 = std.num.max(s.conns[c].next_ns, s.next_ns)
+    if next > now {
+        s.timers.set(c, .Some(next))
+        return .Later
+    }
+    .Blocked
+}
+
+/// Books `n` sent bytes against both bandwidth limits.
+priv fn Server.charge(mut s: Server, c: u64, n: u64) needs { std.sys.Clock } {
+    // Timers wake up to a millisecond late. Time lost that way is made up, so the averages hold.
+    let now: u64 = std.sys.Clock.now() - LATE_NS
+    if s.knobs.conn_mbps > 0 { s.conns[c].next_ns = std.num.max(s.conns[c].next_ns, now) + n * 1000 / s.knobs.conn_mbps }
+    if s.knobs.total_mbps > 0 { s.next_ns = std.num.max(s.next_ns, now) + n * 1000 / s.knobs.total_mbps }
+}
+
+priv fn Server.watch(mut s: Server, c: u64, writing: bool) needs { std.sys.Poll } {
+    if s.conns[c].writing == writing { return }
+    s.conns[c].writing = writing
+    let read: std.sys.Interest = std.sys.Interest.of(.Readable)
+    if s.conns[c].sock is .Open { fd } {
+        std.sys.Poll.modify_fd(mut s.poller, fd.borrow(), std.sys.Token { raw: c }, if writing { read.with(.Writable) } else { read }) ?? ()
+    }
+}
+
+priv fn part_path(root: str, id: str, n: u64) -> str {
+    // The id came from us, but a client could send anything.
+    "$root/${PARTIAL}up-${hex_name(id)}-$n"
+}
+
+priv fn hex_name(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.min(id.len(), 80) { out.push_u64(id.byte(i).to_u64()) }
+    out.to_str() ?? ""
+}
+
+priv fn move_into(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(to) catch { _ => fail std.sys.IoError { kind: .Invalid, path: to.clone() } })?
+    std.sys.Fs.rename(from, to)?
+}
+
+/// Joins parts 1, 2, ... of an upload into the object at `to`.
+priv fn join_parts(root: str, id: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: str = part_path(root, id, 0)
+    let out: std.os.Fd = std.sys.Fs.open(all, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    let n: u64 = 1
+    while std.sys.Fs.exists(part_path(root, id, n))? {
+        std.sys.Fs.write_all(out, std.sys.Fs.read(part_path(root, id, n))?)?
+        std.sys.Fs.remove(part_path(root, id, n))?
+        n += 1
+    }
+    move_into(all, to)?
+}
