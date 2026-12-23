@@ -16,10 +16,13 @@ Blood. No C, C++ or Rust libraries.
 - **Reads as little as it can** from object storage: skips files, row groups and pages with Iceberg
   metadata, page indexes and Bloom filters, reads filtered columns first, and caches what it has read.
 - **S3, R2, Google Cloud Storage and Azure**, and tables that a web server serves.
-- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
 - **Iceberg native**: position and equality deletes, deletion vectors, schema and partition evolution, and
   REST catalogs with vended credentials or remote signing.
-- **Larger than memory**: spills to disk, apart from the cases [listed here](docs/usage.md#memory).
+- **Writes and upkeep**: `INSERT`, `UPDATE`, `DELETE` and `MERGE`, tables, schemas and views, `ALTER TABLE`,
+  compaction, snapshot expiry, orphan file removal, rollback, tags and branches.
+- **Plain Parquet files** too, by path, URL or pattern: `from 's3://bucket/2026/*.parquet'`. `COPY .. TO` writes them.
+- **Search**: full-text search with BM25 ranking and optional indexes, and exact nearest-neighbour search over vectors.
+- **Larger than memory**: spills to disk, apart from the cases [listed here](docs/performance.md#memory).
 - **A CLI and a server**: one binary, `iceblood`. The server streams Apache Arrow over HTTP, and there is an
   ADBC driver for Python and other languages.
 
@@ -39,7 +42,7 @@ git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood build iceblood.main --release -o iceblood
 ```
 
-Set the usual variables of AWS, Google Cloud or Azure for [your store](docs/usage.md#storage). Then query tables
+Set the usual variables of AWS, Google Cloud or Azure for [your store](docs/storage.md#stores). Then query tables
 through an Iceberg REST catalog, with your own catalog's address and names:
 
 ```sh
@@ -82,7 +85,7 @@ describes what is measured and what it can't show.
 
 ## Not supported yet
 
-In SQL: `SUMMARIZE` and `EXPLAIN`.
+In SQL: `SUMMARIZE`, `PIVOT`, time travel, and reading CSV or JSON files.
 
 Of lists, maps and structs: subqueries in a lambda, and aggregates that make a map. They can be written (`[1, 2]`,
 `{'a': 1}`, `map {'k': 1}`), made by aggregates and windows (`list`, `max(x, 3)`), read, compared, sorted, grouped, joined
@@ -97,15 +100,16 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 
 ## Documentation
 
-- [Usage](docs/usage.md): options, tables, vector search, storage and credentials, memory, catalogs and the server
-- [ADBC driver](pkg/adbc/README.md): Python and other clients
-- [Functions](docs/functions.md): which of DuckDB's are built, and how to add one
-- [HTTP protocol](docs/protocol.md)
-- [Writing Blood here](docs/writing-blood.md): habits, traps and tests, for anyone changing the code
-- [Research](docs/research.md): techniques taken from ClickHouse, StarRocks and DuckDB, and which are built.
-  Read a technique's row before building it, and update it in the same pull request.
-- [Benchmarks](apps/bench/README.md)
-- [Check scripts](tests/README.md): random statements and whole suites compared with DuckDB and PyIceberg
+[All pages](docs/README.md). The ones to start with:
+
+- [Getting started](docs/getting-started.md)
+- [SQL](docs/sql.md) and [functions](docs/functions.md)
+- [Storage and catalogs](docs/storage.md)
+- [Writing and maintaining tables](docs/tables.md)
+- [Search](docs/search.md)
+- [Server and ADBC](docs/server.md)
+- [Performance](docs/performance.md)
+- [How it is built](docs/architecture.md)
 
 ## Development
 
@@ -113,32 +117,4 @@ In ORC data files: LZO and Brotli compression, union columns, and encryption.
 blood test pkg/sql pkg/pqwrite pkg/ledger pkg/fts pkg/regex pkg/puffin pkg/vector pkg/exec pkg/engine pkg/parquet pkg/avro pkg/time pkg/orc pkg/iceberg pkg/variant pkg/bitmap pkg/scan pkg/objstore pkg/catalog pkg/pages pkg/tls pkg/tls/io pkg/arrow pkg/lz4 pkg/results pkg/server pkg/client pkg/adbc pkg/s3sim pkg/lake pkg/bench
 ```
 
-| Package | What it does |
-|---|---|
-| `pkg/sql` | Lexer, parser and syntax tree |
-| `pkg/engine` | Binder, optimizer, and the driver that plans joins as it runs them |
-| `pkg/puffin` | Iceberg's container for statistics and indexes |
-| `pkg/fts` | Full-text search: words and matching |
-| `pkg/vector` | Vector search: distances |
-| `pkg/regex` | Regular expressions |
-| `pkg/exec` | Expressions, joins, aggregation, sort, windows and set operations |
-| `pkg/server` | The HTTP server: connections, queries under way, cancelling |
-| `pkg/results` | A result's rows as Arrow record batches |
-| `pkg/arrow`, `pkg/lz4` | Arrow and LZ4 from Blood 0.0.19, with a writer of batches straight from columns |
-| `pkg/parquet` | Decodes Parquet: footers, page indexes, Bloom filters, every value encoding |
-| `pkg/avro` | Takes the rows of Avro data files apart into Parquet pages in memory, which the scan then reads |
-| `pkg/orc` | Lays the stripes of ORC data files out as Parquet, with their statistics, and turns the parts that a query needs into Parquet pages in memory |
-| `pkg/time` | Time zone rules, from Blood's repository. ORC needs them for the zone a file was written in |
-| `pkg/iceberg` | Table metadata, manifests, partition transforms, deletion vectors. No I/O |
-| `pkg/pqwrite` | Encodes Parquet: levels, dictionaries, page indexes, bounds. No I/O |
-| `pkg/variant` | Reads and writes variants, as Parquet and Iceberg have them. No I/O |
-| `pkg/ledger` | Changes tables: new metadata, snapshots and commits, in directories and through catalogs |
-| `pkg/catalog` | Iceberg REST catalogs |
-| `pkg/objstore` | HTTP, S3, Google Cloud Storage and Azure: one non-blocking network loop per worker, request merging, retries, signing |
-| `pkg/scan` | Plans and runs a scan: pruning, deletes, prefetching, late reads, batches of 4096 rows |
-| `pkg/pages` | Parquet pages that queries read again, kept decompressed |
-| `pkg/tls`, `pkg/bitmap` | TLS and Roaring bitmaps from Blood 0.0.19, with faster bulk reads and RS256 signatures in TLS |
-| `pkg/client` | Client of an iceblood server: parallel result streams over HTTP |
-| `pkg/adbc` | The ADBC driver, a shared library with a C interface |
-| `apps/iceblood` | `iceblood`, the command line, and `iceblood serve` |
-| `apps/bench`, `apps/s3sim` | Benchmarks, and the simulated S3 store they read from |
+[How it is built](docs/architecture.md) follows a query through the packages.

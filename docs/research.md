@@ -39,6 +39,10 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | `l_orderkey IN` three far-apart values | 191 | 233 | |
 | `l_orderkey = 12345`, every column | 186 | 475 | |
 | Join on one customer's orders | 278 | 668 | |
+| `l_shipmode LIKE '%ZZ%'` | 56 | 100 | |
+| `length(l_shipmode) > 20` | 50 | 100 | |
+| `l_shipdate > l_receiptdate + 30` | 71 | 443 | |
+| `LIKE` on two columns | 65 | 115 | |
 
 ## Requests and ranges
 
@@ -161,8 +165,9 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J21 | Pass filters over several joins, forward and back (RPT+, [paper](https://yimingqiao.github.io/files/rpt_plus.pdf)) | Drop those that don't pay | **Partly:** the keys of each finished input, and of each finished join, go to every later input with an equal column. No pass back to what has been read, and none is dropped (J9) |
 | J22 | Join order beside outer, semi and anti joins (CH 120110) | | Not compared with the source |
 | J23 | Split the work of keys that have most of a table (design 5; Spark splits skewed partitions, `OptimizeSkewedJoin`) | A row that counts once must not count once a share | Built where the probe side is a table: a batch with over a million pairs waits until all others are done, then workers take 262,144 pairs of it at a time (`run_heavy`). **Differs:** pairs are split, not partitions, since the build side is shared. D doesn't split a batch's matches. **Missing:** batches straight from a scan, where row groups spread common keys over the workers anyway; tables on disk |
-| J23 | Grouping keys computed from one small table of a join (ours) | Only for expressions that can't fail, where that table has at most half the rows of the biggest | Built: `keys_below`. One row number then stands for all of that table's keys. Not compared with a source |
-| J24 | `HAVING` on whole numbers applied before groups become rows (ours) | The filter still runs. Not with grouping sets or distinct values | Built: `Agg.keep`. DuckDB filters the finished groups |
+| J24 | Grouping keys computed from one small table of a join (ours) | Only for expressions that can't fail, where that table has at most half the rows of the biggest | Built: `keys_below`. One row number then stands for all of that table's keys. Not compared with a source |
+| J25 | `HAVING` on whole numbers applied before groups become rows (ours) | The filter still runs. Not with grouping sets or distinct values | Built: `Agg.keep`. DuckDB filters the finished groups |
+| J26 | Show what the planner expected beside what happened (design 5 and 7) | A decision log for filters and late columns: what each saved, and estimated against real page coverage | **Partly:** `EXPLAIN ANALYZE` gives expected and real rows, time and bytes for each step, and what each scan skipped (`engine/profile.blood`). It doesn't say which filter saved what, nor compare page coverage |
 
 ## Limits, order and aggregation
 
@@ -258,6 +263,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 | C13 | Decode delta-packed values around skipped rows (D 30072) | | **Missing:** the whole page is decoded first |
 | C14 | Pass runs on as dictionary vectors (D 29075) | D did it for its own format | **Missing** |
 | C15 | Unpack bits with shuffles (D 29515) | | Built, since Blood has no 64-bit integer lanes or gathers: `kernels.blood` |
+| C16 | Any filter runs before the other columns are read, not only ranges (CH `PREWHERE`; D pushes expressions into the scan as `ExpressionFilter`) | CH moves a condition only if its columns are small beside the rest, and weighs it by selectivity. A filter that can fail must not meet rows that earlier filters or deletes took away | Built: `Sink.screen`. Ranges, sets, order and deletes come first; the wait for a round trip has to pay by what earlier row groups saved, else all is fetched at once. Not for fields of structs, nor before equality deletes that are read last |
 
 ## Data and delete files in Avro
 
