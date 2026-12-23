@@ -1,0 +1,20 @@
+# Checks of vector search
+
+They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what the design in
+[docs/research/vector-search.md](../../docs/research/vector-search.md) rests on. Python 3 with
+`pip install duckdb==2.0.1 numpy pyarrow pyiceberg pyiceberg-core sqlalchemy`, and `faiss-cpu` for the `measure_` scripts.
+`BIN` is a built `iceblood`, `LAKE` a directory for tables, and `DATA` one for the vectors.
+
+| Script | What it does |
+|---|---|
+| `mix.py BIN LAKE SEED N` | Makes a table from `SEED`, of files written in many ways (pages that cut rows, both page versions, dictionaries, split bytes, with and without indexes, deletes), with nulls and vectors of other lengths, and compares `N` random queries. Needs no data. The table stays if something differs |
+| `mk.py DATA LAKE [ROWS]` | Makes the tables `small` (random, 3,000 rows) and `emb` (100,000 real vectors, or `ROWS`) |
+| `cmp.py BIN LAKE SEED N` | Compares `N` random queries over `small` |
+| `large.py BIN LAKE DATA` | Compares and times top-k and filter queries over `emb`; make it with 200,000 rows |
+| `prepare.py DATA` | Turns the download below into arrays |
+| `measure_lists.py`, `measure_codes.py`, `measure_centroids.py`, each with `DATA`, in this order | The measurements of the design. They need 16 GB of memory and some minutes each |
+
+The vectors are VectorDBBench's Cohere set: 1,000,000 of 768 floats, 1,000 queries, and the true neighbours of each. Put
+`train.parquet`, `test.parquet` and `neighbors.parquet` from
+`https://s3.us-west-2.amazonaws.com/assets.zilliz.com/benchmark/cohere_medium_1m/` in `DATA`, 3.1 GB in all, and run
+`prepare.py`.
