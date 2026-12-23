@@ -52,7 +52,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R8 | Fetch ahead while decoding, under a memory budget (CH 126368, D 25183) | An eighth of memory; given back when the scan runs dry (D 28687) | Built with a fixed 512 MB. **Missing:** a share of real memory |
 | R9 | Fetch later files' footers early, at low priority (CH 129495, SR 74239) | Only with spare slots | Built: up to 64, after units |
 | R10 | Concurrency grows with waiting, not CPU count (CH 138259) | | Built: up to 256 connections whatever the workers |
-| R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built |
+| R11 | Start all payload reads together after the filter (D 27690, CH 134087) | | Built. Reading the filter columns first costs a round trip, so it is weighed (`payload_later`). A filter on names or join keys may leave nothing, so units go that way once others keep a 10 Gbit/s link busy |
 | R12 | Split a large file or row group over workers, sharing one footer (CH 131197, CH 141719) | | Built: `split_unit` |
 | R13 | Merge small adjacent row groups into one task, up to 4 MB (SR 85114) | A 64 MB cap was slower: one reader a file | **Missing** |
 | R14 | Cancel queued reads once LIMIT is met (CH 127624) | Don't wait for them | Built: a scan ends when its sink is `full`, without waiting for what is in flight |
@@ -71,7 +71,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P1 | Functions into ranges: `year`, `to_date`, `date_trunc`, `date_format`, `datediff`, time arithmetic, string prefixes (SR 82048, 82628) | The range must hold every match and the filter still runs on rows; never under NOT; skip IN lists over 128; a value without a safe range drops the whole derived filter; the earlier and later instant around clock changes | Built for `year`, `date_trunc`, casts, date arithmetic and any other arithmetic on one column (`engine/span.blood`). **Differs:** no inverse for each function; the end of the range is found by trying values, which needs only that the function goes one way. A list gives one range from its least to its greatest value, not an OR of ranges. Text has ranges of its own (`engine/text_span.blood`): `LIKE 'ab%'`, `starts_with`, `substring(s, 1, n)`, comparisons, and ORs of them on one column, against file, partition, row group and page bounds. **Missing:** `date_format` (not in our SQL yet). Timestamps with a zone count as UTC, so clock changes don't arise |
 | P2 | `year(d) = … AND month(d) = …` as one month (SR) | As P1 | Built the same way: within one year the month only goes up. Also quarter in a year, day in a month and hour in a day |
 | P3 | OR across columns (DI 1873, CH), a column fetched only when a branch needs it (SR 74886) | A branch that says nothing about any column lets all rows through; the filter still runs | Built for files, row groups and pages: `split_or`, `Pred.either`, `prune_either`. Up to 128 branches. What an OR above a grouping or a window says of its keys alone goes below it (`weaker`), under D's conditions for whole filters (`PushdownAggregate`: never with grouping sets or without keys). Text in a branch is left to the filter. **Missing:** fetching a column only when a branch needs it |
-| P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | **Missing.** No loss in the run above, since it pays only when one value fills a file |
+| P4 | NOT IN and `<>` (DI 1826) | Only files with no NaN (CH 126078) | Built: `exclude`. Numbers, dates and times become the gaps between the values (`ScanSpec.either`), and text a list (`Column.none_of`), checked by partition, file, row group and page. Not for doubles, whose bounds may leave out NaN. `NOT (a OR b)` is taken apart first. Not done: `IS DISTINCT FROM`, where nulls match, and a column that is cast for the comparison |
 | P5 | LIKE prefixes and text ranges | Compare bytes; truncated bounds | **Missing:** text is pruned by equality and IN only |
 | P6 | Doubles | NaN is not in Iceberg's bounds (CH 126078) | **Missing:** a scan takes no filter on a double |
 | P7 | Skip filters that statistics prove, with their columns (CH 137090) | Nulls | Built: `drop_proven`. See B7 |
@@ -111,7 +111,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 |---|---|---|---|
 | D1 | Rule out equality deletes by key bounds before reading them (DI 1269) | Nulls equal nulls and are not in bounds | Built: `bounds_overlap` |
 | D2 | The query's own filter on delete files (SR 81437) | Same partition, no limit in between | Built: `bounds_match`, join keys included |
-| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns |
+| D3 | Hash sets for equality deletes (DI 1324) | | Built, one set for files with the same columns. Asked after the filters where there are any (`Unit.keys_last`), so that the key columns are read for survivors alone |
 | D4 | Position deletes by `file_path` bounds (DI 1752, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
@@ -129,7 +129,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | J5 | One filter a key column (D 28726) and one on the whole tuple (CH 140301, D 30206) | | A filter a column is built. The tuple is **missing** |
 | J6 | Join filters through casts that keep the value (D 28689, 29938) | Never a narrowing cast (CH 128128) | Built as ranges (`span_across` in `engine/span.blood`): through casts, `year`, arithmetic and any other computation that goes one way, and for `<` and `<=` too. A cast to a DECIMAL with fewer whole digits is left alone, so that a value that doesn't fit is still read and fails the query (D keeps such rows as well). **Differs:** exact key sets don't pass through a computed key, only its ends. Our whole numbers are all 64-bit, so the narrowing and widening casts DuckDB meets don't occur |
 | J7 | Text join keys tested on the dictionary once (SR's limit) | | **Missing** for join keys, built for constants |
-| J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | **Missing** |
+| J8 | Filters for anti and right joins (D 28791, 30402) | An anti join needs exact evidence | Built where the kept side is the smaller one: `hang` runs it first, and its keys filter the other side's scan, for left, right, anti and mark joins (D 28791). Not for NOT IN, where a null on the other side counts. **Missing:** dropping rows of the kept side that surely have a match (D 30402), which pays when most do and the scan reads further columns |
 | J9 | Turn off a filter that removes nothing (D 29476) | Count rows, not dictionary entries | **Missing** |
 | J10 | Prefetching probes past L2 (CH 135959) | | **Missing** |
 | J11 | Payload carried as row addresses past joins and top-N (SR 70412, 67030) | File and position; a pinned snapshot | **Missing** past joins; see L4 for top-N |
