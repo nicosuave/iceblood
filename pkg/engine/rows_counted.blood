@@ -1,0 +1,126 @@
+/// Aggregates over all rows that each have a FILTER or a CASE only need the rows that one of these keeps. As a filter
+/// below them, that goes to the scan, which prunes by it and reads the other columns for these rows alone. DuckDB
+/// evaluates each FILTER on every row. With keys it wouldn't do, as groups that lose all rows would be gone.
+namespace engine
+
+/// Different conditions at most, beyond which most rows are likely to meet one.
+priv const MOST_CONDITIONS: u64 = 8
+
+/// An aggregate `p` over no more rows than count.
+priv fn over_counted(p: Plan) -> Plan {
+    let .Aggregate { input, agg } = p else { return p.clone() }
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return p.clone() }
+    if input is .Window { input: below, calls } { return over_lists(below, calls, agg) ?? p.clone() }
+    let each: Vec<Vec<exec.Ex>> = []
+    for a in agg.aggs { each.push(asks_for(a) ?? { return p.clone() }) }
+    if !worth_asking(each) { return p.clone() }
+    let out: AggInfo = agg.clone()
+    if each.all(|c: Vec<exec.Ex>| -> bool { c == each[0] }) { for a in mut out.aggs { a = unconditional(a) } }
+    .Aggregate { input: .Filter { input: input.clone(), all: met_by_one(each) }, agg: move out }
+}
+
+/// The same where `calls` list values for some of the aggregates, over `below`.
+priv fn over_lists(below: Plan, calls: Vec<exec.WindowCall>, agg: AggInfo) -> Option<Plan> {
+    let .Project { items, .. } = below else { return .None }
+    let each: Vec<Vec<exec.Ex>> = []
+    // The same with what these columns are.
+    let meant: Vec<Vec<exec.Ex>> = []
+    for c in calls {
+        // Which rows count is a column that the projection makes.
+        if !(c.kind is .List | .Join) || c.partition.len() > 0 || c.keep.len() != 1 { return .None }
+        let e: exec.Ex = computed_as(items, c.keep[0])?
+        if !may_go_below(e) { return .None }
+        meant.push([move e])
+        each.push([exec.Ex.col(c.keep[0], .Bool)])
+    }
+    let lists: Vec<u64> = [c.id for c in calls]
+    for a in agg.aggs {
+        if a.kind == .Any && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col && lists.contains(a.arg[0].v.to_u64()) { continue }
+        let own: Vec<exec.Ex> = asks_for(a)?
+        if own.any(|e: exec.Ex| -> bool { e.touches(lists) }) { return .None }
+        meant.push(own.clone())
+        each.push(move own)
+    }
+    if !worth_asking(meant) { return .None }
+    .Some(.Aggregate { input: .Window { input: .Filter { input: below.clone(), all: met_by_one(each) }, calls: calls.clone() }, agg: agg.clone() })
+}
+
+/// The conditions that all hold in the rows that `a` counts, if it says so.
+priv fn asks_for(a: exec.Agg) -> Option<Vec<exec.Ex>> {
+    let all: Vec<exec.Ex> = a.filter.clone()
+    if only_case(a) is .Some((c, _)) { all.push(move c) }
+    if all.len() == 0 || !all.all(|e: exec.Ex| -> bool { may_go_below(e) }) { return .None }
+    .Some(move all)
+}
+
+/// `c` and `x` where `a` is over `CASE WHEN c THEN x END`, whose nulls it leaves out.
+priv fn only_case(a: exec.Agg) -> Option<(exec.Ex, exec.Ex)> {
+    if a.arg.len() != 1 || a.arg[0].op != .Case || a.kind == .First { return .None }
+    let c: view exec.Ex = a.arg[0]
+    if c.args.len() < 2 || c.args.len() > 3 || c.args.len() == 3 && c.args[2].op != .Null { return .None }
+    .Some((c.args[0].clone(), c.args[1].clone()))
+}
+
+/// `a` over rows that all meet its condition.
+priv fn unconditional(a: exec.Agg) -> exec.Agg {
+    let out: exec.Agg = a.clone()
+    out.filter = []
+    if only_case(a) is .Some((_, x)) { if x.typ == a.arg[0].typ { out.arg = [move x] } }
+    out
+}
+
+/// Whether `e` says the same for a row wherever it is asked.
+priv fn may_go_below(e: exec.Ex) -> bool { !e.draws() }
+
+/// A filter for the rows that meet all of one of `each`.
+priv fn met_by_one(each: Vec<Vec<exec.Ex>>) -> Vec<exec.Ex> {
+    let any: exec.Ex = exec.Ex.truth(false)
+    for c in distinct_conditions(each) { any = either(move any, every_one(c)) }
+    let out: Vec<exec.Ex> = []
+    any.conjuncts(mut out)
+    out
+}
+
+/// Whether a filter for `each` costs less than it saves. Several conditions are looked at twice for the rows that stay.
+priv fn worth_asking(each: Vec<Vec<exec.Ex>>) -> bool {
+    let some: Vec<Vec<exec.Ex>> = distinct_conditions(each)
+    if some.len() == 1 { return true }
+    let whole: Vec<exec.Ex> = [every_one(c) for c in some]
+    some.len() <= MOST_CONDITIONS && whole.all(|e: exec.Ex| -> bool { is_quick(e) }) && leaves_some(whole)
+}
+
+priv fn distinct_conditions(each: Vec<Vec<exec.Ex>>) -> Vec<Vec<exec.Ex>> {
+    let out: Vec<Vec<exec.Ex>> = []
+    for c in each { if !out.contains(c) { out.push(c.clone()) } }
+    out
+}
+
+priv fn every_one(all: Vec<exec.Ex>) -> exec.Ex {
+    let out: exec.Ex = exec.Ex.truth(true)
+    for e in all { out = both(move out, truth_of(e)) }
+    out
+}
+
+/// Whether `e` only compares columns with each other and constants.
+priv fn is_quick(e: exec.Ex) -> bool {
+    e.op is .Const | .Null | .Col | .Eq | .NotEq | .Less | .LessEq | .IsNull | .And | .Or | .Not | .In && e.args.all(|a: exec.Ex| -> bool { is_quick(a) })
+}
+
+/// Whether some rows may meet none of `each` conditions. `x < 5` and `x >= 5` leave none out, unlike values, ranges and
+/// bounds of one column on the same side: today's rows and those of the last week.
+priv fn leaves_some(each: Vec<exec.Ex>) -> bool {
+    let open: Option<(u64, bool)> = .None
+    for e in each {
+        let all: Vec<exec.Ex> = []
+        e.conjuncts(mut all)
+        if all.any(|x: exec.Ex| -> bool { x.op == .In || x.op == .Eq && x.args.any(|a: exec.Ex| -> bool { a.is_const() }) }) { continue }
+        // Bounds from above and below by the column they are on.
+        let sides: Vec<(u64, bool)> = []
+        for x in all { if x.op is .Less | .LessEq { for k in 0..2u64 { if x.args[k].op == .Col && x.args[1 - k].is_const() { sides.push((x.args[k].v.to_u64(), k == 0)) } } } }
+        if sides.any(|s: (u64, bool)| -> bool { sides.contains((s.0, !s.1)) }) { continue }
+        if sides.len() != 1 { return false }
+        if open is .Some(was) { if was != sides[0] { return false } }
+        open = .Some(sides[0])
+    }
+    true
+}

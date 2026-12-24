@@ -18,7 +18,9 @@ pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 {
     let plans: Vec<Plan> = plan_relations([rel.clone()], [spec.clone()], pool, opt)?
     fetch_more(mut plans, pool.cache)
-    run_plan<C, S>(plans[0], pool, shared, sink)?
+    let out: Result<ScanResult<S>, ScanError> = try run_plan<C, S>(plans[0], pool, shared, sink)
+    plans[0].sets.give_back(pool.keys)
+    out?
 }
 
 /// Scans several relations side by side, each with its own spec and sink. See [[run_plans]]. Takes what is in `specs`, and gives back
@@ -33,6 +35,7 @@ pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     let plans: Vec<Plan> = plan_relations(move rels, move given, pool, opt)?
     fetch_more(mut plans, pool.cache)
     let out: Result<Vec<ScanResult<S>>, ScanError> = try run_plans<C, S>(plans, pool, shared, sinks)
+    for p in mut plans { p.sets.give_back(pool.keys) }
     for i in 0..plans.len() { specs[i].members = std.mem.replace<Vec<Members>>(mut plans[i].spec.members, []) }
     out?
 }
@@ -502,6 +505,8 @@ priv struct Bare {
     priv placed: bool = false,
     /// How many files there were to choose from, where the caller knows.
     priv seen: Option<u64> = .None,
+    /// Keys of equality deletes that were kept, until those of newer delete files are read. See [[KeyFiles.kept]].
+    priv kept: Vec<Option<keyset.Kept>> = [],
 }
 
 priv fn Bare.of(move p: Plan) -> Bare { Bare { plan: move p } }
@@ -695,7 +700,11 @@ priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, o
         vectors.push(if b.placed { Vectors {} } else { find_vectors(mut b.plan, b.data, b.deletes)? })
         let some: Vec<(Reading, Plan)> = []
         if !b.placed { if read_positions(mut b.plan, b.data, b.deletes, opt)? is .Some(x) { some.push(x.clone()) } }
-        if b.table is .Some(t) { some.append_cloned(read_keys(mut b.plan, t, b.data, b.deletes, b.preds, opt)?) }
+        if b.table is .Some(t) { for (kf, dp) in read_keys(mut b, t, pool, opt, scans)? {
+            if dp is .Some(x) { some.push((.Keys(kf.clone()), x.clone())); continue }
+            let had: Option<keyset.Kept> = take_kept(mut b.kept, kf)
+            place_keys(mut b.plan, t, b.data, kf, Keys.empty(), [], move had)?
+        } }
         for (what, dp) in some {
             let mine: Plan = dp.clone()
             if scans { b.plan.lend_footers(mut mine) }
@@ -768,7 +777,10 @@ priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, o
             let b: Bare = std.mem.replace<Bare>(mut bare[k], Bare.of(plan_bound([], ScanSpec { columns: [], ranges: [] }, opt)))
             match reads[i].what {
                 .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move x.sink.places, pool) }
-                .Keys(kf) => { if b.table is .Some(t) { place_keys(mut b.plan, t, b.data, kf, move x.sink.keys, move x.tables)? } }
+                .Keys(kf) => { if b.table is .Some(t) {
+                    let had: Option<keyset.Kept> = take_kept(mut b.kept, kf)
+                    place_keys(mut b.plan, t, b.data, kf, move x.sink.keys, move x.tables, move had)?
+                } }
             }
             bare[k] = move b
             i += 1
@@ -1414,7 +1426,14 @@ priv struct KeyFiles {
     priv columns: Vec<Column>,
     /// One delete file of each group.
     priv lead: Vec<iceberg.Entry>,
+    /// Under what the keys are kept for later queries, with those that were kept before, and of which files they are then.
+    priv keep: Option<(str, Map<str, i64>)> = .None,
+    /// Which of [[Bare.kept]] has keys that needn't be read, and the group of each of its sets.
+    priv kept: Option<u64> = .None,
+    priv had: Vec<u64> = [],
 }
+
+priv fn take_kept(mut all: Vec<Option<keyset.Kept>>, kf: KeyFiles) -> Option<keyset.Kept> { if kf.kept is .Some(k) { std.mem.replace(mut all[k], .None) } else { .None } }
 
 priv fn Keys.empty() -> Keys { Keys { rows: [], others: [] } }
 
@@ -1483,15 +1502,19 @@ priv fn Under.files(u: Under, t: iceberg.Table, d: iceberg.Entry) -> Vec<u64> {
     if t.spec(d.spec_id) is .Some(s) && s.fields.len() > 0 { u.parts.lookup(part_key(d)) ?? [] } else { u.every.clone() }
 }
 
-/// The scans of equality delete files, one for each set of columns.
-priv fn read_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>, opt: ScanOptions) -> Vec<(Reading, Plan)>
+/// The scans of equality delete files, one for each set of columns, and none where all keys were kept. They are only looked for if
+/// `keeps`, as the caller has to put them back.
+priv fn read_keys(mut b: Bare, t: iceberg.Table, pool: objstore.Pool, opt: ScanOptions, keeps: bool) -> Vec<(KeyFiles, Option<Plan>)>
     fails { ScanError }
 {
+    let data: view Vec<iceberg.Entry> = b.data
+    let deletes: view Vec<iceberg.Entry> = b.deletes
     let left: Vec<iceberg.Entry> = []
-    let under: Under = Under.of(if deletes.any(|d: iceberg.Entry| -> bool { d.content == .EqualityDeletes }) { data } else { [] })
+    let pruned: u64 = 0
+    let under: Under = if deletes.any(|d: iceberg.Entry| -> bool { d.content == .EqualityDeletes }) { Under.of(data) } else { Under.of([]) }
     // Of the last delete file's partition, as those of one mostly come together.
     let (last, files): (str, Vec<u64>) = ("", [])
-    for d in deletes {
+    for d in b.deletes {
         if d.content != .EqualityDeletes { continue }
         let .Some(_) = format_of(d.format) else { fail unsupported(d.url, "delete files in ${d.format}") }
         if d.equality_ids.len() == 0 || d.equality_ids.len() > 60 { fail bad_table(d.url, "an equality delete's columns") }
@@ -1502,17 +1525,18 @@ priv fn read_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, delet
         }
         let hits: bool = files.any(|i: u64| -> bool { key_reaches(t, d, data[i]) })
         // Keys outside the query's own filter delete only rows the filter drops anyway.
-        if hits && iceberg.bounds_match(t, d, preds, d.equality_ids) { left.push(d.clone()) } else { p.stats.deletes_pruned += 1 }
+        if hits && iceberg.bounds_match(t, d, b.preds, d.equality_ids) { left.push(d.clone()) } else { pruned += 1 }
     }
-    p.stats.deletes += left.len()
-    let out: Vec<(Reading, Plan)> = []
+    b.plan.stats.deletes_pruned += pruned
+    b.plan.stats.deletes += left.len()
+    let out: Vec<(KeyFiles, Option<Plan>)> = []
     while left.len() > 0 {
         let ids: Vec<i32> = left[0].equality_ids.clone()
         let rest: Vec<iceberg.Entry> = []
         let now: Vec<iceberg.Entry> = []
         for d in left { if d.equality_ids == ids { now.push(d.clone()) } else { rest.push(d.clone()) } }
         left = move rest
-        out.push(read_same_columns(p, t, now, ids, opt)?)
+        out.push(read_same_columns(mut b, t, move now, ids, pool, opt, keeps)?)
     }
     out
 }
@@ -1527,8 +1551,12 @@ priv fn delivered(spec: ScanSpec, id: i32) -> Option<u64> {
     .None
 }
 
-priv fn read_same_columns(p: Plan, t: iceberg.Table, now: Vec<iceberg.Entry>, ids: Vec<i32>, opt: ScanOptions) -> (Reading, Plan) fails { ScanError }
+priv fn read_same_columns(mut b: Bare, t: iceberg.Table, move all: Vec<iceberg.Entry>, ids: Vec<i32>, pool: objstore.Pool, opt: ScanOptions, keeps: bool) -> (KeyFiles, Option<Plan>)
+    fails { ScanError }
 {
+    let now: Vec<iceberg.Entry> = move all
+    let asked: u64 = now.len()
+    let types: str = ""
     let spec = ScanSpec { columns: [], ranges: [] }
     let kf = KeyFiles { group: [], seq: [], kinds: [], words: [], groups: 0, columns: [], lead: [] }
     for id in ids {
@@ -1536,17 +1564,35 @@ priv fn read_same_columns(p: Plan, t: iceberg.Table, now: Vec<iceberg.Entry>, id
         let wide: bool = if f.typ is .Decimal { precision, .. } { precision > 18 } else { false }
         if f.typ == .Other || f.typ == .Float || f.typ == .Double { fail unsupported(now[0].url, "an equality delete on ${f.name}") }
         let kind: ColKind = if f.typ.is_bytes() { .Str } else { .Int }
+        types = "$types $id ${f.typ}"
         spec.columns.push(Column { field_id: id, name: f.name.clone(), kind: kind, aliases: t.aliases_of(id), unit: unit_of(f.typ), wide: wide })
         // Keys that the query's own filters rule out would only delete rows that these drop anyway.
-        for c in 0..p.spec.columns.len() {
-            let had: view Column = p.spec.columns[c]
+        for c in 0..b.plan.spec.columns.len() {
+            let had: view Column = b.plan.spec.columns[c]
             if had.field_id != id || had.kind != .Int || kind != .Int || had.wide || wide || had.part is .Some(_) { continue }
-            for r in p.spec.ranges { if r.col == c { spec.ranges.push(IntRange { col: kf.kinds.len(), ..r }) } }
-            for m in p.spec.members { if m.col == c { spec.members.push(Members { col: kf.kinds.len(), ..m.clone() }) } }
+            for r in b.plan.spec.ranges { if r.col == c { spec.ranges.push(IntRange { col: kf.kinds.len(), ..r }) } }
+            for m in b.plan.spec.members { if m.col == c { spec.members.push(Members { col: kf.kinds.len(), ..m.clone() }) } }
         }
         kf.words.push((kf.kinds.len(), false))
         if wide { kf.words.push((kf.kinds.len(), true)) }
         kf.kinds.push(kind)
+    }
+    let had: Option<keyset.Kept> = .None
+    if keeps && pool.cfg.cache_bytes > 0 && !now.any(|d: iceberg.Entry| -> bool { objstore.may_change(d.url) }) {
+        let of: str = "${pool.kept_as(t.location)}$types"
+        let listed: Map<str, i64> = Map.new()
+        if pool.keys.held() > 0 { for d in b.deletes { if d.content == .EqualityDeletes && d.equality_ids == ids { listed.insert(pool.kept_as(d.url), d.seq) } } }
+        had = pool.keys.take(of, listed)
+        let files: Map<str, i64> = if had is .Some(k) { k.files.clone() } else { Map.new() }
+        let rest: Vec<iceberg.Entry> = [d.clone() for d in now if !files.contains(pool.kept_as(d.url))]
+        // Keys that a filter leaves out would be missing later.
+        if rest.len() > 0 && (spec.ranges.len() > 0 || spec.members.len() > 0) {
+            if std.mem.replace(mut had, .None) is .Some(k) { pool.keys.put(move k) }
+        } else {
+            for d in rest { files.insert(pool.kept_as(d.url), d.seq) }
+            kf.keep = .Some((of, move files))
+            now = move rest
+        }
     }
     // One delete file per group to compare the others with.
     let lead: Vec<iceberg.Entry> = []
@@ -1562,26 +1608,50 @@ priv fn read_same_columns(p: Plan, t: iceberg.Table, now: Vec<iceberg.Entry>, id
         kf.seq.push(d.seq)
         files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
     }
+    if had is .Some(k) { for part in k.parts {
+        let g: u64 = groups.lookup(part) ?? lead.len()
+        if g == lead.len() {
+            // All of the files that were kept are among those listed.
+            for d in b.deletes { if d.content == .EqualityDeletes && lead.len() == g && part_key(d) == part { lead.push(d.clone()) } }
+            groups.insert(part.clone(), g)
+        }
+        kf.had.push(g)
+    } }
     kf.groups = lead.len()
     kf.columns = spec.columns.clone()
     kf.lead = move lead
-    (.Keys(move kf), Plan.new(move files, spec, opt))
+    if had is .Some(_) {
+        b.plan.stats.deletes_kept += asked - files.len()
+        kf.kept = .Some(b.kept.len())
+        b.kept.push(move had)
+    }
+    (move kf, if files.len() > 0 { .Some(Plan.new(move files, spec, opt)) } else { .None })
 }
 
-/// Makes sets of the keys that scan found, and says which data files each applies to. `names` has the strings of the first worker.
-priv fn place_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, kf: KeyFiles, move found: Keys, move names: Vec<parquet.StrTable>) needs { std.tasks.Tasks } fails { ScanError } {
-    let given: Vec<Vec<Vec<i64>>> = [move found.rows]
-    let tables: Vec<Vec<parquet.StrTable>> = [move names]
+/// Makes sets of the keys that scan found and of those `had` before, and says which data files each applies to. `names` has the
+/// strings of the first worker.
+priv fn place_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, kf: KeyFiles, move found: Keys, move names: Vec<parquet.StrTable>, move had: Option<keyset.Kept>) needs { std.tasks.Tasks } fails { ScanError } {
+    // Keys by group, and which of `tables` has their strings.
+    let given: Vec<(u64, Vec<Vec<i64>>)> = []
+    let tables: Vec<Vec<parquet.StrTable>> = []
+    if found.rows.any(|x: Vec<i64>| -> bool { x.len() > 0 }) {
+        given.push((0, move found.rows))
+        tables.push(move names)
+    }
     for one in move found.others {
         let (rows, theirs) = move one
-        given.push(move rows)
+        given.push((tables.len(), move rows))
         tables.push(move theirs)
     }
+    let old: keyset.Kept = (move had) ?? keyset.Kept { of: "", files: Map.new(), names: [], among: [], parts: [], sets: [] }
+    let fresh: bool = given.len() > 0
     // The data's key columns join the scan as columns of their own, read only where a set reaches,
     // unless it delivers them anyway.
     let cols: Vec<u64> = []
-    // What each worker's ids become, by column.
+    // What each table's ids become, by column. The first are of those kept, if there are any.
     let maps: Vec<Vec<Vec<i64>>> = []
+    let first: u64 = if kf.had.len() > 0 { 1 } else { 0 }
+    let (texts, named): (u64, Vec<u64>) = (0, [])
     for i in 0..kf.columns.len() {
         maps.push([])
         if delivered(p.spec, kf.columns[i].field_id) is .Some(c) {
@@ -1592,12 +1662,20 @@ priv fn place_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, kf: 
         c.output = false
         if c.kind == .Str {
             let each: Vec<parquet.StrTable> = []
-            for ts in mut tables { each.push(std.mem.replace<parquet.StrTable>(mut ts[i], parquet.StrTable.gone())) }
-            let (all, became) = parquet.StrTable.unite(move each)
-            maps[i] = move became
+            if first > 0 { each.push(std.mem.replace<parquet.StrTable>(mut old.names[texts], parquet.StrTable.gone())) }
+            named.push(p.sets.names.len())
             c.known = .Some(p.sets.names.len())
-            p.sets.among.push(all.bloom())
-            p.sets.names.push(move all)
+            if !fresh && first > 0 {
+                p.sets.names.append_move(each)
+                p.sets.among.push(std.mem.take(mut old.among[texts]))
+            } else {
+                for ts in mut tables { each.push(std.mem.replace<parquet.StrTable>(mut ts[i], parquet.StrTable.gone())) }
+                let (all, became) = parquet.StrTable.unite(move each)
+                maps[i] = move became
+                p.sets.among.push(all.bloom())
+                p.sets.names.push(move all)
+            }
+            texts += 1
         }
         cols.push(p.spec.columns.len())
         p.spec.columns.push(move c)
@@ -1607,25 +1685,52 @@ priv fn place_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, kf: 
         // What is known of the columns that were there before stands.
         for c in p.files[i].absent.len()..all.len() { p.files[i].absent.push(all[c].clone()) }
     }
+    if first > 0 && fresh {
+        for one in mut given { one.0 += 1 }
+        for k in 0..old.sets.len() {
+            for rows in move old.sets[k].rows() {
+                let by: Vec<Vec<i64>> = [[] for _ in 0..kf.groups]
+                by[kf.had[k]] = move rows
+                given.push((0, move by))
+            }
+        }
+    }
     if maps.any(|m: Vec<Vec<i64>>| -> bool { m.any(|x: Vec<i64>| -> bool { x.len() > 0 }) }) {
-        std.tasks.par_for_chunks_mut<Vec<Vec<i64>>>(mut given.slice_mut(0, given.len()), 1, |w: u64, mut some: [Vec<Vec<i64>>]| {
-            for g in 0..some[0].len() { for q in 0..kf.words.len() {
+        std.tasks.par_for_chunks_mut<(u64, Vec<Vec<i64>>)>(mut given.slice_mut(0, given.len()), 1, |_w: u64, mut some: [(u64, Vec<Vec<i64>>)]| {
+            let w: u64 = some[0].0
+            for g in 0..some[0].1.len() { for q in 0..kf.words.len() {
                 let (c, _): (u64, bool) = kf.words[q]
-                if maps[c].len() > 0 && maps[c][w].len() > 0 { renumber(mut some[0][g], maps[c][w], q, kf.words.len()) }
+                if maps[c].len() > 0 && maps[c][w].len() > 0 { renumber(mut some[0].1[g], maps[c][w], q, kf.words.len()) }
             } }
         })
     }
     let under: Under = Under.of(data)
+    let words: Vec<u64> = [cols[c] for (c, _) in kf.words]
+    let lent = Lent { of: "", files: Map.new(), names: move named, parts: [], sets: [] }
     for g in 0..kf.groups {
-        let parts: Vec<Vec<i64>> = []
-        for w in 0..given.len() { if g < given[w].len() { parts.push(std.mem.take(mut given[w][g])) } }
-        if parts.all(|x: Vec<i64>| -> bool { x.len() == 0 }) { continue }
         let files: Vec<u64> = [i for i in under.files(t, kf.lead[g]) if !other_partition(t, kf.lead[g], data[i])]
         let last: i64 = std.i64.MIN
         for i in files { last = std.num.max(last, data[i].seq) }
-        let set: KeySet = KeySet.of(move parts, [cols[c] for (c, _) in kf.words], [second for (_, second) in kf.words], last)
+        let set: keyset.KeySet = keyset.KeySet.none()
+        if !fresh {
+            let .Some(k) = kf.had.find_index(|x: u64| -> bool { x == g }) else { continue }
+            set = std.mem.replace<keyset.KeySet>(mut old.sets[k], keyset.KeySet.none())
+            set.lend(words, last)
+        } else {
+            let parts: Vec<Vec<i64>> = []
+            for one in mut given { if g < one.1.len() { parts.push(std.mem.take(mut one.1[g])) } }
+            if parts.all(|x: Vec<i64>| -> bool { x.len() == 0 }) { continue }
+            set = keyset.KeySet.of(move parts, words, [second for (_, second) in kf.words], last, kf.keep is .Some(_))
+        }
         for i in files { if data[i].seq < set.extent.newest { p.files[i].keyed.push(p.sets.all.len()) } }
+        lent.parts.push(part_key(kf.lead[g]))
+        lent.sets.push(p.sets.all.len())
         p.sets.all.push(move set)
+    }
+    if kf.keep is .Some(k) {
+        lent.of = k.0.clone()
+        lent.files = k.1.clone()
+        p.sets.lent.push(move lent)
     }
 }
 
