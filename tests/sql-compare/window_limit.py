@@ -5,7 +5,16 @@ import sys,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
 for t in ['t1','t3','t4']: c.execute(f"create view {t} as from '{TESTS}/fuzz/lake/{t}.parquet'")
 WAY=['',' desc',' nulls first',' nulls last',' desc nulls first',' desc nulls last']
+def full():
+    # Windows on both sides of a full join on the key, and one above it, as in TPC-DS Q51.
+    p=C(['g','k','b','d','ts','id','k%7','m']); w=lambda t,f: f"select {p} p, id, {C(['sum(m)','count(*)','max(k)','row_number()'])} over (partition by {p}{C(['',', g'])} order by id{C(['',' desc'])}) v from {t} where {f}"
+    if R.random()<.4: w=lambda t,f: f"select p, id, sum(n) over (partition by p order by id) v from (select {p} p, id{C(['','%50'])} id, count(*) n from {t} where {f} group by 1, 2)"
+    one=C(['coalesce(a.p, b.p)','case when a.p is not null then a.p else b.p end','case when b.p is null then a.p else b.p end','a.p'])
+    q=f"select {one} p, coalesce(a.id, b.id) id, a.v x, b.v y from ({w(C(['t3','t3','t3','t1']),C(['true','id%3=0','k>5']))}) a full join ({w(C(['t3','t3','t3','t1']),C(['true','id%2=0','m>0']))}) b on a.p=b.p and a.id=b.id"
+    q=f"select p, id, x, y, {C(['max(x)','count(y)','sum(x+y)'])} over (partition by p order by id, x, y) z from ({q}) j"
+    return f"select * from ({q}) z where {C(['z>1','z is not null','x is null or y is null','true','id%97=3'])} order by p{C(WAY)}, id, x, y, z limit {C([1,3,10,40])}"
 def gen():
+    if R.random()<.4: return full()
     t=C(['t1','t3','t4']); key=C(['g','k','b','d','ts','id','x','s','k%7','m']); more=C([[],[],['g'],['b']])
     calls=[f"{C(['sum(m)','count(*)','max(k)','row_number()','min(s)','lag(k)','rank()'])} over (partition by {', '.join(more+['p'] if R.random()<.5 else ['p']+more)} order by {C(['id','id desc','m, id'])})" for _ in range(C([1,1,2,3]))]
     if R.random()<.1: calls.append('sum(m) over (partition by g order by id)')
