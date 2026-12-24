@@ -35,7 +35,7 @@
 
 - **Mechanism.** [DuckDB #28809](https://github.com/duckdb/duckdb/pull/28809) maintains the `n`-th distinct key for `GROUP BY k ORDER BY k LIMIT n` in a shared bound and pushes that filter through joins into base table scans (authors report up to **22.6x**; hits 9 TPC-DS queries: Q15, Q17, Q35, Q41, Q43, Q50, Q62, Q69, Q99).
 - **Safeguards.** No `HAVING` or `GROUPING SETS`, and the `ORDER BY` prefix must match `GROUP BY` keys (not an aggregate). Through joins, tighten the bound only from post-join surviving rows, keep ties when secondary sort keys exist, and match `NULLS FIRST`/`LAST` and total ordering (exclude unsorted `NaN` floats).
-- **In `iceblood`.** `first_groups` (`L24`) prunes single-table scans before decode but stops at joins (`JR13`). Unmeasured across joins in `iceblood`.
+- **In `iceblood`.** `first_groups` (`L24`) prunes single-table scans before decode. Over joins, `first_joined` finds the first keys in their own table and semi joins them to it, then checks that enough groups came out. Measurements and limits are in [FR4](../research.md).
 
 ### FR5. Transcoded decoded-column cache (`LiquidCache` PVLDB '25, `SqueezeCache` '26, ClickHouse `use_columns_cache` 26.11–26.12)
 
