@@ -1,18 +1,132 @@
 # Performance and tuning
 
-Analytical queries over object storage are typically I/O-bound, so iceblood focuses on minimizing bytes fetched and request count before decoding or computing.
+Analytical queries over object storage are typically I/O-bound, so iceblood focuses on minimizing bytes fetched and request count before decoding or computing. Two things decide most of a query's time: how the table is laid out, and whether the query's predicates can use that layout. This page covers both, then how to read a profile, and finally the caches, memory limit, and flags.
+
+## Diagnosing a slow query
+
+Run the query with [`EXPLAIN ANALYZE`](#reading-explain-analyze) and find the stage with the longest time. Its `read ... of ... files` line and the `network` line usually name the cause:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `read 6 of 6 files` although the query filters | The predicate matches no partition field or sort order, or [can't be used for pruning](#predicates-that-prune) | Rewrite the predicate, or [partition](#partitioning) or [sort](#sorting) by the column |
+| Few files, but all row groups and pages of them | Matching rows are scattered within each file | [Sort](#sorting) by the filter column. For unique ids, add a [Bloom filter](#bloom-filters) |
+| Hundreds of requests for a few MB | Small files | [Compact](#file-size) the table |
+| `planning` is a large share of the total | Many small manifests, or a slow catalog | `CALL system.rewrite_manifests(...)`, `expire_snapshots`. On `iceblood serve` and in the shell, metadata stays cached between queries |
+| Many MB in few requests, workers `waited for the network` | Bandwidth-bound scan | Select fewer columns, run closer to the bucket, or keep the process running to use the [cache](#caching) |
+| `decoded` and later steps dominate, little waiting | CPU-bound | More cores (`--workers`), or fewer rows from the scan |
+| `expected` and `rows` differ by orders of magnitude at a join | Missing distinct counts | `CALL system.compute_table_stats(...)` |
+| `written to temporary files` | Operator state exceeds the memory limit | Raise [`--memory`](#memory), or point `--temp` at a fast disk |
+
+`CALL system.maintenance_report('sales.orders')` checks a table for small files, delete files, fragmented manifests, and missing statistics, and returns the `CALL` statement for each problem, most urgent first.
+
+## Table layout
+
+The layout sets the lower bound on what a scan has to read. The following measurements use 8 million events (six months, 200,000 users, about 190 MB) partitioned by `month(ts)`, on a simulated S3 store with 20 ms latency and 4 cores. All runs are cold and include planning, which takes 45 ms here:
+
+| Query | Layout | Files | Row groups | Requests | Data read | Time |
+|---|---|---:|---:|---:|---:|---:|
+| One user: `WHERE user_id = 4242` | 600 small files | 600 | 600 | 1,300 | 57.1 MB | 334 ms |
+| | Compacted, unsorted | 6 | 34 | 64 | 21.4 MB | 121 ms |
+| | Compacted, sorted by `user_id` | 6 | 6 of 34 | 12 | 0.2 MB | 69 ms |
+| One day: `WHERE ts >= ... AND ts < ...` | 600 small files | 100 of 600 | 100 | 300 | 10.4 MB | 125 ms |
+| | Compacted, unsorted | 1 of 6 | 6 | 12 | 3.7 MB | 74 ms |
+| | Compacted, sorted by `user_id` | 1 of 6 | 6 | 14 | 11.2 MB | 87 ms |
+| Full scan: `GROUP BY country` | 600 small files | 600 | 600 | 1,300 | 35.6 MB | 336 ms |
+| | Compacted, unsorted | 6 | 34 | 34 | 21.5 MB | 108 ms |
+
+Reproduce them with [`tests/docs/layouts.py`](../tests/docs/layouts.py).
+
+### Partitioning
+
+Partition by the column that most queries filter on, usually time, with a transform coarse enough to give files of 100 MB or more:
+
+```sql
+CREATE TABLE demo.events (
+    ts TIMESTAMP, user_id BIGINT, kind VARCHAR, country VARCHAR, amount DECIMAL(9, 2)
+) PARTITIONED BY (month(ts));
+```
+
+- Queries filter on `ts` itself. Iceberg derives the partition from the predicate, so no separate `month` column is needed.
+- Every partition gets at least one file per `INSERT`. Partitioning by `hour` or by a high-cardinality column multiplies the number of files, and with it the requests of every query that reads more than one partition.
+- Use `bucket(n, id)` only if most queries look up single ids and the table is too large for sorting to be enough.
+- `ALTER TABLE ... SET PARTITIONED BY` is a metadata change. `rewrite_data_files` then moves existing files to the new spec.
+
+### Sorting
+
+Within a partition, files, row groups, and pages are pruned by the minimum and maximum of each column. This works only if rows with similar values are stored together. Sort by the most selective column that queries filter on after the partition column:
+
+```sql
+INSERT INTO demo.events SELECT * FROM staging ORDER BY user_id;              -- at write time
+
+ALTER TABLE demo.events WRITE ORDERED BY user_id;                            -- order for later compactions
+CALL system.rewrite_data_files(table => 'demo.events', strategy => 'sort',   -- re-sort existing files
+    options => map('rewrite-all', 'true'));
+```
+
+- A sort order `a, b` helps filters on `a`, and filters on `b` only where `a` has few distinct values. For independent filters on several columns, use `sort_order => 'hilbert(a, b)'`.
+- Data that arrives in time order is already sorted by time. Sorting it by another column gives up page pruning on time within a partition, and the timestamps compress worse: above, the one-day query reads 11.2 MB instead of 3.7 MB, and the table grows from 189 to 213 MB.
+
+### File size
+
+Each file costs at least one request for its footer and one for its data, regardless of its size. Frequent small `INSERT`s are the usual cause of small files. `rewrite_data_files` packs them into files of `write.target-file-size-bytes` (default: 512 MB):
+
+```sql
+CALL system.rewrite_data_files('demo.events');
+```
+
+It took 4.9 s to compact and sort the 600 files above. See [Compaction](tables.md#compaction) for options and a [maintenance schedule](tables.md#recommended-maintenance-schedule).
+
+### Bloom filters
+
+A Bloom filter tells whether a row group may contain a value, without any order in the data. Use one for equality filters on ids that are in few row groups and can't be the sort column:
+
+```sql
+ALTER TABLE demo.events SET ('write.parquet.bloom-filter-enabled.column.request_id' = 'true');
+```
+
+It applies to files written afterwards. A filter on a value that is in most row groups saves nothing: with 40 events per user spread over 34 row groups, one for `user_id` ruled out only 6 to 12 of them, and the query took as long as without.
+
+## Predicates that prune
+
+iceblood inverts many functions into a range of the underlying column, so these need no rewriting:
+
+| Predicate | Prunes by |
+|---|---|
+| `ts >= '2026-05-10' AND ts < '2026-05-11'`, `ts::DATE = '2026-05-10'`, `date_trunc('month', ts) = '2026-05-01'` | Range of `ts` |
+| `year(ts) = 2026 AND month(ts) = 5` | Range of `ts` |
+| `ts > now() - INTERVAL 7 DAY`, `epoch_ms(ts) < 1769904000000` | Range of `ts` |
+| `ts AT TIME ZONE 'America/New_York' >= ...`, `time_bucket(...)` | Range of `ts` |
+| `user_id + 1 = 4243`, `user_id::VARCHAR = '4242'`, `coalesce(user_id, 0) = 4242` | Value of `user_id` |
+| `user_id IN (1, 7, 9)`, `user_id = 1 OR user_id = 9` | Each value |
+| `name LIKE 'abc%'`, `name ILIKE 'abc%'`, `lower(name) = 'abc'` | Prefix or value of `name` |
+| `ts >= (SELECT max(day) FROM loads)`, `JOIN` keys | Values found at run time |
+
+These read every file:
+
+| Predicate | Alternative |
+|---|---|
+| `month(ts) = 5` without a year | Add `ts >= ... AND ts < ...`. A month of any year isn't a range |
+| `strftime(ts, '%Y-%m') = '2026-05'`, `ts::VARCHAR LIKE '2026-05%'` | `date_trunc('month', ts) = '2026-05-01'` |
+| `user_id % 1000 = 42` | A column with the computed value, sorted by |
+| `user_id = 1 OR kind = 'x'`, unless both sides prune | `UNION ALL` of two queries, the second excluding the rows of the first |
+| `user_id <> 1`, `name LIKE '%abc%'` | For text, a [search index](search.md#substring-and-pattern-filters) |
+
+### Other query patterns
+
+- **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
+- **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
+- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files.
+- **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline
 
-Before fetching data pages, each scan eliminates work in stages:
+Before fetching data pages, each scan eliminates work in stages. The names in parentheses are the counters of [`--stats`](#cli-diagnostics---explain-and---stats):
 
-1. **Manifest & file pruning**: Drops manifests and data files using Iceberg partition values and column min/max bounds.
-2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
-3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
-4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
+1. **Manifest & file pruning** (`manifests_pruned`, `files_pruned`): Drops manifests and data files using Iceberg partition values and column min/max bounds.
+2. **Row-group & page skipping** (`groups_pruned`, `pages_pruned`, `dict_pruned`, `bloom_pruned`): Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
+3. **Column projection & late materialization** (`early`, `late`): Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
+4. **Metadata-only execution** (`counted`): Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
 5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. When the scan's side is computed too (`b.text::bigint = a.id`) and grouped, up to 1,024 keys filter the rows below the grouping, and the scan reads its other columns only for pages with matches. If a finished input has no rows, the remaining scans of the join are skipped.
-
-**Best practices**: Filter on partition columns when possible, sort data by common filter columns on `INSERT` or via `rewrite_data_files`, and compact small files so scans do not pay per-file request overhead.
 
 ## Profiling with `EXPLAIN` and `EXPLAIN ANALYZE`
 
@@ -32,7 +146,8 @@ network: 27 requests, 1.41 MB, first byte 15.33 ms median, 15.49 ms slowest
    merge                                                                                                    0.01 ms
 ```
 
-Reading the output:
+### Reading `EXPLAIN ANALYZE`
+
 - **Execution order**: Stages are printed in the order they executed; adaptive planning uses observed sizes of earlier stages to order subsequent joins.
 - **`expected` vs. `rows`**: Estimated vs. actual output rows per operator. For scans, `expected` reflects static scan predicates only (not runtime join keys pushed down from earlier stages). Blank estimates indicate unestimated operators.
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
@@ -41,6 +156,46 @@ Reading the output:
 - **`workers decoded ... waited`**: Wall time summed over worker threads. `decoded` covers the scan's jobs without the pipeline steps after it, so it includes time without a core when there are more threads than cores. Workers have nothing to do when they decode faster than data arrives, or when what is left can't be split further. On Linux the line also gives the CPU time of the scan's workers, network code and later steps included, and how long they were runnable without a core.
 - **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
 - **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
+
+### Example: a join
+
+This query sums the purchases of 200 VIP users in June. Nothing in it filters `events` by user directly:
+
+```sql
+EXPLAIN ANALYZE
+SELECT u.name, sum(e.amount) AS total
+FROM demo.events e JOIN demo.users u ON e.user_id = u.id
+WHERE u.vip AND e.kind = 'purchase' AND e.ts >= '2026-06-01'
+GROUP BY u.name ORDER BY total DESC LIMIT 5;
+```
+
+```text
+5 rows in 85.78 ms, of which planning 44.97 ms, 6.43 MB in 10 requests
+network: 42 requests, 7.17 MB, first byte 20.47 ms median, 23.22 ms slowest
+
+2. scan demo.users: 200 rows in 6.90 ms
+   read 200,000 rows of 1 of 1 files, 1 of 1 row groups, 39 pages with 131,352 bytes
+   step                                            expected            rows   all workers       elapsed
+   scan demo.users                                  200,000         200,000       5.70 ms
+   filter vip                                                           200       0.25 ms
+
+3. scan demo.events: 332 rows in 33.13 ms, 6.43 MB in 10 requests
+   read 1,288,713 rows of 1 of 6 files, 5 of 5 row groups, 237 pages with 6.38 MB; skipped 1 pages
+   scan demo.events                                 128,227             332       9.09 ms
+
+4. read a table: 164 rows in 0.20 ms
+   inner join with 332 rows on id = user_id             332             332       0.02 ms
+   into groups by name, aggregates: 1                 1,000             164       0.01 ms
+```
+
+(Abridged.) From top to bottom:
+
+1. The smaller input, `users`, ran first and left 200 keys.
+2. These keys were pushed into the scan of `events`, so 332 rows left the scan, not the 128,227 that the predicates on `kind` and `ts` alone let through (`expected`). The join itself had almost nothing to do.
+3. The predicate on `ts` pruned five of six files. Within the sixth, all row groups were read: the 200 users are scattered over all of them. In a table sorted by `user_id`, this stage could skip most pages.
+4. Planning, mostly round trips to the store, took half of the time. A second run in the same process doesn't repeat it.
+
+### Other plan formats
 
 Pass `EXPLAIN (ANALYZE, FORMAT JSON) <query>` for machine-readable JSON output. Over the HTTP server and ADBC, `EXPLAIN` returns DuckDB's `(explain_key, explain_value)` schema. Only `SELECT` queries are currently supported by `EXPLAIN`.
 
