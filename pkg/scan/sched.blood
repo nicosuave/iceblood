@@ -33,6 +33,9 @@ priv struct Local {
     priv slots: u64,
     /// The scan whose job is running, for [[fetch]] to tag requests with.
     priv scan: u64 = 0,
+    /// Reads of adjacent units, held back by [[fetch]] while `gathering` to go out as one request.
+    priv gathering: bool = false,
+    priv gathered: Vec<Parked> = [],
     /// Whether this worker only decodes, and leaves requests to others as an [[Errand]]: see [[objstore.Crew]].
     priv helper: bool = false,
 }
@@ -55,6 +58,8 @@ priv enum Then {
     /// Bloom filters that may rule out some of `units`.
     Blooms { file: u64, units: Vec<Unit> }
     Work { run: Run }
+    /// Reads of several units of a file that share their requests.
+    Batch { parts: Vec<Parked> }
     /// The footers and row indexes of an ORC file's stripes.
     Stripes { file: u64, orc: orc.File, had: Loaded }
     /// The start of an Avro file.
@@ -539,7 +544,17 @@ priv fn step<C, S: Sink<C>>(
                     run_local(mut w, shared, from.at, plan, pool, move u)?
                     finish(lock, 0)
                 } else {
+                    let more: Vec<Unit> = []
+                    if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
+                        let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
+                        let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
+                        let longest: u64 = request_length(io)
+                        more = lock.with(|mut s: State| -> Vec<Unit> { neighbours(mut s, u, free, longest) })
+                    }
+                    net.gathering = more.len() > 0
                     start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
+                    for x in move more { start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move x)? }
+                    if net.gathering { send_gathered(mut io, mut net, lock, from.at)? }
                 }
             } catch { e => give_up(lock, e) }
         }
@@ -728,6 +743,10 @@ priv fn send_out(lock: std.sync.Mutex<State>, move e: Errand) {
 /// Starts `p`'s fetch and keeps it until the bytes land.
 priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, move p: Parked) needs { std.sys.Dns } fails { ScanError } {
     if net.helper { return send_out(lock, .Fetch { url: url.clone(), what: move p }) }
+    if net.gathering && p.then is .Work { .. } {
+        net.gathered.push(move p)
+        return
+    }
     let id: u64 = net.free.try_pop() ?? net.parked.len()
     if id == net.parked.len() { net.parked.push(.None) }
     io.submit(id, url, p.into.at) catch { e => fail .Store { error: e.clone() } }
@@ -737,6 +756,52 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     q.scan = net.scan
     net.parked[id] = .Some(move q)
     lock.with(|mut s: State| { s.in_flight += 1 })
+}
+
+/// Takes further units of `u`'s file off the queue when more units are queued than the `free` connections could carry
+/// one by one: enough of them to spread the queue over those connections, up to `longest` bytes together.
+priv fn neighbours(mut s: State, u: Unit, free: u64, longest: u64) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let queued: u64 = s.ready.len() + 1
+    if queued <= free { return out }
+    let each: u64 = (queued - 1) / std.num.max(free, 1) + 1
+    let bytes: u64 = live_bytes(u, true) + live_bytes(u, false)
+    while out.len() + 1 < each && s.ready.len() > 0 {
+        let next: view Unit = s.ready[s.ready.len() - 1]
+        bytes += live_bytes(next, true) + live_bytes(next, false)
+        if next.file != u.file || bytes > longest { break }
+        if s.ready.try_pop() is .Some(x) { out.push(move x) }
+        s.begun += 1
+    }
+    out
+}
+
+/// Sends the gathered reads, as shared requests where that takes fewer of them.
+priv fn send_gathered(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str) needs { std.sys.Dns } fails { ScanError } {
+    net.gathering = false
+    let parts: Vec<Parked> = std.mem.take(mut net.gathered)
+    let wanted: Vec<objstore.Range> = []
+    for p in parts { for i in 0..p.into.at.offs.len() { wanted.push(objstore.Range { off: p.into.at.offs[i], len: p.into.at.lens[i] }) } }
+    let at: objstore.ReadPlan = objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST)
+    if at.offs.len() < wanted.len() { return fetch(mut io, mut net, lock, url, Parked { into: load(at), then: .Batch { parts: move parts } })? }
+    for p in move parts { fetch(mut io, mut net, lock, url, move p)? }
+}
+
+/// Gives every part of a landed batch its bytes.
+priv fn take_apart(move parts: Vec<Parked>, l: Loaded, scan: u64) -> Vec<Parked> {
+    let out: Vec<Parked> = []
+    for given in move parts {
+        let p: Parked = move given
+        p.scan = scan
+        let bytes: Vec<u8> = objstore.zeroed(p.into.at.total)
+        for i in 0..p.into.at.offs.len() {
+            let n: u64 = p.into.at.lens[i]
+            if l.at.locate(p.into.at.offs[i], n) is .Some(from) { objstore.copy_into(mut bytes, p.into.at.ats[i], l.bytes[from..from + n]) }
+        }
+        p.into.bytes = move bytes
+        out.push(move p)
+    }
+    out
 }
 
 /// Waits up to `wait` ms for the network and shares whatever landed.
@@ -757,10 +822,14 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
         }
         q.into.bytes = move f.bytes
         let scan: u64 = q.scan
-        let slot: Option<Parked> = .Some(move q)
+        let Parked { into, then, fill, .. } = move q
+        let ready: Vec<Parked> = match move then {
+            .Batch { parts } => take_apart(move parts, into, scan),
+            t => [Parked { into: move into, then: move t, fill: move fill, scan: scan }],
+        }
         locks[scan].with(|mut s: State| {
             s.in_flight -= 1
-            if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
+            while ready.try_pop() is .Some(x) { s.landed.push(move x) }
         })
     }
 }
@@ -946,6 +1015,8 @@ priv fn resume<C, S: Sink<C>>(
             if l.keep { pool.data.keep(url, l.at, move l.bytes) }
         }
         .Head { file } => head_landed(mut io, mut net, lock, plan, file, l.bytes)?,
+        // Taken apart when it landed.
+        .Batch { .. } => {}
         .Work { run } => {
             let r: Run = move run
             if r.u.avro is .Some(_) { return avro_landed(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, move l)? }
