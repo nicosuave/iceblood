@@ -1,0 +1,170 @@
+/// What a set that is kept between queries has said about the rows of data files. Neither changes: a data file's rows stay, and a key
+/// that was deleted after a row stays so while delete files are only added, which is when a set is kept at all. A query that comes back
+/// then needn't read the key columns and look every row up again. Two bits a row: whether it was looked up, and whether it is deleted.
+/// Whatever wasn't looked up, as a filter or a page's bounds had ruled it out, says nothing.
+///
+/// StarRocks and Doris find deleted rows when they write and store them as bitmaps. Here other engines write, and readers find them.
+namespace keyset
+
+/// The rows of data files that were looked up in one set.
+pub struct Marks {
+    /// Each file's place in `files`.
+    priv at: Map<str, u64>,
+    priv files: Vec<Marked>,
+    /// How many scans the set was lent to.
+    priv turn: u64,
+}
+
+/// A file's rows, 64 a word. Workers set the bits of rows of one file at the same time.
+priv struct Marked {
+    priv words: Vec<MarkedWord>,
+    /// The turn of the last scan that had the file.
+    priv used: u64,
+}
+
+priv struct MarkedWord {
+    priv asked: std.sync.Atomic<u64>,
+    /// Set before `asked` is, so that whoever sees a row there sees this too.
+    priv gone: std.sync.Atomic<u64>,
+}
+
+/// After so many scans that don't have a file what is known of it is dropped. The table may no longer have it.
+priv const UNUSED_TURNS: u64 = 64
+
+/// Says that a set is of no use to [[KeySet.told]].
+pub const UNMARKED: u64 = std.u64.MAX
+
+fn Marks.size(m: Marks) -> u64 {
+    let n: u64 = 0
+    for x in m.files { n += 64 + x.words.len() * 16 }
+    for f in m.at.keys_view() { n += f.len() + 16 }
+    n
+}
+
+priv fn blank_words(rows: u64) -> Vec<MarkedWord> { [MarkedWord { asked: std.sync.Atomic.new(0u64), gone: std.sync.Atomic.new(0u64) } for _ in 0..(rows + 63) / 64] }
+
+/// Has the set remember rows of data files, given with how many rows each has, from now on, and gives the number of each for
+/// [[KeySet.told]]. Files that would take it past `most` bytes are [[UNMARKED]].
+pub fn KeySet.mark_files(mut s: KeySet, files: Vec<(str, u64)>, most: u64) -> Vec<u64> {
+    let m: Marks = std.mem.replace<Option<Marks>>(mut s.marks, .None) ?? Marks { at: Map.new(), files: [], turn: 0 }
+    m.turn += 1
+    let size: u64 = s.size() + m.size()
+    let out: Vec<u64> = []
+    for (url, rows) in files {
+        if m.at.lookup(url) is .Some(k) {
+            let more: u64 = lend_file(mut m.files[k], rows, m.turn, size, most)
+            out.push(if more == UNMARKED { UNMARKED } else { k })
+            if more != UNMARKED { size += more }
+            continue
+        }
+        if size + rows / 4 + url.len() + 80 > most { out.push(UNMARKED); continue }
+        size += rows / 4 + url.len() + 80
+        out.push(m.files.len())
+        m.at.insert(url.clone(), m.files.len())
+        m.files.push(Marked { words: blank_words(rows), used: m.turn })
+    }
+    for x in mut m.files { if x.used + UNUSED_TURNS < m.turn { x.words = [] } }
+    s.marks = .Some(move m)
+    out
+}
+
+/// Notes that scan `turn` has file `x`, and gives how many bytes that took, or [[UNMARKED]] if there is no room.
+priv fn lend_file(mut x: Marked, rows: u64, turn: u64, size: u64, most: u64) -> u64 {
+    x.used = turn
+    if x.words.len() > 0 { return 0 }
+    if size + rows / 4 > most { return UNMARKED }
+    x.words = blank_words(rows)
+    rows / 4
+}
+
+/// Forgets which rows aren't deleted, as keys were added.
+fn KeySet.doubt_rest(s: KeySet) {
+    let .Some(m) = s.marks else { return }
+    for f in 0..m.files.len() { doubt_file(m.files[f].words) }
+}
+
+priv fn doubt_file(v: [MarkedWord]) { for w in 0..v.len { doubt_word(v[w]) } }
+
+priv fn doubt_word(w: MarkedWord) { w.asked.store(w.gone.load(.Relaxed), .Release) }
+
+/// Forgets all rows.
+fn KeySet.unmark(mut s: KeySet) { s.marks = .None }
+
+/// Of the 64 rows from row `at` on, those that were looked up, or that are `gone`. Rows past the end have no bits.
+@inline
+@overflow(wrap)
+priv fn bits_at(v: [MarkedWord], at: u64, gone: bool) -> u64 {
+    let (w, k): (u64, u64) = (at >> 6, at & 63)
+    let lo: u64 = word_at(v, w, gone) >> k
+    if k == 0 { lo } else { lo | word_at(v, w + 1, gone) << (64 - k) }
+}
+
+@inline
+priv fn word_at(v: [MarkedWord], w: u64, gone: bool) -> u64 { if w < v.len { word_of(v[w], gone) } else { 0 } }
+
+@inline
+priv fn word_of(w: MarkedWord, gone: bool) -> u64 { if gone { w.gone.load(.Relaxed) } else { w.asked.load(.Acquire) } }
+
+/// Marks the rows `asked` of the 64 from row `at` on, and which of them are `gone`.
+@inline
+@overflow(wrap)
+priv fn mark_at(v: [MarkedWord], at: u64, asked: u64, gone: u64) {
+    let (w, k): (u64, u64) = (at >> 6, at & 63)
+    mark_word(v, w, asked << k, gone << k)
+    if k != 0 { mark_word(v, w + 1, asked >> (64 - k), gone >> (64 - k)) }
+}
+
+@inline
+priv fn mark_word(v: [MarkedWord], w: u64, asked: u64, gone: u64) {
+    if asked == 0 || w >= v.len { return }
+    add_marks(v[w], asked, gone)
+}
+
+@inline
+priv fn add_marks(w: MarkedWord, asked: u64, gone: u64) {
+    if gone != 0 { add_bits(w.gone, gone) }
+    add_bits(w.asked, asked)
+}
+
+@inline
+priv fn add_bits(to: std.sync.Atomic<u64>, bits: u64) {
+    let now: u64 = to.load(.Relaxed)
+    while now | bits != now {
+        let (found, stored) = to.compare_exchange(now, now | bits, .Release, .Relaxed)
+        if stored { return }
+        now = found
+    }
+}
+
+/// Clears the bits of deleted rows in `sel`, whose first is row `first` of file `file`, if all of its rows were looked up before.
+/// Returns whether they were.
+pub fn KeySet.told(s: KeySet, file: u64, first: u64, mut sel: [u64]) -> bool {
+    let .Some(m) = s.marks else { return false }
+    if file >= m.files.len() { return false }
+    let v: [MarkedWord] = m.files[file].words
+    if !all_asked(v, first, sel) { return false }
+    for q in 0..sel.len {
+        let x: u64 = sel[q]
+        if x != 0 { sel[q] = x & (bits_at(v, first + q * 64, true) ^ std.u64.MAX) }
+    }
+    true
+}
+
+priv fn all_asked(v: [MarkedWord], first: u64, sel: [u64]) -> bool {
+    for q in 0..sel.len {
+        let x: u64 = sel[q]
+        if x != 0 && x & (bits_at(v, first + q * 64, false) ^ std.u64.MAX) != 0 { return false }
+    }
+    true
+}
+
+/// Remembers that of the rows `asked` those of `left` aren't deleted, and the others are.
+pub fn KeySet.tell(s: KeySet, file: u64, first: u64, asked: [u64], left: [u64]) requires asked.len == left.len {
+    let .Some(m) = s.marks else { return }
+    if file >= m.files.len() { return }
+    let v: [MarkedWord] = m.files[file].words
+    for q in 0..asked.len {
+        let x: u64 = asked[q]
+        mark_at(v, first + q * 64, x, x & (left[q] ^ std.u64.MAX))
+    }
+}
