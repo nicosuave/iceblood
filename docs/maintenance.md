@@ -126,7 +126,7 @@ CALL system.rewrite_table_path(table => 'sales.orders', source_prefix => 's3://o
 
 ## Statistics
 
-`compute_table_stats` counts the distinct values of each column (or of `columns => [...]`) into a Puffin file. The planner uses them to estimate joins and groupings. Without them it assumes defaults, such as 1,000 distinct values of a text column.
+`compute_table_stats` counts the distinct values of each column (or of `columns => [...]`) into a Puffin file. The planner uses them to estimate joins and groupings. Without them it assumes defaults, such as 1,000 distinct values of a text column. Counts serve all later snapshots until they are computed again. A count above a tenth of the rows is scaled with the table's row count.
 
 > [!NOTE]
 > The counts apply only to the snapshot for which they were computed, so the next write to the table disables them until the procedure runs again. They pay off for tables that are loaded in batches: run it as the last step of a load.
