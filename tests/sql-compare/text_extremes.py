@@ -24,10 +24,17 @@ def query():
         e, k = s(), C(['i % 10', 'i % 3', 'g', 'CASE WHEN i % 7 = 0 THEN NULL ELSE i % 10 END', '(i % 5) * 0.5::DOUBLE - 1', "DATE '2025-01-01' + (i % 9)::INT", '(i % 10)::HUGEINT * 100000000000000000000'])
         way = lambda: C(['', ' DESC']) + C(['', ' NULLS FIRST', ' NULLS LAST'])
         f = C(['', '', f' FILTER (WHERE {e} IS NOT NULL)', f' FILTER (WHERE i % {C([3, 1000])} = 0)'])
+        if R.random() < .6:
+            # Another text decides, and the values of its row are asked for, whatever their type. Rows level in both have the same i.
+            t = C(['s', 'z']); one = f"({C(['s', 'z'])} || '-' || i)"; v = [C([one, 's', 'z', 'g', 'i', "i * 0.5::DOUBLE", "i::HUGEINT * 10000000000000000000000", "DATE '2020-01-01' + i::INT", "CASE WHEN i % 4 = 0 THEN NULL ELSE i END", 'i % 2 = 0', "[i, g]"]) for _ in range(C([1, 1, 2, 3]))]
+            u = f"(CASE WHEN i <> 14 THEN coalesce({t}, '') || '-' || i END)"
+            by = C([f'({k}, {u})', f"{{'a': {k}, 'b': {u}}}", u])
+            order = C([f'{k}{way()}, {u}{way()}', f'{u}{way()}'])
+            return ', '.join(C([f'arg_min({x}, {by}){f}', f'arg_max({x}, {by}){f}', f'first({x} ORDER BY {order}){f}', f'last({x} ORDER BY {order}){f}']) for x in v)
         return C([f'arg_min({e}, ({k}, {e})){f}', f"arg_max({e}, {{'a': {k}, 'b': {e}}}){f}", f'first({e} ORDER BY {k}{way()}, {e}{way()}){f}', f'last({e} ORDER BY {k}{way()}, {e}{way()}){f}', f"({C(['min', 'max'])}({{'a': {C(['i % 10', 'g'])}, 'b': {e}}}){f}).{C('ab')}"])
     if R.random() < .4: agg = pick
     aggs = ', '.join([agg() for _ in range(R.randrange(1, 4))] + C([[], ['count(s)'], ['count(*)', 'max(i)'], ['any_value(g)'][:0]]))
-    source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT * FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a JOIN {C(tables)} b ON a.i = b.i)', f'(SELECT i, g, max(s) s, min(z) z FROM {t} GROUP BY i, g)'])
+    source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT i + 1000000 i, g, s, z FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a JOIN {C(tables)} b ON a.i = b.i)', f'(SELECT i, g, max(s) s, min(z) z FROM {t} GROUP BY i, g)'])
     where = C(['', '', f'WHERE i % {C([2, 500])} = 1', "WHERE s > '5'", 'WHERE false'])
     if R.random() < .3:
         # Results whose strings a later step compares: they need one number for each string.
@@ -40,7 +47,7 @@ def query():
 bad = 0
 for _ in range(N):
     q, opts = query(), C([[], [], ['--workers', '1'], ['--memory', '1']])
-    want = [['NULL' if v is None else str(v) for v in x] for x in db.execute(q).fetchall()]
+    want = [['NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v) for v in x] for x in db.execute(q).fetchall()]
     r = subprocess.run([BIN, '--no-init', *opts, q], capture_output=True, text=True)
     got = list(csv.reader(io.StringIO(r.stdout)))[1:]
     if r.returncode or [x or [''] for x in got] != want: bad += 1; print('BAD', opts, q, r.stderr[-300:], got[:2], want[:2], flush=True)
