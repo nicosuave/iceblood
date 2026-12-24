@@ -16,20 +16,20 @@ python3 run.py old=./iceblood-main new=./iceblood --ca /tmp/tls/ca.pem --duckdb 
 
 | Table | Partitions | Layout |
 |---|---|---|
-| `events` | `day(ts)`, 400 | 8 files of 456 MB, sorted by event with unordered timestamps; 9,800 small files; 89 columns; one manifest of 10 MB |
+| `events` | `day(ts)`, 365 | 8 files of 485 MB, sorted by event with unordered timestamps; 10,000 small files; 100 columns; one manifest of 12 MB |
 | `payments` | `day(created_at)`, 120 | One file of 150,000 rows a day |
 | `users` | `month(created_at)`, 24 | One file of 100,000 rows a month, with a wide JSON column |
-| `visits` | None | 100M rows, 74M position deletes |
+| `visits` | None | 100M rows, 50M position deletes |
 | `settings` | None | 1,000 rows |
 
-Each table has 5,200 snapshots, a metadata file of 4 MB.
+Each table has 5,000 snapshots, a metadata file of 4 MB.
 
 | Query | Shape |
 |---|---|
 | `constants_cte` | Bounds computed from a one-row CTE of constants, read by two scans |
 | `nine_ranges` | Four independent aggregates over nine seven-day ranges, joined at the end |
 | `correlated_few`, `correlated_empty` | Correlated `count` and `max` over an outer side of three rows, or none, with casts on both sides of the key |
-| `count_deletes` | `count(*)` over a table with 74M position deletes |
+| `count_deletes` | `count(*)` over a table with 50M position deletes |
 | `distinct_wide` | Ungrouped `count(DISTINCT)` on a nearly unique 48-byte string; also with 64 threads |
 | `distinct_union` | Three regex-filtered scans under `UNION ALL` into one `count(DISTINCT)` |
 | `json_carried` | A wide JSON column carried through a CTE, `UNION` and `LEFT JOIN` |

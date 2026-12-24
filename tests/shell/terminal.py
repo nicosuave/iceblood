@@ -5,7 +5,7 @@ import pyte
 
 
 class Terminal:
-    def __init__(self, binary, *args, cols=80, rows=30, home=None, env=None):
+    def __init__(self, binary, *args, cols=80, rows=30, home=None, env=None, cwd=None):
         self.home = home or tempfile.mkdtemp()
         self.screen = pyte.HistoryScreen(cols, rows, history=10_000)
         self.stream = pyte.ByteStream(self.screen)
@@ -13,6 +13,7 @@ class Terminal:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.environ.update({"HOME": self.home, "TERM": "xterm-256color", "NO_COLOR": "1", **(env or {})})
+            os.chdir(cwd or ".")
             os.execv(binary, [binary, *args])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
