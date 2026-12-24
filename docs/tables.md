@@ -62,7 +62,8 @@ TRUNCATE sales.orders;
 
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
-- **Optimistic concurrency**: If another writer commits first, `INSERT` commits on top. `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does: without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, up to 30 times.
+- **Commit retries**: A commit that loses to another writer is retried with a random pause, at least 20 times and for up to `commit.retry.total-timeout-ms` (default 2 minutes). While other writers commit to the same table, a session waits for up to one and a half statement lengths after its own commit, so that it can't starve them; a session that commits without a gap does so once every 20 commits.
+- **Optimistic concurrency**: If another writer commits first, `INSERT` commits on top. `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does: without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, at least 30 times and for up to 2 minutes.
 
 | Concurrent change | Conflicts with `DELETE`, `UPDATE`, `MERGE` |
 |---|---|
