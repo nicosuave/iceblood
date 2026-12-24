@@ -1,13 +1,11 @@
-/// The sides of a `UNION ALL` that each end in a grouping: a report over store, catalog and web sales, say. One after the
-/// other, each would wait for the network by itself. Here the small tables of all sides are read first, one after the other
-/// since each tells what to read next, and then the big scan that each grouping goes over, all at once. DuckDB runs the
-/// sides at once from the start (`PhysicalUnion::BuildPipelines` makes them independent pipelines), unless one of them can keep
-/// every core busy: see [[MANY_GROUPS]]. Groupings that a join puts side by side without any key are taken the same way, see
-/// [[has_no_ties]].
+/// Concurrent execution of independent aggregation pipelines: UNION ALL branches, uncorrelated aggregates under a join, and
+/// materialized CTEs. Run serially, each pays its own round trips to object storage. Dimension scans still run first, since their
+/// join keys prune the fact scans; the fact scans then share one I/O wait. DuckDB schedules union branches as independent
+/// pipelines from the start (`PhysicalUnion::BuildPipelines`) unless one can saturate all threads, see [[MANY_GROUPS]].
 namespace engine
 
-/// The groupings that the sides of the union `p` end in, with nothing but steps over their rows above them. A side can also
-/// join several of them: the sales of each store with what came back to it.
+/// The aggregates at the root of each UNION ALL branch of `p`, below filters, projections and windows only. A branch may also
+/// join several aggregates (TPC-DS Q77). Empty if any input of such a join is not an aggregate.
 priv fn groupings_in(mut r: Runner, p: Plan) -> Vec<Plan> {
     match p {
         .Aggregate { .. } => [p.clone()],
@@ -28,15 +26,15 @@ priv fn groupings_in(mut r: Runner, p: Plan) -> Vec<Plan> {
                 least = std.num.min(least, n)
                 most = std.num.max(most, n)
             }
-            // The keys of a much smaller one would leave little of the others to read.
+            // Join keys of a much smaller input would prune most of the larger scans.
             if most > least * MUCH_SMALLER { [] } else { out }
         }
         _ => [],
     }
 }
 
-/// Whether `p` joins groupings of which none can tell another what to read: a part and the whole that it is a share of, say.
-/// Those are as independent as the sides of a union. Totals without keys take no keys either, whatever compares them.
+/// Whether `p` joins aggregates with no predicate through which one could prune another's scan: a cross join, or scalar
+/// aggregates under any predicate. Those are as independent as UNION ALL branches.
 priv fn has_no_ties(p: Plan) -> bool {
     let .Region { inner: reg } = p else { return false }
     if reg.parts.len() < 2 || reg.hung.len() > 0 { return false }
@@ -45,7 +43,7 @@ priv fn has_no_ties(p: Plan) -> bool {
     reg.all.all(|e: exec.Ex| -> bool { outs.any(|ids: Vec<u64>| -> bool { e.within(ids) }) })
 }
 
-/// Whether `p` is one row of totals, with nothing but steps over it.
+/// Whether `p` is a scalar aggregate below filters and projections only.
 priv fn is_total(p: Plan) -> bool {
     match p {
         .Aggregate { agg, .. } => agg.keys.len() == 0 && agg.sets.len() == 0,
@@ -54,31 +52,130 @@ priv fn is_total(p: Plan) -> bool {
     }
 }
 
-/// How many times as many rows one input of a join has as another whose keys are worth waiting for.
+/// Whether the fact scans in `jobs` are small enough that saving round trips beats semi-join pruning between them.
+priv fn are_quick(r: Runner, jobs: Vec<(Pipe, exec.Finish)>) -> bool {
+    let rows: f64 = 0.0
+    for (p, _) in jobs { for x in branches_of(p) { if x.source is .Scan(d) { rows += scan_guess(r, d) } } }
+    rows <= ROWS_A_WAIT * (std.num.max(jobs.len(), 1) - 1).to_f64()
+}
+
+/// Rows that 4 cores decode, join and aggregate in about one round of object storage latency, so the budget per wait saved.
+/// TPC-DS Q4 at SF10 (20M rows in 3 scans): 0.7 s concurrent against 0.35 s serial, where each scan's keys prune 99% of the
+/// next. At SF1 (2M rows) concurrent execution saves 80 ms.
+priv const ROWS_A_WAIT: f64 = 1_200_000.0
+
+/// Whether aggregate `p` has only base tables below it. Results of a nested aggregate would be discarded if [[are_quick]]
+/// rejects the batch.
+priv fn is_over_tables(p: Plan) -> bool {
+    match p {
+        .Aggregate { input, .. } => reads_only_tables(input),
+        _ => false,
+    }
+}
+
+priv fn reads_only_tables(p: Plan) -> bool {
+    match p {
+        .Scan { .. } => true,
+        .Filter { .. } | .Project { .. } | .Region { .. } => p.inputs().all(|x: Plan| -> bool { reads_only_tables(x) }),
+        _ => false,
+    }
+}
+
+/// Runs the materialized CTEs that `p` reads and that are aggregates concurrently, and returns `p` with their results. With
+/// `inputs`, the aggregates joined directly in `p` are part of the batch. Join keys connect these, so [[are_quick]] decides once
+/// the dimension scans are done.
+priv fn tied_together(mut r: Runner, p: Plan, inputs: bool, pool: objstore.Pool) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let all: Vec<u64> = []
+    note_shared(r, p, mut all)
+    let groups: Vec<Plan> = []
+    let mine: Vec<u64> = []
+    for q in all {
+        let plan: Plan = r.shared[q].clone()
+        let some: Vec<Plan> = groupings_in(mut r, plan)
+        if some.len() == 0 || !some.all(|x: Plan| -> bool { is_over_tables(x) }) { continue }
+        mine.push(q)
+        groups.append_move(move some)
+    }
+    if inputs { groups.append_move(joined_groupings(mut r, p)) }
+    if groups.len() < 2 { return p.clone() }
+    let made: Vec<(Vec<u64>, u64)> = run_groupings(mut r, groups, true, pool)?
+    for q in mine { r.shared[q] = with_tables(r.shared[q], made) }
+    with_tables(p, made)
+}
+
+/// The base table aggregates that region `p` joins. Empty if it joins anything but those and CTEs, or if cardinalities differ
+/// by more than [[MUCH_SMALLER]].
+priv fn joined_groupings(mut r: Runner, p: Plan) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    let least: f64 = std.f64.INFINITY
+    let most: f64 = 0.0
+    for x in p.inputs() {
+        let n: f64 = quiet_guess(mut r, x)
+        least = std.num.min(least, n)
+        most = std.num.max(most, n)
+        if is_shared(x) { continue }
+        let some: Vec<Plan> = groupings_in(mut r, x)
+        if some.len() == 0 || !some.all(|g: Plan| -> bool { is_over_tables(g) }) { return [] }
+        out.append_move(move some)
+    }
+    if most > least * MUCH_SMALLER { [] } else { out }
+}
+
+priv fn is_shared(p: Plan) -> bool {
+    match p {
+        .Shared { .. } => true,
+        .Filter { input, .. } | .Project { input, .. } => is_shared(input),
+        _ => false,
+    }
+}
+
+/// Collects the CTEs below `p` that are not materialized yet and never evaluated per reader, see [[blocks]].
+priv fn note_shared(r: Runner, p: Plan, mut to: Vec<u64>) {
+    if p is .Recurse { .. } { return }
+    if p is .Shared { query, .. } {
+        if r.made[query] is .None && blocks(r, p) && !to.contains(query) { to.push(query) }
+        return
+    }
+    for x in p.inputs() { note_shared(r, x, mut to) }
+}
+
+/// Cardinality ratio between join inputs from which semi-join pruning is worth serial execution.
 priv const MUCH_SMALLER: f64 = 10.0
 
-/// The grouping that a side of a union ends in.
+/// Execution state of one aggregate of the batch.
 priv struct UnionSide {
-    /// Its table, once it has one.
+    /// Its result table, once finished.
     priv done: Option<u64>,
     priv input: Plan,
     priv agg: AggInfo,
-    /// How far its joins are, if it has any.
+    /// Join state, if it has joins.
     priv steps: Option<Steps>,
-    /// Its last pipeline, once nothing has to run before.
+    /// The final pipeline, once all build sides are done.
     priv last: Option<Unended> = .None,
-    /// Whether that makes so many groups that it keeps every core busy by itself.
+    /// Whether its group count is over [[MANY_GROUPS]].
     priv many: bool = false,
 }
 
-/// `p`, a union, with `groups`, which are the groupings in it, done and in tables.
+/// `p` with each of its aggregates `groups` replaced by its result.
 priv fn grouped_together(mut r: Runner, p: Plan, groups: Vec<Plan>, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    with_tables(p, run_groupings(mut r, groups, false, pool)?)
+}
+
+/// Runs `groups` concurrently and returns output columns and result table of each. If they are `tied` by join keys and
+/// [[are_quick]] rejects their fact scans, returns those finished so far. Dimension tables already read stay cached.
+priv fn run_groupings(mut r: Runner, groups: Vec<Plan>, tied: bool, pool: objstore.Pool) -> Vec<(Vec<u64>, u64)>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let sides: Vec<UnionSide> = []
     for x in groups { sides.push(start_side(mut r, x, pool)?) }
-    while sides.any(|x: UnionSide| -> bool { x.done is .None }) { next_round(mut r, mut sides, pool)? }
-    with_tables(p, [(groups[i].outputs(), sides[i].done ?? 0) for i in 0..groups.len()])
+    while sides.any(|x: UnionSide| -> bool { x.done is .None }) {
+        if !next_round(mut r, mut sides, tied, pool)? { break }
+    }
+    let out: Vec<(Vec<u64>, u64)> = []
+    for i in 0..groups.len() { if sides[i].done is .Some(t) { out.push((groups[i].outputs(), t)) } }
+    out
 }
 
 priv fn start_side(mut r: Runner, p: Plan, pool: objstore.Pool) -> UnionSide
@@ -95,9 +192,9 @@ priv fn start_side(mut r: Runner, p: Plan, pool: objstore.Pool) -> UnionSide
     }
 }
 
-/// Runs what each side needs next, side by side. While one needs a small table, only small ones are read: the big ones then
-/// come together, and are what the time goes to.
-priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// Runs the next pipeline of each side concurrently: small tables while any side still needs one, then all fact scans. False
+/// if the sides are `tied` and [[are_quick]] rejects those.
+priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, tied: bool, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     for x in mut sides { advance(mut r, mut x, pool)? }
     let who: Vec<u64> = []
     let jobs: Vec<(Pipe, exec.Finish)> = []
@@ -109,7 +206,7 @@ priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool
             if sides[i].last is .Some(e) {
                 if small && !is_small(r, e.from) { continue }
                 if sides[i].many {
-                    // After all others, and alone.
+                    // Last, and alone.
                     if alone is .None { alone = .Some(i) }
                     continue
                 }
@@ -118,12 +215,13 @@ priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool
                 continue
             }
             let .Some(a) = asked_by(sides[i]) else { continue }
-            // Sides that want the same table find it there in the next round.
+            // Deduplicated: the others read the cached table in the next round.
             if small && !is_small(r, a.from) || asks.any(|x: Ask| -> bool { is_same_scan(x, a) }) { continue }
             who.push(i)
             jobs.push((a.from.clone(), .Collect { ids: a.ids.clone() }))
             asks.push(move a)
         }
+        if tied && !small && (alone is .Some(_) || !are_quick(r, jobs)) { return false }
         if jobs.len() > 0 { break }
         if alone is .Some(i) { if sides[i].last is .Some(e) {
             who.push(i)
@@ -145,17 +243,17 @@ priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool
         take_step(mut r, mut s, made[k], pool)?
         sides[i].steps = .Some(move s)
     }
+    true
 }
 
-/// With more groups than this a grouping's own work takes longer than the network, and several at once are slower than one
-/// after the other: three times 2 million groups of 60 million rows take 10 s together and 3 s in turn. Three times 100,000
-/// take the same time either way. DuckDB has the sides of a union wait for each other too where one can use all threads
-/// (`CanSaturateThreads`).
+/// Above this group count hash aggregation dominates I/O latency, and concurrent aggregates thrash the caches: 3 times 2M
+/// groups over 60M rows take 10 s concurrently against 3 s serially, 3 times 100k take the same either way. DuckDB makes union
+/// branches depend on each other where one can use all threads (`CanSaturateThreads`).
 priv const MANY_GROUPS: f64 = 500_000.0
 
 priv fn asked_by(x: UnionSide) -> Option<Ask> { if x.steps is .Some(s) { s.ask.clone() } else { .None } }
 
-/// Goes on with a side until it needs something run.
+/// Advances a side until it needs a pipeline run.
 priv fn advance(mut r: Runner, mut x: UnionSide, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     if x.done is .Some(_) || x.last is .Some(_) { return }
     let below: Option<Pipe> = .None
@@ -177,13 +275,13 @@ priv fn advance(mut r: Runner, mut x: UnionSide, pool: objstore.Pool) needs { st
     x.many = x.agg.keys.len() > 0 && quiet_guess(mut r, .Aggregate { input: x.input.clone(), agg: x.agg.clone() }) > MANY_GROUPS
 }
 
-/// A table with at most this many rows takes about a round trip to read, however fast the network is.
+/// Tables up to this row count take about one round trip to read.
 priv const QUICK_TABLE: f64 = 500_000.0
 
-/// Whether `p` reads no big table.
+/// Whether `p` scans no table over [[QUICK_TABLE]].
 priv fn is_small(r: Runner, p: Pipe) -> bool { branches_of(p).all(|x: Pipe| -> bool { if x.source is .Scan(d) { r.stats[d.table].rows <= QUICK_TABLE } else { true } }) }
 
-/// Whether what `a` asks for serves `b` too.
+/// Whether the rows of scan `a` also answer `b`.
 priv fn is_same_scan(a: Ask, b: Ask) -> bool {
     let .Scan(d) = a.from.source else { return false }
     let .Scan(e) = b.from.source else { return false }
@@ -193,7 +291,7 @@ priv fn is_same_scan(a: Ask, b: Ask) -> bool {
     same_rows(Kept { scan: d.clone(), all: move all, ids: a.ids.clone(), made: 0 }, e, want, b.ids) is .Some(_)
 }
 
-/// `p` with a table for each grouping whose columns are in `made`.
+/// `p` with each aggregate whose output columns are in `made` replaced by that table.
 priv fn with_tables(p: Plan, made: Vec<(Vec<u64>, u64)>) -> Plan {
     match p {
         .Aggregate { .. } => {
@@ -206,20 +304,20 @@ priv fn with_tables(p: Plan, made: Vec<(Vec<u64>, u64)>) -> Plan {
     }
 }
 
-/// Runs pipelines to their ends, side by side where they can, and gives the table of each.
+/// Runs pipelines to completion, concurrently if at least two scan files, and returns the result table of each.
 priv fn finish_all(mut r: Runner, all: Vec<(Pipe, exec.Finish)>, pool: objstore.Pool) -> Vec<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if pool.stopped() { fail .Scan { error: .Cancelled } }
     let scans: u64 = 0
     for (p, _) in all { if branches_of(p).any(|x: Pipe| -> bool { x.source is .Scan(_) }) { scans += 1 } }
-    // Without two that read files there is nothing to wait for together.
+    // A single file scan has no I/O wait to share.
     let out: Vec<u64> = if scans > 1 { finish_waiting(mut r, all, pool)? } else { [] }
     if out.len() == 0 { for (p, end) in all { out.push(finish(mut r, p, end, pool)?) } }
     out
 }
 
-/// [[finish_all]] in one run, or nothing where that can't be.
+/// [[finish_all]] as one concurrent run. Empty if the executor can't combine them.
 priv fn finish_waiting(mut r: Runner, all: Vec<(Pipe, exec.Finish)>, pool: objstore.Pool) -> Vec<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {

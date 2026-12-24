@@ -1,6 +1,6 @@
-# sides.py BIN SEED N: UNION ALLs whose sides each end in a grouping over joins, as TPC-DS Q5, Q33, Q60 and Q80 have
-# them, or in a join of two groupings as in Q77, with the sides run together and with `--without together`. Also totals and groupings that are put side by side
-# without a key, as in Q61. Against DuckDB, over the tables of mk.py.
+# sides.py BIN SEED N: random queries for the concurrent aggregates of pkg/engine/together.blood, checked against DuckDB with
+# and without `--without together`, over the tables of mk.py. UNION ALL branches over joins (TPC-DS Q5, Q33, Q60, Q80) and over
+# joined aggregates (Q77), cross-joined aggregates (Q61), aggregates and CTEs connected by join keys (Q4, Q31, Q58).
 from place import TESTS
 import csv, io, random, re, subprocess, sys, threading, duckdb
 
@@ -42,7 +42,7 @@ def pair(number, keys):
 
 
 def share():
-    """Totals next to each other in one row, or groupings that nothing or a filter on both compares."""
+    """Cross-joined aggregates, now and then with a predicate over both."""
     n = R.randrange(2, 4)
     keys = [R.choice([0, 0, 1]) for _ in range(n)] if R.random() < 0.4 else [0] * n
     parts = ', '.join(f'({side(lambda i: R.choice(NUMBERS), k, i)}) p{i}' for i, k in enumerate(keys))
@@ -50,8 +50,23 @@ def share():
     return out + R.choice(['', '', ' where p0.v0 <= p1.v0', ' where p0.v1 = p1.v1', ' where p1.v2 > 3', ' where p0.v0 + p1.v0 > 10'])
 
 
+def tied():
+    """Aggregates joined on their group keys, inline or as CTEs with one or more readers, sometimes one over another."""
+    n, keys = R.randrange(2, 4), R.choice([1, 2])
+    parts = [side(lambda i: R.choice(NUMBERS), keys, i) for i in range(n)]
+    if R.random() < 0.3: return f'select p0.*, p1.v0, p1.v1 from ({parts[0]}) p0 {R.choice(["join", "left join"])} ({parts[1]}) p1 on p0.y = p1.y' + R.choice(['', ' where p0.v0 > 2'])
+    if R.random() < 0.3: parts[1] = f'select 1 n, y, sum(v0) v0, max(v1) v1, count(*) v2 from w0 group by y'
+    named = 'with ' + ', '.join(f'w{i} as ({p})' for i, p in enumerate(parts))
+    reads = list(range(n)) + [R.randrange(n) for _ in range(R.randrange(3))]
+    out = f'{named} select r0.y, {", ".join(f"r{k}.v{R.randrange(3)} c{k}" for k in range(len(reads)))} from w{reads[0]} r0'
+    for k, w in enumerate(reads[1:], 1): out += f' {R.choice(["join", "join", "left join"])} w{w} r{k} on r{k - 1}.y = r{k}.y' + R.choice(['', '', f' and r{k}.v0 > 1'])
+    return out + R.choice(['', '', ' where r0.v1 > 2', ' where r0.y in (select y from w1)'])
+
+
 def query():
-    if R.random() < 0.25: return share()
+    shape = R.random()
+    if shape < 0.15: return share()
+    if shape < 0.45: return tied()
     keys = R.choice([0, 1, 1, 1, 2, 2])
     # All sides give numbers in the same columns, but not from the same aggregate.
     body = ' union all '.join(pair(n, keys) if keys and R.random() < 0.25 else side(lambda i: R.choice(NUMBERS), keys, n) for n in range(R.randrange(2, 5)))
