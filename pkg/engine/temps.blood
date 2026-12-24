@@ -1,0 +1,181 @@
+/// Temporary tables and views. A table is one of Iceberg's in a directory that goes with the session, so everything that
+/// tables can do works on it, and a view is a query that the session keeps.
+namespace engine
+
+priv struct TempView {
+    priv name: str,
+    priv columns: Vec<str>,
+    priv query: sql.Query,
+}
+
+/// The directory of the tables, once there is one, and how many it has had.
+priv struct Temps {
+    priv dir: str = "",
+    priv made: u64 = 0,
+    priv views: Vec<TempView> = [],
+}
+
+/// Removes what lasts no longer than the session.
+pub fn Lake.close(mut l: Lake) needs { std.sys.Fs } {
+    if l.temps.dir.len() == 0 { return }
+    std.sys.Fs.remove_tree(l.temps.dir) catch { std.sys.IoError { .. } => return }
+    l.temps.dir = ""
+    l.kept.tables = []
+}
+
+/// Where in the session's list the temporary table `name` is.
+fn Lake.temp_table(l: Lake, name: Vec<str>) -> Option<u64> {
+    let n: str = sql.temp_name(name) ?? return .None
+    for i in 0..l.kept.tables.len() { if std.text.eq_ignore_ascii_case(l.kept.tables[i].0, n) { return .Some(i) } }
+    .None
+}
+
+fn Lake.temp_view(l: Lake, name: Vec<str>) -> Option<u64> {
+    let n: str = sql.temp_name(name) ?? return .None
+    for i in 0..l.temps.views.len() { if std.text.eq_ignore_ascii_case(l.temps.views[i].name, n) { return .Some(i) } }
+    .None
+}
+
+/// The place of a new table called `name`.
+fn Lake.temp_place(mut l: Lake, name: str, dir: str) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    if l.temps.dir.len() == 0 {
+        let b: Vec<u8> = std.sys.Random.bytes(12) catch { _ => fail said("there are no random numbers to name a temporary directory by") }
+        if dir.len() == 0 { fail said("there is no directory for temporary tables: SET temp_directory = '..'") }
+        let top: str = whole_path(dir)?
+        let made: str = "$top/iceblood-tables-${std.enc.hex_str(b)}"
+        std.sys.Fs.make_dir_all(made) catch { e => fail .Disk { what: "$e" } }
+        l.temps.dir = move made
+    }
+    l.temps.made += 1
+    // The name is there for whoever reads an error. Not every one can be a directory's.
+    let plain: bool = name.len() < 60 && !std.bytes.of_str(name).any(|c: u8| -> bool { !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') })
+    "${l.temps.dir}/${l.temps.made}/${if plain { name } else { "table" }}"
+}
+
+/// What of the session a transaction can take back.
+priv struct Own {
+    priv tables: Vec<(str, str)>,
+    priv views: Vec<TempView>,
+    priv macros: Vec<sql.Macro>,
+}
+
+fn Lake.own(l: Lake) -> Own { Own { tables: l.kept.tables.clone(), views: l.temps.views.clone(), macros: l.kept.macros.clone() } }
+
+fn Lake.restore(mut l: Lake, was: Own) {
+    l.kept.tables = was.tables.clone()
+    l.temps.views = was.views.clone()
+    l.kept.macros = was.macros.clone()
+}
+
+/// Whether `name` is the place of a temporary table.
+fn Lake.is_temp_place(l: Lake, name: Vec<str>) -> bool { l.temps.dir.len() > 0 && name.len() == 1 && name[0].starts_with("${l.temps.dir}/") }
+
+/// Whether `s` only changes which temporary tables and views there are.
+priv fn session_only(s: sql.Statement, l: Lake) -> bool {
+    match s {
+        .CreateTable { .. } | .CreateView { .. } => is_temp(s),
+        .Drop { kind: .Table, name, .. } | .Alter { name, change: .RenameTable { .. }, .. } => l.temp_table(name) is .Some(_),
+        .Drop { kind: .View, name, .. } | .RenameView { name, .. } => l.temp_view(name) is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn create_temp_table(j: Job, c: sql.CreateTable, mut lake: Lake, pool: objstore.Pool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let name: str = sql.temp_name(c.name) ?? fail said("a temporary table's name has no schema before it")
+    if lake.temp_view(c.name) is .Some(_) { fail said("$name is a temporary view") }
+    let old: Option<u64> = lake.temp_table(c.name)
+    if old is .Some(_) && !c.replace {
+        if c.absent { return .None }
+        fail .Ledger { error: .Exists { name: c.name.clone() } }
+    }
+    let place: str = lake.temp_place(name, j.limits.dir)?
+    let n: Option<u64> = create_table(j, sql.CreateTable { name: [place.clone()], replace: false, ..c.clone() }, mut lake, pool)?
+    // The query of the new one may have read the old one.
+    if old is .Some(i) { drop_temp_table(i, mut lake, pool)? }
+    lake.kept.tables.push((move name, move place))
+    n
+}
+
+priv fn drop_temp_table(i: u64, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let place: str = lake.kept.tables[i].1.clone()
+    lake.kept.tables = [lake.kept.tables[k].clone() for k in 0..lake.kept.tables.len() if k != i]
+    // A transaction may bring it back. The session's end removes it in any case.
+    if lake.turn is .None { remove_dir(place, pool)? }
+}
+
+priv fn create_temp_view(j: Job, v: ViewText, q: sql.Query, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let name: str = sql.temp_name(v.name) ?? fail said("a temporary view's name has no schema before it")
+    if lake.temp_table(v.name) is .Some(_) { fail said("$name is a temporary table") }
+    if j.known.len() > 0 { fail said("a view can't have parameters") }
+    let old: Option<u64> = lake.temp_view(v.name)
+    if old is .Some(_) && !v.replace {
+        if v.absent { return }
+        fail .Ledger { error: .Exists { name: v.name.clone() } }
+    }
+    // Planning it finds what is wrong with it.
+    let .Query { query } = lake.fill_in(.Query { query: q.clone() }, j.text, [], j.limits)? else { return }
+    let (names, _, _) = prepare_query(query, j.text, [], mut lake, pool)?.columns()
+    if v.columns.len() > names.len() { fail said("view $name has ${names.len()} columns, not ${v.columns.len()}") }
+    // It is looked up by its name, so it can't read what it hides.
+    if names_in(query).paths.any(|p: Vec<str>| -> bool { p.len() == 1 && std.text.eq_ignore_ascii_case(p[0], name) }) { fail said("view $name would read itself") }
+    if old is .Some(i) { lake.forget_temp_view(i) }
+    lake.temps.views.push(TempView { name: name, columns: v.columns.clone(), query: q.clone() })
+}
+
+fn Lake.forget_temp_view(mut l: Lake, i: u64) { l.temps.views = [l.temps.views[k].clone() for k in 0..l.temps.views.len() if k != i] }
+
+priv fn is_temp(s: sql.Statement) -> bool { match s { .CreateTable { make } => make.temp, .CreateView { temp, .. } => temp, _ => false } }
+
+/// Does `s` if it is about a temporary table or view as a whole, and returns whether it was, with the rows of a new table.
+priv fn change_temps(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Option<Option<u64>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    match s {
+        .CreateTable { make } if make.temp => { return .Some(create_temp_table(j, make, mut lake, pool)?) }
+        .CreateView { name, replace, absent, columns, query, text, temp: true } => create_temp_view(j, ViewText { name: name.clone(), replace: replace, absent: absent, columns: columns.clone(), text: text.clone() }, query, mut lake, pool)?,
+        .Drop { kind: .Table, name, .. } if lake.temp_table(name) is .Some(_) => { if lake.temp_table(name) is .Some(i) { drop_temp_table(i, mut lake, pool)? } }
+        .Drop { kind: .View, name, .. } if lake.temp_view(name) is .Some(_) => { if lake.temp_view(name) is .Some(i) { lake.forget_temp_view(i) } }
+        .Alter { name, change: .RenameTable { to }, .. } if lake.temp_table(name) is .Some(_) => {
+            if lake.temp_table([to.clone()]) is .Some(_) || lake.temp_view([to.clone()]) is .Some(_) { fail .Ledger { error: .Exists { name: [to.clone()] } } }
+            if lake.temp_table(name) is .Some(i) { lake.kept.tables[i] = (to.clone(), lake.kept.tables[i].1.clone()) }
+        }
+        .RenameView { name, to, .. } if lake.temp_view(name) is .Some(_) => {
+            if lake.temp_table([to.clone()]) is .Some(_) || lake.temp_view([to.clone()]) is .Some(_) { fail .Ledger { error: .Exists { name: [to.clone()] } } }
+            if lake.temp_view(name) is .Some(i) { lake.temps.views[i].name = to.clone() }
+        }
+        .CreateView { query, temp: false, .. } => {
+            // Other sessions couldn't read it.
+            for p in names_in(query).paths {
+                if lake.temp_view(p) is .Some(_) { fail said("a view that outlives the session can't read the temporary view ${p[p.len() - 1]}") }
+                if lake.temp_table(p) is .Some(_) { fail said("a view that outlives the session can't read the temporary table ${p[p.len() - 1]}") }
+            }
+            return .None
+        }
+        _ => return .None,
+    }
+    .Some(.None)
+}
+
+/// Takes the temporary views out of `todo`, puts them into `out`, and puts what they read into `todo`.
+priv fn open_temp_views(mut todo: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool, mut out: Vec<TableInfo>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if lake.temps.views.len() == 0 { return }
+    let k: u64 = 0
+    while k < todo.len() {
+        let .Some(i) = lake.temp_view(todo[k]) else {
+            k += 1
+            continue
+        }
+        let name: Vec<str> = todo[k].clone()
+        todo = [todo[x].clone() for x in 0..todo.len() if x != k]
+        let v: TempView = lake.temps.views[i].clone()
+        let .Query { query } = lake.fill_in(.Query { query: v.query.clone() }, "getvariable current_setting", [], Limits {})? else { continue }
+        let t: TableInfo = view_info(name, ViewInfo { query: move query, columns: v.columns.clone(), space: [] })
+        out.push(t.clone())
+        for n in open_inside(t, mut lake, pool, mut out)? { if !todo.contains(n) && !out.any(|o: TableInfo| -> bool { o.path == n }) { todo.push(n.clone()) } }
+    }
+}
+
+/// Tables and views for `SHOW TABLES`.
+fn Lake.temp_names(l: Lake) -> Vec<str> {
+    let out: Vec<str> = [t.0.clone() for t in l.kept.tables]
+    for v in l.temps.views { out.push(v.name.clone()) }
+    out
+}

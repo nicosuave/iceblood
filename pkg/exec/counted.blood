@@ -1,0 +1,124 @@
+/// Rows put together by group where there are few groups. Counting each group's rows says where they go, which takes a
+/// third of the memory that sorting them does, and page faults are most of what a sort of this size costs. It is what a
+/// radix sort does once, for a key that fits its digit.
+namespace exec
+
+/// A table's rows, group after group and otherwise in their order.
+priv struct Grouped {
+    priv order: Vec<u32>,
+    /// Where each group starts in that, and where it ends.
+    priv starts: Vec<u32>,
+    priv ends: Vec<u32>,
+}
+
+/// Bits of a key by which rows are counted. The counts of a stretch then stay in the second level cache.
+priv const COUNTED_BITS: u64 = 14
+/// A stretch has at least this many times as many rows as there may be keys.
+priv const ROWS_A_KEY: u64 = 16
+
+/// The rows of `r` by their columns `by`, if the values of these are few enough to count.
+priv fn count_groups(cx: Context, r: Rows, by: Vec<u64>) -> Option<Grouped> needs { std.tasks.Tasks } {
+    let keys: Vec<SortKey> = [SortKey { id: 0, descending: false, nulls_first: true } for _ in by]
+    let (words, _) = rank_wide(r, keys, by, cx.dicts, dict_names(r, by), by.len())
+    if words.len() > 1 || r.n == 0 { return .None }
+    let size: u64 = if words.len() == 0 { 1 } else if words[0].bits > COUNTED_BITS { return .None } else { 1 << words[0].bits }
+    let each: u64 = std.num.max(std.num.max(SPLIT_ROWS, size * ROWS_A_KEY), (r.n + cx.workers - 1) / cx.workers)
+    let parts: Vec<u64> = [k * each for k in 0..(r.n + each - 1) / each]
+    let done: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic<u64, (Vec<u32>, Vec<u32>)>(parts, 1, |from: u64| -> (Vec<u32>, Vec<u32>) {
+        let to: u64 = std.num.min(from + each, r.n)
+        if words.len() == 0 { ([i.to_u32() for i in from..to], [0, (to - from).to_u32()]) } else { rows_by_key(words[0].vals[from..to], from, size) }
+    })
+    let out = Grouped { order: Vec.filled<u32>(r.n, 0), starts: [], ends: [] }
+    // Where the rows that a stretch has of a key go, by place.
+    let runs: Vec<Run> = []
+    let at: u64 = 0
+    for v in 0..size {
+        let from: u64 = at
+        for p in 0..done.len() {
+            let (lo, hi): (u64, u64) = (done[p].1[v].to_u64(), done[p].1[v + 1].to_u64())
+            if hi == lo { continue }
+            runs.push(Run { to: at, part: p, from: lo, n: hi - lo })
+            at += hi - lo
+        }
+        if at > from {
+            out.starts.push(from.to_u32())
+            out.ends.push(at.to_u32())
+        }
+    }
+    std.tasks.par_for_chunks_mut<u32>(mut out.order.slice_mut(0, r.n), RANKED, |k: u64, mut to: [u32]| {
+        let from: u64 = k * RANKED
+        // The last run that starts at or before this place.
+        let (lo, hi): (u64, u64) = (0, runs.len())
+        while hi - lo > 1 {
+            let mid: u64 = (lo + hi) / 2
+            if runs[mid].to <= from { lo = mid } else { hi = mid }
+        }
+        for q in lo..runs.len() {
+            let x: Run = runs[q]
+            if x.to >= from + to.len() { break }
+            copy_part(done[x.part].0[x.from..x.from + x.n], x.to, from, mut to)
+        }
+    })
+    .Some(move out)
+}
+
+@derive(Copy)
+priv struct Run {
+    priv to: u64,
+    priv part: u64,
+    priv from: u64,
+    priv n: u64,
+}
+
+/// The numbers of rows with the keys `xs`, counted from `base`, by key, and where each key's start.
+@overflow(wrap)
+priv fn rows_by_key(xs: [u64], base: u64, size: u64) -> (Vec<u32>, Vec<u32>) {
+    let next: Vec<u32> = Vec.filled<u32>(size + 1, 0)
+    for x in xs { next[x + 1] = next[x + 1] + 1 }
+    for v in 0..size { next[v + 1] = next[v + 1] + next[v] }
+    let starts: Vec<u32> = next.clone()
+    let out: Vec<u32> = Vec.filled<u32>(xs.len(), 0)
+    for i in 0..xs.len() {
+        let x: u64 = xs[i]
+        out[next[x].to_u64()] = (base + i).to_u32()
+        next[x] = next[x] + 1
+    }
+    (move out, move starts)
+}
+
+/// The same for any keys and an order within the groups, by sorting.
+priv fn sort_groups(cx: Context, r: Rows, by: Vec<u64>, order: Vec<SortKey>, order_at: Vec<u64>) -> Grouped needs { std.tasks.Tasks } {
+    if order.len() == 0 { match count_groups(cx, r, by) {
+        .Some(g) => return move g,
+        .None => {}
+    } }
+    let lane: Lane = make_lane(cx, r, by, order, order_at)
+    let starts: Vec<u32> = group_starts(lane.part)
+    let ends: Vec<u32> = [lane.part_end[s.to_u64()] for s in starts]
+    Grouped { order: std.mem.replace<Vec<u32>>(mut lane.order, []), starts: move starts, ends: move ends }
+}
+
+/// Rows that [[Context.comes_often]] looks at, and how many in 64 of them have to repeat another.
+priv const LOOKED_AT: u64 = 65_536
+priv const SEEN_BEFORE: u64 = 6
+
+/// Whether rows with the same values in the columns `ids` are common in a large table, by rows from all over it. With
+/// 300,000 different ones, a tenth of those looked at repeat another.
+@overflow(wrap)
+pub fn Context.comes_often(cx: Context, table: u64, ids: Vec<u64>) -> bool {
+    let n: u64 = cx.rows(table)
+    if n < LOOKED_AT * 8 || cx.on_disk(table) { return false }
+    let step: u64 = n / LOOKED_AT
+    let all: Vec<u64> = Vec.filled<u64>(LOOKED_AT, 0)
+    for id in ids {
+        let c: view Col = cx.stored(table, id)
+        for i in 0..LOOKED_AT {
+            let v: u64 = if c.has(i * step) { c.vals[i * step].to_u64() } else { 0x5bd1_e995 }
+            all[i] = (all[i] ^ v ^ (all[i] >> 29)) * 0x9e37_79b9_7f4a_7c15
+        }
+    }
+    all.sort()
+    let same: u64 = 0
+    for i in 1..LOOKED_AT { if all[i] == all[i - 1] { same += 1 } }
+    same * 64 >= LOOKED_AT * SEEN_BEFORE
+}
