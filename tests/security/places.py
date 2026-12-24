@@ -216,6 +216,7 @@ def clients(d):
                 f"insert into {t} select a from read_parquet('{at}/data/*.parquet')", f"create table {t}2 with (location = '{at}/y') as select 1 a",
             ]:
                 assert "--allow-paths" in ask(q), q
+            for f in ["iceberg_scan", "iceberg_snapshots", "query_table"]: assert "there is no table" in ask(f"from {f}('{at}')"), f
             # A statement stands alone here, so nothing can be kept back for a later one.
             for q in [f"begin; alter table {t} set ('write.data.path' = '{at}/data'); insert into {t} values (2); commit", "begin", "create temp table z as select 1", "create macro z(x) as x + x"]:
                 assert ask(q) != "", q
