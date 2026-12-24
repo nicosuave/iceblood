@@ -25,6 +25,10 @@ def atom(c):
     return rnd.choice([lambda:like(f'%{p}%'),lambda:like(f'%{p}%'),lambda:like(f'%{p}%{q}%'),lambda:like(p+'%'),lambda:like('%'+p),lambda:like(p),
         lambda:f"{c} LIKE {quote('%'+p.replace('!','!!').replace('%','!%').replace('_','!_')+'%')} ESCAPE '!'",lambda:f'contains({c}, {quote(p)})',lambda:f"{c} <> ''",lambda:f'{c} IS NOT NULL',lambda:f'({like("%"+p+"%")} OR {like("%"+q+"%")})',lambda:f'k < {rnd.randrange(1,9)}',lambda:f'{c} = {quote(p)}'])()
 def query(t):
+    if rnd.random()<.4:
+        # The first strings in an order, where the scan leaves out the ones past the last that is kept.
+        c=rnd.choice('st'); w=' AND '.join(atom(rnd.choice('sst')) for _ in range(rnd.choice([1,1,2]))); o=c+rnd.choice(['',' DESC',' NULLS FIRST',' DESC NULLS LAST']); n=rnd.choice([1,5,20,300])
+        return rnd.choice([f'SELECT {c} FROM {t} WHERE {w} ORDER BY {o} LIMIT {n}',f'SELECT {c} FROM {t} ORDER BY {o} LIMIT {n}',f'SELECT {c}, id FROM {t} WHERE {w} ORDER BY {o}, id LIMIT {n}',f'SELECT DISTINCT {c} FROM {t} WHERE {w} ORDER BY {o} LIMIT {n}',f'SELECT {c}, count(*) FROM {t} WHERE {w} GROUP BY {c} ORDER BY {o} LIMIT {n}'])
     w=' AND '.join(atom(rnd.choice('sst')) for _ in range(rnd.choice([1,1,2,3])))
     return rnd.choice([f'SELECT count(*), sum(id) FROM {t} WHERE {w}',f'SELECT count(*), min(s), max(t) FROM {t} WHERE {w}',f'SELECT k, count(*), min(t), sum(length(s)) FROM {t} WHERE {w} GROUP BY k ORDER BY k',
         f'SELECT s, count(*) AS c, min(id) FROM {t} WHERE {w} GROUP BY s ORDER BY c DESC, min(id) LIMIT 5',f'SELECT id, s, t FROM {t} WHERE {w} ORDER BY id LIMIT 7',f'SELECT s, t FROM {t} WHERE {w} ORDER BY s{rnd.choice([""," DESC"," NULLS FIRST"])}, t LIMIT 7',f'SELECT count(*) FROM {t} WHERE {w} AND s IN (SELECT t FROM {t} WHERE k = 1)'])
