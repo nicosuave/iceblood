@@ -30,7 +30,8 @@ try:
     for e in before:
         assert open(f'/proc/{e}/oom_score_adj').read().strip() == '500'
         limits = open(f'/proc/{e}/limits').read()
-        assert '1000000000' in next(l for l in limits.splitlines() if l.startswith('Max data size')), limits
+        # 1000 MB and the stacks of the 128 threads that wait for slow clients.
+        assert str(1_000_000_000 + 128 * 8 * 1024 * 1024) in next(l for l in limits.splitlines() if l.startswith('Max data size')), limits
     assert open(f'/proc/{p.pid}/oom_score_adj').read() == open('/proc/self/oom_score_adj').read()
     t0 = time.time()
     status, body = ask('/v1/query', Q)
