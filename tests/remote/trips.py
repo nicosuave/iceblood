@@ -129,6 +129,11 @@ for n,folder in ('pos','s3://wh'),('vec','s3://w3'):
     for _ in range(3): _,_,p=run(f"select (select count(b) from {n}0 where a>=1000) m,(select sum(a) from {n}0 where b>'x100') n,(select count(b) from {n}1 where a>=2000) k",'--workers','16',folder=folder); again+=[x for x in set(p) if '/data/' in x and p.count(x)>1]
     check(f'two scans of {n}: files read again',again,[])
 LISTS=True
+# A file too long for the read of its end, whose start is asked for along with it, and one too long for both.
+os.makedirs(R+'wh/half')
+for n,rows,waits in ('h',60000,1),('long',200000,2):
+    f=R+f'wh/half/{n}.parquet'; pq.write_table(pa.table({c:pa.array([(i*7919+k)%1000003 for i in range(rows)],pa.int32()) for k,c in enumerate('abcd')}),f,compression='none',use_dictionary=False)
+    LOG.clear(); a=run_all(f"select sum(a),count(d) from read_parquet('s3://wh/half/{n}.parquet')"); check(f'a file of {os.path.getsize(f)} bytes: answer',a,[f'{sum(i*7919%1000003 for i in range(rows))},{rows}']); check(f'a file of {os.path.getsize(f)} bytes: waits',len(waves()),waits)
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
