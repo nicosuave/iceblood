@@ -190,7 +190,7 @@ The size was the open question. A directory entry grows by the pairs beyond the 
 | Milvus | | Single compaction once 20% of a segment is deleted |
 | iceblood | Reads the texts again | Reads the vectors again, into the clusters that exist |
 
-- **After compaction** iceblood knows which old row became which new one: U3 keeps that map until the commit. Passing it to the index update would allow renumbering of both kinds. Text needs no tokenizing. Vector codes stay valid as they are, since they depend only on the vector and the centroid. Today every compacted file is tokenized or encoded again.
+- **After compaction** iceblood knows which old row became which new one: U3 keeps that map until the commit. Passing it to the index update would allow renumbering of both kinds. Text needs no tokenizing. Vector codes stay valid as they are, since they depend only on the vector and the centroid. At the time of the review every compacted file was tokenized or encoded again. *Built since* for both, see SV7.
 - **Bytes are not the argument.** Row T10 is right that the text index is about as large as the compressed texts (521 against 586 MB). CPU is, and for vectors bytes too: codes are 108 bytes per copy, the vector 3,072.
 - **Safeguards in the sources.** Doris merges only if analyzer, positions and lengths are configured equally and otherwise rebuilds from rows; its row-id map is checked for shape, bounds, order and full coverage before use. ClickHouse rebuilds if a source part lacks a substream that the result needs. Rows must ascend after renumbering, or posting lists have to be sorted again: a sorted rewrite breaks that, a bin-packing one doesn't.
 - **Dead rows.** Rows of files that are gone stay in a part until it is joined. The paper on [vector indexes in Puffin](https://arxiv.org/abs/2606.04196) rebuilds a shard over 20% dead rows, as Milvus does with a segment. We rewrite when most rows are gone.
@@ -224,8 +224,8 @@ Both inputs should run concurrently and share the read of the final rows.
 |---|---|---|
 | `LIKE '%x%'`, regular expressions | ClickHouse walks the sorted dictionary with an automaton and seeks past ranges that can't match (`TextIndexDictionaryDFA`). Lance has trigram bitmaps and an FM-index; [#13123](https://github.com/lance-format/lance/pull/13123) cut the latter's cold requests from 58,747 to 11,854 | Dictionary walk first: no new blob. A pattern that may span words needs the separators handled, or a scan. Always recheck on the text |
 | Substrings across words | Sparse n-grams (ClickHouse; SereneDB reports 4.3 times fewer postings read than trigrams with a larger index); bigram bit vectors for logs, 2.1% of the data ([arXiv 2510.10348](https://arxiv.org/abs/2510.10348)) | A separate index kind, only if dictionary walks don't suffice |
-| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range; cap the number of words |
-| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | The same walk as for `LIKE` |
+| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range. Built since: `hasTokenPrefix` |
+| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | A walk over the dictionary blocks that can have such words. Built since: `hasTokenFuzzy` |
 | Ranking over several columns | BM25F (`combined_fields` in Lance and Lucene) | Needs lengths and statistics per column, which each index has |
 | Phrase with gaps, proximity | Lucene slop, Lance, turbopuffer | Positions suffice |
 | Highlighting | turbopuffer, Tantivy | From the text of the ten rows |

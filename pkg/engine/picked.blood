@@ -1,5 +1,6 @@
-/// Lists of JSON values and structs from JSON of which only some elements or fields are read: those are extracted alone.
-/// `WITH t AS (SELECT json_extract_string(j, ['a', 'b']) AS x FROM ..) SELECT x[1] FROM t` never makes the list.
+/// Lists and structs of which only some elements or fields are read, made from JSON or of other expressions: those are
+/// computed alone. `WITH t AS (SELECT json_extract_string(j, ['a', 'b']) AS x FROM ..) SELECT x[1] FROM t` never makes the
+/// list, and `SELECT x.a FROM (SELECT {'a': n, 'b': md5(t)} AS x FROM ..)` never the hash.
 /// Malformed JSON fails as before, since each element needs the whole document to be checked.
 namespace engine
 
@@ -10,42 +11,64 @@ priv struct Pick {
     priv id: u64,
 }
 
-/// Whether the statement makes such lists or structs. Asked before CTEs are inlined, as [[picked]] copies what is below each
-/// operator, which takes quadratic time over a long chain of them.
-priv fn makes_picked(s: Statement) -> bool { makes_from_json(s.plan) || s.params.any(|q: Param| -> bool { makes_from_json(q.plan) }) || s.shared.any(|p: Plan| -> bool { makes_from_json(p) }) }
-
-priv fn makes_from_json(p: Plan) -> bool {
-    for e in own_expressions(p) { if is_from_json(e) { return true } }
-    for i in p.inputs() { if makes_from_json(i) { return true } }
-    false
+/// Whether the statement makes such lists or structs. Asked before CTEs are inlined, when no plan is deep.
+priv fn makes_picked(s: Statement) -> bool {
+    let (made, read): (bool, bool) = (false, false)
+    note_parts(s.plan, mut made, mut read)
+    for q in s.params { note_parts(q.plan, mut made, mut read) }
+    for p in s.shared { note_parts(p, mut made, mut read) }
+    made && read
 }
 
-priv fn is_from_json(e: exec.Ex) -> bool {
-    if e.op is .Call(.Json(.Many | .To)) { return true }
-    for a in e.args { if is_from_json(a) { return true } }
-    false
+/// Notes whether `p` makes a list or a struct, and whether it reads one part of a column.
+priv fn note_parts(p: Plan, mut made: bool, mut read: bool) {
+    if made && read { return }
+    for e in own_expressions(p) { note_made(e, mut made, mut read) }
+    for i in p.inputs() { note_parts(i, mut made, mut read) }
 }
 
-/// `p` with such elements extracted where the list or struct was, which nothing may read then.
+priv fn note_made(e: exec.Ex, mut made: bool, mut read: bool) {
+    made = made || e.op is .Pack | .Call(.Json(.Many | .To))
+    read = read || e.op is .Call(.ItemAt | .FieldOf)
+    for a in e.args { note_made(a, mut made, mut read) }
+}
+
+/// `p` with such elements extracted where the list or struct was, which nothing may read then. The operators of long chains are
+/// rebuilt around what is below them, since [[Plan.over]] would copy that once for each.
 priv fn picked(p: Plan, shapes: Vec<Vec<iceberg.Part>>, mut columns: Vec<ColumnInfo>) -> Plan {
-    let below: Vec<Plan> = p.inputs()
-    if below.len() == 0 { return p.clone() }
-    let q: Option<Plan> = .None
-    if p is .Project { .. } | .Aggregate { .. } {
-        let own: Vec<exec.Ex> = own_expressions(p)
-        for c in below[0].outputs() {
-            let picks: Vec<Pick> = []
-            if !only_picks(own, c, mut picks, mut columns) || picks.len() == 0 { continue }
-            let .Some(made) = pick_in(below[0], c, picks, shapes, mut columns) else { continue }
-            let (reads, ids): (Vec<exec.Ex>, Vec<u64>) = ([x.read.clone() for x in picks], [x.id for x in picks])
-            let new: Plan = if q is .Some(x) { mapped_here(x, reads, ids) } else { mapped_here(p, reads, ids) }
-            own = own_expressions(new)
-            q = .Some(new)
-            below = [made]
+    match p {
+        .Project { input, .. } | .Aggregate { input, .. } => {
+            let top: Plan = p.over([Plan.One])
+            let below: Option<Plan> = .None
+            let own: Vec<exec.Ex> = own_expressions(p)
+            let todo: Vec<u64> = input.outputs()
+            let at: u64 = 0
+            while at < todo.len() {
+                let c: u64 = todo[at]
+                at += 1
+                let picks: Vec<Pick> = []
+                if !only_picks(own, c, mut picks, mut columns) || picks.len() == 0 { continue }
+                let made: Option<Plan> = if below is .Some(x) { pick_in(x, c, picks, shapes, mut columns) } else { pick_in(input, c, picks, shapes, mut columns) }
+                if made is .None { continue }
+                let ids: Vec<u64> = [x.id for x in picks]
+                top = mapped_here(top, [x.read.clone() for x in picks], ids)
+                own = own_expressions(top)
+                // What was taken may itself be a list or a struct of which only a part is read.
+                todo.append_copy(ids)
+                below = move made
+            }
+            let from: Plan = if below is .Some(x) { picked(x, shapes, mut columns) } else { picked(input, shapes, mut columns) }
+            match top {
+                .Project { items, .. } => Plan.Project { input: move from, items: items.clone() },
+                .Aggregate { agg, .. } => Plan.Aggregate { input: move from, agg: agg.clone() },
+                _ => p.clone(),
+            }
         }
+        .Filter { input, all } => Plan.Filter { input: picked(input, shapes, mut columns), all: all.clone() },
+        .Sort { input, keys, limit, offset } => Plan.Sort { input: picked(input, shapes, mut columns), keys: keys.clone(), limit: limit, offset: offset },
+        .Join { left, right, join } => Plan.Join { left: picked(left, shapes, mut columns), right: picked(right, shapes, mut columns), join: join.clone() },
+        _ => p.over([picked(i, shapes, mut columns) for i in p.inputs()]),
     }
-    let kept: Vec<Plan> = [picked(i, shapes, mut columns) for i in below]
-    if q is .Some(new) { new.over(kept) } else { p.over(kept) }
 }
 
 /// Notes the elements that `all` read of column `c`. False if one reads it as a whole.
@@ -100,6 +123,7 @@ priv fn pick_in(p: Plan, c: u64, picks: Vec<Pick>, shapes: Vec<Vec<iceberg.Part>
 /// What `read` takes from the value of `e`, without the rest of it.
 priv fn taken_alone(e: exec.Ex, read: exec.Ex, shapes: Vec<Vec<iceberg.Part>>) -> Option<exec.Ex> {
     let k: i64 = read.args[1].v
+    if e.op == .Pack && e.typ is .Nested(s) { return part_of_pack(e, read, shapes[s.to_u64()][0].form) }
     if e.op == .Call(.Json(.Many)) && read.op == .Call(.ItemAt) {
         // From 1, or back from the last with -1.
         let n: i64 = e.args.len().to_i64() - 1
@@ -117,3 +141,28 @@ priv fn taken_alone(e: exec.Ex, read: exec.Ex, shapes: Vec<Vec<iceberg.Part>>) -
     }
     .None
 }
+
+/// The argument of the constructor `e` that `read` asks for. `.None` if the others have to be computed: a random number or a
+/// sequence moves on with each value, and a cast or a function that refuses its argument fails the query. Integer overflow in a part
+/// that nobody reads is not reported, as it isn't in a column that nobody reads.
+priv fn part_of_pack(e: exec.Ex, read: exec.Ex, form: iceberg.Form) -> Option<exec.Ex> {
+    if e.args.any(|a: exec.Ex| -> bool { a.draws() || refuses(a) }) || read.args[1].op != .Const { return .None }
+    let (k, n): (i64, i64) = (read.args[1].v, e.args.len().to_i64())
+    let i: i64 = match form {
+        .Struct if read.op == .Call(.FieldOf) => k,
+        .List if read.op == .Call(.ItemAt) => if k < 0 { n + k } else { k - 1 },
+        _ => { return .None }
+    }
+    if i < 0 || i >= n { return if form == .List { .Some(exec.Ex.null(read.typ)) } else { .None } }
+    let a: exec.Ex = e.args[i.to_u64()].clone()
+    if a.typ == .Null { return .Some(exec.Ex.null(read.typ)) }
+    if a.typ == read.typ { .Some(move a) } else { .None }
+}
+
+/// Whether `e` can end the query with an error other than integer overflow.
+priv fn refuses(e: exec.Ex) -> bool {
+    e.args.any(|a: exec.Ex| -> bool { refuses(a) }) || !overflows(e) && fails_itself(e)
+}
+
+/// Arithmetic, or the check that its result fits a narrower type. The same check of a cast is one.
+priv fn overflows(e: exec.Ex) -> bool { e.op is .Add | .Sub | .Mul | .Neg || e.op == .Call(.Maths(.Within)) && e.args[0].op is .Add | .Sub | .Mul | .Neg }

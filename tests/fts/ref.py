@@ -31,3 +31,17 @@ def has(t,q,mode):
     if mode=='any': return any(x in a for x in b)
     if mode=='all': return all(x in a for x in b)
     return any(a[i:i+len(b)]==b for i in range(len(a)))
+def errors(a,b):
+    """How many characters more, less or other, or neighbours swapped, turn a into b, none changed twice: the whole table, written plainly."""
+    d=[[i+k if i*k==0 else 0 for k in range(len(b)+1)] for i in range(len(a)+1)]
+    for i in range(1,len(a)+1):
+        for k in range(1,len(b)+1):
+            d[i][k]=min(d[i-1][k]+1,d[i][k-1]+1,d[i-1][k-1]+(a[i-1]!=b[k-1]))
+            if i>1 and k>1 and a[i-1]==b[k-2] and a[i-2]==b[k-1]: d[i][k]=min(d[i][k],d[i-2][k-2]+1)
+    return d[-1][-1]
+_near={}
+def near(a,b,most):
+    if abs(len(a)-len(b))>most: return False
+    k=(a,b)
+    if k not in _near: _near[k]=errors(a,b)
+    return _near[k]<=most
