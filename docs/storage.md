@@ -35,7 +35,7 @@ USE prod.shop;
 - **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, [session state](sql.md#session-state) (`SET`, `CREATE MACRO`, `PREPARE`), and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
-- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, make sure that only you can read the file. Errors, plans, and logs never show the values in a secret.
+- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, restrict its file permissions to your user. Errors, plans, and logs never show the values in a secret.
 - **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
 #### `ATTACH` and `CREATE SECRET` options
@@ -64,7 +64,7 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may be files on this machine. Always allowed for a catalog on `localhost` |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Nor can another catalog register, or remove files of, a table that was read from a `READ_ONLY` one in the same session. This guards against mistakes; to keep others from writing, give them credentials that can't.
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Within a session, registering a table loaded from a `READ_ONLY` catalog in another catalog, or removing its files through one, is refused as well. `READ_ONLY` is a client-side guard, not access control; enforce read-only access with credentials.
 
 #### DuckDB Iceberg documentation compatibility
 
@@ -115,6 +115,10 @@ iceblood tables
 
 - **Vended credentials**: Temporary S3, GCS, or Azure credentials returned by the catalog are scoped to that table's objects and automatically refreshed before expiration.
 - **Remote signing**: If a catalog does not vend storage credentials but supports remote signing, iceblood signs storage requests through the catalog (at the cost of an extra round trip per request).
+- **Several catalogs**: A catalog's keys and endpoint count for its own tables only, even if it returns keys for a whole bucket that another catalog has tables in. If two attached catalogs place a table at the same location and name different servers or signers for it, reading it fails. Attach one of them, or create a secret whose `SCOPE` is longer than the table's location. Cached data is kept apart by catalog too.
+- **Paths that you type**: `COPY ... TO`, files read by path or pattern, and `--folder` use your own settings, not a catalog's. If you have none for that store, a file in an attached catalog's table can still be read with the catalog's keys, but never written.
+- **Your own keys and a catalog's endpoint**: If a catalog names an endpoint (`s3.endpoint`) but no keys, your S3 keys sign requests to it. The secret key never leaves, but the server sees the signature and session token, so this needs an `https://` or loopback endpoint. For any other, set the same address in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure tokens, keys and signatures would be the server's to use, so they are never sent to an endpoint that only the catalog named.
+- **Other hosts**: A catalog may name another host for signing requests, refreshing keys, or its own API, and iceblood sends its token there. If the catalog is at `https://`, that host has to be too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
 
 ## Table name resolution and `--folder` mode
@@ -128,7 +132,7 @@ Catalog sources apply in the following precedence order (later overrides earlier
 
 Name resolution rules:
 - **With an attached catalog**: `catalog.namespace.table`, `namespace.table` (in the active catalog), or `table` (in the active catalog and namespace).
-- **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it lists `metadata/` and `data/` in any case, to read manifests and footers sooner; that needs no permission to list, only goes faster with it.
+- **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it also lists `metadata/` and `data/` to prefetch manifests and footers. `LIST` permission is optional and only improves latency.
 - **Quoted paths and URLs**: Double-quoted or single-quoted paths/URLs can reference a directory-backed Iceberg table directly, or standalone [Parquet](parquet.md) and [JSON](json.md) files.
 - **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
@@ -146,7 +150,8 @@ Tables and standalone files can reside in any of the following stores. All excep
 Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
 - **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
-- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores).
+- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A file without a certificate is an error.
+- **Link-local addresses**: Tables, files and catalogs are not read at `169.254.0.0/16`, `fe80::/10` or `fd00:ec2::/32`, where clouds give machines their credentials, unless `AWS_ENDPOINT_URL` or a secret's `ENDPOINT` names a store there.
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
 
@@ -186,7 +191,7 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
 
-- **Precedence**: Credentials vended by a catalog come first, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
 - **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
 - **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
@@ -222,6 +227,8 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `there is no table at ...` | Target directory has no `metadata/` folder. Verify `--folder` or catalog setup. For standalone files, use a `.parquet`/`.json` path or `read_parquet` / `read_json`. |
 | `no files match ...` | Glob pattern matched zero files. Pass `allow_empty = true` if empty matches should return zero rows. |
 | `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
+| `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
+| `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is plain `http://` on another machine. If you trust it, set it as `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
 | `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |

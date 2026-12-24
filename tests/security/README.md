@@ -1,14 +1,19 @@
-# Attacks
+# Security regression tests
 
-What the security reviews tried, each of which has to be refused. The scripts talk to servers and catalogs that they start
-themselves on this machine, and to nothing else.
+Regression tests for path confinement, delete safety and decoding of malformed files. Each script starts its own servers
+and stub catalogs on loopback.
 
 ```sh
-pip install -r ../requirements.txt
-blood build iceblood.main -o iceblood
-python tests/security/places.py iceblood
+pip install -r tests/requirements.txt
+blood build iceblood.main --release -o iceblood
+python3 tests/security/places.py ./iceblood
+python3 tests/security/files.py ./iceblood            # or: files.py ./iceblood dv variant
 ```
 
-| Script | What it tries |
+| Script | Coverage |
 |---|---|
-| `places.py` | Reading, writing and removing files elsewhere: as a client of a server without `--allow-paths`, as a REST catalog that says where its tables are, by copying over a `READ_ONLY` catalog's files, and by registering a table of a `READ_ONLY` catalog in another. And queries nested or chained so far that they could end the stack |
+| `places.py` | Out-of-root reads, writes and deletes through a server without `--allow-paths`, table locations supplied by a REST catalog, `COPY TO` and `register_table` against a `READ_ONLY` catalog, expression and CTE nesting limits |
+| `files.py` | Malformed Parquet, ORC, Avro, Puffin and manifest files, checked for error text, runtime and peak RSS, plus unusual but valid files that must still be read |
+
+Related: `tests/cloud-stores/hostile.py` (credential scoping, endpoint validation), `tests/adbc/check_hostile.py` (malformed
+Arrow IPC), and `hostile_tests.blood` in `pkg/iceberg`, `pkg/avro`, `pkg/orc`, `pkg/parquet` and `pkg/fts`.

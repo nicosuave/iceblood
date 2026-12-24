@@ -8,6 +8,7 @@ refuse("a CA that isn't trusted", lambda: connect(**{"adbc.iceblood.token": "ses
 refuse("no token", lambda: connect(**trust), "UNAUTHENTICATED", "28000")
 refuse("a wrong token", lambda: connect(**trust, **{"adbc.iceblood.token": "x"}), "UNAUTHENTICATED", "28000")
 refuse("no CA file", lambda: connect(**{"adbc.iceblood.ca_file": "/nope"}), "can't be read")
+refuse("a CA file without a certificate", lambda: connect(**{"adbc.iceblood.ca_file": __file__}), "has no certificate")
 conn = connect(**trust, **{"adbc.iceblood.token": "sesame"})
 check("one row", lambda: alive(conn))
 

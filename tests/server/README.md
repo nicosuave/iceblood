@@ -4,7 +4,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 
     pip install pyarrow polars duckdb pyiceberg[sql-sqlite] numpy
     blood build iceblood.main -o /tmp/iceblood
-    python run.py /tmp/iceblood            # all of them, about two minutes
+    python run.py /tmp/iceblood            # all of them, about five minutes
     python run.py /tmp/iceblood hard wide  # some of them
 
 `run.py` makes the tables on first use (about 6 million rows, in `/tmp/iceblood-test-warehouse` or
@@ -20,7 +20,10 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `many_queries.py` | 9,800 small queries in a row and side by side, none refused |
 | `cancel_joins.py` | Cancelling in the middle of large joins, within a second |
 | `crash.py` | Engines killed while they send, and a client that leaves. With a crash build (below), crashes beside other queries |
+| `stuck.py` | An engine that ignores a cancel, or whose client left, is ended and replaced. Starts its own server |
 | `hard.py` | Malformed requests, cancelling, 48 clients at once, HTTPS and tokens |
+| `greedy.py` | Connections that are silent, never finish what they send or never read keep nobody out, and a slow reader gets everything. Starts its own servers |
+| `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |
 | `spill.py` | `--memory`: the same answer, and no files left after an engine or the server is killed. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
 

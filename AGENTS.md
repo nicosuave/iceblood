@@ -11,3 +11,16 @@ If main has changed a package that the pull request changes too since its checks
 as `blood test pkg/engine` (70 seconds; `pkg/exec` with `--release`). Two changes that compile together can still undo each
 other: one rewrites a filter by its shape, the other gives it a new one. This is a local run only. If it passes, merge at once
 and don't wait for new checks.
+
+Write commits, pull requests, docs and code comments for database engineers. Use the standard technical term (predicate pushdown,
+row group, cold cache, p50 latency), be precise and dense, and don't paraphrase or explain terms the reader knows.
+
+Commit and pull request titles are `area: what changed`, imperative, about 60 characters at most, one change each:
+`bench: separate process startup from query latency`. Details go in the body.
+
+Squash-merge every pull request. The squash commit's title is the pull request's title plus its number (`bench: pin lake files in page
+cache (#312)`), and its body is a short summary, not the list of commits. Branch each pull request from current main: after a squash, the
+old branch's commits aren't in main's history, so building on it causes conflicts.
+
+    gh api -X PUT repos/nicosuave/iceblood/pulls/<n>/merge -f merge_method=squash \
+      -f commit_title='area: what changed (#<n>)' -f commit_message='<summary>'

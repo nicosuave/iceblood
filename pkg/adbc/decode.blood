@@ -10,12 +10,18 @@ pub struct Decoder {
     pub dicts: Vec<Dictionary>,
     priv lz4: lz4.DecompressScratch,
     priv zstd: std.compress.zstd.DecompressScratch,
+    /// The values of each dictionary have this type.
+    priv types: Map<i64, arrow.DataType>,
+    /// What becomes the `uses` of the dictionary that is being read.
+    priv uses: Vec<(u64, u64)>,
 }
 
 pub struct Dictionary {
     pub stream: u64,
     pub id: i64,
     pub values: Column,
+    /// Dictionaries that its values are in, and how many values each of them must have.
+    priv uses: Vec<(u64, u64)>,
 }
 
 @derive(Copy)
@@ -49,7 +55,9 @@ pub fn Decoder.start(message: [u8]) -> Decoder fails { client.Error } {
         let r = arrow.StreamReader.with_options(message, READ)?
         r.schema().to_owned()
     } catch { e => fail unreadable(e) }
-    Decoder { schema: schema, dicts: [], lz4: lz4.DecompressScratch.new(), zstd: std.compress.zstd.DecompressScratch.new() }
+    let types: Map<i64, arrow.DataType> = Map.new()
+    gather_types(schema.fields, mut types)?
+    Decoder { types: types, uses: [], schema: schema, dicts: [], lz4: lz4.DecompressScratch.new(), zstd: std.compress.zstd.DecompressScratch.new() }
 }
 
 pub fn Decoder.shape(d: Decoder) -> Shape { shape_of_schema(d.schema) }
@@ -61,6 +69,7 @@ pub fn Decoder.batch(mut d: Decoder, message: [u8], stream: u64) -> Column fails
         let root: arrow.FbTable = arrow.FbTable.root(message[m.fb_start..m.fb_start + m.fb_len])?
         let .Some(t) = root.get_table(8)? else { fail corrupt("it has no header") }
         let fields: Vec<arrow.Field> = d.schema.fields.clone()
+        d.uses.clear()
         d.columns(message, t, m.body_start, m.body_len, fields, stream)?
     } catch {
         client.Error { kind, message: text, sqlstate, status } => fail client.Error { kind: kind, message: text, sqlstate: sqlstate, status: status }
@@ -77,13 +86,16 @@ pub fn Decoder.dictionary(mut d: Decoder, message: [u8], stream: u64) fails { cl
         let id: i64 = t.get_i64(4, 0)?
         if t.get_bool(8, false)? { fail client.Error.new(.Unsupported, "the server sent a delta dictionary") }
         let .Some(data) = t.get_table(6)? else { fail corrupt("a dictionary has no values") }
-        let .Some(of) = find_values(d.schema.fields, id) else { fail corrupt("a dictionary belongs to no column") }
+        let .Some(of) = d.types.lookup(id) else { fail corrupt("a dictionary belongs to no column") }
+        d.uses.clear()
         let batch: Column = d.columns(message, data, m.body_start, m.body_len, [arrow.Field.new("", move of, true)], stream)?
         let .Some(values) = batch.kids.try_pop() else { fail corrupt("a dictionary has no values") }
         // It outlives its message.
-        let kept = Dictionary { stream: stream, id: id, values: owned(values, message) }
+        let kept = Dictionary { stream: stream, id: id, values: owned(values, message), uses: std.mem.take(mut d.uses) }
         for i in 0..d.dicts.len() {
             if d.dicts[i].stream == stream && d.dicts[i].id == id {
+                // Dictionaries that came before may have values in this one.
+                for x in d.dicts { for (k, n) in x.uses { if k == i && n > kept.values.length { fail outside() } } }
                 d.dicts[i] = move kept
                 return
             }
@@ -93,26 +105,6 @@ pub fn Decoder.dictionary(mut d: Decoder, message: [u8], stream: u64) fails { cl
         client.Error { kind, message: text, sqlstate, status } => fail client.Error { kind: kind, message: text, sqlstate: sqlstate, status: status }
         _ => fail corrupt("its header can't be read")
     }
-}
-
-/// The type of the values in dictionary `id`.
-priv fn find_values(fields: Vec<arrow.Field>, id: i64) -> Option<arrow.DataType> {
-    for f in fields {
-        let inside: Vec<arrow.Field> = match f.data_type {
-            .Dictionary { value_type, .. } => {
-                if f.dict_id == .Some(id) { return .Some(value_type.get()) }
-                [arrow.Field.new("", value_type.get(), true)]
-            }
-            .List { item } | .LargeList { item } | .FixedSizeList { item, .. } => [item.get()]
-            .Map { entries, .. } => [entries.get()]
-            .Struct { fields: inner } => inner.clone()
-            _ => []
-        }
-        if inside.len() > 0 {
-            if find_values(inside, id) is .Some(t) { return .Some(t) }
-        }
-    }
-    .None
 }
 
 priv fn owned(c: Column, message: [u8]) -> Column {
@@ -175,7 +167,7 @@ priv fn Decoder.column(mut d: Decoder, message: [u8], mut w: Walk, f: arrow.Fiel
         }
         .FixedSizeBinary { byte_width } => {
             if byte_width < 0 { fail corrupt("a column has a negative width") }
-            c.slabs.push(d.sized(message, mut w, length * byte_width.to_u64())?)
+            c.slabs.push(d.sized(message, mut w, times(length, byte_width.to_u64())?)?)
         }
         .List { item } | .LargeList { item } | .Map { entries: item, .. } => {
             let large: bool = f.data_type is .LargeList { .. }
@@ -187,7 +179,7 @@ priv fn Decoder.column(mut d: Decoder, message: [u8], mut w: Walk, f: arrow.Fiel
         }
         .FixedSizeList { item, list_size } => {
             let kid: Column = d.column(message, mut w, item.view(), depth + 1)?
-            if list_size < 0 || kid.length < length * list_size.to_u64() { fail corrupt("a list has too few items") }
+            if list_size < 0 || kid.length < times(length, list_size.to_u64())? { fail corrupt("a list has too few items") }
             c.kids.push(move kid)
         }
         .Struct { fields } => {
@@ -198,13 +190,20 @@ priv fn Decoder.column(mut d: Decoder, message: [u8], mut w: Walk, f: arrow.Fiel
             }
         }
         .Dictionary { key_type, .. } => {
-            let width: u64 = match key_type { .Int8 | .UInt8 => 1, .Int16 | .UInt16 => 2, .Int32 | .UInt32 => 4, .Int64 | .UInt64 => 8 }
-            c.slabs.push(d.sized(message, mut w, length * width)?)
+            let (width, signed): (u64, bool) = match key_type {
+                .Int8 => (1, true), .UInt8 => (1, false), .Int16 => (2, true), .UInt16 => (2, false),
+                .Int32 => (4, true), .UInt32 => (4, false), .Int64 => (8, true), .UInt64 => (8, false),
+            }
+            let keys: Slab = d.sized(message, mut w, length * width)?
             let id: i64 = f.dict_id ?? 0
             for i in 0..d.dicts.len() {
                 if d.dicts[i].stream == w.stream && d.dicts[i].id == id { c.dict = .Some(i) }
             }
-            if c.dict is .None { fail corrupt("a dictionary is missing") }
+            let .Some(k) = c.dict else { fail corrupt("a dictionary is missing") }
+            let n: u64 = values_needed(slab_view(keys, message), width, signed, slab_view(c.slabs[0], message), length)?
+            if n > d.dicts[k].values.length { fail outside() }
+            if n > 0 { d.uses.push((k, n)) }
+            c.slabs.push(move keys)
         }
         _ => {
             let .Some(width) = f.data_type.primitive_byte_width() else { fail corrupt("it has a column of an unknown type") }
