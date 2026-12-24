@@ -1,0 +1,114 @@
+/// `fuse((SELECT key, score ..), (SELECT key, score ..))` in `FROM`: one ranking made of two, as of a text and a vector search.
+///
+/// It is written out as a query: each ranking's values become shares from 0 to 1, or parts of a reciprocal rank, and those of a key
+/// are added up. After Lance's hybrid search and Elasticsearch's linear retriever.
+namespace sql
+
+/// How shares are made of values.
+@derive(Eq)
+priv enum FuseMethod {
+    /// Where a value is between the lowest and the highest, weighed.
+    MinMax { weight: str }
+    /// `1 / (k + rank)`.
+    Ranks { k: str }
+}
+
+/// A ranking: the names of its keys, and whether its highest value is its best.
+priv struct Ranking { keys: Vec<str>, high: bool }
+
+/// The names of the two rankings in the written-out query. No text can name them.
+priv const FUSED: [str; 2] = ["\0first", "\0second"]
+
+/// The query that a call stands for.
+fn fused_query(args: Vec<Expr>, named: Vec<(str, Expr)>, at: u64) -> Query fails { SyntaxError } {
+    if args.len() != 2 { fail fuse_error(at, "fuse takes two queries in parentheses, and then options") }
+    let rs: Vec<Ranking> = []
+    let qs: Vec<Query> = []
+    for a in args {
+        let .Scalar { query } = a else { fail fuse_error(at, "fuse takes two queries in parentheses, and then options") }
+        rs.push(ranking_of(query, at)?)
+        qs.push(query.clone())
+    }
+    if rs[0].keys.len() != rs[1].keys.len() { fail fuse_error(at, "the queries of fuse need the same number of columns") }
+    let how: FuseMethod = fuse_method(named, at)?
+    let keys: str = std.text.join(["#k$i" for i in 0..rs[0].keys.len()], ", ")
+    let (sides, sums): (Vec<str>, Vec<str>) = ([], [])
+    for i in 0..2 {
+        // Neither NULL nor NaN counts, or for the range an infinite value. Equal values say nothing about the order, but these rows were found.
+        let (from, share): (str, str) = match how {
+            .MinMax { .. } => ("min(#w) OVER () AS #lo, max(#w) OVER () AS #hi FROM (SELECT $keys, #v, CASE WHEN isfinite(#v) THEN #v END AS #w", "CASE WHEN #lo = #hi THEN #w - #w + 0.5 ELSE (${if rs[i].high { "#w - #lo" } else { "#hi - #w" }}) / (#hi - #lo) END"),
+            .Ranks { k } => ("CASE WHEN #w IS NOT NULL THEN 1::DOUBLE / ($k + rank() OVER (ORDER BY #w${if rs[i].high { " DESC" } else { "" }} NULLS LAST)) END AS #part FROM (SELECT $keys, #v, CASE WHEN NOT isnan(#v) THEN #v END AS #w", "#part"),
+        }
+        let (mine, none): (str, str) = ("$share, #v", "NULL::DOUBLE, NULL::DOUBLE")
+        sides.push("SELECT $keys, ${if i == 0 { "$mine, $none" } else { "$none, $mine" }} FROM (SELECT $keys, #v, #w, $from FROM (SELECT $keys, #v::DOUBLE AS #v FROM \"${FUSED[i]}\")))")
+        let weight: str = match how { .MinMax { weight } => if i == 0 { "(1 - $weight::DOUBLE) * " } else { "$weight::DOUBLE * " }, .Ranks { .. } => "" }
+        sums.push("${weight}coalesce(max(#s$i), 0)")
+    }
+    let value: Vec<str> = [if r.high { "max" } else { "min" } for r in rs]
+    let text: str = "SELECT $keys, ${sums[0]} + ${sums[1]} AS score, ${value[0]}(#v0) AS first_score, ${value[1]}(#v1) AS second_score FROM (${sides[0]} UNION ALL ${sides[1]}) u($keys, #s0, #v0, #s1, #v1) GROUP BY $keys"
+    // Names that no query can have. Those with the highest numbers come first, as `k1` starts `k10`.
+    let own: Vec<str> = ["part", "hi", "lo", "s0", "s1", "v0", "v1", "v", "w"]
+    for i in 0..rs[0].keys.len() { own.push("k${rs[0].keys.len() - 1 - i}") }
+    for name in own { text = text.replace("#$name", "\"\0$name\"") }
+    let q: Query = parse(text)?
+    if q.body is .Select { select } {
+        let shown: Select = select.clone()
+        for i in 0..rs[0].keys.len() { shown.items[i].alias = rs[0].keys[i].clone() }
+        q.body = .Select { select: move shown }
+    }
+    let names: Vec<str> = ["\0k$i" for i in 0..rs[0].keys.len()]
+    names.push("\0v")
+    for i in 0..2 { q.with.push(Cte { name: FUSED[i], recursive: false, columns: names.clone(), query: [qs[i].clone()] }) }
+    q
+}
+
+priv fn fuse_error(at: u64, what: str) -> SyntaxError { SyntaxError { at: at, what: what.clone() } }
+
+/// The last column has the values, and the order says which are better. The others are the key.
+priv fn ranking_of(q: Query, at: u64) -> Ranking fails { SyntaxError } {
+    let .Select { select } = q.body else { fail fuse_error(at, "each query of fuse should be a SELECT with a list of columns") }
+    let names: Vec<str> = []
+    for i in select.items {
+        let name: str = if i.alias.len() > 0 { i.alias.clone() } else if i.expr is .Column { path, .. } { path[path.len() - 1].clone() } else { "" }
+        if i.expr is .Star { .. } | .Columns { .. } { fail fuse_error(at, "each query of fuse should name its columns: the key's, and then the score") }
+        names.push(move name)
+    }
+    if names.len() < 2 { fail fuse_error(at, "each query of fuse needs a key and then a score") }
+    for i in 0..names.len() - 1 { if names[i].len() == 0 { fail fuse_error(at, "column ${i + 1} of a query of fuse needs a name") } }
+    let ordered: bool = q.order.len() > 0 && match q.order[0].expr {
+        .Column { path, .. } => path.len() == 1 && std.text.eq_ignore_ascii_case(path[0], names[names.len() - 1]),
+        .Number { text } => text == "${names.len()}",
+        _ => false,
+    }
+    if !ordered { fail fuse_error(at, "each query of fuse should be ordered by its last column, the score, by name: DESC if the highest is the best") }
+    names.truncate(names.len() - 1)
+    Ranking { keys: move names, high: q.order[0].descending }
+}
+
+priv fn fuse_method(named: Vec<(str, Expr)>, at: u64) -> FuseMethod fails { SyntaxError } {
+    let (method, weight, k): (str, Option<str>, Option<str>) = ("minmax", .None, .None)
+    for (name, e) in named {
+        match name {
+            "method" => {
+                let .Text { value } = e else { fail fuse_error(at, "method should be 'minmax' or 'rrf'") }
+                method = std.text.lower(value)
+            }
+            "weight" => {
+                let n: Option<f64> = if e is .Number { text } { try std.num.parse_f64(text) } else { .None }
+                if n is .Some(x) && x <= 1.0 && e is .Number { text } { weight = .Some(text.clone()) } else { fail fuse_error(at, "weight should be a number from 0 to 1, the second query's part") }
+            }
+            "k" => {
+                let n: Option<f64> = if e is .Number { text } { try std.num.parse_f64(text) } else { .None }
+                if n is .Some(x) && x < 1.0e9 && e is .Number { text } { k = .Some(text.clone()) } else { fail fuse_error(at, "k should be a number that isn't negative") }
+            }
+            _ => fail fuse_error(at, "fuse has no option $name, only method, weight and k"),
+        }
+    }
+    match method {
+        "minmax" if k is .None => .MinMax { weight: weight ?? "0.7" },
+        "rrf" if weight is .None => .Ranks { k: k ?? "60" },
+        "minmax" => fail fuse_error(at, "k is an option of method 'rrf'"),
+        "rrf" => fail fuse_error(at, "weight is an option of method 'minmax'"),
+        _ => fail fuse_error(at, "method should be 'minmax' or 'rrf'"),
+    }
+}
