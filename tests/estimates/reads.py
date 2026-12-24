@@ -64,6 +64,10 @@ def cases():
     yield "unused LEFT JOIN on a grouping", ("SELECT count(*), sum(e.v) FROM events e LEFT JOIN "
                                              "(SELECT user_key, count(*) AS n FROM events GROUP BY 1) g ON g.user_key = e.user_key")
 
+    for order in ("ORDER BY e.ts DESC, e.user_id, e.v ", ""):
+        yield f"LEFT JOIN, {'top 10 by the left side' if order else 'LIMIT 10'}", (
+            f"SELECT count(*){', sum(v), sum(city)' if order else ''} FROM (SELECT e.v, u.city, u.user_key FROM events e LEFT JOIN users u ON e.user_id = u.user_id {order}LIMIT 10) x")
+
 
 def scanned(n): return (n.get("bytes_scanned") or 0) + sum(map(scanned, n.get("children", [])))
 
