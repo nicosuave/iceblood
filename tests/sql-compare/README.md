@@ -58,17 +58,19 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `range_joins.py BIN SEED N`: inequality joins between a clustered table and a small one whose bounds are columns, expressions, constants or aggregates, with every kind of join, and how many files they open.
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.
 - `shared_keys.py BIN SEED N`: joins, `EXISTS` and correlated subqueries that read one grouping two or three times by different keys, as a CTE or repeated, against DuckDB, with and without `--without split-unions`, and how many groups are made for a few outer rows
-- `some_groups.py BIN SEED N`: `GROUP BY` and `DISTINCT` with a limit and no order over 1.5 million rows: every row must be one of DuckDB's groups, none twice
+- `some_groups.py BIN SEED N`: `GROUP BY` and `DISTINCT` with a limit and no order over 1.5 million rows, joined to small tables or not: every row must be one of DuckDB's groups, none twice
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
+- `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
+- `group_lists.py BIN SEED N`: lists, medians and quantiles by group under memory limits that the rows take a good part of.
 - `positional.py BIN SEED N`: POSITIONAL joins of tables, ordered queries, WITH queries and lists.
 - `asof_speed.py BIN LAKE`: large ASOF and POSITIONAL joins over a TPC-H lake, beside DuckDB.
 - `plain_queries.py QDIR LAKE OUT` and `plain_vs_duckdb.py QDIR PLAIN LAKE BIN`: the suites over a lake's Parquet files, named in a WITH, and their times beside DuckDB's.
 - `words.py BIN`: every word of DuckDB's grammar in every place where a name may stand. Fails when we read a query that DuckDB refuses, or read it differently.
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
-- `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
+- `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts and other aggregates of distinct numbers, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
 
 ## Speed and shared paths
 
