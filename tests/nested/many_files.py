@@ -17,8 +17,9 @@ REAL = 150
 FIRST = datetime.date(2026, 1, 1)
 
 
-def make():
-    if os.path.exists(f"{DATA}wh/many_files/metadata/version-hint.text"):
+def make(name, days, one_day):
+    """With `one_day` all files are of the same day, and only the bounds of `v` say which ones exist."""
+    if os.path.exists(f"{DATA}wh/{name}/metadata/version-hint.text"):
         return
     import fx
     import numpy as np
@@ -34,9 +35,9 @@ def make():
         return pa.table(d | {f"c{i}": pa.array(np.full(ROWS, i)) for i in range(COLUMNS - 4)})
 
     one = rows(0)
-    t = fx.mk("many_files", one, spec=[("d", IdentityTransform(), "d")])
+    t = fx.mk(name, one, spec=[("d", IdentityTransform(), "d")])
     t.append(one)
-    w = fx.Work(fx.cat.load_table("d.many_files"))
+    w = fx.Work(fx.cat.load_table(f"d.{name}"))
     w.man, w.parent, w.sid = [], None, w.sid + 1
     schema = pa.schema([f.with_metadata({"PARQUET:field_id": str(i + 1)}) for i, f in enumerate(one.schema)])
     data, dels = [], []
@@ -51,16 +52,19 @@ def make():
     none = {i: 0 for i in counts}
 
     def bounds(day, c, high):
+        off = 1000 * abs(day - first - REAL) if one_day else 0
         b = {i: struct.pack("<q", i - 5) for i in range(5, COLUMNS + 1)}
-        return b | {1: f"{c:04x}-{ROWS if high else 0:08x}".encode(), 2: struct.pack("<i", day), 3: struct.pack("<q", 49 if high else 0), 4: struct.pack("<q", 999 if high else 0)}
+        return b | {1: f"{c:04x}-{ROWS if high else 0:08x}".encode(), 2: struct.pack("<i", first + REAL if one_day else day), 3: struct.pack("<q", 49 if high else 0), 4: struct.pack("<q", off + (999 if high else 0))}
 
     for deletes, files, some in (False, data, 1), (True, dels, DAYS // 90 + 1):
-        for start in range(0, DAYS, some):
+        # Those of the other days would have to be read for keys of any day.
+        covered = [REAL] if deletes and one_day else days
+        for start in range(covered[0], covered[-1] + 1, some):
             with (fx.DelW if deletes else ManifestWriterV2)(t.spec(), t.schema(), t.io.new_output(w.path(f"metadata/m{deletes:d}-{start}.avro")), w.sid, "gzip") as mw:
-                for day in range(start, min(start + some, DAYS)):
+                for day in range(start, min(start + some, covered[-1] + 1)):
                     for c, f in enumerate(files):
                         path = f["p"] if day == REAL else f["p"].replace("/data/", f"/data/{day}/")
-                        g = w.dele(part=fx.Record(first + day), **{**f, "p": path}, value_counts=counts, null_value_counts=none, lo=bounds(first + day, c, False), hi=bounds(first + day, c, True))
+                        g = w.dele(part=fx.Record(first + (REAL if one_day else day)), **{**f, "p": path}, value_counts=counts, null_value_counts=none, lo=bounds(first + day, c, False), hi=bounds(first + day, c, True))
                         g.spec_id = t.spec().spec_id
                         seq = 2 if deletes else 1
                         mw.add_entry(fx.ManifestEntry.from_args(status=fx.ManifestEntryStatus.EXISTING, snapshot_id=w.sid, sequence_number=seq, file_sequence_number=seq, data_file=g))
@@ -70,12 +74,14 @@ def make():
     w.finish()
 
 
-make()
+make("many_files", range(DAYS), False)
+make("one_day", range(REAL - 20, REAL + 20), True)
 DAY = f"DATE '{FIRST + datetime.timedelta(REAL)}'"
 QUERIES = [("one scan", f"SELECT count(*), sum(v) FROM many_files WHERE d = {DAY}"),
            ("four scans", f"""SELECT a.g, count(*), sum(a.v) FROM many_files a JOIN (SELECT g, max(v) AS m FROM many_files WHERE d = {DAY} GROUP BY g) b ON a.g = b.g
                WHERE a.d = {DAY} AND a.v < b.m AND a.k IN (SELECT k FROM many_files WHERE d = {DAY} AND v > 100) AND a.k NOT IN (SELECT k FROM many_files WHERE d = {DAY} AND v < 200) GROUP BY 1 ORDER BY 1"""),
-           ("no day given", f"""SELECT count(*), sum(a.v) FROM many_files a WHERE a.d IN (SELECT max(d) FROM many_files WHERE c7 = 7 AND d <= {DAY} AND d > {DAY} - 1)""")]
+           ("no day given", f"""SELECT count(*), sum(a.v) FROM many_files a WHERE a.d IN (SELECT max(d) FROM many_files WHERE c7 = 7 AND d <= {DAY} AND d > {DAY} - 1)"""),
+           ("one day of many", f"""SELECT g, count(*) AS n, count(DISTINCT k), sum(v) FROM one_day WHERE d = {DAY} AND v < 1000 GROUP BY g ORDER BY n DESC, g LIMIT 10""")]
 for label_sql, sql in QUERIES:
     line, answers = f"{label_sql}:", set()
     for label, binary in (x.split("=") for x in sys.argv[1:]):

@@ -82,6 +82,8 @@ try:
     for i in range(N):
         q = files(query())
         try: want = C.execute(q).fetchall()
+        # DuckDB 2.0.1 fails to bind some filters on `x is null` beside a LIKE.
+        except duckdb.InternalException: continue
         except duckdb.Error as e: want = None
         steps = subprocess.run([BIN, '--folder', T + '/none', '--stats', q], capture_output=True, text=True, errors='replace', timeout=120).stderr
         filtered += 'filtered by' in steps

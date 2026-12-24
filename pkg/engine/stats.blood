@@ -22,6 +22,8 @@ priv struct TableStats {
     priv key: Option<iceberg.ListingKey> = .None,
     /// How many of `files` are of each data manifest.
     priv counts: Vec<u64> = [],
+    /// What planning found in `files` so far, in this statement or in earlier ones.
+    priv known: iceberg.Estimates = iceberg.Estimates {},
     /// Lists that are freed with this.
     priv dropped: Vec<Vec<iceberg.Entry>> = [],
 }
@@ -29,23 +31,7 @@ priv struct TableStats {
 /// Hands the files of `stats` on to the next statement. This one is done with them, and frees what isn't kept with the rest of `stats`,
 /// after its answer.
 priv fn hand_back(mut stats: Vec<TableStats>, pool: objstore.Pool) {
-    for st in mut stats { if std.mem.take(mut st.key) is .Some(k) { st.dropped.append_move(pool.listings.give(move k, std.mem.take(mut st.files), std.mem.take(mut st.counts))) } }
-}
-
-/// What is known of one column: its bounds, and about how many distinct values it has.
-@derive(Copy, Show)
-priv struct ColumnStats {
-    priv distinct: f64,
-    /// Whether `lo` and `hi` are known.
-    priv bounded: bool,
-    priv lo: i64,
-    priv hi: i64,
-    /// Whether `distinct` was counted rather than guessed from the bounds.
-    priv counted: bool = false,
-    /// Whether `distinct` is only the row count, which neither a statistic nor the bounds lower.
-    priv assumed: bool = false,
-    /// The share of rows without a value, if the files say.
-    priv nulls: Option<f64> = .None,
+    for st in mut stats { if std.mem.take(mut st.key) is .Some(k) { st.dropped.append_move(pool.listings.give(move k, std.mem.take(mut st.files), std.mem.take(mut st.counts), std.mem.take(mut st.known))) } }
 }
 
 priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Store { error: e.clone() } } }
@@ -248,6 +234,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
             let data: Vec<iceberg.Manifest> = [x.manifest.clone() for x in read if !x.manifest.deletes]
             let key: iceberg.ListingKey = iceberg.ListingKey.of(tables[k].table, [iceberg.Manifest { url: pool.cache.key(m.url), ..m.clone() } for m in data], kept[k], scans[k])
             if pool.listings.take(key) is .Some(had) {
+                out[k].known = std.mem.take(mut had.known)
                 let scan.Again { files, counts: each, parts, left } = scan.list_again(tables[k].table, data, key.names(), kept[k], scans[k], move had, pool)
                 out[k].counts = move each
                 out[k].add(move files)
@@ -343,6 +330,16 @@ priv fn TableStats.add(mut st: TableStats, move files: Vec<iceberg.Entry>) {
     st.files.append_move(move files)
 }
 
+/// What was found in the files so far, for the caller to add to and put back.
+priv fn estimates_in(mut st: TableStats) -> iceberg.Estimates {
+    let out: iceberg.Estimates = std.mem.take(mut st.known)
+    let n: u64 = 0
+    for k in st.counts { n += k }
+    // Files that no manifest list named count as those of one.
+    if n == st.files.len() { out.hold_for(st.counts) } else { out.hold_for([st.files.len()]) }
+    out
+}
+
 /// Whether the files read hold every row that `d` can want.
 priv fn covers(st: TableStats, t: iceberg.Table, d: ScanDraft) -> bool { st.unread.len() == 0 || !scan.may_list(t, d.spec, st.unread) }
 
@@ -376,7 +373,7 @@ priv const FEW_FILES: u64 = 64
 
 /// The files of `s`'s scans whose footers and deletes by position the first scan should fetch on the side. With `counts`,
 /// files that metadata counts are left out.
-priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>, counts: bool, pool: objstore.Pool) -> Vec<scan.Coming> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, mut stats: Vec<TableStats>, counts: bool, pool: objstore.Pool) -> Vec<scan.Coming> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
     let planning: u64 = pool.trace.begin("plan reads ahead")
     defer pool.trace.end(planning)
     let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
@@ -389,12 +386,21 @@ priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStat
     for k in 0..tables.len() {
         // The manifests left unread otherwise hold no file that a scan can want.
         if stats[k].partly { continue }
+        let known: iceberg.Estimates = estimates_in(mut stats[k])
+        let many: bool = stats[k].scans.len() > 0 && known.footers_for(stats[k].scans) > FEW_FILES
+        // Of which manifest each file is.
+        let by: Vec<u64> = []
+        for i in 0..known.counts.len() { for _ in 0..known.counts[i] ?? 0 { by.push(i) } }
+        let some: Vec<u64> = [0 for _ in known.counts]
+        stats[k].known = move known
+        if many { continue }
         let files: Vec<scan.Coming> = []
         let mine: Vec<iceberg.Entry> = []
         let deletes: Vec<iceberg.Entry> = if counts { [e.clone() for e in stats[k].files if e.content != .Data] } else { [] }
         for d in wants[k].specs {
             let filter: scan.FileFilter = scan.FileFilter.new(tables[k].table, d, stats[k].scans)
-            for e in stats[k].files {
+            for at in 0..stats[k].files.len() {
+                let e: view iceberg.Entry = stats[k].files[at]
                 // One more is too many already, and large tables have thousands.
                 if files.len() > FEW_FILES { break }
                 if !filter.takes(tables[k].table, e) { continue }
@@ -402,10 +408,15 @@ priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStat
                 if e.format != "parquet" || objstore.is_local(e.url) || files.any(|f: scan.Coming| -> bool { f.url == e.url }) { continue }
                 if counts && e.content == .Data && scan.counted_alone(tables[k].table, e, d, deletes) { continue }
                 files.push(scan.Coming { url: e.url.clone(), size: e.size, beside: 1, likely: scan.likely_reads(tables[k].table, e, d, []), foot: scan.foot_of(e), known: tables[k].files.len() > 0, wants: scan.want_of(tables[k].table, e, d) })
-                mine.push(e.clone())
+                mine.push(e.to_owned())
+                some[by[at]] += 1
             }
         }
-        if files.len() > FEW_FILES { continue }
+        if files.len() > FEW_FILES {
+            let filters: Vec<Vec<iceberg.Pred>> = stats[k].scans.clone()
+            if filters.len() > 0 { stats[k].known.note_footers(filters, some) }
+            continue
+        }
         let n: u64 = files.len()
         for v in scan.deletes_ahead(tables[k].table, mine, wants[k].specs, pool) { out.push(v.clone()) }
         for f in move files { out.push(scan.Coming { beside: n, ..f }) }
@@ -436,49 +447,71 @@ priv fn file_bounds(e: iceberg.Entry, f: iceberg.Field) -> Option<(i64, i64)> {
 /// How many distinct texts a column is taken to have if nothing says more.
 priv const SOME_TEXTS: f64 = 1000.0
 
-/// About how many distinct texts column `id` has, going by its bytes in the files. A row that takes `b` bits of them
-/// can't be one of a few texts, which a dictionary would give shorter numbers: ids and comments take 60 bits and more,
-/// the names of 1,000 brands at most 10. Texts that repeat close together count too often.
-priv fn texts_by_size(st: TableStats, id: i32) -> f64 {
-    let (bytes, rows): (f64, f64) = (0.0, 0.0)
-    for e in st.files {
-        for (x, n) in e.sizes { if x == id {
-            bytes += n.to_f64()
-            rows += e.rows.to_f64()
+/// What `files`, those of one manifest, say of column `f`. Texts have no bounds that count.
+priv fn column_part(files: [iceberg.Entry], f: iceberg.Field) -> iceberg.ColumnPart {
+    let out = iceberg.ColumnPart {}
+    for e in files {
+        for b in e.bounds { if b.field_id == f.id && b.nulls >= 0 {
+            out.nulls += b.nulls.to_f64()
+            out.counted += e.rows.to_f64()
         } }
     }
-    if rows == 0.0 { return SOME_TEXTS }
-    std.num.max(std.f64.pow(2.0, std.num.min(bytes * 8.0 / rows, 60.0)), SOME_TEXTS)
+    if f.typ is .Text | .Binary {
+        for e in files {
+            for (x, n) in e.sizes { if x == f.id {
+                out.bytes += n.to_f64()
+                out.rows += e.rows.to_f64()
+            } }
+        }
+        return out
+    }
+    for e in files {
+        let .Some((lo, hi)) = file_bounds(e, f) else { return iceberg.ColumnPart { bounded: false, ..out } }
+        out.lo = std.num.min(out.lo, lo)
+        out.hi = std.num.max(out.hi, hi)
+    }
+    out
 }
 
-/// The share of rows in which field `id` is null, by the counts that the files' metadata has.
-priv fn null_share(st: TableStats, id: i32) -> Option<f64> {
-    let (nulls, rows): (f64, f64) = (0.0, 0.0)
-    for e in st.files {
-        for b in e.bounds { if b.field_id == id && b.nulls >= 0 {
-            nulls += b.nulls.to_f64()
-            rows += e.rows.to_f64()
-        } }
+/// What all files say of column `f`, looking only at those of manifests that weren't looked at for it.
+priv fn column_of_files(st: TableStats, f: iceberg.Field, mut found: iceberg.Estimates) -> iceberg.ColumnPart {
+    let parts: Vec<Option<iceberg.ColumnPart>> = found.columns.lookup(f.id) ?? [.None for _ in found.counts]
+    let (out, from): (iceberg.ColumnPart, u64) = (iceberg.ColumnPart {}, 0)
+    for i in 0..found.counts.len() {
+        let n: u64 = found.counts[i] ?? 0
+        let one: iceberg.ColumnPart = parts[i] ?? column_part(st.files[from..from + n], f)
+        parts[i] = .Some(one)
+        from += n
+        out = iceberg.ColumnPart { bytes: out.bytes + one.bytes, rows: out.rows + one.rows, bounded: out.bounded && one.bounded, lo: std.num.min(out.lo, one.lo), hi: std.num.max(out.hi, one.hi), nulls: out.nulls + one.nulls, counted: out.counted + one.counted }
     }
-    if rows == 0.0 { .None } else { .Some(std.num.min(nulls / rows, 1.0)) }
+    found.columns.insert(f.id, move parts)
+    out
 }
+
+/// About how many distinct texts a column has, going by its bytes in the files. A row that takes `b` bits of them
+/// can't be one of a few texts, which a dictionary would give shorter numbers: ids and comments take 60 bits and more,
+/// the names of 1,000 brands at most 10. Texts that repeat close together count too often.
+priv fn texts_by_size(c: iceberg.ColumnPart) -> f64 {
+    if c.rows == 0.0 { return SOME_TEXTS }
+    std.num.max(std.f64.pow(2.0, std.num.min(c.bytes * 8.0 / c.rows, 60.0)), SOME_TEXTS)
+}
+
+/// The share of a column's rows that are null, by the counts that the files' metadata has.
+priv fn null_share(c: iceberg.ColumnPart) -> Option<f64> { if c.counted == 0.0 { .None } else { .Some(std.num.min(c.nulls / c.counted, 1.0)) } }
 
 /// What is known of column `f` of `t` in a scan that wants only rows of the files read if they are `all`.
 /// A recorded number of distinct values is an estimate: nothing may take it as proof that they are.
-priv fn column_stats(t: iceberg.Table, st: TableStats, f: iceberg.Field, all: bool) -> ColumnStats {
+priv fn column_stats(t: iceberg.Table, st: TableStats, f: iceberg.Field, all: bool, mut found: iceberg.Estimates) -> iceberg.ColumnStats {
     let said: Option<u64> = t.distinct_of(f.id)
-    let most: f64 = if said is .Some(n) { std.num.min(std.num.max(n.to_f64(), 1.0), st.rows) } else if f.typ is .Text | .Binary { std.num.min(st.rows, texts_by_size(st, f.id)) } else { st.rows }
-    let out = ColumnStats { distinct: most, bounded: false, lo: 0, hi: 0, counted: said is .Some(_), assumed: said is .None && most >= st.rows, nulls: null_share(st, f.id) }
-    if f.typ is .Text | .Binary || !all { return out }
-    if st.files.len() == 0 { return ColumnStats { distinct: 1.0, ..out } }
-    let (least, last): (i64, i64) = (std.i64.MAX, std.i64.MIN)
-    for e in st.files {
-        let .Some((lo, hi)) = file_bounds(e, f) else { return out }
-        least = std.num.min(least, lo)
-        last = std.num.max(last, hi)
-    }
-    let range: f64 = last.to_f64() - least.to_f64() + 1.0
-    ColumnStats { distinct: std.num.min(most, range), bounded: true, lo: least, hi: last, counted: out.counted, assumed: out.assumed && range > most, nulls: out.nulls }
+    let text: bool = f.typ is .Text | .Binary
+    let part: iceberg.ColumnPart = if text || all { column_of_files(st, f, mut found) } else { iceberg.ColumnPart { bounded: false } }
+    let most: f64 = if said is .Some(n) { std.num.min(std.num.max(n.to_f64(), 1.0), st.rows) } else if text { std.num.min(st.rows, texts_by_size(part)) } else { st.rows }
+    let out = iceberg.ColumnStats { distinct: most, bounded: false, lo: 0, hi: 0, counted: said is .Some(_), assumed: said is .None && most >= st.rows, nulls: null_share(part) }
+    if text || !all { return out }
+    if st.files.len() == 0 { return iceberg.ColumnStats { distinct: 1.0, ..out } }
+    if !part.bounded { return out }
+    let range: f64 = part.hi.to_f64() - part.lo.to_f64() + 1.0
+    iceberg.ColumnStats { distinct: std.num.min(most, range), bounded: true, lo: part.lo, hi: part.hi, counted: out.counted, assumed: out.assumed && range > most, nulls: out.nulls }
 }
 
 /// The part of `lo..=hi` that `want_lo..=want_hi` covers.
@@ -490,7 +523,7 @@ priv fn overlap(lo: i64, hi: i64, want_lo: i64, want_hi: i64) -> f64 {
 }
 
 /// About what share of rows `e` keeps, where nothing better than its shape is known.
-priv fn share_by_shape(e: exec.Ex, known: Map<u64, ColumnStats>) -> f64 {
+priv fn share_by_shape(e: exec.Ex, known: Map<u64, iceberg.ColumnStats>) -> f64 {
     match e.op {
         .Const => if e.is_false() { 0.0 } else { 1.0 },
         .Null => 0.0,
