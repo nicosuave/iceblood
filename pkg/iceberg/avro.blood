@@ -29,6 +29,8 @@ priv struct Node {
     priv kids: Vec<u64> = [],
     /// Field ids, for a record: `ids[i]` belongs to `kids[i]`, -1 for none.
     priv ids: Vec<i32> = [],
+    /// Whether its values take no bytes: null, and records of nothing else.
+    priv empty: bool = false,
 }
 
 priv struct Avro {
@@ -42,8 +44,17 @@ priv struct Avro {
 }
 
 priv const MAX_DEPTH: u64 = 64
-/// More than any sane manifest holds, and a limit on what a hostile one can make us allocate.
-priv const MAX_BLOCK: u64 = 1_073_741_824
+/// What a file may unpack to: this much, and this many times its own size, and never more than the last. Manifests of
+/// hundreds of thousands of files unpack to a few hundred MB, of tens of MB that repeat themselves less than 50 times.
+priv const UNPACKED_SMALL: u64 = 16_777_216
+priv const UNPACKED_TIMES: u64 = 200
+priv const UNPACKED_MOST: u64 = 1_073_741_824
+/// A record of a manifest or a manifest list names a file and says how large it is. Beyond a few records they take this
+/// many bytes on average, where real ones take a hundred.
+priv const RECORD_BYTES: u64 = 20
+priv const FEW_RECORDS: u64 = 1_000
+/// Fields of a schema that take no bytes. Real manifests have a partition without fields, and at most a few of null.
+priv const MOST_EMPTY: u64 = 1_000
 
 priv fn corrupt(what: str) -> Error { .Corrupt { what: what.clone() } }
 
@@ -72,14 +83,21 @@ priv fn read_bytes(d: [u8], mut at: u64) -> [u8] from { d } fails { Error } {
     d[from..at]
 }
 
-/// The next block of an array or map: its item count, 0 at the end.
+/// The next block of an array or map: its item count, 0 at the end. Every item takes a byte at least, as [[item_of]]
+/// sees to.
 priv fn read_block(d: [u8], mut at: u64) -> u64 fails { Error } {
     let n: i64 = read_long(d, mut at)?
-    if n >= 0 { return n.to_u64() }
     // A negative count is followed by the block's size in bytes.
-    let _ = read_long(d, mut at)?
-    if n == std.i64.MIN { fail corrupt("Avro block") }
-    (0 - n).to_u64()
+    if n < 0 { let _ = read_long(d, mut at)? }
+    if n == std.i64.MIN || std.i64.abs(n).to_u64() > d.len() - at { fail corrupt("Avro block") }
+    std.i64.abs(n).to_u64()
+}
+
+/// The type of the items of array `node`. Items of no size would let a tiny file claim endless work.
+priv fn item_of(a: Avro, node: u64) -> u64 fails { Error } {
+    let k: u64 = a.nodes[node].kids[0]
+    if a.nodes[k].empty { fail corrupt("Avro array of nothing") }
+    k
 }
 
 /// Follows a union to the branch written, returning its node.
@@ -102,21 +120,20 @@ priv fn skip_value(a: Avro, node: u64, mut at: u64, depth: u64) fails { Error } 
         .Double => { take(a, mut at, 8)? }
         .Fixed => { take(a, mut at, n.size)? }
         .Bytes | .Text => { let _ = read_bytes(a.data, mut at)? }
-        .Record => { for k in n.kids { skip_value(a, k, mut at, depth + 1)? } }
+        .Record => { for k in n.kids { if !a.nodes[k].empty { skip_value(a, k, mut at, depth + 1)? } } }
         .Union => {
             let k: u64 = branch(a, node, mut at)?
             skip_value(a, k, mut at, depth + 1)?
         }
         .Array | .Map => {
+            // A map's items have a key.
+            let item: u64 = if n.shape == .Map { n.kids[0] } else { item_of(a, node)? }
             loop {
                 let count: u64 = read_block(a.data, mut at)?
                 if count == 0 { break }
                 for _ in 0..count {
-                    let before: u64 = at
                     if n.shape == .Map { let _ = read_bytes(a.data, mut at)? }
-                    skip_value(a, n.kids[0], mut at, depth + 1)?
-                    // Items of no size would let a tiny file claim endless work.
-                    if at == before { fail corrupt("Avro array of nothing") }
+                    skip_value(a, item, mut at, depth + 1)?
                 }
             }
         }
@@ -252,14 +269,47 @@ priv fn parse_schema(c: std.json.Cursor, mut nodes: Vec<Node>, mut seen: Names, 
     me
 }
 
-priv fn unpack(codec: str, b: [u8], mut out: Vec<u8>) fails { Error } {
+/// Finds the types whose values take no bytes. Reading passes over them at once: a few types that are made of one
+/// another could stand for more of them than anyone can count.
+priv fn find_empty(mut nodes: Vec<Node>) fails { Error } {
+    let seen: Vec<bool> = [false for _ in nodes]
+    for i in 0..nodes.len() { if !seen[i] { let _ = is_empty(mut nodes, mut seen, mut Set.new(), i)? } }
+    let empty: u64 = 0
+    for n in nodes { if n.shape == .Record { for k in n.kids { if nodes[k].empty { empty += 1 } } } }
+    if empty > MOST_EMPTY { fail corrupt("Avro schema with too many fields of nothing") }
+}
+
+/// The same of type `i`, inside the records `around`.
+priv fn is_empty(mut nodes: Vec<Node>, mut seen: Vec<bool>, mut around: Set<u64>, i: u64) -> bool fails { Error } {
+    if seen[i] { return nodes[i].empty }
+    if !around.insert(i) { fail corrupt("Avro record that contains itself") }
+    let empty: bool = match nodes[i].shape {
+        .Null => true,
+        .Fixed => nodes[i].size == 0,
+        .Record => {
+            let all: bool = true
+            for j in 0..nodes[i].kids.len() { if !is_empty(mut nodes, mut seen, mut around, nodes[i].kids[j])? { all = false } }
+            all
+        }
+        _ => false,
+    }
+    nodes[i].empty = empty
+    seen[i] = true
+    empty
+}
+
+/// The most that the file `b` may unpack to.
+priv fn most_unpacked(b: [u8]) -> u64 { std.num.min(UNPACKED_SMALL + b.len() * UNPACKED_TIMES, UNPACKED_MOST) }
+
+/// Unpacks a block of at most `most` bytes.
+priv fn unpack(codec: str, b: [u8], most: u64, mut out: Vec<u8>) fails { Error } {
     if codec == "null" { out.push_bytes(b); return }
     if codec == "deflate" {
-        let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: MAX_BLOCK, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("deflated Avro block") }
+        let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("deflated Avro block") }
         return
     }
     if codec == "zstandard" {
-        let _ = std.compress.zstd.decompress_into(b, MAX_BLOCK, mut out) catch { _ => fail corrupt("Zstandard Avro block") }
+        let _ = std.compress.zstd.decompress_into(b, most, mut out) catch { _ => fail corrupt("Zstandard Avro block") }
         return
     }
     fail .Unsupported { what: "Avro codec $codec" }
@@ -293,17 +343,21 @@ priv fn open_avro(b: [u8]) -> Avro fails { Error } {
         }
     }
     if a.nodes.len() == 0 { fail corrupt("Avro file without a schema") }
+    find_empty(mut a.nodes)?
     if b.len() - at < 16 { fail corrupt("Avro header") }
     let sync: [u8] = b[at..at + 16]
     at += 16
+    let most: u64 = most_unpacked(b)
     while at < b.len() {
         let rows: i64 = read_long(b, mut at)?
         let body: [u8] = read_bytes(b, mut at)?
         if rows < 0 || b.len() - at < 16 { fail corrupt("Avro block") }
         if std.slice.cmp(b[at..at + 16], sync) != .Equal { fail corrupt("Avro sync marker") }
         at += 16
-        unpack(codec, body, mut a.data)?
-        a.rows += rows.to_u64()
+        // What isn't packed is no larger than the file.
+        unpack(codec, body, std.u64.saturating_sub(most, a.data.len()), mut a.data)?
+        a.rows = std.u64.saturating_add(a.rows, rows.to_u64())
     }
+    if a.rows > FEW_RECORDS + a.data.len() / RECORD_BYTES || (a.rows > 0 && a.nodes[a.root].empty) { fail corrupt("Avro file with more records than bytes for them") }
     a
 }
