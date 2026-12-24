@@ -1,7 +1,7 @@
-# count(distinct) over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N.
+# count(distinct) and other distinct aggregates over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N.
 # A fifth of the queries with keys use ROLLUP or CUBE. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
 from place import TESTS
-import sys,os,random,subprocess,duckdb,csv,io
+import sys,os,math,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
 D=f'{TESTS}/distincts'; os.makedirs(D,exist_ok=True)
 for name,n in [('a',150_000),('b',40_000),('e',300)]:
@@ -14,6 +14,9 @@ for name,n in [('a',150_000),('b',40_000),('e',300)]:
           from range({n}) t(i)) to '{D}/{name}.{os.getpid()}' (format parquet, row_group_size 20000)""")
         os.replace(f'{D}/{name}.{os.getpid()}',f'{D}/{name}.parquet')
 V=['u','u','u','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)',"case when g=1 then u end",'length(s)']
+# Other aggregates of distinct numbers. The doubles are multiples of 1/8, so their sums are exact in any order.
+X=['n','n','k','id','id%1000','n%1000','m','x','x','k::double','(id%1000)*9007199254740993','-n','n::hugeint*id',"case when g=1 then n end",'length(s)']
+F=['sum','sum','sum','avg','avg','stddev_samp','var_pop','count','min','max']
 def gen():
     keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3','greatest(id//3,40000)'],C([0,1,1,2,2,3]))
     where=lambda: C(['','','',f' where k<{C([1,20,150])}'," where regexp_matches(ev,'^e[1-4]')",' where id<0',' where u is not null'])
@@ -22,6 +25,8 @@ def gen():
         # Keys named by the build side's dictionary.
         f"select x.* replace (y.ev as ev, y.p as p) from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<{C([20,300])}"])
     aggs=[f'count(distinct {C(V)})'+(f' filter (where k<{C([5,100])})' if R.random()<.15 else '') for _ in range(C([1,1,1,2,3]))]
+    if R.random()<.5: aggs=aggs[1:]
+    aggs+=[f'{C(F)}(distinct {C(X)})'+(f' filter (where k<{C([5,100])})' if R.random()<.15 else '') for _ in range(C([0,1,2,3] if aggs else [1,2,3]))]
     aggs+=R.sample(['count(*)','min(s)','max(u)','sum(n)','avg(k)','max(d)','count(u)','min(x)','sum(distinct k)','avg(distinct n)','any_value(g)*0','max(length(s))'],C([0,1,2,4])); R.shuffle(aggs)
     ks=[f'k{i}' for i in range(len(keys))]; vs=[f'v{i}' for i in range(len(aggs))]
     cols=', '.join(f'{e} {n}' for e,n in zip(keys+aggs,ks+vs)); by=', '.join(map(str,range(1,len(ks)+1)))
@@ -33,8 +38,9 @@ def gen():
 def norm(v):
     if v is None or v=='NULL': return 'NULL'
     if isinstance(v,bool): return str(v).lower()
-    try: return '%.9g'%float(v)
+    try: return float(v)
     except (ValueError,TypeError): return str(v)
+def same(a,b): return a==b or isinstance(a,float) and isinstance(b,float) and math.isclose(a,b,rel_tol=1e-9)
 ok=bad=err=rows=0
 for i in range(N):
     q=gen()
@@ -44,7 +50,7 @@ for i in range(N):
     opt=C([[],[],['--memory',C(['1','4','16','40'])]])
     r=subprocess.run([B,'--no-init',*opt,q],capture_output=True,text=True)
     got=[[norm(v) for v in (x or [''])] for x in csv.reader(io.StringIO(r.stdout))][1:]
-    if r.returncode or got!=want:
+    if r.returncode or len(got)!=len(want) or not all(len(x)==len(y) and all(map(same,x,y)) for x,y in zip(got,want)):
         bad+=1; d=[(a,b) for a,b in zip(got,want) if a!=b][:2]; print('BAD',opt,q,r.stderr[-600:],d,len(got),len(want),flush=True)
     else: ok+=1
 print(seed,'ok',ok,'bad',bad,'duckdb refused',err,'with rows',rows)
