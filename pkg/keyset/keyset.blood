@@ -61,7 +61,7 @@ priv const MOST_SPREAD: u64 = 8
 
 /// Of a key's values and null bits. The upper bits depend on all of them. The lower ones don't: they are zero for numbers whose own
 /// are, as those of ids made from a time may be.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn hash_values(k: [i64], n: u64) -> u64 requires n < k.len() {
     let h: u64 = k[n].to_u64()
@@ -165,6 +165,7 @@ priv fn KeySet.list_newest(mut s: KeySet, parts: Vec<Vec<i64>>, span: u64, count
 /// The keys of a part ordered by share, those of share `k` from `starts[k]` on.
 priv struct SharedOut {
     priv order: Vec<u32>,
+    priv hashes: Vec<u64>,
     priv starts: Vec<u64>,
 }
 
@@ -180,22 +181,68 @@ priv fn slot_with(h: u64, slots: u64) -> u64 { (h >> 40) & (slots - 1) }
 @overflow(wrap)
 fn SharedOut.of(rows: Vec<i64>, n: u64, shares: u64) -> SharedOut {
     let count: u64 = rows.len() / (n + 2)
-    let to: Vec<u32> = Vec.with_capacity<u32>(count)
+    let raw_h: Vec<u64> = Vec.with_capacity<u64>(count)
     let starts: Vec<u64> = Vec.filled<u64>(shares + 1, 0)
     for e in 0..count {
-        let k: u64 = share_with(hash_values(rows[e * (n + 2)..e * (n + 2) + n + 1], n), shares)
-        to.push(k.to_u32())
-        starts[k + 1] += 1
+        let h: u64 = hash_values(rows[e * (n + 2)..e * (n + 2) + n + 1], n)
+        raw_h.push(h)
+        starts[share_with(h, shares) + 1] += 1
     }
     for k in 1..starts.len() { starts[k] += starts[k - 1] }
     let at: Vec<u64> = starts.clone()
     let order: Vec<u32> = Vec.filled<u32>(count, 0)
+    let hashes: Vec<u64> = Vec.filled<u64>(count, 0)
     for e in 0..count {
-        let k: u64 = to[e].to_u64()
-        order[at[k]] = e.to_u32()
-        at[k] += 1
+        let h: u64 = raw_h[e]
+        let k: u64 = share_with(h, shares)
+        let dst: u64 = at[k]
+        order[dst] = e.to_u32()
+        hashes[dst] = h
+        at[k] = dst + 1
     }
-    SharedOut { order: move order, starts: move starts }
+    SharedOut { order: move order, hashes: move hashes, starts: move starts }
+}
+
+/// A Bloom filter of the `distinct` hashes in `share_hashes`. Eight workers fill an eighth of its blocks each, once all have
+/// put the hashes in order by those, so that a hash is looked at once.
+@overflow(wrap)
+fn build_bloom_bits(share_hashes: Vec<Vec<i64>>, distinct: u64, shares: u64) -> Vec<u64> needs { std.tasks.Tasks } {
+    let words: u64 = parquet.bloom_words(distinct)
+    let n_blocks: u64 = words / parquet.BLOCK_WORDS
+    if shares < 8 || n_blocks < 8 || distinct < 32_768 {
+        let bits: Vec<u64> = Vec.filled<u64>(words, 0)
+        for hs in share_hashes { parquet.bloom_add(hs, words, 0, 1, mut bits) }
+        return bits
+    }
+    let workers: u64 = 8
+    let each: u64 = n_blocks / workers
+    let shift: u64 = each.trailing_zeros()
+    let block_mask: u64 = n_blocks - 1
+    let local_mask: u64 = each - 1
+    let partitioned: Vec<Vec<Vec<u64>>> = std.tasks.par_map<Vec<i64>, Vec<Vec<u64>>>(share_hashes, |hs: Vec<i64>| -> Vec<Vec<u64>> {
+        let per: u64 = hs.len() / workers + 8
+        let buckets: Vec<Vec<u64>> = [Vec.with_capacity<u64>(per) for _ in 0..workers]
+        for v in hs {
+            let m: u64 = parquet.bloom_mix(v)
+            let b: u64 = (m >> 32) & block_mask
+            buckets[b >> shift].push(m)
+        }
+        buckets
+    })
+    let worker_ids: Vec<u64> = [w for w in 0..workers]
+    let made: Vec<Vec<u64>> = std.tasks.par_map<u64, Vec<u64>>(worker_ids, |w: u64| -> Vec<u64> {
+        let some: Vec<u64> = Vec.filled<u64>(each * parquet.BLOCK_WORDS, 0)
+        for part in partitioned {
+            for m in part[w] {
+                let at: u64 = ((m >> 32) & local_mask) * parquet.BLOCK_WORDS
+                for i in 0..parquet.BLOCK_WORDS { some[at + i] = some[at + i] | (1u64 << ((m >> (i * 6)) & 63)) }
+            }
+        }
+        some
+    })
+    let bits: Vec<u64> = Vec.with_capacity<u64>(words)
+    for some in made { bits.append_copy(some) }
+    bits
 }
 
 /// Makes the hash tables and the Bloom filter.
@@ -206,27 +253,35 @@ priv fn KeySet.share_out(mut s: KeySet, parts: Vec<Vec<i64>>, count: u64) needs 
     while shares < MOST_KEY_SHARES && shares * KEYS_A_SHARE < count { shares = shares * 2 }
     let out: Vec<SharedOut> = std.tasks.par_map<Vec<i64>, SharedOut>(parts, |rows: Vec<i64>| -> SharedOut { SharedOut.of(rows, n, shares) })
     let every: Vec<u64> = [k for k in 0..shares]
-    s.shares = std.tasks.par_map<u64, KeyShare>(every, |k: u64| -> KeyShare {
+    let want_bloom: bool = !s.dense
+    let built: Vec<(KeyShare, Vec<i64>)> = std.tasks.par_map<u64, (KeyShare, Vec<i64>)>(every, |k: u64| -> (KeyShare, Vec<i64>) {
         let most: u64 = 0
         for o in out { most += o.starts[k + 1] - o.starts[k] }
         let one: KeyShare = KeyShare.for_keys(most)
-        for q in 0..parts.len() { for e in out[q].order[out[q].starts[k]..out[q].starts[k + 1]] {
-            let at: u64 = e.to_u64() * (n + 2)
-            one.add(parts[q][at..at + n + 2], n)
-        } }
-        one
+        let hs: Vec<i64> = if want_bloom { Vec.with_capacity<i64>(most) } else { [] }
+        for q in 0..parts.len() {
+            let o_from: u64 = out[q].starts[k]
+            let o_to: u64 = out[q].starts[k + 1]
+            for idx in o_from..o_to {
+                let at: u64 = out[q].order[idx].to_u64() * (n + 2)
+                let h: u64 = out[q].hashes[idx]
+                if one.add(parts[q][at..at + n + 2], n, h) && want_bloom {
+                    hs.push(h.to_i64())
+                }
+            }
+        }
+        (move one, move hs)
     })
+    let share_hashes: Vec<Vec<i64>> = Vec.with_capacity<Vec<i64>>(shares)
+    s.shares = Vec.with_capacity<KeyShare>(shares)
+    let distinct: u64 = 0
+    for (one, hs) in move built {
+        distinct += one.keys.len() / (n + 2)
+        s.shares.push(move one)
+        if want_bloom { share_hashes.push(move hs) }
+    }
     if s.dense { return }
-    let words: u64 = parquet.bloom_words(count)
-    let hashes: Vec<Vec<i64>> = std.tasks.par_map<KeyShare, Vec<i64>>(s.shares, |x: KeyShare| -> Vec<i64> { [hash_values(x.keys[e * (n + 2)..e * (n + 2) + n + 1], n).to_i64() for e in 0..x.keys.len() / (n + 2)] })
-    let blocks: Vec<u64> = [k for k in 0..(if shares < 8 { 1u64 } else { 8 })]
-    let made: Vec<Vec<u64>> = std.tasks.par_map<u64, Vec<u64>>(blocks, |b: u64| -> Vec<u64> {
-        let some: Vec<u64> = Vec.filled<u64>(words / blocks.len(), 0)
-        for h in hashes { parquet.bloom_add(h, words, b, blocks.len(), mut some) }
-        some
-    })
-    s.bits = Vec.with_capacity<u64>(words)
-    for some in made { s.bits.append_copy(some) }
+    s.bits = build_bloom_bits(share_hashes, distinct, shares)
 }
 
 /// A share with room for `count` keys.
@@ -236,25 +291,25 @@ priv fn KeyShare.for_keys(count: u64) -> KeyShare {
     KeyShare { keys: [], slots: Vec.filled<u32>(slots, 0) }
 }
 
-/// Adds a key of `n` values, given with its null bits and sequence number.
+/// Adds a key of `n` values, given with its null bits and sequence number, whose hash is `h`. Says whether it is new.
 @overflow(wrap)
-fn KeyShare.add(mut x: KeyShare, k: [i64], n: u64) requires k.len() == n + 2 {
+fn KeyShare.add(mut x: KeyShare, k: [i64], n: u64, h: u64) -> bool requires k.len() == n + 2 {
     let mask: u64 = x.slots.len() - 1
-    let i: u64 = slot_with(hash_values(k, n), x.slots.len())
+    let i: u64 = slot_with(h, x.slots.len())
     loop {
         let e: u64 = x.slots[i].to_u64()
         if e == 0 { break }
         let from: u64 = (e - 1) * (n + 2)
-        let same: bool = true
-        for j in 0..n + 1 { if x.keys[from + j] != k[j] { same = false } }
+        let same: bool = for j in 0..n + 1 { if x.keys[from + j] != k[j] { break false } } else { true }
         if same {
             x.keys[from + n + 1] = std.num.max(x.keys[from + n + 1], k[n + 1])
-            return
+            return false
         }
         i = (i + 1) & mask
     }
     for v in k { x.keys.push(v) }
     x.slots[i] = (x.keys.len() / (n + 2)).to_u32()
+    true
 }
 
 /// The sequence number of the newest delete of key `k`, values and null bits, or the least number if there is none. The look
@@ -268,8 +323,7 @@ priv fn KeyShare.newest(x: KeyShare, k: [i64], n: u64, at: u64) -> i64 requires 
         let e: u64 = x.slots[i].to_u64()
         if e == 0 { return std.i64.MIN }
         let from: u64 = (e - 1) * (n + 2)
-        let same: bool = true
-        for j in 0..n + 1 { if x.keys[from + j] != k[j] { same = false } }
+        let same: bool = for j in 0..n + 1 { if x.keys[from + j] != k[j] { break false } } else { true }
         if same { return x.keys[from + n + 1] }
         i = (i + 1) & mask
     }
@@ -325,6 +379,8 @@ pub struct KeyRoom {
     pub rows: Vec<u64>,
     /// The rows that may be deleted, by their place in `rows`.
     priv some: Vec<u64>,
+    /// Their hashes, where a Bloom filter was asked.
+    priv hashes: Vec<u64>,
     /// Where the looks for those go on: a share and a slot.
     priv share: Vec<u64>,
     priv slot: Vec<u64>,
@@ -333,7 +389,15 @@ pub struct KeyRoom {
 }
 
 pub fn KeyRoom.new() -> KeyRoom {
-    KeyRoom { keys: [], rows: Vec.filled<u64>(64, 0), some: Vec.filled<u64>(64, 0), share: Vec.filled<u64>(64, 0), slot: Vec.filled<u64>(64, 0), there: Vec.filled<i64>(64, 0) }
+    KeyRoom {
+        keys: [],
+        rows: Vec.filled<u64>(64, 0),
+        some: Vec.filled<u64>(64, 0),
+        hashes: Vec.filled<u64>(64, 0),
+        share: Vec.filled<u64>(64, 0),
+        slot: Vec.filled<u64>(64, 0),
+        there: Vec.filled<i64>(64, 0),
+    }
 }
 
 /// The bits of those of the `m` rows in `room` whose key was deleted after `seq`. The steps of a look, each of which may wait for
@@ -346,7 +410,7 @@ pub fn KeySet.gone(s: KeySet, m: u64, seq: i64, mut room: KeyRoom) -> u64 {
             let at: u64 = room.some[r] * 2
             room.there[r] = if room.keys[at + 1] != 0 { s.null_since } else { s.extent.oldest - 1 + s.since[(room.keys[at] - s.extent.lo[0]).to_u64()].to_i64() }
         }
-    } else if !s.plain { s.look(some, mut room) }
+    } else if !s.plain { s.look(some, mut room, !s.dense) }
     let out: u64 = 0
     for r in 0..some { out = out | ((if s.plain || room.there[r] > seq { 1u64 } else { 0 }) << room.rows[room.some[r]]) }
     out
@@ -370,6 +434,7 @@ priv fn KeySet.pick(s: KeySet, m: u64, mut room: KeyRoom) -> u64 {
     for r in 0..m {
         let h: u64 = hash_values(room.keys[r * (n + 1)..(r + 1) * (n + 1)], n)
         room.some[some] = r
+        room.hashes[some] = h
         some += if parquet.bloom_has(s.bits, h.to_i64()) { 1 } else { 0 }
     }
     some
@@ -377,22 +442,32 @@ priv fn KeySet.pick(s: KeySet, m: u64, mut room: KeyRoom) -> u64 {
 
 /// Leaves in `there` the sequence number of the newest delete of each of the `some` rows, or the least number.
 @overflow(wrap)
-fn KeySet.look(s: KeySet, some: u64, mut room: KeyRoom) {
+fn KeySet.look(s: KeySet, some: u64, mut room: KeyRoom, hashed: bool = false) {
     let n: u64 = s.cols.len()
     for r in 0..some {
-        let at: u64 = room.some[r] * (n + 1)
-        let h: u64 = hash_values(room.keys[at..at + n + 1], n)
+        let h: u64 = if hashed {
+            room.hashes[r]
+        } else {
+            let at: u64 = room.some[r] * (n + 1)
+            hash_values(room.keys[at..at + n + 1], n)
+        }
         let k: u64 = share_with(h, s.shares.len())
         room.share[r] = k
         room.slot[r] = slot_with(h, s.shares[k].slots.len())
         room.there[r] = s.shares[k].slots[room.slot[r]].to_i64()
     }
-    // The first word of the key there. That it is another one says only that the look goes on.
+    // Reads the first word of each key there, so that a core waits for all of them at once.
+    let seen: i64 = 0
     for r in 0..some {
         let e: u64 = room.there[r].to_u64()
-        if e != 0 { room.there[r] = s.shares[room.share[r]].keys[(e - 1) * (n + 2)] }
+        if e != 0 { seen = seen ^ s.shares[room.share[r]].keys[(e - 1) * (n + 2)] }
     }
+    let _ = seen.black_box()
     for r in 0..some {
+        if room.there[r] == 0 {
+            room.there[r] = std.i64.MIN
+            continue
+        }
         let at: u64 = room.some[r] * (n + 1)
         room.there[r] = s.shares[room.share[r]].newest(room.keys[at..at + n + 1], n, room.slot[r])
     }

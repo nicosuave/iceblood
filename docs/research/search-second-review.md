@@ -140,7 +140,7 @@ With clusters from another training run, recall on unlike queries was .9200 agai
 
 Batches of 20 would cost a round each. A better shape on S3: one batch of all rows whose lower bound is below the tenth smallest upper bound, with a minimum of 30 and a cap, then one more batch if the exact distances leave rows open. That variant wasn't measured. *Built since,* see SV3: at 1.5 deviations one batch ranks 44 rows at the recall of 100, and 175 at .930 for unlike queries, where 100 give .905 (60 queries each). The remaining loss on unlike queries is in the lists: more clusters are needed there, not more candidates.
 
-**Kernels.** Codes are summed by byte lookups. Lance, Lucene and the authors' [library](https://github.com/VectorDB-NTU/RaBitQ-Library) pack them for `pshufb`. turbopuffer reports about 5% end to end from `VPOPCNTDQ`. For cold searches this ranks below everything else here.
+**Kernels.** Codes were summed by byte lookups when this was written; popcounts over a query of 4 bits or more replaced them (row N5). Lance, Lucene and the authors' [library](https://github.com/VectorDB-NTU/RaBitQ-Library) pack them for `pshufb`. turbopuffer reports about 5% end to end from `VPOPCNTDQ`. For cold searches this ranks below everything else here.
 
 ## Filtered vector search
 
