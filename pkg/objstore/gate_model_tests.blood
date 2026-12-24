@@ -1,0 +1,155 @@
+/// Model of the loops that share a pool's [[Gate]], checked exhaustively. Whether a request may start is the real
+/// [[let_in]]; the counting of [[tell_gate]] and [[leave_gate]] is modeled one lock at a time.
+///
+/// Each loop has long reads to make, and starts them in order while the gate lets it. A read lands, or fails and is queued
+/// again. The loop notices either only when its worker drives it. The worker may leave with reads still in flight, as a scan
+/// that ends early does. The limit may drop at any time.
+///
+/// Bounds: 3 loops of 3 long reads, a limit of 2 connections that drops to 1, one retry each.
+namespace objstore
+
+@derive(Copy, Eq, Hash)
+priv struct Sender {
+    /// Reads that wait, reads in flight, and the weight that the gate was last told.
+    priv later: u8,
+    priv flight: u8,
+    priv held: u64 = 0,
+    priv retried: bool = false,
+    priv gone: bool = false,
+}
+
+@derive(Eq, Hash)
+priv struct Sharing {
+    priv loops: Vec<Sender>,
+    priv limit: u64,
+    priv held: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ShareStep {
+    /// The worker drives its loop, which counts what is in flight.
+    Tell { l: u64 }
+    Start { l: u64 }
+    Land { l: u64 }
+    Retry { l: u64 }
+    Leave { l: u64 }
+    Lower
+    Rest
+}
+
+@derive(Copy, Eq)
+priv enum ShareBug {
+    None
+    /// A loop whose worker leaves keeps its weight.
+    KeepWeight
+    /// A loop with nothing in flight waits like the others.
+    NoFirst
+    /// A loop forgets that it told the gate of a request when it started it.
+    CountTwice
+}
+
+@derive(Copy)
+priv struct ShareModel { priv bug: ShareBug = .None, priv loops: u64 = 3, priv reads: u8 = 3 }
+
+priv const MIB: u64 = 1_048_576
+
+/// A gate in the state of `s`, and what the real one says to another request of loop `l`.
+priv fn asks_gate(m: ShareModel, s: Sharing, l: u64) -> (bool, u64) {
+    let g: Gate = new_gate(2, 1)
+    g.limit = s.limit
+    g.held = s.held
+    let holds: u64 = if m.bug == .NoFirst { std.num.max(s.loops[l].held, 1) } else { s.loops[l].held }
+    let ok: bool = let_in(mut g, FULL, MIB, holds, 1)
+    (ok, g.held)
+}
+
+priv fn share_step(m: ShareModel, s: Sharing, a: ShareStep) -> Option<Sharing> {
+    let n: Sharing = s.clone()
+    match a {
+        .Tell { l } => {
+            let x: Sender = s.loops[l]
+            if x.gone || x.held == x.flight.to_u64() * FULL { return .None }
+            n.held = s.held + x.flight.to_u64() * FULL - x.held
+            n.loops[l].held = x.flight.to_u64() * FULL
+        }
+        .Start { l } => {
+            let x: Sender = s.loops[l]
+            if x.gone || x.later == 0 { return .None }
+            let (ok, held) = asks_gate(m, s, l)
+            if !ok { return .None }
+            n.held = held
+            if m.bug != .CountTwice { n.loops[l].held = x.held + FULL }
+            n.loops[l].later -= 1
+            n.loops[l].flight += 1
+        }
+        .Land { l } => {
+            if s.loops[l].flight == 0 { return .None }
+            n.loops[l].flight -= 1
+        }
+        .Retry { l } => {
+            let x: Sender = s.loops[l]
+            if x.gone || x.retried || x.flight == 0 { return .None }
+            n.loops[l].flight -= 1
+            n.loops[l].later += 1
+            n.loops[l].retried = true
+        }
+        .Leave { l } => {
+            let x: Sender = s.loops[l]
+            if x.gone { return .None }
+            n.loops[l].gone = true
+            n.loops[l].later = 0
+            if m.bug != .KeepWeight {
+                n.held -= x.held
+                n.loops[l].held = 0
+            }
+        }
+        .Lower => {
+            if s.limit == FULL { return .None }
+            n.limit = FULL
+        }
+        .Rest => if !s.loops.all(|x: Sender| -> bool { x.gone && x.flight == 0 }) { return .None }
+    }
+    .Some(move n)
+}
+
+impl verify.Model<Sharing, ShareStep> for ShareModel {
+    fn init(m: Self, mut out: Vec<Sharing>) { out.push(Sharing { loops: [Sender { later: m.reads, flight: 0 } for _ in 0..m.loops], limit: new_gate(2, 1).limit }) }
+    fn actions(m: Self, s: Sharing, mut out: Vec<ShareStep>) {
+        let all: Vec<ShareStep> = [.Lower, .Rest]
+        for l in 0..m.loops { for a in [ShareStep.Tell { l: l }, .Start { l: l }, .Land { l: l }, .Retry { l: l }, .Leave { l: l }] { all.push(a) } }
+        for a in all { if share_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Sharing, a: ShareStep) -> Option<Sharing> { share_step(m, s, a) }
+    fn check(m: Self, s: Sharing, mut broken: Vec<verify.FailureId>) {
+        let sum: u64 = 0
+        for x in s.loops { sum += x.held }
+        if s.held != sum { broken.push(verify.FailureId.invariant("gate", .Custom("sum"))) }
+        // One request for each loop beyond the limit, which was 2 connections at first.
+        if s.held > (2 + m.loops) * FULL { broken.push(verify.FailureId.invariant("gate", .Custom("limit"))) }
+        for l in 0..m.loops {
+            let x: Sender = s.loops[l]
+            if x.gone && x.held > 0 { broken.push(verify.FailureId.invariant("gate", .Custom("left"))) }
+            // Whatever the others do, a loop that was just driven and has nothing in flight gets on.
+            if !x.gone && x.later > 0 && x.flight == 0 && x.held == 0 && !asks_gate(m, s, l).0 { broken.push(verify.FailureId.invariant("gate", .Custom("stuck"))) }
+        }
+    }
+}
+
+impl verify.Named<ShareStep> for ShareModel {
+    fn action_name(_m: Self, a: ShareStep) -> str { match a { .Tell { .. } => "tell", .Start { .. } => "start", .Land { .. } => "land", .Retry { .. } => "retry", .Leave { .. } => "leave", .Lower => "lower", .Rest => "rest" } }
+}
+
+priv fn try_share(m: ShareModel) -> verify.Explored<Sharing, ShareStep, verify.Exact<ShareModel, Sharing>> { verify.spec<ShareModel, Sharing, ShareStep>(m).try_explore(.{ name: "gate", deadlock: true }) }
+
+test "loops that share a limit count exactly what they hold, and each can always go on" {
+    let got = try_share(ShareModel {})
+    got.verdict.assert_proved()
+}
+
+test "the model of the shared limit finds seeded bugs" {
+    verify.assert_all_break([
+        verify.breaks("weight kept by an idle loop", try_share(ShareModel { bug: .KeepWeight, loops: 2, reads: 2 }).verdict, op: .Some("gate")),
+        verify.breaks("no request beyond the limit", try_share(ShareModel { bug: .NoFirst, loops: 2, reads: 2 }).verdict, op: .Some("gate")),
+        verify.breaks("a request counted twice", try_share(ShareModel { bug: .CountTwice, loops: 2, reads: 2 }).verdict, op: .Some("gate")),
+    ])
+}
