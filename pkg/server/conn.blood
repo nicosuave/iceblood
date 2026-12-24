@@ -29,6 +29,15 @@ pub struct Conn {
     /// Room for its body, taken from what all connections share.
     priv room: u64,
     priv pace: Pace,
+    priv client: Client,
+}
+
+/// Who is at the other end.
+priv struct Client {
+    /// See [[address_of]].
+    priv address: u64,
+    /// The clients that keep the server waiting. None between a server and its engine: only the server's own client counts.
+    priv crowd: Option<std.sync.Shared<std.sync.Mutex<Crowd>>>,
 }
 
 /// What a connection that waits for its client waits for.
@@ -70,12 +79,27 @@ pub fn Pace.move_on(mut p: Pace, n: u64) {
     if p.moved >= STRETCH { p = new_pace(p.patience_ns) }
 }
 
-/// Waits until `fd` may take more, but no longer than the client may take.
-priv fn wait_paced(mut w: Pace, fd: std.os.BorrowedFd, mut p: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock } fails { Lost } {
+/// Waits until `fd` may take more, but no longer than the client may take, nor for long at a time.
+priv fn wait_paced(mut w: Pace, who: Client, fd: std.os.BorrowedFd, mut p: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock } fails { Lost } {
     if w.waited_ns >= w.patience_ns { fail Lost {} }
     let from: u64 = std.sys.Clock.now()
-    wait_room(fd, mut p, from + w.patience_ns - w.waited_ns)?
-    w.waited_ns += std.sys.Clock.now() - from
+    let left: u64 = w.patience_ns - w.waited_ns
+    let .Some(crowd) = who.crowd else {
+        wait_room(fd, mut p, from + left)?
+        w.waited_ns += std.sys.Clock.now() - from
+        return
+    }
+    let ticket: u64 = crowd.with_mutex(|mut x: Crowd| -> u64 { x.join(who.address, std.u64.saturating_sub(from, w.waited_ns)) })
+    let end: Result<(), Lost> = try wait_room(fd, mut p, from + std.num.min(left, LOOK_NS))
+    let now: u64 = std.sys.Clock.now()
+    let surplus: bool = crowd.with_mutex(|mut x: Crowd| -> bool {
+        let over: bool = x.surplus(ticket, MAX_SLOW, now)
+        x.leave(ticket)
+        over
+    })
+    w.waited_ns += now - from
+    end?
+    if surplus { fail Lost {} }
 }
 
 @derive(Copy, Eq, Show)
@@ -89,7 +113,7 @@ priv const SEAL: u64 = 262_144
 pub fn Conn.new(move sock: Sock) -> Conn { 
     Conn {
         sock: move sock, rx: std.bytes.Bytes.new(), idle_ns: 0, stage: .Idle, due_ns: 0, born_ns: 0, known: false, asked: .None, seen: 0, room: 0,
-        pace: new_pace(PATIENCE_NS),
+        pace: new_pace(PATIENCE_NS), client: Client { address: 0, crowd: .None },
     }
 }
 
@@ -144,11 +168,19 @@ pub fn Conn.unwatch(c: Conn, mut p: std.sys.Poller) needs { std.sys.Poll } {
     }
 }
 
+/// Counts the client among those of `crowd`.
+pub fn Conn.meet(mut c: Conn, address: u64, crowd: std.sync.Shared<std.sync.Mutex<Crowd>>) {
+    c.client.address = address
+    if std.mem.replace(mut c.client.crowd, .Some(crowd.share())) is .Some(old) { old.release_mutex() }
+}
+
 /// Puts the socket back after a step that took it.
 pub fn Conn.set(mut c: Conn, move s: Sock) needs { std.sys.Net } { close_sock(std.mem.replace(mut c.sock, move s)) }
 
 pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
-    let Conn { sock, .. } = move c
+    let Conn { sock, client, .. } = move c
+    let Client { crowd, .. } = move client
+    if move crowd is .Some(x) { x.release_mutex() }
     close_sock(move sock)
 }
 
@@ -235,7 +267,7 @@ pub fn Conn.receive(mut c: Conn) -> bool needs { std.sys.Net } fails { Lost } {
 pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     match std.mem.replace(mut c.sock, .Gone) {
         .Plain(fd) => {
-            let end: Result<(), Lost> = try send_plain(fd, mut p, mut c.pace, head, body)
+            let end: Result<(), Lost> = try send_plain(fd, mut p, mut c.pace, c.client, head, body)
             c.set(.Plain(move fd))
             end?
         }
@@ -248,7 +280,7 @@ pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) nee
                 let to: u64 = std.num.min(body.len(), at + SEAL)
                 let (next, flow) = tls.io.Stream.write_pair(move str, if at == 0 { head } else { head[0..0] }, body[at..to])
                 str = move next
-                ok = flow is .Moved { .. } && flushed(mut str, mut p, mut c.pace)
+                ok = flow is .Moved { .. } && flushed(mut str, mut p, mut c.pace, c.client)
                 at = to
                 if !ok || at == body.len() { break }
             }
@@ -263,7 +295,7 @@ pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) nee
     }
 }
 
-priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, mut w: Pace, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, mut w: Pace, who: Client, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     let sent: u64 = 0
     let total: u64 = head.len() + body.len()
     while sent < total {
@@ -274,20 +306,20 @@ priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, mut w: Pace, head: [u8]
                 sent += n
                 w.move_on(n)
             }
-            .Err(e) => { if e.kind is .WouldBlock { wait_paced(mut w, fd.borrow(), mut p)? } else { fail Lost {} } }
+            .Err(e) => { if e.kind is .WouldBlock { wait_paced(mut w, who, fd.borrow(), mut p)? } else { fail Lost {} } }
         }
     }
 }
 
 /// Waits until the socket has taken everything sealed so far.
-priv fn flushed(mut s: tls.io.Stream, mut p: std.sys.Poller, mut w: Pace) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn flushed(mut s: tls.io.Stream, mut p: std.sys.Poller, mut w: Pace, who: Client) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let left: u64 = s.pending_write()
     while s.wants_write() {
         if s.flush() is .Failed { .. } { return false }
         if s.pending_write() < left {
             w.move_on(left - s.pending_write())
             left = s.pending_write()
-        } else if s.wants_write() { wait_paced(mut w, s.borrow_fd(), mut p) catch { _ => return false } }
+        } else if s.wants_write() { wait_paced(mut w, who, s.borrow_fd(), mut p) catch { _ => return false } }
     }
     true
 }
