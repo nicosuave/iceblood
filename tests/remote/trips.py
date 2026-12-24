@@ -70,6 +70,13 @@ for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
+# Concurrent scans of large tables: after the footers, column requests of every table are sent before any of them is answered.
+# The longer delay keeps decoding on a busy machine from counting as a wait.
+import numpy as np
+want=[]
+for i in range(3):
+    t=mk(f'side{i}',pa.table({'a':pa.array([0],pa.int64()),'b':pa.array([0],pa.int64())}).slice(0,0)); x=np.random.default_rng(i).integers(0,1<<40,(2,3000000)); t.append(pa.table({'a':x[0],'b':x[1]})); pin(t); want.append(f'{x[0][x[1]%7!=i].sum()},{(x[1]%7!=i).sum()}')
+DELAY=.4; a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); sent=[sorted(t for t,p in LOG if f'/side{i}/data/' in p and 'list-type' not in p)[1] for i in range(3)]; check('three scans: columns requested together',max(sent)-min(sent)<DELAY,True); DELAY=.15
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
