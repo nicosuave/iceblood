@@ -13,6 +13,7 @@ files go in `fts` and `hn` in the temporary directory.
   and rankings with the index and without after each change.
 - `compact.py BIN SEED N` compacts N random tables, in order or sorted, whole or in part, with files that no index covers and deleted rows,
   and compares searches and rankings with the index and without.
+- `fields.py BIN SEED N` compares N random `bm25f` rankings over one to three columns with the formula written again in Python: without indexes, with indexes on some and on all columns, and after inserts and deletes.
 - `like.py BIN SEED N` compares N random `LIKE`, `ILIKE`, `contains` and `regexp_matches` filters, cut from the texts of the table, with and without a text index.
 - `fuse.py BIN SEED N` fuses N random text and vector rankings by `fuse(..)` and computes the same itself from the two queries' rows.
 - `stems.py BIN SEED [TEXTFILE]` compares every stemmer with the original (`pip install snowballstemmer`), on the words of a file
