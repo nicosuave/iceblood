@@ -14,6 +14,8 @@ pub struct Outlet {
     /// for which `writes` has that number go into files.
     priv lead: u64,
     priv writes: Vec<bool>,
+    /// A leading column that files get too, after all others.
+    priv last: Option<u64>,
     priv queue: std.sync.Mutex<Vec<Sent>>,
     /// How many are in it, and how many more it takes.
     priv full: std.sync.Semaphore,
@@ -37,8 +39,8 @@ pub enum Sent {
 }
 
 /// Room for `waiting` row groups that nobody has taken yet.
-pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0) -> Outlet {
-    Outlet { schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None) -> Outlet requires last is .None || lead > (last ?? 0) {
+    Outlet { last: last, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
 }
 
 /// The next thing sent. None after [[Outlet.end]].
@@ -117,9 +119,14 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet) {
     let n: u64 = if o.lead > 0 { order.len() } else { r.n }
     // Most statements write all rows or none, and then there is nothing to pick.
     if n == r.n { order.clear() }
+    let names: Vec<Names> = [p.meta[x.to_u64()].names for x in p.outs]
+    if o.last is .Some(c) && n > 0 {
+        r.cols.push(lead[c].clone())
+        names.push(names[c])
+    }
     if n == 0 || (o.splits.len() > 0 && o.lead > 0) { o.put(.Group { rows: 0, chunks: [], lead: std.mem.take(mut lead), part: [] }) }
     if n > 0 && o.splits.len() > 0 {
-        if !o.pile_up(mut r, order, [p.meta[x.to_u64()].names for x in p.outs], w.own, cx.dicts) { return w.stop(.Disk { what: "the rows can't be written" }) }
+        if !o.pile_up(mut r, order, names, w.own, cx.dicts) { return w.stop(.Disk { what: "the rows can't be written" }) }
         n = 0
     }
     // A join can make many rows of a batch.
@@ -131,7 +138,7 @@ pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet) {
         let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try {
             let out: Vec<pqwrite.Chunk> = []
             for c in o.lead..r.cols.len() {
-                let t: Option<view parquet.StrTable> = table_of(w.own, cx.dicts, p.meta[p.outs[c].to_u64()].names)
+                let t: Option<view parquet.StrTable> = table_of(w.own, cx.dicts, names[c])
                 put_column(o.schema, c - o.lead, r.cols[c], t ?? none, order, (from, to), o.opt, mut sc, mut out)?
             }
             out
@@ -219,29 +226,80 @@ fn Line.send(mut l: Line, o: Outlet) {
 }
 
 /// Sends a table's rows in order, with columns `ids`, as row groups that are encoded straight from where the rows
-/// are: [[sort]] would copy them all first. Says whether it did, which it doesn't for a table on disk.
+/// are: [[sort]] would copy them all first, and write a table on disk once more. Says whether it did.
 pub fn pour_sorted(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64>, o: Outlet) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if cx.on_disk(table) || keys.len() == 0 || o.splits.len() > 0 { return false }
-    cx.settle([table])?
-    let at: Vec<u64> = places(cx, table, [k.id for k in keys])?
-    cx.cluster(table, keys, at)
-    let r: view Rows = cx.stores[cx.tables[table].store]
-    let cols: Vec<u64> = places(cx, table, ids)?
-    let order: Vec<u32> = sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers)
-    let groups: Vec<u64> = [k for k in 0..(order.len() + o.opt.group_rows - 1) / o.opt.group_rows]
-    // Each worker leaves what it made here, and whoever has the next row group sends all that can go. While the queue is
-    // full that one waits with the lock, and so do the others once they are done with theirs.
-    let line: std.sync.Mutex<Line> = std.sync.Mutex.new<Line>(Line { waiting: [], next: 0 })
-    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(groups, 1, |k: u64| -> bool { send_group(cx, r, cols, order, k, o, line) })
-    let _ = line.into_inner()
-    if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
+    if keys.len() == 0 || o.splits.len() > 0 { return false }
+    if cx.on_disk(table) && cx.run_ranges(table, keys[0])? is .Some(ranges) {
+        for w in ranges {
+            let m: Mark = cx.mark()
+            let t: u64 = cx.load_range(table, w)?
+            for k in keys { cx.unify_column(cx.tables[t].store, cx.column(t, k.id)?) }
+            pour_table(mut cx, t, keys, ids, o, true)?
+            cx.drop_piece(m)
+        }
+    } else if cx.on_disk(table) { pour_ranges(mut cx, table, keys, ids, o)? } else { pour_table(mut cx, table, keys, ids, o, false)? }
     true
 }
 
-/// Encodes row group `k` and leaves it in `line`. Says whether it could.
-priv fn send_group(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, k: u64, o: Outlet, line: view std.sync.Mutex<Line>) -> bool {
+/// The same for a table on disk, one range of the first key after the other.
+priv fn pour_ranges(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64>, o: Outlet) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let whole: u64 = cx.size(table)
+    let parts: Vec<u64> = cx.key_ranges(table, keys[0])?
+    for t in parts {
+        if cx.rows(t) == 0 { continue }
+        if cx.too_large(t) && cx.one_value(t, keys[0].id)? {
+            // The first key says nothing here, so the others split the piece.
+            if keys.len() > 1 { pour_ranges(mut cx, t, keys[1..].to_vec(), ids, o)? } else { pour_stretches(mut cx, t, ids, o)? }
+        } else if cx.too_large(t) && cx.size(t) <= whole / 5 * 4 {
+            // Splitting the range of the first key again helps as long as pieces get smaller.
+            pour_ranges(mut cx, t, keys, ids, o)?
+        } else {
+            cx.load_loosely(t)?
+            for k in keys { cx.unify_column(cx.tables[t].store, cx.column(t, k.id)?) }
+            pour_table(mut cx, t, keys, ids, o, true)?
+        }
+        cx.empty(t)
+    }
+    for t in parts { cx.discard(t) }
+}
+
+/// Sends the rows of a table on disk as they come.
+priv fn pour_stretches(mut cx: Context, table: u64, ids: Vec<u64>, o: Outlet) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (from, all): (u64, u64) = (0, cx.stores[cx.tables[table].store].chunks.len())
+    while from < all {
+        let (to, _) = cx.piece_end(table, from, o.opt.group_rows * cx.workers)
+        let m: Mark = cx.mark()
+        let t: u64 = cx.piece(table, from, to)?
+        pour_table(mut cx, t, [], ids, o, true)?
+        cx.drop_piece(m)
+        from = to
+    }
+}
+
+/// Sends the rows of a table in memory, in their order if there are no keys. If they are only `some` of a table's, row
+/// groups are about as large as each other, so that no range leaves a small one.
+priv fn pour_table(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64>, o: Outlet, some: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    cx.settle([table])?
+    let at: Vec<u64> = places(cx, table, [k.id for k in keys])?
+    if keys.len() > 0 { cx.cluster(table, keys, at) }
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let cols: Vec<u64> = places(cx, table, ids)?
+    let order: Vec<u32> = if keys.len() == 0 { [] } else { sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers) }
+    let n: u64 = (r.n + o.opt.group_rows - 1) / o.opt.group_rows
+    let size: u64 = if some && n > 0 { (r.n + n - 1) / n } else { o.opt.group_rows }
+    let groups: Vec<(u64, u64)> = [(k * size, std.num.min((k + 1) * size, r.n)) for k in 0..n]
+    let ks: Vec<u64> = [k for k in 0..n]
+    // Each worker leaves what it made here, and whoever has the next row group sends all that can go. While the queue is
+    // full that one waits with the lock, and so do the others once they are done with theirs.
+    let line: std.sync.Mutex<Line> = std.sync.Mutex.new<Line>(Line { waiting: [], next: 0 })
+    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |k: u64| -> bool { send_group(cx, r, cols, order, k, groups[k], o, line) })
+    let _ = line.into_inner()
+    if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
+}
+
+/// Encodes row group `k`, rows `at` of `order`, and leaves it in `line`. Says whether it could.
+priv fn send_group(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, k: u64, at: (u64, u64), o: Outlet, line: view std.sync.Mutex<Line>) -> bool {
     if o.shut.load(.Acquire) { return false }
-    let at: (u64, u64) = (k * o.opt.group_rows, std.num.min((k + 1) * o.opt.group_rows, order.len()))
     let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try encode_sorted(cx, r, cols, order, at, o)
     match move made {
         .Ok(chunks) => {
