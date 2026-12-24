@@ -106,17 +106,20 @@ check("a table is written to the store", p.returncode == 0, p.stderr)
 of_store("POST", "reset")
 p, _ = run("select k, count(*), max(name) from people group by k", "--folder", "s3://lake", "--profile-output", f"{tmp}/p.json", **S3)
 said, stats, asked = json.load(open(f"{tmp}/p.json")), json.loads(of_store("GET", "stats")), collections.defaultdict(list)
+opened = []
 
 
 def requests_in(s):
     for x in s["spans"]:
         if "http.request.method" in x["attributes"]: asked[s["name"]].append(x["attributes"])
+        if x["name"] == "connect": opened.append(x["attributes"])
         requests_in(x)
 
 
 requests_in(said["spans"][0])
 check("every request to the store is in the profile, under the phase that waited for it",
       sum(map(len, asked.values())) == stats["gets"] + stats["lists"] + stats["heads"] and set(asked) == {"open tables", "scan people"}, (stats, {k: len(v) for k, v in asked.items()}))
+check("connections are in it, with the time of DNS and TCP", 0 < len(opened) <= stats["gets"] + stats["lists"] + stats["heads"] and all(x["iceblood.tcp_ns"] > 0 and "iceblood.dns_ns" in x and "iceblood.tls_ns" not in x for x in opened), opened)
 check("and no key or signature", SECRET not in json.dumps(said) and "Signature" not in json.dumps(said))
 sim.kill(); sim.wait()
 
