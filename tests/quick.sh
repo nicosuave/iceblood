@@ -64,6 +64,7 @@ scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150
 history/past.py
 history/metadata.py
+history/listed_counts.py
 history/branches.py 1 30
 history/changes.py 1 30
 X
