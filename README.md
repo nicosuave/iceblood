@@ -21,7 +21,7 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ## Quick start
 
-Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts on every [CI run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain).
+Prebuilt binaries for Linux (x86-64 and ARM64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts on every [CI run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain).
 
 ### Build from source
 
