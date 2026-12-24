@@ -43,7 +43,8 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 | `/* md ... */` followed by `;` | Markdown cell |
 | `-- @name [Title]` | Cell name and title |
 | `-- bar { x: "region", y: "total" }` | Chart of the result, see [Charts](#charts) |
-| `-- key: value` | Cell settings, kept as written but not used yet |
+| `-- time: day` | Time column of the result for the date range of the [app view](#app-view), or `none` |
+| `-- key: value` | Other cell settings, kept as written but not used yet |
 | `/* input ... */` followed by `;` | Input cell, see [Inputs](#inputs) |
 
 ## Results
@@ -153,6 +154,22 @@ A cell without a statement can show the result of another cell, so that one resu
 ```
 
 Running it runs the cell it is about, and every run of that cell updates it. It can be referenced by other cells like the cell it is about.
+
+## App view
+
+*App* in the title bar shows the results without their statements, as a grid of charts and tables under a bar of inputs and filters. Cells that return no rows and Markdown are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
+
+| Control | Applies to | Condition |
+|---|---|---|
+| Inputs | Cells that use the input | See [Inputs](#inputs) |
+| Date | The time column of each result: the `time` directive, else the chart's `x` if it is temporal, else the first temporal column | Both ends inclusive. Presets such as *Last 7 days* end on the current UTC date |
+| *Filter*, numeric column | Results with a column of that name | Minimum, maximum, or both |
+| *Filter*, other column | Results with a column of that name | Any of the selected values, or *Contains* for a case-insensitive substring |
+
+- **Evaluation**: A filter applies to the result of a cell, not to the tables it reads. The last statement runs again as `SELECT * FROM (...) WHERE ...`, so filters cover all rows and not only the received ones; the statement's `ORDER BY` is preserved. Earlier statements of the cell do not run again. Filters are applied to queries only, not to `DESCRIBE` or `SHOW`.
+- **Uncovered results**: A result without a filtered column keeps all of its rows and is labeled *Not filtered by* with the column.
+- **Values** offered for selection come from the received rows, at most 100 at a time.
+- **Auto-run**: On by default. When off, changes to filters wait for *Apply*.
 
 ## Sidebar
 
