@@ -23,6 +23,8 @@ sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
+sed -i 's/^\(priv const PICKED: u64 = \).*/\116/; s/^\(priv const NEAR_ROWS: u64 = \).*/\1128/; s/^\(priv const ROUND: u64 = \).*/\1256/' pkg/exec/window_rows.blood
+sed -i 's/^\(priv const FEW_WORDS: u64 = \).*/\18/; s/^\(priv const DIGIT: u64 = \).*/\14/; s/^\(priv const SHORT_DIGIT: u64 = \).*/\13/' pkg/exec/word_order.blood
 sed -i 's/^\(priv const SHARED_FRAME: i64 = \).*/\1200/' pkg/exec/sliding.blood
 sed -i 's/^\(priv const KEPT_ELEMENTS: u64 = \).*/\1300/' pkg/exec/unnest_seen.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
