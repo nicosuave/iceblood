@@ -21,6 +21,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `cancel_joins.py` | Cancelling in the middle of large joins, within a second |
 | `crash.py` | Engines killed while they send, and a client that leaves. With a crash build (below), crashes beside other queries |
 | `stuck.py` | An engine that ignores a cancel, or whose client left, is ended and replaced. Starts its own server |
+| `waiting.py` | With 100 requests waiting for one query, `GET /v1/server` answers within a second and those past the limit get 503. Starts its own server |
 | `hard.py` | Malformed requests, cancelling, 48 clients at once, HTTPS and tokens |
 | `greedy.py` | Connections that are silent, never finish what they send or never read keep nobody out, and a slow reader gets everything. Starts its own servers |
 | `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |
