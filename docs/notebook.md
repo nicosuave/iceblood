@@ -6,12 +6,14 @@ The window is a separate program written with Blood's UI package. Build it next 
 
 ```sh
 blood build iceblood.main --release -o iceblood
-blood build window.main --release -o iceblood-notebook    # opened by `iceblood notebook`
+apps/notebook/build.sh iceblood-notebook --release     # opened by `iceblood notebook`
 ./iceblood notebook report.sql
 ```
 
-> [!NOTE]
-> Blood 0.0.19 cannot build the window on Linux: it compiles fetched packages with `-fno-gnu-inline-asm`, and its UI package uses inline assembly there.
+> [!WARNING]
+> Blood 0.0.19 cannot build the window on Linux and Windows.
+> - **Linux**: Fetched packages are compiled with `-fno-gnu-inline-asm`, and the UI package uses inline assembly there.
+> - **Windows**: `blood pkg fetch` refuses the UI package. Its hash covers executable bits, which Windows does not have.
 
 ## Cells
 
