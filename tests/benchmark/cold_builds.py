@@ -37,9 +37,12 @@ import duckdb, json, sys, time
 x = json.loads(sys.argv[1])
 c = duckdb.connect()
 for s in x["setup"]: c.execute(s)
+loaded = set(sys.modules)
 t = time.monotonic()
 c.execute(x["sql"]).fetchall()
-print(time.monotonic() - t)
+t = time.monotonic() - t
+if set(sys.modules) - loaded: sys.exit(f"imported inside a timed run: {set(sys.modules) - loaded}")
+print(t)
 """
 SETUP = ([f"SET extension_directory='{EXT}'"] if EXT else []) + [
     "LOAD httpfs", "SET threads=12", "SET parquet_metadata_cache=true", "SET enable_http_metadata_cache=true", "SET enable_server_cert_verification=true",
