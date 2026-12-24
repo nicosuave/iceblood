@@ -2,7 +2,7 @@
 
 usage: rest_trips.py ICEBLOOD [OLD]
 Needs pyiceberg. Checks that no query waits more often than its requests depend on each other (settings, tables, manifest lists, manifests,
-footers, columns; S3 Tables are requested with the settings), that no byte is fetched twice, and that the connections for all tables are opened while the catalog's settings are on
+footers, columns; S3 Tables are requested with the settings), that no byte is fetched twice, that the manifests of one table don't wait for the lists of others, and that the connections for all tables are opened while the catalog's settings are on
 their way. With OLD, also prints what another build does."""
 import json,os,re,statistics,subprocess,sys,tempfile,threading,time,urllib.parse
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -11,7 +11,7 @@ sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','
 from fx import mk,R,pa
 import numpy as np
 from pyiceberg.transforms import DayTransform
-DELAY=.15; LOG=[]; CONNS=[]
+DELAY=.15; SLOW=[]; LOG=[]; CONNS=[]
 class Store(BaseHTTPRequestHandler):
     # Without the first line a body waits 40 ms for the acknowledgement of its headers.
     disable_nagle_algorithm=True; protocol_version='HTTP/1.1'
@@ -22,7 +22,7 @@ class Store(BaseHTTPRequestHandler):
         body=open(f,'rb').read() if os.path.isfile(f) else None; code=206 if r and body is not None else 200 if body is not None else 404; more={}; n=len(body or b''); a,z=0,n-1
         if code==206:
             a,z=r[6:].split('-'); a,z=(max(n-int(z),0),n-1) if a=='' else (int(a),min(int(z or n),n-1)); more={'Content-Range':f'bytes {a}-{z}/{n}'}
-        LOG.append((came,path,a,z)); time.sleep(DELAY); body=(body or b'')[a:z+1]; self.send_response(code)
+        LOG.append((came,path,a,z)); time.sleep(DELAY*(1+any(re.search(x,path) for x in SLOW))); body=(body or b'')[a:z+1]; self.send_response(code)
         for k,v in {'Content-Length':len(body),'ETag':'"1"',**more}.items(): self.send_header(k,str(v))
         self.end_headers(); self.wfile.write(body)
 class Server(ThreadingHTTPServer): request_queue_size=256; daemon_threads=True; handle_error=lambda *a: None
@@ -74,4 +74,9 @@ for j,b in enumerate(BINS):
             twice+=sum(max(0,min(z,y)-max(a,x)+1) for x,y in seen.get(p,[])); seen.setdefault(p,[]).append((a,z))
         early=sum(c<log[0][0]+DELAY*(.9 if 'S3' in name else 1.9) for c in CONNS)
         check(f'{name}: answer',rows(r.stdout),want,j>0); check(f'{name}: waits',n,waits,j>0); check(f'{name}: bytes fetched twice',twice,0,j>0); check(f'{name}: connections until the tables came',early,tables,j>0)
+    # One table's list takes twice as long, and the manifests of another. Neither waits for the other: footers come after 3 delays, not 4.
+    LOG.clear(); SLOW[:]=['f0/metadata/snap-','f1/metadata/.*-m[0-9]+.avro']; r=subprocess.run([b,'--init',INIT,'--workers','4',' union all '.join(map(one,range(3)))],capture_output=True,text=True,env=ENV); SLOW.clear()
+    if r.returncode: sys.exit(r.stderr)
+    first=lambda x: min(t for t,p,*_ in LOG if re.search(x,p))
+    check('slow list, slow manifests: answer',rows(r.stdout),[answer(k) for k in range(3)],j>0); check('slow list, slow manifests: delays until the footers',int((first('parquet$')-first('/snap-'))/DELAY),3,j>0)
 sys.exit(bad>0)
