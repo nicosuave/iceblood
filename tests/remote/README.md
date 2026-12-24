@@ -30,6 +30,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `large_metadata_time.py NAME=BIN.. [duck]`: cold queries of that table: time, CPU, requests, bytes. `HOST_PORT` names another endpoint, such as `far.py`'s.
 - `far.py PORT TARGET_PORT RTT_MS`: a TCP relay that adds a round trip time and slow start, for containers whose kernel has no `netem`.
 - `lost_syn.py NAME=BIN.. PORT FOLDER SQL`: time of a query whose first SYN to the store is dropped by a full accept queue, and how many connects were raced.
+- `bucket_names.py ICEBLOOD [OLD]`: six tables whose buckets have host names of their own, behind a DNS server that takes 20 ms: the lookups run side by side,
+  each name once. Linux, needs root and pyiceberg.
 - `lossy_dns.py NAME=BIN.. PORT FOLDER SQL`: DNS packets and time of a query whose store is resolved by a DNS server that drops one packet, with the
   `resolv.conf` of a Kubernetes pod. Needs root and `unshare`.
 - `delete_files.py NAME=BIN..`: `DELETE` of whole files of a table that it makes before each run, with the memory that takes.
@@ -40,7 +42,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `screen_bytes.py BUCKET_DIR ICEBLOOD..`: bytes and time of an aggregate over text keys cast to BIGINT, of which a join wants three, over a fast and a slow link.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
-  round trips, bytes fetched twice, connections to the catalog. Needs `pyiceberg`.
+  round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Needs `pyiceberg`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, from a store and a catalog of its own (`$S3SIM`).
 - `S3SIM=.. merge_deletes.py ICEBLOOD..`: a sum over a table that lost 154M rows to position deletes, from a store without delays: decoding delete files and building the bitmaps. Needs `pyiceberg` and 700 MB of disk.
