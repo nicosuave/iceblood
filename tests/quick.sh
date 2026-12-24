@@ -7,7 +7,7 @@ for m in mk text_mk late_mk deletes_mk; do python3 sql-compare/$m.py || exit 2; 
 one(){ s=$SECONDS; o=$ICEBLOOD_TESTS/$(basename $1).$3.out; if python3 $1 "$B" $2 > "$o" 2>&1; then r=ok; else r=FAILED; fi
 echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { grep -E '^(BAD|FAIL)' "$o" | head -10 | cut -c1-600; echo ...; tail -20 "$o" | cut -c1-600; false; }; }
 export -f one
-xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
+xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "${*:2}" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 server/descriptor_table.py
 sql-compare/words.py
@@ -74,6 +74,7 @@ sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
+sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
 sql-compare/real_keys.py 1 100
