@@ -7,9 +7,10 @@
 ///
 /// Values of 128 bits lie in one table with their group instead, see [[Partition.add_two]].
 ///
-/// While nearly all values are new, looking them up saves no memory, and a table far larger than the caches makes each look slow. Then the
-/// workers only leave their pairs in partitioned [[Lot]]s, and each part is deduplicated at the end, by one worker in a table that fits
-/// its cache. A few partitions are filled at once all the same, and show when values begin to repeat.
+/// A look into a table far larger than the caches is slow. So while one pair in [[NEW_LEAST]] or more has a new value, workers only leave
+/// their pairs in partitioned [[Lot]]s, and each part is deduplicated at the end, by one worker in a table that fits its cache. A few
+/// partitions are filled at once all the same, and show how many repeat. Lots with many repeats take more memory than a table, so there is
+/// a limit to them, [[KEPT_BYTES]].
 ///
 /// DuckDB partitions by the hash of group and value and leaves duplicates between threads to its final phase
 /// (`RadixPartitionedHashTable`). ClickHouse's `uniqExact` keeps 128-bit hashes in a two-level set for each group. Here values are compared
@@ -509,13 +510,22 @@ pub struct Lot {
     priv shown: bool,
 }
 
-/// What [[SHOWN]] partitions tell of one state: how many pairs came, how many needed a new value, and whether lots are kept.
+/// What [[SHOWN]] partitions tell of one state: how many pairs came, how many needed a new value, whether lots are kept, and whether
+/// hardly any of their values repeat.
 @derive(Copy)
 priv struct Pace {
     priv came: u64,
     priv new: u64,
     priv keeps: bool,
+    priv unique: bool,
 }
+
+/// Lots are kept while one pair in this many has a new value. A pair in a lot is written once and read once, in order, but costs a
+/// cache miss in the shared table, so they pay off long before all values are new.
+priv const NEW_LEAST: u64 = 8
+/// What lots with many repeats may take, in bytes, and the share of the memory limit. Those of unique values take less than tables do.
+priv const KEPT_BYTES: u64 = 1_073_741_824
+priv const KEPT_SHARE: u64 = 4
 
 pub fn Lot.size(l: Lot) -> u64 { l.names.size() + l.words.cap() * 8 + (l.ids.cap() + l.tags.cap() + l.gids.cap() + l.starts.cap()) * 4 }
 
@@ -670,7 +680,7 @@ pub fn DistinctSets.new(cx: Context, of: Vec<u64>) -> DistinctSets {
         if !p.shares_any() { continue }
         for s in 0..p.states.len() {
             types.push(p.value_type(s))
-            paces.push(Pace { came: 0, new: 0, keeps: true })
+            paces.push(Pace { came: 0, new: 0, keeps: true, unique: true })
             for _ in 0..PARTITIONS {
                 parts.push_linear(std.sync.Mutex.new<Partition>(Partition.new()))
                 sizes.push(0)
@@ -746,17 +756,20 @@ priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Gro
     l.shown = true
     let came: u64 = 0
     for k in 0..PARTITIONS / SHOWN { came += (l.starts[(k * SHOWN + 1) * VALUE_CLASSES] - l.starts[k * SHOWN * VALUE_CLASSES]).to_u64() }
-    let keeps: bool = d.paces.with(|mut all: Vec<Pace>| -> bool {
+    let most: u64 = std.num.min(KEPT_BYTES, d.room / KEPT_SHARE)
+    let full: bool = d.kept() > most
+    let (keeps, unique): (bool, bool) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool) {
         all[at].came += came
         all[at].new += values
-        // Until a quarter repeats, and never again then.
-        all[at].keeps = all[at].keeps && all[at].new * 4 >= all[at].came * 3
-        all[at].keeps
+        // Neither comes back once too many repeat.
+        all[at].unique = all[at].unique && all[at].new * 4 >= all[at].came * 3
+        all[at].keeps = all[at].keeps && (all[at].unique || all[at].new * NEW_LEAST >= all[at].came && !full)
+        (all[at].keeps, all[at].unique)
     })
     let fresh: Option<u64> = .None
     if keeps {
-        // The strings of one group are hardly read again, see [[count_part]], so they can stay in the order they came.
-        if own is .Own(k) && takes && numbers.len() == 1 { l.gather(seen, numbers, mine[k].take_all(), false) } else {
+        // Unique strings of one group are hardly read again, see [[count_part]], so they can stay in the order they came.
+        if own is .Own(k) && takes && numbers.len() == 1 && unique { l.gather(seen, numbers, mine[k].take_all(), false) } else {
             let copy: parquet.StrTable = if names is .Some(t) { l.copied(seen.keys[1], t) } else { parquet.StrTable.gone() }
             l.gather(seen, numbers, move copy, true)
         }
@@ -766,8 +779,8 @@ priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Gro
     } else {
         let (more, _) = d.pour(l, [k for k in 0..PARTITIONS if l.owes(k)], seen, numbers, names, cx, mut outbox)
         fresh = .Some(new + more)
-        // Tables take twice what lots do, so the rest waits until what had to go is written.
-        while outbox.len() < OUTBOX_FILES && d.pour_kept(at, cx, mut outbox) {}
+        // The lots so far stay for the end, unless there are too many. The rest of those waits until what had to go is written.
+        while d.kept() > most * 2 && outbox.len() < OUTBOX_FILES && d.pour_kept(at, cx, mut outbox) {}
     }
     d.make_room(cx, d.room, mut outbox)
     fresh
@@ -882,6 +895,9 @@ priv const SPILL_FILE: u64 = 4_194_304
 /// So many files a worker makes before it writes them.
 priv const OUTBOX_FILES: u64 = 4
 
+/// What the lots take.
+priv fn DistinctSets.kept(d: DistinctSets) -> u64 { std.u64.saturating_sub(d.held.load(.Relaxed), d.tabled()) }
+
 /// What the partitions take, without the lots.
 priv fn DistinctSets.tabled(d: DistinctSets) -> u64 {
     d.sizes.with(|mut all: Vec<u64>| -> u64 {
@@ -912,13 +928,13 @@ priv const LOTS_FILE: u64 = 33_554_432
 @overflow(wrap)
 priv fn DistinctSets.spill_kept(d: DistinctSets, cx: Context, mut outbox: Vec<scan.Write>) -> bool {
     let most: u64 = std.num.min(LOTS_FILE, d.room / 8)
-    let keeps: Vec<bool> = d.paces.with(|mut all: Vec<Pace>| -> Vec<bool> { [x.keeps for x in all] })
+    let unique: Vec<bool> = d.paces.with(|mut all: Vec<Pace>| -> Vec<bool> { [x.unique for x in all] })
     let mine: Vec<Lot> = d.lots.with(|mut all: Vec<Lot>| -> Vec<Lot> {
         let out: Vec<Lot> = []
         let (i, size): (u64, u64) = (0, 0)
         while i < all.len() && size < most {
             let base: u64 = all[i].base
-            if keeps[base / PARTITIONS] && (out.len() == 0 || out[0].base == base) && take(mut all, i) is .Some(l) {
+            if unique[base / PARTITIONS] && (out.len() == 0 || out[0].base == base) && take(mut all, i) is .Some(l) {
                 size += l.size()
                 out.push(move l)
             } else { i += 1 }

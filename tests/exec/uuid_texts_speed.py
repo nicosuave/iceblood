@@ -17,6 +17,7 @@ CASES = {
     'visitors, 5 rows each, by plan': 'select plan, count(*), count(distinct visitor) from {t} group by plan order by plan',
     'visitors, 5 rows each': 'select count(distinct visitor) from {t}',
     'orders, one row each, by country': 'select country, count(*), count(distinct id), max(n) from {t} group by country order by country',
+    'visitors, by 1.2M accounts': 'select sum(c), max(c), count(*) from (select account, count(distinct visitor) c from {t} group by account)',
     'orders, one row each': 'select count(distinct id) from {t}',
 }
 
@@ -24,7 +25,7 @@ with tempfile.TemporaryDirectory() as d:
     con = duckdb.connect()
     for part in range(3):
         con.execute(f"""copy (select cast(md5('v' || hash(i, 1) % 2400000) as uuid)::varchar visitor, cast(md5('o' || i) as uuid)::varchar id,
-            ['free', 'plus', 'team'][1 + (hash(i, 2) % 3)::int] plan, chr(97 + (hash(i, 3) % 20)::int) || 'x' country, i n
+            ['free', 'plus', 'team'][1 + (hash(i, 2) % 3)::int] plan, chr(97 + (hash(i, 3) % 20)::int) || 'x' country, i n, (hash(i, 4) % 1200000)::bigint account
             from range({part * 4_000_000}, {(part + 1) * 4_000_000}) r(i)) to '{d}/{part}.parquet' (format parquet, row_group_size 250000)""")
     con.execute('set parquet_metadata_cache = true')
 
