@@ -1,0 +1,27 @@
+# Verification
+
+Property, differential and model tests built on Blood's [`pkg/verify`](https://github.com/anomalyco/blood/tree/v0.0.19/pkg/verify). They run with `blood test pkg/NAME` and in CI on Linux, macOS and Windows.
+
+## Setup
+
+- **Dependency:** `cd pkg/NAME && blood pkg add verify --test` adds `verify` to the package's `test_deps`. `package.lock` pins its commit. It is not linked into any binary.
+- **File names:** property and differential tests are in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
+- **Seeds:** every property has a fixed seed, so CI failures reproduce locally. Change `seed` or raise `trials` to search further.
+- **Seeded bugs:** `verify.breaks` runs the generator of a property against an implementation with a known bug and fails if the bug goes undetected.
+
+## Decoders and deletes
+
+Each implementation is compared with a reference written from the format specification that decodes one value, bit or byte at a time. Inputs include streams no writer of ours produces and corrupted ones, which both sides must reject.
+
+| Code | Properties | Cases | Seeded bugs |
+|---|---|---|---|
+| Parquet RLE / bit-packed hybrid, definition levels (`pkg/parquet`) | Full decode, batched decode, skip and positional decode equal the reference at bit widths 0 to 32 | 15,000 | Truncated run header, truncated run value, 32-bit load window, dropped partial group, unchecked maximum level |
+| Dictionary predicates and aggregates (`pkg/parquet`) | Equality, set membership, code marking and 128-bit sums equal row-at-a-time evaluation | 17,000 | Unchecked dictionary bound |
+| `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` (`pkg/parquet`) | Values and end offset equal the reference | 5,500 | Missing 32-bit wraparound |
+| SIMD range filter and null spreading (`pkg/parquet`) | SIMD and scalar paths equal the reference | 4,000 | |
+| Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
+| Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
+| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap | 5,500 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) | 1,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
+| Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
+| Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
