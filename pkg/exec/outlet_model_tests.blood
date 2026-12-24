@@ -1,0 +1,206 @@
+/// Model of [[Outlet]] and of [[pour_sorted]]'s line in front of it, checked exhaustively. What touches the queue is the
+/// real [[Outlet.put]] and [[Outlet.next]], run on an outlet made from the model's state.
+///
+/// Workers take row groups in order and encode them, which may fail. Whoever has the next one sends all that can go, with
+/// the line's lock held while the queue is full. The writer takes them until the end, also after it failed itself, and
+/// the query says that this is the end once its workers are done.
+///
+/// Bounds: up to 3 workers, 5 row groups and room for 1 or 2, one failure on each side.
+namespace exec
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Pourer {
+    Free
+    Encoding(u8)
+    /// It has a group for the line.
+    Made(u8)
+    /// It sends from the line and holds its lock.
+    Sending
+    /// It has a failure to send, and to shut the outlet after that.
+    Failed
+    Shutting
+    Done
+}
+
+@derive(Eq, Hash)
+priv struct Pouring {
+    priv workers: Vec<Pourer>,
+    /// The next group to take, and the line.
+    priv taken: u8,
+    priv waiting: Vec<u8>,
+    priv next: u8,
+    /// What is in the queue, `BAD` for a failure, and what its semaphores count.
+    priv queue: Vec<u8>,
+    priv full: u8,
+    priv free: u8,
+    priv shut: bool,
+    priv ended: bool,
+    /// The groups that the writer took, and whether it saw a failure, had one, and is done.
+    priv got: u8,
+    priv order: bool,
+    priv bad: bool,
+    priv broke: bool,
+    priv over: bool,
+}
+
+priv const BAD: u8 = 9
+
+@derive(Copy, Eq, Show)
+priv enum PourStep {
+    Take { w: u64 }
+    Encode { w: u64, fails: bool }
+    Line { w: u64 }
+    Send { w: u64 }
+    Shut { w: u64 }
+    End
+    Write { fails: bool }
+    Rest
+}
+
+@derive(Copy, Eq)
+priv enum PourBug {
+    None
+    /// The writer leaves once something failed.
+    StopReading
+    /// Groups go out as they are done.
+    NoLine
+    /// The query doesn't say that this is the end when it failed.
+    NoEnd
+}
+
+@derive(Copy)
+priv struct PourModel { priv bug: PourBug = .None, priv workers: u64 = 3, priv groups: u8 = 5, priv room: u8 = 2 }
+
+/// Runs `body` on a real outlet in the state of `s`, and takes over what it did.
+priv fn Pouring.on_outlet(mut s: Pouring, body: |Outlet| -> () from {}) {
+    let sent: Vec<Sent> = [if g == BAD { .Again } else { .Group { rows: g.to_u64(), chunks: [] } } for g in s.queue]
+    let .Ok(none) = (try pqwrite.Schema.new([])) else {
+        // No transition may pass for one that ran, so this breaks an invariant.
+        s.order = false
+        return
+    }
+    let o: Outlet = Outlet.new(none, pqwrite.Options {}, s.free.to_u64())
+    o.queue.with(|mut q: Vec<Sent>| -> () { q = move sent })
+    if s.full > 0 { o.full.release(s.full.to_u64()) }
+    body(o)
+    s.queue = o.queue.with(|mut q: Vec<Sent>| -> Vec<u8> { [if x is .Group { rows, .. } { rows.to_u8() } else { BAD } for x in q] })
+    s.full = o.full.available_permits().to_u8()
+    s.free = o.free.available_permits().to_u8()
+    o.close()
+}
+
+priv fn Pouring.put(mut s: Pouring, g: u8) { s.on_outlet(|o: Outlet| { o.put(if g == BAD { .Again } else { .Group { rows: g.to_u64(), chunks: [] } }) }) }
+
+priv fn pour_step(m: PourModel, s: Pouring, a: PourStep) -> Option<Pouring> {
+    let n: Pouring = s.clone()
+    let locked: bool = s.workers.any(|x: Pourer| -> bool { x == .Sending })
+    match a {
+        .Take { w } => {
+            if s.workers[w] != .Free { return .None }
+            if s.shut || s.taken == m.groups { n.workers[w] = .Done } else {
+                n.workers[w] = .Encoding(s.taken)
+                n.taken += 1
+            }
+        }
+        .Encode { w, fails } => {
+            let .Encoding(g) = s.workers[w] else { return .None }
+            if fails && s.bad { return .None }
+            if fails { n.bad = true }
+            n.workers[w] = if fails { .Failed } else { .Made(g) }
+        }
+        .Line { w } => {
+            let .Made(g) = s.workers[w] else { return .None }
+            if locked { return .None }
+            n.waiting.push(g)
+            n.workers[w] = .Sending
+        }
+        .Send { w } => {
+            if s.workers[w] == .Failed {
+                if s.free == 0 { return .None }
+                n.put(BAD)
+                n.workers[w] = .Shutting
+                return .Some(move n)
+            }
+            if s.workers[w] != .Sending { return .None }
+            let ready: Vec<u8> = [g for g in s.waiting if g == s.next || m.bug == .NoLine]
+            if ready.len() == 0 {
+                n.workers[w] = .Free
+                return .Some(move n)
+            }
+            if s.free == 0 { return .None }
+            n.put(ready[0])
+            n.waiting = [g for g in s.waiting if g != ready[0]]
+            n.next += 1
+        }
+        .Shut { w } => {
+            if s.workers[w] != .Shutting { return .None }
+            n.shut = true
+            n.workers[w] = .Done
+        }
+        .End => {
+            if s.ended || !s.workers.all(|x: Pourer| -> bool { x == .Done }) || (m.bug == .NoEnd && s.bad) { return .None }
+            n.ended = true
+            n.full += 1
+        }
+        .Write { fails } => {
+            if s.over || s.full == 0 || (fails && s.broke) { return .None }
+            let got: Vec<u8> = []
+            n.on_outlet(|o: Outlet| { match o.next() { .Some(.Group { rows, .. }) => got.push(rows.to_u8()), .Some(_) => got.push(BAD), .None => {} } })
+            if got.len() == 0 {
+                if fails { return .None }
+                n.over = true
+                return .Some(move n)
+            }
+            if got[0] != BAD {
+                if got[0] != s.got { n.order = false }
+                n.got += 1
+            }
+            if fails { n.broke = true }
+            if fails || got[0] == BAD {
+                n.shut = true
+                if m.bug == .StopReading { n.over = true }
+            }
+        }
+        .Rest => { if !s.over || !s.ended { return .None } }
+    }
+    .Some(move n)
+}
+
+impl verify.Model<Pouring, PourStep> for PourModel {
+    fn init(m: Self, mut out: Vec<Pouring>) {
+        out.push(Pouring { workers: [.Free for _ in 0..m.workers], taken: 0, waiting: [], next: 0, queue: [], full: 0, free: m.room, shut: false, ended: false, got: 0, order: true, bad: false, broke: false, over: false })
+    }
+    fn actions(m: Self, s: Pouring, mut out: Vec<PourStep>) {
+        let all: Vec<PourStep> = [.End, .Write { fails: false }, .Write { fails: true }, .Rest]
+        for w in 0..m.workers { for a in [PourStep.Take { w: w }, .Encode { w: w, fails: false }, .Encode { w: w, fails: true }, .Line { w: w }, .Send { w: w }, .Shut { w: w }] { all.push(a) } }
+        for a in all { if pour_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Pouring, a: PourStep) -> Option<Pouring> { pour_step(m, s, a) }
+    fn check(m: Self, s: Pouring, mut broken: Vec<verify.FailureId>) {
+        if !s.order { broken.push(verify.FailureId.invariant("groups", .Custom("order"))) }
+        if s.queue.len() > m.room.to_u64() { broken.push(verify.FailureId.invariant("queue", .Custom("room"))) }
+        if s.over && !s.bad && !s.broke && s.got != m.groups { broken.push(verify.FailureId.invariant("groups", .Custom("lost"))) }
+    }
+}
+
+impl verify.Named<PourStep> for PourModel {
+    fn action_name(_m: Self, a: PourStep) -> str { match a { .Take { .. } => "take", .Encode { .. } => "encode", .Line { .. } => "line", .Send { .. } => "send", .Shut { .. } => "shut", .End => "end", .Write { .. } => "write", .Rest => "rest" } }
+}
+
+priv fn try_pour(m: PourModel) -> verify.Explored<Pouring, PourStep, verify.Exact<PourModel, Pouring>> { verify.spec<PourModel, Pouring, PourStep>(m).try_explore(.{ name: "outlet", deadlock: true }) }
+
+test "row groups reach the writer in order, and nobody waits forever when either side fails" {
+    for room in [1u8, 2u8] {
+        let got = try_pour(PourModel { room: room })
+        dbg(got.space.states_len())
+        got.verdict.assert_proved()
+    }
+}
+
+test "the model of the outlet finds seeded bugs" {
+    verify.assert_all_break([
+        verify.breaks("a writer that leaves", try_pour(PourModel { bug: .StopReading, workers: 2, groups: 3, room: 1 }).verdict, kind: .Some(.Deadlock)),
+        verify.breaks("groups sent as they are done", try_pour(PourModel { bug: .NoLine, workers: 2, groups: 3, room: 1 }).verdict, op: .Some("groups")),
+        verify.breaks("no end after a failure", try_pour(PourModel { bug: .NoEnd, workers: 2, groups: 3, room: 1 }).verdict, kind: .Some(.Deadlock)),
+    ])
+}
