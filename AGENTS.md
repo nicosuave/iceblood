@@ -1,6 +1,9 @@
 Read [docs/writing-blood.md](docs/writing-blood.md) before changing Blood code: habits, mistakes that compile, and ways around
 what the compiler refuses. Before building a technique that another engine has, read [docs/research.md](docs/research.md).
 
+Code that is vendored, translated or closely adapted from another project is listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with its file, source and license, in the same pull request.
+
 Right before merging a pull request, join it with current main in a worktree and run `blood check` there (20 seconds). Two
 that are green and merge cleanly in git can still break each other: one adds a member to an enum, the other a `match` over it.
 

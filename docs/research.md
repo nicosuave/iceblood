@@ -150,7 +150,7 @@ Ranked by expected gain. Sources, commits and measurements: [CPU and I/O schedul
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| I1 | Read and decode manifests in parallel (CH 127100, DI 1755, 1304) | Up to 64 at once | Built: every worker, for all tables of a query at once (`scan/listing.blood`) |
+| I1 | Read and decode manifests in parallel (CH 127100, DI 1755, 1304) | Up to 64 at once | Built: every worker, for all tables of a query at once (`scan/listing.blood`). A manifest of 512 KB or more is also split by its Avro blocks, and one of 2 MiB or more is fetched in 1 MiB ranges (`objstore/sized.blood`), trusting `manifest_length`; if that is wrong, the whole object is read |
 | I2 | One pass over manifests for statistics and files (design 3) | | Built: the files read for statistics are handed to the scans, with the bounds of the query's columns only. A manifest that no scan in the query can want isn't read; the list gives its rows. A scan that wants more than was read reads its manifests itself |
 | I3 | Prune while decoding, before building entries (CH 139477) | | **Partly:** an entry is built and then dropped; only the filters' bounds are kept |
 | I4 | Cache decoded manifests column by column (SR 82139, DI 1741, SR 82294) | About 25 bytes a column and file; 100 columns at most; `first_row_id` in the key (SR 83903) | Built: `iceberg/packed.blood`. **Differs:** a manifest is packed when it is read a second time, so a query that runs alone doesn't pay; what is kept is bytes in the file cache, with its limit and its sharing between processes, not objects. Repeated filters, 35 ms a round trip: 158 to 127 ms with 50,000 files, 124 to 94 ms with 5,000 files of 100 columns, no change with 20 files (`tests/remote/many_files.py`) |
@@ -354,7 +354,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 ## Memory
 
-Read in source for [memory.md](research/memory.md), which has the commits and constants. TR stands for Trino, V for Velox.
+Read in source for [memory.md](research/memory.md), which has the commits and constants, and what was measured on synthetic data. TR stands for Trino, V for Velox.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
@@ -367,6 +367,12 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 | MM7 | Spill the largest holder (V arbitration, Photon, Umami) | Reserve before a batch, where spilling is allowed, then allocate without | **Missing:** each worker spills itself past its share |
 | MM8 | count(distinct) partitioned by value (D by group and value, CH `RadixUniqExactTransform`) | Deduplicate buffers as they fill; a local set first, for few values; a slot hash independent of the partition's | **Missing:** pairs are cut by group first |
 | MM9 | Freeze a worker's full table and route only new keys to the merge (CH adaptive aggregator) | Thaws when the routed keys keep repeating | **Missing.** L14 is the nearest: it stops looking keys up at all |
+| MM10 | Hybrid hash join: keep the partitions that fit, probe them at once, write only the rest (D `PrepareExternalFinalize`, `ProbeAndSpill`; Umami) | D: at least one partition always fits; no repartitioning when one has 80% of the rows; sizes measured after the build, not estimated | **Missing**, see S2. A join of 30 by 15 million rows with strings takes 5 times as long as soon as it spills, D's 1.0 to 1.8 times |
+| MM11 | Evaluate expressions that shrink a row below joins (D `projection_placement`, CH `pushDownVolumeReducingFunctions`) | D: strings only with a known maximum length; CH: only `length` and `empty`. Nothing that can fail on rows the join drops, nor volatile | **Differs:** projections inlined by `Gather` are evaluated above the join. Below it, 4 times less memory and a quarter of the time on a 4 KB column |
+| MM12 | UUIDs in text kept as 128 bits (Photon) | Only the canonical lowercase form, else the text; exact both ways | **Missing.** 17 to 24% off the peak of a shared set |
+| MM13 | Pool of fixed pages for tables and gathered columns (D, Umami, V) | A cap, and pages given back under pressure | **Missing.** 38% less time than doubling a `Vec`. Can't return pages to the system in our own code: `std.Unsafe` isn't granted outside the standard library |
+| MM14 | A soft limit that asks for spilling, before the hard one that fails (CH `max_memory_before_spill`) | Only allocations that can spill are asked, the largest first | **Missing:** a server gives each query a fixed share, used or not |
+| MM15 | Admit by the peak that the same query reached before (MEMO, TR `ExponentialGrowthPartitionMemoryEstimator`) | A first run gets the default; multiply after running out | **Missing** |
 
 ## Answers from metadata
 

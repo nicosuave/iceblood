@@ -1,14 +1,15 @@
 """attach.py BIN: several REST catalogs at once, set up by init.sql, ATTACH and USE. Starts moto as the store and two of
 ../writes/rest_catalog.py. Ends with an error if a statement answers something else than it should."""
-import sys, os, socket, subprocess, tempfile, time
+import json, sys, os, socket, subprocess, tempfile, time, urllib.request
 from place import TESTS
 BIN = os.path.abspath(sys.argv[1]); HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = tempfile.mkdtemp(dir=TESTS); os.mkdir(HOME + '/.iceblood'); INIT = HOME + '/.iceblood/init.sql'
 def port():
     with socket.socket() as s: s.bind(('127.0.0.1', 0)); return s.getsockname()[1]
-S3, A, B, SERVE = port(), port(), port(), port()
+S3, A, B, FLAT, SERVE = port(), port(), port(), port(), port()
 env = {'PATH': os.environ['PATH'], 'HOME': HOME, 'AWS_EC2_METADATA_DISABLED': 'true', 'NO_PROXY': '127.0.0.1'}
 procs = []
+def nested(): return json.load(urllib.request.urlopen(f'http://127.0.0.1:{FLAT}/v1/stats'))['nested']
 def start(*a, **k):
     p = subprocess.Popen(a, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **k); procs.append(p); return p
 def up(p):
@@ -33,6 +34,7 @@ try:
     boto3.client('s3', endpoint_url=f'http://127.0.0.1:{S3}', aws_access_key_id='test', aws_secret_access_key='test', region_name='us-east-1').create_bucket(Bucket='other')
     start(sys.executable, HERE + '/../writes/rest_catalog.py', str(A), f'http://127.0.0.1:{S3}', 'lake')
     start(sys.executable, HERE + '/../writes/rest_catalog.py', str(B), f'http://127.0.0.1:{S3}', 'other'); up(A); up(B)
+    start(sys.executable, HERE + '/../writes/rest_catalog.py', str(FLAT), f'http://127.0.0.1:{S3}', 'other', env=os.environ | {'FLAT': '1'}); up(FLAT)
     a, b = f"ATTACH '' AS prod (TYPE iceberg, URI 'http://127.0.0.1:{A}')", f"ATTACH '' AS dev (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{B}', DEFAULT_SCHEMA 'work')"
     # Without anything set up.
     same('select 1 as x', '1')
@@ -84,6 +86,14 @@ try:
     e = {'ICEBERG_CATALOG_URI': f'http://127.0.0.1:{B}'}
     same('select count(*) as n from prod.sales.orders; show schemas', '3|database_name,schema_name,current|iceberg,default,true', **e)
     same('show databases', 'iceberg', '--no-init', **e)
+    # A catalog with one level of namespaces, which refuses to be asked for those in another. It is asked once in a session.
+    flat = f"ATTACH '' AS flat (TYPE iceberg, URI 'http://127.0.0.1:{FLAT}'); USE flat; "
+    same(flat + 'create schema f; create schema g; create table f.t (id int, item text); create view g.v as select 1 as a', 'Success|Success|Success', '--no-init')
+    for q, want in [('select schema_name, table_name, column_name from duckdb_columns() order by all', 'f,t,id|f,t,item|g,v,a'), ('select schema_name, table_name from duckdb_tables()', 'f,t'),
+        ('select table_name, column_name, data_type from information_schema.columns order by all', 't,id,INTEGER|t,item,VARCHAR|v,a,INTEGER'), ('select table_schema, table_name from information_schema.tables order by all', 'f,t|g,v'), ('show schemas', 'flat,default,true|flat,f,false|flat,g,false')]:
+        before = nested(); same(flat + q, want, '--no-init'); same(flat + 'select 1 as x', '1', '--no-init'); n += 1
+        if nested() - before > 1: bad += 1; print('FAIL asked for nested namespaces', nested() - before, 'times:', q)
+    same(flat + 'drop schema f cascade; show schemas', 'database_name,schema_name,current|flat,default,true|flat,g,false', '--no-init')
     # What DuckDB's documentation tells its readers to run.
     r2 = f"INSTALL iceberg; LOAD httpfs; CREATE SECRET r2_secret (TYPE iceberg, TOKEN 'x',); ATTACH '' AS r2 (TYPE iceberg, ENDPOINT 'http://127.0.0.1:{A}', SECRET r2_secret, SUPPORT_NESTED_NAMESPACES);"
     same(r2 + 'select count(*) as n from r2.sales.orders', '3')
