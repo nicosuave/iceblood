@@ -7,10 +7,10 @@ Analytical queries over object storage are typically I/O-bound, so iceblood focu
 Before fetching data pages, each scan eliminates work in stages:
 
 1. **Manifest & file pruning**: Drops manifests and data files using Iceberg partition values and column min/max bounds.
-2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
+2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters.
 3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
 4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
-5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. If a finished input has no rows, the remaining scans of the join are skipped.
+5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal.
 
 **Best practices**: Filter on partition columns when possible, sort data by common filter columns on `INSERT` or via `rewrite_data_files`, and compact small files so scans do not pay per-file request overhead.
 
@@ -80,22 +80,13 @@ sort 1 keys
 | `early`, `late` | Payload columns read eagerly alongside filter columns vs. lazily after filtering |
 | `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
-| `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `retries`, `throttles`, `timeouts`, `hedges` | Transient storage errors and speculative hedged requests issued for slow responses |
-
-## Request concurrency
-
-The number of concurrent bulk reads adapts to the link, between 8 and 256 connections per process:
-
-- **Bandwidth-bound**: The limit starts at 32 connections (two per worker on larger machines) and rises only while delivered bandwidth rises with it. If a higher limit lowers bandwidth, as on many client links, it is reduced.
-- **Latency-bound**: The limit doubles within a round trip while requests spend most of their time waiting for the first byte.
-- **Small requests**: Reads up to 64 KiB, `HEAD` requests, and catalog calls are exempt, so footers and page indexes never queue behind column data. Reads under 1 MiB count for part of a connection.
 
 ## CLI tuning flags
 
 | Flag | Default | Description |
 |---|---|---|
-| `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at one worker per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
+| `--workers N` | `4` | Worker threads for decoding and execution (increase on larger machines) |
 | `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
@@ -105,7 +96,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on measured store throughput), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `empty`) |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`) |
 
 ## Caching
 
@@ -132,4 +123,4 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
