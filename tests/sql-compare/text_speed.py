@@ -15,7 +15,7 @@ folder = os.path.join(tempfile.gettempdir(), "iceblood-text-speed")
 
 def run(binary, sql):
     """Its time, and the most memory it took in MB."""
-    p = subprocess.Popen([binary, "--no-init", "--folder", folder, "--stats", sql], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([binary, "--no-init", "--workers", "4", "--folder", folder, "--stats", sql], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     told = p.stdout.read()
     _, status, used = os.wait4(p.pid, 0)
     if status:

@@ -94,10 +94,12 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled
   statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
 - **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
-  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome. Commit of an aborted transaction returns why it was aborted, and rollback of
-  one succeeds. A failed commit, such as a write conflict (`40001`), aborts the transaction.
+  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome, also if the first one was answered with 503 `55006`.
+  Commit of an aborted transaction returns why it was aborted, and rollback of one succeeds. Rollback of a committed transaction gets 409 `25P01`. A failed commit, such as a write conflict (`40001`), aborts the transaction.
 - **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
   running the transaction again.
+- **Lost statement response**: A statement that may write and whose response is lost may or may not be part of the transaction, so roll it
+  back. The ADBC driver does: after such a failure `Commit` sends a rollback and fails with `25P02`. A lost `SELECT` can be repeated.
 
 ## Results
 
