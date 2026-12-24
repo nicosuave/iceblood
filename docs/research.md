@@ -11,24 +11,29 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): 
-[ClickHouse](research/clickhouse.md), 
-[StarRocks](research/starrocks.md), 
-[DuckDB](research/duckdb.md), 
-[DuckDB Iceberg](research/duckdb-iceberg.md), 
-[full-text search](research/full-text-search.md), 
-[vector search](research/vector-search.md), 
-[table maintenance](research/table-maintenance.md), 
-[row patterns](research/match-recognize.md), 
-[JIT and SQL functions](research/jit.md), 
-[memory](research/memory.md), 
-[object storage reads and caches](research/object-storage.md), 
-[aggregation, sorting and windows](research/aggregation-sorting-windows.md), 
-[query optimizers](research/query-optimizer.md), 
-[expressions, strings and JSON](research/expressions-strings-json.md) and 
-[lakehouse engines](research/lakehouse-engines.md) and 
-[Velox, Photon and DataFusion](research/velox-photon-datafusion.md), and 
-[academic papers](research/academic.md).
+**Sources:** the write-ups, whole and with their limits, are in [research/](research). One line each:
+
+- [ClickHouse](research/clickhouse.md)
+- [StarRocks](research/starrocks.md)
+- [DuckDB](research/duckdb.md)
+- [DuckDB Iceberg](research/duckdb-iceberg.md)
+- [Full-text search](research/full-text-search.md)
+- [Vector search](research/vector-search.md)
+- [Table maintenance](research/table-maintenance.md)
+- [Row patterns](research/match-recognize.md)
+- [JIT and SQL functions](research/jit.md)
+- [Memory](research/memory.md)
+- [Object storage reads and caches](research/object-storage.md)
+- [Aggregation, sorting and windows](research/aggregation-sorting-windows.md)
+- [Query optimizers](research/query-optimizer.md)
+- [Expressions, strings and JSON](research/expressions-strings-json.md)
+- [Lakehouse engines](research/lakehouse-engines.md)
+- [Velox, Photon and DataFusion](research/velox-photon-datafusion.md)
+- [ClickHouse and StarRocks execution](research/clickhouse-starrocks-execution.md)
+- [CPU and I/O scheduling](research/cpu-io-scheduling.md)
+- [Iceberg metadata and writes](research/iceberg-metadata-writes.md)
+- [Academic papers](research/academic.md)
+
 The [design](design.md) came before them; rows that come from it say "design" and its section.
 New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too.
 Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
