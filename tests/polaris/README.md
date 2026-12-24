@@ -16,5 +16,8 @@ Then the writers move money between accounts, in transactions over three tables 
 Start `python3 lossy.py 8291 http://127.0.0.1:8191 0` first; `all.sh` does that itself. Its first run left a table that nobody
 could read: a commit whose answer got lost was taken for a failure, and its files were removed.
 
+`picks.py` races two cherry-picks of one snapshot with an expiry that wants to remove it, through the same proxy. The snapshot's rows
+must be added at most once and stay readable.
+
 The first run, on 2026-12-23, found two mistakes that other catalogs had let pass: `ALTER TABLE` back to columns that the table
 once had was refused, and so was `DROP SCHEMA IF EXISTS` of one that isn't there.

@@ -5,7 +5,7 @@ Property, differential and model tests built on Blood's [`pkg/verify`](https://g
 ## Setup
 
 - **Dependency:** `cd pkg/NAME && blood pkg add verify --test` adds `verify` to the package's `test_deps`. `package.lock` pins its commit. It is not linked into any binary, but Blood verifies the lock on every build, so a new clone needs `blood pkg fetch` first.
-- **File names:** property and differential tests are in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
+- **File names:** models are in `*_model_tests.blood`, property and differential tests in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
 - **Seeds:** every property has a fixed seed, so CI failures reproduce locally. Change `seed` or raise `trials` to search further.
 - **Seeded bugs:** `verify.breaks` runs the generator of a property against an implementation with a known bug and fails if the bug goes undetected.
 
@@ -25,3 +25,12 @@ Each implementation is compared with a reference written from the format specifi
 | Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) | 1,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
 | Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
 | Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+
+## Commits and maintenance
+
+`verify.spec` explores every reachable state of a model within its bounds. `conform` then replays every transition on the code itself. The header of each file defines its properties and assumptions.
+
+| Code | Model | Properties | Bounds | Seeded bugs |
+|---|---|---|---|---|
+| Commits to a REST catalog (`pkg/ledger/settle.blood`) | `commit_model_tests.blood`: one appending client; requests and responses are lost, delayed or granted late; other writers append, write to a branch, roll back and expire snapshots | No referenced file is deleted; rows are appended at most once; a reported success or failure is correct | 3 attempts of 3 requests, 4 changes by others: 1,003,610 states. Conformance on real table metadata: 2 attempts of 2 requests, 2 changes | Moved branch, missing snapshot, late conflict or lost response taken for a failure; lost response taken for a success; files deleted in doubt |
+| Commits to a table directory (`pkg/engine`, `pkg/ledger`) | `interleave_tests.blood`: no model, runs one SQL statement inside another on the real engine, before each metadata operation and each file removal | Row contents and reported results equal those of a serial order; no referenced file is deleted | 2 statements, 1 context switch; `INSERT`, `DELETE`, `UPDATE`, `rewrite_data_files`, `rewrite_position_delete_files`, `rewrite_manifests`, `expire_snapshots`, `rollback_to_snapshot`, `cherrypick_snapshot`. A third of the pairs by default, all with `ICEBLOOD_TEST_ALL=1` | |

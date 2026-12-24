@@ -1,0 +1,263 @@
+/// Commits through a catalog whose answers can get lost.
+///
+/// A failed commit's files are removed, so a commit only counts as failed when it is certain that it was not made and can't be
+/// made any more by a request still on its way. [[standing]] and [[verdict]] decide that from the table's metadata alone;
+/// commit_model_tests.blood checks both against every order of deliveries, other writers, rollbacks and expiry.
+namespace ledger
+
+/// One table's part of a commit.
+struct Asking {
+    name: Vec<str>,
+    needs_: Vec<Need>,
+    updates: Vec<Update>,
+}
+
+/// What the catalog is asked for when `o` is to change.
+fn asking(o: Open, needs_: Vec<Need>, updates: Vec<Update>) -> Asking {
+    let a = Asking { name: o.name.clone(), needs_: if o.first.len() > 0 { o.only_if.clone() } else { needs_.clone() }, updates: o.first.clone() }
+    a.updates.append_cloned(updates)
+    if o.doc.text("table-uuid") is .Some(u) { if !a.needs_.contains(.New) { a.needs_.push(.Uuid { uuid: u }) } }
+    a
+}
+
+/// How the catalog answered one request.
+@derive(Copy, Eq, Hash, Show)
+enum Heard {
+    Made
+    Conflict
+    /// It won't make this change, whatever the table is like.
+    Refused
+    Lost
+}
+
+/// What a table's metadata says about a change that was asked for and not confirmed.
+@derive(Copy, Eq, Show)
+enum Standing {
+    Made
+    /// Not made, and no request for it can be granted any more.
+    Never
+    /// Not made yet. A request may still be on its way.
+    Pending
+    /// Not made as it seems, but another branch's snapshot has its sequence number. Catalogs that check those won't grant it.
+    Outrun
+    /// It may have been made and undone since.
+    Doubtful
+}
+
+@derive(Copy, Eq, Show)
+enum Verdict {
+    Made
+    Conflict
+    /// Fails with the catalog's own error.
+    Refused
+    Unsure
+    /// Asks again.
+    Again
+}
+
+/// How often to ask a catalog that fails or doesn't answer. With the pauses between, about ten seconds.
+priv const SETTLE_TRIES: u64 = 8
+
+/// Has the catalog make the changes `xs`, all or none of them, and finds out whether it did when it doesn't say.
+///
+/// Sending a change again is safe, since it needs what it needed before. Iceberg's Java client looks as well
+/// (`checkCommitStatus`), but doesn't send again, and so ends in doubt more often.
+fn settle(xs: Vec<Asking>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let all: Vec<catalog.Change> = [catalog.Change { name: x.name.clone(), needs_: needs_json(x.needs_), updates: updates_json(x.updates) } for x in xs]
+    for k in 0..SETTLE_TRIES {
+        let done: Result<catalog.Outcome, catalog.CatalogError> = if all.len() == 1 { try cat[0].commit(all[0].name, all[0].needs_, all[0].updates, pool) } else { try cat[0].commit_all(all, pool) }
+        let heard: Heard = match done { .Ok(.Done) => .Made, .Ok(.Conflict) => .Conflict, .Ok(.Unknown) => .Lost, .Err(_) => .Refused }
+        let seen: Vec<Option<Standing>> = []
+        if must_look(k, heard, xs) {
+            if k > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(100 << k, 2_000).to_i64())) }
+            for x in xs {
+                let now: Result<Open, LedgerError> = try open_whole(x.name, mut cat[0], pool)
+                seen.push(match now { .Ok(o) => .Some(standing(o, x)), .Err(_) => .None })
+            }
+        }
+        match verdict(k, heard, seen) {
+            .Made => return,
+            .Conflict => {
+                for i in 0..seen.len() { if seen[i] == .Some(.Never) || seen[i] == .Some(.Outrun) { fail .Conflict { name: xs[i].name.clone() } } }
+                fail .Conflict { name: xs[0].name.clone() }
+            }
+            .Refused => {
+                // Apache Polaris 1.7 looks up every table of such a request, new ones too.
+                if done is .Err(.Refused { .. }) && xs.len() > 1 && makes_some(xs) { fail .Unsupported { what: "making a table and changing others in one transaction, in this catalog" } }
+                if done is .Err(e) { fail catalog_error(e) }
+            }
+            .Unsure => break,
+            .Again => {}
+        }
+    }
+    fail .Unsure { name: xs[0].name.clone() }
+}
+
+priv fn makes_some(xs: Vec<Asking>) -> bool { xs.any(|x: Asking| -> bool { x.needs_.contains(.New) }) }
+
+/// Whether the answer to try `k` isn't enough. A catalog refuses a snapshot whose sequence number another branch has
+/// taken, which is a conflict that only the metadata shows.
+fn must_look(k: u64, heard: Heard, xs: Vec<Asking>) -> bool {
+    match heard {
+        .Made => false,
+        .Lost => true,
+        .Conflict => k > 0,
+        .Refused => k > 0 || xs.any(|x: Asking| -> bool { new_snapshots(x.updates).len() > 0 && !x.needs_.contains(.New) }),
+    }
+}
+
+/// What to make of the answer to try `k`, and of what the tables look like after it, as far as they could be read.
+fn verdict(k: u64, heard: Heard, seen: Vec<Option<Standing>>) -> Verdict {
+    if heard == .Made { return .Made }
+    // Nothing was sent before that could come through.
+    if k == 0 && heard == .Conflict { return .Conflict }
+    // All or none are made, so one table is enough to tell, but two that disagree mean that the catalog broke its word.
+    let made: bool = seen.contains(.Some(.Made))
+    // A catalog that refuses it now would refuse whatever else is on its way, too.
+    let never: bool = seen.contains(.Some(.Never)) || heard != .Lost && seen.contains(.Some(.Outrun))
+    if made && never { return .Unsure }
+    if never { return .Conflict }
+    if made { return if seen.all(|s: Option<Standing>| -> bool { s == .Some(.Made) }) { .Made } else { .Again } }
+    if k == 0 && heard == .Refused { return .Refused }
+    if seen.contains(.Some(.Doubtful)) { return .Unsure }
+    if seen.contains(.None) { return .Again }
+    if heard == .Conflict { .Unsure } else { .Again }
+}
+
+/// The ids and sequence numbers of the snapshots that `us` add.
+fn new_snapshots(us: Vec<Update>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for u in us {
+        let .AddSnapshot { snapshot } = u else { continue }
+        let d: Doc = Doc.parse(snapshot) catch { std.json.Bad { .. } => continue }
+        out.push((d.long("snapshot-id") ?? -1, d.long("sequence-number") ?? 0))
+    }
+    out
+}
+
+/// What has become of `x`, going by the table as it is `now`, with every snapshot.
+fn standing(now: Open, x: Asking) -> Standing {
+    let new: Vec<(i64, i64)> = new_snapshots(x.updates)
+    if !new.is_empty() && !x.needs_.contains(.New) { return standing_of_snapshot(now, x, new) }
+    if holds_all(now.doc, x.updates) { return .Made }
+    // A new table's id is ours alone, whatever has become of its snapshots.
+    for u in x.updates { if u is .SetUuid { uuid } && now.doc.text("table-uuid") == .Some(uuid.clone()) { return .Made } }
+    // A branch that this moves may have been moved on from there.
+    let moved: Vec<str> = moved_away(now, x.needs_, x.updates)
+    if moved.len() == 0 { return .Pending }
+    for u in x.updates {
+        match u {
+            .SetRef { ref } => if moved.contains(ref.name) { return .Doubtful },
+            .SetMain { .. } => if moved.contains("main") { return .Doubtful },
+            .RemoveRef { name } => if moved.contains(name) { return .Doubtful },
+            _ => {}
+        }
+    }
+    .Never
+}
+
+/// The same for a change that adds snapshots `new`. Each commit takes the table's next sequence number, and a catalog grants no
+/// number twice. So whichever snapshot has the number of the first of `new` tells who got there first. That one may have been
+/// expired since, but snapshots made from it still name it.
+priv fn standing_of_snapshot(now: Open, x: Asking, new: Vec<(i64, i64)>) -> Standing {
+    // Another table has the name.
+    for n in x.needs_ { if n is .Uuid { uuid } && now.doc.text("table-uuid") != .Some(uuid.clone()) { return .Doubtful } }
+    let ss: Vec<Snap> = snaps_in(now.doc) catch { std.json.Bad { .. } => return .Doubtful }
+    let taken: bool = false
+    for s in ss {
+        for (id, _) in new { if s.id == id || s.parent == .Some(id) { return .Made } }
+        if s.seq == new[0].1 { taken = true }
+    }
+    if taken { return if moved_away(now, x.needs_, x.updates).len() > 0 { .Never } else { .Outrun } }
+    if (now.doc.long("last-sequence-number") ?? 0) >= new[0].1 { return .Doubtful }
+    .Pending
+}
+
+/// Whether a branch that `needs_` pins is elsewhere now, or another table has the name.
+fn has_moved(now: Open, needs_: Vec<Need>, updates: Vec<Update>) -> bool { moved_away(now, needs_, updates).len() > 0 }
+
+/// Whether the table has given the sequence numbers of the snapshots in `updates` to others.
+fn outrun(now: Open, updates: Vec<Update>) -> bool {
+    let new: Vec<(i64, i64)> = new_snapshots(updates)
+    new.len() > 0 && (now.doc.long("last-sequence-number") ?? 0) >= new[0].1
+}
+
+/// The branches and tags that aren't where `needs_` pins them. Another table under the name counts as one without a name.
+priv fn moved_away(now: Open, needs_: Vec<Need>, updates: Vec<Update>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in needs_ {
+        match n {
+            .Main { snapshot } => if snapshot_id(now) != snapshot { out.push("main") },
+            .At { ref, snapshot } => {
+                let rs: Vec<Ref> = refs_in(now.doc) catch { std.json.Bad { .. } => continue }
+                let at: Option<i64> = if find_ref(rs, ref) is .Some(r) { .Some(r.snapshot) } else { .None }
+                if at != snapshot { out.push(ref.clone()) }
+            }
+            .New => for u in updates { if u is .SetUuid { uuid } && now.doc.text("table-uuid") != .Some(uuid.clone()) { out.push("") } },
+            .Uuid { uuid } => if now.doc.text("table-uuid") != .Some(uuid.clone()) { out.push("") },
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Whether `d` is as `updates` leave it. Those that leave no trace to look for don't count, and if none does
+/// there is no telling.
+priv fn holds_all(d: Doc, updates: Vec<Update>) -> bool {
+    // The number of a snapshot is ours alone, and the rest may have been changed again.
+    for u in updates { if u is .AddSnapshot { .. } { return (holds(d, u) catch { std.json.Bad { .. } => .None }) == .Some(true) } }
+    let seen: bool = false
+    for u in updates {
+        let there: Option<bool> = holds(d, u) catch { std.json.Bad { .. } => return false }
+        if there is .Some(x) {
+            if !x { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
+priv fn holds(d: Doc, u: Update) -> Option<bool> fails { std.json.Bad } {
+    match u {
+        .SetUuid { uuid } => .Some(d.text("table-uuid") == .Some(uuid.clone())),
+        .AddSnapshot { snapshot } => .Some(has_item(d, "snapshots", "snapshot-id", snapshot)?),
+        .SetStats { entry } => .Some(has_item(d, "statistics", "statistics-path", entry)?),
+        .SetMain { snapshot } => .Some(ref_at(d, "main")? == .Some(snapshot)),
+        .SetRef { ref } => .Some(ref_at(d, ref.name)? == .Some(ref.snapshot)),
+        .RemoveRef { name } => .Some(ref_at(d, name)? is .None),
+        .RemoveSnapshots { ids } => .Some(!snaps_in(d)?.any(|s: Snap| -> bool { ids.contains(s.id) })),
+        .Upgrade { version } => .Some((d.long("format-version") ?? 1) >= version),
+        .AddSchema { schema, .. } => {
+            // The catalog may give it another number.
+            let want: Doc = Doc.parse(schema)?
+            for s in d.list("schemas")? {
+                let x: Doc = Doc.parse(s)?
+                if x.long("schema-id") == d.long("current-schema-id") { return .Some(same_json(x.get("fields") ?? "", want.get("fields") ?? "")) }
+            }
+            .Some(false)
+        }
+        .SetSpec { id } => .Some(d.long("default-spec-id") == .Some(id)),
+        .SetProps { items } => {
+            let ps: Doc = d.object("properties")?
+            // It isn't a property once the table is there.
+            for (k, v) in items { if k != "format-version" && ps.text(k) != .Some(v.clone()) { return .Some(false) } }
+            .Some(true)
+        }
+        .RemoveProps { keys } => {
+            let ps: Doc = d.object("properties")?
+            for k in keys { if ps.get(k) is .Some(_) { return .Some(false) } }
+            .Some(true)
+        }
+        _ => .None,
+    }
+}
+
+/// Whether the list under `key` has an item with the same `id` as `item`.
+priv fn has_item(d: Doc, key: str, id: str, item: str) -> bool fails { std.json.Bad } {
+    if d.get(key) is .None { return false }
+    let want: Option<str> = Doc.parse(item)?.get(id)
+    for s in d.list(key)? { if want is .Some(_) && Doc.parse(s)?.get(id) == want { return true } }
+    false
+}
+
+fn ref_at(d: Doc, name: str) -> Option<i64> fails { std.json.Bad } { if find_ref(refs_in(d)?, name) is .Some(r) { .Some(r.snapshot) } else { .None } }
