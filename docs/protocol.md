@@ -170,13 +170,8 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
 | 401 | `28000` | The token is missing or wrong |
-<<<<<<< HEAD
-| 403 | `28000` | The server has no token, and the request names it by something else than `localhost` or a loopback address, or comes from a web page |
-| 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
-=======
 | 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site` |
-| 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
->>>>>>> origin/main
+| 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
@@ -208,6 +203,7 @@ responses carry `Connection: close`.
 | Request body | 30 s + 1 s per 64 KB |
 | Keep-alive idle | 2 min |
 | Response throughput | At least 17 KB/s, averaged over 1 min |
+| Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503 |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 

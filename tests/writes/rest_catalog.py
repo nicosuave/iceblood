@@ -2,7 +2,8 @@
 that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
 FLAKY=N in the environment: every Nth commit is made but answered with 500.
 Tables have ETags. ETAG=weak makes them weak ones, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
-KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. GET /v1/stats counts tables sent, and those that hadn't changed."""
+KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
+the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings."""
 import sys,json,os,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import unquote,urlsplit
@@ -15,7 +16,7 @@ from pyiceberg.table.update import update_table_metadata
 from pyiceberg.table import CommitTableRequest
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
-FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0}; MORE=int(os.environ.get('SNAPSHOTS','0'))
+FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
 L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
@@ -56,6 +57,9 @@ class H(BaseHTTPRequestHandler):
             if z in T or z in V: return s.err(409,'AlreadyExistsException','taken')
             S[z]=S.pop(a); return s.out(204)
         if p==['namespaces']:
+            if m=='GET' and 'parent=' in s.path:
+                SENT['nested']+=1
+                if FLAT: return s.err(400,'BadRequestException','Multipart namespaces are not supported')
             if m=='GET': return s.out(200,{'namespaces':[list(k) for k in SPACES]})
             k=tuple(b['namespace'])
             if k in SPACES: return s.err(409,'AlreadyExistsException','there')

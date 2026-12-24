@@ -21,3 +21,6 @@ files go in `fts` and `hn` in the temporary directory.
   and without an index, each from nothing, with the bytes and requests that the store counted.
 - `engines.py ENGINE [BIN]` runs the same searches and rankings in iceblood, ClickHouse, DuckDB or Tantivy on a local disk.
   It needs `pip install chdb duckdb==2.0.0 duckdb-extension-fts==2.0.0 tantivy pyarrow`.
+- `measure_bounds.py PARQUET [COLUMN]` simulates what a ranking has to read: how many blocks reach the bar by our bounds and by
+  their true best, and the bytes of lists that may be read only at candidates. For [the second review](../../docs/research/search-second-review.md),
+  40 seconds over the comments of `hn.py` in one file; needs numpy and pyarrow.

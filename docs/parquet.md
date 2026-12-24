@@ -81,5 +81,5 @@ COPY sales.orders FROM 'orders.parquet';
 
 ## Unsupported formats and codecs
 
-- **Parquet**: Pages compressed with Brotli, LZO, or legacy `LZ4` (distinct from `LZ4_RAW`), and Parquet Modular Encryption are not supported.
+- **Parquet**: Pages compressed with Brotli, LZO, or legacy `LZ4` (distinct from `LZ4_RAW`), and Parquet Modular Encryption are not supported. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
 - **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). For CSV files, see [CSV files](csv.md).

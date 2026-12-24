@@ -7,7 +7,9 @@ As of 24 December 2026. How DuckDB, ClickHouse, Velox, Photon, Umbra, Trino, Sta
 - **One process-wide total.** Every engine read here compares a query-wide or process-wide total with the limit, and most count their cache in it. Iceblood gives each worker a fixed share of `--memory` and never compares a total with it.
 - **Tracked memory is corrected or given headroom.** ClickHouse overwrites its counter from resident memory every 50 to 100 ms. Trino keeps 30% of the heap for what it doesn't track. We do neither.
 - **Freed is not returned.** On macOS the system allocator keeps up to 64 large freed blocks, and `malloc_zone_pressure_relief` does nothing in the allocator that current versions use on Apple silicon. Only `munmap` works on every version.
-- **count(distinct) with few groups** should be partitioned by value, not by group. DuckDB partitions by both, and ClickHouse does it by value since 26.11 for a query without `GROUP BY`.
+- **count(distinct) with few groups** should be partitioned by value, not by group. DuckDB partitions by both, and ClickHouse does it by value since 26.11 for a query without `GROUP BY`. Measured: one set per value partition, shared by all streams, takes a third of the memory of a set per stream with 10 groups, and 40% with 220.
+- **A spilling join should be hybrid.** Ours takes 5 times as long once it passes the limit, since it writes both sides whole. DuckDB's takes 1.0 to 1.8 times.
+- **Wide strings: evaluate below the join first.** Extracting two fields of a 4 KB JSON column in the scan instead of above the join takes 4 times less memory. Fetching the column later by row number saves little unless few rows are left.
 
 - [Ranking](#ranking)
 - [Accounting and enforcement](#accounting-and-enforcement)
@@ -15,10 +17,15 @@ As of 24 December 2026. How DuckDB, ClickHouse, Velox, Photon, Umbra, Trino, Sta
 - [Spilling](#spilling)
 - [count(distinct)](#countdistinct)
 - [Read-ahead](#read-ahead)
+- [Measured: count(distinct)](#measured-countdistinct)
+- [Measured: joins past memory](#measured-joins-past-memory)
+- [Measured: wide strings through joins](#measured-wide-strings-through-joins)
+- [Measured: buffers in Blood](#measured-buffers-in-blood)
+- [Several queries and bad estimates](#several-queries-and-bad-estimates)
 - [Rows rechecked](#rows-rechecked)
 - [Limits](#limits)
 
-**How to read it.** Constants and mechanisms were read in the source at the commits below. Speedups and memory figures are the authors' own. Nothing was built or measured here.
+**How to read it.** Constants and mechanisms were read in the source at the commits below. Speedups and memory figures are the authors' own, except in the sections titled "Measured", which ran on synthetic data on 4 cores and 15 GB under Linux with the programs in [tests/memory](../../tests/memory/README.md). Peaks there are resident memory.
 
 | Project | Commit |
 |---|---|
@@ -33,17 +40,21 @@ As of 24 December 2026. How DuckDB, ClickHouse, Velox, Photon, Umbra, Trino, Sta
 
 ## Ranking
 
-By expected effect on peak memory for remote Iceberg scans. This is judgement from source, not measurement.
+By expected effect on peak memory for remote Iceberg scans. Rows with a figure were measured on a prototype or by rewriting the query, the others are judgement from source.
 
-| | Technique | Source | Cost or risk |
-|---:|---|---|---|
-| 1 | Partition count(distinct) by value hash, shared by workers and by the branches of a `UNION ALL` | DuckDB, ClickHouse | Buffers must be deduplicated as they fill, or memory grows with rows |
-| 2 | One process-wide total, with the block cache and read buffers in it, and the cache evicted first | DuckDB, ClickHouse, Velox | Every large allocation has to report |
-| 3 | Correct the total from what the system reports | ClickHouse | On macOS, resident size counts pages that are already free |
-| 4 | Allocate large buffers with `mmap` and free them with `munmap`, or pool them | Velox | System calls and page faults for each buffer |
-| 5 | Spill the largest holder, not the worker that happens to pass its share | Velox, Photon, Umbra | Needs a request from one worker to another |
-| 6 | Read-ahead as a share of memory | DuckDB | Must stay above bandwidth × latency |
-| 7 | More merge partitions when the groups need them | DuckDB | Small files |
+| | Technique | Source | Measured | Cost or risk |
+|---:|---|---|---|---|
+| 1 | Partition count(distinct) by value hash, one set per partition shared by workers and by the branches of a `UNION ALL` | DuckDB, ClickHouse | Peak 2,220 to 741 MB, time 4.9 to 2.8 s | Locks per partition; untested above 4 cores |
+| 2 | Evaluate expressions that shrink a row below joins and `UNION ALL` | DuckDB, ClickHouse | Peak 2,994 to 730 MB, time 1.81 to 0.48 s | An expression that fails on a row the join would drop |
+| 3 | One process-wide total, with the block cache and read buffers in it, and the cache evicted first | DuckDB, ClickHouse, Velox | | Every large allocation has to report |
+| 4 | Hybrid join: write only the partitions that don't fit | DuckDB, Umami | Ours 2.4 to 11.9 s at the limit, DuckDB 1.4 to 1.4 s | |
+| 5 | Pack UUIDs into 128 bits | Photon | Another 17 to 24% off the shared set | Text that isn't canonical needs the slow path |
+| 6 | Correct the total from what the system reports | ClickHouse | | On macOS, resident size counts pages that are already free |
+| 7 | A pool of pages for tables and gathered columns | DuckDB, Umami | 38% less time, same peak | Holds its peak until the query ends |
+| 8 | Spill the largest holder, not the worker that happens to pass its share | Velox, Photon, Umbra | | Needs a request from one worker to another |
+| 9 | Soft limit and admission by remembered peaks on the server | ClickHouse, MEMO, Trino | | Peaks have to be kept per query text |
+| 10 | Read-ahead as a share of memory | DuckDB | | Must stay above bandwidth × latency |
+| 11 | More merge partitions when the groups need them | DuckDB | | Small files |
 
 ## Accounting and enforcement
 
@@ -158,6 +169,106 @@ ClickHouse splits the budget over its read stages, so that column data can't sta
 
 A budget below bandwidth × latency leaves the link idle: 125 MB at 10 Gbit/s and 100 ms. An eighth of memory with 64 MB a worker stays above it on machines with 2 or more workers and 1 GB or more.
 
+## Measured: count(distinct)
+
+40 million rows, up to 6 million distinct 36-byte strings, skewed, 4 threads. Streams stand for workers × `UNION ALL` branches. Time and peak:
+
+| | A set per stream | Buffers per partition | Shared set per partition | Shared, 128-bit keys |
+|---|---:|---:|---:|---:|
+| 12 streams, 10 groups | 4.9 s, 2,220 MB | 2.5 s, 2,485 MB | 2.8 s, 741 MB | 2.7 s, 592 MB |
+| 4 streams, 10 groups | 5.2 s, 1,740 MB | 2.8 s, 2,643 MB | 3.1 s, 673 MB | 2.9 s, 525 MB |
+| 12 streams, 220 groups, 32.1 million pairs | 5.7 s, 2,654 MB | 2.7 s, 2,704 MB | 3.2 s, 1,070 MB | 3.1 s, 889 MB |
+| Hardly any repeats, 34.2 million pairs | 6.4 s, 3,495 MB | 2.9 s, 2,689 MB | 3.4 s, 2,297 MB | 3.4 s, 1,740 MB |
+
+- **Shared sets win on memory, buffers on time** by 10 to 20%. ClickHouse's buffers need their deduplication tuned to come near the shared set; the prototype drops repeats as buffers fill, without ClickHouse's growth rule.
+- **128-bit keys** here are hashes, which stand for the size of a packed UUID. Packing is exact, hashing isn't.
+- **Not tested:** more than 4 cores, where a lock per partition can queue threads up behind a hot value. Then a thread should try the lock and keep its buffer if it is taken.
+
+## Measured: joins past memory
+
+30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, at falling limits, and the same with numbers only. Iceblood at `4795536`:
+
+| Limit | Iceblood | DuckDB 2.0.1 |
+|---|---:|---:|
+| 3,200 MB | 2.4 s | 1.4 s |
+| 1,600 MB | 11.9 s | 1.4 s |
+| 800 MB | 10.6 s | 2.3 s |
+| 400 MB | 9.8 s | 2.6 s |
+| Numbers only, 3,200 MB | 0.5 s | 0.8 s |
+| Numbers only, 200 MB | 1.3 s | 1.4 s |
+
+At 1,600 MB ours writes 1.0 GB and reads 1.8 GB, and 11.5 s of wall time hold only 19.5 s of user CPU on 4 cores. From the source, the serial steps are `Context.gather`, which reads a piece's chunks one after another and interns every string of a payload column, and `Context.stretches`, which encodes a whole table on one thread before `split` cuts it. That attribution wasn't profiled.
+
+**DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
+
+1. The build side is always collected in 16 partitions of evictable pages. Whether the join is external is decided once it is complete, from its measured size.
+2. It tries a higher load factor of the hash table first, which can avoid spilling.
+3. It repartitions until an estimated partition is at most a quarter of what fits, unless one partition holds 80% of the rows.
+4. Partitions are taken from small to large, as many as fit and at least one. Probe rows of these are joined at once through a selection vector, and only the others are written.
+5. The reservation shrinks as partitions finish, so other operators get the memory.
+
+**Umami** starts to partition only when the size stored so far suggests it, and decides to spill when a page is allocated: it writes a full page instead of taking another. Threads agree on the partitions to spill through a shared bitmask. Its authors write 4 GB where spilling everything writes 144.
+
+**Sharing memory between joins** ([Saving Private Hash Join](https://www.vldb.org/pvldb/vol18/p2748-kuiper.pdf), in DuckDB): operators ask for memory only once their input is materialized, since estimates are unreliable. The authors' join of 200 by 500 million rows on 32 GB takes about 51 s in DuckDB and 388 s in HyPer, and Umbra aborts. A single key larger than memory still fails there.
+
+**Groupings** spill well since [#365](https://github.com/nicosuave/iceblood/pull/365). 30 million rows into as many groups by a number and a string take 6.9, 4.9, 4.5 and 6.7 s at the same four limits and 4.8 s without one. DuckDB takes 1.9 s without a limit and 4.1 s at 800 MB.
+
+## Measured: wide strings through joins
+
+400,000 rows with 4 KB of JSON each through a CTE, a `UNION ALL` and a left join that holds them in its hash table. Two short fields are needed at the end.
+
+| | Iceblood | DuckDB 2.0.1 |
+|---|---:|---:|
+| Carried, parsed above the join | 1.81 s, 2,994 MB | 4.40 s, 4,667 MB |
+| Fields extracted in the scans | 0.48 s, 730 MB | 1.27 s, 2,444 MB |
+| Row numbers carried, column fetched afterwards | 1.40 s, 2,736 MB | 1.55 s, 2,260 MB |
+
+- **Extraction below the join wins everywhere**, also when the wide side is only streamed past the hash table (1.00 s to 0.49 s).
+- **Our planner undoes it.** A projection in a plain subquery is inlined and evaluated above the join: 1.25 s and 2.7 GB, against 0.7 s and 0.8 GB when a `UNION ALL` keeps it below.
+- **Fetching later** pays when few rows are left. Here all rows stay and the second read costs as much as was saved. Under a limit of 1,000 MB it took 6.95 s against 2.29 s.
+- **The rule from DuckDB:** cost is rows × (input width + output width + the expression's cost), plus rows × width for each join crossed. Strings count only with a known maximum length. We could use a column's bytes per value from the Parquet footer instead.
+
+**Fetching by row number in other engines**
+
+| Engine | Where | Limits |
+|---|---|---|
+| DuckDB | Top-N, `LIMIT` and samples of up to 50 rows | Its own tables only |
+| ClickHouse | Also through joins since 26.11, `LIMIT` up to 10,000 | Files on object storage are pinned by ETag; a file that changed fails the query |
+| StarRocks | On by default, up to 4,096 rows and 4 fetches, by cost | Iceberg format version 3 with Parquet only |
+
+[Selective late materialization](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/slm-vldb25.pdf) picks the point per column by cost. On JOB the authors gain 14.7% over fetching early and 8.9% over fetching everything late. Wide strings gain, integers don't. Rows of a pinned Iceberg snapshot can be addressed by file and position in every format version, so we need no `_row_id`. See J11 and L4.
+
+## Measured: buffers in Blood
+
+Four threads grow and drop ten columns of 16 to 256 MB over 8 rounds:
+
+| | Time | Peak | Left at the end |
+|---|---:|---:|---:|
+| A `Vec` that doubles | 2.49 to 2.58 s | 2.2 GB | 0.14 to 0.17 GB |
+| 256 KB pages, freed one by one | 1.81 to 1.92 s | | 1.9 GB |
+| 256 KB pages from a shared pool | 1.56 to 1.58 s | 2.1 GB | all of it, by design |
+
+- **Doubling doesn't double the peak on Linux:** glibc grows large blocks with `mremap`. macOS wasn't measured.
+- **Pages freed one by one are the worst of both.** They are below glibc's `mmap` threshold and stay in the process. With the threshold set to 128 KB they are returned, but the run takes 4.9 s.
+- **An allocator with `mmap` and `munmap` can't be written in our code.** `std.Unsafe` isn't granted outside Blood's standard library. A pool of pages can. Returning its pages needs a change in Blood's runtime.
+
+## Several queries and bad estimates
+
+| Engine | Admission | Under pressure |
+|---|---|---|
+| Velox `SharedArbitrator` | | A request takes free capacity, then spills its own query, then waits for one global thread, 5 minutes by default. That frees at least 10% of the capacity a run, from the largest victims first, and skips those with less than 128 MB to give. After half the time it aborts the youngest query of the lowest priority |
+| ClickHouse workloads | `reserve_memory` waits until it is free, with a deadline | `max_memory_before_spill` asks allocations that can spill, `max_memory` kills |
+| ClickHouse overcommit | | One query is chosen by its overcommit ratio, the others wait up to 5 s for its memory |
+| Trino, with task retries | A task gets a quantile of the peaks of finished ones | Multiplied after a task runs out |
+| StarRocks | Slots by parallelism, or by estimated memory or CPU | Spills from 80% of a query's limit |
+| Iceblood | A fixed number of queries | Each has a fixed share of the memory, used or not |
+
+**Estimates fail exactly where memory matters.** All engines above that spill well decide from measured sizes. For admission, [MEMO](https://www.vldb.org/pvldb/vol20/p826-zhang.pdf) (Databricks) finds that remembering earlier runs beats predicting: about 60% of queries are exact repeats and templates cover 80%. [SafeLoad](https://www.vldb.org/pvldb/vol19/p713-li.pdf) (AnalyticDB) trains a classifier for queries that overload memory and reports a precision of 0.81 and a recall of 0.88.
+
+**What a fixed share costs.** Two groupings at once with half the memory each took 11.3 s, one after the other with all of it 13.6 s, so sharing is fine for work that spills well. The join above takes 5 times as long with half the memory, although the other half may be idle.
+
+**For iceblood:** keep the observed peak per query text in the server. Admit while the sum of the remembered peaks fits, with today's share for a text not seen before. Let a query pass its share while the total is free, and ask the largest one to spill at a soft limit. Our queries run in processes of their own, so the total has to live in shared memory.
+
 ## Rows rechecked
 
 | Row | Finding |
@@ -170,7 +281,7 @@ A budget below bandwidth × latency leaves the link idle: 125 MB at 10 Gbit/s an
 
 ## Limits
 
-- Nothing was run. The macOS behaviour is from source, for released versions of libmalloc and xnu; which of them a given macOS has wasn't checked.
+- The measurements are single runs or best of two on one Linux machine with 4 cores, on synthetic data, and the prototypes hold no aggregate states. Scaling to more cores and macOS weren't measured. The macOS behaviour is from source, for released versions of libmalloc and xnu; which of them a given macOS has wasn't checked.
 - Whether xzone's reclaimable pages count in `phys_footprint` was read from ledger code, not observed.
 - Photon and Umbra are closed source, so theirs comes from papers. Snowflake publishes no source either and isn't covered.
 - Joins, sorts and windows past memory are in the [spilling rows](../research.md#spilling-to-disk), checked earlier.

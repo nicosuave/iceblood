@@ -41,11 +41,12 @@ class Store(BaseHTTPRequestHandler):
             return self.answer(200,f'<ListBucketResult>{out}</ListBucketResult>'.encode())
         f=R+urllib.parse.unquote(u.path).strip('/')
         if not os.path.isfile(f): return self.answer(404,b'')
-        b=open(f,'rb').read(); r=self.headers.get('Range'); tag={'ETag':f'"{os.stat(f).st_mtime_ns}"'}
-        if not r: return self.answer(200,b,tag)
-        a,z=r[6:].split('-'); a,z=(len(b)-int(z),len(b)-1) if a=='' else (int(a),min(int(z or len(b)),len(b)-1)); a=max(a,0)
-        if TOGETHER: TOGETHER.hold(u.path,a,len(b))
-        self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}',**tag})
+        s=os.stat(f); n=s.st_size; r=self.headers.get('Range'); tag={'ETag':f'"{s.st_mtime_ns}"'}
+        if not r: return self.answer(200,open(f,'rb').read(),tag)
+        a,z=r[6:].split('-'); a,z=(n-int(z),n-1) if a=='' else (int(a),min(int(z or n),n-1)); a=max(a,0)
+        if TOGETHER: TOGETHER.hold(u.path,a,n)
+        with open(f,'rb') as h: h.seek(a); b=h.read(z+1-a)
+        self.answer(206,b,{'Content-Range':f'bytes {a}-{z}/{n}',**tag})
 class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
 srv=Server(('127.0.0.1',0),Store); srv.daemon_threads=True; threading.Thread(target=srv.serve_forever,daemon=True).start()
 ENV={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
@@ -79,8 +80,10 @@ def table(name,commits,rows=1000):
 def total(n): return [f'{n*(n-1)//2},{n}']
 Q="select sum(a),count(b) from {} where b<>'q'"
 table('one',1); table('few',5); table('many',60)
-for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
+# On a busy machine 60 requests take over 0.15 s to arrive.
+for n,rows,waits,DELAY in ('one',1000,1,.15),('few',5000,1,.15),('many',60000,3,.5):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
+DELAY=.15
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
 # Concurrent scans of large tables: after the footers, column requests of every table are sent before any of them is answered.
