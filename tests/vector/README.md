@@ -18,6 +18,7 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 | `compact.py BIN SEED N` | Compacts `N` random tables with vector indexes, in order or sorted, whole or in part, with files that no index covers and deleted rows, and compares searches of every cluster with exact ones. Prints how many parts were made by renumbering rows. Needs no data |
 | `measure_reach.py TRAIN TEST cosine\|l2 [ROWS]` | A fixed number of lists against one chosen per query by the distances of the centroids, on two Parquet files with a column `emb` |
 | `remote.py S3SIM DATA/q.npy N K LISTS BIN@ROOT...` | Recall, requests, bytes and latency over the simulated S3, for several builds or several copies of the lake of `mk_s3.py`. Each query is its own process |
+| `shifted.py BIN... [DATA.npy]` | Recall where all vectors are moved off the origin by 1 and 10 per dimension, which changes no distance. Needs no data |
 | `region.py LAKE TABLE N` | Prints a filter for `WHERE` that keeps the `N` rows most like one row, far from most queries |
 | `prepare.py DATA` | Turns the download below into arrays |
 | `mk_set.py DATA LAKE` | Makes `emb` and `q.npy` from another of VectorDBBench's sets, such as `openai_medium_500k` |

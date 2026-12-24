@@ -3,10 +3,12 @@ that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ;
 FLAKY=N in the environment: every Nth commit is made but answered with 500.
 Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes around them, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
 KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
-the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings."""
+the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings.
+S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
+too: see H.place. SNAPSHOTS are in the metadata file as well then, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent."""
 import sys,json,os,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
-from urllib.parse import unquote,urlsplit
+from urllib.parse import quote,unquote,urlsplit
 import boto3
 from pyiceberg.schema import Schema
 from pyiceberg.partitioning import PartitionSpec
@@ -17,10 +19,13 @@ from pyiceberg.table import CommitTableRequest
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
+S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
-    p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=m.model_dump_json().encode()); return u
+    p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=(json.dumps(more(m)).replace(' ','') if S3T and MORE else m.model_dump_json()).encode()); return u
+def more(m):
+    d=json.loads(m.model_dump_json()); d['snapshots']=[x|{'snapshot-id':x['snapshot-id']-i} for x in d.get('snapshots') or [] for i in range(MORE,-1,-1)]; return d
 CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
 class H(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'; wbufsize=-1
@@ -37,19 +42,31 @@ class H(BaseHTTPRequestHandler):
         if KEYS and KEYS!='silent': c['s3.session-token-expires-at-ms']=str(int((time.time()+float(KEYS))*1000))
         if s.command=='GET' and tag and s.headers.get('If-None-Match')==tag: SENT['unchanged']+=1; return s.out(304,tag=tag)
         SENT['sent']+=1
-        if MORE and (k,tag) in BODY: return s.out(200,BODY[k,tag],tag)
-        d=json.loads(m.model_dump_json())
-        d['snapshots']=[x|{'snapshot-id':x['snapshot-id']-i} for x in d.get('snapshots') or [] for i in range(MORE+1)]
-        BODY[k,tag]=json.dumps({'metadata-location':u,'metadata':d,'config':c}).encode(); s.out(200,BODY[k,tag],tag)
+        if s.command=='GET': time.sleep(LOAD_MS/1000)
+        few=S3T and 'snapshots=refs' in s.path
+        if MORE and (k,tag,few) in BODY: return s.out(200,BODY[k,tag,few],tag)
+        d=more(m)
+        if few: d['snapshots']=[x for x in d['snapshots'] if x['snapshot-id'] in [r['snapshot-id'] for r in d.get('refs',{}).values()]]
+        BODY[k,tag,few]=json.dumps({'metadata-location':u,'metadata':d,'config':c}).encode(); s.out(200,BODY[k,tag,few],tag)
     def do(s):
         n=int(s.headers.get('Content-Length') or 0); body=json.loads(s.rfile.read(n) or b'{}'); p=[unquote(x) for x in urlsplit(s.path).path.strip('/').split('/')]
         with L:
-            try: s.go(s.command,p[1:],body)
+            try:
+                if S3T and p[0]=='tables': s.place(p[1:])
+                elif S3T: s.go(s.command,[x for x in p[2:] if x!=ARN],body)
+                else: s.go(s.command,p[1:],body)
             except Exception as e: import traceback; traceback.print_exc(); s.err(400,'BadRequestException',repr(e)[:500])
+    def place(s,p):
+        """GetTableMetadataLocation of S3 Tables. S3TABLES=refused has no permission for it, and with S3TABLES=N only the first N are answered."""
+        k=tuple(p[1:3]); assert s.command=='GET' and p[0]==ARN and p[3:]==['metadata-location'] and '/s3tables/aws4_request' in s.headers['Authorization'],p
+        if S3T=='refused' or S3T.isdigit() and PLACES[0]>=int(S3T): PLACES[1]+=1; return s.out(403,{'message':'not authorized to perform: s3tables:GetTableMetadataLocation'})
+        PLACES[0]+=1
+        if k not in T: return s.out(404,{'message':'The specified table does not exist.'})
+        s.out(200,{'metadataLocation':T[k][0],'versionToken':'v','warehouseLocation':T[k][1].location})
     do_GET=do_POST=do_DELETE=do_HEAD=do
     def go(s,m,p,b):
-        if p==['stats']: return s.out(200,SENT)
-        if p==['config']: return s.out(200,{'defaults':{},'overrides':{}})
+        if p==['stats']: return s.out(200,SENT|{'places':PLACES[0],'refused':PLACES[1]})
+        if p==['config']: return s.out(200,{'defaults':{},'overrides':{'prefix':quote(ARN,safe='')} if S3T else {}})
         if p==['tables','rename'] or p==['views','rename']:
             S=T if p[0]=='tables' else V
             a,z=[tuple(b[k]['namespace'])+(b[k]['name'],) for k in('source','destination')]

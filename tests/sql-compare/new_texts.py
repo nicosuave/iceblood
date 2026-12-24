@@ -1,4 +1,5 @@
 # new_texts.py BIN SEED N: text columns whose row groups have the same strings, new ones or some of both, as sessions do, against DuckDB.
+# One query in eight compares texts with a constant and counts their characters, which runs over a whole dictionary at once.
 import csv, io, os, random, subprocess, sys, tempfile, duckdb
 
 BIN, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -22,10 +23,20 @@ def made():
     return R.choice([x, x, x, f'upper({x})', f'left({x}, 5)', f'right({x}, 3)', f"replace({x}, '1', '')", f"{x} || '!'", f"coalesce({x}, 'none')"])
 
 
+def test():
+    """A comparison with a text that some rows have, or none."""
+    x, file = R.choice('sstu'), R.choice(FILES)
+    v = R.choice(['', 'none', *(r[0] for r in db.execute(f'select {x} from {file} where {x} is not null and i >= {R.randrange(110000)} order by i limit 2').fetchall())])
+    return f"{x} {R.choice(['=', '<>'])} '{v}'"
+
+
 def query():
     rows = f"{R.choice(FILES)} q{R.choice(['', '', ' where k < 3', f' where i > {R.randrange(120000)}', ' where s > t', chr(32) + 'where s like ' + repr('%' + str(R.randrange(100)))])}"
     a = made()
-    kind = R.randrange(7)
+    kind = R.randrange(8)
+    if kind == 7:
+        both = f"{test()} {R.choice(['and', 'or'])} {test()}"
+        return f"select k, count(*), sum(length({R.choice('stu')})), count(*) filter (where {test()}), max(length(u)) from {R.choice(FILES)} where {R.choice([test(), both])} group by 1"
     if kind == 0: return f'select {a} a, count(*), sum(i) from {rows} group by 1 order by 2 desc, 1 limit 50'
     if kind == 1: return f'select count(distinct {a}), count({made()}), max(length({made()})), min({made()}), max({made()}) from {rows}'
     if kind == 2: return f'select count(*), sum(c), max(c) from (select {a} a, {made()} b, count(*) c from {rows} group by 1, 2) z'
