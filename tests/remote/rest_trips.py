@@ -4,7 +4,7 @@ usage: rest_trips.py ICEBLOOD [OLD]
 Needs pyiceberg. Checks that no query waits more often than its requests depend on each other (settings, tables, manifest lists, manifests,
 footers, columns; S3 Tables are requested with the settings), that no byte is fetched twice, and that the connections for all tables are opened while the catalog's settings are on
 their way. With OLD, also prints what another build does.
-Also checks that the manifests of one table don't wait for the lists of others."""
+Also checks that the manifests of one table don't wait for the lists of others, nor for each other when there are many."""
 import json,os,re,statistics,subprocess,sys,tempfile,threading,time,urllib.parse
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 BINS=[os.path.abspath(b) for b in sys.argv[1:3]]; ROOT=tempfile.mkdtemp(prefix='iceblood-rest-trips-'); os.environ['ICEBLOOD_TESTS']=ROOT
@@ -53,7 +53,14 @@ for d in days: t.append(d)
 publish(t)
 # Page indexes of 0.6 MB, for bounds as long as these texts and short pages, where the manifest lets one expect much less.
 K=100000; when=np.sort(T0+g.integers(0,30*DAY,K)); some=wide({'ts':stamp(when),**{f't{i}':pa.array([f'{i:040}{x:020}' for x in g.integers(0,1<<60,K)]) for i in range(40)}},K)
-t=mk('texts',some.slice(0,0),props={'write.parquet.row-group-limit':'50000','write.parquet.page-row-limit':'1000','write.parquet.page-size-bytes':'4000','write.parquet.dict-size-bytes':'1000'}); t.append(some); publish(t); s3_tables('s3t',ARN); s3_tables('other','elsewhere')
+t=mk('texts',some.slice(0,0),props={'write.parquet.row-group-limit':'50000','write.parquet.page-row-limit':'1000','write.parquet.page-size-bytes':'4000','write.parquet.dict-size-bytes':'1000'}); t.append(some); publish(t)
+# Six tables with 72 manifests, and one with 110: more than a single loop's share of the connections.
+few=pa.table({'a':pa.array(range(10),pa.int64()),'b':pa.array(range(10),pa.int64())})
+for name,k in [*((f'm{i}',12) for i in range(6)),('m',110)]:
+    t=mk(name,few.slice(0,0))
+    for i in range(k): t.append(few)
+    publish(t)
+s3_tables('s3t',ARN); s3_tables('other','elsewhere')
 TO=T0+30*DAY-DAY//48; at="timestamptz '2025-01-30 23:30:00+00'"
 one=lambda k,c='l': f"select 'f{k}' t,max(a_ts) a,max(b_ts) b,count(*) n from {c}.d.f{k} where a_ts>={at}-interval '24 hours' and a_ts<={at}"
 def answer(k):
@@ -80,4 +87,9 @@ for j,b in enumerate(BINS):
     if r.returncode: sys.exit(r.stderr)
     first=lambda x: min(t for t,p,*_ in LOG if re.search(x,p))
     check('slow list, slow manifests: answer',rows(r.stdout),[answer(k) for k in range(3)],j>0); check('slow list, slow manifests: delays until the footers',int((first('parquet$')-first('/snap-'))/DELAY),3,j>0)
+    # Their manifests are small, so all of them go out together: a filter on two columns keeps the query from being answered from the lists.
+    for name,q,want,ms in ('six tables with 72 manifests',' union all '.join(f"select 'm{i}' t,count(*) n from l.d.m{i} where a+b<4" for i in range(6)),[(f'm{i}',24) for i in range(6)],72),('one table with 110 manifests',"select 'm' t,count(*) n from l.d.m where a+b<4",[('m',220)],110):
+        LOG.clear(); r=subprocess.run([b,'--init',INIT,'--workers','64',q],capture_output=True,text=True,env=ENV)
+        if r.returncode: sys.exit(r.stderr)
+        log=sorted(t for t,p,*_ in LOG if re.search('-m[0-9]+.avro$',p)); check(f'{name}: answer',rows(r.stdout),want,j>0); check(f'{name}: manifests',len(log),ms,j>0); check(f'{name}: delays between the first and the last of them',int((log[-1]-log[0])/DELAY),0,j>0)
 sys.exit(bad>0)
