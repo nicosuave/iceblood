@@ -29,13 +29,13 @@
 
 - **Mechanism.** [DuckDB #28799](https://github.com/duckdb/duckdb/pull/28799) rewrites `agg(CASE WHEN c THEN x [ELSE NULL] END)` to `agg(x) FILTER (WHERE c)` so aggregate states update only on matching rows (associated with DuckDB 2.1's measured **2.63x** on TPC-DS Q2, **2.38x** on Q59, and 1.22x–1.39x across Q43/Q50/Q62/Q72/Q99 in [duckdb-2.1.md](../benchmarks/duckdb-2.1.md)). [DuckDB #28264](https://github.com/duckdb/duckdb/pull/28264) evaluates identical `FILTER` predicates once per chunk and shares the resulting selection vector across every aggregate using that predicate.
 - **Safeguards.** Rewrite only when `ELSE` is omitted or `NULL` (`SUM(CASE WHEN c THEN x ELSE 0 END)` returns `0`, not `NULL`, when no rows match); never rewrite if `x` can throw on rows where `c` is false/null unless evaluation of `x` is also masked by `c`; do not rewrite `COUNT(CASE WHEN c THEN 1 ELSE 0 END)` where a non-null `ELSE` counts rows.
-- **In `iceblood`.** `L30` pivots >=4 constant `CASE` branches and `L34` lifts global `FILTER` ORs without `GROUP BY`, while general `agg(CASE WHEN ...)` (including `max(case when ...)`) evaluates unconditionally across every row and updates `SumReal`/`Min`/`Max` on filtered-out rows (`pkg/exec/state.blood`). Unmeasured in `iceblood`.
+- **In `iceblood`.** `L30` pivots >=4 constant `CASE` branches and `L34` lifts global `FILTER` ORs without `GROUP BY`, while general `agg(CASE WHEN ...)` (including `max(case when ...)`) computes the condition for every row and updates states only for the rows that pass, where at most a third do (`State.add_few`). Measured: see `FR3` in [research.md](../research.md).
 
 ### FR4. `TOP_KEY_FILTER` pushed across joins (DuckDB `#28809`)
 
 - **Mechanism.** [DuckDB #28809](https://github.com/duckdb/duckdb/pull/28809) maintains the `n`-th distinct key for `GROUP BY k ORDER BY k LIMIT n` in a shared bound and pushes that filter through joins into base table scans (authors report up to **22.6x**; hits 9 TPC-DS queries: Q15, Q17, Q35, Q41, Q43, Q50, Q62, Q69, Q99).
 - **Safeguards.** No `HAVING` or `GROUPING SETS`, and the `ORDER BY` prefix must match `GROUP BY` keys (not an aggregate). Through joins, tighten the bound only from post-join surviving rows, keep ties when secondary sort keys exist, and match `NULLS FIRST`/`LAST` and total ordering (exclude unsorted `NaN` floats).
-- **In `iceblood`.** `first_groups` (`L24`) prunes single-table scans before decode but stops at joins (`JR13`). Unmeasured across joins in `iceblood`.
+- **In `iceblood`.** `first_groups` (`L24`) prunes single-table scans before decode but stops at joins (`JR13`). Measured by hand-written bounds: see `FR4` in [research.md](../research.md).
 
 ### FR5. Transcoded decoded-column cache (`LiquidCache` PVLDB '25, `SqueezeCache` '26, ClickHouse `use_columns_cache` 26.11–26.12)
 
