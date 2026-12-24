@@ -124,7 +124,7 @@ An `ON` condition of an outer join may prune only the null-supplying side. An in
 
 **Cause here.** `windowed` (`lower.blood`) calls `rows_to_rank` with an empty key list, so runtime keys stop at any window. A literal filter on a partition column does pass.
 
-DuckDB's `FindWindowFilterTargets` (read) passes a key when its column appears as a bare reference in `PARTITION BY` of every window expression in the operator. Its recursion stops at any operator with a volatile expression. The usual "latest row per key" view joined to a small set of keys has this shape.
+DuckDB's `FindWindowFilterTargets` (read) passes a key when its column appears as a bare reference in `PARTITION BY` of every window expression in the operator. Its recursion stops at any operator with a volatile expression. ClickHouse reverted its version for constant filters ([#125463](https://github.com/ClickHouse/ClickHouse/pull/125463)): it was up to 8 times slower where the filter removes every row and a join lies below the window, so test that case (E7 in [the list](../research.md)). The usual "latest row per key" view joined to a small set of keys has this shape.
 
 ### Outer joins
 
