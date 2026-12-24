@@ -4,7 +4,7 @@
 
 ```text
 $ iceblood
-iceblood 0.1.0
+iceblood 0.1.0 (15bc42b0)
 Enter ".help" for the commands. Statements end with a semicolon.
 prod.shop> SELECT region, count(*) AS orders, sum(total) AS total
       ...> FROM orders GROUP BY region ORDER BY region;
