@@ -4,6 +4,7 @@ They load `apps/web` in headless Chromium, over a local server that stands in fo
 They need Python with `tests/requirements.txt`, and Chromium: `playwright install chromium`, or its path in `CHROMIUM`.
 
 ```sh
+./all.sh                                        # builds the module and runs every check: do this after larger engine changes
 python3 make.py h1 ds1                          # TPC-H and TPC-DS SF1 as Iceberg and as Parquet, under $ICEBLOOD_TESTS/wasm
 python3 run.py iceblood.wasm h1 --check         # answers against native DuckDB's, and times in one session
 python3 run.py iceblood.wasm h1 --cold --latency 30 --runs 1    # a new session for each query, 30 ms a request

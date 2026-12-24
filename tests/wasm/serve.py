@@ -3,14 +3,14 @@ import json,os,re,sys,threading,time; HERE=os.path.dirname(os.path.abspath(__fil
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from place import TESTS
 root=f'{TESTS}/wasm'; web=os.path.join(HERE,'..','..','apps','web'); wasm=dist=''; latency=0
-TYPES={'.js':'text/javascript','.wasm':'application/wasm'}; seen={'requests':0,'bytes':0}; lock=threading.Lock()
+TYPES={'.js':'text/javascript','.html':'text/html','.wasm':'application/wasm'}; seen={'requests':0,'bytes':0}; lock=threading.Lock()
 refusals=[] # statuses that the next requests for data get
 class Files(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'; disable_nagle_algorithm=True; wbufsize=1<<20
     def log_message(self,*_): pass
     def place(self):
         u=self.path.split('?')[0]
-        if u=='/iceblood.wasm': return wasm
+        if u in ('/iceblood.wasm','/js/iceblood.wasm'): return wasm
         if u=='/page.js': return HERE+u
         if u=='/duckdb.js': return dist+u
         if u.startswith('/duckdb/'): return dist+u[7:]

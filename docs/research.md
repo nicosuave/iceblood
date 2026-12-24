@@ -28,6 +28,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Object storage reads and caches](research/object-storage.md)
 - [Aggregation, sorting and windows](research/aggregation-sorting-windows.md)
 - [Query optimizers](research/query-optimizer.md)
+- [WebAssembly threads](research/wasm-threads.md)
 - [Expressions, strings and JSON](research/expressions-strings-json.md)
 - [Lakehouse engines](research/lakehouse-engines.md)
 - [Joins and runtime filters](research/joins.md)
