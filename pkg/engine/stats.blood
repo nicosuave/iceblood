@@ -14,6 +14,8 @@ priv struct TableStats {
     priv partly: bool = false,
     /// About how many rows a byte holds of files that don't say how many they have.
     priv density: f64 = 0.0,
+    /// The table's rows, where its manifest list was enough for the statement and no manifest was read.
+    priv listed: Option<u64> = .None,
 }
 
 /// What is known of one column: its bounds, and about how many distinct values it has.
@@ -26,6 +28,8 @@ priv struct ColumnStats {
     priv hi: i64,
     /// Whether `distinct` was counted rather than guessed from the bounds.
     priv counted: bool = false,
+    /// Whether `distinct` is only the row count, which neither a statistic nor the bounds lower.
+    priv assumed: bool = false,
 }
 
 priv fn store_error(e: objstore.StoreError) -> exec.Error { .Scan { error: .Store { error: e.clone() } } }
@@ -105,12 +109,14 @@ priv fn enough_for(ms: Vec<iceberg.Manifest>, n: u64) -> Option<u64> {
 }
 
 /// Reads the manifests of every table at once, for what they say about sizes and for the scans that
-/// follow. A manifest that no scan of `s` can want is left out when the list gives its rows.
-priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// follow. A manifest that no scan of `s` can want is left out when the list gives its rows. With `counts`, tables
+/// that are only counted may be left at [[TableStats.listed]], and [[with_listed_counts]] has to follow.
+priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, counts: bool = false) -> Vec<TableStats> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
     note_scans(s.plan, tables, s.columns, mut wants)
     for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
     for q in s.shared { note_scans(q, tables, s.columns, mut wants) }
+    let counted: Vec<bool> = if counts { only_counted(s, tables.len()) } else { [false for _ in tables] }
     let out: Vec<TableStats> = [TableStats { rows: 0.0, files: [] } for _ in tables]
     let lists: Vec<str> = []
     let maybe: Vec<str> = []
@@ -127,7 +133,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) ->
         }
         scan.check_named(tables[i].table, s.list) catch { e => fail .Scan { error: e.clone() } }
         lists.push(s.list.clone())
-        if scan.likely_manifest(s) is .Some(m) { maybe.push(m.clone()) }
+        if !counted[i] && scan.likely_manifest(s) is .Some(m) { maybe.push(m.clone()) }
         at.push(i)
     }
     if lists.len() > 0 {
@@ -147,8 +153,12 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool) ->
     for k in 0..tables.len() {
         let ms: view Vec<iceberg.Manifest> = known[k]
         if ms.len() == 0 { continue }
+        if counted[k] && listed_rows(ms) is .Some(n) {
+            out[k] = TableStats { rows: n.to_f64(), files: [], listed: .Some(n) }
+            continue
+        }
         // Equality deletes are matched to files by the bounds of any column.
-        if ms.any(|m: iceberg.Manifest| -> bool { m.deletes }) { kept[k] = .None }
+        if scan.matches_keys(tables[k].table) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes }) { kept[k] = .None }
         // Row offsets need every data file, so no manifest is pruned.
         if wants[k].specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) {
             for m in ms[0..ms.len()] { all.push(scan.ToList { table: k, manifest: m.clone() }) }
@@ -252,8 +262,9 @@ priv fn relation(r: Runner, d: ScanDraft) -> scan.Relation {
 /// the keys of earlier ones may rule most of them out. Up to it, a wait at the start of that scan costs more.
 priv const FEW_FILES: u64 = 64
 
-/// The files of `s`'s scans whose footers the first scan should fetch on the side.
-priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>) -> Vec<scan.Coming> {
+/// The files of `s`'s scans whose footers the first scan should fetch on the side. With `counts`, files that metadata
+/// counts are left out.
+priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>, counts: bool) -> Vec<scan.Coming> {
     let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
     note_scans(s.plan, tables, s.columns, mut wants)
     for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
@@ -262,10 +273,12 @@ priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStat
     for k in 0..tables.len() {
         if stats[k].unread.len() > 0 { continue }
         let files: Vec<scan.Coming> = []
+        let deletes: Vec<iceberg.Entry> = [e.clone() for e in stats[k].files if e.content != .Data]
         for d in wants[k].specs {
             for e in scan.files_for(tables[k].table, d, stats[k].files) {
                 // What several scans want of a file comes with the first of them.
                 if e.format != "parquet" || objstore.is_local(e.url) || files.any(|f: scan.Coming| -> bool { f.url == e.url }) { continue }
+                if counts && e.content == .Data && scan.counted_alone(tables[k].table, e, d, deletes) { continue }
                 files.push(scan.Coming { url: e.url.clone(), size: e.size, beside: 1, likely: scan.likely_reads(tables[k].table, e, d, []), known: tables[k].files.len() > 0, wants: scan.want_of(tables[k].table, e, d) })
             }
         }
@@ -312,7 +325,7 @@ priv fn texts_by_size(st: TableStats, id: i32) -> f64 {
 priv fn column_stats(t: iceberg.Table, st: TableStats, f: iceberg.Field, all: bool) -> ColumnStats {
     let said: Option<u64> = t.distinct_of(f.id)
     let most: f64 = if said is .Some(n) { std.num.min(std.num.max(n.to_f64(), 1.0), st.rows) } else if f.typ is .Text | .Binary { std.num.min(st.rows, texts_by_size(st, f.id)) } else { st.rows }
-    let out = ColumnStats { distinct: most, bounded: false, lo: 0, hi: 0, counted: said is .Some(_) }
+    let out = ColumnStats { distinct: most, bounded: false, lo: 0, hi: 0, counted: said is .Some(_), assumed: said is .None && most >= st.rows }
     if f.typ is .Text | .Binary || !all { return out }
     if st.files.len() == 0 { return ColumnStats { distinct: 1.0, ..out } }
     let (least, last): (i64, i64) = (std.i64.MAX, std.i64.MIN)
@@ -321,7 +334,8 @@ priv fn column_stats(t: iceberg.Table, st: TableStats, f: iceberg.Field, all: bo
         least = std.num.min(least, lo)
         last = std.num.max(last, hi)
     }
-    ColumnStats { distinct: std.num.min(most, last.to_f64() - least.to_f64() + 1.0), bounded: true, lo: least, hi: last, counted: out.counted }
+    let range: f64 = last.to_f64() - least.to_f64() + 1.0
+    ColumnStats { distinct: std.num.min(most, range), bounded: true, lo: least, hi: last, counted: out.counted, assumed: out.assumed && range > most }
 }
 
 /// The part of `lo..=hi` that `want_lo..=want_hi` covers.
