@@ -1,0 +1,123 @@
+/// The values a finished build side leaves its probe side, as a few intervals instead of one from the least to the
+/// greatest. An equality key is an interval of one value.
+///
+/// ClickHouse (117322) keeps up to 8 ranges, for equality keys only, cut where the widest gaps are. DuckDB (21279) and DataFusion
+/// (25602) keep a bitmap over equal parts of the span, in which one key far from the others widens every part. Here the
+/// rows' own intervals are merged, so that ends are exact, and large sides go through a histogram first instead of a sort.
+namespace exec
+
+/// More intervals than this aren't worth checking every page against.
+pub const MOST_RUNS: u64 = 64
+
+/// Sides of more rows are put into this many equal parts of their span instead of sorted.
+priv const RUN_PARTS: u64 = 16_384
+
+/// How many rows of a large side are looked at first, to tell whether all of them can be of use.
+priv const SOME_RUNS: u64 = 4_096
+
+/// Intervals have to leave out at least one in so many values of the span.
+priv const LEAST_GAPS: u64 = 10
+
+/// What the non-null values of columns `lo` and `hi` leave: ascending, disjoint intervals that cover every row's own, from `lo` to
+/// `hi`, each without its end if that is `open`. Empty when one interval does about as well, or none is known.
+pub fn Context.key_runs(cx: Context, table: u64, lo: u64, hi: u64, open: (bool, bool)) -> Vec<(i64, i64)> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let (.Some(a), .Some(z)) = (cx.place(table, lo), cx.place(table, hi)) else { return [] }
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    if r.n < 2 { return [] }
+    for at in [a, z] {
+        let c: view Col = r.cols[at]
+        if c.typ.is_bytes() || c.typ == .Double || c.high.len() > 0 || r.chunks.any(|k: Chunk| -> bool { k.segs[at].high }) { return [] }
+    }
+    let (from, _) = bounds_together(r.cols[a])
+    let (_, to) = bounds_together(r.cols[z])
+    for k in r.chunks {
+        from = std.num.min(from, k.segs[a].lo)
+        to = std.num.max(to, k.segs[z].hi)
+    }
+    // A histogram has the starts, and those past every end belong to rows that match nothing.
+    if from >= to { return [] }
+    // More rows only narrow the gaps, so when those of some rows are too small already, so are those of all.
+    if r.n > SOME_RUNS * 8 {
+        let some = RunParts.new(from, to, false)
+        add_runs(r.cols[a], r.cols[z], open, r.n / SOME_RUNS, mut some)
+        some.runs.push((from, from))
+        some.runs.push((to, to))
+        if some.finish().len() == 0 { return [] }
+    }
+    let parts = RunParts.new(from, to, r.n > RUN_PARTS)
+    add_runs(r.cols[a], r.cols[z], open, 1, mut parts)
+    for k in r.chunks { add_runs(read_column(cx.disk, k, a, r.cols.len())?, read_column(cx.disk, k, z, r.cols.len())?, open, 1, mut parts) }
+    parts.finish()
+}
+
+/// Intervals being gathered: each one, or for each part of the span the least start in it and the greatest end of those.
+priv struct RunParts {
+    priv from: i64,
+    priv to: i64,
+    /// Values in a part, or 0 for a list.
+    priv width: u64,
+    priv runs: Vec<(i64, i64)>,
+}
+
+@overflow(wrap)
+priv fn RunParts.new(from: i64, to: i64, many: bool) -> RunParts {
+    let width: u64 = if many { (to - from).to_u64() / RUN_PARTS + 1 } else { 0 }
+    RunParts { from: from, to: to, width: width, runs: if many { Vec.filled<(i64, i64)>(RUN_PARTS, (std.i64.MAX, std.i64.MIN)) } else { [] } }
+}
+
+@overflow(wrap)
+priv fn RunParts.add(mut p: RunParts, lo: i64, hi: i64) {
+    if lo > hi || lo > p.to { return }
+    if p.width == 0 {
+        p.runs.push((lo, hi))
+        return
+    }
+    let k: u64 = (lo - p.from).to_u64() / p.width
+    let (a, z): (i64, i64) = p.runs[k]
+    p.runs[k] = (std.num.min(a, lo), std.num.max(z, hi))
+}
+
+priv fn RunParts.finish(p: RunParts) -> Vec<(i64, i64)> {
+    if p.width > 0 { return merge_runs([x for x in p.runs if x.0 <= x.1]) }
+    let all: Vec<(i64, i64)> = p.runs.clone()
+    all.sort_by { (a: (i64, i64), b: (i64, i64)) -> Ordering => a.0.cmp(b.0) }
+    merge_runs(all)
+}
+
+/// Adds the intervals of every `step`th row of `a` and `z`. Rows with a null in either, or that end before they start, match nothing.
+priv fn add_runs(a: Col, z: Col, open: (bool, bool), step: u64, mut out: RunParts) {
+    for k in 0..std.num.min(a.vals.len(), z.vals.len()) / step {
+        let i: u64 = k * step
+        let (lo, hi): (i64, i64) = (a.vals[i], z.vals[i])
+        if !a.has(i) || !z.has(i) || (open.0 && lo == std.i64.MAX) || (open.1 && hi == std.i64.MIN) { continue }
+        out.add(if open.0 { lo + 1 } else { lo }, if open.1 { hi - 1 } else { hi })
+    }
+}
+
+/// `xs`, ascending by start, with those that touch made one, and then the ones with the narrowest gaps between them until
+/// [[MOST_RUNS]] are left. Empty when the gaps left are too little of the span to be worth a check.
+@overflow(wrap)
+pub fn merge_runs(xs: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let all: Vec<(i64, i64)> = []
+    for (lo, hi) in xs {
+        let n: u64 = all.len()
+        // The number of values between them is 0 when they touch.
+        if n > 0 && (lo <= all[n - 1].1 || (lo - all[n - 1].1).to_u64() == 1) { all[n - 1].1 = std.num.max(all[n - 1].1, hi) } else { all.push((lo, hi)) }
+    }
+    if all.len() < 2 { return [] }
+    let gaps: Vec<(u64, u64)> = [((all[i].0 - all[i - 1].1).to_u64() - 1, i) for i in 1..all.len()]
+    gaps.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => b.0.cmp(a.0) }
+    let kept: Vec<u64> = [i for (_, i) in gaps[0..std.num.min(gaps.len(), MOST_RUNS - 1)]]
+    kept.sort()
+    let left_out: u64 = 0
+    for (w, _) in gaps[0..kept.len()] { left_out += w }
+    if left_out < (all[all.len() - 1].1 - all[0].0).to_u64() / LEAST_GAPS { return [] }
+    let out: Vec<(i64, i64)> = []
+    let from: u64 = 0
+    for i in kept {
+        out.push((all[from].0, all[i - 1].1))
+        from = i
+    }
+    out.push((all[from].0, all[all.len() - 1].1))
+    out
+}
