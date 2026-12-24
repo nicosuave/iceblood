@@ -83,6 +83,7 @@ sort 1 keys
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
+| `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 
 ## Request concurrency
 
