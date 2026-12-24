@@ -8,7 +8,7 @@ R = random.Random(seed); C = R.choice; T = tempfile.mkdtemp(prefix='iceblood-gro
 tables = []
 for k in range(5):
     n = C([1, 5000, 60000, 300000])
-    code = C(['i', f'(i * 7919) % {n}', f'i % {C([40000, 90000])}', f'CASE WHEN i < {n // 2} THEN i ELSE i % 5 END', f'CASE WHEN i < {n // 3} THEN i % 9 ELSE i END', 'i % 3000'])
+    code = C(['i', f'(i * 7919) % {n}', 'i - CASE WHEN hash(i) % 50 = 0 THEN least(i, 1 + hash(i + 7) % 300)::BIGINT ELSE 0 END', f'i % {C([40000, 90000])}', f'CASE WHEN i < {n // 2} THEN i ELSE i % 5 END', f'CASE WHEN i < {n // 3} THEN i % 9 ELSE i END', 'i % 3000'])
     text = C([f'({code})::VARCHAR', f"'a longer shared prefix ' || ({code})", f"CASE WHEN i % 11 = 0 THEN '' ELSE 'é' || ({code}) END"])
     if C([0, 1]): text = f'CASE WHEN i % {C([2, 13, 1000])} = 0 THEN NULL ELSE {text} END'
     path = f'{T}/t{k}.parquet'
@@ -24,7 +24,7 @@ def query():
     given = ', '.join(f'{k} {n}' for k, n in zip(keys, names))
     if R.random() < .3: one = f'(SELECT DISTINCT {given}, 1 c FROM {source} t {where})'
     else:
-        c = C(['count(*)', 'sum(i)', 'count(s)', 'min(s)', 'max(z)', 'count(DISTINCT s)', 'count(DISTINCT upper(left(z, 6)))', 'count(DISTINCT g)', 'max(i)'])
+        c = C(['count(*)', 'sum(i)', 'count(s)', 'min(s)', 'max(z)', 'count(DISTINCT s)', 'count(DISTINCT upper(left(z, 6)))', 'count(DISTINCT g)', 'count(DISTINCT CASE WHEN i BETWEEN 2000 AND 2300 THEN g END)', 'max(i)'])
         by = ', '.join(names)
         one = f'(SELECT {by}, {c} c FROM (SELECT *, {given} FROM {source} t) t {where} GROUP BY {C([by, by, by, f"ROLLUP ({by})", f"CUBE ({by})"])})'
     order = ', '.join(f'{x} NULLS LAST' for x in names + ['c'])
