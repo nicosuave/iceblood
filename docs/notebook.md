@@ -57,7 +57,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
 - **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, hides, or inspects the column.
 - **Column filters**: Shown above the table, where they can be changed or removed. All must hold.
-- **Columns**: Shows and hides columns.
+- **Columns**: Lists the columns, to show and hide them.
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
 - **Selection**: Drag over cells, or Shift-click to extend; click a row number for the whole row. Count, sum, average, minimum, and maximum are shown below the table, and Ctrl-C copies the cells without a header.
 - **Full values**: Double-click a cell.
@@ -70,7 +70,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 |---|---|
 | Text and other | Contains, does not contain, is, is not, is empty, is not empty |
 | Numeric | =, ≠, >, ≥, <, ≤, is empty, is not empty |
-| Temporal | is, ≠, before, on or before, after, on or after, is empty, is not empty |
+| Temporal | is, before, on or before, after, on or after, is empty, is not empty |
 | Boolean | is true, is false, is empty, is not empty |
 
 Sorting, filters, search, and hidden columns apply to the received rows of the table and are not saved in the file. Use `ORDER BY` and `WHERE` to cover all rows.
