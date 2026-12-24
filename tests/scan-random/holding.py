@@ -27,7 +27,7 @@ def atom(c):
 def query(t):
     w=' AND '.join(atom(rnd.choice('sst')) for _ in range(rnd.choice([1,1,2,3])))
     return rnd.choice([f'SELECT count(*), sum(id) FROM {t} WHERE {w}',f'SELECT count(*), min(s), max(t) FROM {t} WHERE {w}',f'SELECT k, count(*), min(t), sum(length(s)) FROM {t} WHERE {w} GROUP BY k ORDER BY k',
-        f'SELECT s, count(*) AS c, min(id) FROM {t} WHERE {w} GROUP BY s ORDER BY c DESC, min(id) LIMIT 5',f'SELECT id, s, t FROM {t} WHERE {w} ORDER BY id LIMIT 7',f'SELECT count(*) FROM {t} WHERE {w} AND s IN (SELECT t FROM {t} WHERE k = 1)'])
+        f'SELECT s, count(*) AS c, min(id) FROM {t} WHERE {w} GROUP BY s ORDER BY c DESC, min(id) LIMIT 5',f'SELECT id, s, t FROM {t} WHERE {w} ORDER BY id LIMIT 7',f'SELECT s, t FROM {t} WHERE {w} ORDER BY s{rnd.choice([""," DESC"," NULLS FIRST"])}, t LIMIT 7',f'SELECT count(*) FROM {t} WHERE {w} AND s IN (SELECT t FROM {t} WHERE k = 1)'])
 with tempfile.TemporaryDirectory() as dir:
     tables=[f"read_parquet('{dir}/{i}.parquet')" for i in range(24)]
     for i in range(24): write(f'{dir}/{i}.parquet')
