@@ -43,6 +43,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
+| [parquet-decoding](parquet-decoding/README.md) | Decode times by encoding, codec and row group size, against DuckDB |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [shared-cache](shared-cache/README.md) | Queries side by side on a server whose engines share a cache, and pairs that could wait for each other |
