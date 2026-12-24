@@ -60,6 +60,7 @@ sed -i 's/^\(priv const HANDED: u64 = \).*/\164/; s/^\(priv const HANDED_LEAST: 
 sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/' pkg/exec/distinct.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
+sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
 sed -i 's/^\(priv const MANY_SETS[A-Z_]*: f64 = \).*/\11.0/' pkg/engine/pairs_first.blood
 sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_PIVOT_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood
