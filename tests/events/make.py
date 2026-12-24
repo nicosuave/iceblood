@@ -2,13 +2,13 @@
 
 | Table | Partitions | Layout |
 |---|---|---|
-| events | day(ts), 400 | 8 files of about 500 MB (one a day, sorted by event, ts unordered), 10,000 small files on the other days; one manifest of about 10 MB |
+| events | day(ts), 365 | 8 files of about 500 MB (one a day, sorted by event, ts unordered), 10,000 small files on the other days; one manifest of about 12 MB |
 | payments | day(created_at), 120 | one file a day, 150,000 rows |
 | users | month(created_at), 24 | one file a month, 100,000 rows, a wide JSON column |
-| visits | none | 100M rows in 10 files, 74M position deletes in 10 delete files |
+| visits | none | 100M rows in 10 files, 50M position deletes in 10 delete files |
 | settings | none | 1,000 rows in one file |
 
-Every table has 5,200 snapshots in its metadata file. SCALE divides rows, files and snapshots. The small files of a day are hard links to one
+Every table has 5,000 snapshots in its metadata file. SCALE divides rows, files and snapshots. The small files of a day are hard links to one
 valid file, so that a scan that fails to prune them still returns correct results. Tables are resolved through static REST catalog responses at
 s3://shapes/cat. Requires about 6 GB of disk at SCALE 1."""
 import json, os, random, shutil, struct, sys, uuid
@@ -30,7 +30,7 @@ from pyiceberg.types import DecimalType, LongType, NestedField, StringType, Time
 ROOT = os.path.abspath(sys.argv[1])
 SCALE = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 HOME, URL = f"{ROOT}/shapes", "s3://shapes"
-SNAPSHOTS = max(5200 // SCALE, 2)
+SNAPSHOTS = max(5000 // SCALE, 2)
 DAY = 86_400_000_000
 LAST = 20_400  # The last day of data: 2025-11-08.
 PATHS, POSITIONS = 2147483546, 2147483545  # Field ids of position delete files.
@@ -174,11 +174,11 @@ class Table:
 
 
 def events():
-    names = [f"{a}_{b}" for a in ("page", "button", "offer", "survey", "session", "reward", "push", "account")
+    names = [f"{a}_{b}" for a in ("page", "button", "product", "cart", "session", "order", "email", "account")
              for b in ("viewed", "clicked", "started", "completed", "failed", "dismissed", "loaded", "shared")]
     share = 1 / np.arange(1, 65) ** 1.1
     agents = [f"Mozilla/5.0 ({p}) AppleWebKit/{k}.36 Version/{v}" for p in ("iPhone; CPU iPhone OS 18", "Linux; Android 15", "Macintosh", "Windows NT 10.0") for k in range(530, 540) for v in range(9)]
-    extra = [f"attribute_{k}" for k in range(80)]
+    extra = [f"attribute_{k}" for k in range(91)]
     t = Table("events", [("event_id", StringType()), ("ts", TimestamptzType()), ("event", StringType()), ("user_id", LongType()), ("session_id", StringType()), ("url", StringType()),
                          ("agent", StringType()), ("properties", StringType()), ("trace", StringType())] + [(n, StringType()) for n in extra], ("ts", "day"))
 
@@ -187,27 +187,27 @@ def events():
         number = lambda k: text(rng.integers(0, k, n))
         c = {"event_id": hexes(rng, n, 48), "ts": times(day * DAY + rng.integers(0, DAY, n)), "event": pa.array(names).take(pa.array(code)), "user_id": pa.array(rng.zipf(1.3, n) % 2_400_000),
              "session_id": hexes(rng, n, 32), "agent": pick(rng, agents, n), "trace": hexes(rng, n, 96),
-             "url": join("https://www.example.com/", pick(rng, ["Home", "offers", "Survey", "rewards", "account", "help"], n), "/", number(5000), "?ref=", pick(rng, ["mail", "push", "ad", "none"], n)),
-             "properties": join('{"offer_id":"off_', number(9000), '","screen":"scr_', number(40), '","variant":"', pick(rng, list("ABC"), n), '","position":', number(20), ',"amount":', number(10000), "}")}
+             "url": join("https://www.example.com/", pick(rng, ["Home", "products", "Cart", "orders", "account", "help"], n), "/", number(5000), "?ref=", pick(rng, ["mail", "search", "ad", "none"], n)),
+             "properties": join('{"product_id":"p_', number(9000), '","screen":"scr_', number(40), '","variant":"', pick(rng, list("ABC"), n), '","position":', number(20), ',"amount":', number(10000), "}")}
         c["url"] = pc.if_else(pa.array(rng.random(n) < 0.05), pa.scalar(None, pa.string()), c["url"])
         for k, name in enumerate(extra):
             c[name] = pick(rng, [f"{name}={v}" for v in range(3 + k * 5)], n)
         return c
 
-    size, small, days = 2_300_000 // SCALE, 200, 400
+    size, small, days = 2_300_000 // SCALE, 200, 365
     entries = []
     for day in range(LAST - days + 1, LAST - 7):
         rng = np.random.default_rng(day)
         first = t.write(f"{day}-0", rows(rng, day, small), day)
         path = f"{HOME}/events/data/{day}-"
-        for k in range(max(25 // SCALE, 1)):
+        for k in range(max(28 // SCALE, 1)):
             if k:
                 os.link(f"{path}0.parquet", f"{path}{k}.parquet")
             # Upper bounds may exceed the largest value. Random suffixes keep the manifest from compressing to nothing.
             high = {i: v + rng.bytes(4).hex().encode() if i > 9 else v for i, v in first.upper_bounds.items()}
             entries.append(t.entry(f"{day}-{k}", day, (small, first.lower_bounds, high)))
     for day in range(LAST - 7, LAST + 1):
-        entries.append(t.write(str(day), rows(np.random.default_rng(day), day, size), day, row_group_size=440_000, data_page_size=1 << 20, max_rows_per_page=20_000))
+        entries.append(t.write(str(day), rows(np.random.default_rng(day), day, size), day, row_group_size=500_000, data_page_size=1 << 20, max_rows_per_page=20_000))
         print(f"events {day}: {entries[-1].file_size_in_bytes / 1e6:.0f} MB", flush=True)
     t.manifest(entries)
     t.commit()
@@ -219,7 +219,7 @@ def payments():
     for k, day in enumerate(range(LAST - 119, LAST + 1)):
         rng = np.random.default_rng(day)
         entries.append(t.write(str(day), {
-            "id": pa.array(np.arange(n) + k * n), "user_ref": text(rng.integers(0, 2_400_000 // SCALE, n)), "kind": pick(rng, ["deposit", "withdrawal", "reward", "fee"], n),
+            "id": pa.array(np.arange(n) + k * n), "user_ref": text(rng.integers(0, 2_400_000 // SCALE, n)), "kind": pick(rng, ["purchase", "refund", "transfer", "fee"], n),
             "status": pick(rng, ["settled", "settled", "settled", "pending", "failed"], n), "amount": pa.array(rng.integers(1, 500_000, n)).cast(pa.decimal128(38, 2)),
             "created_at": times(np.sort(rng.integers(0, DAY, n)) + day * DAY)}, day))
     t.manifest(entries)
@@ -249,7 +249,7 @@ def visits():
     for k in range(10):
         rng = np.random.default_rng(k)
         data.append(t.write(str(k), {"id": pa.array(np.arange(n) + k * n), "page": pa.array(rng.integers(0, 1000, n))}, row_group_size=1_000_000))
-        gone = np.flatnonzero(rng.random(n) < 0.74)
+        gone = np.flatnonzero(rng.random(n) < 0.5)
         at = f"{t.at}/data/{k}.parquet"
         paths = pa.DictionaryArray.from_arrays(pa.array(np.zeros(len(gone), np.int32)), pa.array([at])).cast(pa.string())
         pq.write_table(pa.table([paths, pa.array(gone)], schema=pa.schema(fields)), f"{HOME}/visits/data/{k}-deletes.parquet", compression="zstd", use_dictionary=["file_path"],
