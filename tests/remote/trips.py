@@ -9,6 +9,7 @@ from xml.sax.saxutils import escape
 BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 from fx import mk,pin,R,pa
+import pyarrow.parquet as pq
 DELAY=.15; LOG=[]; LISTS=True
 class Store(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
@@ -22,7 +23,7 @@ class Store(BaseHTTPRequestHandler):
         if 'list-type' in q:
             if not LISTS: return self.answer(403,b'<Error><Code>AccessDenied</Code></Error>')
             d=u.path.strip('/'); p=q['prefix'][0]; out=''
-            for n in sorted(os.listdir(f'{R}{d}/{p}')):
+            for n in sorted(os.listdir(f'{R}{d}/{p}')) if os.path.isdir(f'{R}{d}/{p}') else []:
                 s=os.stat(f'{R}{d}/{p}{n}'); when=time.strftime('%Y-%m-%dT%H:%M:%S.000Z',time.gmtime(s.st_mtime))
                 out+=f'<Contents><Key>{escape(p+n)}</Key><LastModified>{when}</LastModified><ETag>"1"</ETag><Size>{s.st_size}</Size></Contents>'
             return self.answer(200,f'<ListBucketResult>{out}</ListBucketResult>'.encode())
@@ -48,6 +49,10 @@ def run(sql,*more):
     waits=waves()
     before=next(i for i,w in enumerate(waits) if any('/data/' in p for p in w))
     return [l for l in r.stdout.split('\n') if l and not l.startswith('time_us')][1:],before,[p for w in waits for p in w]
+def run_all(sql,folder='s3://wh'):
+    r=subprocess.run([BIN,'--folder',folder,sql],capture_output=True,text=True,env=ENV)
+    if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
+    return [l for l in r.stdout.split('\n') if l and l[0].isdigit()]
 bad=0
 def check(name,got,want):
     global bad; ok=got==want; bad+=not ok; print('ok  ' if ok else 'BAD ',name,got if ok else f'{got}, not {want}',flush=True)
@@ -65,6 +70,15 @@ for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
+# Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
+os.makedirs(R+'wh/plain')
+for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
+make=''.join(f"create {{0}} view v{i} as select * from read_parquet('s3://wh/plain/p{i}.parquet');" for i in range(4)); every=' union all '.join(f'select a from v{i}' for i in range(4))
+both=f'create {{0}} view v as {every};'; ask_views='select sum(a),count(a) from v'
+LOG.clear(); temp=(make+both).format('temp'); run_all(temp); made=len(waves())
+LOG.clear(); a=run_all(temp+ask_views); check('views: answer',a,total(4000)); check('views: waits',len(waves())-made,1)
+# The same kept in the folder: each depth is first looked for as tables, then as views in two waits, and the files come last.
+run_all((make+both).format(''),R+'wh'); LOG.clear(); a=run_all(ask_views); check('kept views: answer',a,total(4000)); check('kept views: waits',len(waves()),7)
 # A server that has opened a table before asks in one wait whether it changed and for its metadata file.
 def ask(port,sql):
     LOG.clear(); b=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}/v1/query',data=sql.encode()).read()
