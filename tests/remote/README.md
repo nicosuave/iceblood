@@ -41,7 +41,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `screen_bytes.py BUCKET_DIR ICEBLOOD..`: bytes and time of an aggregate over text keys cast to BIGINT, of which a join wants three, over a fast and a slow link.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
-  round trips, bytes fetched twice, connections to the catalog. Needs `pyiceberg`.
+  round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Needs `pyiceberg`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `last_group.py S3SIM ICEBLOOD [OTHER]`: 208 small reads that all belong to one row group, with many and with few connections per worker. Needs `pyarrow`.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
