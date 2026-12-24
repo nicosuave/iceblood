@@ -58,7 +58,7 @@ def tables(duck):
     return ', '.join(said)
 
 
-def query(r):
+def query(duck, r):
     c = lambda *a: r.choice(a)
     text, number, key = lambda: c(*TEXTS), lambda: c(*NUMBERS), lambda: c(*TEXTS, *TEXTS, *NUMBERS, 'g')
 
@@ -78,6 +78,12 @@ def query(r):
         x = key()
         return f"select {x}, count(*) n, sum(m) s from (select {x}, m from a{where} union all select {x}, m from b) q group by {x}"
     on = key()
+    # Few values on both sides would give billions of pairs.
+    pairs = lambda x: duck.execute(f'select sum(n * m) from (select {x}, count(*) n from a group by 1) join (select {x}, count(*) m from b group by 1) using ({x})').fetchone()[0] or 0
+    for _ in range(20):
+        if pairs(on) < 4 * ROWS: break
+        on = key()
+    else: return f'select count(*), count(distinct {on}) from a{where}'
     match = f"a.{on} {c('=', '=', 'is not distinct from')} b.{on}" + c('', '', f' and a.g = b.g')
     if k in (6, 7):
         x, y = c('a.', 'b.') + key(), 'b.' + text()
@@ -95,13 +101,13 @@ def query(r):
 
 def run(duck, i):
     r = random.Random(SEED * 1_000_003 + i)
-    q = query(r)
+    q = query(duck, r)
     how = ['--workers', str(r.choice([1, 2, 3, 4, 4]))] + (['--memory', str(r.choice([32, 128, 512, 2000])), '--temp', f'{W}/temp'] if r.random() < .35 else [])
     file, bin = f'{W}/out.parquet', r.choice(BINS)
     stop = threading.Timer(30, duck.interrupt)
     stop.start()
     try: duck.execute(f'create or replace temp table want as {q}')
-    except duckdb.Error as e: return q, bin, how, 'slow in DuckDB' if 'INTERRUPT' in str(e) else 'refused by DuckDB', str(e)[:300]
+    except duckdb.Error as e: return q, bin, how, 'slow in DuckDB' if any(x in str(e) for x in ('INTERRUPT', 'Out of Memory', 'No space')) else 'refused by DuckDB', str(e)[:300]
     finally: stop.cancel()
     mine = q
     for t in 'ab':
@@ -119,7 +125,7 @@ def run(duck, i):
 
 
 duck = duckdb.connect()
-duck.execute(f"set threads = 4; set memory_limit = '6GB'; set temp_directory = '{W}/duck'")
+duck.execute(f"set threads = 4; set memory_limit = '6GB'; set preserve_insertion_order = false; set temp_directory = '{W}/duck'")
 os.mkdir(f'{W}/temp')
 count = collections.Counter()
 try:
