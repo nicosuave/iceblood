@@ -47,6 +47,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 
 - `tiny.sh OUT`: builds iceblood as OUT from the working tree with tiny size limits, so that split merges, parallel sorts and packed keys run on the small random tables.
 - `joins.py BIN SEED N`: chains of joins of every kind, SEMI, ANTI and NATURAL ones too, with ON and USING.
+- `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
+- `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
 - `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries. Needs the tables of mk.py.
 - `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and twelve queries with independent aggregates over them.
@@ -76,9 +78,12 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
+- `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
+- `either_keys.py BIN SEED N`: random joins of every type on an `OR` of equalities, over keys of six types with nulls, against DuckDB. It fails too when under a quarter of the plans have the rewrite. Run it on a build of `tiny.sh` too.
 - `sorted_groups.py BIN SEED N`: `GROUP BY` several keys over input sorted by one of them, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
+- `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.
 - `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).

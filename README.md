@@ -17,7 +17,7 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 - **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet.
 - **Built-in search**: Full-text search with BM25 ranking and optional Puffin inverted indexes, plus exact and IVF-indexed approximate vector nearest-neighbor search.
 - **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit (see [Memory](docs/performance.md#memory) for exceptions).
-- **Single binary + server + ADBC**: Run queries from the CLI (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
+- **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
 
 ## Quick start
 
@@ -50,6 +50,7 @@ USE prod.shop;
 Then run queries or start the HTTP server:
 
 ```sh
+./iceblood                                     # interactive SQL shell
 ./iceblood tables                              # list namespaces in the current catalog
 ./iceblood tables shop                         # list tables in a namespace
 ./iceblood "SELECT count(*) FROM orders"       # queries prod.shop.orders
@@ -80,7 +81,7 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 | ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
 - Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and 98 of 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md) (ClickHouse is faster on Q51 warm; ClickHouse cannot run 5 of the 99 queries).
-- **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.23x on TPC-H SF10, 1.54x on TPC-DS SF10 and 1.49x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.15x, 1.31x and 0.88x: DuckDB is faster on 72 of 99 queries at SF1. With process startup excluded and warm metadata in both engines, SF1 is 1.47x. See [DuckDB scan configurations](docs/benchmarks/conditions.md).
+- **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.57x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.92x: DuckDB is faster on 64 of 99 queries at SF1. With process startup excluded and warm metadata in both engines, SF1 is 1.53x. See [DuckDB scan configurations](docs/benchmarks/conditions.md).
 - Similar speedups hold on [harder file layouts](docs/benchmarks/tpch-sf10-layouts.md) and under [up to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md).
 - **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
 
@@ -94,6 +95,7 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 Browse the [full index](docs/README.md) or jump directly to a topic:
 
 - [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
+- [Interactive shell](docs/shell.md) — line editing, dot commands, and output formats
 - [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`

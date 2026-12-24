@@ -13,6 +13,7 @@ server/descriptor_table.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
+shell/check.py
 security/files.py
 plain-parquet/large_pages.py
 sql-compare/sets.py 1 150
@@ -33,10 +34,13 @@ sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
 sql-compare/witness.py 1 100
+sql-compare/kept_sides.py 1 100
+sql-compare/either_keys.py 1 100
 sql-compare/sorted_groups.py 1 150
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
 sql-compare/joins.py 1 400
+sql-compare/outer.py 1 200
 syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
@@ -47,6 +51,7 @@ zones/session.py 1 25
 syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
 sql-compare/unions.py 1 200
+sql-compare/sides_fused.py 1 100
 sql-compare/sides.py 1 100
 sql-compare/empties.py 1 150
 sql-compare/range_joins.py 1 100
@@ -59,6 +64,7 @@ sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/truths.py 1 100
 sql-compare/argmax.py 1 120
+sql-compare/extracts.py 1 120
 sql-compare/firstgroups.py 1 150
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
@@ -70,6 +76,7 @@ match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
+remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150

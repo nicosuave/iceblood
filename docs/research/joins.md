@@ -6,7 +6,7 @@ As of 24 December 2026. Hash, radix, range, semi and cyclic joins, predicate tra
 
 - **The hash join is not the gap.** With the right build side, iceblood is level with DuckDB 2.0.1 or up to three times faster over builds of 10,000 to 5 million rows, in long chains, and with 40 million matching pairs.
 - **Which keys reach the scan is.** On a remote table a join key that doesn't prune costs the whole column. Of 61 join shapes measured, 18 read more than the answer needs; DuckDB 2.0.1 prunes one of those. Another 13 were closed while this was written, by [#375](https://github.com/nicosuave/iceblood/pull/375).
-- **One interval per key column is the common weakness**, in every engine. Several date ranges, or keys at two ends of a table, read everything in between. The scan already accepts a union of ranges.
+- **One interval per key column is the common weakness**, in every engine. Several date ranges, or keys at two ends of a table, read everything in between. iceblood has passed up to 64 since this was written: see [Union of intervals](#union-of-intervals).
 - **Three joins fall back to all pairs** or many: ranges without an equality (15 times slower than DuckDB at 1,000 ranges), an `OR` of equalities (9 times), and cycles (3 times).
 
 Contents: [Ranking](#ranking) · [Method](#method) · [Keys that reach the scan](#keys-that-reach-the-scan) · [Filter formats](#filter-formats) · [Waiting for a filter](#waiting-for-a-filter) · [Range joins](#range-joins) · [Joins on OR](#joins-on-an-or-of-equalities) · [Build side](#build-side) · [Hash tables](#hash-tables) · [Predicate transfer](#predicate-transfer) · [Cyclic joins](#cyclic-joins) · [Rewrites](#rewrites) · [Correctness traps](#correctness-traps) · [Set aside](#set-aside)
@@ -39,7 +39,8 @@ By expected gain on remote Iceberg tables. The order is a judgement; figures wit
 
 | Script | What it measures |
 |---|---|
-| `tests/range-joins/check.py` | Row groups scanned under 29 shapes of inequality joins |
+| `tests/range-joins/check.py` | Row groups scanned under 35 shapes of inequality joins |
+| `tests/range-joins/intervals.py` | Several key intervals against one, where they help and where they can't |
 | `tests/range-joins/speed.py` | Point-in-range and overlap joins by number of ranges |
 | `tests/runtime-filters/check.py` | Row groups and bytes under 32 shapes of equality, semi, anti and top-N joins |
 | `tests/hash-joins/sizes.py` | Hash joins by build size, key layout and match rate |
@@ -83,6 +84,15 @@ One interval over the build side covers the gaps. Three engines have a finer for
 **Proposal:** one structure for both. Sort the build rows' intervals (an equality key is an interval of length zero), merge those that overlap, and while more than some 64 to 1,024 remain, close the narrowest gaps. The result is exact in what it excludes, costs one sort of the build side, and serves manifests, files, row groups and pages by binary search. An equal-width bitmap is cheaper to build but loses to outliers: a single far key widens every bucket.
 
 **Safeguards:** drop it when the gaps cover under some tenth of the span. Intervals with a NULL end or `lo > hi` match nothing and are left out. The join still checks every row.
+
+**Built since** (`exec/runs.blood`, `engine/key_runs.blood`), with up to 64 intervals. They go to the scan as `ScanSpec.either`, one test per interval, not a binary search: the third row below has 64 of them. Sides of more than 16,384 rows go through a histogram of the starts with the exact least start and greatest end of each part, instead of a sort. Of large sides 4,096 rows are looked at first: more rows only narrow the gaps. Expressions over the scanned column, such as `ts::DATE`, map up to 16 intervals to the column.
+
+| `tests/range-joins/intervals.py`, 10M rows, local files | Row groups | Bytes | ms | One interval | DuckDB |
+|---|---:|---:|---:|---:|---:|
+| Three one-day ranges | 12 | 2.3 MB | 15 | 384, 73.8 MB, 147 ms | 89 ms |
+| 200 ranges on six days, and a key | 24 | 5.4 MB | 15 | 372, 83.7 MB, 75 ms | 97 ms |
+| 64 ranges of an hour, 36 hours apart | 74 | 18.3 MB | 69 | 379, 119.6 MB, 1,094 ms | 874 ms |
+| One range | 8 | 1.5 MB | 9 | 8, 1.5 MB, 9 ms | 13 ms |
 
 ### Equalities
 
@@ -175,7 +185,17 @@ For a remote scan the probe side should stream, so an index over the finished bu
 - Outer joins append unmatched rows from a chain of anti joins. Semi joins are a chain of mark joins.
 - Not for volatile predicates or ones that can fail. Inputs are shared as CTEs.
 
-For a remote probe side two scans would be the wrong cost. One scan, filtered by the union of both key sets (`ScanSpec.either`), can probe both indexes per row and apply the exclusion there.
+For a remote probe side two scans would be the wrong cost, so iceblood repeats rows instead of scans (`pkg/engine/either.blood`), 4 threads:
+
+| 4M rows against | Before | Now | DuckDB 2.0.1 |
+|---|---:|---:|---:|
+| 1,000, `s.o = d.i OR s.o = d.j` | 14.4 s | 24 ms | 1,553 ms |
+| 1,000, `s.o = d.i OR s.h = d.j` | 18 s | 165 ms | |
+| 1,000, `EXISTS (.. s.o = d.i OR s.h = d.j)` | 4.8 s | 40 ms | 802 ms |
+| 10, `s.o = d.i OR s.h = d.j` | 190 ms | 190 ms | |
+| 2, `s.o = d.i OR s.h = d.j` | 81 ms | 187 ms | |
+
+In the first, each row of `d` comes once per distinct key, and `s` streams through a plain hash join that also filters its scan. In the others `s` comes once a branch, which costs more than comparing all pairs below about 10 rows. The scan of a repeated side isn't filtered by the keys yet: `ScanSpec.either` could take the union of both key sets.
 
 ## Build side
 
