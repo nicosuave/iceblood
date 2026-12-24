@@ -10,12 +10,12 @@ BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 from fx import mk,pin,R,pa
 import pyarrow.parquet as pq
-DELAY=.15; LOG=[]; LISTS=True
+DELAY=.15; LOG=[]; ANSWERED=[]; LISTS=True
 class Store(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     def log_message(self,*a): pass
     def answer(self,code,body,more={}):
-        time.sleep(DELAY); self.send_response(code)
+        time.sleep(DELAY); ANSWERED.append((time.monotonic(),self.path)); self.send_response(code)
         for k,v in {'Content-Length':len(body),'ETag':'"1"',**more}.items(): self.send_header(k,str(v))
         self.end_headers(); self.wfile.write(body)
     def do_GET(self):
@@ -29,10 +29,11 @@ class Store(BaseHTTPRequestHandler):
             return self.answer(200,f'<ListBucketResult>{out}</ListBucketResult>'.encode())
         f=R+urllib.parse.unquote(u.path).strip('/')
         if not os.path.isfile(f): return self.answer(404,b'')
-        b=open(f,'rb').read(); r=self.headers.get('Range'); tag={'ETag':f'"{os.stat(f).st_mtime_ns}"'}
-        if not r: return self.answer(200,b,tag)
-        a,z=r[6:].split('-'); a,z=(len(b)-int(z),len(b)-1) if a=='' else (int(a),min(int(z or len(b)),len(b)-1)); a=max(a,0)
-        self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}',**tag})
+        s=os.stat(f); n=s.st_size; r=self.headers.get('Range'); tag={'ETag':f'"{s.st_mtime_ns}"'}
+        if not r: return self.answer(200,open(f,'rb').read(),tag)
+        a,z=r[6:].split('-'); a,z=(n-int(z),n-1) if a=='' else (int(a),min(int(z or n),n-1)); a=max(a,0)
+        with open(f,'rb') as h: h.seek(a); b=h.read(z+1-a)
+        self.answer(206,b,{'Content-Range':f'bytes {a}-{z}/{n}',**tag})
 class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
 srv=Server(('127.0.0.1',0),Store); srv.daemon_threads=True; threading.Thread(target=srv.serve_forever,daemon=True).start()
 ENV={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
@@ -66,17 +67,18 @@ def table(name,commits,rows=1000):
 def total(n): return [f'{n*(n-1)//2},{n}']
 Q="select sum(a),count(b) from {} where b<>'q'"
 table('one',1); table('few',5); table('many',60)
-for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
+# On a busy machine 60 requests take over 0.15 s to arrive.
+for n,rows,waits,DELAY in ('one',1000,1,.15),('few',5000,1,.15),('many',60000,3,.5):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
+DELAY=.15
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
 # Concurrent scans of large tables: after the footers, column requests of every table are sent before any of them is answered.
-# The longer delay keeps decoding on a busy machine from counting as a wait.
 import numpy as np
 want=[]
 for i in range(3):
     t=mk(f'side{i}',pa.table({'a':pa.array([0],pa.int64()),'b':pa.array([0],pa.int64())}).slice(0,0)); x=np.random.default_rng(i).integers(0,1<<40,(2,3000000)); t.append(pa.table({'a':x[0],'b':x[1]})); pin(t); want.append(f'{x[0][x[1]%7!=i].sum()},{(x[1]%7!=i).sum()}')
-DELAY=.4; a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); sent=[sorted(t for t,p in LOG if f'/side{i}/data/' in p and 'list-type' not in p)[1] for i in range(3)]; check('three scans: columns requested together',max(sent)-min(sent)<DELAY,True); DELAY=.15
+DELAY=.4; ANSWERED.clear(); a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); column=lambda log: [sorted(t for t,p in log if f'/side{i}/data/' in p and 'list-type' not in p)[1] for i in range(3)]; check('three scans: columns requested together',max(column(LOG))<min(column(ANSWERED)),True); DELAY=.15
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
