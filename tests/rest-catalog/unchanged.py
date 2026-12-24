@@ -90,6 +90,16 @@ def race(w):
     check('answers that miss a commit', old, [])
 
 
+def ahead(w, name, expected):
+    """Later statements of a session run on the metadata they have while the catalog is asked, so they open no table first."""
+    out = w.home + '/profile.json'
+    w.run('create table p (a int); insert into p values (1), (2)')
+    r = subprocess.run([w.binary, '--profile-output', out, '; '.join(['select sum(a) from p'] * 3)], env=w.env, capture_output=True, text=True, timeout=60)
+    if r.returncode: sys.exit(r.stderr)
+    opens = [[s for s in json.loads(line)['spans'][0]['spans'] if s['name'] == 'open tables' and s['spans']] for line in open(out)]
+    check(f'{name}: asks the catalog before it runs', [bool(o) for o in opens], [True] + [not expected] * 2)
+
+
 @contextlib.contextmanager
 def store():
     """The address of a store with the bucket `lake`."""
@@ -105,13 +115,14 @@ def store():
 
 def main():
     with store() as at:
-        for name, mode, reuses in (('tags', {}, True), ('weak tags', {'ETAG': 'weak'}, True), ('no tags', {'ETAG': 'none'}, False),
+        for name, mode, reuses in (('tags', {}, True), ('weak tags', {'ETAG': 'weak'}, True), ('tags without quotes', {'ETAG': 'bare'}, True), ('no tags', {'ETAG': 'none'}, False),
                                    ('keys for an hour', {'KEYS': '3600'}, True), ('keys for a minute', {'KEYS': '60'}, False),
                                    ('keys that may run out', {'KEYS': 'silent'}, False)):
             w = World(at, os.path.abspath(sys.argv[1]), **mode)
             try:
                 tables(w, name, reuses)
-                if name == 'tags': race(w)
+                if name in ('tags', 'no tags', 'keys for an hour'): race(w)
+                ahead(w, name, name not in ('keys for a minute', 'keys that may run out'))
             finally: w.close()
     print('wrong:', bad); sys.exit(bad > 0)
 
