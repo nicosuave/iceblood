@@ -45,7 +45,7 @@ Left out on purpose:
 - **HNSW and DiskANN.** Each step waits for the one before. See [Clusters or a graph](#clusters-or-a-graph).
 - **Product quantization.** It needs a trained codebook and has no usable error estimate. RaBitQ needs neither and is reported as more accurate at the same size, by its own authors.
 - **One index per data file or row group.** It is easier to keep up, and the wrong shape for a lake with many files.
-- **SPANN's pruning of lists by distance.** It did worse than a fixed number of lists on our data.
+- **SPANN's pruning of lists by distance** without bounds. It did worse than a fixed number of lists on our data.
 - **4-bit centroids.** They lost 3 to 8 points of recall at the same number of lists. 8 bits lost nothing.
 
 ## What we measured
@@ -122,7 +122,7 @@ SPANN skips a list whose centroid is farther than (1 + ε) times the nearest. On
 | Always 60 | 60 | 60 | .961 | .80 |
 | Always 90 | 90 | 90 | .974 | .80 |
 
-A fixed number is better at every cost here. It isn't a verdict on Quake's method, which estimates recall and wasn't tried.
+A fixed number is better at every cost here. *Built since* with bounds of 24 and 64 lists, which keep easy queries from too few and others from too many: see [the second review](search-second-review.md#search-effort). It isn't a verdict on Quake's method, which estimates recall and wasn't tried.
 
 ### What a search should cost
 
