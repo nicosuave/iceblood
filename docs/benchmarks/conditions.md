@@ -1,84 +1,97 @@
-# DuckDB comparison: sensitivity to setup
+# DuckDB scan configurations
 
-The other reports in this directory run every engine on the same **Iceberg tables** with DuckDB at default settings, where iceblood is faster on every TPC-H and TPC-DS query. DuckDB improves in two other configurations:
+Cold latency of iceblood relative to DuckDB 2.0.1 as a function of DuckDB's table source and metadata caching. The remaining pages in this directory scan
+Iceberg tables in every engine with DuckDB's default settings. Two configurations are more favorable to DuckDB:
 
-- **Direct Parquet scans**: no Iceberg metadata to fetch.
-- **Metadata caches enabled** (`enable_http_metadata_cache`, `parquet_metadata_cache`; both off by default): view creation fetches all file sizes and footers before timing starts.
+- **Direct Parquet scan** (`read_parquet` over the data files): skips Iceberg metadata resolution. Valid only for tables without deletes and a known current file list.
+- **Metadata caching** (`enable_http_metadata_cache` and `parquet_metadata_cache`, off by default): binding the views populates object sizes and Parquet footers before
+  the measured query.
 
-Cold speedup of iceblood on Iceberg tables (geometric mean), and the number of queries where it is slower:
+## Results
 
-| Queries | DuckDB on Iceberg | DuckDB on the files | On the files, caches on | The same, with its views counted |
-|---|---|---|---|---|
-| TPC-H, scale factor 10 | 1.60x, 0 of 22 | 1.21x, 2 of 22 | 1.12x, 4 of 22 | 1.30x, 0 of 22 |
-| TPC-DS, scale factor 10 | 2.64x, 0 of 99 | 1.50x, 5 of 99 | 1.24x, 30 of 99 | 1.77x, 1 of 99 |
-| TPC-DS, scale factor 1 | 4.49x, 0 of 99 | 1.45x, 2 of 99 | **0.85x, 73 of 99** | 2.15x, 0 of 99 |
+Geometric mean speedup of iceblood scanning Iceberg tables, and the number of queries on which it is slower (of 22 for TPC-H, 99 for TPC-DS):
 
-With iceblood also scanning Parquet directly:
+| DuckDB configuration | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+|---|---:|---:|---:|
+| Iceberg | 1.60x (0) | 2.64x (0) | 4.49x (0) |
+| Iceberg, metadata cache | 1.46x (0) | 2.17x (0) | 3.36x (0) |
+| Parquet | 1.21x (2) | 1.50x (5) | 1.45x (2) |
+| Parquet, metadata cache | 1.12x (4) | 1.24x (30) | **0.85x (73)** |
+| Parquet, metadata cache, incl. `CREATE VIEW` | 1.30x (0) | 1.77x (1) | 2.15x (0) |
 
-| Queries | DuckDB on the files | On the files, caches on | The same, with its views counted |
-|---|---|---|---|
-| TPC-H, scale factor 10 | 1.26x, 0 of 22 | 1.17x, 3 of 22 | 1.35x, 0 of 22 |
-| TPC-DS, scale factor 10 | 1.58x, 0 of 99 | 1.31x, 15 of 99 | 1.87x, 0 of 99 |
-| TPC-DS, scale factor 1 | 1.65x, 1 of 99 | **0.97x, 50 of 99** | 2.44x, 0 of 99 |
+Both engines scanning Parquet directly:
 
-**With warm metadata caches and pre-created views, DuckDB is faster on short, round-trip-bound queries (SF1).**
+| DuckDB configuration | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+|---|---:|---:|---:|
+| Parquet | 1.26x (0) | 1.58x (0) | 1.65x (1) |
+| Parquet, metadata cache | 1.17x (3) | 1.31x (15) | **0.97x (50)** |
+| Parquet, metadata cache, incl. `CREATE VIEW` | 1.35x (0) | 1.87x (0) | 2.44x (0) |
 
-## Timing scope
+- **SF1 is latency-bound**: with sizes and footers cached, DuckDB is faster on 73 of 99 TPC-DS queries. Largest regressions: Q41 (0.43x), Q77 (0.49x), Q62 (0.54x), Q56 (0.54x), Q21 (0.56x).
+- **Largest regressions vs. DuckDB defaults on Parquet**: TPC-DS SF1 Q41 (0.70x), Q97 (0.98x); TPC-DS SF10 Q41 (0.87x), Q12 (0.92x), Q49 (0.96x).
 
-The timers differ. iceblood is measured as **whole-process** time, including startup, output and exit, typically
-8 ms at scale factor 1, and 11 ms on TPC-DS and 18 ms on TPC-H at 10. DuckDB is measured as **query-only** time in a running process with views created and reusable connections. With caches enabled it also holds metadata before timing starts; iceblood does not. Removing these asymmetries one at a time, against DuckDB on Parquet with caches enabled:
+## Measurement asymmetry
 
-| Queries | As above | Without iceblood's start and exit | iceblood's tables opened first too | The same, with both openings counted |
-|---|---|---|---|---|
-| TPC-H, scale factor 10 | 1.12x, 4 of 22 | 1.15x, 4 of 22 | 1.16x, 4 of 22 | 1.11x, 5 of 22 |
-| TPC-DS, scale factor 10 | 1.24x, 30 of 99 | 1.27x, 24 of 99 | 1.34x, 13 of 99 | 1.21x, 20 of 99 |
-| TPC-DS, scale factor 1 | **0.85x, 73 of 99** | **0.90x, 68 of 99** | 1.01x, 47 of 99 | 1.01x, 42 of 99 |
+iceblood's latency is process wall time, including exec, TLS setup, output and exit (median 8 ms at SF1, 11 ms on TPC-DS SF10, 18 ms on TPC-H SF10). DuckDB's is
+query execution in a running process with bound views and open connections. The following removes these differences in turn, against DuckDB on Parquet with metadata caching:
 
-"Opened first": the same iceblood process runs `DESCRIBE` on each table, then the query, and only the query is timed. iceblood still revalidates table metadata against the store on every statement; DuckDB with these settings does not. The last column includes opening on both sides. Sequential table opening is the slow path for both engines, and iceblood does not require it.
+| iceblood, Iceberg | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+|---|---:|---:|---:|
+| Process wall time | 1.12x (4) | 1.24x (30) | **0.85x (73)** |
+| Excluding startup and exit | 1.15x (4) | 1.27x (24) | **0.90x (68)** |
+| Excluding startup, warm metadata (`DESCRIBE` per table) | 1.16x (4) | 1.34x (13) | 1.01x (47) |
+| Warm metadata, bind included on both sides | 1.11x (5) | 1.21x (20) | 1.01x (42) |
 
-Pre-creating views over the Parquet files makes iceblood slower: 1.12x, 1.13x and 0.67x against the same DuckDB. Queries over such views are slower than the same scans in a `WITH` clause. This is an open iceblood deficiency.
+- iceblood revalidates table metadata against the object store on every statement. DuckDB with metadata caching does not.
+- **Views over Parquet**: iceblood is slower over `CREATE TEMP VIEW ... read_parquet` (1.12x, 1.13x, 0.67x) than over equivalent CTEs with cold metadata (1.17x, 1.31x, 0.97x).
 
-## Additional notes
+## I/O
 
-With both engines on Iceberg, DuckDB's caches reduce the speedup from 1.60x to 1.46x on TPC-H, from 2.64x to 2.17x on TPC-DS SF10 and from 4.49x to 3.36x at SF1. iceblood is still slower on no query.
+Total requests (GET + HEAD + LIST) / GB transferred across all queries. DuckDB includes view binding.
 
-Total requests (GET, HEAD, LIST) and GB over all queries, including DuckDB view creation:
+| Configuration | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+|---|---:|---:|---:|
+| iceblood, Iceberg | 5,908 / 8.3 | 17,101 / 13.6 | 5,378 / 1.6 |
+| iceblood, Parquet | 4,892 / 8.3 | 14,126 / 13.6 | 2,624 / 1.5 |
+| DuckDB, Iceberg | 6,785 / 8.4 | 19,580 / 13.7 | 7,006 / 1.6 |
+| DuckDB, Parquet | 6,445 / 8.4 | 16,639 / 13.7 | 3,327 / 1.6 |
+| DuckDB, Parquet, metadata cache | 6,373 / 8.4 | 16,164 / 13.7 | 2,837 / 1.6 |
 
-| Queries | iceblood, Iceberg | iceblood, files | DuckDB, Iceberg | DuckDB, files | DuckDB, files, caches on |
-|---|---:|---:|---:|---:|---:|
-| TPC-H, scale factor 10 | 5,908, 8.3 | 4,892, 8.3 | 6,785, 8.4 | 6,445, 8.4 | 6,373, 8.4 |
-| TPC-DS, scale factor 10 | 17,101, 13.6 | 14,126, 13.6 | 19,580, 13.7 | 16,639, 13.7 | 16,164, 13.7 |
-| TPC-DS, scale factor 1 | 5,378, 1.6 | 2,624, 1.5 | 7,006, 1.6 | 3,327, 1.6 | 2,837, 1.6 |
+## History
 
-- Scanning files directly is correct only for tables without deletes, and requires knowing the current file list.
-- View creation reads a footer before timing starts even with default settings.
-- Differences of a few percent are noise; which near-tie queries are slower varies between runs.
+DuckDB with default settings on Parquet. Each cell is iceblood on Iceberg / iceblood on Parquet, with the number of slower queries:
 
-Earlier runs, DuckDB at default settings. Each cell: iceblood on Iceberg vs. DuckDB on Parquet; then both on Parquet:
+| Optimizations | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+|---|---:|---:|---:|
+| Baseline | 1.05x (12) / 1.01x (12) | 1.32x (10) / 1.05x (45) | 1.04x (42) / n/a |
+| Concurrent footer reads for Parquet (#221), 3 instead of 5 metadata round trips for Iceberg (#228), predicate pushdown into shared CTEs (#215) | 1.11x (9) / 1.19x (2) | 1.43x (2) / 1.53x (3) | 1.26x (17) / 1.50x (5) |
+| Initial read sizing and column prefetch (#233, #257, #260) | 1.15x (4) / 1.16x (4) | 1.43x (4) / 1.52x (2) | 1.31x (8) / 1.54x (3) |
+| Unreferenced CTE elimination, earlier column fetch for Parquet (#255, #269, #277) | 1.12x (5) / 1.17x (3) | 1.45x (3) / 1.56x (1) | 1.29x (10) / 1.66x (2) |
+| Parquet footers fetched concurrently with Iceberg table metadata (#291) | 1.17x (3) / 1.22x (0) | 1.51x (2) / 1.59x (2) | 1.45x (3) / 1.64x (2) |
 
-| Queries | First | With #215, #221 and #228 | With #233, #257 and #260 | With #255, #269 and #277 | With #291 |
-|---|---|---|---|---|---|
-| TPC-H, scale factor 10 | 1.05x, 12 of 22 behind; 1.01x, 12 of 22 | 1.11x, 9 of 22; 1.19x, 2 of 22 | 1.15x, 4 of 22; 1.16x, 4 of 22 | 1.12x, 5 of 22; 1.17x, 3 of 22 | 1.17x, 3 of 22; 1.22x, 0 of 22 |
-| TPC-DS, scale factor 10 | 1.32x, 10 of 99; 1.05x, 45 of 99 | 1.43x, 2 of 99; 1.53x, 3 of 99 | 1.43x, 4 of 99; 1.52x, 2 of 99 | 1.45x, 3 of 99; 1.56x, 1 of 99 | 1.51x, 2 of 99; 1.59x, 2 of 99 |
-| TPC-DS, scale factor 1 | 1.04x, 42 of 99; not run | 1.26x, 17 of 99; 1.50x, 5 of 99 | 1.31x, 8 of 99; 1.54x, 3 of 99 | 1.29x, 10 of 99; 1.66x, 2 of 99 | 1.45x, 3 of 99; 1.64x, 2 of 99 |
-
-Those PRs open all Parquet files concurrently (#221), cut Iceberg time-to-data from five round trips to three (#228), and push filters into tables scanned twice from a `WITH` clause (#215). #233, #257 and #260 changed the initial range requests; #255, #269 and #277 plan shared subqueries and prefetch Parquet columns earlier; #291 reads an Iceberg table's footers with its metadata file. The tables above are the newest run.
-
-A slower network (30 to 40 ms, 90 MB/s per connection) gave similar results in the first runs: 1.55x and 1.08x on TPC-H at scale
-factor 10, 3.56x and 1.02x on TPC-DS at scale factor 1. Not rerun since.
+On a slower link (30-40 ms TTFB, 90 MB/s per connection), the baseline build measured 1.55x / 1.08x on TPC-H SF10 and 3.56x / 1.02x on TPC-DS SF1 (both engines on Iceberg /
+both on Parquet).
 
 ## Methodology
 
-Each timing is a new process: the lower median of two rounds, or a single round for TPC-DS SF10. Three cores for the engine and one for the simulated store; HTTPS, 20 ms to first byte, 100 MB/s per connection, 600 MB/s aggregate;
-2026-12-24. iceblood is main at ab22f77, and DuckDB is 2.0.1 with 12 threads and otherwise default settings, but for the
-caches where named. iceblood reads Parquet through a `WITH` clause (views where marked "opened"), DuckDB through views. The script does not verify results (`bench run` does, for Iceberg tables). Reproduce with `conditions.py` in
-[tests/benchmark](../../tests/benchmark/README.md).
+| Parameter | Value |
+|---|---|
+| Build | iceblood ab22f77, DuckDB 2.0.1, 2026-12-24 |
+| Host | 4 cores; engine pinned to 3, store on the fourth |
+| Threads | iceblood 3, DuckDB 12 |
+| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
+| Runs per query | New process per run; lower of two (one run for TPC-DS SF10) |
+| Parquet sources | iceblood: CTEs over `read_parquet`, or temporary views for warm metadata. DuckDB: views |
 
-In the per-query tables, iceblood's time includes "start ms". iceblood's "opening ms" in "opened" runs (all process time outside the query) and DuckDB's "views ms" are excluded.
+- Differences of a few percent are within noise, and the set of slower queries near 1.0x varies between runs.
+- `conditions.py` doesn't verify results. `bench run` does, for the Iceberg configuration.
+- Reproduction: `conditions.py` in [tests/benchmark](../../tests/benchmark/README.md).
 
-## TPC-H at scale factor 10
+In the tables below, `startup ms` is included in iceblood's latency. `bind ms` and `CREATE VIEW ms` are not included in the latency beside them.
 
-| Query | iceblood, Iceberg ms | requests | MB | start ms | iceblood, Parquet ms | requests | MB | start ms | iceblood, Iceberg, opened ms | requests | MB | opening ms | iceblood, Parquet, opened ms | requests | MB | opening ms | DuckDB, Iceberg ms | requests | MB | views ms | DuckDB, Parquet ms | requests | MB | views ms | DuckDB, Iceberg, caches on ms | requests | MB | views ms | DuckDB, Parquet, caches on ms | requests | MB | views ms |
+## TPC-H SF10
+
+| Query | iceblood, Iceberg ms | requests | MB | startup ms | iceblood, Parquet ms | requests | MB | startup ms | iceblood, Iceberg, warm metadata ms | requests | MB | bind ms | iceblood, Parquet, warm metadata ms | requests | MB | bind ms | DuckDB, Iceberg ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet ms | requests | MB | CREATE VIEW ms | DuckDB, Iceberg, metadata cache ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet, metadata cache ms | requests | MB | CREATE VIEW ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 1052 | 195 | 414 | 11 | 977 | 130 | 414 | 12 | 1072 | 197 | 414 | 74 | 996 | 199 | 417 | 55 | 1445 | 259 | 415 | 93 | 1169 | 261 | 415 | 49 | 1320 | 257 | 415 | 93 | 1172 | 260 | 415 | 50 |
 | Q2 | 363 | 79 | 51 | 10 | 337 | 50 | 51 | 10 | 342 | 92 | 51 | 236 | 418 | 55 | 52 | 128 | 1066 | 105 | 51 | 442 | 427 | 67 | 51 | 227 | 892 | 95 | 51 | 441 | 317 | 62 | 51 | 227 |
@@ -103,9 +116,9 @@ In the per-query tables, iceblood's time includes "start ms". iceblood's "openin
 | Q21 | 1620 | 267 | 363 | 23 | 1601 | 228 | 364 | 25 | 1559 | 260 | 363 | 211 | 1682 | 243 | 367 | 134 | 2889 | 385 | 364 | 353 | 2478 | 366 | 364 | 182 | 2723 | 377 | 364 | 352 | 2305 | 362 | 364 | 181 |
 | Q22 | 380 | 48 | 71 | 8 | 348 | 33 | 71 | 8 | 374 | 49 | 71 | 103 | 367 | 36 | 72 | 61 | 792 | 63 | 70 | 192 | 533 | 50 | 70 | 93 | 685 | 59 | 70 | 175 | 484 | 48 | 70 | 92 |
 
-## TPC-DS at scale factor 10
+## TPC-DS SF10
 
-| Query | iceblood, Iceberg ms | requests | MB | start ms | iceblood, Parquet ms | requests | MB | start ms | iceblood, Iceberg, opened ms | requests | MB | opening ms | iceblood, Parquet, opened ms | requests | MB | opening ms | DuckDB, Iceberg ms | requests | MB | views ms | DuckDB, Parquet ms | requests | MB | views ms | DuckDB, Iceberg, caches on ms | requests | MB | views ms | DuckDB, Parquet, caches on ms | requests | MB | views ms |
+| Query | iceblood, Iceberg ms | requests | MB | startup ms | iceblood, Parquet ms | requests | MB | startup ms | iceblood, Iceberg, warm metadata ms | requests | MB | bind ms | iceblood, Parquet, warm metadata ms | requests | MB | bind ms | DuckDB, Iceberg ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet ms | requests | MB | CREATE VIEW ms | DuckDB, Iceberg, metadata cache ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet, metadata cache ms | requests | MB | CREATE VIEW ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 252 | 48 | 24 | 8 | 223 | 25 | 23 | 7 | 246 | 56 | 24 | 220 | 288 | 29 | 24 | 99 | 751 | 57 | 23 | 357 | 355 | 29 | 23 | 189 | 590 | 49 | 23 | 354 | 236 | 25 | 23 | 184 |
 | Q2 | 415 | 82 | 68 | 12 | 429 | 65 | 68 | 11 | 402 | 91 | 68 | 158 | 474 | 74 | 70 | 90 | 649 | 78 | 44 | 275 | 480 | 87 | 68 | 141 | 505 | 72 | 44 | 278 | 382 | 84 | 68 | 141 |
@@ -207,9 +220,9 @@ In the per-query tables, iceblood's time includes "start ms". iceblood's "openin
 | Q98 | 545 | 132 | 162 | 37 | 539 | 116 | 163 | 36 | 510 | 135 | 162 | 174 | 523 | 124 | 165 | 119 | 900 | 185 | 163 | 266 | 582 | 171 | 163 | 139 | 712 | 179 | 163 | 264 | 516 | 168 | 163 | 140 |
 | Q99 | 199 | 85 | 20 | 9 | 216 | 56 | 20 | 9 | 165 | 95 | 20 | 237 | 281 | 65 | 22 | 127 | 776 | 84 | 18 | 439 | 341 | 55 | 19 | 230 | 570 | 74 | 18 | 443 | 199 | 50 | 19 | 229 |
 
-## TPC-DS at scale factor 1
+## TPC-DS SF1
 
-| Query | iceblood, Iceberg ms | requests | MB | start ms | iceblood, Parquet ms | requests | MB | start ms | iceblood, Iceberg, opened ms | requests | MB | opening ms | iceblood, Parquet, opened ms | requests | MB | opening ms | DuckDB, Iceberg ms | requests | MB | views ms | DuckDB, Parquet ms | requests | MB | views ms | DuckDB, Iceberg, caches on ms | requests | MB | views ms | DuckDB, Parquet, caches on ms | requests | MB | views ms |
+| Query | iceblood, Iceberg ms | requests | MB | startup ms | iceblood, Parquet ms | requests | MB | startup ms | iceblood, Iceberg, warm metadata ms | requests | MB | bind ms | iceblood, Parquet, warm metadata ms | requests | MB | bind ms | DuckDB, Iceberg ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet ms | requests | MB | CREATE VIEW ms | DuckDB, Iceberg, metadata cache ms | requests | MB | CREATE VIEW ms | DuckDB, Parquet, metadata cache ms | requests | MB | CREATE VIEW ms |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 137 | 34 | 3 | 8 | 106 | 11 | 3 | 8 | 107 | 42 | 3 | 193 | 151 | 15 | 4 | 104 | 639 | 45 | 3 | 359 | 205 | 17 | 3 | 187 | 473 | 37 | 3 | 358 | 116 | 13 | 3 | 189 |
 | Q2 | 165 | 29 | 8 | 12 | 135 | 11 | 7 | 12 | 129 | 35 | 8 | 154 | 194 | 15 | 8 | 88 | 541 | 40 | 7 | 271 | 173 | 17 | 7 | 143 | 416 | 34 | 7 | 273 | 116 | 14 | 7 | 143 |

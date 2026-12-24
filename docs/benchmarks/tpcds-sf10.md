@@ -1,37 +1,39 @@
-# TPC-DS at scale factor 10
+# TPC-DS SF10
 
-Simulated S3 store over HTTPS on one small machine (4 cores, 16 GB), 2026-12-23. iceblood main at 2f7a2ad,
-DuckDB 2.0.1, ClickHouse 26.12.4. Every engine ran the same SQL over the same Iceberg tables: plain layout,
-scale factor 10.
+iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg tables (`plain` layout), 2026-12-23.
 
-- Engines are pinned to three cores; the store and its TLS server run on the fourth. iceblood has 3 threads,
-  the others 12.
-- The store takes 20 ms to the first byte and sends 100 MB/s per connection, 600 MB/s in all.
-- iceblood and ClickHouse may each keep 4,000 MB of file contents. DuckDB can't limit that alone and kept its
-  default memory limit, 80% of the machine's. No query reads as much as any of these.
-- Two cold processes and two warm runs for each query. Times are medians; the median of two is the lower one.
-- Cold leaves out the statements that name each table in DuckDB and ClickHouse (Opening), though they already
-  fetch its metadata. That favours those two.
+## Results
 
-DuckDB is much closer when it is handed the Parquet files instead: [what the comparison depends on](conditions.md).
-[apps/bench](../../apps/bench/README.md) says what the columns mean and what this setup can't show. Treat gaps under
-10% as noise. How to run it again: [tests/benchmark](../../tests/benchmark/README.md).
+Geometric mean speedup of iceblood, and the number of queries on which it is faster:
 
-| iceblood against | Cold | Warm |
-|---|---|---|
-| DuckDB (99 queries) | 2.1x faster, ahead on 99 | 2.8x faster, ahead on 99 |
-| ClickHouse (94 queries) | 3.3x faster, ahead on 94 | 2.7x faster, ahead on 93 |
+| Baseline | Cold | Warm |
+|---|---:|---:|
+| DuckDB (99 queries) | 2.1x (99) | 2.8x (99) |
+| ClickHouse (94 queries) | 3.3x (94) | 2.7x (93) |
 
-Speeds are geometric means.
+- **Regressions**: Q51 warm vs. ClickHouse (0.91x).
+- **Smallest margins vs. DuckDB**: Q97 (1.01x cold, 1.05x warm), Q2 cold (1.07x), Q59 warm (1.08x).
+- **Excess bytes read vs. DuckDB**: Q25 (254 vs. 115 MB), Q17 (179 vs. 122 MB), Q2 (66 vs. 43 MB), Q29 (+9%). All others are at parity.
+- **Correctness**: all iceblood results match DuckDB native tables. ClickHouse rejects Q47, Q49, Q57, Q66 and Q75; its Q2, Q58, Q59 and Q78 differ due to lower decimal division scale.
+- Q33, Q56, Q60, Q66, Q71 and Q77 were re-measured on all three engines two hours later, after removing a ClickHouse setting that broke five of them.
 
-- **Lost:** Q51 warm to ClickHouse (0.91). Closest over DuckDB: Q97 (1.01 cold, 1.05 warm), Q2 cold (1.07) and
-  Q59 warm (1.08).
-- **Read more than DuckDB:** Q25 (254 MB against 115), Q17 (179 against 122), Q2 (66 against 43) and Q29 (about 9%).
-  The rest match.
-- **Answers:** all of iceblood's match DuckDB's own tables. ClickHouse refuses Q47, Q49, Q57, Q66 and Q75. Its Q2,
-  Q58, Q59 and Q78 differ, because its decimal division keeps fewer digits.
-- Q33, Q56, Q60, Q66, Q71 and Q77 were run again two hours after the rest, for all three engines, once a ClickHouse
-  setting that broke five of them was gone.
+## Setup
+
+| Parameter | Value |
+|---|---|
+| Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
+| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
+| Versions | iceblood 2f7a2ad, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Threads | iceblood 3, DuckDB and ClickHouse 12 |
+| Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
+| Runs per query | 2 cold processes, 2 warm runs; median reported (lower of two) |
+
+- Cold latency excludes DuckDB's and ClickHouse's `CREATE VIEW`/`CREATE TABLE` (**Opening**), which already fetch table metadata. This favors both.
+- Differences under 10% are within noise.
+- DuckDB is closer, and at SF1 faster, when scanning the Parquet files directly with metadata caching enabled: see [DuckDB scan configurations](conditions.md).
+- Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
+
+## Per-query results
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
