@@ -25,7 +25,7 @@ def main():
         best, answers, read = [9e9] * len(setups), [set() for _ in setups], [0] * len(setups)
         for _ in range(int(rounds)):
             for i, (binary, lake) in enumerate(setups):
-                p = subprocess.run([binary, *cold, "--stats", "--repeat", repeat, "--folder", lake, "--file", f], capture_output=True, text=True)
+                p = subprocess.run([binary, *cold, "--workers", "4", "--stats", "--repeat", repeat, "--folder", lake, "--file", f], capture_output=True, text=True)
                 took = [int(x) / 1000 for x in re.findall(r"^time_us=(\d+)", p.stderr, re.M)]
                 if p.returncode or not took:
                     sys.exit(f"{f} {binary} {lake}: {p.stderr[-400:]}")
