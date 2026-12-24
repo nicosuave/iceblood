@@ -1,0 +1,288 @@
+/// Table functions over files themselves: `read_text`, `read_blob`, and what the footers of Parquet files say. Names, columns and
+/// texts are DuckDB's (`read_text.cpp`, `parquet_metadata.cpp`).
+namespace engine
+
+priv fn is_file_view(name: str) -> bool { name is "read_text" | "read_blob" | "parquet_metadata" | "parquet_schema" | "parquet_file_metadata" | "parquet_kv_metadata" }
+
+/// The query for function `name` of the files that `patterns` stand for.
+priv fn file_view(name: str, patterns: Vec<str>, pool: objstore.Pool) -> sql.Query needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if name is "read_text" | "read_blob" { return whole_files(name, patterns, pool)? }
+    let files: Vec<scan.PlainFile> = scan.find_files(patterns, ".parquet", false, pool) catch { e => fail file_error(e) }
+    let metas: Vec<parquet.FileMetaData> = scan.read_footers(files, pool) catch { e => fail file_error(e) }
+    let rows: Vec<Vec<sql.Expr>> = []
+    for i in 0..files.len() {
+        let (file, m): (sql.Expr, view parquet.FileMetaData) = (word(files[i].name), metas[i])
+        match name {
+            "parquet_schema" => {
+                let kinds: Vec<str> = [schema_type(m, e) for e in 0..m.schema.len()]
+                for e in 0..m.schema.len() { rows.push(schema_row(file, m.schema[e], e, kinds[e])) }
+            }
+            "parquet_kv_metadata" => { for kv in m.key_value_metadata { rows.push([file.clone(), word(kv.key), maybe_word(kv.value)]) } }
+            "parquet_file_metadata" => {
+                let footer: u64 = std.u64.saturating_sub(files[i].size, m.footer_at + 8)
+                let orders: sql.Expr = if m.leaves.any(|l: parquet.LeafColumn| -> bool { l.has_type_defined_order }) { csv_call("list_value", [word("ColumnOrder(TYPE_ORDER=TypeDefinedOrder())") for _ in m.leaves]) } else { .Null }
+                rows.push([file.clone(), maybe_word(m.created_by), figure(m.num_rows), figure(m.row_groups.len().to_i64()), figure(m.version.to_i64()), figure(files[i].size.to_i64()), figure(footer.to_i64()), move orders])
+            }
+            _ => chunk_rows(file, m, files[i].name, mut rows)?,
+        }
+    }
+    let (names, types, text): (Vec<str>, str, str) = match name {
+        "parquet_schema" => (["f", "name", "type", "len", "rep", "n", "conv", "scale", "prec", "id", "logical", "duck", "i"], "tttttitiiitti", "SELECT f AS file_name, name, type, len AS type_length, rep AS repetition_type, n AS num_children, conv AS converted_type, scale, prec AS \"precision\", id AS field_id, logical AS logical_type, duck AS duckdb_type, i AS column_id FROM r"),
+        "parquet_kv_metadata" => (["f", "k", "v"], "ttt", "SELECT f AS file_name, encode(k) AS key, encode(v) AS value FROM r"),
+        "parquet_file_metadata" => (["f", "by", "n", "g", "v", "size", "footer", "orders"], "ttiiiiil", "SELECT f AS file_name, \"by\" AS created_by, n AS num_rows, g AS num_row_groups, v AS format_version, NULL::VARCHAR AS encryption_algorithm, NULL::VARCHAR AS footer_signing_key_metadata, size::UBIGINT AS file_size_bytes, footer::UBIGINT AS footer_size, orders AS column_orders FROM r"),
+        _ => (["f", "g", "grows", "gcols", "gbytes", "c", "off", "n", "path", "type", "kind", "a", "z", "nulls", "dis", "lo", "hi", "codec", "enc", "ip", "dp", "p", "csize", "usize", "bo", "bl", "loex", "hiex", "gsize", "x0", "x1", "y0", "y1", "nans", "cio", "cil", "oio", "oil"], "tiiiiiiitttttiittttiiiiiiibbittttiiiii", chunk_query()),
+    }
+    over_rows(names, types, move rows, text)?
+}
+
+/// The query `text`, which reads `rows` as `r`. Each letter of `types` is a column's: `t` for text, `i` for a number, `b` for
+/// a truth, `l` for a list of texts.
+priv fn over_rows(names: Vec<str>, types: str, move rows: Vec<Vec<sql.Expr>>, text: str) -> sql.Query fails { exec.Error } {
+    let kinds: Vec<exec.Type> = [match types.byte(i) { 'i' => exec.Type.Int, 'b' => exec.Type.Bool, 'l' => exec.Type.Nested(0), _ => exec.Type.Text } for i in 0..types.len()]
+    let q: sql.Query = sql.parse(text) catch { sql.SyntaxError { what, .. } => fail wrong(what) }
+    q.with = [sql.Cte { name: "r", columns: [], query: [Listing { names: names.clone(), types: move kinds, rows: move rows }.query()], recursive: false }]
+    q
+}
+
+priv fn figure(n: i64) -> sql.Expr { sql.Expr.Number { text: "$n" } }
+
+priv fn maybe_figure(n: Option<i64>) -> sql.Expr { if n is .Some(x) { figure(x) } else { .Null } }
+
+priv fn maybe_word(s: Option<str>) -> sql.Expr { if s is .Some(x) { word(x) } else { .Null } }
+
+priv fn small(n: Option<i32>) -> sql.Expr { if n is .Some(x) { figure(x.to_i64()) } else { .Null } }
+
+/// Zero is what an offset has that isn't in the file.
+priv fn offset(n: i64) -> sql.Expr { if n == 0 { .Null } else { figure(n) } }
+
+// ---- read_text and read_blob ----
+
+priv fn whole_files(name: str, patterns: Vec<str>, pool: objstore.Pool) -> sql.Query needs { std.sys.Fs, objstore.Host } fails { exec.Error } {
+    let files: Vec<objstore.Found> = []
+    for p in patterns {
+        let some: Vec<objstore.Found> = pool.glob(objstore.typed(p)) catch { e => fail store_error(e) }
+        files.append_cloned(some)
+    }
+    let urls: Vec<str> = [f.url.clone() for f in files]
+    let bytes: Vec<Vec<u8>> = pool.read_all(urls) catch { e => fail store_error(e) }
+    let rows: Vec<Vec<sql.Expr>> = []
+    for i in 0..files.len() {
+        let shown: str = objstore.plain_url(urls[i])
+        let content: str = if name == "read_blob" { objstore.hex(bytes[i]) } else { std.text.from_utf8(bytes[i]) catch { _ => fail wrong("$shown isn't UTF-8. read_blob reads any file") } }
+        rows.push([word(shown), word(content), figure(bytes[i].len().to_i64()), maybe_figure(files[i].changed)])
+    }
+    let content: str = if name == "read_blob" { "from_hex(content)" } else { "content" }
+    over_rows(["f", "content", "size", "changed"], "ttii", move rows, "SELECT f AS filename, $content AS content, size, make_timestamptz(changed * 1000) AS last_modified FROM r")?
+}
+
+// ---- parquet_schema ----
+
+priv fn schema_row(file: sql.Expr, e: parquet.SchemaElement, i: u64, kind: str) -> Vec<sql.Expr> {
+    [
+        file.clone(), word(e.name), if e.phys_type is .Some(p) { word(p.label()) } else { .Null }, if e.type_length is .Some(n) { word("$n") } else { .Null },
+        if e.repetition is .Some(r) { word(r.label()) } else { .Null }, small(e.num_children), if e.converted_type is .Some(c) { word(converted_name(c)) } else { .Null },
+        small(e.scale), small(e.precision), small(e.field_id), if logical_name(e) is .Some(s) { word(s) } else { .Null }, if i == 0 { .Null } else { word(kind) }, figure(i.to_i64()),
+    ]
+}
+
+/// The names of `ConvertedType` in `parquet.thrift`.
+priv const CONVERTED_NAMES: [str; 22] = [
+    "UTF8", "MAP", "MAP_KEY_VALUE", "LIST", "ENUM", "DECIMAL", "DATE", "TIME_MILLIS", "TIME_MICROS", "TIMESTAMP_MILLIS", "TIMESTAMP_MICROS", "UINT_8", "UINT_16", "UINT_32",
+    "UINT_64", "INT_8", "INT_16", "INT_32", "INT_64", "JSON", "BSON", "INTERVAL",
+]
+
+priv fn converted_name(code: i32) -> str {
+    if code >= 0 && code < 22 { CONVERTED_NAMES[code.to_u64()].clone() } else { "$code" }
+}
+
+priv fn timed_name(e: parquet.SchemaElement, name: str) -> str {
+    let units: [str; 3] = [
+        if e.unit == .Millis { "MilliSeconds()" } else { "<null>" }, if e.unit == .Micros { "MicroSeconds()" } else { "<null>" }, if e.unit == .Nanos { "NanoSeconds()" } else { "<null>" },
+    ]
+    "$name(isAdjustedToUTC=${if e.utc { "1" } else { "0" }}, unit=TimeUnit(MILLIS=${units[0]}, MICROS=${units[1]}, NANOS=${units[2]}))"
+}
+
+/// `LogicalType` as Thrift prints it.
+priv fn logical_name(e: parquet.SchemaElement) -> Option<str> {
+    .Some(match e.annotation {
+        1 => "StringType()",
+        2 => "MapType()",
+        3 => "ListType()",
+        4 => "EnumType()",
+        5 => "DecimalType(scale=${e.scale ?? 0}, precision=${e.precision ?? 0})",
+        6 => "DateType()",
+        7 => timed_name(e, "TimeType"),
+        8 => timed_name(e, "TimestampType"),
+        10 => "IntType(bitWidth=${if e.logical is .Integer { bits } { "$bits" } else { "0" }}, isSigned=${if e.is_unsigned { "0" } else { "1" }})",
+        11 => "NullType()",
+        12 => "JsonType()",
+        13 => "BsonType()",
+        14 => "UUIDType()",
+        15 => "Float16Type()",
+        17 => "GeometryType(crs=${if e.system.len() > 0 { e.system.clone() } else { "<null>" }})",
+        18 => "GeographyType(crs=${if e.system.len() > 0 { e.system.clone() } else { "<null>" }}, algorithm=<null>)",
+        _ => return .None,
+    })
+}
+
+/// The type that `read_parquet` gives the `i`th element of the schema, with those inside it.
+priv fn schema_type(m: parquet.FileMetaData, i: u64) -> str {
+    let e: view parquet.SchemaElement = m.schema[i]
+    let n: i32 = e.num_children ?? 0
+    if n <= 0 { return leaf_type(e) }
+    let kids: Vec<u64> = []
+    let at: u64 = i + 1
+    for _ in 0..n {
+        if at >= m.schema.len() { break }
+        kids.push(at)
+        at = after_element(m, at)
+    }
+    let repeated: bool = e.repetition is .Some(.Repeated)
+    let pair: bool = kids.len() == 2 && i > 0
+    let inside: str = if e.logical == .Variant { "VARIANT" } else if (e.logical == .Map || e.logical == .List) && kids.len() == 1 { return schema_type(m, kids[0]) } else if repeated && e.logical == .Map && pair || repeated && pair && group_above(m, i) == .Some(.Map) {
+        return "MAP(${schema_type(m, kids[0])}, ${schema_type(m, kids[1])})"
+    } else if repeated && kids.len() == 1 && group_above(m, i) == .Some(.List) { schema_type(m, kids[0]) } else {
+        "STRUCT(${std.text.join(["${exec.shown_name(m.schema[k].name)} ${schema_type(m, k)}" for k in kids], ", ")})"
+    }
+    if repeated { "$inside[]" } else { inside }
+}
+
+/// What the group is whose only child is element `i`, which follows it.
+priv fn group_above(m: parquet.FileMetaData, i: u64) -> Option<parquet.Logical> { if i > 0 && (m.schema[i - 1].num_children ?? 0) == 1 { .Some(m.schema[i - 1].logical) } else { .None } }
+
+priv fn after_element(m: parquet.FileMetaData, i: u64) -> u64 {
+    // How many elements are still to come, which each group adds to.
+    let (at, left): (u64, i64) = (i, 1)
+    while left > 0 && at < m.schema.len() {
+        left += std.num.max(m.schema[at].num_children ?? 0, 0).to_i64() - 1
+        at += 1
+    }
+    at
+}
+
+priv fn leaf_type(e: parquet.SchemaElement) -> str {
+    let of: str = match e.logical {
+        .Text => "VARCHAR",
+        .Json => "JSON",
+        .Uuid => "UUID",
+        .Decimal => if (e.precision ?? 0) > 38 { "DOUBLE" } else { "DECIMAL(${e.precision ?? 0},${e.scale ?? 0})" },
+        .Date => "DATE",
+        .Time => "TIME${if e.utc { " WITH TIME ZONE" } else if e.unit == .Nanos { "_NS" } else { "" }}",
+        // Older writers, which have only the converted type, don't say whether it is in UTC.
+        .Timestamp { utc } => if utc && e.annotation == 8 { "TIMESTAMP WITH TIME ZONE" } else if e.unit == .Nanos { "TIMESTAMP_NS" } else { "TIMESTAMP" },
+        .Integer { bits } => {
+            let name: str = match bits { 8 => "TINYINT", 16 => "SMALLINT", 32 => "INTEGER", _ => "BIGINT" }
+            if e.is_unsigned { "U$name" } else { name }
+        }
+        .Interval => "INTERVAL",
+        .Half => "FLOAT",
+        .Null => "\"NULL\"",
+        .Geometry | .Geography => "GEOMETRY",
+        _ => match e.phys_type {
+            .Some(.Boolean) => "BOOLEAN",
+            .Some(.Int32) => "INTEGER",
+            .Some(.Int64) => "BIGINT",
+            .Some(.Int96) => "TIMESTAMP",
+            .Some(.Float) => "FLOAT",
+            .Some(.Double) => "DOUBLE",
+            _ => "BLOB",
+        },
+    }
+    if e.repetition is .Some(.Repeated) { "$of[]" } else { of }
+}
+
+// ---- parquet_metadata ----
+
+/// Bound `x` as DuckDB shows it. The rows have it as a number, or as text, by the column's type.
+priv fn shown_bound(x: str) -> str {
+    "CASE kind WHEN 'DATE' THEN (DATE '1970-01-01' + TRY_CAST($x AS INTEGER))::VARCHAR WHEN 'TIME' THEN (TIME '00:00:00' + to_microseconds(TRY_CAST($x AS BIGINT)))::VARCHAR WHEN 'TIMESTAMP' THEN make_timestamp(TRY_CAST($x AS BIGINT))::VARCHAR WHEN 'TIMESTAMP_NS' THEN make_timestamp_ns(TRY_CAST($x AS BIGINT))::VARCHAR WHEN 'TIMESTAMP WITH TIME ZONE' THEN make_timestamptz(TRY_CAST($x AS BIGINT))::VARCHAR WHEN 'FLOAT' THEN TRY_CAST($x AS FLOAT)::VARCHAR WHEN 'DOUBLE' THEN TRY_CAST($x AS DOUBLE)::VARCHAR WHEN 'BLOB' THEN from_hex(CASE WHEN kind = 'BLOB' THEN $x END)::VARCHAR ELSE $x END"
+}
+
+priv fn chunk_query() -> str {
+    let box: str = "CASE WHEN x0 IS NOT NULL THEN {'xmin': x0::DOUBLE, 'xmax': x1::DOUBLE, 'ymin': y0::DOUBLE, 'ymax': y1::DOUBLE, 'zmin': NULL::DOUBLE, 'zmax': NULL::DOUBLE, 'mmin': NULL::DOUBLE, 'mmax': NULL::DOUBLE} END"
+    "SELECT f AS file_name, g AS row_group_id, grows AS row_group_num_rows, gcols AS row_group_num_columns, gbytes AS row_group_bytes, c AS column_id, off AS file_offset, n AS num_values, path AS path_in_schema, type, ${shown_bound("a")} AS stats_min, ${shown_bound("z")} AS stats_max, nulls AS stats_null_count, dis AS stats_distinct_count, ${shown_bound("lo")} AS stats_min_value, ${shown_bound("hi")} AS stats_max_value, codec AS compression, enc AS encodings, ip AS index_page_offset, dp AS dictionary_page_offset, p AS data_page_offset, csize AS total_compressed_size, usize AS total_uncompressed_size, bo AS bloom_filter_offset, bl AS bloom_filter_length, loex AS min_is_exact, hiex AS max_is_exact, gsize AS row_group_compressed_bytes, $box AS geo_bbox, nans AS stats_nan_count, cio AS column_index_offset, cil AS column_index_length, oio AS offset_index_offset, oil AS offset_index_length FROM r"
+}
+
+priv fn chunk_rows(file: sql.Expr, m: parquet.FileMetaData, name: str, mut rows: Vec<Vec<sql.Expr>>) fails { exec.Error } {
+    let leaves: Vec<u64> = [i for i in 1..m.schema.len() if (m.schema[i].num_children ?? 0) <= 0]
+    for g in 0..m.row_groups.len() {
+        let rg: view parquet.RowGroup = m.row_groups[g]
+        if rg.columns.len() != leaves.len() { fail wrong("$name: row group $g has ${rg.columns.len()} columns, and the schema ${leaves.len()}") }
+        for c in 0..leaves.len() {
+            let ch: view parquet.ColumnChunk = rg.columns[c]
+            let .Some(d) = ch.meta_data else { fail wrong("$name: column $c of row group $g has no metadata") }
+            let e: view parquet.SchemaElement = m.schema[leaves[c]]
+            let st: parquet.Statistics = if d.statistics is .Some(s) { s.clone() } else { parquet.Statistics.empty() }
+            let (x0, x1, y0, y1): (sql.Expr, sql.Expr, sql.Expr, sql.Expr) = if d.box is .Some(b) { (word("${b.0}"), word("${b.1}"), word("${b.2}"), word("${b.3}")) } else { (.Null, .Null, .Null, .Null) }
+            let kind: str = leaf_type(e)
+            if kind.ends_with("[]") { kind = kind[0..kind.len() - 2].clone() }
+            rows.push([
+                file.clone(), figure(g.to_i64()), figure(rg.num_rows), figure(rg.columns.len().to_i64()), figure(rg.total_byte_size), figure(c.to_i64()),
+                if rg.file_offset is .Some(_) { figure(ch.file_offset) } else { .Null }, figure(d.num_values), word(std.text.join(d.path_in_schema, ", ")), word(d.phys_type.label()), word(kind),
+                bound(e, kind, st.has_legacy_min, st.legacy_min), bound(e, kind, st.has_legacy_max, st.legacy_max), maybe_figure(st.null_count), maybe_figure(st.distinct_count),
+                bound(e, kind, st.has_min_value, st.min_value), bound(e, kind, st.has_max_value, st.max_value), word(d.codec.label()), word(std.text.join([x.label() for x in d.encodings], ", ")),
+                maybe_figure(d.index_page_offset), maybe_figure(d.dictionary_page_offset), figure(d.data_page_offset), figure(d.total_compressed_size), figure(d.total_uncompressed_size),
+                offset(d.bloom_filter_offset), offset(d.bloom_filter_length.to_i64()), exactness(st.is_min_value_exact), exactness(st.is_max_value_exact), maybe_figure(rg.total_compressed_size),
+                x0, x1, y0, y1, maybe_figure(st.nan_count), offset(ch.column_index_offset), offset(ch.column_index_length.to_i64()), offset(ch.offset_index_offset), offset(ch.offset_index_length.to_i64()),
+            ])
+        }
+    }
+}
+
+priv fn exactness(x: Option<bool>) -> sql.Expr { if x is .Some(b) { sql.Expr.Bool(b) } else { .Null } }
+
+/// A bound of a column of type `kind`, in the form that [[chunk_query]] reads.
+priv fn bound(e: parquet.SchemaElement, kind: str, there: bool, b: Vec<u8>) -> sql.Expr {
+    if !there { return .Null }
+    if kind is "VARCHAR" | "JSON" { return if (try std.text.from_utf8(b)) is .Ok(s) { word(s) } else { word(std.text.from_utf8_lossy(b)) } }
+    if kind == "BLOB" { return word(objstore.hex(b)) }
+    if e.logical == .Half && b.len() == 2 {
+        let x: f64 = half(std.bytes.load_u16_le(b, 0))
+        return if x.is_finite() { word("$x") } else { .Null }
+    }
+    if kind == "UUID" && b.len() == 16 {
+        let h: str = objstore.hex(b)
+        return word("${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+    }
+    if kind.starts_with("DECIMAL") {
+        let little: bool = e.phys_type is .Some(.Int32) | .Some(.Int64)
+        if b.len() == 0 || b.len() > 16 { return .Null }
+        return word(signed(b, little).show(std.num.max(e.scale ?? 0, 0).to_u32()))
+    }
+    match e.phys_type {
+        .Some(.Boolean) if b.len() == 1 => word(if b[0] != 0 { "true" } else { "false" }),
+        .Some(.Int32) | .Some(.Int64) if b.len() == 4 || b.len() == 8 => {
+            let v: exec.Wide = signed(b, true)
+            // The bytes above those of the number are its sign's.
+            if e.is_unsigned { v = exec.Wide { hi: 0, lo: if b.len() == 4 { v.lo & 0xffff_ffff } else { v.lo } } }
+            if e.unit == .Millis { v = v.mul(exec.Wide.of(1000)) ?? v }
+            word(v.show(0))
+        }
+        .Some(.Float) if b.len() == 4 => {
+            let x: f32 = std.f32.from_bits(std.bytes.load_u32_le(b, 0))
+            if x.is_finite() { word("$x") } else { .Null }
+        }
+        .Some(.Double) if b.len() == 8 => {
+            let x: f64 = std.f64.from_bits(std.bytes.load_u64_le(b, 0))
+            if x.is_finite() { word("$x") } else { .Null }
+        }
+        _ => .Null,
+    }
+}
+
+/// The number that 16 bits of IEEE 754 stand for.
+priv fn half(x: u16) -> f64 {
+    let (power, rest): (u64, f64) = ((x >> 10 & 31).to_u64(), (x & 1023).to_f64())
+    let size: f64 = if power == 31 { if rest == 0.0 { std.f64.INFINITY } else { std.f64.NAN } } else if power == 0 { rest / 16_777_216.0 } else { (1024.0 + rest) * (1u64 << power).to_f64() / 33_554_432.0 }
+    if x >= 32768 { -size } else { size }
+}
+
+/// Bytes as a whole number in two's complement, the lowest first if `little`.
+priv fn signed(b: Vec<u8>, little: bool) -> exec.Wide requires b.len() <= 16 {
+    let (hi, lo): (u64, u64) = if b.len() > 0 && b[if little { b.len() - 1 } else { 0 }] >= 128 { (std.u64.MAX, std.u64.MAX) } else { (0, 0) }
+    for i in 0..b.len() {
+        hi = hi << 8 | lo >> 56
+        lo = lo << 8 | b[if little { b.len() - 1 - i } else { i }].to_u64()
+    }
+    exec.Wide { hi: hi.to_i64(), lo: lo }
+}

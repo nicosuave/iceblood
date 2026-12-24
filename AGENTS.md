@@ -4,16 +4,19 @@ what the compiler refuses. Before building a technique that another engine has, 
 Code that is vendored, translated or closely adapted from another project is listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with its file, source and license, in the same pull request.
 
+Merge a pull request as soon as every check except macOS has passed. The macOS jobs stay on for pull requests and main: a pull
+request whose macOS job has already failed isn't merged, and a macOS failure on main is fixed at once by whoever merged its cause.
+
 Right before merging a pull request, join it with current main in a worktree and run `blood check` there (20 seconds). Two
 that are green and merge cleanly in git can still break each other: one adds a member to an enum, the other a `match` over it.
 
     git fetch origin main <branch> && git worktree add --detach /tmp/join origin/main && cd /tmp/join
     git merge --no-edit origin/<branch> && blood check
 
-If main has changed a package that the pull request changes too since its checks ran, also run that package's tests there, such
-as `blood test pkg/engine` (70 seconds; `pkg/exec` with `--release`). Two changes that compile together can still undo each
-other: one rewrites a filter by its shape, the other gives it a new one. This is a local run only. If it passes, merge at once
-and don't wait for new checks.
+If it compiles, merge at once, without waiting for new checks. If main has changed a package that the pull request changes too
+since its checks ran, run that package's tests on main right after, such as `blood test pkg/engine` (70 seconds; `pkg/exec` with
+`--release`), and fix or revert what fails. Two changes that compile together can still undo each other: one rewrites a filter
+by its shape, the other gives it a new one.
 
 CI skips a system that has already passed with the same code diff, so a push that only edits `docs/`, `tests/` or Markdown, or merges
 main without changing the pull request's code, is green within a minute.
