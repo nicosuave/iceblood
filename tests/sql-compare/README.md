@@ -37,6 +37,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
 - `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
 - `window_limit.py BIN SEED N`: limit pushdown into windows (`ORDER BY` a partition key `LIMIT n`) under filters of varying selectivity, against DuckDB and `--without window-limit`. Needs a build of tiny.sh to reach the pushdown.
+- `plain_keys.py BIN SEED N`: `DISTINCT ON` and windows whose order repeats partition keys, with filters on either copy, against DuckDB. Run it on a build of tiny.sh too.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
 - `window_keys.py BIN SEED N`: windows joined to a few keys of their partitions, by joins, `IN` and `IS NOT DISTINCT FROM`, against DuckDB and `--without keys`. Run it on a build of tiny.sh too.
@@ -58,17 +59,19 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `range_joins.py BIN SEED N`: inequality joins between a clustered table and a small one whose bounds are columns, expressions, constants or aggregates, with every kind of join, and how many files they open.
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.
 - `shared_keys.py BIN SEED N`: joins, `EXISTS` and correlated subqueries that read one grouping two or three times by different keys, as a CTE or repeated, against DuckDB, with and without `--without split-unions`, and how many groups are made for a few outer rows
-- `some_groups.py BIN SEED N`: `GROUP BY` and `DISTINCT` with a limit and no order over 1.5 million rows: every row must be one of DuckDB's groups, none twice
+- `some_groups.py BIN SEED N`: `GROUP BY` and `DISTINCT` with a limit and no order over 1.5 million rows, joined to small tables or not: every row must be one of DuckDB's groups, none twice
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
+- `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
+- `group_lists.py BIN SEED N`: lists, medians and quantiles by group under memory limits that the rows take a good part of.
 - `positional.py BIN SEED N`: POSITIONAL joins of tables, ordered queries, WITH queries and lists.
 - `asof_speed.py BIN LAKE`: large ASOF and POSITIONAL joins over a TPC-H lake, beside DuckDB.
 - `plain_queries.py QDIR LAKE OUT` and `plain_vs_duckdb.py QDIR PLAIN LAKE BIN`: the suites over a lake's Parquet files, named in a WITH, and their times beside DuckDB's.
 - `words.py BIN`: every word of DuckDB's grammar in every place where a name may stand. Fails when we read a query that DuckDB refuses, or read it differently.
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
-- `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
+- `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts and other aggregates of distinct numbers, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
 
 ## Speed and shared paths
 
@@ -82,12 +85,15 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
+- `turned.py BIN SEED N`: random left and right joins of a small side with a larger one, on keys, ranges and `OR`, below and above other joins, aggregates, windows and limits, against DuckDB. It fails too when hardly any plan builds the kept side.
+- `listed_once.py BIN SEED N`: `list` and `string_agg` of different values, with filters and orders, beside other aggregates, against DuckDB. It fails too when hardly any plan groups by the values first.
 - `either_keys.py BIN SEED N`: random joins of every type on an `OR` of equalities, over keys of six types with nulls, some of grouped rows, against DuckDB. It fails too when hardly any join takes the new way. Run it on a build of `tiny.sh` too.
 - `either_speed.py BIN`: times left joins on an `OR` of equalities with different left keys, 4 million rows against 2 to 100,000, with and without the rewrite and in DuckDB (which takes minutes for the last).
 - `sorted_groups.py BIN SEED N`: `GROUP BY` over input sorted by the key or by one of several, with `HAVING`, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `pivoted.py BIN SEED N`: conditional aggregates over one column (`CASE`, `FILTER`, `ELSE 0`) computed as a pivot, against DuckDB and `--without pivot`. A build of tiny.sh takes the pivot for every query it applies to.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
+- `seen.py BIN SEED N`: texts made of several columns and of numbers whose values repeat, are all new, or change from one to the other, against DuckDB. Run it on a build of tiny.sh too.
 - `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.

@@ -1,0 +1,171 @@
+/// Ranks of the strings of a sort key. Strings are sorted by words of their next bytes that share 64 bits with the string's place, so
+/// most comparisons don't read the strings, and only those level in all bytes of the word go on to the bytes after them. That is
+/// multikey quicksort with caching (Bentley and Sedgewick, SODA 1997; Rantala's variants), with a sort of whole words for each step.
+/// DuckDB puts the first 12 bytes of a string into its normalized key and compares the rest through a pointer.
+namespace exec
+
+/// Fewer strings than this are compared directly.
+priv const FEW_TEXTS: u64 = 12
+/// After so many words the rest is compared directly, too, which bounds the recursion.
+priv const MOST_STEPS: u64 = 32
+
+/// The strings that a column has.
+priv fn texts_of(c: Col, d: parquet.StrTable) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let met: Vec<u64> = Vec.filled<u64>(d.len() / 64 + 1, 0)
+    for i in 0..c.vals.len() {
+        let id: u64 = c.vals[i].to_u64()
+        if !c.has(i) || (met[id >> 6] >> (id & 63)) & 1 != 0 { continue }
+        met[id >> 6] = met[id >> 6] | (1u64 << (id & 63))
+        out.push(id.to_u32())
+    }
+    out
+}
+
+/// Each row's place among the strings `order`, all that the column has. 0 for null. Equal strings under several numbers share a place.
+priv fn places_in(c: Col, d: parquet.StrTable, order: Vec<u32>) -> Vec<i64> {
+    let rank: Vec<u32> = Vec.filled<u32>(d.len(), 0)
+    let place: u32 = 0
+    for i in 0..order.len() {
+        if i > 0 && !(d.repeats && d.at(order[i].to_u64()) == d.at(order[i - 1].to_u64())) { place += 1 }
+        rank[order[i].to_u64()] = place
+    }
+    let out: Vec<i64> = Vec.with_capacity<i64>(c.vals.len())
+    for i in 0..c.vals.len() { out.push(if c.has(i) { rank[c.vals[i].to_u64()].to_i64() } else { 0 }) }
+    out
+}
+
+/// Each row's place among the distinct strings of a column.
+priv fn text_ranks(c: Col, d: parquet.StrTable) -> Vec<i64> {
+    let ids: Vec<u32> = texts_of(c, d)
+    let n: u64 = ids.len()
+    sort_texts(d, mut ids.slice_mut(0, n), 0, 0)
+    places_in(c, d, ids)
+}
+
+/// [[text_ranks]] with every worker: a sample splits the strings into ranges, which are sorted on their own.
+priv fn text_ranks_wide(c: Col, d: parquet.StrTable, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let ids: Vec<u32> = texts_of(c, d)
+    let n: u64 = ids.len()
+    if n < SPLIT_ROWS || workers <= 1 {
+        sort_texts(d, mut ids.slice_mut(0, n), 0, 0)
+        return places_in(c, d, ids)
+    }
+    let ranges: u64 = std.num.min(workers * 4, 64)
+    let sample: Vec<u32> = [ids[k * (n / (ranges * 64))] for k in 0..ranges * 64]
+    let m: u64 = sample.len()
+    sort_texts(d, mut sample.slice_mut(0, m), 0, 0)
+    // Where each range but the first starts.
+    let starts: Vec<u32> = [sample[k * 64] for k in 1..ranges]
+    let stretches: Vec<u64> = [k * RANKED for k in 0..(n + RANKED - 1) / RANKED]
+    let split: Vec<Vec<Vec<u32>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<u32>>>(stretches, 1, |from: u64| -> Vec<Vec<u32>> { split_texts(d, ids[from..std.num.min(from + RANKED, n)], starts) })
+    let jobs: Vec<u64> = [k for k in 0..ranges]
+    let done: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(jobs, 1, |k: u64| -> Vec<u32> {
+        let mine: Vec<u32> = []
+        for x in split { mine.append_copy(x[k]) }
+        let len: u64 = mine.len()
+        sort_texts(d, mut mine.slice_mut(0, len), 0, 0)
+        mine
+    })
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for x in done { order.append_copy(x) }
+    places_in(c, d, order)
+}
+
+/// The strings `ids` by the range they are in.
+@overflow(wrap)
+priv fn split_texts(d: parquet.StrTable, ids: [u32], starts: Vec<u32>) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [Vec.with_capacity<u32>(ids.len() / (starts.len() + 1) * 2) for _ in 0..starts.len() + 1]
+    for id in ids {
+        let x: [u8] = d.at(id.to_u64())
+        let (lo, hi): (u64, u64) = (0, starts.len())
+        while lo < hi {
+            let mid: u64 = (lo + hi) / 2
+            if std.slice.cmp<u8>(x, d.at(starts[mid].to_u64())) == .Less { hi = mid } else { lo = mid + 1 }
+        }
+        out[lo].push(id)
+    }
+    out
+}
+
+/// The eight bytes of string `id` from `from` on, the first one weighing most, with zeros past its end.
+@inline
+@overflow(wrap)
+priv fn text_word(d: parquet.StrTable, id: u32, from: u64) -> u64 {
+    let at: u64 = d.start(id.to_u64()) + from
+    let end: u64 = d.start(id.to_u64() + 1)
+    if at >= end { return 0 }
+    let bytes: [u8] = d.text()
+    if at + 8 <= bytes.len() {
+        let v: u64 = std.u64.swap_bytes(std.bytes.load_u64_le(bytes, at))
+        let past: u64 = if end - at >= 8 { 0 } else { (8 - (end - at)) * 8 }
+        return (v >> past) << past
+    }
+    let v: u64 = 0
+    for k in at..end { v |= bytes[k].to_u64() << (56 - (k - at) * 8) }
+    v
+}
+
+/// Sorts strings that are level in their first `from` bytes, after `steps` words.
+@overflow(wrap)
+priv fn sort_texts(d: parquet.StrTable, mut ids: [u32], from: u64, steps: u64) {
+    let n: u64 = ids.len()
+    if n < 2 { return }
+    if n < FEW_TEXTS || steps >= MOST_STEPS {
+        std.slice.sort_by<u32>(mut ids) { (a: u32, b: u32) -> Ordering =>
+            let (x, y): ([u8], [u8]) = (d.at(a.to_u64()), d.at(b.to_u64()))
+            std.slice.cmp<u8>(x[std.num.min(from, x.len())..x.len()], y[std.num.min(from, y.len())..y.len()])
+        }
+        return
+    }
+    let start: u64 = from + shared_start(d, ids, from)
+    let low: u64 = bits_for(n)
+    // Whole bytes, so that the next word starts where this one ends.
+    let taken: u64 = (64 - low) / 8
+    let words: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n { words.push(((text_word(d, ids[i], start) >> (64 - taken * 8)) << low) | i) }
+    std.slice.sort_u64(mut words.slice_mut(0, n))
+    let old: Vec<u32> = ids.to_vec()
+    let mask: u64 = low_mask(low)
+    for i in 0..n { ids[i] = old[words[i] & mask] }
+    let i: u64 = 0
+    while i < n {
+        let j: u64 = i + 1
+        while j < n && words[j] >> low == words[i] >> low { j += 1 }
+        if j - i > 1 {
+            let past: u64 = i + ended_first(d, mut ids[i..j], start + taken)
+            sort_texts(d, mut ids[past..j], start + taken, steps + 1)
+        }
+        i = j
+    }
+}
+
+/// How many bytes from `from` on all the strings share.
+@overflow(wrap)
+priv fn shared_start(d: parquet.StrTable, ids: [u32], from: u64) -> u64 {
+    let first: [u8] = d.at(ids[0].to_u64())
+    let out: u64 = first.len() - std.num.min(from, first.len())
+    for id in ids {
+        let x: [u8] = d.at(id.to_u64())
+        out = std.num.min(out, x.len() - std.num.min(from, x.len()))
+        let k: u64 = 0
+        while k < out && x[from + k] == first[from + k] { k += 1 }
+        out = k
+        if out == 0 { break }
+    }
+    out
+}
+
+/// Of strings level in their first `most` bytes, zeros standing for those past an end, puts the ones that end there before the rest,
+/// by length. Returns how many those are.
+@overflow(wrap)
+priv fn ended_first(d: parquet.StrTable, mut ids: [u32], most: u64) -> u64 {
+    let out: u64 = 0
+    for id in ids { if d.at(id.to_u64()).len() <= most { out += 1 } }
+    if out > 0 {
+        std.slice.sort_by<u32>(mut ids) { (a: u32, b: u32) -> Ordering =>
+            std.num.min(d.at(a.to_u64()).len(), most + 1).cmp(std.num.min(d.at(b.to_u64()).len(), most + 1))
+        }
+    }
+    out
+}

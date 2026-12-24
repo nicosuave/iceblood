@@ -21,7 +21,17 @@ def piece():
 def pred():
     # Of words, or of stems.
     by=R.choice([None,None,'english']); more='' if by is None else f", '{by}'"
-    k=R.choice(['any','all','phrase','phrase','one'])
+    k=R.choice(['any','all','phrase','phrase','one','prefix','fuzzy'])
+    if k in('prefix','fuzzy'):
+        w=''
+        while not w: w=(ref.words(some())+[''])[0]
+        if k=='prefix': w=w[:R.randrange(1,len(w)+1)]; return f"hasTokenPrefix(s, '{w}')",w,k,None
+        w=list(w)
+        for _ in range(R.randrange(3)):
+            i=R.randrange(len(w)); c=R.choice('abcexyzé7')
+            w[i:i+1]=R.choice([[],[c],[w[i],c],[c,w[i]]]); w=w or ['a']
+            if R.random()<.3 and len(w)>1: i=R.randrange(len(w)-1); w[i],w[i+1]=w[i+1],w[i]
+        w=''.join(w); w=(ref.words(w)+['data'])[0]; e=R.choice([None,0,1,2]); return f"hasTokenFuzzy(s, '{w}'{'' if e is None else f', {e}'})",w,(0 if len(w)<3 else 1 if len(w)<6 else 2) if e is None else e,None
     if k=='one':
         q=some()
         while len(ref.words(q))!=1: q=some()
@@ -31,6 +41,8 @@ def pred():
     return f"{dict(any='hasAnyTokens',all='hasAllTokens',phrase='hasPhrase')[k]}(s, '{q}'{more})",q,k,by
 def ev(ws,q,k,by):
     if ws is None: return None
+    if k=='prefix': return any(x.startswith(q) for x in ws)
+    if isinstance(k,int): return any(ref.near(q,x,k) for x in ws)
     b=ref.stems(q,by)
     if not b: return False
     if k=='any': return any(x in ws for x in b)

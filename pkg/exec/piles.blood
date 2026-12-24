@@ -1,0 +1,178 @@
+/// Rows on their way into partitions that don't fill a row group yet.
+///
+/// What a worker gathers holds rows of many partitions, a few of each. So workers put them on one pile for each
+/// partition, and whoever fills a pile encodes it. A pile that a worker is adding to isn't there for the others, and one
+/// that needs it meanwhile starts another, so nobody waits while rows are copied. DuckDB keeps partitions apart for each
+/// thread instead (`PartitionedColumnData`), which takes the memory of all piles once for each.
+namespace exec
+
+/// Rows of one partition, column by column. Those with strings have a table of their own.
+priv struct Pile {
+    priv part: Vec<iceberg.Datum>,
+    priv n: u64 = 0,
+    priv cols: Vec<Col>,
+    priv words: Vec<parquet.StrTable>,
+    /// What it took when it was put back last.
+    priv bytes: u64 = 0,
+}
+
+/// The piles that nobody is adding to.
+pub struct Piles {
+    /// Where those of a partition are in `idle`, by its name.
+    priv places: Map<str, u64> = Map.new(),
+    priv idle: Vec<Vec<Pile>> = [],
+    /// Bytes of those.
+    priv bytes: u64 = 0,
+}
+
+fn Pile.new(part: Vec<iceberg.Datum>, types: Vec<Type>) -> Pile {
+    Pile { part: part.clone(), cols: [Col.new(t, 0) for t in types], words: [parquet.StrTable.new() for _ in types] }
+}
+
+fn Pile.size(p: Pile) -> u64 {
+    let out: u64 = 0
+    for c in p.cols { out += (c.vals.cap() + c.high.cap() + c.valid.cap()) * 8 }
+    for t in p.words { out += t.size() }
+    out
+}
+
+/// Adds rows `from..to` of `x` to column `c`. A string's number in `words` becomes one in the pile's own table.
+fn Pile.add(mut p: Pile, c: u64, x: Col, words: Option<view parquet.StrTable>, from: u64, to: u64) {
+    if words is .None && !x.nulls && x.high.len() == 0 && p.cols[c].high.len() == 0 { return p.cols[c].append(x.vals[from..to], false, [], to - from) }
+    let y: Col = x.take_rows([i.to_u32() for i in from..to])
+    if words is .Some(t) {
+        let there: Vec<u64> = if y.nulls { [i for i in 0..y.vals.len() if y.has(i)] } else { [] }
+        let ids: Vec<u64> = if y.nulls { [y.vals[i].to_u64() for i in there] } else { [v.to_u64() for v in y.vals] }
+        let new: Vec<i64> = []
+        p.words[c].gather_from(t, ids, mut new)
+        if y.nulls { for i in 0..there.len() { y.vals[there[i]] = new[i] } } else { y.vals = move new }
+    }
+    p.cols[c].join(y)
+}
+
+fn Pile.encode(p: Pile, o: Outlet) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
+    let out: Vec<pqwrite.Chunk> = []
+    let sc: pqwrite.Scratch = pqwrite.Scratch.new()
+    for c in 0..p.cols.len() { put_column(o.schema, c, p.cols[c], p.words[c], [], (0, p.n), o.opt, mut sc, mut out)? }
+    out
+}
+
+/// Takes a pile of partition `part`, or starts one. Returns the partition's place too.
+fn Outlet.take_pile(o: Outlet, part: Vec<iceberg.Datum>, types: Vec<Type>) -> (u64, Pile) {
+    let name: str = "$part"
+    let (at, found): (u64, Option<Pile>) = o.piles.with(|mut s: Piles| -> (u64, Option<Pile>) {
+        let at: u64 = s.places.lookup(name) ?? s.idle.len()
+        if at == s.idle.len() {
+            s.places.insert(name.clone(), at)
+            s.idle.push([])
+        }
+        let p: Option<Pile> = s.idle[at].try_pop()
+        if p is .Some(x) { s.bytes -= x.bytes }
+        (at, move p)
+    })
+    (at, match move found { .Some(p) => move p, .None => Pile.new(part, types) })
+}
+
+/// Puts a pile back. Returns the largest of all, to be encoded, if they take more than their room together.
+fn Outlet.put_pile(o: Outlet, at: u64, move p: Pile) -> Option<Pile> {
+    p.bytes = p.size()
+    let one: Vec<Pile> = [move p]
+    o.piles.with(|mut s: Piles| -> Option<Pile> {
+        while one.try_pop() is .Some(x) {
+            s.bytes += x.bytes
+            s.idle[at].push(move x)
+        }
+        if s.bytes > o.room { s.take_largest() } else { .None }
+    })
+}
+
+fn Piles.take_largest(mut s: Piles) -> Option<Pile> {
+    let at: u64 = 0
+    let k: u64 = 0
+    let most: u64 = 0
+    for i in 0..s.idle.len() {
+        for j in 0..s.idle[i].len() {
+            if s.idle[i][j].bytes <= most { continue }
+            at = i
+            k = j
+            most = s.idle[i][j].bytes
+        }
+    }
+    if most == 0 { return .None }
+    s.bytes -= most
+    s.idle[at].try_remove(k)
+}
+
+/// Whether rows went on piles.
+pub fn Outlet.has_piles(o: Outlet) -> bool { o.piles.with(|mut s: Piles| -> bool { s.idle.len() > 0 }) }
+
+/// Leaves no piles, for a query that starts over.
+fn Outlet.clear_piles(o: Outlet) { o.piles.with(|mut s: Piles| -> () { s = Piles {} }) }
+
+/// Sends a pile as a row group. Says whether it could.
+fn Outlet.send_pile(o: Outlet, p: Pile) -> bool { o.send_made(try p.encode(o), p.n, [], p.part) }
+
+/// Adds the rows of `r` to the piles of their partitions: those that `order` picks, or all if it is empty. `names` says
+/// where the strings of each column are, in `own` or in `shared`. Says whether all that had to be written could be.
+fn Outlet.pile_up(o: Outlet, mut r: Rows, order: Vec<u32>, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> bool {
+    let none: parquet.StrTable = parquet.StrTable.new()
+    let s: Spreading = Spreading.new(order, if order.len() > 0 { order.len() } else { r.n })
+    for by in o.splits {
+        let c: u64 = o.lead + by.column
+        s.add(r.cols[c], table_of(own, shared, names[c]) ?? none, by)
+    }
+    let (rows, ends, parts) = s.done()
+    let types: Vec<Type> = [r.cols[c].typ for c in o.lead..r.cols.len()]
+    // One column after the other, so that the processor's cache holds what the rows are picked from.
+    for c in o.lead..r.cols.len() { r.cols[c] = r.cols[c].take_rows(rows) }
+    let from: u64 = 0
+    for k in 0..parts.len() {
+        // A pile gets no more than fills it.
+        while from < ends[k] {
+            let (at, p): (u64, Pile) = o.take_pile(parts[k], types)
+            let to: u64 = std.num.min(ends[k], from + o.opt.group_rows - p.n)
+            for c in 0..types.len() { p.add(c, r.cols[o.lead + c], table_of(own, shared, names[o.lead + c]), from, to) }
+            p.n += to - from
+            from = to
+            let full: Option<Pile> = if p.n >= o.opt.group_rows { .Some(move p) } else { o.put_pile(at, move p) }
+            if full is .Some(x) { if !o.send_pile(x) { return false } }
+        }
+    }
+    true
+}
+
+/// Sends what is left on the piles, once nobody adds to them. Those of one partition are joined, as far as they fit in a
+/// row group.
+pub fn Outlet.drain(o: Outlet) needs { std.tasks.Tasks } {
+    let left: Vec<Vec<Pile>> = o.piles.with(|mut s: Piles| -> Vec<Vec<Pile>> {
+        let all: Vec<Vec<Pile>> = std.mem.take(mut s.idle)
+        s = Piles {}
+        move all
+    })
+    let _: Vec<bool> = std.tasks.par_map_dynamic<Vec<Pile>, bool>(left, 1, |ps: Vec<Pile>| -> bool { o.send_joined(ps) })
+}
+
+fn Outlet.send_joined(o: Outlet, ps: Vec<Pile>) -> bool {
+    let i: u64 = 0
+    while i < ps.len() {
+        let next: u64 = i + 1
+        let n: u64 = ps[i].n
+        while next < ps.len() && n + ps[next].n <= o.opt.group_rows {
+            n += ps[next].n
+            next += 1
+        }
+        let sent: bool = if next == i + 1 { o.send_pile(ps[i]) } else { o.send_pile(joined(ps[i..next].to_vec())) }
+        if !sent { return false }
+        i = next
+    }
+    true
+}
+
+priv fn joined(ps: Vec<Pile>) -> Pile {
+    let out: Pile = Pile.new(ps[0].part, [c.typ for c in ps[0].cols])
+    for p in ps {
+        for c in 0..p.cols.len() { out.add(c, p.cols[c], if p.words[c].len() > 0 { .Some(p.words[c]) } else { .None }, 0, p.n) }
+        out.n += p.n
+    }
+    out
+}

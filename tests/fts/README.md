@@ -4,10 +4,11 @@ They need `pip install duckdb "pyiceberg[sql-sqlite,pyarrow]" pyiceberg-core sno
 files go in `fts` and `hn` in the temporary directory.
 
 - `mk.py [ROWS_PER_FILE]` makes a table of eight files, with common and rare words, nulls, and position and
-  equality deletes. `cmp.py BIN SEED N [scan|index|words]` then compares N random filters with `ref.py`, a second
+  equality deletes. `cmp.py BIN SEED N [scan|index|words]` then compares N random filters of words, phrases, prefixes and words with errors with `ref.py`, a second
   writing of the word rules: by scanning, with an index, or with an index without positions.
 - `rank.py BIN SEED N [scan|index|fresh|holes]` compares the scores and the order of N random `bm25` searches over that table with the
   formula in Python. `fresh` is a table without deletes, whose totals the index knows; `holes` is one with position deletes alone.
+- `same.py BIN LAKE TABLE ID TEXT N [SEED]` compares N random rankings of rare and common words over a larger table with the index and without.
 - `grow.py BIN SEED N [OLD]` changes a table N times at random (rows added, deleted, updated, compacted, `REINDEX`) and compares searches
   and rankings with the index and without after each change.
 - `compact.py BIN SEED N` compacts N random tables, in order or sorted, whole or in part, with files that no index covers and deleted rows,

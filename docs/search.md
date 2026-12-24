@@ -30,9 +30,13 @@ SELECT id, body FROM tickets WHERE hasAllTokens(body, 'disk failure');    -- all
 SELECT id, body FROM tickets WHERE hasAnyTokens(body, 'disk ssd nvme');   -- any token
 SELECT id, body FROM tickets WHERE hasPhrase(body, 'disk failure');       -- adjacent tokens in order
 SELECT count(*) FROM tickets WHERE NOT hasToken(body, 'disk');            -- single token
+SELECT id, body FROM tickets WHERE hasTokenPrefix(body, 'fail');          -- failure, failed, failing
+SELECT id, body FROM tickets WHERE hasTokenFuzzy(body, 'falure');         -- failure: up to 2 edits
 ```
 
 - **Tokenization**: Case-insensitive alphanumeric runs separated by any non-alphanumeric character (`node-7` tokenizes as `node` and `7`). Han (CJK) characters and hiragana are each emitted as individual tokens.
+- **Edit distance**: `hasTokenFuzzy(column, token[, distance])` counts insertions, deletions, substitutions, and transpositions of adjacent characters (optimal string alignment). `distance` is 0, 1, or 2; the default is 0 for tokens under 3 characters, 1 under 6, and 2 otherwise.
+- **Prefix and fuzzy terms**: Both functions take a single token, have no stemmer argument, and can be combined with `bm25`, which itself matches exact tokens or stems only. A text index resolves them from its dictionary: on 4 million comments, 2 ms for a prefix and 24 to 50 ms for a fuzzy term, against 2.6 to 10 s by scanning.
 - **Constraints**: Query strings must be compile-time constants. `NULL` strings evaluate to `NULL` (neither matching nor non-matching).
 
 ### Stemming
@@ -77,11 +81,12 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 
 - **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
 - **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`, which also merges small index parts, keeping the part count low, and rewrites parts created by an older version that lack the current format's features. Until then such parts are still used.
-- **Automatic updates**: iceblood's own writes update text and IVF indexes after their commit. Compaction (`rewrite_data_files`) indexes every file it writes. Text indexes are merged by renumbering rows, without reading the text of rows that are already indexed: on 4 million comments this adds 5 seconds to a compaction of 5.5. `INSERT`, `UPDATE`, `MERGE`, `COPY`, and `add_files` index new files once 16 of them, or 8 MiB of the indexed column, are uncovered. Rows added inside a transaction are covered by the first update after it. A failed update never fails the statement; its files are scanned until the next update. Set the table property `iceblood.index.follow = 'false'` to turn this off. Files written by other engines are covered by the next update or `REINDEX`.
+- **Automatic updates**: iceblood's own writes update text and IVF indexes after their commit. Compaction (`rewrite_data_files`) indexes every file it writes. Text indexes are merged by renumbering rows, without reading the text of rows that are already indexed: on 4 million comments this adds 5 seconds to a compaction of 5.5. IVF indexes keep their codes and vectors in the same way, unless the table has grown or shrunk enough for new clusters. `INSERT`, `UPDATE`, `MERGE`, `COPY`, and `add_files` index new files once 16 of them, or 8 MiB of the indexed column, are uncovered. Rows added inside a transaction are covered by the first update after it. A failed update never fails the statement; its files are scanned until the next update. Set the table property `iceblood.index.follow = 'false'` to turn this off. Files written by other engines are covered by the next update or `REINDEX`.
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 493 MB Puffin index (241 MB for token positions, which `positions = false` leaves out).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
 - **PyIceberg interop**: PyIceberg up to 0.12.0 rejects table metadata that contains unrecognized `statistics` blob types. iceblood therefore lists the contents of an index file in a table property (`iceblood.blobs.<file name>`) instead of in the file's `statistics` entry, and PyIceberg can read and append to tables with text and IVF indexes. For a table indexed by an earlier build, `REINDEX t` converts the metadata.
+- **Prefix searches on older parts**: Index parts created before `hasTokenPrefix` existed don't cover it; their files are scanned until `REINDEX`.
 - **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`.
 
 ## Vector search
@@ -116,7 +121,7 @@ REINDEX docs;                                                               -- c
 DROP INDEX docs_embedding_idx ON docs;                                      -- drops all indexes of that name, whatever their metric
 ```
 
-- **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
+- **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe. Higher values improve recall at higher latency. By default the query vector decides: iceblood probes every cluster whose centroid is at most 1.12 times as far as the nearest one, at least 24 and at most 64 (always 32 for `metric = 'ip'`).
 - **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(300, 10k)$ for the top $k$.
 - **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
 - **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.

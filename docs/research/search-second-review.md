@@ -80,7 +80,7 @@ A search reads the head, then the lists of 32 clusters, then the raw vectors of 
 
 - **Path order.** `Builder.finish` (`pkg/vector/part.blood`) writes lists by cluster id, and ids come from the order of the training sample. Neighbouring ids are unrelated clusters, so nothing coalesces. The path starts at any centroid and goes on to the nearest one not visited yet. The head stores only counts, in id order, so renumbering the centroids after k-means is enough: readers don't change. An existing index gets it when its clusters are trained again. Training takes O(k²) distances once, 4 million for 2,000 clusters. *Built since:* 197 to 169 requests for a whole query in iceblood, see SV1.
 - **Source.** [RemoteANN](https://arxiv.org/abs/2610.25172) orders lists this way and merges ranges by dynamic programming under a byte budget. Its authors report 80 to 25.5 requests on SIFT from the order alone, and 18.5, 12.0 and 146.5 requests at 97% recall where Lance's RaBitQ index needs 97.1, 57.7 and 810.2. Their index is static, without filters or deletes. Lance [#12396](https://github.com/lance-format/lance/pull/12396) also places a partition's pages together.
-- **Raw vectors by cluster.** They are now at `row × stride`. By cluster, an entry must name the vector's place besides its row. That is 4 bytes more for an entry of 108 bytes, about 4%, which the table doesn't include.
+- **Raw vectors by cluster.** They are now at `row × stride`. By cluster, an entry must name the vector's place besides its row. That is 4 bytes more for an entry of 108 bytes, about 4%, which the table doesn't include. *Built since, measured and left out:* a top 10 takes 103.8 requests instead of 113.5, but a filter on rows that lie side by side in the table takes 648 instead of 36, see SV2.
 - **What it is worth.** The rounds stay the same, so latency falls only where requests queue for connections. Requests are what S3 charges and limits: at 5,500 GETs a second per prefix, the 195 requests of row N6 allow 28 searches a second, by arithmetic.
 
 **Wider codes.** Recall@10 with 32 clusters, which hold .976 of the true neighbours:
@@ -111,6 +111,19 @@ A fixed 32 reads twice what a small table needs and leaves little margin at a mi
 - **Elasticsearch** ([diskbbq](https://github.com/elastic/elasticsearch/tree/fc3eecea2f9a9c324a741b4b89260b816c888b69/server/src/main/java/org/elasticsearch/index/codec/vectors/diskbbq)) budgets a share of the vectors, not a number of lists: about 10% at 100,000, 4.5% at a million and 2 to 3% at 5 to 10 million. When it merges at least 10,000 vectors it can calibrate encoding and oversampling (1.25 to 3) for an expected recall of .9 and store the result with the segment.
 - **[QASP](https://arxiv.org/abs/2607.29606)** predicts the number per query. The authors get 80.0% of queries over 90% recall instead of 72.2%. It needs up to 1,000 labelled queries, and a model from other data can fail badly.
 - **Recommendation.** Calibrate when clusters are trained. Exact neighbours of a few hundred held-out rows are cheap there, and the head can keep a small table from recall target to share of rows. Stored rows used as queries flatter the index, because real queries lie further away, so the target needs a margin.
+
+**Built since: a number per query.** `tests/vector/measure_reach.py` compares a fixed 32 with every list whose centroid is at most 1.12 times as far from the query as the nearest, at least 24 and at most 64. Share of the 10 nearest in the lists read, and rows read:
+
+| Data | Rows | 32 lists | | Per query | | Queries plus noise, 32 lists | Per query |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| OpenAI, 1,536 dimensions | 50,000 | .994 | 14,504 | .995 | 14,408 | .980 | .996 |
+| GIST, 960 | 100,000 | .986 | 20,744 | .981 | 17,020 | .985 | .998 |
+| GloVe, 200 | 100,000 | .865 | 13,854 | .917 | 21,689 | .735 | .849 |
+| SIFT, 128 | 500,000 | .993 | 24,473 | .986 | 18,724 | .965 | .993 |
+
+A query near the data has few lists within reach. One unlike the data is about as far from every centroid and gets 60 or more. GloVe has no clear clusters, so its own queries behave like that. The gain comes where recall is low, and SIFT and GIST give up .005 to .007 for a fifth fewer rows.
+
+Calibration per index was simulated too. The 10 nearest of 400 held-out rows of the Cohere set are reached to .97 with 16, 25 and 25 lists at 50,000, 200,000 and 1 million rows, where real queries need 15, 24 and 27, so stored rows hardly flatter the index there. Queries plus noise need 28, 65 and 62, which no calibration on stored rows shows. That is why the query decides. In iceblood, 1 million vectors on simulated S3, 100 queries: see SV4.
 
 **Rows to re-rank.** `tests/vector/measure_bound.py`, 40 queries like the data and 40 unlike it (a query plus a random direction of its length). The bound reads batches of 20 in order of their lower bound and stops when the next lower bound exceeds the tenth exact distance.
 
@@ -161,7 +174,7 @@ The size was the open question. A directory entry grows by the pairs beyond the 
 | `what is the best way to store time series data` | 8,143 | 415 | 7,728 |
 
 - At 4 million rows the best case saves about 1.7 MB and costs a round. Not worth it. At 100 million rows it would be 25 times that, if lists grow in proportion.
-- **Lengths** take about a byte per row and are read for every ranking: 4 MB here, about 1 GB at a billion rows, by arithmetic. `the best database` needs those of fewer than 30,000 of 4 million rows. Blocks of 128 lengths are packed at varying widths, so reading some of them needs their offsets in the head or a fixed width per piece.
+- **Lengths** take about a byte per row and are read for every ranking: 4 MB here, about 1 GB at a billion rows, by arithmetic. `the best database` needs those of fewer than 30,000 of 4 million rows. Blocks of 128 lengths are packed at varying widths, so reading some of them needs their offsets in the head or a fixed width per piece. Built since for rare words, by whole pieces of 65,536 rows (SV6).
 - **Final read.** The chosen rows are read from the table and scored again. [Lance's format](https://github.com/lance-format/lance/blob/d3c762ad143bba052345ac46002ceac81232a319/docs/src/format/index/scalar/fts.md) allows covering columns in the index, so that a top 10 needs no table read.
 - **Between parts**, a score floor found in one prunes the others. Lance added that in [#13410](https://github.com/lance-format/lance/pull/13410), lowered by one step of the float so that ties survive. `scan/best.blood` already does it, with a margin.
 - **Absent words.** Quickwit [#6915](https://github.com/quickwit-oss/quickwit/pull/6915) caches that a split lacks a term. Splits never change, so the entry never expires and serves every query with that term. Our parts are as immutable. This fits row T16.
@@ -177,7 +190,7 @@ The size was the open question. A directory entry grows by the pairs beyond the 
 | Milvus | | Single compaction once 20% of a segment is deleted |
 | iceblood | Reads the texts again | Reads the vectors again, into the clusters that exist |
 
-- **After compaction** iceblood knows which old row became which new one: U3 keeps that map until the commit. Passing it to the index update would allow renumbering of both kinds. Text needs no tokenizing. Vector codes stay valid as they are, since they depend only on the vector and the centroid. Today every compacted file is tokenized or encoded again.
+- **After compaction** iceblood knows which old row became which new one: U3 keeps that map until the commit. Passing it to the index update would allow renumbering of both kinds. Text needs no tokenizing. Vector codes stay valid as they are, since they depend only on the vector and the centroid. At the time of the review every compacted file was tokenized or encoded again. *Built since* for both, see SV7.
 - **Bytes are not the argument.** Row T10 is right that the text index is about as large as the compressed texts (521 against 586 MB). CPU is, and for vectors bytes too: codes are 108 bytes per copy, the vector 3,072.
 - **Safeguards in the sources.** Doris merges only if analyzer, positions and lengths are configured equally and otherwise rebuilds from rows; its row-id map is checked for shape, bounds, order and full coverage before use. ClickHouse rebuilds if a source part lacks a substream that the result needs. Rows must ascend after renumbering, or posting lists have to be sorted again: a sorted rewrite breaks that, a bin-packing one doesn't.
 - **Dead rows.** Rows of files that are gone stay in a part until it is joined. The paper on [vector indexes in Puffin](https://arxiv.org/abs/2606.04196) rebuilds a shard over 20% dead rows, as Milvus does with a segment. We rewrite when most rows are gone.
@@ -211,8 +224,8 @@ Both inputs should run concurrently and share the read of the final rows.
 |---|---|---|
 | `LIKE '%x%'`, regular expressions | ClickHouse walks the sorted dictionary with an automaton and seeks past ranges that can't match (`TextIndexDictionaryDFA`). Lance has trigram bitmaps and an FM-index; [#13123](https://github.com/lance-format/lance/pull/13123) cut the latter's cold requests from 58,747 to 11,854 | Dictionary walk first: no new blob. A pattern that may span words needs the separators handled, or a scan. Always recheck on the text |
 | Substrings across words | Sparse n-grams (ClickHouse; SereneDB reports 4.3 times fewer postings read than trigrams with a larger index); bigram bit vectors for logs, 2.1% of the data ([arXiv 2510.10348](https://arxiv.org/abs/2510.10348)) | A separate index kind, only if dictionary walks don't suffice |
-| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range; cap the number of words |
-| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | The same walk as for `LIKE` |
+| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range. Built since: `hasTokenPrefix` |
+| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | A walk over the dictionary blocks that can have such words. Built since: `hasTokenFuzzy` |
 | Ranking over several columns | BM25F (`combined_fields` in Lance and Lucene) | Needs lengths and statistics per column, which each index has |
 | Phrase with gaps, proximity | Lucene slop, Lance, turbopuffer | Positions suffice |
 | Highlighting | turbopuffer, Tantivy | From the text of the ten rows |

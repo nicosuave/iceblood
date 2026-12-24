@@ -7,11 +7,14 @@ namespace objstore
 /// Bytes of a part. All but the last have to be of one size for Cloudflare's R2, and of at least 5 MB for S3.
 pub const PART_BYTES: u64 = 33_554_432
 
+/// The same for an upload that is one of many.
+pub const SMALL_PART_BYTES: u64 = 8_388_608
+
 /// How many parts S3, R2 and Google take. That makes an object of 335 GB at most.
 priv const MOST_PARTS: u64 = 10_000
 
-/// Parts on their way at once.
-priv const PARTS_AT_ONCE: u64 = 4
+/// Bytes of parts on their way at once.
+priv const BYTES_AT_ONCE: u64 = 134_217_728
 
 /// Tries at the request that makes the object, which S3 can answer with 200 and an error in the body.
 priv const JOIN_TRIES: u64 = 5
@@ -27,11 +30,13 @@ pub struct Upload {
     /// Bytes that don't fill a part yet.
     priv rest: Vec<u8> = [],
     priv size: u64 = 0,
+    /// How large a part is.
+    priv part: u64 = PART_BYTES,
 }
 
-/// Starts writing the object or file at `url`, over what is there.
-pub fn Upload.new(url: str) -> Upload needs { std.sys.Random } fails { StoreError } {
-    Upload { url: url.clone(), file: if is_local(url) { .Some(Growing.new(local_path(url).clone())?) } else { .None } }
+/// Starts writing the object or file at `url`, over what is there, in parts of `part` bytes.
+pub fn Upload.new(url: str, part: u64 = PART_BYTES) -> Upload needs { std.sys.Random } fails { StoreError } requires part > 0 {
+    Upload { url: url.clone(), part: part, file: if is_local(url) { .Some(Growing.new(local_path(url).clone())?) } else { .None } }
 }
 
 /// How many bytes wait in memory.
@@ -39,6 +44,16 @@ pub fn Upload.held(u: Upload) -> u64 { u.rest.len() }
 
 /// Adds `body` to the end. After a failure only [[Upload.drop]] is left to do.
 pub fn Upload.add(mut u: Upload, p: Pool, move body: Vec<u8>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    u.keep(move body)?
+    if u.rest.len() < u.part { return }
+    let one: Vec<Upload> = [std.mem.replace<Upload>(mut u, Upload { url: "" })]
+    let sent: Result<(), StoreError> = try send_full(p, mut one)
+    if one.try_pop() is .Some(back) { u = move back }
+    sent?
+}
+
+/// Adds `body` to the end, but sends none of it: [[send_full]] does.
+pub fn Upload.keep(mut u: Upload, move body: Vec<u8>) needs { std.sys.Fs } fails { StoreError } {
     u.size += body.len()
     if std.mem.take(mut u.file) is .Some(g) {
         let wrote: Result<(), StoreError> = try g.add(body)
@@ -46,47 +61,78 @@ pub fn Upload.add(mut u: Upload, p: Pool, move body: Vec<u8>) needs { objstore.H
         return wrote?
     }
     if u.rest.len() == 0 { u.rest = move body } else { u.rest.append_copy(body) }
-    if u.rest.len() < PART_BYTES { return }
-    let full: u64 = u.rest.len() / PART_BYTES
-    let parts: Vec<Vec<u8>> = [u.rest[i * PART_BYTES..(i + 1) * PART_BYTES].to_vec() for i in 0..full]
-    u.rest = u.rest[full * PART_BYTES..u.rest.len()].to_vec()
-    u.send(p, move parts)?
 }
 
-priv fn Upload.send(mut u: Upload, p: Pool, move parts: Vec<Vec<u8>>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
-    let azure: bool = store_of(store_name(u.url)) == .Azure
-    if u.tags.len() + parts.len() > MOST_PARTS { fail .TooLarge { url: u.url.clone() } }
-    if !azure && u.id.len() == 0 {
-        let r: Reply = p.call([Request { act: .Begin, url: u.url.clone(), ask: "uploads=" }])?[0]
-        let ids: Vec<str> = between(std.text.from_utf8_lossy(r.body), "<UploadId>", "</UploadId>")
-        if !went_well(r) || ids.len() != 1 { fail turned_away(p, u.url, r.status) }
-        u.id = plain_xml(ids[0])
+/// Sends the full parts of all of `us`, side by side.
+pub fn send_full(p: Pool, mut us: Vec<Upload>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let parts: Vec<(u64, Vec<u8>)> = []
+    for k in 0..us.len() {
+        let size: u64 = us[k].part
+        let full: u64 = us[k].rest.len() / size
+        if full == 0 { continue }
+        for i in 0..full { parts.push((k, us[k].rest[i * size..(i + 1) * size].to_vec())) }
+        us[k].rest = us[k].rest[full * size..us[k].rest.len()].to_vec()
     }
+    send_parts(p, mut us, move parts)?
+}
+
+/// Sends parts, each with the place of its upload in `us`. Those of one upload come in order.
+priv fn send_parts(p: Pool, mut us: Vec<Upload>, move parts: Vec<(u64, Vec<u8>)>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    if parts.len() == 0 { return }
+    let made: Vec<u64> = [u.tags.len() for u in us]
+    for (k, _) in parts { made[k] += 1 }
+    for k in 0..us.len() { if made[k] > MOST_PARTS { fail .TooLarge { url: us[k].url.clone() } } }
+    begin(p, mut us, [made[k] > us[k].tags.len() for k in 0..us.len()])?
     let asks: Vec<Request> = []
-    let names: Vec<str> = []
-    for body in move parts {
-        let n: u64 = u.tags.len() + names.len() + asks.len() + 1
-        if azure {
+    // The upload of each, and what the part is called on Azure.
+    let names: Vec<(u64, str)> = []
+    let bytes: u64 = 0
+    let next: Vec<u64> = [u.tags.len() + 1 for u in us]
+    for (k, body) in move parts {
+        if bytes > 0 && bytes + body.len() > BYTES_AT_ONCE {
+            send_all(p, mut us, std.mem.take(mut asks), std.mem.take(mut names))?
+            bytes = 0
+        }
+        bytes += body.len()
+        if us[k].on_azure() {
             // Names of blocks have to be equally long.
-            n = u.tags.len() + names.len() + 1
-            names.push(std.enc.base64_str(std.bytes.of_str(numbered(n)), .Standard))
-            asks.push(Request { act: .Part, url: u.url.clone(), ask: "blockid=${encode_part(names[names.len() - 1])}&comp=block", body: move body })
-        } else { asks.push(Request { act: .Part, url: u.url.clone(), ask: "partNumber=$n&uploadId=${encode_part(u.id)}", body: move body }) }
-        if asks.len() < PARTS_AT_ONCE { continue }
-        u.send_all(p, std.mem.take(mut asks), std.mem.take(mut names))?
+            let name: str = std.enc.base64_str(std.bytes.of_str(numbered(next[k])), .Standard)
+            asks.push(Request { act: .Part, url: us[k].url.clone(), ask: "blockid=${encode_part(name)}&comp=block", body: move body })
+            names.push((k, move name))
+        } else {
+            asks.push(Request { act: .Part, url: us[k].url.clone(), ask: "partNumber=${next[k]}&uploadId=${encode_part(us[k].id)}", body: move body })
+            names.push((k, ""))
+        }
+        next[k] += 1
     }
-    u.send_all(p, move asks, move names)?
+    send_all(p, mut us, move asks, move names)?
 }
 
-/// Sends parts side by side, and notes what the store said of each if they have no `names`.
-priv fn Upload.send_all(mut u: Upload, p: Pool, move asks: Vec<Request>, move names: Vec<str>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
-    if asks.len() == 0 { return }
-    for r in p.call(asks)? {
-        if !went_well(r) || (names.len() == 0 && r.tag.len() == 0) { fail turned_away(p, u.url, r.status) }
-        if names.len() == 0 { u.tags.push(r.tag.clone()) }
+/// Has the store name the uploads that `wanted` marks, where it hasn't yet.
+priv fn begin(p: Pool, mut us: Vec<Upload>, wanted: Vec<bool>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let new: Vec<u64> = [k for k in 0..us.len() if wanted[k] && us[k].id.len() == 0 && !us[k].on_azure()]
+    if new.len() == 0 { return }
+    let got: Vec<Reply> = p.call([Request { act: .Begin, url: us[k].url.clone(), ask: "uploads=" } for k in new])?
+    // All that were named are noted before one fails, so that they can be dropped.
+    let bad: Option<StoreError> = .None
+    for i in 0..new.len() {
+        let ids: Vec<str> = between(std.text.from_utf8_lossy(got[i].body), "<UploadId>", "</UploadId>")
+        if !went_well(got[i]) || ids.len() != 1 { bad = .Some(turned_away(p, us[new[i]].url, got[i].status)) } else { us[new[i]].id = plain_xml(ids[0]) }
     }
-    u.tags.append_cloned(names)
+    if bad is .Some(e) { fail e }
 }
+
+/// Sends parts side by side, and notes what the store said of each if it has no name.
+priv fn send_all(p: Pool, mut us: Vec<Upload>, move asks: Vec<Request>, move names: Vec<(u64, str)>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let got: Vec<Reply> = p.call(asks)?
+    for i in 0..got.len() {
+        let (k, name) = names[i].clone()
+        if !went_well(got[i]) || (name.len() == 0 && got[i].tag.len() == 0) { fail turned_away(p, us[k].url, got[i].status) }
+        us[k].tags.push(if name.len() == 0 { got[i].tag.clone() } else { name })
+    }
+}
+
+priv fn Upload.on_azure(u: Upload) -> bool { store_of(store_name(u.url)) == .Azure }
 
 priv fn numbered(n: u64) -> str {
     let s: str = "$n"
@@ -96,31 +142,61 @@ priv fn numbered(n: u64) -> str {
 
 /// Makes the object, over what was there.
 pub fn Upload.finish(mut u: Upload, p: Pool) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
-    if u.file is .Some(g) { return g.finish()? }
-    let last: Vec<u8> = std.mem.take(mut u.rest)
-    if u.tags.len() == 0 { return p.put_all([(u.url.clone(), move last)])? }
-    if last.len() > 0 { u.send(p, [move last])? }
-    let azure: bool = store_of(store_name(u.url)) == .Azure
+    let one: Vec<Upload> = [std.mem.replace<Upload>(mut u, Upload { url: "" })]
+    let done: Result<(), StoreError> = try finish_all(p, mut one)
+    if one.try_pop() is .Some(back) { u = move back }
+    done?
+}
+
+/// Makes the objects of all of `us`, side by side.
+pub fn finish_all(p: Pool, mut us: Vec<Upload>) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    let whole: Vec<(str, Vec<u8>)> = []
+    let parts: Vec<(u64, Vec<u8>)> = []
+    let cut: Vec<u64> = []
+    for k in 0..us.len() {
+        if us[k].file is .Some(g) {
+            g.finish()?
+            continue
+        }
+        let last: Vec<u8> = std.mem.take(mut us[k].rest)
+        if us[k].tags.len() == 0 {
+            whole.push((us[k].url.clone(), move last))
+            continue
+        }
+        cut.push(k)
+        if last.len() > 0 { parts.push((k, move last)) }
+    }
+    p.put_all(move whole)?
+    send_parts(p, mut us, move parts)?
+    let asks: Vec<Request> = [us[k].join_request() for k in cut]
+    for _ in 0..JOIN_TRIES {
+        if asks.len() == 0 { return }
+        let again: Vec<Request> = []
+        let got: Vec<Reply> = p.call(asks)?
+        for i in 0..asks.len() {
+            let r: view Reply = got[i]
+            if went_well(r) && !std.text.from_utf8_lossy(r.body).contains("<Error>") { continue }
+            // When a connection breaks, the request is sent again, and the upload is gone if the first one made the object.
+            if r.status == 404 && p.sizes([asks[i].url.clone()])?[0] == us[cut[i]].size { continue }
+            if !went_well(r) { fail turned_away(p, asks[i].url, r.status) }
+            again.push(asks[i].clone())
+        }
+        cut = [k for k in cut if again.any(|x: Request| -> bool { x.url == us[k].url })]
+        asks = move again
+    }
+    if asks.len() > 0 { fail turned_away(p, asks[0].url, 500) }
+}
+
+priv fn Upload.join_request(u: Upload) -> Request {
     let body: str = ""
-    if azure {
+    if u.on_azure() {
         for t in u.tags { body = "$body<Latest>$t</Latest>" }
         body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><BlockList>$body</BlockList>"
     } else {
         for i in 0..u.tags.len() { body = "$body<Part><PartNumber>${i + 1}</PartNumber><ETag>${u.tags[i]}</ETag></Part>" }
         body = "<CompleteMultipartUpload>$body</CompleteMultipartUpload>"
     }
-    let ask: str = if azure { "comp=blocklist" } else { "uploadId=${encode_part(u.id)}" }
-    let status: i64 = 0
-    for _ in 0..JOIN_TRIES {
-        let r: Reply = p.call([Request { act: .Join, url: u.url.clone(), ask: ask.clone(), body: std.bytes.of_str(body) }])?[0]
-        status = r.status
-        if went_well(r) && !std.text.from_utf8_lossy(r.body).contains("<Error>") { return }
-        // When a connection breaks, the request is sent again, and the upload is gone if the first one made the object.
-        if status == 404 && p.sizes([u.url.clone()])?[0] == u.size { return }
-        if !went_well(r) { break }
-        status = 500
-    }
-    fail turned_away(p, u.url, status)
+    Request { act: .Join, url: u.url.clone(), ask: if u.on_azure() { "comp=blocklist" } else { "uploadId=${encode_part(u.id)}" }, body: std.bytes.of_str(body) }
 }
 
 /// Removes what there is of something that won't be finished. Azure does so itself after a week.
