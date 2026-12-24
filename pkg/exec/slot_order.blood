@@ -1,0 +1,299 @@
+/// Lists that are there by their parts, whose elements are compared or added up: `list_sort`, `list_distinct`, `list_min`,
+/// `list_max` and `list_sum`. The elements are read where they stand, and what is made is a list in child vectors again.
+/// For strings and numbers of 128 bits eight bytes go along with an element's place and decide most comparisons. DuckDB
+/// sorts keys of the elements of all lists in one sort (`ListSortFunction`), and runs its aggregates on single elements
+/// (`ListAggregatesFunction`).
+namespace exec
+
+/// What a [[Op.FoldList]] is, by its `v`, so that it needn't run its body.
+pub const FOLD_SUM: i64 = 1
+
+pub const FOLD_LEAST: i64 = 2
+
+pub const FOLD_MOST: i64 = 3
+
+/// Up to so many elements are sorted by insertion, and searched one by one.
+priv const SHORT_LIST: u64 = 16
+
+/// An element that has a value: what sorts as it does as far as eight bytes can tell, and its slot.
+@derive(Copy, Eq)
+priv struct Entry {
+    key: i64,
+    at: i64,
+}
+
+/// Whether elements of the part are compared here. What isn't goes through [[order_part]].
+priv fn is_compared(p: iceberg.Part) -> bool { p.form == .Value && !(p.typ is .Variant | .Interval) && type_of(p.typ) is .Some(_) }
+
+/// The slots of a list with the elements of the list `e.args[0]` in order, or each once.
+pub fn Compiler.arrange_slots(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+    if !may_have_slots(e.args[0]) { return .None }
+    let .Some((r, names)) = c.plain_list(e.args[0])? else { return .None }
+    let .Slot { tree: from, part } = c.p.meta[r.to_u64()].names else { return .None }
+    if !is_compared(c.p.trees[from].shape[part + 1]) { return .None }
+    let ask: Ask = if e.op == .Call(.DistinctList) { .Distinct } else { .Sort(e.v) }
+    for i in c.known {
+        let x: view Ins = c.p.ins[i]
+        if x.op is .Slot { ask: o, .. } && o == ask && x.args[0] == r { return .Some(x.dst) }
+    }
+    if ask is .Sort(how) && how & SORT_PLACES != 0 { names = .None }
+    let tree: u64 = c.sprout(c.shape(e.typ), [.None, names], .Worker)
+    .Some(c.emit(.Slot { ask: ask, tree: tree, part: 0 }, [r], e.typ, .Slot { tree: tree, part: 0 }))
+}
+
+/// The register with the fold `e`, if it is one of those that `v` names and the list is there by its parts.
+pub fn Compiler.fold_slots(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+    if e.v == 0 || !may_have_slots(e.args[0]) { return .None }
+    let .Some((r, names)) = c.plain_list(e.args[0])? else { return .None }
+    let .Slot { tree, part } = c.p.meta[r.to_u64()].names else { return .None }
+    let of: iceberg.Part = c.p.trees[tree].shape[part + 1].clone()
+    let .Some(from) = type_of(of.typ) else { return .None }
+    if !is_compared(of) { return .None }
+    if e.v == FOLD_SUM {
+        if of.typ.is_bytes() || is_real(of) != (e.typ == .Double) || from.scale() != e.typ.scale() { return .None }
+        return .Some(c.emit(.Slot { ask: .Total(is_real(of)), tree: tree, part: part }, [r], e.typ, .None))
+    }
+    if from != e.typ { return .None }
+    let at: u32 = c.emit(.Slot { ask: .Pick(e.v == FOLD_MOST), tree: tree, part: part }, [r], .Int, .None)
+    .Some(c.part_of(tree, part + 1, at, e.typ))
+}
+
+// ---- Running ----
+
+/// The first eight bytes of `b`, as a number that sorts as they do.
+@overflow(wrap)
+priv fn head_of(b: [u8]) -> i64 {
+    if b.len() >= 8 { return ordered_at(b, 0) }
+    let x: u64 = 0
+    for k in 0..8 { x = (x << 8) | (if k < b.len() { b[k].to_u64() } else { 0 }) }
+    x.to_i64() ^ std.i64.MIN
+}
+
+/// How the elements of a list compare whose [[Entry.key]]s are the same.
+priv fn Worker.past_key(w: Worker, cx: Context, names: [parquet.StrTable], of: Names, items: scan.Slots, x: Entry, y: Entry) -> Ordering {
+    let (a, b): (i64, i64) = (items.vals[x.at.to_u64()], items.vals[y.at.to_u64()])
+    if of != .None { return if a == b { .Equal } else { std.slice.cmp<u8>(string_of(w.own, cx.dicts, names, of, a), string_of(w.own, cx.dicts, names, of, b)) } }
+    if items.high.len() > 0 { a.to_u64().cmp(b.to_u64()) } else { .Equal }
+}
+
+/// Puts the elements of the list `s` that have values into `out`.
+priv fn Worker.enter(w: Worker, cx: Context, names: [parquet.StrTable], of: Names, real: bool, items: scan.Slots, s: (i64, i64), mut out: Vec<Entry>) {
+    out.clear()
+    for at in s.0..s.0 + s.1 {
+        if !has_slot(items, at) { continue }
+        let v: i64 = items.vals[at.to_u64()]
+        let key: i64 = if of != .None { head_of(string_of(w.own, cx.dicts, names, of, v)) } else if items.high.len() > 0 { items.high[at.to_u64()] } else if real { ordered(v) } else { v }
+        out.push(Entry { key: key, at: at })
+    }
+}
+
+/// Sorts `es`, and `down` with the greatest first. Equal ones stay in the order they were in.
+priv fn Worker.arrange(w: Worker, cx: Context, names: [parquet.StrTable], of: Names, items: scan.Slots, down: bool, mut es: Vec<Entry>) {
+    es.sort_by { (x: Entry, y: Entry) -> Ordering => {
+        let o: Ordering = if x.key == y.key { w.past_key(cx, names, of, items, x, y) } else { x.key.cmp(y.key) }
+        if o == .Equal { x.at.cmp(y.at) } else if down { o.reverse() } else { o }
+    } }
+}
+
+/// Sorts numbers.
+priv fn sort_ints(mut xs: [i64]) {
+    if xs.len() > SHORT_LIST { return xs.sort() }
+    for i in 1..xs.len() {
+        let x: i64 = xs[i]
+        let k: u64 = i
+        while k > 0 && xs[k - 1] > x {
+            xs[k] = xs[k - 1]
+            k -= 1
+        }
+        xs[k] = x
+    }
+}
+
+/// Runs [[Ask.Sort]] and [[Ask.Distinct]].
+pub fn Worker.arrange_in(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], x: Ins, ask: Ask, mut kids: Vec<scan.Slots>, mut d: Reg, n: u64) {
+    let p: view Prog = cx.progs[w.branch]
+    let .Slot { tree, part } = p.meta[x.args[0].to_u64()].names else { return }
+    let of: view Tree = p.trees[tree]
+    let typ: iceberg.Part = of.shape[part + 1].clone()
+    let words: Names = of.names[part + 1]
+    let how: i64 = if ask is .Sort(v) { v } else { 0 }
+    let (down, first, places): (bool, bool, bool) = (how & SORT_DOWN != 0, how & SORT_NULLS_FIRST != 0, how & SORT_PLACES != 0)
+    let wide: bool = scan.is_long(typ.typ) && !places
+    let real: bool = is_real(typ)
+    let es: Vec<Entry> = []
+    for i in 0..n {
+        let at: i64 = w.regs[x.args[0].to_u64()].vals[i]
+        if at < 0 { d.lose(i) }
+        // Every row can have the same long list.
+        if !w.holds(kids[1].vals.len()) { break }
+        let s: (i64, i64) = w.list_at(cx, b, of, tree, part, at)
+        let from: u64 = kids[1].vals.len()
+        let all: view Vec<scan.Slots> = w.parts_in(cx, b, of, tree)
+        let items: view scan.Slots = all[part + 1]
+        if ask == .Distinct { w.keep_firsts(cx, names, words, real, items, s, mut es, mut kids[1]) }
+        else if is_small(typ) && !places { sort_plain(items, s, real, down, first, mut kids[1]) }
+        else {
+            w.enter(cx, names, words, real, items, s, mut es)
+            w.arrange(cx, names, words, items, down, mut es)
+            if first { add_gaps(items, s, places, wide, mut kids[1]) }
+            for e in es {
+                if places { add_slot(mut kids[1], true, e.at - s.0 + 1) } else { copy_element(items, e.at, wide, mut kids[1]) }
+            }
+            if !first { add_gaps(items, s, places, wide, mut kids[1]) }
+        }
+        kids[0].vals.push(from.to_i64())
+        kids[0].lens.push((kids[1].vals.len() - from).to_i64())
+    }
+    kids[0].n = kids[0].vals.len()
+    kids[1].n = kids[1].vals.len()
+}
+
+@inline
+priv fn copy_element(items: scan.Slots, at: i64, wide: bool, mut out: scan.Slots) {
+    let v: i64 = items.vals[at.to_u64()]
+    if wide { out.high.push(if items.high.len() > 0 { items.high[at.to_u64()] } else { v >> 63 }) }
+    add_slot(mut out, true, v)
+}
+
+/// Adds the nulls of the list `s`, or their `places`.
+priv fn add_gaps(items: scan.Slots, s: (i64, i64), places: bool, wide: bool, mut out: scan.Slots) {
+    if !items.nulls { return }
+    for at in s.0..s.0 + s.1 {
+        if has_slot(items, at) { continue }
+        if wide { out.high.push(0) }
+        add_slot(mut out, places, if places { at - s.0 + 1 } else { 0 })
+    }
+}
+
+/// Adds the list `s` of numbers of 64 bits in order.
+priv fn sort_plain(items: scan.Slots, s: (i64, i64), real: bool, down: bool, first: bool, mut out: scan.Slots) {
+    let some: bool = false
+    if items.nulls { for at in s.0..s.0 + s.1 { some = some || !has_slot(items, at) } }
+    if some && first { add_gaps(items, s, false, false, mut out) }
+    let from: u64 = out.vals.len()
+    if !some && !out.nulls {
+        for v in items.vals[s.0.to_u64()..(s.0 + s.1).to_u64()] { out.vals.push(v) }
+    }
+    else { for at in s.0..s.0 + s.1 { if has_slot(items, at) { add_slot(mut out, true, items.vals[at.to_u64()]) } } }
+    let to: u64 = out.vals.len()
+    sort_numbers(mut out.vals.slice_mut(from, to), real, down)
+    if some && !first { add_gaps(items, s, false, false, mut out) }
+}
+
+priv fn sort_numbers(mut xs: [i64], real: bool, down: bool) {
+    if real { for v in mut xs { v = ordered(v) } }
+    sort_ints(mut xs)
+    if down { for i in 0..xs.len() / 2 {
+        let x: i64 = xs[i]
+        xs[i] = xs[xs.len() - 1 - i]
+        xs[xs.len() - 1 - i] = x
+    } }
+    if real { for v in mut xs { v = unreal(unordered(v)) } }
+}
+
+/// Adds the elements of the list `s` that have a value which none before them has.
+priv fn Worker.keep_firsts(w: Worker, cx: Context, names: [parquet.StrTable], of: Names, real: bool, items: scan.Slots, s: (i64, i64), mut es: Vec<Entry>, mut out: scan.Slots) {
+    let wide: bool = items.high.len() > 0
+    w.enter(cx, names, of, real, items, s, mut es)
+    if es.len() <= SHORT_LIST {
+        for i in 0..es.len() {
+            let seen: bool = false
+            for k in 0..i { if es[k].key == es[i].key && w.past_key(cx, names, of, items, es[k], es[i]) == .Equal { seen = true } }
+            if !seen { copy_element(items, es[i].at, wide, mut out) }
+        }
+        return
+    }
+    w.arrange(cx, names, of, items, false, mut es)
+    let keep: Vec<i64> = [es[i].at for i in 0..es.len() if i == 0 || es[i - 1].key != es[i].key || w.past_key(cx, names, of, items, es[i - 1], es[i]) != .Equal]
+    keep.sort()
+    for at in keep { copy_element(items, at, wide, mut out) }
+}
+
+/// Runs [[Ask.Pick]]: the slot of the least element, or of the greatest. Of equal ones it is the first.
+pub fn Worker.pick_in(w: Worker, cx: Context, names: [parquet.StrTable], t: Tree, part: u64, most: bool, all: Vec<scan.Slots>, at: Reg, mut d: Reg, n: u64) {
+    let (lists, items): (view scan.Slots, view scan.Slots) = (all[part], all[part + 1])
+    let (of, real): (Names, bool) = (t.names[part + 1], is_real(t.shape[part + 1]))
+    let plain: bool = of == .None && items.high.len() == 0
+    let es: Vec<Entry> = []
+    for i in 0..n {
+        let best: i64 = -1
+        if has_slot(lists, at.vals[i]) {
+            let s: (i64, i64) = span_of_list(lists, at.vals[i].to_u64())
+            if plain { best = best_slot(items, s, real, most) } else {
+                w.enter(cx, names, of, real, items, s, mut es)
+                let to: u64 = 0
+                for k in 1..es.len() {
+                    let o: Ordering = if es[k].key == es[to].key { w.past_key(cx, names, of, items, es[k], es[to]) } else { es[k].key.cmp(es[to].key) }
+                    if o == (if most { .Greater } else { .Less }) { to = k }
+                }
+                if es.len() > 0 { best = es[to].at }
+            }
+        }
+        if best < 0 { d.lose(i) } else { d.vals[i] = best }
+    }
+}
+
+priv fn best_slot(items: scan.Slots, s: (i64, i64), real: bool, most: bool) -> i64 {
+    let (best, key): (i64, i64) = (-1, 0)
+    for at in s.0..s.0 + s.1 {
+        if !has_slot(items, at) { continue }
+        let v: i64 = items.vals[at.to_u64()]
+        if real { v = ordered(v) }
+        if best >= 0 && (if most { v <= key } else { v >= key }) { continue }
+        best = at
+        key = v
+    }
+    best
+}
+
+/// Runs [[Ask.Total]]: the sum of the elements that have values, or null without any.
+priv fn total_in(real: bool, lists: scan.Slots, items: scan.Slots, at: Reg, mut d: Reg, n: u64) {
+    for i in 0..n {
+        if !has_slot(lists, at.vals[i]) {
+            d.set_null(i)
+            continue
+        }
+        let (from, many): (i64, i64) = span_of_list(lists, at.vals[i].to_u64())
+        let some: bool = many > 0
+        if items.nulls {
+            some = false
+            for e in from..from + many { some = some || has_slot(items, e) }
+        }
+        if !some { d.set_null(i) }
+        else if real { d.vals[i] = total_real(items, from, many) }
+        else if items.high.len() > 0 { d.put(i, total_wide(items, from, many)) }
+        else { d.put(i, .Some(total_whole(items, from, many))) }
+    }
+}
+
+priv fn total_real(items: scan.Slots, from: i64, many: i64) -> i64 {
+    let sum: f64 = 0.0
+    for e in from..from + many { if has_slot(items, e) { sum += real(items.vals[e.to_u64()]) } }
+    unreal(sum)
+}
+
+priv fn total_wide(items: scan.Slots, from: i64, many: i64) -> Option<Wide> {
+    let sum: Wide = Wide.of(0)
+    for e in from..from + many { if has_slot(items, e) { sum = sum.add(Wide { hi: items.high[e.to_u64()], lo: items.vals[e.to_u64()].to_u64() })? } }
+    .Some(sum)
+}
+
+/// The halves of the numbers are added apart, which doesn't overflow for up to 2^31 of them.
+@overflow(wrap)
+priv fn total_whole(items: scan.Slots, from: i64, many: i64) -> Wide {
+    let (hi, lo): (i64, i64) = (0, 0)
+    let xs: [i64] = items.vals[from.to_u64()..(from + many).to_u64()]
+    if items.nulls {
+        for e in 0..xs.len() {
+            if !bit(items.valid, from.to_u64() + e) { continue }
+            hi += xs[e] >> 32
+            lo += xs[e] & 0xffff_ffff
+        }
+    } else { for x in xs {
+        hi += x >> 32
+        lo += x & 0xffff_ffff
+    } }
+    // Less than 2^63 each: `hi` counts 2^32s.
+    let low: u64 = (hi << 32).to_u64() + lo.to_u64()
+    Wide { hi: (hi >> 32) + (if low < lo.to_u64() { 1 } else { 0 }), lo: low }
+}
