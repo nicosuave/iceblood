@@ -204,6 +204,7 @@ responses carry `Connection: close`.
 | Request body | 30 s + 1 s per 64 KB |
 | Keep-alive idle | 2 min |
 | Response throughput | At least 17 KB/s, averaged over 1 min |
+| Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503 |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 

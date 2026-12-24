@@ -1,6 +1,7 @@
 # sides.py BIN SEED N: random queries for the concurrent aggregates of pkg/engine/together.blood, checked against DuckDB with
 # and without `--without together`, over the tables of mk.py. UNION ALL branches over joins (TPC-DS Q5, Q33, Q60, Q80) and over
-# joined aggregates (Q77), cross-joined aggregates (Q61), aggregates and CTEs connected by join keys (Q4, Q31, Q58).
+# joined aggregates (Q77), cross-joined aggregates (Q61), aggregates and CTEs connected by join keys (Q4, Q31, Q58), aggregates
+# outer-joined to a table, a list of values or each other, and scalar subqueries.
 from place import TESTS
 import csv, io, random, re, subprocess, sys, threading, duckdb
 
@@ -63,7 +64,42 @@ def tied():
     return out + R.choice(['', '', ' where r0.v1 > 2', ' where r0.y in (select y from w1)'])
 
 
+def hung():
+    """Aggregates outer-joined to a table, a CTE of values, or each other, by number, date or window."""
+    n = R.randrange(2, 5)
+    how = lambda: R.choice(['left join', 'left join', 'full join', 'join'])
+    if R.random() < 0.35:  # Windows: every aggregate joins its table to the windows by range.
+        ks = ', '.join(f'({i})' for i in range(R.randrange(1, 7)))
+        few = lambda: R.choice(['', f' where a.g = {R.randrange(4)}', ' where a.id < 0', f' where a.k > {R.randrange(9)}'])
+        named = [f"b as (select i, date '2023-11-01' + i * {R.randrange(1, 9)} s, date '2023-11-04' + i * 5 e from (values {ks}) t(i))"]
+        named += [f'w{i} as (select b.i y, {R.choice(NUMBERS).replace("b.", "a.")} v from b {R.choice(["join", "join", "left join"])} {R.choice(TABLES)} a on a.d >= b.s and a.d < b.e{few()} group by 1)' for i in range(n)]
+        first = 'b.i'
+        body = 'b'
+    else:
+        t, u = R.choice(TABLES), R.choice(TABLES)
+        key = R.choice(['a.g', 'a.k', 'a.id', 'a.d', 'cast(a.ts as date)', "date_trunc('month', a.ts)"])
+        few = lambda: R.choice(['', f' where a.g = {R.randrange(4)}', ' where a.id < 0', f' where b.g > {R.randrange(4)}', f' where a.id < {R.randrange(1, 60)}'])
+        named = [f'w{i} as (select {key} y, {R.choice(NUMBERS)} v from {R.choice(TABLES)} a join {R.choice(TABLES)} b on a.{R.choice(["k", "g", "id"])} = b.id{few()} group by 1)' for i in range(n)]
+        if R.random() < 0.5: body, first = f'{t} b', key.replace('a.', 'b.')
+        else: named.insert(0, f'x as (select distinct {key} y from {u} a)'); body, first = 'x', 'x.y'
+        if t in ('t3', 't5') and body[0] == 't': body = f'(from {t} limit 0) b' if R.random() < 0.1 else f'(from {t} where id < 90) b'
+    for i in range(n): body += f' {how()} w{i} on w{i}.y = {first if i == 0 or R.random() < 0.7 else f"w{i - 1}.y"}'
+    return f'with {", ".join(named)} select {first} y, {", ".join(f"w{i}.v v{i}" for i in range(n))} from {body}' + R.choice(['', '', f' where w0.v > {R.randrange(4)}', ' where w1.v is null'])
+
+
+def scalars():
+    """Scalar subqueries in the output, in a filter, one over another, or correlated with the outer row."""
+    one = lambda: f'(select {R.choice(NUMBERS)} from {R.choice(TABLES)} a join {R.choice(TABLES)} b on a.{R.choice(["k", "g", "id"])} = b.id' + R.choice([')', f' where a.g = {R.randrange(4)})', ' where a.id < 0)', f' where a.id < {one()})' if R.random() < 0.3 else ')'])
+    out = ', '.join(f'{one()} v{i}' for i in range(R.randrange(1, 5)))
+    if R.random() < 0.4: return f'select {out}'
+    if R.random() < 0.3: out += f', (select {R.choice(NUMBERS).replace("b.", "a.")} from {R.choice(TABLES)} a where a.g = o.g) c'
+    return f'select o.id, {out} from {R.choice(["t1", "t2"])} o where o.id < 30' + R.choice(['', f' and o.k > {one()}', f' and {one()} is not null'])
+
+
 def query():
+    shape = R.random()
+    if shape < 0.3: return hung()
+    if shape < 0.4: return scalars()
     shape = R.random()
     if shape < 0.15: return share()
     if shape < 0.45: return tied()
