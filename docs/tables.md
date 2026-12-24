@@ -60,7 +60,16 @@ TRUNCATE sales.orders;
 
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `UPDATE` on v3 tables, partitioned tables, and `MERGE` with an `ERROR` branch collect the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
-- **Optimistic retries**: If another writer commits concurrently, the statement automatically retries against the new snapshot.
+- **Optimistic concurrency**: If another writer commits first, `INSERT` commits on top. `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does: without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, up to 30 times.
+
+| Concurrent change | Conflicts with `DELETE`, `UPDATE`, `MERGE` |
+|---|---|
+| New data file whose partition and column bounds may match the statement's filter on the table (`ON` for `MERGE`) | Yes. No if `write.{delete,update,merge}.isolation-level` = `snapshot` |
+| Position deletes or deletion vectors for a data file that the statement changes, or removal of that file (compaction included) | Yes |
+| Deletes in other files | Only for `MERGE` with `WHEN NOT MATCHED`, under `serializable` |
+| Equality deletes, schema or partition spec changes, rollback | Yes |
+| Any, if the statement also reads the table in a subquery | Yes |
+
 - **`MERGE` features & semantics**: Supports `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING`, `ERROR`, `UPDATE SET *`, `INSERT *`, and `BY NAME` (matching DuckDB). Unlike DuckDB, `MERGE` errors if multiple source rows match the same target row, and `UPDATE ... FROM` / `DELETE ... USING` modify each target row at most once.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
 
@@ -83,8 +92,8 @@ COMMIT;
 
 `COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
-- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`.
-- **Conflicts**: A table that only received new rows is committed on top of what other writers did. If another writer changed a table that the transaction updated, deleted from, or altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.
+- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
+- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#update-delete-merge-and-truncate), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.
 - **History**: Each statement adds a snapshot, as it does outside a transaction.
 - **Errors**: After a failed statement, only `ROLLBACK` is possible.
 
