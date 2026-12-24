@@ -95,7 +95,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 | Flag | Default | Description |
 |---|---|---|
-| `--workers N` | `4` | Worker threads for decoding and execution (increase on larger machines) |
+| `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at one worker per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
 | `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
@@ -132,4 +132,4 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
