@@ -1,0 +1,204 @@
+/// The merge of the count(DISTINCT x) values that workers kept to themselves, those that [[DistinctSets]] did not take.
+///
+/// Every worker has its pairs of a group and a value once. They are scattered into partitions one time, and each partition is
+/// deduplicated by one worker, in a table that fits its cache. DuckDB partitions the same pairs by radix (`RadixPartitionedHashTable`),
+/// ClickHouse merges the 256 buckets of its two-level sets in parallel (`UniqExactSet`).
+namespace exec
+
+/// About how many pairs a partition gets, and the most partitions, which each are a write stream while scattering.
+priv const PARTITION_PAIRS: u64 = 32_768
+priv const PAIR_PARTITIONS: u64 = 256
+/// How much larger than the mean the largest partition by group may be before the values are used instead.
+priv const UNEVEN: u64 = 4
+/// With fewer groups a partition than this, pairs go by value. Each partition then counts for all groups, which has to stay little.
+priv const FEW_GROUPS: u64 = 16
+
+/// The pairs of one part by partition: `gids[starts[k]..starts[k + 1]]` and the same of `vals` are those of partition `k`.
+priv struct Scattered {
+    priv gids: Vec<u32>,
+    priv vals: Vec<i64>,
+    priv starts: Vec<u64>,
+}
+
+/// How pairs find their partition: by ranges of groups, whose counts are then disjoint, or by the hash of the value.
+@derive(Copy)
+priv struct PairSplit {
+    priv parts: u64,
+    priv groups: u64,
+    priv by_value: bool,
+    /// Whether a partition lists the group of each distinct pair, because counts of all groups for each would take too much.
+    priv lists: bool,
+    /// Whether the pairs of one part may repeat: nobody looked ([[State.unique]]), or some of its groups became one.
+    priv folded: bool,
+}
+
+/// What a partition gives: counts of groups, or the groups to count.
+priv struct PairCounts {
+    priv counts: Vec<i64>,
+    priv list: Vec<u32>,
+}
+
+@inline
+@overflow(wrap)
+priv fn PairSplit.of(p: PairSplit, g: u32, v: i64) -> u64 {
+    if p.by_value { return (scatter(v.to_u64()) >> 32) * p.parts >> 32 }
+    g.to_u64() * p.parts / p.groups
+}
+
+/// Where groups `g * parts / groups == k` start.
+@inline
+@overflow(wrap)
+priv fn PairSplit.first(p: PairSplit, k: u64) -> u64 { (k * p.groups + p.parts - 1) / p.parts }
+
+/// Whether the merge can count the distinct values of all of `specs` by partitions.
+priv fn counts_pairs(specs: Vec<StateSpec>) -> bool {
+    let any: bool = false
+    for s in specs {
+        if !s.distinct { continue }
+        if s.kind != .Count || s.two { return false }
+        any = true
+    }
+    any
+}
+
+/// How many pairs of a part go to each partition.
+@overflow(wrap)
+priv fn partition_sizes(from: Groups, map: Vec<u32>, split: PairSplit) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(split.parts, 0)
+    let vals: [i64] = from.keys[1]
+    let i: u64 = 0
+    for g in from.keys[0] {
+        out[split.of(map[g.to_u64()], vals[i])] += 1
+        i += 1
+    }
+    out
+}
+
+/// Scatters the pairs of a part's state. `map` has the final number of each of its groups.
+@overflow(wrap)
+priv fn scatter_pairs(from: Groups, map: Vec<u32>, split: PairSplit) -> Scattered {
+    let gids: [i64] = from.keys[0]
+    let vals: [i64] = from.keys[1]
+    let starts: Vec<u64> = Vec.filled<u64>(split.parts + 1, 0)
+    let of: Vec<u8> = Vec.filled<u8>(from.n, 0)
+    for i in 0..from.n {
+        let k: u64 = split.of(map[gids[i].to_u64()], vals[i])
+        of[i] = k.to_u8()
+        starts[k + 1] += 1
+    }
+    for k in 0..split.parts { starts[k + 1] += starts[k] }
+    let next: Vec<u64> = starts.clone()
+    let out = Scattered { gids: Vec.filled<u32>(from.n, 0), vals: Vec.filled<i64>(from.n, 0), starts: move starts }
+    for i in 0..from.n {
+        let k: u64 = of[i].to_u64()
+        let to: u64 = next[k]
+        out.gids[to] = map[gids[i].to_u64()]
+        out.vals[to] = vals[i]
+        next[k] = to + 1
+    }
+    out
+}
+
+/// How many distinct values each group of partition `k` has: of all groups if partitions are by value, else of the partition's.
+@overflow(wrap)
+priv fn count_partition(all: Vec<Scattered>, k: u64, split: PairSplit) -> PairCounts {
+    let n: u64 = 0
+    let filled: u64 = 0
+    for x in all {
+        n += x.starts[k + 1] - x.starts[k]
+        if x.starts[k + 1] > x.starts[k] { filled += 1 }
+    }
+    let base: u64 = if split.by_value { 0 } else { split.first(k) }
+    let counts: Vec<i64> = Vec.filled<i64>(if split.lists { 0 } else if split.by_value { split.groups } else { split.first(k + 1) - base }, 0)
+    if filled < 2 && !split.lists && !split.folded {
+        // One worker's pairs are distinct already.
+        for x in all { for i in x.starts[k]..x.starts[k + 1] { counts[x.gids[i].to_u64() - base] += 1 } }
+        return PairCounts { counts: move counts, list: [] }
+    }
+    let list: Vec<u32> = []
+    let size: u64 = slots_of(n)
+    let words: Vec<i64> = Vec.filled<i64>(size, 0)
+    let owners: Vec<u32> = Vec.filled<u32>(size, NONE)
+    for x in all {
+        for i in x.starts[k]..x.starts[k + 1] {
+            let g: u32 = x.gids[i]
+            if !put_word(mut words, mut owners, x.vals[i], scatter(x.vals[i].to_u64()), g) { continue }
+            if split.lists { list.push(g) } else { counts[g.to_u64() - base] += 1 }
+        }
+    }
+    PairCounts { counts: move counts, list: move list }
+}
+
+/// The number of distinct values of each of `groups` final groups in state `s` of `parts`. `maps` has the final
+/// numbers of each part's groups, `folded` whether several of a part's can have the same.
+@overflow(wrap)
+priv fn count_distinct(parts: Vec<Part>, s: u64, maps: Vec<Vec<u32>>, groups: u64, folded: bool, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let pairs: u64 = 0
+    for x in parts { pairs += x.states[s].seen[0].n }
+    if pairs == 0 { return Vec.filled<i64>(groups, 0) }
+    let repeats: bool = folded
+    for x in parts { repeats = repeats || x.states[s].unique }
+    let split = PairSplit { parts: 1, groups: groups, by_value: false, lists: false, folded: repeats }
+    if pairs > SPLIT_PAIRS { while split.parts < PAIR_PARTITIONS && (split.parts < workers * 2 || split.parts * PARTITION_PAIRS < pairs) { split.parts *= 2 } }
+    let jobs: Vec<u64> = [q for q in 0..parts.len()]
+    split.by_value = split.parts > 1 && groups < split.parts * FEW_GROUPS
+    if split.parts > 1 && !split.by_value {
+        // A group with most of the values would leave them all to one worker.
+        let sizes: Vec<Vec<u64>> = std.tasks.par_map_dynamic<u64, Vec<u64>>(jobs, 1, |q: u64| -> Vec<u64> { partition_sizes(parts[q].states[s].seen[0], maps[q], split) })
+        for k in 0..split.parts {
+            let n: u64 = 0
+            for x in sizes { n += x[k] }
+            split.lists = split.lists || n * split.parts > pairs * UNEVEN
+        }
+        split.by_value = split.lists
+    }
+    let all: Vec<Scattered> = std.tasks.par_map_dynamic<u64, Scattered>(jobs, 1, |q: u64| -> Scattered { scatter_pairs(parts[q].states[s].seen[0], maps[q], split) })
+    let ks: Vec<u64> = [k for k in 0..split.parts]
+    let made: Vec<PairCounts> = std.tasks.par_map_dynamic<u64, PairCounts>(ks, 1, |k: u64| -> PairCounts { count_partition(all, k, split) })
+    if !split.by_value {
+        let out: Vec<i64> = Vec.with_capacity<i64>(groups)
+        for c in made { append_slice(mut out, c.counts) }
+        return out
+    }
+    let out: Vec<i64> = Vec.filled<i64>(groups, 0)
+    for c in made {
+        for g in 0..c.counts.len() { out[g] += c.counts[g] }
+        for g in c.list { out[g.to_u64()] += 1 }
+    }
+    out
+}
+
+/// The final numbers of every part's groups, by those that its pairs have, when each piece numbered its own: those of piece `k` follow
+/// those of the pieces before.
+@overflow(wrap)
+priv fn one_map(parts: Vec<Part>, done: Vec<Part>, maps: Vec<Vec<Vec<u32>>>) -> Vec<Vec<u32>> needs { std.tasks.Tasks } {
+    let jobs: Vec<u64> = [q for q in 0..parts.len()]
+    std.tasks.par_map_dynamic<u64, Vec<u32>>(jobs, 1, |q: u64| -> Vec<u32> {
+        let x: view Part = parts[q]
+        let map: Vec<u32> = Vec.filled<u32>(x.n, NONE)
+        let first: u32 = 0
+        for k in 0..done.len() {
+            let (from, to): (u64, u64) = if x.starts.len() > 0 { (x.starts[k], x.starts[k + 1]) } else { (0, x.n) }
+            for i in from..to { map[if x.order.len() > 0 { x.order[i].to_u64() } else { i }] = first + maps[k][q][i - from] }
+            first += done[k].n.to_u32()
+        }
+        map
+    })
+}
+
+/// Puts the numbers of distinct values into the final groups `done`, numbered one after another as `maps` has them.
+priv fn count_into(mut done: [Part], parts: Vec<Part>, specs: Vec<StateSpec>, maps: Vec<Vec<u32>>, folded: bool, workers: u64) needs { std.tasks.Tasks } {
+    let groups: u64 = 0
+    for x in done { groups += x.n }
+    for s in 0..specs.len() {
+        if !specs[s].distinct { continue }
+        let counts: Vec<i64> = count_distinct(parts, s, maps, groups, folded, workers)
+        let from: u64 = 0
+        for x in mut done {
+            x.states[s].count = counts[from..from + x.n].to_vec()
+            from += x.n
+        }
+    }
+}
+
+priv fn append_ids(mut to: Vec<u32>, gid: Vec<u32>, n: u64) { for i in 0..n { to.push(gid[i]) } }

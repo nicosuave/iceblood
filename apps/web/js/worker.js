@@ -8,6 +8,7 @@ const work = {
     session = await Session.open(module instanceof WebAssembly.Module ? module : await compile(module), options)
   },
   query: (sql) => session.query(sql),
+  show: ([sql, limit]) => session.show(sql, limit),
   addFile: ([name, data]) => session.addFile(name, data),
 }
 
