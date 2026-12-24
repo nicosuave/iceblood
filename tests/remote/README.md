@@ -32,6 +32,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
   It swaps the catalog's answer meanwhile, so nothing else may use the table.
 - `far.py PORT TARGET_PORT RTT_MS`: a TCP relay that adds a round trip time and slow start, for containers whose kernel has no `netem`.
 - `lost_syn.py NAME=BIN.. PORT FOLDER SQL`: time of a query whose first SYN to the store is dropped by a full accept queue, and how many connects were raced.
+- `lost_hello.py BIN.. FOLDER SQL`: time of a query over HTTPS when the store never answers the first TLS handshake, or every third one. Needs `up.sh`.
 - `bucket_names.py ICEBLOOD [OLD]`: six tables whose buckets have host names of their own, behind a DNS server that takes 20 ms: the lookups run side by side,
   each name once. Linux, needs root and pyiceberg.
 - `lossy_dns.py NAME=BIN.. PORT FOLDER SQL`: DNS packets and time of a query whose store is resolved by a DNS server that drops one packet, with the
