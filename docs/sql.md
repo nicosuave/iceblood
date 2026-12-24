@@ -9,6 +9,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
 - `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`; `ASOF` joins of every kind, and `POSITIONAL` joins
 - Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
+- `WITH RECURSIVE t(n, d) USING KEY (n, min(d)) AS (...)`: keeps one row per key across iterations instead of all rows. Columns outside the key are aggregated, by default with `last`. In the recursive term `t` holds the rows changed by the last iteration and `recurring.t` the whole keyed table
 - `FROM t, LATERAL (SELECT ... WHERE x = t.x ORDER BY y LIMIT 3)`: subqueries in `FROM` can read the tables before them, with or without `LATERAL`
 - Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
 - `SELECT DISTINCT ON (a, b) ...`: the first row in the `ORDER BY` for each `a` and `b`
@@ -219,7 +220,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
-- `USING KEY` in `WITH RECURSIVE`
+- In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
 - `duckdb_functions()`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
