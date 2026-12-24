@@ -1,0 +1,132 @@
+/// EXISTS and NOT EXISTS over the same table and keys, where one adds filters to the other's, as in TPC-H Q21: another supplier
+/// had a part in the order, and no other one was late.
+///
+/// Of two EXISTS the narrower implies the wider, and of two NOT EXISTS the wider implies the narrower, so one is dropped. A wide
+/// EXISTS with a narrow NOT EXISTS becomes one join with one grouping of the table by the keys. `t.x <> o.x` holds for some row
+/// of a key exactly if it holds for the least or the greatest `x`, so MIN and MAX answer the first and the same with FILTER the
+/// second.
+///
+/// This is the subquery coalescing of Bellamkonda et al. ("Enhanced Subquery Optimizations in Oracle", VLDB 2009), which answers
+/// both from one semi join with HAVING. DuckDB 2.0.1 scans the table for each. A filter on the narrow side that could skip data
+/// is left alone, as reading the table for it is cheap.
+namespace engine
+
+/// Applies it all over the statement.
+priv fn coalesce_all(mut s: Statement) {
+    let columns: Vec<ColumnInfo> = std.mem.replace<Vec<ColumnInfo>>(mut s.columns, [])
+    s.plan = coalesced(s.plan, mut columns)
+    for p in mut s.shared { p = coalesced(p, mut columns) }
+    for q in mut s.params { q.plan = coalesced(q.plan, mut columns) }
+    s.columns = move columns
+}
+
+priv fn coalesced(p: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    let q: Plan = p.over([coalesced(i, mut columns) for i in p.inputs()])
+    let .Region { inner } = q else { return q }
+    let reg: Region = inner.clone()
+    while one_less(reg, mut columns) is .Some(next) { reg = next.clone() }
+    Plan.Region { inner: move reg }
+}
+
+/// `reg` with two of its hung joins made one, if any can be.
+priv fn one_less(reg: Region, mut columns: Vec<ColumnInfo>) -> Option<Region> {
+    for w in 0..reg.hung.len() {
+        for n in 0..reg.hung.len() {
+            if w == n { continue }
+            let (a, b): (JoinType, JoinType) = (reg.hung[w].join.kind, reg.hung[n].join.kind)
+            if !(a is .Semi | .Anti) || !(b is .Semi | .Anti) || a == .Anti && b == .Semi { continue }
+            let .Some(narrow) = narrower(reg.hung[w], reg.hung[n], columns) else { continue }
+            if a == b {
+                let drop: u64 = if a == .Semi { w } else { n }
+                let out: Region = reg.clone()
+                out.hung = [reg.hung[i].clone() for i in 0..reg.hung.len() if i != drop]
+                return .Some(move out)
+            }
+            if in_one_grouping(reg, w, n, narrow, mut columns) is .Some(out) { return .Some(out.clone()) }
+        }
+    }
+    .None
+}
+
+/// If hung join `b` finds only rows that `a` finds as well: the filters that it adds, over the columns of the scan in `a` and those
+/// that only the one in `b` reads.
+priv fn narrower(a: Hung, b: Hung, columns: Vec<ColumnInfo>) -> Option<Vec<exec.Ex>> {
+    let .Scan { table, ids, fields, filter, extra } = a.plan else { return .None }
+    let .Scan { table: table2, ids: ids2, fields: fields2, filter: filter2, extra: extra2 } = b.plan else { return .None }
+    if table != table2 || a.join.null_aware || b.join.null_aware || a.join.nearest || b.join.nearest { return .None }
+    let from: Vec<u64> = []
+    let to: Vec<exec.Ex> = []
+    for (id2, field2) in scanned(ids2, fields2, extra2) {
+        for (id, field) in scanned(ids, fields, extra) {
+            if field != field2 || from.contains(id2) || columns[id].tally != columns[id2].tally { continue }
+            from.push(id2)
+            to.push(exec.Ex.col(id, columns[id].typ))
+        }
+    }
+    let on: Vec<exec.Ex> = [e.replace(from, to) for e in b.join.on]
+    if on.len() != a.join.on.len() || !on.all(|e: exec.Ex| -> bool { a.join.on.contains(e) }) || !a.join.on.all(|e: exec.Ex| -> bool { on.contains(e) }) { return .None }
+    let own: Vec<exec.Ex> = [e.replace(from, to) for e in filter2]
+    if !filter.all(|e: exec.Ex| -> bool { own.contains(e) }) || own.any(|e: exec.Ex| -> bool { can_fail(e) }) { return .None }
+    .Some([e.clone() for e in own if !filter.contains(e)])
+}
+
+/// `reg` with a grouping of the scan in the semi join `w`, in place of that and of the anti join `n`, which adds the filters `narrow`.
+priv fn in_one_grouping(reg: Region, w: u64, n: u64, narrow: Vec<exec.Ex>, mut columns: Vec<ColumnInfo>) -> Option<Region> {
+    if narrow.len() == 0 || !narrow.all(|e: exec.Ex| -> bool { e.column_list().len() > 1 }) { return .None }
+    let .Scan { table, ids, fields, filter, extra } = reg.hung[w].plan else { return .None }
+    let .Scan { ids: ids2, fields: fields2, extra: extra2, .. } = reg.hung[n].plan else { return .None }
+    let core: Vec<u64> = []
+    for p in reg.parts { core.append_move(p.outputs()) }
+    let out: Region = reg.clone()
+    let keys: Vec<(u64, exec.Ex)> = []
+    let other: Option<(exec.Ex, exec.Ex)> = .None
+    for e in reg.hung[w].join.on {
+        if !(e.op is .Eq | .NotEq) { return .None }
+        let k: u64 = if e.args[0].touches(ids) { 0 } else { 1 }
+        let (mine, theirs): (exec.Ex, exec.Ex) = (e.args[k].clone(), e.args[1 - k].clone())
+        if mine.op != .Col || mine.typ != theirs.typ || !mine.within(ids) || !theirs.within(core) { return .None }
+        if e.op == .NotEq {
+            // MIN and MAX take some values for different that `<>` doesn't, such as NaNs and strings of a collation.
+            if other is .Some(_) || !(mine.typ is .Int | .Decimal { .. } | .Date | .Timestamp | .TimestampTz | .Bool) { return .None }
+            other = .Some((mine, theirs))
+            continue
+        }
+        let id: u64 = columns.len() + keys.len()
+        out.all.push(exec.Ex.eq(exec.Ex.col(id, mine.typ), move theirs))
+        keys.push((id, move mine))
+    }
+    if keys.len() == 0 { return .None }
+    for (_, e) in keys { columns.push(ColumnInfo { name: "", typ: e.typ }) }
+    let aggs: Vec<exec.Agg> = []
+    if other is .Some((mine, theirs)) {
+        // Whether one of the rows of the key with `only` has another value than the outer row. Null if that can't be said.
+        let none: Vec<exec.Ex> = []
+        for only in [none, narrow.clone()] {
+            let ends: Vec<exec.Ex> = []
+            for kind in [exec.AggKind.Min, exec.AggKind.Max] {
+                ends.push(exec.Ex.col(columns.len(), mine.typ))
+                aggs.push(exec.Agg { id: columns.len(), kind: kind, arg: [mine.clone()], filter: only.clone() })
+                columns.push(ColumnInfo { name: "", typ: mine.typ })
+            }
+            let some: exec.Ex = exec.Ex { op: .Or, typ: .Bool, args: [exec.Ex.call2(.NotEq, .Bool, x.clone(), theirs.clone()) for x in ends] }
+            out.all.push(if only.len() == 0 { move some } else { exec.Ex.not(exec.Ex.call2(.Coalesce, .Bool, move some, exec.Ex { op: .Const, typ: .Bool, v: 0 })) })
+        }
+    } else {
+        let id: u64 = columns.len()
+        aggs.push(exec.Agg { id: id, kind: .Count, arg: [], filter: narrow.clone() })
+        columns.push(ColumnInfo { name: "", typ: .Int })
+        out.all.push(exec.Ex.eq(exec.Ex.col(id, .Int), exec.Ex.int(0)))
+    }
+    // The scan reads what either did.
+    let all: Vec<(u64, u64)> = scanned(ids, fields, extra)
+    let known: Vec<u64> = [f for (_, f) in all]
+    for (id, field) in scanned(ids2, fields2, extra2) { if !known.contains(field) { all.push((id, field)) } }
+    let read: Vec<u64> = asked_columns(narrow)
+    read.append_copy(ids)
+    let input = Plan.Scan {
+        table: table, ids: [id for (id, _) in all if read.contains(id)], fields: [f for (id, f) in all if read.contains(id)], filter: filter.clone(), extra: [(id, f) for (id, f) in all if !read.contains(id)],
+    }
+    out.parts.push(.Aggregate { input: move input, agg: AggInfo { keys: move keys, aggs: move aggs } })
+    out.hung = [reg.hung[i].clone() for i in 0..reg.hung.len() if i != w && i != n]
+    .Some(move out)
+}
