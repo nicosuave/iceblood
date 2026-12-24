@@ -9,4 +9,7 @@ but Python. `tests/quick.sh` runs it.
 with `buttons.py`: the window's own buttons have to be native, at most 22 points below the top, and level with the
 title bar's controls. CI runs it at 80, 100, and 140% zoom.
 
+`saves.py DIR` edits notebooks in the window by keys and checks the files: how often typing is saved, new notebooks, changes by
+other programs, a window that is killed while it saves, and the versions that are kept. CI runs it on macOS.
+
 `app.sh APP` starts a copy of the Mac app from another folder, without a file and with files, and checks the window titles.
