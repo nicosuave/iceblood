@@ -602,7 +602,7 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, want
     }
     if gone.len() > 0 {
         for i in 0..data.len() {
-            if gone_at.lookup(data[i].url) is .Some(k) { p.files[i].deleted = std.mem.take(mut gone[k]) }
+            if gone_at.lookup(data[i].url) is .Some(k) { p.files[i].deleted = bitmap.Roaring64.from_sorted(gone[k]) }
             uncount(mut p.files[i], data[i].rows)
         }
     } else {
@@ -779,7 +779,7 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
     for k in 0..target.len() {
         let i: u64 = target[k]
         let url: str = urls[k].clone()
-        p.files[i].deleted = iceberg.parse_deletion_vector(blobs[k], data[i].rows) catch { e => fail table_error(url, e) }
+        p.files[i].deleted = iceberg.read_deletion_vector(blobs[k], data[i].rows) catch { e => fail table_error(url, e) }
         p.files[i].vector = true
         uncount(mut p.files[i], data[i].rows)
     }
@@ -787,16 +787,48 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
 
 /// Takes the deleted positions of a file of `rows` rows off its count.
 priv fn uncount(mut f: DataFile, rows: u64) {
-    if f.live is .None { return }
-    let gone: u64 = 0
-    for x in f.deleted { if x < rows { gone += 1 } }
-    f.live = .Some(rows - gone)
+    if f.live is .None || rows == 0 { return }
+    f.live = .Some(rows - f.deleted.rank(rows - 1))
 }
 
-/// Positions gathered from position delete files, per data file.
+/// Positions gathered from position delete files, per data file. Delete files are sorted by path and position, so what
+/// arrives is mostly long ascending runs, which become Roaring containers without a sort.
 priv struct Positions {
-    priv file: Vec<u32>,
-    priv pos: Vec<u64>,
+    priv files: Vec<PartialDeletes>,
+}
+
+/// The deleted positions of one data file: partial bitmaps, and values yet to be added to them.
+struct PartialDeletes {
+    parts: Vec<bitmap.Roaring64>,
+    next: Vec<u64>,
+}
+
+/// Values buffered per data file, two containers' worth.
+priv const GATHER_AT_ONCE: u64 = 131_072
+/// Partial bitmaps per data file before they are merged.
+priv const MOST_PARTS: u64 = 16
+
+priv fn ascends(xs: Vec<u64>) -> bool {
+    for i in 1..xs.len() { if xs[i - 1] > xs[i] { return false } }
+    true
+}
+
+/// Makes room for data file `k`.
+priv fn Positions.hold(mut s: Positions, k: u64) {
+    if k < s.files.len() { return }
+    s.files.reserve(k + 1 - s.files.len())
+    while s.files.len() <= k { s.files.push(PartialDeletes { parts: [], next: [] }) }
+}
+
+fn PartialDeletes.flush(mut g: PartialDeletes) {
+    if g.next.len() == 0 { return }
+    if !ascends(g.next) { g.next.sort() }
+    g.parts.push(bitmap.Roaring64.from_sorted(g.next))
+    g.next.clear()
+    if g.parts.len() >= MOST_PARTS {
+        let one: bitmap.Roaring64 = bitmap.Roaring64.union_all(mut g.parts)
+        g.parts.push(move one)
+    }
 }
 
 /// Sequence numbers of the delete files and of the data files, and the partition each is in.
@@ -823,16 +855,24 @@ impl Sink<Ages> for Positions {
                 bits = bits & (bits - 1)
                 let f: u32 = b.ids[0][i]
                 if seq < ages.data[f.to_u64()] || part != ages.data_parts[f.to_u64()] || b.ints[1][i] < 0 { continue }
-                s.file.push(f)
-                s.pos.push(b.ints[1][i].to_u64())
+                let k: u64 = f.to_u64()
+                s.hold(k)
+                s.files[k].next.push(b.ints[1][i].to_u64())
+                if s.files[k].next.len() >= GATHER_AT_ONCE { s.files[k].flush() }
             }
         }
     }
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) {
-        s.file.append_copy(other.file)
-        s.pos.append_copy(other.pos)
+        let k: u64 = 0
+        for x in move other.files {
+            let g: PartialDeletes = move x
+            g.flush()
+            s.hold(k)
+            for p in move g.parts { s.files[k].parts.push(move p) }
+            k += 1
+        }
     }
-    fn fork(_s: Self) -> Self { Positions { file: [], pos: [] } }
+    fn fork(_s: Self) -> Self { Positions { files: [] } }
 }
 
 /// Reads the position delete files that name a surviving file, with that as the scan's filter.
@@ -880,21 +920,19 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
     let dp: Plan = Plan.new(move files, spec, opt)
     p.lend_footers(mut dp)
     if dp.opt.part == 0 || pool.workers() == 0 { return }
-    let r: ScanResult<Positions> = run_plan<Ages, Positions>(dp, pool, ages, Positions { file: [], pos: [] })?
-    for i in 0..r.sink.file.len() { p.files[r.sink.file[i].to_u64()].deleted.push(r.sink.pos[i]) }
+    let r: ScanResult<Positions> = run_plan<Ages, Positions>(dp, pool, ages, Positions { files: [] })?
+    let k: u64 = 0
+    for x in move r.sink.files {
+        let g: PartialDeletes = move x
+        g.flush()
+        // After a vector's positions, which are all there are for its file.
+        if g.parts.len() > 0 { p.files[k].deleted = bitmap.Roaring64.union_all(mut g.parts) }
+        k += 1
+    }
     for i in 0..p.files.len() {
-        if p.files[i].deleted.len() > 1 { sort_distinct(mut p.files[i].deleted) }
         // A vector's positions were taken off before.
         if !p.files[i].vector { uncount(mut p.files[i], data[i].rows) }
     }
-}
-
-priv fn sort_distinct(mut xs: Vec<u64>) {
-    let ordered: bool = true
-    for i in 1..xs.len() { if xs[i - 1] >= xs[i] { ordered = false } }
-    if ordered { return }
-    xs.sort()
-    xs.dedup()
 }
 
 /// Whether delete file `d` can name one of the `sorted` data files.
