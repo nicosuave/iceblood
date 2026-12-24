@@ -1,0 +1,239 @@
+/// How many bulk requests a pool keeps in flight.
+///
+/// More connections raise throughput until the link is full. Past that they lower it: a client link that moved 78 to 91 MB/s
+/// over 8 to 32 connections to S3 moved 53 to 61 over 64. No fixed number fits both that link and one of 100 Gbit/s, so a
+/// controller searches for the knee of the throughput curve, as Polars does (`cloud/concurrency/knee.rs`): it raises the limit
+/// while that raises the rate at which bytes arrive, and otherwise goes back. Its safeguards are Polars' too:
+/// - The rate counts only while requests wait for the limit. Else the scan, decoding or latency is what limits it.
+/// - After a change, a round trip passes before measuring, and requests over a lowered limit drain first.
+/// - The limit is held once found, and probed again at growing intervals.
+/// - A rate that collapses starts the search over.
+///
+/// Until the knee is found, the limit also doubles as soon as half of what it lets in flight arrives within a round trip.
+/// Requests then spend their time waiting for the store, and the link has room for twice as many (BBR's window of two
+/// bandwidth-delay products). That takes one round trip where a measurement takes several.
+///
+/// Different from Polars: requests are counted rather than bytes, since the number of flows is what costs throughput, and small
+/// requests count for less. The search starts at [[START]] connections instead of a few, so that a fast link needs no ramp.
+namespace objstore
+
+/// A request's weight is one for each `UNIT` bytes, at most `FULL`, which is a connection of its own.
+priv const UNIT: u64 = 262_144
+priv const FULL: u64 = 4
+/// Requests up to this length, such as footers and page indexes, never wait: their cost is a round trip, not bandwidth.
+priv const LIGHT: u64 = 65_536
+/// Connections at first, and the fewest that the search tries. Both grow with the workers.
+priv const START: u64 = 32
+priv const LEAST: u64 = 8
+/// How long to measure for: two round trips within these bounds.
+priv const SAMPLE_NS: u64 = 100_000_000
+priv const MAX_SAMPLE_NS: u64 = 500_000_000
+/// The first pause between two probes of a limit that was found. It doubles with each that finds nothing better.
+priv const PROBE_NS: u64 = 3_000_000_000
+priv const MAX_PROBE_NS: u64 = 60_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    /// Nothing is measured yet at the current limit.
+    First
+    /// Raising the limit by half while the rate grows by a fifth.
+    Up
+    /// Halving it while the rate grows by a tenth, after raising it lowered the rate.
+    Down
+    Hold
+    /// Trying a quarter more than the limit that was found.
+    Probe
+}
+
+/// The state that a pool's loops share.
+@derive(Copy)
+priv struct Gate {
+    priv most: u64,
+    priv least: u64,
+    /// The weight that may be in flight, and what is, over all loops.
+    priv limit: u64,
+    priv held: u64 = 0,
+    /// The bytes that this weight stands for.
+    priv coming: u64 = 0,
+    /// Bytes that have arrived, and when and at what count the current round trip began.
+    priv bytes: u64 = 0,
+    priv trip_ns: u64 = 0,
+    priv trip_bytes: u64 = 0,
+    priv phase: Phase = .First,
+    /// The best limit so far and the rate it had.
+    priv best: u64 = 0,
+    priv best_bps: u64 = 0,
+    /// Since when it is measuring or, unless `timing`, waiting for a change to take effect. 0 if neither.
+    priv from_ns: u64 = 0,
+    priv from_bytes: u64 = 0,
+    priv timing: bool = false,
+    /// When a request last had to wait.
+    priv denied_ns: u64 = 0,
+    priv probe_at: u64 = 0,
+    priv pause_ns: u64 = PROBE_NS,
+}
+
+priv fn new_gate(max_conns: u64, workers: u64) -> Gate {
+    let most: u64 = std.num.max(max_conns, 1) * FULL
+    Gate { most: most, least: std.num.min(std.num.max(LEAST, workers) * FULL, most), limit: std.num.min(std.num.max(START, workers * 2) * FULL, most) }
+}
+
+/// What `p` counts for, or 0 if it never waits.
+priv fn weight(p: Part) -> u64 {
+    let n: u64 = p.len - std.num.min(p.skip, p.len)
+    if (p.want != .Range && p.want != .Tail) || n <= LIGHT { 0 } else { std.num.min((n - 1) / UNIT + 1, FULL) }
+}
+
+/// Lets a request of weight `w` start, unless the limit is reached. A loop that holds nothing always may start one, so that
+/// none depends on another's worker to get on.
+priv fn let_in(mut g: Gate, w: u64, len: u64, holds: u64, now: u64) -> bool {
+    if holds > 0 && g.held + w > g.limit {
+        g.denied_ns = now
+        return false
+    }
+    g.held += w
+    g.coming += len
+    true
+}
+
+/// Measures, and moves the limit when a measurement is complete. `trip` is the time to a first byte.
+priv fn step_gate(mut g: Gate, now: u64, trip: u64) {
+    let settle: u64 = std.num.clamp(trip, 10_000_000, MAX_SAMPLE_NS)
+    if now > g.denied_ns + 2 * settle || g.held * 4 > g.limit * 5 {
+        g.from_ns = 0
+        g.trip_ns = 0
+        return
+    }
+    if g.has_room(now, settle) {
+        g.limit = std.num.min(g.limit * 2, g.most)
+        g.phase = .First
+        return g.restart(now, false)
+    }
+    // Until something arrives there is nothing to time.
+    let waits: bool = g.from_ns > 0 && !g.timing && g.bytes == g.from_bytes
+    if g.from_ns == 0 || waits { return g.restart(now, false) }
+    if !g.timing {
+        if now >= g.from_ns + settle { g.restart(now, true) }
+        return
+    }
+    if now < g.from_ns + std.num.clamp(2 * trip, SAMPLE_NS, MAX_SAMPLE_NS) { return }
+    let before: u64 = g.limit
+    g.judge((g.bytes - g.from_bytes) * 1_000_000 / ((now - g.from_ns) / 1000), now)
+    g.restart(now, g.limit == before)
+}
+
+/// Whether half of what the limit lets in flight arrived within one round trip, before the knee is found.
+priv fn Gate.has_room(mut g: Gate, now: u64, trip: u64) -> bool {
+    if (g.phase != .First && g.phase != .Up) || g.limit >= g.most || g.held == 0 { return false }
+    if g.trip_ns == 0 || g.bytes == g.trip_bytes || now > g.trip_ns + trip {
+        g.trip_ns = now
+        g.trip_bytes = g.bytes
+        return false
+    }
+    if (g.bytes - g.trip_bytes) * 2 < g.coming / g.held * g.limit { return false }
+    g.trip_ns = 0
+    true
+}
+
+priv fn Gate.restart(mut g: Gate, now: u64, timing: bool) {
+    g.from_ns = now
+    g.from_bytes = g.bytes
+    g.timing = timing
+}
+
+/// Decides on the next limit, after bytes arrived at `bps` under the current one.
+priv fn Gate.judge(mut g: Gate, bps: u64, now: u64) {
+    match g.phase {
+        .First => g.climb(bps, now)
+        .Up => if bps * 5 >= g.best_bps * 6 { g.climb(bps, now) } else if bps * 10 < g.best_bps * 9 && g.best > g.least {
+            g.phase = .Down
+            g.limit = std.num.max(g.best / 2, g.least)
+        } else { g.hold(now) }
+        .Down => if bps * 10 >= g.best_bps * 11 {
+            g.best = g.limit
+            g.best_bps = bps
+            if g.limit > g.least { g.limit = std.num.max(g.limit / 2, g.least) } else { g.hold(now) }
+        } else { g.hold(now) }
+        .Hold => {
+            if bps * 2 < g.best_bps {
+                g.phase = .First
+                g.pause_ns = PROBE_NS
+                return
+            }
+            g.best_bps = (g.best_bps * 3 + bps) / 4
+            if now >= g.probe_at && g.limit < g.most {
+                g.phase = .Probe
+                g.limit = std.num.min(g.best * 5 / 4, g.most)
+            }
+        }
+        .Probe => if bps * 10 >= g.best_bps * 11 {
+            g.pause_ns = PROBE_NS
+            g.climb(bps, now)
+        } else {
+            g.pause_ns = std.num.min(g.pause_ns * 2, MAX_PROBE_NS)
+            g.hold(now)
+        }
+    }
+}
+
+/// Takes the current limit for the best and tries a higher one.
+priv fn Gate.climb(mut g: Gate, bps: u64, now: u64) {
+    g.best = g.limit
+    g.best_bps = bps
+    if g.limit >= g.most { return g.hold(now) }
+    g.phase = .Up
+    g.limit = std.num.min(g.limit * 3 / 2, g.most)
+}
+
+priv fn Gate.hold(mut g: Gate, now: u64) {
+    g.phase = .Hold
+    g.limit = g.best
+    g.probe_at = now + g.pause_ns
+}
+
+/// Tells the pool what loop `l` has in flight and what has arrived. The weight is counted anew each time, so whatever way a
+/// request ended, it holds nothing afterwards.
+priv fn tell_gate(mut l: Loop, now: u64) {
+    let (holds, coming): (u64, u64) = (0, 0)
+    for c in l.conns {
+        if c.job is .Some(p) && weight(p) > 0 {
+            holds += weight(p)
+            coming += p.len
+        }
+    }
+    let (had, had_bytes, came, trip): (u64, u64, u64, u64) = (l.held, l.held_bytes, l.stats.bytes - l.told, l.stats.ttfb_ns)
+    if holds == 0 && had == 0 && came == 0 { return }
+    l.held = holds
+    l.held_bytes = coming
+    l.told = l.stats.bytes
+    l.stats.bulk_limit = Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 {
+        b.gate.held = b.gate.held + holds - had
+        b.gate.coming = b.gate.coming + coming - had_bytes
+        b.gate.bytes += came
+        step_gate(mut b.gate, now, trip)
+        b.gate.limit / FULL
+    })
+}
+
+/// Whether `p` may start now. Counts it if so.
+priv fn admitted(mut l: Loop, p: Part, now: u64) -> bool {
+    let w: u64 = weight(p)
+    if w == 0 { return true }
+    let (holds, len): (u64, u64) = (l.held, p.len)
+    let ok: bool = Shared.with_mutex<Board, bool>(l.board, |mut b: Board| -> bool { let_in(mut b.gate, w, len, holds, now) })
+    if ok {
+        l.held += w
+        l.held_bytes += len
+    }
+    ok
+}
+
+/// Gives back what `l` holds, all of whose requests are gone.
+priv fn leave_gate(l: Loop) {
+    let (had, bytes): (u64, u64) = (l.held, l.held_bytes)
+    if had == 0 { return }
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
+        b.gate.held -= had
+        b.gate.coming -= bytes
+    })
+}
