@@ -15,6 +15,7 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 | `large.py BIN LAKE DATA` | Compares and times top-k and filter queries over `emb`; make it with 200,000 rows |
 | `approx.py BIN LAKE SEED N` | Fills, indexes, adds to, deletes from and reindexes a random table, and compares `N` searches through its indexes with exact ones. Needs no data |
 | `recall.py BIN LAKE TABLE DATA/q.npy [N] [K] [LISTS...]` | How many of the true nearest rows an index finds, and how fast. The table has `id` and `emb`, and an index for cosine. With a filter in the environment variable `WHERE`, compared with the exact search. Use `WHERE=true` for a table with deleted rows |
+| `remote.py S3SIM DATA/q.npy N K LISTS BIN@ROOT...` | Recall, requests, bytes and latency over the simulated S3, for several builds or several copies of the lake of `mk_s3.py`. Each query is its own process |
 | `region.py LAKE TABLE N` | Prints a filter for `WHERE` that keeps the `N` rows most like one row, far from most queries |
 | `prepare.py DATA` | Turns the download below into arrays |
 | `mk_set.py DATA LAKE` | Makes `emb` and `q.npy` from another of VectorDBBench's sets, such as `openai_medium_500k` |
