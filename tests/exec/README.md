@@ -19,6 +19,9 @@ and texts, ending in rows, totals, groups or first rows.
 
 `large_pages.py BIN LAKE QUERIES` adds up what a folder of queries takes with and without large memory pages.
 
+`pairs_first_speed.py BIN LAKE [OPTIONS...]` times `count(DISTINCT v) GROUP BY k` with and without `pairs-first`, and in DuckDB,
+with the peak memory of iceblood's process.
+
 `distinct_merge_speed.py BIN [OTHER_BIN]` times count(distinct) over 20 values a group, one heavy group and ROLLUP, with 4
 and 32 workers.
 

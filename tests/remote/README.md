@@ -42,9 +42,10 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `screen_bytes.py BUCKET_DIR ICEBLOOD..`: bytes and time of an aggregate over text keys cast to BIGINT, of which a join wants three, over a fast and a slow link.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
-  round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Needs `pyiceberg`.
+  round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Six tables
+  with 72 manifests, and one with 110, must request all of them at once. Needs `pyiceberg`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
-- `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, from a store and a catalog of its own (`$S3SIM`).
+- `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, with 4 and 16 workers, from a store and a catalog of its own (`$S3SIM`).
 - `S3SIM=.. merge_deletes.py ICEBLOOD..`: a sum over a table that lost 154M rows to position deletes, from a store without delays: decoding delete files and building the bitmaps. Needs `pyiceberg` and 700 MB of disk.
 - `last_group.py S3SIM ICEBLOOD [OTHER]`: 208 small reads that all belong to one row group, with many and with few connections per worker. Needs `pyarrow`.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
@@ -55,6 +56,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `s3_probe.py [REGION BUCKET KEY OTHER_BUCKET]`: how real S3 treats connections: tickets, idle timeouts, requests a connection, pipelining,
   other buckets on one connection, times by range size. Reads a public bucket without credentials.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
+- `columns.py ICEBLOOD|duckdb BUCKET QUERY.sql`: bytes requested by table and column, for iceblood or DuckDB on the same Iceberg tables. Needs `nginx`, `pyarrow`
+  and DuckDB's extensions.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
 - `tl.py BIN BUCKET FILE..`: cores in use and MB/s, every 50 ms.
 - `prof.sh BIN BUCKET FILE..`: `perf` over several queries. `PERF` names the program.

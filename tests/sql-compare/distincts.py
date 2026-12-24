@@ -1,6 +1,6 @@
 # count(distinct) and other distinct aggregates over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N [sets].
 # With `sets` all queries with keys use grouping sets.
-# A third of the queries with keys use ROLLUP, CUBE or GROUPING SETS. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
+# A third of the queries with keys use ROLLUP, CUBE or GROUPING SETS. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit, and half without grouping by keys and values first.
 from place import TESTS
 import sys,os,math,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
@@ -51,7 +51,7 @@ for i in range(N):
     try: want=[[norm(v) for v in x] for x in c.execute(q).fetchall()]
     except duckdb.Error as e: err+=1; print(str(e)[:150]) if err<3 else 0; continue
     rows+=len(want)>0
-    opt=C([[],[],['--memory',C(['1','4','16','40'])]])
+    opt=C([[],[],['--memory',C(['1','4','16','40'])]])+C([[],['--without','pairs-first']])
     r=subprocess.run([B,'--no-init',*opt,q],capture_output=True,text=True)
     got=[[norm(v) for v in (x or [''])] for x in csv.reader(io.StringIO(r.stdout))][1:]
     if r.returncode or len(got)!=len(want) or not all(len(x)==len(y) and all(map(same,x,y)) for x,y in zip(got,want)):
