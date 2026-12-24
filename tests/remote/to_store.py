@@ -9,7 +9,7 @@ src, dst, url = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.
 
 
 def moved(x):
-    if isinstance(x, str): return x.replace('file://' + src + '/', url + '/')
+    if isinstance(x, str): return x.replace('file://' + src + '/', url + '/').replace(src + '/', url + '/')
     if isinstance(x, dict): return {k: moved(v) for k, v in x.items()}
     if isinstance(x, list): return [moved(v) for v in x]
     return x

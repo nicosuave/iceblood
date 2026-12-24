@@ -22,10 +22,15 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - `rowid` pseudo-column (`BIGINT`, 0-based), for example for deduplication: `DELETE FROM t WHERE rowid NOT IN (SELECT min(rowid) FROM t GROUP BY a, b)`. Range predicates on `rowid` prune data files and row groups
+- `TIMESTAMP '2026-09-21 00:00:00 America/Los_Angeles'`: `TIMESTAMP` and `DATE` ignore a trailing zone name or offset; `TIMESTAMPTZ` applies it
 - `ts AT TIME ZONE 'Europe/Berlin'`: converts a local `TIMESTAMP` in that zone to `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local `TIMESTAMP`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
 - `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. Each group returns one of its input values
 - `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
 - `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
+- Column references by position in `FROM`: `SELECT #2, #1 FROM t`; in `ORDER BY`, `#1` is the first output column
+- `LIKE` and `ILIKE` with a pattern from a column or expression; list operators `@>`, `<@` (containment), and `&&` (overlap); PostgreSQL escape strings (`E'a\n'`)
+- Backtick-quoted identifiers, `FROM VALUES (1), (2) AS t(x)` without parentheses, `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses, `INTERVAL DAY TO SECOND` as a cast target, and `m.key` for `m['key']` on a `MAP`
+- Implicit casts: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`)
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
@@ -216,6 +221,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `BIGNUM`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
+- Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
 - Subqueries inside lambdas and map-producing aggregate functions
 
 ### Planner limits

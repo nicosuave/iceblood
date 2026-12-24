@@ -10,9 +10,10 @@ export -f one
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
 sql-compare/words.py
+sql-compare/fuzz.py 1 600
 security/places.py
 security/files.py
-sql-compare/fuzz.py 1 600
+plain-parquet/large_pages.py
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
