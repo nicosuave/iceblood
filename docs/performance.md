@@ -82,6 +82,7 @@ sort 1 keys
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `retries`, `throttles`, `timeouts`, `hedges` | Transient storage errors and speculative hedged requests issued for slow responses |
+| `send_wait_ns`, `away_ns` | Longest time a request waited before it left, and longest time a worker stayed away from connections in use |
 
 ## Request concurrency
 
