@@ -1,0 +1,217 @@
+/// Groups that upper bounds rule out before they are merged.
+///
+/// Every worker has a share of a group's rows, so none knows whether the group is among the first of an `ORDER BY count(*) DESC
+/// LIMIT n`. But if the shares of all groups whose hashes agree in some bits are added up, no group of theirs has more than the sum.
+/// And if one worker's table alone has `n` groups with a share of `t`, no group with less than `t` matters. What a bin holds below
+/// that is dropped where it is, with its strings, so the merge only gets the groups that may win. `HAVING count(*) > x` gives `t` by itself.
+///
+/// The bins are ClickHouse's (`AdaptiveTopKPruning`, 2^18 of them). It fills them while the workers scan and raises `t` as partitions
+/// are merged, which spares it reading what it staged. Here `t` is known before the merge begins. Sums that aren't negative work as counts do.
+namespace exec
+
+/// So many bins, by bits.
+priv const COUNT_BITS: u64 = 18
+
+/// Where the shares of a value to be bounded come from.
+@derive(Copy)
+priv enum Shares {
+    Rows
+    Counts(u64)
+    Sums(u64)
+}
+
+@inline
+priv fn Part.shares(x: Part, from: Shares) -> [i64] from { x } {
+    match from {
+        .Rows => x.rows[0..x.rows.len()],
+        .Counts(s) => if x.states[s].counted { x.states[s].count[0..x.states[s].count.len()] } else { x.rows[0..x.rows.len()] },
+        .Sums(s) => x.states[s].a[0..x.states[s].a.len()],
+    }
+}
+
+/// What the shares of an aggregate are, if they are whole numbers that add up to it.
+priv fn Prog.shares_of(p: Prog, i: u64) -> Option<Shares> {
+    let a: view AggOut = p.aggs[i]
+    let .Some(s) = a.state else { return if a.kind == .Count { .Some(.Rows) } else { .None } }
+    if a.kind == .Count { return .Some(.Counts(s)) }
+    if a.kind == .Sum && p.states[s].kind == .SumInt { .Some(.Sums(s)) } else { .None }
+}
+
+/// The aggregate that decides, and the least it has to be if a filter says so.
+priv fn Prog.decider(p: Prog) -> Option<(Shares, Option<i64>)> {
+    for i in 0..p.aggs.len() {
+        let .Some((lo, _)) = p.aggs[i].keep else { continue }
+        if lo > 0 { if p.shares_of(i) is .Some(s) { return .Some((s, .Some(lo))) } }
+    }
+    // The first groups before a filter needn't be those after it.
+    if p.aggs.any(|a: AggOut| -> bool { a.keep is .Some(_) }) { return .None }
+    let .Some(b) = p.best else { return .None }
+    let .Some(i) = p.best_at() else { return .None }
+    let .Some(s) = p.shares_of(i) else { return .None }
+    // A sum over no rows is null.
+    if !b.key.descending || b.want == 0 || b.key.nulls_first && s is .Sums(_) { return .None }
+    .Some((s, .None))
+}
+
+/// What a worker's tables say of the shares.
+@derive(Copy)
+priv struct Weighed {
+    priv floor: i64,
+    priv total: u64,
+    priv negative: bool,
+}
+
+/// Adds up the shares, and finds one that `want` groups of a single table reach, if any has so many.
+@overflow(wrap)
+priv fn Worker.weigh(w: Worker, from: Shares, want: u64) -> Weighed {
+    let out = Weighed { floor: 0, total: 0, negative: false }
+    let room: u64 = std.num.max(want * 2, LEAST_NEAR)
+    let near: Vec<i64> = []
+    for x in w.parts {
+        let xs: [i64] = x.shares(from)
+        let (low, sum): (i64, u64) = (0, 0)
+        for v in xs {
+            low = if v < low { v } else { low }
+            sum = std.u64.saturating_add(sum, v.to_u64())
+        }
+        out.negative = out.negative || low < 0
+        out.total = std.u64.saturating_add(out.total, sum)
+        // Where nobody looked for equal keys, `want` groups may be fewer.
+        if x.loose || want == 0 || x.n < want { continue }
+        near.clear()
+        for v in xs {
+            if v <= out.floor { continue }
+            near.push(v)
+            if near.len() == room { out.floor = nth_most(mut near, want) }
+        }
+        if near.len() >= want { out.floor = nth_most(mut near, want) }
+    }
+    out
+}
+
+/// The `n`th greatest of `xs`, which only keeps what is greater or stands before it.
+priv fn nth_most(mut xs: Vec<i64>, n: u64) -> i64 requires n > 0 && n <= xs.len() {
+    xs.sort()
+    let less: u64 = xs.len() - n
+    let kept: Vec<i64> = xs[less..xs.len()].to_vec()
+    xs = move kept
+    xs[0]
+}
+
+/// The bin of each group of `x`. `halves` has the hashes of the strings in the worker's dictionaries that keys use.
+@overflow(wrap)
+priv fn Part.bins(x: Part, p: Prog, halves: Vec<Vec<u32>>) -> Vec<u32> {
+    let hs: Vec<u64> = Vec.filled<u64>(x.n, 0)
+    for k in 0..x.keys.len() {
+        let xs: [i64] = x.keys[k]
+        if p.meta[p.outs[k].to_u64()].names is .Own(d) {
+            let of: [u32] = halves[d]
+            for e in 0..x.n { hs[e] = mix(hs[e], if x.is_null(e, k) { 0 } else { of[xs[e].to_u64()].to_i64() }) }
+        } else if x.marks.len() > 0 { for e in 0..x.n { hs[e] = mix(hs[e], if x.is_null(e, k) { 0 } else { xs[e] }) } } else { for e in 0..x.n { hs[e] = mix(hs[e], xs[e]) } }
+    }
+    [((h * PRIME) >> (64 - COUNT_BITS)).to_u32() for h in hs]
+}
+
+@inline
+@overflow(wrap)
+priv fn Part.is_null(x: Part, e: u64, k: u64) -> bool { x.marks.len() > 0 && (x.marks[e] >> k) & 1 != 0 }
+
+/// Drops the groups of all workers that the bounds rule out, and the strings that only they had.
+priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.tasks.Tasks } {
+    if p.sets_of.len() > 0 || p.outs.len() == 0 { return }
+    let .Some((from, least)) = p.decider() else { return }
+    let (groups, parts): (u64, u64) = (0, 0)
+    for w in ws {
+        parts += w.parts.len()
+        for x in w.parts {
+            groups += x.n
+            // An error of a group that is dropped would go missing.
+            if !x.states.all(|s: State| -> bool { s.sure(p.aggs) && !s.wide }) { return }
+        }
+    }
+    if parts < 2 || groups < SPLIT_GROUPS { return }
+    for s in 0..p.states.len() {
+        if p.states[s].kind != .SumInt { continue }
+        let bound: u64 = 0
+        for w in ws { for x in w.parts { bound = std.u64.saturating_add(bound, x.states[s].bound) } }
+        if bound > MAX_BOUND { return }
+    }
+    let want: u64 = if least is .Some(_) { 0 } else if p.best is .Some(b) { b.want } else { 0 }
+    let found: Vec<Weighed> = std.tasks.par_map<Worker, Weighed>(ws, |w: Worker| -> Weighed { w.weigh(from, want) })
+    let floor: i64 = least ?? 0
+    let total: u64 = 0
+    for f in found {
+        if f.negative { return }
+        floor = std.num.max(floor, f.floor)
+        total = std.u64.saturating_add(total, f.total)
+    }
+    // Most bins reach what the average one holds.
+    if floor <= 0 || floor.to_u64() <= total >> COUNT_BITS { return }
+    let size: u64 = 1u64 << COUNT_BITS
+    let keyed: Vec<bool> = Vec.filled<bool>(used.len(), false)
+    for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { keyed[d] = true } }
+    let filled: Vec<(Vec<Vec<u32>>, Vec<u64>)> = std.tasks.par_map<Worker, (Vec<Vec<u32>>, Vec<u64>)>(ws, |w: Worker| -> (Vec<Vec<u32>>, Vec<u64>) {
+        let halves: Vec<Vec<u32>> = [if keyed[d] { w.own[d].halves() } else { [] } for d in 0..keyed.len()]
+        let sums: Vec<u64> = Vec.filled<u64>(size, 0)
+        let bins: Vec<Vec<u32>> = []
+        for x in w.parts {
+            let of: Vec<u32> = x.bins(p, halves)
+            add_shares(of, x.shares(from), mut sums.slice_mut(0, size))
+            bins.push(move of)
+        }
+        (move bins, move sums)
+    })
+    let bound: Vec<u64> = Vec.filled<u64>(size, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut bound.slice_mut(0, size), size / 16, |k: u64, mut to: [u64]| {
+        let at: u64 = k * (size / 16)
+        for (_, sums) in filled { for i in 0..to.len() { to[i] = std.u64.saturating_add(to[i], sums[at + i]) } }
+    })
+    std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |k: u64, mut some: [Worker]| {
+        for q in 0..some[0].parts.len() {
+            let at: Vec<u32> = reaching(filled[k].0[q], bound, floor.to_u64())
+            if at.len() * 4 > some[0].parts[q].n * 3 { continue }
+            let x: Part = some[0].parts[q].choose(at)
+            x.loose = some[0].parts[q].loose
+            x.sorted = some[0].parts[q].sorted
+            some[0].parts[q] = move x
+        }
+        some[0].drop_empty()
+        for d in 0..used.len() { if used[d] { some[0].keep_strings(p, d) } }
+    })
+}
+
+priv fn Worker.drop_empty(mut w: Worker) { w.parts.retain(|x: Part| -> bool { x.n > 0 }) }
+
+@overflow(wrap)
+priv fn add_shares(bins: [u32], xs: [i64], mut sums: [u64]) requires xs.len() >= bins.len() && sums.len() == 1u64 << COUNT_BITS {
+    for i in 0..bins.len() {
+        let b: u64 = bins[i].to_u64() & ((1u64 << COUNT_BITS) - 1)
+        sums[b] = std.u64.saturating_add(sums[b], xs[i].to_u64())
+    }
+}
+
+/// The groups whose bin holds at least `floor`.
+@overflow(wrap)
+priv fn reaching(bins: [u32], bound: [u64], floor: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..bins.len() { if bound[bins[i].to_u64()] >= floor { out.push(i.to_u32()) } }
+    out
+}
+
+/// So many times more strings than groups are left make a new dictionary for those worth it.
+priv const STRINGS_LEFT: u64 = 4
+
+/// Replaces dictionary `d` by one with only the strings that the groups name, if those are few.
+priv fn Worker.keep_strings(mut w: Worker, p: Prog, d: u64) {
+    let keys: Vec<u64> = [k for k in 0..p.outs.len() if p.meta[p.outs[k].to_u64()].names == .Own(d)]
+    let states: Vec<u64> = [s for s in 0..p.states.len() if p.states[s].names == .Own(d)]
+    let named: u64 = 0
+    for x in w.parts { named += x.n * (keys.len() + states.len()) }
+    if named * STRINGS_LEFT > w.own[d].len() { return }
+    let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
+    for q in 0..w.parts.len() {
+        for k in keys { for e in 0..w.parts[q].n { if !w.parts[q].is_null(e, k) { w.parts[q].keys[k][e] = w.own[d].intern(old.at(w.parts[q].keys[k][e].to_u64())).to_i64() } } }
+        for s in states { for e in 0..w.parts[q].states[s].a.len() { if w.parts[q].states[s].a[e] >= 0 { w.parts[q].states[s].a[e] = w.own[d].intern(old.at(w.parts[q].states[s].a[e].to_u64())).to_i64() } } }
+        if w.parts[q].sorted is .Some(k) { if keys.contains(k) { w.parts[q].sorted = .None } }
+    }
+}
