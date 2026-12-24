@@ -24,6 +24,9 @@ apps/notebook/build.sh iceblood-notebook --release     # opened by `iceblood not
 - **Session state**: All cells share one session, so temporary tables, variables, `USE`, `ATTACH`, and open transactions carry over in the order the cells run.
 - **Completion**: Keywords, functions, tables, namespaces, and columns appear while typing. Up and Down choose, Tab or Enter inserts, Escape closes, and Ctrl-Space opens the list. Not available while a statement runs.
 - **Errors**: Shown under the cell with line and column. *Run all* stops at the first failing cell.
+- **Run cell and downstream**: Runs the cell and the cells that read it, directly or through others. *Run stale cells* in the command palette does so for all cells edited since their last run.
+- **Format SQL**: Puts each clause on its own line and breaks lists and conditions that exceed 80 columns. Only whitespace changes; a statement with an open quote or parenthesis is left as it is.
+- **Hide code**: Collapses the statement to its first line. Not saved in the file.
 - **Cancellation**: *Stop* cancels the running statement and keeps the session.
 
 ## File format
@@ -51,12 +54,33 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 
 The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above the table is that of the whole result.
 
-- **Sorting**: Click a column header for ascending, descending, and original order. Applies to the received rows.
-- **Search**: Filters the received rows, ignoring case.
-- **Copy**: Copies the visible rows with a header as tab-separated text.
+- **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
+- **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, hides, or inspects the column.
+- **Column filters**: Shown above the table, where they can be changed or removed. All must hold.
+- **Columns**: Shows and hides columns.
+- **Search**: Filters the rows by the text in any visible column, ignoring case.
+- **Selection**: Drag over cells, or Shift-click to extend; click a row number for the whole row. Count, sum, average, minimum, and maximum are shown below the table, and Ctrl-C copies the cells without a header.
+- **Full values**: Double-click a cell.
+- **Copy**: Copies the visible rows and columns with a header as tab-separated text.
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
+
+| Column type | Filter operators |
+|---|---|
+| Text and other | Contains, does not contain, is, is not, is empty, is not empty |
+| Numeric | =, ≠, >, ≥, <, ≤, is empty, is not empty |
+| Temporal | is, ≠, before, on or before, after, on or after, is empty, is not empty |
+| Boolean | is true, is false, is empty, is not empty |
+
+Sorting, filters, search, and hidden columns apply to the received rows of the table and are not saved in the file. Use `ORDER BY` and `WHERE` to cover all rows.
+
+### Inspector
+
+The button at the right of the title bar opens a panel with two tabs:
+
+- **Results**: Each column of a result with its type, share of nulls, and distribution, or its most frequent values. Select a column for its statistics: distinct values, minimum, maximum, mean, standard deviation, and quartiles. Computed from the received rows; the panel says so if the result has more.
+- **Queries**: The last 200 runs with time, duration, and row count or error. Kept while the window is open.
 
 ## Pivot tables
 
@@ -177,8 +201,14 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 
 ## Sidebar
 
-- **Files**: `.sql` and `.sqlnb` files in the notebook's folder.
+- **Files**: `.sql` and `.sqlnb` files in the notebook's folder, searchable by name. The menu of a file renames, duplicates, or deletes it. Deleting is permanent.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. Tables have actions to preview 100 rows, insert the name into the cell, and copy it.
+
+## Command palette
+
+Ctrl-K lists all actions and shortcuts. With a search text it also finds the notebooks of the folder by name and by content; up to 500 files of at most 1 MiB are searched. Opening a content match goes to it.
+
+*Export as HTML* and *Export as Markdown* write the notebook with up to 100 rows of each result. The HTML file has no scripts, contains charts as SVG, and has a stylesheet for printing. The Markdown file has the rows of a chart's result instead of the chart.
 
 ## Keyboard shortcuts
 
@@ -194,6 +224,10 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 | Ctrl-Up / Ctrl-Down | Move the cell |
 | Delete, Ctrl-Z | Delete the cell / restore it |
 | Ctrl-/ | Toggle comments on the selected lines |
+| Ctrl-K | Open the command palette |
+| Ctrl-F, then Enter / Shift-Enter | Find in SQL and Markdown cells, next / previous match |
+| Ctrl-Alt-O | Format the SQL of the cell |
+| Ctrl-. | Stop the running statements |
 | Ctrl-S | Save |
 | Ctrl-= / Ctrl-- / Ctrl-0 | Zoom in / out / reset |
 
@@ -205,5 +239,6 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 - Other chart types, and reference lines are not implemented.
 - Charts are exported as SVG only, not as PNG.
+- Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
 - Light or dark mode follows the system when the window opens, and can be switched in the sidebar.
