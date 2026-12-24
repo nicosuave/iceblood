@@ -7,6 +7,8 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | Page | Description |
 |---|---|
 | [Getting started](getting-started.md) | Build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
+| [Interactive shell](shell.md) | Line editing, dot commands, output formats, scripts from standard input, and history |
+| [Notebook](notebook.md) | `iceblood notebook`: SQL and Markdown cells in a native window, file format, and shortcuts |
 | [SQL reference](sql.md) | Supported statements, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
 | [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
 | [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (568/569) |
@@ -17,6 +19,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Tables and maintenance](tables.md) | DDL, DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), views, time travel, changelogs, metadata tables, and compaction |
 | [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
 | [Server and ADBC](server.md) | `iceblood serve`, Arrow IPC over HTTP, TLS/bearer auth, and the ADBC driver |
+| [WebAssembly](webassembly.md) | Building and embedding the engine in web pages, CORS, browser support, and benchmarks against DuckDB-Wasm |
 | [Performance and tuning](performance.md) | Scan pruning, `EXPLAIN ANALYZE`, `--profile`, `--stats`, CLI flags, caching, and memory/spilling |
 | [Tracing](tracing.md) | OpenTelemetry traces over OTLP: spans, trace context, privacy, and configuration |
 

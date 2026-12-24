@@ -25,6 +25,10 @@ def moments(zone):
         if turns: out.append(R.choice(turns) + R.choice([-90000, -5400, -3600, -1800, -1, 0, 1, 1800, 3600, 7200, 86400]))
     return out
 
+LITERALS = []  # What the session's clocks show at some of the round's moments.
+
+def literal(): return "'" + R.choice(LITERALS) + "'"
+
 def interval():
     return R.choice(['interval 1 day', 'interval 1 month', 'interval 3 hours', 'interval 90 minutes', "interval '1 day 2 hours'", 'interval (i) day', 'interval (i) hour', 'interval (i) month'])
 
@@ -43,7 +47,8 @@ def expression():
                      lambda: f"date_part('{part}', {x})", lambda: f"{x} {R.choice(['<', '=', '>='])} {R.choice(['n', 'd', y, chr(39) + '2024-07-01 12:00' + chr(39)])}",
                      lambda: f"date_diff('{R.choice(['hour', 'day', 'month', 'week', 'year'])}', {x}, {y})", lambda: f"strftime({x}, '%Y-%m-%d %H:%M:%S')", lambda: f"last_day({x})", lambda: f"dayname({x})",
                      lambda: f"{x} at time zone '{R.choice(ZONES)}'", lambda: f"n at time zone '{R.choice(ZONES)}'", lambda: f"epoch_ms({x})", lambda: f"'at ' || {x}", lambda: f"{x} in (n, d, z)",
-                     lambda: f"{x} between n and z", lambda: f"age({x}, n)", lambda: f"{x} - n", lambda: f"hour({x})", lambda: f"date_sub('{R.choice(['hour', 'day', 'month'])}', {x}, {y})"])()
+                     lambda: f"{x} between n and z", lambda: f"z in ({literal()}, {literal()})", lambda: f"z not in ({literal()})", lambda: f"{x} between {literal()} and {literal()}",
+                     lambda: f"timestamptz {literal()[:-1]}{R.choice(['', '+01', '-04'])}' {R.choice(['<', '=', '>='])} {literal()}", lambda: f"(select max(v) from (values (timestamptz '2001-01-01 12:00+00'), ({literal()})) x(v))", lambda: f"timestamptz {literal()} in ({literal()}, {literal()})", lambda: f"age({x}, n)", lambda: f"{x} - n", lambda: f"hour({x})", lambda: f"date_sub('{R.choice(['hour', 'day', 'month'])}', {x}, {y})"])()
 
 checked = bad = refused = 0
 for k in range(N):
@@ -52,8 +57,9 @@ for k in range(N):
     f = f'{D}/{k}.parquet'
     C.execute(f"""copy (select i, s, to_timestamp(e) as z, timezone('UTC', to_timestamp(e)) as n, timezone('UTC', to_timestamp(e))::date as d from
         (select unnest(range({len(rows)})) as i, unnest({rows}) as e, unnest([strftime(timezone('UTC', to_timestamp(x)), '%Y-%m-%d %H:%M:%S') for x in {rows}]) as s)) to '{f}'""")
-    es = [expression() for _ in range(40)]
     C.execute(f"set timezone = '{zone}'")
+    LITERALS[:] = [r[0] for r in C.execute(f"select strftime(z, '%Y-%m-%d %H:%M:%S') from '{f}' order by i limit 4").fetchall()]
+    es = [expression() for _ in range(40)]
     mark = "select 'mark' as m;"
     script = [f"set timezone = '{zone}';"]
     want = []

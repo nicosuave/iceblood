@@ -5,11 +5,19 @@
 namespace s3sim
 
 /// What the network looks like. Zero means no wait or no limit.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct Knobs {
     /// From a whole request to the response's first byte.
     pub latency_us: u64 = 0,
     pub jitter_us: u64 = 0,
+    /// Of every 1,000 responses, this many wait longer still: by `tail_us` times a number whose chance halves with each step
+    /// up, as few of S3's answers take several times the median.
+    pub tail_permille: u64 = 0,
+    pub tail_us: u64 = 0,
+    /// Of every 1,000 bodies over 64 KB, this many stop for `stall_us` at a random byte, as a TCP connection does until it sends a
+    /// lost segment again. Linux waits 200 ms for that at least.
+    pub stall_permille: u64 = 0,
+    pub stall_us: u64 = 0,
     pub conn_mbps: u64 = 0,
     pub total_mbps: u64 = 0,
     /// The most response bodies that can be sent at once before the shared bandwidth drops, by the square root of
@@ -23,6 +31,10 @@ pub struct Knobs {
 pub fn Knobs.set(mut k: Knobs, name: str, value: u64) -> bool {
     if name == "latency-us" { k.latency_us = value }
     else if name == "jitter-us" { k.jitter_us = value }
+    else if name == "tail-permille" { k.tail_permille = value }
+    else if name == "tail-us" { k.tail_us = value }
+    else if name == "stall-permille" { k.stall_permille = value }
+    else if name == "stall-us" { k.stall_us = value }
     else if name == "conn-mbps" { k.conn_mbps = value }
     else if name == "total-mbps" { k.total_mbps = value }
     else if name == "crowd-conns" { k.crowd_conns = value }
@@ -72,6 +84,10 @@ priv struct Conn {
     priv file: Sock,
     priv file_at: u64,
     priv file_left: u64,
+    /// How much of the file is left when the body stalls, or 0.
+    priv stall_left: u64 = 0,
+    /// Bytes of the file that the bandwidth limits have been charged with and that are yet to be sent.
+    priv booked: u64 = 0,
     /// When this connection's bandwidth allows its next piece.
     priv next_ns: u64,
     priv close: bool,
@@ -116,7 +132,7 @@ pub fn serve(root: str, port: u16, knobs: Knobs) needs { s3sim.Host, std.sys.Fs,
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let s = Server {
-        root: root.clone(), poller: std.sys.Poll.open()?, timers: std.sys.TimerHeap.new(), conns: [], knobs: knobs, stats: Stats {}, open: 0,
+        root: root.clone(), poller: std.sys.Poll.open()?, timers: std.sys.TimerHeap.new(), conns: [], knobs: knobs.clone(), stats: Stats {}, open: 0,
         reads: 0, seq: 0, random: 0x9e37_79b9_7f4a_7c15, next_ns: 0,
     }
     defer s.shut()
@@ -299,17 +315,27 @@ priv fn Server.refuse(mut s: Server, c: u64, status: u64, code: str) needs { s3s
     s.reply(c, status, "Content-Type: application/xml\r\n", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>$code</Code><Message>$code</Message></Error>")
 }
 
+/// The next number of a fixed random sequence.
+priv fn Server.draw(mut s: Server) -> u64 {
+    s.random = s.random ^ (s.random << 13)
+    s.random = s.random ^ (s.random >> 7)
+    s.random = s.random ^ (s.random << 17)
+    s.random
+}
+
 /// Holds the queued response until the simulated latency has passed.
 priv fn Server.schedule(mut s: Server, c: u64) needs { s3sim.Host, std.sys.Fs } {
     s.open += 1
     s.stats.max_open = std.num.max(s.stats.max_open, s.open)
     let wait: u64 = s.knobs.latency_us
-    if s.knobs.jitter_us > 0 {
-        s.random = s.random ^ (s.random << 13)
-        s.random = s.random ^ (s.random >> 7)
-        s.random = s.random ^ (s.random << 17)
-        wait += s.random % s.knobs.jitter_us
+    if s.knobs.jitter_us > 0 { wait += s.draw() % s.knobs.jitter_us }
+    if s.knobs.tail_permille > 0 && s.draw() % 1000 < s.knobs.tail_permille {
+        let steps: u64 = 1
+        while steps < 12 && s.draw() % 1000 < 500 { steps += 1 }
+        wait += steps * s.knobs.tail_us
     }
+    let left: u64 = s.conns[c].file_left
+    if s.knobs.stall_permille > 0 && left > 1 && s.draw() % 1000 < s.knobs.stall_permille { s.conns[c].stall_left = 1 + s.draw() % (left - 1) }
     s.conns[c].phase = .Hold
     if wait == 0 { return s.pump(c) }
     s.timers.set(c, .Some(std.sys.Clock.now() + wait * 1000))
@@ -320,6 +346,8 @@ priv fn Server.answer(mut s: Server, c: u64, q: Request) needs { s3sim.Host, std
     s.conns[c].tx.clear()
     s.conns[c].tx_at = 0
     s.conns[c].file_left = 0
+    s.conns[c].stall_left = 0
+    s.conns[c].booked = 0
     if q.path.starts_with("/_sim/") { return s.control(c, q) }
     let .Some(path) = place(s.root, q.path) else { return s.refuse(c, 400, "InvalidRequest") }
     if q.method == "GET" || q.method == "HEAD" { return s.read(c, q, path) }
@@ -496,30 +524,35 @@ priv fn Server.push(mut s: Server, c: u64, fd: std.os.Fd, file: Sock) -> Pumped 
     }
     if s.conns[c].file_left == 0 { return .Done }
     let .Open { fd: from } = file else { return .Failed }
-    let now: u64 = std.sys.Clock.now()
-    let due: u64 = std.num.max(s.conns[c].next_ns, s.next_ns)
-    if due > now {
-        s.timers.set(c, .Some(due))
+    let stop: u64 = s.conns[c].stall_left
+    if stop > 0 && s.conns[c].file_left == stop {
+        s.conns[c].stall_left = 0
+        s.timers.set(c, .Some(std.sys.Clock.now() + s.knobs.stall_us * 1000))
         return .Later
     }
-    let n: u64 = try { std.sys.Net.sendfile(fd, from, s.conns[c].file_at, std.num.min(s.conns[c].file_left, PIECE))? } catch {
+    // Connections take turns in the order in which they ask. If each just tried again when the link is free, some would
+    // starve for seconds.
+    if s.conns[c].booked == 0 {
+        let due: u64 = std.num.max(s.conns[c].next_ns, s.next_ns)
+        s.conns[c].booked = std.num.min(s.conns[c].file_left - stop, PIECE)
+        s.charge(c, s.conns[c].booked)
+        if due > std.sys.Clock.now() {
+            s.timers.set(c, .Some(due))
+            return .Later
+        }
+    }
+    let n: u64 = try { std.sys.Net.sendfile(fd, from, s.conns[c].file_at, s.conns[c].booked)? } catch {
         e => return if e.kind is .WouldBlock { .Blocked } else { .Failed }
     }
     if n == 0 { return .Failed }
+    s.conns[c].booked -= n
     s.conns[c].file_at += n
     s.conns[c].file_left -= n
-    s.charge(c, n)
-    if s.conns[c].file_left == 0 { return .Done }
     // The rest waits for the next event, so other connections get their turn.
-    let next: u64 = std.num.max(s.conns[c].next_ns, s.next_ns)
-    if next > now {
-        s.timers.set(c, .Some(next))
-        return .Later
-    }
-    .Blocked
+    if s.conns[c].file_left == 0 { .Done } else { .Blocked }
 }
 
-/// Books `n` sent bytes against both bandwidth limits.
+/// Books `n` bytes against both bandwidth limits.
 priv fn Server.charge(mut s: Server, c: u64, n: u64) needs { std.sys.Clock } {
     // Timers wake up to a millisecond late. Time lost that way is made up, so the averages hold.
     let now: u64 = std.sys.Clock.now() - LATE_NS

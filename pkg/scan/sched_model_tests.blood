@@ -9,8 +9,12 @@
 /// like a footer's, and [[first_piece]] beyond that it may cut a unit in two.
 ///
 /// Helpers, which only decode, leave requests to the other workers as errands and start a unit only while the last one was in memory.
-/// They sleep where [[objstore.Crew]] says, which the model doesn't have: a worker may always go on. Nor does it have a worker that
+/// They sleep where [[objstore.Crew]] says, which has its own model (crew_model_tests.blood): here a worker may always go on. Nor does it have a worker that
 /// leaves what landed to a sleeper, or a helper that begins to issue requests.
+///
+/// Columns that one worker reads on the side for a later scan ([[objstore.Pool.read_aside]]) may be what a unit wants. The unit waits
+/// while the board says that they are on their way: until that worker, which looks after its connections only while
+/// [[objstore.Loop.is_busy]] says so, has taken them in, or has left. The read may have started, or landed, in an earlier scan.
 ///
 /// Bounds: 2 workers, a memory budget of 2 reads, 1 or 2 scans, up to 2 files of up to 2 units, one cut and one failure.
 /// The tests name what each leaves out.
@@ -37,6 +41,17 @@ priv struct Held {
     priv held: u8,
     /// How many more units like it are read by the same request.
     priv mates: u8 = 0,
+    /// Whether it waits for what is read on the side.
+    priv side: bool = false,
+}
+
+/// A read on the side.
+@derive(Copy, Eq, Hash, Show)
+priv struct SideRead {
+    /// The worker whose loop has it.
+    priv owner: u8,
+    /// Whether [[objstore.Loop.next]] is done with it, so that only [[objstore.Pool.take_asides]] is missing.
+    priv landed: bool,
 }
 
 /// The same unit at another stage.
@@ -82,6 +97,8 @@ priv struct PoolState {
     priv failures: u8,
     /// Whether a scan failed after its sink was full.
     priv late: bool,
+    /// What the board says is on its way, while it says so.
+    priv side: Option<SideRead> = .None,
 }
 
 @derive(Copy, Eq, Show)
@@ -93,6 +110,8 @@ priv enum Outcome {
     ReadTogether
     /// Another process fetches them.
     Wait
+    /// They are read on the side.
+    WaitSide
     /// It is done, without rows or with them. The sink may be full then.
     Close
     CloseFull
@@ -110,6 +129,12 @@ priv enum PoolStep {
     Next { w: u64 }
     Do { w: u64, out: Outcome }
     Land { w: u64, k: u64, fails: bool }
+    /// The read on the side lands, and is taken in.
+    LandSide { w: u64 }
+    TakeSide { w: u64 }
+    /// A worker that has left says that nobody should wait for what it reads on the side. Within a scan nothing depends on that, since a
+    /// worker leaves only once no unit is open: the proofs hold without this step.
+    Untend { w: u64 }
     Rest
 }
 
@@ -128,18 +153,37 @@ priv enum PoolBug {
     KeepMemory
     /// Nobody looks for what helpers want requested.
     ForgetErrands
+    /// A loop doesn't count as busy for what landed on the side and wasn't taken in (before PR 513).
+    IdleWithSide
+    /// No worker runs at the loop that reads on the side: see [[objstore.Pool.loops_aside]].
+    NobodyThere
 }
 
 @derive(Copy, Eq)
-priv enum PoolGoal { AllGone }
+priv enum PoolGoal {
+    AllGone
+    /// Nothing is left but what the first worker holds.
+    RestDone
+}
 
 impl verify.Temporal<PoolState, PoolStep, PoolGoal, u8> for PoolModel {
-    fn holds(_m: Self, _p: PoolGoal, s: PoolState) -> bool { s.workers.all(|w: WorkerState| -> bool { w.gone }) }
-    fn law(_m: Self, a: PoolStep) -> Option<u8> { match a { .Next { w } | .Do { w, .. } | .Land { w, .. } => .Some(w.to_u8()), .Rest => .None } }
+    fn holds(m: Self, p: PoolGoal, s: PoolState) -> bool {
+        if p == .AllGone { return s.workers.all(|w: WorkerState| -> bool { w.gone }) }
+        for i in 0..s.scans.len() {
+            let x: view ScanState = s.scans[i]
+            if x.failed || x.enough { continue }
+            let kept: u64 = if s.workers[0].hand is .Some(h) && h.scan.to_u64() == i { 1 } else { 0 }
+            for h in s.workers[0].flying { if h.scan.to_u64() == i { kept += 1 + h.mates.to_u64() } }
+            if x.open.to_u64() != kept || x.next_file.to_u64() < m.plans[i].files.len() { return false }
+        }
+        true
+    }
+    fn law(_m: Self, a: PoolStep) -> Option<u8> { match a { .Next { w } | .Do { w, .. } | .Land { w, .. } | .LandSide { w } | .TakeSide { w } | .Untend { w } => .Some(w.to_u8()), .Rest => .None } }
     fn law_bit(_m: Self, law: u8) -> u8 { law }
     fn properties(m: Self, mut props: Vec<verify.Property<PoolGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
-        props.push(.Eventually { pred: .AllGone })
-        for w in 0..m.workers { fair.push(.Weak { law: w.to_u8() }) }
+        props.push(.Eventually { pred: if m.silent { .RestDone } else { .AllGone } })
+        let first: u64 = if m.silent { 1 } else { 0 }
+        for w in first..m.workers { fair.push(.Weak { law: w.to_u8() }) }
     }
 }
 
@@ -159,6 +203,10 @@ priv struct PoolModel {
     priv shared_full: bool = false,
     priv failures: u8 = 1,
     priv cuts: u8 = 1,
+    /// Whether the first worker may stop at any point for good, as one does whose connection doesn't open.
+    priv silent: bool = false,
+    /// Whether it may start with a read on the side, of any worker, in flight or landed.
+    priv sides: bool = false,
 }
 
 /// A scan of files with these first and last places.
@@ -183,6 +231,9 @@ priv fn model_run(p: Held, plan: Plan) -> Run {
 
 priv fn PoolModel.helps(m: PoolModel, w: u64) -> bool { w + m.helpers >= m.workers }
 
+/// When a unit looks again that waits for a read on the side. The model has no time, so that is once the read is gone.
+priv const LATER: u64 = 100
+
 /// The scheduler's own state for `s`.
 priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     let landed: Vec<Parked> = []
@@ -193,7 +244,7 @@ priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     State {
         next_file: s.next_file.to_u64(), next_ahead: 0, begun: s.begun.to_u64(), past: s.past.to_u64(), edge: s.edge, bar: s.bar, firsts: [], bar_text: [], words: [], barred: 0,
         ready: [model_unit(p, plan) for p in s.ready], landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
-        waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: 0 } for p in s.waiting], warm: s.warm,
+        waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: if p.side { LATER } else { 0 } } for p in s.waiting], warm: s.warm,
         errands: [if p.stage == .Footer { Errand.Fetch { url: "", what: Parked { into: nothing(), then: .Footer { file: p.file.to_u64(), had: nothing(), tail: 0 } } } } else { .Read { run: model_run(p, plan), wanted: [] } } for p in s.errands],
         in_flight: s.in_flight.to_u64(), footers: s.footers.to_u64(), open: s.open.to_u64(), memory: s.memory.to_u64(), enough: s.enough,
         error: if s.failed { .Some(.Cancelled) } else { .None },
@@ -216,7 +267,12 @@ priv fn ScanState.take(mut s: ScanState, r: State, scan: u8) {
     s.landed.truncate(r.landed.len())
     s.put_off.truncate(r.put_off.len())
     s.errands.truncate(r.errands.len())
-    s.waiting = [piece_of(q.run, scan) for q in r.waiting]
+    s.waiting = []
+    for q in r.waiting {
+        let p: Held = piece_of(q.run, scan)
+        p.side = q.at_ns == LATER
+        s.waiting.push(p)
+    }
     s.in_flight = r.in_flight.to_u8()
     s.footers = r.footers.to_u8()
     s.open = r.open.to_u8()
@@ -235,6 +291,12 @@ priv fn PoolState.fail(mut n: PoolState, m: PoolModel, i: u64) {
     let was: bool = n.scans[i].failed
     n.locked(m, i, |l: std.sync.Mutex<State>| { give_up(l, .Cancelled) })
     if n.scans[i].enough && n.scans[i].failed && !was { n.late = true }
+}
+
+/// What waited for the read on the side looks again.
+priv fn PoolState.no_side(mut n: PoolState) {
+    n.side = .None
+    for i in 0..n.scans.len() { for k in 0..n.scans[i].waiting.len() { n.scans[i].waiting[k].side = false } }
 }
 
 /// The end of [[work]]: the requests are dropped.
@@ -335,7 +397,7 @@ priv fn PoolState.close(mut n: PoolState, m: PoolModel, w: u64, p: Held, full: b
 }
 
 /// How many units [[neighbours]] takes when no connection is free.
-priv fn take_neighbours(l: std.sync.Mutex<State>, u: Unit) -> u64 { l.with(|mut s: State| -> u64 { neighbours(mut s, u, 0, 0).len() }) }
+priv fn take_neighbours(l: std.sync.Mutex<State>, u: Unit) -> u64 { l.with(|mut s: State| -> u64 { neighbours(mut s, u, 0, 0, 0).len() }) }
 
 /// What a worker does with what it has in hand, and whether `out` is possible.
 priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
@@ -365,7 +427,7 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
     match p.stage {
         .Footer => { return false }
         .Unit => {
-            if out is .Read | .ReadWhole | .ReadTogether | .Wait { n.scans[i].warm = false }
+            if out is .Read | .ReadWhole | .ReadTogether | .Wait | .WaitSide { n.scans[i].warm = false }
             if out == .Close { n.scans[i].warm = true }
             match out {
             .Read => { n.ask(m, w, p.at(.Filter), true) }
@@ -379,7 +441,19 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
                 all.mates = mates.to_u8()
                 n.ask(m, w, all, true)
             }
-            .Wait => { n.scans[i].waiting.push(p.at(.Whole)) }
+            // Before those that wait for the side, whose turn passes.
+            .Wait => {
+                let all: Vec<Held> = [q for q in n.scans[i].waiting if !q.side]
+                all.push(p.at(.Whole))
+                for q in n.scans[i].waiting { if q.side { all.push(q) } }
+                n.scans[i].waiting = move all
+            }
+            .WaitSide => {
+                if n.side is .None { return false }
+                let q: Held = p.at(.Whole)
+                q.side = true
+                n.scans[i].waiting.push(q)
+            }
             .Close => { n.close(m, w, p, false) }
             .Cut => {
                 if n.cuts >= m.cuts || !spec.brief { return false }
@@ -447,6 +521,23 @@ priv fn pool_step(m: PoolModel, s: PoolState, a: PoolStep) -> Option<PoolState> 
             }
             true
         }
+        .LandSide { w } => {
+            if s.workers[w].gone || s.workers[w].hand is .Some(_) || s.side != .Some(SideRead { owner: w.to_u8(), landed: false }) { return .None }
+            n.side = .Some(SideRead { owner: w.to_u8(), landed: true })
+            true
+        }
+        .TakeSide { w } => {
+            if s.workers[w].gone || s.workers[w].hand is .Some(_) || s.side != .Some(SideRead { owner: w.to_u8(), landed: true }) { return .None }
+            if m.bug == .IdleWithSide && s.workers[w].flying.len() == 0 { return .None }
+            n.no_side()
+            true
+        }
+        .Untend { w } => {
+            let .Some(x) = s.side else { return .None }
+            if !s.workers[w].gone || x.owner.to_u64() != w { return .None }
+            n.no_side()
+            true
+        }
         .Rest => s.workers.all(|x: WorkerState| -> bool { x.gone }),
     }
     if went { .Some(move n) } else { .None }
@@ -456,7 +547,8 @@ priv fn pool_steps(s: PoolState) -> Vec<PoolStep> {
     let out: Vec<PoolStep> = [.Rest]
     for w in 0..s.workers.len() {
         out.push(.Next { w: w })
-        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
+        if s.side is .Some(_) { for a in [PoolStep.LandSide { w: w }, .TakeSide { w: w }, .Untend { w: w }] { out.push(a) } }
+        for o in [Outcome.Read, .ReadWhole, .ReadTogether, .Wait, .WaitSide, .Close, .CloseFull, .PutOff, .PutOffBar, .Cut, .Units(0), .Units(1), .Units(2), .Fail] { if s.workers[w].hand is .Some(_) { out.push(.Do { w: w, out: o }) } }
         for k in 0..s.workers[w].flying.len() { for f in [false, true] { out.push(.Land { w: w, k: k, fails: f }) } }
     }
     out
@@ -470,6 +562,12 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
         }
         let none: Vec<bool> = [false for _ in m.plans]
         out.push(PoolState { scans: move scans, workers: [WorkerState { hand: .None, flying: [], over: none.clone(), full: none.clone(), gone: false } for _ in 0..m.workers], cuts: 0, failures: 0, late: false })
+        if !m.sides { return }
+        for w in (if m.bug == .NobodyThere { m.workers..m.workers + 1 } else { 0..m.workers }) { for landed in [false, true] {
+            let s: PoolState = out[0].clone()
+            s.side = .Some(SideRead { owner: w.to_u8(), landed: landed })
+            out.push(s)
+        } }
     }
     fn actions(m: Self, s: PoolState, mut out: Vec<PoolStep>) {
         for a in pool_steps(s) {
@@ -517,7 +615,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
 }
 
 impl verify.Named<PoolStep> for PoolModel {
-    fn action_name(_m: Self, a: PoolStep) -> str { match a { .Next { .. } => "next", .Do { .. } => "do", .Land { .. } => "land", .Rest => "rest" } }
+    fn action_name(_m: Self, a: PoolStep) -> str { match a { .Next { .. } => "next", .Do { .. } => "do", .Land { .. } => "land", .LandSide { .. } => "land on the side", .TakeSide { .. } => "take in", .Untend { .. } => "untend", .Rest => "rest" } }
 }
 
 priv fn try_pool(move m: PoolModel) -> verify.Proof<PoolStep> { verify.spec<PoolModel, PoolState, PoolStep>(move m).try_explore(.{ name: "scan", deadlock: true }).verdict }
@@ -558,6 +656,38 @@ test "workers that only decode leave no request unmade" {
     prove_pool(PoolModel { helpers: 1, units: 1, plans: [model_plan(.First, [(0, 1), (2, 3)], 2)] })
 }
 
+/// Whether a worker takes a ready unit before a landed one.
+priv fn asks_first(kind: Kind, memory: u8, helper: bool, warm: bool) -> bool {
+    let plan: Plan = model_plan(kind, [(0, 1)], 2)
+    let unit = Held { stage: .Unit, scan: 0, file: 0, held: 0 }
+    let s = ScanState { next_file: 1, begun: 1, past: 0, edge: std.i64.MAX, bar: .None, ready: [unit], landed: [Held { stage: .Whole, scan: 0, file: 0, held: 1 }], put_off: [], waiting: [], errands: [], warm: warm, in_flight: 0, footers: 0, open: 2, memory: memory, enough: false, failed: false }
+    let real: State = s.real(plan)
+    next_job(mut real, plan, plan.opt.memory, true, .None, [], if kind == .Brief { 4 } else { std.u64.MAX }, helper, false) is .Unit(_)
+}
+
+test "units that wait for a read on the side go on once it is taken in" {
+    prove_pool(PoolModel { sides: true, workers: 1, plans: [model_plan(.All, [(0, 1), (0, 1)], 2)] })
+    prove_pool(PoolModel { sides: true, failures: 0, units: 1, plans: [model_plan(.All, [(0, 1), (0, 1)], 2)] })
+    prove_pool(PoolModel { sides: true, units: 1, plans: [model_plan(.Brief, [(0, 1), (0, 1)], 2)] })
+    prove_pool(PoolModel { sides: true, helpers: 1, units: 1, plans: [model_plan(.All, [(0, 1), (0, 1)], 2)] })
+}
+
+test "scans that run together go on after a read on the side" {
+    prove_pool(PoolModel { sides: true, failures: 0, units: 1, plans: [model_plan(.All, [(0, 1)], 2), model_plan(.All, [(0, 1)], 2)] })
+}
+
+test "a worker that goes silent holds up only what it has" { prove_pool(PoolModel { silent: true, failures: 0, plans: [model_plan(.All, [(0, 1), (0, 1)], 4)] }) }
+
+test "a worker that can request starts what is ready before it decodes what landed" {
+    assert asks_first(.All, 1, false, false)
+    // What landed goes first once the budget is used up, where nothing needs a request, where the scan may end early, and for a helper.
+    assert !asks_first(.All, 2, false, false)
+    assert !asks_first(.All, 1, false, true)
+    assert !asks_first(.Brief, 1, false, false)
+    assert !asks_first(.Ordered, 1, false, false)
+    assert !asks_first(.All, 1, true, false)
+}
+
 test "the model of the scheduler finds seeded bugs" {
     let two: Vec<Plan> = [model_plan(.Ordered, [(0, 1)], 2), model_plan(.Ordered, [(0, 1)], 2)]
     verify.assert_all_break([
@@ -566,6 +696,8 @@ test "the model of the scheduler finds seeded bugs" {
         verify.breaks("wrong bounds hold work back", try_pool(PoolModel { bug: .StrictEdge, plans: [wrong(model_plan(.First, [(0, 1)], 2))] }), kind: .Some(.Deadlock)),
         verify.breaks("a failure of one scan", try_pool(PoolModel { bug: .FailAlone, plans: [model_plan(.All, [(0, 1)], 2), model_plan(.All, [(0, 1)], 2)] }), op: .Some("failure")),
         verify.breaks("errands forgotten", try_pool(PoolModel { bug: .ForgetErrands, helpers: 1, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
+        verify.breaks("idle with a landed read", try_pool(PoolModel { bug: .IdleWithSide, sides: true, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
+        verify.breaks("nobody at the loop", try_pool(PoolModel { bug: .NobodyThere, sides: true, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
         verify.breaks("memory not returned", try_pool(PoolModel { bug: .KeepMemory, plans: [model_plan(.All, [(0, 1)], 2)] }), op: .Some("memory")),
     ])
 }

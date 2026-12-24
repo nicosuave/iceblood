@@ -51,6 +51,7 @@ USE prod.shop;
 Tables can be referenced as `table` (in the current catalog and namespace), `namespace.table`, or `catalog.namespace.table`:
 
 ```sh
+./iceblood                                               # interactive shell
 ./iceblood tables                                        # list namespaces in the current catalog
 ./iceblood tables shop                                   # list tables in the shop namespace
 ./iceblood "SELECT * FROM orders LIMIT 10"               # uses current namespace from USE
@@ -90,7 +91,7 @@ us,1,12.50
 time_us=57589
 ```
 
-Query results are written to `stdout` as CSV. The `time_us=...` timing line is written to `stderr`, so redirecting `stdout` produces clean CSV. For longer scripts, pass `--file query.sql`.
+Query results are written to `stdout` as CSV. The `time_us=...` timing line is written to `stderr`, so redirecting `stdout` produces clean CSV. Pass `--mode json` or another [output format](shell.md#output-formats) instead of CSV. For longer scripts, pass `--file query.sql`.
 
 ## Query standalone Parquet files
 
@@ -123,6 +124,8 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 
 ## Next steps
 
+- [Interactive shell](shell.md) — line editing, dot commands, and output formats
+- [Notebook](notebook.md) — SQL and Markdown cells in a native window
 - [SQL reference](sql.md) — dialect details, types, and differences from DuckDB
 - [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
 - [Tables and maintenance](tables.md) — `UPDATE`, `DELETE`, `MERGE`, time travel, branches, and compaction

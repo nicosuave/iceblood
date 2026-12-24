@@ -1,0 +1,219 @@
+/// JSON extraction below joins. Where all that is read of a JSON column above a join is what lies at constant paths, those
+/// values are extracted from the join's input and the column goes no further.
+///
+/// The join may drop rows whose text is no JSON, on which the query must not fail. So below it the text of such rows is
+/// passed on in a column of its own, null for all others, and the extraction runs again on that one above the join.
+namespace engine
+
+/// The values extracted from one column.
+priv struct Extracts {
+    priv col: u64,
+    priv typ: exec.Type,
+    /// Each extraction as it is written, over `col`, and the column with its value.
+    priv made: Vec<(exec.Ex, u64)> = [],
+    /// The column with text that isn't JSON.
+    priv wrong: u64 = 0,
+}
+
+/// `p`, of which `need` is read, with such extractions moved. `read` has the columns read of each shared query.
+priv fn extracted_early(p: Plan, need: Vec<u64>, opt: scan.ScanOptions, mut read: Vec<Vec<u64>>, mut columns: Vec<ColumnInfo>) -> Plan {
+    if !opt.takes(.Extracts) { return p.clone() }
+    let known: u64 = columns.len()
+    let q: Plan = extracting(p, false, mut columns)
+    // The columns that were extracted from are still carried.
+    if columns.len() == known { q } else { prune(q, need, mut read) }
+}
+
+/// `cut` says that only the first rows of `p` may be wanted, and a top-N reads wide columns after it has found them.
+priv fn extracting(p: Plan, cut: bool, mut columns: Vec<ColumnInfo>) -> Plan {
+    let below: bool = match p {
+        .Sort { limit, .. } => limit is .Some(_),
+        .Cut { .. } => true,
+        .Project { .. } | .Filter { .. } => cut,
+        _ => false,
+    }
+    let q: Plan = if !below && p is .Project { .. } | .Aggregate { .. } { extracted_below(p, mut columns) ?? p.clone() } else { p.clone() }
+    if q.inputs().len() == 0 { return q }
+    q.over([extracting(i, below, mut columns) for i in q.inputs()])
+}
+
+/// `p` over an input that has the values `p` extracts, if they can be extracted below a join there.
+priv fn extracted_below(p: Plan, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let input: Plan = p.inputs()[0].clone()
+    let all: Vec<exec.Ex> = own_expressions(p)
+    let found: Vec<Extracts> = []
+    for e in all { find_extracts(e, mut found) }
+    let any: bool = false
+    let whole: Plan = p.clone()
+    for x in mut found {
+        // Read in another way too, it has to be carried anyway.
+        if all.any(|e: exec.Ex| -> bool { reads_whole(e, x.col) }) { continue }
+        for i in 0..x.made.len() { x.made[i].1 = one_more(mut columns, x.made[i].0.typ) }
+        x.wrong = one_more(mut columns, .Text)
+        let .Some(q) = with_extracts(input, x, mut columns) else { continue }
+        input = move q
+        whole = with_values(whole, x)
+        any = true
+    }
+    if any { .Some(whole.over([input])) } else { .None }
+}
+
+priv fn one_more(mut columns: Vec<ColumnInfo>, t: exec.Type) -> u64 {
+    columns.push(ColumnInfo { name: "", typ: t })
+    columns.len() - 1
+}
+
+/// The column that `e` extracts a value at a constant path from.
+priv fn extract_of(e: exec.Ex) -> Option<(u64, exec.Type)> {
+    if !(e.op is .Call(.Json(.At | .SaidAt | .SingleAt | .Kind | .Has | .Count))) || e.args.len() != 2 || e.args[1].op != .Const { return .None }
+    let c: view exec.Ex = e.args[0]
+    // The whole document is not less than the column.
+    if c.op != .Col || !(c.typ is .Text | .Json) || (e.args[1].typ == .Text && e.args[1].s is "" | "$$") { return .None }
+    .Some((c.v.to_u64(), c.typ))
+}
+
+priv fn find_extracts(e: exec.Ex, mut out: Vec<Extracts>) {
+    let .Some((id, t)) = extract_of(e) else {
+        for a in e.args { find_extracts(a, mut out) }
+        return
+    }
+    let i: u64 = 0
+    while i < out.len() && out[i].col != id { i += 1 }
+    if i < out.len() {
+        let new: bool = out[i].made.all(|m: (exec.Ex, u64)| -> bool { m.0 != e })
+        if new { out[i].made.push((e.clone(), 0)) }
+        return
+    }
+    out.push(Extracts { col: id, typ: t, made: [(e.clone(), 0)] })
+}
+
+/// Whether `e` reads column `id` other than by an extraction.
+priv fn reads_whole(e: exec.Ex, id: u64) -> bool {
+    if extract_of(e) is .Some(_) { return false }
+    if e.op == .Col { return e.v.to_u64() == id }
+    e.args.any(|a: exec.Ex| -> bool { reads_whole(a, id) })
+}
+
+/// `e` with the values of `x` in place of its extractions.
+priv fn with_value(e: exec.Ex, x: Extracts) -> exec.Ex {
+    for (made, id) in x.made {
+        if made != e { continue }
+        let value: exec.Ex = exec.Ex.col(id, e.typ)
+        if x.typ == .Json { return value }
+        let wrong: exec.Ex = exec.Ex.col(x.wrong, .Text)
+        return exec.Ex { op: .Case, typ: e.typ, args: [is_null(wrong), value, e.replace([x.col], [wrong])] }
+    }
+    if e.args.len() == 0 { return e.clone() }
+    exec.Ex { op: e.op, typ: e.typ, args: [with_value(a, x) for a in e.args], v: e.v, w: e.w, s: e.s.clone() }
+}
+
+/// `p`, a projection or a grouping, over an input that has the values of `x`.
+priv fn with_values(p: Plan, x: Extracts) -> Plan {
+    match p {
+        .Project { input, items } => .Project { input: input.clone(), items: [(id, with_value(e, x)) for (id, e) in items] },
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.keys = [(id, with_value(e, x)) for (id, e) in agg.keys]
+            for i in 0..agg.aggs.len() {
+                a.aggs[i].arg = [with_value(e, x) for e in agg.aggs[i].arg]
+                a.aggs[i].filter = [with_value(e, x) for e in agg.aggs[i].filter]
+            }
+            .Aggregate { input: input.clone(), agg: move a }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// The columns that hold the values of `x`.
+priv fn Extracts.ids(x: Extracts) -> Vec<u64> {
+    let out: Vec<u64> = [id for (_, id) in x.made]
+    if x.typ != .Json { out.push(x.wrong) }
+    out
+}
+
+/// `x` from column `col`, which an input calls it, under other numbers if `fresh`.
+priv fn Extracts.over(x: Extracts, col: u64, fresh: bool, mut columns: Vec<ColumnInfo>) -> Extracts {
+    let to: Vec<exec.Ex> = [exec.Ex.col(col, x.typ)]
+    let made: Vec<(exec.Ex, u64)> = []
+    for (e, id) in x.made { made.push((e.replace([x.col], to), if fresh { one_more(mut columns, e.typ) } else { id })) }
+    Extracts { col: col, typ: x.typ, made: move made, wrong: if fresh { one_more(mut columns, .Text) } else { x.wrong } }
+}
+
+priv fn passed(p: Plan, columns: Vec<ColumnInfo>) -> Vec<(u64, exec.Ex)> { [(id, exec.Ex.col(id, columns[id].typ)) for id in p.outputs()] }
+
+/// `p` with the values of `x`, extracted below a join in it. None if there is no join that the column passes.
+priv fn with_extracts(p: Plan, x: Extracts, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    if !(p is .Project { .. } | .Region { .. }) && own_expressions(p).any(|e: exec.Ex| -> bool { e.touches([x.col]) }) { return .None }
+    match p {
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id != x.col { continue }
+                if e.op != .Col { return .None }
+                let q: Plan = with_extracts(input, x.over(e.v.to_u64(), false, mut columns), mut columns)?
+                let more: Vec<(u64, exec.Ex)> = items.clone()
+                for id in x.ids() { more.push((id, exec.Ex.col(id, columns[id].typ))) }
+                return .Some(.Project { input: move q, items: move more })
+            }
+            .None
+        }
+        .Filter { input, .. } => .Some(p.over([with_extracts(input, x, mut columns)?])),
+        .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } => {
+            let .Some(i) = place_in(ids, x.col) else { return .None }
+            let (l, r): (Extracts, Extracts) = (x.over(left_ids[i], true, mut columns), x.over(right_ids[i], true, mut columns))
+            let (a, b): (Option<Plan>, Option<Plan>) = (with_extracts(left, l, mut columns), with_extracts(right, r, mut columns))
+            if a is .None && b is .None { return .None }
+            let (to, from_l, from_r): (Vec<u64>, Vec<u64>, Vec<u64>) = (ids.clone(), left_ids.clone(), right_ids.clone())
+            to.append_copy(x.ids())
+            from_l.append_copy(l.ids())
+            from_r.append_copy(r.ids())
+            .Some(.Set { kind: .UnionAll, left: a ?? extracted(left, l, mut columns), right: b ?? extracted(right, r, mut columns), ids: move to, left_ids: move from_l, right_ids: move from_r })
+        }
+        .Join { .. } => {
+            let sides: Vec<Plan> = p.inputs()
+            for i in 0..sides.len() { if sides[i].outputs().contains(x.col) {
+                sides[i] = with_extracts(sides[i], x, mut columns) ?? extracted(sides[i], x, mut columns)
+                return .Some(p.over(sides))
+            } }
+            .None
+        }
+        .Region { inner } => {
+            let r: Region = inner.clone()
+            if r.parts.len() + r.hung.len() < 2 || r.hung.any(|h: Hung| -> bool { h.join.on.any(|e: exec.Ex| -> bool { e.touches([x.col]) }) }) { return .None }
+            r.ids.append_copy(x.ids())
+            let read: Vec<exec.Ex> = r.all.filter(|e: exec.Ex| -> bool { e.touches([x.col]) })
+            for i in 0..r.parts.len() { if r.parts[i].outputs().contains(x.col) {
+                // Conditions on this input alone are applied to it before the join.
+                let ids: Vec<u64> = r.parts[i].outputs()
+                if !read.all(|e: exec.Ex| -> bool { e.within(ids) }) { return .None }
+                r.parts[i] = with_extracts(inner.parts[i], x, mut columns) ?? extracted(inner.parts[i], x, mut columns)
+                return .Some(.Region { inner: move r })
+            } }
+            if read.len() > 0 { return .None }
+            for i in 0..r.hung.len() { if r.hung[i].join.kind == .Left && r.hung[i].plan.outputs().contains(x.col) {
+                r.hung[i].plan = with_extracts(inner.hung[i].plan, x, mut columns) ?? extracted(inner.hung[i].plan, x, mut columns)
+                return .Some(.Region { inner: move r })
+            } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// `p` with the values of `x` worked out from its rows.
+priv fn extracted(p: Plan, x: Extracts, mut columns: Vec<ColumnInfo>) -> Plan {
+    let first: Vec<(u64, exec.Ex)> = passed(p, columns)
+    if x.typ == .Json {
+        for (e, id) in x.made { first.push((id, e.clone())) }
+        return .Project { input: p.clone(), items: move first }
+    }
+    let last: Vec<(u64, exec.Ex)> = first.clone()
+    let none: Vec<exec.Ex> = []
+    for (e, id) in x.made {
+        first.push((id, exec.Ex { v: exec.LENIENT, ..e.clone() }))
+        last.push((id, exec.Ex.col(id, e.typ)))
+        none.push(is_null(exec.Ex.col(id, e.typ)))
+    }
+    // A row with any of the values has been found to be JSON.
+    last.push((x.wrong, exec.Ex.call2(.Call(.Json(.Broken)), .Text, exec.Ex.col(x.col, .Text), exec.Ex.all(none))))
+    .Project { input: .Project { input: p.clone(), items: move first }, items: move last }
+}

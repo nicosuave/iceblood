@@ -1,0 +1,202 @@
+/// Joins on an `OR` of equalities, which have no hash key as written.
+///
+/// `s.o = d.i or s.o = d.j` becomes a join on one key: each row of `d` comes once for each of its distinct keys, and `s`
+/// is still read once and streamed, its scan filtered by those keys. Where the branches share neither side,
+/// `a.x = b.x or a.y = b.y`, the join looks each row up once a branch, see `exec/forks.blood`. DuckDB's
+/// `DisjunctiveJoinRewriter` joins once a branch in both cases, and so reads each input as often.
+namespace engine
+
+/// How many branches an `OR` may have. As many as in DuckDB.
+priv const MOST_BRANCHES: u64 = 16
+
+/// One branch of the `OR`: `left = right`, and maybe more.
+priv struct Tie {
+    whole: exec.Ex,
+    left: exec.Ex,
+    right: exec.Ex,
+}
+
+/// Gives the joins of `p` that have only such a condition a key. They are past the pushing of filters by now.
+priv fn either_keys(p: Plan, mut s: Statement) -> Plan {
+    let below: Vec<Plan> = []
+    for q in p.inputs() { below.push(either_keys(q, mut s)) }
+    let out: Plan = if below.len() == 0 { p.clone() } else { p.over(below) }
+    let .Region { inner } = out else { return out }
+    let r: Region = inner.clone()
+    // Every round ties two parts that weren't tied.
+    while tie_parts(mut r, mut s) {}
+    for i in 0..r.hung.len() { tie_hung(mut r, i, mut s) }
+    Plan.Region { inner: move r }
+}
+
+/// Finds a condition that is all that ties two parts, and gives them a key.
+priv fn tie_parts(mut r: Region, mut s: Statement) -> bool {
+    let outs: Vec<Vec<u64>> = [q.outputs() for q in r.parts]
+    let group: Vec<u64> = [i for i in 0..outs.len()]
+    for e in r.all {
+        if e.op != .Eq { continue }
+        let (.Some(a), .Some(z)) = (sole_part(e.args[0], outs), sole_part(e.args[1], outs)) else { continue }
+        let (from, to): (u64, u64) = (group[a], group[z])
+        for g in mut group { if g == from { g = to } }
+    }
+    for k in 0..r.all.len() {
+        if r.all[k].op != .Or { continue }
+        let near: Vec<u64> = [i for i in 0..outs.len() if r.all[k].touches(outs[i])]
+        if near.len() != 2 || group[near[0]] == group[near[1]] { continue }
+        // A filter over one row runs as it is.
+        if near.any(|i: u64| -> bool { is_one_row(r.parts[i]) }) { continue }
+        let .Some(bs) = ties_of(r.all[k], outs[near[0]], outs[near[1]]) else { continue }
+        let same_left: bool = !bs.any(|b: Tie| -> bool { b.left != bs[0].left })
+        let same_right: bool = !bs.any(|b: Tie| -> bool { b.right != bs[0].right })
+        let rest: Vec<exec.Ex> = [r.all[i].clone() for i in 0..r.all.len() if i != k]
+        if !same_left && !same_right { continue }
+        let at: u64 = near[if same_left { 1u64 } else { 0u64 }]
+        let mine: Vec<exec.Ex> = [if same_left { b.right.clone() } else { b.left.clone() } for b in bs]
+        let (part, key) = once_a_key(r.parts[at], mine, mut s)
+        r.parts[at] = part
+        rest.push(exec.Ex.eq(if same_left { bs[0].left.clone() } else { bs[0].right.clone() }, key))
+        if !only_keys(bs) { rest.push(r.all[k].clone()) }
+        r.all = move rest
+        return true
+    }
+    false
+}
+
+/// The same for what hangs on the region, where the branches share the left side's key. Its rows can't be repeated here.
+priv fn tie_hung(mut r: Region, i: u64, mut s: Statement) {
+    let j: JoinInfo = r.hung[i].join.clone()
+    if j.null_aware || j.nearest || is_one_row(r.hung[i].plan) { return }
+    let right: Vec<u64> = r.hung[i].plan.outputs()
+    for e in j.on { if e.op == .Eq && (e.args[0].touches(right) != e.args[1].touches(right)) { return } }
+    let left: Vec<u64> = []
+    for e in j.on { for c in e.column_list() { if !right.contains(c) && !left.contains(c) { left.push(c) } } }
+    for k in 0..j.on.len() {
+        let .Some(bs) = ties_of(j.on[k], left, right) else { continue }
+        if bs.any(|b: Tie| -> bool { b.left != bs[0].left }) { continue }
+        let (plan, key) = once_a_key(r.hung[i].plan, [b.right.clone() for b in bs], mut s)
+        let on: Vec<exec.Ex> = [j.on[n].clone() for n in 0..j.on.len() if n != k || !only_keys(bs)]
+        on.push(exec.Ex.eq(bs[0].left.clone(), key))
+        j.on = move on
+        r.hung[i] = Hung { plan: plan, join: move j }
+        return
+    }
+}
+
+/// The branches of `e` if each has an equality between columns of `left` and columns of `right`. The sides of that must not
+/// fail, as they are computed for every row. The rest of a branch is only asked of rows that have a pair.
+priv fn ties_of(e: exec.Ex, left: Vec<u64>, right: Vec<u64>) -> Option<Vec<Tie>> {
+    if e.op != .Or || e.args.len() > MOST_BRANCHES || e.draws() { return .None }
+    let out: Vec<Tie> = []
+    for a in e.args {
+        let all: Vec<exec.Ex> = []
+        a.conjuncts(mut all)
+        let found: bool = false
+        for x in all {
+            if found || x.op != .Eq || x.args[0].typ != x.args[1].typ { continue }
+            for (l, r) in [(0u64, 1u64), (1u64, 0u64)] {
+                let (p, q): (exec.Ex, exec.Ex) = (x.args[l].clone(), x.args[r].clone())
+                if found || !p.touches(left) || !q.touches(right) || !p.within(left) || !q.within(right) || can_fail(p) || can_fail(q) { continue }
+                out.push(Tie { whole: a.clone(), left: move p, right: move q })
+                found = true
+            }
+        }
+        if !found { return .None }
+    }
+    .Some(move out)
+}
+
+/// Whether the branches ask for nothing but their equalities.
+priv fn only_keys(bs: Vec<Tie>) -> bool { !bs.any(|b: Tie| -> bool { b.whole.op != .Eq }) }
+
+/// The rows of `p`, each once for every distinct value but null among `keys`, and that value's column.
+priv fn once_a_key(p: Plan, keys: Vec<exec.Ex>, mut s: Statement) -> (Plan, exec.Ex) {
+    let tag: exec.Ex = added(mut s, .Int)
+    let key: exec.Ex = added(mut s, keys[0].typ)
+    let some: Vec<exec.Ex> = []
+    for i in 0..keys.len() {
+        let all: Vec<exec.Ex> = [exec.Ex.eq(tag.clone(), exec.Ex.int(i.to_i64())), not_null(keys[i])]
+        for k in 0..i { all.push(either(exec.Ex.call1(.IsNull, .Bool, keys[k].clone()), exec.Ex.call2(.NotEq, .Bool, keys[k].clone(), keys[i].clone()))) }
+        some.push(exec.Ex.all(move all))
+    }
+    (tagged(p, tag, some, [(key.v.to_u64(), chosen_key(tag, keys))], mut s), key)
+}
+
+/// The rows of `p` once for each number from 0 below `some.len()` as `tag`, as far as one of `some` holds, with `made`.
+priv fn tagged(p: Plan, tag: exec.Ex, some: Vec<exec.Ex>, made: Vec<(u64, exec.Ex)>, mut s: Statement) -> Plan {
+    let all: Plan = Plan.Unnest { input: p.clone(), lists: [first(list_of_ints(mut s), some.len().to_i64())], ids: [tag.v.to_u64()], place: false, keep: false }
+    let items: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, s.columns[id].typ)) for id in p.outputs()]
+    for (id, e) in made { items.push((id, e.clone())) }
+    Plan.Project { input: Plan.Filter { input: move all, all: [exec.Ex { op: .Or, typ: .Bool, args: some.clone() }] }, items: move items }
+}
+
+priv fn not_null(e: exec.Ex) -> exec.Ex { exec.Ex.not(exec.Ex.call1(.IsNull, .Bool, e.clone())) }
+
+/// `keys[tag]`.
+priv fn chosen_key(tag: exec.Ex, keys: Vec<exec.Ex>) -> exec.Ex {
+    let args: Vec<exec.Ex> = []
+    for i in 0..keys.len() {
+        if i + 1 < keys.len() { args.push(exec.Ex.eq(tag.clone(), exec.Ex.int(i.to_i64()))) }
+        args.push(keys[i].clone())
+    }
+    exec.Ex { op: .Case, typ: keys[0].typ, args: move args }
+}
+
+/// A new column of the statement.
+priv fn added(mut s: Statement, t: exec.Type) -> exec.Ex {
+    s.columns.push(ColumnInfo { name: "", typ: t })
+    exec.Ex.col(s.columns.len() - 1, t)
+}
+
+/// The type of a list of whole numbers.
+priv fn list_of_ints(mut s: Statement) -> exec.Type {
+    let shape: Vec<iceberg.Part> = list_parts([iceberg.Part { form: .Value, typ: .Long }])
+    for k in 0..s.shapes.len() { if s.shapes[k] == shape { return .Nested(k.to_u32()) } }
+    s.shapes.push(move shape)
+    .Nested((s.shapes.len() - 1).to_u32())
+}
+
+/// Whether `p` can't give more than one row.
+priv fn is_one_row(p: Plan) -> bool {
+    match p {
+        .One => true,
+        .Rows { rows, .. } => rows.len() < 2,
+        .Aggregate { agg, .. } => agg.keys.len() == 0 && agg.sets.len() == 0,
+        .Sort { input, limit, .. } => limit == .Some(1) || is_one_row(input),
+        .Filter { input, .. } | .Project { input, .. } => is_one_row(input),
+        _ => false,
+    }
+}
+
+/// Build sides with fewer rows are compared row by row. Over 4M probe rows and two branches the lookups take 38 ms, which is
+/// between comparing with one row (30 ms) and with two (55 ms).
+priv const LEAST_FORKED: u64 = 2
+
+/// The branches of the first of `conditions` that is an `OR` of equalities between `ids`, the build side's columns, and others.
+/// What it has to compute for them goes into `new`.
+priv fn forks_of(mut r: Runner, conditions: Vec<exec.Ex>, ids: Vec<u64>, mut new: Vec<(u64, exec.Ex)>) -> Option<exec.Forks> {
+    for i in 0..conditions.len() {
+        let .Some(bs) = ties_between(conditions[i], ids) else { continue }
+        let all: Vec<exec.Fork> = []
+        for b in bs {
+            let id: u64 = b.right.v.to_u64()
+            if b.right.op != .Col {
+                id = new_id(mut r, b.right.typ)
+                new.push((id, b.right.clone()))
+            }
+            all.push(exec.Fork { probe: b.left.clone(), built: id })
+        }
+        return .Some(exec.Forks { all: move all, cond: i, exact: only_keys(bs) })
+    }
+    .None
+}
+
+/// [[ties_of]] for the columns `ids` and all others that `e` reads.
+priv fn ties_between(e: exec.Ex, ids: Vec<u64>) -> Option<Vec<Tie>> {
+    if e.op != .Or { return .None }
+    ties_of(e, [c for c in e.column_list() if !ids.contains(c)], ids)
+}
+
+/// Whether `e`, which reads the inputs in `mask`, joins two of them so.
+priv fn ties_two(w: Work, e: exec.Ex, mask: u64) -> bool {
+    std.u64.popcount(mask) == 2 && ties_between(e, w.inputs[std.u64.trailing_zeros(mask)].ids) is .Some(_)
+}

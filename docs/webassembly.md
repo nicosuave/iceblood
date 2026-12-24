@@ -1,0 +1,88 @@
+# WebAssembly
+
+`apps/web` compiles the engine to a WebAssembly module that queries Iceberg tables and Parquet, CSV, and JSON files from a browser, without a server. It is the same parser, planner, scanner, and execution engine as the native binary. JavaScript supplies only HTTP (`fetch`), a clock, and random bytes.
+
+## Build
+
+The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
+
+```sh
+tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-check, also tests it in Chromium
+python3 -m http.server -d apps/web/js 8000   # then open http://localhost:8000 for the demo page
+```
+
+Linking needs `wasm-ld` (tested with LLVM 18). Serve `iceblood.js`, `worker.js`, `host.js`, and `iceblood.wasm` from one directory. `index.html` beside them is a demo page that queries local files or a REST catalog. The module is 18 MB, 6.6 MB with gzip. Serve it as `application/wasm`, which lets the browser compile it while it downloads.
+
+## Usage
+
+```js
+import { Client } from './iceblood.js'
+
+const db = await Client.open()   // starts a worker and loads iceblood.wasm next to iceblood.js
+await db.query(`ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://catalog.example.com/api/catalog', TOKEN '${token}')`)
+await db.query('USE prod.shop')
+
+const { arrow, stats } = await db.query('SELECT status, count(*) FROM orders GROUP BY status')
+// arrow: Uint8Array with an Arrow IPC stream, e.g. for tableFromIPC() of apache-arrow
+// stats: { requests, bytes, rows }
+
+const { names, types, rows } = await db.show('SELECT * FROM orders', 100)   // first 100 rows as text, without an Arrow library
+
+const url = await db.addFile('events.parquet', file)   // a File, Blob, ArrayBuffer, or typed array
+await db.query(`SELECT count(*) FROM '${url}'`)
+```
+
+`query` runs one statement; calls made together run in order. A failed statement rejects with a `QueryError` that has `message`, `sqlstate`, `line`, and `column`, and the session stays usable. `close()` terminates the worker, including a running query. `Session`, with the same methods, runs in the calling thread for pages that have a worker of their own.
+
+### `Client.open` options
+
+| Option | Default | Description |
+|---|---|---|
+| `module` | `iceblood.wasm` beside `iceblood.js` | URL of the module, or a compiled `WebAssembly.Module` to share between sessions |
+| `memory` | `2000` | Megabytes that a query may hold before it spills |
+| `cache` | `500` | Megabytes of `memory` for the block cache |
+| `connections` | `6` | Maximum concurrent requests. Browsers open at most 6 connections to an HTTP/1.1 host such as S3 |
+| `folder` | none | Object-store URL to resolve table names in, as with `--folder` |
+| `suspend` | detected | Use JSPI (see [Browser support](#browser-support)) |
+
+## CORS
+
+Requests go directly from the page to the catalog and the object store, so both must allow the page's origin.
+
+- **Methods and headers**: Allow `GET`, `HEAD`, and `POST` (OAuth2 and remote signing), and the request headers `authorization`, `range`, `if-match`, `if-none-match`, and S3's `x-amz-*` (`*` in an S3 CORS rule).
+- **Exposed headers**: Expose `ETag`, `Content-Range`, and `Accept-Ranges`. Without `ETag`, files that change between requests are not detected.
+- **Failures**: Browsers don't say why a request was blocked. A CORS refusal shows up as a failed connection; the reason is in the browser's console.
+
+> [!WARNING]
+> Credentials in `ATTACH` and `CREATE SECRET` are readable by every script on the page. Use a catalog that vends short-lived storage credentials, and a user's own token rather than a shared secret.
+
+## Browser support
+
+The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
+
+## Performance
+
+TPC-H and TPC-DS at SF1 in headless Chromium against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
+
+| Suite | iceblood | DuckDB-Wasm | Speedup (geometric mean) | Data read (iceblood / DuckDB-Wasm) |
+|---|---:|---:|---:|---:|
+| TPC-H cold | 14.3 s | 35.2 s | 2.5x | 0.94 GB / 3.22 GB |
+| TPC-H warm | 3.2 s | 10.5 s | 3.4x | |
+| TPC-DS cold | 51.6 s | 170.6 s | 3.2x | 1.94 GB / 12.38 GB |
+| TPC-DS warm | 10.2 s | 34.4 s | 3.0x | |
+
+iceblood is faster on all queries except TPC-DS Q41 and Q66 warm. A later build (#467) takes 89 ms for Q66, DuckDB-Wasm 187 ms; Q41 takes 28 ms and 22 ms.
+
+- **Cold**: a new session per query and 30 ms per request, without a bandwidth limit, which favors DuckDB-Wasm: by default it downloads whole files. Its range requests go out one after another, which takes TPC-H Q1 from about 2 s to 14.9 s. `LOAD parquet`, which it fetches over the network, is not counted.
+- **Warm**: best of two runs in one session.
+- **Against native**: warm TPC-H takes about twice as long as the native binary with `--workers 1`.
+
+See [tests/wasm](../tests/wasm/README.md) to reproduce.
+
+## Current limitations
+
+- **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
+- **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
+- **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
+- **Results**: A result is returned whole rather than streamed.
+- **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.

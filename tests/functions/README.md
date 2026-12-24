@@ -11,6 +11,7 @@ under `iceblood-functions` in the temporary directory.
 | `aggregates.py BINARY SEED N [big]` | The same for aggregates and windows: random groups, filters, `DISTINCT` and frames. `big` reads the 3 million rows of `speed.py`, which has to have run, so that workers merge their groups, half of the time with 60 MB of memory so that they go to disk. |
 | `statistics.py BINARY SEED N` | The same for medians, quantiles, modes, histograms and the like over groups, windows and lists. The approximate ones are compared with exact answers. |
 | `intervals.py BINARY SEED N` | The same for intervals as values: arithmetic, parts and comparing, and tables that group, join, sort and list them. |
+| `text_search.py BINARY SEED N` | Random regular expressions, `LIKE` and `ILIKE` over a text column, its lower case and `coalesce` of it, whose literals are searched for first: near misses, letters outside ASCII that fold into it, nulls and dictionaries. |
 | `moments.py BINARY SEED ROUNDS` | `STRFTIME`, `STRPTIME` with random formats, and casts between text and dates or timestamps, damaged text too, over 4,000 random values a round. |
 | `speed.py BINARY [REGEX] [FILE]` | Times one function at a time over 3 million rows, 4 threads each, best of 3: ours, DuckDB's, and the ratio. Also says when the answers differ. `REGEX` picks expressions, and `FILE` adds more, one a line, such as `statistics.txt`, `intervals.txt` and `moments.txt`. |
 | `json_random.py BINARY SEED N [REGEX]` | The same for JSON: random documents, broken ones too, through every JSON function, operator and cast, the aggregates, `json_each` and `json_tree`. It makes its own table. `known` counts the calls where DuckDB is the odd one, listed in `known()` in the script. |
@@ -24,6 +25,7 @@ under `iceblood-functions` in the temporary directory.
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
+| `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the list in [`docs/functions-list.md`](../../docs/functions-list.md). Run it on main after functions have merged, not in the pull request that adds them. `groups.json` has the headings. |
 | `real_tables.py` | Writes the tables of `pkg/reals` and the answers that its tests compare with, worked out in 200 bits. Needs `mpmath`. |
 | `accent_tables.py` | Writes the tables of letters and accents of `pkg/exec/accents_table.blood`, from Python 3.13's Unicode 15.1, which is what DuckDB has. |

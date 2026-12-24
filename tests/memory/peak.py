@@ -48,6 +48,8 @@ ASK={
  'group by text':f'select count(*),max(s),sum(x) from (select s,sum(v) x from {T} group by s)',
  'count(distinct)':f'select count(distinct s) from {T}',
  'grouped distinct':f'select k%10,count(distinct s) from {T} group by 1 order by 1',
+ 'sum(distinct)':f'select sum(distinct v) from {T}',
+ 'distinct rollup':f'select k%10,count(distinct v) from {T} group by rollup(1) order by 1',
  'window':f'select count(*),sum(r) from (select k,row_number() over (partition by k%1000 order by v) r from {T})',
  'join':f'select count(*),max(a.s) from {T} a join {T} b on a.k=b.k and a.v<b.v',
  'wide join':f"with x as (select id,j from {W}), y as (select * from x union all select id+1000000,j from x) select sum(length(y.j)),sum(cast(json_extract(z.j,'$.a') as bigint)) from y left join (select * from x where id%8=0) z on y.id=z.id",

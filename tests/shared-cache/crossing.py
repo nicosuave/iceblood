@@ -91,4 +91,5 @@ def main():
         sys.exit("a query waited for the other engine")
 
 
-main()
+if __name__ == "__main__":
+    main()
