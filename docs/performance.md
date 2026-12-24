@@ -134,7 +134,7 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
 
-Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows.
+Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
