@@ -60,6 +60,7 @@ EXECUTE recent(region := 'eu');
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `schema`, `search_path` | | One schema, as with `USE` |
+| `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
@@ -105,6 +106,8 @@ SELECT unnest([1, 2]), '[1, 2]'::INT[], '{a: 1}'::STRUCT(a INT);
 ```
 
 Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. `GROUP BY`, `DISTINCT`, and an ungrouped `max` or `min` of a struct with up to 8 scalar fields run on its fields as separate columns; other nested keys are serialized per row. Subqueries inside lambda expressions are not supported.
+
+As in DuckDB 2.0.1, the deprecated arrow syntax, `list_transform(l, x -> x + 1)` or `list_reduce(l, (a, b) -> a + b)`, needs `SET lambda_syntax = 'ENABLE_SINGLE_ARROW'`. In the lambda argument of a list function and in `COLUMNS(...)`, `->` always introduces a lambda; everywhere else, including inside the lambda body, it extracts from JSON: `list_transform(l, x -> (x -> 'a'))`.
 
 ## Row pattern matching
 
