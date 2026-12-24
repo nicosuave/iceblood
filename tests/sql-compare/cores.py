@@ -2,7 +2,7 @@
 import subprocess,glob,os,re,resource,sys
 rows=[]
 for f in sorted(glob.glob(sys.argv[3]+'/*.sql')):
-    a=resource.getrusage(resource.RUSAGE_CHILDREN); o=subprocess.run([sys.argv[1],'--repeat','4','--folder',sys.argv[2],'--file',f],capture_output=True,text=True).stderr
+    a=resource.getrusage(resource.RUSAGE_CHILDREN); o=subprocess.run([sys.argv[1],'--workers','4','--repeat','4','--folder',sys.argv[2],'--file',f],capture_output=True,text=True).stderr
     b=resource.getrusage(resource.RUSAGE_CHILDREN); w=sum(map(int,re.findall(r'time_us=(\d+)',o)))/1e6; u=b.ru_utime-a.ru_utime; s=b.ru_stime-a.ru_stime
     rows.append((os.path.basename(f)[:-4],w/4*1000,(u+s)/w,s/(u+s),(4-(u+s)/w)*w/4*1000/4))
 print('wall %.0f idle-equivalent %.0f'%(sum(r[1] for r in rows),sum(r[4] for r in rows)))
