@@ -216,7 +216,15 @@ What changed with the hybrid join:
 
 This is for pipelines that end in totals or few rows. With `GROUP BY` on the join key, the pieces kept took their room from the groups, which made it 15% slower at 1,600 MB, so nothing stays in memory there.
 
-What is left against DuckDB: between 800 and 1,000 MB we are up to 10% slower. Most of that is splitting and encoding rows. The grouped join takes 1.5 times as long at 800 MB. Numbers alone at 200 MB pass the limit by two thirds, as DuckDB does by half: the scan's buffers and the cache are most of it.
+**Groups that no two pieces share.** The groups of each piece used to be grouped once more at the end. If the group's key has the columns that the join is on, every group is whole in its piece, so that is left out, and aggregates that can't be merged, such as `count(DISTINCT)`, run piece by piece too. Medians of two runs of the join grouped by its key, before, after and DuckDB 2.0.1:
+
+| Limit | Before | After | DuckDB 2.0.1 |
+|---|---:|---:|---:|
+| 1,600 MB | 7.6 s, 1,299 MB | 5.6 s, 1,219 MB | 7.3 s, 1,665 MB |
+| 800 MB | 8.0 s, 716 MB | 6.1 s, 695 MB | 5.2 s, 877 MB |
+| 400 MB | 8.5 s, 524 MB | 6.1 s, 403 MB | 11.0 s, 483 MB |
+
+What is left against DuckDB: between 800 and 1,000 MB we are up to 10% slower. Most of that is splitting and encoding rows. The grouped join takes 1.2 times as long at 800 MB, where the greatest strings of all workers' groups are merged on one core. Numbers alone at 200 MB pass the limit by two thirds, as DuckDB does by half: the scan's buffers and the cache are most of it.
 
 **DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
 
