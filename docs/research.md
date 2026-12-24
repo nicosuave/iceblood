@@ -21,6 +21,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Vector search](research/vector-search.md)
 - [Full-text and vector search, second review](research/search-second-review.md)
 - [Table maintenance](research/table-maintenance.md)
+- [Refreshing tables ahead of the query](research/refreshing-tables.md)
 - [Row patterns](research/match-recognize.md)
 - [JIT and SQL functions](research/jit.md)
 - [Request concurrency](research/request-concurrency.md)
