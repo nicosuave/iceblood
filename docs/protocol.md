@@ -186,6 +186,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 499 | `57014` | The query was cancelled |
 | 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory`. Queries on other engines are unaffected |
 | 500 | `53200` | The query exceeded `--memory` with state that can't be spilled |
+| 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Commit outcome unknown |
