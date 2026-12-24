@@ -10,7 +10,7 @@ at one copied all of them, 64 workers took 8 to 20 s. A client's link (40 ms, 88
 leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
 import argparse,json,os,re,shutil,socket,random,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
-ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); a=ap.parse_args()
+ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); ap.add_argument('--files',default='13,36,115,132'); a=ap.parse_args()
 NETS=a.net or ['latency-us=100000&jitter-us=20000&conn-mbps=22&total-mbps=1000','latency-us=40000&jitter-us=0&conn-mbps=22&total-mbps=88']
 SIM=os.environ['S3SIM']; ROOT=tempfile.mkdtemp(prefix='iceblood-large-deletes-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
@@ -22,7 +22,7 @@ try:
     t=mk('gone',pa.table({'a':pa.array([0],pa.int64())}).slice(0,0)); rng=np.random.default_rng(1); os.makedirs(R+'wh/gone/data',exist_ok=True)
     schema=pa.schema([pa.field('file_path',pa.string(),False,{b'PARQUET:field_id':b'2147483546'}),pa.field('pos',pa.int64(),False,{b'PARQUET:field_id':b'2147483545'})])
     paths=[]; made=[]; left=0
-    for i,mb in enumerate((13,36,115,132)):
+    for i,mb in enumerate(map(int,a.files.split(','))):
         gone=mb*125_000; rows=gone*3//2; p=f's3://wh/gone/data/f{i}.parquet'; d=f'wh/gone/data/d{i}.parquet'; paths.append(p); left+=rows-gone
         pq.write_table(pa.table({'a':pa.array(np.zeros(rows,np.int64))}),R+p[5:],row_group_size=1_000_000)
         at=np.sort(rng.choice(rows,gone,replace=False)).astype(np.int64)
