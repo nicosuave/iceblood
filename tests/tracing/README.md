@@ -18,5 +18,9 @@ python tests/tracing/check.py ./iceblood ./s3sim ./otelcol
 [released one](https://github.com/open-telemetry/opentelemetry-collector-releases/releases). It was run with 0.167.0, built by
 `go run go.opentelemetry.io/collector/cmd/builder@v0.167.0`.
 
+`stopped.py ICEBLOOD` needs neither. It stops statements by SIGINT, SIGTERM, Ctrl-C in the shell, a cancel in the server and an error, while they
+compute, or read from or write to a store that takes requests and never answers. Each time the profile has to be there within a second (it
+takes 5 to 50 ms), marked as incomplete, with the step that ran and the requests without an answer, and traces have to leave.
+
 `overhead.py BEFORE AFTER LAKE QUERIES` compares the CPU and wall time of two builds, and of the second one with traces on, over a directory
 of queries. `ROUNDS` (6) says how often. `sink.py` is the stand-in for a collector that both use.
