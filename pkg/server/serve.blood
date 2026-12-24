@@ -48,7 +48,8 @@ pub enum ServeError {
     Listen { why: str }
 }
 
-/// Requests answered at once, beside the queries that run and what waits for them: see [[MAX_WAITING]].
+/// Requests answered at once, beside the queries that run, what waits for them ([[MAX_WAITING]])
+/// and clients that read slowly ([[MAX_SLOW]]).
 priv const WORKERS: u64 = 64
 /// How often connections are looked over for those whose time is up.
 priv const SWEEP_NS: u64 = 2_000_000_000
@@ -89,20 +90,21 @@ priv fn listen_error(e: std.sys.IoError) -> ServeError { .Listen { why: std.sys.
 /// Listens and serves. Each of `slots` runs one query at a time, and traces go to `out`. `ready` is called with the port once
 /// clients can connect. Returns only by failing.
 pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, move out: Option<std.sync.Shared<otlp.Exporter>>, ready: |u16| -> ())
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { ServeError }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { ServeError }
 {
     let fronts: bool = cfg.program.len() > 0
     let n: u64 = if fronts { cfg.queries } else { slots.len_linear() }
     let temp: str = if fronts && cfg.memory != std.u64.MAX { cfg.temp.clone() } else { "" }
     let s = Site {
         cfg: cfg.clone(), slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([n - 1 - i for i in 0..n]), permits: std.sync.Semaphore.new(n),
-        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), queries: std.sync.Mutex.new<Registry>(Registry.new()),
+        waiting: std.sync.Atomic.new(0u64), bodies: std.sync.Atomic.new(0u64), crowd: std.sync.Shared.new_mutex<Crowd>(Crowd.new()), queries: std.sync.Mutex.new<Registry>(Registry.new()),
         fleet: std.sync.Mutex.new<Fleet>(Fleet.new(if fronts { fleet_size(n, cfg.max_transactions) } else { 0 }, temp)),
         transactions: std.sync.Mutex.new<Transactions>(Transactions.new(cfg.transaction_ns)), transaction_slots: std.sync.Semaphore.new(cfg.max_transactions), out: move out,
     }
     let end: Result<(), ServeError> = try listen(s, secret, ready)
-    let Site { slots: old, out: traces, queries, free, fleet, cfg: _, permits: _, waiting: _, bodies: _, transactions, transaction_slots: _ } = move s
+    let Site { slots: old, out: traces, queries, free, fleet, crowd, cfg: _, permits: _, waiting: _, bodies: _, transactions, transaction_slots: _ } = move s
     fleet.into_inner().close()
+    crowd.release_mutex()
     close_traces(move traces)
     let _ = free.into_inner()
     let _ = transactions.into_inner()
@@ -112,7 +114,7 @@ pub fn serve(cfg: Config, secret: Option<tls.TlsServer>, move slots: Vec<Slot>, 
 }
 
 priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { ServeError }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { ServeError }
 {
     let at: std.sys.SocketAddr = std.sys.SocketAddr.parse(s.cfg.address) catch { _ => fail .Listen { why: "${s.cfg.address} isn't an address and a port" } }
     let listener: std.os.Fd = std.sys.Net.listen(at, std.sys.ListenOptions { backlog: 1024 }) catch { e => fail listen_error(e) }
@@ -132,8 +134,9 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
     ready(port)
     let end: Option<std.sys.IoError> = scope {
         let crew = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        // An engine is sent only what it can start at once. Commits run without a query slot.
-        for _ in 0..if s.cfg.engine { WORKERS } else { WORKERS + MAX_WAITING + s.cfg.queries + s.cfg.max_transactions } { crew.push_linear(fork { work(s, hall) }) }
+        // An engine is sent only what it can start at once, but may have the results of every slow client. Commits run
+        // without a query slot.
+        for _ in 0..if s.cfg.engine { WORKERS + MAX_SLOW } else { WORKERS + MAX_SLOW + MAX_WAITING + s.cfg.queries + s.cfg.max_transactions } { crew.push_linear(fork { work(s, hall) }) }
         if s.cfg.program.len() > 0 && s.cfg.max_transactions > 0 { crew.push_linear(fork { reap_transactions(s, hall.stop) }) }
         let e: Option<std.sys.IoError> = try {
             greet(s, secret, listener, mut poller, hall)?
@@ -154,7 +157,7 @@ priv fn listen(s: Site, secret: Option<tls.TlsServer>, ready: |u16| -> ())
 
 /// Waits on the listener and on every quiet connection.
 priv fn greet(s: Site, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, hall: Hall)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError }
+    needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.sys.IoError }
 {
     let conns: Vec<Option<Conn>> = Vec.new_linear<Option<Conn>>()
     let end: Result<(), std.sys.IoError> = try {
@@ -226,7 +229,7 @@ priv fn least_missed(conns: Vec<Option<Conn>>) -> Option<u64> {
 
 /// Takes every client that is waiting to connect.
 priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: std.os.Fd, mut poller: std.sys.Poller, mut conns: Vec<Option<Conn>>, mut free: Vec<u64>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
 {
     loop {
         let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch {
@@ -245,6 +248,7 @@ priv fn welcome(s: Site, hall: Hall, secret: Option<tls.TlsServer>, listener: st
         }
         let c: Conn = Conn.new(.Gone)
         c.born_ns = std.sys.Clock.now()
+        if !s.cfg.engine { c.meet(address_of(fd), s.crowd) }
         if secret is .Some(t) {
             let got: Vec<u8> = std.sys.Random.bytes(32) ?? []
             if got.len() != 32 {
