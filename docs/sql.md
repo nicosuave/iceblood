@@ -1,45 +1,14 @@
 # SQL reference
 
-iceblood implements a DuckDB-compatible SQL dialect. This page summarizes supported statements, data types, semi-structured and spatial types, differences from DuckDB, and unsupported features. See the [function list](functions-list.md) for all built-in functions and [Functions](functions.md) for behavioral differences.
+iceblood implements a DuckDB-compatible SQL dialect. This page covers statements, session state, data types, row pattern matching, `VARIANT` and spatial types, differences from DuckDB, and unsupported features. See [Queries](queries.md) for the clauses of `SELECT`, the [function list](functions-list.md) for all built-in functions and [Functions](functions.md) for behavioral differences.
 
 Multiple semicolon-separated statements can be passed in a single CLI invocation or `--file` script.
-
-## Queries
-
-- `SELECT` with `WHERE`, `GROUP BY` (including `GROUP BY ALL`, `ROLLUP`, `CUBE`, and `GROUPING SETS`), `HAVING`, window functions with frames, `QUALIFY`, `ORDER BY` (including `ORDER BY ALL`, `NULLS FIRST`/`LAST`), `LIMIT`, `OFFSET`, and `FROM`-first syntax (`FROM t SELECT a`)
-- `INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`, `SEMI`, `ANTI`, and `NATURAL` joins with `ON` or `USING`; `ASOF` joins of every kind, and `POSITIONAL` joins
-- Scalar, `EXISTS`, `IN`, and lateral/correlated subqueries; CTEs (`WITH`, including `WITH RECURSIVE`)
-- `WITH RECURSIVE t(n, d) USING KEY (n, min(d)) AS (...)`: keeps one row per key across iterations instead of all rows. Columns outside the key are aggregated, by default with `last`. In the recursive term `t` holds the rows changed by the last iteration and `recurring.t` the whole keyed table
-- `FROM t, LATERAL (SELECT ... WHERE x = t.x ORDER BY y LIMIT 3)`: subqueries in `FROM` can read the tables before them, with or without `LATERAL`
-- Set operations: `UNION [ALL] [BY NAME]`, `INTERSECT [ALL]`, `EXCEPT [ALL]`, `VALUES`, and `TABLE t` for `SELECT * FROM t`
-- `SELECT DISTINCT ON (a, b) ...`: the first row in the `ORDER BY` for each `a` and `b`
-- `PIVOT t ON month USING sum(sales) GROUP BY region` and `UNPIVOT t ON jan, feb INTO NAME month VALUE sales`, both also after a table in `FROM` (`FROM t PIVOT (sum(sales) FOR month IN ('jan', 'feb'))`). Without a list of values, `PIVOT` first reads them from the table
-- Samples: `FROM t TABLESAMPLE 10%` for one table, `USING SAMPLE 1000 ROWS` at the end of a `SELECT` for all of `FROM`. Percentages draw each row on its own (`BERNOULLI`); `RESERVOIR` and numbers of rows are exact. `REPEATABLE (42)` sets the seed
-- `LIMIT 10%`, `LIMIT (SELECT ...)`, and `OFFSET (SELECT ...)`
-- Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
-- `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
-- Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. Column references take precedence over aliases
-- Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
-- Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
-- `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
-- `rowid` pseudo-column (`BIGINT`, 0-based), for example for deduplication: `DELETE FROM t WHERE rowid NOT IN (SELECT min(rowid) FROM t GROUP BY a, b)`. Range predicates on `rowid` prune data files and row groups
-- `TIMESTAMP '2026-09-21 00:00:00 America/Los_Angeles'`: `TIMESTAMP` and `DATE` ignore a trailing zone name or offset; `TIMESTAMPTZ` applies it
-- `ts AT TIME ZONE 'Europe/Berlin'`: converts a local `TIMESTAMP` in that zone to `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local `TIMESTAMP`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
-- `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. Each group returns one of its input values
-- `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
-- `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
-- Column references by position in `FROM`: `SELECT #2, #1 FROM t`; in `ORDER BY`, `#1` is the first output column
-- `LIKE` and `ILIKE` with a pattern from a column or expression; list operators `@>`, `<@` (containment), and `&&` (overlap); PostgreSQL escape strings (`E'a\n'`)
-- Backtick-quoted identifiers, `FROM VALUES (1), (2) AS t(x)` without parentheses, `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses, `INTERVAL DAY TO SECOND` as a cast target, and `m.key` for `m['key']` on a `MAP`
-- `x OPERATOR(+) y`, also with a schema (`OPERATOR(pg_catalog.~)`), which binds looser than arithmetic regardless of the operator, and functions qualified by `main`, `pg_catalog`, or `system.main`
-- PostgreSQL catalog functions: `format_type`, `pg_get_expr`, `pg_size_pretty`, `current_schemas`, `pg_*_is_visible`, `has_*_privilege`, `obj_description`, and `inet_*_addr`. As in DuckDB, privileges and visibility are always `true`, and descriptions and addresses `NULL`
-- Implicit casts: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`)
-- Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
 
 | Category | Statements |
 |---|---|
+| [Queries](queries.md) | `SELECT`, `FROM`, `WITH`, `VALUES`, `TABLE`, `PIVOT`, `UNPIVOT` |
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
 | [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
@@ -49,10 +18,10 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
-| Maintenance | `CALL system.<procedure>(...)` |
+| [Maintenance](maintenance.md) | `CALL system.<procedure>(...)` |
 | Search indexes | `CREATE INDEX`, `REINDEX`, `DROP INDEX`, `SHOW INDEXES FROM <table>` |
 
-See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
+See [Tables](tables.md), [Table maintenance](maintenance.md), [Parquet files](parquet.md), [CSV files](csv.md), [JSON files](json.md), [Storage and catalogs](storage.md), and [Full-text and vector search](search.md) for statement details.
 
 ## Session state
 
@@ -91,6 +60,7 @@ EXECUTE recent(region := 'eu');
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `schema`, `search_path` | | One schema, as with `USE` |
+| `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
@@ -136,6 +106,8 @@ SELECT unnest([1, 2]), '[1, 2]'::INT[], '{a: 1}'::STRUCT(a INT);
 ```
 
 Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. `GROUP BY`, `DISTINCT`, and an ungrouped `max` or `min` of a struct with up to 8 scalar fields run on its fields as separate columns; other nested keys are serialized per row. Subqueries inside lambda expressions are not supported.
+
+As in DuckDB 2.0.1, the deprecated arrow syntax, `list_transform(l, x -> x + 1)` or `list_reduce(l, (a, b) -> a + b)`, needs `SET lambda_syntax = 'ENABLE_SINGLE_ARROW'`. In the lambda argument of a list function and in `COLUMNS(...)`, `->` always introduces a lambda; everywhere else, including inside the lambda body, it extracts from JSON: `list_transform(l, x -> (x -> 'a'))`.
 
 ## Row pattern matching
 
@@ -229,6 +201,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
 - Subqueries inside lambdas
+- `GROUPING(a, b)` with several arguments. Use one `grouping()` per column
 
 ### Planner limits
 
