@@ -1,6 +1,6 @@
 # ORC, Avro, and tables of format version 1
 
-`./run.sh BIN` writes the same rows as Iceberg tables with Parquet, ORC and Avro files in every compression, asks 344 questions of each,
+`./run.sh BIN` writes the same rows as Iceberg tables with Parquet, ORC and Avro files in every compression, asks 360 questions of each,
 and compares the ORC and Avro answers with Parquet's. The tables have deletes by position and by key, partitions, changed schemas, nested
 columns, and manifests listed in the metadata itself, as the oldest tables do. Then the same for ORC files that Arrow wrote. It ends with
 an error when an answer differs. One question fails on every format: its sum doesn't fit in 128 bits. About two minutes, half of it to
