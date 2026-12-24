@@ -42,7 +42,7 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 | `pkg/zone` | IANA time zone rules built into the binary, for `AT TIME ZONE` |
 | `pkg/time` | IANA time zone rules (from the Blood repository; used by ORC file time zones) |
 | `pkg/objstore` | Non-blocking HTTP/S3/GCS/Azure client, per-worker event loop, request coalescing, retries, hedging, caching, and signing |
-| `pkg/pages` | Decompressed Parquet page cache |
+| `pkg/pages` | Decompressed Parquet page cache, and pages that idle workers decompress ahead of a unit's decoder |
 | `pkg/tls`, `pkg/tls/io` | TLS stack from Blood 0.0.19 with bulk-read optimizations and RS256 support |
 | `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19, with a decoder that accepts every valid portable bitmap |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
