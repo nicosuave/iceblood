@@ -1,7 +1,7 @@
 """features.py WASM SET: what a page does besides reading a folder of tables, with JSPI and without it. SET is one of make.py's h sets.
 
 A REST catalog with a token and vended keys, a page's own files, errors and the session after them, refused writes, spilling,
-statements sent together, refused requests, a server without CORS, and closing a session during a query."""
+statements sent together, refused requests, a server without CORS, closing a session during a query, and the demo page."""
 import base64,os,shutil,sys,time; import serve
 import duckdb,pyarrow as pa
 from playwright.sync_api import sync_playwright
@@ -41,6 +41,7 @@ with sync_playwright() as pw:
         check('a CSV file of the page',ask(f"select sum(a)::bigint, max(b) from '{urls[2]}'"),[(3,'y')])
         check('where an error is',ask('select 1,\n  nope from nation'),lambda r: (r.get('line'),r.get('column'))==(2,3))
         check('the session after it',ask('select 42::int'),[(42,)])
+        check('rows as text',page.evaluate("(q) => db.show(q, 2).then(({ names, types, rows, stats }) => [names, types, rows, stats.rows])","select i as a, 'x\"' as b, null::int as c from range(5) t(i) order by i"),[['a','b','c'],['BIGINT','VARCHAR','INTEGER'],[['0','x"',None],['1','x"',None]],5])
         check('INSERT',ask('insert into nation select * from nation'),lambda r: r.get('state')=='25006' and 'WebAssembly' in r['error'])
         check('CREATE TABLE',ask('create table t (a int)'),lambda r: r.get('state')=='25006')
         many=page.evaluate("(qs) => Promise.all(qs.map(ask))",[f'select {i}::int as a' for i in range(20)])
@@ -54,4 +55,16 @@ with sync_playwright() as pw:
         check('groups beyond its memory',ask(GROUPS.format('lineitem')),native_rows(GROUPS.format(f"'{plain}/lineitem.parquet'")))
         r=page.evaluate("async (q) => { const p = ask(q); setTimeout(() => db.close(), 50); return p }",BIG.format('lineitem')); check('closed during a query',r.get('error'),'the session was closed')
         opened(); check('a session after that',ask('select 1::int'),[(1,)]); page.close()
+    # The demo page
+    page=serve.page(pw,here); page.goto(here+'/js/index.html'); page.wait_for_function("document.getElementById('status').textContent=='Ready'",timeout=60000)
+    said=lambda: page.inner_text('#status')
+    def press(what): page.click(what); page.wait_for_function("!document.getElementById('run').disabled")
+    press('#run'); check('the page runs its first query',page.inner_text('#result td:nth-child(2)'),'499999500000')
+    page.set_input_files('#files',f'{plain}/nation.parquet'); page.wait_for_function("document.getElementById('sql').value.includes('nation')"); page.wait_for_function("!document.getElementById('run').disabled")
+    press('#run'); check('the page reads a file',page.locator('#result tbody tr').count(),25)
+    for _ in range(2):
+        for k,v in {'uri':f'{here}/catalog','token':'letmein','schema':name}.items(): page.fill(f'[name={k}]',v)
+        press('#catalog button'); page.fill('#sql',"select r_regionkey, '<b>' as x, null as n from region"); press('#run')
+        check('the page attaches a catalog',(page.locator('#result tbody tr').count(),page.inner_text('#result td:nth-child(2)'),page.inner_text('#result td:nth-child(3)')),(5,'<b>','NULL'))
+    page.fill('#sql','select 1,\n nope'); press('#run'); check('the page says where an error is',said(),lambda t: t.startswith('Line 2, column 2'))
 print(bad,'bad'); os._exit(bad>0)

@@ -1,5 +1,5 @@
 # count(distinct) over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N.
-# tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
+# A fifth of the queries with keys use ROLLUP or CUBE. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
 from place import TESTS
 import sys,os,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
@@ -15,7 +15,7 @@ for name,n in [('a',150_000),('b',40_000),('e',300)]:
         os.replace(f'{D}/{name}.{os.getpid()}',f'{D}/{name}.parquet')
 V=['u','u','u','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)',"case when g=1 then u end",'length(s)']
 def gen():
-    keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3'],C([0,1,1,2,2,3]))
+    keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3','greatest(id//3,40000)'],C([0,1,1,2,2,3]))
     where=lambda: C(['','','',f' where k<{C([1,20,150])}'," where regexp_matches(ev,'^e[1-4]')",' where id<0',' where u is not null'])
     one=lambda: f"select * from '{D}/{C('aaabbe')}.parquet'{where()}"
     src=C([one(),one(),' union all '.join(one() for _ in range(C([2,3,5]))),f"select x.* from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<100",
@@ -26,6 +26,7 @@ def gen():
     ks=[f'k{i}' for i in range(len(keys))]; vs=[f'v{i}' for i in range(len(aggs))]
     cols=', '.join(f'{e} {n}' for e,n in zip(keys+aggs,ks+vs)); by=', '.join(map(str,range(1,len(ks)+1)))
     group='' if not ks else f' group by {by}'
+    if ks and R.random()<.2: group=' group by '+C(['rollup','cube'])+f'({by})'; cols+=', '+', '.join(f'grouping({k}) z{i}' for i,k in enumerate(keys)); ks+=[f'z{i}' for i in range(len(ks))]
     q=f"select {cols} from ({src}) q{group}{C(['','','',' having count(*)>5'])}"
     if ks and R.random()<.4: return f"select count(*), {', '.join(f'min({v}), max({v})' for v in vs)}, {', '.join(f'count({k}), max({k})' for k in ks)} from ({q}) z"
     return f"select {', '.join(ks+vs)} from ({q}) z"+(f" order by {', '.join(k+' nulls last' for k in ks)} limit 3000" if ks else '')
