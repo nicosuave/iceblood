@@ -1,2 +1,2 @@
 select json_extract_string(properties, '$.screen') screen, json_extract_string(properties, '$.variant') variant, count(*) n, count(distinct user_id) users, count(distinct session_id) sessions
-from small where ts >= timestamp '2025-10-09 09:00:00' and ts < timestamp '2025-10-09 10:00:00' and event = 'offer_clicked' and json_extract_string(properties, '$.offer_id') is not null group by 1, 2 order by 1, 2
+from small where ts >= timestamp '2025-10-09 09:00:00' and ts < timestamp '2025-10-09 10:00:00' and event = 'product_clicked' and json_extract_string(properties, '$.product_id') is not null group by 1, 2 order by 1, 2

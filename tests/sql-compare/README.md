@@ -52,7 +52,6 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
 - `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries. Needs the tables of mk.py.
 - `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and twelve queries with independent aggregates over them.
-- `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and nine queries with independent aggregates over them.
 - `empties.py BIN SEED N`: nested queries with relations that are empty by definition (`LIMIT 0`, `WHERE false`) under joins, set operations, grouping sets, CTEs, recursion and subqueries, with and without `--without empty`. Needs the tables of mk.py.
 - `range_joins.py BIN SEED N`: inequality joins between a clustered table and a small one whose bounds are columns, expressions, constants or aggregates, with every kind of join, and how many files they open.
 - `computed_keys.py BIN SEED N`: joins and correlated subqueries whose keys one side computes (casts to text and back, arithmetic), with large, small and empty outer sides, with and without `--without keys`, and how many rows they read.

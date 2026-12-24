@@ -60,6 +60,17 @@ try:
     same('show schemas from dev', 'dev,default,false|dev,work,false')
     same('show schemas', 'prod,default,false|prod,sales,true')
     same('describe dev.work.items', 'id,INTEGER,YES,NULL,NULL,NULL|price,INTEGER,YES,NULL,NULL,NULL')
+    # Tab in the shell.
+    if os.name == 'posix':
+        sys.path.insert(0, HERE + '/../shell')
+        from terminal import Terminal
+        t = Terminal(BIN, home=HOME, env=env); t.prompt()
+        for typed, want in [('from or', 'from orders'), ('from prod.sa', 'from prod.sales.'), ('from dev.work.i', 'from dev.work.items'), ('select i.p from dev.work.items i' + '\x1b[D' * 22, 'select i.price'), ('from dev', 'from dev.')]:
+            t.send(typed + '\t', .3); n += 1
+            got = t.lines()[t.screen.cursor.y][:t.screen.cursor.x]
+            if got != 'prod.sales> ' + want: bad += 1; print('FAIL Tab after', typed, '\n', t.text())
+            t.send('\x05\x15')
+        t.send('\x04'); t.end()
     # A view reads its own catalog, whichever is the current one.
     same('use dev; create view v as select id, price from items; create view w as select v.id from work.v join work.items using (id)', 'Success')
     same('select * from dev.work.v order by id', '1,10|3,30')

@@ -1,5 +1,5 @@
 # text_extremes.py BIN SEED N: random MIN and MAX of strings against DuckDB, with and without groups, filters, FILTER clauses,
-# DISTINCT, joins and unions. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
+# DISTINCT, joins and unions, also below a GROUP BY, count(DISTINCT) or join on the result. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
@@ -21,6 +21,12 @@ def query():
     aggs = ', '.join([agg() for _ in range(R.randrange(1, 4))] + C([[], ['count(s)'], ['count(*)', 'max(i)'], ['any_value(g)'][:0]]))
     source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT * FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a JOIN {C(tables)} b ON a.i = b.i)', f'(SELECT i, g, max(s) s, min(z) z FROM {t} GROUP BY i, g)'])
     where = C(['', '', f'WHERE i % {C([2, 500])} = 1', "WHERE s > '5'", 'WHERE false'])
+    if R.random() < .3:
+        # Results whose strings a later step compares: they need one number for each string.
+        f = C(['min(s)', 'max(s)', 'min(s) FILTER (WHERE i % 5 > 0)', 'arg_min(s, (z, s))', 'arg_max(s, (z, s))', 'max(left(s, 9))'])
+        one = f'(SELECT {C(["g", "i // 7", "i"])} k, {f} m, max(s) o FROM {source} t {where} GROUP BY 1)'
+        return C([f'SELECT m, count(*) FROM {one} GROUP BY m ORDER BY m NULLS LAST LIMIT 500', f'SELECT count(DISTINCT m), count(DISTINCT o), count(m), min(m), max(m) FROM {one}',
+                  f'SELECT count(*), min(a.m), max(b.o) FROM {one} a JOIN (SELECT DISTINCT s, s o FROM {t}) b ON a.m = b.s', f'SELECT count(*), count(m) FROM {one} WHERE m = o'])
     if C([0, 1]): return f'SELECT {aggs} FROM {source} t {where}'
     return f'SELECT g, {aggs} FROM {source} t {where} GROUP BY g ORDER BY g'
 bad = 0

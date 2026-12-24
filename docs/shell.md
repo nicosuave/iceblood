@@ -31,6 +31,7 @@ Enter submits the text once its last statement ends with a semicolon, and otherw
 |---|---|
 | Up / Down, Ctrl-P / Ctrl-N | Move between lines, then through the history |
 | Page Up / Page Down | Oldest history entry / current text |
+| Tab | [Complete](#completion) the word before the cursor |
 | Ctrl-R | Search the history backwards. Ctrl-R again finds the next match, Ctrl-G aborts |
 | Ctrl-A / Ctrl-E, Home / End | Start / end of line |
 | Alt-B / Alt-F, Ctrl-Left / Ctrl-Right | Previous / next word |
@@ -41,6 +42,22 @@ Enter submits the text once its last statement ends with a semicolon, and otherw
 | Ctrl-O | Insert a newline |
 | Ctrl-L | Clear the screen |
 | Ctrl-C | Discard the text |
+
+Keywords, strings and comments are highlighted. `NO_COLOR` or `TERM=dumb` disables colors.
+
+## Completion
+
+Tab inserts what all candidates share, and lists them once there is nothing left to insert.
+
+| Position | Candidates |
+|---|---|
+| After `FROM`, `JOIN`, `INTO`, `UPDATE`, `DESCRIBE` | Tables, views, CTEs, namespaces, catalogs, table functions |
+| After `alias.` | Columns of that table |
+| Expressions | Columns of all tables in the statement, also when `FROM` comes later; table aliases, functions, keywords |
+| Strings after `FROM` or `COPY ... TO`, and in `read_csv('...')` and similar | Local files |
+| Dot commands | Commands, modes, tables, files |
+
+Names that need quotes are quoted. Table and column names are read from the catalog at the first Tab and cached for a minute, or until a statement other than a query runs. Columns of CTEs and subqueries are not completed.
 
 ## Dot commands
 
@@ -91,5 +108,3 @@ Entries are appended to `~/.iceblood/history` (mode `0600`). `ICEBLOOD_HISTORY` 
 
 > [!NOTE]
 > Entries that may contain a credential are never written to the file: everything with `secret`, `token`, `password`, `credential`, `signature`, or `attach` in it, whether or not it parses. They stay available with the Up key until the shell exits.
-
-`NO_COLOR` or `TERM=dumb` disables colors.

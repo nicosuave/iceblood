@@ -23,6 +23,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `many_manifests.py BUCKETS SOURCE TABLE NEW MANIFESTS FILES`: a table that lists the files of another one many times, to time planning. Needs
   `pyiceberg`. `$ICEBLOOD_TESTS/buckets h10 lineitem many 100 500` makes 50,000 files. Its counts are those of the copies.
 - `many_files.py NAME=BIN..`: repeated queries of tables with 50,000 files and with 5,000 files of 100 columns, which it makes with that script.
+- `wide_footers.py NAME=BIN..`: a cold scan of files whose footers are 1.1 MB long, which counts the round trips before the first data. It makes the table.
 - `large_metadata.py BUCKETS`: a table with large metadata behind a REST catalog: 10,000 files, a manifest of 8 MB beside 96 small ones, 92 delete
   manifests, 5,200 snapshots, 80 schemas. The catalog's answers are files that s3sim serves. Needs `fastavro`; takes half a minute.
 - `large_metadata_time.py NAME=BIN.. [duck]`: cold queries of that table: time, CPU, requests, bytes. `HOST_PORT` names another endpoint, such as `far.py`'s.
@@ -34,9 +35,11 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `id_lookup.py ICEBLOOD..`: one row by its id with and without Bloom filters, and DuckDB on the same tables.
 - `dictionaries.py ICEBLOOD BUCKETS [SEED [N]]`: random range queries on chunks whose writer gave the dictionary up part of the way, some with footers that misstate
   which pages use it, compared with DuckDB and with `--without dictionaries`, and LIMIT over such chunks in memory. Needs a running s3sim, `pyarrow` and `duckdb`.
+- `screen_bytes.py BUCKET_DIR ICEBLOOD..`: bytes and time of an aggregate over text keys cast to BIGINT, of which a join wants three, over a fast and a slow link.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
+- `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `receive_buffers.py ICEBLOOD FOLDER [SIM]`: whether sockets left alone during decoding cost time, by the size of TCP receive buffers. Needs root.
 - `connections.py ICEBLOOD [RTT_MS [WORKERS..]]`: connections and handshake waves of cold queries over a TLS store that limits connections as S3 does,
   and the same queries with free handshakes. Needs `pyiceberg` and `openssl`.
