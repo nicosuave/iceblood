@@ -266,7 +266,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `latest`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`, `text-search`) |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `latest`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`, `few-rows`, `text-search`) |
 
 ## Caching
 

@@ -1,0 +1,250 @@
+/// Parquet footer `encoding_stats`, `Statistics.nan_count`, and `ColumnIndex` tests.
+namespace pqwrite
+
+priv fn write_file(s: Schema, move groups: Vec<(u64, Vec<Chunk>)>, opt: Options) -> Vec<u8> {
+    let f: File = File.new(s)
+    for (rows, chunks) in move groups { f.append_group(s, rows, move chunks) }
+    f.finish(s, opt)
+    f.take()
+}
+
+priv fn read_ci(bytes: [u8], cc: parquet.ColumnChunk, pages: u64) -> parquet.ColumnIndex fails { parquet.Error } {
+    assert cc.column_index_offset > 0 && cc.column_index_length > 0
+    let off: u64 = cc.column_index_offset.to_u64()
+    let len: u64 = cc.column_index_length.to_u64()
+    parquet.parse_column_index(bytes[off..off + len], pages)?
+}
+
+priv fn read_oi(bytes: [u8], cc: parquet.ColumnChunk, rows: u64) -> Vec<parquet.PageLocation> fails { parquet.Error } {
+    assert cc.offset_index_offset > 0 && cc.offset_index_length > 0
+    let off: u64 = cc.offset_index_offset.to_u64()
+    let len: u64 = cc.offset_index_length.to_u64()
+    parquet.parse_offset_index(bytes[off..off + len], rows, bytes.len())?
+}
+
+priv fn f64_bits(v: f64) -> i64 { v.to_bits().to_i64() }
+
+priv fn load_f32(b: [u8]) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(b, 0)) }
+
+priv fn load_f64(b: [u8]) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(b, 0)) }
+
+test "encoding_stats reports dictionary, plain, and delta page counts accurately" {
+    let s: Schema = Schema.new([
+        iceberg.Field { id: 1, name: "dict_i64", typ: .Long, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 2, name: "plain_i64", typ: .Long, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 3, name: "delta_mixed", typ: .Long, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 4, name: "dict_text", typ: .Text, required: false, initial: .Null, nested: [] },
+    ])?
+    // Attach a Bloom filter to dict_i64 to verify dict values remain intact after moving d.codes.
+    s.leaves[0].bloom = .Some(Bloom {})
+    let opt = Options { page_rows: 10_000 }
+    let sc: Scratch = Scratch.new()
+    let empty_words: parquet.StrTable = parquet.StrTable.new()
+
+    let n: u64 = 50_000
+    let dict_vals: Vec<i64> = [(i % 7).to_i64() * 1_000_003 for i in 0..n]
+    let expected_sum: parquet.I128 = parquet.I128.zero()
+    for v in dict_vals { expected_sum.add_i64(v) }
+    let dict_chunk: Chunk = encode_chunk(s.leaves[0], Entries { rows: n, vals: move dict_vals }, empty_words, opt, mut sc)?
+    assert dict_chunk.coding == .Dict
+
+    let x: u64 = 88172645463325252
+    let noise: Vec<i64> = []
+    for _ in 0..n {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        noise.push(x.to_i64())
+    }
+    let plain_chunk: Chunk = encode_chunk(s.leaves[1], Entries { rows: n, vals: move noise }, empty_words, opt, mut sc)?
+    assert plain_chunk.coding == .Plain
+
+    // 5 pages: pages 0, 1, 3, 4 monotonic delta values; page 2 all nulls (falls back to PLAIN).
+    let delta_defs: Vec<u32> = []
+    let delta_vals: Vec<i64> = []
+    for i in 0..n {
+        if i >= 20_000 && i < 30_000 {
+            delta_defs.push(0)
+        } else {
+            delta_defs.push(1)
+            delta_vals.push(i.to_i64() * 3)
+        }
+    }
+    let delta_chunk: Chunk = encode_chunk(s.leaves[2], Entries { rows: n, defs: move delta_defs, vals: move delta_vals }, empty_words, opt, mut sc)?
+    assert delta_chunk.coding == .Delta
+
+    let text_words: parquet.StrTable = parquet.StrTable.new()
+    let ids: Vec<i64> = [text_words.intern(std.bytes.of_str(w)).to_i64() for w in ["alpha", "beta", "gamma", "delta", "epsilon"]]
+    let text_vals: Vec<i64> = [ids[i % ids.len()] for i in 0..n]
+    let text_chunk: Chunk = encode_chunk(s.leaves[3], Entries { rows: n, vals: move text_vals }, text_words, opt, mut sc)?
+    assert text_chunk.coding == .Dict
+
+    let bytes: Vec<u8> = write_file(s, [(n, [move dict_chunk, move plain_chunk, move delta_chunk, move text_chunk])], opt)
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups.len() == 1
+    let cols: view Vec<parquet.ColumnChunk> = meta.row_groups[0].columns
+
+    // Column 0: dictionary-encoded i64 with 5 data pages and a Bloom filter.
+    let .Some(cm0) = cols[0].meta_data else { assert false; return }
+    assert cm0.dictionary_only
+    assert cm0.dictionary_pages == .Some((5, 5))
+    assert cm0.bloom_filter_length > 0
+    assert cm0.statistics is .Some(st0) && st0.nan_count == .None
+    assert read_oi(bytes, cols[0], n)?.len() == 5
+    let ci0: parquet.ColumnIndex = read_ci(bytes, cols[0], 5)?
+    assert ci0.nans.len() == 0
+    let sum0: parquet.SumResult = parquet.sum_column_slice(bytes, meta, 0)?
+    assert sum0.count == n && sum0.sum == expected_sum
+
+    // Column 1: plain-encoded i64 with 5 data pages.
+    let .Some(cm1) = cols[1].meta_data else { assert false; return }
+    assert !cm1.dictionary_only
+    assert cm1.dictionary_pages == .Some((0, 5))
+
+    // Column 2: delta-encoded i64 with 4 delta pages + 1 all-null plain page = 5 data pages.
+    let .Some(cm2) = cols[2].meta_data else { assert false; return }
+    assert !cm2.dictionary_only
+    assert cm2.dictionary_pages == .Some((0, 5))
+    let ci2: parquet.ColumnIndex = read_ci(bytes, cols[2], 5)?
+    assert ci2.null_pages == [false, false, true, false, false]
+
+    // Column 3: dictionary-encoded text with 5 data pages.
+    let .Some(cm3) = cols[3].meta_data else { assert false; return }
+    assert cm3.dictionary_only
+    assert cm3.dictionary_pages == .Some((5, 5))
+    let ci3: parquet.ColumnIndex = read_ci(bytes, cols[3], 5)?
+    assert ci3.nans.len() == 0
+}
+
+test "float and double metadata record zero NaNs and enable range pruning" {
+    let s: Schema = Schema.new([
+        iceberg.Field { id: 1, name: "f32", typ: .Float, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 2, name: "f64", typ: .Double, required: false, initial: .Null, nested: [] },
+    ])?
+    let opt = Options { page_rows: 4 }
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+
+    let g0_vals: Vec<i64> = [f64_bits(v) for v in [1.0f64, 2.0, 3.0, 4.0, 1.5, 2.5, 3.5, 4.5]]
+    let g1_vals: Vec<i64> = [f64_bits(v) for v in [10.0f64, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0]]
+    let g0: Vec<Chunk> = [
+        encode_chunk(s.leaves[0], Entries { rows: 8, vals: g0_vals.clone() }, words, opt, mut sc)?,
+        encode_chunk(s.leaves[1], Entries { rows: 8, vals: move g0_vals }, words, opt, mut sc)?,
+    ]
+    let g1: Vec<Chunk> = [
+        encode_chunk(s.leaves[0], Entries { rows: 8, vals: g1_vals.clone() }, words, opt, mut sc)?,
+        encode_chunk(s.leaves[1], Entries { rows: 8, vals: move g1_vals }, words, opt, mut sc)?,
+    ]
+
+    let bytes: Vec<u8> = write_file(s, [(8, move g0), (8, move g1)], opt)
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+    assert meta.row_groups.len() == 2
+
+    for rg in 0..2 {
+        for col in 0..2 {
+            let cc: view parquet.ColumnChunk = meta.row_groups[rg].columns[col]
+            let .Some(cm) = cc.meta_data else { assert false; return }
+            let .Some(st) = cm.statistics else { assert false; return }
+            assert st.nan_count == .Some(0)
+            assert st.null_count == .Some(0)
+            assert st.has_min_value && st.has_max_value
+            let ci: parquet.ColumnIndex = read_ci(bytes, cc, 2)?
+            assert ci.null_pages == [false, false]
+            assert ci.nulls == [0, 0]
+            assert ci.nans == [0, 0]
+        }
+    }
+
+    // Double predicate x > 5.0 prunes row group 0 (max 4.5, nan_count == 0) and keeps row group 1.
+    let pred = parquet.Predicate { col_index: 1, op: .Gt, value: .Float { v: 5.0 } }
+    assert !parquet.row_group_can_match(meta, 0, [pred.clone()])?
+    assert parquet.row_group_can_match(meta, 1, [pred])?
+
+    // Float page bounds in row group 0 are exact and non-NaN.
+    let ci_f32: parquet.ColumnIndex = read_ci(bytes, meta.row_groups[0].columns[0], 2)?
+    assert load_f32(ci_f32.mins[0]) == 1.0f32 && load_f32(ci_f32.maxs[0]) == 4.0f32
+    assert load_f32(ci_f32.mins[1]) == 1.5f32 && load_f32(ci_f32.maxs[1]) == 4.5f32
+}
+
+test "float and double column indexes preserve per-page nan_counts when finite values coexist with NaNs" {
+    let s: Schema = Schema.new([
+        iceberg.Field { id: 1, name: "f32", typ: .Float, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 2, name: "f64", typ: .Double, required: false, initial: .Null, nested: [] },
+    ])?
+    let opt = Options { page_rows: 4 }
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+
+    // Page 0: [1.0, 2.0, 3.0, 4.0] (0 nulls, 0 NaNs)
+    // Page 1: [10.0, NaN, NULL, 20.0] (1 null, 1 NaN, finite bounds [10.0, 20.0])
+    // Page 2: [NULL, NULL, NULL, NULL] (4 nulls, 0 NaNs)
+    let defs: Vec<u32> = [1, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0]
+    let vals: Vec<i64> = [f64_bits(v) for v in [1.0f64, 2.0, 3.0, 4.0, 10.0, std.f64.NAN, 20.0]]
+    let c0: Chunk = encode_chunk(s.leaves[0], Entries { rows: 12, defs: defs.clone(), vals: vals.clone() }, words, opt, mut sc)?
+    let c1: Chunk = encode_chunk(s.leaves[1], Entries { rows: 12, defs: move defs, vals: move vals }, words, opt, mut sc)?
+
+    let bytes: Vec<u8> = write_file(s, [(12, [move c0, move c1])], opt)
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+
+    for col in 0..2 {
+        let cc: view parquet.ColumnChunk = meta.row_groups[0].columns[col]
+        let .Some(cm) = cc.meta_data else { assert false; return }
+        let .Some(st) = cm.statistics else { assert false; return }
+        assert st.null_count == .Some(5)
+        assert st.nan_count == .Some(1)
+        assert st.has_min_value && st.has_max_value
+        let ci: parquet.ColumnIndex = read_ci(bytes, cc, 3)?
+        assert ci.null_pages == [false, false, true]
+        assert ci.nulls == [0, 1, 4]
+        assert ci.nans == [0, 1, 0]
+        assert ci.mins[2].len() == 0 && ci.maxs[2].len() == 0
+        if col == 0 {
+            assert load_f32(st.min_value) == 1.0f32 && load_f32(st.max_value) == 20.0f32
+            assert load_f32(ci.mins[0]) == 1.0f32 && load_f32(ci.maxs[0]) == 4.0f32
+            assert load_f32(ci.mins[1]) == 10.0f32 && load_f32(ci.maxs[1]) == 20.0f32
+        } else {
+            assert load_f64(st.min_value) == 1.0 && load_f64(st.max_value) == 20.0
+            assert load_f64(ci.mins[0]) == 1.0 && load_f64(ci.maxs[0]) == 4.0
+            assert load_f64(ci.mins[1]) == 10.0 && load_f64(ci.maxs[1]) == 20.0
+        }
+    }
+}
+
+test "all-NaN float page omits ColumnIndex while preserving Statistics nan_count" {
+    let s: Schema = Schema.new([
+        iceberg.Field { id: 1, name: "mixed_all_nan_page", typ: .Double, required: false, initial: .Null, nested: [] },
+        iceberg.Field { id: 2, name: "all_nan_chunk", typ: .Float, required: false, initial: .Null, nested: [] },
+    ])?
+    let opt = Options { page_rows: 4 }
+    let sc: Scratch = Scratch.new()
+    let words: parquet.StrTable = parquet.StrTable.new()
+
+    // Column 0: page 0 finite [1.0..4.0], page 1 [NaN, NaN, NULL, NaN] (no finite values).
+    let defs0: Vec<u32> = [1, 1, 1, 1, 1, 1, 0, 1]
+    let vals0: Vec<i64> = [f64_bits(v) for v in [1.0f64, 2.0, 3.0, 4.0, std.f64.NAN, std.f64.NAN, std.f64.NAN]]
+    let c0: Chunk = encode_chunk(s.leaves[0], Entries { rows: 8, defs: move defs0, vals: move vals0 }, words, opt, mut sc)?
+
+    // Column 1: all 8 values are NaN.
+    let vals1: Vec<i64> = [f64_bits(std.f64.NAN) for _ in 0..8]
+    let c1: Chunk = encode_chunk(s.leaves[1], Entries { rows: 8, vals: move vals1 }, words, opt, mut sc)?
+
+    let bytes: Vec<u8> = write_file(s, [(8, [move c0, move c1])], opt)
+    let meta: parquet.FileMetaData = parquet.read_metadata_slice(bytes)?
+
+    let cc0: view parquet.ColumnChunk = meta.row_groups[0].columns[0]
+    let .Some(cm0) = cc0.meta_data else { assert false; return }
+    let .Some(st0) = cm0.statistics else { assert false; return }
+    assert st0.null_count == .Some(1)
+    assert st0.nan_count == .Some(3)
+    assert st0.has_min_value && st0.has_max_value
+    assert load_f64(st0.min_value) == 1.0 && load_f64(st0.max_value) == 4.0
+    assert cc0.column_index_length == 0
+
+    let cc1: view parquet.ColumnChunk = meta.row_groups[0].columns[1]
+    let .Some(cm1) = cc1.meta_data else { assert false; return }
+    let .Some(st1) = cm1.statistics else { assert false; return }
+    assert st1.null_count == .Some(0)
+    assert st1.nan_count == .Some(8)
+    assert !st1.has_min_value && !st1.has_max_value
+    assert cc1.column_index_length == 0
+}
