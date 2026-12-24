@@ -55,7 +55,8 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above the table is that of the whole result.
 
 - **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
-- **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, hides, or inspects the column.
+- **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, freezes, hides, or inspects the column.
+- **Frozen columns**: *Freeze column* keeps a column at the left while the others scroll. Tables wider than the window have a scroll bar below the rows.
 - **Column filters**: Shown above the table, where they can be changed or removed. All must hold.
 - **Columns**: Lists the columns, to show and hide them.
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
@@ -73,7 +74,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 | Temporal | is, before, on or before, after, on or after, is empty, is not empty |
 | Boolean | is true, is false, is empty, is not empty |
 
-Sorting, filters, search, and hidden columns apply to the received rows of the table and are not saved in the file. Use `ORDER BY` and `WHERE` to cover all rows.
+Sorting, filters, search, and hidden and frozen columns apply to the received rows of the table and are not saved in the file. Use `ORDER BY` and `WHERE` to cover all rows.
 
 ### Inspector
 
@@ -137,7 +138,7 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 
 | Field | Value |
 |---|---|
-| Type | `bar`, `line`, `area`, `scatter`, `pie`, `donut`, `histogram`, or `heatmap` |
+| Type | `bar`, `line`, `area`, `scatter`, or one of the types below |
 | `x` | Column of the x axis. `DATE`, `TIMESTAMP`, and numbers have a continuous axis, except under bars, where each distinct value has a place of its own |
 | `y` | Numeric column, or a list of them (`["total", "cost"]`) with a series each. Rows with the same `x` and `color` are summed, except in scatter plots |
 | `color` | Optional column that splits the values into series. Bars and areas are stacked, histogram bars are grouped |
@@ -147,9 +148,19 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `pie`, `donut` | `x` is the category and `y` the value. Sectors are in descending order. Negative values are omitted |
 | `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins |
 | `heatmap` | `x` and `y` are the columns and rows of the grid. `value` is the numeric column that is summed per cell; without it, rows are counted |
+| `box` | Distribution of `y` per `x`, which is optional: quartiles (linear interpolation), whiskers to the farthest value within 1.5 interquartile ranges, and outliers |
+| `violin`, `ridgeline` | Gaussian kernel density of `y` per `x`, each scaled to the same width. The bandwidth follows Silverman's rule |
+| `ecdf` | Share of rows with at most the value of `x`, a line per `color` |
+| `waterfall` | `y` is the change of each step `x`, in row order. Nothing is summed |
+| `range` | Bars from `x` to `xEnd` in the lane `y`. Overlapping intervals of a lane are stacked; equal ends draw a milestone. `label` is written at the bar |
+| `bullet` | `y` against the optional `target` for each `x`, over background bands that end at the columns of `ranges` |
+| `control` | Individuals chart of `y` in the order of `x`: mean and limits at 3 standard deviations, estimated as the mean moving range / 1.128. Points outside are highlighted |
+| `calendar-heatmap` | `y` summed per day of `x`, in weeks. Days without rows are zero |
+| `correlation` | Pearson correlation of each pair of `fields`, over the rows that have both values |
+| `radial`, `radial-line`, `radial-area` | `y` summed per `x` around a circle. With `clock`, `x` is a timestamp and rows are placed by hour |
 
 - **Defaults**: The first temporal or text column over the first other numeric column, colored by the next text column; a line for temporal `x`, bars otherwise.
-- **Limits**: Charts use the received rows only. They show 400 bars, 4,000 points, and heatmaps of 200 by 60 cells; longer lines are reduced to the extremes of 300 ranges.
+- **Limits**: Charts use the received rows only. They show 400 bars, steps, and intervals, 4,000 points, 100 distributions with 2,000 outliers, 50 bullets, 106 weeks, 50 correlated columns, 120 values around a circle, and heatmaps of 200 by 60 cells; longer lines are reduced to the extremes of 300 ranges.
 - **Block form**: A chart in a block comment (`line:` with an indented `key: value` per line) is read as well. Changing it in the window rewrites it as a single line.
 - **Other fields and types** of a directive are kept as written but not drawn.
 
@@ -164,6 +175,12 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `maxSeries` | `12` | Number of series or sectors shown, largest first, at most 50 |
 | `showOther` | `true` for sectors, histograms, and stacked bars and areas | Sums the remaining series as *Other* instead of omitting them |
 | `bins` | Automatic | Number of histogram bins, 1 to 512 |
+| `orientation` | `vertical`; `horizontal` for ranges and bullets | Direction of the values in box, violin, range, and bullet charts |
+| `showOutliers` | `true` | Outliers of box plots |
+| `bandwidth` | Silverman's rule | Standard deviation of the density kernel, in units of the values |
+| `center`, `lower`, `upper` | Computed | Columns with the mean and limits of a control chart |
+| `weekStart` | `monday` | `monday` or `sunday`, for calendars |
+| `clock` | None | `12` or `24`: hours around a radial chart, for the last 12 or 24 hours up to the latest row |
 | `legend` | `auto` | `auto` (above the chart), `bottom`, or `none` |
 | `xLabel`, `yLabel` | None | Axis titles |
 | `labels` | None; percentages on sectors of at least 5% | Column written at each value: the `y` column, or another one. Labels that would overlap are omitted, as are all labels above 600 values |
@@ -183,7 +200,7 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 
 ### Reference lines
 
-`references` draws constant lines across bar, line, area, and scatter charts. The axes extend to include them.
+`references` draws constant lines across bar, line, area, scatter, waterfall, and control charts. The axes extend to include them.
 
 ```sql
 -- line { x: "day", y: "latency", references: [{ axis: "y", value: 250, label: "SLO" }] }
@@ -221,7 +238,10 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 
 ## Sidebar
 
-- **Files**: `.sql` and `.sqlnb` files in the notebook's folder, searchable by name. The menu of a file renames, duplicates, or deletes it. Deleting is permanent.
+- **Files**: Folders and `.sql` and `.sqlnb` files below the notebook's folder, without hidden ones. Search covers the names in opened folders.
+  - **+**: *New notebook*, *New folder*, and *Open*, which takes a path. The menu of a folder creates notebooks and folders in it.
+  - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. Deleting is permanent.
+  - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
 
 ### Table details
@@ -282,7 +302,7 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, such as box plots, waterfalls, and radial charts, are not implemented.
+- Histograms have no cumulative or normalized form, and scatter plots no size column.
 - Charts are exported as SVG only, not as PNG.
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
