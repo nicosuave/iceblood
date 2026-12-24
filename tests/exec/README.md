@@ -22,6 +22,10 @@ and texts, ending in rows, totals, groups or first rows.
 `pairs_first_speed.py BIN LAKE [OPTIONS...]` times `count(DISTINCT v) GROUP BY k` with and without `pairs-first`, and in DuckDB,
 with the peak memory of iceblood's process.
 
+`uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` over UUIDs stored as text with and without `id-texts`, and in DuckDB.
+
+`heavy_first_speed.py BIN...` times distinct aggregates of many small groups after a few heavy ones, in each build and in DuckDB.
+
 `distinct_merge_speed.py BIN [OTHER_BIN]` times count(distinct) over 20 values a group, one heavy group and ROLLUP, with 4
 and 32 workers.
 

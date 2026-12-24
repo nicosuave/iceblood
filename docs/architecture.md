@@ -93,6 +93,8 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
 - **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 
+Other table formats plug in as [table sources](table-sources.md), which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)).
+
 Each statement reads one snapshot per table. In a transaction, the snapshot is pinned until `COMMIT` or `ROLLBACK`.
 
 ## Planning
@@ -219,7 +221,7 @@ stateDiagram-v2
 
 For each unit the scheduler chooses between one round of requests (all columns) and two (filter columns, then the payload pages that contain surviving rows):
 
-- **Decision**: Two rounds pay off if the time to transfer the skipped payload bytes exceeds the extra latency, which concurrent units share. Latency and bandwidth are measured. Skipped bytes are estimated from selectivity and page layout, then from the units already finished.
+- **Decision**: Two rounds pay off if the time to transfer the skipped payload bytes exceeds the extra latency, which concurrent units share. Latency and bandwidth are measured. Skipped bytes are estimated from selectivity and page layout, then from the units already finished, whether they took one round or two.
 - **Within a unit**: Rows are processed in batches of up to 4,096 with a selection bitmap. Filter columns are decoded in order of measured cost and selectivity, which is re-evaluated during the scan ([order.blood](../pkg/scan/order.blood)). Numeric range filters expected to pass at least a quarter of the rows are read with the payload if a stronger filter exists.
 - **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)). A screen over several text columns looks twice: conditions that few rows are likely to meet, such as `LIKE`, run first, and the columns that only the others read, such as `NOT LIKE` and `<>`, are decoded for the rows that are left. A worker stops doing so when more than a quarter of 65,536 rows are left.
 
@@ -440,6 +442,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/iceberg` | Iceberg metadata JSON, manifests, partition transforms, schema evolution, and deletion vectors (pure, no I/O) |
+| `pkg/listing` | Reference table source: a table described by one JSON document |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |

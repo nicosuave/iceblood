@@ -40,6 +40,8 @@ UNIONS = [  # branches that have to be written while they are read
     ["select r a, 'x' b from {t}", "select r::int, null from {t}", "select r::hugeint, s from {t}"],
     ["select a.r, b.s from {t} a left join {t} b on a.r = b.r + 3", "select r, s from {t} where r % 5 > 0"],
     ["select r k, count(*) n from {t} group by all", "select r, r::decimal(9, 0) from {t}"],
+    ["select s a, s b, s || 'x' c, null d from {t}", "select null, null, s, 'y' from {t}", "select 'z', s, null, s from {t}"],
+    ["select r::double a, timestamptz '2026-01-01' + to_seconds(r) b from {t}", "select r::decimal(10, 2), date '2026-01-01' from {t}", "select null, timestamp '2026-01-01' from {t}"],
     ["select r::decimal(5, 0) / 1000 k from {t} where r < 99999", "select r * 1000000 from {t}"],
 ]
 DUCK = "import duckdb, sys; c = duckdb.connect(); c.execute('set threads = 4'); c.execute(f\"set memory_limit = '{sys.argv[2]}MB'\"); c.execute(sys.argv[1])"
