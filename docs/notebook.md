@@ -54,6 +54,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Sorting**: Click a column header for ascending, descending, and original order. Applies to the received rows.
 - **Search**: Filters the received rows, ignoring case.
 - **Copy**: Copies the visible rows with a header as tab-separated text.
+- **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
 
