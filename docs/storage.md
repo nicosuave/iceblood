@@ -138,6 +138,8 @@ ATTACH '123456789012' AS glue_cat (TYPE iceberg, ENDPOINT_TYPE 'glue', DEFAULT_R
 ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/analytics' AS s3t (TYPE iceberg, ENDPOINT_TYPE 's3_tables');
 ```
 
+Reads from S3 Tables need `s3tables:GetTableMetadataLocation` and `s3tables:GetTableData`. Whether a table has changed since an earlier query is asked with [`GetTableMetadataLocation`](https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_GetTableMetadataLocation.html), and only the ends of a new metadata file are read, which is faster than loading the table again. If that call is refused, the session goes on with loads from the catalog.
+
 #### Cloudflare R2 Data Catalog
 
 Cloudflare shows the warehouse name and the catalog URI in the bucket's settings, once its data catalog is enabled. The API token needs permissions for both R2 storage and the data catalog; "Admin Read only" covers both for reading:
