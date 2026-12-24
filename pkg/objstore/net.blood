@@ -135,6 +135,8 @@ priv struct Group {
     priv at: str,
     priv hops: u32 = 0,
     priv call: Option<Request>,
+    /// Whether the call was sent a second time beside the first: see [[Request.second_ms]].
+    priv doubled: bool = false,
     /// The request that this one gets a signature for.
     priv signs: Option<Part> = .None,
     /// The lease on the key or token that it needs, and the one that this request renews.
@@ -152,6 +154,8 @@ priv struct Server {
     priv asked_ns: u64,
     /// Whether it ever took a connection.
     priv reached: bool,
+    /// How long calls waited for its answers.
+    priv calls: Meter,
     /// The trust anchors, read on the first handshake.
     priv roots: Option<tls.TrustStore>,
 }
@@ -345,6 +349,8 @@ priv const CALM_NS: u64 = 1_000_000_000
 priv const FAIR_BYTES: u64 = 131_072
 /// How often to see whether the pool has room for a read that waits for it.
 priv const ROOM_NS: u64 = 2_000_000
+/// How many times as long as usual a call goes unanswered before it is sent once more.
+priv const SECOND_TIMES: u64 = 3
 /// The longest time between two looks at the connections.
 priv const LOOK_NS: u64 = 20_000_000
 /// And at most this often.
@@ -550,7 +556,7 @@ priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fa
         if same_server(b, a) { return i }
     }
     let addrs: Vec<std.sys.SocketAddr> = find_server(mut l, a, true)?
-    l.servers.push(Server { address: move a, addrs: move addrs, next_addr: 0, asked_ns: 0, reached: false, roots: .None })
+    l.servers.push(Server { address: move a, addrs: move addrs, next_addr: 0, asked_ns: 0, reached: false, calls: Meter { mean: 0, dev: 0, n: 0 }, roots: .None })
     l.servers.len() - 1
 }
 
@@ -826,7 +832,12 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
             broken(mut l, c, FAULT_TIMEOUT)
             continue
         }
-        if p.want == .Call || remote_signed(l, p) || l.cfg.relay { continue }
+        if p.want == .Call {
+            let .Some(due) = second_at(l, c, p, now) else { continue }
+            if due > at { next = std.num.min(next, due) } else { hedge(mut l, c, p) }
+            continue
+        }
+        if remote_signed(l, p) || l.cfg.relay { continue }
         let due: u64 = std.num.max(std.num.max(if alone { std.num.min(lags_at(l, c), alone_at(l, c)) } else { lags_at(l, c) }, l.conns[c].spare_at), l.conns[c].alive_at + 2 * (if alone { queue } else { l.conns[c].queue_ns }))
         if twin_of(l, c) is .Some(k) {
             // If both lag, the one that got less far makes room for a third.
@@ -846,6 +857,20 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
         }
     }
     l.check_ns = now + (next - at)
+}
+
+/// When to send the call `p` of connection `c` once more, by the loop's own clock. `.None` if it had its second try or an answer, or if the
+/// server may be slow throughout: it has answered nothing yet, refused something lately, or a quarter of the calls went out twice already.
+priv fn second_at(l: Loop, c: u64, p: Part, now: u64) -> Option<u64> {
+    if p.twin || p.tries > 0 || p.silences > 0 || l.conns[c].first_ns > 0 || !is_up(l, c) || l.cfg.relay { return .None }
+    let .Some(g) = l.groups[p.group] else { return .None }
+    let .Some(r) = g.call else { return .None }
+    let usual: Meter = l.servers[l.conns[c].server].calls
+    if r.second_ms == 0 || r.once || g.doubled || usual.n == 0 || strained(l) || (l.throttled_ns > 0 && now - l.throttled_ns <= CALM_NS) { return .None }
+    let (calls, twice): (u64, u64) = (0, 0)
+    for x in l.conns { if x.job is .Some(q) && q.want == .Call { if q.dup { twice += 1 } else { calls += 1 } } }
+    if twice > 0 && 4 * twice >= calls { return .None }
+    .Some(l.conns[c].asked_at + std.num.max(r.second_ms * 1_000_000, SECOND_TIMES * usual.mean))
 }
 
 /// Whether a catalog signs `p`'s group. A duplicate would need a signature of its own, and wait for it.
@@ -868,6 +893,11 @@ priv fn is_lost(l: Loop, c: u64, at: u64, alone: bool) -> bool { alone && !strai
 priv fn hedge(mut l: Loop, c: u64, p: Part) needs { objstore.Host } {
     let .Some(g) = l.groups[p.group] else { return }
     let host: u64 = g.host
+    if p.want == .Call {
+        let twice: Group = g.clone()
+        twice.doubled = true
+        l.groups[p.group] = .Some(move twice)
+    }
     let a: Part = p
     a.twin = true
     l.conns[c].job = .Some(a)
@@ -1653,6 +1683,12 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
         if p.want == .Call {
             let object: bool = writes(l, p)
             if object && follow(mut l, c, head) { return false }
+            if head.status == 429 || head.status == 503 { l.throttled_ns = std.sys.Clock.now() }
+            // The first of two answers counts, but the second request must not make things worse.
+            if p.dup && head.status >= 400 {
+                let _: bool = leave_to_twin(mut l, c)
+                return false
+            }
             let said: str = header_value(l.conns[c].rx.view_of()[0..head.size], "etag") ?? ""
             l.tags[p.group] = if object { strong_tag(said) } else { any_tag(said) }
             l.conns[c].rx.consume(head.size)
@@ -1661,6 +1697,12 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
                 return false
             }
             if head.status == 204 || head.status == 304 { head.length = 0 }
+            if twin_of(l, c) is .Some(k) {
+                if p.dup { l.stats.hedge_wins += 1 }
+                abandon(mut l, k)
+                part_twins(mut l, c)
+            }
+            note(mut l.servers[l.conns[c].server].calls, l.conns[c].first_at - l.conns[c].asked_at)
             l.conns[c].head = .Some(head)
             return digest_call(mut l, c, head)
         }
