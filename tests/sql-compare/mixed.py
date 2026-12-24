@@ -115,7 +115,7 @@ class Gen:
                          f"sum(case when {a}.g = {g} then {a}.m {self.c('', 'else 0 ')}end)", f"count(case when {a}.p = 'web' then 1 end)", f"arg_max({a}.id, ({a}.ts, {a}.id)){only}",
                          f"max(json_extract_string({a}.j, '$.b.c'))", f"sum(({a}.j->>'a')::int)",
                          f"median({a}.{self.c('k', 'id', 'x')}){only}", f"quantile_disc({a}.{self.c('id', 'm', 'd')}, {self.c('0.1', '0.5', '0.9')}){only}", f"mode({a}.g % 1){only}", f"bool_or({a}.k > 5){only}",
-                         f"md5(string_agg({a}.s, ',' order by {a}.id, {a}.k, {a}.s))", f"len(list(distinct {a}.p)){only}", f"sum(len(list_filter([{a}.k, {a}.g, {a}.id], lambda e: e > 3)))",
+                         f"md5(string_agg({a}.s, ',' order by {a}.id, {a}.k, {a}.s))", f"len(list(distinct {a}.p))", f"sum(len(list_filter([{a}.k, {a}.g, {a}.id], lambda e: e > 3)))",
                          f"max({{'k': {a}.k, 's': {a}.s, 'm': {a}.m}}.{self.c('k', 's', 'm')}){only}", f"count(distinct {a}.{self.c('k', 'n', 'm', 'x')}){only}", f"sum(distinct {a}.m){only}"])
 
     def select(self, depth):
