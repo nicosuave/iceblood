@@ -1,5 +1,5 @@
 """Random lists and structs put together from columns, literals and each other, then taken apart: fields, elements, UNNEST of
-several lists, lambdas that give or filter structs, grouping, joins and text, against DuckDB. Needs no tables."""
+several lists, lambdas that give or filter structs, grouping, joins, text and JSON, against DuckDB. Needs no tables."""
 import random,subprocess,sys
 import duckdb
 BIN,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3])
@@ -22,6 +22,16 @@ def make(t):
         if t[1]=='text' and R.random()<.4: return 's'
         return '['+', '.join(make(t[1]) for _ in range(R.randint(1,3)))+']'
     return '{'+', '.join(f"'{f}': {make(x)}" for f,x in t[1])+'}'
+def named(t):
+    """The type `t` in SQL."""
+    if isinstance(t,str): return {'int':'bigint','text':'varchar','wide':'decimal(30,2)'}[t]
+    if t[0]=='list': return named(t[1])+'[]'
+    return 'struct('+', '.join(f'{f} {named(x)}' for f,x in t[1])+')'
+def shape(t):
+    """The same as `from_json` takes it."""
+    if isinstance(t,str): return '"'+named(t)+'"'
+    if t[0]=='list': return '['+shape(t[1])+']'
+    return '{'+', '.join(f'"{f}": {shape(x)}' for f,x in t[1])+'}'
 def take(e,t):
     """A single value, or text, of `e`."""
     while not isinstance(t,str):
@@ -47,14 +57,23 @@ def lists():
 def query():
     src=SRC.replace('%d',str(R.choice([5,60,3000,9000]))).replace('%%','%')
     k=R.random()
-    if k<.3:
+    if k<.25:
+        t=typ(3); e=make(t); s=R.choice([1,1,3])
+        if k<.08: return f"select i, to_json(x) j, x::varchar v from (select i, {e} x from {src}) where i % {s} = 0"
+        if k<.12: return f"select i, json_object('a', n, 'b', t, 'c', w, 'd', 1.5, 'e', b, 'f', u) j, json_array(i / 8, t, n) k from {src}"
+        if k<.16: return f"select i, to_json(l) a, l::varchar b, to_json(o) c, o::varchar d, to_json(s) e, s::varchar f from {src}"
+        j=R.choice(["to_json(x)","replace(to_json(x)::varchar, ':', ' : ')::json"])
+        how=R.choice(['cast','try_cast','from_json'])
+        read=f"from_json({j}, '{shape(t)}')" if how=='from_json' else f"{how}({j} as {named(t)})"
+        return f"select i, {take('y',t)} p, {take('y',t)} q, y from (select i, {read} y from (select i, {e} x from {src}))"
+    if k<.45:
         t=typ(3); e=make(t)
         return f"select i, {take('x',t)} p, {R.choice([take('x',t),'x'])} q from (select i, {e} x from {src}) where i % {R.randint(1,5)} = 0"
-    if k<.4:
+    if k<.52:
         t=typ(2); return f"select x, count(*) c, min(i) m from (select i, {make(t)} x from {src}) group by x"
-    if k<.5:
-        t=typ(2); return f"select a.i, {take('x',t)} p, x from (select i, {make(t)} x from {src}) a join range(4) z(j) on a.i % 5 = z.j"
     if k<.6:
+        t=typ(2); return f"select a.i, {take('x',t)} p, x from (select i, {make(t)} x from {src}) a join range(4) z(j) on a.i % 5 = z.j"
+    if k<.7:
         a,t=lists(); return f"select i, {take('x',('list',t))} p, len(x) c, x from (select i, {a} x from {src})"
     m=[lists() for _ in range(R.randint(1,3))]
     out=', '.join(take(f'u{j}',t)+f' p{j}' for j,(_,t) in enumerate(m))

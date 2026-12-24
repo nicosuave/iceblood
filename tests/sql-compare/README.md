@@ -14,6 +14,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `q.py BIN` compares queries from stdin, `red.py` shrinks a query that fails, `redd.py` one with a wrong answer.
 - `text_mk.py`, `text_cmp.py BIN SEED N`: text filters over sorted and partitioned tables. `parts_cmp.py`: joins, unions and limits over a table with one manifest a partition.
 - `deletes_mk.py`, `deletes_cmp.py`: a table with position and equality deletes.
+- `repeats.py`: many queries of a session about tables with hundreds of files, compared with DuckDB and with a process for each, for what is kept of manifests.
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
@@ -87,6 +88,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
 - `text_bars.py BIN SEED N`: ORDER BY text with a LIMIT, `MIN` and `MAX` where many files, row groups and pages start with the same string.
+- `made_extremes.py BIN SEED N`: `MIN`, `MAX`, `ARG_MIN` and `ARG_MAX` of texts that functions make, beside counts, lists and groups of the same texts. Run it on a build of tiny.sh too.
 - `gaps.py BIN SEED N`: intervals between moments: gaps by `LAG`, spans of groups, their least and greatest, order, groups and comparisons.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.

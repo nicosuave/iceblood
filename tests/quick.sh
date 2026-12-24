@@ -38,6 +38,7 @@ sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
 sql-compare/whole_quantiles.py 1 100
 sql-compare/text_bars.py 1 100
+sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
@@ -88,6 +89,7 @@ sql-compare/rounding.py 1 200
 sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
+sql-compare/repeats.py 1 150
 reals/check.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350
