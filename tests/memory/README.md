@@ -16,3 +16,10 @@ python tests/memory/limits.py ./iceblood results.jsonl --tpch LAKE --tpcds LAKE 
 `limits.py` runs TPC-H and TPC-DS under each `--memory` in iceblood and in DuckDB with the same `memory_limit` and 4 threads, and
 appends time, peak `RssAnon` and answer to a file. `--report` lists the queries where iceblood fails, differs, goes over the limit by
 more than 10%, or is slower. iceblood maps local files, whose pages aren't in `RssAnon`, while DuckDB reads them into its buffers.
+
+```sh
+python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
+```
+
+`order_by.py` sorts random rows by random keys under limits from 120 MB, with and without `LIMIT` and `OFFSET`, to CSV and through
+`COPY` to Parquet, and compares the rows and their order with DuckDB. It prints how many of the queries spilled. 30 queries take 90 s.
