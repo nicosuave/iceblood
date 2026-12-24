@@ -1,6 +1,6 @@
 """The interactive shell on a pseudo-terminal, and scripts from a pipe.
 
-    python tests/shell/check.py ICEBLOOD
+    python tests/shell/check.py ICEBLOOD [CHECK...]
 """
 import json, os, subprocess, sys, tempfile, time
 
@@ -98,6 +98,69 @@ def editing():
     holds(t.text(), "21 columns")
     t.send("select 'dropped\x03")
     same(t.lines()[t.screen.cursor.y], "iceblood>")
+
+
+@check
+def completion():
+    d = tempfile.mkdtemp()
+    open(d + "/points.csv", "w").write("x_one,y\n1,2\n")
+    t = Terminal(BIN, "--folder", d + "/lake", cols=60, cwd=d)
+    t.prompt()
+    t.run(".timer off")
+    os.makedirs(d + "/lake", exist_ok=True)
+    t.run("create table orders as select 1 as order_id, 2 as region, 3 as \"Total Sum\";")
+    t.run("create table order_items as select 1 as item_id;")
+    t.run("create temp table orphans as select 1 as z;")
+
+    def tab(text, want):
+        t.send(text + "\t")
+        line = t.lines()[t.screen.cursor.y][: t.screen.cursor.x]
+        same(line.replace("*", ""), "iceblood> " + want)
+        t.send("\x05\x15")
+
+    tab("sel", "select")
+    tab("CREA", "CREATE")
+    tab("select approx_q", "select approx_quantile(")
+    tab("from or", "from or")
+    holds(t.text(), "order_items  orders       orphans\niceblood>")
+    tab("from orde", "from order")
+    tab("from order_", "from order_items")
+    tab("from read_pa", "from read_parquet(")
+    tab("from orders o where o.r", "from orders o where o.region")
+    tab("from orders where tot", 'from orders where "Total Sum"')
+    tab("from 'po", "from 'points.csv")
+    tab("from 'points.csv' select x_", "from 'points.csv' select x_one")
+    tab("with near as (select 1) from ne", "with near as (select 1) from near")
+    tab(".mo", ".mode")
+    tab(".mode mark", ".mode markdown")
+    tab(".read po", ".read points.csv")
+    # In the middle, with a table that comes after.
+    t.send("select regio from orders" + "\x1b[D" * 12 + "\t")
+    holds(t.text(), "iceblood> select region from orders")
+    t.send("\x05\x15")
+    t.run("create table orderly as select 1 as a;")
+    tab("from orderl", "from orderly")
+    # What Tab reads, and what it can't, leaves a transaction as it was.
+    t.run("begin;")
+    tab("from nothing_here n where n.a", "from nothing_here n where n.a")
+    t.run("insert into orders values (2, 2, 2);")
+    holds(t.text(), "iceblood*>")
+    t.run("commit;")
+    holds(t.run("select count(*) as n from orders;"), "2 │")
+    t.send("\x04")
+    same(t.end(), 0)
+
+
+@check
+def highlighting():
+    t = Terminal(BIN, env={"NO_COLOR": ""})
+    t.prompt()
+    t.send("select 'from' as x -- all")
+    holds(t.raw.decode(), "\x1b[1;32mselect", "\x1b[33m'from'", "\x1b[90m-- all")
+    t = Terminal(BIN)
+    t.prompt()
+    t.send("select 1")
+    assert "\x1b[1;32m" not in t.raw.decode()
 
 
 @check
@@ -210,7 +273,7 @@ def one_statement():
 
 
 failed = 0
-for f in CHECKS:
+for f in [f for f in CHECKS if f.__name__ in sys.argv[2:] or len(sys.argv) < 3]:
     began = time.time()
     try:
         f()

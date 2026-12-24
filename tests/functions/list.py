@@ -1,4 +1,4 @@
-# list.py BINARY: brings docs/functions-list.md up to date: which of DuckDB's functions iceblood has, asking it for each name.
+# list.py BINARY: brings docs/functions-list.md and pkg/engine/function_names.blood, which Tab completion offers, up to date: which of DuckDB's functions iceblood has, asking it for each name.
 import duckdb,subprocess,sys,os,tempfile,re,json
 from concurrent.futures import ThreadPoolExecutor
 B=sys.argv[1]; con=duckdb.connect(); LAKE=os.path.join(tempfile.gettempdir(),'iceblood-functions')+'/lake'; HERE=os.path.dirname(os.path.abspath(__file__))
@@ -36,3 +36,5 @@ for g,_ in GROUPS+[['Other','']]:
     if a: text+='Built: '+', '.join(f'`{x}`' for x in a)+'.\n\n'
     if b: text+='Missing: '+', '.join(f'`{x}`' for x in b)+'.\n\n'
 open(doc,'w').write(text.rstrip()+'\n'); print(built,'of',len(names))
+with open(os.path.join(HERE,'..','..','pkg','engine','function_names.blood'),'w') as f:
+    f.write('/// Written by tests/functions/list.py.\nnamespace engine\n\n/// DuckDB\'s functions that expressions can call here.\npriv const FUNCTION_NAMES: str = "'+' '.join(n for n in names if ok[n])+'"\n')
