@@ -105,7 +105,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
 | `--temp DIR` | system temp dir | Directory for spilled temporary files |
 | `--fetch-memory N` | auto | Per-scan prefetch buffer size in bytes |
-| `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on measured store throughput), `early`, or `late` |
+| `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
 | `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`) |
