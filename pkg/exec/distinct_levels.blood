@@ -1,0 +1,176 @@
+/// Distinct values of ROLLUP, CUBE and GROUPING SETS in the shared tables.
+///
+/// These hold each value with the groups by all keys that have it. All pairs of a value are in one partition, so the values that a set's
+/// group has are found there too: a partition's pairs are deduplicated once more with that set's groups in place of the groups by all keys,
+/// from those of the smallest set made before that has all of its keys. The other aggregates are merged as if nothing was distinct, and
+/// finished groups then find what their distinct values came to by key.
+namespace exec
+
+/// The groups of one grouping set.
+pub struct Rolled {
+    /// Its keys, a bit each.
+    priv keys: u64,
+    priv groups: Groups,
+    /// Which of them each group by all keys belongs to.
+    priv whole: Vec<u32>,
+    /// The set whose pairs it starts from, and which of `groups` each group of that belongs to. Without one, it starts from those by all keys.
+    priv base: Option<u64>,
+    priv map: Vec<u32>,
+    /// The aggregates of its distinct values. Those that other states keep are blank.
+    priv states: Vec<State>,
+}
+
+/// What the distinct values of the grouping sets came to.
+pub struct RolledUp {
+    /// For each key, the dictionary its strings had, the strings, and for those of a dictionary of the context their numbers there.
+    priv kinds: Vec<Names>,
+    priv names: Vec<parquet.StrTable>,
+    priv ids: Vec<Vec<i64>>,
+    priv levels: Vec<Rolled>,
+}
+
+/// Whether the shared tables can serve its grouping sets: one of them must have all keys, by which workers write out what doesn't fit in
+/// memory, and keys must be there before a worker hands its groups over.
+pub fn Prog.rolls(p: Prog) -> bool {
+    p.sets_of.len() == 0 || (p.outs.len() > 0 && p.unfold.len() == 0 && p.whole_set() is .Some(_))
+}
+
+/// The first grouping set with all keys.
+pub fn Prog.whole_set(p: Prog) -> Option<u64> {
+    for s in 0..p.sets_of.len() { if p.sets_of[s].len() == p.outs.len() { return .Some(s) } }
+    .None
+}
+
+/// Copies keys `from..from + n` into `regs`, where those outside of `keys` are null.
+priv fn set_keys(mut regs: Vec<Reg>, columns: Vec<Vec<i64>>, marks: Vec<u64>, keys: u64, from: u64, n: u64) {
+    for k in 0..regs.len() {
+        regs[k].reset()
+        if (keys >> k) & 1 == 0 {
+            regs[k].nulls = true
+            std.slice.fill<i64>(mut regs[k].vals.slice_mut(0, n), 0)
+            std.slice.fill<u64>(mut regs[k].valid.slice_mut(0, WORDS), 0)
+            continue
+        }
+        let _ = std.slice.copy_from<i64>(mut regs[k].vals.slice_mut(0, n), columns[k][from..from + n])
+        if marks.len() > 0 { for i in 0..n { if (marks[from + i] >> k) & 1 != 0 { regs[k].set_null(i) } } }
+    }
+}
+
+/// The groups of each of `sets`, those with most keys first, from the groups by all keys.
+pub fn roll(all: Groups, sets: Vec<Vec<u64>>) -> Vec<Rolled> {
+    let out: Vec<Rolled> = []
+    let regs: Vec<Reg> = [Reg.new() for _ in 0..all.nk]
+    let ks: Vec<u32> = [k.to_u32() for k in 0..all.nk]
+    let gid: Vec<u32> = Vec.filled<u32>(BATCH, 0)
+    for l in levels_of(sets) {
+        if out.any(|x: Rolled| -> bool { x.keys == l.keys }) { continue }
+        let groups: Groups = Groups.new(all.nk, 16)
+        let whole: Vec<u32> = Vec.with_capacity<u32>(all.n)
+        let from: u64 = 0
+        while from < all.n {
+            let n: u64 = std.num.min(BATCH, all.n - from)
+            set_keys(mut regs, all.keys, all.marks, l.keys, from, n)
+            let _ = groups.assign(regs, ks, n, mut gid)
+            append_ids(mut whole, gid, n)
+            from += n
+        }
+        let base: Option<u64> = .None
+        for j in 0..out.len() {
+            if out[j].keys & l.keys != l.keys || out[j].keys == low_mask(all.nk) { continue }
+            if base is .Some(b) { if out[b].groups.n <= out[j].groups.n { continue } }
+            base = .Some(j)
+        }
+        let map: Vec<u32> = []
+        if base is .Some(b) {
+            map = Vec.filled<u32>(out[b].groups.n, 0)
+            for g in 0..all.n { map[out[b].whole[g]] = whole[g] }
+        }
+        out.push(Rolled { keys: l.keys, groups: move groups, whole: move whole, base: base, map: move map, states: [] })
+    }
+    out
+}
+
+/// The same values with group `map[g]` in place of group `g`. Strings go only by number.
+priv fn Partition.rolled(p: Partition, map: Vec<u32>) -> Partition {
+    let out: Partition = Partition.new()
+    if p.n == 0 { return out }
+    if p.owners.len() > 0 {
+        out.reserve(p.n, .Int)
+        for i in 0..p.owners.len() { if p.owners[i] != NONE { out.add_word(p.words[i], scatter(p.words[i].to_u64()), map[p.owners[i]]) } }
+        return out
+    }
+    if p.pair_slots() == 0 {
+        out.sole = map[p.sole].to_u64()
+        out.n = p.n
+        return out
+    }
+    for i in 0..p.pair_slots() {
+        let x: u64 = p.pair_at(i)
+        if x != FREE { out.add_pair(map[x >> 32].to_u64(), x & 0xffff_ffff) }
+    }
+    out
+}
+
+/// Takes the pairs of a partition into the aggregates of each set, or into the only ones without grouping sets.
+pub fn take_levels(mut to: Vec<Settled>, p: Partition, levels: Vec<Rolled>) {
+    if levels.len() == 0 { return to[0].take(p) }
+    let made: Vec<Partition> = []
+    for i in 0..levels.len() {
+        // Groups by all keys have the same numbers.
+        if levels[i].keys == low_mask(levels[i].groups.nk) {
+            to[i].take(p)
+            made.push(Partition.new())
+            continue
+        }
+        let x: Partition = if levels[i].base is .Some(b) { made[b].rolled(levels[i].map) } else { p.rolled(levels[i].whole) }
+        to[i].take(x)
+        made.push(move x)
+    }
+}
+
+/// Merges what the distinct values of final groups `x` came to into their states. Strings of keys are in `own`, if it's given, else in the
+/// context's dictionaries, where `place` has those of workers.
+@overflow(wrap)
+pub fn Context.add_found(cx: Context, mut x: Part, set: Option<view Vec<u64>>, own: Option<view Vec<parquet.StrTable>>, place: Vec<u64>) {
+    let .Some(f) = cx.found else { return }
+    let .Some(given) = set else { return }
+    let keys: u64 = 0
+    for i in 0..given.len() { keys |= 1u64 << given[i] }
+    for l in f.levels {
+        if l.keys != keys { continue }
+        let nk: u64 = l.groups.nk
+        let regs: Vec<Reg> = [Reg.new() for _ in 0..nk]
+        let ks: Vec<u32> = [k.to_u32() for k in 0..nk]
+        let (codes, guess): (Vec<u64>, Vec<u32>) = (Vec.filled<u64>(BATCH, 0), Vec.filled<u32>(BATCH, 0))
+        let at: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+        let (idx, gid): (Vec<u32>, Vec<u32>) = (Vec.filled<u32>(BATCH, 0), Vec.filled<u32>(BATCH, 0))
+        for s in 0..l.states.len() { if l.states[s].counted { x.states[s].brace(l.states[s]) } }
+        let from: u64 = 0
+        while from < x.n {
+            let n: u64 = std.num.min(BATCH, x.n - from)
+            set_keys(mut regs, x.keys, x.marks, keys, from, n)
+            for k in 0..nk {
+                if (keys >> k) & 1 == 0 || f.kinds[k] == .None || (own is .None && f.kinds[k] is .Shared(_)) { continue }
+                for i in 0..n {
+                    if regs[k].nulls && (regs[k].valid[i >> 6] >> (i & 63)) & 1 == 0 { continue }
+                    let v: u64 = regs[k].vals[i].to_u64()
+                    let s: [u8] = if own is .Some(o) { o[k].at(v) } else { cx.dicts[context_dict(f.kinds[k], place)].at(v) }
+                    let id: Option<u32> = f.names[k].find(s)
+                    // A string that no group has is one of a group without values.
+                    regs[k].vals[i] = if id is .Some(q) { if f.kinds[k] is .Shared(_) { f.ids[k][q.to_u64()] } else { q.to_i64() } } else { -1 }
+                }
+            }
+            l.groups.find(regs, ks, true, n, mut codes, mut guess, mut at)
+            let m: u64 = 0
+            for i in 0..n {
+                if at[i] < 0 { continue }
+                idx[m] = at[i].to_u32()
+                gid[m] = (from + i).to_u32()
+                m += 1
+            }
+            if m > 0 { for s in 0..l.states.len() { if l.states[s].counted { x.states[s].merge(l.states[s], idx, gid, m, x.n, [], [], [], []) } } }
+            from += n
+        }
+        return
+    }
+}
