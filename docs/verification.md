@@ -38,3 +38,16 @@ Each implementation is compared with a reference written from the format specifi
 | `pkg/scan` | 5 | 5 | |
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 12 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, and page row counts that contradict the offset index. The properties now generate these inputs.
+
+## Concurrency protocols
+
+A model lists the states of a protocol and its atomic steps. `explore` visits every state within the bounds and checks the invariants and the absence of deadlocks; `liveness` checks that every fair execution terminates. Models are in `*_model_tests.blood` beside the code they describe.
+
+| Protocol | Properties | Bounds | Tie to the code | Seeded bugs |
+|---|---|---|---|---|
+| Fetch claims in the memory shared by a server's engines (`pkg/objstore/disk.blood`) | Deadlock freedom, at most one fetch of a range in flight, no claim outlives its query, termination | 3 processes, 3 ranges, 2 passes per unit, 1 crash, 1 early end (388,519 states) | Every transition of 2 processes and 2 ranges replayed on `Cache` instances sharing a directory | Claim held until the unit is done, claim left by an ended query, ignored claims, bytes not stored |
+| Reads and writes of that memory (`pkg/objstore/cache.blood`) | Linearizability of `Cache.look` and `Cache.publish`, and the bytes returned | 5 histories, each of 4 threads and 4,000 calls on 100 ranges, without eviction (sampled) | Histories recorded from the implementation | Miss after a completed hit |
+| Scan scheduler: jobs, memory budget, early ends and failures over one or two concurrent scans (`next_job`, `finish`, `give_up`, `due` in `pkg/scan/sched.blood`) | Deadlock freedom, termination, exact counts of open units, footers, requests and memory, no lost unit, a failure ends all scans, a full sink ends its scan without failing the query | 2 workers, 2 reads of memory, 1 or 2 scans, up to 2 files of 2 units, 1 failure, 1 split unit; up to 295,896 states per configuration | The model calls these functions for every transition under a scan's lock | Worker with a full sink leaves without ending the scan, memory of other scans ignored, file bounds hold back the only work left, failure noted in one scan, memory not returned |
+
+> [!NOTE]
+> Results hold within these bounds and at the granularity of the modelled steps. Models have no clock: a claim expires only once its owner has crashed, so a wait that only a timeout ends counts as a deadlock.
