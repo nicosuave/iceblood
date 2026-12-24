@@ -34,6 +34,7 @@ sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
+sed -i 's/^\(priv const MAX_PAIRS: u64 = \).*/\164/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_SPAN: u64 = \).*/\12/; s/^\(priv const SPAN_BITS: u64 = \).*/\11/' pkg/exec/spans.blood
 sed -i 's/^\(priv const SORTED_BUILD: u64 = \).*/\1100/' pkg/engine/lower.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
