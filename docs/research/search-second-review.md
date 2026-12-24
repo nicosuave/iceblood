@@ -224,8 +224,8 @@ Both inputs should run concurrently and share the read of the final rows.
 |---|---|---|
 | `LIKE '%x%'`, regular expressions | ClickHouse walks the sorted dictionary with an automaton and seeks past ranges that can't match (`TextIndexDictionaryDFA`). Lance has trigram bitmaps and an FM-index; [#13123](https://github.com/lance-format/lance/pull/13123) cut the latter's cold requests from 58,747 to 11,854 | Dictionary walk first: no new blob. A pattern that may span words needs the separators handled, or a scan. Always recheck on the text |
 | Substrings across words | Sparse n-grams (ClickHouse; SereneDB reports 4.3 times fewer postings read than trigrams with a larger index); bigram bit vectors for logs, 2.1% of the data ([arXiv 2510.10348](https://arxiv.org/abs/2510.10348)) | A separate index kind, only if dictionary walks don't suffice |
-| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range; cap the number of words |
-| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | The same walk as for `LIKE` |
+| Prefix, also of the last word typed | Lance [#12853](https://github.com/lance-format/lance/pull/12853), Lucene | A dictionary range. Built since: `hasTokenPrefix` |
+| Fuzzy words | Tantivy and Lucene: Levenshtein automaton over the dictionary | A walk over the dictionary blocks that can have such words. Built since: `hasTokenFuzzy` |
 | Ranking over several columns | BM25F (`combined_fields` in Lance and Lucene) | Needs lengths and statistics per column, which each index has |
 | Phrase with gaps, proximity | Lucene slop, Lance, turbopuffer | Positions suffice |
 | Highlighting | turbopuffer, Tantivy | From the text of the ten rows |
