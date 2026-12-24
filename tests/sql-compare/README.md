@@ -36,6 +36,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
 - `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
 - `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
+- `window_limit.py BIN SEED N`: limit pushdown into windows (`ORDER BY` a partition key `LIMIT n`) under filters of varying selectivity, against DuckDB and `--without window-limit`. Needs a build of tiny.sh to reach the pushdown.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.

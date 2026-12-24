@@ -14,6 +14,7 @@ sql-compare/leftg.py 2 100
 sql-compare/anymatch.py 1 150
 sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
+sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
