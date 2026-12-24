@@ -29,6 +29,7 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--workers N` | `4` | Worker threads per query |
 | `--queries N` | `2` | Maximum concurrent queries |
 | `--memory MB` | `(80% RAM - cache) / queries` | Per-query spill threshold |
+| `--engine-memory MB` | `2 * --memory` + cache share + about 2 GB, at most the RAM | Hard limit on each engine process's own memory (Linux only; at least 1000, or `0` for none) |
 | `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |
 | `--disk-cache DIR` | off | Persistent local disk cache directory shared across engines and restarts |
 | `--disk-cache-size MB` | `10000` | Maximum disk cache size |
@@ -50,7 +51,11 @@ curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/
 > [!WARNING]
 > Built-in TLS uses Blood's unaudited TLS implementation. On untrusted networks, terminate TLS at a trusted reverse proxy in front of `iceblood serve`.
 
-- **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. Spill files are readable only by the server user and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
+- **Web pages**: Without a token, the server answers only requests whose `Host` is `localhost`, `127.x.x.x` or `[::1]`, and refuses those that a browser sends for another site (`Origin`, `Sec-Fetch-Site`) with 403. Otherwise any page open in a browser on the machine could run queries. To reach the server by another name, such as through a proxy, set `ICEBLOOD_TOKEN`.
+
+- **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. The same happens to an engine that doesn't stop within about 5 seconds of its query's cancelling, or up to a minute if it holds results that others haven't read yet. Spill files are in a new directory that only the server's user can enter (`iceblood-serve-*` in `--temp`), and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
+- **Memory limit**: `--memory` decides when queries spill, but not everything a query uses is counted. On Linux, an engine that needs more than `--engine-memory` is ended like one that crashed, and when the machine itself runs out, the system ends engines before other programs. If a legitimate query fails with "crashed", raise it. macOS and Windows have no such limit: there, run the server in a container or a VM if clients may send any query.
+- **Connection limits**: At most 4,096 clients are connected at once, or fewer if the system allows fewer open files (`ulimit -Hn`; the server raises the soft limit itself). When all are taken, the oldest connection without an accepted request makes way. Slow or silent clients are closed after the [times in the protocol](protocol.md).
 - **Cross-process cache sharing**: On Linux, engine subprocesses share a single `--cache-memory` pool backed by `/dev/shm` (automatically unlinked on exit or crash). If `/dev/shm` has less than one-third of `--cache-memory` available (for example, Docker containers without `--shm-size`), or on macOS/Windows, each engine maintains an independent slice of `--cache-memory`.
 
 ## Reading results over HTTP

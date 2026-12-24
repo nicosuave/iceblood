@@ -20,7 +20,7 @@ where they say something.
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
 | `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first. A client that disconnects before its answer starts cancels its query too |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first. An engine that hasn't stopped after about 5 seconds is ended, which loses other results that it holds as a crash does; while it holds some, the server waits for their readers for up to a minute first. A client that disconnects before its answer starts cancels its query too |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
@@ -136,6 +136,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 401 | `28000` | The token is missing or wrong |
+| 403 | `28000` | The server has no token, and the request names it by something else than `localhost` or a loopback address, or comes from a web page |
 | 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
@@ -144,13 +145,20 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
-| 500 | `XX000` | The server failed, or the engine that ran the query crashed. Other queries carry on |
+| 500 | `XX000` | The server failed, or the engine that ran the query crashed or passed `--engine-memory`. Other queries carry on |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 503 | `53300` | Too many queries at once. `Retry-After` says when to try again |
 
-The connection stays open after an error, except after a malformed request or one refused before its
-body was read, when the answer says `Connection: close`.
+The connection stays open after an error, except after a malformed request or one refused with 401 or for
+where it comes from, when the answer says `Connection: close`.
+
+**Time.** The server closes a connection that takes over 10 seconds for a TLS handshake or a request's head, 30
+seconds and a second for each 64 KB for its body, or 2 minutes to ask something new. A client that reads its answer
+at less than 17 KB a second for a minute loses it. When there are too many connections (4,096, or fewer where the
+system allows few open files), the oldest that no request was let in from makes way for a new one.
+
+`GET /v1/query/ID/N` waits for a query that still runs, but for 30 seconds at most, and then answers 503.
 
 **After a stream has started,** a failure can't change the status. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a
