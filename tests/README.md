@@ -40,6 +40,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
+| [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [lakehouse](lakehouse/README.md) | Estimates, memory by partition and manifest decoding, for the research on lakehouse engines |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
