@@ -46,7 +46,7 @@ sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
 sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 = \).*/\14/' pkg/engine/window_limit.blood
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const MANY_WANTED: u64 = \).*/\12/; s/^\(priv const CUTOFF_BLOCK: u64 = \).*/\13/; s/^\(priv const CUTOFF_BUCKET: u64 = \).*/\11/' pkg/exec/cutoff.blood
-sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/; s/^\(priv const COUNTED_KEYS: u64 = \).*/\18/; s/^\(priv const LOW_BITS: u64 = \).*/\12/; s/^\(priv const KEYS_A_ROW: u64 = \).*/\1512/' pkg/exec/counted.blood
+sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/; s/^\(priv const COUNTED_KEYS: u64 = \).*/\18/; s/^\(priv const LOW_BITS: u64 = \).*/\12/; s/^\(priv const KEYS_A_ROW: u64 = \).*/\1512/; s/^\(priv const RADIX_LEAST: u64 = \).*/\14/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
 sed -i 's/^\(priv const MAX_PAIRS: u64 = \).*/\164/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_SPAN: u64 = \).*/\12/; s/^\(priv const SPAN_BITS: u64 = \).*/\11/' pkg/exec/spans.blood

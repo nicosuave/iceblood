@@ -10,6 +10,8 @@ priv struct Grouped {
     /// Where each group starts in that, and where it ends.
     priv starts: Vec<u32>,
     priv ends: Vec<u32>,
+    /// Whether rows equal to another of their group by the order were left out.
+    priv once: bool = false,
 }
 
 /// Most keys by which rows are counted. The counts of a stretch then stay in the second level cache.
@@ -174,6 +176,8 @@ priv fn count_low(all: Vec<Halves>, k: u64, low: u64, at: u64, n: u64) -> Groupe
 priv fn count_parts(cx: Context, r: Rows, digits: Vec<Digit>, size: u64) -> Option<Grouped> needs { std.tasks.Tasks } {
     let low: u64 = LOW_BITS
     while size > COUNTED_PARTS << low { low += 1 }
+    // Keys that are spread evenly leave no part with more than a worker's share.
+    while low > 1 && (size - 1) >> low < std.num.min(cx.workers * 4, COUNTED_PARTS / 2) { low -= 1 }
     let parts: u64 = ((size - 1) >> low) + 1
     let stretches: Vec<u64> = [k * RANKED for k in 0..(r.n + RANKED - 1) / RANKED]
     let all: Vec<Halves> = std.tasks.par_map_dynamic<u64, Halves>(stretches, 1, |from: u64| -> Halves {
@@ -245,12 +249,124 @@ priv fn rows_by_key(xs: [u32], base: u64, size: u64) -> (Vec<u32>, Vec<u32>) {
     (move out, move starts)
 }
 
-/// The same for any keys and an order within the groups, by sorting.
-priv fn sort_groups(cx: Context, r: Rows, by: Vec<u64>, order: Vec<SortKey>, order_at: Vec<u64>) -> Grouped needs { std.tasks.Tasks } {
-    if order.len() == 0 { match count_groups(cx, r, by) {
-        .Some(g) => return move g,
+/// The groups in pieces of `step` rows or more, for the workers to share.
+priv fn group_shares(g: Grouped, step: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for q in 0..g.starts.len() {
+        if (g.ends[q] - g.starts[from]).to_u64() < step && q + 1 < g.starts.len() { continue }
+        out.push((from, q + 1))
+        from = q + 1
+    }
+    out
+}
+
+/// Sorts the rows of each group by themselves, in a buffer that fits the cache, if the keys `order` fit a word. Returns false, having done
+/// nothing, if they don't or one group has more than a worker's share of the rows.
+priv fn Context.sort_within(cx: Context, r: Rows, mut g: Grouped, order: Vec<SortKey>, order_at: Vec<u64>, once: bool) -> bool needs { std.tasks.Tasks } {
+    let most: u64 = 0
+    for q in 0..g.starts.len() { most = std.num.max(most, (g.ends[q] - g.starts[q]).to_u64()) }
+    if cx.workers > 1 && most > std.num.max(r.n / cx.workers, SPLIT_ROWS) { return false }
+    let (words, _) = rank_wide(r, order, order_at, cx.dicts, dict_names(r, order_at), 0, cx.workers)
+    // All values are the same.
+    if words.len() == 0 { return true }
+    let drops: bool = once && !order_at.any(|c: u64| -> bool { r.cols[c].typ == .Double })
+    if words.len() > 1 { return false }
+    let spans: Vec<(u64, u64)> = group_shares(g, STRETCH_ROWS)
+    let old: view Grouped = g
+    let done: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic<(u64, u64), (Vec<u32>, Vec<u32>)>(spans, 1, |s: (u64, u64)| -> (Vec<u32>, Vec<u32>) {
+        let ends: Vec<u32> = []
+        let out: Vec<u32> = Vec.with_capacity<u32>((old.ends[s.1 - 1] - old.starts[s.0]).to_u64())
+        let room: (Vec<u64>, Vec<u64>) = ([], [])
+        for q in s.0..s.1 {
+            sort_some(old.order[old.starts[q].to_u64()..old.ends[q].to_u64()], words[0], drops, mut room, mut out)
+            ends.push(out.len().to_u32())
+        }
+        (out, ends)
+    })
+    let all: Vec<u32> = Vec.with_capacity<u32>(r.n)
+    let q: u64 = 0
+    for (rows, ends) in done {
+        let base: u32 = all.len().to_u32()
+        let from: u32 = 0
+        for e in ends {
+            g.starts[q] = base + from
+            g.ends[q] = base + e
+            from = e
+            q += 1
+        }
+        all.append_copy(rows)
+    }
+    g.order = move all
+    g.once = drops
+    true
+}
+
+/// Groups of fewer rows are sorted by comparing.
+priv const RADIX_LEAST: u64 = 256
+
+/// Appends `rows` by their numbers in `by`, equal ones as they came, or only the first of them with `once`. `room` has two
+/// buffers to reuse.
+@overflow(wrap)
+priv fn sort_some(rows: [u32], by: Ranked, once: bool, mut room: (Vec<u64>, Vec<u64>), mut out: Vec<u32>) {
+    let n: u64 = rows.len()
+    let low: u64 = bits_for(n)
+    if by.bits + low > 64 {
+        let all: Vec<(u64, u32)> = [(by.vals[x.to_u64()], x) for x in rows]
+        all.sort()
+        for i in 0..n { if !once || i == 0 || all[i].0 != all[i - 1].0 { out.push(all[i].1) } }
+        return
+    }
+    while room.0.len() < n {
+        room.0.push(0)
+        room.1.push(0)
+    }
+    // A number and the place in the group share a word.
+    for i in 0..n { room.0[i] = (by.vals[rows[i].to_u64()] << low) | i }
+    if n < RADIX_LEAST { std.slice.sort_u64(mut room.0.slice_mut(0, n)) } else {
+        let digit: u64 = if n < 8_192 { 8 } else { 11 }
+        let shift: u64 = low
+        while shift < low + by.bits {
+            radix_pass(room.0[0..n], shift, digit, mut room.1.slice_mut(0, n))
+            std.mem.swap<Vec<u64>>(mut room.0, mut room.1)
+            shift += digit
+        }
+    }
+    let mask: u64 = low_mask(low)
+    if once {
+        for i in 0..n { if i == 0 || room.0[i] >> low != room.0[i - 1] >> low { out.push(rows[room.0[i] & mask]) } }
+        return
+    }
+    for i in 0..n { out.push(rows[room.0[i] & mask]) }
+}
+
+/// Puts `from` in the order of the `digit` bits above the lowest `shift`, and otherwise as it was.
+@overflow(wrap)
+priv fn radix_pass(from: [u64], shift: u64, digit: u64, mut to: [u64]) {
+    let mask: u64 = low_mask(digit)
+    let next: Vec<u32> = Vec.filled<u32>((1u64 << digit) + 1, 0)
+    for x in from {
+        let d: u64 = ((x >> shift) & mask) + 1
+        next[d] = next[d] + 1
+    }
+    for d in 0..1u64 << digit { next[d + 1] = next[d + 1] + next[d] }
+    for x in from {
+        let d: u64 = (x >> shift) & mask
+        to[next[d].to_u64()] = x
+        next[d] = next[d] + 1
+    }
+}
+
+/// [[count_groups]] for any keys, with an order within the groups, by sorting what it can't count. With `once` it may leave out
+/// rows that are equal to another of their group by `order`, and says so.
+priv fn sort_groups(cx: Context, r: Rows, by: Vec<u64>, order: Vec<SortKey>, order_at: Vec<u64>, once: bool = false) -> Grouped needs { std.tasks.Tasks } {
+    match count_groups(cx, r, by) {
+        .Some(g) => {
+            let out: Grouped = move g
+            if order.len() == 0 || cx.sort_within(r, mut out, order, order_at, once) { return move out }
+        }
         .None => {}
-    } }
+    }
     let lane: Lane = make_lane(cx, r, by, order, order_at)
     let starts: Vec<u32> = group_starts(lane.part)
     let ends: Vec<u32> = [lane.part_end[s.to_u64()] for s in starts]
