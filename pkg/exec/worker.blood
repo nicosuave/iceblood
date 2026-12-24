@@ -117,6 +117,8 @@ pub struct Worker {
     priv heavy: u64 = 0,
     /// For each row of a batch that an `ASOF` join probes, the row it gets, or -1.
     priv near: Vec<i64> = [],
+    /// Where the matches of each row of a batch are, for a join by inequalities.
+    priv stretches: Stretches = Stretches {},
     priv put_off: Vec<(u64, u64, u64)> = [],
     priv others: Vec<Worker>,
     priv ready: bool,
@@ -381,9 +383,17 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
         w.check(how.to, n)
         ix.nearest(key, w.regs[how.to.to_u64()], n, how, mut w.near)
     }
+    let lone: bool = run.kind is .Semi | .Anti | .Mark && x.cond is .None
+    if run.spans is .Some(how) {
+        for some in [how.least, how.most, how.other] { if some is .Some(limit) { w.check(limit.reg, n) } }
+        ix.stretch(key, w.regs, how, n, mut w.stretches)
+    }
     if w.turn is .Some(_) && run.nearest is .None && splits(run.kind, x.cond is .Some(_)) && !run.single {
-        let all: u64 = count_pairs(ix.starts, key[0..n])
-        if most == std.u64.MAX && all > HEAVY_PAIRS {
+        let (all, pairs): (u64, u64) = if run.spans is .Some(_) { ix.count_in(w.stretches, n) } else {
+            let c: u64 = count_pairs(ix.starts, key[0..n])
+            (c, c)
+        }
+        if most == std.u64.MAX && pairs > HEAVY_PAIRS {
             w.heavy = all
             i = n
         }
@@ -408,8 +418,17 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
                     k += 1
                     continue
                 }
-                next = ix.starts[g.to_u64()].to_u64()
-                last = ix.starts[g.to_u64() + 1].to_u64()
+                if run.spans is .Some(_) {
+                    next = w.stretches.from[i - 1].to_u64()
+                    last = w.stretches.past[i - 1].to_u64()
+                    if next >= last {
+                        next = last
+                        continue
+                    }
+                } else {
+                    next = ix.starts[g.to_u64()].to_u64()
+                    last = ix.starts[g.to_u64() + 1].to_u64()
+                }
                 let past: u64 = seen
                 seen += last - next
                 if seen <= least || past >= most {
@@ -419,6 +438,24 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
                 last -= std.u64.saturating_sub(seen, most)
                 next += std.u64.saturating_sub(least, past)
             }
+            if w.stretches.want.len() > 0 && run.spans is .Some(_) {
+                let want: i64 = w.stretches.want[i - 1]
+                while k < BATCH && next < last {
+                    let at: u64 = ix.next_in(next, last, want)
+                    next = at + 1
+                    if at >= last {
+                        next = last
+                        break
+                    }
+                    w.regs[pr].vals[k] = (i - 1).to_i64()
+                    w.regs[rr].vals[k] = ix.list[at].to_i64()
+                    k += 1
+                    if lone { next = last }
+                }
+                continue
+            }
+            // One match is enough when no condition is left.
+            if lone { last = next + 1 }
             let m: u64 = std.num.min(BATCH - k, last - next)
             for t in 0..m {
                 w.regs[pr].vals[k + t] = (i - 1).to_i64()
@@ -457,7 +494,8 @@ pub fn Worker.pair_up(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b
     if run.kind == .Left && w.heavy == 0 {
         for t in 0..n {
             // A row whose pairs others take has some all the same.
-            if room.hit[t] != 0 || w.share is .Some(_) && key[t] >= 0 && x.cond is .None && run.nearest is .None { continue }
+            let some: bool = if run.spans is .Some(_) { ix.any_in(w.stretches, t) } else { key[t] >= 0 }
+            if room.hit[t] != 0 || w.share is .Some(_) && some && x.cond is .None && run.nearest is .None { continue }
             if least > 0 { continue }
             room.pair.push(t.to_i64())
             room.row.push(-1)
@@ -963,7 +1001,18 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
             w.regs[at] = move d
             return
         }
-        if call.op is .Plain(.Call(.Word(_) | .Json(_))) && call.typ.is_bytes() && !w.regs[x.args[0].to_u64()].wide {
+        if call.op is .Plain(.Call(.Word(.WriteMoment))) && call.args[0].reg is .Some(r) && !w.regs[r.to_u64()].wide {
+            w.write_moments(call, r.to_u64(), t, mut d, n)
+            w.regs[at] = move d
+            return
+        }
+        if call.op is .Plain(.Cast) && call.typ == .Text && call.args[0].typ is .Timestamp | .TimestampTz && !w.regs[x.args[0].to_u64()].wide {
+            w.show_moments(cx, names, call, x.args[0].to_u64(), mut d, n)
+            w.regs[at] = move d
+            return
+        }
+        let few: bool = call.op is .Plain(.Call(.Word(_) | .Json(_))) || call.op is .Plain(.Cast) && call.args[0].typ == .Date
+        if few && call.typ.is_bytes() && !w.regs[x.args[0].to_u64()].wide {
             w.eval_recent(cx, names, call, x.args[0].to_u64(), t, mut d, n)
             w.regs[at] = move d
             return
@@ -1153,21 +1202,30 @@ priv fn all_known_exactly(ids: [i64], n: u64, state: [u8], lasting: u64) -> bool
     true
 }
 
-/// Runs a call that depends on one string only, once per string.
 /// How many numbers [[Worker.eval_recent]] remembers the strings of. A power of 2.
-priv const RECENT: u64 = 4096
+pub const RECENT: u64 = 4096
+
+/// The numbers that call `t` had lately, in the first half of `vals`, and their strings in the second.
+pub fn Worker.recent_of(mut w: Worker, t: u64) -> Cache {
+    let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
+    if cache.state.len() == 0 { cache = Cache { state: Vec.filled<u8>(RECENT, 0), vals: Vec.filled<i64>(2 * RECENT, 0) } }
+    cache
+}
+
+/// Where in it `x` would be.
+@inline
+@overflow(wrap)
+pub fn recent_slot(x: i64) -> u64 { (x.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 52 }
 
 /// Runs a call that makes a string of one number, which is in register `r`. The strings of numbers seen lately are kept,
 /// since there are few of them for days and for names of months.
 @overflow(wrap)
 priv fn Worker.eval_recent(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, r: u64, t: u64, mut d: Reg, n: u64) {
-    // The numbers are in the first half of `vals` and their strings in the second.
-    let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
-    if cache.state.len() == 0 { cache = Cache { state: Vec.filled<u8>(RECENT, 0), vals: Vec.filled<i64>(2 * RECENT, 0) } }
+    let cache: Cache = w.recent_of(t)
     for i in 0..n {
         if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
         let x: i64 = w.regs[r].vals[i]
-        let k: u64 = (x.to_u64() * 0x9e37_79b9_7f4a_7c15) >> 52
+        let k: u64 = recent_slot(x)
         if cache.state[k] == 1 && cache.vals[k] == x {
             d.vals[i] = cache.vals[RECENT + k]
             continue
@@ -1183,6 +1241,7 @@ priv fn Worker.eval_recent(mut w: Worker, cx: Context, names: [parquet.StrTable]
     w.caches[t] = move cache
 }
 
+/// Runs a call that depends on one string only, once per string.
 pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, only: u64, r: u64, t: u64, mut d: Reg, n: u64) {
     let cache: Cache = std.mem.replace<Cache>(mut w.caches[t], Cache { state: [], vals: [] })
     let from: Names = call.args[only].names
@@ -1231,6 +1290,7 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
         return
     }
     let short: bool = is_brief(call, only)
+    let quick: Option<QuickRead> = quick_read(call, only)
     for i in 0..n {
         if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
         let id: u64 = w.regs[r].vals[i].to_u64()
@@ -1239,7 +1299,10 @@ pub fn Worker.eval_cached(mut w: Worker, cx: Context, names: [parquet.StrTable],
             let v: Outcome = match call.op {
                 .Copy => .Num(copy_string(mut w, cx, names, from, id, call.out)),
                 .Find(k) => .Num(if cx.dicts[k].find(string_of(w.own, cx.dicts, names, from, id.to_i64())) is .Some(y) { y.to_i64() } else { -1 }),
-                .Plain(_) => if short { w.call_short(cx, names, call, only, id) } else { w.call_row(cx, names, call, i) },
+                .Plain(_) => {
+                    if quick is .Some(q) && q.read(string_of(w.own, cx.dicts, names, from, id.to_i64())) is .Some(v) { .Num(v) }
+                    else if short { w.call_short(cx, names, call, only, id) } else { w.call_row(cx, names, call, i) }
+                }
             }
             if once || v is .Big(_) {
                 w.settle(mut d, move v, call, i)
