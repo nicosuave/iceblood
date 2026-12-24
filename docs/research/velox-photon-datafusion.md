@@ -119,7 +119,7 @@ ALP (encoding 10) stores `FLOAT` and `DOUBLE` as scaled integers with exceptions
 
 Velox [`6be32f4`](https://github.com/facebookincubator/velox/commit/6be32f4) lets the planner name fields whose filters the split's partition value already enforces, such as a whole-day range under `day(ts)`. The reader then disables the filter and doesn't read the column for it. Dynamic filters on that column must stay on, as they arrived later.
 
-`column_all_match` in `pkg/iceberg/manifest.blood` uses partition values of identity transforms only, and column bounds otherwise. Bounds can be missing: Iceberg writers keep them for the first 100 columns by default.
+`column_all_match` in `pkg/tabular/files.blood` uses partition values of identity transforms only, and column bounds otherwise. Bounds can be missing: Iceberg writers keep them for the first 100 columns by default.
 
 **Measured:** three day partitions of a table without bounds, over simulated S3 (`tests/engine-gaps/partitions.py`). `sum(v)` reads the same bytes as with bounds, since the footer's statistics prove the filter. `count(*)` needs footers instead of the manifest alone: 739 KB instead of 467 KB, and one more request at this size. So the gain is a footer per file, for counts on tables without bounds.
 
