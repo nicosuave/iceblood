@@ -1072,7 +1072,7 @@ priv fn queue_units<C, S: Sink<C>>(
     let queue: Vec<Unit> = []
     for given in move units {
         let u: Unit = move given
-        if from.local && want > 1 { find_pages(mut u, bytes) }
+        if from.local && want > 1 { let _ = find_pages(mut u, bytes, objstore.ReadPlan.identity(bytes.len())) }
         let n: u64 = live_bytes(u, true) + live_bytes(u, false)
         let parts: u64 = std.num.max(n / plan.opt.part + 1, std.num.min(want, n / least + 1))
         // Pages of other columns don't end where a part does, so the parts on both sides read them.
@@ -1203,9 +1203,14 @@ priv fn start_unit<C, S: Sink<C>>(
         let l: objstore.Look = pool.data.look(url, all)
         // Another worker may have pushed some of it out since.
         if l.missing.len() == 0 {
-            w.stats.early += 1
-            w.stats.memory_bytes += l.total()
             let r: Unit = move u
+            if !r.landed { w.stats.memory_bytes += l.total() }
+            let spare: u64 = spare_workers(lock, plan, r)
+            if spare > 0 && l.with<bool>(|b: [u8], at: objstore.ReadPlan| -> bool { find_pages(mut r, b, at) }) {
+                l.free()
+                return share_out(mut w, lock, cut_landed(move r, spare + 1), 0)
+            }
+            w.stats.early += 1
             let paged: u64 = pool.paged(url, plan.files[r.file].frozen)
             let ran: Result<(), parquet.Error> = l.with<Result<(), parquet.Error>>(|b: [u8], at: objstore.ReadPlan| -> Result<(), parquet.Error> {
                 let src = parquet.Source { bytes: b, kept: pool.pages }
@@ -1349,6 +1354,51 @@ priv fn avro_landed<C, S: Sink<C>>(
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)?
 }
 
+/// The least bytes of a unit in memory that are worth a part of their own.
+priv const LEAST_LANDED: u64 = 1_048_576
+
+/// How many workers will have nothing to do while `u`, whose bytes are in memory, is decoded, if it can be cut for them.
+/// A remote file without an index of its pages can't be cut before that.
+priv fn spare_workers(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
+    if u.split || u.orc.len() > 0 || plan.spec.brief || plan.spec.order is .Some(_) || live_bytes(u, true) + live_bytes(u, false) < LEAST_LANDED * 2 { return 0 }
+    // Units that are queued, on their way or being decoded each keep a worker busy, this one included. The last units of a
+    // longer scan stay whole: their parts would read the dictionaries again to save less than one unit's time.
+    let open: u64 = lock.with(|mut s: State| -> u64 { if s.past > 0 { plan.opt.workers } else { s.open } })
+    std.u64.saturating_sub(plan.opt.workers, open)
+}
+
+/// Whether the cache has all that a unit read, or takes it.
+priv fn stays(pool: objstore.Pool, url: str, r: Run) -> bool needs { std.sys.Fs } {
+    if r.early.keep { return r.early.at.total <= pool.data.limit() / 4 }
+    let all: Vec<objstore.Range> = []
+    for c in 0..r.u.columns.len() { let _ = want_column(r.u, c, mut all) }
+    pool.data.missing(url, all) == 0
+}
+
+/// `u` in up to `parts` parts of equal size.
+priv fn cut_landed(move u: Unit, parts: u64) -> Vec<Unit> {
+    let n: u64 = (live_bytes(u, true) + live_bytes(u, false)) / LEAST_LANDED
+    let out: Vec<Unit> = split_unit(move u, std.num.min(parts, n), false)
+    for p in mut out {
+        p.split = true
+        p.landed = true
+    }
+    out
+}
+
+/// Queues the parts of a unit that a worker had taken and that held `bytes` of memory.
+priv fn share_out<S>(mut w: Worker<S>, lock: std.sync.Mutex<State>, move parts: Vec<Unit>, bytes: u64) {
+    let queue: Vec<Unit> = move parts
+    lock.with(|mut s: State| {
+        s.memory -= bytes
+        s.open += queue.len()
+        s.open -= 1
+        // [[next_job]] counts the parts when they are taken.
+        s.begun -= 1
+        while queue.try_pop() is .Some(p) { s.ready.push(move p) }
+    })
+}
+
 priv fn run_landed<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, move run: Run,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
@@ -1356,6 +1406,14 @@ priv fn run_landed<C, S: Sink<C>>(
     let frozen: bool = plan.files[r.u.file].frozen
     let before: u64 = if r.pass == .Deliver { 0 } else { live_bytes(r.u, false) }
     let whole: bool = r.pass == .Whole
+    // Parts run from the cache, so it has to have room for what they read.
+    if whole && frozen {
+        let spare: u64 = spare_workers(lock, plan, r.u)
+        if spare > 0 && stays(pool, url, r) && find_pages(mut r.u, r.early.bytes, r.early.at) {
+            if r.early.keep { pool.data.keep(url, r.early.at, move r.early.bytes) }
+            return share_out(mut w, lock, cut_landed(move r.u, spare + 1), r.held)
+        }
+    }
     let paged: u64 = pool.paged(url, frozen)
     let early = parquet.Source { bytes: r.early.bytes, kept: pool.pages }
     let ran: Result<(), parquet.Error> = if whole {
