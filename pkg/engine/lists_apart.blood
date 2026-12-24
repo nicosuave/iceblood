@@ -1,0 +1,169 @@
+/// Lists and quantiles with a FILTER beside aggregates without it, `quantile_cont(ms, 0.95) FILTER (WHERE event = 'x'), count(*)`.
+/// Together, the rows of the whole table are stored and sorted by group for a list of few of them. Here the table is scanned
+/// twice, for the lists with their filter and for the other aggregates and all groups, and the two are joined by the keys.
+/// DuckDB scans once, and appends to a group's list while it aggregates.
+namespace engine
+
+/// Whether the statement has lists with a FILTER. Asked before CTEs are inlined, when no plan is deep.
+priv fn filters_lists(s: Statement) -> bool {
+    has_filtered_list(s.plan) || s.params.any(|q: Param| -> bool { has_filtered_list(q.plan) }) || s.shared.any(|p: Plan| -> bool { has_filtered_list(p) })
+}
+
+priv fn has_filtered_list(p: Plan) -> bool {
+    if p is .Window { calls, .. } { if calls.any(|c: exec.WindowCall| -> bool { c.kind is .List | .Join && c.keep.len() > 0 }) { return true } }
+    p.inputs().any(|i: Plan| -> bool { has_filtered_list(i) })
+}
+
+/// `p` with such aggregates apart from the others, over tables that are cheap to read twice.
+priv fn lists_apart(p: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    if list_side(p, mut columns) is .Some(made) { return made.clone() }
+    if p is .Project { input, .. } {
+        let made: Option<Plan> = if input is .Filter { input: below, .. } { list_side(below, mut columns) } else { list_side(input, mut columns) }
+        if made is .Some(x) { return with_statistics(p, x, mut columns) }
+    }
+    let below: Vec<Plan> = p.inputs()
+    if below.len() == 0 { return p.clone() }
+    let apart: Vec<Plan> = [lists_apart(i, mut columns) for i in below]
+    p.over(apart)
+}
+
+/// `p`, a projection of groups that are now `made`, perhaps with a filter between them. What it computes of a list alone is
+/// computed before the join, since a list that a join gives out has to be written as bytes.
+priv fn with_statistics(p: Plan, made: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    let .Project { input: above, items } = p else { return p.clone() }
+    let .Project { input: .Join { left, right, join }, items: out } = made else { return p.clone() }
+    let lists: Vec<u64> = right.outputs()
+    let read: Vec<exec.Ex> = []
+    for (_, e) in items { note_statistics(e, out, lists, mut read) }
+    if above is .Filter { all, .. } { for e in all { note_statistics(e, out, lists, mut read) } }
+    let (whole, ids): (Vec<(u64, exec.Ex)>, Vec<u64>) = (out.clone(), [])
+    let few: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, columns[id].typ)) for id in lists]
+    for e in read {
+        columns.push(ColumnInfo { name: "", typ: e.typ })
+        let id: u64 = columns.len() - 1
+        ids.push(id)
+        few.push((id, e.replace([x.0 for x in out], [x.1.clone() for x in out])))
+        whole.push((id, exec.Ex.col(id, e.typ)))
+    }
+    let rows: Plan = Plan.Project { input: .Join { left: left.clone(), right: if read.len() == 0 { right.clone() } else { .Project { input: right.clone(), items: move few } }, join: join.clone() }, items: move whole }
+    let under: Plan = if above is .Filter { .. } { mapped_here(above, read, ids).over([rows]) } else { move rows }
+    mapped_here(p, read, ids).over([under])
+}
+
+/// Notes the calls in `e` that are null for a null list and read nothing but a list, one of `lists` by its name in `out`.
+priv fn note_statistics(e: exec.Ex, out: Vec<(u64, exec.Ex)>, lists: Vec<u64>, mut read: Vec<exec.Ex>) {
+    if e.op is .Call(f) && f.traits().strict && !f.traits().fails && !e.draws() && e.args.len() > 0 && e.args[0].op == .Col && e.column_list().len() == 1 && [a.clone() for a in e.args if a.is_const()].len() + 1 == e.args.len() {
+        if computed_as(out, e.args[0].v.to_u64()) is .Some(x) { if x.op == .Col && lists.contains(x.v.to_u64()) {
+            if !read.contains(e) { read.push(e.clone()) }
+            return
+        } }
+    }
+    for a in e.args { note_statistics(a, out, lists, mut read) }
+}
+
+priv fn list_side(p: Plan, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let .Aggregate { input: .Window { input: below, calls }, agg } = p else { return .None }
+    let .Project { items, .. } = below else { return .None }
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || !reads_quickly(below, [e.v.to_u64() for (_, e) in agg.keys]) || draws_in(below) { return .None }
+    let from: Vec<u64> = below.outputs()
+    for (_, e) in agg.keys { if e.op != .Col || !from.contains(e.v.to_u64()) || !joins_by(e.typ) { return .None } }
+    let (each, meant): (Vec<Vec<exec.Ex>>, Vec<Vec<exec.Ex>>) = ([], [])
+    for c in calls {
+        if !(c.kind is .List | .Join) || c.keep.len() != 1 || c.rank.len() > 0 { return .None }
+        if c.partition.len() != agg.keys.len() || agg.keys.any(|k: (u64, exec.Ex)| -> bool { !c.partition.contains(k.1.v.to_u64()) }) { return .None }
+        meant.push([computed_as(items, c.keep[0])?])
+        each.push([exec.Ex.col(c.keep[0], .Bool)])
+    }
+    if !worth_asking(meant) { return .None }
+    // Without groups there is no sorting to save, and a second scan has to leave rows out.
+    if agg.keys.len() == 0 && meant.any(|c: Vec<exec.Ex>| -> bool { keeps_most(c) }) { return .None }
+    let lists: Vec<u64> = [c.id for c in calls]
+    let (taken, rest): (Vec<exec.Agg>, Vec<exec.Agg>) = ([], [])
+    for a in agg.aggs {
+        if a.kind == .Any && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col && lists.contains(a.arg[0].v.to_u64()) { taken.push(a.clone()) }
+        else {
+            if a.arg.any(|e: exec.Ex| -> bool { e.touches(lists) }) || a.filter.any(|e: exec.Ex| -> bool { e.touches(lists) }) { return .None }
+            rest.push(a.clone())
+        }
+    }
+    // With neither keys nor other aggregates there is nothing to join.
+    if taken.len() == 0 || agg.keys.len() == 0 && rest.len() == 0 { return .None }
+
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let rows: Plan = Plan.Filter { input: copied(below, mut columns, mut old, mut new), all: [e.replace(old, new) for e in met_by_one(each)] }
+    let known: Vec<u64> = [e.v.to_u64() for e in new]
+    let listed: Vec<exec.WindowCall> = []
+    let single: bool = distinct_conditions(meant).len() == 1
+    for c in calls {
+        let id: u64 = another(c.id, mut columns, mut old, mut new)
+        let one: exec.WindowCall = exec.WindowCall { id: id, ..c.reading(old[0..known.len()].to_vec(), known) }
+        // Rows that the filter leaves all count.
+        if single { one.keep = [] }
+        listed.push(move one)
+    }
+    let (few, on): (AggInfo, Vec<exec.Ex>) = (AggInfo { keys: [], aggs: [] }, [])
+    let out: Vec<(u64, exec.Ex)> = []
+    for (id, e) in agg.keys {
+        let mine: exec.Ex = e.replace(old, new)
+        let key: u64 = another(id, mut columns, mut old, mut new)
+        few.keys.push((key, move mine))
+        on.push(exec.Ex.call2(.Same, .Bool, exec.Ex.col(id, e.typ), exec.Ex.col(key, e.typ)))
+        out.push((id, exec.Ex.col(id, e.typ)))
+    }
+    for a in taken {
+        let arg: Vec<exec.Ex> = [e.replace(old, new) for e in a.arg]
+        few.aggs.push(exec.Agg { id: another(a.id, mut columns, mut old, mut new), arg: move arg, ..a.clone() })
+    }
+    for a in agg.aggs { out.push((a.id, exec.Ex.col(a.id, columns[a.id].typ).replace(old, new))) }
+    let whole = AggInfo { keys: agg.keys.clone(), aggs: move rest }
+    let few_rows: Plan = Plan.Aggregate { input: .Window { input: move rows, calls: move listed }, agg: move few }
+    .Some(.Project { input: .Join { left: .Aggregate { input: below.clone(), agg: move whole }, right: move few_rows, join: JoinInfo { kind: .Left, on: move on } }, items: move out })
+}
+
+/// Whether a join finds the groups by keys of type `t`: see [[key_parts]]. For floating point, equal isn't the same.
+priv fn joins_by(t: exec.Type) -> bool { !(t is .Nested(_) | .Interval) && t != .Double && t != .Null && (!t.is_bytes() || t == .Text) }
+
+/// Whether `p` is a table of which columns `ids`, and what filters it, take little to compute twice.
+priv fn reads_quickly(p: Plan, ids: Vec<u64>) -> bool {
+    match p {
+        .Scan { filter, .. } => filter.all(|e: exec.Ex| -> bool { is_light(e) }),
+        .Filter { input, all } => {
+            let below: Vec<u64> = ids.clone()
+            for e in all { e.columns(mut below) }
+            all.all(|e: exec.Ex| -> bool { is_light(e) }) && reads_quickly(input, below)
+        }
+        .Project { input, items } => {
+            let below: Vec<u64> = []
+            for (id, e) in items {
+                if !ids.contains(id) { continue }
+                if !is_light(e) { return false }
+                e.columns(mut below)
+            }
+            reads_quickly(input, below)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `e` takes a few instructions a row: comparisons, arithmetic, and functions such as `date_trunc`, but nothing that
+/// goes through or makes strings.
+priv fn is_light(e: exec.Ex) -> bool {
+    let quick: bool = match e.op {
+        .Const | .Null | .Col | .Param | .And | .Or | .Not | .Eq | .NotEq | .Less | .LessEq | .Same | .Add | .Sub | .Mul | .IntDiv | .Mod | .Neg | .IsNull | .Case | .Coalesce | .In => true,
+        .Cast => !e.typ.is_bytes() && !e.args[0].typ.is_bytes(),
+        .Call(f) => f.traits().form == .Plain,
+        _ => false,
+    }
+    quick && e.args.all(|a: exec.Ex| -> bool { is_light(a) })
+}
+
+/// Whether a filter by `all` looks like one that few rows fail: `ms > 0`, `ms IS NOT NULL`.
+priv fn keeps_most(all: Vec<exec.Ex>) -> bool {
+    let each: Vec<exec.Ex> = []
+    for e in all { e.conjuncts(mut each) }
+    let bounds: u64 = 0
+    for e in each {
+        if e.op is .Less | .LessEq { bounds += 1 } else if !(e.op is .NotEq | .Not | .IsNull) { return false }
+    }
+    bounds < 2
+}
