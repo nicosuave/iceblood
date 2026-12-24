@@ -8,6 +8,7 @@ python3 compare.py path/to/iceblood                  # local files
 python3 large_pages.py path/to/iceblood              # pages and dictionaries of 80 MB, 20 million values in a page
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
+python3 write_reals.py path/to/iceblood ..           # seconds to write reals, for several builds and DuckDB
 ```
 
 `write.py` reads what iceblood wrote with DuckDB and pyarrow, and compares the names of files, and which statements are

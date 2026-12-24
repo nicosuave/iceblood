@@ -19,6 +19,9 @@ class Engine:
 
     def hear(self, kind):
         reply = json.loads(self.p.stdout.readline())
+        while "Going" in reply:
+            assert 0 < reply["Going"]["ppm"] <= 1_000_000, reply
+            reply = json.loads(self.p.stdout.readline())
         assert list(reply) == [kind], reply
         return reply[kind]
 
@@ -49,6 +52,11 @@ def main():
         # The first 10,000 rows, and the number of all.
         t = e.run("select range as r from range(25000)")
         same((t["rows"], len(t["cells"]), t["cells"][-1]), (25000, 10000, "9999"))
+        # The app view filters a result from the outside, and its rows keep their order.
+        by, place = "((range * 7919) % 100003)", '"row\'s place"'
+        want = [str(r) for r in sorted(range(100000), key=lambda r: r * 7919 % 100003) if r >= 50000][:10000]
+        same(e.run(f"select * from (\nselect range as r, {by} as k from range(100000) order by k\n) where \"r\" >= 50000\norder by k")["cells"][::2], want)
+        same(e.run(f"select * exclude ({place}) from (select *, row_number() over () as {place} from (\nselect range as r from range(100000) order by {by}\nlimit 9223372036854775807\n)) where \"r\" >= 50000\norder by {place}")["cells"], want)
         # An export has all rows of a result, also those that the window didn't get, and says how many.
         for kind, how in ("csv", "format csv, header"), ("tsv", "format csv, header, delimiter '\t'"), ("json", "format json, array"), ("parquet", "format parquet"):
             path = os.path.join(folder, "it's out." + kind)

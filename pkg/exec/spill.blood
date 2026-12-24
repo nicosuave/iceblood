@@ -28,6 +28,8 @@ pub struct Chunk {
     priv path: str,
     priv n: u64,
     priv segs: Vec<Seg>,
+    /// Its piece, if its table is split.
+    priv piece: u64 = 0,
 }
 
 /// How a query's temporary files are kept.
@@ -191,13 +193,25 @@ priv fn encode(c: Col, from: u64, n: u64, names: Option<view parquet.StrTable>, 
     if names is .Some(t) {
         // Rows that a worker gathered together have strings numbered close to each other.
         let (least, most): (u64, u64) = (std.u64.MAX, 0)
+        let rising: bool = true
         for i in 0..n {
             if !c.has(from + i) { continue }
-            least = std.num.min(least, xs[i].to_u64())
-            most = std.num.max(most, xs[i].to_u64())
+            let id: u64 = xs[i].to_u64()
+            rising = rising && (id > most || least == std.u64.MAX)
+            least = std.num.min(least, id)
+            most = std.num.max(most, id)
         }
-        if least <= most { grow_with(mut place, most - least + 1, -1) }
-        for i in 0..n {
+        // Each row has a string of its own then.
+        if rising {
+            for i in 0..n {
+                if !c.has(from + i) { continue }
+                let id: u64 = xs[i].to_u64()
+                xs[i] = used.len().to_i64()
+                used.push(id)
+            }
+        }
+        if !rising && least <= most { grow_with(mut place, most - least + 1, -1) }
+        for i in 0..if rising { 0 } else { n } {
             if !c.has(from + i) { continue }
             let id: u64 = xs[i].to_u64()
             if place[id - least] < 0 {
@@ -206,7 +220,7 @@ priv fn encode(c: Col, from: u64, n: u64, names: Option<view parquet.StrTable>, 
             }
             xs[i] = place[id - least]
         }
-        for id in used { place[id - least] = -1 }
+        if !rising { for id in used { place[id - least] = -1 } }
     }
     let (lo, hi) = slice_bounds(xs)
     if !c.nulls {
@@ -233,11 +247,7 @@ priv fn encode(c: Col, from: u64, n: u64, names: Option<view parquet.StrTable>, 
     }
     if names is .Some(t) {
         seg.strings = used.len()
-        for id in used { out.push_u32_le(t.at(id).len().to_u32()) }
-        for id in used {
-            out.push_bytes(t.at(id))
-            seg.text += t.at(id).len()
-        }
+        seg.text = t.put_texts(used, mut out)
     }
     seg
 }
@@ -271,19 +281,31 @@ priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shar
     let out: Vec<Chunk> = []
     let from: u64 = 0
     while from < r.n {
-        let n: u64 = rows_at_once(r, names, own, shared, from)
-        let segs: Vec<Seg> = []
-        for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes)) }
-        out.push(Chunk { path: path.clone(), n: n, segs: move segs })
-        from += n
+        out.push(encode_stretch(r, names, own, shared, from, path, mut place, mut bytes))
+        from += out[out.len() - 1].n
     }
     out
+}
+
+/// The same for the first stretch from row `from` on.
+priv fn encode_stretch(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, from: u64, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>) -> Chunk {
+    let n: u64 = rows_at_once(r, names, own, shared, from)
+    let segs: Vec<Seg> = []
+    for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes)) }
+    Chunk { path: path.clone(), n: n, segs: move segs }
 }
 
 priv fn save(disk: Disk, path: str, move bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
     let _ = disk.wrote.fetch_add(bytes.len(), .Relaxed)
     scan.write_file(path, bytes) catch { e => fail .Disk { what: "$e" } }
 }
+
+/// What a row of a build side takes in the index over its keys, about.
+pub const INDEX_BYTES: u64 = 16
+
+/// Pieces of a build side that goes to disk while it is collected, before its size is known. A power of two, so that there
+/// can be fewer in the end: row `i` of `n` pieces is in piece `i % (n / 2)` of half as many.
+pub const EARLY_PIECES: u64 = 16
 
 /// How a split decides which piece a row goes to.
 pub enum Cut {
@@ -421,7 +443,68 @@ pub fn Saved.add_pairs(s: Saved, mut out: [u64; 7]) {
     for state in s.seen { for x in state { out[std.u64.trailing_zeros(x.of)] += chunk_size(x.chunk) + x.chunk.n * 24 } }
 }
 
-/// Moves everything gathered so far into a file, which the driver writes before the next batch.
+/// Rows that a worker collected, while they are written.
+pub struct Leaving {
+    priv rows: Rows,
+    priv names: Vec<Names>,
+    priv own: Vec<parquet.StrTable>,
+    /// The rows of each piece in turn, unless they aren't split, and where each piece's begin.
+    priv list: Vec<u32>,
+    priv starts: Vec<u64>,
+    /// The next piece and its next row.
+    priv next: u64,
+    priv at: u64,
+}
+
+/// Bytes to put in one file of collected rows, about.
+priv const FILE_BYTES: u64 = 4_194_304
+
+/// The next file to write of what the worker has flushed.
+pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
+    while true {
+        if w.outbox.try_pop() is .Some(x) { return .Some(x) }
+        if w.leaving.try_pop() is .Some(given) {
+            let l: Leaving = given
+            let kept: view Vec<bool> = cx.progs[w.branch].kept
+            let path: str = cx.new_path()
+            let bytes: Vec<u8> = []
+            let place: Vec<i64> = []
+            let before: u64 = w.chunks.len()
+            while l.next + 1 < l.starts.len() && bytes.len() < FILE_BYTES {
+                let (k, from): (u64, u64) = (l.next, l.starts[l.next] + l.at)
+                let n: u64 = if k < kept.len() && kept[k] { 0 } else { std.num.min(l.starts[k + 1] - from, CHUNK) }
+                if n == 0 {
+                    l.next += 1
+                    l.at = 0
+                } else if l.list.len() == 0 {
+                    let x: Chunk = encode_stretch(l.rows, l.names, l.own, cx.dicts, from, path, mut place, mut bytes)
+                    l.at += x.n
+                    w.chunks.push((k, move x))
+                } else {
+                    let mine: Rows = l.rows.take_rows(l.list[from..from + n].to_vec())
+                    for x in encode_rows(mine, l.names, l.own, cx.dicts, path, mut place, mut bytes) { w.chunks.push((k, x.clone())) }
+                    l.at += n
+                }
+            }
+            if l.next + 1 < l.starts.len() { w.leaving.push(move l) } else if kept.len() > 0 { w.pass_kept(cx, move l) }
+            // Rows whose columns have one value each take no bytes, but their file is looked for.
+            if w.chunks.len() == before { continue }
+            let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+            return .Some(scan.Write { path: move path, bytes: move bytes })
+        }
+        // What the worker beside it flushed.
+        if w.inner.len() == 0 { return .None }
+        return w.inner[0].next_file(cx)
+    }
+    .None
+}
+
+/// Writes the files that are due, where no scan does it.
+pub fn Worker.write_out(mut w: Worker, cx: Context) needs { std.sys.Fs } {
+    while w.next_file(cx) is .Some(x) { scan.write_file(x.path, x.bytes) catch { e => w.stop(.Disk { what: "$e" }) } }
+}
+
+/// Moves everything gathered so far into files, which the driver writes before the next batch.
 pub fn Worker.flush(mut w: Worker, cx: Context) {
     let p: view Prog = cx.progs[w.branch]
     let path: str = cx.new_path()
@@ -437,16 +520,22 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
                 cols.push(Col.new(m.typ, 0))
                 names.push(m.names)
             }
+            // The files are made one at a time as they are written, see [[Worker.next_file]]: all at once would take as much
+            // memory as the rows.
             let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
             w.fed = 0
-            if p.cut is .Some(c) {
-                let (list, starts) = by_piece(c.place(r, names, w.own, cx.dicts), c.pieces())
-                for k in 0..c.pieces() {
-                    if starts[k] == starts[k + 1] { continue }
-                    let mine: Rows = r.take_rows(list[starts[k]..starts[k + 1]].to_vec())
-                    for x in encode_rows(mine, names, w.own, cx.dicts, path, mut place, mut bytes) { w.chunks.push((k, x.clone())) }
-                }
-            } else { for x in encode_rows(r, names, w.own, cx.dicts, path, mut place, mut bytes) { w.chunks.push((0, x.clone())) } }
+            let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
+            for _ in own { w.own.push(parquet.StrTable.new()) }
+            let (list, starts): (Vec<u32>, Vec<u64>) = ([], [0, r.n])
+            if (if p.cut is .Some(_) { p.cut.clone() } else { p.early.clone() }) is .Some(c) {
+                let (rows, ends) = by_piece(c.place(r, names, own, cx.dicts), c.pieces())
+                list = move rows
+                starts = move ends
+            }
+            w.leaving.push(Leaving { rows: move r, names: move names, own: move own, list: move list, starts: move starts, next: 0, at: 0 })
+            w.forget(cx)
+            w.floor = w.gathered(p)
+            return
         }
         .Group => {
             w.finish_part(cx)
@@ -557,7 +646,8 @@ pub fn Worker.save_part(mut w: Worker, cx: Context, mut x: Part, first: u64, pat
             let typ: Type = if p.states[s].names == .None { .Int } else { .Text }
             let pairs = Rows { n: g.n, cols: [Col.new(.Int, 0), Col.new(typ, 0)] }
             if p.states[s].two { pairs.cols.push(Col.new(.Int, 0)) }
-            for c in 0..pairs.cols.len() { pairs.cols[c].vals = std.mem.replace<Vec<i64>>(mut g.keys[c], []) }
+            // Those that went to the shared tables left none.
+            if g.n > 0 { for c in 0..pairs.cols.len() { pairs.cols[c].vals = std.mem.replace<Vec<i64>>(mut g.keys[c], []) } }
             let of: Vec<u32> = Vec.with_capacity<u32>(g.n)
             for i in 0..g.n {
                 let (k, at) = spot[pairs.cols[0].vals[i].to_u64()]
@@ -766,13 +856,14 @@ pub fn Worker.gathered(w: Worker, p: Prog) -> u64 {
 }
 
 /// The same as it counts towards the budget of all workers. The room to grow of collected rows is then an eighth of them at
-/// most: it takes no memory yet, and that several workers double theirs at once is no reason to go to disk.
+/// most: it takes no memory yet, and that several workers double theirs at once is no reason to go to disk. The rows of a
+/// build side count without it, but with the index over them, as one that turns out too large for it is split after all.
 priv fn Worker.weight(w: Worker, p: Prog, gathered: u64) -> u64 {
     if !(p.sink is .Collect) { return gathered }
     let used: u64 = w.parted
     for t in w.own { used += t.used() }
     for c in w.cols { used += c.bytes() }
-    std.num.min(gathered, used + used / 8)
+    if p.early is .Some(_) { used + w.fed * INDEX_BYTES } else { std.num.min(gathered, used + used / 8) }
 }
 
 /// What a group takes.
@@ -798,7 +889,8 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool 
     }
     w.counted = weight
     // Empty tables take some room too, and a write should be worth its while however little there is.
-    mine > std.num.max(if tight { p.room / 4 } else { p.room }, w.floor * 2)
+    // Collected rows go in pieces anyway, and the first ones have already taken all there is.
+    mine > std.num.max(if tight { p.room / 4 } else if p.sink is .Collect { p.room / 2 } else { p.room }, w.floor * 2)
 }
 
 /// Makes room between batches when the workers have gathered what they may, or memory is `tight`.

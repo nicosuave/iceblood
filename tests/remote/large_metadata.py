@@ -1,6 +1,7 @@
-"""large_metadata.py BUCKETS [SCALE]: a table whose metadata is large and whose query is small, behind a REST catalog. One day of 8 data files is
+"""large_metadata.py BUCKETS [SCALE|even]: a table whose metadata is large and whose query is small, behind a REST catalog. One day of 8 data files is
 real. The others exist only in manifests: 10,000 files on 400 days, 120 columns, 90 with bounds, in one manifest of 8 MB and 96 small
-ones, 92 delete manifests, 5,200 snapshots and 80 schemas in a metadata file of 7 MB. SCALE divides the numbers.
+ones, 92 delete manifests, 5,200 snapshots and 80 schemas in a metadata file of 7 MB. SCALE divides the numbers. With `even`
+it has 10 manifests of 1 MB, each with files of every day, so that a query of one day reads them all and wants few of the files.
 
 BUCKETS is the directory that s3sim serves. The table goes to the bucket `big`, and the catalog's answers to the bucket `cat`, which
 s3sim serves as they are: ATTACH '' AS big (TYPE iceberg, URI 'https://localhost:9443/cat', ...). It answers `snapshots=refs`
@@ -15,8 +16,8 @@ from pyiceberg.transforms import DayTransform
 from pyiceberg.typedef import Record
 from pyiceberg.types import DoubleType,LongType,NestedField,StringType,TimestamptzType
 
-root=os.path.abspath(sys.argv[1]); scale=int(sys.argv[2]) if len(sys.argv)>2 else 1
-FILES,SNAPS,SCHEMAS,COLS,DAYS=10000//scale,5200//scale,80,120,400
+root=os.path.abspath(sys.argv[1]); even=sys.argv[2:]==['even']; scale=int(sys.argv[2]) if len(sys.argv)>2 and not even else 1
+FILES,SNAPS,SCHEMAS,COLS,DAYS=(10000,600,3,120,400) if even else (10000//scale,5200//scale,80,120,400)
 DAY0=20000; ROWS=5000; US=86400*10**6; R=random.Random(1); AT='s3://big/events'; M=f'{root}/big/events/metadata'
 for d in(f'{root}/big',f'{root}/cat'): shutil.rmtree(d,ignore_errors=True)
 os.makedirs(M); os.makedirs(f'{root}/big/events/data')
@@ -75,10 +76,10 @@ def manifest(name,files,deletes=False):
     made.append(ManifestFile.from_args(manifest_path=url,manifest_length=os.path.getsize(path),partition_spec_id=0,content=ManifestContent.DELETES if deletes else ManifestContent.DATA,
         sequence_number=len(made)+1,min_sequence_number=1,added_snapshot_id=SNAP,added_files_count=len(files),existing_files_count=0,deleted_files_count=0,added_rows_count=sum(d.record_count for d in files),existing_rows_count=0,deleted_rows_count=0,
         partitions=[PartitionFieldSummary(False,False,struct.pack('<i',min(ds)),struct.pack('<i',max(ds)))]))
-small=96; few=max(FILES//50//10,2)
+small,few=(9,1000) if even else (96,max(FILES//50//10,2))
 manifest('rewritten-m0',[entry(days[i*(DAYS-1)//(FILES-small*few)]) for i in range(FILES-small*few-8)]+[entry(days[-1],x) for x in real])
-for k in range(small): manifest(f'small-{k}',[entry(days[-2-k%300]) for _ in range(few)])
-for k in range(92): manifest(f'deletes-{k}',[entry(days[-2-k%300],deletes=True) for _ in range(few*5)],True)
+for k in range(small): manifest(f'small-{k}',[entry((days[(j*7+k)%(DAYS-1)] if j else days[-1]+5) if even else days[-2-k%300]) for j in range(few)])
+for k in range(92): manifest(f'deletes-{k}',[entry(days[-2-k%300],deletes=True) for _ in range(3 if even else few*5)],True)
 with write_manifest_list(2,fio.new_output(f'{AT}/metadata/snap-{SNAP}-1-{uuid.UUID(int=1)}.avro'),SNAP,None,len(made),'deflate') as w: w.add_manifests(made)
 
 js=json.loads(schema.model_dump_json()); now=1790000000000
