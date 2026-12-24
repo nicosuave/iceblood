@@ -4,9 +4,6 @@ A table source adds a table format to the engine: it opens a table and lists its
 
 The reference implementation is [pkg/listing](../pkg/listing/listing.blood), about 150 lines for a format that consists of one JSON document. Its tests are in [sources_tests.blood](../pkg/engine/sources_tests.blood).
 
-> [!NOTE]
-> The types of the contract live in `pkg/iceberg`, because the engine's table model is Iceberg's. A source for another format uses `iceberg.Table` and `iceberg.Entry` without having Iceberg metadata.
-
 ## Structure
 
 | Part | Location | Content |
@@ -36,6 +33,18 @@ pub fn MyTable.list(m: MyTable, t: iceberg.Table, want: scan.Demand, pool: objst
 - **Options**: `read_x('url', version => 3)` arrives as `("version", "3")` in `SourceCall.options`. A source has to refuse options that it doesn't know.
 - **State**: `MyTable` is copied with the table's description. Put anything large behind `std.sync.Shared`.
 - **Early requests**: `list` runs before any footer is read. If `open` already needs part of the file metadata, keep the parsed result in the state instead of reading it again.
+
+### Names a source may use
+
+The engine's table model is Iceberg's, so the shared types live in `pkg/iceberg`. A source for another format uses them without having Iceberg metadata, and needs only these names:
+
+| Kind | Names |
+|---|---|
+| Types | `iceberg.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
+| Values and schemas | `iceberg.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `deletion_vector_of`, `PLAIN_ID` |
+| Contract | `scan.SourceCall`, `Demand`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `ScanError` |
+
+Everything else in `pkg/iceberg` is specific to Iceberg. Blood has no type aliases or re-exports, so if the shared types move to a package of their own, a source has to change the prefix `iceberg.` and its dependency; the names stay.
 
 ## Tables
 
