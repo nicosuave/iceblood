@@ -127,6 +127,31 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
   - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
 
+## Hybrid search
+
+`fuse` in `FROM` combines two rankings, such as a text and a vector search, into one:
+
+```sql
+SELECT d.id, d.title, f.score
+FROM fuse(
+  (SELECT id, bm25(body, 'disk failure') AS s FROM docs ORDER BY s DESC LIMIT 100),
+  (SELECT id, approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) AS dist FROM docs ORDER BY dist LIMIT 100)
+) f JOIN docs d USING (id)
+ORDER BY f.score DESC LIMIT 10;
+```
+
+- **Inputs**: Two subqueries with the same number of columns: one or more key columns, then the score. Each has to be ordered by its score. `DESC` means that the highest value is the best. The subqueries use their indexes as they would alone, and `LIMIT` sets the number of candidates.
+- **Output**: One row per key, with the columns of the key, `score` (highest is best), `first_score`, and `second_score` (the input values, `NULL` if the key is only in the other input). The rows have no order.
+- **Edge cases**: A key that is in one input only gets that input's part. `NULL` and `NaN` scores add nothing. If all scores of an input are equal, each counts as 0.5 with `minmax`.
+
+| Option | Default | Description |
+|---|---|---|
+| `method` | `'minmax'` | `'minmax'` scales each input's scores to 0..1 and adds them weighted. `'rrf'` is reciprocal rank fusion: the sum of `1 / (k + rank)`, where equal scores share a rank. |
+| `weight` | `0.7` | `minmax` only: the weight of the second input, from 0 to 1. The first gets the rest. |
+| `k` | `60` | `rrf` only. |
+
+The default weight suits a vector search as the second input; [the research notes](research/search-second-review.md) name the study it is from.
+
 ## Index introspection
 
 `SHOW INDEXES FROM <table>` returns one row per text or IVF index:

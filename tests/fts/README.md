@@ -12,6 +12,7 @@ files go in `fts` and `hn` in the temporary directory.
   and rankings with the index and without after each change.
 - `compact.py BIN SEED N` compacts N random tables, in order or sorted, whole or in part, with files that no index covers and deleted rows,
   and compares searches and rankings with the index and without.
+- `fuse.py BIN SEED N` fuses N random text and vector rankings by `fuse(..)` and computes the same itself from the two queries' rows.
 - `stems.py BIN SEED [TEXTFILE]` compares every stemmer with the original (`pip install snowballstemmer`), on the words of a file
   and 200,000 made of the stemmer's own endings.
 - `hn.py ROWS FILES` makes a table of public Hacker News comments, read from ClickHouse's S3 bucket. `time.py BIN
