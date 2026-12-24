@@ -1,0 +1,347 @@
+/// Model of how the server gives engines to queries and transactions, checked exhaustively. What touches the [[Berth]]s and the
+/// [[Registry]] is the code's own ([[choose]], [[vacate]], [[set_free]], [[pin]], [[Registry.seat]],
+/// [[Registry.held]], [[Registry.crash]], [[Registry.open]] and so on), run on ones made from the model's state. The order of the
+/// calls in `front_query`, `board`, `raise`, `lose` and `front_begin` is the model's, with one step for each lock taken.
+///
+/// Clients cancel at any point, engines crash at any point or don't start, and a client can leave while it reads.
+///
+/// Bounds: 2 queries, 1 transaction without statements, 1 crash, and 1 permit with 2 cancels or 2 permits with none. There are as many
+/// engines as permits and transactions, fewer than [[fleet_size]] says, so that queries have to share engines with results.
+namespace server
+
+/// How far a query or the transaction is.
+@derive(Copy, Eq, Hash, Show)
+priv enum Pc {
+    New
+    /// Waits for a permit.
+    Queued
+    /// Has a permit.
+    Turn
+    Launch
+    Seated
+    Asked
+    /// The engine is gone, and its queries aren't told yet.
+    Losing
+    /// Has an answer or a failure, and still the engine.
+    Back
+    /// The engine is free, the permit isn't.
+    Alit
+    Answered
+    Reading
+    Over
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Word3 { None, Rows, Cancelled, Crashed, Other }
+
+@derive(Copy, Eq, Hash)
+priv struct Rider {
+    priv pc: Pc = .New,
+    priv at: Seat = Seat { engine: 9, life: 0 },
+    /// What the client is told, or will be.
+    priv said: Word3 = .None,
+    /// Whether a client cancelled it.
+    priv stop: bool = false,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Known3 { priv state: State = .Running, priv seat: Option<Seat> = .None, priv left: u64 = 0, priv readers: u64 = 0, priv fault: Word3 = .None }
+
+@derive(Eq, Hash)
+priv struct Yard {
+    /// Two queries, and the transaction.
+    priv riders: Vec<Rider>,
+    priv places: Vec<Berth>,
+    /// Which engines' processes run.
+    priv alive: Vec<bool>,
+    /// What the registry has of the queries.
+    priv known: Vec<Option<Known3>>,
+    priv permits: u64,
+    priv crashes: u8,
+    /// Whether an engine crashed or was ended.
+    priv lost: bool = false,
+    /// A query had a permit and got no engine, or one with another query's result where one had nothing.
+    priv bad: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum YardStep {
+    Go { i: u64 }
+    /// The other way that a step can end: no permit in time, an engine that doesn't start, a failure, a client that leaves.
+    Fail { i: u64 }
+    Cancel { i: u64 }
+    Crash { k: u64 }
+    Rest
+}
+
+@derive(Copy, Eq)
+priv enum YardBug {
+    None
+    /// The engine of a transaction isn't pinned before it is freed.
+    Unpinned
+    /// A crashed engine keeps its life, so that who had it frees the next one's.
+    SameLife
+    /// Running queries don't count as results that an engine holds.
+    HeldLate
+    /// Rows that are refused count as cancelled.
+    OnlyCancelled
+    /// The permit isn't given back when an engine doesn't start.
+    KeepPermit
+}
+
+@derive(Copy)
+priv struct YardModel { priv bug: YardBug = .None, priv permits: u64 = 1, priv cancels: u64 = 2 }
+
+priv const RIDE: u64 = 2
+
+priv fn fault_said(w: Word3) -> Option<Fault> { match w { .Cancelled => .Some(cancelled()), .Crashed => .Some(crashed()), .Other => .Some(no_engine("")), _ => .None } }
+
+priv fn word_of(f: Option<Fault>) -> Word3 {
+    match f {
+        .Some(x) => if x == cancelled() { .Cancelled } else if x == crashed() { .Crashed } else { .Other },
+        .None => .None,
+    }
+}
+
+/// Runs `body` on a real registry in the state of `s`, and takes over what it did. The queries are called 0 and 1.
+priv fn Yard.on_queries<R>(mut s: Yard, body: |mut Registry| -> R from {}) -> R {
+    let q: Registry = Registry.new()
+    for i in 0..RIDE {
+        let .Some(e) = s.known[i] else { continue }
+        q.entries.push_linear(Entry {
+            id: "$i", state: e.state, slot: .None, seat: e.seat, rows: .None, taken: [true], left: e.left, readers: e.readers, fault: fault_said(e.fault), touched_ns: 0,
+        })
+    }
+    let out: R = body(mut q)
+    for i in 0..RIDE {
+        s.known[i] = .None
+        let .Some(j) = q.find("$i") else { continue }
+        s.known[i] = .Some(Known3 { state: q.entries[j].state, seat: q.entries[j].seat, left: q.entries[j].left, readers: q.entries[j].readers, fault: word_of(q.entries[j].fault) })
+    }
+    q.close()
+    move out
+}
+
+/// Whether the engine at `at` can still answer.
+priv fn Yard.answers(s: Yard, at: Seat) -> bool { s.places[at.engine].life == at.life && s.places[at.engine].phase is .Up && s.alive[at.engine] }
+
+priv fn Yard.bury_at(mut s: Yard, m: YardModel, k: u64) {
+    vacate(mut s.places, k)
+    s.alive[k] = false
+    if m.bug == .SameLife { s.places[k].life -= 1 }
+}
+
+/// One step of rider `i`. `ok` is whether it goes well.
+priv fn ride(m: YardModel, s: Yard, i: u64, ok: bool) -> Option<Yard> {
+    let n: Yard = s.clone()
+    let x: Rider = s.riders[i]
+    let query: bool = i < RIDE
+    match x.pc {
+        .New => {
+            // Both queries are alike, so the second one never comes first.
+            if !ok || (i == 1 && s.riders[0].pc == .New) { return .None }
+            if query { n.on_queries(|mut q: Registry| { q.add("$i", 0) ?? () }) }
+            n.riders[i].pc = .Queued
+        }
+        .Queued => if ok {
+            if s.permits == 0 { return .None }
+            n.permits -= 1
+            n.riders[i].pc = .Turn
+        } else {
+            n.riders[i].said = .Other
+            n.riders[i].pc = .Answered
+        }
+        .Turn => {
+            if !ok { return .None }
+            // As [[Fleet.pick]] does.
+            for k in 0..n.places.len() { if !n.places[k].busy && !n.places[k].kept && n.places[k].phase is .Up && !n.alive[k] { n.bury_at(m, k) } }
+            let held: Vec<Seat> = n.on_queries(|mut q: Registry| -> Vec<Seat> { q.held() })
+            // Engines whose queries the registry hasn't been told to be over, and of these the ones with results.
+            let open: Vec<Seat> = [n.riders[j].at for j in 0..RIDE if j != i && n.riders[j].pc is .Back | .Alit | .Answered | .Reading]
+            let full: Vec<Seat> = [n.riders[j].at for j in 0..RIDE if j != i && n.riders[j].pc is .Back | .Alit | .Answered | .Reading && n.riders[j].said == .Rows && !n.riders[j].stop && n.answers(n.riders[j].at)]
+            if m.bug == .HeldLate { held = [n.riders[j].at for j in 0..RIDE if n.riders[j].pc == .Reading] }
+            let free: u64 = 0
+            for k in 0..n.places.len() { if !n.places[k].busy && !n.places[k].kept && !open.any(|a: Seat| -> bool { a.engine == k }) { free += 1 } }
+            match choose(mut n.places, held) {
+                .Use(at) => {
+                    n.riders[i].at = at
+                    n.riders[i].pc = .Seated
+                    if free > 0 && full.contains(at) { n.bad = true }
+                }
+                .Start(at) => {
+                    n.riders[i].at = at
+                    n.riders[i].pc = .Launch
+                }
+                .Full => n.bad = true
+            }
+        }
+        .Launch => if ok {
+            n.places[x.at.engine].phase = .Up
+            n.alive[x.at.engine] = true
+            n.riders[i].pc = .Seated
+        } else {
+            n.bury_at(m, x.at.engine)
+            if m.bug != .KeepPermit { n.permits += 1 }
+            n.riders[i].said = .Other
+            n.riders[i].pc = .Answered
+        }
+        .Seated => {
+            if !ok { return .None }
+            if !query {
+                if m.bug != .Unpinned { pin(mut n.places, x.at, true) }
+                n.riders[i].pc = .Back
+                return .Some(move n)
+            }
+            let goes: bool = n.on_queries(|mut q: Registry| -> bool { q.seat("$i", x.at) })
+            if !goes { n.riders[i].said = .Cancelled }
+            n.riders[i].pc = if goes { .Asked } else { .Back }
+        }
+        .Asked => {
+            let up: bool = s.answers(x.at)
+            if !up {
+                if !ok { return .None }
+                // As [[lose]] does: the engine first, and its queries after it.
+                if is_there(n.places, x.at) { n.bury_at(m, x.at.engine) }
+                n.riders[i].said = .Crashed
+                n.riders[i].pc = .Losing
+            } else if ok {
+                n.riders[i].said = .Rows
+                n.riders[i].pc = .Back
+            } else {
+                // The query fails in the engine, for a client that cancelled or by itself.
+                n.riders[i].said = if x.stop { .Cancelled } else { .Other }
+                n.riders[i].pc = .Back
+            }
+        }
+        .Losing => {
+            if !ok { return .None }
+            n.on_queries(|mut q: Registry| { q.crash(x.at, 0) })
+            n.riders[i].pc = .Back
+        }
+        .Back => {
+            if !ok { return .None }
+            set_free(mut n.places, x.at, 0)
+            n.riders[i].pc = .Alit
+        }
+        .Alit => {
+            if !ok { return .None }
+            n.permits += 1
+            n.riders[i].pc = if query { .Answered } else { .Reading }
+        }
+        .Answered => {
+            if !ok { return .None }
+            n.riders[i].pc = .Over
+            if !query { return .Some(move n) }
+            if x.said == .Rows {
+                if n.on_queries(|mut q: Registry| -> bool { q.open("$i", 1, 0) }) { n.riders[i].pc = .Reading } else {
+                    n.riders[i].said = if m.bug == .OnlyCancelled { .Cancelled } else { word_of(.Some(n.on_queries(|mut q: Registry| -> Fault { q.why("$i") }))) }
+                }
+            } else if fault_said(x.said) is .Some(f) { n.on_queries(|mut q: Registry| { q.end("$i", f, 0) }) }
+        }
+        .Reading => {
+            n.riders[i].pc = .Over
+            if !query {
+                // The transaction ends, by its client or since its engine is gone.
+                if !ok { return .None }
+                if !s.answers(x.at) && is_there(n.places, x.at) { n.bury_at(m, x.at.engine) }
+                pin(mut n.places, x.at, false)
+                set_free(mut n.places, x.at, 0)
+                return .Some(move n)
+            }
+            let whole: bool = ok && s.answers(x.at)
+            if !s.answers(x.at) {
+                if is_there(n.places, x.at) { n.bury_at(m, x.at.engine) }
+                n.on_queries(|mut q: Registry| { q.crash(x.at, 0) })
+            }
+            n.on_queries(|mut q: Registry| { q.finish("$i", whole, 0) })
+        }
+        .Over => return .None
+    }
+    .Some(move n)
+}
+
+priv fn yard_step(m: YardModel, s: Yard, a: YardStep) -> Option<Yard> {
+    match a {
+        .Go { i } => ride(m, s, i, true),
+        .Fail { i } => ride(m, s, i, false),
+        .Cancel { i } => {
+            if s.riders[i].stop || s.riders[i].pc is .New | .Over || [x for x in s.riders if x.stop].len() >= m.cancels { return .None }
+            let n: Yard = s.clone()
+            n.riders[i].stop = true
+            n.on_queries(|mut q: Registry| { let _ = q.cancel("$i", 0) })
+            .Some(move n)
+        }
+        .Crash { k } => {
+            if s.crashes == 0 || !s.alive[k] { return .None }
+            let n: Yard = s.clone()
+            n.crashes -= 1
+            n.alive[k] = false
+            n.lost = true
+            .Some(move n)
+        }
+        .Rest => if s.riders.all(|x: Rider| -> bool { x.pc == .Over }) { .Some(s.clone()) } else { .None }
+    }
+}
+
+impl verify.Model<Yard, YardStep> for YardModel {
+    fn init(m: Self, mut out: Vec<Yard>) { out.push(Yard { riders: [Rider {} for _ in 0..3u64], places: [Berth {} for _ in 0..m.permits + 1], alive: [false for _ in 0..m.permits + 1], known: [.None for _ in 0..RIDE], permits: m.permits, crashes: 1 }) }
+    fn actions(m: Self, s: Yard, mut out: Vec<YardStep>) {
+        let all: Vec<YardStep> = [.Cancel { i: 0 }, .Cancel { i: 1 }, .Rest]
+        for i in 0..3u64 {
+            all.push(.Go { i: i })
+            all.push(.Fail { i: i })
+        }
+        for k in 0..s.places.len() { all.push(.Crash { k: k }) }
+        for a in all { if yard_step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Yard, a: YardStep) -> Option<Yard> { yard_step(m, s, a) }
+    fn check(m: Self, s: Yard, mut broken: Vec<verify.FailureId>) {
+        if s.bad { broken.push(verify.FailureId.invariant("pick", .Custom("engine"))) }
+        // Whoever runs something has the engine to itself, and the fleet knows.
+        let mine: Vec<Seat> = []
+        for i in 0..3u64 {
+            let x: Rider = s.riders[i]
+            let has: bool = x.pc is .Launch | .Seated | .Asked | .Back || (i == RIDE && x.pc is .Alit | .Reading)
+            if !has || s.places[x.at.engine].life != x.at.life || (x.pc != .Launch && !s.answers(x.at)) { continue }
+            if mine.contains(x.at) || !(s.places[x.at.engine].busy || s.places[x.at.engine].kept) { broken.push(verify.FailureId.invariant("alone", .Custom("shared"))) }
+            mine.push(x.at)
+        }
+        for i in 0..RIDE {
+            let x: Rider = s.riders[i]
+            if (x.said == .Cancelled && !x.stop) || (x.said == .Crashed && !s.lost) { broken.push(verify.FailureId.invariant("told", .Custom("wrong"))) }
+        }
+        if !s.riders.all(|x: Rider| -> bool { x.pc == .Over }) { return }
+        let idle: bool = s.places.all(|p: Berth| -> bool { !p.busy && !p.kept && p.phase != .Starting })
+        let ended: bool = s.known.all(|k: Option<Known3>| -> bool { k is .Some(e) && !(e.state is .Running | .Ready) && e.readers == 0 })
+        if s.permits != m.permits || !idle || !ended { broken.push(verify.FailureId.invariant("end", .Custom("left over"))) }
+    }
+}
+
+impl verify.Named<YardStep> for YardModel {
+    fn action_name(_m: Self, a: YardStep) -> str { match a { .Go { .. } => "go", .Fail { .. } => "fail", .Cancel { .. } => "cancel", .Crash { .. } => "crash", .Rest => "rest" } }
+}
+
+priv fn try_yard(m: YardModel) -> verify.Explored<Yard, YardStep, verify.Exact<YardModel, Yard>> { verify.spec<YardModel, Yard, YardStep>(m).try_explore(.{ name: "fleet", deadlock: true }) }
+
+test "with one permit, every query and transaction gets an engine of its own and gives it back" {
+    let got = try_yard(YardModel {})
+    dbg(got.space.states_len())
+    got.verdict.assert_proved()
+}
+
+test "with two permits, every query and transaction gets an engine of its own and gives it back" {
+    let got = try_yard(YardModel { permits: 2, cancels: 0 })
+    dbg(got.space.states_len())
+    got.verdict.assert_proved()
+}
+
+test "the model of the server's engines finds seeded bugs" {
+    dbg("seeded")
+    verify.assert_all_break([
+        verify.breaks("not pinned", try_yard(YardModel { bug: .Unpinned }).verdict, op: .Some("alone")),
+        verify.breaks("same life", try_yard(YardModel { bug: .SameLife, permits: 2 }).verdict, op: .Some("alone")),
+        verify.breaks("results overlooked", try_yard(YardModel { bug: .HeldLate }).verdict, op: .Some("pick")),
+        verify.breaks("crash told as cancelled", try_yard(YardModel { bug: .OnlyCancelled }).verdict, op: .Some("told")),
+        verify.breaks("permit kept", try_yard(YardModel { bug: .KeepPermit }).verdict, op: .None),
+    ])
+}
