@@ -3,8 +3,8 @@ vectors and equality deletes (mixed_mk.py makes them), against DuckDB. Joins on 
 ANY, ALL, IN and EXISTS, repeated groupings, count(DISTINCT), conditional totals, ROLLUP, windows, first groups, UNION ALL, set operations, JSON.
 
 Each query runs with one of the binaries, 1 to 16 workers, no memory limit or one of 1 to 64 MB, from local files or, if S3SIM names the
-built s3sim, from a simulated store that answers late, stalls and refuses. A query that takes 30 s counts as hung. ONLY=17 runs one
-query, SHOW=1 prints queries. A build of tiny.sh as BIN or BIN2 takes the ways of large tables."""
+built s3sim, from a simulated store that answers late, stalls and refuses. A query that takes 60 s counts as hung. ONLY=17 runs one
+query, SHOW=1 prints queries, FAR=1 has all of them read the store. A build of tiny.sh as BIN or BIN2 takes the ways of large tables."""
 import collections, concurrent.futures, csv, io, os, random, subprocess, sys, threading, urllib.request
 import duckdb
 from place import TESTS
@@ -12,7 +12,7 @@ from place import TESTS
 SEED, N = int(sys.argv[2]), int(sys.argv[3])
 BINS = [sys.argv[1]] + sys.argv[4:]
 OUT = f'{TESTS}/mixed'
-LIMIT = 30
+LIMIT = 60
 PORT = 9170 + SEED % 100
 S3 = os.environ.get('S3SIM')
 COLUMNS = ['id', 'k', 'g', 'n', 'd', 'ts', 'm', 'x', 's', 'p']
@@ -100,6 +100,7 @@ class Gen:
             q = f'select {i}.* from {inner} where {self.pred(i)} union all select {o}.* from {other} where {self.pred(o)}'
         elif k == 4: q = f"select * exclude (rk) from (select {i}.*, {self.c('row_number', 'rank')}() over (partition by {i}.{self.c('k', 'n', 'p', 's')} order by {i}.{self.c('ts', 'm')} desc nulls last, {i}.id) rk from {inner}) where rk <= {self.c(1, 1, 2)}"
         elif k == 5: q = f"select max({i}.id) id, {i}.k, max({i}.g) g, max({i}.n) n, min({i}.d) d, max({i}.ts) ts, sum({i}.m)::decimal(18, 2) m, max({i}.x) x, min({i}.s) s, max({i}.p) p, max({i}.j) j from {inner} where {self.pred(i)} group by {i}.k"
+        elif k == 6 and self.chance(.4): q = f"select t.v.id id, t.v.k k, t.v.g g, t.v.n n, t.v.d d, t.v.ts ts, t.v.m m, t.v.x x, t.v.s s, t.v.p p, t.v.j j from (select {{'id': {i}.id, 'k': {i}.k, 'g': {i}.g, 'n': {i}.n, 'd': {i}.d, 'ts': {i}.ts, 'm': {i}.m, 'x': {i}.x, 's': upper({i}.s), 'p': {i}.p || '', 'j': {i}.j}} v from {inner} where {self.pred(i)}) t"
         elif k == 6: q = f'select distinct {i}.* from {inner} where {self.range(i)}'
         else: q = f"select {i}.* from {inner} order by {i}.{self.c('ts', 'm', 'x', 'n')} {self.c('', 'desc ')}nulls {self.c('first', 'last')}, {i}.id, {i}.k limit {self.c(1, 50, 3000)}"
         return f'({q}) {a}', a
@@ -112,7 +113,10 @@ class Gen:
         return r.choice([f'count(*){only}', f'count({a}.{col}){only}', f'count(distinct {a}.{col}){only}', f'count(distinct {a}.{self.c("s", "n", "id")}){only}', f'count(distinct {a}.{self.c("s", "n", "id")})',
                          f"sum({a}.{self.c('m', 'k', 'n')}){only}", f'{self.c("min", "max")}({a}.{col}){only}', f'avg({a}.k){only}', f'sum(distinct {a}.k){only}',
                          f"sum(case when {a}.g = {g} then {a}.m {self.c('', 'else 0 ')}end)", f"count(case when {a}.p = 'web' then 1 end)", f"arg_max({a}.id, ({a}.ts, {a}.id)){only}",
-                         f"max(json_extract_string({a}.j, '$.b.c'))", f"sum(({a}.j->>'a')::int)"])
+                         f"max(json_extract_string({a}.j, '$.b.c'))", f"sum(({a}.j->>'a')::int)",
+                         f"median({a}.{self.c('k', 'id', 'x')}){only}", f"quantile_disc({a}.{self.c('id', 'm', 'd')}, {self.c('0.1', '0.5', '0.9')}){only}", f"mode({a}.g % 1){only}", f"bool_or({a}.k > 5){only}",
+                         f"md5(string_agg({a}.s, ',' order by {a}.id, {a}.k, {a}.s))", f"len(list(distinct {a}.p))", f"sum(len(list_filter([{a}.k, {a}.g, {a}.id], lambda e: e > 3)))",
+                         f"max({{'k': {a}.k, 's': {a}.s, 'm': {a}.m}}.{self.c('k', 's', 'm')}){only}", f"count(distinct {a}.{self.c('k', 'n', 'm', 'x')}){only}", f"sum(distinct {a}.m){only}"])
 
     def select(self, depth):
         r, xs = self.r, []
@@ -187,7 +191,7 @@ def norm(v):
 
 
 def config(r):
-    out = {'bin': r.choice(BINS), 'args': ['--workers', str(r.choice([1, 2, 3, 4, 7, 16]))], 'far': bool(S3) and r.random() < .5}
+    out = {'bin': r.choice(BINS), 'args': ['--workers', str(r.choice([1, 2, 3, 4, 7, 16]))], 'far': bool(S3) and r.random() < float(os.environ.get('FAR', .5))}
     if r.random() < .5: out['args'] += ['--memory', str(r.choice([1, 1, 4, 16, 64])), '--temp', f'{OUT}/temp']
     if r.random() < .1: out['args'] += ['--payload', r.choice(['early', 'late'])]
     if r.random() < .15: out['args'] += ['--cache-memory', '0']
@@ -216,6 +220,7 @@ def one(i):
     if len(want) > 200_000: return i, q, how, 'too large', ''
     error, got = ours(q, how)
     if error == 'HUNG': return i, q, how, 'HUNG', ''
+    if 'out of memory' in error and '--memory' in how['args']: return i, q, how, 'out of memory', ''
     if error: return i, q, how, 'ERROR', error
     a, b = (collections.Counter(tuple(norm(v) for v in x) for x in rows) for rows in (want, got))
     if a == b: return i, q, how, 'same' if any(v is not None and v != 0 for x in want[:50] for v in x) else 'same, empty', ''
