@@ -1,5 +1,6 @@
 # sides.py BIN SEED N: UNION ALLs whose sides each end in a grouping over joins, as TPC-DS Q5, Q33, Q60 and Q80 have
-# them, or in a join of two groupings as in Q77, with the sides run together and with `--without together`. Against DuckDB, over the tables of mk.py.
+# them, or in a join of two groupings as in Q77, with the sides run together and with `--without together`. Also totals and groupings that are put side by side
+# without a key, as in Q61. Against DuckDB, over the tables of mk.py.
 from place import TESTS
 import csv, io, random, re, subprocess, sys, threading, duckdb
 
@@ -40,7 +41,17 @@ def pair(number, keys):
     return f'select {number} n, {out} from ({one()}) l {how} ({one()}) r on l.y = r.y' + R.choice(['', '', ' where l.v > 3'])
 
 
+def share():
+    """Totals next to each other in one row, or groupings that nothing or a filter on both compares."""
+    n = R.randrange(2, 4)
+    keys = [R.choice([0, 0, 1]) for _ in range(n)] if R.random() < 0.4 else [0] * n
+    parts = ', '.join(f'({side(lambda i: R.choice(NUMBERS), k, i)}) p{i}' for i, k in enumerate(keys))
+    out = f'select {", ".join(f"p{i}.v0, p{i}.v1, p{i}.v2" for i in range(n))} from {parts}'
+    return out + R.choice(['', '', ' where p0.v0 <= p1.v0', ' where p0.v1 = p1.v1', ' where p1.v2 > 3', ' where p0.v0 + p1.v0 > 10'])
+
+
 def query():
+    if R.random() < 0.25: return share()
     keys = R.choice([0, 1, 1, 1, 2, 2])
     # All sides give numbers in the same columns, but not from the same aggregate.
     body = ' union all '.join(pair(n, keys) if keys and R.random() < 0.25 else side(lambda i: R.choice(NUMBERS), keys, n) for n in range(R.randrange(2, 5)))
