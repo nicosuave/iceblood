@@ -1,0 +1,302 @@
+/// Tests for buffer capacity reuse, LZ4_RAW slack padding, selective dictionary interning,
+/// precomputed bit-unpacking tables, and dictionary code bounds validation.
+namespace parquet
+
+/// Builds a 1-vector ALP page of `n` equal doubles (`base`), returning the raw page bytes.
+priv fn make_alp_const_doubles(n: u64, base: i64) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, 0u8, 10u8]
+    out.push_u32_le(n.to_u32())
+    // One vector starting immediately after the 4-byte offset table.
+    out.push_u32_le(4u32)
+    // Vector header: e=0, f=0, odd=0, base (i64 LE), bits=0.
+    out.push_bytes([0u8, 0u8, 0u8, 0u8])
+    out.push_u64_le(base.to_u64())
+    out.push(0u8)
+    out
+}
+
+test "size_buffer and plain_from_alp reuse existing buffer capacity" {
+    let buf: Vec<u8> = []
+    size_buffer(mut buf, 10_000)
+    assert buf.len() == 10_000
+    let cap: u64 = buf.cap()
+    for i in 0..100u64 { buf[i] = (i + 1).to_u8() }
+    size_buffer(mut buf, 100)
+    assert buf.len() == 100 && buf.cap() == cap
+    size_buffer(mut buf, 8_000)
+    assert buf.len() == 8_000 && buf.cap() == cap
+    for i in 0..100u64 { assert buf[i] == (i + 1).to_u8() }
+    size_buffer(mut buf, 10_000)
+    assert buf.len() == 10_000 && buf.cap() == cap
+
+    // ALP rewrite shrinks and grows within existing capacity without reallocating.
+    let alp_buf: Vec<u8> = []
+    size_buffer(mut alp_buf, 16_384)
+    let alp_cap: u64 = alp_buf.cap()
+    alp_buf.truncate(8)
+    let page: Vec<u8> = make_alp_const_doubles(512, 42)
+    plain_from_alp(page, 8, 512, mut alp_buf)?
+    assert alp_buf.len() == 512 * 8 && alp_buf.cap() == alp_cap
+    let want_bits: u64 = std.f64.to_bits(42.0)
+    assert std.bytes.load_u64_le(alp_buf, 0) == want_bits
+    assert std.bytes.load_u64_le(alp_buf, 511 * 8) == want_bits
+}
+
+/// Deterministic compressible payload of `n` bytes exercising matches and literals.
+priv fn make_lz4_payload(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let x: u64 = 0x1234_5678_9abc_def1
+    for i in 0..n {
+        if (i & 31) < 20 {
+            out.push(((i / 32 + (i & 31)) & 255).to_u8())
+        } else {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            out.push((x >> 56).to_u8())
+        }
+    }
+    out
+}
+
+test "lz4_raw decompression uses slack padding, reuses capacity, and rejects overflow" {
+    let zsc = std.compress.zstd.DecompressScratch.new()
+    let out: Vec<u8> = []
+    // Sizes covering empty, sub-slack (<576B), prefix fast path, and steady fast path (>64 KiB).
+    for n in [0u64, 10, 100, 575, 576, 4_096, 80_000] {
+        let raw: Vec<u8> = make_lz4_payload(n)
+        let comp: Vec<u8> = lz4.compress_block(raw) catch { _ => fail Error.InvalidPage }
+        decompress_page_into(.Lz4Raw, comp, n, mut zsc, mut out)?
+        assert out.len() == n && std.slice.eq<u8>(out, raw)
+    }
+
+    // Buffer capacity from the 80 KiB page is reused for smaller and medium pages without reallocation.
+    let big_cap: u64 = out.cap()
+    assert big_cap >= 80_000 + LZ4_SLACK
+    for n in [100u64, 4_096, 80_000] {
+        let raw: Vec<u8> = make_lz4_payload(n)
+        let comp: Vec<u8> = lz4.compress_block(raw) catch { _ => fail Error.InvalidPage }
+        decompress_page_into(.Lz4Raw, comp, n, mut zsc, mut out)?
+        assert out.len() == n && out.cap() == big_cap && std.slice.eq<u8>(out, raw)
+    }
+
+    // Corrupt expected_len: overflow within LZ4_SLACK, overflow beyond LZ4_SLACK, and underflow all fail.
+    let raw2: Vec<u8> = make_lz4_payload(80_000)
+    let comp2: Vec<u8> = lz4.compress_block(raw2) catch { _ => fail Error.InvalidPage }
+    for bad_len in [80_000u64 - 1, 80_000 - 200, 80_000 - 1_000, 80_000 + 1] {
+        let res: Result<(), Error> = try decompress_page_into(.Lz4Raw, comp2, bad_len, mut zsc, mut out)
+        assert res is .Err(.InvalidPage) && out.len() == 0
+    }
+}
+
+/// Builds a dictionary-encoded `ByteArray` chunk with `dict_n` distinct strings and `rows` rows.
+/// When `nullable` is true, every 5th row is null.
+priv fn make_text_dict_chunk(dict_n: u64, rows: u64, nullable: bool) -> (Vec<u8>, Vec<Vec<u8>>, Vec<u32>, Vec<bool>) fails { Error } {
+    let dict_plain: Vec<u8> = []
+    let strs: Vec<Vec<u8>> = []
+    for i in 0..dict_n {
+        let s: Vec<u8> = std.bytes.of_str("val_${i}")
+        dict_plain.push_u32_le(s.len().to_u32())
+        dict_plain.push_bytes(s)
+        strs.push(move s)
+    }
+    let chunk: Vec<u8> = []
+    push_dictionary(dict_n, dict_plain, mut chunk)?
+    let pm: PageMaker = PageMaker.new(if nullable { 1 } else { 0 }, 0)
+    pm.dictionary = .Some(dict_n)
+    pm.rows = rows
+    let row_codes: Vec<u32> = []
+    let row_valid: Vec<bool> = []
+    for r in 0..rows {
+        let valid: bool = !nullable || (r % 5 != 0)
+        row_valid.push(valid)
+        if nullable { pm.defs.push(if valid { 1 } else { 0 }) }
+        let code: u32 = ((r * 37 + 11) % dict_n).to_u32()
+        row_codes.push(code)
+        if valid {
+            pm.there += 1
+            pm.codes.push(code)
+        }
+    }
+    pm.write(mut chunk)?
+    (chunk, strs, row_codes, row_valid)
+}
+
+test "cursor_keep_texts interns only passing dictionary entries" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // Bulk keep_codes + late cursor_kept_ids: 500-entry dictionary, only 2 pass.
+    let (chunk, strs, row_codes, _) = make_text_dict_chunk(500, 1000, false)?
+    let spec = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: false, rows: 1000 }
+    let src = Source { bytes: chunk, kept: none }
+    let c: ColumnCursor = cursor_open(chunk, spec, 0, chunk.len())?
+    assert cursor_dictionary(mut c, src)? == .Some(500)
+    let passes: Vec<u8> = [if i == 7 || i == 42 { 1u8 } else { 0u8 } for i in 0..500u64]
+    cursor_set_passing(mut c, move passes)
+    let names = StrTable.new()
+    let out: Vec<u32> = Vec.filled<u32>(1000, NO_ID)
+    let spare: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(1000, mut sel)
+    cursor_keep_texts(mut c, src, 1000, true, mut names, mut out, mut spare, mut sel)?
+    cursor_kept_ids(mut c, sel, mut out)
+    assert names.len() == 2
+    for i in 0..1000u64 {
+        let code: u64 = row_codes[i].to_u64()
+        let keep: bool = code == 7 || code == 42
+        assert bitset_test(sel, i) == keep
+        if keep { assert std.slice.eq<u8>(names.at(out[i].to_u64()), strs[code]) }
+    }
+
+    // Selective cursor_pick path: 100 entries pass, but sparse sel hits only 2 passing codes.
+    let c2: ColumnCursor = cursor_open(chunk, spec, 0, chunk.len())?
+    assert cursor_dictionary(mut c2, src)? == .Some(500)
+    let passes2: Vec<u8> = [if i < 100 { 1u8 } else { 0u8 } for i in 0..500u64]
+    cursor_set_passing(mut c2, move passes2)
+    let names2 = StrTable.new()
+    let out2: Vec<u32> = Vec.filled<u32>(1000, NO_ID)
+    let sel2: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    // Pick 3 rows: row 0 (code 11, passes), row 1 (code 48, passes), row 5 (code 196, fails).
+    for r in [0u64, 1, 5] { sel2[r >> 6] |= 1u64 << (r & 63) }
+    cursor_keep_texts(mut c2, src, 1000, true, mut names2, mut out2, mut spare, mut sel2)?
+    cursor_kept_ids(mut c2, sel2, mut out2)
+    assert names2.len() == 2
+    assert bitset_test(sel2, 0) && bitset_test(sel2, 1) && !bitset_test(sel2, 5)
+    assert std.slice.eq<u8>(names2.at(out2[0].to_u64()), strs[row_codes[0].to_u64()])
+    assert std.slice.eq<u8>(names2.at(out2[1].to_u64()), strs[row_codes[1].to_u64()])
+
+    // Nullable column (number_kept path): 500 entries, 3 pass, nulls are cleared.
+    let (nchunk, nstrs, ncodes, nvalid) = make_text_dict_chunk(500, 1000, true)?
+    let nspec = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: 1000 }
+    let nsrc = Source { bytes: nchunk, kept: none }
+    let c3: ColumnCursor = cursor_open(nchunk, nspec, 0, nchunk.len())?
+    assert cursor_dictionary(mut c3, nsrc)? == .Some(500)
+    let passes3: Vec<u8> = [if i == 3 || i == 19 || i == 250 { 1u8 } else { 0u8 } for i in 0..500u64]
+    cursor_set_passing(mut c3, move passes3)
+    let names3 = StrTable.new()
+    let out3: Vec<u32> = Vec.filled<u32>(1000, NO_ID)
+    let sel3: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(1000, mut sel3)
+    cursor_keep_texts(mut c3, nsrc, 1000, true, mut names3, mut out3, mut spare, mut sel3)?
+    cursor_kept_ids(mut c3, sel3, mut out3)
+    assert names3.len() == 3
+    for i in 0..1000u64 {
+        let code: u64 = ncodes[i].to_u64()
+        let keep: bool = nvalid[i] && (code == 3 || code == 19 || code == 250)
+        assert bitset_test(sel3, i) == keep
+        if keep { assert std.slice.eq<u8>(names3.at(out3[i].to_u64()), nstrs[code]) }
+    }
+
+    // Batch 1 want=false (0 interned), batch 2 want=true (2 interned), batch 3 cursor_read_ids (non-passing still work).
+    let c4: ColumnCursor = cursor_open(chunk, spec, 0, chunk.len())?
+    assert cursor_dictionary(mut c4, src)? == .Some(500)
+    let passes4: Vec<u8> = [if i == 7 || i == 42 { 1u8 } else { 0u8 } for i in 0..500u64]
+    cursor_set_passing(mut c4, move passes4)
+    let names4 = StrTable.new()
+    let out4: Vec<u32> = Vec.filled<u32>(400, NO_ID)
+    let sel4: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(300, mut sel4)
+    cursor_keep_texts(mut c4, src, 300, false, mut names4, mut out4, mut spare, mut sel4)?
+    assert names4.len() == 0
+    sel_all(300, mut sel4)
+    cursor_keep_texts(mut c4, src, 300, true, mut names4, mut out4, mut spare, mut sel4)?
+    cursor_kept_ids(mut c4, sel4, mut out4)
+    assert names4.len() == 2
+    cursor_read_ids(mut c4, src, 400, mut names4, mut out4)?
+    for i in 0..400u64 {
+        assert std.slice.eq<u8>(names4.at(out4[i].to_u64()), strs[row_codes[600 + i].to_u64()])
+    }
+}
+
+test "precomputed unpacking tables match bit layout and unpack_groups for widths 1..=25" {
+    let bytes: Vec<u8> = [((i * 131 + 17) & 255).to_u8() for i in 0..256u64]
+    for w in 1..26u64 {
+        let hi_off: u64 = w / 2
+        for i in 0..8u64 {
+            let bit: u64 = if i < 4 { i * w } else { i * w - hi_off * 8 }
+            for k in 0..4u64 { assert UNPACK_SHUF[w * 32 + i * 4 + k] == (bit / 8 + k).to_u8() }
+            assert UNPACK_SHIFT[(w & 7) * 8 + i] == (bit & 7).to_u32()
+        }
+        let got: Vec<u32> = Vec.filled<u32>(24, 0)
+        unpack_groups(bytes, 0, w, 3, mut got, 0)
+        for i in 0..24u64 { assert got[i] == unpack1(bytes, 0, i * w, w) }
+    }
+}
+
+/// Appends a Thrift Compact i32 field (delta +1) with zigzag-encoded non-negative value `n`.
+priv fn push_ct_i32(mut out: Vec<u8>, n: u64) {
+    out.push(0x15)
+    put_uvarint(mut out, n * 2)
+}
+
+/// Builds an uncompressed INT64 dictionary chunk with `dict_n` entries (`0..dict_n`) and a single
+/// v2 data page whose value stream is `bw` followed by `rle_payload`.
+priv fn make_raw_dict_page(dict_n: u64, rows: u64, bw: u8, rle_payload: [u8]) -> Vec<u8> fails { Error } {
+    let dict_plain: Vec<u8> = []
+    for i in 0..dict_n { dict_plain.push_u64_le(i * 10 + 1) }
+    let out: Vec<u8> = []
+    push_dictionary(dict_n, dict_plain, mut out)?
+    let body: Vec<u8> = [bw]
+    body.push_bytes(rle_payload)
+    // PageHeader (v2 data page: type=3, uncompressed=body.len, compressed=body.len, field 8 = DataPageHeaderV2).
+    push_ct_i32(mut out, 3)
+    push_ct_i32(mut out, body.len())
+    push_ct_i32(mut out, body.len())
+    out.push(0x5c)
+    push_ct_i32(mut out, rows)
+    push_ct_i32(mut out, 0)
+    push_ct_i32(mut out, rows)
+    push_ct_i32(mut out, 8)
+    push_ct_i32(mut out, 0)
+    push_ct_i32(mut out, 0)
+    out.push(0x12)
+    out.push(CT_STOP)
+    out.push(CT_STOP)
+    out.push_bytes(body)
+    out
+}
+
+test "cursor_codes validates power-of-two dicts and rejects out-of-bounds RLE and packed codes" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // 1. Valid exact power-of-two dict (dict_len = 8, bw = 3): short RLE + bit-packed + long RLE.
+    // 10 of code 5 (hdr=20, val=5), 8 packed (hdr=3, 3 bytes for [0,1,2,3,4,5,6,7]), 100 of code 7 (hdr=200=0xc8,0x01, val=7).
+    let valid_rle: Vec<u8> = [20u8, 5, 3, 0x88, 0xc6, 0xfa, 0xc8, 0x01, 7]
+    let valid_chunk: Vec<u8> = make_raw_dict_page(8, 118, 3, valid_rle)?
+    let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 118 }
+    let c: ColumnCursor = cursor_open(valid_chunk, spec, 0, valid_chunk.len())?
+    let out: Vec<i64> = Vec.filled<i64>(118, 0)
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    assert !cursor_read_i64(mut c, Source { bytes: valid_chunk, kept: none }, 118, mut out, mut valid)?
+    for i in 0..10u64 { assert out[i] == 51 }
+    for i in 0..8u64 { assert out[10 + i] == (i * 10 + 1).to_i64() }
+    for i in 18..118u64 { assert out[i] == 71 }
+
+    // 2. Corrupt short RLE run (hits short_code_runs): dict_len = 8, bw = 3, val = 200 >= 8.
+    // Pad trailing bytes so pos + 5 <= src.len() and done + k + 7 <= n triggers short_code_runs.
+    let bad_short: Vec<u8> = [20u8, 200, 20, 0, 20, 0, 20, 0]
+    let bad_short_chunk: Vec<u8> = make_raw_dict_page(8, 40, 3, bad_short)?
+    let spec40 = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 40 }
+    let c_short: ColumnCursor = cursor_open(bad_short_chunk, spec40, 0, bad_short_chunk.len())?
+    assert (try cursor_read_i64(mut c_short, Source { bytes: bad_short_chunk, kept: none }, 40, mut out, mut valid)) is .Err(.InvalidDictionary)
+
+    // 3. Corrupt long RLE run (hits rle_next_run / st.run_left > 0): dict_len = 8, bw = 3, val = 8 >= 8.
+    let bad_long: Vec<u8> = [0xc8u8, 0x01, 8]
+    let bad_long_chunk: Vec<u8> = make_raw_dict_page(8, 100, 3, bad_long)?
+    let spec100 = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 100 }
+    let c_long: ColumnCursor = cursor_open(bad_long_chunk, spec100, 0, bad_long_chunk.len())?
+    assert (try cursor_read_i64(mut c_long, Source { bytes: bad_long_chunk, kept: none }, 100, mut out, mut valid)) is .Err(.InvalidDictionary)
+
+    // 4. Non-power-of-two dict (dict_len = 6, bw = 3): corrupt bit-packed code 7 >= 6.
+    let bad_bp: Vec<u8> = [3u8, 0x88, 0xc6, 0xfa]
+    let bad_bp_chunk: Vec<u8> = make_raw_dict_page(6, 8, 3, bad_bp)?
+    let spec8 = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 8 }
+    let c_bp: ColumnCursor = cursor_open(bad_bp_chunk, spec8, 0, bad_bp_chunk.len())?
+    assert (try cursor_read_i64(mut c_bp, Source { bytes: bad_bp_chunk, kept: none }, 8, mut out, mut valid)) is .Err(.InvalidDictionary)
+
+    // 5. Empty dictionary (dict_len = 0, bw = 0) with non-null rows is rejected.
+    let empty_chunk: Vec<u8> = make_raw_dict_page(0, 4, 0, [])?
+    let spec4 = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 4 }
+    let c_empty: ColumnCursor = cursor_open(empty_chunk, spec4, 0, empty_chunk.len())?
+    assert (try cursor_read_i64(mut c_empty, Source { bytes: empty_chunk, kept: none }, 4, mut out, mut valid)) is .Err(.InvalidDictionary)
+}
