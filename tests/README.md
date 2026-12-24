@@ -29,6 +29,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |
 | [fts](fts/README.md) | Full-text search with and without its index, against a second writing of the word rules |
 | [vector](vector/README.md) | Vector search against DuckDB, and what its design was measured on |
+| [plan-differences](plan-differences/README.md) | Where the plan of a query looks worse than DuckDB's, by EXPLAIN alone |
 | [engine-gaps](engine-gaps/README.md) | Query shapes that Velox, Photon or DataFusion optimize, timed against DuckDB |
 | [memory](memory/README.md) | Nothing by itself: measures designs for count(distinct), buffers, wide strings and memory shares |
 | [exec](exec/README.md) | Times of two builds taking turns |
