@@ -3,7 +3,11 @@
 /// A worker deduplicates in a table of its own that fits the cache. Once that holds [[HANDED]] pairs of a group and a value, it moves them
 /// to the shared table, which is partitioned by the hash of the value, a lock for each partition. So a value is stored once however many
 /// workers and groups have it, a group's counts in the partitions add up, and nothing is left to merge. Over the memory limit the largest
-/// partition goes to disk.
+/// partitions go to disk.
+///
+/// While nearly all values are new, looking them up saves no memory, and a table far larger than the caches makes each look slow. Then the
+/// workers only leave their pairs in partitioned [[Lot]]s, and each part is deduplicated at the end, by one worker in a table that fits
+/// its cache. A few partitions are filled at once all the same, and show when values begin to repeat.
 ///
 /// DuckDB partitions by the hash of group and value and leaves duplicates between threads to its final phase
 /// (`RadixPartitionedHashTable`). ClickHouse's `uniqExact` keeps 128-bit hashes in a two-level set for each group. Here values are compared
@@ -26,11 +30,11 @@ priv const FRONT_BYTES: u64 = 8_388_608
 /// The same for a worker whose table can hold all pairs that there are.
 priv const HANDED_MOST: u64 = 262_144
 /// What the shared tables may take however little memory there is.
-priv const LEAST_SHARED: u64 = 4_194_304
+priv const LEAST_SHARED: u64 = 8_388_608
 
 /// Bytes that strings are allocated in. Growing one buffer instead would copy megabytes while the partition is locked, and glibc's
 /// `realloc` holds the lock of the memory arena too, for which workers that need none of this then wait.
-priv const BLOCK: u64 = 16_384
+priv const BLOCK: u64 = 4_096
 /// Strings longer than this, or empty, are kept as those of different lengths are.
 priv const EVEN_MOST: u64 = BLOCK / 4
 
@@ -256,6 +260,15 @@ pub fn Partition.add_text(mut p: Partition, s: [u8], h: u64, g: u64) {
     p.add_pair(g, id)
 }
 
+/// Makes room for `n` values of an empty partition.
+priv fn Partition.reserve(mut p: Partition, n: u64, typ: Type) {
+    if n == 0 { return }
+    if typ.is_bytes() { p.slots = Vec.filled<u64>(slots_of(n), FREE) } else {
+        p.words = Vec.filled<i64>(slots_of(n), 0)
+        p.owners = Vec.filled<u32>(slots_of(n), NONE)
+    }
+}
+
 /// Adds the 64-bit value `v` with hash `h` for group `g`.
 @overflow(wrap)
 pub fn Partition.add_word(mut p: Partition, v: i64, h: u64, g: u32) {
@@ -403,6 +416,100 @@ priv fn write_run(mut r: PairRun, class: u64, typ: Type, path: str, mut bytes: V
     for x in encode_rows(done.rows, [.None, if typ.is_bytes() { .Own(0) } else { .None }], [done.names], [], path, mut bytes) { out.push((class, x.clone())) }
 }
 
+/// How many parts a [[Lot]] has: each partition's classes.
+priv const LOT_PARTS: u64 = PARTITIONS * VALUE_CLASSES
+/// Of this many partitions one shows how many values are new.
+priv const SHOWN: u64 = 32
+/// Pairs that a worker moved, in the order of their partitions and classes. Values are numbers, or strings end to end.
+priv struct Lot {
+    /// The first partition of their state.
+    priv base: u64,
+    /// While the pairs are still in the worker's table: their places there in the lot's order, and their hashes by place.
+    priv list: Vec<u32>,
+    priv hashes: Vec<u64>,
+    priv words: Vec<i64>,
+    priv bytes: Vec<u8>,
+    /// The length of each string, or 0 and where each ends if they differ.
+    priv each: u64,
+    priv ends: Vec<u64>,
+    priv text: bool,
+    /// The group of each, or of all.
+    priv gids: Vec<u32>,
+    priv sole: u32,
+    /// Where each part starts.
+    priv starts: Vec<u32>,
+    /// Whether the partitions that show how many are new have theirs already.
+    priv shown: bool,
+}
+
+/// What [[SHOWN]] partitions tell of one state: how many pairs came, how many needed a new value, and whether lots are kept.
+priv struct Pace {
+    priv came: u64,
+    priv new: u64,
+    priv keeps: bool,
+}
+
+priv fn Lot.size(l: Lot) -> u64 { l.words.cap() * 8 + l.bytes.cap() + l.ends.cap() * 8 + (l.gids.cap() + l.starts.cap()) * 4 }
+
+/// Whether partition `k` of those from `base` on still has to get pairs from it.
+priv fn Lot.owes(l: Lot, k: u64) -> bool { !(l.shown && k % SHOWN == 0) && l.starts[k * VALUE_CLASSES] < l.starts[(k + 1) * VALUE_CLASSES] }
+
+/// The lot of a worker's values `vals`, which stay where they are.
+@overflow(wrap)
+priv fn Lot.of(base: u64, vals: [i64], names: Option<view parquet.StrTable>) -> Lot {
+    let hashes: Vec<u64> = Vec.with_capacity<u64>(vals.len())
+    if names is .Some(t) { for v in vals { hashes.push(parquet.hash_string(t.at(v.to_u64()))) } } else { for v in vals { hashes.push(scatter(v.to_u64())) } }
+    let shift: u64 = 64 - PARTITION_BITS - std.u64.trailing_zeros(VALUE_CLASSES)
+    let (list, starts) = by_piece([(h >> shift).to_u32() for h in hashes], LOT_PARTS)
+    Lot { base: base, list: move list, hashes: move hashes, words: [], bytes: [], each: 0, ends: [], text: names is .Some(_), gids: [], sole: 0, starts: [x.to_u32() for x in starts], shown: false }
+}
+
+/// Copies the pairs in `seen`, a worker's groups and values, into the lot made of them. `numbers` are what the groups have in all workers.
+@overflow(wrap)
+priv fn Lot.gather(mut l: Lot, seen: Groups, numbers: Vec<u32>, names: Option<view parquet.StrTable>) {
+    let gids: [i64] = seen.keys[0]
+    let vals: [i64] = seen.keys[1]
+    let list: Vec<u32> = std.mem.replace<Vec<u32>>(mut l.list, [])
+    l.hashes = []
+    l.sole = numbers[0]
+    if names is .Some(t) {
+        let size: u64 = 0
+        let each: u64 = t.at(vals[0].to_u64()).len()
+        let even: bool = each > 0
+        for v in vals {
+            let k: u64 = t.at(v.to_u64()).len()
+            size += k
+            even = even && k == each
+        }
+        l.bytes.reserve(size)
+        if even { l.each = each } else { l.ends.reserve(seen.n) }
+        for i in list {
+            l.bytes.push_bytes(t.at(vals[i.to_u64()].to_u64()))
+            if !even { l.ends.push(l.bytes.len()) }
+        }
+    } else {
+        l.words.reserve(seen.n)
+        for i in list { l.words.push(vals[i.to_u64()]) }
+    }
+    if numbers.len() > 1 { l.gids = [numbers[gids[i.to_u64()].to_u64()] for i in list] }
+}
+
+/// Adds the pairs of parts `from` up to `to` of lot `l`.
+@overflow(wrap)
+priv fn Partition.pour(mut p: Partition, l: Lot, from: u64, to: u64) {
+    let first: u64 = l.starts[from].to_u64()
+    let start: u64 = if l.ends.len() == 0 { first * l.each } else if first == 0 { 0 } else { l.ends[first - 1] }
+    for i in l.starts[from].to_u64()..l.starts[to].to_u64() {
+        let g: u32 = if l.gids.len() > 0 { l.gids[i] } else { l.sole }
+        if l.text {
+            let end: u64 = if l.each > 0 { start + l.each } else { l.ends[i] }
+            let s: [u8] = l.bytes[start..end]
+            p.add_text(s, parquet.hash_string(s), g.to_u64())
+            start = end
+        } else { p.add_word(l.words[i], scatter(l.words[i].to_u64()), g) }
+    }
+}
+
 /// Numbers that groups have in all workers.
 priv struct Numbered {
     priv groups: Groups,
@@ -427,6 +534,9 @@ pub struct DistinctSets {
     priv pairs: std.sync.Atomic<u64>,
     /// How much they may take.
     priv room: u64,
+    /// What each state's workers left for the end, and whether they still do.
+    priv lots: std.sync.Mutex<Vec<Lot>>,
+    priv paces: std.sync.Mutex<Vec<Pace>>,
     /// Turns at which partition to start, so that workers don't wait for each other.
     priv turns: std.sync.Atomic<u64>,
 }
@@ -441,6 +551,7 @@ pub fn DistinctSets.new(cx: Context, of: Vec<u64>) -> DistinctSets {
     let first: Vec<u64> = []
     let sizes: Vec<u64> = []
     let types: Vec<Type> = []
+    let paces: Vec<Pace> = []
     for b in 0..of.len() {
         if of[b] < first.len() { continue }
         let p: view Prog = cx.progs[b]
@@ -449,6 +560,7 @@ pub fn DistinctSets.new(cx: Context, of: Vec<u64>) -> DistinctSets {
         if !p.shares_any() { continue }
         for s in 0..p.states.len() {
             types.push(p.value_type(s))
+            paces.push(Pace { came: 0, new: 0, keeps: true })
             for _ in 0..PARTITIONS {
                 parts.push_linear(std.sync.Mutex.new<Partition>(Partition.new()))
                 sizes.push(0)
@@ -460,7 +572,7 @@ pub fn DistinctSets.new(cx: Context, of: Vec<u64>) -> DistinctSets {
     let room: u64 = if all == std.u64.MAX { all } else { std.num.max(std.num.max(std.u64.saturating_sub(all, cx.progs.len() * cx.workers * FRONT_BYTES), all / 2), LEAST_SHARED) }
     DistinctSets {
         of: of.clone(), first: move first, groups: move groups, parts: move parts, types: move types, sizes: std.sync.Mutex.new<Vec<u64>>(move sizes), held: std.sync.Atomic.new(0u64), peak: std.sync.Atomic.new(0u64), pairs: std.sync.Atomic.new(0u64),
-        room: room, turns: std.sync.Atomic.new(0u64),
+        room: room, lots: std.sync.Mutex.new<Vec<Lot>>([]), paces: std.sync.Mutex.new<Vec<Pace>>(move paces), turns: std.sync.Atomic.new(0u64),
     }
 }
 
@@ -507,60 +619,114 @@ priv fn Numbered.number(mut x: Numbered, keys: Vec<Vec<i64>>, marks: Vec<u64>, f
 }
 
 /// Adds the pairs that `seen` has, of a worker's groups and values, for state `s` of result `r`. `numbers` are what its groups have in all
-/// workers. Files to write go to `outbox`. Returns how many pairs were new.
-@overflow(wrap)
-priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Groups, numbers: Vec<u32>, names: Option<view parquet.StrTable>, mut outbox: Vec<scan.Write>) -> u64 {
-    let n: u64 = seen.n
-    if n == 0 { return 0 }
-    let gids: [i64] = seen.keys[0]
-    let vals: [i64] = seen.keys[1]
-    let hashes: Vec<u64> = Vec.with_capacity<u64>(n)
-    if names is .Some(t) { for v in vals { hashes.push(parquet.hash_string(t.at(v.to_u64()))) } } else { for v in vals { hashes.push(scatter(v.to_u64())) } }
-    let (list, starts) = by_piece([(h >> (64 - PARTITION_BITS)).to_u32() for h in hashes], PARTITIONS)
+/// workers. Files to write go to `outbox`. Returns how many pairs were new, or none if they are left for the end.
+priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Groups, numbers: Vec<u32>, names: Option<view parquet.StrTable>, mut outbox: Vec<scan.Write>) -> Option<u64> {
+    if seen.n == 0 { return .Some(0) }
     let base: u64 = d.first[r] + s * PARTITIONS
-    let turn: u64 = d.turns.fetch_add(1u64, .Relaxed) * 11
-    let fresh: u64 = 0
-    // The partitions left to do. One that another worker has waits for the next round, so that workers don't queue up behind each other.
-    let left: Vec<u64> = []
-    for q in 0..PARTITIONS {
-        let k: u64 = (q + turn) % PARTITIONS
-        if starts[k] < starts[k + 1] { left.push(k) }
+    let at: u64 = base / PARTITIONS
+    let l: Lot = Lot.of(base, seen.keys[1], names)
+    let (new, values) = d.pour(l, [k for k in 0..PARTITIONS if k % SHOWN == 0 && l.owes(k)], seen, numbers, names)
+    l.shown = true
+    let came: u64 = 0
+    for k in 0..PARTITIONS / SHOWN { came += (l.starts[(k * SHOWN + 1) * VALUE_CLASSES] - l.starts[k * SHOWN * VALUE_CLASSES]).to_u64() }
+    let keeps: bool = d.paces.with(|mut all: Vec<Pace>| -> bool {
+        all[at].came += came
+        all[at].new += values
+        // Until a quarter repeats, or memory is short, and never again then.
+        all[at].keeps = all[at].keeps && all[at].new * 4 >= all[at].came * 3 && d.held.load(.Relaxed) <= d.room
+        all[at].keeps
+    })
+    let fresh: Option<u64> = .None
+    if keeps {
+        l.gather(seen, numbers, names)
+        let _ = d.hold(l.size())
+        let one: Vec<Lot> = [move l]
+        d.lots.with(|mut all: Vec<Lot>| -> () { try { all.push(one.pop()?) } catch { std.NotFound {} => () } })
+    } else {
+        let (more, _) = d.pour(l, [k for k in 0..PARTITIONS if l.owes(k)], seen, numbers, names)
+        fresh = .Some(new + more)
+        while d.pour_kept(at) {}
     }
-    while left.len() > 0 {
-        let busy: Vec<u64> = []
-        for k in left {
-            if d.parts[base + k].try_with(|mut p: Partition| -> u64 { d.fill(base + k, mut p, list[starts[k]..starts[k + 1]], gids, vals, hashes, numbers, names) }) is .Some(new) { fresh += new } else { busy.push(k) }
-        }
-        if busy.len() == left.len() {
-            let k: u64 = busy.pop() ?? 0
-            fresh += d.parts[base + k].with(|mut p: Partition| -> u64 { d.fill(base + k, mut p, list[starts[k]..starts[k + 1]], gids, vals, hashes, numbers, names) })
-        }
-        left = move busy
-    }
-    while d.room != std.u64.MAX && d.held.load(.Relaxed) > d.room { if !d.spill(cx, mut outbox) { break } }
+    // Lots go first, as values that repeat between them take no room in the partitions.
+    while d.room != std.u64.MAX && d.held.load(.Relaxed) > d.room { if !d.pour_kept(std.u64.MAX) && !d.spill(cx, mut outbox) { break } }
     fresh
 }
 
-/// Adds pairs `mine` to partition `k`, whose lock is held. Returns how many were new.
-priv fn DistinctSets.fill(d: DistinctSets, k: u64, mut p: Partition, mine: [u32], gids: [i64], vals: [i64], hashes: Vec<u64>, numbers: Vec<u32>, names: Option<view parquet.StrTable>) -> u64 {
-    let before: u64 = p.n
-    if names is .Some(t) {
-        for i in mine { p.add_text(t.at(vals[i.to_u64()].to_u64()), hashes[i.to_u64()], numbers[gids[i.to_u64()].to_u64()].to_u64()) }
-    } else { for i in mine { p.add_word(vals[i.to_u64()], hashes[i.to_u64()], numbers[gids[i.to_u64()].to_u64()]) } }
+/// Moves a lot that was kept, of state `at` or any, into the partitions. Returns whether there was one.
+@overflow(wrap)
+priv fn DistinctSets.pour_kept(d: DistinctSets, at: u64) -> bool {
+    let got: Option<Lot> = d.lots.with(|mut all: Vec<Lot>| -> Option<Lot> {
+        for i in 0..all.len() {
+            if at != std.u64.MAX && all[i].base / PARTITIONS != at { continue }
+            return try { Option.Some(all.swap_remove(i)?) } catch { std.NotFound {} => Option.None }
+        }
+        .None
+    })
+    let .Some(l) = move got else { return false }
+    let _ = d.pour(l, [k for k in 0..PARTITIONS if l.owes(k)], Groups.blank(), [], .None)
+    let _ = d.hold(0 - l.size())
+    true
+}
+
+/// Moves a lot's pairs into partitions `ks` of its state. Those that weren't copied yet are in `seen`. Returns how many pairs were new, and how many values.
+@overflow(wrap)
+priv fn DistinctSets.pour(d: DistinctSets, l: Lot, ks: Vec<u64>, seen: Groups, numbers: Vec<u32>, names: Option<view parquet.StrTable>) -> (u64, u64) {
+    let (pairs, values): (u64, u64) = (0, 0)
+    let left: Vec<u64> = []
+    let turn: u64 = d.turns.fetch_add(1u64, .Relaxed) * 11
+    for q in 0..ks.len() { left.push(ks[(q + turn) % ks.len()]) }
+    // One that another worker has waits for the next round, so that workers don't queue up behind each other.
+    while left.len() > 0 {
+        let busy: Vec<u64> = []
+        for k in left {
+            if d.parts[l.base + k].try_with(|mut p: Partition| -> (u64, u64) { d.fill(mut p, l, k, seen, numbers, names) }) is .Some((a, b)) {
+                pairs += a
+                values += b
+            } else { busy.push(k) }
+        }
+        if busy.len() == left.len() {
+            let k: u64 = busy.pop() ?? 0
+            let (a, b) = d.parts[l.base + k].with(|mut p: Partition| -> (u64, u64) { d.fill(mut p, l, k, seen, numbers, names) })
+            pairs += a
+            values += b
+        }
+        left = move busy
+    }
+    let _ = d.pairs.fetch_add(pairs, .Relaxed)
+    (pairs, values)
+}
+
+/// Adds the lot's pairs of partition `k` to that, whose lock is held. Returns how many were new, and how many values.
+priv fn DistinctSets.fill(d: DistinctSets, mut p: Partition, l: Lot, k: u64, seen: Groups, numbers: Vec<u32>, names: Option<view parquet.StrTable>) -> (u64, u64) {
+    let (pairs, values): (u64, u64) = (p.n, p.values.n)
+    if l.list.len() == 0 { p.pour(l, k * VALUE_CLASSES, (k + 1) * VALUE_CLASSES) } else {
+        let gids: [i64] = seen.keys[0]
+        let vals: [i64] = seen.keys[1]
+        let mine: [u32] = l.list[l.starts[k * VALUE_CLASSES].to_u64()..l.starts[(k + 1) * VALUE_CLASSES].to_u64()]
+        if names is .Some(t) {
+            for i in mine { p.add_text(t.at(vals[i.to_u64()].to_u64()), l.hashes[i.to_u64()], numbers[gids[i.to_u64()].to_u64()].to_u64()) }
+        } else { for i in mine { p.add_word(vals[i.to_u64()], l.hashes[i.to_u64()], numbers[gids[i.to_u64()].to_u64()]) } }
+    }
     // What all take is behind one lock, so only a table that grew tells.
     let size: u64 = p.size()
     if size != p.told {
         p.told = size
-        d.resized(k, size)
+        d.resized(l.base + k, size)
     }
-    p.n - before
+    (p.n - pairs, if l.text { p.values.n - values } else { p.n - pairs })
 }
 
 /// Notes what partition `k` takes now. Its lock is held.
 @overflow(wrap)
 priv fn DistinctSets.resized(d: DistinctSets, k: u64, now: u64) {
     let was: u64 = d.sizes.with(|mut all: Vec<u64>| -> u64 { std.mem.replace<u64>(mut all[k], now) })
-    let all: u64 = d.held.fetch_add(now - was, .Relaxed) + (now - was)
+    d.hold(now - was)
+}
+
+/// Adds `more` bytes, which wrap around where they are fewer, to what all take.
+@overflow(wrap)
+priv fn DistinctSets.hold(d: DistinctSets, more: u64) {
+    let all: u64 = d.held.fetch_add(more, .Relaxed) + more
     let most: u64 = d.peak.load(.Relaxed)
     while all > most {
         let (found, stored) = d.peak.compare_exchange(most, all, .Relaxed, .Relaxed)
@@ -569,29 +735,39 @@ priv fn DistinctSets.resized(d: DistinctSets, k: u64, now: u64) {
     }
 }
 
-/// Moves the largest partition to a file. Returns whether there was one.
+/// How many bytes of partitions go into one file, and down to what part of the room they are written once it is full.
+priv const SPILL_FILE: u64 = 4_194_304
+
+/// Moves the largest partitions to a file, until a quarter of the room is free or the file is large. Returns whether there was one.
 priv fn DistinctSets.spill(d: DistinctSets, cx: Context, mut outbox: Vec<scan.Write>) -> bool {
-    let (k, most) = d.sizes.with(|mut all: Vec<u64>| -> (u64, u64) {
-        let best: u64 = 0
-        for q in 1..all.len() { if all[q] > all[best] { best = q } }
-        (best, all[best])
-    })
-    if most == 0 { return false }
-    let old: Partition = d.parts[k].with(|mut p: Partition| -> Partition {
-        let runs: Vec<(u64, Chunk)> = std.mem.replace<Vec<(u64, Chunk)>>(mut p.runs, [])
-        let old: Partition = std.mem.replace<Partition>(mut p, Partition.new())
-        p.runs = move runs
-        d.resized(k, 0)
-        old
-    })
-    if old.n == 0 { return true }
     let path: str = cx.new_path()
     let bytes: Vec<u8> = []
-    let made: Vec<(u64, Chunk)> = old.encode(d.types[k / PARTITIONS], path, mut bytes)
-    d.parts[k].with(|mut p: Partition| -> () { for x in made { p.runs.push(x.clone()) } })
-    let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
-    outbox.push(scan.Write { path: move path, bytes: move bytes })
-    true
+    let any: bool = false
+    while bytes.len() < SPILL_FILE && d.held.load(.Relaxed) > d.room / 4 * 3 {
+        let (k, most) = d.sizes.with(|mut all: Vec<u64>| -> (u64, u64) {
+            let best: u64 = 0
+            for q in 1..all.len() { if all[q] > all[best] { best = q } }
+            (best, all[best])
+        })
+        if most == 0 { break }
+        any = true
+        let old: Partition = d.parts[k].with(|mut p: Partition| -> Partition {
+            let runs: Vec<(u64, Chunk)> = std.mem.replace<Vec<(u64, Chunk)>>(mut p.runs, [])
+            let old: Partition = std.mem.replace<Partition>(mut p, Partition.new())
+            p.runs = move runs
+            d.resized(k, 0)
+            old
+        })
+        // Another worker may have been faster.
+        if old.n == 0 { continue }
+        let made: Vec<(u64, Chunk)> = old.encode(d.types[k / PARTITIONS], path, mut bytes)
+        d.parts[k].with(|mut p: Partition| -> () { for x in made { p.runs.push(x.clone()) } })
+    }
+    if bytes.len() > 0 {
+        let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
+        outbox.push(scan.Write { path: move path, bytes: move bytes })
+    }
+    any
 }
 
 /// The type of a state's values as the shared tables store them.
@@ -613,19 +789,20 @@ pub fn Worker.share_pairs(mut w: Worker, cx: Context, d: DistinctSets) {
     if pairs < HANDED_LEAST || pairs < groups * PAIRS_A_GROUP { return }
     let short: bool = p.room != std.u64.MAX && w.gathered(p) > p.room / 2
     if pairs < w.front && !short { return }
-    let fresh: u64 = w.move_pairs(cx, d, d.of[w.branch], !short)
+    let moved: Option<u64> = w.move_pairs(cx, d, d.of[w.branch], !short)
     // Their strings can go now, however many there are.
     w.strings = 0
     // When a table of its own can hold all pairs there are, a worker finds the ones that come back without a lock.
-    let all: u64 = d.pairs.fetch_add(fresh, .Relaxed) + fresh
-    if fresh * 8 < pairs && all <= HANDED_MOST / 2 { w.front = HANDED_MOST }
+    if moved is .Some(fresh) && fresh * 8 < pairs && d.pairs.load(.Relaxed) <= HANDED_MOST / 2 { w.front = HANDED_MOST }
 }
 
-/// Moves all pairs in memory to the tables of result `r`. With `more` to come, keeps the room they had. Returns how many were new.
-priv fn Worker.move_pairs(mut w: Worker, cx: Context, d: DistinctSets, r: u64, more: bool) -> u64 {
+/// Moves all pairs in memory to the tables of result `r`. With `more` to come, keeps the room they had. Returns how many were new, unless some are
+/// left for the end.
+priv fn Worker.move_pairs(mut w: Worker, cx: Context, d: DistinctSets, r: u64, more: bool) -> Option<u64> {
     let p: view Prog = cx.progs[w.branch]
     let kinds: Vec<Names> = [p.meta[o.to_u64()].names for o in p.outs]
     let fresh: u64 = 0
+    let kept: bool = false
     for q in 0..(if w.paired > 0 { w.parts.len() } else { 0 }) {
         let numbers: Vec<u32> = []
         for s in 0..p.states.len() {
@@ -633,7 +810,7 @@ priv fn Worker.move_pairs(mut w: Worker, cx: Context, d: DistinctSets, r: u64, m
             if numbers.len() == 0 { d.groups[r].with(|mut x: Numbered| -> () { x.number(w.parts[q].keys, w.parts[q].marks, 0, w.parts[q].n, kinds, w.own, mut numbers) }) }
             let seen: Groups = std.mem.replace<Groups>(mut w.parts[q].states[s].seen[0], Groups.blank())
             w.parted -= seen.size()
-            fresh += d.add(cx, r, s, seen, numbers, table_of(w.own, cx.dicts, p.states[s].names), mut w.outbox)
+            if d.add(cx, r, s, seen, numbers, table_of(w.own, cx.dicts, p.states[s].names), mut w.outbox) is .Some(new) { fresh += new } else { kept = true }
         }
     }
     w.paired = 0
@@ -641,11 +818,11 @@ priv fn Worker.move_pairs(mut w: Worker, cx: Context, d: DistinctSets, r: u64, m
     for s in 0..p.states.len() {
         if !p.shares(s) || w.states[s].seen[0].n == 0 { continue }
         if w.numbers.len() < w.groups.n { d.groups[r].with(|mut x: Numbered| -> () { x.number(w.groups.keys, w.groups.marks, w.numbers.len(), w.groups.n, kinds, w.own, mut w.numbers) }) }
-        fresh += d.add(cx, r, s, w.states[s].seen[0], w.numbers, table_of(w.own, cx.dicts, p.states[s].names), mut w.outbox)
+        if d.add(cx, r, s, w.states[s].seen[0], w.numbers, table_of(w.own, cx.dicts, p.states[s].names), mut w.outbox) is .Some(new) { fresh += new } else { kept = true }
         let n: u64 = w.states[s].seen[0].n
         w.states[s].seen[0].clear(if more { n } else { 0 })
     }
-    fresh
+    if kept { .None } else { .Some(fresh) }
 }
 
 /// Moves the pairs that the worker wrote out by group.
@@ -714,6 +891,19 @@ pub fn DistinctSets.settle(d: DistinctSets, mut cx: Context, r: u64, mut ws: Vec
     let p: view Prog = c.progs[0]
     let n: u64 = d.groups[r].with(|mut x: Numbered| -> u64 { x.groups.n })
     let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let from: u64 = d.first[r]
+    // Those of other results stay.
+    let lots: Vec<Lot> = d.lots.with(|mut all: Vec<Lot>| -> Vec<Lot> {
+        let (mine, rest): (Vec<Lot>, Vec<Lot>) = ([], [])
+        while all.len() > 0 {
+            try {
+                let x = all.pop()?
+                if x.base >= from && x.base < from + p.states.len() * PARTITIONS { mine.push(move x) } else { rest.push(move x) }
+            } catch { std.NotFound {} => () }
+        }
+        all = move rest
+        mine
+    })
     let jobs: Vec<(u64, u64)> = []
     for s in 0..p.states.len() { if p.shares(s) { for k in 0..PARTITIONS { jobs.push((s, k)) } } }
     let made: Vec<Counted> = std.tasks.run_workers<Counted>(c.workers, |_k: u64| -> Counted {
@@ -723,7 +913,7 @@ pub fn DistinctSets.settle(d: DistinctSets, mut cx: Context, r: u64, mut ws: Vec
             if j >= jobs.len() { break }
             let (s, k) = jobs[j]
             if out.counts[s].len() == 0 { out.counts[s] = Vec.filled<i64>(n, 0) }
-            d.count(c, d.first[r] + s * PARTITIONS + k, mut out.counts[s]) catch { e => { out.error = .Some(e.clone()) } }
+            d.count(c, lots, from + s * PARTITIONS, k, mut out.counts[s]) catch { e => { out.error = .Some(e.clone()) } }
         }
         out
     })
@@ -759,13 +949,23 @@ priv fn no_values(s: StateSpec, n: u64) -> State {
     out
 }
 
-/// Adds the pairs of partition `k` to `counts`. One that spilled is read back a class at a time, with what is still in memory.
-priv fn DistinctSets.count(d: DistinctSets, cx: Context, k: u64, mut counts: Vec<i64>) needs { std.sys.Fs } fails { Error } {
-    let p: Partition = d.parts[k].with(|mut p: Partition| -> Partition { std.mem.replace<Partition>(mut p, Partition.new()) })
-    if p.runs.len() == 0 { return p.count(mut counts) }
+/// Adds the pairs of partition `k` to `counts`. One that spilled is read back a class at a time, with what is still in
+/// memory. Lots are deduplicated so too.
+priv fn DistinctSets.count(d: DistinctSets, cx: Context, lots: Vec<Lot>, base: u64, k: u64, mut counts: Vec<i64>) needs { std.sys.Fs } fails { Error } {
+    let p: Partition = d.parts[base + k].with(|mut p: Partition| -> Partition { std.mem.replace<Partition>(mut p, Partition.new()) })
+    let mine: Vec<u64> = [i for i in 0..lots.len() if lots[i].base == base && lots[i].owes(k)]
+    if p.runs.len() == 0 && (p.n > 0 || mine.len() == 0) {
+        for i in mine { p.pour(lots[i], k * VALUE_CLASSES, (k + 1) * VALUE_CLASSES) }
+        return p.count(mut counts)
+    }
     let left: ByClass = if p.owners.len() == 0 { p.sorted() } else { ByClass { order: [], ends: [], starts: [], list: [] } }
     for c in 0..VALUE_CLASSES {
         let all: Partition = Partition.new()
+        let part: u64 = k * VALUE_CLASSES + c
+        let most: u64 = 0
+        for i in mine { most += (lots[i].starts[part + 1] - lots[i].starts[part]).to_u64() }
+        all.reserve(most, d.types[base / PARTITIONS])
+        for i in mine { all.pour(lots[i], part, part + 1) }
         for i in 0..p.owners.len() {
             let h: u64 = scatter(p.words[i].to_u64())
             if p.owners[i] != NONE && class_of_hash(h) == c { all.add_word(p.words[i], h, p.owners[i]) }
@@ -818,7 +1018,9 @@ priv fn DistinctSets.counted(d: DistinctSets, cx: Context, r: u64, made: Vec<Cou
 
 /// Lets go of the locks.
 pub fn DistinctSets.close(move d: DistinctSets) {
-    let DistinctSets { groups, parts, sizes, .. } = move d
+    let DistinctSets { groups, parts, sizes, lots, paces, .. } = move d
+    let _ = std.sync.Mutex.into_inner(move lots)
+    let _ = std.sync.Mutex.into_inner(move paces)
     let _ = std.sync.Mutex.into_inner(move sizes)
     Vec.drain_with(move groups) { move x => { let _ = std.sync.Mutex.into_inner(move x) } }
     Vec.drain_with(move parts) { move x => { let _ = std.sync.Mutex.into_inner(move x) } }
