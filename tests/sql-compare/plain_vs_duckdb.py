@@ -8,7 +8,7 @@ for f in sorted(glob.glob(qd+'/*.sql')):
     q=open(f).read(); d=[]; n=os.path.basename(f)
     for _ in range(3):
         t=time.time(); con.execute(q).fetchall(); d.append((time.time()-t)*1000)
-    o=subprocess.run([b,'--repeat','3','--folder',lake,'--file',pl+'/'+n],capture_output=True,text=True).stderr
+    o=subprocess.run([b,'--workers','4','--repeat','3','--folder',lake,'--file',pl+'/'+n],capture_output=True,text=True).stderr
     m=[int(x)/1000 for x in re.findall(r'time_us=(\d+)',o)]
     rows.append((n[:-4],min(m),min(d),m[0],d[0]))
 print('total best ours %.0f duck %.0f, first %.0f %.0f'%tuple(sum(r[i] for r in rows) for i in (1,2,3,4)))

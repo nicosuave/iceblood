@@ -28,6 +28,9 @@
   DuckDB's. Estimates are held against the exact values.
 - `store_drop.py ICEBLOOD BUCKET`: drops tables and views in a store without a catalog, and looks at what is left.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
+- `metadata_costs.py ICEBLOOD [starve] [manifests] [converge] [clustering]`: an `UPDATE` beside appends to another partition,
+  manifests read by a one-row `DELETE`, compactions one after the other, and a query before and after `rewrite_manifests`.
+  Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.
 - `large_table.py ICEBLOOD`: the same kinds of statements on 3 million rows, timed, with the results compared with
   DuckDB's.
 - `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
