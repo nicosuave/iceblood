@@ -25,3 +25,15 @@ Each implementation is compared with a reference written from the format specifi
 | Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) | 1,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
 | Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
 | Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+
+## Concurrency protocols
+
+A model lists the states of a protocol and its atomic steps. `explore` visits every state within the bounds and checks the invariants and the absence of deadlocks; `liveness` checks that every fair execution terminates. Models are in `*_model_tests.blood` beside the code they describe.
+
+| Protocol | Properties | Bounds | Tie to the code | Seeded bugs |
+|---|---|---|---|---|
+| Fetch claims in the memory shared by a server's engines (`pkg/objstore/disk.blood`) | Deadlock freedom, at most one fetch of a range in flight, no claim outlives its query, termination | 3 processes, 3 ranges, 2 passes per unit, 1 crash, 1 early end (388,519 states) | Every transition of 2 processes and 2 ranges replayed on `Cache` instances sharing a directory | Claim held until the unit is done, claim left by an ended query, ignored claims, bytes not stored |
+| Reads and writes of that memory (`pkg/objstore/cache.blood`) | Linearizability of `Cache.look` and `Cache.publish`, and the bytes returned | 5 histories, each of 4 threads and 4,000 calls on 100 ranges, without eviction (sampled) | Histories recorded from the implementation | Miss after a completed hit |
+
+> [!NOTE]
+> Results hold within these bounds and at the granularity of the modelled steps. Models have no clock: a claim expires only once its owner has crashed, so a wait that only a timeout ends counts as a deadlock.
