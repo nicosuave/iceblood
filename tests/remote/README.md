@@ -8,6 +8,7 @@ Linux, with `nginx`, `openssl`, `taskset` and `curl`.
 blood build s3sim_app.main --release -o s3sim && export S3SIM=$PWD/s3sim
 python lakemk.py tpch:1 wh 1000000                         # TPC-H, or a DuckDB file's tables, in the bucket wh
 ./up.sh                                                    # NET='latency-us=5000' for other delays; ./up.sh stop
+                                                           # NET='latency-us=40000&conn-mbps=22&total-mbps=88&crowd-conns=32': a client link that loses bandwidth over 32 connections
 python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql files
 ```
 
