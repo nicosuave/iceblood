@@ -56,7 +56,7 @@ iceblood --mode trash --repeat 5 --cold --file q.sql             # time a query 
 | `--workers N` | available cores | Worker threads. At most four per GB of `--memory` by default |
 | `--memory MB` | 80% of RAM | [Memory limit](performance.md#memory) of the process, cache included |
 | `--temp DIR` | system temp dir | Directory of spilled data |
-| `--cache-memory MB` | 25% of RAM | [In-memory cache](performance.md#caching) of data files, within `--memory` |
+| `--cache-memory MB` | 25% of RAM, 12.5% on macOS | [In-memory cache](performance.md#caching) of data files, within `--memory` |
 | `--disk-cache DIR`, `--disk-cache-size MB` | off, `10000` | [Disk cache](performance.md#local-disk-cache---disk-cache) shared by processes |
 | `--explain` | off | Print the plan without running the query |
 | `--stats` | off | Print [scan and storage counters](performance.md#cli-diagnostics---explain-and---stats) |

@@ -257,7 +257,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at four workers per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | `25% RAM` | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
+| `--cache-memory MB` | `25% RAM`, `12.5% RAM` on macOS | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
@@ -272,7 +272,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 ### In-memory cache
 
-Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM, 12.5% on macOS, which compresses memory long before it runs out), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
 Decoded footers of local Parquet files are kept as well, up to about 128 MB, so later queries neither read nor parse them again. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
 
