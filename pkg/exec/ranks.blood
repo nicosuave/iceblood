@@ -1,0 +1,148 @@
+/// The index of a join side as a bitmap of its keys with a running count, for keys that pack into few bits but too many for the
+/// direct table. A key's number is its rank among the keys, so nothing has to be compared. The Concise Hash Table of
+/// [Barber et al.](https://doi.org/10.14778/2735496.2735499) sets the bits by a hash instead and compares the keys afterwards.
+namespace exec
+
+/// Places a row may have for its keys. An index of ranks then takes no more memory than a hash table.
+priv const RANK_PLACES: u64 = 128
+/// The words of a range that one worker fills are at least `1 << RANK_WORDS`.
+priv const RANK_WORDS: u64 = 10
+
+/// The codes of a stretch of rows: the least, the greatest, and whether each is greater than the one before.
+@derive(Copy)
+priv struct CodeSpan {
+    from: u64,
+    least: u64,
+    most: u64,
+    rising: bool,
+}
+
+/// How many places the packed keys of `g` have, if ranks suit `n` rows of them.
+fn Groups.rank_places(g: Groups, n: u64) -> Option<u64> {
+    if g.direct || !g.packed { return .None }
+    let bits: u64 = 0
+    for w in g.width { bits += w }
+    if bits > 40 { return .None }
+    // A single key takes no more than its range.
+    let places: u64 = if g.nk == 1 { g.most_code + 1 } else { 1u64 << bits }
+    if places <= n * RANK_PLACES { .Some(places) } else { .None }
+}
+
+/// Fills the index with the keys of all rows of a table, by ranges of keys.
+@overflow(wrap)
+fn Index.fill_ranks(mut ix: Index, rows: Rows, places: u64, workers: u64) needs { std.tasks.Tasks } {
+    let n: u64 = rows.n
+    let cols: Vec<u64> = ix.cols.clone()
+    ix.groups.packed = false
+    ix.groups.direct = true
+    let nulls: bool = ix.nulls
+    let codes: Vec<u64> = Vec.filled<u64>(n, 0)
+    let shape: view Groups = ix.groups
+    std.tasks.par_for_chunks_mut<u64>(mut codes.slice_mut(0, n), HASHED, |k: u64, mut out: [u64]| { code_rows(shape, rows, cols, nulls, k * HASHED, mut out) })
+    ix.groups.direct = false
+    let stretches: Vec<u64> = [k * HASHED for k in 0..(n + HASHED - 1) / HASHED]
+    let reach: Vec<CodeSpan> = std.tasks.par_map_dynamic<u64, CodeSpan>(stretches, 1, |from: u64| -> CodeSpan { reach_of(codes[from..std.num.min(n, from + HASHED)], from) })
+    // The last word stays empty, for codes past all of these.
+    let words: u64 = places / 64 + 2
+    let bits: u64 = std.num.max(bits_for(words / (workers * 4)), RANK_WORDS)
+    let counts: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([])
+    let ranks: Vec<u64> = Vec.filled<u64>(words * 2, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut ranks.slice_mut(0, words * 2), 2u64 << bits, |r: u64, mut out: [u64]| {
+        let some: u64 = set_ranks(codes, reach, r << (bits + 6), mut out)
+        note_count(counts, r, some)
+    })
+    let some: Vec<(u64, u64)> = std.sync.Mutex.into_inner(move counts)
+    some.sort()
+    let bases: Vec<u64> = [0]
+    for c in some { bases.push(bases[bases.len() - 1] + c.1) }
+    std.tasks.par_for_chunks_mut<u64>(mut ranks.slice_mut(0, words * 2), 2u64 << bits, |r: u64, mut out: [u64]| { for i in 0..out.len() / 2 { out[i * 2 + 1] = out[i * 2 + 1] + bases[r] } })
+    let keys: u64 = bases[bases.len() - 1]
+    ix.groups.n = keys
+    ix.groups.ranks = move ranks
+    let all: [u64] = ix.groups.ranks
+    if keys < n {
+        let gid: Vec<u32> = Vec.filled<u32>(n, 0)
+        std.tasks.par_for_chunks_mut<u32>(mut gid.slice_mut(0, n), HASHED, |k: u64, mut out: [u32]| { for i in 0..out.len() { out[i] = rank_at(all, codes[k * HASHED + i]).to_u32() } })
+        ix.list_wide(gid)
+        return
+    }
+    let rising: bool = true
+    for i in 0..reach.len() { rising = rising && reach[i].rising && (i == 0 || reach[i - 1].most < reach[i].least) }
+    if rising { return }
+    ix.plain = false
+    let spans: Vec<u64> = [r for r in 0..some.len()]
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(spans, 1, |r: u64| -> Vec<u32> { first_by_rank(codes, reach, all, r, bits + 6, bases[r], bases[r + 1]) })
+    ix.first = Vec.filled<u32>(n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut ix.first.slice_mut(0, n), RANKED, |k: u64, mut out: [u32]| {
+        let from: u64 = k * RANKED
+        for r in 0..parts.len() { if bases[r] < from + out.len() && bases[r + 1] > from { copy_part(parts[r], bases[r], from, mut out) } }
+    })
+}
+
+priv fn note_count(all: std.sync.Mutex<Vec<(u64, u64)>>, r: u64, n: u64) { all.with(|mut list: Vec<(u64, u64)>| { list.push((r, n)) }) }
+
+@overflow(wrap)
+priv fn reach_of(codes: [u64], from: u64) -> CodeSpan {
+    let (least, most, down): (u64, u64, u64) = (std.u64.MAX, 0, 0)
+    let last: u64 = 0
+    for i in 0..codes.len() {
+        let c: u64 = codes[i]
+        least = std.num.min(least, c)
+        most = std.num.max(most, c)
+        down += if i > 0 && c <= last { 1u64 } else { 0u64 }
+        last = c
+    }
+    CodeSpan { from: from, least: least, most: most, rising: down == 0 }
+}
+
+/// Sets the bits of the codes from `start` on that `out` has places for. After each word of bits goes how many are set before it.
+@overflow(wrap)
+priv fn set_ranks(codes: [u64], reach: Vec<CodeSpan>, start: u64, mut out: [u64]) -> u64 {
+    let room: u64 = out.len() * 32
+    for s in reach {
+        if s.most < start || s.least >= start + room { continue }
+        for c in codes[s.from..std.num.min(codes.len(), s.from + HASHED)] {
+            let at: u64 = c - start
+            if at < room { out[(at >> 6) * 2] = out[(at >> 6) * 2] | (1u64 << (at & 63)) }
+        }
+    }
+    let before: u64 = 0
+    for i in 0..out.len() / 2 {
+        out[i * 2 + 1] = before
+        before += std.u64.popcount(out[i * 2])
+    }
+    before
+}
+
+/// The rows whose codes are in range `r` of `1 << bits` places, in the order of the codes, which are all different.
+@overflow(wrap)
+priv fn first_by_rank(codes: [u64], reach: Vec<CodeSpan>, ranks: [u64], r: u64, bits: u64, base: u64, past: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(past - base, 0)
+    for s in reach {
+        if s.most >> bits < r || s.least >> bits > r { continue }
+        for i in s.from..std.num.min(codes.len(), s.from + HASHED) { if codes[i] >> bits == r { out[rank_at(ranks, codes[i]) - base] = i.to_u32() } }
+    }
+    out
+}
+
+/// The number of a code that is there.
+@inline
+@overflow(wrap)
+priv fn rank_at(ranks: [u64], code: u64) -> u64 {
+    let w: u64 = (code >> 6) * 2
+    ranks[w + 1] + std.u64.popcount(ranks[w] & ((1u64 << (code & 63)) - 1))
+}
+
+/// The numbers of `codes`, -1 for one that isn't there and where `out` is -1 already.
+@overflow(wrap)
+priv fn find_ranks(ranks: [u64], codes: [u64], n: u64, mut out: [i64]) requires n <= codes.len() && n <= out.len() {
+    let last: u64 = ranks.len() / 2 - 1
+    for i in 0..n {
+        let c: u64 = codes[i]
+        let w: u64 = std.num.min(c >> 6, last) * 2
+        let word: u64 = ranks[w]
+        let has: bool = (word >> (c & 63)) & 1 != 0
+        let at: i64 = (ranks[w + 1] + std.u64.popcount(word & ((1u64 << (c & 63)) - 1))).to_i64()
+        out[i] = (if has { at } else { -1i64 }) | out[i]
+    }
+}
