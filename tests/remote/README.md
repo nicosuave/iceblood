@@ -47,6 +47,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, with 4, 16 and 64 workers, from a store and a catalog of its own (`$S3SIM`).
 - `S3SIM=.. merge_deletes.py ICEBLOOD..`: a sum over a table that lost 154M rows to position deletes, from a store without delays: decoding delete files and building the bitmaps. Needs `pyiceberg` and 700 MB of disk.
+- `clustered_matches.py S3SIM ICEBLOOD [OTHER]`: filters whose matches fill whole pages or are spread over all of them, which bounds can't tell apart:
+  time, bytes, and units read in one round or two. Needs `pyarrow` and 1.3 GB of disk.
 - `last_group.py S3SIM ICEBLOOD [OTHER]`: 208 small reads that all belong to one row group, with many and with few connections per worker. Needs `pyarrow`.
 - `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
