@@ -18,6 +18,7 @@ def call(w,u):
     a=C(['sum(k)','sum(m)','min(m)','max(k)','count(*)','count(m)','round(avg(m),4)','round(avg(k),4)','max(d)','min(ts)','max(s)','sum(g)','min(g)','max(m)','count(s)','min(id)','max(b)'])
     if u and 'following' not in w and 'rows' not in w and 'range' not in w: a=C([a,a,'row_number()','rank()','dense_rank()','lag(k)','lead(m)','first_value(s)','last_value(id)','ntile(3)'])
     elif ' order' in w or '(order' in w: a=C([a,a,a,'rank()','dense_rank()']) if 'rows' not in w and 'range' not in w else a
+    if u and R.random()<.4: a=C(['lag(id, 3, -1)','lag(k, 2)','lag(s, 1)','lead(s, 2)','lead(d, 1, d)','lead(id, -2)','lag(m, 1, m)','lag(x, 40)','first_value(k)','first_value(m)','last_value(s)','last_value(d)','nth_value(k, 2)','nth_value(s, 3)','nth_value(x, 1)'])
     return a[:-3].replace('round(','round(',1)+f' over {w},4)' if a.startswith('round(') else f'{a} over {w}'
 def norm(v):
     if v is None or v=='NULL': return 'NULL'
