@@ -115,7 +115,7 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
 - **PyIceberg interop**: PyIceberg up to 0.12.0 rejects table metadata that contains unrecognized `statistics` blob types. iceblood therefore lists the contents of an index file in a table property (`iceblood.blobs.<file name>`) instead of in the file's `statistics` entry, and PyIceberg can read and append to tables with text and IVF indexes. For a table indexed by an earlier build, `REINDEX t` converts the metadata.
 - **Prefix searches on older parts**: Index parts created before `hasTokenPrefix` existed don't cover it; their files are scanned until `REINDEX`.
-- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to `remove_orphan_files`.
+- **Diagnostics & limitations**: `--stats` reports `searched` and `answered` counters for index-assisted scans. `DROP INDEX` leaves the Puffin files to [`remove_orphan_files`](maintenance.md#removing-orphan-files).
 
 ## Vector search
 

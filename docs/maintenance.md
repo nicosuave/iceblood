@@ -1,0 +1,154 @@
+# Table maintenance
+
+Iceberg tables accumulate small files, delete files, manifests, and snapshots with every write. Nothing cleans them up in the background: iceblood runs maintenance only when it is called, with the procedures of Iceberg's Spark extension (`CALL system.<procedure>(...)`, positional or named arguments).
+
+## Maintenance schedule
+
+`maintenance_report` reads only metadata and returns what a table needs, most urgent first, with the statement to run:
+
+```sql
+CALL system.maintenance_report('sales.orders');
+```
+
+| `step` | `files` | `files_after` | `score` | `why` | `call` |
+|---|---:|---:|---:|---|---|
+| `rewrite_manifests` | 100 | 1 | 0.696 | small manifests, which planning reads one by one | `call system.rewrite_manifests(table => 'sales.orders')` |
+| `rewrite_data_files` | 100 | 1 | 0.429 | data files: 100 small | `call system.rewrite_data_files(table => 'sales.orders')` |
+
+(Abridged; `partition` and `rewritten_bytes` are omitted.) For a table with frequent writes, run these daily from cron or a scheduler:
+
+```sql
+CALL system.rewrite_data_files('sales.orders');
+CALL system.expire_snapshots(table => 'sales.orders', retain_last => 10);
+CALL system.rewrite_manifests('sales.orders');
+CALL system.remove_orphan_files(table => 'sales.orders', dry_run => true);
+```
+
+The order matters: compaction leaves the replaced files to the old snapshots, so storage is only reclaimed once these expire. Run `remove_orphan_files` weekly, and without `dry_run` after reviewing its output. All procedures can run while other sessions write.
+
+## Compaction
+
+`rewrite_data_files` merges small files, splits oversized ones, applies delete files, and optionally sorts the rows:
+
+```sql
+CALL system.rewrite_data_files('sales.orders');                    -- only files that need it, order preserved
+CALL system.rewrite_data_files(                                    -- everything since December, clustered by two columns
+    table => 'sales.orders',
+    sort_order => 'hilbert(region, id)',
+    where => 'placed_at >= ''2026-12-01''',
+    options => map('rewrite-all', 'true', 'partial-progress.enabled', 'true')
+);
+```
+
+The default strategy, `binpack`, preserves the row order. `strategy => 'sort'` applies the table's own order, set with `ALTER TABLE sales.orders WRITE ORDERED BY region, placed_at DESC`. `sort_order` gives one for this call:
+
+| `sort_order` | Best for |
+|---|---|
+| `a, day(b) DESC NULLS LAST` | Range/equality filters on leading column(s) |
+| `hilbert(a, b)` | Multi-dimensional filters across up to 16 columns (effectiveness decreases with higher dimensionality) |
+| `zorder(a, b)` | Multi-dimensional clustering (slightly less locality than Hilbert) |
+
+| Option | Default | Description |
+|---|---|---|
+| `target-file-size-bytes` | `write.target-file-size-bytes` (512 MiB) | Size of the files written |
+| `min-file-size-bytes`, `max-file-size-bytes` | 75% and 180% of the target | Files outside these bounds are candidates |
+| `min-input-files` | `5` | Small files per partition that make a rewrite worthwhile |
+| `max-file-group-size-bytes` | 100 GiB | Data rewritten together. Sorting is within a group |
+| `delete-file-threshold` | none | Rewrite files with at least this many delete files |
+| `delete-ratio-threshold` | `0.3` | Rewrite files with at least this share of deleted rows |
+| `rewrite-all` | `false` | Rewrite every file, for example to apply a new sort order |
+| `remove-dangling-deletes` | `false` | Also drop delete files that apply to no data file |
+| `partial-progress.enabled`, `partial-progress.max-commits` | `false`, `10` | Commit in several steps, so that a failure keeps the finished ones |
+| `output-spec-id` | current spec | Partition spec of the files written |
+
+- **Selection**: Per partition, files outside the size bounds are rewritten if there are at least `min-input-files` of them or they exceed the target size together, and only if fewer files result, so repeated calls converge. Oversized files and files past a delete threshold are always rewritten.
+- **Filtering & partition evolution**: `where` restricts compaction to matching files. Files written under older partition specs are migrated to the current spec (or `output-spec-id`).
+- **Branches**: Pass `branch => 'dev'` (or target `orders.branch_dev`) for `rewrite_data_files`, `rewrite_position_delete_files`, and `rewrite_manifests`.
+- **Concurrent writers**: Safe alongside active writers—concurrent row deletes against a file being compacted are re-applied to the compacted output (and v3 row IDs are preserved). If a concurrent commit replaces a target file or introduces equality deletes during a partition-spec migration, compaction aborts cleanly without corrupting the table.
+- **Search indexes**: Text and IVF indexes are updated to cover the compacted files after the commit, which adds the time of indexing them. Set the table property `iceblood.index.follow = 'false'` to skip this (see [Inverted text indexes](search.md#inverted-text-indexes)).
+
+### Delete files
+
+`DELETE`, `UPDATE`, and `MERGE` leave position delete files or deletion vectors, which every scan of the affected data files has to apply. Compaction removes them once a file passes `delete-ratio-threshold`. Two procedures work on delete files alone, which is cheaper than rewriting data:
+
+- **`rewrite_position_delete_files`** merges those of a partition into one, or into deletion vectors on v3 tables.
+- **`convert_equality_deletes`** turns equality deletes, which streaming writers such as Flink produce, into position deletes. Applying an equality delete requires reading and comparing the key columns of every older file. This procedure is an iceblood extension.
+
+## Expiring snapshots
+
+Every snapshot keeps the files that it refers to. `expire_snapshots` removes old snapshots and deletes the files that no remaining one needs:
+
+```sql
+CALL system.expire_snapshots(table => 'sales.orders', older_than => TIMESTAMP '2026-12-01', retain_last => 5);
+```
+
+- **Defaults**: Snapshots older than 5 days expire. The current snapshot, those of branches and tags, and the last `retain_last` (default: 1) are kept. Table properties `history.expire.*` [change the defaults](tables.md#table-properties).
+- **`older_than`** takes a constant. For a sliding window, set `history.expire.max-snapshot-age-ms` on the table and omit it.
+- **Effect**: Expired snapshots can't be read, rolled back to, or used as the start of a changelog. Tag a snapshot to keep it: `ALTER TABLE sales.orders CREATE TAG audit AS OF VERSION <id> RETAIN 180 DAYS`.
+- **`clean_expired_metadata => true`** also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs.
+- Active search index files are kept when the snapshots that created them expire.
+
+## Removing orphan files
+
+Statements that fail or are killed can leave files that no snapshot refers to. `remove_orphan_files` lists the table's directory and deletes those older than three days:
+
+```sql
+CALL system.remove_orphan_files(table => 'sales.orders', dry_run => true);    -- only list them
+CALL system.remove_orphan_files(table => 'sales.orders');
+```
+
+> [!WARNING]
+> Files that are newer than 24 hours can belong to a running statement, so `older_than` must lie further back. Don't store anything else under a table's location: this procedure deletes every file there that the table's metadata doesn't name.
+
+## Rolling back
+
+```sql
+SELECT committed_at, snapshot_id, operation FROM sales.orders.snapshots ORDER BY committed_at DESC;
+CALL system.rollback_to_timestamp('sales.orders', TIMESTAMP '2026-12-01 09:00:00');
+```
+
+`rollback_to_snapshot('sales.orders', <id>)` does the same by id. Both accept only ancestors of the current snapshot, while `set_current_snapshot` accepts any. A rollback changes a pointer: no data is written or deleted, and the snapshots that were rolled back can be made current again until they expire.
+
+To check first, read the old state with [`VERSION AS OF`](tables.md#time-travel-and-branching).
+
+## Importing and moving tables
+
+<!-- not run: needs files in a bucket and a catalog -->
+```sql
+CALL system.add_files(table => 'sales.orders', source_table => '`parquet`.`s3://bucket/orders`');
+CALL system.register_table('sales.orders', 's3://bucket/orders/metadata/00012-1f0c.metadata.json');
+CALL system.rewrite_table_path(table => 'sales.orders', source_prefix => 's3://old/orders', target_prefix => 's3://new/orders');
+```
+
+- **`add_files`** makes existing Parquet files part of a table without copying them. Partitions come from Hive directories or footers, columns are matched by Iceberg field ID or name. Compaction replaces these files, but only deletes those under the table's location.
+- **`register_table`** attaches an existing table to the catalog by its metadata file. It sets `gc.enabled = 'false'`, since the source may still refer to the same files; set it to `'true'` once the source is dropped.
+- **`rewrite_table_path`** prepares copying a table to another location: it writes metadata with the new paths and a `from,to` list of files, without modifying the source. Copy the files, then call `register_table`. `start_version` limits it to later changes, for incremental migration. Run `REINDEX` afterwards for search indexes.
+
+## Statistics
+
+`compute_table_stats` counts the distinct values of each column (or of `columns => [...]`) into a Puffin file. The planner uses them to estimate joins and groupings. Without them it assumes defaults, such as 1,000 distinct values of a text column.
+
+> [!NOTE]
+> The counts apply only to the snapshot for which they were computed, so the next write to the table disables them until the procedure runs again. They pay off for tables that are loaded in batches: run it as the last step of a load.
+
+## Procedure reference
+
+| Procedure | Description |
+|---|---|
+| [`rewrite_data_files`](#compaction) | Compacts, splits, and sorts data files, and applies deletes |
+| [`rewrite_position_delete_files`](#delete-files) | Consolidates position delete files per partition, or upgrades them to deletion vectors on v3 |
+| [`convert_equality_deletes`](#delete-files) | Converts equality deletes into position deletes |
+| [`expire_snapshots`](#expiring-snapshots) | Expires old snapshots and deletes their files |
+| [`remove_orphan_files`](#removing-orphan-files) | Deletes files that no snapshot refers to |
+| `rewrite_manifests` | Rewrites manifest files grouped/sorted by partition (or `sort_by`) to minimize manifest reads during planning |
+| `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Reset the table's current snapshot to an earlier state |
+| `cherrypick_snapshot`, `publish_changes`, `fast_forward` | Promote staged snapshots or advance branches |
+| `compute_table_stats` | Computes approximate distinct counts (NDV) for all columns (or `columns => [...]`) as Puffin statistics for query planning |
+| `compute_partition_stats` | Computes per-partition row counts, file counts, delete counts, and last-modified timestamps |
+| [`add_files`, `register_table`, `rewrite_table_path`](#importing-and-moving-tables) | Import and move tables |
+| `repair_table` | Fixes mismatched file sizes/row counts in metadata (`repair_column_metrics` repairs column counts/bounds; `dry_run` reports issues only) |
+| `maintenance_report` | Read-only diagnostic recommending prioritized maintenance actions with ready-to-run `CALL` statements |
+| `ancestors_of` | Lists ancestor snapshots of the current snapshot |
+| `create_changelog_view` | Creates a view of a table's [row-level changes](tables.md#incremental-changelogs-cdc) |
+
+**Safety guards**: Files are deleted only under the table's `location`. Files under an external `write.data.path` are kept, since other tables may share it, and a catalog table's current metadata file has to be inside the location. Tables with `gc.enabled = 'false'` and shallow copies are refused, including by `DROP TABLE` where it removes files.

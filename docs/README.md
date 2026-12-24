@@ -16,7 +16,8 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Parquet files](parquet.md) | Querying standalone Parquet files (`read_parquet`, globs, Hive partitioning) and writing with `COPY` |
 | [JSON files](json.md) | Querying JSON and NDJSON files (`read_json`, `read_ndjson`), schema inference, and options |
 | [CSV files](csv.md) | Querying CSV files (`read_csv`, `sniff_csv`), dialect and type detection, and writing CSV and JSON with `COPY` |
-| [Tables and maintenance](tables.md) | DDL, DML (`INSERT`/`UPDATE`/`DELETE`/`MERGE`), views, time travel, changelogs, metadata tables, and compaction |
+| [Tables](tables.md) | How writes work, DDL, loading, `UPDATE`/`DELETE`/`MERGE`, transactions, schema evolution, views, time travel, changelogs, and metadata tables |
+| [Table maintenance](maintenance.md) | Compaction, delete files, snapshot expiration, orphan files, rollback, importing tables, and a schedule |
 | [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
 | [Server and ADBC](server.md) | `iceblood serve`, Arrow IPC over HTTP, TLS/bearer auth, and the ADBC driver |
 | [WebAssembly](webassembly.md) | Building and embedding the engine in web pages, CORS, browser support, and benchmarks against DuckDB-Wasm |

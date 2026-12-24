@@ -19,21 +19,28 @@ def run(folder, sql):
     return done.stdout, done.stderr if done.returncode else ""
 
 
+SNAPSHOT, TIME = "5781947118336215154", "2026-12-01 09:00:00"
 failed = 0
 for page in pages:
     text = (DOCS / f"{page}.md").read_text()
     ran = skipped = compared = 0
+    setup = (HERE / "setup" / f"{page}.sql").read_text()
     with tempfile.TemporaryDirectory() as folder:
-        _, error = run(folder, (HERE / "setup" / f"{page}.sql").read_text())
+        _, error = run(folder, setup)
         if error:
             sys.exit(f"setup/{page}.sql: {error}")
+        # The id and the time that the examples use stand for the first snapshot of the table that the setup file names.
+        known = {}
+        if table := re.match(r"-- first snapshot of (\S+)", setup):
+            out, _ = run(folder, f"SELECT snapshot_id, strftime(committed_at + INTERVAL 1 MILLISECOND, '%Y-%m-%d %H:%M:%S.%f') FROM {table[1]}.snapshots ORDER BY committed_at LIMIT 1")
+            known = {SNAPSHOT: re.search(r"\d{15,}", out)[0], TIME: re.search(r"\d+-\d+-\d+ [\d:.]+", out)[0]}
         for block in BLOCK.finditer(text):
             reason, sql, expected = block.groups()
             if reason:
                 skipped += 1
                 continue
             line = text.count("\n", 0, block.start(2)) + 1
-            out, error = run(folder, sql)
+            out, error = run(folder, re.sub("|".join(known), lambda m: known[m[0]], sql) if known else sql)
             ran += 1
             if expected:
                 compared += 1
