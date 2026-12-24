@@ -48,7 +48,7 @@ def expression():
                      lambda: f"date_diff('{R.choice(['hour', 'day', 'month', 'week', 'year'])}', {x}, {y})", lambda: f"strftime({x}, '%Y-%m-%d %H:%M:%S')", lambda: f"last_day({x})", lambda: f"dayname({x})",
                      lambda: f"{x} at time zone '{R.choice(ZONES)}'", lambda: f"n at time zone '{R.choice(ZONES)}'", lambda: f"epoch_ms({x})", lambda: f"'at ' || {x}", lambda: f"{x} in (n, d, z)",
                      lambda: f"{x} between n and z", lambda: f"z in ({literal()}, {literal()})", lambda: f"z not in ({literal()})", lambda: f"{x} between {literal()} and {literal()}",
-                     lambda: f"timestamptz {literal()[:-1]}{R.choice(['', '+01', '-04'])}' {R.choice(['<', '=', '>='])} {literal()}", lambda: f"timestamptz {literal()} in ({literal()}, {literal()})", lambda: f"age({x}, n)", lambda: f"{x} - n", lambda: f"hour({x})", lambda: f"date_sub('{R.choice(['hour', 'day', 'month'])}', {x}, {y})"])()
+                     lambda: f"timestamptz {literal()[:-1]}{R.choice(['', '+01', '-04'])}' {R.choice(['<', '=', '>='])} {literal()}", lambda: f"(select max(v) from (values (timestamptz '2001-01-01 12:00+00'), ({literal()})) x(v))", lambda: f"timestamptz {literal()} in ({literal()}, {literal()})", lambda: f"age({x}, n)", lambda: f"{x} - n", lambda: f"hour({x})", lambda: f"date_sub('{R.choice(['hour', 'day', 'month'])}', {x}, {y})"])()
 
 checked = bad = refused = 0
 for k in range(N):
