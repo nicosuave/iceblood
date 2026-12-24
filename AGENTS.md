@@ -12,6 +12,8 @@ as `blood test pkg/engine` (70 seconds; `pkg/exec` with `--release`). Two change
 other: one rewrites a filter by its shape, the other gives it a new one. This is a local run only. If it passes, merge at once
 and don't wait for new checks.
 
-Titles of commits and pull requests start with the area, then say in plain words what changed: `Benchmark: time iceblood and
-DuckDB the same way`, not "Say what each time of the plain-file comparison includes, and open our tables first too". One change,
-about 60 characters at most, clear to someone who hasn't followed the work. Details go in the body.
+Write commits, pull requests, docs and code comments for database engineers. Use the standard technical term (predicate pushdown,
+row group, cold cache, p50 latency), be precise and dense, and don't paraphrase or explain terms the reader knows.
+
+Commit and pull request titles are `area: what changed`, imperative, about 60 characters at most, one change each:
+`bench: separate process startup from query latency`. Details go in the body.
