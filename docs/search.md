@@ -116,7 +116,7 @@ REINDEX docs;                                                               -- c
 DROP INDEX docs_embedding_idx ON docs;                                      -- drops all indexes of that name, whatever their metric
 ```
 
-- **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
+- **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe. Higher values improve recall at higher latency. By default the query vector decides: iceblood probes every cluster whose centroid is at most 1.12 times as far as the nearest one, at least 24 and at most 64 (always 32 for `metric = 'ip'`).
 - **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(300, 10k)$ for the top $k$.
 - **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
 - **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
