@@ -17,3 +17,10 @@ row group, cold cache, p50 latency), be precise and dense, and don't paraphrase 
 
 Commit and pull request titles are `area: what changed`, imperative, about 60 characters at most, one change each:
 `bench: separate process startup from query latency`. Details go in the body.
+
+Squash-merge every pull request. The squash commit's title is the pull request's title plus its number (`bench: pin lake files in page
+cache (#312)`), and its body is a short summary, not the list of commits. Branch each pull request from current main: after a squash, the
+old branch's commits aren't in main's history, so building on it causes conflicts.
+
+    gh api -X PUT repos/nicosuave/iceblood/pulls/<n>/merge -f merge_method=squash \
+      -f commit_title='area: what changed (#<n>)' -f commit_message='<summary>'
