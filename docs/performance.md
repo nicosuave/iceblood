@@ -7,7 +7,7 @@ Analytical queries over object storage are typically I/O-bound, so iceblood focu
 Before fetching data pages, each scan eliminates work in stages:
 
 1. **Manifest & file pruning**: Drops manifests and data files using Iceberg partition values and column min/max bounds.
-2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters.
+2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
 3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
 4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
 5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. When the scan's side is computed too (`b.text::bigint = a.id`) and grouped, up to 1,024 keys filter the rows below the grouping, and the scan reads its other columns only for pages with matches. If a finished input has no rows, the remaining scans of the join are skipped.
@@ -95,7 +95,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 | Flag | Default | Description |
 |---|---|---|
-| `--workers N` | `4` | Worker threads for decoding and execution (increase on larger machines) |
+| `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at one worker per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
 | `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |

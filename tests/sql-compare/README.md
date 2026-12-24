@@ -39,6 +39,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `window_limit.py BIN SEED N`: limit pushdown into windows (`ORDER BY` a partition key `LIMIT n`) under filters of varying selectivity, against DuckDB and `--without window-limit`. Needs a build of tiny.sh to reach the pushdown.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
+- `window_keys.py BIN SEED N`: windows joined to a few keys of their partitions, by joins, `IN` and `IS NOT DISTINCT FROM`, against DuckDB and `--without keys`. Run it on a build of tiny.sh too.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
 
 ## Large-data paths on small tables
