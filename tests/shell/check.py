@@ -245,7 +245,8 @@ def progress():
     holds(t.raw.decode(), "\r\x1b[K0 s")
     t.send("\x03")
     t.until(lambda: "interrupted" in t.text(), "the query to stop")
-    assert "0 s" not in t.text().split("range(1000) b;")[-1].replace("Run Time", ""), t.text()
+    t.prompt()
+    assert not any(re.fullmatch(r"\d+ s", line) for line in t.lines()), t.text()
     code, out, err = pipe("set progress_bar_time = 0;\ncreate table t as select range as a from range(3000000);\nselect count(distinct md5(a::varchar)) as n from t;", "--folder", d + "/other")
     assert "▕" not in out + err
 
