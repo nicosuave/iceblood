@@ -22,8 +22,8 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |
 | `check_damaged.py` | Results with random bytes changed don't crash the process |
-| `check_hostile.py` | Dictionaries that would send a client outside their buffers are refused. Has its own server |
-| `check_lost_commit.py` | A commit whose response is lost, and whose outcome the server has forgotten, is reported as unknown (`08007`). Has its own server |
+| `check_lost_commit.py` | `08007` for a commit with a lost response and no recorded outcome. Starts its own server |
+| `check_hostile.py` | Rejection of malformed Arrow dictionary batches. Starts its own server |
 | `check_old_server.py` | A server without parameters gets a clear error |
 | `check_tls.py` | TLS, untrusted certificates, tokens |
 

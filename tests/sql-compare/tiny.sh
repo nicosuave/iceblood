@@ -26,6 +26,7 @@ sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
+sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 = \).*/\14/' pkg/engine/window_limit.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood

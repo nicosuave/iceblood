@@ -20,7 +20,7 @@ where they say something.
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
 | `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. A cancelled query stops within moments, except inside a sort or a grouping's last step, which it finishes first. An engine that hasn't stopped after about 5 seconds is ended, which loses other results that it holds as a crash does; while it holds some, the server waits for their readers for up to a minute first. A client that disconnects before its answer starts cancels its query too |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative and checked per batch; a sort or the final aggregation phase runs to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
@@ -168,8 +168,13 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
 | 401 | `28000` | The token is missing or wrong |
+<<<<<<< HEAD
 | 403 | `28000` | The server has no token, and the request names it by something else than `localhost` or a loopback address, or comes from a web page |
 | 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
+=======
+| 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site` |
+| 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
+>>>>>>> origin/main
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
@@ -182,22 +187,27 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
-| 500 | `XX000` | The server failed, or the engine that ran the query crashed or passed `--engine-memory`. Other queries carry on |
+| 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory`. Queries on other engines are unaffected |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Commit outcome unknown |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
 | 503 | `53300` | Too many queries or open transactions at once. `Retry-After` says when to try again |
 
-The connection stays open after an error, except after a malformed request or one refused with 401 or for
-where it comes from, when the answer says `Connection: close`.
+Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those
+responses carry `Connection: close`.
 
-**Time.** The server closes a connection that takes over 10 seconds for a TLS handshake or a request's head, 30
-seconds and a second for each 64 KB for its body, or 2 minutes to ask something new. A client that reads its answer
-at less than 17 KB a second for a minute loses it. When there are too many connections (4,096, or fewer where the
-system allows few open files), the oldest that no request was let in from makes way for a new one.
+### Timeouts and connection limits
 
-`GET /v1/query/ID/N` waits for a query that still runs, but for 30 seconds at most, and then answers 503.
+| Limit | Value |
+|---|---|
+| TLS handshake | 10 s |
+| Request head | 10 s |
+| Request body | 30 s + 1 s per 64 KB |
+| Keep-alive idle | 2 min |
+| Response throughput | At least 17 KB/s, averaged over 1 min |
+| `GET /v1/query/ID/N` on a running query | 30 s, then 503 |
+| Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 
 **After a stream has started,** a failure can't change the status. The server then closes the
 connection without the last HTTP chunk and without Arrow's end-of-stream marker. A client must treat a
