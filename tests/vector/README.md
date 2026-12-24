@@ -31,3 +31,7 @@ The vectors are VectorDBBench's Cohere set: 1,000,000 of 768 floats, 1,000 queri
 `train.parquet`, `test.parquet` and `neighbors.parquet` from
 `https://s3.us-west-2.amazonaws.com/assets.zilliz.com/benchmark/cohere_medium_1m/` in `DATA`, 3.1 GB in all, and run
 `prepare.py`.
+
+Ten million vectors of 128 floats come from the SIFT set beside it, `sift_large_50m/` (`train-00-of-50.parquet` to `train-09-of-50.parquet` and
+`test.parquet`): `CREATE TABLE emb AS SELECT id, emb::FLOAT[] AS emb FROM read_parquet(..)`, `CREATE INDEX ON emb USING ivf (emb)`, then
+`remote.py` with `METRIC=l2` and the test vectors as `q.npy`. The table takes 1.3 GB, the index 5.7, and temporary files as much again.

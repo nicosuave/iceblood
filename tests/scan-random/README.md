@@ -12,6 +12,10 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `decpart.py BIN`: tables partitioned by such decimals.
 - `eqbyt.py BIN`: equality deletes on UUIDs, binaries and times. Reads through the simulated store: build it with
   `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
+- `eqtext.py BIN [SEED [N]]`: equality deletes on text and integers with dictionaries, together with filters on the same columns. Uses the
+  simulated store, as `eqbyt.py` does.
+- `text_lists.py BIN SEED N`: `=` and `IN` on text columns of Parquet files that differ in dictionary size, nulls, page size and
+  dictionary fallback, beside other filters.
 - `pairs.py BIN SEED N`: filters that compare two columns, beside filters on one column, over plain Parquet with and without nulls,
   dictionaries and data page v2.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
