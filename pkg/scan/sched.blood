@@ -1314,6 +1314,9 @@ priv fn footer_landed<C, S: Sink<C>>(
     }
 }
 
+/// Row groups of a local file that are planned before the first are handed out. Planning one takes about 10 us.
+priv const PLANNED_AT_ONCE: u64 = 32
+
 /// Plans a file's units and queues them.
 priv fn plan_file<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool,
@@ -1322,6 +1325,18 @@ priv fn plan_file<C, S: Sink<C>>(
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
     check_kinds(meta, f, plan.spec)?
+    // The other workers start on the first row groups of a large file while the rest are planned. An order needs them all, to
+    // start with the best.
+    let batches: u64 = meta.row_groups.len() / std.num.max(PLANNED_AT_ONCE, 2 * plan.opt.workers)
+    if from.local && plan.spec.order is .None && plan.opt.workers > 1 && batches > 1 {
+        for b in 0..batches {
+            let (lo, hi): (u64, u64) = (meta.row_groups.len() * b / batches, meta.row_groups.len() * (b + 1) / batches)
+            let units: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats, lo, hi) catch { e => fail parquet_error(from.at, e) }
+            queue_units(mut w, shared, lock, plan, pool, i, move units, bytes, at, b + 1 == batches, b > 0)?
+            pool.crew.wake_some(plan.opt.workers - 1)
+        }
+        return
+    }
     let units: Vec<Unit> = plan_units(i, f, size, meta, bytes, at, plan.spec, plan.sets, plan.opt, mut w.stats) catch { e => fail parquet_error(from.at, e) }
     if from.local || have_all(units, at) { return queue_units(mut w, shared, lock, plan, pool, i, move units, bytes, at, true)? }
     let wanted: Vec<objstore.Range> = blooms_to_read(io, lock, pool, from.at, mut units, plan.opt, w.stats)
@@ -1389,7 +1404,7 @@ priv const MOST_SHARED: u64 = 20
 /// Splits a file's units and queues them, or runs them if `bytes` already hold all they read. The
 /// file is finished with when these are its `last`.
 priv fn queue_units<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, move units: Vec<Unit>, bytes: [u8], at: objstore.ReadPlan, last: bool,
+    mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, move units: Vec<Unit>, bytes: [u8], at: objstore.ReadPlan, last: bool, at_end: bool = false,
 ) needs { std.sys.Fs } fails { ScanError } {
     let from: view Source = plan.src[i]
     // Aim for a few parts per worker over the whole scan, but not for parts so small that
@@ -1446,7 +1461,10 @@ priv fn queue_units<C, S: Sink<C>>(
             s.open -= 1
             if queue.len() == 0 { s.edge = std.i64.MAX }
         }
+        // The next one is last. What was planned before stays in front of what comes later in the same file.
+        let before: Vec<Unit> = if at_end { std.mem.replace<Vec<Unit>>(mut s.ready, []) } else { [] }
         while queue.try_pop() is .Some(u) { s.ready.push(move u) }
+        for u in move before { s.ready.push(move u) }
     })
 }
 
@@ -1840,13 +1858,60 @@ priv fn plan_local<C, S: Sink<C>>(
     plan_file(mut w, shared, mut io, mut net, lock, plan, pool, i, data.len(), meta, data, objstore.ReadPlan.identity(data.len()))?
 }
 
+/// The most bytes of one unit that a worker reads into memory of its own. Larger ones stay mapped.
+priv const MOST_READ: u64 = 67_108_864
+
+/// Runs a unit of a local file. Reading its chunks into a buffer that the worker reuses is cheaper than mapping them, as a
+/// mapping costs page faults and, once it is gone, an interrupt on every other core. But it reads pages that a filter, a
+/// limit or the page cache would have spared, so a worker's first unit is mapped, and so are all that follow units of which
+/// less than three quarters were used.
 priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: Plan, pool: objstore.Pool, move u: Unit) needs { std.sys.Fs } fails { ScanError } {
+    let r: Unit = move u
+    w.stats.early += 1
+    if r.avro is .None && r.orc.len() == 0 {
+        let chunks: Vec<objstore.Range> = []
+        for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
+        let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
+        let before: u64 = w.stats.cursors.bytes_used
+        let done: bool = w.used > 0 && w.used >= w.offered / 4 * 3 && at.total <= MOST_READ && run_read(mut w, shared, path, plan, pool, mut r, at)?
+        if !done { run_mapped(mut w, shared, path, plan, pool, mut r)? }
+        w.offered = w.offered / 2 + at.total
+        w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
+        return
+    }
+    run_mapped(mut w, shared, path, plan, pool, mut r)?
+}
+
+/// Reads the chunks in `at` and runs a unit on them. Returns `false` if it needs a dictionary that isn't among them.
+priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: Plan, pool: objstore.Pool, mut u: Unit, at: objstore.ReadPlan) -> bool needs { std.sys.Fs } fails { ScanError } {
+    let raw: std.bytes.Bytes = std.mem.replace(mut w.raw, std.bytes.Bytes.new())
+    raw.clear()
+    let fd: std.os.Fd = std.sys.Fs.open(path, .Read) catch { _ => fail .Store { error: .Local { path: path.clone() } } }
+    let short: bool = false
+    for i in 0..at.offs.len() {
+        let done: u64 = 0
+        while done < at.lens[i] && !short {
+            let more: u64 = std.sys.Fs.read_at(fd, at.offs[i] + done, at.lens[i] - done, mut raw) catch { std.sys.IoError { .. } => 0 }
+            done += more
+            short = more == 0
+        }
+    }
+    // Nothing was written, so closing can't lose anything.
+    let _: bool = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if short { fail .Store { error: .Local { path: path.clone() } } }
+    let src = parquet.Source { bytes: raw.view_of(), kept: pool.pages }
+    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, pool.paged(path, plan.files[u.file].frozen), src, at, src, at, .Whole)
+    w.raw = move raw
+    let .Err(e) = ran else { return true }
+    if e != .DictionaryNotFetched { fail parquet_error(path, e) }
+    false
+}
+
+priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: Plan, pool: objstore.Pool, mut r: Unit) needs { std.sys.Fs } fails { ScanError } {
     let m: std.ReadMap = open_map(path)?
     defer close_map(move m)
     let data: [u8] = m.view_of()
     let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
-    let r: Unit = move u
-    w.stats.early += 1
     if r.avro is .Some(given) {
         let p: AvroPart = given.clone()
         while !run_rows(mut w, shared, plan, r.file, mut p, data, at)? {}
