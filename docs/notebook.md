@@ -10,6 +10,8 @@ apps/notebook/build.sh iceblood-notebook --release     # opened by `iceblood not
 ./iceblood notebook report.sql
 ```
 
+On macOS, `build.sh` links against the macOS 26 SDK or newer if an installed Xcode has it; the window still runs on macOS 15. With an older SDK, macOS draws the window buttons and corners in their older style.
+
 > [!WARNING]
 > Blood 0.0.19 cannot build the window on Linux and Windows.
 > - **Linux**: Fetched packages are compiled with `-fno-gnu-inline-asm`, and the UI package uses inline assembly there.
@@ -58,7 +60,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, freezes, hides, or inspects the column.
 - **Frozen columns**: *Freeze column* keeps a column at the left while the others scroll. Tables wider than the window have a scroll bar below the rows.
 - **Scrolling**: vertical scrolling moves the page until a cell of the table is clicked; the clicked table then scrolls its rows and returns to the page at its first or last row with the next gesture. Horizontal scrolling (or Shift and the wheel) always goes to the table under the pointer. A gesture stays with the target it started on, momentum included.
-- **Column filters**: Shown above the table, where they can be changed or removed. All must hold.
+- **Column filters**: Shown beside *Table*, *Pivot*, and *Chart* together with the sort order, where they can be changed or removed. What doesn't fit there is listed under *+2*. All filters must hold.
 - **Columns**: Lists the columns, to show and hide them.
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
 - **Selection**: Drag over cells, or Shift-click to extend; click a row number for the whole row. Count, sum, average, minimum, and maximum are shown below the table, and Ctrl-C copies the cells without a header.
@@ -333,5 +335,4 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 - A change of the system's appearance is noticed when the next window opens.
 - Blood's `ui` package does not report the phases of trackpad gestures. A pause of 200 ms (500 ms for a notched wheel) ends a gesture.
 - On macOS, `ui` draws emoji inside text without color. Table cells and code show them as separate color glyphs; Markdown and labels do not.
-- `ui` does not report full screen. On macOS, a window as wide as the display that reaches over the menu bar counts as such, and its sidebar button moves to the edge.
 - Accessibility elements expose their name as the value, not as the title.

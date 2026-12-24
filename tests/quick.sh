@@ -65,6 +65,7 @@ zones/date_sub.py
 syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
 sql-compare/unions.py 1 200
+sql-compare/ordered_unions.py 1 100
 sql-compare/sides_fused.py 1 100
 sql-compare/sides.py 1 100
 sql-compare/empties.py 1 150

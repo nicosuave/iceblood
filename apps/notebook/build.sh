@@ -16,6 +16,21 @@ mkdir -p "$into/apps/notebook" "$into/pkg"
 cp apps/notebook/*.blood "$into/apps/notebook/"
 for p in notebook sequence sql trace; do cp -R "pkg/$p" "$into/pkg/"; done
 cp apps/notebook/workspace/workspace.blood apps/notebook/workspace/package.lock "$into/"
+# AppKit draws the window buttons, corners and menus of macOS 26 only for programs linked with its SDK. The oldest
+# system that the window runs on stays Blood's, macOS 15.
+if [ "$(uname)" = Darwin ]; then
+  sdk() { DEVELOPER_DIR=$1 xcrun --sdk macosx --show-sdk-version 2>/dev/null | cut -d. -f1; }
+  now=${DEVELOPER_DIR:-$(xcode-select -p)}
+  if [ "$(sdk "$now")" -lt 26 ] 2>/dev/null; then
+    for app in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -rV); do
+      if [ "$(sdk "$app/Contents/Developer")" -ge 26 ] 2>/dev/null; then
+        export DEVELOPER_DIR="$app/Contents/Developer"
+        break
+      fi
+    done
+    [ -n "${DEVELOPER_DIR:-}" ] || echo "$0: no macOS 26 SDK here, so the window gets the older look" >&2
+  fi
+fi
 cd "$into"
 blood pkg fetch
 blood build window.main -o "$out" "$@"
