@@ -21,6 +21,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
+| [expressions](expressions/README.md) | Times over text, JSON and times, and which predicates prune row groups, against DuckDB |
 | [types](types/README.md) | Every data type in every kind of use, and times by type, against DuckDB |
 | [zones](zones/README.md) | `AT TIME ZONE` in every time zone around every change of clocks, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |

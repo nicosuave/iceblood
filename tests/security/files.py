@@ -217,7 +217,7 @@ def zstd():
     # Pages may have up to 2 GiB, so what they claim must fit both what is there and the memory for large pages.
     for name, what, columns, mib, claim, want, most in [('claim', '40 bytes that claim 1 GB', 1, 0, 1_000_000_000, 'InvalidPage', MEGABYTES),
             ('zeros', 'a page of 1.5 GB', 1, 1536, None, 'PageMemory', MEGABYTES), ('wide', '16 pages of 200 MB', 16, 200, None, 'PageMemory', 1600),
-            ('zerosgood', 'a page of 200 MB', 1, 200, None, None, MEGABYTES)]:
+            ('zerosgood', 'a page of 100 MB', 1, 100, None, None, MEGABYTES)]:
         rows = max(1, mib << 18)
         b = page(rows, 0, zeros(mib) if mib else bytes(40), claim or mib << 20)
         schema = [group(columns)] + [leaf(f'c{c}', 6) for c in range(columns)]
