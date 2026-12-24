@@ -23,8 +23,6 @@ priv const ADDRS_NS: u64 = 5_000_000_000
 priv const OLD_ADDRS_NS: u64 = 60_000_000_000
 /// How long the first lookup of a name may take before another loop tries as well.
 priv const AGAIN_NS: u64 = 300_000_000
-/// How often a loop that waits for another's lookup looks whether it is done.
-priv const LISTEN_NS: u64 = 100_000
 /// How long a name that wasn't found isn't asked for again.
 priv const UNKNOWN_NS: u64 = 1_000_000_000
 
@@ -32,7 +30,26 @@ priv enum Lookup {
     Known { addrs: Vec<std.sys.SocketAddr> }
     Failed { why: StoreError }
     Ask
-    Wait
+    Wait { done: Shared<std.sync.WaitFlag>, wait_ns: u64 }
+}
+
+priv fn drop_lookup_wait(move w: Shared<std.sync.WaitFlag>) {
+    Shared.release_with<std.sync.WaitFlag>(move w, |move f: std.sync.WaitFlag| { std.sync.WaitFlag.close(move f) })
+}
+
+priv fn lookup_wait_handle(mut b: Board) -> Shared<std.sync.WaitFlag> {
+    if b.lookup_wait is .Some(w) { return w.share() }
+    let fresh: Shared<std.sync.WaitFlag> = Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let out: Shared<std.sync.WaitFlag> = fresh.share()
+    if std.mem.replace(mut b.lookup_wait, .Some(move fresh)) is .Some(old) { drop_lookup_wait(move old) }
+    out
+}
+
+priv fn notify_lookup_wait(mut b: Board) {
+    if std.mem.replace(mut b.lookup_wait, .None) is .Some(w) {
+        Shared.with<std.sync.WaitFlag, ()>(w, |f: std.sync.WaitFlag| { f.notify_all() })
+        drop_lookup_wait(move w)
+    }
 }
 
 priv fn same_server(a: Address, b: Address) -> bool { a.secure == b.secure && a.port == b.port && a.host == b.host && a.near == b.near }
@@ -47,7 +64,12 @@ priv fn next_lookup(mut b: Board, a: Address, now: u64, idle: bool) -> Lookup {
             if age < (if idle { ADDRS_NS } else { OLD_ADDRS_NS }) { return .Known { addrs: x.addrs.clone() } }
         } else {
             let since: u64 = std.u64.saturating_sub(now, x.asked_ns)
-            if x.why is .Some(e) { if since < UNKNOWN_NS { return .Failed { why: e.clone() } } } else if since < AGAIN_NS { return .Wait }
+            if x.why is .Some(e) {
+                if since < UNKNOWN_NS { return .Failed { why: e.clone() } }
+            } else if since < AGAIN_NS {
+                let wait_ns: u64 = std.num.max(AGAIN_NS - since, 1)
+                return .Wait { done: lookup_wait_handle(mut b), wait_ns }
+            }
         }
         x.asked_ns = now
         x.why = .None
@@ -59,6 +81,7 @@ priv fn next_lookup(mut b: Board, a: Address, now: u64, idle: bool) -> Lookup {
 
 /// Takes what a lookup of `a` gave. One that failed leaves the addresses that were there.
 priv fn tell_place(mut b: Board, a: Address, got: Result<Vec<std.sys.SocketAddr>, StoreError>, now: u64) -> Result<Vec<std.sys.SocketAddr>, StoreError> {
+    let out: Result<Vec<std.sys.SocketAddr>, StoreError> = got.clone()
     for x in mut b.places {
         if !same_server(x.address, a) { continue }
         match got {
@@ -68,9 +91,11 @@ priv fn tell_place(mut b: Board, a: Address, got: Result<Vec<std.sys.SocketAddr>
             }
             .Err(e) => { if x.addrs.len() == 0 { x.why = .Some(e.clone()) } }
         }
-        if x.addrs.len() > 0 { return .Ok(x.addrs.clone()) }
+        if x.addrs.len() > 0 { out = .Ok(x.addrs.clone()) }
+        break
     }
-    got.clone()
+    notify_lookup_wait(mut b)
+    out
 }
 
 /// Where to connect for server `a`. A relay finds the server itself.
@@ -79,11 +104,13 @@ priv fn find_server(mut l: Loop, a: Address, idle: bool) -> Vec<std.sys.SocketAd
     loop {
         let from: u64 = std.perf.now_ns()
         let next: Lookup = Shared.with_mutex<Board, Lookup>(l.board, |mut b: Board| -> Lookup { next_lookup(mut b, a, from, idle) })
-        match next {
-            .Known { addrs } => { return addrs.clone() }
-            .Failed { why } => fail why.clone(),
-            // Nobody releases it: this is a sleep.
-            .Wait => { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(LISTEN_NS)) }
+        match move next {
+            .Known { addrs } => { return addrs }
+            .Failed { why } => fail why,
+            .Wait { done, wait_ns } => {
+                let _ = Shared.with<std.sync.WaitFlag, bool>(done, |f: std.sync.WaitFlag| -> bool { f.wait_timeout(wait_ns) })
+                drop_lookup_wait(move done)
+            }
             .Ask => {
                 let got: Result<Vec<std.sys.SocketAddr>, StoreError> = try look_up(l.cfg.proxy, a)
                 let now: u64 = std.perf.now_ns()
@@ -126,7 +153,11 @@ priv fn find_servers(mut l: Loop, all: Vec<Address>, ask: |Vec<Question>| -> Vec
     for a in unknown {
         // The same name twice is asked for once.
         let next: Lookup = Shared.with_mutex<Board, Lookup>(l.board, |mut b: Board| -> Lookup { next_lookup(mut b, a, now, true) })
-        if next is .Ask { qs.push(Question { proxy: l.cfg.proxy.clone(), address: a.clone(), from_ns: now }) }
+        match move next {
+            .Ask => qs.push(Question { proxy: l.cfg.proxy.clone(), address: a.clone(), from_ns: now }),
+            .Wait { done, .. } => drop_lookup_wait(move done),
+            .Known { .. } | .Failed { .. } => {}
+        }
     }
     let rs: Vec<Answered> = if qs.len() > 1 { ask(qs) } else { [] }
     for i in 0..qs.len() {

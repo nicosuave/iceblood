@@ -5,9 +5,9 @@ stores nor Iceberg tables, so this comparison excludes both.
 
 ## Results
 
-Geometric mean speedup of iceblood, and the number of queries on which it is slower, over the queries that both engines answer:
+How many times faster iceblood is than each engine (geometric mean of the engine's time divided by iceblood's; below 1x iceblood is slower), and the number of queries on which iceblood is slower, over the queries that both engines answer:
 
-| Suite | Quixote, first run | Quixote, warm | Quixote, warm, iceblood's data cache off | DuckDB, first run | DuckDB, warm |
+| Suite | vs. Quixote, first run | vs. Quixote, warm | vs. Quixote, warm, iceblood's data cache off | vs. DuckDB, first run | vs. DuckDB, warm |
 |---|---:|---:|---:|---:|---:|
 | TPC-H SF1 | 1.14x (6 of 22) | 2.02x (0 of 22) | 1.11x (8 of 22) | 1.75x (0 of 22) | 2.98x (0 of 22) |
 | TPC-H SF10 | 1.14x (6 of 22) | 2.43x (0 of 22) | 1.13x (7 of 22) | 1.59x (0 of 22) | 3.39x (0 of 22) |

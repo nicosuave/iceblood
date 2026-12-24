@@ -16,6 +16,8 @@ makes a run repeatable. A script ends with an error when an answer differs.
   simulated store, as `eqbyt.py` does.
 - `text_lists.py BIN SEED N`: `=` and `IN` on text columns of Parquet files that differ in dictionary size, nulls, page size and
   dictionary fallback, beside other filters.
+- `holding.py BIN [SEED [N]]`: `LIKE`, `ILIKE` and `contains`, with escapes and wildcards, beside other filters, over plain, dictionary and delta encoded strings,
+  with and without `text-search`.
 - `pairs.py BIN SEED N`: filters that compare two columns, beside filters on one column, over plain Parquet with and without nulls,
   dictionaries and data page v2.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
