@@ -10,7 +10,7 @@ Before fetching data pages, each scan eliminates work in stages:
 2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters.
 3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
 4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
-5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal.
+5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. If a finished input has no rows, the remaining scans of the join are skipped.
 
 **Best practices**: Filter on partition columns when possible, sort data by common filter columns on `INSERT` or via `rewrite_data_files`, and compact small files so scans do not pay per-file request overhead.
 
