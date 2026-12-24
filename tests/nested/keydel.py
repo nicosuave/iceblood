@@ -1,6 +1,7 @@
 """keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
 together or far apart, dates and texts, with nulls, in several encodings. Compares random queries, filters on the keys among them, with DuckDB over the rows
 that are left. The answers of a second run in the same process must be the same.
+Then one process queries random snapshots in turn, so that keys kept from one are used, added to or left alone by the next.
 At the end rows are deleted by random filters, of whole files among them, and the rest is compared."""
 from fx import *
 import datetime,duckdb
@@ -26,7 +27,7 @@ for k in range(TABLES):
         global made
         t=pa.table([pa.array(range(made,made+m),pa.int64()),pa.array([p]*m,pa.int64())]+[pa.array([val(c) for _ in range(m)],TYPES[c][1]) for c in cols],schema=schema); made+=m
         return t
-    first=rows(rnd.randrange(1,3000),0); tb.append(first); tb=cat.load_table('d.'+name); w=Work(tb); left=[(0,first)]
+    first=rows(rnd.randrange(1,3000),0); tb.append(first); tb=cat.load_table('d.'+name); w=Work(tb); left=[(0,first)]; states=[(w.sid,left)]
     for j in range(rnd.randrange(2,9)):
         p=rnd.randrange(2)
         if rnd.random()<.45:
@@ -34,13 +35,13 @@ for k in range(TABLES):
             w.parent=w.sid; w.sid=random.getrandbits(62); w.seq+=1; w.ts+=1000
             f=DataFile.from_args(2,content=DataFileContent.DATA,file_path=q,file_format=FileFormat.PARQUET,partition=Record(p) if part else Record(),record_count=t.num_rows,file_size_in_bytes=sz)
             with ManifestWriterV2(w.t.spec(),w.t.schema(),w.t.io.new_output(w.path(f'metadata/data-{w.sid}.avro')),w.sid,'gzip') as mw: mw.add_entry(ManifestEntry.from_args(2,status=ManifestEntryStatus.ADDED,snapshot_id=w.sid,data_file=f))
-            w.man.append(mw.to_manifest_file()); w.write_list(); left.append((p,t)); continue
+            w.man.append(mw.to_manifest_file()); w.write_list(); left=left+[(p,t)]; states.append((w.sid,left)); continue
         keys=rnd.sample(cols,rnd.choice([1,1,1,2])); m=rnd.randrange(1,max(2,n//2)) if rnd.random()<.8 else 1
         own={tuple(r) for _,t in left for r in zip(*[t[c].to_pylist() for c in keys])}
         gone=[rnd.choice(sorted(own,key=str)) if own and len(keys)>1 and rnd.random()<.5 else tuple(val(c) for c in keys) for _ in range(min(m,4000))]
         d=pa.table([pa.array([g[i] for g in gone],TYPES[c][1]) for i,c in enumerate(keys)],schema=pa.schema([pa.field(c,TYPES[c][1],metadata={'PARQUET:field_id':str(3+cols.index(c))}) for c in keys]))
         q,sz=w.put(f'e{j}.parquet',d); w.commit([w.dele(DataFileContent.EQUALITY_DELETES,q,sz,len(gone),Record(p) if part else Record(),equality_ids=[3+cols.index(c) for c in keys])])
-        gone=set(gone); left=[(o,t.filter(pa.array([tuple(r) not in gone for r in zip(*[t[c].to_pylist() for c in keys])],pa.bool_())) if t.num_rows and (o==p or not part) else t) for o,t in left]
+        gone=set(gone); left=[(o,t.filter(pa.array([tuple(r) not in gone for r in zip(*[t[c].to_pylist() for c in keys])],pa.bool_())) if t.num_rows and (o==p or not part) else t) for o,t in left]; states.append((w.sid,left))
     w.finish(); con.register('T',pa.concat_tables([t for _,t in left]))
     for _ in range(8):
         tests=[]
@@ -53,6 +54,14 @@ for k in range(TABLES):
         got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:])]
         want=sorted(','.join(map(text,x)) for x in con.execute(s).fetchall()); asked+=1
         if r.returncode or got!=[want,want]: wrong+=1; print(name,s,r.stderr[:300],[sorted(set(g)^set(want))[:4] for g in got])
+    asks=[]
+    for _ in range(12):
+        sid,then=rnd.choice(states); c=rnd.choice(cols); some=rnd.choice(['','',' WHERE p = 0',' WHERE p = 1',f' WHERE {c} >= {lit(c,TYPES[c][2](n))}'])
+        cur=con.cursor(); cur.register('S',pa.concat_tables([t for _,t in then])); want=cur.execute('SELECT count(*), sum(id), max(word) FROM S'+some).fetchone()
+        asks.append((f'SELECT count(*), sum(id), max(word) FROM {name} AT (VERSION => {sid}){some}',','.join(map(text,want))))
+    r=subprocess.run([BIN,'--no-init','--folder','s3://wh',';'.join(q for q,_ in asks)],env=S3,capture_output=True,text=True)
+    got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')][1::2]; asked+=len(asks)
+    if r.returncode or got!=[x for _,x in asks]: wrong+=1; print(name,'snapshots',r.stderr[:300],[(q,x,g) for (q,x),g in zip(asks,got) if x!=g][:3])
     con.execute('CREATE OR REPLACE TABLE U AS FROM T')
     for _ in range(3):
         c=rnd.choice(cols); a=lit(c,TYPES[c][2](n)); test=rnd.choice([f'{c} < {a}',f'{c} >= {a}',f'id < {rnd.randrange(made+1)}',f'id >= {rnd.randrange(made+1)}','p = 1','p = 0 AND id > 50',f'{c} IS NOT NULL'])
