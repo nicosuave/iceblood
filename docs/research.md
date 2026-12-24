@@ -19,6 +19,7 @@ Every technique from our research, with what the source engine really does, its 
 - [DuckDB Iceberg](research/duckdb-iceberg.md)
 - [Full-text search](research/full-text-search.md)
 - [Vector search](research/vector-search.md)
+- [Full-text and vector search, second review](research/search-second-review.md)
 - [Table maintenance](research/table-maintenance.md)
 - [Row patterns](research/match-recognize.md)
 - [JIT and SQL functions](research/jit.md)
@@ -540,6 +541,25 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
 | T16 | A layer above the indexes that says which of them have a rare term (design 6) | A missing entry means unknown, unless coverage is whole (F6) | **Missing** |
 | T17 | Stemming by [Snowball](https://github.com/snowballstem/snowball) 3.2 (Lucene, Tantivy, PostgreSQL, DuckDB) | F10 | Built for ten languages (`pkg/fts/stem.blood` and a file for each; the others of Snowball are missing). **Differs:** the search names the stemmer, not the index, so a table without an index answers the same. An index's head names its rules and their version; one of other rules is passed over. No stop words are dropped, as Lucene's and PostgreSQL's English do. Only words that start like a stem that is looked for are stemmed in a scan |
+
+## Search, second review
+
+The whole write-up, with the ranking, our measurements and the safeguards Z1 to Z9: [research/search-second-review.md](research/search-second-review.md). It rechecks T1 to T17 and N1 to N20 above at 9c26148. Request and byte counts come from simulations of our layout (`tests/vector/measure_*.py`, `tests/fts/measure_bounds.py`), not from iceblood.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| H1 | Lists in the order of a nearest-neighbour path through the centroids ([RemoteANN](https://arxiv.org/abs/2610.25172)) | None named | **Missing:** lists lie by cluster id, which is training sample order. Simulated: 31.2 to 16.9 requests for 32 lists, same bytes. Renumbering the centroids suffices, without a format change |
+| H2 | Raw vectors by cluster (our own design; RemoteANN) | | **Missing:** by row (N6). Simulated: 99.9 to 69.5 requests for 100 candidates, 0.31 to 1.07 MB. Needs the vector's place in each list entry |
+| H3 | As many candidates ranked exactly as RaBitQ's error bound asks for (RaBitQ, turbopuffer) | Lance 10778, 10779: never drop rows by the bound alone | **Missing:** 10 k, at least 100. Simulated: 37 rows on average at recall .973 instead of 100 at .978; for queries unlike the data 200 at .938 instead of 100 at .895 |
+| H4 | Clusters to read calibrated per index (Elasticsearch, [QASP](https://arxiv.org/abs/2607.29606)) | Elasticsearch calibrates from 10,000 vectors; a model from other data can fail | **Missing**, the concrete form of N12: always 32. Simulated for recall .97: 15 at 50,000 rows, 27 at 1 million |
+| H5 | Competitive (count, length) pairs per posting block (Lucene, Lance) | Round lengths down, so that a bound stays a bound | **Missing:** highest count with shortest text (T9). Simulated for `the`: 100% of the blocks reach the bar, 0.05% by their true best score |
+| H6 | Lists of common words, and lengths, read only at candidates (Lucene's MAXSCORE with skipping) | Cap the number of requests (Quickwit 7149) | **Missing:** every list and all lengths, about a byte a row, are read for each ranking. Saves at most 1.7 MB at 4 million rows, so only for larger tables |
+| H7 | Vector lists and postings joined by renumbering rows after a compaction (Doris, CH, Lance) | The row map is checked for order and coverage; other settings mean a rebuild | **Missing**, extends T10 and N11: texts and vectors are read again, though U3 has the map |
+| H8 | A score floor shared between index parts (Lance 13410) | Lowered by one float step to keep ties | Built: `scan/best.blood` shares the bar between all chunks of all parts, with a margin that keeps ties |
+| H9 | Text and vector rankings fused by a function: min-max with a weight, or reciprocal ranks (Lance 12572, Elasticsearch, turbopuffer) | Equal scores count 0.5, NULL and NaN nothing | **Missing**, the concrete form of N16. [One study](https://arxiv.org/abs/2610.30612) has min-max at 0.7 for vectors ahead of vectors alone on all its corpora, and reciprocal ranks behind on three |
+| H10 | `LIKE`, regular expressions, prefixes and fuzzy words by an automaton over the dictionary (CH, Lucene, Tantivy) | Recheck on the text; cap the number of words | **Missing**, extends T13 |
+| H11 | Centroids stored once for all parts of an index | | **Missing:** each part has them all, 15.5 MB at 20,000 clusters of 768 dimensions |
+| H12 | Columns carried in the text index, so that a top 10 needs no table read (Lance) | Field ids are checked | **Missing** |
 
 ## Writing files
 
