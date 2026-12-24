@@ -64,7 +64,10 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may reference local files. Always allowed for a catalog on a loopback address |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Within a session, registering a table loaded from a `READ_ONLY` catalog in another catalog, or removing its files through one, is refused as well. `READ_ONLY` is a client-side guard, not access control; enforce read-only access with credentials.
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Statements outside the catalog are refused as well if they target files of its tables: `COPY ... TO`, `register_table`, `write.*.path` properties, `expire_snapshots`, `remove_orphan_files` and a purging `DROP TABLE`. `READ_ONLY` is a client-side guard, not access control; enforce read-only access with credentials.
+
+> [!NOTE]
+> Before `register_table`, `expire_snapshots`, `remove_orphan_files` or a purging `DROP TABLE` in another catalog, every table of each `READ_ONLY` catalog is loaded to compare locations, at most once a minute per session. If that fails, the statement does too; `DETACH` the catalog to skip the check. `COPY ... TO` and path properties do this only if a parent directory of the target contains Iceberg metadata in `metadata/`. Tables of a remote catalog are never assumed to be on local disk without `ALLOW_LOCAL_FILES`.
 
 #### DuckDB Iceberg documentation compatibility
 
