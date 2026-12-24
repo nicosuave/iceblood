@@ -1,5 +1,6 @@
 # json_paths.py BINARY SEED N: random queries that look several paths up in the same JSON, iceblood against DuckDB. One walk finds
-# them all (pkg/exec/looks.blood), so this mixes chains of ->, conditions, CASE, TRY, repeated documents and malformed ones.
+# them all (pkg/exec/looks.blood), so this mixes chains of ->, conditions, CASE, TRY, repeated documents and malformed ones. Lists of
+# paths and structs are read whole, by element or field, and through a subquery (pkg/engine/picked.blood).
 import random, subprocess, sys, os, tempfile, duckdb, csv, io, json, collections
 from concurrent.futures import ThreadPoolExecutor
 csv.field_size_limit(10**9)
@@ -41,8 +42,27 @@ def one(j):
     if r < .55: return f'({x}->>{p})'
     if r < .7: return f'({x}->{p})'
     return R.choice([f'json_type({x},{p})', f'json_exists({x},{p})', f'json_array_length({x},{p})', f'json_keys({x},{p})', f'json_value({x},{p})', f"json_extract_string({x},['a','$.b.a','/a/0'])", f"json_extract({x},['$.a','$[0]'])"])
+PLAIN = [p for p in STEPS if '*' not in p]
+def paths():
+    return '[' + ', '.join(quoted(R.choice(PLAIN)) for _ in range(R.randrange(1, 5))) + ']'
+def shape(d):
+    names = R.sample(['a', 'b', 'c', 'A', 'a b', '0', 'zz'], R.randrange(1, 4))
+    if 'A' in names and 'a' in names: names.remove('A')
+    return {n: shape(d - 1) if d and R.random() < .3 else [R.choice(TYPES)] if R.random() < .15 else R.choice(TYPES) for n in names}
+TYPES = ['VARCHAR', 'VARCHAR', 'BIGINT', 'DOUBLE', 'BOOLEAN', 'JSON']
+def made(j):
+    # A list or a struct, and one of its elements or fields.
+    if R.random() < .5: return f"{R.choice(['json_extract_string', 'json_extract', 'json_value', 'json_type', 'json_exists'])}({j}, {paths()})", f'[{R.choice([1, 2, 3, 4, 5, -1, -2, 0])}]'
+    t = shape(2)
+    return f"{R.choice(['json_transform', 'from_json', 'from_json', 'from_json_strict'] if j != 'bad' and R.random() < .1 else ['json_transform', 'from_json'])}({j}, {quoted(json.dumps(t))})", f'."{R.choice(list(t))}"'
 def item(j):
     r = R.random()
+    if r < .1: return made(j)[0]
+    if r < .2:
+        x, k = made(j)
+        return f'({x}){k}'
+    # Not to BOOLEAN: DuckDB's cast refuses "1" and "y", which its json_transform takes.
+    if r < .25: return f"try_cast({j}->{quoted(R.choice(PLAIN))} as {R.choice(['VARCHAR', 'BIGINT', 'DOUBLE'])})"
     if r < .75: return one(j)
     if r < .85: return f'case when n = {R.randrange(5)} then {one(j)}::varchar else {one(j)}::varchar end'
     if r < .93: return f'try({one(j)})'
@@ -57,6 +77,15 @@ def query():
     if j == 'bad' and R.random() < .6: where.insert(0, 'json_valid(bad)' if R.random() < .3 else f'id between {(a := R.randrange(ROWS))} and {a + 40}')
     cond = ' where ' + ' and '.join(where) if where else ''
     cols = ', '.join(f'{x} as x{i}' for i, x in enumerate(items))
+    if R.random() < .25:
+        # Elements and fields read above the list or struct, some below a filter on one of them.
+        lists = [made(j) for _ in range(R.randrange(1, 3))]
+        reads = [f'(l{i}){k}' if R.random() < .85 else f'l{i}' for i, (x, k) in enumerate(lists)] + [f'(l0){lists[0][1]}']
+        inner = f"select id, {', '.join(f'{x} as l{i}' for i, (x, _) in enumerate(lists))} from T{cond}"
+        said = ' || '.join(f"coalesce(hex(({x})::varchar), '-') || '|'" for x in reads)
+        kept = R.choice(['', '', f' where {reads[-1]} is not null'])
+        if R.random() < .4: return f'with w as ({inner}) select id, {said} s from w{kept} order by id'
+        return f'select id, {said} s from (select * from ({inner}) q{kept}) order by id'
     shown = ' || '.join(f"coalesce(hex(x{i}::varchar), '-') || '|'" for i in range(len(items)))
     if R.random() < .25: return f'select x0::varchar g, count(*) c, count(x1) d, max(x{len(items) - 1}::varchar) m from (select {cols} from T{cond}) group by 1 order by 1 nulls last'
     return f'select id, {shown} s from (select id, {cols} from T{cond}) order by id'
