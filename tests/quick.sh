@@ -43,6 +43,7 @@ sql-compare/huge_partitions.py 1 30
 sql-compare/whole_quantiles.py 1 100
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
+sql-compare/few_valid.py 1 100
 sql-compare/lists_apart.py 1 100
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
