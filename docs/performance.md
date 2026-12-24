@@ -214,6 +214,8 @@ SELECT                      8.45 ms
     ...
 ```
 
+A statement that fails or is stopped has a profile too, marked as `incomplete`, with the step that was running and the storage requests that had no answer. On `SIGINT`, `SIGTERM`, or Ctrl-C in the shell it is written at once, without waiting for the statement's workers.
+
 `--profile-output PATH` writes the same as JSON, one line per statement, with every storage request and with literals removed from the SQL. The server returns this [over HTTP](server.md#profiling-and-tracing), and [Tracing](tracing.md) exports it to OpenTelemetry.
 
 ## CLI diagnostics (`--explain` and `--stats`)
@@ -260,11 +262,11 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
 | `--temp DIR` | system temp dir | Directory for spilled temporary files |
-| `--fetch-memory N` | auto | Per-scan prefetch buffer size in bytes |
+| `--fetch-memory N` | auto | Prefetch buffer size in bytes, shared by concurrent scans. Default: 512 MB, on faster links half a second of measured traffic, at most 1/8 of `--memory` |
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`) |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`) |
 
 ## Caching
 
