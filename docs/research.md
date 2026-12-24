@@ -453,6 +453,8 @@ From [object-storage.md](research/object-storage.md), which has the measurements
 | OS11 | Result cache keyed by plan, snapshot ids and metadata file (Dremio, Databricks) | No volatile functions; per user; 20 MB a result (Dremio); 24 h (Databricks) | **Missing.** For `serve` |
 | OS12 | TLS session resumption | | **Not worth it:** S3 sends no tickets. STS and S3 Tables do, without early data, so no round trip is saved |
 | OS13 | HTTP/2 and HTTP/3 | | **Not worth it now:** S3 negotiates HTTP/1.1 only. Google Cloud Storage and Glue offer HTTP/2 |
+| OS14 | Grow the process's descriptor table once, before the first thread (Linux `expand_fdtable`, which waits for an RCU grace period when several threads share the table) | Ours: at most the soft limit; the descriptor used for it is closed at once | Built: `objstore.grow_file_table`, 1,024 descriptors for a command, up to 10,240 for `serve`; 256 for the ADBC driver, when it is loaded. Without it opens stall at descriptors 64, 128, 256 and 512, 8 to 32 ms each on 4 cores (`tests/server/descriptor_table.py`) |
+| OS15 | Stay within the limit on open files (`RLIMIT_NOFILE`): raise the soft limit, as Go's runtime does, and size connections by it | Go never lowers its concurrency; ours caps workers and connections by the hard limit too, and a dial that fails with `EMFILE` closes idle connections and is tried again | Built: `objstore/files.blood`. A query over S3 runs with 64 files and any number of workers (`tests/remote/open_files.py`) |
 
 ## Data and delete files in Avro
 
