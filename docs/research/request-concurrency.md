@@ -44,11 +44,14 @@ The simulator's `--crowd-conns` lowers the shared bandwidth by the square root o
 
 ## Tried and dropped
 
-**Delete files requested whole beside their footers** ([#493](https://github.com/nicosuave/iceblood/pull/493), reverted in #636). The worker that opens a file sent all of the file's requests, and each worker has an equal share of the connections. With fewer files than workers most connections stay idle, whatever the limit is. 297 MB in 4 delete files at 100 ms, 22 MB/s per connection and 1 GB/s in all, `tests/remote/large_deletes.py`:
+**Delete files requested whole beside their footers** ([#493](https://github.com/nicosuave/iceblood/pull/493), reverted in #636), in parts of half a round trip's bytes. 297 MB in 4 delete files at 100 ms, 22 MB/s per connection and 1 GB/s in all, `tests/remote/large_deletes.py`:
 
-| Workers | Footers first | Whole files |
-|---:|---:|---:|
-| 4 | 1,523 ms | 1,060 ms |
-| 16 | 1,433 ms | 2,365 ms |
+| Workers | Footers first | Whole files | Whole files, waiting units moved |
+|---:|---:|---:|---:|
+| 4 | 1,526 ms | 1,060 ms | 1,046 ms |
+| 16 | 1,428 ms | 2,365 ms | 1,052 ms |
+| 64 | 1,335 ms | 22,000 ms | 1,042 ms |
 
-Another attempt has to spread a file's requests over all workers that issue requests.
+With many workers, units wait for parts that others have requested. Taking one off that queue copied all the others with their row bitmaps, under the scan's lock, every 2 ms (`due` in `scan/sched.blood`). They are moved now.
+
+It is slower on EC2 all the same: with fewer and longer requests the limit falls instead of growing. That has to be solved first.
