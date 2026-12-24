@@ -107,14 +107,17 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 Browse the [full index](docs/README.md) or jump directly to a topic:
 
 - [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
+- [Command line](docs/cli.md) — commands, options, exit codes, and environment variables
 - [Interactive shell](docs/shell.md) — line editing, dot commands, and output formats
 - [Notebook](docs/notebook.md) — SQL and Markdown cells in a native window
+- [Queries](docs/queries.md) — the clauses of `SELECT` by example
 - [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
-- [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
+- [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, an example for each catalog, connection checks, S3/GCS/Azure auth
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`
-- [Tables and maintenance](docs/tables.md) — DDL, DML, views, time travel, changelogs, metadata tables, and compaction
+- [Tables](docs/tables.md) — DDL, loading, DML, transactions, views, time travel, changelogs, and metadata tables
+- [Table maintenance](docs/maintenance.md) — compaction, snapshot expiration, orphan files, and rollback
 - [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
-- [Server and ADBC](docs/server.md) — `iceblood serve`, Arrow over HTTP, auth/TLS, and ADBC clients
+- [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
 - [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy

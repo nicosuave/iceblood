@@ -70,5 +70,7 @@ sed -i 's/^\(priv const TRIED: u64 = \).*/\164/' pkg/exec/program.blood
 sed -i 's/^\(priv const RUN_LEAST: u64 = \).*/\164/' pkg/exec/sort_runs.blood
 sed -i 's/^\(priv const MAX_WANT: u64 = \).*/\150/; s/^\(priv const FEW_ROWS: u64 = \).*/\164/; s/^\(priv const MORSEL: u64 = \).*/\14096/' pkg/exec/run.blood
 sed -i 's/^\(priv const EVICTED_ROWS: u64 = \).*/\14096/; s/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const CHUNK: u64 = \).*/\14096/; s/^\(priv const FILE_BYTES: u64 = \).*/\165536/; s/^\(priv const LONG_TEXT: u64 = \).*/\130/' pkg/exec/spill.blood
+# Every instruction's result is checked, too: a null's value has to be 0.
+sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
 git diff --shortstat
 blood build iceblood.main -o "$out" --symbols 2>&1 | tail -1
