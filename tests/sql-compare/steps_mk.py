@@ -1,23 +1,23 @@
-"""steps_mk.py OUT BUCKET QUERIES: six fact tables partitioned by day and a user dimension as Iceberg tables with s3:// paths, in
-OUT/BUCKET, the folder that apps/s3sim serves, and nine queries over them in the folder QUERIES, whose independent aggregates can be
+"""steps_mk.py BUCKET QUERIES: six fact tables partitioned by day and a user dimension as Iceberg tables with s3:// paths, in
+BUCKET of the simulated store (tests/remote/place.py), and nine queries over them in the folder QUERIES, whose independent aggregates can be
 scanned at the same time: joined by LEFT JOIN, FULL JOIN or JOIN on dates or user ids, scalar subqueries, UNION ALL. 30M rows,
 1 minute. Time them with tests/remote/remote.py. Needs pyiceberg."""
 import duckdb, os, shutil, sys
-OUT, B, Q = os.path.abspath(sys.argv[1]) + '/', sys.argv[2], sys.argv[3]
-os.environ['S3_DIR'] = OUT
+B, Q = sys.argv[1], sys.argv[2]
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)) + '/../nested')
 from pyiceberg.catalog.sql import SqlCatalog
 from pyiceberg.transforms import DayTransform
+from place import DATA as OUT
 os.makedirs(OUT + B)
 os.makedirs(Q, exist_ok=True)
 cat = SqlCatalog('x', uri='sqlite:///:memory:', warehouse=f's3://{B}', **{'py-io-impl': 'mapio.MapIO'})
 cat.create_namespace('m')
 db = duckdb.connect()
-db.execute('select setseed(0.5)')
+db.execute('select setseed(0.5)').fetchall()
 
 
 def table(name, sql, by_day):
-    rows = db.execute(sql).to_arrow_table()
+    rows = db.sql(sql).to_arrow_table()
     t = cat.create_table(f'm.{name}', rows.schema, location=f's3://{B}/{name}', properties={'write.parquet.compression-codec': 'zstd', 'write.parquet.row-group-limit': '200000'})
     if by_day:
         with t.update_spec() as u: u.add_field('ts', DayTransform(), 'ts_day')
@@ -39,7 +39,9 @@ def grouped(n, key, users='users', less=25, value=CENTS):
     return ', '.join(f'c{i} as (select {key} k, count(*) n, {value} v from f{i} f join {users} u on u.id = f.user_id where {DAYS} and u.country < {less} group by 1)' for i in range(n))
 
 
-def joined(how, first, n, start): return first + ''.join(f' {how} c{i} on c{i}.k = {first.split()[-1] if start else "c0"}.{"id" if start else "k"}' for i in range(start and 0 or 1, n))
+def joined(how, first, n, start):
+    key = f'{first.split()[-1]}.id' if start else 'c0.k'
+    return first + ''.join(f' {how} c{i} on c{i}.k = {key}' for i in range(0 if start else 1, n))
 
 
 DAY = 'cast(f.ts as date)'
