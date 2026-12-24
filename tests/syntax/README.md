@@ -17,3 +17,4 @@ The scripts make their own small tables in the temporary directory.
 - `file_views.py BIN [-v]`: `read_text`, `read_blob` and the `parquet_*` metadata functions against DuckDB, over files of DuckDB and pyarrow. `-v` lists the columns that iceblood lacks.
 - `rowid.py BIN SEED N`: randomized differential test of `rowid` in `SELECT`, `DELETE`, `UPDATE`, and `MERGE` over a multi-file table with file pruning.
 - `session.py BIN`: scripts with `SET`, variables, macros, types, sequences, prepared statements, temporary tables, and `DESCRIBE` or `query()` in `FROM` against DuckDB, and what has to be refused. `-v` shows the errors.
+- `lambda_syntax.py BIN`: lambdas written `x -> body` and the `->` of JSON against DuckDB in each mode of `SET lambda_syntax`, with the setting's values and errors.
