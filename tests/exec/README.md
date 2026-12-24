@@ -16,6 +16,9 @@ python tests/exec/against_duckdb.py ./iceblood /data/tpch_sf1 lineitem tests/exe
 
 `large_pages.py BIN LAKE QUERIES` adds up what a folder of queries takes with and without large memory pages.
 
+`range_speed.py BIN [RANGES..]` measures inequality joins against DuckDB by build side size: point in range with and
+without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
+
 The checks of the answers are in [sql-compare](../sql-compare/README.md). Build with its `tiny.sh` for them:
 tables large enough for every core's paths would take too long to compare.
 
