@@ -1,0 +1,108 @@
+/// What `LIKE`, regular expressions and the like need a text to have, as words that a text index knows. The index then names the rows
+/// that can match, and the filter runs on those. ClickHouse walks its dictionary so for `LIKE`.
+namespace engine
+
+/// A text that a column's value has in it, at its start if `from` and at its end if `to`.
+priv struct Literal {
+    priv text: str,
+    priv from: bool = false,
+    priv to: bool = false,
+}
+
+/// Shorter parts of words are in too many of them.
+priv const FEWEST_CHARS: u64 = 4
+
+/// A word, or the start of one, of as many characters is taken to be rare enough that no part of a word has to be looked for besides.
+priv const RARE_CHARS: u64 = 5
+
+/// The most words that are looked up for one filter.
+priv const MOST_LOOKED_UP: u64 = 4
+
+/// The column that `e` looks into, and for each entry the texts of which it needs one.
+priv fn literals_of(e: exec.Ex) -> Option<(u64, Vec<Vec<Literal>>)> {
+    if e.args.len() == 0 { return .None }
+    // Words are in lower case anyway.
+    let lowered: bool = e.args[0].op == .Call(.Lower)
+    let x: exec.Ex = if lowered { e.args[0].args[0].clone() } else { e.args[0].clone() }
+    if x.op != .Col || x.typ != .Text { return .None }
+    let fold: bool = lowered || (e.op == .Like && e.w == 1)
+    let all: Vec<Vec<Literal>> = match e.op {
+        .Like => [[l.clone()] for l in like_literals(e.s, e.v.to_u8())],
+        .Call(.Contains) if is_text_const(e.args[1]) => [[Literal { text: e.args[1].s.clone() }]],
+        .Call(.StartsWith) if is_text_const(e.args[1]) => [[Literal { text: e.args[1].s.clone(), from: true }]],
+        .Call(.EndsWith) if is_text_const(e.args[1]) => [[Literal { text: e.args[1].s.clone(), to: true }]],
+        .Call(.Word(.Regex(.Found))) if is_text_const(e.args[1]) && e.args[2].op == .Const => [[Literal { text: t.clone() } for t in ts] for ts in regex.needed(e.args[1].s, exec.regex_options(e.args[2].v))],
+        _ => return .None,
+    }
+    // `lower` and `ILIKE` may have another lower case than words for letters outside ASCII.
+    if fold { all = [ls.clone() for ls in all if ls.all(|l: Literal| -> bool { l.text.len() == std.text.char_count(l.text) })] }
+    .Some((x.v.to_u64(), move all))
+}
+
+priv fn is_text_const(e: exec.Ex) -> bool { e.op == .Const && e.typ == .Text }
+
+/// The texts between the wildcards of `pattern`.
+priv fn like_literals(pattern: str, escape: u8) -> Vec<Literal> {
+    let p: Vec<u8> = std.bytes.of_str(pattern)
+    let out: Vec<Literal> = []
+    let run: Vec<u8> = []
+    let from: bool = true
+    let i: u64 = 0
+    while i < p.len() {
+        if escape != 0 && p[i] == escape && i + 1 < p.len() {
+            run.push(p[i + 1])
+            i += 2
+            continue
+        }
+        if p[i] is '%' | '_' {
+            if run.len() > 0 { out.push(Literal { text: std.text.from_utf8_lossy(run), from: from }) }
+            run.clear()
+            from = false
+        } else { run.push(p[i]) }
+        i += 1
+    }
+    if run.len() > 0 { out.push(Literal { text: std.text.from_utf8_lossy(run), from: from, to: true }) }
+    out
+}
+
+/// The words that a text with `l` in it has, those that say most first.
+priv fn telling_words(l: Literal) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [w.clone() for w in fts.words_around(l.text, fts.Beyond { before: !l.from, after: !l.to }) if !fts.is_anywhere(w) || fts.known_chars(w) >= FEWEST_CHARS]
+    if out.any(|w: Vec<u8>| -> bool { !fts.is_anywhere(w) && fts.known_chars(w) >= RARE_CHARS }) { out = [w.clone() for w in out if !fts.is_anywhere(w)] }
+    out.sort_by { (a: Vec<u8>, b: Vec<u8>) -> Ordering => fts.known_chars(b).cmp(fts.known_chars(a)) }
+    out
+}
+
+/// Searches that rows have to pass for `e` to hold, if column `at` of the scan has an index for them: any of each entry.
+priv fn part_searches(d: ScanDraft, t: iceberg.Table, e: exec.Ex) -> Vec<Vec<scan.WordFilter>> {
+    let sides: Vec<exec.Ex> = []
+    branches(e, mut sides)
+    let out: Vec<Vec<scan.WordFilter>> = []
+    let some: Vec<scan.WordFilter> = []
+    for s in sides {
+        let .Some((id, all)) = literals_of(s) else { return [] }
+        let .Ok(c) = try d.ids.index_of(id) else { return [] }
+        if !scan.has_text_index(t, d.spec.columns[c].field_id, []) { return [] }
+        let mine: Vec<Vec<Vec<u8>>> = []
+        for ls in all {
+            let parts: Vec<Vec<Vec<u8>>> = [telling_words(l) for l in ls]
+            if parts.any(|p: Vec<Vec<u8>>| -> bool { p.len() == 0 }) { continue }
+            // Of several texts one is enough, so each is looked for by its best word.
+            if ls.len() == 1 { for w in parts[0] { mine.push([w.clone()]) } } else { mine.push([p[0].clone() for p in parts]) }
+        }
+        mine.sort_by { (a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Ordering => fewest_chars(b).cmp(fewest_chars(a)) }
+        if mine.len() == 0 { return [] }
+        for i in 0..std.num.min(mine.len(), if sides.len() == 1 { MOST_LOOKED_UP } else { 1 }) {
+            let group: Vec<scan.WordFilter> = [scan.WordFilter { col: c, mode: .Any, words: [w.clone()], rough: true } for w in mine[i]]
+            if sides.len() == 1 { out.push(move group) } else { for g in move group { some.push(move g) } }
+        }
+    }
+    if some.len() > 0 { out.push(move some) }
+    out
+}
+
+priv fn fewest_chars(words: Vec<Vec<u8>>) -> u64 {
+    let n: u64 = std.u64.MAX
+    for w in words { n = std.num.min(n, fts.known_chars(w)) }
+    n
+}

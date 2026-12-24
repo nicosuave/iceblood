@@ -23,6 +23,7 @@ sql-compare/leftg.py 2 100
 sql-compare/anymatch.py 1 150
 sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
+sql-compare/sliding.py 1 80
 sql-compare/plain_keys.py 1 100
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
@@ -71,6 +72,7 @@ sql-compare/asof.py 1 200
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/seen.py 1 100
+sql-compare/unnests.py 1 100
 sql-compare/real_keys.py 1 100
 sql-compare/truths.py 1 100
 sql-compare/argmax.py 1 120

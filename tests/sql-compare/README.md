@@ -38,6 +38,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rounding.py BIN SEED N`: round() of doubles against DuckDB, on and near midpoints. 
 - `window_limit.py BIN SEED N`: limit pushdown into windows (`ORDER BY` a partition key `LIMIT n`) under filters of varying selectivity, against DuckDB and `--without window-limit`. Needs a build of tiny.sh to reach the pushdown.
 - `plain_keys.py BIN SEED N`: `DISTINCT ON` and windows whose order repeats partition keys, with filters on either copy, against DuckDB. Run it on a build of tiny.sh too.
+- `sliding.py BIN SEED N`: window calls over frames that move along with the row, short and long, in one and in many partitions, against DuckDB. Run it on a build of tiny.sh too.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
 - `window_keys.py BIN SEED N`: windows joined to a few keys of their partitions, by joins, `IN` and `IS NOT DISTINCT FROM`, against DuckDB and `--without keys`. Run it on a build of tiny.sh too.
@@ -51,7 +52,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
-- `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries. Needs the tables of mk.py.
+- `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries, and joins without an aggregate below UNION ALL. Needs the tables of mk.py.
 - `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and twelve queries with independent aggregates over them.
 - `latest_mk.py BUCKET QUERIES`: two event tables in a bucket of s3sim, and queries for the latest of two timestamps of each.
 - `latest_deletes_mk.py ICEBLOOD BUCKET QUERIES`: three event tables with deletion vectors in a bucket of s3sim, and queries for the latest row of each, below UNION ALL.
@@ -96,6 +97,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `seen.py BIN SEED N`: texts made of several columns and of numbers whose values repeat, are all new, or change from one to the other, against DuckDB. Run it on a build of tiny.sh too.
 - `real_keys.py BIN SEED N`: `DOUBLE` keys in `GROUP BY`, joins and `DISTINCT`, and casts from `DOUBLE` to integers and decimals, against DuckDB. Run it on a build of tiny.sh too.
+- `unnests.py BIN SEED N`: `UNNEST` of lists made from texts and numbers that repeat or are all new, alone, side by side and with ordinality, against DuckDB. Run it on a build of tiny.sh too.
 - `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.

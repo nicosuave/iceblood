@@ -37,7 +37,20 @@ SELECT id, body FROM tickets WHERE hasTokenFuzzy(body, 'falure');         -- fai
 - **Tokenization**: Case-insensitive alphanumeric runs separated by any non-alphanumeric character (`node-7` tokenizes as `node` and `7`). Han (CJK) characters and hiragana are each emitted as individual tokens.
 - **Edit distance**: `hasTokenFuzzy(column, token[, distance])` counts insertions, deletions, substitutions, and transpositions of adjacent characters (optimal string alignment). `distance` is 0, 1, or 2; the default is 0 for tokens under 3 characters, 1 under 6, and 2 otherwise.
 - **Prefix and fuzzy terms**: Both functions take a single token, have no stemmer argument, and can be combined with `bm25`, which itself matches exact tokens or stems only. A text index resolves them from its dictionary: on 4 million comments, 2 ms for a prefix and 24 to 50 ms for a fuzzy term, against 2.6 to 10 s by scanning.
+- **`LIKE` and regular expressions**: `LIKE`, `ILIKE`, `contains`, `starts_with`, `ends_with`, and `regexp_matches` on a column, or on `lower(column)`, use a text index without a stemmer, too. See [Substring and pattern filters](#substring-and-pattern-filters).
 - **Constraints**: Query strings must be compile-time constants. `NULL` strings evaluate to `NULL` (neither matching nor non-matching).
+
+### Substring and pattern filters
+
+```sql
+SELECT id FROM tickets WHERE body LIKE '%garbage collector%';             -- *garbage AND collector*
+SELECT id FROM tickets WHERE body ILIKE '%nvme%' OR body ILIKE '%ssd0%';  -- *nvme* OR *ssd0*
+SELECT id FROM tickets WHERE regexp_matches(body, 'dis[ck] (failure|error)');
+```
+
+- **Candidate rows**: Every match contains the literals of the pattern. The index resolves their tokens to candidate rows, and the filter then runs on the text of those only, so results are the same as without an index.
+- **Token fragments**: A literal may begin or end inside a token. A prefix reads one range of the dictionary; a suffix or infix reads the entire dictionary, and is only looked up from 4 characters on and if the literal has no complete token or prefix of 5 characters.
+- **Not indexed**: Patterns without such a literal (`'%a_b%'`, `'[0-9]+'`), a non-constant pattern, `NOT LIKE`, non-ASCII literals under `ILIKE` or `lower()`, an `OR` with a side that isn't indexed, and dictionaries that are large compared with the files left to read. These scan.
 
 ### Stemming
 
@@ -129,7 +142,7 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 - **Index options & storage**:
   - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
-  - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
+  - Stored as Puffin files alongside table metadata. A build gathers up to 50% of `--memory`; a larger part is sorted by cluster in temporary files under `--temp`, which take as much space as the index. Parts are split at about 32 GB.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
 
 ## Hybrid search
