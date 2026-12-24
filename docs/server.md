@@ -2,22 +2,163 @@
 
 `iceblood serve` exposes SQL queries over HTTP using Apache Arrow IPC streams, consumable by any Arrow client or through the included ADBC driver.
 
-## Starting the server
+Use it when several clients or users share tables, when clients can't hold storage credentials, or when queries repeat: the process keeps connections, table metadata, and hot data in memory. A grouped scan of 60 MB of events over simulated S3 (20 ms latency) takes 95 ms with the CLI, which starts cold each time, and 102 ms for the first request and 24 ms for later ones against the server.
+
+## Quick start
+
+Start the server with the catalogs of `~/.iceblood/init.sql`, or with a folder of tables:
 
 ```sh
-# Serves catalogs attached in ~/.iceblood/init.sql (or ICEBERG_CATALOG_URI)
-iceblood serve --listen 127.0.0.1:8123
-
-# Or serve a directory-backed warehouse without a catalog
-iceblood serve --listen 127.0.0.1:8123 --folder s3://bucket/warehouse
-
-# Query with curl
-curl -s --data 'SELECT count(*) FROM lineitem' http://127.0.0.1:8123/v1/query > result.arrows
+iceblood serve                                       # http://127.0.0.1:8123
+iceblood serve --folder s3://bucket/warehouse        # without a catalog
 ```
 
-See the [HTTP protocol specification](protocol.md) for endpoints, parallel result streams, LZ4/Zstd compression, and Arrow-encoded query parameters (`?` / `$1`).
+Send SQL as the body of a `POST`. The response is an Arrow IPC stream:
 
-### Server options
+```python
+import urllib.request
+import pyarrow as pa
+
+sql = b"SELECT region, count(*) AS n FROM shop.orders GROUP BY region"
+reply = urllib.request.urlopen("http://127.0.0.1:8123/v1/query", data=sql)
+print(pa.ipc.open_stream(reply).read_all())
+```
+
+## Clients
+
+| Client | Use |
+|---|---|
+| [ADBC driver](#adbc-driver) | Python (pandas, Polars), Go, Rust, R, and C/C++. Parameters, transactions, cancellation, and parallel result streams |
+| [HTTP](#http) | Any language with an Arrow library, including browsers |
+| [`iceblood` shell](shell.md) | Doesn't connect to a server; it runs the engine itself |
+
+### ADBC driver
+
+The [ADBC driver](../pkg/adbc/README.md) is a native shared library:
+
+```sh
+blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
+pip install adbc_driver_manager pyarrow
+```
+
+```python
+import adbc_driver_manager.dbapi as adbc
+import polars as pl
+
+options = {"uri": "http://localhost:8123"}
+with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, total FROM shop.orders WHERE id > ? ORDER BY id", [1])
+        print(cur.fetch_arrow_table())              # or fetch_df() for pandas, fetch_polars(), fetchall()
+
+        cur.execute("SELECT * FROM shop.orders")
+        for batch in cur.fetch_record_batch():      # one batch at a time, for results larger than the client's memory
+            print(batch.num_rows)
+
+    frame = pl.read_database("SELECT region, sum(total) AS total FROM shop.orders GROUP BY region", conn)
+```
+
+For a server with a token or HTTPS, add `"adbc.iceblood.token"` and, for a private CA, `"adbc.iceblood.ca_file"`. See [all options](../pkg/adbc/README.md#options).
+
+### Transactions
+
+On a server with `--allow-writes`, `autocommit=False` (the DB-API default) runs statements in a [transaction](tables.md#transactions), begun by the first statement and ended by `commit()` or `rollback()`. Closing the connection rolls back.
+
+```python
+with adbc.connect(driver=driver, db_kwargs=options) as conn:
+    with conn.cursor() as cur:
+        cur.execute("UPDATE bank.accounts SET balance = balance - 10 WHERE id = 1")
+        cur.execute("UPDATE bank.accounts SET balance = balance + 10 WHERE id = 2")
+    conn.commit()
+```
+
+> [!NOTE]
+> Reads also open a transaction, which occupies one of the server's `--transactions` slots until it ends. Use `autocommit=True` for read-only connections.
+
+### HTTP
+
+JavaScript with [`apache-arrow`](https://www.npmjs.com/package/apache-arrow):
+
+```js
+import { tableFromIPC } from 'apache-arrow'
+
+const reply = await fetch('http://127.0.0.1:8123/v1/query', { method: 'POST', body: 'SELECT * FROM shop.orders LIMIT 10' })
+if (!reply.ok) throw new Error((await reply.json()).error.message)
+console.table((await tableFromIPC(reply)).toArray().map(row => row.toJSON()))
+```
+
+Errors return HTTP status `>= 400` with a JSON body:
+
+```json
+{"error":{"message":"there is no column nope","sqlstate":"42000","line":1,"column":8}}
+```
+
+`GET /v1/namespaces` and `GET /v1/tables?namespace=shop` list tables of a catalog, and `POST /v1/schema` returns a query's schema without running it. Large results can be fetched in parallel streams with LZ4 or Zstd compression, and bound parameters (`?`, `$1`) are sent out-of-band as Arrow batches rather than interpolated into SQL strings. Transactions use [`POST /v1/transaction`](protocol.md#transactions). See the [HTTP protocol](protocol.md).
+
+## Deployment
+
+A server that other machines can reach needs a token, and HTTPS unless a proxy in front of it provides that:
+
+```sh
+ICEBLOOD_TOKEN=secret iceblood serve --listen 0.0.0.0:8123 --cert cert.pem --key key.pem
+curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/v1/server
+```
+
+> [!WARNING]
+> Built-in TLS uses Blood's unaudited TLS implementation. On untrusted networks, terminate TLS at a trusted reverse proxy in front of `iceblood serve`.
+
+### systemd
+
+```ini
+[Unit]
+Description=iceblood SQL server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/iceblood serve --listen 0.0.0.0:8123 --init /etc/iceblood/init.sql --temp /var/lib/iceblood
+# ICEBLOOD_TOKEN and the variables that init.sql reads with getenv()
+EnvironmentFile=/etc/iceblood/env
+User=iceblood
+StateDirectory=iceblood
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Containers
+
+There is no published image. The binary needs glibc and, for HTTPS, the system's CA certificates:
+
+```dockerfile
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY iceblood /usr/local/bin/
+USER nobody
+ENTRYPOINT ["iceblood", "serve", "--listen", "0.0.0.0:8123", "--init", "/etc/iceblood/init.sql"]
+```
+
+```sh
+docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.sql:/etc/iceblood/init.sql:ro iceblood
+```
+
+- **`--init`** (Docker's) adds an init process. As process 1, iceblood ignores `SIGTERM`, and stopping the container would take until the kill timeout.
+- **`--shm-size`** has to hold `--cache-memory`, which the engine processes [share](#caching) in `/dev/shm`. Docker's default is 64 MB.
+- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's.
+- **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
+
+### Sizing
+
+`--queries` sets how many queries run at once (default 2); others wait. The machine's memory is divided as `--cache-memory` + `--queries` x `--memory`, which the defaults keep at 80% of RAM. On a machine with 16 cores and 64 GB:
+
+| Workload | Options | Per query |
+|---|---|---|
+| Few large queries | `--queries 2` (default) | 16 threads, about 17 GB before it spills |
+| Dashboards with many small queries | `--queries 8` | 4 threads, about 4 GB |
+| Repeated reads of a hot set | `--queries 4 --cache-memory 32000` | 8 threads, about 5 GB |
+
+## Server options
 
 | Option | Default | Description |
 |---|---|---|
@@ -40,46 +181,23 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--allow-paths` | off | Allow statements to name arbitrary paths/URLs (such as standalone Parquet/JSON files, or a table's `location`) |
 | `--allow-writes` | off | Allow DDL/DML write statements (`COPY ... TO` requires both `--allow-paths` and `--allow-writes`) |
 
-### Security and isolation
+## Security
 
 - **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without `--allow-paths`, paths in statements (`location`, `write.*.path`, `add_files`, `register_table`, `staging_location`) must resolve inside `--folder`, or inside the table's own location for catalog tables. Writes to paths outside it are refused even if table metadata names them. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
-- **Authentication & TLS**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). Pass `--cert` and `--key` for HTTPS:
-
-```sh
-ICEBLOOD_TOKEN=secret ./iceblood serve --listen 0.0.0.0:8123 --cert cert.pem --key key.pem
-curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/v1/tables
-```
-
-> [!WARNING]
-> Built-in TLS uses Blood's unaudited TLS implementation. On untrusted networks, terminate TLS at a trusted reverse proxy in front of `iceblood serve`.
-
+- **Authentication**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). There are no users or per-table permissions: every client can read everything that the attached catalogs' credentials can.
 - **Origin validation**: Without a token, the server accepts only requests with a loopback `Host` (`localhost`, `127.0.0.0/8`, `[::1]`) and rejects foreign `Origin` and cross-site `Sec-Fetch-Site` headers with 403. This blocks cross-site requests and DNS rebinding from a local browser. Set `ICEBLOOD_TOKEN` to serve under any other host name, including behind a reverse proxy.
+- **Untrusted SQL**: A query can use all the CPU and memory that the server allows it. Set `--engine-memory`, and on macOS and Windows run the server in a container or VM.
+
+## Execution
 
 - **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`, plus `--transactions` with `--allow-writes`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. An engine that doesn't acknowledge a cancel within about 5 s (60 s if it buffers unread results of other queries) is terminated and respawned. Spill files are written to a new directory with mode `0700` (`iceblood-serve-*` in `--temp`) and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
-- **Speculative execution on cached metadata**: Once an engine has opened a remote table or a named Parquet file, later queries execute against the cached metadata while a conditional request revalidates it concurrently. A REST catalog without ETag support is asked with a plain `loadTable`; the table counts as unchanged if `metadata-location` and the settings are the same. Results are returned only after validation. If the table changed, the query re-executes on the current snapshot. Repeated queries save one round trip and never return stale data. Globs, transactions, and sessions with sequences revalidate before execution.
 - **Memory limit**: Each engine holds its query to `--memory` plus its share of `--cache-memory`, measured as private memory of the process: it evicts cached blocks, then spills, and fails a query that can do neither with SQLSTATE `53200` (see [memory and spilling](performance.md#memory)). An engine whose query keeps growing after that exits. On Linux, `--engine-memory` is a hard limit per engine process: exceeding it terminates the engine and fails its queries, and engines are preferred OOM-killer victims. Raise it if a legitimate query fails with "crashed". macOS and Windows have no equivalent; run the server in a container or VM if clients are untrusted.
 - **Connection limits**: At most 4,096 concurrent connections, or less if the hard `RLIMIT_NOFILE` is lower (the server raises the soft limit itself). At the limit, the oldest connection without an accepted request is evicted. See [timeouts](protocol.md#timeouts-and-connection-limits).
+
+### Caching
+
 - **Cross-process cache sharing**: On Linux, engine subprocesses share a single `--cache-memory` pool backed by `/dev/shm` (automatically unlinked on exit or crash). If `/dev/shm` has less than one-third of `--cache-memory` available (for example, Docker containers without `--shm-size`), or on macOS/Windows, each engine maintains an independent slice of `--cache-memory`.
-
-## Reading results over HTTP
-
-Any Arrow IPC library can read `/v1/query` responses directly. Example with Python and `pyarrow`:
-
-```python
-import urllib.request
-import pyarrow as pa
-
-reply = urllib.request.urlopen("http://127.0.0.1:8123/v1/query", data=b"SELECT count(*) FROM notes")
-print(pa.ipc.open_stream(reply).read_all())
-```
-
-Errors return HTTP status `>= 400` with a JSON body:
-
-```json
-{"error":{"message":"there is no column nope","sqlstate":"42000","line":1,"column":8}}
-```
-
-Large results can be fetched in parallel streams with LZ4 or Zstd compression, and bound parameters (`?`, `$1`) are sent out-of-band as Arrow batches rather than interpolated into SQL strings (see [HTTP protocol](protocol.md)).
+- **Speculative execution on cached metadata**: Once an engine has opened a remote table or a named Parquet file, later queries execute against the cached metadata while a conditional request revalidates it concurrently. A REST catalog without ETag support is asked with a plain `loadTable`; the table counts as unchanged if `metadata-location` and the settings are the same. Results are returned only after validation. If the table changed, the query re-executes on the current snapshot. Repeated queries save one round trip and never return stale data. Globs, transactions, and sessions with sequences revalidate before execution.
 
 ## Profiling and tracing
 
@@ -91,43 +209,3 @@ curl -s http://127.0.0.1:8123/v1/query/q1/profile
 ```
 
 To export a trace of every request to an OpenTelemetry Collector, set `OTEL_EXPORTER_OTLP_ENDPOINT` when starting the server. Spans join the trace of clients that send `traceparent`. See [Tracing](tracing.md).
-
-## ADBC driver
-
-The [ADBC driver](../pkg/adbc/README.md) compiles to a native shared library compatible with Python, Go, Rust, R, and other ADBC clients:
-
-```sh
-blood build pkg/adbc --emit cdylib -o libadbc_driver_iceblood.so   # .dylib on macOS, .dll on Windows
-pip install adbc_driver_manager pyarrow
-```
-
-```python
-import adbc_driver_manager.dbapi as adbc
-
-options = {
-    "uri": "https://localhost:8123",
-    "adbc.iceblood.token": "secret",
-    "adbc.iceblood.ca_file": "cert.pem",
-}
-with adbc.connect(driver="/path/to/libadbc_driver_iceblood.so", db_kwargs=options, autocommit=True) as conn:
-    with conn.cursor() as cur:
-        cur.execute("SELECT id, body FROM notes WHERE id > ? ORDER BY id", [1])
-        print(cur.fetch_arrow_table())
-```
-
-### Transactions
-
-On a server with `--allow-writes`, `autocommit=False` (the DB-API default) runs statements in a [transaction](tables.md#transactions), begun by the first statement and ended by `commit()` or `rollback()`. Closing the connection rolls back.
-
-```python
-with adbc.connect(driver=driver, db_kwargs=options) as conn:
-    with conn.cursor() as cur:
-        cur.execute("UPDATE bank.accounts SET balance = balance - 10 WHERE id = 1")
-        cur.execute("UPDATE bank.accounts SET balance = balance + 10 WHERE id = 2")
-    conn.commit()
-```
-
-> [!NOTE]
-> Reads also open a transaction, which occupies one of the server's `--transactions` slots until it ends. Use `autocommit=True` for read-only connections.
-
-Other HTTP clients use [`POST /v1/transaction`](protocol.md#transactions).

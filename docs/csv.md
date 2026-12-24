@@ -76,10 +76,9 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 - **Dates and times**: `infinity`, `epoch`, BC dates, `24:00:00`, and times with zone names (`Europe/Berlin`) are not inferred and stay `VARCHAR`.
 - **`union_by_name`**: Columns whose types have no common supertype become `VARCHAR`, where DuckDB picks one that can fail on conversion.
 - **`ignore_errors`**: A row is skipped if any typed column fails to convert, including columns the query does not select. Rejected rows cannot be stored (`store_rejects`).
-- **Nested types**: Text is not converted to `STRUCT`.
 - **Buffers**: Rows do not have to fit in `buffer_size`, which is accepted and otherwise ignored.
 - **Row order**: Parallel scans do not preserve input order unless `ORDER BY` is specified.
-- **`COPY ... TO`**: Column names are written as iceblood resolves them, in lowercase. `INTERVAL` columns cannot be written. In JSON, `dateformat` and `timestampformat` do not support dates inside nested columns.
+- **`COPY ... TO`**: Columns created without quotes have lowercase names. Unnamed expressions are named by their text, `AB+1`, where DuckDB writes `(AB + 1)`. In JSON, `dateformat` and `timestampformat` do not support dates inside nested columns.
 
 ## Performance notes
 

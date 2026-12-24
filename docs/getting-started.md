@@ -19,7 +19,7 @@ blood pkg fetch    # dependencies pinned in package.lock
 blood build iceblood.main --release -o iceblood
 ```
 
-This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all CLI flags.
+This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all options, or see [Command line](cli.md).
 
 ## Connect to an Iceberg REST catalog
 
@@ -124,10 +124,13 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 
 ## Next steps
 
+- [Command line](cli.md) — options, output, and exit codes
 - [Interactive shell](shell.md) — line editing, dot commands, and output formats
 - [Notebook](notebook.md) — SQL and Markdown cells in a native window
+- [Queries](queries.md) — joins, windows, CTEs, and `PIVOT` by example
 - [SQL reference](sql.md) — dialect details, types, and differences from DuckDB
 - [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
-- [Tables and maintenance](tables.md) — `UPDATE`, `DELETE`, `MERGE`, time travel, branches, and compaction
+- [Tables](tables.md) — loading, `UPDATE`, `DELETE`, `MERGE`, time travel, and branches
+- [Table maintenance](maintenance.md) — compaction and snapshot expiration
 - [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
 - [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
