@@ -93,9 +93,30 @@ SAME=[
  "set variable k = 1; prepare q as select getvariable('k') as v; begin; set variable k = 2; rollback; execute q",
  "create temp view v as select 1 as a; drop view v; create temp table v as select 2 as a; select a from v",
  "create temp table x as select [1, 2] as l, {'a': 1} as s, map {'k': 1} as m, date '2024-01-02' as d, 1.5::decimal(5,2) as n, true as b; select l, s, m, d, n, b from x",
+ "create temp table t as select 1 as a, 'x' as b; from (describe t)",
+ "create temp table t as select 1 as a, 'x' as b; select column_name, d.null from (describe select a + 1 as z, b from t) d where d.column_type = 'INTEGER'",
+ "create temp table t as select 1 as a, 'x' as b; from (summarize t)",
+ f"select max(approx_unique), count(*) from (summarize select g, x from {T})",
+ "create temp table t as select 1 as a; create temp view v as select 1 as b; select name from (show tables) order by name",
+ "create temp table t as select 1 as a; select name, column_names, temporary from (show all tables)",
+ "with c as (select 1 as q, 'x' as r) from (describe c)",
+ "with c as (select 1 as q, 'x' as r) from (describe select r from c)",
+ "create temp table t as select 1 as a, 'x' as b; with d as (describe t) select x.column_name, y.column_type from d x join d y using (column_name) order by 1",
+ "create temp table t as select 1 as a, 'x' as b; select (select count(*) from (desc t)), (select p from (describe t) as d(p, q) where q = 'VARCHAR')",
+ "create temp table t as select 1 as a, 'x' as b; create temp view v as from (describe t); alter table t add column c double; select count(*) from v",
+ "create temp table t as select 1 as a; create macro kinds(n) as table select column_type from (describe from query_table(n)); from kinds('t')",
+ f"from query('select g + 1 as z from ''{P}''') order by z",
+ "create temp table t as select 1 as a; with c as (select 5 as q) select * from query('from c'), query_table('t'), query_table('c') z",
+ "create temp table t as select 1 as a, 2 as b; create temp table u as select 3 as b, 4 as a; from query_table(['t', 'u']) order by 1",
+ "create temp table t as select 1 as a, 2 as b; create temp table u as select 3 as b, 4 as a; from query_table(['t', 'u'], true) order by 1",
+ "create temp table t as select 1 as a; set variable n = 't'; select k.a from query('from ' || getvariable('n')) as k(a)",
+ "create temp table t as select 1 as a; create macro big(n, w) as table from query('select * from ' || n || ' where ' || w); select count(*) from big('t', 'a > 0')",
+ "create temp table t as select 1 as a; select (select max(a) from query('from t')), (from query('values (7)'))",
+ "from query('values (1), (2)')",
+ f"select count(*) from read_parquet('{D}/' || 't' || '.parquet')",
  "select $$it's$$, $tag$a $$ b$tag$, $$$$",
 ]
-FAIL=["create temp table x as select 1 as a; create temp table x as select 1 as a","create temp view v as select nope","create temp view v as select 1 as a; drop view v; from v","create temp table x as select 1 as a; drop table x; from x","create temp view v as select 1 as a; insert into v values (1)","create temp table a.b.c as select 1 as x","select getvariable(s) from (values ('a')) t(s)","create macro f(a) as a; create macro f(a) as a","create macro f(a) as a; select f(1, 2)","create macro f(a) as f2(a); create macro f2(a) as f(a); select f(1)","drop macro nothing","create macro f(a, a) as a","create macro f(a := 1, b) as a","create macro f(a) as table select a; select f(1)","set no_such_option = 1","select current_setting('no_such_option')","execute nothing","prepare q as select ?; execute q","prepare q as select ?; execute q(1, 2)","select $name","set threads = 0","set memory_limit = 'lots'","create macro f(a) as a; select f(distinct 1)","deallocate nothing","set default_null_order = 'middle'","create macro f(a) as a; drop macro f; select f(1)"]
+FAIL=["from query('select 1; select 2')","from query('create table q as select 1')","from query(null)","from query_table([])","from query_table('(select 1)')","from (explain select 1)","create temp table x as select 1 as a; create temp table x as select 1 as a","create temp view v as select nope","create temp view v as select 1 as a; drop view v; from v","create temp table x as select 1 as a; drop table x; from x","create temp view v as select 1 as a; insert into v values (1)","create temp table a.b.c as select 1 as x","select getvariable(s) from (values ('a')) t(s)","create macro f(a) as a; create macro f(a) as a","create macro f(a) as a; select f(1, 2)","create macro f(a) as f2(a); create macro f2(a) as f(a); select f(1)","drop macro nothing","create macro f(a, a) as a","create macro f(a := 1, b) as a","create macro f(a) as table select a; select f(1)","set no_such_option = 1","select current_setting('no_such_option')","execute nothing","prepare q as select ?; execute q","prepare q as select ?; execute q(1, 2)","select $name","set threads = 0","set memory_limit = 'lots'","create macro f(a) as a; select f(distinct 1)","deallocate nothing","set default_null_order = 'middle'","create macro f(a) as a; drop macro f; select f(1)"]
 def text(v):
     if v is None: return 'NULL'
     if isinstance(v,bool): return str(v).lower()

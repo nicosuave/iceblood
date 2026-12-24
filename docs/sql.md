@@ -21,6 +21,9 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
+- `ts AT TIME ZONE 'Europe/Berlin'`: the moment when clocks there show a `TIMESTAMP`, or what they show at a `TIMESTAMPTZ`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
+- `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
+- `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
@@ -105,7 +108,7 @@ Notes:
 - **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
-- **Time zone**: `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC.
+- **Time zone**: `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC. `AT TIME ZONE` converts to and from other zones, whose rules (IANA database 2026f) are built in.
 
 ## Nested types and lambdas
 
@@ -195,11 +198,11 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `AT TIME ZONE`, `COLLATE`
+- `COLLATE`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
-- CSV file reader (`read_csv`)
-- `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
+- `SET TimeZone` to anything but UTC, and zone names inside `TIMESTAMPTZ` text
+- `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
 - Subqueries inside lambdas and map-producing aggregate functions
 
 ## `VARIANT`
