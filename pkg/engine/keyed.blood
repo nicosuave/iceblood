@@ -1,0 +1,265 @@
+/// `USING KEY` of recursive queries: a table with one row for each key, which every turn updates, in place of all rows
+/// that the turns made. After DuckDB's `bind_recursive_cte_node.cpp` for what the clause takes. DuckDB keeps the
+/// states of aggregates between turns. Here a turn's rows are aggregated and joined with the table, and aggregates whose
+/// values can't be merged are computed again over all rows of the keys that a turn made.
+namespace engine
+
+/// What `USING KEY` adds to a [[Cycle]]. The numbers are of shared queries that stand for tables.
+pub struct Keyed {
+    /// The rows of a turn, with the types of the base.
+    pub fresh: u64,
+    /// One row for each key, `recurring.name`.
+    pub state: u64,
+    /// The rows of keys that a turn added or changed.
+    pub found: u64,
+    /// All rows of all turns, if an aggregate needs them.
+    pub past: Option<u64>,
+    /// The columns of `fresh`, and of `found`.
+    pub raw_ids: Vec<u64>,
+    pub found_ids: Vec<u64>,
+    /// Makes `found` from the others, and the next `state` from `found` and the last one.
+    pub fold: Plan,
+    pub merge: Plan,
+}
+
+/// What becomes of a column of rows with the same key.
+@derive(Eq)
+priv enum Fold {
+    Key
+    /// The aggregate, by which its values are merged. `.None` takes all rows again.
+    Kept(Option<str>)
+}
+
+/// What `USING KEY` says of each column: how it is folded and the aggregate that does it.
+priv fn folds_of(c: sql.Cte, names: Vec<str>) -> Vec<(Fold, sql.Expr)> fails { exec.Error } {
+    let out: Vec<Option<(Fold, sql.Expr)>> = [.None for _ in names]
+    let any: bool = false
+    for k in c.keys {
+        let place: Option<u64> = .None
+        match k.expr {
+            .Column { path, at } => {
+                if k.alias.len() > 0 { fail at_error(at, "in USING KEY only an aggregate can have an alias") }
+                let i: u64 = column_among(c, names, path) ?? fail at_error(at, "${c.name} has no column ${path_text(path)}")
+                if out[i] is .Some((.Kept(_), _)) { fail at_error(at, "USING KEY has ${names[i]} as a key and as an aggregate") }
+                out[i] = .Some((.Key, k.expr.clone()))
+                any = true
+                continue
+            }
+            .Call(f) if is_aggregate(f) => {
+                if f.filter.len() > 0 { fail at_error(f.at, "FILTER isn't supported in USING KEY") }
+                if f.order.len() > 0 { fail at_error(f.at, "ORDER BY isn't supported in USING KEY") }
+                if f.distinct { fail at_error(f.at, "DISTINCT isn't supported in USING KEY") }
+                if k.alias.len() > 0 { place = column_among(c, names, [k.alias.clone()]) } else if f.args.len() > 0 && f.args[0] is .Column { path, .. } { place = column_among(c, names, path) }
+                let i: u64 = place ?? fail at_error(f.at, "an aggregate in USING KEY needs the name of a column, as its first argument or as an alias")
+                if out[i] is .Some(_) { fail at_error(f.at, "USING KEY has ${names[i]} twice") }
+                out[i] = .Some((.Kept(merged_by(f)), k.expr.clone()))
+            }
+            _ => fail wrong("USING KEY takes columns and aggregates, not ${k.text}"),
+        }
+    }
+    if !any { fail wrong("USING KEY needs at least one column that is a key") }
+    let all: Vec<(Fold, sql.Expr)> = []
+    for i in 0..names.len() {
+        let last: sql.Expr = .Call(sql.Call { name: "last", args: [.Column { path: [names[i].clone()], at: 0 }], at: 0 })
+        all.push(if out[i] is .Some(x) { x.clone() } else { (Fold.Kept(.Some("last")), last) })
+    }
+    all
+}
+
+priv fn column_among(c: sql.Cte, names: Vec<str>, path: Vec<str>) -> Option<u64> {
+    if path.len() > 2 || path.len() == 2 && !std.text.eq_ignore_ascii_case(path[0], c.name) { return .None }
+    for i in 0..names.len() { if std.text.eq_ignore_ascii_case(names[i], path[path.len() - 1]) { return .Some(i) } }
+    .None
+}
+
+/// How two results of `f` make the one over the rows of both, if they do.
+priv fn merged_by(f: sql.Call) -> Option<str> {
+    if f.ignore is .Some(_) || f.args.len() != 1 { return .None }
+    match f.name {
+        "last" | "min" | "max" | "sum" | "count" | "any_value" | "first" => .Some(f.name.clone()),
+        "bool_and" => .Some("min"),
+        "bool_or" => .Some("max"),
+        _ => .None,
+    }
+}
+
+/// Names of tables that no query can say.
+priv const FRESH: str = "\u{1}fresh"
+priv const STATE: str = "\u{1}state"
+priv const FOUND: str = "\u{1}found"
+priv const PAST: str = "\u{1}past"
+priv const FOLDED: str = "\u{1}folded"
+
+priv fn quoted(s: str) -> str { "\"${s.replace("\"", "\"\"")}\"" }
+
+/// `c0, c1, ..`, with something before each.
+priv fn numbered_columns(n: u64, before: str) -> str { std.text.join(["${before}c$i" for i in 0..n], ", ") }
+
+/// Whether two rows have the same key.
+priv fn same_key(folds: Vec<(Fold, sql.Expr)>, a: str, b: str) -> str {
+    std.text.join(["$a.c$i IS NOT DISTINCT FROM $b.c$i" for i in 0..folds.len() if folds[i].0 == .Key], " AND ")
+}
+
+priv fn said_as(text: str) -> sql.Query fails { exec.Error } { sql.parse(text) catch { e => fail wrong("${e.what} in $text") } }
+
+/// The rows of table `from` as one for each key, with columns `c0`, `c1` and so on. `around` can filter them.
+priv fn folded_query(c: sql.Cte, names: Vec<str>, folds: Vec<(Fold, sql.Expr)>, from: str, around: str) -> sql.Query fails { exec.Error } {
+    let columns: str = std.text.join([quoted(n) for n in names], ", ")
+    let keys: str = std.text.join([quoted(names[i]) for i in 0..names.len() if folds[i].0 == .Key], ", ")
+    let q: sql.Query = said_as("SELECT $columns FROM ${quoted(from)} AS ${quoted(c.name)} ($columns) $around GROUP BY $keys")?
+    let .Select { select } = q.body.clone() else { return q }
+    for i in 0..names.len() {
+        select.items[i].alias = "c$i"
+        select.items[i].expr = folds[i].1.clone()
+    }
+    q.body = .Select { select: move select }
+    q
+}
+
+/// The query over the rows of a turn: with [[STATE]], the rows for keys that are new or whose row is another now.
+priv fn fold_query(c: sql.Cte, names: Vec<str>, folds: Vec<(Fold, sql.Expr)>) -> sql.Query fails { exec.Error } {
+    let n: u64 = names.len()
+    let again: bool = needs_past(folds)
+    let mine: sql.Query = if !again { folded_query(c, names, folds, FRESH, "")? } else {
+        let alike: Vec<str> = ["f.c$i IS NOT DISTINCT FROM ${quoted(c.name)}.${quoted(names[i])}" for i in 0..n if folds[i].0 == .Key]
+        folded_query(c, names, folds, PAST, "WHERE EXISTS (SELECT 1 FROM ${quoted(FRESH)} AS f (${numbered_columns(n, "")}) WHERE ${std.text.join(alike, " AND ")})")?
+    }
+    let items: Vec<str> = []
+    for i in 0..n {
+        let both: str = match folds[i].0 {
+            .Kept(.Some(by)) if !again => match by {
+                "min" => "least(d.c$i, s.c$i)",
+                "max" => "greatest(d.c$i, s.c$i)",
+                "sum" => "coalesce(d.c$i + s.c$i, d.c$i, s.c$i)",
+                "count" => "d.c$i + coalesce(s.c$i, 0)",
+                "any_value" => "coalesce(s.c$i, d.c$i)",
+                "first" => "CASE WHEN s.here THEN s.c$i ELSE d.c$i END",
+                _ => "d.c$i",
+            },
+            _ => "d.c$i",
+        }
+        items.push("$both AS c$i")
+    }
+    let new: Vec<str> = ["m.c$i IS DISTINCT FROM m.o$i" for i in 0..n if folds[i].0 != .Key]
+    let old: Vec<str> = ["s.c$i AS o$i" for i in 0..n]
+    let q: sql.Query = said_as("SELECT ${numbered_columns(n, "m.")} FROM (SELECT ${std.text.join(items, ", ")}, ${std.text.join(old, ", ")}, s.here FROM ${quoted(FOLDED)} AS d LEFT JOIN (SELECT *, TRUE AS here FROM ${quoted(STATE)} AS t (${numbered_columns(n, "")})) AS s ON ${same_key(folds, "d", "s")}) AS m WHERE m.here IS NULL${std.text.join([" OR $x" for x in new], "")}")?
+    q.with = [sql.Cte { name: FOLDED.clone(), recursive: false, columns: [], query: [move mine] }]
+    q
+}
+
+priv fn merge_query(folds: Vec<(Fold, sql.Expr)>) -> sql.Query fails { exec.Error } {
+    let n: u64 = folds.len()
+    let c: str = "(${numbered_columns(n, "")})"
+    said_as("SELECT * FROM ${quoted(STATE)} AS s $c WHERE NOT EXISTS (SELECT 1 FROM ${quoted(FOUND)} AS f $c WHERE ${same_key(folds, "f", "s")}) UNION ALL SELECT * FROM ${quoted(FOUND)}")?
+}
+
+priv fn needs_past(folds: Vec<(Fold, sql.Expr)>) -> bool { folds.any(|f: (Fold, sql.Expr)| -> bool { f.0 == .Kept(.None) }) }
+
+/// A shared query that stands for a table which the recursion fills, called `name` from here on.
+priv fn stand_in(mut b: Binder, name: str, output: Vec<Output>) -> u64 {
+    let q: u64 = b.shared.len()
+    b.shared.push(SharedQuery { plan: Plan.One, output: output.clone() })
+    let top: u64 = b.scopes.len() - 1
+    b.scopes[top].ctes.push(CteName { name: name.clone(), query: q })
+    q
+}
+
+/// Columns like those of `output`, with the types `typs`.
+priv fn columns_like(mut b: Binder, output: Vec<Output>, typs: Vec<exec.Type>) -> Vec<Output> {
+    [Output { id: new_column(mut b, output[i].name, typs[i]), name: output[i].name.clone() } for i in 0..output.len()]
+}
+
+/// Binds `q`, whose columns get the types `typs`.
+priv fn bind_typed(mut b: Binder, q: sql.Query, typs: Vec<exec.Type>) -> Plan fails { exec.Error } {
+    let (p, out) = bind_query(mut b, q)?
+    let items: Vec<(u64, exec.Ex)> = []
+    for i in 0..out.len() { items.push((new_column(mut b, "", typs[i]), in_session(b, cast(col(b, out[i].id), typs[i])?)?)) }
+    Plan.Project { input: independent_alone(mut b, unsorted(p))?, items: move items }
+}
+
+/// Binds the clause for a recursion whose base has the columns `raw`. Returns also the columns of the table by key.
+priv fn bind_keyed(mut b: Binder, c: sql.Cte, raw: Vec<Output>) -> (Keyed, Vec<Output>) fails { exec.Error } {
+    let names: Vec<str> = [o.name.clone() for o in raw]
+    let folds: Vec<(Fold, sql.Expr)> = folds_of(c, names)?
+    b.scopes.push(empty_scope())
+    let fresh: u64 = stand_in(mut b, FRESH, raw)
+    // The aggregates decide the types.
+    let (_, made) = bind_query(mut b, folded_query(c, names, folds, FRESH, "")?)?
+    let typs: Vec<exec.Type> = [if b.columns[o.id].typ == .Null { exec.Type.Int } else { b.columns[o.id].typ } for o in made]
+    let (out, found) = (columns_like(mut b, raw, typs), columns_like(mut b, raw, typs))
+    let state: u64 = stand_in(mut b, STATE, out)
+    let changed: u64 = stand_in(mut b, FOUND, found)
+    let past: Option<u64> = if needs_past(folds) { .Some(stand_in(mut b, PAST, raw)) } else { .None }
+    let fold: Plan = bind_typed(mut b, fold_query(c, names, folds)?, typs)?
+    let merge: Plan = bind_typed(mut b, merge_query(folds)?, typs)?
+    let top: u64 = b.scopes.len() - 1
+    b.scopes.truncate(top)
+    let k = Keyed { fresh: fresh, state: state, found: changed, past: past, raw_ids: [o.id for o in raw], found_ids: [o.id for o in found], fold: move fold, merge: move merge }
+    (move k, move out)
+}
+
+/// A `UNION` with `USING KEY` that doesn't read itself: its rows by key.
+priv fn once_by_key(mut b: Binder, c: sql.Cte) -> sql.Query fails { exec.Error } {
+    let q: sql.Query = plain_query(c.query[0])
+    let .Set { op, named, left, right, .. } = q.body.clone() else { return q }
+    if op != .Union { return q }
+    let (_, out) = bind_query(mut b, q)?
+    if c.columns.len() > out.len() { fail wrong("${c.name} names more columns than its query returns") }
+    let names: Vec<str> = [if i < c.columns.len() { c.columns[i].clone() } else { out[i].name.clone() } for i in 0..out.len()]
+    q.body = .Set { op: op, all: true, named: named, left: left, right: right }
+    let whole: sql.Query = folded_query(c, names, folds_of(c, names)?, PAST, "")?
+    whole.with = [sql.Cte { name: PAST.clone(), recursive: false, columns: [], query: [move q] }]
+    let .Select { select } = whole.body.clone() else { return whole }
+    for i in 0..names.len() { select.items[i].alias = names[i].clone() }
+    whole.body = .Select { select: move select }
+    whole
+}
+
+/// Fills [[Keyed.found]] and [[Keyed.state]] after a turn whose rows are table `raw`. Returns the changed rows.
+priv fn fold_turn(mut r: Runner, k: Keyed, raw: u64, ids: Vec<u64>, values: Vec<exec.Ex>, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    r.made[k.fresh] = .Some(raw)
+    if k.past is .Some(p) {
+        let all: u64 = if r.made[p] is .Some(before) { exec.set_op(mut r.ctx, .UnionAll, before, raw)? } else { raw }
+        r.made[p] = .Some(all)
+    }
+    let fold: Pipe = lower(mut r, k.fold.with_params(values)?, [], pool)?
+    let t: u64 = finish(mut r, fold, .Collect { ids: k.fold.outputs() }, pool)?
+    let found: u64 = r.ctx.alias(t, k.fold.outputs(), k.found_ids)
+    r.made[k.found] = .Some(found)
+    if r.ctx.rows(found) > 0 {
+        let merge: Pipe = lower(mut r, k.merge, [], pool)?
+        let u: u64 = finish(mut r, merge, .Collect { ids: k.merge.outputs() }, pool)?
+        r.made[k.state] = .Some(r.ctx.alias(u, k.merge.outputs(), ids))
+    }
+    r.ctx.alias(found, k.found_ids, ids)
+}
+
+/// The rows of a recursion with `USING KEY`. `first` is the table of its base.
+priv fn recurse_keyed(mut r: Runner, first: u64, step: Plan, ids: Vec<u64>, step_ids: Vec<u64>, c: Cycle, k: Keyed, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let none: Pipe = lower(mut r, Plan.Rows { ids: ids.clone(), rows: [] }, [], pool)?
+    r.made[k.state] = .Some(finish(mut r, none, .Collect { ids: ids.clone() }, pool)?)
+    let fixed: Plan = settled(mut r, step, c, pool)?
+    let shared: Vec<Plan> = [r.shared[q].clone() for q in c.shared]
+    let raw: u64 = first
+    let turns: u64 = 0
+    let m: exec.Mark = r.ctx.mark()
+    loop {
+        let changed: u64 = fold_turn(mut r, k, raw, ids, r.values, pool)?
+        // `UNION ALL` goes on with all rows that a turn made, `UNION` with those of keys that it changed.
+        let work: u64 = if c.all { raw } else { changed }
+        if r.ctx.rows(work) == 0 { break }
+        turns += 1
+        r.made[c.work] = .Some(work)
+        let values: Vec<exec.Ex> = turn_values(mut r, c, shared, pool)?
+        let next: Pipe = lower(mut r, fixed.with_params(values)?, [], pool)?
+        let t: u64 = finish(mut r, next, .Collect { ids: step_ids.clone() }, pool)?
+        raw = drop_turn(mut r, c, m, [r.ctx.alias(t, step_ids, k.raw_ids)])[0]
+    }
+    let out: u64 = r.made[k.state] ?? first
+    r.trace.push("recursion: $turns turns, ${r.ctx.rows(out)} keys")
+    out
+}

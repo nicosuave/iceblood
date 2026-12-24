@@ -55,6 +55,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [shared-cache](shared-cache/README.md) | Queries side by side on a server whose engines share a cache, and pairs that could wait for each other |
 | [memory](memory/README.md) | Peak private memory of queries under a low `--memory`, and the error past it |
+| [shell](shell/README.md) | The interactive shell on a pseudo-terminal: editing, history, Ctrl-C, dot commands, and scripts from a pipe |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [tracing](tracing/README.md) | Profiles, and traces through a real OpenTelemetry Collector and past broken ones; what they cost |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
