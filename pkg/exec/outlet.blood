@@ -3,7 +3,7 @@
 /// Each worker encodes what it gathered as soon as that fills a row group, and forgets it. So a query whose rows go
 /// into a table takes the memory of a row group for each worker, however many rows there are, and no step waits for
 /// another. DuckDB's `PhysicalBatchCopyToFile` and Spark's writers work this way too. Rows that don't fill a row group
-/// at the end are the query's answer, as if there were no outlet.
+/// at the end are the query's answer, as if there were no outlet. Those of a partitioned table go through [[Piles]].
 namespace exec
 
 /// Row groups on their way.
@@ -18,13 +18,18 @@ pub struct Outlet {
     /// How many are in it, and how many more it takes.
     priv full: std.sync.Semaphore,
     priv free: std.sync.Semaphore,
+    /// How the rows go into partitions. Without any they are all in one.
+    priv splits: Vec<Split>,
+    priv piles: std.sync.Mutex<Piles>,
+    /// Bytes that piles may take together.
+    priv room: u64,
     /// Set when nobody wants more.
     priv shut: std.sync.Atomic<bool>,
 }
 
 pub enum Sent {
-    /// `rows` rows as `chunks`, and the leading columns of all the rows that were gathered with them.
-    Group { rows: u64, chunks: Vec<pqwrite.Chunk>, lead: Vec<Col> }
+    /// `rows` rows of partition `part` as `chunks`, and the leading columns of all the rows that were gathered with them.
+    Group { rows: u64, chunks: Vec<pqwrite.Chunk>, lead: Vec<Col>, part: Vec<iceberg.Datum> }
     /// A row group can't be written. The query stops.
     Bad { error: pqwrite.WriteError }
     /// The scan starts over: what came so far doesn't count.
@@ -32,8 +37,8 @@ pub enum Sent {
 }
 
 /// Room for `waiting` row groups that nobody has taken yet.
-pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = []) -> Outlet {
-    Outlet { schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0) -> Outlet {
+    Outlet { schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
 }
 
 /// The next thing sent. None after [[Outlet.end]].
@@ -51,8 +56,9 @@ pub fn Outlet.end(o: Outlet) { o.full.release(1) }
 pub fn Outlet.shut(o: Outlet) { o.shut.store(true, .Release) }
 
 pub fn Outlet.close(move o: Outlet) {
-    let Outlet { queue, .. } = move o
+    let Outlet { queue, piles, .. } = move o
     let _ = queue.into_inner()
+    let _ = piles.into_inner()
 }
 
 /// Which of the `n` rows with leading columns `lead` go into files.
@@ -73,10 +79,35 @@ fn Outlet.put(o: Outlet, move s: Sent) {
     o.full.release(1)
 }
 
+/// Says that the query starts over.
+pub fn Outlet.restart(o: Outlet) {
+    o.clear_piles()
+    o.put(.Again)
+}
+
+/// Sends a row group, or why there is none. Says whether there is one.
+fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, rows: u64, move lead: Vec<Col>, part: Vec<iceberg.Datum>) -> bool {
+    match move made {
+        .Ok(chunks) => o.put(.Group { rows: rows, chunks: move chunks, lead: move lead, part: part.clone() }),
+        .Err(e) => {
+            o.put(.Bad { error: e })
+            return false
+        }
+    }
+    true
+}
+
 /// Sends what the worker gathered, once it is a row group or takes more than its room.
 pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet) {
     let p: view Prog = cx.progs[w.branch]
     if w.error is .Some(_) || w.fed == 0 || (w.fed + BATCH <= o.opt.group_rows && w.gathered(p) <= std.num.max(p.room, w.floor * 2)) { return }
+    w.hand_all(cx, o)
+}
+
+/// Sends all that the worker gathered.
+pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet) {
+    let p: view Prog = cx.progs[w.branch]
+    if w.error is .Some(_) || w.fed == 0 { return }
     if o.shut.load(.Acquire) { return w.stop(.Disk { what: "the rows can't be written" }) }
     let cols: Vec<Col> = [Col.new(p.meta[r.to_u64()].typ, 0) for r in p.outs]
     let r = Rows { n: w.fed, cols: std.mem.replace<Vec<Col>>(mut w.cols, move cols) }
@@ -86,7 +117,11 @@ pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet) {
     let n: u64 = if o.lead > 0 { order.len() } else { r.n }
     // Most statements write all rows or none, and then there is nothing to pick.
     if n == r.n { order.clear() }
-    if n == 0 { o.put(.Group { rows: 0, chunks: [], lead: std.mem.take(mut lead) }) }
+    if n == 0 || (o.splits.len() > 0 && o.lead > 0) { o.put(.Group { rows: 0, chunks: [], lead: std.mem.take(mut lead), part: [] }) }
+    if n > 0 && o.splits.len() > 0 {
+        if !o.pile_up(mut r, order, [p.meta[x.to_u64()].names for x in p.outs], w.own, cx.dicts) { return w.stop(.Disk { what: "the rows can't be written" }) }
+        n = 0
+    }
     // A join can make many rows of a batch.
     let parts: u64 = (n + o.opt.group_rows - 1) / o.opt.group_rows
     let none: parquet.StrTable = parquet.StrTable.new()
@@ -101,13 +136,7 @@ pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet) {
             }
             out
         }
-        match move made {
-            .Ok(chunks) => o.put(.Group { rows: to - from, chunks: move chunks, lead: std.mem.take(mut lead) }),
-            .Err(e) => {
-                o.put(.Bad { error: e })
-                return w.stop(.Disk { what: "the rows can't be written" })
-            }
-        }
+        if !o.send_made(move made, to - from, std.mem.take(mut lead), []) { return w.stop(.Disk { what: "the rows can't be written" }) }
     }
     w.forget(cx)
     w.floor = w.gathered(p)
@@ -192,7 +221,7 @@ fn Line.send(mut l: Line, o: Outlet) {
 /// Sends a table's rows in order, with columns `ids`, as row groups that are encoded straight from where the rows
 /// are: [[sort]] would copy them all first, and write a table on disk once more. Says whether it did.
 pub fn pour_sorted(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64>, o: Outlet) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
-    if keys.len() == 0 { return false }
+    if keys.len() == 0 || o.splits.len() > 0 { return false }
     if cx.on_disk(table) && cx.run_ranges(table, keys[0])? is .Some(ranges) {
         for w in ranges {
             let m: Mark = cx.mark()
@@ -267,7 +296,7 @@ priv fn send_group(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, k: u64
     let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try encode_sorted(cx, r, cols, order, at, o)
     match move made {
         .Ok(chunks) => {
-            let one: Vec<(u64, Sent)> = [(k, .Group { rows: at.1 - at.0, chunks: move chunks, lead: [] })]
+            let one: Vec<(u64, Sent)> = [(k, .Group { rows: at.1 - at.0, chunks: move chunks, lead: [], part: [] })]
             line.with(|mut l: Line| -> () {
                 while one.try_pop() is .Some(x) { l.waiting.push(move x) }
                 l.send(o)

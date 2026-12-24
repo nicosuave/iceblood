@@ -109,7 +109,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`) |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`) |
 
 ## Caching
 
@@ -139,7 +139,7 @@ Independently of this, operators spill once what they count exceeds their budget
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
 - **In-memory exceptions**: Non-equi joins (joins without an equality predicate), window functions without `PARTITION BY`, and `list()` states currently have to fit in memory.
-- **Large pages (Linux)**: when THP is in `madvise` mode (the common default), iceblood restarts itself once with `GLIBC_TUNABLES` that enable 2 MB transparent huge pages. `glibc.malloc.hugetlb=1` covers the main heap and large blocks. Commands and the shell also set `top_pad` to 64 MB and `mmap_threshold` to 32 MB, which map the heaps of worker threads whole instead of growing them by a few 4 KB pages: large aggregations and joins take fewer page faults, and the process exits faster. Peak memory grows by up to 2 MB for each worker and heap. `iceblood serve` doesn't, as `malloc_trim` can't give such heaps back. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
+- **Large pages (Linux)**: when THP is in `madvise` mode (the common default), iceblood restarts itself once with `GLIBC_TUNABLES` that enable 2 MB transparent huge pages. `glibc.malloc.hugetlb=1` covers the main heap and large blocks. Commands and the shell also set `top_pad` to 64 MB and `mmap_threshold` to 32 MB, which map the heaps of worker threads whole instead of growing them by a few 4 KB pages: large aggregations and joins take fewer page faults, and the process exits faster. Peak memory grows by up to 2 MB for each worker and heap. `iceblood serve` doesn't, as `malloc_trim` can't give such heaps back, nor does a command with `--memory` below 2000. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
 
 ## Benchmarks
 

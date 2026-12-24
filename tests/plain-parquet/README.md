@@ -9,6 +9,7 @@ python3 large_pages.py path/to/iceblood              # pages and dictionaries of
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 python3 write_reals.py path/to/iceblood ..           # seconds to write reals, for several builds and DuckDB
+python3 write_lists.py path/to/iceblood ..           # the same for lists, maps and structs of strings
 ```
 
 `write.py` reads what iceblood wrote with DuckDB and pyarrow, and compares the names of files, and which statements are

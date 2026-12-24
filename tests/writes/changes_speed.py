@@ -21,6 +21,7 @@ STEPS = [
     ("update, 1%", "update t set price = price + 1 where k % 100 = 6"),
     ("update from, every row", "update t set price = s.p from s where t.id = s.id"),
     ("merge, 90% and 10% new", "merge into t using s2 on t.id = s2.id when matched then update set price = s2.p when not matched then insert (id, price, name) values (s2.id, s2.p, 'new')"),
+    ("merge, 8% by a computed key", "merge into t using (select id * (case when id % 2 = 0 then 1 else -1 end) as j, p from s where id % 25 < 2) u on t.id = u.j when matched then update set price = u.p when not matched then insert (id, price) values (u.j, u.p)"),
     ("merge, delete and update", "merge into t using s on t.id = s.id when matched and t.k % 2 = 0 then delete when matched then update set price = s.p, name = 'x' || t.name"),
     ("delete, 60%", "delete from t where k % 10 < 6"),
 ]

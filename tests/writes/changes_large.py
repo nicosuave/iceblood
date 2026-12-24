@@ -75,7 +75,7 @@ try:
     db.execute(f"create table t0 as {T}"); db.execute(f"create table s as {S}")
     must(f"create table s as {S}"); must(f"create table twice as {TWICE}")
     for n in range(rounds):
-        version, part = rnd.choice([2, 2, 3]), rnd.choice(["", "", "", " partitioned by (bucket(4, id))"])
+        version, part = rnd.choice([2, 2, 3]), rnd.choice(["", "", " partitioned by (bucket(4, id))", " partitioned by (bucket(60, id))"])
         memory = rnd.choice([[], ["--memory", "60"], ["--memory", "250"]])
         make = f"create or replace table t{part} with ('format-version' = '{version}') as {T}"
         must(make); db.execute("create or replace table t as from t0")
