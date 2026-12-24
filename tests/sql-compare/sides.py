@@ -1,5 +1,5 @@
 # sides.py BIN SEED N: UNION ALLs whose sides each end in a grouping over joins, as TPC-DS Q5, Q33, Q60 and Q80 have
-# them, with the sides run together and with `--without together`. Against DuckDB, over the tables of mk.py.
+# them, or in a join of two groupings as in Q77, with the sides run together and with `--without together`. Against DuckDB, over the tables of mk.py.
 from place import TESTS
 import csv, io, random, re, subprocess, sys, threading, duckdb
 
@@ -8,7 +8,7 @@ R = random.Random(seed)
 db = duckdb.connect()
 TABLES = ['t1', 't2', 't3', 't5']
 for t in TABLES: db.execute(f"create view {t} as from '{TESTS}/fuzz/lake/{t}.parquet'")
-AGGS = ['count(*)', 'sum(a.m)', 'min(a.id)', 'max(b.id)', 'count(b.g)', 'sum(0)', 'sum(a.id)', 'count(distinct a.g)', 'max(a.m)', 'sum(1)', 'min(b.s)']
+NUMBERS = ['count(*)', 'sum(a.m)', 'min(a.id)', 'max(b.id)', 'count(b.g)', 'sum(0)', 'sum(a.id)', 'count(distinct a.g)', 'max(a.m)', 'sum(1)']
 
 
 def side(kinds, keys, number):
@@ -28,11 +28,22 @@ def side(kinds, keys, number):
     return out
 
 
+def pair(number, keys):
+    """One side that joins two groupings: what was sold with what came back."""
+    key = {1: 'a.g % 5', 2: 'b.s'}[keys]
+    def one():
+        t, u = R.choice(TABLES), R.choice(TABLES)
+        few = R.choice(['', f' where a.id < {R.randrange(1, 60)}', f' where b.g > {R.randrange(4)}', ' where a.id < 0'])
+        return f"select {key} y, {R.choice(NUMBERS)} v, {R.choice(NUMBERS)} w from {t} a join {u} b on a.{R.choice(['k', 'g', 'id'])} = b.id{few} group by {key}"
+    how = R.choice(['join', 'left join', 'left join', 'semi join', 'anti join', 'full join'])
+    out = 'l.y, l.v v0, l.w v1, l.v v2' if how in ('semi join', 'anti join') else 'l.y, l.v v0, r.v v1, coalesce(l.w, 0) - coalesce(r.w, 0) v2'
+    return f'select {number} n, {out} from ({one()}) l {how} ({one()}) r on l.y = r.y' + R.choice(['', '', ' where l.v > 3'])
+
+
 def query():
     keys = R.choice([0, 1, 1, 1, 2, 2])
     # All sides give numbers in the same columns, but not from the same aggregate.
-    numbers = [a for a in AGGS if 'b.s' not in a]
-    body = ' union all '.join(side(lambda i: R.choice(numbers), keys, n) for n in range(R.randrange(2, 5)))
+    body = ' union all '.join(pair(n, keys) if keys and R.random() < 0.25 else side(lambda i: R.choice(NUMBERS), keys, n) for n in range(R.randrange(2, 5)))
     y = 'y, ' if keys else ''
     shape = R.random()
     if shape < 0.4: return body
