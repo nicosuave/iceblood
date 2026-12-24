@@ -183,17 +183,24 @@ priv fn encode(c: Col, from: u64, n: u64, names: Option<view parquet.StrTable>, 
     // The strings used here, in the order they come, and their new numbers.
     let used: Vec<u64> = []
     if names is .Some(t) {
-        grow_with(mut place, t.len(), -1)
+        // Rows that a worker gathered together have strings numbered close to each other.
+        let (least, most): (u64, u64) = (std.u64.MAX, 0)
+        for i in 0..n {
+            if !c.has(from + i) { continue }
+            least = std.num.min(least, xs[i].to_u64())
+            most = std.num.max(most, xs[i].to_u64())
+        }
+        if least <= most { grow_with(mut place, most - least + 1, -1) }
         for i in 0..n {
             if !c.has(from + i) { continue }
             let id: u64 = xs[i].to_u64()
-            if place[id] < 0 {
-                place[id] = used.len().to_i64()
+            if place[id - least] < 0 {
+                place[id - least] = used.len().to_i64()
                 used.push(id)
             }
-            xs[i] = place[id]
+            xs[i] = place[id - least]
         }
-        for id in used { place[id] = -1 }
+        for id in used { place[id - least] = -1 }
     }
     let (lo, hi) = slice_bounds(xs)
     if !c.nulls {
@@ -885,7 +892,7 @@ pub fn read_column(disk: Disk, k: Chunk, at: u64, width: u64) -> Col needs { std
 pub fn Context.on_disk(cx: Context, table: u64) -> bool { cx.stores[cx.tables[table].store].chunks.len() > 0 }
 
 /// Brings a table into memory, for what needs all of it at once or reads its values by row.
-pub fn Context.load(mut cx: Context, table: u64) needs { std.sys.Fs } fails { Error } {
+pub fn Context.load(mut cx: Context, table: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let store: u64 = cx.tables[table].store
     if cx.stores[store].chunks.len() == 0 { return }
     let chunks: Vec<Chunk> = std.mem.replace<Vec<Chunk>>(mut cx.stores[store].chunks, [])
@@ -893,32 +900,55 @@ pub fn Context.load(mut cx: Context, table: u64) needs { std.sys.Fs } fails { Er
     cx.stores[store] = move out
 }
 
-/// The rows of stretches with columns of these types.
-priv fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>) -> Rows needs { std.sys.Fs } fails { Error } {
-    let n: u64 = 0
-    for k in chunks { n += k.n }
-    let out = Rows { n: 0, cols: [] }
-    let dicts: Vec<parquet.StrTable> = []
-    for t in kinds {
-        out.cols.push(Col.new(t, 0))
-        out.cols[out.cols.len() - 1].vals.reserve(n)
-        dicts.push(parquet.StrTable.new())
-    }
-    for k in chunks {
-        let (part, names) = read_chunk(cx.disk, k, .None)?
-        for c in 0..out.cols.len() {
-            if names[c].len() > 0 { adopt(mut part.cols[c], names[c], mut dicts[c]) }
-            out.cols[c].join(part.cols[c])
+/// A decoded chunk, with its strings by column.
+priv struct Loaded {
+    rows: Rows,
+    names: Vec<parquet.StrTable>,
+    error: Option<Error> = .None,
+}
+
+/// The rows of stretches with columns of these types. Workers decode the chunks, and the dictionaries of a column's
+/// chunks are united, so that equal strings have one number.
+priv fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>) -> Rows needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let c: view Context = cx
+    let every: Vec<u64> = [i for i in 0..chunks.len()]
+    let all: Vec<Loaded> = std.tasks.par_map_dynamic<u64, Loaded>(every, 1, |i: u64| -> Loaded {
+        let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(c.disk, chunks[i], .None)
+        match move got {
+            .Ok((rows, names)) => Loaded { rows: move rows, names: move names },
+            .Err(e) => Loaded { rows: Rows { n: 0, cols: [] }, names: [], error: .Some(move e) },
         }
-        out.n += part.n
+    })
+    let n: u64 = 0
+    for x in all {
+        if x.error is .Some(e) { fail e.clone() }
+        n += x.rows.n
     }
-    let k: u64 = 0
-    for d in move dicts {
-        if out.cols[k].typ.is_bytes() { out.cols[k].dict = cx.add_dict(move d) }
-        k += 1
+    let out = Rows { n: n, cols: [] }
+    for k in 0..kinds.len() {
+        let maps: Vec<Vec<i64>> = []
+        let col: Col = Col.new(kinds[k], 0)
+        if kinds[k].is_bytes() {
+            // The first takes in the others when there are few strings.
+            let each: Vec<parquet.StrTable> = [parquet.StrTable.new()]
+            for x in mut all { each.push(std.mem.replace<parquet.StrTable>(mut x.names[k], parquet.StrTable.gone())) }
+            let (one, became) = parquet.StrTable.unite(move each)
+            maps = move became
+            col.dict = cx.add_dict(move one)
+        }
+        col.vals.reserve(n)
+        for i in 0..all.len() {
+            let part: Col = std.mem.replace<Col>(mut all[i].rows.cols[k], Col.new(kinds[k], 0))
+            if maps.len() > 0 && maps[i + 1].len() > 0 { renumber(mut part, maps[i + 1]) }
+            col.join(part)
+        }
+        out.cols.push(move col)
     }
     out
 }
+
+@overflow(wrap)
+priv fn renumber(mut c: Col, map: Vec<i64>) { for i in 0..c.vals.len() { if c.has(i) { c.vals[i] = map[c.vals[i].to_u64()] } } }
 
 /// How much a context held at some time.
 @derive(Copy, Eq, Show)
@@ -950,7 +980,7 @@ pub fn Context.piece_end(cx: Context, table: u64, from: u64, rows: u64) -> (u64,
 }
 
 /// Stretches `from..to` of `table` as a table in memory.
-pub fn Context.piece(mut cx: Context, table: u64, from: u64, to: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+pub fn Context.piece(mut cx: Context, table: u64, from: u64, to: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let store: u64 = cx.tables[table].store
     let chunks: Vec<Chunk> = cx.stores[store].chunks[from..to].to_vec()
     let kinds: Vec<Type> = [c.typ for c in cx.stores[store].cols]
@@ -984,14 +1014,65 @@ pub fn Context.stretches(mut cx: Context, table: u64) -> Vec<Chunk> needs { std.
     let r: view Rows = cx.stores[cx.tables[table].store]
     if r.chunks.len() > 0 || r.n == 0 { return r.chunks.clone() }
     cx.make_dir()?
-    let r: view Rows = cx.stores[cx.tables[table].store]
-    let names: Vec<Names> = []
-    for c in r.cols { names.push(if c.typ.is_bytes() { .Shared(c.dict) } else { .None }) }
+    let c: view Context = cx
+    let r: view Rows = c.stores[c.tables[table].store]
+    // Every stretch has its own copy of the strings that its rows use. Where a few very long ones repeat, such as a
+    // group's list in each of its rows, stretches are so long that the copies take no more than the rows.
+    let long: u64 = 0
+    for x in r.cols {
+        if !x.typ.is_bytes() { continue }
+        let d: view parquet.StrTable = c.dicts[x.dict]
+        if d.len() > 0 && d.len() < r.n / 4 && d.size() / d.len() >= LONG_TEXT { long += d.size() }
+    }
+    let rows: Option<u64> = if long == 0 { .None } else { .Some(std.num.max(CHUNK, long / (8 * r.cols.len()))) }
+    let step: u64 = rows.unwrap_or(CHUNK * CHUNKS_A_FILE)
+    let from: Vec<u64> = []
+    let at: u64 = 0
+    while at < r.n {
+        from.push(at)
+        at += step
+    }
+    let names: Vec<Names> = [if x.typ.is_bytes() { Names.Shared(x.dict) } else { Names.None } for x in r.cols]
+    let made: Vec<Written> = std.tasks.par_map_dynamic<u64, Written>(from, 1, |at: u64| -> Written {
+        let out = Written { chunks: [] }
+        c.write_stretches(r, names, at, std.num.min(at + step, r.n), rows, mut out.chunks) catch { e => { out.error = .Some(e.clone()) } }
+        out
+    })
+    let out: Vec<Chunk> = []
+    for w in move made {
+        if w.error is .Some(e) { fail e.clone() }
+        for k in w.chunks { out.push(k.clone()) }
+    }
+    out
+}
+
+/// Writes rows `from..to` of a table in stretches of `rows`, or if that is None as [[rows_at_once]] has it, starting
+/// another file whenever one has much text.
+priv fn Context.write_stretches(cx: Context, r: Rows, names: Vec<Names>, from: u64, to: u64, rows: Option<u64>, mut out: Vec<Chunk>) needs { std.sys.Fs } fails { Error } {
     let path: str = cx.new_path()
     let bytes: Vec<u8> = []
-    let out: Vec<Chunk> = encode_rows(r, names, [], cx.dicts, path, mut [], mut bytes)
+    let place: Vec<i64> = []
+    let i: u64 = from
+    while i < to {
+        let n: u64 = std.num.min(match rows { .Some(k) => k, .None => rows_at_once(r, names, [], cx.dicts, i) }, to - i)
+        out.push(Chunk { path: path.clone(), n: n, segs: [encode(r.cols[c], i, n, table_of([], cx.dicts, names[c]), mut place, mut bytes) for c in 0..r.cols.len()] })
+        i += n
+        if bytes.len() < CHUNK_TEXT || i == to { continue }
+        save(cx.disk, path, std.mem.replace<Vec<u8>>(mut bytes, []))?
+        path = cx.new_path()
+    }
     save(cx.disk, path, move bytes)?
-    out
+}
+
+/// Average bytes from which on a column's strings are very long.
+priv const LONG_TEXT: u64 = 1_048_576
+
+/// Chunks that a worker writes at a time, in one file unless they have much text.
+priv const CHUNKS_A_FILE: u64 = 4
+
+priv struct Written {
+    chunks: Vec<Chunk>,
+    error: Option<Error> = .None,
 }
 
 /// A table of the rows of others, which have the same columns in the same places. It has the first
@@ -1086,7 +1167,11 @@ pub fn Context.keep_since(mut cx: Context, m: Mark, tables: Vec<u64>) -> Option<
 /// Moves a table to disk.
 pub fn Context.evict(mut cx: Context, table: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let chunks: Vec<Chunk> = cx.stretches(table)?
-    if chunks.len() == 0 { return }
+    if chunks.len() > 0 { cx.leave(table, move chunks) }
+}
+
+/// Drops a table's rows from memory that are in `chunks` too.
+pub fn Context.leave(mut cx: Context, table: u64, move chunks: Vec<Chunk>) {
     let store: u64 = cx.tables[table].store
     let cols: Vec<Col> = []
     for c in cx.stores[store].cols { cols.push(Col.new(c.typ, 0)) }

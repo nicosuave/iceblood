@@ -233,12 +233,28 @@ pub fn Context.finish_merged(cx: Context, p: Prog, move given: Part, move own: V
 
 // ---- Joins ----
 
-/// The first join whose build side is on disk and can be split by key.
+/// The first join whose build side takes too much memory and can be split by key.
 pub fn Context.join_apart(cx: Context, p: Pipeline) -> Option<u64> {
+    if cx.disk.memory == std.u64.MAX { return .None }
+    // An end that gathers next to nothing leaves more for the build sides.
+    let most: u64 = if few_kept(p.finish) { cx.disk.memory / 4 * 3 } else { cx.disk.memory / 2 }
+    let taken: u64 = 0
     for i in 0..p.steps.len() {
-        if p.steps[i] is .Join { join } && cx.on_disk(join.build) && join.probe.len() > 0 && !join.null_aware { return .Some(i) }
+        let .Join { join } = p.steps[i] else { continue }
+        let need: u64 = cx.size(join.build) + cx.rows(join.build) * 16
+        if join.probe.len() > 0 && !join.null_aware && cx.disk.pinned != .Some(join.build) && cx.too_large(join.build) && taken + need > most { return .Some(i) }
+        taken += need
     }
     .None
+}
+
+/// Whether what a pipeline leaves, and holds until then, is small whatever its input.
+priv fn few_kept(f: Finish) -> bool {
+    match f {
+        .Aggregate { keys, aggs, .. } => keys.len() == 0 && !aggs.any(|a: Agg| -> bool { a.distinct || a.kind is .Near(_) }),
+        .Top { limit, offset, .. } => std.u64.saturating_add(limit, offset) <= BATCH,
+        _ => false,
+    }
 }
 
 /// Whether a table the pipeline reads is on disk.
@@ -249,25 +265,18 @@ pub fn Context.reads_disk(cx: Context, p: Pipeline) -> bool {
     false
 }
 
-/// Makes room before a pipeline runs, by moving to disk what it doesn't read and the build sides that
-/// it had better join in pieces.
+/// Makes room before a pipeline runs, by moving to disk what it doesn't read.
 pub fn Context.make_room(mut cx: Context, p: Pipeline) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if cx.disk.memory == std.u64.MAX { return }
     let keep: Vec<u64> = []
     if p.source is .Table { table } { keep.push(table) }
     if p.source is .Missed { table, .. } { keep.push(table) }
-    for s in p.steps {
-        if s is .Join { join } {
-            keep.push(join.build)
-            if cx.disk.pinned == .Some(join.build) { continue }
-            if join.probe.len() > 0 && !join.null_aware && cx.too_large(join.build) && !cx.on_disk(join.build) { cx.evict(join.build)? }
-        }
-    }
+    for s in p.steps { if s is .Join { join } { keep.push(join.build) } }
     cx.settle(keep)?
 }
 
 /// Brings into memory the build sides that are to be read whole.
-pub fn Context.load_builds(mut cx: Context, p: Pipeline) needs { std.sys.Fs } fails { Error } {
+pub fn Context.load_builds(mut cx: Context, p: Pipeline) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     for s in p.steps { if s is .Join { join } { cx.load(join.build)? } }
 }
 
@@ -339,9 +348,26 @@ pub fn Context.columns_before(cx: Context, p: Pipeline, to: u64) -> Vec<u64> {
 
 priv fn both(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> { [x for x in a if b.contains(x) && x != NO_NAME] }
 
+/// The build side of join `i` split by the join's keys, all of it on disk.
+pub fn Context.split_build(mut cx: Context, p: Pipeline, i: u64) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
+    let store: u64 = cx.tables[join.build].store
+    let whole: bool = !cx.on_disk(join.build) && !cx.tables[join.build].ids.contains(NO_NAME) && cx.tables[join.build].ids.len() == cx.stores[store].cols.len()
+    // Rows that other tables name differently are written as they are first.
+    if !whole { cx.evict(join.build)? }
+    let out: Vec<u64> = cx.split(join.build, join.built, cx.pieces(cx.size(join.build) + cx.rows(join.build) * 16), 0)?
+    if whole {
+        // What reads the table later finds it in the pieces' files.
+        let chunks: Vec<Chunk> = []
+        for t in out { chunks.append_cloned(cx.stores[cx.tables[t].store].chunks) }
+        cx.leave(join.build, move chunks)
+    }
+    out
+}
+
 /// The pipeline up to join `i`, which collects what the join and later steps need, split by the
-/// join's keys.
-pub fn Context.before_join(cx: Context, p: Pipeline, i: u64) -> (Pipeline, Option<Cut>) fails { Error } {
+/// join's keys into `pieces`.
+pub fn Context.before_join(cx: Context, p: Pipeline, i: u64, pieces: u64) -> (Pipeline, Option<Cut>) fails { Error } {
     let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
     let steps: Vec<Step> = p.steps[0..i].to_vec()
     let ids: Vec<u64> = both(read_after(p, i), cx.columns_before(p, i))
@@ -359,40 +385,92 @@ pub fn Context.before_join(cx: Context, p: Pipeline, i: u64) -> (Pipeline, Optio
         ids.push(KEY_ID + k)
     }
     steps.push(.Compute { items: move items })
-    let bytes: u64 = cx.size(join.build) + cx.rows(join.build) * 16
-    (Pipeline { source: p.source.clone(), steps: move steps, finish: .Collect { ids: move ids } }, .Some(.Hash { cols: move cols, pieces: cx.pieces(bytes), level: 0 }))
+    (Pipeline { source: p.source.clone(), steps: move steps, finish: .Collect { ids: move ids } }, .Some(.Hash { cols: move cols, pieces: pieces, level: 0 }))
 }
 
-/// Joins each piece in `probes` with the build rows of the same piece, and runs what follows over all
-/// of it.
-pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, given: Vec<u64>, cut: Option<Cut>, halt: std.sync.Atomic<bool>, outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+/// How a pipeline's end is worked out from pieces of its rows: the end for each piece, and the one over what those
+/// leave, or none when they only have to be put together.
+priv fn Context.end_in_pieces(cx: Context, p: Pipeline, from: u64) -> Option<(Finish, Option<Finish>)> {
+    for s in p.steps[from..] {
+        // A join that gives its build side's rows has to see every probe row. A build side that is itself joined
+        // in pieces would be split for each of ours.
+        if ends_in_touch(s) { return .None }
+        if s is .Join { join } { if join.notes is .Some(_) || cx.too_large(join.build) { return .None } }
+    }
+    match p.finish {
+        .Collect { ids } | .Heap { ids, .. } => .Some((.Collect { ids: ids.clone() }, .None)),
+        .Top { ids, keys, limit, offset } => {
+            let read: Vec<u64> = ids.clone()
+            for k in keys { if !read.contains(k.id) { read.push(k.id) } }
+            .Some((.Top { ids: move read, keys: keys.clone(), limit: std.u64.saturating_add(limit, offset), offset: 0 }, .Some(p.finish.clone())))
+        }
+        .Aggregate { keys, aggs, sets, .. } => {
+            if sets.len() > 0 { return .None }
+            let (first, last): (Vec<Agg>, Vec<Agg>) = ([], [])
+            for a in aggs {
+                if a.distinct || !(a.kind is .Count | .Sum | .Min | .Max | .Any) { return .None }
+                let typ: Type = agg_type(a.kind, if a.arg.len() > 0 { a.arg[0].typ } else { .Int })
+                first.push(Agg { id: a.id, kind: a.kind, arg: a.arg.clone(), filter: a.filter.clone() })
+                last.push(Agg { id: a.id, kind: if a.kind == .Count { .Sum } else { a.kind }, arg: [Ex.col(a.id, typ)], keep: a.keep })
+            }
+            .Some((.Aggregate { keys: keys.clone(), aggs: move first, sets: [], grouping: [] }, .Some(.Aggregate { keys: keys.clone(), aggs: move last, sets: [], grouping: [] })))
+        }
+    }
+}
+
+/// Joins each piece in `probes` with the one of the build side in `built`, and runs what follows, piece by piece where
+/// the pipeline's end allows it and otherwise over all of it.
+pub fn Context.join_pieces(mut cx: Context, p: Pipeline, i: u64, built: Vec<u64>, given: Vec<u64>, cut: Option<Cut>, halt: std.sync.Atomic<bool>, outlet: Option<view Outlet> = .None) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let .Join { join } = p.steps[i] else { fail wrong("a join was expected") }
-    let ids: Vec<u64> = both(read_after(p, i + 1), cx.columns_before(p, i + 1))
     let probes: Vec<u64> = given.clone()
     let swapped: bool = join.kind is .BuildSemi | .BuildAnti | .BuildMark
     let whole: u64 = cx.size(join.build)
-    let builds: Vec<u64> = cx.split(join.build, join.built, probes.len(), 0)?
+    let builds: Vec<u64> = built.clone()
+    // The files of the build side's pieces may be its own, see [[Context.split_build]].
+    let shared: bool = false
+    for t in built {
+        let mine: view Vec<Chunk> = cx.stores[cx.tables[t].store].chunks
+        if mine.len() > 0 { shared = shared || cx.stores[cx.tables[join.build].store].chunks.any(|k: Chunk| -> bool { k.path == mine[0].path }) }
+    }
     let keys: Vec<u64> = []
     for q in 0..join.probe.len() { keys.push(KEY_ID + q) }
     let old: Vec<u64> = cx.refine(mut builds, join.built, mut probes, keys, false, whole)?
-    let made: Vec<u64> = []
+    // Row groups for `outlet` are gathered over all pieces, since a piece can have too few rows to fill them.
+    let ends: Option<(Finish, Option<Finish>)> = if outlet is .Some(_) { .None } else { cx.end_in_pieces(p, i + 1) }
+    let (steps, finish, last): (Vec<Step>, Finish, Option<Finish>) = match ends {
+        .Some((each, all)) => (p.steps[i + 1..].to_vec(), each.clone(), all.clone()),
+        .None => ([], .Collect { ids: both(read_after(p, i + 1), cx.columns_before(p, i + 1)) }, .None),
+    }
+    // Rows that are only collected are cut at once.
+    let at_once: bool = ends is .Some(_) && last is .None
+    let each: Option<Cut> = if at_once { cut.clone() } else { .None }
+    let made: Vec<Vec<u64>> = []
     for k in 0..probes.len() {
         // Without rows here, only the pieces that others give matter, but one must say what columns there are.
         if made.len() > 0 && cx.rows(probes[k]) == 0 && (cx.rows(builds[k]) == 0 || !swapped) { continue }
         cx.load(builds[k])?
         let probe: Vec<Ex> = []
         for q in 0..join.probe.len() { probe.push(Ex.col(KEY_ID + q, cx.type_of(probes[k], KEY_ID + q)?)) }
-        let one = Join { build: builds[k], probe: move probe, ..join.clone() }
+        let mine: Vec<Step> = [.Join { join: Join { build: builds[k], probe: move probe, ..join.clone() } }]
+        mine.append_cloned(steps)
         cx.disk.pinned = .Some(builds[k])
-        made.push(run_until(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: [.Join { join: move one }], finish: .Collect { ids: ids.clone() } }, halt)?)
+        made.push(run_cut(mut cx, Pipeline { source: .Table { table: probes[k] }, steps: move mine, finish: finish.clone() }, each, halt)?)
         cx.empty(builds[k])
-        cx.ease(made)?
+        let all: Vec<u64> = []
+        for m in made { all.append_copy(m) }
+        cx.ease(all)?
     }
-    let all: u64 = cx.stack(made)?
+    let out: Vec<u64> = []
+    for c in 0..made[0].len() { out.push(cx.stack([m[c] for m in made])?) }
     for t in probes { cx.discard(t) }
-    for t in builds { cx.discard(t) }
-    for t in old { cx.discard(t) }
-    run_cut(mut cx, Pipeline { source: .Table { table: all }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone() }, cut, halt, outlet)?
+    for t in old { if !built.contains(t) || !shared { cx.discard(t) } }
+    for t in builds { if built.contains(t) && shared { cx.empty(t) } else { cx.discard(t) } }
+    if at_once { return out }
+    let left: Pipeline = match last {
+        .Some(end) => Pipeline { source: .Table { table: out[0] }, steps: [], finish: end.clone() },
+        .None => Pipeline { source: .Table { table: out[0] }, steps: p.steps[i + 1..].to_vec(), finish: p.finish.clone() },
+    }
+    run_cut(mut cx, left, cut, halt, outlet)?
 }
 
 /// Splits a table so that rows with equal values in columns `by` end up in the same piece.
