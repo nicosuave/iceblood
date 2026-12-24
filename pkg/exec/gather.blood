@@ -55,9 +55,14 @@ priv fn name_rows(r: Rows, c: WindowCall, g: Gathering, rows: Vec<u32>, shared: 
     if rows.len() == 0 { return .None }
     bytes.clear()
     gather_rows(c, r.cols[g.of], g.counted, rows, std.num.max(c.n, 0).to_u64(), shared, mut bytes)
-    if bytes.len() > LONGEST { fail wrong("an aggregate would put more than 512 MB into one ${if c.kind == .List { "list" } else { "string" }}") }
-    if names.size() + bytes.len() > most_bytes { fail wrong("the lists or strings of an aggregate would take more than ${most_bytes >> 20} MB. More of --memory allows more") }
+    has_room(c, bytes.len(), names, most_bytes)?
     .Some(names.gather(bytes).to_i64())
+}
+
+/// Fails if a value of `size` bytes is too long, or too much besides `names`.
+priv fn has_room(c: WindowCall, size: u64, names: parquet.StrTable, most: u64) fails { Error } {
+    if size > LONGEST { fail wrong("an aggregate would put more than 512 MB into one ${if c.kind == .List { "list" } else { "string" }}") }
+    if names.size() + size > most { fail wrong("the lists or strings of an aggregate would take more than ${most >> 20} MB. More of --memory allows more") }
 }
 
 /// A row for each partition of a table, with the columns that make it, those of `calls` and those of `rest`. The calls agree
@@ -65,19 +70,19 @@ priv fn name_rows(r: Rows, c: WindowCall, g: Gathering, rows: Vec<u32>, shared: 
 /// on disk is worked on in pieces.
 pub fn Context.gather_groups(mut cx: Context, table: u64, calls: Vec<WindowCall>, rest: Vec<Agg>, number: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let by: view Vec<u64> = calls[0].partition
-    // The order of the rows, twice while they are sorted, and the values once more.
-    let bytes: u64 = cx.size(table) * 2 + cx.rows(table) * 24
-    if by.len() == 0 || !cx.on_disk(table) && cx.sorts_here(table) {
-        cx.load(table)?
+    // The order of the rows, twice while they are put together, and the values once more.
+    let bytes: u64 = cx.size(table) * 2 + cx.rows(table) * (if calls[0].order.len() == 0 { 8 } else { 24 })
+    if by.len() == 0 || !cx.on_disk(table) && (cx.disk.memory == std.u64.MAX || bytes < cx.disk.memory / 2) {
+        cx.load_loosely(table)?
         return cx.gather_here(table, calls, rest, number)?
     }
-    let parts: Vec<u64> = cx.split(table, by, cx.pieces(bytes), 0)?
+    let parts: Vec<u64> = if cx.early_pieces(table, by) is .Some((some, _)) { some.clone() } else { cx.split(table, by, cx.pieces(bytes), 0)? }
     let none: Vec<u64> = []
     let old: Vec<u64> = cx.refine(mut parts, by, mut none, [], false, cx.size(table))?
     let made: Vec<u64> = []
     for t in parts {
         if cx.rows(t) > 0 || made.len() == 0 {
-            cx.load(t)?
+            cx.load_loosely(t)?
             made.push(cx.gather_here(t, calls, rest, number)?)
         }
         cx.discard(t)
@@ -90,9 +95,12 @@ pub fn Context.gather_groups(mut cx: Context, table: u64, calls: Vec<WindowCall>
 priv fn Context.gather_here(mut cx: Context, table: u64, calls: Vec<WindowCall>, rest: Vec<Agg>, number: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let by: Vec<u64> = places(cx, table, calls[0].partition)?
     let order: Vec<u64> = places(cx, table, [k.id for k in calls[0].order])?
+    let store: u64 = cx.tables[table].store
+    for c in by { cx.unify_column(store, c) }
+    for c in order { cx.unify_column(store, c) }
     let of: Vec<Gathering> = []
     for c in calls { of.push(Gathering { of: places(cx, table, c.args)?[0], counted: c.counted, keep: if c.keep.len() > 0 { .Some(cx.column(table, c.keep[0])?) } else { .None }, rank: .None }) }
-    let r: view Rows = cx.stores[cx.tables[table].store]
+    let r: view Rows = cx.stores[store]
     let g: Grouped = sort_groups(cx, r, by, calls[0].order, order)
     let n: u64 = g.starts.len()
     // Stretches of groups with about as many rows, a few for each worker.
@@ -143,6 +151,25 @@ priv fn group_values(r: Rows, g: Grouped, c: WindowCall, of: Gathering, shared: 
     let names: parquet.StrTable = parquet.StrTable.new()
     let rows: Vec<u32> = []
     let bytes: Vec<u8> = []
+    let x: view Col = r.cols[of.of]
+    if c.kind == .Join && x.typ.is_bytes() && !c.distinct && c.n == std.i64.MAX {
+        // No look at whether two are equal: whoever needs that finds out by [[Context.unify_texts]].
+        names.repeats = true
+        let ids: Vec<u64> = []
+        let between: Vec<u8> = std.bytes.of_str(c.between)
+        for q in lo..hi {
+            ids.clear()
+            for row in g.order[g.starts[q].to_u64()..g.ends[q].to_u64()] { if counts(r, c, of, row.to_u64()) { ids.push(x.vals[row.to_u64()].to_u64()) } }
+            if ids.len() == 0 {
+                out.put_null(q - lo)
+                continue
+            }
+            let size: u64 = shared[x.dict].join(ids, between, LONGEST, mut bytes)
+            has_room(c, size, names, most)?
+            out.vals[q - lo] = names.keep(bytes[0..size]).to_i64()
+        }
+        return (move out, move names)
+    }
     for q in lo..hi {
         rows.clear()
         for row in g.order[g.starts[q].to_u64()..g.ends[q].to_u64()] { if counts(r, c, of, row.to_u64()) { rows.push(row) } }
@@ -191,6 +218,7 @@ priv fn gather_rows(c: WindowCall, x: Col, counted: bool, rows: Vec<u32>, most: 
     if list { push_count(mut out, 0) }
     let n: u64 = 0
     let before: Option<u64> = .None
+    let between: Vec<u8> = if list { [] } else { std.bytes.of_str(c.between) }
     for one in rows {
         if n == most || out.len() > LONGEST { break }
         let row: u64 = one.to_u64()
@@ -198,7 +226,7 @@ priv fn gather_rows(c: WindowCall, x: Col, counted: bool, rows: Vec<u32>, most: 
         if c.distinct { if before is .Some(b) { if same_value(x, b, row, shared) { continue } } }
         before = .Some(row)
         if list { push_value(x, counted, c.long, row, shared, mut out) } else {
-            if n > 0 { out.push_bytes(std.bytes.of_str(c.between)) }
+            if n > 0 { out.push_bytes(between) }
             if x.typ == .Int { push_shown(.Int, x.vals[row], mut out) } else { out.push_bytes(shared[x.dict].at(x.vals[row].to_u64())) }
         }
         n += 1
@@ -215,7 +243,7 @@ priv fn join_names(calls: Vec<WindowCall>, spans: Vec<(u64, u64, u64)>, mut piec
         let mine: Vec<u64> = [k for k in 0..spans.len() if spans[k].0 == i]
         let all: Vec<parquet.StrTable> = []
         for k in mine { all.push(std.mem.replace<parquet.StrTable>(mut pieces[k].1, parquet.StrTable.gone())) }
-        let (one, to) = parquet.StrTable.unite(move all)
+        let (one, to) = parquet.StrTable.line_up(move all)
         for j in 0..mine.len() {
             pieces[mine[j]].0.dict = first + out.len()
             // An empty list says that the numbers stay.
