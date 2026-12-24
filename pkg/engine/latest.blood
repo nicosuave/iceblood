@@ -209,53 +209,81 @@ priv fn latest_region(move rest: Region, joined: Hung, read: Vec<u64>, want: Lat
     .Join { left: move left, right: only_with(joined.plan, mine), join: JoinInfo { kind: joined.join.kind, on: move on, latest: .Some(want.clone()) } }
 }
 
-/// Runs a latest join. The smaller side goes first, and its keys and the last moment it has filter the scan of the other one. If the left
-/// side turns out to have each key once, no row of the right side is in two pairs, and an ordinary join needs no order.
+/// Runs a latest join. The smaller side goes first, and its keys and the last moment it has filter the scan of the other one. If few
+/// rows of the left side share a key, a row of the right side is in few pairs, and a plain join needs neither memory for them nor an order.
 priv fn latest_join(mut r: Runner, left: Plan, right: Plan, join: JoinInfo, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let kind: exec.JoinKind = if join.kind == .Left { .Left } else { .Inner }
     let (li, ri): (Vec<u64>, Vec<u64>) = (left.outputs(), right.outputs())
+    let had: Vec<(exec.Ex, u64, u64)> = []
     if !r.opt.takes(.Keys) { return joined(mut r, lower(mut r, left, [], pool)?, lower(mut r, right, [], pool)?, ri, kind, join, pool)? }
     if quiet_guess(mut r, left) > quiet_guess(mut r, right) {
         let b: Pipe = lower(mut r, right, [], pool)?
         // A left join keeps the rows whose keys the right side doesn't have.
         if kind == .Left { return joined(mut r, lower(mut r, left, [], pool)?, move b, ri, kind, join, pool)? }
         let t: u64 = store(mut r, b, ri, pool)?
-        let (ks, _) = keys_across(mut r, t, ri, left, join.on, pool)?
+        let ks: Vec<Keys> = keys_across(mut r, t, ri, left, join.on, mut had, pool)?
         return joined(mut r, lower(mut r, if r.ctx.rows(t) == 0 { no_rows(left) } else { left.clone() }, ks, pool)?, table_pipe(t), ri, kind, join, pool)?
     }
     let a: Pipe = lower(mut r, left, [], pool)?
     let t: u64 = store(mut r, a, li, pool)?
-    let (ks, once) = keys_across(mut r, t, li, right, join.on, pool)?
+    let ks: Vec<Keys> = keys_across(mut r, t, li, right, join.on, mut had, pool)?
     let b: Pipe = lower(mut r, if r.ctx.rows(t) == 0 { no_rows(right) } else { right.clone() }, ks, pool)?
-    if once && (kind == .Inner || r.opt.takes(.Turned)) {
+    if (kind == .Inner || r.opt.takes(.Turned)) && shares_few(mut r, t, li, join.on, mut had, pool)? {
         let plain: JoinInfo = JoinInfo { latest: .None, ..join.clone() }
         return if kind == .Left { turned(mut r, t, li, move b, ri, plain, pool)? } else { joined(mut r, move b, table_pipe(t), li, kind, plain, pool)? }
     }
     joined(mut r, table_pipe(t), move b, ri, kind, join, pool)?
 }
 
-/// What the conditions `on` leave of `other`, given table `t`, which has the columns `ids`. And whether an equality has a column of the table that
-/// is known to have each value once.
-priv fn keys_across(mut r: Runner, t: u64, ids: Vec<u64>, other: Plan, on: Vec<exec.Ex>, pool: objstore.Pool) -> (Vec<Keys>, bool)
+/// What the conditions `on` leave of `other`, given table `t`, which has the columns `ids`.
+priv fn keys_across(mut r: Runner, t: u64, ids: Vec<u64>, other: Plan, on: Vec<exec.Ex>, mut had: Vec<(exec.Ex, u64, u64)>, pool: objstore.Pool) -> Vec<Keys>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let ks: Vec<Keys> = []
-    let once: bool = false
-    if r.ctx.rows(t) == 0 { return (move ks, false) }
+    if r.ctx.rows(t) == 0 { return ks }
     let ahead: f64 = quiet_reading(mut r, other)
     for e in on {
         if e.within(ids) || !e.touches(ids) { continue }
-        if e.op == .Eq && e.args[0].op == .Col && e.args[1].op == .Col && e.args[0].typ == e.args[1].typ {
+        if e.op == .Eq {
             let k: u64 = if e.args[0].within(ids) { 0 } else { 1 }
-            if keys_in(r, t, e.args[k].v.to_u64(), e.args[1 - k].v.to_u64(), ahead)? is .Some(found) {
-                once = once || (found.bits is .Some(_) || found.far.len() > 0) && found.count == r.ctx.rows(t).to_f64()
-                ks.push(move found)
-            }
+            let (near, far): (exec.Ex, exec.Ex) = (e.args[k].clone(), e.args[1 - k].clone())
+            if far.op != .Col || near.typ != far.typ { continue }
+            // An error is for the join to raise.
+            let .Some((at, id)) = near_values(mut r, t, near, mut had, pool) else { continue }
+            if keys_in(r, at, id, far.v.to_u64(), ahead)? is .Some(k) { ks.push(move k) }
             continue
         }
         for s in ranges_from(mut r, t, ids, e, pool) { ks.push(Keys { id: s.id, lo: s.lo, hi: s.hi, bits: .None, count: 0.0 }) }
     }
-    (move ks, once)
+    ks
+}
+
+/// A table that has a column with the values of `e` over table `t`, and that column, unless `had` has it. None if computing it fails, or isn't worth it.
+priv fn near_values(mut r: Runner, t: u64, e: exec.Ex, mut had: Vec<(exec.Ex, u64, u64)>, pool: objstore.Pool) -> Option<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    for (x, at, id) in had { if x == e { return .Some((at, id)) } }
+    if e.op == .Col { return .Some((t, e.v.to_u64())) }
+    if r.ctx.rows(t) > MOST_BOUND_ROWS || e.column_list().len() == 0 { return .None }
+    let id: u64 = new_id(mut r, e.typ)
+    let p = Pipe { source: .Table(t), steps: [.Compute { items: [(id, e.clone())] }] }
+    let .Ok(made) = try finish(mut r, p, build_end(r, [id], [id], .Some(id)), pool) else { return .None }
+    had.push((e.clone(), made, id))
+    .Some((made, id))
+}
+
+/// Rows of the left side that share a key with one of them on average, up to which a plain join makes hardly more pairs than needed.
+priv const FEW_SHARING: f64 = 2.0
+
+/// Whether that many or fewer rows of table `t`, with the columns `ids`, share the keys that `on` compares.
+priv fn shares_few(mut r: Runner, t: u64, ids: Vec<u64>, on: Vec<exec.Ex>, mut had: Vec<(exec.Ex, u64, u64)>, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if r.ctx.rows(t) == 0 || r.ctx.rows(t) > MOST_BOUND_ROWS { return false }
+    for e in on {
+        if e.op != .Eq || !e.touches(ids) || e.within(ids) { continue }
+        let near: exec.Ex = e.args[if e.args[0].within(ids) { 0u64 } else { 1u64 }].clone()
+        let .Some((at, id)) = near_values(mut r, t, near, mut had, pool) else { continue }
+        // More keys only leave fewer rows for each.
+        if r.ctx.sharing(at, id)? is .Some(n) { if n <= FEW_SHARING { return true } }
+    }
+    false
 }
