@@ -12,6 +12,8 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `decpart.py BIN`: tables partitioned by such decimals.
 - `eqbyt.py BIN`: equality deletes on UUIDs, binaries and times. Reads through the simulated store: build it with
   `blood build s3sim_app.main --release -o s3sim` and name it in `$S3SIM`.
+- `pairs.py BIN SEED N`: filters that compare two columns, beside filters on one column, over plain Parquet with and without nulls,
+  dictionaries and data page v2.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
 - `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
 - `plainly.py BIN SEED N`: filters said in a roundabout way (`CASE`, `abs`, `greatest`, rounding, casts to text, lists of days, rows of columns), and that they open only the files they need.
