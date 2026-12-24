@@ -21,4 +21,7 @@ them, views, `READ_ONLY`, a folder beside catalogs, and the server. It takes 20 
 by another process is seen by the next query, 40 times in a row. It takes 20 seconds. `time_unchanged.py OLD NEW` times it for a table
 with thousands of snapshots, without a network's delay.
 
+`together.py /path/to/iceblood` checks that the tables of a query are loaded from the catalog in one round trip and each once, also at
+snapshots, tags and branches. It takes 5 seconds.
+
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).
