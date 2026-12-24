@@ -1,0 +1,100 @@
+/// Reading a table once for the sides of a `UNION` that both read it: `SELECT a FROM t WHERE x UNION SELECT a FROM t WHERE y`
+/// is `SELECT DISTINCT a FROM t WHERE x OR y`. A CTE that is taken apart for its readers often leaves such sides.
+///
+/// After the fusion of `UNION ALL` in "Computation Reuse via Fusion in Amazon Athena" (Bruno et al., ICDE 2022), which
+/// repeats rows for each side and fuses joins and groupings too. DuckDB reads a CTE once because it materializes it.
+/// Here only sides that end in one scan are fused, and only where nobody counts how often a row comes.
+namespace engine
+
+/// One side: what it asks of the rows of a table, and its columns computed from them.
+priv struct OneRead {
+    priv table: u64,
+    /// Each column read, as in [[Totals]], with its number.
+    priv cols: Vec<(u64, u64, u64)>,
+    priv all: Vec<exec.Ex>,
+    priv items: Vec<exec.Ex>,
+}
+
+priv fn fuse_sides(mut s: Statement) {
+    s.plan = sides_fused(s.plan, false, s.columns)
+    for p in mut s.shared { p = sides_fused(p, false, s.columns) }
+    for q in mut s.params { q.plan = sides_fused(q.plan, false, s.columns) }
+}
+
+/// `p` with its unions fused where `once`, that is where the reader drops rows alike.
+priv fn sides_fused(p: Plan, once: bool, columns: Vec<ColumnInfo>) -> Plan {
+    let below: bool = match p {
+        .Aggregate { agg, .. } => only_distinct(agg),
+        .Set { kind: .UnionAll, .. } | .Project { .. } | .Filter { .. } => once,
+        _ => false,
+    }
+    let q: Plan = p.over([sides_fused(i, below, columns) for i in p.inputs()])
+    let .Set { kind: .UnionAll, left, right, ids, left_ids, right_ids } = q else { return q }
+    if !once { return q }
+    let .Some(a) = side_of(left, [exec.Ex.col(id, columns[id].typ) for id in left_ids]) else { return q }
+    let .Some(b) = side_of(right, [exec.Ex.col(id, columns[id].typ) for id in right_ids]) else { return q }
+    one_scan(a, b, ids, columns) ?? q
+}
+
+/// `items`, computed from the columns of `p`, as a side, if there is only one scan below.
+priv fn side_of(p: Plan, items: Vec<exec.Ex>) -> Option<OneRead> {
+    match p {
+        .Scan { table, ids, fields, filter, extra } => {
+            let cols: Vec<(u64, u64, u64)> = [(0, fields[i], ids[i]) for i in 0..ids.len()]
+            for (id, field) in extra { cols.push((0, field, id)) }
+            .Some(OneRead { table: table, cols: move cols, all: filter.clone(), items: items.clone() })
+        }
+        .Filter { input, all } => {
+            let .Some(s) = side_of(input, all_and(all, items)) else { return .None }
+            let mine: Vec<exec.Ex> = s.items.clone()
+            s.all.append_cloned(mine[0..all.len()].to_vec())
+            s.items = mine[all.len()..].to_vec()
+            .Some(move s)
+        }
+        .Project { input, items: made } => {
+            if any_draw([e.clone() for (_, e) in made]) { return .None }
+            let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in made], [e.clone() for (_, e) in made])
+            side_of(input, [e.replace(from, to) for e in items])
+        }
+        _ => .None,
+    }
+}
+
+/// The rows of `a` and `b` as columns `ids`, each at least once, if they compute the same from one table and reading it
+/// once for both reads no more than twice did.
+priv fn one_scan(a: OneRead, b: OneRead, ids: Vec<u64>, columns: Vec<ColumnInfo>) -> Option<Plan> {
+    if a.table != b.table || any_draw(a.all) || any_draw(b.all) { return .None }
+    let cols: Vec<(u64, u64, u64)> = a.cols.clone()
+    let other: Totals = Totals { tables: [b.table], cols: b.cols.clone(), all: all_and(b.all, b.items), aggs: [] }.renumbered(mut cols, columns)
+    let all: Vec<exec.Ex> = other.all[0..b.all.len()].to_vec()
+    if other.all[b.all.len()..].to_vec() != a.items { return .None }
+    let common: Vec<exec.Ex> = [e.clone() for e in a.all if all.contains(e)]
+    let mine: Vec<exec.Ex> = [e.clone() for e in a.all if !common.contains(e)]
+    let others: Vec<exec.Ex> = [e.clone() for e in all if !common.contains(e)]
+    if mine.any(can_skip) && others.any(can_skip) && asked_columns(mine) != asked_columns(others) { return .None }
+    if mine.len() > 0 && others.len() > 0 { common.push(tidy(exec.Ex { op: .Or, typ: .Bool, args: [exec.Ex.all(mine), exec.Ex.all(others)] })) }
+    let scan = Plan.Scan { table: a.table, ids: [id for (_, _, id) in cols], fields: [f for (_, f, _) in cols], filter: [], extra: [] }
+    let whole = Plan.Project { input: filter_over(scan, common), items: [(ids[i], a.items[i].clone()) for i in 0..ids.len()] }
+    let shared: Vec<Vec<u64>> = []
+    .Some(prune(rewrite(whole, [], columns), ids, mut shared))
+}
+
+/// Whether statistics, dictionaries or Bloom filters may rule rows out by `e`: it compares a column itself, or has a span.
+priv fn can_skip(e: exec.Ex) -> bool {
+    if e.op is .And | .Or | .Not { return e.args.any(can_skip) }
+    e.op == .Col || e.args.any(|x: exec.Ex| -> bool { x.op == .Col }) || span_of(e, []) is .Some(_)
+}
+
+priv fn all_and(a: Vec<exec.Ex>, b: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = a.clone()
+    out.append_cloned(b)
+    out
+}
+
+/// The columns that `all` read, ascending.
+priv fn asked_columns(all: Vec<exec.Ex>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in all { for id in e.column_list() { if !out.contains(id) { out.push(id) } } }
+    out.sort()
+    out
+}
