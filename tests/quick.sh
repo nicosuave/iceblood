@@ -75,6 +75,7 @@ sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
+sql-compare/new_texts.py 1 100
 sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
