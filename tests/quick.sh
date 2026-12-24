@@ -61,6 +61,7 @@ sql-compare/empties.py 1 150
 sql-compare/range_joins.py 1 100
 sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
+sql-compare/some_groups.py 1 60
 expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
