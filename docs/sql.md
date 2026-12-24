@@ -74,7 +74,7 @@ EXECUTE recent(region := 'eu');
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `schema`, `search_path` | | One schema, as with `USE` |
-| `TimeZone` | `UTC` | Only `UTC` |
+| `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text. All other options are errors.
 
@@ -108,7 +108,7 @@ Notes:
 - **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
-- **Time zone**: `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC. `AT TIME ZONE` converts to and from other zones, whose rules (IANA database 2026f) are built in.
+- **Time zone**: The session time zone is UTC unless `SET TimeZone = 'Europe/Berlin'` changes it. It determines how `TIMESTAMPTZ` values are displayed and read, their parts, casts to and from types without a zone, and the length of days in interval arithmetic. The rules of all zones (IANA database 2026f) are built in.
 
 ## Nested types and lambdas
 
@@ -187,6 +187,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -201,7 +202,6 @@ The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 - `COLLATE`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
-- `SET TimeZone` to anything but UTC, and zone names inside `TIMESTAMPTZ` text
 - `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
 - Subqueries inside lambdas and map-producing aggregate functions
 
