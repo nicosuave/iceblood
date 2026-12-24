@@ -149,7 +149,7 @@ We first scan for the rows that pass, then search among those. The number of lis
 
 Lucene's [CompetitiveImpactAccumulator](https://github.com/apache/lucene/blob/022ac7163bb080fdbfd9a4c65c4a8d945444f00d/lucene/core/src/java/org/apache/lucene/codecs/CompetitiveImpactAccumulator.java) keeps every (count, length) pair that no other pair beats in both, per block and per 32 blocks. The bound is then exact for any average length. A block's true best score can't be stored instead, since it changes with the table's average length. Lance's `impact.rs` does the same with a second level of 32 blocks. Lucene rounds lengths to one byte, which limits the pairs. We have exact lengths: round them *down* for the pairs so that a bound stays a bound.
 
-The size is the open question. A directory entry grows by the pairs beyond the first, and blocks of common words have several.
+The size was the open question. A directory entry grows by the pairs beyond the first, and blocks of common words have several. Built since, with exact lengths: the index of 4 million comments grows from 481 to 493 MB, and the top 10 for `the` takes 8.9 ms instead of 16.7, with 3% of the blocks unpacked. `the best database` stays at 12 ms, as its rarer words have to be read in most windows.
 
 **What a ranking reads.** `scan/best.blood` reads the rows and counts of every word whole, plus all pieces of the lengths. MAXSCORE saves computation, not I/O.
 
