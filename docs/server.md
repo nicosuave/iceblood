@@ -31,7 +31,7 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
 | `--memory MB` | `(80% RAM - cache) / queries` | Memory per query, beside its engine's share of the cache |
-| `--engine-memory MB` | `2 * --memory` + cache share + about 2 GB, capped at physical memory | `RLIMIT_DATA` of each engine process (Linux only). Minimum 1000; `0` disables the limit |
+| `--engine-memory MB` | Physical memory | Private memory of each engine process, enforced with `RLIMIT_DATA` (Linux only), which counts reserved address space, not resident memory: set it well above `--memory`. Minimum 1000; `0` disables the limit |
 | `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |
 | `--disk-cache DIR` | off | Persistent local disk cache directory shared across engines and restarts |
 | `--disk-cache-size MB` | `10000` | Maximum disk cache size |

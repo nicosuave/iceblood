@@ -89,6 +89,10 @@ pub struct Lake {
     /// Queries left before the next speculation, and consecutive failed validations.
     priv backoff: u64 = 0,
     priv misses: u64 = 0,
+    /// The last commits to tables, by [[Lake.key]].
+    priv paces: Map<str, Pace> = Map.new(),
+    /// When the table that the statement changes was opened.
+    priv began: u64 = 0,
 }
 
 pub fn Lake.folder(root: str) -> Lake { Lake { root: root.clone(), space: [], rest: [], open: true } }
@@ -312,6 +316,17 @@ pub struct Answer {
     pub silent: bool = false,
     /// The session's time zone, if it isn't UTC.
     priv clocks: Option<zone.Zone> = .None,
+    /// How to sort the table, which is on disk, while it is read.
+    priv order: Option<Order> = .None,
+    /// How long that has taken, in nanoseconds.
+    pub sorting: u64 = 0,
+}
+
+/// An ORDER BY that is left to whoever reads the rows, so that sorted ones aren't written to disk once more.
+pub struct Order {
+    priv keys: Vec<exec.SortKey>,
+    /// Those of the first key, in order. Each fits in memory.
+    priv ranges: Vec<exec.Within>,
 }
 
 pub fn Answer.rows(a: Answer) -> u64 { a.runner.ctx.rows(a.table) }
@@ -328,6 +343,10 @@ pub fn Answer.rows_in(a: Answer, bytes: u64) -> u64 { (a.rows().to_f64() * (byte
 /// The rows of an answer a piece at a time: `at` is where the last piece ended, counted as the answer is stored.
 /// Between two calls the answer has the rows of the piece alone. There are none left when it returns false.
 pub fn Answer.open_piece(mut a: Answer, mut at: Piece) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if at.backward && a.order is .Some(o) {
+        a.table = a.runner.ctx.sort_ranges(a.table, o.ranges, o.keys, .None, 0) catch { e => fail located("", e) }
+        a.order = .None
+    }
     let whole: u64 = at.table ?? a.table
     if at.table is .None {
         at.table = .Some(whole)
@@ -338,6 +357,7 @@ pub fn Answer.open_piece(mut a: Answer, mut at: Piece) -> bool needs { std.sys.F
         at.next += 1
         return at.next == 1
     }
+    if !at.unordered && a.order is .Some(_) { return a.open_range(mut at, whole)? }
     let (to, n): (u64, u64) = a.runner.ctx.piece_end(whole, at.next, at.rows)
     if at.backward {
         let .Some(x) = at.left.try_pop() else { return false }
@@ -349,6 +369,24 @@ pub fn Answer.open_piece(mut a: Answer, mut at: Piece) -> bool needs { std.sys.F
     at.open = true
     at.next = to
     true
+}
+
+/// The next piece of table `whole`, whose rows are sorted only now.
+priv fn Answer.open_range(mut a: Answer, mut at: Piece, whole: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let .Some(o) = a.order else { return false }
+    let begin: u64 = std.perf.now_ns()
+    defer a.sorting += std.perf.now_ns() - begin
+    while at.next < o.ranges.len() {
+        at.mark = a.runner.ctx.mark()
+        a.table = a.runner.ctx.sorted_range(whole, o.ranges[at.next], o.keys, at.loosely) catch { e => fail located("", e) }
+        at.next += 1
+        if a.runner.ctx.rows(a.table) > 0 {
+            at.open = true
+            return true
+        }
+        a.runner.ctx.drop_piece(at.mark)
+    }
+    false
 }
 
 /// Where the pieces of an answer on disk start and end.
@@ -373,6 +411,10 @@ pub fn Answer.close(mut a: Answer) needs { std.sys.Fs } { a.runner.ctx.close() }
 pub struct Piece {
     /// About how many rows to have in memory of an answer that is on disk.
     pub rows: u64 = 1_048_576,
+    /// Whether the rows may come in any order, for a look at all of them.
+    priv unordered: bool = false,
+    /// Whether equal strings may have several numbers in columns that the rows aren't sorted by.
+    priv loosely: bool = false,
     /// Whether the last piece comes first.
     priv backward: bool = false,
     /// The pieces that are left then.
@@ -384,7 +426,7 @@ pub struct Piece {
 }
 
 /// Pieces of about `rows` rows.
-pub fn Piece.of(rows: u64) -> Piece { Piece { rows: rows } }
+pub fn Piece.of(rows: u64, loosely: bool = false) -> Piece { Piece { rows: rows, loosely: loosely } }
 
 /// A value as text, with `NULL` for null.
 pub fn Answer.show(a: Answer, row: u64, column: u64) -> str requires column < a.ids.len() {
@@ -470,7 +512,8 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
         noted(mut r, "read metadata for statistics", from, 0, [], pool)
     }
     if opt.takes(.Ahead) { r.ahead = footers_ahead(s, tables, r.stats, opt.takes(.Counts), pool) }
-    let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, whole, outlet)
+    let order: Option<Order> = .None
+    let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, whole, outlet, mut order)
     // Numbers that were taken stay so, whatever became of the statement.
     if numbered { pool.sequences.with(|mut s: Vec<sequence.Sequence>| { s = r.ctx.lent() }) }
     if watched { emit(r, from, run, pool) }
@@ -478,14 +521,15 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
     match move done {
         .Ok(x) => {
             let (t, ids) = move x
-            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids }
+            Answer { names: s.names.clone(), types: s.types.clone(), said: s.said.clone(), runner: move r, table: t, ids: move ids, order: move order }
         }
         .Err(e) => { fail located("", e) }
     }
 }
 
-/// Leaves the answer's table, in memory if it is to be `whole`, and returns it with its columns.
-priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet> = .None) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// Leaves the answer's table, in memory if it is to be `whole`, and returns it with its columns. Otherwise it may be on disk,
+/// still to be sorted by `order`.
+priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet>, mut order: Option<Order>) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     // A query used as a value only reads values and shared queries bound before it.
     let every: Vec<u64> = [i for i in 0..r.shared.len()]
     let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, pool)? } else { s.plan.clone() }
@@ -514,6 +558,18 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
             noted(mut r, "sort and write", begin, r.ctx.rows(t), [], pool)
             t = literal_rows(mut r, ids, [], pool)?
         } else { t = exec.sort(mut r.ctx, t, keys, .None, 0)? }
+        r.ctx.keep_only(t)
+        return (t, move ids)
+    }
+    if !whole && outlet is .None && plan is .Sort { input, keys, limit: .None, offset: 0 } && keys.len() > 0 && !has_twice(ids) {
+        let from: Pipe = lower(mut r, input, [], pool)?
+        let t: u64 = store(mut r, from, input.outputs(), pool, .None, .None, .Some(keys[0].clone()))?
+        let ranges: Option<Vec<exec.Within>> = if r.ctx.on_disk(t) { r.ctx.run_ranges(t, keys[0])? } else { .None }
+        if ranges is .Some(_) { order = .Some(Order { keys: keys.clone(), ranges: ranges ?? [] }) } else {
+            let begin: Since = begun(r, pool)
+            t = exec.sort(mut r.ctx, t, keys, .None, 0)?
+            noted(mut r, "sort", begin, r.ctx.rows(t), [], pool)
+        }
         r.ctx.keep_only(t)
         return (t, move ids)
     }

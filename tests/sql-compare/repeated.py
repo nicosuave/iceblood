@@ -26,7 +26,14 @@ def gen():
     if R.random()<.35:
         what=R.choice(['f','aggs','v','t','h','e']); o[what]=spec()[what]
     (x,ks),(y,_)=write(p,'a'),write(o,'b'); on=' and '.join(f'x.{k}=y.{k}' for k in ks)
-    way=R.randrange(6)
+    way=R.randrange(10)
+    k=ks[0]
+    # One of the two is below a grouping of its own.
+    if way==6: return f"select x.*, z.a from ({x}) x, (select {k}, max(v0) a, count(*) n from ({y}) group by {k}) z where x.{k}=z.{k}"
+    if way==7: return f"select z.a, w.a from (select {k}, max(v0) a from ({x}) group by {k}) z, (select {k}, min(v1) a from ({y}) group by {k}) w where z.{k}=w.{k}"
+    # The groupings around them are the same as well, and one reads the inner one again.
+    if way==8: return f"select z.a, w.a, (select count(*) from ({x})) from (select {k}, max(v0) a from ({x}) group by {k}) z, (select {k}, max(v0) a from ({y}) group by {k}) w where z.{k}=w.{k}"
+    if way==9: return f"select max(a) from (select {k}, max(v0) a from ({x}) group by {k}) union all select count(*) from (select {k}, max(v0) a from ({y}) group by {k}) where a is not null"
     if way==0: return f"select x.*, y.v0, y.v1 from ({x}) x, ({y}) y where {on}"
     if way==1: return f"select x.*, y.v1 from ({x}) x left join ({y}) y on {on} and y.v0 is not null"
     if way==2: return f"select x.v0, y.v0, x.r from (select *, rank() over (order by {', '.join(ks)}) r from ({x})) x, (select *, rank() over (order by {', '.join(k+' desc' for k in ks)}) r from ({y})) y where x.r=y.r"

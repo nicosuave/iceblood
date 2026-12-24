@@ -7,6 +7,9 @@ namespace exec
 pub enum Storing {
     /// Equal texts get the same number.
     Known
+    /// The same, but only a group key goes by the number. So texts that nearly all differ are looked for only among those of one
+    /// table of groups, see [[Worker.forget_texts]].
+    Keys
     /// They will once the workers' tables are put together, see [[parquet.StrTable.gather_from]].
     Later
     /// Nothing compares the numbers.
@@ -20,7 +23,11 @@ pub enum Storing {
 /// How each of the worker's dictionaries is to be filled.
 priv fn storing(p: Prog) -> Vec<Storing> {
     let out: Vec<Storing> = Vec.filled<Storing>(p.owns, .Never)
-    for r in p.outs { by_number(p, r, mut out, if p.sink is .Collect { .Later } else { .Known }) }
+    for r in p.outs { by_number(p, r, mut out, match p.sink {
+        .Collect => .Later,
+        .Group => .Keys,
+        _ => .Known,
+    }) }
     for i in p.ins {
         // The results of these have the numbers that their arguments have in the one dictionary for both, or new ones.
         if i.op is .Text(_) | .IsNull | .Slot { .. } | .Pack { .. } | .Case | .Mask | .Coalesce { continue }
@@ -33,7 +40,7 @@ priv fn storing(p: Prog) -> Vec<Storing> {
     // The least and the greatest text of a group are chosen by their bytes, but the ones chosen are a result.
     for k in 0..p.states.len() {
         let s: view StateSpec = p.states[k]
-        if s.late is .Some(_) && s.names is .Own(d) && out[d] != .Known { out[d] = .Later }
+        if s.late is .Some(_) && s.names is .Own(d) && out[d] != .Known { out[d] = if out[d] == .Keys { .Known } else { .Later } }
         if p.shares(k) && s.names is .Own(d) && out[d] == .Never {
             out[d] = .Pairs
             continue
@@ -45,7 +52,7 @@ priv fn storing(p: Prog) -> Vec<Storing> {
 
 priv fn by_number(p: Prog, r: u32, mut out: Vec<Storing>, how: Storing) {
     let .Own(d) = p.meta[r.to_u64()].names else { return }
-    if out[d] == .Pairs { out[d] = .Known } else if out[d] != .Known { out[d] = how }
+    if out[d] == .Pairs || out[d] == .Keys && how != .Keys { out[d] = .Known } else if out[d] != .Known { out[d] = how }
 }
 
 /// Stores the text in `w.buf` in dictionary `d` for this batch only, unless its number is needed for longer.
@@ -60,7 +67,7 @@ pub fn Worker.store_passing(mut w: Worker, d: u64) -> i64 {
 @inline
 pub fn Worker.store_value(mut w: Worker, d: u64, v: [u8]) -> i64 {
     match w.storing[d] {
-        .Known | .Pairs => w.own[d].intern(v).to_i64(),
+        .Known | .Keys | .Pairs => w.own[d].intern(v).to_i64(),
         .Later => w.own[d].gather(v).to_i64(),
         .Unique => w.own[d].keep(v).to_i64(),
         .Never => w.own[d].add(v).to_i64(),
@@ -68,8 +75,71 @@ pub fn Worker.store_value(mut w: Worker, d: u64, v: [u8]) -> i64 {
 }
 
 /// Drops the texts of the batch before. Those that another call remembers stay.
-pub fn Worker.next_texts(mut w: Worker) {
+pub fn Worker.next_texts(mut w: Worker, cx: Context) {
+    if w.forgets { w.forget_texts(cx) }
     for d in 0..w.own.len() { if w.storing[d] == .Never { w.own[d].next_batch() } }
+}
+
+/// Fewer keys than this are looked up quickly enough.
+priv const FEW_KEYS: u64 = 32_768
+
+/// One in so many hashes of keys is sketched.
+priv const SKETCHED_KEYS: u32 = 8
+
+/// Looks for the texts of group keys only among those to come. A table of groups doesn't know the keys of those before it
+/// either, and the merge finds equal ones. It ends with the texts, so that it has each once. A sketch says how many of the
+/// texts stored so far are different, and once that is less than two in three, all are looked for from then on. DuckDB bounds
+/// lookups to its hash table of 2^17 groups likewise (`RadixHTAdaptivity`).
+priv fn Worker.forget_texts(mut w: Worker, cx: Context) {
+    w.forgets = false
+    let some: bool = false
+    for d in 0..w.own.len() { if w.storing[d] == .Keys && w.own[d].window() >= FEW_KEYS { some = true } }
+    if !some { return }
+    // The rest of a batch may have begun another table with the old numbers.
+    w.finish_part(cx)
+    for d in 0..w.own.len() {
+        if w.storing[d] != .Keys { continue }
+        while w.keys_seen.len() <= d {
+            w.keys_seen.push(Distinct {})
+            w.keys_stored.push(0)
+        }
+        let (first, now) = w.own[d].forget()
+        w.renumber_keys(cx, d, first, now)
+        for h in w.own[d].hashes_from(first) {
+            if h % SKETCHED_KEYS != 0 { continue }
+            w.keys_seen[d].add(scatter(h.to_u64()))
+            w.keys_stored[d] += 1
+        }
+        if w.keys_stored[d] * 2 > w.keys_seen[d].value().to_u64() * 3 {
+            w.storing[d] = .Known
+            w.own[d].look_again()
+        }
+    }
+    for c in mut w.caches {
+        std.slice.fill<u8>(mut c.state.slice_mut(0, c.state.len()), 0)
+        c.known = 0
+    }
+    w.numbered = w.parts.len()
+    w.fix(cx)
+}
+
+@overflow(wrap)
+priv fn Part.renumber(mut x: Part, c: u64, first: u64, now: Vec<i64>) {
+    if x.sorted == .Some(c) { x.sorted = .None }
+    for i in 0..x.n {
+        if x.marks.len() > 0 && (x.marks[i] >> c) & 1 != 0 { continue }
+        x.keys[c][i] = now[x.keys[c][i].to_u64() - first]
+    }
+}
+
+/// Gives the keys from dictionary `d` in the tables of groups since [[Worker.forget_texts]] last ran their new numbers.
+@overflow(wrap)
+priv fn Worker.renumber_keys(mut w: Worker, cx: Context, d: u64, first: u64, now: Vec<i64>) {
+    let p: view Prog = cx.progs[w.branch]
+    for c in 0..p.outs.len() {
+        if p.meta[p.outs[c].to_u64()].names != .Own(d) { continue }
+        for q in w.numbered..w.parts.len() { w.parts[q].renumber(c, first, now) }
+    }
 }
 
 /// Strings of fewer bytes than this are few enough in a batch to have room.
@@ -101,7 +171,7 @@ pub fn Worker.holds(mut w: Worker, more: u64) -> bool { more * 8 <= LARGE || w.f
 pub fn Worker.store_made(mut w: Worker, d: u64) -> i64 {
     if w.buf.len() > LARGE && !w.fits(w.buf.len()) { return 0 }
     match w.storing[d] {
-        .Known | .Pairs => w.own[d].intern(w.buf).to_i64(),
+        .Known | .Keys | .Pairs => w.own[d].intern(w.buf).to_i64(),
         .Later => w.own[d].gather(w.buf).to_i64(),
         .Never | .Unique => w.own[d].keep(w.buf).to_i64(),
     }
@@ -110,7 +180,7 @@ pub fn Worker.store_made(mut w: Worker, d: u64) -> i64 {
 /// Stores the strings `ids` of `other` in `into`, whose numbers go to `out`. Those from `lasting` on are of this batch only.
 priv fn store_all(how: Storing, mut into: parquet.StrTable, other: parquet.StrTable, ids: [u64], lasting: u64, mut out: Vec<i64>) {
     match how {
-        .Known | .Pairs => into.intern_from(other, ids, mut out),
+        .Known | .Keys | .Pairs => into.intern_from(other, ids, mut out),
         .Unique => { for i in ids { out.push(into.keep(other.at(i)).to_i64()) } }
         .Later => into.gather_from(other, ids, mut out),
         .Never => { for i in ids { out.push((if i < lasting { into.keep(other.at(i)) } else { into.add(other.at(i)) }).to_i64()) } }
@@ -194,6 +264,10 @@ priv fn compared(p: Pipeline) -> Vec<u64> {
                     out.push(b.built)
                     note_compared(b.probe, mut out)
                 }
+                if join.forks is .Some(f) { for x in f.all {
+                    out.push(x.built)
+                    note_columns(x.probe, mut out)
+                } }
             }
         }
     }

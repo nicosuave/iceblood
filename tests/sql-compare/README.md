@@ -66,6 +66,8 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
+- `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
+- `large_limits.py BIN SEED N`: `ORDER BY` one to three keys with limits of 65,000 to 700,000 rows, ties and nulls, over joins and unions.
 - `group_lists.py BIN SEED N`: lists, medians and quantiles by group under memory limits that the rows take a good part of.
 - `positional.py BIN SEED N`: POSITIONAL joins of tables, ordered queries, WITH queries and lists.
 - `asof_speed.py BIN LAKE`: large ASOF and POSITIONAL joins over a TPC-H lake, beside DuckDB.
@@ -83,13 +85,15 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `mark_screen.py BIN SEED N`: late materialization for filters on mark joins (`OR` of `EXISTS` and `IN`) of varying selectivity, against DuckDB and `--without screen`.
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
+- `text_bars.py BIN SEED N`: ORDER BY text with a LIMIT, `MIN` and `MAX` where many files, row groups and pages start with the same string.
+- `gaps.py BIN SEED N`: intervals between moments: gaps by `LAG`, spans of groups, their least and greatest, order, groups and comparisons.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
 - `turned.py BIN SEED N`: random left and right joins of a small side with a larger one, on keys, ranges and `OR`, below and above other joins, aggregates, windows and limits, against DuckDB. It fails too when hardly any plan builds the kept side.
 - `listed_once.py BIN SEED N`: `list` and `string_agg` of different values, with filters and orders, beside other aggregates, against DuckDB. It fails too when hardly any plan groups by the values first.
 - `either_keys.py BIN SEED N`: random joins of every type on an `OR` of equalities, over keys of six types with nulls, some of grouped rows, against DuckDB. It fails too when hardly any join takes the new way. Run it on a build of `tiny.sh` too.
-- `mixed.py BIN SEED N [BIN2..]`: random queries that mix join conditions (`=`, `IS NOT DISTINCT FROM`, `OR`, ranges), `ANY`/`ALL`/`IN`/`EXISTS`, `count(DISTINCT)`, `ROLLUP`, windows, `LIMIT`s and set operations over tables with position deletes, deletion vectors and equality deletes, against DuckDB. `mixed_mk.py ICEBLOOD` makes the tables. Each query draws its workers and `--memory`; with `S3SIM` set to a build of `s3sim_app.main` half of them read a store that is slow, stalls and fails requests. Queries over 30 s count as hung. Give a build of `tiny.sh` as one of the binaries.
+- `mixed.py BIN SEED N [BIN2..]`: random queries that mix join conditions (`=`, `IS NOT DISTINCT FROM`, `OR`, ranges), `ANY`/`ALL`/`IN`/`EXISTS`, `count(DISTINCT)`, `ROLLUP`, windows, `LIMIT`s and set operations over tables with position deletes, deletion vectors and equality deletes, against DuckDB. `mixed_mk.py ICEBLOOD` makes the tables. Each query draws its workers and `--memory`; with `S3SIM` set to a build of `s3sim_app.main` half of them read a store that is slow, stalls and fails requests. Queries over 60 s count as hung. Give a build of `tiny.sh` as one of the binaries.
 - `either_speed.py BIN`: times left joins on an `OR` of equalities with different left keys, 4 million rows against 2 to 100,000, with and without the rewrite and in DuckDB (which takes minutes for the last).
 - `sorted_groups.py BIN SEED N`: `GROUP BY` over input sorted by the key or by one of several, with `HAVING`, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `pivoted.py BIN SEED N`: conditional aggregates over one column (`CASE`, `FILTER`, `ELSE 0`) computed as a pivot, against DuckDB and `--without pivot`. A build of tiny.sh takes the pivot for every query it applies to.
