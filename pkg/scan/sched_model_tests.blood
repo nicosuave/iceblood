@@ -8,6 +8,10 @@
 /// Not modelled: time, sizes (each read holds 1 unit of memory), page indexes and bloom filters, which are more reads
 /// like a footer's, and [[first_piece]] beyond that it may cut a unit in two.
 ///
+/// Helpers, which only decode, leave requests to the other workers as errands and start a unit only while the last one was in memory.
+/// They sleep where [[objstore.Crew]] says, which the model doesn't have: a worker may always go on. Nor does it have a worker that
+/// leaves what landed to a sleeper, or a helper that begins to issue requests.
+///
 /// Bounds: 2 workers, a memory budget of 2 reads, 1 or 2 scans, up to 2 files of up to 2 units, one cut and one failure.
 /// The tests name what each leaves out.
 namespace scan
@@ -47,6 +51,8 @@ priv struct ScanState {
     priv landed: Vec<Held>,
     priv put_off: Vec<Held>,
     priv waiting: Vec<Held>,
+    priv errands: Vec<Held>,
+    priv warm: bool,
     priv in_flight: u8,
     priv footers: u8,
     priv open: u8,
@@ -116,6 +122,8 @@ priv enum PoolBug {
     FailAlone
     /// A closed unit doesn't return its memory.
     KeepMemory
+    /// Nobody looks for what helpers want requested.
+    ForgetErrands
 }
 
 @derive(Copy, Eq)
@@ -139,6 +147,8 @@ priv struct PoolModel {
     priv bug: PoolBug = .None,
     priv plans: Vec<Plan>,
     priv workers: u64 = 2,
+    /// How many of them, the last ones, only decode.
+    priv helpers: u64 = 0,
     /// The most units a file has.
     priv units: u8 = 2,
     /// Whether a sink that is full says so for all workers, as `exec`'s do, and not each for itself.
@@ -167,6 +177,8 @@ priv fn model_run(p: Held, plan: Plan) -> Run {
     Run { u: model_unit(p, plan), pass: pass, early: nothing(), late: nothing(), held: p.held.to_u64() }
 }
 
+priv fn PoolModel.helps(m: PoolModel, w: u64) -> bool { w + m.helpers >= m.workers }
+
 /// The scheduler's own state for `s`.
 priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     let landed: Vec<Parked> = []
@@ -177,7 +189,8 @@ priv fn ScanState.real(s: ScanState, plan: Plan) -> State {
     State {
         next_file: s.next_file.to_u64(), next_ahead: 0, begun: s.begun.to_u64(), past: s.past.to_u64(), edge: s.edge, bar: s.bar, firsts: [], bar_text: [], words: [], barred: 0,
         ready: [model_unit(p, plan) for p in s.ready], landed: move landed, put_off: [model_run(p, plan) for p in s.put_off],
-        waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: 0 } for p in s.waiting],
+        waiting: [Waiting { run: model_run(p, plan), wanted: [], at_ns: 0 } for p in s.waiting], warm: s.warm,
+        errands: [if p.stage == .Footer { Errand.Fetch { url: "", what: Parked { into: nothing(), then: .Footer { file: p.file.to_u64(), had: nothing(), tail: 0 } } } } else { .Read { run: model_run(p, plan), wanted: [] } } for p in s.errands],
         in_flight: s.in_flight.to_u64(), footers: s.footers.to_u64(), open: s.open.to_u64(), memory: s.memory.to_u64(), enough: s.enough,
         error: if s.failed { .Some(.Cancelled) } else { .None },
     }
@@ -198,6 +211,7 @@ priv fn ScanState.take(mut s: ScanState, r: State, scan: u8) {
     s.ready = [Held { stage: .Unit, scan: scan, file: u.file.to_u8(), held: 0 } for u in r.ready]
     s.landed.truncate(r.landed.len())
     s.put_off.truncate(r.put_off.len())
+    s.errands.truncate(r.errands.len())
     s.waiting = [piece_of(q.run, scan) for q in r.waiting]
     s.in_flight = r.in_flight.to_u8()
     s.footers = r.footers.to_u8()
@@ -247,10 +261,12 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
         let landed: Option<Held> = last_of(n.scans[i].landed)
         let put_off: Option<Held> = last_of(n.scans[i].put_off)
         // What these bugs would leave where it is.
+        let errand: Option<Held> = last_of(n.scans[i].errands)
+        let forgotten: Vec<Held> = if m.bug == .ForgetErrands { std.mem.replace(mut n.scans[i].errands, []) } else { [] }
         let kept: Vec<Held> = if m.bug == .OwnBudget && real.memory < plan.opt.memory && real.ready.len() > 0 { std.mem.replace(mut n.scans[i].put_off, []) } else { [] }
         let held_back: Vec<Held> = if m.bug == .StrictEdge && plan.spec.brief && bar is .None && real.ready.any(|u: Unit| -> bool { u.places.0 > real.edge }) { std.mem.replace(mut n.scans[i].ready, []) } else { [] }
-        if kept.len() > 0 || held_back.len() > 0 { real = n.scans[i].real(plan) }
-        let job: Job = next_job(mut real, plan, left, share, bar, [], start)
+        if kept.len() + held_back.len() + forgotten.len() > 0 { real = n.scans[i].real(plan) }
+        let job: Job = next_job(mut real, plan, left, share, bar, [], start, m.helps(w), false)
         let hand: Option<Held> = match move job {
             .Done => {
                 n.workers[w].over[i] = true
@@ -267,17 +283,20 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
             .File(f) => .Some(Held { stage: .Footer, scan: i.to_u8(), file: f.to_u8(), held: 0 }),
             .Unit(u) => .Some(Held { stage: .Unit, scan: i.to_u8(), file: u.file.to_u8(), held: 0 }),
             .Ahead(_) => .None,
-            .Wait => if due(mut real, 1) is .Some(q) { .Some(piece_of(q.run, i.to_u8())) } else { .None },
+            .Errand(_) => errand,
+            .Wait => if m.helps(w) { .None } else if due(mut real, 1) is .Some(q) { .Some(piece_of(q.run, i.to_u8())) } else { .None },
         }
         // A file that begins and a footer that landed are told apart by where they come from.
         let begins: bool = real.next_file != n.scans[i].next_file.to_u64() && hand is .Some(p) && p.stage == .Footer
-        let waited: bool = real.waiting.len() < n.scans[i].waiting.len()
+        let sent: bool = real.errands.len() < n.scans[i].errands.len()
+        let waited: bool = real.waiting.len() < n.scans[i].waiting.len() || (sent && hand is .Some(p) && p.stage != .Footer)
         n.scans[i].take(real, i.to_u8())
         if kept.len() > 0 { n.scans[i].put_off = move kept }
         if held_back.len() > 0 { n.scans[i].ready = move held_back }
+        if forgotten.len() > 0 { n.scans[i].errands = move forgotten }
         if hand is .Some(p) {
             // To begin a file is to ask for its footer, and what waited is asked for now.
-            if begins || waited { n.ask(w, p, waited) } else { n.workers[w].hand = .Some(p) }
+            if begins || sent || waited { n.ask(m, w, p, waited) } else { n.workers[w].hand = .Some(p) }
             return true
         }
         if plan.spec.brief { break }
@@ -290,8 +309,12 @@ priv fn pool_next(m: PoolModel, mut n: PoolState, w: u64) -> bool {
 }
 
 /// Starts a request. A unit's holds memory.
-priv fn PoolState.ask(mut n: PoolState, w: u64, p: Held, holds: bool) {
+priv fn PoolState.ask(mut n: PoolState, m: PoolModel, w: u64, p: Held, holds: bool) {
     let i: u64 = p.scan.to_u64()
+    if m.helps(w) {
+        n.scans[i].errands.push(p)
+        return
+    }
     let q: Held = p
     if holds {
         q.held += 1
@@ -334,9 +357,12 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
     }
     match p.stage {
         .Footer => { return false }
-        .Unit => match out {
-            .Read => { n.ask(w, p.at(.Filter), true) }
-            .ReadWhole => { n.ask(w, p.at(.Whole), true) }
+        .Unit => {
+            if out == .Read || out == .ReadWhole || out == .Wait { n.scans[i].warm = false }
+            if out == .Close { n.scans[i].warm = true }
+            match out {
+            .Read => { n.ask(m, w, p.at(.Filter), true) }
+            .ReadWhole => { n.ask(m, w, p.at(.Whole), true) }
             .Wait => { n.scans[i].waiting.push(p.at(.Whole)) }
             .Close => { n.close(m, w, p, false) }
             .Cut => {
@@ -344,15 +370,16 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
                 n.cuts += 1
                 n.scans[i].open += 1
                 n.scans[i].ready.push(p)
-                n.ask(w, p.at(.Whole), true)
+                n.ask(m, w, p.at(.Whole), true)
             }
             _ => { return false }
-        },
+            }
+        }
         .Filter => match out {
             .Close => { n.close(m, w, p, false) }
             .Read => {
                 if spec.order is .Some(_) { return false }
-                n.ask(w, p.at(.Payload), true)
+                n.ask(m, w, p.at(.Payload), true)
             }
             .PutOff | .PutOffBar => {
                 if spec.order is .None { return false }
@@ -368,7 +395,7 @@ priv fn pool_do(m: PoolModel, mut n: PoolState, w: u64, out: Outcome) -> bool {
         },
         .Rest => match out {
             .Close => { n.close(m, w, p, false) }
-            .Read => { n.ask(w, p.at(.Payload), true) }
+            .Read => { n.ask(m, w, p.at(.Payload), true) }
             _ => { return false }
         },
         .Payload | .Whole => match out {
@@ -421,7 +448,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
     fn init(m: Self, mut out: Vec<PoolState>) {
         let scans: Vec<ScanState> = []
         for p in m.plans {
-            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
+            scans.push(ScanState { next_file: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, ready: [], landed: [], put_off: [], waiting: [], errands: [], warm: false, in_flight: 0, footers: 0, open: p.files.len().to_u8(), memory: 0, enough: false, failed: false })
         }
         let none: Vec<bool> = [false for _ in m.plans]
         out.push(PoolState { scans: move scans, workers: [WorkerState { hand: .None, flying: [], over: none.clone(), full: none.clone(), gone: false } for _ in 0..m.workers], cuts: 0, failures: 0, late: false })
@@ -441,6 +468,7 @@ impl verify.Model<PoolState, PoolStep> for PoolModel {
             for p in x.landed { all.push(p) }
             for p in x.put_off { all.push(p) }
             for p in x.waiting { all.push(p) }
+            for p in x.errands { all.push(p) }
             let flying: u8 = 0
             for w in s.workers {
                 if w.hand is .Some(p) && p.scan.to_u64() == i { all.push(p) }
@@ -504,6 +532,12 @@ test "scans that run together share memory without waiting for each other foreve
 
 test "a scan that ends early leaves the one beside it alone" { prove_pool(PoolModel { units: 1, plans: [model_plan(.Brief, [(0, 1)], 2), model_plan(.All, [(0, 1)], 2)] }) }
 
+test "workers that only decode leave no request unmade" {
+    prove_pool(PoolModel { helpers: 1, plans: [model_plan(.All, [(0, 1), (0, 1)], 2)] })
+    prove_pool(PoolModel { helpers: 1, failures: 0, units: 1, plans: [model_plan(.Brief, [(0, 1), (0, 1)], 2)] })
+    prove_pool(PoolModel { helpers: 1, units: 1, plans: [model_plan(.First, [(0, 1), (2, 3)], 2)] })
+}
+
 test "the model of the scheduler finds seeded bugs" {
     let two: Vec<Plan> = [model_plan(.Ordered, [(0, 1)], 2), model_plan(.Ordered, [(0, 1)], 2)]
     verify.assert_all_break([
@@ -511,6 +545,7 @@ test "the model of the scheduler finds seeded bugs" {
         verify.breaks("memory of other scans not seen", try_pool(PoolModel { bug: .OwnBudget, failures: 0, plans: move two }), kind: .Some(.Deadlock)),
         verify.breaks("wrong bounds hold work back", try_pool(PoolModel { bug: .StrictEdge, plans: [wrong(model_plan(.First, [(0, 1)], 2))] }), kind: .Some(.Deadlock)),
         verify.breaks("a failure of one scan", try_pool(PoolModel { bug: .FailAlone, plans: [model_plan(.All, [(0, 1)], 2), model_plan(.All, [(0, 1)], 2)] }), op: .Some("failure")),
+        verify.breaks("errands forgotten", try_pool(PoolModel { bug: .ForgetErrands, helpers: 1, plans: [model_plan(.All, [(0, 1)], 2)] }), kind: .Some(.Deadlock)),
         verify.breaks("memory not returned", try_pool(PoolModel { bug: .KeepMemory, plans: [model_plan(.All, [(0, 1)], 2)] }), op: .Some("memory")),
     ])
 }
