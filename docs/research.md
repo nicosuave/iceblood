@@ -353,7 +353,7 @@ The source is DuckDB 2.0.1 (`physical_hash_join.cpp`, `join_hashtable.cpp`, `rad
 
 ## Memory
 
-Read in source for [memory.md](research/memory.md), which has the commits and constants. TR stands for Trino, V for Velox.
+Read in source for [memory.md](research/memory.md), which has the commits and constants, and what was measured on synthetic data. TR stands for Trino, V for Velox.
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
@@ -366,6 +366,12 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 | MM7 | Spill the largest holder (V arbitration, Photon, Umami) | Reserve before a batch, where spilling is allowed, then allocate without | **Missing:** each worker spills itself past its share |
 | MM8 | count(distinct) partitioned by value (D by group and value, CH `RadixUniqExactTransform`) | Deduplicate buffers as they fill; a local set first, for few values; a slot hash independent of the partition's | **Missing:** pairs are cut by group first |
 | MM9 | Freeze a worker's full table and route only new keys to the merge (CH adaptive aggregator) | Thaws when the routed keys keep repeating | **Missing.** L14 is the nearest: it stops looking keys up at all |
+| MM10 | Hybrid hash join: keep the partitions that fit, probe them at once, write only the rest (D `PrepareExternalFinalize`, `ProbeAndSpill`; Umami) | D: at least one partition always fits; no repartitioning when one has 80% of the rows; sizes measured after the build, not estimated | **Missing**, see S2. A join of 30 by 15 million rows with strings takes 5 times as long as soon as it spills, D's 1.0 to 1.8 times |
+| MM11 | Evaluate expressions that shrink a row below joins (D `projection_placement`, CH `pushDownVolumeReducingFunctions`) | D: strings only with a known maximum length; CH: only `length` and `empty`. Nothing that can fail on rows the join drops, nor volatile | **Differs:** projections inlined by `Gather` are evaluated above the join. Below it, 4 times less memory and a quarter of the time on a 4 KB column |
+| MM12 | UUIDs in text kept as 128 bits (Photon) | Only the canonical lowercase form, else the text; exact both ways | **Missing.** 17 to 24% off the peak of a shared set |
+| MM13 | Pool of fixed pages for tables and gathered columns (D, Umami, V) | A cap, and pages given back under pressure | **Missing.** 38% less time than doubling a `Vec`. Can't return pages to the system in our own code: `std.Unsafe` isn't granted outside the standard library |
+| MM14 | A soft limit that asks for spilling, before the hard one that fails (CH `max_memory_before_spill`) | Only allocations that can spill are asked, the largest first | **Missing:** a server gives each query a fixed share, used or not |
+| MM15 | Admit by the peak that the same query reached before (MEMO, TR `ExponentialGrowthPartitionMemoryEstimator`) | A first run gets the default; multiply after running out | **Missing** |
 
 ## Answers from metadata
 
