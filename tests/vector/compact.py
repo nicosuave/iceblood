@@ -1,12 +1,13 @@
 # compact.py BIN SEED N: N random tables with vector indexes, some of whose files no index covers and some of whose rows are deleted, which are
 # compacted in one of several ways: all files or some, in order or sorted, into one file or many, by a commit or several. After each a search
 # of all clusters that ranks every row must say the same as the exact one, and where all files were compacted all must be covered. It prints
-# how many parts were made by renumbering rows.
+# how many parts were made by renumbering rows. OPTIONS in the environment goes to every call: with "--memory 1" larger parts are made in
+# temporary files.
 import os,random,subprocess,sys,tempfile
-B,S,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(S); D=tempfile.mkdtemp(prefix='veccompact')
+B,S,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(S); OPTS=os.environ.get('OPTIONS','').split(); D=tempfile.mkdtemp(prefix='veccompact')
 def run(q,*o):
     with open(D+'/q.sql','w') as f: f.write(q)
-    r=subprocess.run([B,'--folder',D,*o,'--file',D+'/q.sql'],capture_output=True,text=True)
+    r=subprocess.run([B,'--folder',D,*OPTS,*o,'--file',D+'/q.sql'],capture_output=True,text=True)
     if r.returncode: raise SystemExit(f'seed {S}: {q[:300]}\n{r.stderr}')
     return [l for l in r.stdout.split('\n') if not l.startswith('time_us')],r.stderr
 bad=renumbered=read=0

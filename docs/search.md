@@ -129,7 +129,7 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 - **Index options & storage**:
   - `WITH (lists = N)` sets the number of IVF clusters (default: $\min(2\sqrt{\text{rows}}, \text{rows} / 200)$).
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
-  - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
+  - Stored as Puffin files alongside table metadata. A build gathers up to 50% of `--memory`; a larger part is sorted by cluster in temporary files under `--temp`, which take as much space as the index. Parts are split at about 32 GB.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
 
 ## Hybrid search
