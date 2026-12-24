@@ -21,6 +21,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
+| [expressions](expressions/README.md) | Times over text, JSON and times, and which predicates prune row groups, against DuckDB |
 | [types](types/README.md) | Every data type in every kind of use, and times by type, against DuckDB |
 | [zones](zones/README.md) | `AT TIME ZONE` in every time zone around every change of clocks, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
@@ -40,6 +41,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
+| [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
