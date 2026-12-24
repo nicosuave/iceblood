@@ -130,11 +130,13 @@ check("  and the statement is interrupted", until(lambda: b"interrupted" in seen
 os.write(me, b"select 42 as still_here;\r")
 ok = until(lambda: len(open(PATH).readlines()) == 2, 10)
 check("  the shell goes on, with a line for each statement", ok and [json.loads(x)["incomplete"] for x in open(PATH)] == [True, False], open(PATH).read())
-# What waits for the store while tables are opened doesn't hear of Ctrl-C yet, but its profile does.
-os.write(me, (READ + ";\r").encode()); mute.asked.clear(); mute.asked.wait(10); time.sleep(.3); p.send_signal(signal.SIGINT)
+mute.asked.clear(); os.write(me, (READ + ";\r").encode()); mute.asked.wait(10); time.sleep(.3); seen = b""; t = time.time(); p.send_signal(signal.SIGINT)
+check("  a statement that opens a file is interrupted at once", until(lambda: b"nterrupted" in seen, 5) and time.time() - t < SOON, seen[-500:])
 ok = until(lambda: len(open(PATH).readlines()) == 3, SOON)
 check("  a statement that waits for the store has its profile at once", ok and any(s["name"] in ("GET", "HEAD") for s in open_ones(json.loads(open(PATH).readlines()[-1]))), open(PATH).read()[-900:])
-p.send_signal(signal.SIGINT); time.sleep(.2); p.send_signal(signal.SIGINT)
+# A write has to hear what becomes of it.
+mute.asked.clear(); os.write(me, (WRITE + ";\r").encode()); mute.asked.wait(10)
+for _ in range(3): time.sleep(.2); p.send_signal(signal.SIGINT)
 check("  the third Ctrl-C ends the shell", until(lambda: p.poll() is not None, 5) and p.returncode == 130, p.returncode)
 if p.poll() is None: p.kill()
 
@@ -161,13 +163,16 @@ def ask(method, path, body=None, **headers):
     return r.status, r.read()
 
 
+ended = []
+
+
 def quiet(sql, **headers):
-    try: ask("POST", "/v1/query", sql, **headers)
+    try: ended.append((ask("POST", "/v1/query", sql, **headers)[0], time.time()))
     except (OSError, http.client.HTTPException): pass
 
 
 for name, sql in (("computes", LONG), ("waits", TABLE)):
-    sink.got.clear(); mute.asked.clear()
+    sink.got.clear(); mute.asked.clear(); ended.clear()
     threading.Thread(target=quiet, args=(sql,), kwargs=dict(Iceblood_Query_Id=name, Iceblood_Profile="1"), daemon=True).start()
     if sql == TABLE: mute.asked.wait(10)
     time.sleep(.7); t = time.time()
@@ -176,6 +181,7 @@ for name, sql in (("computes", LONG), ("waits", TABLE)):
     took = time.time() - t
     check(f"a query that {name} is cancelled in the server: its profile is there after {took * 1000:.0f} ms", gone == 204 and status == 200 and took < SOON and json.loads(body)["incomplete"] and len(open_ones(json.loads(body))) > 1, (gone, status, body[:300]))
     time.sleep(1)
+    check("  and its client was answered at once", len(ended) == 1 and ended[0][0] == 499 and ended[0][1] - t < SOON, ended)
     check("  and its trace left", sum(b"57014" in b for _, _, b in sink.got) == 1, len(sink.got))
 status, _ = ask("POST", "/v1/query", "select 1")
 check("the server goes on", status == 200)

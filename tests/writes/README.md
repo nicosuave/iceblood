@@ -37,6 +37,10 @@
   `MERGE`s in a table of 2,000 files and 200 snapshots, in iceblood and in DuckDB, with requests and round trips. With `--writers`,
   that many sessions change one table at once: commits a second, the slowest statement, failed statements and wrong rows.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
+- `sessions.py ICEBLOOD SEED ROUNDS`: long sessions of the server and the shell in which tables and Parquet files change between queries,
+  also by other processes, and earlier snapshots are read again, compared with DuckDB. 300 rounds take three minutes.
+- `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
+  make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
   rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
   `UPDATE`s of 3 million rows beside `INSERT`s into another partition, for comparing two builds.
