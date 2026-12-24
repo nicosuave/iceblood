@@ -9,6 +9,8 @@ priv struct Pipe {
     priv steps: Vec<exec.Step>,
     priv leading: Option<exec.Leading> = .None,
     priv ranked: Option<exec.Foremost> = .None,
+    /// One at most, in a vector as a chain of queries is lowered recursively, with a pipe in each frame.
+    priv best: Vec<exec.BestGroups> = [],
 }
 
 priv enum Draft {
@@ -67,6 +69,8 @@ pub struct Runner {
     priv sure: Vec<u64>,
     /// Columns of a table that the next scan fetches on the side. See [[note_beside]].
     priv beside: Vec<scan.Coming> = [],
+    /// The first calls of windows whose rows are written, with no grouping or sorting between. See [[written_windows]].
+    priv written: Vec<u64> = [],
     /// Whether a scan has run.
     priv begun: bool,
     /// See [[Twin]].
@@ -136,6 +140,8 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
             r.trace.push("union of ${whole.len()}: ${r.ctx.rows(t)} out")
             return t
         }
+        let why: str = r.ctx.apart_as.clone()
+        r.trace.push("union of ${whole.len()} one after the other: $why")
         // One after the other, then. Each goes as far as its rows can without the others', and groups by many keys
         // wait for all of them, as does a join that ends in its build side's rows.
         let whole_first: bool = (if end is .Aggregate { keys, .. } { keys.len() > 0 } else { false }) || p.steps.any(|s: exec.Step| -> bool { exec.ends_in_touch(s) })
@@ -150,7 +156,7 @@ priv fn finish_own(mut r: Runner, mut p: Pipe, end: exec.Finish, pool: objstore.
             let u: u64 = finish(mut r, by_itself(some[i]), each, pool)?
             let from: Since = begun(r, pool)
             t = exec.set_op(mut r.ctx, .UnionAll, t, u)?
-            noted(mut r, "put tables one after the other", from, r.ctx.rows(t), [], pool)
+            noted(mut r, "put tables one after the other, as $why", from, r.ctx.rows(t), [], pool)
         }
         let rest: exec.Finish = match last {
             .Some(x) => x.clone(),
@@ -182,7 +188,10 @@ priv fn branches_of(p: Pipe) -> Vec<Pipe> {
 priv fn run_pipe(mut r: Runner, mut whole: Pipe, end: exec.Finish, pool: objstore.Pool, outlet: Option<view exec.Outlet> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if prefiltered(mut r, whole, end, pool)? is .Some((few, n)) { return run_near(mut r, mut few, end, n, pool, outlet)? }
+    let looking: u64 = pool.trace.begin("look for indexes")
+    let chosen: Option<(Pipe, u64)> = prefiltered(mut r, whole, end, pool)?
+    pool.trace.end(looking)
+    if chosen is .Some((few, n)) { return run_near(mut r, mut few, end, n, pool, outlet)? }
     run_near(mut r, mut whole, end, std.u64.MAX, pool, outlet)?
 }
 
@@ -201,11 +210,13 @@ priv fn run_as_is(mut r: Runner, mut p: Pipe, end: exec.Finish, n: u64, pool: ob
     let guess: f64 = if r.ctx.measure { if p.source is .Scan(d) { scan_guess(r, d) } else { 0.0 } } else { 0.0 }
     // Rows that an index named may have to be read again, so they aren't given away.
     let out: Option<view exec.Outlet> = if n == std.u64.MAX { outlet } else { .None }
+    let choosing: u64 = pool.trace.begin("choose files")
     // The sets choose files too, so that comes before the loan.
     let rel: Option<scan.Relation> = if p.source is .Scan(d) { .Some(relation(r, d)) } else { .None }
     let sets: Vec<scan.Members> = p.source.swap_members([])
-    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone() }
+    let whole = exec.Pipeline { source: source_of(r, p, if keyed_top(end) { std.num.max(rows_given(r, p), 1.0) } else { 0.0 }, move rel), steps: p.steps.clone(), finish: end.clone(), leading: p.leading.clone(), ranked: p.ranked.clone(), best: if p.best.len() > 0 { .Some(p.best[0].clone()) } else { .None } }
     let _ = whole.source.swap_members(move sets)
+    pool.trace.end(choosing)
     let tried: Result<exec.Ran, exec.Error> = try exec.run(mut r.ctx, mut whole, pool, r.opt, out)
     let _ = p.source.swap_members(whole.source.swap_members([]))
     let ran: exec.Ran = tried?
@@ -658,18 +669,28 @@ priv fn lower_by_kind(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     match p {
-        .One => Pipe { source: .One, steps: [] },
         .Stored { table, .. } => table_pipe(table),
-        .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
-        .Held { .. } => lower_held(mut r, p),
         .Scan { .. } => lower_scan(r, p, ks),
         .Filter { .. } => lower_filter(mut r, p, ks, pool)?,
         .Project { input, .. } => if has_lists(input) { lower_quantiles(mut r, p, ks, pool)? } else { lower_project(mut r, p, ks, pool)? },
-        .Join { .. } => lower_join(mut r, p, pool)?,
         .Region { inner } => run_region(mut r, inner, ks, pool)?,
         .Aggregate { input, agg } => table_pipe(aggregate(mut r, input, agg, ks, .None, pool)?),
-        .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
         .Sort { .. } => lower_sort(mut r, p, ks, pool)?,
+        .Shared { .. } => lower_shared(mut r, p, ks, pool)?,
+        _ => lower_rarer(mut r, p, ks, pool)?,
+    }
+}
+
+/// The cases of [[lower_by_kind]] that long chains of queries have less often. A frame has room for the result of each case.
+@cold
+priv fn lower_rarer(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match p {
+        .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
+        .Held { .. } => lower_held(mut r, p),
+        .Join { .. } => lower_join(mut r, p, pool)?,
+        .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
         .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
         .Window { input, calls } => windowed(mut r, input, ks, calls, .None, pool)?,
         .Match { .. } => lower_match(mut r, p, ks, pool)?,
@@ -680,7 +701,8 @@ priv fn lower_by_kind(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool
             out
         }
         .Set { .. } => lower_set(mut r, p, ks, pool)?,
-        .Shared { .. } => lower_shared(mut r, p, ks, pool)?,
+        // Those of the caller aren't given to this one.
+        .One | .Stored { .. } | .Scan { .. } | .Filter { .. } | .Project { .. } | .Region { .. } | .Aggregate { .. } | .Sort { .. } | .Shared { .. } => Pipe { source: .One, steps: [] },
     }
 }
 
@@ -780,6 +802,7 @@ priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.Bar) { input = first_groups(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() == 0 && r.opt.takes(.SomeGroups) { input = some_groups(mut r, input, std.u64.saturating_add(n, offset), pool)? }
     if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.WindowLimit) { input = push_limit(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
+    if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.BestGroups) { input = foremost_groups(mut r, input, keys, std.u64.saturating_add(n, offset), pool)? }
     let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
     let ids: Vec<u64> = input.outputs()
     if limit is .Some(n) && keys.len() == 0 && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, n, offset, pool)?) }
@@ -936,7 +959,7 @@ priv fn literal_rows(mut r: Runner, ids: Vec<u64>, rows: Vec<Vec<exec.Ex>>, pool
     out ?? 0
 }
 
-priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool) -> u64
+priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leading: Option<exec.Leading>, pool: objstore.Pool, best: Option<exec.BestGroups> = .None) -> u64
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     match plan_groups(mut r, input, agg, ks, leading is .Some(_), pool)? {
@@ -944,6 +967,7 @@ priv fn aggregate(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, leadi
         // The first groups of another grouping are none of this one's.
         .Go { input: below, agg: rest, changed } => {
             let g: Unended = last_step(mut r, below, rest, ks, if changed { .None } else { leading }, .None, pool)?
+            if best is .Some(b) { g.from.best = [b.clone()] }
             let t: u64 = finish_own(mut r, mut g.from, g.end, pool)?
             if g.guess is .Some(n) { expect_end(mut r, n) }
             called_right(mut r, g, t)
@@ -1066,9 +1090,26 @@ priv fn windowed(mut r: Runner, input: Plan, ks: Vec<Keys>, calls: Vec<exec.Wind
     let t: u64 = rows_to_rank(mut r, input, window_keys(ks, calls), calls, most, pool)?
     if calls.len() == 0 { return table_pipe(t) }
     let begin: Since = begun(r, pool)
-    let out: u64 = exec.window_any(mut r.ctx, t, calls)?
+    r.ctx.clusters = r.written.contains(calls[0].id)
+    let tried: Result<u64, exec.Error> = try exec.window_any(mut r.ctx, t, calls)
+    r.ctx.clusters = false
+    let out: u64 = tried?
     noted(mut r, "window, ${calls.len()} calls", begin, r.ctx.rows(out), [], pool)
     table_pipe(out)
+}
+
+/// Adds the first calls of the windows below `p` whose rows leave it in the order they came in.
+priv fn written_windows(p: Plan, shared: Vec<Plan>, mut out: Vec<u64>) {
+    match p {
+        .Aggregate { .. } | .Sort { .. } | .Match { .. } | .Recurse { .. } => { return }
+        .Shared { query, .. } => { return written_windows(shared[query], shared, mut out) }
+        .Window { calls, .. } => {
+            if calls.len() > 0 && !out.contains(calls[0].id) { out.push(calls[0].id) }
+            // Those further down only matter where this one leaves the order alone.
+        }
+        _ => {}
+    }
+    for q in p.inputs() { written_windows(q, shared, mut out) }
 }
 
 /// A table of the rows of `input` for `calls`, which with `most` lacks rows that rank higher than that. `ks` are keys

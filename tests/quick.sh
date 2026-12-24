@@ -39,9 +39,11 @@ sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
 sql-compare/whole_quantiles.py 1 100
+sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
 sql-compare/lists_apart.py 1 100
 sql-compare/linear_sums.py 1 100
+sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
@@ -50,6 +52,7 @@ sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/turned.py 1 100
+sql-compare/best_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/pivoted.py 1 80
@@ -98,6 +101,7 @@ sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 sql-compare/repeats.py 1 150
+sql-compare/relisted.py 1 100
 reals/check.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350

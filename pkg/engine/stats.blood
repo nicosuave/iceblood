@@ -18,6 +18,18 @@ priv struct TableStats {
     priv listed: Option<u64> = .None,
     /// The filters of the scans that `files` were listed for, where all have some: see [[scan.files_for]].
     priv scans: Vec<Vec<iceberg.Pred>> = [],
+    /// What `files` go back under to [[objstore.Pool.listings]], unless they are few or not all.
+    priv key: Option<iceberg.ListingKey> = .None,
+    /// How many of `files` are of each data manifest.
+    priv counts: Vec<u64> = [],
+    /// Lists that are freed with this.
+    priv dropped: Vec<Vec<iceberg.Entry>> = [],
+}
+
+/// Hands the files of `stats` on to the next statement. This one is done with them, and frees what isn't kept with the rest of `stats`,
+/// after its answer.
+priv fn hand_back(mut stats: Vec<TableStats>, pool: objstore.Pool) {
+    for st in mut stats { if std.mem.take(mut st.key) is .Some(k) { st.dropped.append_move(pool.listings.give(move k, std.mem.take(mut st.files), std.mem.take(mut st.counts))) } }
 }
 
 /// What is known of one column: its bounds, and about how many distinct values it has.
@@ -131,11 +143,11 @@ priv struct FromList {
 
 /// Picks from `ms`, the manifests of table `k`, those that some scan of it with `w` can want, or enough of them for all `needs`.
 /// One that is only `counted` needs none if the list says how many rows there are.
-priv fn from_list(t: TableInfo, w: Wants, needs: Vec<Need>, ms: Vec<iceberg.Manifest>, k: u64, counted: bool, workers: u64) -> FromList {
+priv fn from_list(t: TableInfo, w: Wants, needs: Vec<Need>, ms: Vec<iceberg.Manifest>, k: u64, counted: bool, workers: u64, keys: Option<Vec<i32>>) -> FromList {
     if counted && listed_rows(ms) is .Some(n) { return FromList { stats: TableStats { rows: n.to_f64(), files: [], listed: .Some(n) } } }
     let out = FromList { stats: TableStats { rows: 0.0, files: [] } }
-    // Equality deletes are matched to files by the bounds of any column.
-    out.every_column = scan.matches_keys(t.table) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes })
+    // Equality deletes are matched to files by the bounds of any column, until a scan has seen which.
+    out.every_column = keys is .None && scan.matches_keys(t.table) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes })
     // Row offsets need every data file, so no manifest is pruned.
     if w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) {
         out.read = [scan.ToList { table: k, manifest: m.clone() } for m in ms]
@@ -148,6 +160,8 @@ priv fn from_list(t: TableInfo, w: Wants, needs: Vec<Need>, ms: Vec<iceberg.Mani
         return out
     }
     out.stats = pick_manifests(t.table, w.specs, ms, k, mut out.read)
+    // A scan reads no other delete manifests than these.
+    if !out.read.any(|x: scan.ToList| -> bool { x.manifest.deletes }) { out.every_column = false }
     let mine: Vec<Need> = needs.filter({ (n: Need) -> bool => n.table == k })
     if mine.len() == 1 && mine[0].stops { put_off(ms, workers * 2, mut out.read, mut out.stats) }
     out
@@ -161,6 +175,9 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     note_scans(s.plan, tables, s.columns, mut wants)
     for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
     for q in s.shared { note_scans(q, tables, s.columns, mut wants) }
+    // A delete file with others is matched to more files than it has to be, once.
+    let keyed: Vec<Option<Vec<i32>>> = [pool.last_keys(t.table.location) for t in tables]
+    for k in 0..wants.len() { if keyed[k] is .Some(ids) { for id in ids { if !wants[k].ids.contains(id) { wants[k].ids.push(id) } } } }
     let counted: Vec<bool> = if counts { only_counted(s, tables.len()) } else { [false for _ in tables] }
     let out: Vec<TableStats> = [TableStats { rows: 0.0, files: [] } for _ in tables]
     let lists: Vec<str> = []
@@ -200,7 +217,7 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
                     []
                 }
                 .Ok(ms) => {
-                    let p: FromList = from_list(tables[k], wants[k], needs, ms, k, counted[k], pool.workers())
+                    let p: FromList = from_list(tables[k], wants[k], needs, ms, k, counted[k], pool.workers(), keyed[k])
                     let urls: Vec<(str, u64)> = [(x.manifest.url.clone(), x.manifest.size) for x in p.read if (try scan.check_named(tables[k].table, x.manifest.url)) is .Ok(_)]
                     picked[k] = .Some(move p)
                     urls
@@ -212,21 +229,42 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
     }
     let kept: Vec<Option<Vec<i32>>> = [.Some(w.ids.clone()) for w in wants]
     let all: Vec<scan.ToList> = []
-    for k in 0..tables.len() {
-        if picked[k] is .None && known[k].len() > 0 { picked[k] = .Some(from_list(tables[k], wants[k], needs, known[k], k, counted[k], pool.workers())) }
-        let .Some(p) = std.mem.take(mut picked[k]) else { continue }
-        if p.every_column { kept[k] = .None }
-        all.append_move(move p.read)
-        out[k] = move p.stats
-    }
-    for k in 0..tables.len() { if tables[k].files.len() > 0 { out[k] = file_stats(tables[k].table, tables[k].files, wants[k].specs, pool)? } }
-    if all.len() == 0 { return out }
-    let whole: Vec<iceberg.Table> = [t.table.clone() for t in tables]
+    // For each data manifest of a table its files, where only some had to be read.
+    let parted: Vec<Vec<Option<Vec<iceberg.Entry>>>> = [[] for _ in tables]
     // A scan with row offsets takes every file.
     let scans: Vec<Vec<Vec<iceberg.Pred>>> = [if wants[k].specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) { [] } else { scan.filters_of(tables[k].table, wants[k].specs) } for k in 0..tables.len()]
-    let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, scans, move here, pool) catch { e => fail .Scan { error: e.clone() } }
-    add_found(all, move found, mut out)
+    for k in 0..tables.len() {
+        if picked[k] is .None && known[k].len() > 0 { picked[k] = .Some(from_list(tables[k], wants[k], needs, known[k], k, counted[k], pool.workers(), keyed[k])) }
+        let .Some(p) = std.mem.take(mut picked[k]) else { continue }
+        if p.every_column { kept[k] = .None }
+        out[k] = move p.stats
+        let read: Vec<scan.ToList> = move p.read
+        if !out[k].partly && read.len() > 0 {
+            let data: Vec<iceberg.Manifest> = [x.manifest.clone() for x in read if !x.manifest.deletes]
+            let key: iceberg.ListingKey = iceberg.ListingKey.of(tables[k].table, [iceberg.Manifest { url: pool.cache.key(m.url), ..m.clone() } for m in data], kept[k], scans[k])
+            if pool.listings.take(key) is .Some(had) {
+                let scan.Again { files, counts: each, parts, left } = scan.list_again(tables[k].table, data, key.names(), kept[k], scans[k], move had, pool)
+                out[k].counts = move each
+                out[k].add(move files)
+                out[k].dropped.push(move left)
+                let gone: Vec<str> = [data[i].url.clone() for i in 0..parts.len() if parts[i] is .None]
+                read = [x.clone() for x in read if x.manifest.deletes || gone.contains(x.manifest.url)]
+                parted[k] = move parts
+            }
+            out[k].key = .Some(move key)
+        }
+        all.append_move(move read)
+    }
+    for k in 0..tables.len() { if tables[k].files.len() > 0 { out[k] = file_stats(tables[k].table, tables[k].files, wants[k].specs, pool)? } }
     for k in 0..tables.len() { out[k].scans = scans[k].clone() }
+    if all.len() == 0 {
+        add_parts(mut parted, mut out)
+        return out
+    }
+    let whole: Vec<iceberg.Table> = [t.table.clone() for t in tables]
+    let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, scans, move here, pool) catch { e => fail .Scan { error: e.clone() } }
+    add_found(all, move found, mut parted, mut out)
+    add_parts(mut parted, mut out)
     out
 }
 
@@ -250,11 +288,31 @@ priv fn rows_in(st: TableStats, f: iceberg.Entry) -> f64 { if f.rows == 0 { if s
 
 priv fn manifests_in(url: str, body: Vec<u8>) -> Vec<iceberg.Manifest> fails { exec.Error } { iceberg.parse_manifest_list(body) catch { e => fail table_error(url, e) } }
 
-priv fn add_found(all: Vec<scan.ToList>, move found: Vec<Vec<iceberg.Entry>>, mut out: Vec<TableStats>) {
+/// Files of a table of which some manifests were read before go to their places in `parted`, so that files always come in the
+/// order of the manifests.
+priv fn add_found(all: Vec<scan.ToList>, move found: Vec<Vec<iceberg.Entry>>, mut parted: Vec<Vec<Option<Vec<iceberg.Entry>>>>, mut out: Vec<TableStats>) {
     let i: u64 = 0
     for files in move found {
-        out[all[i].table].add(move files)
+        let k: u64 = all[i].table
+        let deletes: bool = all[i].manifest.deletes
         i += 1
+        if deletes { continue }
+        if parted[k].len() == 0 {
+            out[k].counts.push(files.len())
+            out[k].add(move files)
+            continue
+        }
+        for j in 0..parted[k].len() { if parted[k][j] is .None { parted[k][j] = .Some(move files); break } }
+    }
+}
+
+priv fn add_parts(mut parted: Vec<Vec<Option<Vec<iceberg.Entry>>>>, mut out: Vec<TableStats>) {
+    for k in 0..parted.len() {
+        for p in move std.mem.take(mut parted[k]) {
+            let files: Vec<iceberg.Entry> = p ?? []
+            out[k].counts.push(files.len())
+            out[k].add(move files)
+        }
     }
 }
 
@@ -310,16 +368,12 @@ priv const FEW_FILES: u64 = 64
 /// The files of `s`'s scans whose footers and deletes by position the first scan should fetch on the side. With `counts`,
 /// files that metadata counts are left out.
 priv fn footers_ahead(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>, counts: bool, pool: objstore.Pool) -> Vec<scan.Coming> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let planning: u64 = pool.trace.begin("plan reads ahead")
+    defer pool.trace.end(planning)
     let wants: Vec<Wants> = [Wants { specs: [], ids: [] } for _ in tables]
     note_scans(s.plan, tables, s.columns, mut wants)
     for q in s.params { note_scans(q.plan, tables, s.columns, mut wants) }
     for q in s.shared { note_scans(q, tables, s.columns, mut wants) }
-    // A scan reads its own footers and deletes side by side already.
-    let scans: u64 = 0
-    for w in wants { scans += w.specs.len() }
-    if scans < 2 { return [] }
-    let planning: u64 = pool.trace.begin("plan reads ahead")
-    defer pool.trace.end(planning)
     let steady: Vec<(u64, scan.ScanSpec)> = []
     note_steady(s.plan, tables, s.columns, mut steady)
     let out: Vec<scan.Coming> = []
