@@ -408,11 +408,11 @@ From [Parquet decoding, encodings and file layout](research/parquet-decoding.md)
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| PD1 | Strings of `DELTA_LENGTH_BYTE_ARRAY` taken from the page with their lengths (D `DeltaLengthByteArrayDecoder`) | Lengths checked against the page | **Differs:** rewritten as plain values, then copied again. 1.6 to 1.9 times slower than D, and our writer's choice for text without a dictionary. Trial: 32.2 to 17.3 ns a row (`tests/parquet-decoding/split-and-lengths.patch`) |
+| PD1 | Strings of `DELTA_LENGTH_BYTE_ARRAY` taken from the page with their lengths (D `DeltaLengthByteArrayDecoder`) | Lengths checked against the page | Built: `PageMode.Lengths` in `parquet/cursor.blood`. The strings of a batch are copied at once. 31.9 to 16.4 ns a row, with 1% selected 25.0 to 7.8; D takes 18.0 and 14.1. **Differs:** strings inside lists are still rewritten as plain values |
 | PD2 | Levels to offsets without an array for each kind (Velox 17993) | | **Missing:** two 32-bit arrays, checked, copied and scanned. Lists 1.3 to 2.0 times slower than D |
 | PD3 | Stop unpacking a page after its last selected row (Velox 17990 for delta) | | **Missing:** pages are decompressed whole, delta pages decoded whole (C13) |
 | PD4 | Unknown encodings and codecs fail only the chunk that has them | The page header's encoding counts, not the footer's list | **Missing:** the whole file fails, `COUNT(*)` too. D 2.0.1 fails as well |
-| PD5 | `BYTE_STREAM_SPLIT` in blocks (Velox 17992, D) | | **Differs:** byte by byte, 2.0 times slower than D. Trial: 7.8 to 3.2 ns a row, same patch |
+| PD5 | `BYTE_STREAM_SPLIT` in blocks (Velox 17992, D) | | Built: `join_eight` and `join_four` in `parquet/encoding/rewrite.blood` transpose 8 values at a time in 64-bit registers; other widths go stream by stream. Doubles 8.8 to 2.8 ns a row, D 3.3; floats 4.8 to 3.8, D 2.4 |
 | PD6 | ALP, encoding 10 (Parquet 2.14.0, parquet-rs 60) | Exceptions are patched in after unpacking and lie outside a vector's bounds | **Missing** |
 | PD7 | Row groups large enough for remote reads | parquet-java 128 MB, parquet-rs 1,048,576 rows | **Differs:** 262,144 rows, as fast as larger ones on `s3sim`. `COPY` takes D's 122,880, which costs 10 to 25% there |
 | PD8 | `length(s)` and comparisons with `''` from lengths alone (D `byte_array_length_column_reader`) | | **Missing** |
@@ -421,6 +421,7 @@ From [Parquet decoding, encodings and file layout](research/parquet-decoding.md)
 | PD11 | Delta values unpacked and summed in one step (Velox 17728) | Four values from a 64-bit load, widths up to 16 | **Missing.** 1.2 to 1.4 times slower than D; joining our two loops as they are gained nothing |
 | PD12 | Filters inside the run and dictionary decoder (CH 123618) | No gain when very few rows pass | **Differs:** C6 and C10 filter codes after unpacking |
 | PD13 | `SizeStatistics` and `nan_count` written (Parquet 2.10, 2.13) | | **Missing** |
+| PD15 | LZ4 pages unpacked in place, at the size their header gives | The size is within what the compressed bytes can stand for and within the memory budget | Built: 7.8 to 4.1 ns a row, D 5.0. Before, `lz4.decompress_block` grew its output without the fast loops, and the page was copied |
 | PD14 | FSST or OnPair, PFOR, modular footer | Drafts without ids | Not built on purpose until the format has them |
 
 ## Object storage connections and caches
