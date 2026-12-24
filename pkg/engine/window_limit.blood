@@ -9,36 +9,128 @@ priv const PREFIX: u64 = 16
 priv const QUANTILE_SAMPLE: u64 = 4096
 
 /// Pushes a top-N on `key` below the window in `p`. Requires `key` in the `PARTITION BY` of every call, so that a
-/// range predicate on `key` selects whole partitions and all rows it excludes sort after those it selects. The
-/// window and the filters above it are evaluated over the leading `1 / PREFIX` of the materialized input, cut at a
-/// sampled quantile of `key`. If fewer than `want` rows survive, falls back to the full window over the same input.
+/// range predicate on `key` selects whole partitions and all rows it excludes sort after those it selects. It goes on
+/// below, through windows partitioned by the key and full joins on it, down to what is materialized in any case. Everything
+/// above that is evaluated over the leading `1 / PREFIX` of the rows, cut at a sampled quantile of `key`. If fewer than
+/// `want` rows survive, falls back to all rows of the same materialized inputs.
 priv fn push_limit(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool: objstore.Pool) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let low: exec.SortKey = key.clone()
-    let .Some(.Window { input, calls }) = window_below(p, mut low) else { return p.clone() }
+    let .Some(.Window { calls, .. }) = window_below(p, mut low) else { return p.clone() }
     if !calls.all(|c: exec.WindowCall| -> bool { c.partition.contains(low.id) }) || !has_order(r.columns[low.id].typ) { return p.clone() }
-    let ids: Vec<u64> = input.outputs()
-    let t: u64 = rows_to_rank(mut r, input, [], calls, .None, pool)?
-    let rest: Plan = with_window(p, .Window { input: .Stored { table: t, ids: ids.clone() }, calls: calls.clone() })
+    let below: Vec<(u64, exec.SortKey)> = []
+    let rest: Plan = over_stored(mut r, p, key, pool, mut below)?
+    let big: u64 = 0
+    for i in 0..below.len() {
+        if r.ctx.stored(below[i].0, below[i].1.id).high.len() > 0 { return rest }
+        if r.ctx.rows(below[i].0) > r.ctx.rows(below[big].0) { big = i }
+    }
+    let (t, own): (u64, exec.SortKey) = below[big].clone()
     let n: u64 = r.ctx.rows(t)
-    if n < MIN_ROWS || want > n / PREFIX || r.ctx.stored(t, low.id).high.len() > 0 { return rest }
-    let .Some(last) = prefix_bound(r, t, low, n)? else { return rest }
-    let begin: Since = begun(r, pool)
-    let typ: exec.Type = r.columns[low.id].typ
-    let own: exec.Ex = exec.Ex.col(low.id, typ)
-    let end = exec.Ex { op: .Const, typ: typ, v: last }
-    let early: exec.Ex = if low.descending { exec.Ex.call2(.LessEq, .Bool, end, own.clone()) } else { exec.Ex.call2(.LessEq, .Bool, own.clone(), end) }
-    let from: Pipe = table_pipe(t)
-    with_filter(mut from, [if low.nulls_first { either(early, is_null(own)) } else { early }])
-    let prefix: u64 = finish(mut r, from, .Collect { ids: ids.clone() }, pool)?
-    let out: u64 = exec.window_any(mut r.ctx, prefix, calls)?
-    noted(mut r, "window, ${calls.len()} calls, partition prefix", begin, r.ctx.rows(out), [], pool)
-    for c in calls { ids.push(c.id) }
-    let above: Pipe = lower(mut r, with_window(p, .Stored { table: out, ids: move ids }), [], pool)?
+    if n < MIN_ROWS || want > n / PREFIX { return rest }
+    let .Some(last) = prefix_bound(r, t, own, n)? else { return rest }
+    if r.ctx.measure { r.trace.push("window limit: rows up to the first 1/$PREFIX of ${below.len()} inputs") }
+    let above: Pipe = lower(mut r, over_prefix(r, rest, key, last), [], pool)?
     let found: u64 = store(mut r, above, p.outputs(), pool)?
     if r.ctx.rows(found) < want { return rest }
     .Stored { table: found, ids: p.outputs() }
+}
+
+/// `p` over tables of the inputs that a prefix of `key` is cut from, which are noted in `below` with their own column for it.
+priv fn over_stored(mut r: Runner, p: Plan, key: exec.SortKey, pool: objstore.Pool, mut below: Vec<(u64, exec.SortKey)>) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if full_sides(r, p, key) is .Some(two) {
+        let (x, y): (exec.SortKey, exec.SortKey) = two.clone()
+        let join: Plan = p.inputs()[0].clone()
+        let sides: Vec<Plan> = join.inputs()
+        let left: Plan = over_stored(mut r, sides[0], x, pool, mut below)?
+        let right: Plan = over_stored(mut r, sides[1], y, pool, mut below)?
+        return p.over([join.over([move left, move right])])
+    }
+    if key_below(r, p, key) is .Some(k) { return p.over([over_stored(mut r, p.inputs()[0], k, pool, mut below)?]) }
+    let ids: Vec<u64> = p.outputs()
+    let from: Pipe = lower(mut r, p, [], pool)?
+    let t: u64 = store(mut r, from, ids, pool)?
+    below.push((t, key.clone()))
+    .Stored { table: t, ids: move ids }
+}
+
+/// `p`, which [[over_stored]] made, with only the rows of its tables whose `key` comes no later than `last`.
+priv fn over_prefix(r: Runner, p: Plan, key: exec.SortKey, last: i64) -> Plan {
+    if full_sides(r, p, key) is .Some(two) {
+        let (x, y): (exec.SortKey, exec.SortKey) = two.clone()
+        let join: Plan = p.inputs()[0].clone()
+        let sides: Vec<Plan> = join.inputs()
+        return p.over([join.over([over_prefix(r, sides[0], x, last), over_prefix(r, sides[1], y, last)])])
+    }
+    if key_below(r, p, key) is .Some(k) { return p.over([over_prefix(r, p.inputs()[0], k, last)]) }
+    let typ: exec.Type = r.columns[key.id].typ
+    let own: exec.Ex = exec.Ex.col(key.id, typ)
+    let end = exec.Ex { op: .Const, typ: typ, v: last }
+    let early: exec.Ex = if key.descending { exec.Ex.call2(.LessEq, .Bool, end, own.clone()) } else { exec.Ex.call2(.LessEq, .Bool, own.clone(), end) }
+    .Filter { input: p.clone(), all: [if key.nulls_first { either(early, is_null(own)) } else { early }] }
+}
+
+/// The column of the input of `p` that is `key` in its output, if `p` is a window with whole partitions in a prefix of it, or a
+/// projection or filter over such a window or a full join.
+priv fn key_below(r: Runner, p: Plan, key: exec.SortKey) -> Option<exec.SortKey> {
+    match p {
+        .Window { calls, .. } => if calls.len() > 0 && calls.all(|c: exec.WindowCall| -> bool { c.partition.contains(key.id) }) { .Some(key.clone()) } else { .None },
+        .Filter { input, all } => {
+            if all.any(|e: exec.Ex| -> bool { can_fail(e) || e.draws() }) || !goes_below(r, input, key) { return .None }
+            .Some(key.clone())
+        }
+        .Project { input, items } => {
+            if items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) || x.1.draws() }) { return .None }
+            let below: exec.SortKey = key.clone()
+            below.id = for (id, e) in items { if id == key.id && e.op == .Col { break e.v.to_u64() } } else { return .None }
+            if r.columns[below.id].typ != r.columns[key.id].typ || !goes_below(r, input, below) { return .None }
+            .Some(below)
+        }
+        _ => .None,
+    }
+}
+
+priv fn goes_below(r: Runner, p: Plan, key: exec.SortKey) -> bool { full_sides(r, p, key) is .Some(_) || key_below(r, p, key) is .Some(_) }
+
+/// The columns of both sides that make up `key`, if `p` projects it as the first of them that isn't null over a full join where
+/// they are equal. A row of either side is in the prefix then by its own column. Both sides have to be materialized for the join.
+priv fn full_sides(r: Runner, p: Plan, key: exec.SortKey) -> Option<(exec.SortKey, exec.SortKey)> {
+    let .Project { input, items } = p else { return .None }
+    let .Join { left, right, join } = input else { return .None }
+    if join.kind != .Full || join.nearest || !is_kept(left) || !is_kept(right) { return .None }
+    if items.any(|x: (u64, exec.Ex)| -> bool { can_fail(x.1) || x.1.draws() }) || join.on.any(|e: exec.Ex| -> bool { can_fail(e) || e.draws() }) { return .None }
+    let (a, b): (u64, u64) = for (id, e) in items { if id == key.id { break first_of_two(e)? } } else { return .None }
+    if !join.on.any(|e: exec.Ex| -> bool { column_pair(e) is .Some((x, y)) && ((x, y) == (a, b) || (x, y) == (b, a)) }) { return .None }
+    let typ: exec.Type = r.columns[key.id].typ
+    if r.columns[a].typ != typ || r.columns[b].typ != typ { return .None }
+    let (x, y): (u64, u64) = if left.outputs().contains(a) { (a, b) } else { (b, a) }
+    if !left.outputs().contains(x) || !right.outputs().contains(y) { return .None }
+    .Some((exec.SortKey { id: x, ..key.clone() }, exec.SortKey { id: y, ..key.clone() }))
+}
+
+/// The columns `a` and `b` of `COALESCE(a, b)`, also if written as a `CASE`.
+priv fn first_of_two(e: exec.Ex) -> Option<(u64, u64)> {
+    let two: Vec<exec.Ex> = []
+    if e.op == .Coalesce && e.args.len() == 2 { two = e.args.clone() }
+    if e.op == .Case && e.args.len() == 3 {
+        let on: view exec.Ex = e.args[0]
+        if on == is_null(e.args[2].clone()) { two = [e.args[2].clone(), e.args[1].clone()] }
+        if on.op == .Not && on.args[0] == is_null(e.args[1].clone()) { two = [e.args[1].clone(), e.args[2].clone()] }
+    }
+    if two.len() != 2 || two[0].op != .Col || two[1].op != .Col { return .None }
+    .Some((two[0].v.to_u64(), two[1].v.to_u64()))
+}
+
+/// Whether the rows of `p` are in a table before anything reads them, but for filters and projections on top.
+priv fn is_kept(p: Plan) -> bool {
+    match p {
+        .Window { .. } | .Aggregate { .. } | .Stored { .. } | .Shared { .. } => true,
+        .Filter { input, .. } | .Project { input, .. } => is_kept(input),
+        _ => false,
+    }
 }
 
 /// The window below a chain of projections and filters that are deterministic and can't raise errors. Maps `key` to
@@ -62,14 +154,6 @@ priv fn window_below(p: Plan, mut key: exec.SortKey) -> Option<Plan> {
         }
         .Window { calls, .. } => if calls.len() > 0 { .Some(p.clone()) } else { .None },
         _ => .None,
-    }
-}
-
-/// `p` with its window replaced by `new`.
-priv fn with_window(p: Plan, new: Plan) -> Plan {
-    match p {
-        .Project { input, .. } | .Filter { input, .. } => p.over([with_window(input, new)]),
-        _ => new.clone(),
     }
 }
 

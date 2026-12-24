@@ -1,11 +1,12 @@
 """mixed.py BIN SEED N [BIN2..]: random queries that mix features which were built apart, over tables with position deletes, deletion
 vectors and equality deletes (mixed_mk.py makes them), against DuckDB. Joins on =, IS NOT DISTINCT FROM, OR and ranges of every kind,
-ANY, ALL, IN and EXISTS, repeated groupings, count(DISTINCT), conditional totals, ROLLUP, windows, first groups, UNION ALL, set operations, JSON.
+ANY, ALL, IN and EXISTS, repeated groupings, count(DISTINCT), conditional totals, ROLLUP, windows, first groups, UNION ALL, set operations, JSON, quantiles, whole results in order, and results written by COPY to
+Parquet, which DuckDB reads, or into tables, some of them sorted or partitioned.
 
 Each query runs with one of the binaries, 1 to 16 workers, no memory limit or one of 1 to 64 MB, from local files or, if S3SIM names the
 built s3sim, from a simulated store that answers late, stalls and refuses. A query that takes 60 s counts as hung. ONLY=17 runs one
 query, SHOW=1 prints queries, FAR=1 has all of them read the store. A build of tiny.sh as BIN or BIN2 takes the ways of large tables."""
-import collections, concurrent.futures, csv, io, os, random, subprocess, sys, threading, urllib.request
+import collections, concurrent.futures, csv, io, os, random, shutil, subprocess, sys, threading, urllib.request
 import duckdb
 from place import TESTS
 
@@ -19,7 +20,7 @@ COLUMNS = ['id', 'k', 'g', 'n', 'd', 'ts', 'm', 'x', 's', 'p']
 
 
 class Gen:
-    def __init__(self, r): self.r, self.names = r, 0
+    def __init__(self, r): self.r, self.names, self.ordered = r, 0, 0
 
     def c(self, *a): return self.r.choice(a)
 
@@ -110,13 +111,17 @@ class Gen:
         col = self.c('k', 'n', 's', 'p', 'd', 'm', 'id', 'x')
         only = f' filter (where {self.pred(a, 0)})' if self.chance(.2) else ''
         g = r.randrange(6)
+        # The small number moves quotients off the ties of round, where the last digit of a sum decides.
         return r.choice([f'count(*){only}', f'count({a}.{col}){only}', f'count(distinct {a}.{col}){only}', f'count(distinct {a}.{self.c("s", "n", "id")}){only}', f'count(distinct {a}.{self.c("s", "n", "id")})',
                          f"sum({a}.{self.c('m', 'k', 'n')}){only}", f'{self.c("min", "max")}({a}.{col}){only}', f'avg({a}.k){only}', f'sum(distinct {a}.k){only}',
                          f"sum(case when {a}.g = {g} then {a}.m {self.c('', 'else 0 ')}end)", f"count(case when {a}.p = 'web' then 1 end)", f"arg_max({a}.id, ({a}.ts, {a}.id)){only}",
                          f"max(json_extract_string({a}.j, '$.b.c'))", f"sum(({a}.j->>'a')::int)",
                          f"median({a}.{self.c('k', 'id', 'x')}){only}", f"quantile_disc({a}.{self.c('id', 'm', 'd')}, {self.c('0.1', '0.5', '0.9')}){only}", f"mode({a}.g % 1){only}", f"bool_or({a}.k > 5){only}",
                          f"md5(string_agg({a}.s, ',' order by {a}.id, {a}.k, {a}.s))", f"len(list(distinct {a}.p))", f"sum(len(list_filter([{a}.k, {a}.g, {a}.id], lambda e: e > 3)))",
-                         f"max({{'k': {a}.k, 's': {a}.s, 'm': {a}.m}}.{self.c('k', 's', 'm')}){only}", f"count(distinct {a}.{self.c('k', 'n', 'm', 'x')}){only}", f"sum(distinct {a}.m){only}"])
+                         f"max({{'k': {a}.k, 's': {a}.s, 'm': {a}.m}}.{self.c('k', 's', 'm')}){only}", f"count(distinct {a}.{self.c('k', 'n', 'm', 'x')}){only}", f"sum(distinct {a}.m){only}",
+                         f"quantile_cont({a}.{self.c('k', 'id', 'x', 'm')}::double, [0.9, 0.05, 0.5]){only}[{self.c(1, 2, 3)}]", f"quantile_disc({a}.{self.c('k', 'n', 'd')}, [0.75, 0.25]){only}[{self.c(1, 2)}]",
+                         f"round({self.c('stddev', 'var_pop', 'var_samp')}({a}.{self.c('k', 'g')}){only} + 0.0000123, 4)", f"round(corr({a}.k, {a}.id){only} + 0.0000123, 4)", f"round(covar_pop({a}.g, {a}.k){only} + 0.0000123, 4)",
+                         f"sum({a}.g::tinyint){only}", f"sum(({a}.k % 100)::{self.c('utinyint', 'smallint', 'integer')}){only}", f"max({a}.k::integer){only}"])
 
     def select(self, depth):
         r, xs = self.r, []
@@ -149,7 +154,7 @@ class Gen:
         return q, len(keys), len(vals)
 
     def query(self):
-        r, k = self.r, self.r.randrange(12)
+        r, k = self.r, self.r.randrange(14)
         depth = self.c(0, 1, 1, 2)
         if k < 5:
             q, n, m = self.grouped(depth)
@@ -176,6 +181,13 @@ class Gen:
         body, xs = self.select(depth)
         cols = [f'{r.choice(xs)}.{c}' for c in r.sample(COLUMNS, self.c(1, 2, 3, 4))]
         if self.chance(.2): cols.append(f"{self.c('sum', 'max', 'count')}({xs[0]}.k) over (partition by {xs[-1]}.{self.c('g', 'n', 'p')})")
+        if self.chance(.1): cols.append(f"{self.c('sum', 'min', 'max', 'count')}({xs[0]}.m) over (partition by {xs[0]}.{self.c('g', 'p')} order by {xs[0]}.d range between interval {self.c(1, 20)} days preceding and {self.c('current row', 'interval 3 days following')})")
+        if k > 11:
+            # All rows or a large part of them. The columns that don't order them may come in any order among equal keys, unless a limit cuts there.
+            cut = self.chance(.5)
+            self.ordered = len(cols) if cut else r.randrange(1, len(cols) + 1)
+            q = f"select {', '.join(cols)} from {body} order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in range(self.ordered))}"
+            return q + (f" limit {self.c(5000, 40000, 100000)}{self.c('', f' offset {self.c(1, 3000, 50000)}')}" if cut else '')
         if k == 9:
             ids = ', '.join(cols)
             return f"select {ids} from {body} order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in range(len(cols)))} limit {self.c(1, 20, 1000)}"
@@ -195,22 +207,43 @@ def config(r):
     if r.random() < .5: out['args'] += ['--memory', str(r.choice([1, 1, 4, 16, 64])), '--temp', f'{OUT}/temp']
     if r.random() < .1: out['args'] += ['--payload', r.choice(['early', 'late'])]
     if r.random() < .15: out['args'] += ['--cache-memory', '0']
+    if out['far']: return out
+    if r.random() < .12: out['copy'] = r.choice(['', ', row_group_size 5000', ', compression zstd'])
+    elif r.random() < .12: out['table'] = [r.choice(['', '', ' partitioned by (bucket(4, c0))']), r.choice(['', ' write ordered by {}', ' write ordered by {} desc nulls last'])]
     return out
 
 
-def ours(q, how):
+def ours(q, how, i, width):
     env = {k: v for k, v in os.environ.items() if k.upper() not in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY')}
     env |= {'AWS_ENDPOINT_URL': f'http://127.0.0.1:{PORT}', 'AWS_ACCESS_KEY_ID': 'x', 'AWS_SECRET_ACCESS_KEY': 'y', 'AWS_REGION': 'us-east-1'}
     place = 's3://mixed' if how['far'] else f'{OUT}/lake'
+    file = f'{OUT}/copied-{os.getpid()}-{i}.parquet'
+    if 'copy' in how: q = f"copy ({q}) to '{file}' (format parquet{how['copy']})"
+    if 'table' in how:
+        made, (parts, order) = f'made_{os.getpid()}_{i}', how['table']
+        q = f"from ({q}) q({', '.join(f'c{x}' for x in range(width))})"
+        q = (f'create table {made}{parts} as select * {q}; ' + (f'alter table {made}{order.format(f"c{width - 1}")}; ' if order else '') + f'delete from {made} where true; '
+             f'insert into {made} select * {q}; select * from {made}')
     try: p = subprocess.run([how['bin'], '--no-init', '--folder', place, *how['args'], q], env=env, capture_output=True, text=True, timeout=LIMIT)
     except subprocess.TimeoutExpired: return 'HUNG', None
     if p.returncode: return 'ERROR ' + p.stderr.strip()[-300:], None
-    return '', [x or [''] for x in csv.reader(io.StringIO(p.stdout))][1:]
+    if 'copy' in how:
+        try: return '', duck.cursor().execute(f"select * from read_parquet('{file}')").fetchall()
+        except duckdb.Error as e: return f'ERROR in the copy: {e}', None
+        finally:
+            if os.path.exists(file): os.remove(file)
+    rows = [x or [''] for x in csv.reader(io.StringIO(p.stdout))]
+    if 'table' in how:
+        # The other statements answer too, before it.
+        shutil.rmtree(f'{OUT}/lake/{made}', ignore_errors=True)
+        rows = rows[max(n for n, x in enumerate(rows) if x == [f'c{y}' for y in range(width)]):]
+    return '', rows[1:]
 
 
 def one(i):
     r = random.Random(SEED * 1_000_003 + i)
-    q, how = Gen(r).query(), config(r)
+    gen = Gen(r)
+    q, how = gen.query(), config(r)
     cur = duck.cursor()
     stop = threading.Timer(10, cur.interrupt)
     stop.start()
@@ -218,11 +251,17 @@ def one(i):
     except duckdb.Error as e: return i, q, how, 'slow in DuckDB' if 'INTERRUPT' in str(e) else 'refused by DuckDB', str(e)[:200]
     finally: stop.cancel()
     if len(want) > 200_000: return i, q, how, 'too large', ''
-    error, got = ours(q, how)
+    # Doubles and booleans can't be partitioned by bucket.
+    if 'table' in how and str(cur.description[0][1]) in ('DOUBLE', 'BOOLEAN'): how['table'][0] = ''
+    error, got = ours(q, how, i, len(cur.description))
     if error == 'HUNG': return i, q, how, 'HUNG', ''
     if 'out of memory' in error and '--memory' in how['args']: return i, q, how, 'out of memory', ''
+    if 'more than 512 MB into one list' in error: return i, q, how, 'list too large', ''
     if error: return i, q, how, 'ERROR', error
     a, b = (collections.Counter(tuple(norm(v) for v in x) for x in rows) for rows in (want, got))
+    if a == b and gen.ordered and 'copy' not in how and 'table' not in how:
+        at = next((n for n, (x, y) in enumerate(zip(want, got)) if [norm(v) for v in x[:gen.ordered]] != [norm(v) for v in y[:gen.ordered]]), None)
+        if at is not None: return i, q, how, 'DIFFERS', f'in order, at row {at}: {want[at]} and {got[at]}'
     if a == b: return i, q, how, 'same' if any(v is not None and v != 0 for x in want[:50] for v in x) else 'same, empty', ''
     return i, q, how, 'DIFFERS', f'only DuckDB {list((a - b).items())[:3]} only ours {list((b - a).items())[:3]} rows {len(want)} and {len(got)}'
 
@@ -241,7 +280,7 @@ try:
         for i, q, how, state, more in pool.map(one, [int(os.environ['ONLY'])] if 'ONLY' in os.environ else range(N)):
             count[state] += 1
             if state in ('HUNG', 'ERROR', 'DIFFERS') or 'SHOW' in os.environ:
-                print(f"#{i} {state} {os.path.basename(how['bin'])} {' '.join(how['args'])}{' far' if how['far'] else ''}\n{q}\n{more}\n", flush=True)
+                print(f"#{i} {state} {os.path.basename(how['bin'])} {' '.join(how['args'])}{' far' if how['far'] else ''}{' copy' + how['copy'] if 'copy' in how else ''}{' table' + ''.join(how['table']) if 'table' in how else ''}\n{q}\n{more}\n", flush=True)
             elif state == 'refused by DuckDB' and count[state] < 4: print(f'#{i} {state}: {more}\n', flush=True)
 finally:
     if store: store.kill()
