@@ -114,6 +114,10 @@ iceblood tables
 
 - **Vended credentials**: Temporary S3, GCS, or Azure credentials returned by the catalog are scoped to that table's objects and automatically refreshed before expiration.
 - **Remote signing**: If a catalog does not vend storage credentials but supports remote signing, iceblood signs storage requests through the catalog (at the cost of an extra round trip per request).
+- **Several catalogs**: A catalog's keys and endpoint count for its own tables only, even if it returns keys for a whole bucket that another catalog has tables in. If two attached catalogs place a table at the same location and name different servers or signers for it, reading it fails. Attach one of them, or create a secret whose `SCOPE` is longer than the table's location. Cached data is kept apart by catalog too.
+- **Paths that you type**: `COPY ... TO`, files read by path or pattern, and `--folder` use your own settings, not a catalog's. If you have none for that store, a file in an attached catalog's table can still be read with the catalog's keys, but never written.
+- **Your own keys and a catalog's endpoint**: If a catalog names an endpoint (`s3.endpoint`) but no keys, your S3 keys sign requests to it. The secret key never leaves, but the server sees the signature and session token, so this needs an `https://` or loopback endpoint. For any other, set the same address in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure tokens, keys and signatures would be the server's to use, so they are never sent to an endpoint that only the catalog named.
+- **Other hosts**: A catalog may name another host for signing requests, refreshing keys, or its own API, and iceblood sends its token there. If the catalog is at `https://`, that host has to be too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
 
 ## Table name resolution and `--folder` mode
@@ -145,7 +149,8 @@ Tables and standalone files can reside in any of the following stores. All excep
 Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
 - **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
-- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores).
+- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A file without a certificate is an error.
+- **Link-local addresses**: Tables, files and catalogs are not read at `169.254.0.0/16`, `fe80::/10` or `fd00:ec2::/32`, where clouds give machines their credentials, unless `AWS_ENDPOINT_URL` or a secret's `ENDPOINT` names a store there.
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
 
@@ -185,7 +190,7 @@ CREATE SECRET (TYPE azure, CONNECTION_STRING getenv('AZURE_CONNECTION'));
 | `gcs` | `gs://` | `KEY_ID` and `SECRET` (an HMAC key) or `BEARER_TOKEN`, `USER_PROJECT`, `ENDPOINT`; or `PROVIDER credential_chain` |
 | `azure` | `abfss://`, `az://` | `CONNECTION_STRING`; or `ACCOUNT_NAME`, `ENDPOINT`, and a `PROVIDER`: `credential_chain`, `managed_identity` (`CLIENT_ID`), `service_principal` (`TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`), or `access_token` (`ACCESS_TOKEN`) |
 
-- **Precedence**: Credentials vended by a catalog come first, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
+- **Precedence**: Credentials vended by a catalog come first, unless a secret has a longer `SCOPE`, then the secret with the longest matching `SCOPE`, then environment variables and profiles.
 - **R2 tables**: Most tables on R2 refer to their files as `s3://`, so set `SCOPE` to the bucket's `s3://` URL. Other engines can't read a table created under an `r2://` URL.
 - **Not supported**: `ASSUME_ROLE_ARN` (use a profile), `CHAIN` (other than `'config'` with a `PROFILE`), `VERIFY_SSL`, `KMS_KEY_ID`, `SSE_C_KEY`, `REQUESTER_PAYS`, and Azure certificates, proxies, and `OBJECT_ID`. They fail with an error.
 - **Testing status**: Checked against local mock servers that verify signatures ([keys_in_secrets.py](../tests/cloud-stores/keys_in_secrets.py)), not live services.
@@ -221,6 +226,8 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `there is no table at ...` | Target directory has no `metadata/` folder. Verify `--folder` or catalog setup. For standalone files, use a `.parquet`/`.json` path or `read_parquet` / `read_json`. |
 | `no files match ...` | Glob pattern matched zero files. Pass `allow_empty = true` if empty matches should return zero rows. |
 | `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
+| `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
+| `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is plain `http://` on another machine. If you trust it, set it as `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
 | `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
