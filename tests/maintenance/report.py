@@ -32,12 +32,12 @@ for version in (2, 3):
     assert {r["partition"] for r in data} == {"day(at)=2026-12-01/p=x", "day(at)=2026-12-02/p=y'z"}, steps
     assert [float(r["score"]) for r in first] == sorted((float(r["score"]) for r in first), reverse=True)
     assert any(s == "rewrite_manifests" for s, _ in steps) and any(s == "compute_table_stats" for s, _ in steps)
-    rows = ice(f"select a, at, p from {t} order by 1, 2, 3")
+    rows = ice(f"select a, \"at\", p from {t} order by 1, 2, 3")
     for turn in range(6):
         due = report(t)
         if not due:
             break
         ice(due[0]["call"])
-        assert ice(f"select a, at, p from {t} order by 1, 2, 3") == rows
+        assert ice(f"select a, \"at\", p from {t} order by 1, 2, 3") == rows
     assert report(t) == [], report(t)
 print("what was due got done")
