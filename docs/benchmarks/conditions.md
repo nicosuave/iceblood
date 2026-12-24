@@ -26,7 +26,7 @@ With iceblood also scanning Parquet directly:
 ## Timing scope
 
 The timers differ. iceblood is measured as **whole-process** time, including startup, output and exit, typically
-typically 8 ms at scale factor 1, and 11 ms on TPC-DS and 18 ms on TPC-H at 10. DuckDB is measured as **query-only** time in a running process with views created and reusable connections. With caches enabled it also holds metadata before timing starts; iceblood does not. Removing these asymmetries one at a time, against DuckDB on Parquet with caches enabled:
+8 ms at scale factor 1, and 11 ms on TPC-DS and 18 ms on TPC-H at 10. DuckDB is measured as **query-only** time in a running process with views created and reusable connections. With caches enabled it also holds metadata before timing starts; iceblood does not. Removing these asymmetries one at a time, against DuckDB on Parquet with caches enabled:
 
 | Queries | As above | Without iceblood's start and exit | iceblood's tables opened first too | The same, with both openings counted |
 |---|---|---|---|---|
