@@ -27,7 +27,7 @@ def text(d):
     if r < .7: return f'(case when {cond()} then {text(d - 1)} else {text(d - 1)} end)'
     if r < .78: return f'(case when {cond()} then {text(d - 1)} when {cond()} then {text(d - 1)} end)'
     if r < .86: return f'coalesce({text(d - 1)}, {text(d - 1)})'
-    if r < .92: return f'upper({text(d - 1)})'
+    if r < .92: return f'{R.choice(["upper", "md5"])}({text(d - 1)})'
     if r < .96: return f'nullif({text(d - 1)}, {text(d - 1)})'
     return f'(({nested("L", d - 1)})[1])'
 

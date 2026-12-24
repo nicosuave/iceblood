@@ -1,0 +1,175 @@
+/// Sorted output from tables on disk. A worker orders each of its spilled runs by the first sort key, roughly, so that
+/// every stretch covers a narrow range of it. A range of the output then takes only the stretches that meet it, and rows
+/// go to disk once.
+namespace exec
+
+/// The key words of a stretch's rows, see [[sort_word]]: from `lo` to `hi`, or only nulls.
+@derive(Copy)
+pub struct KeySpan {
+    priv lo: i64,
+    priv hi: i64,
+    priv nulls: bool,
+}
+
+/// The rows of a table that have key words from `lo` to `hi`, or a null as their key.
+@derive(Copy)
+pub struct Within {
+    priv at: u64,
+    priv down: bool,
+    priv lo: i64,
+    priv hi: i64,
+    priv nulls: bool,
+}
+
+/// A run has as many ranges as stretches of the usual size, or if that is less so many, of at least so many rows each.
+priv const RUN_RANGES: u64 = 128
+priv const RUN_LEAST: u64 = 8_192
+
+/// A row's range has to fit in a byte, with one for nulls.
+priv const MOST_RANGES: u64 = 254
+
+/// How many of a run's rows are looked at for each range.
+priv const RUN_SAMPLE: u64 = 32
+
+priv fn Within.meets(w: Within, s: KeySpan) -> bool { if w.nulls || s.nulls { w.nulls && s.nulls } else { s.lo <= w.hi && w.lo <= s.hi } }
+
+priv fn Within.covers(w: Within, s: KeySpan) -> bool { w.nulls && s.nulls || !w.nulls && !s.nulls && w.lo <= s.lo && s.hi <= w.hi }
+
+/// Partitions a run into narrow ranges of `key`, column `at`, with the nulls last whatever `key` says of them. Gives the key
+/// words of the rows and where ranges begin. Rows of a range stay in their order.
+pub fn partition_run(mut r: Rows, at: u64, key: SortKey, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>) -> (Vec<i64>, Vec<u64>) {
+    let words: Vec<i64> = {
+        let k: view Col = r.cols[at]
+        let t: Option<view parquet.StrTable> = table_of(own, shared, names[at])
+        [if k.has(i) { sort_word(k, i, t, key.descending) } else { 0 } for i in 0..r.n]
+    }
+    let ranges: u64 = std.num.min(std.num.max(r.n / CHUNK, std.num.min(RUN_RANGES, r.n / RUN_LEAST)), MOST_RANGES)
+    if !r.cols[at].nulls && (ranges < 2 || in_key_order(words)) { return (move words, [0, r.n, r.n]) }
+    let step: u64 = std.num.max(r.n / (std.num.max(ranges, 1) * RUN_SAMPLE), 1)
+    let some: Vec<i64> = []
+    let i: u64 = 0
+    while i < r.n {
+        if r.cols[at].has(i) { some.push(words[i]) }
+        i += step
+    }
+    some.sort()
+    let bounds: Vec<i64> = []
+    for j in 1..ranges {
+        if some.len() == 0 { break }
+        let w: i64 = some[j * some.len() / ranges]
+        if bounds.len() == 0 || bounds[bounds.len() - 1] < w { bounds.push(w) }
+    }
+    let last: u8 = (bounds.len() + 1).to_u8()
+    let g = Clusters { of: [if r.cols[at].has(i) { bound_of(bounds, words[i]).to_u8() } else { last } for i in 0..r.n], starts: Vec.filled<u64>(bounds.len() + 3, 0) }
+    for x in g.of { g.starts[x.to_u64() + 1] += 1 }
+    for j in 1..g.starts.len() { g.starts[j] += g.starts[j - 1] }
+    words = g.spread(words)
+    for c in mut r.cols { c.spread(g) }
+    (move words, g.starts.clone())
+}
+
+pub fn key_span(words: [i64], nulls: bool) -> KeySpan {
+    let (lo, hi) = slice_bounds(words)
+    KeySpan { lo: lo, hi: hi, nulls: nulls }
+}
+
+priv fn in_key_order(xs: Vec<i64>) -> bool {
+    for i in 1..xs.len() { if xs[i] < xs[i - 1] { return false } }
+    true
+}
+
+/// Which of the ranges that end at `bounds` has `w`.
+@overflow(wrap)
+pub fn bound_of(bounds: Vec<i64>, w: i64) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = bounds.len()
+    while lo < hi {
+        let m: u64 = (lo + hi) / 2
+        if bounds[m] < w { lo = m + 1 } else { hi = m }
+    }
+    lo.to_u32()
+}
+
+/// The ranges of `key` to sort a table on disk by, in order, each of which fits in memory with the stretches it takes.
+/// None if some stretches don't say what they cover, or cover so much that partitioning the rows anew reads less.
+pub fn Context.run_ranges(cx: Context, table: u64, key: SortKey) -> Option<Vec<Within>> fails { Error } {
+    let at: u64 = cx.column(table, key.id)?
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let mids: Vec<(i64, u64)> = []
+    let (rows, nulls): (u64, u64) = (0, 0)
+    for k in r.chunks {
+        let .Some(s) = k.span else { return .None }
+        rows += k.n
+        if s.nulls { nulls += k.n } else { mids.push((s.middle(), k.n)) }
+    }
+    mids.sort()
+    let bytes: u64 = cx.size(table) + rows * 16
+    let share: u64 = std.num.max(rows / cx.pieces(bytes), 1)
+    let out: Vec<Within> = []
+    let whole = Within { at: at, down: key.descending, lo: std.i64.MIN, hi: std.i64.MAX, nulls: false }
+    let none = Within { nulls: true, ..whole }
+    if nulls > 0 && key.nulls_first { out.push(none) }
+    let n: u64 = 0
+    for (mid, k) in mids {
+        n += k
+        if n < share || mid == std.i64.MAX || mid < whole.lo { continue }
+        out.push(Within { hi: mid, ..whole })
+        whole.lo = mid + 1
+        n = 0
+    }
+    out.push(whole)
+    if nulls > 0 && !key.nulls_first { out.push(none) }
+    let read: u64 = 0
+    for w in out {
+        let held: u64 = 0
+        for k in r.chunks {
+            let .Some(s) = k.span else { continue }
+            if !w.meets(s) { continue }
+            read += k.n
+            held += ((chunk_size(k) + k.n * 16).to_f64() * w.share_of(s)).to_u64()
+        }
+        if held > cx.disk.memory / 2 { return .None }
+    }
+    // Partitioning anew would read all rows once more, and write them.
+    if read > rows * 2 { return .None }
+    .Some(move out)
+}
+
+priv fn KeySpan.middle(s: KeySpan) -> i64 {
+    // The halves first, as the words may be as far apart as they get.
+    let mid: i64 = s.lo / 2 + s.hi / 2
+    std.num.min(std.num.max(mid, s.lo), s.hi)
+}
+
+/// About which share of a stretch's rows is in the range.
+priv fn Within.share_of(w: Within, s: KeySpan) -> f64 {
+    if s.nulls || s.lo == s.hi { return 1.0 }
+    let (lo, hi): (f64, f64) = (s.lo.to_f64(), s.hi.to_f64())
+    std.num.min((std.num.min(w.hi.to_f64(), hi) - std.num.max(w.lo.to_f64(), lo)) / (hi - lo) + 0.01, 1.0)
+}
+
+/// The rows of a table on disk that are in the range, as a table in memory. As with [[Context.load_loosely]], equal strings
+/// may have several numbers.
+pub fn Context.load_range(mut cx: Context, table: u64, w: Within) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store: u64 = cx.tables[table].store
+    let chunks: Vec<Chunk> = [k.clone() for k in cx.stores[store].chunks if k.span is .Some(s) && w.meets(s)]
+    let kinds: Vec<Type> = [c.typ for c in cx.stores[store].cols]
+    let ids: Vec<u64> = cx.tables[table].ids.clone()
+    let out: Rows = cx.gather(chunks, kinds, true, .Some(w))?
+    cx.stores.push(move out)
+    cx.tables.push(Table { store: cx.stores.len() - 1, ids: move ids })
+    cx.tables.len() - 1
+}
+
+/// Drops the rows of a stretch that aren't in the range.
+pub fn Within.filter(w: Within, k: Chunk, move r: Rows, names: Vec<parquet.StrTable>) -> Rows {
+    if k.span is .Some(s) && w.covers(s) { return move r }
+    let c: view Col = r.cols[w.at]
+    let t: Option<view parquet.StrTable> = if c.typ.is_bytes() { .Some(names[w.at]) } else { .None }
+    let some: Vec<u32> = []
+    for i in 0..r.n {
+        let x: i64 = sort_word(c, i, t, w.down)
+        if x >= w.lo && x <= w.hi { some.push(i.to_u32()) }
+    }
+    r.take_rows(some)
+}
