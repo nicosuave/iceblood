@@ -42,6 +42,7 @@ syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
 sql-compare/unions.py 1 200
 sql-compare/sides.py 1 100
+sql-compare/empties.py 1 150
 sql-compare/range_joins.py 1 100
 expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
