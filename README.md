@@ -118,7 +118,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy
-- [Architecture](docs/architecture.md) — query lifecycle and package overview
+- [Architecture](docs/architecture.md) — engine design from planning to commits, with source links and the package map
 
 ## Development
 

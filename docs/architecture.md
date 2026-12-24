@@ -1,59 +1,460 @@
 # Architecture
 
-iceblood is written entirely in [Blood](https://github.com/anomalyco/blood)—SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS—with no C, C++, or Rust dependencies.
+iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://github.com/anomalyco/blood): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
 
-## Query lifecycle
+This page describes the design as implemented and links each mechanism to its source. For flags, counters, and tuning, see [Performance and tuning](performance.md); for the origin of each technique and the differences from other engines, see [Research](research.md).
 
-1. **Parsing (`pkg/sql`)**: Lexes and parses SQL statements (including `ATTACH`/`USE` session commands) into an AST.
-2. **Binding & planning (`pkg/engine`, `pkg/catalog`)**: Resolves catalog/folder tables at a consistent snapshot, binds columns and types, rewrites expressions, and pushes predicates into scans.
-3. **Adaptive execution (`pkg/engine`)**: Runs small or selective subplans first, chooses join order from observed cardinalities, and pushes runtime join key filters into downstream scans.
-4. **Scanning & I/O (`pkg/scan`, `pkg/objstore`, `pkg/parquet`)**: Reads Iceberg manifests, Parquet footers, and page indexes; issues coalesced byte-range requests via per-worker non-blocking I/O loops; decodes columns into 4,096-row vectorized batches. Filters execute inside the scan stage because they drive byte-range pruning and late materialization.
-5. **Operators (`pkg/exec`)**: Evaluates expressions, joins, hash aggregations, sorts, window functions, and set operations over batches, spilling to disk under memory pressure.
-6. **Output (`apps/iceblood`, `pkg/results`, `pkg/server`)**: The CLI formats CSV to `stdout`; `iceblood serve` encodes Arrow record batches (`pkg/results`) and streams them over HTTP.
+## Design principles
 
-Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adaptive encodings, page indexes, and column statistics) and `pkg/ledger` commits atomic Iceberg metadata snapshots.
+A cold query over object storage is bounded by round trips and bytes before it is bounded by CPU. Most of the design follows from that:
+
+- **Predicates drive I/O**: Filters, join keys, delete bitmaps, and top-N thresholds are inputs of the scan, evaluated before the remaining columns are requested. They are not operators above it.
+- **Planning continues during execution**: Join order and scan ranges are decided from the actual sizes and keys of the inputs that have finished, not only from table statistics.
+- **Round trips overlap**: Catalog responses, manifest lists, manifests, footers, page indexes, and delete files are requested as soon as their location is known, across all tables of a query.
+- **One scan pipeline**: Parquet, ORC, Avro, CSV, and JSON share pruning, scheduling, filtering, and delete handling.
+- **Exact results**: Pruning rules and rewrites are conservative. Most can be disabled with [`--without`](performance.md#cli-tuning-flags), and differential tests require identical results with and without them.
+
+[TPC-H SF10](benchmarks/tpch-sf10.md) and [TPC-DS SF10](benchmarks/tpcds-sf10.md) report the measured effect against DuckDB and ClickHouse, with setup and caveats.
+
+## Query path
+
+```mermaid
+flowchart TD
+    SQL[SQL text] --> Parse["Parse<br/>pkg/sql"]
+    Parse --> Open["Open tables<br/>pkg/catalog, pkg/scan"]
+    Open --> Bind["Bind and rewrite<br/>pkg/engine"]
+    Bind --> Next{"Next stage<br/>pkg/engine"}
+    Next -->|pipeline and runtime filters| Prune["Prune files, row groups, pages<br/>pkg/scan"]
+    Prune --> Sched["Schedule byte ranges<br/>pkg/scan, pkg/objstore"]
+    Sched --> Decode["Decode, filter, materialize<br/>pkg/scan, pkg/parquet"]
+    Decode --> Ops["Join, aggregate, sort<br/>pkg/exec"]
+    Ops -->|actual row counts and join keys| Next
+    Next -->|last stage done| Out["CSV, Arrow, Parquet files<br/>pkg/results, pkg/server, pkg/pqwrite"]
+    Store[(Object store)] <--> IO["Event loops and caches<br/>pkg/objstore, pkg/pages"]
+    IO <--> Open
+    IO <--> Sched
+```
+
+| Phase | Input | Output |
+|---|---|---|
+| Parse | SQL text | AST |
+| Open tables | Table names | Pinned snapshot, schema, and manifests of each table |
+| Bind | AST, schemas | Logical plan with numbered, typed columns |
+| Rewrite | Logical plan | Logical plan with predicates and projections in the scans and joins grouped into regions |
+| Lower and run, repeated | Plan, finished stages | One pipeline at a time, or several independent ones; each leaves a table in memory or in spill files |
+| Output | Last table | CSV, Arrow record batches, or data files and a commit |
+
+### Example: TPC-H Q3
+
+The sections below refer to this query:
+
+```sql
+SELECT l_orderkey, sum(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority
+FROM customer, orders, lineitem
+WHERE c_mktsegment = 'BUILDING'
+  AND c_custkey = o_custkey AND l_orderkey = o_orderkey
+  AND o_orderdate < DATE '1995-03-15' AND l_shipdate > DATE '1995-03-15'
+GROUP BY l_orderkey, o_orderdate, o_shippriority
+ORDER BY revenue DESC, o_orderdate
+LIMIT 10;
+```
+
+With TPC-H's table proportions, the engine is designed to run it in these stages. `EXPLAIN ANALYZE` prints the stages that actually ran.
+
+1. **Metadata**: The three tables are opened concurrently. Manifests give row counts and column bounds for the first estimates.
+2. **`customer`**: The smallest input runs first and returns the `c_custkey` values of one market segment.
+3. **`orders`**: The scan filters on `o_orderdate` and on the set of customer keys. No other column of `customer` is used and the scan applies its unique keys exactly, so that join is removed.
+4. **`lineitem`**: The `o_orderkey` values of the remaining orders become a filter on `l_orderkey`, which prunes files, row groups, and pages where the layout allows. `l_orderkey` and `l_shipdate` are filter columns; `l_extendedprice` and `l_discount` are payload, which the scheduler may defer until the filters have run.
+5. **Probe, aggregate, top-N**: The same pipeline probes the `orders` hash table and aggregates into per-worker group tables. These are merged, and a bounded heap keeps ten rows.
+
+## Table metadata
+
+Opening a table takes up to four dependent reads: catalog response, manifest list, manifests, and data-file footers. iceblood shortens the chain and runs it for all tables at once.
+
+- **Concurrent open**: Table names are collected from the AST before binding, so all tables load in parallel ([names.blood](../pkg/engine/names.blood)).
+- **Connection warm-up**: The REST client parses the table location from the first 4 KiB of the `loadTable` response and opens connections to the bucket while the rest arrives ([rest.blood](../pkg/catalog/rest.blood), [warm.blood](../pkg/objstore/warm.blood)).
+- **Chained reads**: The event loop that receives a manifest list requests its manifests directly, up to 16 MiB, without returning to the planner ([chain.blood](../pkg/objstore/chain.blood)).
+- **Speculative reads**: For tables without a catalog, the newest manifest list and small manifests are read alongside the metadata file, and if there are few data files, their footers too ([table.blood](../pkg/scan/table.blood), [ends.blood](../pkg/scan/ends.blood)).
+- **Projected manifest decoding**: Manifests are decoded in parallel, by field ID, materializing only the fields and column bounds that the query needs ([listing.blood](../pkg/scan/listing.blood), [avro.blood](../pkg/iceberg/avro.blood)).
+- **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
+- **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
+
+Each statement reads one snapshot per table. In a transaction, the snapshot is pinned until `COMMIT` or `ROLLBACK`.
+
+## Planning
+
+### Binding and rewriting
+
+The binder resolves names and types and turns subqueries into joins; uncorrelated scalar subqueries run once, before their consumer ([bind.blood](../pkg/engine/bind.blood), [depend.blood](../pkg/engine/depend.blood), [subquery.blood](../pkg/engine/subquery.blood)). The logical plan is the `Plan` enum in [plan.blood](../pkg/engine/plan.blood).
+
+[rewrite.blood](../pkg/engine/rewrite.blood) then applies rules that need no cost model:
+
+| Rewrite | Effect | Source |
+|---|---|---|
+| Predicate pushdown | Through projections, grouping and window partition keys, set operations, and `UNNEST` | [rewrite.blood](../pkg/engine/rewrite.blood) |
+| Range derivation | `date_trunc(...)`, casts, time zones, `lower(s) = 'x'`, and `LIKE` become ranges of the stored column | [span.blood](../pkg/engine/span.blood), [clock_span.blood](../pkg/engine/clock_span.blood), [text_span.blood](../pkg/engine/text_span.blood) |
+| Projection pushdown | Including single fields of JSON and nested columns | [extracts.blood](../pkg/engine/extracts.blood), [by_fields.blood](../pkg/engine/by_fields.blood) |
+| Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
+| Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
+| Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
+| Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
+| Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
+| Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
+
+Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
+
+### Statistics
+
+Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. Estimates choose which input runs first; from there on, actual row counts replace them.
+
+### Adaptive join ordering
+
+[steps.blood](../pkg/engine/steps.blood) and [region.blood](../pkg/engine/region.blood) alternate between planning and execution:
+
+```mermaid
+flowchart LR
+    Est["Estimate inputs<br/>of the region"] --> Pick{"Small or blocking<br/>input left?"}
+    Pick -->|yes| Run["Run it into a table"]
+    Run --> Keys["Derive runtime filters<br/>from its join keys"]
+    Keys --> Est
+    Pick -->|no| Order["Order remaining joins"]
+    Order --> Probe["Build hash tables,<br/>scan the probe side"]
+```
+
+- **Selection**: An input runs early if at most 100,000 rows are expected, or a tenth of the largest input, or if it has to be materialized in any case, like an aggregate. The cheapest runs first.
+- **Enumeration**: Dynamic programming over subsets, bushy trees included, up to 13 inputs; greedy above that. The cost model counts rows built, probed, and read, and charges more for hash tables that exceed the CPU caches ([order.blood](../pkg/engine/order.blood)).
+- **Re-optimization**: After each materialized stage the remaining joins are ordered again with actual sizes. A new order replaces the current one only below 0.7 of its cost, since sizes beyond the next join are still estimates.
+- **Join elimination**: An input whose keys the next scan applies exactly, and of which no other column is needed, is dropped from the join.
+- **Short circuit**: If a finished inner-join input is empty, the remaining scans of its region are skipped.
+- **Concurrent stages**: Independent aggregations and `UNION ALL` branches, which can't filter each other, run concurrently and share their I/O wait ([together.blood](../pkg/engine/together.blood), [branches.blood](../pkg/engine/branches.blood)).
+
+### Runtime join filters
+
+Finished inputs filter the scans that haven't started. The representation depends on the keys ([table.blood](../pkg/exec/table.blood), [members.blood](../pkg/scan/members.blood), [sieve.blood](../pkg/exec/sieve.blood)):
+
+| Filter | Used for | Exact |
+|---|---|---|
+| Min/max range | Every orderable key, and inequality joins such as `s.day >= t.today - 16` | No |
+| Several ranges | Clustered keys with large gaps | No |
+| Bitmap | Integer keys in a range that fits 16 MiB, or less with a small memory limit | Yes |
+| Sorted list | Up to 65,536 keys that are far apart, and up to 1,024 strings for large scans | Yes |
+| Blocked Bloom filter | Up to 4,194,304 keys that fit neither | No |
+
+The filters take effect before data is requested: on manifests and files, then row groups, pages, and finally rows. A worker stops probing a Bloom filter that rejects too few rows.
+
+### Top-N
+
+- **Late row fetch**: `ORDER BY ... LIMIT` over a wide table first scans only the sort and filter columns, then fetches the other columns of the winning rows by position. It applies to at most 1,024 rows, over one table or above joins ([winners.blood](../pkg/engine/winners.blood), [joined_winners.blood](../pkg/engine/joined_winners.blood)).
+- **Dynamic threshold**: Files are read in order of their best bound. The current n-th value is shared by all workers and prunes files, row groups, pages, and rows. The scan starts with few row groups and widens, unless the bounds show that the threshold won't prune much ([sched.blood](../pkg/scan/sched.blood), [outlook.blood](../pkg/scan/outlook.blood)).
+
+In Q3 the order is on an aggregate, so neither applies.
+
+## Scan
+
+### Pruning
+
+Each level sees only what the previous one kept, and the cheapest metadata is checked first:
+
+| Level | Metadata | Eliminates | Source |
+|---|---|---|---|
+| Manifest | Partition summaries in the manifest list | Manifests | [table.blood](../pkg/scan/table.blood) |
+| File | Partition values, column bounds, null counts | Data files and their delete files | [table.blood](../pkg/scan/table.blood) |
+| Row group | Footer statistics | Row groups | [unit.blood](../pkg/scan/unit.blood) |
+| Page | Column and offset indexes | Pages, as row ranges | [unit.blood](../pkg/scan/unit.blood) |
+| Bloom filter | Parquet Bloom filters | Row groups, for equality, `IN`, and small sets of join keys | [bloom.blood](../pkg/scan/bloom.blood) |
+| Dictionary | Dictionary pages | Row groups without a matching entry | [dictionary.blood](../pkg/scan/dictionary.blood) |
+| Row | Decoded filter columns | Payload pages and values | [exec.blood](../pkg/scan/exec.blood) |
+
+- **Row bitmap as the common coordinate**: Pages of different columns don't align. Page pruning clears rows in one bitmap per row group, and a page is requested only if it covers a live row.
+- **Implied predicates**: A predicate that the bounds prove true for a whole row group isn't evaluated, and its column isn't read unless it is projected.
+- **Bloom filters cost a round trip**: They are read only if the expected savings outweigh it.
+- **Metadata-only results**: `count(*)`, some `min`/`max`, and columns constant within a file are answered from metadata.
+- **Index access paths**: [Text and vector indexes](search.md) in Puffin files return candidate rows, which enter the scan as another row bitmap. Predicates are checked again on the data, and files without an index are scanned ([search.blood](../pkg/scan/search.blood), [nearest.blood](../pkg/scan/nearest.blood)).
+
+### Scheduling
+
+[sched.blood](../pkg/scan/sched.blood) moves each file through footer, page indexes, and scan units. A scan unit is a row group, or a page-aligned part of a large one, and is the morsel of the execution engine.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "Footer" as F
+    state "Page indexes" as I
+    state "Filter columns" as A
+    state "Payload columns" as B
+    state "Decode" as D
+    [*] --> F
+    F --> I: row groups left
+    I --> A: pages left
+    A --> B: rows left
+    A --> D: everything in one round
+    B --> D
+    F --> [*]: pruned
+    I --> [*]: pruned
+    A --> [*]: no rows pass
+    D --> [*]
+```
+
+- **Footer estimation**: The first read from the end of a file is sized from manifest metadata, so that one request usually covers the footer and page indexes ([foot.blood](../pkg/scan/foot.blood)). Up to 64 footers are read ahead.
+- **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
+- **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
+- **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
+- **Verification**: The scheduler is checked by a state-exploring model test for deadlocks and lost units ([sched_model_tests.blood](../pkg/scan/sched_model_tests.blood)).
+
+### Late materialization
+
+For each unit the scheduler chooses between one round of requests (all columns) and two (filter columns, then the payload pages that contain surviving rows):
+
+- **Decision**: Two rounds pay off if the time to transfer the skipped payload bytes exceeds the extra latency, which concurrent units share. Latency and bandwidth are measured. Skipped bytes are estimated from selectivity and page layout, then from the units already finished.
+- **Within a unit**: Rows are processed in batches of up to 4,096 with a selection bitmap. Filter columns are decoded in order of measured cost and selectivity, which is re-evaluated during the scan ([order.blood](../pkg/scan/order.blood)). Numeric range filters expected to pass at least a quarter of the rows are read with the payload if a stronger filter exists.
+- **Filters from above**: Join probes and other conditions that need only some of the columns can reject rows before the others are fetched or decoded. The operators do this through the `screen` method of the `Sink` trait ([spec.blood](../pkg/scan/spec.blood)).
+
+`--payload early` and `--payload late` override the choice. The `early` and `late` counters of `--stats` show it.
+
+### Delete handling
+
+| Delete type | Representation | Applied |
+|---|---|---|
+| Position delete files (v2) | Roaring bitmap per data file | Before column data is requested |
+| Deletion vectors (v3) | Roaring bitmap, decoded from Puffin | Before column data is requested |
+| Equality delete files | Hash set per column set and partition, with sequence numbers | After the filters, on the surviving rows |
+
+- **Positional deletes** clear bits of the row bitmap used for page pruning, so a page whose rows are all deleted is never fetched. Delete files and data-file footers are read in the same round trip.
+- **Equality deletes** of all files with the same columns merge into one set that keeps the newest sequence number per key, so a row costs one lookup regardless of the number of delete files. A bitmap or Bloom filter in front of the set rejects most rows, and row groups outside its key range skip the check. Sets are kept between queries ([keyset.blood](../pkg/keyset/keyset.blood), [keyed.blood](../pkg/scan/keyed.blood)).
+
+### File formats
+
+[pkg/parquet](../pkg/parquet) decodes Parquet directly into column vectors. ORC stripes, Avro blocks, and CSV and JSON splits are transcoded into in-memory Parquet pages and then take the same path ([orc.blood](../pkg/scan/orc.blood), [avro.blood](../pkg/scan/avro.blood), [csv.blood](../pkg/scan/csv.blood), [json.blood](../pkg/scan/json.blood)). ORC statistics map to row-group statistics. Standalone files are modeled as a table with one snapshot, pinned by ETag or version ([plain.blood](../pkg/scan/plain.blood)).
+
+## Object store client
+
+### Event loops
+
+Every worker that issues requests owns a non-blocking event loop with its own sockets, TLS sessions, and HTTP/1.1 state ([net.blood](../pkg/objstore/net.blood)). Responses are decrypted on the core that decodes them, without a shared I/O thread or a lock per read. A scan starts with 4 requesting workers and grows to at most 16 while receiving saturates them; the other workers only decode ([crew.blood](../pkg/objstore/crew.blood)).
+
+### Request concurrency
+
+[gate.blood](../pkg/objstore/gate.blood) searches for the knee of the throughput curve, following Polars' controller:
+
+- **Search**: The limit starts at 32 connections and rises while throughput rises with it. A higher limit that lowers throughput is reverted, and the result is probed again every 3 to 60 s.
+- **Latency-bound phases**: While requests mostly wait for the first byte, the limit doubles every round trip.
+- **Weights**: A request counts in proportion to its size, up to one connection at 1 MiB. Requests up to 64 KiB are exempt, so footers and page indexes never queue behind column data.
+- **Ceiling**: 256 connections per process.
+
+### Tail latency
+
+| Mechanism | Condition | Source |
+|---|---|---|
+| Hedged requests | No first byte well after the usual latency; limited to about 5% of requests | [net.blood](../pkg/objstore/net.blood) |
+| Late binding | A request uses whichever connection is ready first, not the one dialed for it | [late.blood](../pkg/objstore/late.blood) |
+| Connection racing | TCP or TLS setup takes much longer than usual | [race.blood](../pkg/objstore/race.blood) |
+| Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB | [fanout.blood](../pkg/objstore/fanout.blood) |
+| Connection lending | One loop has a backlog of small reads while others are idle | [borrow.blood](../pkg/objstore/borrow.blood) |
+
+### Caches
+
+| Cache | Contents | Replacement | Default |
+|---|---|---|---|
+| Block cache ([cache.blood](../pkg/objstore/cache.blood)) | Byte ranges as fetched | Segmented LRU: ranges read once are evicted first | 25% of RAM, shared with pages |
+| Page cache ([pages.blood](../pkg/pages/pages.blood)) | Decompressed Parquet pages, admitted on the second decompression | Frequency-based (TinyLFU) | Within the block cache's budget |
+| Metadata | Table metadata, manifests, footers, equality-delete sets | See [Table metadata](#table-metadata) | On |
+| Disk cache ([disk.blood](../pkg/objstore/disk.blood)) | Byte ranges, checksummed | Ranges read once are evicted first; bypassed while the store is faster | Off |
+
+Cached file contents aren't revalidated, because Iceberg files are immutable. Entries read through different catalogs are kept apart ([claims.blood](../pkg/objstore/claims.blood)). Query results aren't cached.
+
+## Execution
+
+### Pipelines and workers
+
+A pipeline is a source (a scan or a finished table), a list of steps (filter, compute, join probe, unnest), and a finish (collect, aggregate, sort, or top-N) ([pipeline.blood](../pkg/exec/pipeline.blood)).
+
+- **Parallelism**: Morsel-driven. Workers pull scan units, or ranges of 65,536 rows of an in-memory table, and run the whole pipeline on them. Registers, dictionaries, and aggregation state are private to a worker and merged at the end of the pipeline ([run.blood](../pkg/exec/run.blood)).
+- **No exchange operators**: Rows aren't repartitioned between workers during a pipeline. Partitioning happens in the merge and when spilling.
+- **Interpreter**: Each pipeline is compiled to straight-line instructions over registers, where a register is one column of the batch ([program.blood](../pkg/exec/program.blood), [worker.blood](../pkg/exec/worker.blood)). There is no JIT.
+- **Decompression by idle workers**: A row group with one large page per column can't be split by rows, so idle workers decompress its columns ahead of the decoder ([ahead.blood](../pkg/scan/ahead.blood)).
+
+### Vectors and dictionaries
+
+- **Layout**: Up to 4,096 values of 64 bits, whatever the type, with a validity bitmap. Wider types such as large decimals add a second word, only where values need it ([vector.blood](../pkg/exec/vector.blood), [wide.blood](../pkg/exec/wide.blood)).
+- **Strings**: A string value is an ID into the worker's dictionary for that column ([strings.blood](../pkg/parquet/strings.blood)). Grouping, joining, and comparing for equality work on integers. Dictionaries are unified when worker states merge.
+- **Dictionary evaluation**: Predicates on dictionary-encoded columns are evaluated once per dictionary entry and applied to the codes. Functions of one string column cache their result per string.
+- **Nested types**: Lists, structs, and maps use child vectors, and a scan reads only the referenced fields ([slots.blood](../pkg/exec/slots.blood), [apart.blood](../pkg/scan/apart.blood)). Shredded `VARIANT` fields are pruned like ordinary columns ([variant.blood](../pkg/scan/variant.blood)).
+
+### Joins
+
+The build side is an index from key to rows. Its structure depends on the keys:
+
+| Index | Condition | Source |
+|---|---|---|
+| Direct array | Keys pack into a small range | [groups.blood](../pkg/exec/groups.blood) |
+| Bitmap with rank counts | The range is too sparse for an array but fits a bitmap | [ranks.blood](../pkg/exec/ranks.blood) |
+| Open-addressing hash table | All other keys, packed into one word where possible | [groups.blood](../pkg/exec/groups.blood) |
+
+- **Parallel build**: From 65,536 rows, the build is partitioned so that each worker writes a disjoint part, without atomics ([build.blood](../pkg/exec/build.blood)).
+- **Join types**: Inner, left, right, full, semi, anti, and mark joins; semi and anti joins can build on either side.
+- **Inequality, range, and `ASOF` joins**: Build rows are sorted within each equality key. Binary search finds the candidates on the first inequality, and a 16-ary max tree skips blocks on the second. The probe side is neither sorted nor materialized ([spans.blood](../pkg/exec/spans.blood)).
+- **`OR` of equalities**: One index per branch, with matches merged per probe row ([forks.blood](../pkg/exec/forks.blood)).
+
+### Aggregation, sorting, and windows
+
+- **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
+- **Approximate aggregates**: HyperLogLog with 4,096 registers and KLL quantile sketches ([sketch.blood](../pkg/exec/sketch.blood)).
+- **Sort**: On normalized key words. Small limits use a heap per worker; large ones derive a cutoff from a histogram of the keys and discard rows beyond it ([sort.blood](../pkg/exec/sort.blood), [cutoff.blood](../pkg/exec/cutoff.blood)).
+- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
+
+## Memory and spilling
+
+Two mechanisms enforce `--memory`:
+
+- **Accounting**: Operators count their tables, hash tables, and strings, and spill when they exceed their budget.
+- **Governor**: Accounting misses read buffers, decoded pages, and allocator overhead. A task samples the private memory of the process every 10 ms. Near the limit it shrinks the caches, returns freed memory to the system, and then makes workers spill early ([govern.blood](../pkg/objstore/govern.blood)).
+
+| Operator | Under memory pressure | Source |
+|---|---|---|
+| Aggregation | Partial groups are flushed into 64 hash partitions, merged one at a time | [spill.blood](../pkg/exec/spill.blood) |
+| Hash join | Both sides are partitioned; partitions that fit stay in memory and are probed directly (hybrid hash join). Oversized ones are repartitioned, up to 4 levels | [apart.blood](../pkg/exec/apart.blood), [beside.blood](../pkg/exec/beside.blood) |
+| Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
+| Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
+
+Spilled rows are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+
+## Writes and commits
+
+```mermaid
+sequenceDiagram
+    participant W as Workers
+    participant S as Object store
+    participant L as pkg/ledger
+    participant C as Catalog
+    W->>S: Data files and deletes, while the query runs
+    W->>L: File metadata and column bounds
+    L->>S: Manifests and manifest list
+    L->>C: Commit, requires the base snapshot
+    alt Another writer committed first
+        C-->>L: Conflict
+        L->>C: Load the new snapshots
+        L->>L: Validate against the new snapshots
+        L->>S: New manifest list
+        L->>C: Commit again
+    end
+    C-->>L: Committed
+```
+
+- **Streaming writes**: Each worker encodes a row group as soon as it has gathered one and streams it out as a multipart upload, so memory use doesn't grow with the result ([outlet.blood](../pkg/exec/outlet.blood), [sink.blood](../pkg/engine/sink.blood), [pkg/pqwrite](../pkg/pqwrite)).
+- **Row-level changes**: `UPDATE`, `DELETE`, and `MERGE` are merge-on-read. The statement runs as a query that yields row positions and new values. Positions are written as position delete files in v2 tables and deletion vectors in v3; files without remaining rows are dropped. iceblood reads equality deletes but doesn't write them ([amend.blood](../pkg/engine/amend.blood), [erase.blood](../pkg/engine/erase.blood)).
+- **Optimistic concurrency**: Appends are rebased onto the new snapshot. Row-level changes are validated by the rules of Iceberg's `RowDelta`, under snapshot or serializable isolation. Without a conflict only manifests are rewritten; otherwise the statement runs again ([concurrent.blood](../pkg/ledger/concurrent.blood)).
+- **Concurrent deletes in one file**: If two writers deleted different rows of the same file, their deletes are merged instead of running the statement again ([joined.blood](../pkg/engine/joined.blood)).
+- **Lost responses**: If the outcome of a commit is unknown, it is determined from the table's metadata. Files are removed only if the commit certainly failed. A model test covers the orderings of requests, other writers, and expiry ([settle.blood](../pkg/ledger/settle.blood), [commit_model_tests.blood](../pkg/ledger/commit_model_tests.blood)).
+- **Transactions**: Statements stack their snapshots locally and `COMMIT` sends one request, for several tables if the catalog supports it ([turn.blood](../pkg/engine/turn.blood), [held.blood](../pkg/ledger/held.blood)). See [Transactions](tables.md#transactions).
+- **Maintenance**: Compaction (binpack, sort, and space-filling curves), manifest rewriting, snapshot expiry, and orphan removal run through the same engine and commit path ([recast.blood](../pkg/engine/recast.blood), [expire.blood](../pkg/ledger/expire.blood), [orphans.blood](../pkg/ledger/orphans.blood)).
+
+## Server
+
+```mermaid
+flowchart LR
+    Clients["HTTP and ADBC clients"] --> Front["Front process<br/>authentication, admission, routing"]
+    Front --> E1["Engine process"]
+    Front --> E2["Engine process"]
+    Front --> E3["Engine process<br/>pinned to a transaction"]
+    E1 <--> Shm[("Shared cache<br/>/dev/shm, Linux")]
+    E2 <--> Shm
+    E3 <--> Shm
+```
+
+- **Process isolation**: `iceblood serve` runs each query in an engine subprocess, so a crash or an out-of-memory failure ends that query and not the server. An engine runs one query at a time and listens only on loopback, with a secret of its own ([fleet.blood](../pkg/server/fleet.blood)).
+- **Routing**: The front process prefers the engine used most recently, which has the warmest caches and connections. Spare engines exit after 60 s idle.
+- **Connections**: One poller waits on all idle connections, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
+- **Shared cache**: On Linux, engines share fetched blocks through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
+- **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
+- **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
+
+## Current limitations
+
+- **Single node**: A query runs in one process. There is no distributed execution or shuffle.
+- **No code generation**: Expressions and pipelines are interpreted over vectors.
+- **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
+- **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
+- **Operators that can't spill**: Non-equi joins, windows without `PARTITION BY`, and `list()` without `GROUP BY`. The server holds complete results in memory.
+- **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
+- **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
+
+Unsupported SQL and file-format features are listed in the [README](../README.md#current-limitations).
 
 ## Package map
 
+### Applications
+
 | Package | Responsibility |
 |---|---|
+| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`) |
+| `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
-| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`) |
+| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
+
+### SQL and execution
+
+| Package | Responsibility |
+|---|---|
 | `pkg/sql` | SQL lexer, parser, AST, and session statement parser |
 | `pkg/engine` | Binder, optimizer, adaptive join driver, session/catalog manager, and `read_csv`/`read_json`/`read_parquet` planners |
 | `pkg/exec` | Vectorized expression evaluator, joins, aggregations, sorts, windows, statistics, sketches, and spill operators |
+| `pkg/regex` | RE2-compatible regular expression engine |
+| `pkg/reals` | Correctly rounded transcendental math lookup tables and kernels |
+| `pkg/sequence` | Counters behind `CREATE SEQUENCE` and `NEXTVAL` (pure, no I/O) |
+| `pkg/zone` | IANA time zone rules built into the binary, for `AT TIME ZONE` |
+| `pkg/time` | IANA time zone rules (from the Blood repository; used by ORC file time zones) |
+
+### Scan and file formats
+
+| Package | Responsibility |
+|---|---|
 | `pkg/scan` | Table/file scan planner and executor: pruning, delete application, prefetching, late materialization, 4,096-row batches |
+| `pkg/keyset` | Hash sets of equality-delete keys with sequence numbers, kept between queries |
+| `pkg/pages` | Decompressed Parquet page cache, and pages that idle workers decompress ahead of a unit's decoder |
 | `pkg/parquet` | Parquet decoder: footers, page indexes, Bloom filters, and value encodings |
 | `pkg/pqwrite` | Parquet encoder: levels, adaptive encodings/dictionaries, page indexes, column bounds (pure, no I/O) |
-| `pkg/avro` | Avro data-file reader (transcodes into in-memory Parquet pages for the scan pipeline) |
 | `pkg/orc` | ORC reader (maps stripes/statistics to the Parquet scan model and decodes projected stripes into Parquet pages) |
+| `pkg/avro` | Avro data-file reader (transcodes into in-memory Parquet pages for the scan pipeline) |
 | `pkg/csv` | CSV dialect detection, row splitter, and quoting rules |
 | `pkg/json` | JSON/NDJSON parser, path evaluator, and serializer |
 | `pkg/variant` | Parquet/Iceberg `VARIANT` binary encoding/decoding and shredding (pure, no I/O) |
 | `pkg/wkb` | Well-Known Binary (`GEOMETRY`/`GEOGRAPHY`), WKT, GeoJSON, and bounding-box handling |
+| `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19, with a decoder that accepts every valid portable bitmap |
+
+### Iceberg, catalogs, and indexes
+
+| Package | Responsibility |
+|---|---|
 | `pkg/iceberg` | Iceberg metadata JSON, manifests, partition transforms, schema evolution, and deletion vectors (pure, no I/O) |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |
 | `pkg/fts` | Full-text tokenization, phrase/token matching, and BM25 scoring |
 | `pkg/vector` | Vector distance metrics, k-means clustering, 1-bit quantization, and IVF index structures (pure, no I/O) |
-| `pkg/regex` | RE2-compatible regular expression engine |
-| `pkg/reals` | Correctly rounded transcendental math lookup tables and kernels |
-| `pkg/sequence` | Counters behind `CREATE SEQUENCE` and `NEXTVAL` (pure, no I/O) |
-| `pkg/zone` | IANA time zone rules built into the binary, for `AT TIME ZONE` |
-| `pkg/time` | IANA time zone rules (from the Blood repository; used by ORC file time zones) |
+
+### Storage and network
+
+| Package | Responsibility |
+|---|---|
 | `pkg/objstore` | Non-blocking HTTP/S3/GCS/Azure client, per-worker event loop, request coalescing, retries, hedging, caching, and signing |
-| `pkg/pages` | Decompressed Parquet page cache, and pages that idle workers decompress ahead of a unit's decoder |
 | `pkg/tls`, `pkg/tls/io` | TLS stack from Blood 0.0.19 with bulk-read optimizations and RS256 support |
-| `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19, with a decoder that accepts every valid portable bitmap |
-| `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
-| `pkg/results` | Query result to Arrow record-batch conversion |
-| `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
-| `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
-| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
+
+### Server, clients, and tracing
+
+| Package | Responsibility |
+|---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
+| `pkg/results` | Query result to Arrow record-batch conversion |
+| `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
+| `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
+| `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
+
+### Benchmarks
+
+| Package | Responsibility |
+|---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
 
