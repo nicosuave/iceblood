@@ -41,7 +41,7 @@ QUERIES = {
 
 def iceblood(sql):
     start = time.time()
-    p = subprocess.run([BINARY, "--folder", HOME, sql], capture_output=True, text=True)
+    p = subprocess.run([BINARY, "--workers", "4", "--folder", HOME, sql], capture_output=True, text=True)
     return time.time() - start, list(csv.reader(io.StringIO(p.stdout)))[1:] or p.stderr[:300]
 
 
