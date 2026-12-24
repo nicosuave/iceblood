@@ -23,7 +23,7 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 | `check_leaks.py` | Memory and descriptors stay level |
 | `check_damaged.py` | Results with random bytes changed don't crash the process |
 | `check_lost_commit.py` | `08007` for a commit with a lost response and no recorded outcome. Starts its own server |
-| `check_hostile.py` | Rejection of malformed Arrow dictionary batches. Starts its own server |
+| `check_hostile.py` | Rejection of dictionary keys out of range, text that isn't UTF-8, and buffers that claim too many bytes. Starts its own server |
 | `check_old_server.py` | A server without parameters gets a clear error |
 | `check_tls.py` | TLS, untrusted certificates, tokens |
 
