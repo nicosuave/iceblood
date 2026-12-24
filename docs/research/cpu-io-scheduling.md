@@ -117,7 +117,7 @@ Commit c297502, release build. `sum(l_extendedprice * l_discount)` with a filter
 
 - **AnyBlob** (authors, section 4.3): required bandwidth = min(bandwidth, bandwidth × processing speed / retrieval speed), and retrievers in the same proportion. Requests = throughput × (base latency + size × data latency) / size, about 200 to 250 for 100 Gbit/s on S3 with 8 to 16 MiB each.
 - **StarRocks** (source): lowers I/O tasks when the source outruns the operator, and adds tasks without the speed test only when the operator could take four times as much. Slow storage keeps a floor, a quarter of the maximum from 50 ms/MB and half from 100 ms/MB, so that latency isn't mistaken for a slow consumer.
-- **DuckDB** (source): bounds read-ahead by memory only: 8 to 64 MB a thread, at most an eighth of the limit, always one job admitted. When less than 8 MB is granted, it reads nothing ahead.
+- **DuckDB** (source): bounds read-ahead by memory only: 8 to 64 MB a thread, at most an eighth of the limit, always one job admitted. When less than 8 MB is granted, it reads nothing ahead. See [memory](memory.md).
 
 **For iceblood.** Bytes in flight and landed are bounded by the scan's budget, so a CPU-bound scan stops asking once that is full. What is lost until then is memory and, with a LIMIT or a tightening bar, needless requests.
 
