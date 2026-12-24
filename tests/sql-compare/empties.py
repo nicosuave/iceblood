@@ -44,8 +44,9 @@ def rel(d=0):
     if k < 6:
         l, r = R.choice([(rel(d + 1), rel(d + 1)), (rel(d + 1), nothing(d)), (nothing(d), rel(d + 1))])
         how = R.choice(['join', 'left join', 'right join', 'full join', 'left join', 'full join'])
+        # DuckDB 2.0.1 loses rows in some RIGHT and FULL ones, or hangs. asof.py checks those.
         if R.random() < .2:
-            return f'select coalesce(a.id, -1) id, b.g g, coalesce(a.s, b.s) s from ({l}) a asof {how} ({r}) b on a.g = b.g and a.id >= b.id'
+            return f'select coalesce(a.id, -1) id, b.g g, coalesce(a.s, b.s) s from ({l}) a asof {R.choice(["join", "left join"])} ({r}) b on a.g = b.g and a.id >= b.id'
         on = R.choice(['a.g = b.id', 'a.id = b.id', 'a.id = b.id and a.g > 1', 'a.id = b.id and b.g < 3', 'a.id = b.id and false'])
         return f'select coalesce(a.id, -1) id, b.g g, coalesce(a.s, b.s) s from ({l}) a {how} ({r}) b on {on}'
     if k == 6: return f'select a.id, a.g, a.s from ({rel(d + 1)}) a {R.choice(["semi join", "anti join"])} ({R.choice([rel, nothing])(d + 1)}) b on a.g = b.g'
@@ -88,6 +89,13 @@ for i in range(N):
     for more in [], ['--without', 'empty']:
         got = ice(q, *more)
         if got != want: bad += 1; print('BAD', more, q, '\n  got ', str(got)[:300], '\n  want', str(want)[:300])
+# Rewrites can put a NULL literal on the left of IN: unknown if the list has rows.
+for t, c in ('bigint', 'g'), ('varchar', 's'):
+    for neg in '', 'not ':
+        for rows in 'true', f'{c} is not null', 'id < 0':
+            q = f'select z.v {neg}in (select {c} from t2 where {rows}) x, count(*) from (select null::{t} v from t5) z group by 1'
+            want = [tuple('NULL' if v is None else str(v).lower() for v in r) for r in db.execute(q).fetchall()]
+            if ice(q) != want: bad += 1; print('BAD', q, ice(q), want)
 for q in ['select count(*) from t1 a join (select id from t2 limit 0) b on a.id = b.id', 'select a.id from t1 a join (select id from t2 where false) b on a.id = b.id union all select id from t3 limit 0',
           'with w as (select * from t1 limit 0) select w.id, x.id from w full join (select id from w) x on w.id = x.id', 'select id from t1 where id > (select id from t2 limit 0)']:
     plan = subprocess.run([BIN, '--folder', f'{TESTS}/fuzz/lake', 'explain ' + q], capture_output=True, text=True).stdout

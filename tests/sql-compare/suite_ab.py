@@ -5,7 +5,7 @@ tot=[0,0]; rows=[]
 for f in sorted(glob.glob(qd+'/*.sql')):
     best=[]
     for b in bins:
-        o=subprocess.run([b,'--repeat','5','--folder',lake,'--file',f],capture_output=True,text=True)
+        o=subprocess.run([b,'--workers','4','--repeat','5','--folder',lake,'--file',f],capture_output=True,text=True)
         t=[int(x) for x in re.findall(r'time_us=(\d+)',o.stderr+o.stdout)]
         best.append(min(t)/1000 if t else -1)
     tot[0]+=best[0]; tot[1]+=best[1]; rows.append((os.path.basename(f)[:-4],*best))
