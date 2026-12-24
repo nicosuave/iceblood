@@ -61,9 +61,10 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `STAGE_CREATE_TABLES` | `true` or `false` — whether to stage table creation |
 | `PURGE_REQUESTED` | `true` or `false` — whether `DROP TABLE` requests file purge |
 | `READ_ONLY` | Refuse every statement that would change the catalog |
+| `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may be files on this machine. Always allowed for a catalog on `localhost` |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. This guards against mistakes; to keep others from writing, give them credentials that can't.
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Nor can another catalog register, or remove files of, a table that was read from a `READ_ONLY` one in the same session. This guards against mistakes; to keep others from writing, give them credentials that can't.
 
 #### DuckDB Iceberg documentation compatibility
 

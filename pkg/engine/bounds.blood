@@ -1,0 +1,171 @@
+/// How large a query may grow while it is planned. Its text can be short and still stand for more than any machine
+/// holds: views, columns and `*` that each use the one before twice double it every time.
+namespace engine
+
+/// Expressions and queries bound, those of views each time that they are read.
+priv const MOST_STEPS: u64 = 3_000_000
+priv const QUERY_STEPS: u64 = 49
+/// What a single expression is made of.
+priv const MOST_NODES: u64 = 500_000
+/// Columns of one query.
+priv const MOST_COLUMNS: u64 = 50_000
+/// Columns of all of them.
+priv const MOST_COLUMNS_ALL: u64 = 2_000_000
+/// Fields of one type, those of structs in it included.
+priv const MOST_PARTS: u64 = 10_000
+/// The sets that one GROUP BY groups by.
+priv const MOST_SETS: u64 = 4096
+
+/// Views that read one another.
+priv const MOST_VIEWS: u64 = 100
+/// Operators that wait for one another while the query runs, each of which takes a lot of the stack.
+priv const MOST_LOWERED: u64 = 240
+/// Operators that a row passes through from a table to the answer, those of WITH queries and views on the way included.
+priv const MOST_DEEP: u64 = 6000
+
+priv fn too_large(what: str) -> exec.Error { wrong("the query is too large: $what") }
+
+/// Counts something bound.
+priv fn step(mut b: Binder) fails { exec.Error } {
+    b.steps += 1
+    if b.steps > MOST_STEPS { fail too_large("with its views it has more than $MOST_STEPS expressions") }
+    if b.columns.len() > MOST_COLUMNS_ALL { fail too_large("its queries have more than $MOST_COLUMNS_ALL columns together") }
+    check_wide(b)?
+}
+
+priv fn check_wide(b: Binder) fails { exec.Error } {
+    if b.wide { fail too_large("a value has more than $MOST_PARTS fields, or is in more than $MOST_NESTED lists and structs") }
+}
+
+/// Whether values of type `shape` are too much. The parts of a list or struct follow it, and `size` counts them.
+priv fn is_too_wide(shape: Vec<iceberg.Part>) -> bool {
+    if shape.len() > MOST_PARTS { return true }
+    if shape.len() <= MOST_NESTED { return false }
+    let ends: Vec<u64> = []
+    for i in 0..shape.len() {
+        while ends.len() > 0 && ends[ends.len() - 1] <= i { ends.truncate(ends.len() - 1) }
+        if shape[i].form == .Value { continue }
+        ends.push(i + shape[i].size)
+        if ends.len() > MOST_NESTED { return true }
+    }
+    false
+}
+
+/// Fails if `e` grew too large. Looking at every second expression is enough: one more doubles it at most a few times.
+priv fn check_grown(b: Binder, e: exec.Ex) fails { exec.Error } {
+    if b.steps % 2 == 0 && e.args.len() > 0 && nodes_in(e, MOST_NODES + 1) > MOST_NODES { fail too_large("an expression has more than $MOST_NODES parts") }
+}
+
+/// How many nodes `e` has, or `most` if there are at least as many.
+priv fn nodes_in(e: exec.Ex, most: u64) -> u64 {
+    let n: u64 = 1
+    for a in e.args {
+        if n >= most { return most }
+        n += nodes_in(a, most - n)
+    }
+    std.num.min(n, most)
+}
+
+/// Fails if queries that read one another make too long a chain. All that walks a plan goes down it.
+priv fn check_deep(s: Statement) fails { exec.Error } {
+    let deep: Vec<u64> = []
+    for p in s.shared { deep.push(levels(p, deep)) }
+    let most: u64 = levels(s.plan, deep)
+    for p in s.params { most = std.num.max(most, levels(p.plan, deep)) }
+    for d in deep { most = std.num.max(most, d) }
+    if most > MOST_DEEP { fail too_large("its queries read one another more than $MOST_DEEP levels deep") }
+}
+
+/// How deep `p` is, where shared query `i` is `shared[i]` deep. One reads only those before it.
+priv fn levels(p: Plan, shared: Vec<u64>) -> u64 {
+    if p is .Shared { query, .. } { return if query < shared.len() { shared[query] + 1 } else { 1 } }
+    let most: u64 = 0
+    for i in p.inputs() { most = std.num.max(most, levels(i, shared)) }
+    most + 1
+}
+
+// ---- Projections that would double ----
+
+/// How many nodes a column may come to when what it is computed from is put in its place.
+priv const MOST_MERGED: u64 = 5000
+/// How deep it may come to be. A long chain of projections would otherwise be one expression, too deep to walk down.
+priv const MOST_TALL: u64 = 250
+
+/// What a column stands for: how many nodes, and how deep they are.
+@derive(Copy, Eq, Show)
+priv struct Standing {
+    priv nodes: u64 = 1,
+    priv tall: u64 = 1,
+}
+
+/// Does so for every query of the statement. A shared one reads only earlier ones.
+priv fn stop_all(mut s: Statement) {
+    let sizes: Map<u64, Standing> = Map.new()
+    for p in mut s.shared { p = stopped(p, mut sizes) }
+    for p in mut s.params { p.plan = stopped(p.plan, mut sizes) }
+    s.plan = stopped(s.plan, mut sizes)
+}
+
+/// `p` with a stop under each projection that reads columns more than once which themselves stand for a lot, or that would
+/// be too deep. The rewriter
+/// puts what columns stand for in their place up to there, and with twenty such projections in a row that is a million times
+/// the first. `sizes` gets how much each column stands for.
+priv fn stopped(p: Plan, mut sizes: Map<u64, Standing>) -> Plan {
+    if p is .Shared { ids, from, .. } { for i in 0..ids.len() { if sizes.lookup(from[i]) is .Some(n) { sizes.insert(ids[i], n) } } }
+    let q: Plan = if p.inputs().len() == 0 { return p.clone() } else { p.over([stopped(i, mut sizes) for i in p.inputs()]) }
+    match q {
+        .Project { input, items } => {
+            let grown: bool = false
+            let made: Vec<(u64, Standing)> = []
+            for (id, e) in items {
+                let (all, twice) = stands_for(e, sizes)
+                if all.nodes > MOST_MERGED && twice || all.tall > MOST_TALL { grown = true }
+                made.push((id, all))
+            }
+            if !grown {
+                for (id, n) in made { sizes.insert(id, n) }
+                return q
+            }
+            for (id, e) in items { sizes.insert(id, stands_for(e, Map.new()).0) }
+            // More rows than there can be, so it drops none.
+            Plan.Project { input: Plan.Sort { input: input.clone(), keys: [], limit: .Some(std.i64.MAX.to_u64()), offset: 0 }, items: items.clone() }
+        }
+        .Aggregate { agg, .. } => {
+            for (id, e) in agg.keys { sizes.insert(id, stands_for(e, sizes).0) }
+            q
+        }
+        .Set { ids, left_ids, right_ids, .. } => {
+            for i in 0..ids.len() {
+                let (a, z): (Standing, Standing) = (sizes.lookup(left_ids[i]) ?? Standing {}, sizes.lookup(right_ids[i]) ?? Standing {})
+                sizes.insert(ids[i], Standing { nodes: std.num.max(a.nodes, z.nodes), tall: std.num.max(a.tall, z.tall) })
+            }
+            q
+        }
+        _ => q,
+    }
+}
+
+/// What `e` comes to once its columns are replaced, and whether it has one of those that stand for more than themselves
+/// twice.
+priv fn stands_for(e: exec.Ex, sizes: Map<u64, Standing>) -> (Standing, bool) {
+    let cols: Vec<u64> = []
+    let n: Standing = grown_size(e, sizes, mut cols)
+    cols.sort()
+    for i in 1..cols.len() { if cols[i] == cols[i - 1] { return (n, true) } }
+    (n, false)
+}
+
+priv fn grown_size(e: exec.Ex, sizes: Map<u64, Standing>, mut cols: Vec<u64>) -> Standing {
+    if e.op == .Col {
+        let n: Standing = sizes.lookup(e.v.to_u64()) ?? Standing {}
+        if n.nodes > 1 { cols.push(e.v.to_u64()) }
+        return n
+    }
+    let out = Standing {}
+    for a in e.args {
+        let n: Standing = grown_size(a, sizes, mut cols)
+        out.nodes = std.u64.saturating_add(out.nodes, n.nodes)
+        out.tall = std.num.max(out.tall, n.tall + 1)
+    }
+    out
+}

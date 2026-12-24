@@ -6,6 +6,10 @@ pub struct Parser {
     priv tokens: Vec<Token>,
     priv i: u64,
     priv depth: u64,
+    /// How deep the tree of what was read last is, or while the parts of something are read, the deepest of those so far.
+    priv tall: u64 = 0,
+    /// How many slices' steps are being read.
+    priv slicing: u64 = 0,
     /// How many values the query needs, so far.
     priv values: u64 = 0,
     /// Whether its parameters are numbered, once there are any.
@@ -17,6 +21,8 @@ pub struct Parser {
     /// Whether parameters may have names, as in a prepared statement, and those so far.
     priv naming: bool = false,
     priv names: Vec<str> = [],
+    /// How much was read again or put in more than one place.
+    priv copied: u64 = 0,
 }
 
 /// Words that can't be a bare name anywhere, because they have a meaning in some place where a name may
@@ -44,6 +50,18 @@ priv const NOT_LABELS: [str; 39] = [
 
 /// Nesting deeper than this is refused rather than risking the stack.
 priv const MAX_DEPTH: u64 = 200
+
+/// The same for trees, which `a + b + c + ..` makes deep without any nesting.
+pub const MAX_TALL: u64 = 1000
+const HEAVY: u64 = 4
+
+/// Longer rows of AND, OR and set operators become trees that are as wide as deep.
+priv const MANY_TERMS: u64 = 16
+priv const MANY_QUERIES: u64 = 64
+
+/// The most of them.
+priv const MOST_TERMS: u64 = 10_000
+priv const MOST_QUERIES: u64 = 5000
 
 /// The most values a query can be given, as in Postgres.
 priv const MAX_VALUES: u64 = 65535
@@ -130,6 +148,45 @@ fn Parser.expect_symbol(mut p: Parser, s: str) fails { SyntaxError } {
 fn Parser.enter(mut p: Parser) fails { SyntaxError } {
     p.depth += 1
     if p.depth > MAX_DEPTH { fail SyntaxError { at: p.tokens[p.i].at, what: "this query is nested too deeply" } }
+}
+
+/// Counts one more level over what was read last and something `other` deep. Calls, joins and queries take `more` of the
+/// stack than others.
+fn Parser.grow(mut p: Parser, other: u64, more: u64 = 1) fails { SyntaxError } {
+    p.tall = std.num.max(p.tall, other) + more
+    if p.tall > MAX_TALL { fail SyntaxError { at: p.tokens[p.i].at, what: "this query is too deep: too many operators, joins or queries in a row. Parentheses around parts of the row help" } }
+}
+
+/// Counts `n` that is read again or put in one more place. Each such place in what is copied itself doubles it.
+fn Parser.repeat(mut p: Parser, n: u64) fails { SyntaxError } {
+    p.copied += n
+    if p.copied > MOST_ADDED { fail SyntaxError { at: p.tokens[p.i].at, what: "the query is too large: what is read again or stands in several places, as named windows and what ANY and ALL compare do, comes to more than $MOST_ADDED parts" } }
+}
+
+/// `parts`, the deepest of which is `most` deep, joined by an operator for which the order of joining doesn't matter.
+fn Parser.joined(mut p: Parser, op: BinaryOp, move parts: Vec<Expr>, most: u64) -> Expr fails { SyntaxError } {
+    p.tall = most
+    if parts.len() > MOST_TERMS { fail SyntaxError { at: p.tokens[p.i].at, what: "more than $MOST_TERMS conditions in a row. A list after IN can be longer" } }
+    let all: Vec<Expr> = move parts
+    while all.len() > 1 {
+        p.grow(0)?
+        let next: Vec<Expr> = []
+        let wait: Option<Expr> = .None
+        // A few are joined from the left, as they are written.
+        let few: bool = all.len() <= MANY_TERMS
+        for e in move all {
+            match move wait {
+                .None => { wait = .Some(move e) }
+                .Some(x) => {
+                    let two: Expr = Expr.Binary { op: op, left: move x, right: move e }
+                    if few { wait = .Some(move two); p.tall += 1 } else { next.push(move two); wait = .None }
+                }
+            }
+        }
+        if move wait is .Some(x) { next.push(move x) }
+        all = move next
+    }
+    all[0].clone()
 }
 
 /// A name, bare or quoted. A bare one can't be a reserved word.
@@ -232,6 +289,7 @@ fn Parser.with_list(mut p: Parser) -> Vec<Cte> fails { SyntaxError } {
 fn Parser.query(mut p: Parser) -> Query fails { SyntaxError } {
     p.enter()?
     let around: Vec<(str, Window)> = std.mem.replace<Vec<(str, Window)>>(mut p.windows, [])
+    let beside: u64 = std.mem.replace<u64>(mut p.tall, 0)
     let with: Vec<Cte> = p.with_list()?
     let body: Body = p.set_body(0)?
     let order: Vec<OrderItem> = if p.is_word("order") { p.order_by()? } else { [] }
@@ -256,13 +314,19 @@ fn Parser.query(mut p: Parser) -> Query fails { SyntaxError } {
         }
     }
     p.depth -= 1
+    p.grow(0, HEAVY)?
+    p.tall = std.num.max(p.tall, beside)
     p.windows = move around
     Query { with: move with, body: move body, order: move order, limit: move limit, offset: move offset, percent: percent }
 }
 
 /// Set operations: `INTERSECT` binds tighter than the others.
 fn Parser.set_body(mut p: Parser, tight: u64) -> Body fails { SyntaxError } {
+    let beside: u64 = std.mem.replace<u64>(mut p.tall, 0)
     let left: Body = if tight == 0 { p.set_body(1)? } else { p.simple_body()? }
+    // The queries of a row of the same operator, which are joined together. In which order doesn't matter, but for EXCEPT.
+    let row: Vec<Body> = []
+    let same: (SetOp, bool, bool) = (.Union, false, false)
     loop {
         let op: SetOp = .Union
         if tight == 1 && p.is_word("intersect") { op = .Intersect }
@@ -275,9 +339,44 @@ fn Parser.set_body(mut p: Parser, tight: u64) -> Body fails { SyntaxError } {
         let named: bool = op == .Union && p.is_word("by") && p.word_at(1, "name")
         if named { p.i += 2 }
         let right: Body = if tight == 0 { p.set_body(1)? } else { p.simple_body()? }
-        left = Body.Set { op: op, all: all, named: named, left: move left, right: move right }
+        if row.len() == 0 { row.push(move left) }
+        // What was read before goes first if it isn't of the same kind.
+        if row.len() > 1 && (op != same.0 || all != same.1 || named != same.2 || op == .Except) { row = [p.stacked(same, std.mem.replace(mut row, []))?] }
+        row.push(move right)
+        same = (op, all, named)
+        left = Body.Values { rows: [] }
     }
+    if row.len() > 0 { left = p.stacked(same, move row)? }
+    p.tall = std.num.max(p.tall, beside)
     left
+}
+
+/// The set operator `kind` over all of `parts`, in this order. Counts how deep that makes the tree over the deepest of them.
+fn Parser.stacked(mut p: Parser, kind: (SetOp, bool, bool), move parts: Vec<Body>) -> Body fails { SyntaxError } {
+    if parts.len() > MOST_QUERIES { fail SyntaxError { at: p.tokens[p.i].at, what: "more than $MOST_QUERIES queries in a row" } }
+    let all: Vec<Body> = move parts
+    if all.len() <= MANY_QUERIES {
+        let out: Body = all[0].clone()
+        for i in 1..all.len() {
+            out = Body.Set { op: kind.0, all: kind.1, named: kind.2, left: move out, right: all[i].clone() }
+            p.grow(0, HEAVY)?
+        }
+        return out
+    }
+    while all.len() > 1 {
+        let next: Vec<Body> = []
+        let wait: Option<Body> = .None
+        for b in move all {
+            match move wait {
+                .None => { wait = .Some(move b) }
+                .Some(x) => { next.push(Body.Set { op: kind.0, all: kind.1, named: kind.2, left: move x, right: move b }); wait = .None }
+            }
+        }
+        if move wait is .Some(x) { next.push(move x) }
+        all = move next
+        p.grow(0, HEAVY)?
+    }
+    all[0].clone()
 }
 
 fn Parser.simple_body(mut p: Parser) -> Body fails { SyntaxError } {
@@ -357,6 +456,7 @@ fn Parser.from(mut p: Parser) -> Vec<TableRef> fails { SyntaxError } {
     if !p.take_word("from") { return out }
     loop {
         out.push(p.table_ref()?)
+        if out.len() * HEAVY > MAX_TALL { fail SyntaxError { at: p.tokens[p.i].at, what: "too many tables in one FROM" } }
         if !p.more() { break }
     }
     out
@@ -391,6 +491,7 @@ fn Parser.windows_ahead(mut p: Parser) -> Vec<(str, Window)> fails { SyntaxError
     p.values += marks
     p.windows = []
     p.window_list()?
+    p.repeat(p.i - at)?
     p.i = start
     p.values = values
     p.windows.clone()
@@ -551,10 +652,12 @@ fn Parser.order_by(mut p: Parser) -> Vec<OrderItem> fails { SyntaxError } {
 }
 
 fn Parser.table_ref(mut p: Parser) -> TableRef fails { SyntaxError } {
+    let beside: u64 = std.mem.replace<u64>(mut p.tall, 0)
     let left: TableRef = p.table_item()?
     loop {
         if (p.is_word("pivot") || p.is_word("unpivot")) && !p.symbol_at(1, ".") {
             left = p.pivoted(left)?
+            p.grow(0, HEAVY)?
             continue
         }
         let kind: JoinKind = .Inner
@@ -581,7 +684,9 @@ fn Parser.table_ref(mut p: Parser) -> TableRef fails { SyntaxError } {
             else { fail p.unexpected("ON or USING") }
         }
         left = TableRef.Join { kind: kind, left: move left, right: move right, on: move on, using: move using, natural: natural, nearest: nearest }
+        p.grow(0, HEAVY)?
     }
+    p.tall = std.num.max(p.tall, beside)
     left
 }
 
@@ -590,7 +695,10 @@ fn Parser.table_item(mut p: Parser) -> TableRef fails { SyntaxError } {
     let t: TableRef = p.plain_item()?
     if before.len() > 0 { t = p.called(t, before)? }
     if p.take_word("tablesample") { t = TableRef.Sampled { source: move t, sample: p.sample()? } }
-    while p.at_match() { t = p.match_rows(move t)? }
+    while p.at_match() {
+        t = p.match_rows(move t)?
+        p.grow(0, HEAVY)?
+    }
     t
 }
 
@@ -738,22 +846,30 @@ fn Parser.expr_list(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
 
 fn Parser.expr(mut p: Parser) -> Expr fails { SyntaxError } {
     p.enter()?
+    let beside: u64 = p.tall
     let left: Expr = p.and_expr()?
-    while p.take_word("or") {
-        let right: Expr = p.and_expr()?
-        left = Expr.Binary { op: .Or, left: move left, right: move right }
+    if p.is_word("or") {
+        let (all, most): (Vec<Expr>, u64) = ([move left], p.tall)
+        while p.take_word("or") {
+            all.push(p.and_expr()?)
+            most = std.num.max(most, p.tall)
+        }
+        left = p.joined(.Or, move all, most)?
     }
     p.depth -= 1
+    p.tall = std.num.max(p.tall, beside)
     left
 }
 
 fn Parser.and_expr(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.not_expr()?
+    if !p.is_word("and") { return left }
+    let (all, most): (Vec<Expr>, u64) = ([move left], p.tall)
     while p.take_word("and") {
-        let right: Expr = p.not_expr()?
-        left = Expr.Binary { op: .And, left: move left, right: move right }
+        all.push(p.not_expr()?)
+        most = std.num.max(most, p.tall)
     }
-    left
+    p.joined(.And, move all, most)?
 }
 
 fn Parser.not_expr(mut p: Parser) -> Expr fails { SyntaxError } {
@@ -761,6 +877,7 @@ fn Parser.not_expr(mut p: Parser) -> Expr fails { SyntaxError } {
         p.enter()?
         let e: Expr = p.not_expr()?
         p.depth -= 1
+        p.grow(0)?
         return Expr.Not(move e)
     }
     p.comparison()?
@@ -779,110 +896,129 @@ fn Parser.comparison_op(p: Parser) -> Option<BinaryOp> {
     .None
 }
 
+// Whatever is in parentheses goes through all of these functions again, so those on the way down keep little on the stack.
+// What takes a lot of it is in functions of its own, which count twice where they go down.
+
 fn Parser.comparison(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.others()?
     loop {
+        let under: u64 = p.tall
         if p.comparison_op() is .Some(op) {
             p.i += 1
-            if p.is_word("any") || p.is_word("some") || p.is_word("all") {
-                left = p.any_or_all(op, left)?
-                continue
-            }
-            let right: Expr = p.others()?
-            left = Expr.Binary { op: op, left: move left, right: move right }
-            continue
-        }
-        if p.is_word("isnull") || p.is_word("notnull") {
-            left = Expr.IsNull { arg: move left, negated: p.is_word("notnull") }
-            p.i += 1
-            continue
-        }
-        if p.take_word("is") {
-            let negated: bool = p.take_word("not")
-            if p.take_word("null") || p.take_word("unknown") {
-                left = Expr.IsNull { arg: move left, negated: negated }
-            } else if p.take_word("distinct") {
-                p.expect_word("from")?
-                let right: Expr = p.others()?
-                let same: Expr = Expr.Binary { op: .Same, left: move left, right: move right }
-                left = if negated { move same } else { Expr.Not(move same) }
-            } else {
-                let want: bool = p.take_word("true")
-                if !want { p.expect_word("false")? }
-                let truth: Expr = Expr.Cast { arg: move left, to: TypeName { name: "boolean", params: [] } }
-                let same: Expr = Expr.Binary { op: .Same, left: move truth, right: Expr.Bool(want) }
-                left = if negated { Expr.Not(move same) } else { move same }
-            }
-            continue
-        }
-        let negated: bool = p.is_word("not") && (p.word_at(1, "in") || p.word_at(1, "between") || p.word_at(1, "like") || p.word_at(1, "ilike") || p.word_at(1, "similar") || p.word_at(1, "glob"))
-        if negated { p.i += 1 }
-        if p.take_word("between") {
-            let lo: Expr = p.others()?
-            p.expect_word("and")?
-            let hi: Expr = p.others()?
-            left = Expr.Between { arg: move left, lo: move lo, hi: move hi, negated: negated }
-        } else if p.take_word("in") {
-            if !p.is_symbol("(") {
-                // `x IN list`, which is also said of a part of a text.
-                let at: u64 = p.tokens[p.i].at
-                let list: Expr = p.others()?
-                left = if known_items(list) is .Some(items) {
-                    // A null in the list is passed over, unlike one after `IN (`.
-                    Expr.InList { arg: move left, items: [i.clone() for i in items if !(i is .Null)], negated: negated }
-                } else {
-                    let has: Expr = Expr.Call { call: Call { name: "contains", args: [move list, move left], at: at } }
-                    if negated { Expr.Not(move has) } else { has }
-                }
-                continue
-            }
-            p.expect_symbol("(")?
-            if p.at_query() {
-                let q: Query = p.query()?
-                left = Expr.InQuery { arg: move left, query: move q, negated: negated }
-            } else {
-                left = Expr.InList { arg: move left, items: p.expr_list()?, negated: negated }
-            }
-            p.expect_symbol(")")?
-        } else if p.is_word("like") || p.is_word("ilike") {
-            let fold: bool = p.is_word("ilike")
-            p.i += 1
-            let pattern: Expr = p.others()?
-            let escape: str = ""
-            if p.take_word("escape") {
-                if p.tokens[p.i].kind != .Text { fail p.unexpected("an escape character") }
-                escape = p.tokens[p.i].text.clone()
-                p.i += 1
-            }
-            left = Expr.Like { arg: move left, pattern: move pattern, escape: move escape, fold: fold, negated: negated }
-        } else if p.is_word("glob") {
-            let at: u64 = p.tokens[p.i].at
-            p.i += 1
-            let same: Expr = Expr.Call { call: Call { name: "~~~", args: [move left, p.others()?], at: at } }
-            left = if negated { Expr.Not(move same) } else { move same }
-        } else if p.is_word("similar") && p.word_at(1, "to") {
-            let at: u64 = p.tokens[p.i].at
-            p.i += 2
-            let pattern: Expr = p.others()?
-            if p.is_word("escape") { fail p.unexpected("no ESCAPE after SIMILAR TO") }
-            let same: Expr = Expr.Call { call: Call { name: "regexp_full_match", args: [move left, move pattern], at: at } }
-            left = if negated { Expr.Not(move same) } else { move same }
-        } else if !negated && p.tokens[p.i].kind == .Symbol && p.tokens[p.i].text is "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" {
-            let t: Token = p.tokens[p.i].clone()
-            p.i += 1
-            let pattern: Expr = p.others()?
-            let (not, fold): (bool, bool) = (t.text.starts_with("!"), t.text.ends_with("*"))
-            if t.text.contains("~~") {
-                left = Expr.Like { arg: move left, pattern: move pattern, escape: "", fold: fold, negated: not }
-                continue
-            }
-            let args: Vec<Expr> = [move left, move pattern]
-            if fold { args.push(Expr.Text { value: "i" }) }
-            let found: Expr = Expr.Call { call: Call { name: "regexp_matches", args: move args, at: t.at } }
-            left = if not { Expr.Not(move found) } else { move found }
+            left = p.compared(op, move left)?
         } else {
-            break
+            let from: u64 = p.i
+            p.enter()?
+            left = p.tested(move left, mut under)?
+            p.depth -= 1
+            if p.i == from { break }
         }
+        // What `left` is by now is a level above what it was and what was read since.
+        p.grow(under)?
+    }
+    left
+}
+
+/// `left op right`, with the operator read.
+fn Parser.compared(mut p: Parser, op: BinaryOp, move left: Expr) -> Expr fails { SyntaxError } {
+    if p.is_word("any") || p.is_word("some") || p.is_word("all") { return p.any_or_all(op, left)? }
+    let right: Expr = p.others()?
+    Expr.Binary { op: op, left: move left, right: move right }
+}
+
+/// `left` with the test that comes next, one written as a word or on a text. Without one nothing is read. `under` gets how
+/// deep the parts of it are that aren't read last.
+@cold
+fn Parser.tested(mut p: Parser, move left: Expr, mut under: u64) -> Expr fails { SyntaxError } {
+    if p.is_word("isnull") || p.is_word("notnull") {
+        left = Expr.IsNull { arg: move left, negated: p.is_word("notnull") }
+        p.i += 1
+        return left
+    }
+    if p.take_word("is") {
+        let negated: bool = p.take_word("not")
+        if p.take_word("null") || p.take_word("unknown") {
+            left = Expr.IsNull { arg: move left, negated: negated }
+        } else if p.take_word("distinct") {
+            p.expect_word("from")?
+            let right: Expr = p.others()?
+            let same: Expr = Expr.Binary { op: .Same, left: move left, right: move right }
+            left = if negated { move same } else { Expr.Not(move same) }
+        } else {
+            let want: bool = p.take_word("true")
+            if !want { p.expect_word("false")? }
+            let truth: Expr = Expr.Cast { arg: move left, to: TypeName { name: "boolean", params: [] } }
+            let same: Expr = Expr.Binary { op: .Same, left: move truth, right: Expr.Bool(want) }
+            left = if negated { Expr.Not(move same) } else { move same }
+        }
+        return left
+    }
+    let negated: bool = p.is_word("not") && (p.word_at(1, "in") || p.word_at(1, "between") || p.word_at(1, "like") || p.word_at(1, "ilike") || p.word_at(1, "similar") || p.word_at(1, "glob"))
+    if negated { p.i += 1 }
+    if p.take_word("between") {
+        let lo: Expr = p.others()?
+        under = std.num.max(under, p.tall)
+        p.expect_word("and")?
+        let hi: Expr = p.others()?
+        left = Expr.Between { arg: move left, lo: move lo, hi: move hi, negated: negated }
+    } else if p.take_word("in") {
+        if !p.is_symbol("(") {
+            // `x IN list`, which is also said of a part of a text.
+            let at: u64 = p.tokens[p.i].at
+            let list: Expr = p.others()?
+            left = if known_items(list) is .Some(items) {
+                // A null in the list is passed over, unlike one after `IN (`.
+                Expr.InList { arg: move left, items: [i.clone() for i in items if !(i is .Null)], negated: negated }
+            } else {
+                let has: Expr = Expr.Call { call: Call { name: "contains", args: [move list, move left], at: at } }
+                if negated { Expr.Not(move has) } else { has }
+            }
+            return left
+        }
+        p.expect_symbol("(")?
+        if p.at_query() {
+            let q: Query = p.query()?
+            left = Expr.InQuery { arg: move left, query: move q, negated: negated }
+        } else {
+            left = Expr.InList { arg: move left, items: p.expr_list()?, negated: negated }
+        }
+        p.expect_symbol(")")?
+    } else if p.is_word("like") || p.is_word("ilike") {
+        let fold: bool = p.is_word("ilike")
+        p.i += 1
+        let pattern: Expr = p.others()?
+        let escape: str = ""
+        if p.take_word("escape") {
+            if p.tokens[p.i].kind != .Text { fail p.unexpected("an escape character") }
+            escape = p.tokens[p.i].text.clone()
+            p.i += 1
+        }
+        left = Expr.Like { arg: move left, pattern: move pattern, escape: move escape, fold: fold, negated: negated }
+    } else if p.is_word("glob") {
+        let at: u64 = p.tokens[p.i].at
+        p.i += 1
+        let same: Expr = Expr.Call { call: Call { name: "~~~", args: [move left, p.others()?], at: at } }
+        left = if negated { Expr.Not(move same) } else { move same }
+    } else if p.is_word("similar") && p.word_at(1, "to") {
+        let at: u64 = p.tokens[p.i].at
+        p.i += 2
+        let pattern: Expr = p.others()?
+        if p.is_word("escape") { fail p.unexpected("no ESCAPE after SIMILAR TO") }
+        let same: Expr = Expr.Call { call: Call { name: "regexp_full_match", args: [move left, move pattern], at: at } }
+        left = if negated { Expr.Not(move same) } else { move same }
+    } else if !negated && p.tokens[p.i].kind == .Symbol && p.tokens[p.i].text is "~" | "~*" | "!~" | "!~*" | "~~" | "~~*" | "!~~" | "!~~*" {
+        let t: Token = p.tokens[p.i].clone()
+        p.i += 1
+        let pattern: Expr = p.others()?
+        let (not, fold): (bool, bool) = (t.text.starts_with("!"), t.text.ends_with("*"))
+        if t.text.contains("~~") {
+            left = Expr.Like { arg: move left, pattern: move pattern, escape: "", fold: fold, negated: not }
+            return left
+        }
+        let args: Vec<Expr> = [move left, move pattern]
+        if fold { args.push(Expr.Text { value: "i" }) }
+        let found: Expr = Expr.Call { call: Call { name: "regexp_matches", args: move args, at: t.at } }
+        left = if not { Expr.Not(move found) } else { move found }
     }
     left
 }
@@ -902,6 +1038,8 @@ fn Parser.any_or_all(mut p: Parser, op: BinaryOp, left: Expr) -> Expr fails { Sy
         select_from([SelectItem { expr: Expr.Call { call: Call { name: "unnest", args: [move list], at: at } }, alias: "v", text: "" }], [], [])
     }
     p.expect_symbol(")")?
+    // It has the query up to four times, and the value up to twice.
+    p.repeat(4 * bulk_of_query(q).nodes + 2 * bulk_of(left).nodes)?
     against_all(op, left, every, q)
 }
 
@@ -912,6 +1050,7 @@ fn Parser.at_query(p: Parser) -> bool { p.query_at(0) }
 fn Parser.others(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.bitwise()?
     loop {
+        let under: u64 = p.tall
         let t: Token = p.tokens[p.i].clone()
         if t.kind != .Symbol || !(t.text is "||" | "&&" | "^@" | "<->" | "<=>" | "->" | "->>") { return left }
         p.i += 1
@@ -922,6 +1061,7 @@ fn Parser.others(mut p: Parser) -> Expr fails { SyntaxError } {
             "->>" => Expr.Call { call: Call { name: "json_extract_string", args: [move left, move right], at: t.at } },
             name => Expr.Call { call: Call { name: name.clone(), args: [move left, move right], at: t.at } },
         }
+        p.grow(under, if t.text == "||" { 1 } else { HEAVY })?
     }
 }
 
@@ -932,6 +1072,7 @@ fn Parser.arrow_end(mut p: Parser) -> Expr fails { SyntaxError } {
     let e: Expr = p.bitwise()?
     let t: view Token = p.tokens[p.i]
     if t.kind == .End || t.kind == .Symbol && (t.text is "->" | "->>" | ")" | "," | "]" | ";" | "::") { return e }
+    p.repeat(p.i - from)?
     p.i = from
     p.expr()?
 }
@@ -942,9 +1083,10 @@ priv fn between(t: Token, left: Expr, right: Expr) -> Expr { Expr.Call { call: C
 fn Parser.bitwise(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.inverted()?
     while p.is_symbol("&") || p.is_symbol("|") || p.is_symbol("<<") || p.is_symbol(">>") {
-        let t: Token = p.tokens[p.i].clone()
+        let (t, under): (Token, u64) = (p.tokens[p.i].clone(), p.tall)
         p.i += 1
         left = between(t, left, p.inverted()?)
+        p.grow(under)?
     }
     left
 }
@@ -957,6 +1099,7 @@ fn Parser.inverted(mut p: Parser) -> Expr fails { SyntaxError } {
     p.enter()?
     let e: Expr = p.inverted()?
     p.depth -= 1
+    p.grow(0)?
     Expr.Call { call: Call { name: "~", args: [move e], at: at } }
 }
 
@@ -965,7 +1108,9 @@ fn Parser.additive(mut p: Parser) -> Expr fails { SyntaxError } {
     while p.is_symbol("+") || p.is_symbol("-") {
         let op: BinaryOp = if p.is_symbol("+") { .Add } else { .Sub }
         p.i += 1
+        let under: u64 = p.tall
         left = Expr.Binary { op: op, left: move left, right: p.multiplicative()? }
+        p.grow(under)?
     }
     left
 }
@@ -979,8 +1124,10 @@ fn Parser.multiplicative(mut p: Parser) -> Expr fails { SyntaxError } {
         else if p.take_symbol("//") { op = .IntDiv }
         else if !p.at_percent() && p.take_symbol("%") { op = .Mod }
         else { break }
+        let under: u64 = p.tall
         let right: Expr = p.power()?
         left = Expr.Binary { op: op, left: move left, right: move right }
+        p.grow(under)?
     }
     left
 }
@@ -989,19 +1136,21 @@ fn Parser.multiplicative(mut p: Parser) -> Expr fails { SyntaxError } {
 fn Parser.power(mut p: Parser) -> Expr fails { SyntaxError } {
     let left: Expr = p.unary()?
     while p.is_symbol("**") || p.is_symbol("^") {
-        let t: Token = p.tokens[p.i].clone()
+        let (t, under): (Token, u64) = (p.tokens[p.i].clone(), p.tall)
         p.i += 1
         left = between(t, left, p.unary()?)
+        p.grow(under)?
     }
     left
 }
 
 fn Parser.unary(mut p: Parser) -> Expr fails { SyntaxError } {
-    if p.take_symbol("+") { return p.unary()? }
+    while p.take_symbol("+") {}
     if p.take_symbol("-") {
         p.enter()?
         let e: Expr = p.unary()?
         p.depth -= 1
+        p.grow(0)?
         return Expr.Negate(move e)
     }
     if p.is_symbol("@") {
@@ -1011,10 +1160,27 @@ fn Parser.unary(mut p: Parser) -> Expr fails { SyntaxError } {
         p.enter()?
         let e: Expr = p.inverted()?
         p.depth -= 1
+        p.grow(0)?
         return Expr.Call { call: Call { name: "@", args: [move e], at: at } }
     }
+    p.tall = 0
     let e: Expr = p.primary()?
+    p.grow(0)?
+    if p.tokens[p.i].kind != .Symbol { return e }
+    p.enter()?
+    let all: Expr = p.followed(move e)?
+    p.depth -= 1
+    all
+}
+
+/// `e` with the casts, subscripts, fields and methods that come after it.
+@cold
+fn Parser.followed(mut p: Parser, move e: Expr) -> Expr fails { SyntaxError } {
+    let first: bool = true
     loop {
+        // For what was read last, be it the primary or what follows it.
+        if !first { p.grow(0, HEAVY)? }
+        first = false
         if p.take_symbol("::") {
             let t: TypeName = p.type_name()?
             e = Expr.Cast { arg: move e, to: move t }
@@ -1036,7 +1202,11 @@ fn Parser.unary(mut p: Parser) -> Expr fails { SyntaxError } {
                 let to: Expr = if ends { Expr.Negate(Expr.Number { text: "1" }) } else { p.expr()? }
                 let args: Vec<Expr> = [move e, move i, move to]
                 if both || p.take_symbol(":") {
+                    // A step is put in several places, so those in one another would multiply.
+                    p.slicing += 1
+                    if p.slicing > 3 { fail p.unexpected("a step without so many slices with steps in it") }
                     let step: Expr = p.expr()?
+                    p.slicing -= 1
                     // Going back, it starts at the last one and goes on to the first.
                     if open { args[1] = by_sign(step, Expr.Negate(Expr.Number { text: "1" }), args[1]) }
                     if ends { args[2] = by_sign(step, Expr.Number { text: "1" }, args[2]) }
@@ -1438,6 +1608,7 @@ fn Parser.special_word(mut p: Parser, t: Token) -> Option<Expr> fails { SyntaxEr
             p.expect_symbol(")")?
             return .Some(Expr.Call { call: Call { name: move name, args: move args, at: t.at } })
         }
+        p.repeat(p.i - start)?
         p.i = start
     }
     .None
@@ -1597,7 +1768,9 @@ fn Parser.window(mut p: Parser) -> Window fails { SyntaxError } {
 fn Parser.window_called(mut p: Parser) -> Window fails { SyntaxError } {
     let at: u64 = p.tokens[p.i].at
     let name: str = std.text.lower(p.name("`(` or the name of a window")?)
-    p.named_window(name) ?? { fail SyntaxError { at: at, what: "there is no window called $name" } }
+    let w: Window = p.named_window(name) ?? { fail SyntaxError { at: at, what: "there is no window called $name" } }
+    p.repeat(bulk_of_window(w).nodes)?
+    w
 }
 
 /// What follows `EXCLUDE` in a frame.
