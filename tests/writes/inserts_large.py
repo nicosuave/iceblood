@@ -70,13 +70,13 @@ for n in range(rounds):
     memory = rnd.choice([[], [], ["--memory", "60"], ["--memory", "250"]])
     how = rnd.choice(["ctas", "insert", "partitioned"])
     ours = named(q, SRC, DIM)
-    by = " partitioned by (bucket(4, id))" if how == "partitioned" else ""
+    by = f" partitioned by (bucket({rnd.choice([4, 60])}, id))" if how == "partitioned" else ""
     if how == "insert":
         run(f"create table t{n} as select * from ({ours}) limit 0")
         code, _, err = run(f"insert into t{n} {ours}", *memory)
     else: code, _, err = run(f"create table t{n}{by} as {ours}", *memory)
     if code:
-        wrong += 1; print(f"FAILED {how} {memory} {q}\n  {err.strip()[-300:]}"); continue
+        wrong += 1; print(f"FAILED {how} {memory} {q}\n  {err.strip()[:300]}"); continue
     db.execute(f"create or replace view want as {named(q, 'src', 'dim', False)}")
     files = f"read_parquet('{home}/t{n}/data/**/*.parquet')"
     want, got = digest(db, "want"), digest(db, files)

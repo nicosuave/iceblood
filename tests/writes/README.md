@@ -23,9 +23,10 @@
   version 3 tables must keep their ids.
 - `changes_speed.py [--rows N] [--memory MB] [--rounds N] [--steps WORD] ICEBLOOD...`: time and peak RSS of statements that
   change 1% to 100% of a table, for several builds side by side.
-- `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
+- `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD] [--large] [--format N]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
   TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
-  bytes and requests, and compares what both wrote as both read it. `speed_catalog.sh` starts the catalog and the store.
+  bytes and requests, and compares what both wrote as both read it. `--large` writes `lineitem` as a plain, a partitioned
+  and a sorted table, changes 1% and 30% of the rows, and times both engines' queries on both engines' tables. `speed_catalog.sh` starts the catalog and the store.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
