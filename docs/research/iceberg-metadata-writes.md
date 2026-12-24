@@ -185,7 +185,7 @@ So it is worth building for access, not for speed. Rules from the specification:
 - No data file that matches the filter was added meanwhile.
 - On another retry the merged Puffin file is dropped and made again.
 
-Issue [18020](https://github.com/apache/iceberg/issues/18020) extends it to `UPDATE` and `MERGE`. With *base*, *ours* and *theirs* as sets of deleted positions, the statements touch different rows if `(ours ∩ theirs) − base` is empty, and then the union is right for snapshot isolation. For serializable isolation the rows *read* count too. iceblood already carries deletes across its own compaction (U3), which is the harder half.
+Issue [18020](https://github.com/apache/iceberg/issues/18020) extends it to `UPDATE` and `MERGE`. With *base*, *ours* and *theirs* as sets of deleted positions, the statements touch different rows if `(ours ∩ theirs) − base` is empty, and then the union is right for snapshot isolation. For serializable isolation the rows *read* count too. A row that an `UPDATE` or a `DELETE` read but left alone doesn't matter, since its removal changes nothing in what the statement does; for a `MERGE` that inserts what it didn't find it does. iceblood merges by these rules (MW10).
 
 **Equality deletes.** Version 4 forbids new ones. Flink's conversion task (`EqualityConvertPlanner`, `EqualityConvertPKIndex`) keeps an index from key to position in its state and writes vectors. iceblood's `convert_equality_deletes` (U10) finds rows by reading the keys. An index only pays for a process that keeps running.
 

@@ -1,4 +1,5 @@
-# count(distinct) and other distinct aggregates over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N.
+# count(distinct) and other distinct aggregates over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N [sets].
+# With `sets` all queries with keys use grouping sets.
 # A third of the queries with keys use ROLLUP, CUBE or GROUPING SETS. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
 from place import TESTS
 import sys,os,math,random,subprocess,duckdb,csv,io
@@ -23,7 +24,8 @@ def gen():
     one=lambda: f"select * from '{D}/{C('aaabbe')}.parquet'{where()}"
     src=C([one(),one(),' union all '.join(one() for _ in range(C([2,3,5]))),f"select x.* from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<100",
         # Keys named by the build side's dictionary.
-        f"select x.* replace (y.ev as ev, y.p as p) from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<{C([20,300])}"])
+        f"select x.* replace (y.ev as ev, y.p as p) from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<{C([20,300])}",
+        f"select x.* replace (y.ev as ev, y.p as p) from ({' union all '.join(one() for _ in range(3))}) x join '{D}/e.parquet' y on x.k=y.k where y.id<20"])
     aggs=[f'count(distinct {C(V)})'+(f' filter (where k<{C([5,100])})' if R.random()<.15 else '') for _ in range(C([1,1,1,2,3]))]
     if R.random()<.5: aggs=aggs[1:]
     aggs+=[f'{C(F)}(distinct {C(X)})'+(f' filter (where k<{C([5,100])})' if R.random()<.15 else '') for _ in range(C([0,1,2,3] if aggs else [1,2,3]))]
@@ -31,7 +33,7 @@ def gen():
     ks=[f'k{i}' for i in range(len(keys))]; vs=[f'v{i}' for i in range(len(aggs))]
     cols=', '.join(f'{e} {n}' for e,n in zip(keys+aggs,ks+vs)); by=', '.join(map(str,range(1,len(ks)+1)))
     group='' if not ks else f' group by {by}'
-    if ks and R.random()<.35:
+    if ks and (R.random()<.35 or sys.argv[4:]):
         sets=lambda: ', '.join('('+', '.join(map(str,sorted(R.sample(range(1,len(ks)+1),R.randint(0,len(ks))))))+')' for _ in range(R.randint(1,4)))
         group=f' group by {C(["rollup","cube"])}({by})' if R.random()<.7 else f' group by grouping sets({sets()}{C([""," ,("+by+")"])})'; cols+=', '+', '.join(f'grouping({k}) z{i}' for i,k in enumerate(keys)); ks+=[f'z{i}' for i in range(len(ks))]
     q=f"select {cols} from ({src}) q{group}{C(['','','',' having count(*)>5'])}"

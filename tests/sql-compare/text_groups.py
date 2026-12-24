@@ -16,15 +16,15 @@ for k in range(5):
     tables.append(f"'{path}'")
 def query():
     t = C(tables)
-    key = lambda: C(['s', 's', 's', 'z', "s || 'x'", 'upper(s)', 'left(z, 5)', "coalesce(s, 'none')", 'g', 'i % 50000'])
+    key = lambda: C(['s', 's', 's', 'z', "s || 'x'", 'upper(s)', 'left(z, 5)', 'upper(substring(s, 2, 9))', 'lower(z)', "substring(replace(s, 'e', 'É'), 3)", "coalesce(s, 'none')", 'g', 'i % 50000'])
     keys = [key() for _ in range(C([1, 1, 1, 2, 3]))]
     names = [f'k{j}' for j in range(len(keys))]
-    source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT * FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a LEFT JOIN {C(tables)} b ON a.i = b.i)'])
+    source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT * FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a LEFT JOIN {C(tables)} b ON a.i = b.i)', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a {C(["", "LEFT"])} JOIN (SELECT DISTINCT s FROM {C(tables)}) b ON a.s = b.s)'])
     where = C(['', '', '', f'WHERE i % {C([2, 500])} = 1', "WHERE s > '5'"])
     given = ', '.join(f'{k} {n}' for k, n in zip(keys, names))
     if R.random() < .3: one = f'(SELECT DISTINCT {given}, 1 c FROM {source} t {where})'
     else:
-        c = C(['count(*)', 'sum(i)', 'count(s)', 'min(s)', 'max(z)', 'count(DISTINCT s)', 'count(DISTINCT g)', 'max(i)'])
+        c = C(['count(*)', 'sum(i)', 'count(s)', 'min(s)', 'max(z)', 'count(DISTINCT s)', 'count(DISTINCT upper(left(z, 6)))', 'count(DISTINCT g)', 'max(i)'])
         by = ', '.join(names)
         one = f'(SELECT {by}, {c} c FROM (SELECT *, {given} FROM {source} t) t {where} GROUP BY {C([by, by, by, f"ROLLUP ({by})", f"CUBE ({by})"])})'
     order = ', '.join(f'{x} NULLS LAST' for x in names + ['c'])
