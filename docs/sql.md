@@ -31,6 +31,8 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Column references by position in `FROM`: `SELECT #2, #1 FROM t`; in `ORDER BY`, `#1` is the first output column
 - `LIKE` and `ILIKE` with a pattern from a column or expression; list operators `@>`, `<@` (containment), and `&&` (overlap); PostgreSQL escape strings (`E'a\n'`)
 - Backtick-quoted identifiers, `FROM VALUES (1), (2) AS t(x)` without parentheses, `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses, `INTERVAL DAY TO SECOND` as a cast target, and `m.key` for `m['key']` on a `MAP`
+- `x OPERATOR(+) y`, also with a schema (`OPERATOR(pg_catalog.~)`), which binds looser than arithmetic regardless of the operator, and functions qualified by `main`, `pg_catalog`, or `system.main`
+- PostgreSQL catalog functions: `format_type`, `pg_get_expr`, `pg_size_pretty`, `current_schemas`, `pg_*_is_visible`, `has_*_privilege`, `obj_description`, and `inet_*_addr`. As in DuckDB, privileges and visibility are always `true`, and descriptions and addresses `NULL`
 - Implicit casts: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`)
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
@@ -44,7 +46,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, `duckdb_functions()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | Maintenance | `CALL system.<procedure>(...)` |
@@ -205,6 +207,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
 - **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.
 - **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
+- **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros with `macro_definition` `NULL`. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog and the session's temporary relations. Object ids are 0. `estimated_size` is `total-records` from the snapshot summary. Tables at the root of `--folder` have an empty `table_schema`, where DuckDB uses `main`.
 - **`COLLATE`**: Lists and structs, `mode`, and `GLOB` compare text without its collation, and `CREATE TABLE AS` does not store it.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
@@ -220,8 +223,8 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
+- Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
-- `duckdb_functions()`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join

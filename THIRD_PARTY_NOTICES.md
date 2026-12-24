@@ -21,6 +21,7 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 | `pkg/csv/machine.blood` | Dialect state machine and transition table: `csv_state_machine_cache.cpp` |
 | `pkg/csv/count.blood` | Dialect detection and candidate ranking: `dialect_detection.cpp`, `column_count_scanner.cpp` |
 | `pkg/engine/csv_shape.blood` | Type and header detection, name normalization and its keyword list: `csv_scanner/sniffer/` |
+| `pkg/engine/file_views.blood` | Columns and value conversion of the `parquet_*` metadata functions: `parquet_metadata.cpp` |
 | `pkg/engine/json_shape.blood` | JSON type inference and its format list: `json_schema_inference.cpp` |
 | `pkg/engine/catalog_views.blood` | Keyword categories and type list of the catalog functions |
 | `pkg/engine/keyed.blood` | Binding rules and checks of `USING KEY`: `bind_recursive_cte_node.cpp` |
@@ -35,6 +36,8 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 | `pkg/exec/time_text.blood`, `pkg/exec/moment_forms.blood` | `STRFTIME` and `STRPTIME`: `strftime_format.cpp` |
 | `pkg/exec/moment_read.blood` | Casts from text to dates, times and timestamps: `date.cpp`, `time.cpp`, `timestamp.cpp` |
 | `pkg/json/change.blood` | JSON comparison, containment, merge patch: DuckDB's JSON extension |
+| `pkg/sql/function_rows.blood` | Names, descriptions, examples and signatures of DuckDB's functions, exported from `duckdb_functions()` |
+| `pkg/engine/pg_calls.blood` | PostgreSQL catalog functions and their constants: DuckDB's `default_functions.cpp` |
 
 ## {fmt}
 
