@@ -62,6 +62,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
 - **Selection**: Drag over cells, or Shift-click to extend; click a row number for the whole row. Count, sum, average, minimum, and maximum are shown below the table, and Ctrl-C copies the cells without a header.
 - **Full values**: Double-click a cell.
+- **Height**: Drag the bar below a table or chart, up to 1,000 points. Not saved in the file.
 - **Copy**: Copies the visible rows and columns with a header as tab-separated text.
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
@@ -181,6 +182,9 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `center`, `lower`, `upper` | Computed | Columns with the mean and limits of a control chart |
 | `weekStart` | `monday` | `monday` or `sunday`, for calendars |
 | `clock` | None | `12` or `24`: hours around a radial chart, for the last 12 or 24 hours up to the latest row |
+| `normalization` | `count` | Histogram values: `count`, `probability` (share of the series), or `density` (share per unit of x) |
+| `cumulative` | `false` | Adds up histogram bins from the left; with `density`, the integral |
+| `lower`, `upper`, `interval` | None | See [Intervals](#intervals) |
 | `legend` | `auto` | `auto` (above the chart), `bottom`, or `none` |
 | `xLabel`, `yLabel` | None | Axis titles |
 | `labels` | None; percentages on sectors of at least 5% | Column written at each value: the `y` column, or another one. Labels that would overlap are omitted, as are all labels above 600 values |
@@ -197,6 +201,21 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 ```
 
 `type` is `bar`, `line`, `area`, or `scatter`; `label` replaces the column name. Bars stack with bars and areas with areas. *Series type* in *Customize* sets the type once a chart has several value columns.
+
+### Intervals
+
+`lower` and `upper` are columns with the bounds of `y` in the same row, such as confidence limits:
+
+```sql
+-- line { x: "day", y: "forecast", lower: "p10", upper: "p90", interval: "band" }
+```
+
+| `interval` | Types |
+|---|---|
+| `band` | `line`, `area` |
+| `error-bars` | `line`, `scatter`, `bar` |
+
+Requires a single `y` column and unstacked series. Rows whose bounds are missing or reversed, and values summed over several rows, have no interval.
 
 ### Reference lines
 
@@ -302,7 +321,7 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Histograms have no cumulative or normalized form, and scatter plots no size column.
+- `size` and `opacity` of charts and horizontal histograms are not implemented.
 - Charts are exported as SVG only, not as PNG.
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
