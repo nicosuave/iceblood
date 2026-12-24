@@ -96,6 +96,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
 - `seen.py BIN SEED N`: texts made of several columns and of numbers whose values repeat, are all new, or change from one to the other, against DuckDB. Run it on a build of tiny.sh too.
 - `real_keys.py BIN SEED N`: `DOUBLE` keys in `GROUP BY`, joins and `DISTINCT`, and casts from `DOUBLE` to integers and decimals, against DuckDB. Run it on a build of tiny.sh too.
+- `unnests.py BIN SEED N`: `UNNEST` of lists made from texts and numbers that repeat or are all new, alone, side by side and with ordinality, against DuckDB. Run it on a build of tiny.sh too.
 - `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.
