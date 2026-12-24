@@ -15,6 +15,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `text_mk.py`, `text_cmp.py BIN SEED N`: text filters over sorted and partitioned tables. `parts_cmp.py`: joins, unions and limits over a table with one manifest a partition.
 - `deletes_mk.py`, `deletes_cmp.py`: a table with position and equality deletes.
 - `repeats.py`: many queries of a session about tables with hundreds of files, compared with DuckDB and with a process for each, for what is kept of manifests.
+- `relisted.py BIN SEED N`: a session repeats queries about a table of 600 files and writes to it in between, against DuckDB, for file lists that one statement hands on to the next.
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, and `length`, `=` and `<>` of texts without a dictionary. Makes its own file.
