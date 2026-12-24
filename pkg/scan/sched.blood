@@ -127,6 +127,9 @@ priv struct State {
     /// Units whose bytes another process is fetching, and when to look again.
     priv waiting: Vec<Waiting>,
     priv errands: Vec<Errand> = [],
+    /// Parts of files that are read whole, with the file each is of, next one last. They are for whoever has a connection to spare, until
+    /// their file's footer lands. Its units then ask for what is left.
+    priv parts: Vec<(u64, objstore.Range)> = [],
     /// Whether units need no requests: the files are local, or the unit started last was in memory. Only then do helpers start any.
     priv warm: bool = false,
     priv in_flight: u64,
@@ -167,6 +170,8 @@ priv enum Job {
     /// The columns of a unit that its filters didn't need. There is room for them now.
     Payload(Run)
     Errand(Errand)
+    /// The next of [[State.parts]].
+    Part { file: u64, at: objstore.Range }
     /// Nothing to start now, but fetches or other workers may bring more.
     Wait
     Done
@@ -539,8 +544,9 @@ priv fn step<C, S: Sink<C>>(
     let share: bool = net.coming < plan.opt.memory / pool.callers()
     // Whoever has requests in flight leaves decoding to workers that sleep, and goes on receiving.
     let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
+    let spare: bool = !net.helper && net.asked + io.asides_open() < std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
     let (job, more): (Job, bool) = lock.with(|mut s: State| -> (Job, bool) {
-        let j: Job = next_job(mut s, plan, memory, share, bar, w.bar_text, w.shut, start, net.helper, leave)
+        let j: Job = next_job(mut s, plan, memory, share, bar, w.bar_text, w.shut, start, net.helper, leave, spare)
         (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0))
     })
     if !(job is .Done | .Wait) { rouse(mut net, pool.crew) }
@@ -580,6 +586,13 @@ priv fn step<C, S: Sink<C>>(
         }
         .File(i) => {
             try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => give_up(lock, e) }
+        }
+        .Part { file, at } => {
+            let url: str = plan.src[file].at.clone()
+            // More than a part of the data cache would push out what other units wait for.
+            if pool.data.missing(url, [at]) > 0 && io.aside_bytes() + at.len <= pool.data.limit() / 8 / pool.callers() {
+                try { read_aside(mut io, pool, url, objstore.plan_reads(io.not_coming(url, [at]), 0, MAX_REQUEST))? } catch { e => give_up(lock, e) }
+            }
         }
         .Ahead(i) => {
             let f: view Coming = plan.ahead[i]
@@ -634,8 +647,8 @@ priv fn due(mut s: State, now: u64) -> Option<Waiting> {
 
 /// `memory` is the scan's budget now, and `share` whether this worker may ask for more bytes. `sched_model_tests.blood`
 /// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request,
-/// and with `leave` this worker leaves it what only has to be decoded.
-priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], shut: bool, start: u64, helper: bool, leave: bool) -> Job {
+/// and with `leave` this worker leaves it what only has to be decoded. With `spare`, it has connections for [[State.parts]].
+priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], shut: bool, start: u64, helper: bool, leave: bool, spare: bool = false) -> Job {
     if bar is .Some(b) && plan.spec.order is .Some(o) {
         // Files go in order, so past the first one that is out, all are.
         while s.next_file < plan.files.len() && (plan.files[s.next_file].best > b || (plan.files[s.next_file].best == b && o.past(plan.files[s.next_file].best_text, text, shut))) {
@@ -690,6 +703,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
             return .File(s.next_file - 1)
         }
     }
+    if spare && share { if s.parts.try_pop() is .Some((i, at)) { return .Part { file: i, at: at } } }
     let looking: bool = s.next_file < plan.files.len() || s.footers > 0 || s.ready.len() > 0 || going > 0
     // What was put off holds memory that this scan, or another one, needs to go on.
     if !looking || s.memory >= memory { if s.put_off.try_pop() is .Some(r) { return .Again(move r) } }
@@ -1253,12 +1267,32 @@ priv fn start_file<C, S: Sink<C>>(
         return footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)?
     }
     let n: u64 = tail_length(io, size, plan.files.len(), plan.opt, f.foot)
-    let likely: Vec<objstore.Range> = if f.frozen { f.likely.clone() } else { [] }
+    let certain: bool = f.sure && f.frozen && plan.spec.order is .None
+    let likely: Vec<objstore.Range> = if f.frozen && !certain { f.likely.clone() } else { [] }
     // The page index may leave one page of an ordered column, so the column must come in less time than a request takes.
     let short: u64 = objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps) / 2
     if plan.spec.order is .Some(_) && likely.any(|r: objstore.Range| -> bool { r.len > short }) { likely = [] }
     let at: objstore.ReadPlan = end_and_likely(io, pool, size, n, likely, plan.files.len())
     fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing(), tail: n } })?
+    if certain && !net.helper && size > n { offer_parts(io, lock, plan, i, size - n) }
+}
+
+/// The shortest request for a part of a file that is read whole.
+priv const LEAST_PART: u64 = 1_048_576
+
+/// Offers the first `size` bytes of file `i`, all of which its units will read, to the workers that make requests: in parts that spread
+/// all such files over the connections that the limit allows. One worker alone would send them over its own share of the connections.
+priv fn offer_parts(io: objstore.Loop, lock: std.sync.Mutex<State>, plan: Plan, i: u64, size: u64) {
+    let all: u64 = 0
+    for f in plan.files { if f.sure { all += f.size } }
+    let length: u64 = std.num.clamp(all / std.num.max(io.stats.bulk_limit, 1), LEAST_PART, request_length(io))
+    let n: u64 = (size - 1) / length + 1
+    lock.with(|mut s: State| {
+        for k in 0..n {
+            let from: u64 = size * (n - 1 - k) / n
+            s.parts.push((i, objstore.Range { off: from, len: size * (n - k) / n - from }))
+        }
+    })
 }
 
 priv fn parquet_error(url: str, e: parquet.Error) -> ScanError { .Parquet { url: objstore.shown_url(url), error: e.clone() } }
@@ -1270,6 +1304,7 @@ priv fn footer_landed<C, S: Sink<C>>(
     let from: view Source = plan.src[i]
     let f: view DataFile = plan.files[i]
     let size: u64 = f.size
+    if f.sure { lock.with(|mut s: State| { s.parts = [x for x in s.parts if x.0 != i] }) }
     if f.format == .Orc { return orc_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)? }
     let read: Result<parquet.FileMetaData, u64> = footer_for(l.bytes, size, f, plan.spec) catch { e => fail parquet_error(from.at, e) }
     match move read {
