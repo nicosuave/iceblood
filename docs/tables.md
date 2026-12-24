@@ -251,7 +251,7 @@ ALTER TABLE sales.orders WRITE ORDERED BY region, placed_at DESC;
 | `rewrite_data_files` | Compacts small files, splits oversized files, applies deletes, and optionally sorts rows (see [Compaction](#compaction)) |
 | `rewrite_position_delete_files` | Consolidates position delete files per partition (or upgrades them to deletion vectors on v3) |
 | `convert_equality_deletes` | Converts equality delete files into position deletes to avoid key-lookup overhead at read time (iceblood extension) |
-| `expire_snapshots` | Expires old snapshots and deletes unreferenced files (default: older than 5 days; preserves current snapshot and all branch/tag targets). `clean_expired_metadata` also prunes unused schemas and partition specs |
+| `expire_snapshots` | Expires old snapshots and deletes unreferenced files (default: older than 5 days; preserves current snapshot and all branch/tag targets). `clean_expired_metadata` also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs |
 | `remove_orphan_files` | Deletes files under the table root unreferenced by any snapshot and older than 3 days (intervals <24h are rejected to protect in-flight writers). Pass `dry_run => true` to preview |
 | `rewrite_manifests` | Rewrites manifest files grouped/sorted by partition (or `sort_by`) to minimize manifest reads during planning |
 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Reset the table's current snapshot to an earlier state |
