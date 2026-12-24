@@ -5,9 +5,9 @@ usage: S3SIM=.. large_deletes.py ICEBLOOD.. [--rounds N] [--workers N] [--net OP
 
 Four delete files of 13 to 132 MB with incompressible positions, one for each data file, in row groups of 1M rows. The store waits 100 ms and
 sends 22 MB/s over a connection, 1,000 MB/s in all: an EC2 instance at 25 ms, 88 MB/s and 32 Gbit/s, slowed down four times for a container of
-4 cores. Runs with 4 workers and with 16. Only with more workers than files does it show what it costs when the workers that open the files
-also send all of their requests, since each has its share of the connections: whole-file requests (#493) took 1,084 instead of 1,532 ms with 4
-workers, 1,762 instead of 1,434 with 16, and were slower on S3. A client's link (40 ms, 88 MB/s) comes last, where nothing may get worse. `--no-sizes` leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
+4 cores. Runs with 4, 16 and 64 workers: more workers cut row groups into more units, which wait for whole-file requests together. When each look
+at one copied all of them, 64 workers took 8 to 20 s. A client's link (40 ms, 88 MB/s) comes last, where nothing may get worse. `--no-sizes`
+leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
 import argparse,json,os,re,shutil,socket,random,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
 ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); a=ap.parse_args()
@@ -43,7 +43,7 @@ try:
         except OSError: time.sleep(.05)
     env={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
     op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for net,workers in [(n,w) for n in NETS for w in a.workers or [4,16]]:
+    for net,workers in [(n,w) for n in NETS for w in a.workers or [4,16,64]]:
         op.open(urllib.request.Request(f'http://127.0.0.1:{port}/_sim/set?{net}',data=b'',method='POST')).read(); print(net,workers,'workers'); runs={b:[] for b in a.bins}
         for _ in range(a.rounds):
             for b in random.sample(a.bins,len(a.bins)):
