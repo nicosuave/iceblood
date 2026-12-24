@@ -1,0 +1,139 @@
+/// Units that take long although they have few bytes, such as those whose rows a join multiplies, are found out only while they run.
+/// Their worker then stops and leaves the rest of the rows to all who have nothing to do.
+namespace scan
+
+/// The least time that a unit runs before it is cut, and that a piece of it should take. A piece costs a few dozen microseconds, and
+/// the dictionaries decoded again, which [[shares_left]] measures.
+priv const LEAST_RUN_NS: u64 = 2_000_000
+
+/// How many times longer than its setup a piece should run. With 1, a `COPY` of dictionary columns took 6% more CPU time.
+priv const SETUP_PARTS: u64 = 8
+
+/// How long a unit has been running, to estimate what is left of it.
+@derive(Copy)
+priv struct Pace {
+    priv began: u64,
+    /// Batches with rows, and those rows, before any filter.
+    priv batches: u64 = 0,
+    priv rows: u64 = 0,
+    /// When the first was done, and what it took longer than the second: opening columns and decoding dictionaries.
+    priv first: u64 = 0,
+    priv setup: u64 = 0,
+    /// When to look at the others again.
+    priv next: u64 = 0,
+}
+
+/// After a batch: into how many pieces to cut the rows from `base` on, for others to take. 0 to go on. `bytes` hold what `at` says of the file,
+/// which is all that this pass over `u` reads: with `filters`, only those columns.
+priv fn shares_left(mut p: Pace, lock: std.sync.Mutex<State>, mut u: Unit, base: u64, filters: bool, bytes: [u8], at: objstore.ReadPlan) -> u64 {
+    let now: u64 = std.perf.now_ns()
+    if p.batches == 1 {
+        p.first = now
+        return 0
+    }
+    if p.batches == 2 { p.setup = std.u64.saturating_sub(p.first - p.began, now - p.first) }
+    if now - p.began < LEAST_RUN_NS + p.setup || now < p.next { return 0 }
+    p.next = now + LEAST_RUN_NS / 4
+    let most: u64 = lock.with(|mut s: State| -> u64 { idle_shares(s) })
+    if most < 2 { return 0 }
+    if !find_pages(mut u, bytes, at) {
+        p.next = std.u64.MAX
+        return 0
+    }
+    let n: u64 = std.num.min(most, p.worth(u, base, filters, now))
+    if n < 2 { 0 } else { n }
+}
+
+/// What it takes at most to decompress and pass over a compressed byte. A piece begins anywhere in its first pages.
+priv const SKIP_NS: u64 = 2
+
+/// The compressed bytes of a page of each column that `u` reads, or that its filters do, on average.
+priv fn page_bytes(u: Unit, filters: bool) -> u64 {
+    let n: u64 = 0
+    for c in u.columns { if !c.missing && c.used && (c.filter || !filters) && c.pages.len() > 0 { n += c.len / c.pages.len() } }
+    n
+}
+
+/// How many pieces the rest of `u` is worth.
+priv fn Pace.worth(p: Pace, u: Unit, base: u64, filters: bool, now: u64) -> u64 {
+    let left: u64 = 0
+    for i in base >> 6..u.live.len() { left += std.u64.popcount(u.live[i]) }
+    let spent: u64 = std.u64.saturating_sub(now - p.began, p.setup)
+    let rest: u64 = (spent.to_f64() / std.num.max(p.rows, 1).to_f64() * left.to_f64()).to_u64()
+    rest / std.num.max(LEAST_RUN_NS + (p.setup + page_bytes(u, filters) * SKIP_NS) * SETUP_PARTS, 1)
+}
+
+/// Into how many pieces each unit that runs should go for all workers to have one. 1 while there is other work.
+priv fn idle_shares(s: State) -> u64 {
+    if s.ready.len() + s.landed.len() > 0 || s.open == 0 || s.open >= s.workers || s.enough || s.error is .Some(_) { return 1 }
+    (s.workers + s.open - 1) / s.open
+}
+
+/// Whether units of the scan `plan` can be left to others halfway. Not where it may be over soon or goes by an order, which decide how much is read.
+priv fn may_stop(plan: Plan, u: Unit) -> bool { plan.opt.workers > 1 && u.orc.len() == 0 && u.avro is .None && !plan.spec.brief && plan.spec.order is .None }
+
+/// Whether some workers will have nothing to do once each has a unit, so that `u` is worth running from the cache, where it can be cut.
+priv fn leaves_idle(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> bool { may_stop(plan, u) && lock.with(|mut s: State| -> bool { s.open < s.workers }) }
+
+/// Queues what `u` has left. The pieces stand in for `u`, which held `bytes`.
+priv fn hand_on(lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, u: Unit, bytes: u64, paid: bool) {
+    lock.with(|mut s: State| {
+        // The pieces need no requests, so those who sleep can run them.
+        if s.next_file >= plan.files.len() && s.footers == 0 && s.ready.len() == 0 { s.warm = true }
+        s.memory -= bytes
+        if paid { s.paying -= 1 }
+    })
+    share_out(lock, pool, split_rest(u, u.left_at, u.pieces))
+}
+
+/// Queues what a pass over the filters of `r` has left, as units whose filter columns have landed. `r` goes on with the rows it has filtered.
+/// Returns the bytes of the other columns that the pieces may still read.
+priv fn leave_filters(mut r: Run, lock: std.sync.Mutex<State>, pool: objstore.Pool, scan: u64) -> u64 {
+    let parts: Vec<Unit> = split_rest(r.u, r.u.left_at, r.u.pieces)
+    clear_rows(mut r.u.live, r.u.left_at, r.u.rows)
+    r.u.left_at = 0
+    let (payload, held): (u64, u64) = (0, 0)
+    let queue: Vec<Parked> = []
+    for given in move parts {
+        let u: Unit = move given
+        payload += live_bytes(u, false)
+        let l: Loaded = cut_out(r.early, filter_ranges(u))
+        held += l.at.total
+        let run = Run { u: move u, pass: .Filter, early: nothing(), late: nothing(), held: l.at.total }
+        queue.push(Parked { into: nothing(), then: .Work { run: move run }, fill: .Some(Fill { bytes: move l.bytes, at: move l.at }), scan: scan })
+    }
+    let n: u64 = queue.len()
+    pool.progress.plan(n, false)
+    lock.with(|mut s: State| {
+        s.open += n
+        s.begun += n
+        s.memory += held
+        while queue.try_pop() is .Some(p) { s.landed.push(move p) }
+    })
+    pool.crew.wake_some(n)
+    payload
+}
+
+/// Where a pass over `u`'s filters reads.
+priv fn filter_ranges(u: Unit) -> Vec<objstore.Range> {
+    let out: Vec<objstore.Range> = []
+    for c in 0..u.columns.len() { if u.columns[c].filter { let _ = want_column(u, c, mut out) } }
+    out
+}
+
+/// A copy of `wanted`, which `l` has.
+priv fn cut_out(l: Loaded, wanted: Vec<objstore.Range>) -> Loaded {
+    let rs: Vec<objstore.Range> = wanted.clone()
+    rs.sort_by { a, b => a.off.cmp(b.off) }
+    let at: objstore.ReadPlan = empty_plan()
+    let bytes: Vec<u8> = []
+    for r in rs {
+        let .Some(from) = l.at.locate(r.off, r.len) else { continue }
+        at.offs.push(r.off)
+        at.lens.push(r.len)
+        at.ats.push(at.total)
+        at.total += r.len
+        bytes.push_bytes(l.bytes[from..from + r.len])
+    }
+    Loaded { bytes: move bytes, at: move at }
+}
