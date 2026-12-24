@@ -79,7 +79,17 @@ def check(binary, d):
         if got != want or not kept or kept[-1] > 4 * 122880:
             wrong += 1
             print("WRONG", q, want, got, "rows kept", kept, said.stderr[-300:])
-    print(f"{len(QUERIES) + len(UNIONS)} queries, {wrong} wrong")
+    # 500 MB in 122,880 rows: a worker sends them as smaller row groups, also those it has at the end.
+    wide = f"select r, repeat(s, 600) w from {t} where r < 300000"
+    said = subprocess.run([binary, "--no-init", "--workers", "4", "--memory", "8000", f"copy ({wide}) to '{out}'"], capture_output=True, text=True)
+    same = "select count(*), bit_xor(hash(x::varchar)) from {} x"
+    want = c.execute(same.format(f"({wide})")).fetchone()
+    got = c.execute(same.format(f"read_parquet('{out}')")).fetchone() if said.returncode == 0 else None
+    largest = c.execute(f"select max(n) from (select sum(total_uncompressed_size) n from parquet_metadata('{out}') group by row_group_id)").fetchone()[0]
+    if got != want or largest > 300 << 20:
+        wrong += 1
+        print("WRONG", wide, want, got, "largest row group", largest, said.stderr[-300:])
+    print(f"{len(QUERIES) + len(UNIONS) + 1} queries, {wrong} wrong")
     return wrong
 
 
