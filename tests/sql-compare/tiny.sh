@@ -12,6 +12,7 @@ sed -i 's/^\(priv const HEAVY_PAIRS: u64 = \).*/\1200/; s/^\(priv const SHARED_P
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
+sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
@@ -26,5 +27,7 @@ sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
+sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
+sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
 git diff --shortstat
 blood build iceblood.main -o "$out" --symbols 2>&1 | tail -1

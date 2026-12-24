@@ -16,6 +16,8 @@
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
   much and little memory, with every column compared with DuckDB. Inserts that fail in their last rows must leave no file.
+- `inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: inserts with `ORDER BY` by random keys. The data files, read from
+  front to back, must have the keys as DuckDB sorts them, and the same rows.
 - `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
   TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
   bytes and requests, and compares what both wrote as both read it. `speed_catalog.sh` starts the catalog and the store.

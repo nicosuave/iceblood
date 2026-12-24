@@ -21,6 +21,10 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
+- `ts AT TIME ZONE 'Europe/Berlin'`: the moment when clocks there show a `TIMESTAMP`, or what they show at a `TIMESTAMPTZ`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
+- `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. A group shows one of its own values
+- `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
+- `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
@@ -28,7 +32,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Category | Statements |
 |---|---|
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
@@ -44,6 +48,10 @@ See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files
 
 ```sql
 SET VARIABLE since = (SELECT max(day) FROM loads);
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE SEQUENCE ids START 100;
+INSERT INTO visits SELECT NEXTVAL('ids'), name FROM visitors;
+
 CREATE MACRO margin(price, cost := 0) AS (price - cost) / price;
 CREATE MACRO top_customers(n) AS TABLE SELECT customer, sum(total) AS total FROM orders GROUP BY ALL ORDER BY total DESC LIMIT n;
 PREPARE recent AS SELECT * FROM orders WHERE day > getvariable('since') AND region = $region;
@@ -56,13 +64,15 @@ EXECUTE recent(region := 'eu');
 ```
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
-- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views.
+- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
 - **Macros**: A form for each number of parameters (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. An argument's columns are always those of the query that calls the macro.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory` and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
-- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, and macros, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
+- **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It stands for the type it had when the statement ran, so dropping it does not affect what was made with it.
+- **Sequences**: `NEXTVAL`, `CURRVAL`, and `SETVAL`, with `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, and `CYCLE`. Numbers follow the row order of an ordered subquery. A table scan has no guaranteed order. `ROLLBACK` does not return numbers.
+- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
-- **Views** can't use macros, variables, or temporary tables, since other sessions and engines read them.
+- **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 
 | Option | Default | Description |
 |---|---|---|
@@ -71,7 +81,7 @@ EXECUTE recent(region := 'eu');
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `schema`, `search_path` | | One schema, as with `USE` |
-| `TimeZone` | `UTC` | Only `UTC` |
+| `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
 Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text. All other options are errors.
 
@@ -105,7 +115,7 @@ Notes:
 - **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
-- **Time zone**: `TIMESTAMPTZ` values are always displayed in UTC; the session time zone is fixed to UTC.
+- **Time zone**: The session time zone is UTC unless `SET TimeZone = 'Europe/Berlin'` changes it. It determines how `TIMESTAMPTZ` values are displayed and read, their parts, casts to and from types without a zone, and the length of days in interval arithmetic. The rules of all zones (IANA database 2026f) are built in.
 
 ## Nested types and lambdas
 
@@ -184,6 +194,9 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
+- **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
+- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.
+- **`COLLATE`**: Lists and structs, `mode`, and `GLOB` compare text without its collation, and `CREATE TABLE AS` does not store it.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -195,11 +208,11 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `AT TIME ZONE`, `COLLATE`
+- Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
-- CSV file reader (`read_csv`)
-- `query(...)`, `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
+- `rowid`
+- `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries inside lambdas and map-producing aggregate functions
 
 Queries that would grow too large to plan fail with an error that says what is too large: over 3 million expressions once views are filled in, 10,000 terms in a row of `AND` or `OR` (an `IN` list can be longer), 1,000 other operators in a row, about 80 to 120 `WITH` queries that each group, sort or join the one before, or values in more than 60 lists and structs. The same goes for what names stand for: aliases that use earlier ones, `COLUMNS` and macros can come to 500,000 expressions in one select list, and macros and variables to a million in a statement. Parentheses, subqueries and other expressions can be 200 deep in one another, fewer where each level takes two, such as `CASE`.

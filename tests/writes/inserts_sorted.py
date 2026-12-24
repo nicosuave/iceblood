@@ -1,0 +1,56 @@
+"""Inserts with ORDER BY, whose rows must be in the data files in that order, compared with DuckDB.
+
+    inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]
+
+Each round makes a Parquet file of columns of all kinds, some with nulls, and inserts its rows sorted by random keys.
+The files are then read from front to back: the keys must come as DuckDB sorts them, and the rows must be the same.
+From about a million rows on, rows are brought near their neighbours before they are written (exec/cluster.blood).
+"""
+import glob, random, shutil, subprocess, sys, tempfile
+import duckdb
+
+ice, seed, rounds, rows = sys.argv[1], *[int(sys.argv[k]) if len(sys.argv) > k else d for k, d in ((2, 1), (3, 6), (4, 1_500_000))]
+rnd, db = random.Random(seed), duckdb.connect()
+COLUMNS = {
+    "id": ("bigint", "i"),
+    "few": ("int", "(h % 9)::int"),
+    "many": ("bigint", "h - 4611686018427387904"),
+    "gaps": ("int", "case when h % 5 = 0 then null else (h % 100000)::int end"),
+    "wide": ("decimal(38,2)", "case when h % 7 = 0 then null else (h::decimal(38,2) * 1000000000 * (case when h % 2 = 0 then 1 else -1 end))::decimal(38,2) end"),
+    "real": ("double", "case when h % 11 = 0 then null else (h % 1000003) / 7.0 - 50000 end"),
+    "day": ("date", "date '1990-01-01' + (h % 5000)::int"),
+    "tag": ("varchar", "case when h % 13 = 0 then null else 'tag ' || (h % 40) end"),
+    "note": ("varchar", "case when h % 17 = 0 then null else 'note ' || h || repeat('x', (h % 20)::int) end"),
+    "twice": ("varchar", "'text ' || (h % (n // 2 + 1))"),
+    "yes": ("boolean", "case when h % 19 = 0 then null else h % 2 = 0 end"),
+}
+dir = tempfile.mkdtemp(prefix="iceblood-sorted-")
+bad = 0
+for round in range(rounds):
+    n = rnd.choice([rows, rows, rows // 40, 1000])
+    # Rows in no order, or nearly in the order of some keys already.
+    h = rnd.choice([f"hash(i + {rnd.randrange(1000)}) >> 2", f"(hash(i // 50 + {seed}) >> 2)", "i * 1000"])
+    db.execute(f"copy (select {', '.join(f'({e})::{t} as {c}' for c, (t, e) in COLUMNS.items())} from (select i, {n} as n, ({h})::bigint as h from range({n}) r(i))) to '{dir}/in.parquet' (format parquet)")
+    keys = rnd.sample([c for c in COLUMNS if c != "id"], rnd.choice([1, 1, 2, 3]))
+    by = [f"{k} {rnd.choice(['asc', 'desc'])} nulls {rnd.choice(['first', 'last'])}" for k in keys]
+    memory = rnd.choice([4000, 4000, 300])
+    sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}); insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
+    p = subprocess.run([ice, "--no-init", "--folder", dir, "--memory", str(memory), sql], capture_output=True, text=True)
+    what = f"{n} rows, {memory} MB, order by {', '.join(by)}"
+    if p.returncode:
+        sys.exit(f"{what}\n{p.stderr}")
+    files = sorted(glob.glob(f"{dir}/t/data/**/*.parquet", recursive=True))
+    db.execute(f"create or replace temp table got as select row_number() over (order by filename, file_row_number) as place, * exclude (filename, file_row_number) from read_parquet({files}, filename=true, file_row_number=true)")
+    count = db.execute("select count(*) from got").fetchone()[0]
+    # The keys in the files against the keys that DuckDB sorts.
+    wrong = db.execute(f"""select count(*) from (select {', '.join(keys)}, place from got) a full join
+        (select {', '.join(keys)}, row_number() over (order by {', '.join(by)}) as place from '{dir}/in.parquet') b using (place)
+        where {' or '.join(f'a.{k} is distinct from b.{k}' for k in keys)}""").fetchone()[0]
+    apart = db.execute(f"select count(*) from (select {', '.join(COLUMNS)} from got except all select * from '{dir}/in.parquet')").fetchone()[0]
+    ok = count == n and wrong == 0 and apart == 0
+    bad += not ok
+    print("ok  " if ok else f"BAD {count} rows, {wrong} keys out of place, {apart} rows that weren't there:", what, flush=True)
+    shutil.rmtree(f"{dir}/t")
+shutil.rmtree(dir)
+print(f"seed {seed}: {rounds} rounds, {bad} bad")
+sys.exit(bad > 0)

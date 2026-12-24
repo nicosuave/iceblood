@@ -138,10 +138,13 @@ priv fn is_null(e: exec.Ex) -> exec.Ex {
 
 priv fn bind_expr(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
     step(mut b)?
-    let x: exec.Ex = if in_row(e) { bind_row(mut b, e)? } else { bind_one(mut b, e)? }
+    let x: exec.Ex = if in_row(e) { bind_row(mut b, e)? } else { zoned(b, bind_one(mut b, e)?)? }
     check_grown(b, x)?
     x
 }
+
+/// `x` as the session's time zone has it.
+priv fn zoned(b: Binder, x: exec.Ex) -> exec.Ex fails { exec.Error } { if b.zone.len() == 0 { x.clone() } else { in_session(b, x)? } }
 
 /// Whether `e` is one of the operators that go from the left, `a + b + c`, which can be very many.
 priv fn in_row(e: sql.Expr) -> bool { e is .Binary { op, left, .. } && !(op is .And | .Or) && !(left is .Row { .. }) }
@@ -154,7 +157,7 @@ priv fn bind_row(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
         bind_row(mut b, left)?
     } else { bind_expr(mut b, left)? }
     let y: exec.Ex = bind_expr(mut b, right)?
-    let out: exec.Ex = bind_two(mut b, op, move x, move y)?
+    let out: exec.Ex = zoned(b, bind_two(mut b, op, move x, move y)?)?
     check_grown(b, out)?
     out
 }
@@ -208,6 +211,11 @@ priv fn bind_one(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
         .Like { arg, pattern, escape, fold, negated } => {
             let x: exec.Ex = unless_variant(mut b, bind_expr(mut b, arg)?, .Text)?
             let p: exec.Ex = bind_expr(mut b, pattern)?
+            if is_collated(x.typ) || is_collated(p.typ) {
+                let two: Vec<exec.Ex> = with_collation([move x, move p])?
+                x = collated_key(two[0])
+                p = collated_key(two[1])
+            }
             if p.op != .Const || p.typ != .Text { fail unsupported("LIKE with a pattern that isn't constant") }
             if x.typ == .Json { x = cast(move x, .Text)? }
             if x.typ != .Text && x.typ != .Null { fail wrong("LIKE needs text, not a ${x.typ.name()}") }
@@ -233,7 +241,10 @@ priv fn bind_one(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
             choose_any(mut b, args)?
         }
         .Cast { arg: .Cast { arg, to: way }, to } if to.lists == 0 && way.lists == 0 && same_name(to.name, "variant") && same_name(way.name, "json") => from_json(mut b, bind_expr(mut b, arg)?)?,
-        .Cast { arg, to } => as_type(mut b, bind_expr(mut b, arg)?, to)?,
+        .Cast { arg, to } => {
+            let x: exec.Ex = bind_expr(mut b, arg)?
+            like_these(as_type(mut b, x, to)?, [x.clone()])?
+        }
         .Call { call } => bind_call(mut b, call)?,
         .Row { items } => tuple_of(mut b, bind_all(mut b, items)?)?,
         .Lambda { .. } => fail wrong("a lambda can only be given to a function of lists that takes one"),
@@ -323,15 +334,15 @@ priv fn bind_two(mut b: Binder, op: sql.BinaryOp, move x: exec.Ex, move y: exec.
         .Greater => compare_any(mut b, .Less, y, x)?,
         .GreaterEq => compare_any(mut b, .LessEq, y, x)?,
         .Same => compare_any(mut b, .Same, x, y)?,
-        .Add => arithmetic(.Add, move x, move y)?,
-        .Sub => arithmetic(.Sub, move x, move y)?,
+        .Add => if b.zone.len() > 0 { shifted_in_session(b, .Add, x, y)? } else { arithmetic(.Add, move x, move y)? },
+        .Sub => if b.zone.len() > 0 { shifted_in_session(b, .Sub, x, y)? } else { arithmetic(.Sub, move x, move y)? },
         .Mul => arithmetic(.Mul, move x, move y)?,
         .Div => arithmetic(.Div, move x, move y)?,
         .IntDiv => arithmetic(.IntDiv, move x, move y)?,
         .Mod => arithmetic(.Mod, move x, move y)?,
         .Concat if rich_part(b, x.typ) is .Some(_) || rich_part(b, y.typ) is .Some(_) => exec.Ex.call2(.Concat, .Text, cast_any(mut b, x, .Text)?, cast_any(mut b, y, .Text)?),
         .Concat if x.typ is .Nested(_) || y.typ is .Nested(_) => join_lists(mut b, x, y, false)?,
-        .Concat => exec.Ex.call2(.Concat, .Text, cast_any(mut b, x, .Text)?, cast_any(mut b, y, .Text)?),
+        .Concat => like_these(glued(cast_any(mut b, x, .Text)?, cast_any(mut b, y, .Text)?), [x.clone(), y.clone()])?,
     }
 }
 
@@ -355,12 +366,14 @@ priv fn bind_in_list(mut b: Binder, arg: sql.Expr, items: Vec<sql.Expr>) -> exec
     if arg is .Row { .. } {
         return any_of([bind_binary(mut b, .Eq, arg, i, false)? for i in items])
     }
-    let x: exec.Ex = bind_expr(mut b, arg)?
+    let all: Vec<exec.Ex> = [bind_expr(mut b, arg)?]
+    all.append_move(bind_all(mut b, items)?)
+    if collation_of(all)? is .Some(_) { all = [collated_key(e) for e in with_collation(all)?] }
+    let x: exec.Ex = all[0].clone()
     let set: Vec<exec.Ex> = [x.clone()]
     let there: Map<str, bool> = Map.new()
     let others: Vec<exec.Ex> = []
-    for i in items {
-        let y: exec.Ex = bind_expr(mut b, i)?
+    for y in all[1..].to_vec() {
         if y.op == .Null {
             others.push(exec.Ex.null(.Bool))
             continue
@@ -435,6 +448,7 @@ priv fn bind_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
         return exec.Ex.col(id, .Int)
     }
     if c.name == "unnest" { return unnest_call(mut b, c)? }
+    if c.name == COLLATE_NAME && c.args.len() == 2 { return collate(mut b, c)? }
     if c.name == IS_VALUE { return is_value(mut b, c)? }
     if c.name == "try" && c.args.len() == 1 {
         let e: exec.Ex = bind_expr(mut b, c.args[0]) catch {
@@ -463,6 +477,7 @@ priv fn bind_call(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
 
 /// The call `c` of a function with `args`, which may be of types that only the binder knows.
 priv fn bind_called(mut b: Binder, c: sql.Call, args: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
+    if !picks_one(c.name) && args.any(|a: exec.Ex| -> bool { is_collated(a.typ) }) { return collated_call(mut b, c, args)? }
     if kind_call(mut b, c, args)? is .Some(e) { return e }
     let t: Option<exec.Type> = result_kind(c.name, args)
     let xs: Vec<exec.Ex> = if takes_kinds(c.name) { args.clone() } else { [plain(b, a)? for a in args] }
@@ -775,12 +790,15 @@ priv fn bind_aggregate(mut b: Binder, c: sql.Call, kind: exec.AggKind) -> exec.E
     let top: u64 = b.calls.len() - 1
     if b.calls[top].refuse.len() > 0 { fail at_error(c.at, "${c.name} can't be used in ${b.calls[top].refuse}") }
     let args: Vec<exec.Ex> = bind_inner(mut b, c.args)?
+    if kind is .Min | .Max && args.len() == 1 && is_collated(args[0].typ) { return bind_expr(mut b, end_of(c)?)? }
     if kind is .BitAnd | .BitOr | .BitXor && args.len() == 1 && args[0].typ == .Bit { return bind_expr(mut b, mixed(c, all_bits(c.name))?)? }
     let filter: Vec<exec.Ex> = []
     for e in bind_inner(mut b, c.filter)? { truth(mut b, e)?.conjuncts(mut filter) }
     takes_enough(c, kind, args)?
     if args.len() > 0 {
         args = aggregate_args(mut b, c, kind, args)?
+        // As DuckDB does, a sketch counts text by its bytes.
+        if kind == .AboutDistinct { args[0] = uncollated(args[0]) }
         if c.distinct || kind == .AboutDistinct { args[0] = key_of(b, args[0]) }
     }
     let logical: Option<exec.Type> = .None
@@ -795,6 +813,7 @@ priv fn bind_aggregate(mut b: Binder, c: sql.Call, kind: exec.AggKind) -> exec.E
     if kind == .Avg && whole == .Interval { return mean_span(mut b, c)? }
     // The least of what sorts as they do, turned back.
     let back: bool = kind is .Min | .Max && whole is .Nested(_) | .Interval
+    if back && filter.len() == 0 { if bind_winner(mut b, kind, args[0]) is .Some(x) { return after_aggregate(kind, given, x)? } }
     if back { args[0] = pick_order(b, args[0]) }
     let t: exec.Type = logical ?? aggregate_type(kind, if back { .Blob } else { whole })?
     // A count of something that can't be null counts rows.
@@ -901,6 +920,7 @@ priv fn bind_window(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } 
     } }
     if c.ignore is .Some(_) && !(kind is .Lag | .Lead | .FirstValue | .LastValue | .NthValue) { fail at_error(c.at, "${c.name} takes neither IGNORE NULLS nor RESPECT NULLS") }
     let args: Vec<exec.Ex> = bind_all(mut b, c.args)?
+    if kind is .Aggregate(.Min) | .Aggregate(.Max) && args.len() == 1 && is_collated(args[0].typ) { return bind_expr(mut b, end_of(c)?)? }
     if kind is .Aggregate(.BitAnd) | .Aggregate(.BitOr) | .Aggregate(.BitXor) && args.len() == 1 && args[0].typ == .Bit { return bind_expr(mut b, mixed(c, all_bits(c.name))?)? }
     if c.filter.len() > 0 {
         // None of these count nulls.
