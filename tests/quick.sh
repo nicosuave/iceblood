@@ -30,6 +30,7 @@ sql-compare/windows.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
+sql-compare/regrouped.py 1 200
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/mark_screen.py 1 80
@@ -38,6 +39,7 @@ sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
 sql-compare/whole_quantiles.py 1 100
 sql-compare/text_bars.py 1 100
+sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100

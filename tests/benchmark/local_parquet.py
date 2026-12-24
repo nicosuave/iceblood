@@ -6,7 +6,7 @@ the same tables, whose results are the reference. ENGINE is `iceblood` (PATH is 
 
 Every measurement is a new process that creates views over the tables a query references, then runs the query --repeat times. First is the first
 run, Warm the fastest of the rest, both without process startup and view creation in every engine. Files stay in the OS page cache. Engine order
-is random. Results are fetched as Arrow (Quixote, DuckDB) or printed as CSV (iceblood). Writes every sample to --out as JSON lines."""
+is random. Modules are imported before the clock starts, and a run that imports one fails. Results are fetched as Arrow (Quixote, DuckDB) or printed as CSV (iceblood). Writes every sample to --out as JSON lines."""
 import argparse
 import csv
 import glob
@@ -29,6 +29,7 @@ import duckdb
 HOST = """
 import json, sys, time
 x = json.load(sys.stdin)
+import pyarrow  # Both engines import it for their first Arrow result, which would count as part of the first run.
 if x['engine'] == 'duckdb':
     import duckdb
     c = duckdb.connect()
@@ -40,10 +41,13 @@ else:
     run, make = lambda q: s.sql(q).to_arrow(), s.execute
 for v in x['views']:
     make(v)
-times, r = [], None
+times, r, loaded = [], None, set(sys.modules)
 for _ in range(x['repeat']):
     r = None  # Quixote doesn't admit a query while results are held.
     t = time.perf_counter(); r = run(x['query']); times.append(time.perf_counter() - t)
+late = sorted(set(sys.modules) - loaded)
+if late:
+    sys.exit('imported inside a timed run, import before the clock starts: ' + ', '.join(late))
 print(json.dumps({'times': times, 'rows': [[None if v is None else str(v) for v in row.values()] for row in r.rename_columns([str(i) for i in range(r.num_columns)]).to_pylist()]}))
 """
 
@@ -130,7 +134,7 @@ def measure(name, query):
         p.returncode = os.waitstatus_to_exitcode(status)
         out.seek(0), err.seek(0)
         text, bad = out.read(), err.read()
-    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / 1024}
+    r = {"wall": wall, "cpu": use.ru_utime + use.ru_stime, "rss": use.ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1024)}
     if p.returncode:
         return r | {"error": f"timeout after {a.timeout} s" if p.returncode == -9 and wall >= a.timeout - 1 else f"exit {p.returncode}: {(bad.strip() or text.strip())[-300:]}"}
     if kind == "iceblood":
