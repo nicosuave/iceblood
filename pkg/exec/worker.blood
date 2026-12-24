@@ -173,6 +173,10 @@ pub struct Worker {
     priv shorts: Vec<Shortlists> = [],
     priv marked: Marked = Marked {},
     priv put_off: Vec<(u64, u64, u64)> = [],
+    /// Whether the register of row numbers holds 0, 1, 2 and so on, as all rows of the scan's batch pass and none was dropped yet.
+    priv all_rows: bool = false,
+    /// Whether the registers of [[Prog.lifts]] hold their columns already.
+    priv lifted: bool = false,
     /// Whether batches with many matches go to other workers, and those that will, see [[Parcel]].
     priv sharing: bool = false,
     priv aside: Vec<Parcel> = [],
@@ -342,6 +346,7 @@ pub fn Worker.exec_same(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>,
         }
         let x: view Ins = p.ins[i]
         i += 1
+        if drops_rows(x.op) { w.all_rows = false }
         match x.op {
             .Filter => {
                 w.check(x.args[0], n)
@@ -729,7 +734,12 @@ pub fn Worker.eval(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
     let why: str = ""
     match x.op {
         .Fetch { from, col, up } => match from {
-            .Batch => { fetch_batch(mut d, b, cx.progs[w.branch].meta[at].typ, col, regs[a], n) }
+            .Batch => {
+                let p: view Prog = cx.progs[w.branch]
+                let own: bool = w.lifted && p.lifts.any(|l: (u64, u64)| -> bool { l.0 == at })
+                let how: Taken = if own { .Own } else if w.all_rows && x.args[0] == p.rows { .First } else { .Listed }
+                fetch_batch(mut d, b, p.meta[at].typ, col, regs[a], n, how)
+            }
             .Store(s) => {
                 let c: view Col = cx.stores[s].cols[col]
                 d.fetch(c.vals, c.nulls, c.valid, regs[a], n, up)
@@ -874,10 +884,19 @@ priv fn hits(mut d: Reg, at: Reg, regs: Vec<Reg>, cx: Context, run: JoinRun, n: 
     }
 }
 
+/// Which rows of the scan's batch a fetch reads: those that a register lists, or the first ones. With `Own` the register has the numbers of
+/// those already.
+@derive(Eq, Copy)
+enum Taken { Listed, First, Own }
+
 @overflow(wrap)
-priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u64) {
+priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u64, how: Taken) {
     if !t.is_bytes() {
-        d.fetch(b.ints[col], b.has_nulls[col], b.valid[col], at, n, true)
+        match how {
+            .Own => { d.own_first(b.has_nulls[col], b.valid[col]) }
+            .First => { d.load_first(b.ints[col], b.has_nulls[col], b.valid[col], n) }
+            .Listed => { d.fetch(b.ints[col], b.has_nulls[col], b.valid[col], at, n, true) }
+        }
         if t == .Double { tidy(mut d.vals.slice_mut(0, n), n) }
         if b.high[col].len() > 0 { d.fetch_high(b.high[col], at, n) }
         d.clean(n)
@@ -886,7 +905,7 @@ priv fn fetch_batch(mut d: Reg, b: scan.Batch, t: Type, col: u64, at: Reg, n: u6
     d.reset()
     let ids: [u32] = b.ids[col]
     if n == 0 { return }
-    let top: u32 = if is_run(at.vals, n) {
+    let top: u32 = if how == .First || is_run(at.vals, n) {
         let from: u64 = at.vals[0].to_u64()
         widen_ids(ids[from..from + n], mut d.vals.slice_mut(0, n))
     } else { gather_ids(ids, at.vals, n, mut d.vals.slice_mut(0, n)) }
@@ -2000,12 +2019,26 @@ impl scan.Sink<Work> for Worker {
         if s.ready { s.renumbered(shared.cx) }
         true
     }
+    fn lift(mut s: Self, shared: Work, mut b: scan.Batch) {
+        if s.error is .Some(_) || shared.cx.progs.len() != 1 { return }
+        let lifts: view Vec<(u64, u64)> = shared.cx.progs[0].lifts
+        if lifts.len() == 0 || b.screened || !all_picked(b.sel, b.n) { return }
+        if !s.ready { s = Worker.new(shared.cx, s.branch) }
+        if !lifts.all(|l: (u64, u64)| -> bool { b.ints[l.1].len() == BATCH && s.regs[l.0].vals.len() == BATCH }) { return }
+        for i in 0..lifts.len() {
+            let (r, c): (u64, u64) = lifts[i]
+            std.mem.swap<Vec<i64>>(mut b.ints[c], mut s.regs[r].vals)
+        }
+        s.lifted = true
+    }
     fn batch(mut s: Self, shared: Work, b: scan.Batch, names: [parquet.StrTable]) {
         if s.error is .Some(_) { return }
         if !s.ready { s = Worker.new(shared.cx, s.branch) }
         let at: u64 = shared.cx.progs[s.branch].rows.to_u64()
         s.regs[at].reset()
-        let n: u64 = picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH))
+        s.all_rows = s.lifted || all_picked(b.sel, b.n)
+        if s.all_rows { fill_run(mut s.regs[at].vals.slice_mut(0, b.n), 0) }
+        let n: u64 = if s.all_rows { b.n } else { picks_bits(b.sel, b.n, mut s.regs[at].vals.slice_mut(0, BATCH)) }
         // The screen counted the rows that were read.
         let again: view Vec<bool> = shared.cx.progs[s.branch].again
         let done: bool = b.screened && again.len() > 0
@@ -2017,6 +2050,8 @@ impl scan.Sink<Work> for Worker {
         s.recounted = b.screened && shared.cx.progs[s.branch].rerun
         s.sharing = shared.yard.has_room()
         let _ = s.exec(shared.cx, shared.halt, b, names, if done { again.len() } else { 0 }, shared.cx.progs[s.branch].ins.len(), n)
+        s.all_rows = false
+        s.lifted = false
         if shared.cx.progs[s.branch].sink is .Top || shared.cx.progs[s.branch].sink is .Collect && shared.cx.progs[s.branch].order.len() > 0 {
             s.share_cutoff(shared.cx, shared.goals[shared.goal(s.branch)])
             s.share_goal(shared.cx.progs[s.branch], shared.goals[shared.goal(s.branch)].rows, shared.goals[shared.goal(s.branch)].bar, s.fed - before)
