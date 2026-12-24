@@ -51,6 +51,7 @@ curl --cacert cert.pem -H 'Authorization: Bearer secret' https://localhost:8123/
 > Built-in TLS uses Blood's unaudited TLS implementation. On untrusted networks, terminate TLS at a trusted reverse proxy in front of `iceblood serve`.
 
 - **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. Spill files are readable only by the server user and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
+- **Speculative execution on cached metadata**: Once an engine has opened a remote table or a named Parquet file, later queries execute against the cached metadata while a conditional request revalidates it concurrently. Results are returned only after validation. If the table changed, the query re-executes on the current snapshot. Repeated queries save one round trip and never return stale data. Globs, transactions, and sessions with sequences revalidate before execution.
 - **Cross-process cache sharing**: On Linux, engine subprocesses share a single `--cache-memory` pool backed by `/dev/shm` (automatically unlinked on exit or crash). If `/dev/shm` has less than one-third of `--cache-memory` available (for example, Docker containers without `--shm-size`), or on macOS/Windows, each engine maintains an independent slice of `--cache-memory`.
 
 ## Reading results over HTTP
