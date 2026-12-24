@@ -6,6 +6,7 @@ and compares the answers with DuckDB's over the same rows. Needs `pip install -r
 makes a run repeatable. A script ends with an error when an answer differs.
 
 - `byt.py BIN N SEED`: strings, binaries, UUIDs and times, with statistics that writers cut short.
+- `uuid_prune.py BIN`: UUID predicates against `VARCHAR` literals, with the most rows each may read, so that page pruning is covered.
 - `bytpart.py BIN`: tables partitioned by those types, with every transform they allow.
 - `dec.py BIN N SEED`: decimals up to 38 digits, around the edges of 64 bits.
 - `decpart.py BIN`: tables partitioned by such decimals.

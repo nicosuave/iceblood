@@ -22,10 +22,15 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - `rowid` pseudo-column (`BIGINT`, 0-based), for example for deduplication: `DELETE FROM t WHERE rowid NOT IN (SELECT min(rowid) FROM t GROUP BY a, b)`. Range predicates on `rowid` prune data files and row groups
+- `TIMESTAMP '2026-09-21 00:00:00 America/Los_Angeles'`: `TIMESTAMP` and `DATE` ignore a trailing zone name or offset; `TIMESTAMPTZ` applies it
 - `ts AT TIME ZONE 'Europe/Berlin'`: converts a local `TIMESTAMP` in that zone to `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local `TIMESTAMP`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
 - `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. Each group returns one of its input values
 - `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
 - `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
+- Column references by position in `FROM`: `SELECT #2, #1 FROM t`; in `ORDER BY`, `#1` is the first output column
+- `LIKE` and `ILIKE` with a pattern from a column or expression; list operators `@>`, `<@` (containment), and `&&` (overlap); PostgreSQL escape strings (`E'a\n'`)
+- Backtick-quoted identifiers, `FROM VALUES (1), (2) AS t(x)` without parentheses, `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses, `INTERVAL DAY TO SECOND` as a cast target, and `m.key` for `m['key']` on a `MAP`
+- Implicit casts: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`)
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
 ## Statements
@@ -38,7 +43,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
 | Introspection | `SHOW DATABASES`, `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW ALL TABLES`, `DESCRIBE`, `SUMMARIZE`, `EXPLAIN [ANALYZE]` (queries only), `PRAGMA table_info('t')`, `PRAGMA show_tables`, `PRAGMA database_list`, `PRAGMA version` |
-| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, and `duckdb_databases()`; `current_schema()`, `current_database()` |
+| Catalog views | `information_schema.tables`, `.columns`, and `.schemata`; `duckdb_tables()`, `duckdb_columns()`, `duckdb_views()`, `duckdb_schemas()`, `duckdb_databases()`, `duckdb_constraints()`, `duckdb_settings()`, `duckdb_variables()`, `duckdb_sequences()`, `duckdb_types()`, `duckdb_keywords()`, and `duckdb_extensions()`; `current_schema()`, `current_database()` |
 | Import / export | `COPY ... TO`, `COPY ... FROM` |
 | [Time travel & CDC](tables.md#time-travel-and-branching) | `VERSION AS OF`, `TIMESTAMP AS OF`, `AT (...)`, `table_changes(...)`, metadata tables (`t.files`, `t.snapshots`, etc.) |
 | Maintenance | `CALL system.<procedure>(...)` |
@@ -85,7 +90,7 @@ EXECUTE recent(region := 'eu');
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
-Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text. All other options are errors.
+Options about DuckDB's progress bar, caches, extensions, and file format are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
 
 ## Data types
 
@@ -214,8 +219,11 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
+- `USING KEY` in `WITH RECURSIVE`
+- `duckdb_functions()`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
+- Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
 - Subqueries inside lambdas and map-producing aggregate functions
 
 ### Planner limits

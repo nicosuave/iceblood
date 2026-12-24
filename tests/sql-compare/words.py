@@ -38,7 +38,7 @@ PLACES = {
 }
 
 # QUALIFY without a window function filters rows, and DEFAULT is a name where it can't be a value.
-KNOWN = {('alias before a condition', 'qualify'), ('column', 'default')}
+KNOWN = {('alias before a condition', 'qualify'), ('alias before a number', 'qualify'), ('column', 'default')}
 
 
 def ours(q):

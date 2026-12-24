@@ -367,6 +367,7 @@ priv fn bind_body(mut b: Binder, body: sql.Body, order: Vec<sql.OrderItem>) -> (
             order_outputs(mut b, p, out, order)?
         }
         .Set { op, all, named, left, right } => {
+            let by: Vec<sql.OrderItem> = [by_output(body, o) for o in order]
             let (l, lo) = bind_body(mut b, left, [])?
             let (r, ro) = bind_body(mut b, right, [])?
             if named {
@@ -374,10 +375,10 @@ priv fn bind_body(mut b: Binder, body: sql.Body, order: Vec<sql.OrderItem>) -> (
                 let (x, xo) = in_order(mut b, l, lo, names, ro)
                 let (y, yo) = in_order(mut b, r, ro, names, lo)
                 let (p, out) = bind_set(mut b, op, all, x, xo, y, yo)?
-                return order_outputs(mut b, p, out, order)?
+                return order_outputs(mut b, p, out, by)?
             }
             let (p, out) = bind_set(mut b, op, all, l, lo, r, ro)?
-            order_outputs(mut b, p, out, order)?
+            order_outputs(mut b, p, out, by)?
         }
     }
 }
@@ -534,6 +535,39 @@ priv fn ordinal(e: sql.Expr, n: u64, clause: str) -> Option<u64> fails { exec.Er
     let k: u64 = std.text.parse_u64(text) catch { _ => return .None }
     if k == 0 || k > n { fail wrong("$clause $k is not one of the $n columns") }
     .Some(k - 1)
+}
+
+/// `ORDER BY t.x` of a set operation, as the name or place of the output that one of its queries reads from `t.x`.
+priv fn by_output(body: sql.Body, o: sql.OrderItem) -> sql.OrderItem {
+    let .Column { path, .. } = o.expr else { return o.clone() }
+    if path.len() < 2 { return o.clone() }
+    let found: sql.Expr = output_reading(body, path, false) ?? return o.clone()
+    sql.OrderItem { expr: move found, ..o.clone() }
+}
+
+priv fn output_reading(body: sql.Body, path: Vec<str>, by_name: bool) -> Option<sql.Expr> {
+    match body {
+        .Set { named, left, right, .. } => match output_reading(left, path, by_name || named) {
+            .Some(e) => .Some(e.clone()),
+            .None => output_reading(right, path, by_name || named),
+        },
+        .Select { select } => {
+            for i in 0..select.items.len() {
+                let item: sql.SelectItem = select.items[i].clone()
+                let .Column { path: reads, at } = item.expr else { continue }
+                if reads.len() != path.len() { continue }
+                let equal: bool = true
+                for k in 0..path.len() { if !std.text.eq_ignore_ascii_case(reads[k], path[k]) { equal = false } }
+                if !equal { continue }
+                if by_name { return .Some(sql.Expr.Column { path: [if item.alias.len() > 0 { item.alias.clone() } else { reads[reads.len() - 1].clone() }], at: at }) }
+                // Before a `*` the place isn't known.
+                if select.items[0..i].any(|x: sql.SelectItem| -> bool { x.expr is .Star { .. } || x.expr is .Columns { .. } }) { return .None }
+                return .Some(sql.Expr.Number { text: "${i + 1}" })
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 /// Sorts a query whose own columns are all there is to sort by.
@@ -1004,8 +1038,9 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     b.alone = kind == .Positional
     let l: Plan = bind_table_ref(mut b, left)?
     let place: Option<u64> = std.mem.replace<Option<u64>>(mut b.place, .None)
-    if right is .Unnest { .. } && kind != .Positional {
-        if kind is .Right | .Full | .Semi | .Anti || using.len() > 0 || natural || nearest { fail unsupported("UNNEST in a join of this kind") }
+    // These don't let the right side see the rows of the left one, so it is a table like any other.
+    let apart: bool = kind is .Positional | .Right | .Full | .Semi | .Anti || using.len() > 0 || natural || nearest
+    if right is .Unnest { .. } && !apart {
         let side: Vec<u64> = l.outputs()
         let p: Plan = bind_unnest(mut b, l, side, right, kind == .Left)?
         let all: Vec<exec.Ex> = []
@@ -1029,7 +1064,7 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     let mid: u64 = b.scopes[top].columns.len()
     b.alone = kind == .Positional
     // It doesn't see the rows of the left side.
-    let r: Plan = if kind == .Positional && right is .Unnest { alias, columns, .. } { bind_table_ref(mut b, .Derived { query: sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [right.clone()], []), alias: alias.clone(), columns: columns.clone() })? } else { bind_table_ref(mut b, right)? }
+    let r: Plan = if apart && right is .Unnest { alias, columns, .. } { bind_table_ref(mut b, .Derived { query: sql.select_from([sql.SelectItem { expr: sql.every_column(), alias: "", text: "*" }], [right.clone()], []), alias: alias.clone(), columns: columns.clone() })? } else { bind_table_ref(mut b, right)? }
     let other: Option<u64> = std.mem.replace<Option<u64>>(mut b.place, .None)
     if kind == .Positional { return side_by_side(mut b, l, r, place, other)? }
     let end: u64 = b.scopes[top].columns.len()
@@ -1075,7 +1110,27 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     }
     let waiting: u64 = b.pending.len()
     for e in on { condition(mut b, e)?.conjuncts(mut preds) }
-    if b.pending.len() > waiting { fail unsupported("a subquery in a join condition") }
+    // Predicates over a subquery that reads both sides run after an inner join.
+    let late: Vec<exec.Ex> = []
+    if b.pending.len() > waiting {
+        if nearest { fail unsupported("a subquery in the condition of an ASOF join") }
+        let asked: Vec<Attach> = b.pending[waiting..b.pending.len()].to_vec()
+        b.pending.truncate(waiting)
+        for a in asked {
+            let reads: Vec<u64> = attach_reads(a)
+            let (left_too, right_too): (bool, bool) = (l.outputs().any(|c: u64| -> bool { reads.contains(c) }), r.outputs().any(|c: u64| -> bool { reads.contains(c) }))
+            if !left_too { r = attach(r, a) } else if !right_too { l = attach(l, a) } else {
+                if !(kind is .Inner | .Cross) { fail unsupported("a subquery that reads both sides in the condition of an outer, SEMI or ANTI join") }
+                b.pending.push(a.clone())
+            }
+        }
+        if b.pending.len() > waiting {
+            let made: Vec<u64> = []
+            for a in b.pending[waiting..b.pending.len()].to_vec() { made.append_move(attach_columns(a)) }
+            late = [e.clone() for e in preds if e.touches(made)]
+            preds = [e.clone() for e in preds if !e.touches(made)]
+        }
+    }
     let mine: Vec<ScopeColumn> = std.mem.replace(mut b.scopes[top].columns, move before)
     if kind is .Semi | .Anti { mine = mine[0..mid - start].to_vec() }
     b.scopes[top].columns.append_move(move mine)
@@ -1092,6 +1147,11 @@ priv fn bind_join(mut b: Binder, kind: sql.JoinKind, left: sql.TableRef, right: 
     if nearest && !(kind is .Semi | .Anti) { return nearest_join(mut b, l, r, kind, j, merged)? }
     if kind == .Right { return Plan.Join { left: move r, right: move l, join: move j } }
     let p: Plan = beside(mut b, l, r, j)
+    if late.len() > 0 {
+        for a in b.pending[waiting..b.pending.len()].to_vec() { p = attach(p, a) }
+        b.pending.truncate(waiting)
+        return Plan.Filter { input: move p, all: move late }
+    }
     if merged.len() == 0 { return p }
     let items: Vec<(u64, exec.Ex)> = [(id, col(b, id)) for id in p.outputs()]
     items.append_move(move merged)
@@ -1153,6 +1213,7 @@ priv fn choose_present(a: exec.Ex, z: exec.Ex) -> exec.Ex fails { exec.Error } {
 priv fn condition(mut b: Binder, e: sql.Expr) -> exec.Ex fails { exec.Error } {
     b.loose = true
     let x: exec.Ex = bind_expr(mut b, e)?
+    if x.typ.is_number() || x.typ is .Text | .Json { x = truth(mut b, x)? }
     if x.typ != .Bool && x.typ != .Null { fail wrong("a condition can't be a ${x.typ.name()}") }
     exec.factor(x)
 }
@@ -1431,7 +1492,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
         for a in std.mem.replace(mut b.pending, []) {
             let made: Vec<u64> = attach_columns(a)
             let early: bool = false
-            for g in calls.aggs { for e in g.arg { if e.touches(made) { early = true } } }
+            for g in calls.aggs { if g.arg.any(|e: exec.Ex| -> bool { e.touches(made) }) || g.filter.any(|e: exec.Ex| -> bool { e.touches(made) }) { early = true } }
             for g in calls.gathers {
                 for (e, _, _) in g.order { if e.touches(made) { early = true } }
                 if g.value.touches(made) || g.keep.any(|e: exec.Ex| -> bool { e.touches(made) }) { early = true }
@@ -1516,10 +1577,27 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     finish_select(mut b, plan, s.distinct, items, exprs, order, sort)?
 }
 
+/// The columns around it that a waiting subquery reads.
+priv fn attach_reads(a: Attach) -> Vec<u64> {
+    let made: Vec<u64> = a.plan.outputs()
+    let out: Vec<u64> = if a.join.depend { a.plan.outer_columns() } else { [] }
+    for e in a.join.on { for c in e.column_list() { if !made.contains(c) { out.push(c) } } }
+    out
+}
+
 /// The columns a waiting subquery adds.
 priv fn attach_columns(a: Attach) -> Vec<u64> {
     if a.join.kind == .Mark { return [a.join.mark] }
     a.plan.outputs()
+}
+
+/// `e` over the columns that `made` gives, unless it reads another.
+priv fn over_made(e: exec.Ex, made: Vec<(u64, exec.Ex)>) -> Option<exec.Ex> {
+    for (id, x) in made { if x == e { return .Some(exec.Ex.col(id, e.typ)) } }
+    if e.op == .Col { return .None }
+    let args: Vec<exec.Ex> = []
+    for a in e.args { args.push(over_made(a, made)?) }
+    .Some(exec.Ex { args: move args, ..e.clone() })
 }
 
 /// The select list, `DISTINCT` and the order.
@@ -1537,11 +1615,19 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
     }
     let shown: u64 = made.len()
     let keys: Vec<exec.SortKey> = []
+    // Sort keys computed from the distinct rows.
+    let late: Vec<(u64, exec.Ex)> = []
     for i in 0..order.len() {
         let id: Option<u64> = .None
         for (k, e) in made { if id is .None && e == sort[i] { id = .Some(k) } }
         if id is .None {
-            if unique { fail wrong("with DISTINCT, ORDER BY can only use the selected columns") }
+            if unique {
+                let .Some(x) = over_made(sort[i], made) else { fail wrong("with DISTINCT, ORDER BY can only use the selected columns") }
+                let k: u64 = new_column(mut b, "", sort[i].typ)
+                late.push((k, move x))
+                keys.push(sort_key(b, k, order[i])?)
+                continue
+            }
             let k: u64 = new_column(mut b, "", sort[i].typ)
             made.push((k, sort[i].clone()))
             id = .Some(k)
@@ -1558,6 +1644,13 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
     if unique {
         let (p, named) = distinct(mut b, plan, out)
         for i in 0..keys.len() { for k in 0..out.len() { if keys[i].id == out[k].id { keys[i].id = named[k].id; break } } }
+        if late.len() > 0 {
+            let kept: Vec<(u64, exec.Ex)> = [(o.id, col(b, o.id)) for o in named]
+            let from: Vec<(u64, exec.Ex)> = [(named[k].id, col(b, out[k].id)) for k in 0..out.len()]
+            for (id, e) in late { kept.push((id, over_made(e, from) ?? e.clone())) }
+            p = Plan.Project { input: move p, items: move kept }
+            hidden = true
+        }
         plan = move p
         out = move named
     }
