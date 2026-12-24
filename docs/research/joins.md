@@ -181,6 +181,7 @@ For a remote probe side two scans would be the wrong cost, so iceblood repeats r
 |---|---:|---:|---:|
 | 1,000, `s.o = d.i OR s.o = d.j` | 14.4 s | 24 ms | 1,553 ms |
 | 1,000, `s.o = d.i OR s.h = d.j` | 18 s | 165 ms | |
+| 1,000, `EXISTS (.. s.o = d.i OR s.h = d.j)` | 4.8 s | 40 ms | 802 ms |
 | 10, `s.o = d.i OR s.h = d.j` | 190 ms | 190 ms | |
 | 2, `s.o = d.i OR s.h = d.j` | 81 ms | 187 ms | |
 

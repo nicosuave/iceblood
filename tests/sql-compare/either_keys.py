@@ -74,6 +74,7 @@ for i in range(N):
     else: ok += 1
     if i % 5 == 0:
         looked += 1
-        used += 'unnest' in subprocess.run([BIN, 'explain ' + q], capture_output=True, text=True).stdout
+        plans = [subprocess.run([BIN, *w, 'explain ' + q], capture_output=True, text=True).stdout.split('time_us')[0] for w in ([], ['--without', 'either'])]
+        used += plans[0] != plans[1]
 print(seed, 'ok', ok, 'bad', bad, 'skipped', skipped, 'not supported', refused, 'with the rewrite', f'{used} of {looked}')
 sys.exit(bad > 0 or skipped + refused > N / 2 or used < looked / 4)
