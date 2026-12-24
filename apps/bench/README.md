@@ -26,6 +26,7 @@ All engines execute identical SQL text. iceblood's latency includes parsing and 
 | **Requests, MB** | Counted by the store, identically for each engine |
 
 - **Exit status**: 1 if iceblood fails a query, returns an incorrect result, or reads over 10% more bytes cold than DuckDB (`--read-limit`).
+- **Store bypass**: the run aborts if a lake's Iceberg metadata has manifest or data file paths outside `s3://`, which engines would read from local disk. A query also fails if iceblood reads less than a third of DuckDB's bytes from the store.
 - **Reference results** come from DuckDB native tables. Comparison tolerates rounding in the last printed digit and a relative error of 10^-9.
 - Engine order is randomized per round.
 

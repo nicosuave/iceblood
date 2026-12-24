@@ -160,7 +160,11 @@ def clients(d):
             OPEN.open(f"http://127.0.0.1:{port}/v1/query", data=q.encode(), timeout=60).read()
             return ""
         except urllib.error.HTTPError as e:
-            return json.load(e)["error"]["message"]
+            what = json.load(e)["error"]["message"]
+            assert "crashed" not in what, (q[:300], len(q))
+            return what
+        except TimeoutError:
+            raise AssertionError(("no answer within 60 s", q[:300], len(q))) from None
 
     try:
         for _ in range(100):
@@ -195,8 +199,8 @@ def clients(d):
                 q = inner
                 for _ in range(n): q = part.replace("X", q)
                 ask(f"select * from {q}" if "1 b" in part else f"select {q}")
-        for body in ["select a.x from P a join P b on a.x = b.x", "select max(x) x from P", "select x from P union select x from P", "select x + 1 - 1 x from P"]:
-            for n in [60, 90, 110, 240, 1500]:
+        for body in ["select a.x from P a join P b on a.x = b.x", "select max(x) x from P", "select x from P union select x from P", "select x + 1 - 1 x from P", "select distinct x from P order by x limit 5", "select x, row_number() over () r from P"]:
+            for n in [60, 90, 110, 240, 330, 500, 700, 1500]:
                 chain = ", ".join(["c0 as (select 1 x)"] + [f"c{i} as ({body.replace('P', f'c{i - 1}')})" for i in range(1, n)])
                 ask(f"with {chain} select x from c{n - 1}")
         assert server.poll() is None and ask("select 1") == ""

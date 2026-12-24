@@ -61,7 +61,7 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `STAGE_CREATE_TABLES` | `true` or `false` — whether to stage table creation |
 | `PURGE_REQUESTED` | `true` or `false` — whether `DROP TABLE` requests file purge |
 | `READ_ONLY` | Refuse every statement that would change the catalog |
-| `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may be files on this machine. Always allowed for a catalog on `localhost` |
+| `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may reference local files. Always allowed for a catalog on a loopback address |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
 With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Within a session, registering a table loaded from a `READ_ONLY` catalog in another catalog, or removing its files through one, is refused as well. `READ_ONLY` is a client-side guard, not access control; enforce read-only access with credentials.
@@ -115,10 +115,10 @@ iceblood tables
 
 - **Vended credentials**: Temporary S3, GCS, or Azure credentials returned by the catalog are scoped to that table's objects and automatically refreshed before expiration.
 - **Remote signing**: If a catalog does not vend storage credentials but supports remote signing, iceblood signs storage requests through the catalog (at the cost of an extra round trip per request).
-- **Several catalogs**: A catalog's keys and endpoint count for its own tables only, even if it returns keys for a whole bucket that another catalog has tables in. If two attached catalogs place a table at the same location and name different servers or signers for it, reading it fails. Attach one of them, or create a secret whose `SCOPE` is longer than the table's location. Cached data is kept apart by catalog too.
-- **Paths that you type**: `COPY ... TO`, files read by path or pattern, and `--folder` use your own settings, not a catalog's. If you have none for that store, a file in an attached catalog's table can still be read with the catalog's keys, but never written.
-- **Your own keys and a catalog's endpoint**: If a catalog names an endpoint (`s3.endpoint`) but no keys, your S3 keys sign requests to it. The secret key never leaves, but the server sees the signature and session token, so this needs an `https://` or loopback endpoint. For any other, set the same address in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure tokens, keys and signatures would be the server's to use, so they are never sent to an endpoint that only the catalog named.
-- **Other hosts**: A catalog may name another host for signing requests, refreshing keys, or its own API, and iceblood sends its token there. If the catalog is at `https://`, that host has to be too, loopback included.
+- **Several catalogs**: Vended credentials and endpoints apply only to tables of the catalog that issued them, even if the credential's prefix covers a whole bucket. If two attached catalogs place a table at the same location with different endpoints or signers, reads fail; detach one, or create a secret whose `SCOPE` is longer than the table's location. Caches are keyed by catalog.
+- **Explicit paths**: `COPY ... TO`, direct file scans, and `--folder` use user-configured credentials. If none match, reads of files under an attached catalog's table fall back to its vended credentials; writes never do.
+- **User credentials with a catalog endpoint**: If a catalog returns an endpoint (`s3.endpoint`) without credentials, requests to it are signed with your S3 keys. SigV4 doesn't transmit the secret key, but it does expose the signature and session token, so the endpoint must be `https://` or loopback, or be set explicitly in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. Google and Azure credentials are bearer tokens or reusable signatures and are never sent to an endpoint supplied only by a catalog.
+- **Signer and refresh hosts**: A catalog may delegate request signing, credential refresh, or its API to another host, which then receives the catalog token. For an `https://` catalog, that host must use `https://` too, loopback included.
 - **Compatibility testing**: Tested against **Apache Polaris** and **Lakekeeper** (with and without OAuth, vended credentials, and remote signing), with results verified against DuckDB.
 
 ## Table name resolution and `--folder` mode
@@ -134,8 +134,8 @@ Name resolution rules:
 - **With an attached catalog**: `catalog.namespace.table`, `namespace.table` (in the active catalog), or `table` (in the active catalog and namespace).
 - **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it also lists `metadata/` and `data/` to prefetch manifests and footers. `LIST` permission is optional and only improves latency.
 - **Quoted paths and URLs**: Double-quoted or single-quoted paths/URLs can reference a directory-backed Iceberg table directly, or standalone [Parquet](parquet.md) and [JSON](json.md) files.
-- **Replacing local files**: Local data files are mapped into memory while they are read. Replace one by writing a new file and renaming it over the old one. Cutting a file short or writing over it in place while a query reads it can end the process (`SIGBUS`), which also stops a server.
-- **Damaged or hostile files**: What a file says about itself is held against its size before memory is set aside, and a file that claims far more than its bytes can hold is refused as damaged or too large. Real files don't come near these limits: a manifest or an ORC footer may unpack to 16 MB plus 200 times its size (a manifest to 1 GB at most), a packed JSON or CSV file to 256 MB plus 200 times its size, and a row group may have 67,108,864 rows. A query can still ask for more memory than there is, so give a server that reads files from others a limit of its own (a container or `ulimit -v`).
+- **Replacing local files**: Local data files are memory-mapped. Replace them atomically (write a new file, then rename). Truncating or overwriting a mapped file in place can terminate the process with `SIGBUS`, including a server engine.
+- **Decoding limits**: Declared sizes are validated against the file size before allocation; files that exceed a limit are rejected as damaged or too large. Decompressed size is limited to 16 MB + 200x the compressed size for manifests (1 GB at most) and ORC footers, and 256 MB + 200x for compressed JSON and CSV. A Parquet row group may have at most 67,108,864 rows. These limits don't bound total query memory; for untrusted files, also set a process limit (container or `ulimit -v`).
 - **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
 ## Object stores
@@ -152,8 +152,8 @@ Tables and standalone files can reside in any of the following stores. All excep
 Additional storage settings:
 - **Public buckets**: Anonymous access works when no credentials are configured.
 - **Custom endpoints & emulators**: Use `AWS_ENDPOINT_URL` (R2 or S3-compatible stores), `STORAGE_EMULATOR_HOST` (GCS), and `AZURE_STORAGE_ENDPOINT` (Azure).
-- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A file without a certificate is an error.
-- **Link-local addresses**: Tables, files and catalogs are not read at `169.254.0.0/16`, `fe80::/10` or `fd00:ec2::/32`, where clouds give machines their credentials, unless `AWS_ENDPOINT_URL` or a secret's `ENDPOINT` names a store there.
+- **Custom CA certificates**: Set `AWS_CA_BUNDLE` to trust a custom PEM CA bundle (applies to all stores). A bundle without certificates is an error.
+- **Link-local addresses**: `169.254.0.0/16`, `fe80::/10`, and `fd00:ec2::/32` (cloud instance metadata) are refused as table, file, and catalog endpoints, before and after DNS resolution, unless set in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`.
 - **Token refresh**: Expiring credentials are refreshed automatically during long scans.
 - **Testing status**: GCS and Azure were tested against `fake-gcs-server` (reads only, as it lacks XML API uploads), Azurite, and a local signature/token-expiry mock server ([tests/cloud-stores](../tests/cloud-stores)), not live GCS/Azure accounts. Google Workload Identity Federation (`external_account` credential files) is not supported.
 
@@ -230,7 +230,7 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `no files match ...` | Glob pattern matched zero files. Pass `allow_empty = true` if empty matches should return zero rows. |
 | `status 403, and no AWS credentials were found: ...` | No credentials were found; the message lists each checked location in order. |
 | `two catalogs have a table at ...` | See [several catalogs](#credential-vending-and-remote-signing). |
-| `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is plain `http://` on another machine. If you trust it, set it as `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
+| `the catalog names ... for this table, and your own keys go only to ...` | The catalog's endpoint is non-loopback `http://`. If you trust it, set it in `AWS_ENDPOINT_URL` or a secret's `ENDPOINT`. |
 | `status 403` | Credentials were rejected or lack permissions for the bucket/prefix. Check for stale `AWS_ACCESS_KEY_ID` env vars shadowing a valid profile. |
 | `status 400` | Usually a missing/expired session token or a region mismatch with the endpoint. |
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |

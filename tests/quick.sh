@@ -8,12 +8,15 @@ echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] ||
 export -f one
 xargs -P3 -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 sql-compare/fuzz.py 1 600
+security/places.py
+security/files.py
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100
 sql-compare/anymatch.py 1 150
 sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
+sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
