@@ -5,7 +5,8 @@ The measurements behind [the research](../../docs/research/expressions-strings-j
 | Script | What it does |
 |---|---|
 | `speed.py BINARY [REGEX]` | Times 60 queries over 1.5 million events, 4 threads each, best of 4: iceblood, DuckDB, and the ratio. About two minutes; `REGEX` picks queries by name. |
-| `prune.py BINARY [REGEX]` | Row groups that each predicate leaves to read, of 30, in both, and `DIFFER` when the counts of rows do. |
+| `prune.py BINARY [REGEX]` | Row groups that each predicate leaves to read, of 30, and the bytes read for all columns, in both, and `DIFFER` when the counts of rows do. |
+| `ranges.py BINARY SEED N` | Random filters and joins on functions of times and texts, near changes of clocks and in several session zones, against DuckDB, over Iceberg tables of small files. Then how many files such filters open. Also needs `pyiceberg[sql-sqlite,pyiceberg-core]`. |
 | `json_bytes.py` | Size of a JSON column, of a few of its paths as columns, and as a shredded `VARIANT`. |
 | `prototype/run.sh` | Builds and runs the prototype matchers (literals first, bit streams) and the one-pass JSON extraction against `pkg/regex` and `pkg/json`, in a worktree of its own. Needs Blood, and GNU `sed`. |
 | `events.py` | Makes the events. |
