@@ -1,0 +1,128 @@
+/// A grouping of one table keeps the aggregates of each data file, so that the next one like it only reads files that it hasn't seen.
+/// A prototype.
+///
+/// StarRocks' query cache does this per tablet and version. Iceberg's data files never change, so a file's entry holds for as long as the
+/// same deletes apply. A condition that a file's bounds prove for all its rows is no part of its entry, so that a moving time range
+/// shares the entries of all files inside it.
+namespace engine
+
+priv fn from_partials(mut r: Runner, input: Plan, agg: AggInfo, ks: Vec<Keys>, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if pool.cfg.cache_bytes == 0 || ks.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 { return .None }
+    let mine: AggInfo = agg.clone()
+    let below: Plan = input.clone()
+    if input is .Project { input: q, items } {
+        let from: Vec<u64> = [id for (id, _) in items]
+        let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+        mine.keys = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+        mine.aggs = [exec.Agg { arg: [e.replace(from, to) for e in a.arg], filter: [e.replace(from, to) for e in a.filter], ..a.clone() } for a in agg.aggs]
+        below = q.clone()
+    }
+    let .Scan { table, ids, fields, filter, extra } = below else { return .None }
+    if fields.contains(PLACE) || r.scanned[table] != 1 || r.tables[table].only is .Some(_) || r.tables[table].files.len() > 0 { return .None }
+    let st: view TableStats = r.stats[table]
+    if st.unread.len() > 0 || st.partly || st.files.len() == 0 || r.tables[table].table.snapshot is .None { return .None }
+    for a in mine.aggs { if a.distinct || a.filter.len() > 0 || !(a.kind is .Count | .Min | .Max || (a.kind is .Sum && is_whole(r.columns[a.id].typ))) { return .None } }
+    // Columns by the ids of their fields, as their numbers differ between statements.
+    let known: Vec<u64> = ids.clone()
+    let named: Vec<exec.Ex> = [exec.Ex.col(r.tables[table].table.fields[fields[i]].id.to_u64(), r.columns[ids[i]].typ) for i in 0..ids.len()]
+    for (id, f) in extra {
+        if f == PLACE { return .None }
+        known.push(id)
+        named.push(exec.Ex.col(r.tables[table].table.fields[f].id.to_u64(), r.columns[id].typ))
+    }
+    let all: Vec<exec.Ex> = [e.clone() for (_, e) in mine.keys]
+    for a in mine.aggs { all.append_cloned(a.arg) }
+    all.append_cloned(filter)
+    if all.any(|e: exec.Ex| -> bool { e.draws() || !e.within(known) }) { return .None }
+    let of: str = "${pool.cache.key(r.tables[table].table.location)}\0${std.text.join(["${e.typ} ${e.replace(known, named).describe()}" for (_, e) in mine.keys], ", ")}\0${std.text.join(["${a.kind} ${std.text.join([e.replace(known, named).describe() for e in a.arg], ", ")}" for a in mine.aggs], ", ")}"
+
+    // The files that may have wanted rows, each with the conditions that its bounds don't prove.
+    let one = Wants { specs: [], ids: [] }
+    let proofs: Vec<(str, Vec<iceberg.Pred>)> = []
+    let t: iceberg.Table = r.tables[table].table.clone()
+    for e in filter {
+        let rest: Vec<exec.Ex> = []
+        let d: ScanDraft = draft_scan(t, table, ids, fields, extra, [e.clone()], r.columns, mut rest)
+        let ps: Vec<Vec<iceberg.Pred>> = scan.filters_of(t, [d.spec.clone()])
+        proofs.push((e.replace(known, named).describe(), if rest.len() == 0 && ps.len() == 1 { ps[0].clone() } else { [] }))
+        one.specs.push(move d.spec)
+    }
+    let rest: Vec<exec.Ex> = []
+    let whole: ScanDraft = draft_scan(t, table, ids, fields, extra, filter, r.columns, mut rest)
+    let before: Vec<iceberg.Entry> = r.stats[table].files.clone()
+    let files: Vec<iceberg.Entry> = scan.files_for(t, whole.spec, before, r.stats[table].scans)
+    let deletes: Vec<iceberg.Entry> = scan.deletes_of(t, pool) catch { e => fail .Scan { error: e.clone() } }
+    let had: keyset.Partials = pool.partials.take(of) ?? keyset.Partials { of: of.clone(), files: Map.new(), next: 0, chunks: [] }
+    let live: Vec<u64> = []
+    let missing: Vec<iceberg.Entry> = []
+    let names: Map<str, str> = Map.new()
+    for f in files {
+        if f.content != .Data { continue }
+        let key: str = pool.cache.key(f.url)
+        for (said, ps) in proofs { if ps.len() == 0 || !iceberg.entry_all_match(t, f, ps) { key = "$key\0$said" } }
+        for d in deletes { if scan.may_take(t, d, f) { key = "$key\0${d.url}" } }
+        if had.files.lookup(key) is .Some(n) { live.push(n) } else {
+            names.insert(f.url.clone(), key)
+            missing.push(f.clone())
+        }
+    }
+    // The aggregates of each file that is new, by the file.
+    let place: u64 = new_id(mut r, .Int)
+    let number: u64 = new_id(mut r, .Int)
+    let made: Vec<u64> = [number]
+    for (id, _) in mine.keys { made.push(new_id(mut r, r.columns[id].typ)) }
+    for a in mine.aggs { made.push(new_id(mut r, r.columns[a.id].typ)) }
+    let types: Vec<exec.Type> = [r.columns[id].typ for id in made]
+    let k: u64 = mine.keys.len()
+    r.trace.push("${live.len()} files of ${live.len() + missing.len()} have their aggregates kept")
+    if missing.len() > 0 {
+        let (at, with_place): (Vec<u64>, Vec<u64>) = (ids.clone(), fields.clone())
+        at.push(place)
+        with_place.push(PLACE)
+        let by: Vec<(u64, exec.Ex)> = [(number, exec.Ex.call2(.IntDiv, .Int, exec.Ex.col(place, .Int), exec.Ex.int(scan.ROWS_IN_PLACE)))]
+        for i in 0..k { by.push((made[1 + i], mine.keys[i].1.clone())) }
+        let some = AggInfo { keys: move by, aggs: [exec.Agg { id: made[1 + k + i], ..mine.aggs[i].clone() } for i in 0..mine.aggs.len()] }
+        r.stats[table].files = missing.clone()
+        let done: Result<u64, exec.Error> = try aggregate(mut r, .Scan { table: table, ids: move at, fields: move with_place, filter: filter.clone(), extra: extra.clone() }, some, [], .None, pool)
+        r.stats[table].files = move before
+        let new: u64 = done?
+        let .Some(rows) = r.ctx.lend_rows(new, made) else { return .None }
+        let urls: Vec<str> = r.ctx.files_of(place)
+        let numbers: Vec<u64> = []
+        for u in urls {
+            numbers.push(had.next)
+            if names.lookup(u) is .Some(key) { had.files.insert(key, had.next); live.push(had.next) }
+            had.next += 1
+        }
+        // Files that the scan never opened have no rows.
+        for f in missing { if names.lookup(f.url) is .Some(key) { if !had.files.contains(key) { had.files.insert(key, had.next); live.push(had.next); had.next += 1 } } }
+        for i in 0..rows.n { rows.cols[0].vals[i] = numbers[rows.cols[0].vals[i].to_u64()].to_i64() }
+        had.chunks.push(move rows)
+    }
+    // Together they are what the grouping asks for.
+    let total: u64 = 0
+    let sides: Vec<Plan> = []
+    let partly: bool = live.len() < had.files.len()
+    let wanted: Vec<exec.Ex> = [exec.Ex.col(number, .Int)]
+    if partly { for n in live { wanted.push(exec.Ex.int(n.to_i64())) } }
+    for c in had.chunks {
+        total += c.n
+        let stored = Plan.Stored { table: r.ctx.borrow_rows(c, made, types), ids: made.clone() }
+        sides.push(if partly { .Filter { input: move stored, all: [exec.Ex { op: .In, typ: .Bool, args: wanted.clone() }] } } else { move stored })
+    }
+    r.trace.push("kept: $total rows in ${sides.len()} parts, ${had.size()} bytes")
+    pool.partials.put(move had)
+    if total == 0 { return .None }
+    let from: Plan = sides[0].clone()
+    for i in 1..sides.len() { from = .Set { kind: .UnionAll, left: move from, right: sides[i].clone(), ids: made.clone(), left_ids: made.clone(), right_ids: made.clone() } }
+    let last = AggInfo { keys: [(mine.keys[i].0, exec.Ex.col(made[1 + i], types[1 + i])) for i in 0..k], aggs: [] }
+    for i in 0..mine.aggs.len() {
+        let a: exec.Agg = mine.aggs[i].clone()
+        a.arg = [exec.Ex.col(made[1 + k + i], types[1 + k + i])]
+        if a.kind == .Count { a.kind = .Sum }
+        last.aggs.push(move a)
+    }
+    .Some(aggregate(mut r, from, last, [], .None, pool)?)
+}
