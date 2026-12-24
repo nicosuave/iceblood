@@ -29,7 +29,7 @@ By expected gain for cold and warm scans of remote tables. Gains marked "judgeme
 |---:|---|---|---|---|
 | 1 | [Idle workers block and are woken one per unit of work](#1-blocking-idle-workers) | Measured: up to 42% of CPU time at 16 workers on a slow link, 19% on a fast one; no gain in elapsed time on 3 cores | Small for workers without requests, medium for those blocked in a poll | Wake-up latency (about 50 µs, judgement) exceeds the unit: tiny local units |
 | 2 | [Workers grow with undecoded bytes](#2-worker-count-per-scan) | The rest of the extra CPU; startup of short queries; fewer connections and split units | Medium | Growth is slower than arrival: the first round trip after a filter lands everything at once |
-| 3 | [Receiving independent of decoding](#3-receiving-apart-from-decoding) | Judgement: elapsed time where units take longer to decode than a socket buffer takes to fill | Large: who owns a connection changes | One thread can't receive and decrypt the whole link |
+| 3 | [Receiving independent of decoding](#3-receiving-apart-from-decoding) | No gain in a trial with 3 workers up to 700 MB/s | Large: who owns a connection changes | One thread can't receive and decrypt the whole link |
 | 4 | [CPU slots shared by running queries](#4-cpu-slots-between-queries) | Judgement: p50 and p99 latency with more queries than cores | Medium in one process, large across engine processes | One query at a time |
 | 5 | [Read-ahead held to what the CPU consumes](#5-balancing-retrieval-with-processing) | Memory, not time | Small, on top of the request controller | Selectivity changes within the scan |
 | 6 | [Shrinking units at the end of a scan](#6-morsel-size) | Judgement: tail of scans with few, large row groups | Small: `split_unit` exists | Row groups without page indexes |
@@ -104,6 +104,17 @@ Commit c297502, release build. `sum(l_extendedprice * l_discount)` with a filter
 - **Umbra with coroutines** (authors, [von Merzljak et al.](https://db.in.tum.de/~fent/papers/coroutines.pdf)): each thread polls its own ring only when it has no ready coroutine. That is our structure, for NVMe reads. A depth of 64 a thread was needed, and the gain vanished at 64 threads and above.
 
 **For iceblood.** Per-worker loops share nothing, which is also what the [io_uring study](https://maxnilz.com/papers/io_uring%20for%20High-Performance%20DBMSs:%20When%20and%20How%20to%20Use%20It.pdf) recommends (authors), and TLS decryption stays on the core that decodes. Their costs: a socket is unattended for the whole decode of a unit, connections scale with workers, and idle workers have two things to wait for. The alternative is a few retriever loops, one to begin with, that receive and decrypt and hand units to workers through the semaphore. A second retriever starts when the first is busy all the time. Workers without decodable work take the retriever role, as in AnyBlob, so no core is reserved. Decryption on another core than the decoder costs a cache transfer, and we have no measurement of either side. **Build this only after a trial**: compare bytes received per second while all workers decode, with one retriever and without, on a link above 1 GB/s.
+
+**Trial (24 December 2026): not built.** If unattended sockets cost time, small receive buffers have to make it worse. `tests/remote/receive_buffers.py` runs TPC-H SF10 over HTTPS from `s3sim` with three workers and buffers of 256 KB to 32 MB; medians of three runs on the client link and five near the store.
+
+| Link | Query | 256 KB | 1 MB | 6 MB | 32 MB |
+|---|---|---|---|---|---|
+| 40 ms, 88 MB/s | Q1, 431 MB | 5,151 ms | 5,138 ms | 5,153 ms | 5,214 ms |
+| 40 ms, 88 MB/s | Q6, 389 MB | 4,678 ms | 4,664 ms | 4,652 ms | 4,668 ms |
+| 2 ms, 700 MB/s | Q1 | 1,008 ms | 1,032 ms | 1,028 ms | 989 ms |
+| 2 ms, 700 MB/s | Q6 | 822 ms | 805 ms | 785 ms | 821 ms |
+
+On the client link both queries take their transfer time (4,897 and 4,423 ms) and five to six round trips, so no way of receiving can save more than that remainder. Near the store the differences are within the variation between runs. Not covered: more than three workers, and links above 700 MB/s with TLS (nginx in front of `s3sim` is the limit there). Repeat it on a machine with 16 cores or more before ruling it out for those.
 
 ## 4. CPU slots between queries
 
