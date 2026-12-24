@@ -8,23 +8,65 @@ pub struct Shredder {
     pub words: Vec<parquet.StrTable>,
     priv parts: Vec<iceberg.Part>,
     priv required: bool,
-    /// Which leaf each part is or starts with.
-    priv leaf: Vec<u64>,
+    priv steps: Vec<Step>,
+    /// By leaf, whether its strings are taken as all different without looking.
+    priv apart: Vec<bool>,
+}
+
+/// What there is to know of a part when one of its values is read, worked out once.
+@derive(Copy)
+priv struct Step {
+    priv form: iceberg.Form,
+    /// The leaf that it is or starts with.
+    priv leaf: u64,
+    /// Where the parts inside it end.
+    priv end: u64,
+    /// How many lists and maps it is in, itself included.
+    priv depth: u32,
+    priv kind: Kind,
+}
+
+/// How a single value is laid out.
+@derive(Copy, Eq)
+priv enum Kind {
+    Word
+    Wide
+    Bytes
+    Variant
 }
 
 pub fn Shredder.new(f: iceberg.Field) -> Shredder requires f.nested.len() > 0 {
-    let s = Shredder { entries: [], words: [], parts: f.nested.clone(), required: f.required, leaf: [] }
-    for p in f.nested {
-        s.leaf.push(s.entries.len())
+    let s = Shredder { entries: [], words: [], parts: f.nested.clone(), required: f.required, steps: [], apart: [] }
+    for i in 0..f.nested.len() {
+        let p: iceberg.Part = f.nested[i].clone()
+        let depth: u32 = 0
+        for k in 0..i + 1 { if i < k + f.nested[k].size && f.nested[k].form is .List | .Map { depth += 1 } }
+        let kind: Kind = if p.typ == .Variant { .Variant } else if p.typ.is_bytes() { .Bytes } else if p.typ is .Decimal { precision, .. } && precision > 18 { .Wide } else { .Word }
+        s.steps.push(Step { form: p.form, leaf: s.entries.len(), end: iceberg.part_end(f.nested, i), depth: depth, kind: kind })
         if p.form == .Value {
             // A variant is two: its metadata and its value.
             for _ in 0..(if p.typ == .Variant { 2u64 } else { 1u64 }) {
                 s.entries.push(Entries {})
                 s.words.push(parquet.StrTable.new())
+                s.apart.push(false)
             }
         }
     }
     s
+}
+
+/// Works out from `some`, which has the [[drawn_rows]] of `n` and none else, in which leaves nearly all strings are different. Those get no
+/// dictionary, so looking for each among the others would be in vain. `next` has the row after each of them.
+pub fn Shredder.foresee(mut s: Shredder, some: Shredder, next: Shredder, n: u64) {
+    for k in 0..s.entries.len() {
+        let (xs, ys): (Vec<i64>, Vec<i64>) = (some.entries[k].vals.clone(), next.entries[k].vals.clone())
+        if some.words[k].len() == 0 || xs.len() < DRAWN / 2 || xs.len() != ys.len() { continue }
+        // Strings that come in runs are fewer than rows drawn far from each other can tell.
+        let runs: u64 = 0
+        for i in 0..xs.len() { if std.slice.eq<u8>(some.words[k].at(xs[i].to_u64()), next.words[k].at(ys[i].to_u64())) { runs += 1 } }
+        if runs * 16 > xs.len() { continue }
+        s.apart[k] = few_pairs(move xs, std.num.min(DICT_VALUES, n * ys.len() / DRAWN / 2 + 1))
+    }
 }
 
 /// Adds a row: a value without the byte that says whether it is null, or a null.
@@ -45,8 +87,8 @@ pub fn Shredder.add(mut s: Shredder, value: Option<[u8]>) fails { WriteError } {
 /// Notes that part `i` isn't there, with the levels of what is.
 fn Shredder.gap(mut s: Shredder, i: u64, def: u32, rep: u32) {
     for k in i..i + s.parts[i].size {
-        if s.parts[k].form != .Value { continue }
-        for j in s.leaf[k]..s.leaf[k] + (if s.parts[k].typ == .Variant { 2u64 } else { 1u64 }) {
+        if s.steps[k].form != .Value { continue }
+        for j in s.steps[k].leaf..s.steps[k].leaf + (if s.steps[k].kind == .Variant { 2u64 } else { 1u64 }) {
             s.entries[j].reps.push(rep)
             s.entries[j].defs.push(def)
         }
@@ -61,15 +103,15 @@ fn Shredder.part(mut s: Shredder, i: u64, b: [u8], mut at: u64, def: u32, rep: u
 
 /// Reads part `i`, which is there at level `def`.
 fn Shredder.body(mut s: Shredder, i: u64, b: [u8], mut at: u64, def: u32, rep: u32) {
-    match s.parts[i].form {
+    match s.steps[i].form {
         .Value => s.single(i, b, mut at, def, rep),
         .Struct => s.inside(i, b, mut at, def, rep, false),
         .List | .Map => {
             let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
             at += 4
             if n == 0 { s.gap(i, def, rep); return }
-            let depth: u32 = s.depth_of(i) + 1
-            for x in 0..n { s.inside(i, b, mut at, def + 1, if x == 0 { rep } else { depth }, s.parts[i].form == .Map) }
+            let depth: u32 = s.steps[i].depth
+            for x in 0..n { s.inside(i, b, mut at, def + 1, if x == 0 { rep } else { depth }, s.steps[i].form == .Map) }
         }
     }
 }
@@ -77,49 +119,45 @@ fn Shredder.body(mut s: Shredder, i: u64, b: [u8], mut at: u64, def: u32, rep: u
 /// Reads the parts directly inside part `i`, once each. `keyed`: the first is always there.
 fn Shredder.inside(mut s: Shredder, i: u64, b: [u8], mut at: u64, def: u32, rep: u32, keyed: bool) {
     let k: u64 = i + 1
-    let end: u64 = iceberg.part_end(s.parts, i)
+    let end: u64 = s.steps[i].end
     while k < end {
         s.part(k, b, mut at, def, rep, keyed && k == i + 1)
-        k = iceberg.part_after(s.parts, k)
+        k = std.num.max(s.steps[k].end, k + 1)
     }
-}
-
-/// How many lists and maps part `i` is in.
-fn Shredder.depth_of(s: Shredder, i: u64) -> u32 {
-    let n: u32 = 0
-    for k in 0..i { if i < k + s.parts[k].size && s.parts[k].form is .List | .Map { n += 1 } }
-    n
 }
 
 /// The number of `w` in `words`. Equal strings get the same one as long as there can be a dictionary of them. With more than
 /// that, looking each up is in vain.
-priv fn numbered(mut words: parquet.StrTable, w: [u8]) -> i64 { (if words.len() > DICT_VALUES { words.keep(w) } else { words.intern(w) }).to_i64() }
+priv fn numbered(mut words: parquet.StrTable, w: [u8], apart: bool = false) -> i64 { (if apart || words.len() > DICT_VALUES { words.keep(w) } else { words.intern(w) }).to_i64() }
 
 fn Shredder.single(mut s: Shredder, i: u64, b: [u8], mut at: u64, def: u32, rep: u32) {
-    let k: u64 = s.leaf[i]
+    let k: u64 = s.steps[i].leaf
     s.entries[k].reps.push(rep)
     s.entries[k].defs.push(def)
-    if s.parts[i].typ == .Variant {
-        let v: [u8] = b[at + 4..at + 4 + std.bytes.load_u32_le(b, at).to_u64()]
-        let end: u64 = variant.names_of(v).end
-        s.entries[k].vals.push(numbered(mut s.words[k], v[0..end]))
-        s.entries[k + 1].reps.push(rep)
-        // The value may always be missing, as far as the file says.
-        s.entries[k + 1].defs.push(def + 1)
-        s.entries[k + 1].vals.push(numbered(mut s.words[k + 1], v[end..v.len()]))
-        at += 4 + v.len()
-        return
-    }
-    if s.parts[i].typ.is_bytes() {
-        let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
-        s.entries[k].vals.push(numbered(mut s.words[k], b[at + 4..at + 4 + n]))
-        at += 4 + n
-        return
-    }
-    s.entries[k].vals.push(std.bytes.load_i64_le(b, at))
-    at += 8
-    if s.parts[i].typ is .Decimal { precision, .. } && precision > 18 {
-        s.entries[k].high.push(std.bytes.load_i64_le(b, at))
-        at += 8
+    match s.steps[i].kind {
+        .Word => {
+            s.entries[k].vals.push(std.bytes.load_i64_le(b, at))
+            at += 8
+        }
+        .Wide => {
+            s.entries[k].vals.push(std.bytes.load_i64_le(b, at))
+            s.entries[k].high.push(std.bytes.load_i64_le(b, at + 8))
+            at += 16
+        }
+        .Bytes => {
+            let n: u64 = std.bytes.load_u32_le(b, at).to_u64()
+            s.entries[k].vals.push(numbered(mut s.words[k], b[at + 4..at + 4 + n], s.apart[k]))
+            at += 4 + n
+        }
+        .Variant => {
+            let v: [u8] = b[at + 4..at + 4 + std.bytes.load_u32_le(b, at).to_u64()]
+            let end: u64 = variant.names_of(v).end
+            s.entries[k].vals.push(numbered(mut s.words[k], v[0..end], s.apart[k]))
+            s.entries[k + 1].reps.push(rep)
+            // The value may always be missing, as far as the file says.
+            s.entries[k + 1].defs.push(def + 1)
+            s.entries[k + 1].vals.push(numbered(mut s.words[k + 1], v[end..v.len()], s.apart[k + 1]))
+            at += 4 + v.len()
+        }
     }
 }
