@@ -54,7 +54,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Sorting**: Click a column header for ascending, descending, and original order. Applies to the received rows.
 - **Search**: Filters the received rows, ignoring case.
 - **Copy**: Copies the visible rows with a header as tab-separated text.
-- **Export**: *Export result* in the cell menu writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
+- **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
 
 ## Pivot tables
@@ -141,6 +141,9 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `bins` | Automatic | Number of histogram bins, 1 to 512 |
 | `legend` | `auto` | `auto` (above the chart), `bottom`, or `none` |
 | `xLabel`, `yLabel` | None | Axis titles |
+| `labels` | None; percentages on sectors of at least 5% | Column written at each value: the `y` column, or another one. Labels that would overlap are omitted, as are all labels above 600 values |
+| `xFormat` | By the range of the axis | Format of the x axis: [d3-time-format](https://d3js.org/d3-time-format) notation for temporal values, e.g. `%b %Y`, that of `yFormat` for numbers |
+| `yFormat` | Shortest | Number format of the y axis, data labels, and tooltips, in [d3-format](https://d3js.org/d3-format) notation, e.g. `$,.0f` or `.1%`. Types `f`, `%`, `d`, `e`, `g`, `r`, `s`, `p`; no fill, alignment, or width |
 | `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
 
 ### Chart cells
@@ -199,6 +202,7 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, and other chart options (data labels, number formats, reference lines) are not implemented.
+- Other chart types, and reference lines are not implemented.
+- Charts are exported as SVG only, not as PNG.
 - Emphasis is shown in a lighter color instead of italics.
 - Light or dark mode follows the system when the window opens, and can be switched in the sidebar.
