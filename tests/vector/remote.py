@@ -2,7 +2,7 @@
 # s3://lake/emb of mk_s3.py below ROOT, which has an ivf index for cosine. Starts an s3sim for each, with 30 ms to the first byte and
 # 90 MB/s a connection unless LATENCY_US and CONN_MBPS say otherwise. Every query is a process of its own, so nothing is cached.
 # The BIN@ROOT take turns query by query. The truth is computed with numpy once and kept beside Q. The tables must have the same rows.
-# With a filter in the environment variable WHERE, the truth is what the first BIN finds exactly.
+# LISTS 0 leaves the number of lists to the engine. With a filter in the environment variable WHERE, the truth is what the first BIN finds exactly.
 import os, sys, re, glob, json, subprocess, time, socket, urllib.request, numpy as np, pyarrow.parquet as pq
 SIM, Q, N, K, LISTS = *sys.argv[1:3], *map(int, sys.argv[3:6])
 runs = [b.split('@') for b in sys.argv[6:]]
@@ -31,7 +31,7 @@ def ask(b, root, i, exact=False):
     env = {**os.environ, 'NO_PROXY': '127.0.0.1', 'no_proxy': '127.0.0.1', 'AWS_ENDPOINT_URL': f'http://127.0.0.1:{port}', 'AWS_ACCESS_KEY_ID': 'x', 'AWS_SECRET_ACCESS_KEY': 'y', 'AWS_REGION': 'us-east-1'}
     v = '[' + ','.join(repr(float(x)) for x in q[i]) + ']'
     sim_get(port, 'reset', True)
-    how = f'list_cosine_distance(emb, {v})' if exact else f'approx_list_cosine_distance(emb, {v}, {LISTS})'
+    how = f'list_cosine_distance(emb, {v})' if exact else f'approx_list_cosine_distance(emb, {v}{f", {LISTS}" if LISTS else ""})'
     p = subprocess.run([b, '--folder', 's3://lake', '--stats', f'select id from emb{only} order by {how} limit {K}'], capture_output=True, text=True, env=env)
     if p.returncode: sys.exit(p.stderr)
     st = json.loads(sim_get(port, 'stats')); got = {int(x) for x in p.stdout.split('\n')[1:] if re.fullmatch(r'-?\d+', x)}
