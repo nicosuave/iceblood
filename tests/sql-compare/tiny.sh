@@ -27,5 +27,6 @@ sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
 sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
+sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
 git diff --shortstat
 blood build iceblood.main -o "$out" --symbols 2>&1 | tail -1
