@@ -1,0 +1,59 @@
+/// `GROUP BY k LIMIT n` without an order: any `n` groups do, so the first few keys that a scan finds are chosen and only their
+/// rows are aggregated. The keys prune files, row groups and pages, and other columns are only read for matching rows. ClickHouse
+/// (#104473, #114690) keeps the first `n` keys while it aggregates, which saves the hash table but reads every row.
+namespace engine
+
+/// The largest limit it is done for.
+priv const MOST_CHOSEN: u64 = 10_000
+/// With aggregates, the table is read a second time for the chosen keys. Below this many rows or groups one aggregation of
+/// everything costs less than the further round trip.
+priv const MANY_ROWS: f64 = 1_000_000.0
+priv const WORTH_CHOOSING: f64 = 50_000.0
+/// The least rows that keys are chosen from: a few pages.
+priv const FIRST_ROWS: f64 = 65_536.0
+
+/// `p` with only `want` of its groups or a few more, all of them complete, if it is a grouping of one scan where that pays.
+/// Otherwise `p`.
+priv fn some_groups(mut r: Runner, p: Plan, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let (input, agg): (Plan, AggInfo) = match p {
+        .Project { input, .. } => { return p.over([some_groups(mut r, input, want, pool)?]) }
+        .Aggregate { input, agg } => (input.clone(), agg.clone()),
+        _ => { return p.clone() }
+    }
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || want == 0 || want > MOST_CHOSEN || lone_scan(input) is .None || draws_in(p) { return p.clone() }
+    // The groups are the keys then, one of which can be null.
+    let bare: bool = agg.aggs.len() == 0
+    if !bare && agg.keys.any(|k: (u64, exec.Ex)| -> bool { k.1.typ is .Double | .Nested(_) }) { return p.clone() }
+    let groups: f64 = quiet_guess(mut r, p)
+    let rows: f64 = quiet_guess(mut r, input)
+    let few: f64 = want.to_f64() * MORE_VALUES
+    if groups < few || !bare && (groups < WORTH_CHOOSING || rows < MANY_ROWS) { return p.clone() }
+    let first: f64 = std.num.max(few * std.num.max(rows / groups, 1.0), FIRST_ROWS)
+    if first * 8.0 > rows { return p.clone() }
+
+    let ids: Vec<u64> = [id for (id, _) in agg.keys]
+    let chosen: Vec<u64> = if bare { ids.clone() } else { [new_id(mut r, e.typ) for (_, e) in agg.keys] }
+    let made: Vec<u64> = [new_id(mut r, e.typ) for (_, e) in agg.keys]
+    let whole: Plan = if bare { input.clone() } else { .Filter { input: input.clone(), all: [exec.Ex.call1(.Not, .Bool, exec.Ex.call1(.IsNull, .Bool, e.clone())) for (_, e) in agg.keys] } }
+    let sample: Plan = .Sort { input: Plan.Project { input: move whole, items: [(made[i], agg.keys[i].1.clone()) for i in 0..made.len()] }, keys: [], limit: .Some(first.to_u64()), offset: 0 }
+    let keys = AggInfo { keys: [(chosen[i], exec.Ex.col(made[i], r.columns[made[i]].typ)) for i in 0..made.len()], aggs: [] }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let from: Pipe = lower(mut r, prune(.Aggregate { input: move sample, agg: move keys }, chosen, mut read), [], pool)?
+    let t: u64 = store(mut r, from, chosen, pool)?
+    if r.ctx.rows(t) < want { return p.clone() }
+    if bare { return .Stored { table: t, ids: move ids } }
+    r.trace.push("$want groups chosen")
+    // Neighbours are likelier to be in the same pages.
+    let few_keys: Plan = .Stored { table: exec.sort(mut r.ctx, t, [exec.SortKey { id: chosen[0], descending: false, nulls_first: false }], .Some(want), 0)?, ids: chosen.clone() }
+    let on: Vec<exec.Ex> = [exec.Ex.eq(agg.keys[i].1.clone(), exec.Ex.col(chosen[i], agg.keys[i].1.typ)) for i in 0..chosen.len()]
+    let only = Region { parts: [input.clone()], hung: [Hung { plan: move few_keys, join: JoinInfo { kind: .Semi, on: move on } }], all: [], ids: input.outputs() }
+    .Aggregate { input: .Region { inner: move only }, agg: move agg }
+}
+
+/// Whether anything in `p` gives something else each time it is read, as a sample does.
+priv fn draws_in(p: Plan) -> bool {
+    if p is .Scan { filter, .. } { if filter.any(|e: exec.Ex| -> bool { e.draws() }) { return true } }
+    own_expressions(p).any(|e: exec.Ex| -> bool { e.draws() }) || p.inputs().any(|i: Plan| -> bool { draws_in(i) })
+}
