@@ -155,6 +155,8 @@ SELECT column_name, data_type FROM information_schema.columns WHERE table_name =
 SELECT table_name, estimated_size, column_count FROM duckdb_tables();
 ```
 
+`iceberg_scan('t')` and `iceberg_snapshots('t')` take a table name or location as in DuckDB's Iceberg extension. `iceberg_scan` accepts `snapshot_from_id` and `snapshot_from_timestamp`; `allow_moved_paths` has no effect.
+
 Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `ENUM('a')` where the table stores `VARCHAR`). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
 
 `SUMMARIZE` computes per-column statistics in a single pass: min, max, approximate distinct count (exact up to 512 distinct values, ~2% standard error beyond), average, standard deviation, approximate quartiles, row count, and null percentage.
