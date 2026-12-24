@@ -43,6 +43,9 @@ priv struct Local {
     /// The local file that [[run_read]] read last, still open, as the next unit is likely one of it. At most one.
     priv file: Vec<std.os.Fd>,
     priv file_at: str = "",
+    /// The local file mapped last, likewise. At most one. On macOS a mapping can take over a millisecond.
+    priv map: Vec<std.ReadMap>,
+    priv map_at: str = "",
 }
 
 /// Closes the file that is still open.
@@ -50,6 +53,14 @@ priv fn close_file(mut n: Local) needs { std.sys.Fs } {
     n.file_at = ""
     let open: Vec<std.os.Fd> = std.mem.replace(mut n.file, Vec.new_linear<std.os.Fd>())
     open.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
+}
+
+/// Keeps `m`, a mapping of the file at `path`, in place of the one before.
+priv fn keep_map(mut n: Local, path: str, move m: std.ReadMap) {
+    let old: Vec<std.ReadMap> = std.mem.replace(mut n.map, Vec.new_linear<std.ReadMap>())
+    old.drain_with(|move x: std.ReadMap| { close_map(move x) })
+    n.map.push_linear(move m)
+    n.map_at = path.clone()
 }
 
 /// Says that this worker is awake. It must before it runs a job: others leave work to whoever sleeps.
@@ -390,11 +401,12 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.os.Fd>() }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k), file: Vec.new_linear<std.os.Fd>(), map: Vec.new_linear<std.ReadMap>() }
             io.begin()
             work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
-            let Local { file, .. } = move net
+            let Local { file, map, .. } = move net
+            map.drain_with(|move m: std.ReadMap| { close_map(move m) })
             file.drain_with(|move fd: std.os.Fd| { std.sys.Fs.close_quiet(move fd) })
             // After a failure there may be requests nobody waits for any more.
             io.reset()
@@ -1939,8 +1951,17 @@ priv fn plan_local<C, S: Sink<C>>(
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let from: view Source = plan.src[i]
     let m: std.ReadMap = open_map(from.at)?
-    defer close_map(move m)
-    let data: [u8] = m.view_of()
+    let done: Result<(), ScanError> = try plan_mapped(mut w, shared, mut io, mut net, lock, plan, pool, i, m.view_of())
+    // Its units are likely next.
+    keep_map(mut net, from.at, move m)
+    if done is .Err(e) { fail e }
+}
+
+/// Plans the local file number `i`, which holds `data`.
+priv fn plan_mapped<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, i: u64, data: [u8],
+) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let from: view Source = plan.src[i]
     if plan.files[i].format == .Orc {
         let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
         let read: Result<orc.File, u64> = orc.File.read(data, data.len()) catch { e => fail orc_error(from.at, e) }
@@ -1971,13 +1992,13 @@ priv fn run_local<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pa
         for c in 0..r.columns.len() { let _ = want_column(r, c, mut chunks) }
         let at: objstore.ReadPlan = objstore.plan_reads(chunks, 65_536, MOST_READ)
         let before: u64 = w.stats.cursors.bytes_used
-        let done: bool = w.used > 0 && w.used >= w.offered / 4 * 3 && at.total <= MOST_READ && run_read(mut w, shared, mut net, path, plan, pool, mut r, at)?
-        if !done { run_mapped(mut w, shared, path, plan, pool, mut r)? }
+        let done: bool = plan.opt.takes(.Reads) && w.used > 0 && w.used >= w.offered / 4 * 3 && at.total <= MOST_READ && run_read(mut w, shared, mut net, path, plan, pool, mut r, at)?
+        if !done { run_mapped(mut w, shared, mut net, path, plan, pool, mut r)? }
         w.offered = w.offered / 2 + at.total
         w.used = w.used / 2 + (w.stats.cursors.bytes_used - before)
         return
     }
-    run_mapped(mut w, shared, path, plan, pool, mut r)?
+    run_mapped(mut w, shared, mut net, path, plan, pool, mut r)?
 }
 
 /// Reads the chunks in `at` and runs a unit on them. Returns `false` if it needs a dictionary that isn't among them.
@@ -2008,10 +2029,12 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, pat
     false
 }
 
-priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: Plan, pool: objstore.Pool, mut r: Unit) needs { std.sys.Fs } fails { ScanError } {
-    let m: std.ReadMap = open_map(path)?
-    defer close_map(move m)
-    let data: [u8] = m.view_of()
+priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, mut net: Local, path: str, plan: Plan, pool: objstore.Pool, mut r: Unit) needs { std.sys.Fs } fails { ScanError } {
+    if net.map_at != path {
+        let m: std.ReadMap = open_map(path)?
+        keep_map(mut net, path, move m)
+    }
+    let data: [u8] = net.map[0].view_of()
     let at: objstore.ReadPlan = objstore.ReadPlan.identity(data.len())
     if r.avro is .Some(given) {
         let p: AvroPart = given.clone()
