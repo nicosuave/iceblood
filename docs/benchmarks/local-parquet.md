@@ -29,7 +29,7 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
 | **iceblood** | **5.3 s** | | |
-| ClickHouse | 6.0 s | 1.29x (slower on 13) | 0.97x (slower on 21) |
+| ClickHouse 26.12.2 | 6.0 s | 1.29x (slower on 13) | 0.97x (slower on 21) |
 | **iceblood, no data cache** | **7.3 s** | | |
 | Quixote, SQL | 9.4 s | 1.49x (slower on 10) | 1.12x (slower on 18) |
 | DuckDB 2.0.1 | 11.4 s | 1.95x (slower on 1) | 1.46x (slower on 2) |
@@ -44,6 +44,17 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 - **Hand-written plans**: Quixote and Polars run query plans written by hand for TPC-H, which skips SQL parsing and optimization. iceblood, DuckDB, ClickHouse and Quixote's SQL rows start from SQL text and go through their planners.
 - **DuckDB, metadata cache** has `parquet_metadata_cache` enabled.
 - **First runs** are not included. In an earlier run at SF10 on this laptop, iceblood 2bb1fd09 was slower than Quixote on the first run (0.77x to 0.85x), see [Quixote on local Parquet](quixote.md).
+
+## Setup
+
+| Engine | Version | Configuration |
+|---|---|---|
+| iceblood | 1ffc6b3f | Defaults; `--cache-memory 0` without the data cache |
+| Quixote | main, aed2abd (0.5.1) | SQL over opened scans; one runtime, no memory limit |
+| DuckDB | 2.0.1 | Defaults; the metadata cache rows set `parquet_metadata_cache = true` |
+| ClickHouse | `clickhouse-local` 26.12.2.9 | 18 threads, query condition cache off, other caches at their defaults |
+
+ClickHouse runs each query in a process of its own, with one untimed run before the three timed ones. The other engines run all queries in one process.
 
 ## Per-query latency
 

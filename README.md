@@ -18,7 +18,7 @@ Total time of all queries, warm, on an Apple M5 Pro laptop with 18 threads and 6
 | Quixote, SQL | 22.4 s | 2.1-3.0 GB | 9.4 s |
 | Polars, hand-written plans | 28.8 s | 14.1 GB | |
 | DuckDB 2.0.1 | 31.4 s | 7.5-7.9 GB | 11.4 s |
-| ClickHouse | | | 6.0 s |
+| ClickHouse 26.12.2 | | | 6.0 s |
 
 - **One round so far**: each query time is the median of three warm runs. [Per-query times](docs/benchmarks/local-parquet.md).
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default; the other engines read the files again from the OS page cache. Compare them with the row without the data cache.
