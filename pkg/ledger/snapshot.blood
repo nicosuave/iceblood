@@ -12,6 +12,8 @@ pub struct Work {
     pub deletes: Vec<(i32, iceberg.FileRecord)> = [],
     /// Files that are gone, data and deletes alike, or all of them.
     pub removed: Vec<str> = [],
+    /// The manifests that name those, as far as that is known. The others are read only if some aren't found there.
+    pub within: Vec<str> = [],
     pub all: bool = false,
     /// What the snapshot's summary says besides.
     pub notes: Vec<(str, str)> = [],
@@ -30,9 +32,6 @@ pub struct Work {
 
 /// How often an append is tried again when other writers get there first.
 priv const COMMIT_TRIES: u64 = 20
-/// The size that manifests are joined up to, and how many small ones it takes for that. Iceberg's defaults.
-priv const MANIFEST_BYTES: i64 = 8_388_608
-priv const MANY_MANIFESTS: u64 = 100
 
 /// A snapshot that is written but not yet committed.
 priv struct Draft {
@@ -158,17 +157,39 @@ fn manifests_at(o: Open, s: Snap, pool: objstore.Pool) -> Vec<iceberg.ManifestRe
     [iceberg.ManifestRecord { url: u.clone(), size: 0, spec_id: spec, snapshot: s.id } for u in s.manifests]
 }
 
-/// The data files called `urls`, and the delete files that are about one of those alone. Each comes with its
-/// partition spec.
-pub fn records_of(o: Open, urls: Vec<str>, pool: objstore.Pool) -> Vec<(i32, iceberg.FileRecord)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+/// Files with their partition specs, and the manifests that name them.
+pub struct Found {
+    pub files: Vec<(i32, iceberg.FileRecord)> = [],
+    pub within: Vec<str> = [],
+}
+
+/// The data files called `urls`, and the delete files that are about one of those alone.
+pub fn records_of(o: Open, urls: Vec<str>, pool: objstore.Pool) -> Vec<(i32, iceberg.FileRecord)> needs { objstore.Host, std.sys.Fs } fails { LedgerError } { find_records(o, urls, [], pool)?.files }
+
+/// The same for files that a scan with filters `preds` found, which rule out most manifests, as they did for the scan.
+pub fn find_records(o: Open, urls: Vec<str>, preds: Vec<iceberg.Pred>, pool: objstore.Pool) -> Found needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let want: Map<str, bool> = Map.new()
     for u in urls { want.insert(u.clone(), true) }
-    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_of(o, pool)? if m.added + m.existing > 0]
-    let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, ms, pool)?
-    let out: Vec<(i32, iceberg.FileRecord)> = []
-    for i in 0..ms.len() {
-        for f in files[i] {
-            if f.status != .Deleted && want.contains(if f.content == .Data { f.url } else { f.referenced ?? "" }) { out.push((ms[i].spec_id, f.clone())) }
+    let by: Vec<iceberg.Pred> = preds.clone()
+    iceberg.prepare(o.table, mut by)
+    let (likely, others): (Vec<iceberg.ManifestRecord>, Vec<iceberg.ManifestRecord>) = ([], [])
+    for m in manifests_of(o, pool)? {
+        if m.added + m.existing == 0 { continue }
+        if by.len() == 0 || iceberg.manifest_may_match(o.table, m.brief(), by) { likely.push(m.clone()) } else { others.push(m.clone()) }
+    }
+    let out = Found {}
+    let left: u64 = want.len()
+    for ms in [move likely, move others] {
+        if left == 0 { break }
+        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, ms, pool)?
+        for i in 0..ms.len() {
+            let n: u64 = out.files.len()
+            for f in files[i] {
+                if f.status == .Deleted || !want.contains(if f.content == .Data { f.url } else { f.referenced ?? "" }) { continue }
+                if f.content == .Data { left = std.u64.saturating_sub(left, 1) }
+                out.files.push((ms[i].spec_id, f.clone()))
+            }
+            if out.files.len() > n { out.within.push(ms[i].url.clone()) }
         }
     }
     out
@@ -222,8 +243,7 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
     let (plus, minus): (Tally, Tally) = (Tally {}, Tally {})
     if w.added.len() > 0 {
         for f in w.added { count_file(mut plus, f) }
-        let (b, m) = iceberg.write_manifest(head_for(o, w.spec_id, false)?, stamped(w.added, id))
-        made.push((move m, move b))
+        for x in write_clustered(o, head_for(o, w.spec_id, false)?, stamped(w.added, id), .None, 0) { made.push(x.clone()) }
     }
     let specs: Vec<i32> = [s for (s, _) in w.deletes]
     specs.sort()
@@ -231,8 +251,7 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
     for s in specs {
         let mine: Vec<iceberg.FileRecord> = [f.clone() for (k, f) in w.deletes if k == s]
         for f in mine { count_file(mut plus, f) }
-        let (b, m) = iceberg.write_manifest(head_for(o, s, true)?, stamped(mine, id))
-        made.push((move m, move b))
+        for x in write_clustered(o, head_for(o, s, true)?, stamped(mine, id), .None, 0) { made.push(x.clone()) }
     }
     let old: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_of(o, pool)? if m.added + m.existing > 0]
     if w.replaced.len() > 0 {
@@ -244,31 +263,37 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
     if w.all || w.removed.len() > 0 {
         let gone: Map<str, bool> = Map.new()
         for u in w.removed { gone.insert(u.clone(), true) }
-        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, old, pool)?
         let left: u64 = w.removed.len()
-        for i in 0..old.len() {
-            let out: Vec<iceberg.FileRecord> = []
-            let hits: u64 = 0
-            for f in files[i] {
-                if f.status == .Deleted { continue }
-                let g: iceberg.FileRecord = f.clone()
-                g.status = .Existing
-                if w.all || gone.contains(removal_name(f)) {
-                    count_file(mut minus, f)
-                    hits += 1
-                    g.status = .Deleted
-                    g.snapshot = .Some(id)
+        // Another commit may have moved them to other manifests since.
+        let (first, others): (Vec<iceberg.ManifestRecord>, Vec<iceberg.ManifestRecord>) = ([], [])
+        for m in old { if w.all || w.within.len() == 0 || w.within.contains(m.url) { first.push(m.clone()) } else { others.push(m.clone()) } }
+        for some in [move first, move others] {
+            if !w.all && left == 0 { kept.append_cloned(some); continue }
+            let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, some, pool)?
+            for i in 0..some.len() {
+                let out: Vec<iceberg.FileRecord> = []
+                let hits: u64 = 0
+                for f in files[i] {
+                    if f.status == .Deleted { continue }
+                    let g: iceberg.FileRecord = f.clone()
+                    g.status = .Existing
+                    if w.all || gone.contains(removal_name(f)) {
+                        count_file(mut minus, f)
+                        hits += 1
+                        g.status = .Deleted
+                        g.snapshot = .Some(id)
+                    }
+                    out.push(move g)
                 }
-                out.push(move g)
+                if hits == 0 { kept.push(some[i].clone()); continue }
+                left = std.u64.saturating_sub(left, hits)
+                let (b, m) = iceberg.write_manifest(head_for(o, some[i].spec_id, some[i].deletes)?, out)
+                made.push((move m, move b))
             }
-            if hits == 0 { kept.push(old[i].clone()); continue }
-            left = std.u64.saturating_sub(left, hits)
-            let (b, m) = iceberg.write_manifest(head_for(o, old[i].spec_id, old[i].deletes)?, out)
-            made.push((move m, move b))
         }
         if !w.all && left > 0 { fail .Conflict { name: o.name.clone() } }
     } else { kept = old.clone() }
-    join_small(o, id, mut kept, mut made, pool)?
+    join_small(o, mut kept, mut made, pool)?
     let things: Vec<(str, Vec<u8>)> = []
     let list: Vec<iceberg.ManifestRecord> = []
     for i in 0..made.len() {
@@ -337,33 +362,28 @@ priv fn stamped(fs: Vec<iceberg.FileRecord>, id: i64) -> Vec<iceberg.FileRecord>
 }
 
 /// Joins small manifests once there are many, as Iceberg's MergeAppend does, so that a table with many small
-/// inserts doesn't get slower and slower to plan.
-priv fn join_small(o: Open, id: i64, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec<(iceberg.ManifestRecord, Vec<u8>)>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+/// inserts doesn't get slower and slower to plan. The joined ones are clustered by partition, and those that are clustered
+/// already are left alone.
+priv fn join_small(o: Open, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec<(iceberg.ManifestRecord, Vec<u8>)>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+    if std.text.lower(o.prop("commit.manifest-merge.enabled", "true")) == "false" { return }
+    let many: u64 = std.num.max(o.number("commit.manifest.min-count-to-merge", MANY_MANIFESTS), 2).to_u64()
     let groups: Vec<(i32, bool)> = []
     for m in kept { if !groups.contains((m.spec_id, m.deletes)) { groups.push((m.spec_id, m.deletes)) } }
     for (spec, deletes) in groups {
-        let small: Vec<iceberg.ManifestRecord> = [m.clone() for m in kept if m.spec_id == spec && m.deletes == deletes && m.size < MANIFEST_BYTES]
-        if small.len() < MANY_MANIFESTS { continue }
-        kept = [m.clone() for m in kept if !(m.spec_id == spec && m.deletes == deletes && m.size < MANIFEST_BYTES)]
-        let files: Vec<Vec<iceberg.FileRecord>> = read_all_records(o, small, pool)?
-        let batch: Vec<iceberg.FileRecord> = []
+        let (small, others): (Vec<iceberg.ManifestRecord>, Vec<iceberg.ManifestRecord>) = ([], [])
+        for m in kept { if m.spec_id == spec && m.deletes == deletes && is_small(o, m) { small.push(m.clone()) } else { others.push(m.clone()) } }
+        if small.len() < many { continue }
+        kept = move others
+        let live: Vec<iceberg.FileRecord> = []
         let bytes: i64 = 0
-        for i in 0..small.len() {
-            for f in files[i] {
-                if f.status == .Deleted { continue }
-                let g: iceberg.FileRecord = f.clone()
-                g.status = .Existing
-                batch.push(move g)
-            }
-            bytes += small[i].size
-            if batch.len() == 0 || (bytes < MANIFEST_BYTES && i + 1 < small.len()) { continue }
-            let (b, m) = iceberg.write_manifest(head_for(o, spec, deletes)?, batch)
-            made.push((move m, move b))
-            batch.clear()
-            bytes = 0
-        }
+        for m in small { bytes += m.size }
+        each_live(o, small, pool, |f: iceberg.FileRecord| {
+            let g: iceberg.FileRecord = f.clone()
+            g.status = .Existing
+            live.push(move g)
+        })?
+        if live.len() > 0 { for x in write_clustered(o, head_for(o, spec, deletes)?, move live, .Some([]), bytes) { made.push(x.clone()) } }
     }
-    let _ = id
 }
 
 /// The snapshot's summary, with the names that Iceberg's writers use.

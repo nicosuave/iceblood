@@ -93,6 +93,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 - **Bandwidth-bound**: The limit starts at 32 connections (two per worker on larger machines) and rises only while delivered bandwidth rises with it. If a higher limit lowers bandwidth, as on many client links, it is reduced.
 - **Latency-bound**: The limit grows 2 to 4 times within a round trip while requests spend most of their time waiting for the first byte, or while connections run near S3's per-connection rate.
 - **Small requests**: Reads up to 64 KiB, `HEAD` requests, and catalog calls are exempt, so footers and page indexes never queue behind column data. Reads under 1 MiB count for part of a connection.
+- **Sharing**: Connections are divided evenly among the workers that issue requests. A worker with more reads queued than its share, as for the last row group of a scan, also uses connections that the others leave idle.
 
 ## CLI tuning flags
 

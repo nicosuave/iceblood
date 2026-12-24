@@ -18,6 +18,7 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 - **Built-in search**: Full-text search with BM25 ranking and optional Puffin inverted indexes, plus exact and IVF-indexed approximate vector nearest-neighbor search.
 - **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit (see [Memory](docs/performance.md#memory) for exceptions).
 - **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
+- **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server (see [WebAssembly](docs/webassembly.md)).
 
 ## Quick start
 
@@ -105,6 +106,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Tables and maintenance](docs/tables.md) — DDL, DML, views, time travel, changelogs, metadata tables, and compaction
 - [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Arrow over HTTP, auth/TLS, and ADBC clients
+- [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
 - [Architecture](docs/architecture.md) — query lifecycle and package overview
 

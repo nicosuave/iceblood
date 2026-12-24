@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """count(*) over a table with 300 MB of position delete files, which is all that the query reads.
 
-usage: S3SIM=.. large_deletes.py ICEBLOOD.. [--rounds N] [--net OPTIONS]
+usage: S3SIM=.. large_deletes.py ICEBLOOD.. [--rounds N] [--net OPTIONS] [--no-sizes]
 
 Four delete files of 13 to 132 MB with incompressible positions, one for each data file, in row groups of 1M rows. The store waits 100 ms and
 sends 50 MB/s over a connection, 1,200 MB/s in all: the ratio of latency to link of an EC2 instance at 25 ms and 40 Gbit/s, slow enough for a
-container of 4 cores. A second round runs over a client's link (40 ms, 88 MB/s), where nothing may get worse. Prints medians. Needs pyiceberg."""
+container of 4 cores. A second round runs over a client's link (40 ms, 88 MB/s), where nothing may get worse. `--no-sizes` leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
 import argparse,json,os,re,shutil,socket,random,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
-ap.add_argument('--net',action='append'); a=ap.parse_args()
+ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); a=ap.parse_args()
 NETS=a.net or ['latency-us=100000&jitter-us=5000&conn-mbps=50&total-mbps=1200','latency-us=40000&jitter-us=0&conn-mbps=22&total-mbps=88']
 SIM=os.environ['S3SIM']; ROOT=tempfile.mkdtemp(prefix='iceblood-large-deletes-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
@@ -29,7 +29,7 @@ try:
                 x=at[k:k+1_000_000]; w.write_table(pa.table([pa.DictionaryArray.from_arrays(np.zeros(len(x),np.int32),[p]).cast(pa.string()),pa.array(x)],schema=schema))
         m=pq.ParquetFile(R+d).metadata; sizes={f:sum(m.row_group(g).column(c).total_compressed_size for g in range(m.num_row_groups)) for c,f in ((0,2147483546),(1,2147483545))}
         made.append(DataFile.from_args(content=DataFileContent.POSITION_DELETES,file_path='s3://'+d,file_format=FileFormat.PARQUET,partition=Record(),record_count=gone,file_size_in_bytes=os.path.getsize(R+d),
-            column_sizes=sizes,lower_bounds={2147483546:p.encode()},upper_bounds={2147483546:p.encode()}))
+            column_sizes=None if a.no_sizes else sizes,lower_bounds={2147483546:p.encode()},upper_bounds={2147483546:p.encode()}))
     t.add_files(paths); w=Work(t.refresh()); w.commit(made); w.finish()
     # A REST catalog of files, since listing a directory would bring the footers early.
     c=R+'wh/cat/v1/'; os.makedirs(c+'namespaces/d/tables'); open(c+'config','w').write('{"defaults":{},"overrides":{}}')

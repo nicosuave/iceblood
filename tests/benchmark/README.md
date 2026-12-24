@@ -14,6 +14,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
 | `local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..` | Latency of iceblood, Quixote and DuckDB over the same local Parquet files, with result verification |
 | `make_local.py SUITE SF DIR EXTENSION` | Writes the Parquet files and reference database for `local_parquet.py` |
+| `stages.py BINARY QUERY.sql [WORKERS]` | CPU time per package and function, and idle cores during serial parts, from `perf` samples |
 | `memory.py` | Resident memory of `iceblood serve` after each query |
 
 Full SF10 run on four cores, with the store on the last core:
