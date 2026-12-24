@@ -81,7 +81,7 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 | ClickHouse 26.12.4 | 2.6x | 2.0x | 3.3x | 2.7x |
 
 - Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and 98 of 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md) (ClickHouse is faster on Q51 warm; ClickHouse cannot run 5 of the 99 queries).
-- **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.23x on TPC-H SF10, 1.54x on TPC-DS SF10 and 1.49x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.15x, 1.31x and 0.88x: DuckDB is faster on 72 of 99 queries at SF1. With process startup excluded and warm metadata in both engines, SF1 is 1.47x. See [DuckDB scan configurations](docs/benchmarks/conditions.md).
+- **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.57x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.92x: DuckDB is faster on 64 of 99 queries at SF1. With process startup excluded and warm metadata in both engines, SF1 is 1.53x. See [DuckDB scan configurations](docs/benchmarks/conditions.md).
 - Similar speedups hold on [harder file layouts](docs/benchmarks/tpch-sf10-layouts.md) and under [up to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md).
 - **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
 
