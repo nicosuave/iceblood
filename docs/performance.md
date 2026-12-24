@@ -38,7 +38,7 @@ Reading the output:
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
 - **`memory`**: Peak private memory of the process (RSS without mapped files; footprint on macOS), sampled every 10 ms, and the part of it that was cache. Then the peak of what is counted: tables and hash tables, bytes fetched but not decoded, and delete bitmaps. The peaks need not coincide.
 - **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. High time to first byte indicates store latency; long receive time indicates a bandwidth bound.
-- **`workers decoded ... waited`**: Summed over worker threads; separates I/O stall from decode CPU.
+- **`workers decoded ... waited`**: Wall time summed over worker threads. `decoded` covers the scan's jobs without the pipeline steps after it, so it includes time without a core when there are more threads than cores. On Linux the line also gives the CPU time of the scan's workers, network code and later steps included, and how long they were runnable without a core.
 - **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
 - **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
 
@@ -84,7 +84,7 @@ sort 1 keys
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
 | `races`, `race_wins` | Second connections dialed beside one that was not answered, and how often another connection was ready first |
 | `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
-| `send_wait_ns`, `away_ns` | Longest time a request waited before it left, and longest time a worker stayed away from connections in use |
+| `send_wait_ns`, `limit_wait_ns`, `away_ns` | Longest time a request waited before it left, the longest wait for the limit on bulk requests within that, and longest time a worker stayed away from connections in use |
 
 ## Request concurrency
 
