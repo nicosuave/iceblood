@@ -109,6 +109,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `gaps.py BIN SEED N`: intervals between moments: gaps by `LAG`, spans of groups, their least and greatest, order, groups and comparisons.
 - `huge_partitions.py BIN SEED N`: random windows whose partitions are larger than `--memory`, without `PARTITION BY`, with few partitions or with one that has most rows, against DuckDB. Run it on a build of tiny.sh too.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, and `arg_min` and the like by numbers, strings and structs of up to five fields, with and without groups, filters, joins and unions, against DuckDB.
+- `by_several.py BIN SEED N`: random `arg_min`, `arg_max`, `first` and `last` by one to seven values of any type, of values and of structs of up to eight fields, with filters, groups, `ROLLUP`, joins, unions and little memory, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
 - `turned.py BIN SEED N`: random left and right joins of a small side with a larger one, on keys, ranges and `OR`, below and above other joins, aggregates, windows and limits, against DuckDB. It fails too when hardly any plan builds the kept side.
