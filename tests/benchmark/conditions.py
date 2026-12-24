@@ -46,6 +46,8 @@ ap.add_argument("--iceblood", default="iceblood")
 ap.add_argument("--cpus", default="0-2")
 ap.add_argument("--rounds", type=int, default=2)
 ap.add_argument("--queries", default="", help="numbers with commas (default all)")
+ap.add_argument("--other-duckdb", default="", metavar="NAME=PYTHON=EXTENSIONS", help="another DuckDB version to scan Parquet: an interpreter that has it, and its extension directory")
+ap.add_argument("--only", default="", help="variants to run, with semicolons (default all)")
 ap.add_argument("--latency-us", type=int, default=20000)
 ap.add_argument("--jitter-us", type=int, default=0)
 ap.add_argument("--conn-mbps", type=int, default=100)
@@ -104,6 +106,12 @@ def parquet(t):
 # Table function and extra settings of each DuckDB variant.
 VIEWS = {"DuckDB, Iceberg": (iceberg, []), "DuckDB, Parquet": (parquet, []),
          "DuckDB, Iceberg, metadata cache": (iceberg, CACHES), "DuckDB, Parquet, metadata cache": (parquet, CACHES)}
+PYTHON = {}  # Interpreter and extension directory of the variants of another version.
+if a.other_duckdb:
+    name, *where = a.other_duckdb.split("=")
+    for e in ("DuckDB, Parquet", "DuckDB, Parquet, metadata cache"):
+        other = e.replace("DuckDB", f"DuckDB {name}")
+        VIEWS[other], PYTHON[other] = VIEWS[e], where
 
 
 def over_files(sql):
@@ -147,8 +155,11 @@ def run(engine, sql):
     else:
         names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
         source, more = VIEWS[engine]
-        x = {"setup": setup + more, "views": [f"CREATE VIEW {t} AS FROM {source(t)}" for t in names], "sql": sql}
-        r = subprocess.run(["taskset", "-c", a.cpus, sys.executable, "-c", DUCK, json.dumps(x)], env=env, capture_output=True, text=True)
+        python, extensions = PYTHON.get(engine, (sys.executable, a.extensions))
+        base = setup if engine not in PYTHON else [f"SET extension_directory='{extensions}'"] + [
+            q for q in setup if not re.match("LOAD (avro|iceberg)|SET extension_directory", q)]
+        x = {"setup": base + more, "views": [f"CREATE VIEW {t} AS FROM {source(t)}" for t in names], "sql": sql}
+        r = subprocess.run(["taskset", "-c", a.cpus, python, "-c", DUCK, json.dumps(x)], env=env, capture_output=True, text=True)
         beside, took = map(float, r.stdout.split()[-2:]) if r.returncode == 0 else (0, 0)
     if r.returncode:
         sys.exit(f"{engine}: {r.stderr[-1000:]}")
@@ -172,7 +183,7 @@ check_paths()
 ask(f"set?latency-us={a.latency_us}&jitter-us={a.jitter_us}&conn-mbps={a.conn_mbps}&total-mbps={a.total_mbps}&fail-every=0", True)
 OURS = ["iceblood, Iceberg", "iceblood, Parquet"]
 WARM = ["iceblood, Iceberg, warm metadata", "iceblood, Parquet, warm metadata"]
-engines = [*OURS, *WARM, *VIEWS]
+engines = [e for e in [*OURS, *WARM, *VIEWS] if not a.only or e in a.only.split(";")]
 times = {e: {} for e in engines}
 beside = {e: {} for e in engines}
 WORD = {**{e: "startup" for e in OURS}, **{e: "bind" for e in WARM}, **{e: "CREATE VIEW" for e in VIEWS}}
@@ -204,12 +215,18 @@ def both(e, sign=1):
 
 print()
 for e, (_, caches) in VIEWS.items():
-    for o in OURS:
+    if e not in engines:
+        continue
+    for o in [o for o in OURS if o in engines]:
         compare(o, times[o], e, times[e])
         compare(f"{o}, excl. startup", both(o, -1), e, times[e])
     if caches:
-        for o in OURS:
+        for o in [o for o in OURS if o in engines]:
             compare(o, times[o], f"{e}, incl. CREATE VIEW", both(e))
-        for o in WARM:
+        for o in [o for o in WARM if o in engines]:
             compare(o, times[o], e, times[e])
             compare(f"{o}, incl. bind", both(o), f"{e}, incl. CREATE VIEW", both(e))
+for e in PYTHON:
+    first = re.sub(r"^DuckDB [^,]*", "DuckDB", e)
+    if e in engines and first in engines:
+        compare(e, times[e], first, times[first])
