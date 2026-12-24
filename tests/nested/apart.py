@@ -18,7 +18,7 @@ def typ(d):
 def make(t):
     if isinstance(t,str): return R.choice(LEAF[t])
     if t[0]=='list':
-        if t[1]=='int' and R.random()<.4: return R.choice(['l','list_transform(l, lambda x: x + n)','l[1:2]'])
+        if t[1]=='int' and R.random()<.4: return R.choice(['l','list_transform(l, lambda x: x + n)','list_transform(l, lambda x: x + 1)','l[1:2]'])
         if t[1]=='text' and R.random()<.4: return 's'
         return '['+', '.join(make(t[1]) for _ in range(R.randint(1,3)))+']'
     return '{'+', '.join(f"'{f}': {make(x)}" for f,x in t[1])+'}'
@@ -49,7 +49,7 @@ def query():
     k=R.random()
     if k<.3:
         t=typ(3); e=make(t)
-        return f"select i, {take('x',t)} p, {take('x',t)} q from (select i, {e} x from {src}) where i % {R.randint(1,5)} = 0"
+        return f"select i, {take('x',t)} p, {R.choice([take('x',t),'x'])} q from (select i, {e} x from {src}) where i % {R.randint(1,5)} = 0"
     if k<.4:
         t=typ(2); return f"select x, count(*) c, min(i) m from (select i, {make(t)} x from {src}) group by x"
     if k<.5:
