@@ -32,6 +32,10 @@ pub struct Chunk {
     priv piece: u64 = 0,
     /// What its rows cover of the key by which a run was partitioned.
     priv span: Option<KeySpan> = .None,
+    /// Where its bytes are when they stayed in memory, see [[Held]]. It has no file then.
+    priv held: Option<u64> = .None,
+    /// For columns whose strings are not among its bytes, which of [[Held]]'s lists has them. Empty if there are none.
+    priv texts: Vec<Option<u64>> = [],
 }
 
 /// How a query's temporary files are kept.
@@ -48,12 +52,14 @@ pub struct Disk {
     /// Bytes written to the files, and read back.
     priv wrote: std.sync.Atomic<u64>,
     priv read: std.sync.Atomic<u64>,
+    /// What didn't have to go to a file.
+    priv held: Held,
 }
 
 /// Bytes that went to temporary files until now, and that came back from them.
 pub fn Context.spilled(cx: Context) -> (u64, u64) { (cx.disk.wrote.load(.Relaxed), cx.disk.read.load(.Relaxed)) }
 
-priv fn no_disk() -> Disk { Disk { memory: std.u64.MAX, root: "", dir: "", made: false, pinned: .None, next: std.sync.Atomic.new(0u64), wrote: std.sync.Atomic.new(0u64), read: std.sync.Atomic.new(0u64) } }
+priv fn no_disk() -> Disk { Disk { memory: std.u64.MAX, root: "", dir: "", made: false, pinned: .None, next: std.sync.Atomic.new(0u64), wrote: std.sync.Atomic.new(0u64), read: std.sync.Atomic.new(0u64), held: Held.new() } }
 
 /// Keeps the query near `bytes` of memory by moving what it gathers to files in a new directory
 /// under `dir`. [[Context.close]] removes them.
@@ -94,7 +100,7 @@ pub fn Context.held(cx: Context) -> u64 {
     for d in cx.dicts { out += d.size() }
     for x in cx.nests { out += x.size() }
     for x in cx.indexes { out += x.size() }
-    out
+    out + cx.disk.held.size()
 }
 
 /// What a table takes in memory, or would take if it were there.
@@ -102,6 +108,7 @@ pub fn Context.size(cx: Context, table: u64) -> u64 {
     let r: view Rows = cx.stores[cx.tables[table].store]
     let out: u64 = 0
     for k in r.chunks { out += chunk_size(k) }
+    out += cx.disk.held.texts_size(r.chunks)
     for c in r.cols {
         out += c.bytes()
         if c.typ.is_bytes() && c.vals.len() > 0 { out += if cx.nest_of(c) is .Some(k) { cx.nests[k].size() } else { cx.dicts[c.dict].size() } }
@@ -123,6 +130,7 @@ pub fn Context.too_large(cx: Context, table: u64) -> bool {
 
 /// Moves tables to disk until those in memory and `more` bytes to come take at most half of it, except the ones in `keep`.
 pub fn Context.settle(mut cx: Context, keep: Vec<u64>, more: u64 = 0) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    if cx.disk.memory != std.u64.MAX && cx.held() + more > cx.disk.memory / 2 { cx.put_down()? }
     while cx.disk.memory != std.u64.MAX && cx.held() + more > cx.disk.memory / 2 {
         let best: Option<u64> = .None
         let most: u64 = 0
@@ -454,6 +462,8 @@ pub struct Leaving {
     /// The next piece and its next row.
     priv next: u64,
     priv at: u64,
+    /// As in [[Chunk]], by the worker's own lists.
+    priv texts: Vec<Option<u64>> = [],
 }
 
 /// Bytes to put in one file of collected rows, about.
@@ -466,11 +476,13 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
         if w.leaving.try_pop() is .Some(given) {
             let l: Leaving = given
             let kept: view Vec<bool> = cx.progs[w.branch].kept
-            let path: str = cx.new_path()
+            // While there is room, each stretch has a buffer of its own that stays in memory, so that it can go by itself.
+            let stays: bool = !w.pressed && cx.may_hold(l.rows.cols.len() * std.num.min(l.rows.n, CHUNK) * 4, w.ended)
+            let path: str = if stays { "" } else { cx.new_path() }
             let bytes: Vec<u8> = []
             let place: Vec<i64> = std.mem.replace<Vec<i64>>(mut l.place, [])
             let before: u64 = w.chunks.len()
-            while l.next + 1 < l.starts.len() && bytes.len() < FILE_BYTES {
+            while l.next + 1 < l.starts.len() && (if stays { w.chunks.len() == before } else { bytes.len() < FILE_BYTES }) {
                 let (k, from): (u64, u64) = (l.next, l.starts[l.next] + l.at)
                 let n: u64 = if k < kept.len() && kept[k] { 0 } else { std.num.min(l.starts[k + 1] - from, CHUNK) }
                 if n == 0 {
@@ -488,9 +500,19 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                 }
             }
             l.place = move place
+            for i in before..w.chunks.len() {
+                w.chunks[i].1.texts = l.texts.clone()
+                if stays { w.chunks[i].1.held = .Some(w.held.len()) }
+            }
             if l.next + 1 < l.starts.len() { w.leaving.push(move l) } else if kept.len() > 0 { w.pass_kept(cx, move l) }
             // Rows whose columns have one value each take no bytes, but their file is looked for.
             if w.chunks.len() == before { continue }
+            if stays {
+                let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
+                // Without the room it had to grow.
+                w.held.push(bytes.clone())
+                continue
+            }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
             return .Some(scan.Write { path: move path, bytes: move bytes })
         }
@@ -540,7 +562,8 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
                 words = move by
                 starts = move ends
             }
-            w.leaving.push(Leaving { rows: move r, names: move names, own: move own, list: move list, starts: move starts, words: move words, place: [], next: 0, at: 0 })
+            let texts: Vec<Option<u64>> = w.share_texts(cx, mut r, mut names, own)
+            w.leaving.push(Leaving { rows: move r, names: move names, own: move own, list: move list, starts: move starts, words: move words, place: [], next: 0, at: 0, texts: move texts })
             w.forget(cx)
             w.floor = w.gathered(p)
             return
@@ -983,6 +1006,7 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
         // That may be room enough for a while.
         if w.fed < had / 2 { return }
     }
+    w.pressed = tight
     w.flush(cx)
 }
 
@@ -1029,10 +1053,26 @@ priv fn decode(s: Seg, n: u64, b: [u8]) -> (Col, parquet.StrTable) {
 }
 
 /// Reads the columns of a stretch that `want` names, and leaves the others empty. `want` may be short, as
-/// a table can gain columns after others were made over its rows.
-priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>) -> (Rows, Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
+/// a table can gain columns after others were made over its rows. With `bare`, strings that aren't among its bytes are left out,
+/// and numbered as in [[Held.names]].
+priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>, bare: bool = false) -> (Rows, Vec<parquet.StrTable>) needs { std.sys.Fs } fails { Error } {
     let out = Rows { n: k.n, cols: [] }
     let names: Vec<parquet.StrTable> = []
+    if k.held is .Some(h) {
+        for c in 0..k.segs.len() {
+            let s: Seg = k.segs[c]
+            if want is .Some(w) && !(c < w.len() && w[c]) {
+                out.cols.push(Col.new(s.typ, 0))
+                names.push(parquet.StrTable.new())
+                continue
+            }
+            let (col, t) = decode(s, k.n, disk.held.bytes[h][s.at..s.at + seg_bytes(s, k.n)])
+            out.cols.push(move col)
+            names.push(move t)
+        }
+        disk.held.name(k, mut out, mut names, bare)
+        return (move out, move names)
+    }
     let fd: std.os.Fd = std.sys.Fs.open(k.path, .Read) catch { e => fail .Disk { what: "$e" } }
     let bad: Option<str> = .None
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1064,6 +1104,7 @@ priv fn read_chunk(disk: Disk, k: Chunk, want: Option<view Vec<bool>>) -> (Rows,
     }
     std.sys.Fs.close(move fd) catch { _ => {} }
     if bad is .Some(why) { fail .Disk { what: why } }
+    disk.held.name(k, mut out, mut names, bare)
     (move out, move names)
 }
 
@@ -1126,6 +1167,7 @@ pub fn Context.load_loosely(mut cx: Context, table: u64) needs { std.sys.Fs, std
     let chunks: Vec<Chunk> = std.mem.replace<Vec<Chunk>>(mut cx.stores[store].chunks, [])
     let out: Rows = cx.gather(chunks, [c.typ for c in cx.stores[store].cols], true)?
     cx.stores[store] = move out
+    cx.let_go()
 }
 
 /// A decoded chunk, with its strings by column.
@@ -1141,8 +1183,10 @@ priv struct Loaded {
 pub fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>, loosely: bool = false, within: Option<Within> = .None) -> Rows needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     let c: view Context = cx
     let every: Vec<u64> = [i for i in 0..chunks.len()]
+    // Strings that stretches have in common aren't needed once more for each.
+    let bare: bool = within is .None
     let all: Vec<Loaded> = std.tasks.par_map_dynamic<u64, Loaded>(every, 1, |i: u64| -> Loaded {
-        let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(c.disk, chunks[i], .None)
+        let got: Result<(Rows, Vec<parquet.StrTable>), Error> = try read_chunk(c.disk, chunks[i], .None, bare)
         match move got {
             .Ok((rows, names)) => {
                 let kept: Rows = if within is .Some(w) { w.filter(chunks[i], move rows, names) } else { move rows }
@@ -1158,10 +1202,25 @@ pub fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>, loo
     }
     let columns: Vec<Joined> = []
     for k in 0..kinds.len() {
-        let one = Joined { col: Col.new(kinds[k], 0), parts: [], names: [], table: parquet.StrTable.gone() }
-        for x in mut all {
-            one.parts.push(std.mem.replace<Col>(mut x.rows.cols[k], Col.new(kinds[k], 0)))
-            if kinds[k].is_bytes() { one.names.push(std.mem.replace<parquet.StrTable>(mut x.names[k], parquet.StrTable.gone())) }
+        let one = Joined { col: Col.new(kinds[k], 0), parts: [], names: [], of: [], table: parquet.StrTable.gone() }
+        let common: Vec<u64> = []
+        for i in 0..all.len() {
+            one.parts.push(std.mem.replace<Col>(mut all[i].rows.cols[k], Col.new(kinds[k], 0)))
+            if !kinds[k].is_bytes() { continue }
+            if bare { if cx.disk.held.names_of(chunks[i], k) is .Some(t) {
+                if index_in(common, t) is .None {
+                    common.push(t)
+                    one.names.push(cx.disk.held.names[t].clone())
+                }
+                one.of.push(index_in(common, t) ?? 0)
+                continue
+            } }
+            one.of.push(NO_NAME)
+        }
+        for i in 0..one.of.len() {
+            if one.of[i] != NO_NAME { continue }
+            one.of[i] = one.names.len()
+            one.names.push(std.mem.replace<parquet.StrTable>(mut all[i].names[k], parquet.StrTable.gone()))
         }
         columns.push(move one)
     }
@@ -1179,13 +1238,15 @@ pub fn Context.gather(mut cx: Context, chunks: Vec<Chunk>, kinds: Vec<Type>, loo
 priv struct Joined {
     col: Col,
     parts: Vec<Col>,
+    /// The strings of the parts, and which of them each part has.
     names: Vec<parquet.StrTable>,
+    of: Vec<u64>,
     table: parquet.StrTable,
 }
 
 priv fn Joined.join(mut x: Joined, n: u64, loosely: bool) needs { std.tasks.Tasks } {
     let maps: Vec<Vec<i64>> = []
-    if x.col.typ.is_bytes() {
+    if x.col.typ.is_bytes() && x.names.len() == 1 && x.of.len() > 1 { x.table = std.mem.replace<parquet.StrTable>(mut x.names[0], parquet.StrTable.gone()) } else if x.col.typ.is_bytes() {
         // The first takes in the others when there are few strings.
         let each: Vec<parquet.StrTable> = [parquet.StrTable.new()]
         let some: u64 = 0
@@ -1200,7 +1261,7 @@ priv fn Joined.join(mut x: Joined, n: u64, loosely: bool) needs { std.tasks.Task
     x.col.vals.reserve(n)
     for i in 0..x.parts.len() {
         let part: Col = std.mem.replace<Col>(mut x.parts[i], Col.new(x.col.typ, 0))
-        if maps.len() > 0 && maps[i + 1].len() > 0 { renumber(mut part, maps[i + 1]) }
+        if maps.len() > 0 && maps[x.of[i] + 1].len() > 0 { renumber(mut part, maps[x.of[i] + 1]) }
         x.col.join(part)
     }
 }
@@ -1376,11 +1437,12 @@ priv struct Written {
 
 /// A table of the rows of others, which have the same columns in the same places. It has the first
 /// one's numbers.
-pub fn Context.stack(mut cx: Context, all: Vec<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+pub fn Context.stack(mut cx: Context, all: Vec<u64>, last: bool = false) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if all.len() == 1 { return all[0] }
     let some: bool = false
     for t in all { some = some || cx.on_disk(t) }
     if !some {
+        if cx.put_together(all, last) is .Some(t) { return t }
         let out: u64 = all[0]
         for i in 1..all.len() { out = set_op_here(mut cx, .UnionAll, out, all[i])? }
         return out
@@ -1395,6 +1457,45 @@ pub fn Context.stack(mut cx: Context, all: Vec<u64>) -> u64 needs { std.sys.Fs, 
     let same: bool = all.all(|t: u64| -> bool { cx.stores[cx.tables[t].store].lead == lead })
     let out: u64 = cx.disk_table(all[0], n, move chunks)
     if same { cx.stores[cx.tables[out].store].lead = move lead }
+    out
+}
+
+/// The rows of tables in memory with the same columns, copied once. As with [[Context.load_loosely]], equal strings may have
+/// several numbers, if they had in one of the tables. With `last` nobody reads the tables after this, and they are emptied.
+/// `.None` if the columns differ.
+priv fn Context.put_together(mut cx: Context, all: Vec<u64>, last: bool) -> Option<u64> needs { std.tasks.Tasks } {
+    for t in all { if !cx.alike(all[0], t) { return .None } }
+    let from: Vec<u64> = [cx.tables[t].store for t in all]
+    let out = Rows { n: 0, cols: [] }
+    for s in from { out.n += cx.stores[s].n }
+    for k in 0..cx.stores[from[0]].cols.len() {
+        let col: Col = Col.new(cx.stores[from[0]].cols[k].typ, cx.stores[from[0]].cols[k].dict)
+        let maps: Vec<Vec<i64>> = []
+        let dicts: Vec<u64> = [cx.stores[s].cols[k].dict for s in from]
+        if col.typ.is_bytes() && dicts.any(|d: u64| -> bool { d != col.dict }) {
+            let names: Vec<parquet.StrTable> = []
+            // Another column may have the same strings.
+            for d in dicts { names.push(if last && cx.readers(d) == 1 { std.mem.replace<parquet.StrTable>(mut cx.dicts[d], parquet.StrTable.gone()) } else { cx.dicts[d].clone() }) }
+            let (one, became) = parquet.StrTable.line_up(move names)
+            maps = move became
+            col.dict = cx.add_dict(move one)
+        }
+        col.vals.reserve(out.n)
+        for i in 0..from.len() {
+            let some: Col = if last { std.mem.replace<Col>(mut cx.stores[from[i]].cols[k], Col.new(col.typ, 0)) } else { cx.stores[from[i]].cols[k].clone() }
+            if maps.len() > 0 && maps[i].len() > 0 { renumber(mut some, maps[i]) }
+            col.join(some)
+        }
+        out.cols.push(move col)
+    }
+    if last { for t in all { cx.empty(t) } }
+    .Some(cx.add(move out, cx.tables[all[0]].ids.clone()))
+}
+
+/// How many columns in memory have their strings in dictionary `d`.
+priv fn Context.readers(cx: Context, d: u64) -> u64 {
+    let out: u64 = 0
+    for r in cx.stores { for c in r.cols { if c.typ.is_bytes() && c.dict == d && c.vals.len() > 0 { out += 1 } } }
     out
 }
 
@@ -1425,6 +1526,7 @@ pub fn Context.keep_only(mut cx: Context, table: u64) {
     for c in cx.stores[store].cols { if c.typ.is_bytes() && c.dict < used.len() { used[c.dict] = true } }
     for d in 0..used.len() { if !used[d] { cx.dicts[d] = parquet.StrTable.new() } }
     for s in 0..cx.stores.len() { if s != store { cx.stores[s] = Rows { n: 0, cols: [] } } }
+    cx.let_go()
 }
 
 priv fn index_in(xs: Vec<u64>, x: u64) -> Option<u64> {
@@ -1506,6 +1608,20 @@ priv fn Context.release(mut cx: Context, store: u64, old: Rows) {
         cx.dicts[c.dict] = parquet.StrTable.new()
         cx.drop_nest(c.dict)
     }
+    if old.chunks.len() > 0 { cx.let_go() }
+}
+
+/// Whether no other table has rows of this one, in memory or on disk.
+pub fn Context.is_alone(cx: Context, table: u64) -> bool {
+    let store: u64 = cx.tables[table].store
+    for t in 0..cx.tables.len() { if t != table && cx.tables[t].store == store { return false } }
+    let (paths, held): (Set<str>, Set<u64>) = (Set.new(), Set.new())
+    for k in cx.stores[store].chunks { if k.held is .Some(h) { let _ = held.insert(h) } else { let _ = paths.insert(k.path.clone()) } }
+    for s in 0..cx.stores.len() {
+        if s == store { continue }
+        for k in cx.stores[s].chunks { if (if k.held is .Some(h) { held.contains(h) } else { paths.contains(k.path) }) { return false } }
+    }
+    true
 }
 
 /// Forgets a table that nothing else reads, with its files.
@@ -1517,7 +1633,7 @@ pub fn Context.discard(mut cx: Context, table: u64) needs { std.sys.Fs } {
     cx.release(store, old)
     let last: str = ""
     for k in old.chunks {
-        if k.path == last { continue }
+        if k.held is .Some(_) || k.path == last { continue }
         last = k.path.clone()
         // Files hold several tables' rows when a split made them, so another may have removed it.
         std.sys.Fs.remove(k.path) catch { _ => {} }
