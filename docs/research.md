@@ -11,7 +11,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md), [aggregation, sorting and windows](research/aggregation-sorting-windows.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md), [object storage reads and caches](research/object-storage.md), [aggregation, sorting and windows](research/aggregation-sorting-windows.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -70,9 +70,9 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the research. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 | R22 | Manifest work of each query in its own lane, and cached metadata on its own CPU pool, so that a light query doesn't wait for heavy ones (SR 85402, 85611) | | Different by design: on a server each running query has an engine process of its own, with its own workers and connections. Not measured under load |
-| R23 | Reuse connections (D httpfs 343) | | Built |
+| R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2 |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
-| R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it can only be seen and measured on real S3, where we never ran. D's is an open pull request |
+| R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it matters only on networks with jumbo frames. D's is an open pull request |
 
 ## Pruning by predicates
 
@@ -356,6 +356,26 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 | C14 | Pass runs on as dictionary vectors (D 29075) | D did it for its own format | **Missing** |
 | C15 | Unpack bits with shuffles (D 29515) | | Built, since Blood has no 64-bit integer lanes or gathers: `kernels.blood` |
 | C16 | Any filter runs before the other columns are read, not only ranges (CH `PREWHERE`; D pushes expressions into the scan as `ExpressionFilter`) | CH moves a condition only if its columns are small beside the rest, and weighs it by selectivity. A filter that can fail must not meet rows that earlier filters or deletes took away | Built: `Sink.screen`. Also covers filters on mark joins (`OR` of `EXISTS`, `IN`), which CH and D evaluate after the scan: the joins are probed on the key columns, and payload is decoded for the survivors, which repeat the probes. Skipped for a worker's later row groups once over 1/4 of 65,536 rows pass (`screen_pays`). Ranges, sets, order and deletes come first; the wait for a round trip has to pay by what earlier row groups saved, else all is fetched at once. Not for fields of structs, nor before equality deletes that are read last |
+
+## Object storage connections and caches
+
+From [object-storage.md](research/object-storage.md), which has the measurements and versions. Request planning is in [Requests and ranges](#requests-and-ranges), the caches as built are C1 to C3.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| OS1 | Open connections before a request needs them, to the regional endpoint while the catalog answers | Ours: count them towards the in-flight limit; S3 closes them after 23 s unused | **Missing:** `launch` dials when a request is due. Handshakes were 0.34 to 0.55 s of cold queries of 0.8 to 1.8 s at 100 ms RTT (`tests/remote/connections.py`) |
+| OS2 | One pool of idle connections per process (hyper-util `Pool`, keyed by scheme and authority) | Hand over only connections without a request | **Missing:** each worker's loop has its own, which cost a third handshake wave of 2 RTT |
+| OS3 | Queued request takes the first of a new and a freed connection (hyper-util `one_connection_for`) | A dial that loses completes and goes to the pool | **Missing:** a request stays with the connection it dials |
+| OS4 | One connection for all buckets of a region | Ours, after HTTP/2's coalescing rule (RFC 9113, 9.1.1): the certificate must be valid for the other host; redial on 421 | **Missing:** connections are keyed by bucket host. Works on S3 unsigned, not tested signed |
+| OS5 | DNS cache for the process, refreshed in the background, second lookup after 500 ms (Polars `CachingResolver`) | Serves stale addresses for at most 300 s | **Differs:** each loop looks up for itself and blocks on it, every 5 s at most (R18) |
+| OS6 | Hedge on another server address (S3's guidelines: new connection, new DNS lookup) | | **Partly:** R20 hedges, on any idle connection, which may lead to the same address |
+| OS7 | Hedge budget of 5% of requests, paid when a request leaves (aws-c-s3 736, open) | The budget may go negative, so a wave of hedges is paid back first | Built: `HEDGE_COST`, taken when the duplicate leaves, so no wave can overdraw it |
+| OS8 | HTTP/1.1 pipelining for small ranges | Ours: idempotent requests only, two or three deep, never behind a large body | **Missing.** On S3 8 small requests took 219 ms instead of 438. No engine or SDK read here does it |
+| OS9 | Disk cache judged by latency and size, not bandwidth ([cache replacement in cloud OLAP](https://arxiv.org/abs/2611.33977): 45 ms + 12 ms/MiB) | | **Differs:** `Disk.done_reading` compares bytes per second with the link, which undervalues small ranges |
+| OS10 | Eviction by latency saved per byte (GDSF-Latency, LARA in the same paper) | Only in scores that already correct for size: it made LFU-DA worse | **Missing**, see K9 |
+| OS11 | Result cache keyed by plan, snapshot ids and metadata file (Dremio, Databricks) | No volatile functions; per user; 20 MB a result (Dremio); 24 h (Databricks) | **Missing.** For `serve` |
+| OS12 | TLS session resumption | | **Not worth it:** S3 sends no tickets. STS and S3 Tables do, without early data, so no round trip is saved |
+| OS13 | HTTP/2 and HTTP/3 | | **Not worth it now:** S3 negotiates HTTP/1.1 only. Google Cloud Storage and Glue offer HTTP/2 |
 
 ## Data and delete files in Avro
 
