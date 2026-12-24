@@ -38,6 +38,7 @@ sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
+sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/whole_quantiles.py 1 100
 sql-compare/near_shares.py 1 60
