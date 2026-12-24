@@ -5,7 +5,7 @@ Property, differential and model tests built on Blood's [`pkg/verify`](https://g
 ## Setup
 
 - **Dependency:** `cd pkg/NAME && blood pkg add verify --test` adds `verify` to the package's `test_deps`. `package.lock` pins its commit. It is not linked into any binary, but Blood verifies the lock on every build, so a new clone needs `blood pkg fetch` first.
-- **File names:** property and differential tests are in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
+- **File names:** models are in `*_model_tests.blood`, property and differential tests in `*_props_tests.blood`, reference implementations in `naive_tests.blood`.
 - **Seeds:** every property has a fixed seed, so CI failures reproduce locally. Change `seed` or raise `trials` to search further.
 - **Seeded bugs:** `verify.breaks` runs the generator of a property against an implementation with a known bug and fails if the bug goes undetected.
 
@@ -41,6 +41,16 @@ Each implementation is compared with a reference written from the format specifi
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
 
+## Commits and maintenance
+
+`verify.spec` explores every reachable state of a model within its bounds. `conform` then replays every transition on the code itself. The header of each file defines its properties and assumptions.
+
+| Code | Model | Properties | Bounds | Seeded bugs |
+|---|---|---|---|---|
+| Commits to a REST catalog (`pkg/ledger/settle.blood`) | `commit_model_tests.blood`: one appending client; requests and responses are lost, delayed or granted late; other writers append, write to a branch, roll back and expire snapshots | No referenced file is deleted; rows are appended at most once; a reported success or failure is correct | 3 attempts of 3 requests, 4 changes by others: 1,003,610 states. Conformance on real table metadata: 2 attempts of 2 requests, 2 changes | Moved branch, missing snapshot, late conflict or lost response taken for a failure; lost response taken for a success; files deleted in doubt |
+| Maintenance through a REST catalog (`pkg/ledger/history.blood`, `expire.blood`) | `upkeep_model_tests.blood`: two cherry-picks, an expiry, a compaction, a row delete, an append and a rollback | No referenced file is deleted; every snapshot has the rows of the serial order of commits; a snapshot is picked at most once | One of each statement, 403,057 states. Conformance on real table metadata without the compaction and the delete, 2,310 states | Pick retried blindly, pick of an expired snapshot, restored rows ignored, new deletes ignored, expiry after a branch moved, shared files deleted |
+| Commits to a table directory (`pkg/engine`, `pkg/ledger`) | `interleave_tests.blood`: no model, runs one SQL statement inside another on the real engine, before each metadata operation and each file removal | Row contents and reported results equal those of a serial order; no referenced file is deleted | 2 statements, 1 context switch; `INSERT`, `DELETE`, `UPDATE`, `rewrite_data_files`, `rewrite_position_delete_files`, `rewrite_manifests`, `expire_snapshots`, `rollback_to_snapshot`, `cherrypick_snapshot`. A third of the pairs by default, a ninth on Windows, all with `ICEBLOOD_TEST_ALL=1` | |
+
 ## Concurrency protocols
 
 A model lists the states of a protocol and its atomic steps. `explore` visits every state within the bounds and checks the invariants and the absence of deadlocks; `liveness` checks that every fair execution terminates. Models are in `*_model_tests.blood` beside the code they describe.
@@ -55,3 +65,11 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 
 > [!NOTE]
 > Results hold within these bounds and at the granularity of the modelled steps. Models have no clock: a claim expires only once its owner has crashed, so a wait that only a timeout ends counts as a deadlock.
+
+## Transactions over HTTP and ADBC
+
+| Code | Model | Properties | Bounds | Seeded bugs |
+|---|---|---|---|---|
+| Transaction registry (`pkg/server/transactions.blood`), client and driver (`pkg/client/transaction.blood`) | `transaction_model_tests.blood`: one `INSERT`, then commits and rollbacks. Requests and responses are lost, delayed or arrive after the client gave up; the engine crashes, the server restarts, idle transactions are evicted, outcomes are forgotten. Every transition calls the production functions, so no separate conformance run is needed | The `INSERT` takes effect at most once; a reported commit contains exactly the statements reported as successful; a reported rollback or failure means that nothing was committed; anything else is reported as unknown (`08007`) or still in progress (`55006`) | 2 calls of commit or rollback with 3 attempts each: 63,883 states. 3 calls, run once: 453,946 | `INSERT` resent after a lost response, commit after a lost `INSERT`, rollback of a committed transaction taken for a success, earlier lost commit forgotten, engine crash during a commit taken for a failure |
+
+Commits of autocommit statements are covered by the models above: the client resends only statements that read, and `tests/adbc/check_lost_responses.py` counts the requests that a server receives.

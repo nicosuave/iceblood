@@ -21,6 +21,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [reals](reals/README.md) | Doubles with NaN, the infinities and both zeros, against DuckDB |
 | [match](match/README.md) | Random row patterns (`MATCH_RECOGNIZE`) against a plain matcher and DuckDB 2.1, and times |
 | [functions](functions/README.md) | Every SQL function with random arguments, answers and errors, against DuckDB |
+| [expressions](expressions/README.md) | Times over text, JSON and times, and which predicates prune row groups, against DuckDB |
 | [types](types/README.md) | Every data type in every kind of use, and times by type, against DuckDB |
 | [zones](zones/README.md) | `AT TIME ZONE` in every time zone around every change of clocks, against DuckDB |
 | [wide](wide/README.md) | TPC-H and TPC-DS with other values, and with the engine's shortcuts turned off |
@@ -28,6 +29,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [variant](variant/README.md) | Variants, shredded or not, and geometries, against DuckDB |
 | [fts](fts/README.md) | Full-text search with and without its index, against a second writing of the word rules |
 | [vector](vector/README.md) | Vector search against DuckDB, and what its design was measured on |
+| [engine-gaps](engine-gaps/README.md) | Query shapes that Velox, Photon or DataFusion optimize, timed against DuckDB |
 | [exec](exec/README.md) | Times of two builds taking turns |
 | [page-cache](page-cache/README.md) | Repeated queries on one server give the first answer again |
 | [scan-compare](scan-compare/README.md) | Answers and bytes read over the simulated S3 store, against DuckDB |
@@ -42,6 +44,8 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
+| [parquet-decoding](parquet-decoding/README.md) | Decode times by encoding, codec and row group size, against DuckDB |
+| [lakehouse](lakehouse/README.md) | Estimates, memory by partition and manifest decoding, for the research on lakehouse engines |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [shared-cache](shared-cache/README.md) | Queries side by side on a server whose engines share a cache, and pairs that could wait for each other |
