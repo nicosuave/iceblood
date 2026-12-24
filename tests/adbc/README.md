@@ -22,6 +22,7 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |
 | `check_damaged.py` | Results with random bytes changed don't crash the process |
+| `check_hostile.py` | Dictionaries that would send a client outside their buffers are refused. Has its own server |
 | `check_old_server.py` | A server without parameters gets a clear error |
 | `check_tls.py` | TLS, untrusted certificates, tokens |
 

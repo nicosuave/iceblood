@@ -13,19 +13,115 @@ pub struct Conn {
     priv sock: Sock,
     /// Bytes received and not yet used.
     priv rx: std.bytes.Bytes,
-    /// When it was last parked.
+    /// When it was last kept for later, for a connection to an engine.
     priv idle_ns: u64,
+    priv stage: Stage,
+    /// When that must be over.
+    priv due_ns: u64,
+    /// When the client connected.
+    priv born_ns: u64,
+    /// Whether one of its requests was let in.
+    priv known: bool,
+    /// The request whose body is on its way.
+    priv asked: Option<Request>,
+    /// Bytes of `rx` in which no head ends.
+    priv seen: u64,
+    /// Room for its body, taken from what all connections share.
+    priv room: u64,
+    priv pace: Pace,
+}
+
+/// What a connection that waits for its client waits for.
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    /// The next request.
+    Idle
+    /// The rest of a TLS handshake.
+    Handshake
+    /// The rest of a request's head.
+    Head
+    /// The rest of its body.
+    Body
+}
+
+/// How long a connection may stay silent between requests.
+priv const IDLE_NS: u64 = 120_000_000_000
+/// How long a client may take for a handshake or a request's head, however often it sends some of it.
+priv const HEAD_NS: u64 = 10_000_000_000
+/// How long it may take for a body: this, and for each byte as long as at 64 KB a second.
+priv const BODY_NS: u64 = 30_000_000_000
+priv const BODY_BYTE_NS: u64 = 15_625
+
+/// How fast a client takes an answer: it may let the server wait for so long before each stretch of bytes is gone.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    priv patience_ns: u64,
+    priv waited_ns: u64,
+    priv moved: u64,
+}
+
+/// With a minute, that asks for 17 KB a second.
+priv const STRETCH: u64 = 1_048_576
+
+priv fn new_pace(patience_ns: u64) -> Pace { Pace { patience_ns: patience_ns, waited_ns: 0, moved: 0 } }
+
+pub fn Pace.move_on(mut p: Pace, n: u64) {
+    p.moved += n
+    if p.moved >= STRETCH { p = new_pace(p.patience_ns) }
+}
+
+/// Waits until `fd` may take more, but no longer than the client may take.
+priv fn wait_paced(mut w: Pace, fd: std.os.BorrowedFd, mut p: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock } fails { Lost } {
+    if w.waited_ns >= w.patience_ns { fail Lost {} }
+    let from: u64 = std.sys.Clock.now()
+    wait_room(fd, mut p, from + w.patience_ns - w.waited_ns)?
+    w.waited_ns += std.sys.Clock.now() - from
 }
 
 @derive(Copy, Eq, Show)
 pub struct Lost {}
 
-/// How long a client may take to send the rest of a request, or to make room for more of an answer.
+/// How long a client may keep an answer waiting.
 priv const PATIENCE_NS: u64 = 60_000_000_000
 /// Plaintext sealed at a time.
 priv const SEAL: u64 = 262_144
 
-pub fn Conn.new(move sock: Sock) -> Conn { Conn { sock: move sock, rx: std.bytes.Bytes.new(), idle_ns: 0 } }
+pub fn Conn.new(move sock: Sock) -> Conn { 
+    Conn {
+        sock: move sock, rx: std.bytes.Bytes.new(), idle_ns: 0, stage: .Idle, due_ns: 0, born_ns: 0, known: false, asked: .None, seen: 0, room: 0,
+        pace: new_pace(PATIENCE_NS),
+    }
+}
+
+/// Says what the connection waits for from now on. Each has its time, which starts when the wait does and not
+/// again with each byte.
+pub fn Conn.rest(mut c: Conn, now: u64) {
+    let next: Stage = if c.sock is .Shaking(_) { .Handshake } else if c.asked is .Some(_) { .Body } else if c.rx.len() > 0 { .Head } else { .Idle }
+    if next == c.stage && c.due_ns > 0 { return }
+    c.stage = next
+    c.due_ns = now + (match next {
+        .Idle => IDLE_NS
+        .Handshake | .Head => HEAD_NS
+        .Body => BODY_NS + (match c.asked { .Some(r) => r.body_len, .None => 0 }) * BODY_BYTE_NS
+    })
+}
+
+/// Whether `rx` holds a whole head, or too much to be one.
+pub fn Conn.headed(mut c: Conn) -> bool {
+    let b: [u8] = c.rx.view_of()
+    let i: u64 = c.seen
+    let found: bool = false
+    while i < b.len() && !found {
+        i = std.bytes.find_byte(b, i, b.len(), '\n')
+        if i == b.len() { break }
+        found = i + 1 < b.len() && b[i + 1] == '\n' || i + 2 < b.len() && b[i + 1] == '\r' && b[i + 2] == '\n'
+        i += 1
+    }
+    // The end of a line may be the start of the blank one.
+    let past: u64 = b.len()
+    c.seen = if found || past < 2 { 0 } else { past - 2 }
+    found || past > MAX_HEAD
+}
 
 /// Watches the socket in `p` as `token`.
 pub fn Conn.watch(c: Conn, mut p: std.sys.Poller, token: u64, how: std.sys.Interest) -> bool needs { std.sys.Poll } {
@@ -135,17 +231,11 @@ pub fn Conn.receive(mut c: Conn) -> bool needs { std.sys.Net } fails { Lost } {
     }
 }
 
-/// Reads until `rx` holds `n` bytes.
-pub fn Conn.fill(mut c: Conn, mut p: std.sys.Poller, n: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
-    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
-    while c.rx.len() < n { if !c.receive()? { c.wait(mut p, until)? } }
-}
-
 /// Sends `head` and then `body`.
 pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     match std.mem.replace(mut c.sock, .Gone) {
         .Plain(fd) => {
-            let end: Result<(), Lost> = try send_plain(fd, mut p, head, body)
+            let end: Result<(), Lost> = try send_plain(fd, mut p, mut c.pace, head, body)
             c.set(.Plain(move fd))
             end?
         }
@@ -158,7 +248,7 @@ pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) nee
                 let to: u64 = std.num.min(body.len(), at + SEAL)
                 let (next, flow) = tls.io.Stream.write_pair(move str, if at == 0 { head } else { head[0..0] }, body[at..to])
                 str = move next
-                ok = flow is .Moved { .. } && flushed(mut str, mut p)
+                ok = flow is .Moved { .. } && flushed(mut str, mut p, mut c.pace)
                 at = to
                 if !ok || at == body.len() { break }
             }
@@ -173,33 +263,31 @@ pub fn Conn.send(mut c: Conn, mut p: std.sys.Poller, head: [u8], body: [u8]) nee
     }
 }
 
-priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+priv fn send_plain(fd: std.os.Fd, mut p: std.sys.Poller, mut w: Pace, head: [u8], body: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
     let sent: u64 = 0
     let total: u64 = head.len() + body.len()
-    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
     while sent < total {
         let h: u64 = std.num.min(sent, head.len())
         let got: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(fd, head[h..head.len()], body[sent - h..body.len()])
         match got {
             .Ok(n) => {
                 sent += n
-                if n > 0 { until = std.sys.Clock.now() + PATIENCE_NS }
+                w.move_on(n)
             }
-            .Err(e) => { if e.kind is .WouldBlock { wait_room(fd.borrow(), mut p, until)? } else { fail Lost {} } }
+            .Err(e) => { if e.kind is .WouldBlock { wait_paced(mut w, fd.borrow(), mut p)? } else { fail Lost {} } }
         }
     }
 }
 
 /// Waits until the socket has taken everything sealed so far.
-priv fn flushed(mut s: tls.io.Stream, mut p: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let until: u64 = std.sys.Clock.now() + PATIENCE_NS
+priv fn flushed(mut s: tls.io.Stream, mut p: std.sys.Poller, mut w: Pace) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let left: u64 = s.pending_write()
     while s.wants_write() {
         if s.flush() is .Failed { .. } { return false }
         if s.pending_write() < left {
+            w.move_on(left - s.pending_write())
             left = s.pending_write()
-            until = std.sys.Clock.now() + PATIENCE_NS
-        } else if s.wants_write() { wait_room(s.borrow_fd(), mut p, until) catch { _ => return false } }
+        } else if s.wants_write() { wait_paced(mut w, s.borrow_fd(), mut p) catch { _ => return false } }
     }
     true
 }
