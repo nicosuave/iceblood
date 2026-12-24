@@ -20,6 +20,15 @@ os.mkdir(T + '/none')
 
 
 def small(n):
+    """The few rows, or a query over them."""
+    v = rows_of(n)
+    if R.random() < .6: return v
+    return R.choice(['(select distinct * from {})', '(select min(i) i, p, max(a) a, max(b) b from {} group by p)', '(select * from {} where b < 25)', '(select * from {} where i in (select id from t where k < 30))',
+        '(select i, p, a, b from {} union all select i + 100, upper(p), a, b from {} where i < 3)', '(select * from {} order by i limit 7)', "(select v.i, v.p || coalesce(u.n, '') p, v.a, v.b from {} left join u on v.b = u.k + 20)",
+        '(select i, lag(p) over (order by i) p, a, b from {})', '(select i, unnest([p, lower(p), null]) p, a, b from {})']).replace('{}', v) + ' v'
+
+
+def rows_of(n):
     # Without the first two each row has a text to look for, so that all are looked for in one pass.
     odd = R.choice([[None, ''], [None], []])
     rows = [(i, R.choice([*odd, text() or 'b', R.choice(WORDS), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS)]), R.randrange(-5, 400), R.randrange(50)) for i in range(n)]
