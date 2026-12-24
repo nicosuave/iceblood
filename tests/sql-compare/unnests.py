@@ -17,7 +17,7 @@ for n, group in ((0, 2048), (300, 2048), (30000, 5000), (90000, 30000)):
 
 def lists():
     t = R.choice('ssuve')
-    return R.choice([(f"string_split({t}, '/')", 't')] * 4 + [(f"string_split({t} || '/z', '/')", 't'), (f"list_transform(string_split({t}, '/'), y -> length(y))", 'n'), (f"regexp_extract_all({t}, '[0-9]')", 't'), ('[k, x, 3]', 'n'), ('[s, u]', 't'),
+    return R.choice([(f"string_split({t}, '{R.choice(['/', '/', '//', '/b', '', 'é'])}')", 't')] * 4 + [(f"string_split({t} || '/z', '/')", 't'), (f"list_transform(string_split({t}, '/'), y -> length(y))", 'n'), (f"regexp_extract_all({t}, '[0-9]')", 't'), ('[k, x, 3]', 'n'), ('[s, u]', 't'),
         ('range(k)', 'n'), (f"case when k > 1 then string_split({t}, '/') end", 't'), (f"list_filter(string_split({t}, '/'), y -> y > 'b')", 't'), ("[x / 4, null]", 'n')])
 
 
