@@ -1,0 +1,132 @@
+/// `GROUP BY .. ORDER BY aggregate LIMIT n`: top-N per merge partition.
+///
+/// A group is complete once its partition is merged, and it can't be among the first `n` of all if `n` others of its
+/// partition come before it. So each partition finalizes only its own first `n`. ClickHouse does the same
+/// (`aggregationBucketTopK.cpp`). String keys are merged by number alone then, see [[parquet.StrTable.identify]], and only
+/// those of the groups that are left are copied to the result's dictionary.
+namespace exec
+
+/// Only the first `want` groups in the order of the aggregate `key` matter. If it isn't the `only` sort key, neither do those
+/// that come after a tie for the last place.
+pub struct BestGroups {
+    pub key: SortKey,
+    pub want: u64,
+    pub only: bool,
+}
+
+/// Partitions with fewer groups than this many times those wanted are finalized whole.
+priv const WORTH_CUTTING: u64 = 2
+
+/// The least values that are gathered before the last of them are dropped.
+priv const LEAST_NEAR: u64 = 1024
+
+/// Whether finalizing the state can neither fail nor needs more than [[State.choose]] copies. A group that is left out raises
+/// no error, so there must be none to raise.
+priv fn State.sure(s: State, kinds: [AggOut]) -> bool {
+    if s.over || s.spec.distinct || s.seen.len() > 0 { return false }
+    match s.spec.kind {
+        .Distinct | .Sample | .Spread => false,
+        .SumInt => !s.wide && !kinds.any(|a: AggOut| -> bool { a.kind == .Avg && !a.arg.is_number() && a.arg != .Bool }),
+        _ => true,
+    }
+}
+
+/// The aggregate that the groups are ordered by.
+priv fn Prog.best_at(p: Prog) -> Option<u64> {
+    let .Some(b) = p.best else { return .None }
+    for i in 0..p.aggs.len() {
+        if p.aggs[i].id != b.key.id { continue }
+        // Strings and nested values have no order in 64 bits.
+        let t: Type = agg_type(p.aggs[i].kind, p.aggs[i].arg)
+        return if t.is_bytes() || t is .Nested(_) || t == .Interval { .None } else { .Some(i) }
+    }
+    .None
+}
+
+/// Which groups of a complete partition can be among the best, if that leaves any out.
+priv fn wanted_best(x: Part, p: Prog) -> Option<Vec<u32>> fails { Error } {
+    let .Some(b) = p.best else { return .None }
+    let .Some(i) = p.best_at() else { return .None }
+    if x.n / WORTH_CUTTING <= b.want || !x.states.all(|s: State| -> bool { s.sure(p.aggs) }) { return .None }
+    let a: view AggOut = p.aggs[i]
+    let flip: i64 = if b.key.descending { -1 } else { 0 }
+    let .Some(s) = a.state else { return .Some(best_places(x.rows, x.n, flip, b.want, b.only)) }
+    let count: view Vec<i64> = if x.states[s].counted { x.states[s].count } else { x.rows }
+    if x.states[s].is_plain(a.kind) {
+        if a.kind == .Count { return .Some(best_places(count[0..x.n], x.n, flip, b.want, b.only)) }
+        if none_empty(count[0..x.n], x.n) { return .Some(best_places(x.states[s].a, x.n, flip, b.want, b.only)) }
+    }
+    let c: Col = Col.new(agg_type(a.kind, a.arg), 0)
+    x.states[s].finish(a.kind, a.arg, x.rows, mut c)?
+    if c.high.len() > 0 { return .None }
+    if c.typ == .Double { for g in 0..x.n { c.vals[g] = order_bits(unreal(real(c.vals[g]))) } }
+    // A null may tie with the least or the greatest value, so then all ties stay.
+    if c.nulls { for g in 0..x.n { if !bit(c.valid, g) { c.vals[g] = (if b.key.nulls_first { std.i64.MIN } else { std.i64.MAX }) ^ flip } } }
+    .Some(best_places(c.vals, x.n, flip, b.want, b.only && !c.nulls))
+}
+
+/// The places of the `want` least of the first `n` values `xs ^ flip`, in ascending order of place. Of those that tie for the last
+/// place any will do if `cut`, and else all are there.
+@overflow(wrap)
+priv fn best_places(xs: [i64], n: u64, flip: i64, want: u64, cut: bool) -> Vec<u32> requires n <= xs.len() {
+    if want == 0 { return [] }
+    let room: u64 = std.num.max(want * 2, LEAST_NEAR)
+    let near: Vec<i64> = Vec.with_capacity<i64>(room)
+    let bar: i64 = std.i64.MAX
+    for i in 0..n {
+        let v: i64 = xs[i] ^ flip
+        if v >= bar { continue }
+        near.push(v)
+        if near.len() == room {
+            near.sort()
+            near.truncate(want)
+            bar = near[want - 1]
+        }
+    }
+    near.sort()
+    near.truncate(want)
+    if near.len() == want { bar = near[want - 1] }
+    let left: u64 = want
+    for v in near { if v < bar { left -= 1 } }
+    let out: Vec<u32> = Vec.with_capacity<u32>(want)
+    for i in 0..n {
+        let v: i64 = xs[i] ^ flip
+        if v > bar { continue }
+        if v == bar {
+            if cut && left == 0 { continue }
+            left -= if left > 0 { 1 } else { 0 }
+        }
+        out.push(i.to_u32())
+    }
+    out
+}
+
+/// The worker dictionaries that only keys use, if few of the groups are going to be left.
+priv fn lazy_dicts(cx: Context, p: Prog, ws: Vec<Worker>, used: Vec<bool>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(used.len(), false)
+    let .Some(b) = p.best else { return out }
+    if !b.only || p.best_at() is .None || p.sets_of.len() > 0 || cx.found is .Some(_) { return out }
+    for w in ws { for x in w.parts { if !x.states.all(|s: State| -> bool { s.spec.distinct || s.sure(p.aggs) }) { return out } } }
+    for d in 0..used.len() {
+        let strings: u64 = 0
+        for w in ws { strings += w.own[d].len() }
+        out[d] = used[d] && strings / LAZY_PART > b.want * cx.workers && !p.states.any(|s: StateSpec| -> bool { s.names == .Own(d) })
+    }
+    out
+}
+
+/// So many times more strings than groups wanted of each worker make gathering the strings last worth it.
+priv const LAZY_PART: u64 = 64
+
+/// The tables of all workers for a dictionary whose strings are only gathered once the groups are final.
+priv struct Heaps {
+    priv place: u64,
+    priv tables: Vec<parquet.StrTable>,
+}
+
+/// Fills the dictionary that `h` is for with the strings of the rows in `out`, which name them by their place among all tables.
+pub fn Context.name_best(mut cx: Context, move given: Heaps, mut out: Rows) needs { std.tasks.Tasks } {
+    let h: Heaps = move given
+    let old: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut h.tables, [])
+    gather_strings(mut cx, old, mut out, h.place)
+}
