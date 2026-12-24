@@ -171,6 +171,16 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `yFormat` | Shortest | Number format of the y axis, data labels, and tooltips, in [d3-format](https://d3js.org/d3-format) notation, e.g. `$,.0f` or `.1%`. Types `f`, `%`, `d`, `e`, `g`, `r`, `s`, `p`; no fill, alignment, or width |
 | `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
 
+### Mixed series
+
+`series` changes how single value columns of a bar, line, or area chart are drawn, or adds columns. All series share the y axis.
+
+```sql
+-- bar { x: "month", y: "revenue", series: [{ y: "margin", type: "line", label: "Margin" }] }
+```
+
+`type` is `bar`, `line`, `area`, or `scatter`; `label` replaces the column name. Bars stack with bars and areas with areas. *Series type* in *Customize* sets the type once a chart has several value columns.
+
 ### Reference lines
 
 `references` draws constant lines across bar, line, area, and scatter charts. The axes extend to include them.
@@ -272,7 +282,7 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Charts that mix types and other chart types are not implemented.
+- Other chart types, such as box plots, waterfalls, and radial charts, are not implemented.
 - Charts are exported as SVG only, not as PNG.
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
