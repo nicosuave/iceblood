@@ -1,0 +1,110 @@
+/// Relations that have no rows whatever the tables hold, such as `LIMIT 0` and `WHERE false`. Each becomes literal rows
+/// without a row, and so does everything above it that needs one. What is cut off is not opened: no manifest list,
+/// manifest, footer or column of a table that only it reads is fetched. DuckDB's `EmptyResultPullup` does the same after
+/// ordering joins; here it runs first, and also goes through outer joins, unions, shared queries and scalar subqueries.
+namespace engine
+
+/// Passes over the whole statement: a scalar subquery without rows may empty the filter that reads it, and so on.
+priv const EMPTY_ROUNDS: u64 = 4
+
+priv fn empty_all(mut s: Statement) {
+    let known: u64 = 0
+    for _ in 0..EMPTY_ROUNDS {
+        // Each shared query reads only earlier ones.
+        let gone: Vec<bool> = []
+        for p in mut s.shared {
+            p = emptied(p, gone, s.columns)
+            gone.push(p.is_empty())
+        }
+        for q in mut s.params { q.plan = emptied(q.plan, gone, s.columns) }
+        s.plan = emptied(s.plan, gone, s.columns)
+        let (values, n) = empty_values(s.params)
+        if n == known { return }
+        known = n
+        for p in mut s.shared { p = (try p.with_params(values)).ok() ?? p.clone() }
+        for q in mut s.params { q.plan = (try q.plan.with_params(values)).ok() ?? q.plan.clone() }
+        s.plan = (try s.plan.with_params(values)).ok() ?? s.plan.clone()
+    }
+}
+
+/// What each subquery's value is, itself where that isn't known, and how many are known.
+priv fn empty_values(params: Vec<Param>) -> (Vec<exec.Ex>, u64) {
+    let out: Vec<exec.Ex> = []
+    let known: u64 = 0
+    for i in 0..params.len() {
+        if !params[i].inner && params[i].plan.is_empty() {
+            out.push(if params[i].id is .Some(_) { exec.Ex.null(params[i].typ) } else { exec.Ex.truth(false) })
+            known += 1
+        } else { out.push(exec.Ex { op: .Param, typ: params[i].typ, v: i.to_i64() }) }
+    }
+    (out, known)
+}
+
+/// Whether `p` is literal rows without a row.
+fn Plan.is_empty(p: Plan) -> bool { p is .Rows { rows, .. } && rows.len() == 0 }
+
+priv fn no_rows(p: Plan) -> Plan { Plan.Rows { ids: p.outputs(), rows: [] } }
+
+/// `p` with everything in it that can't have rows replaced. `gone` says which shared queries have none.
+priv fn emptied(p: Plan, gone: Vec<bool>, columns: Vec<ColumnInfo>) -> Plan {
+    let below: Vec<Plan> = [emptied(i, gone, columns) for i in p.inputs()]
+    let q: Plan = if below.len() > 0 { p.over(below) } else { p.clone() }
+    match q {
+        .One | .Rows { .. } | .Held { .. } | .Scan { .. } | .Stored { .. } => q,
+        // The rows that a recursive step reads are none of the queries before it.
+        .Shared { query, .. } => if query < gone.len() && gone[query] { no_rows(q) } else { q },
+        .Filter { input, all } => if input.is_empty() || all.any(|e: exec.Ex| -> bool { e.is_false() }) { no_rows(q) } else { q },
+        .Sort { input, limit, .. } => if input.is_empty() || limit == .Some(0) { no_rows(q) } else { q },
+        .Project { input, .. } | .Cut { input, .. } | .Window { input, .. } | .Match { input, .. } | .Unnest { input, .. } => if input.is_empty() { no_rows(q) } else { q },
+        .Recurse { base, .. } => if base.is_empty() { no_rows(q) } else { q },
+        // The empty grouping set has a row even then.
+        .Aggregate { input, agg } => if input.is_empty() && agg.keys.len() > 0 && !agg.sets.any(|k: Vec<u64>| -> bool { k.len() == 0 }) { no_rows(q) } else { q },
+        .Region { inner: reg } => if reg.parts.any(|i: Plan| -> bool { i.is_empty() }) { no_rows(q) } else { q },
+        .Join { .. } => joined_empty(q, columns) ?? q,
+        .Set { kind, left, right, ids, left_ids, right_ids } => match kind {
+            .UnionAll => if left.is_empty() && right.is_empty() { no_rows(q) } else if left.is_empty() { with_ids(right, ids, right_ids, columns) } else if right.is_empty() { with_ids(left, ids, left_ids, columns) } else { q },
+            .Intersect | .IntersectAll => if left.is_empty() || right.is_empty() { no_rows(q) } else { q },
+            // Without `ALL` it still drops repeated rows.
+            .Except => if left.is_empty() { no_rows(q) } else { q },
+            .ExceptAll => if left.is_empty() { no_rows(q) } else if right.is_empty() { with_ids(left, ids, left_ids, columns) } else { q },
+        },
+    }
+}
+
+/// What join `p` is when a side has no rows, or its condition is never true.
+priv fn joined_empty(p: Plan, columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let .Join { left, right, join } = p else { return .None }
+    let (l, r): (bool, bool) = (left.is_empty(), right.is_empty())
+    let never: bool = join.on.any(|e: exec.Ex| -> bool { e.is_false() })
+    match join.kind {
+        // An `ASOF RIGHT JOIN` is an inner join that keeps the right rows nobody got.
+        .Inner if join.keeps_right() => if r { .Some(no_rows(p)) } else if l { .Some(alone_rows(right, p, join.mark, columns)) } else { .None },
+        .Inner | .Semi => if l || r || never { .Some(no_rows(p)) } else { .None },
+        // `x NOT IN (..)` holds for every row where the list is empty, a null `x` included.
+        .Anti => if l || r { .Some(left.clone()) } else { .None },
+        .Mark => if l { .Some(no_rows(p)) } else if r { .Some(alone_rows(left, p, join.mark, columns)) } else { .None },
+        .Left | .Full => {
+            let both: bool = join.keeps_right()
+            if l && (r || !both) { .Some(no_rows(p)) }
+            else if l { .Some(alone_rows(right, p, join.mark, columns)) }
+            else if r || never && !both { .Some(alone_rows(left, p, join.mark, columns)) }
+            else { .None }
+        }
+    }
+}
+
+/// The rows of `side` as those of join `p` without a match: false for a mark join's `mark`, and null for what the other
+/// side would bring.
+priv fn alone_rows(side: Plan, p: Plan, mark: u64, columns: Vec<ColumnInfo>) -> Plan {
+    let own: Vec<u64> = side.outputs()
+    let items: Vec<(u64, exec.Ex)> = []
+    for id in p.outputs() {
+        items.push((id, if own.contains(id) { exec.Ex.col(id, columns[id].typ) } else if p is .Join { join, .. } && join.kind == .Mark && id == mark { exec.Ex.truth(false) } else { exec.Ex.null(columns[id].typ) }))
+    }
+    Plan.Project { input: side.clone(), items: move items }
+}
+
+/// `p` with its column `from[i]` called `ids[i]`.
+priv fn with_ids(p: Plan, ids: Vec<u64>, from: Vec<u64>, columns: Vec<ColumnInfo>) -> Plan {
+    Plan.Project { input: p.clone(), items: [(ids[i], exec.Ex.col(from[i], columns[from[i]].typ)) for i in 0..ids.len()] }
+}
