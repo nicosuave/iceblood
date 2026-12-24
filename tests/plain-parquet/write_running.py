@@ -1,0 +1,93 @@
+"""Files that COPY writes while the query runs, against DuckDB's answer to the same query: rows, order after ORDER BY,
+numbers that outgrow the type their column was given at first.
+
+    python3 write_running.py path/to/iceblood
+    python3 write_running.py --memory path/to/iceblood ..    # seconds and peak memory of builds and DuckDB, on Linux
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+import duckdb
+
+QUERIES = [  # a query, options of COPY, what the rows are ordered by
+    ("select r, s from {t}", "", None),
+    ("select r, r * 3 a, s || 'x' b from {t} where r % 7 = 3", "", None),
+    ("select r % 1000 k, sum(r) t from {t} group by all", "", None),
+    ("select r k, r * 0.5 h from {t} order by r desc", "", "-k"),
+    ("select r + 1 k, s from {t} order by r", "", "k"),
+    ("select r k from {t} order by r limit 1000000", "", "k"),
+    ("select r k, row_number() over (order by r) n from {t}", "", None),
+    ("select case when r = 1999999 then 9223372036854775807::hugeint * 4 else r end k from {t}", "", None),
+    ("select case when r % 1000000 = 999999 then 99.9 else 1.5 end::decimal(3, 1) * r::decimal(18, 0) k from {t}", "", None),
+    ("select r::hugeint * r k from {t}", "", None),
+    ("select {{'a': r, 'b': [r::varchar, null]}} k from {t}", "", None),
+    ("select r from {t} limit 0", "", None),
+    ("select r from {t} where r < 0", "", None),
+    ("select * from {t} a join (select r r2, s s2 from {t} where r % 3 = 0) b on a.r = b.r2", "", None),
+    ("select r from {t}", "(row_group_size 5000)", None),
+    ("select r from {t}", "(row_group_size 1000000)", None),
+    ("select r, s from {t}", "(row_group_size 100, compression zstd)", None),
+    ("select cast(case when r = 1999999 then 'x' else '1' end as int) x from {t}", "", None),
+]
+DUCK = "import duckdb, sys; c = duckdb.connect(); c.execute('set threads = 4'); c.execute(f\"set memory_limit = '{sys.argv[2]}MB'\"); c.execute(sys.argv[1])"
+
+
+def check(binary, d):
+    c = duckdb.connect()
+    t, out = f"'{d}/t.parquet'", f"{d}/out.parquet"
+    c.execute(f"copy (select range r, 'p' || range s from range(2000000)) to {t}")
+    wrong = 0
+    for q, options, order in QUERIES:
+        q = q.format(t=t)
+        said = subprocess.run([binary, "--no-init", "--workers", "4", f"copy ({q}) to '{out}' {options}"], capture_output=True, text=True)
+        total = "select count(*), bit_xor(hash(x::varchar)) from {} x"
+        try:
+            want = c.execute(total.format(f"({q})")).fetchone()
+        except duckdb.Error:
+            want = None
+        got = c.execute(total.format(f"read_parquet('{out}')")).fetchone() if said.returncode == 0 else None
+        ok = got == want
+        if ok and order:
+            ok = c.execute(f"""select count(*) from (select {order} k, lag({order}) over (order by file_row_number) l
+                from read_parquet('{out}', file_row_number = true)) where k < l""").fetchone() == (0,)
+        wrong += not ok
+        if not ok:
+            print("WRONG", q, options, want, got, said.stderr[-300:])
+    print(f"{len(QUERIES)} queries, {wrong} wrong")
+    return wrong
+
+
+def spent(command):
+    began, peak = time.time(), 0
+    p = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while p.poll() is None:
+        try:
+            with open(f"/proc/{p.pid}/status") as f:
+                peak = max([peak] + [int(line.split()[1]) // 1024 for line in f if line.startswith("RssAnon")])
+        except OSError:
+            pass
+        time.sleep(0.01)
+    return f"{time.time() - began:.2f} s {peak} MB" + (" FAILED" if p.returncode else "")
+
+
+def memory(binaries, d):
+    t = f"'{d}/t.parquet'"
+    duckdb.connect().execute(f"""copy (select range r, md5(range::varchar) a, 'user-' || (range % 100000) b, range * 1.5 c,
+        random() d from range(20000000)) to {t}""")
+    for q in [f"select * from {t}", f"select * from {t} order by d"]:
+        for limit in ["8000", "1000"]:
+            s = f"copy ({q}) to '{d}/out.parquet'"
+            for _ in range(2):
+                each = [spent([os.path.abspath(b), "--no-init", "--workers", "4", "--memory", limit, s]) for b in binaries]
+                print("sorted" if "order" in q else "all", limit, "|", " | ".join(each), "| DuckDB", spent([sys.executable, "-c", DUCK, s, limit]))
+
+
+with tempfile.TemporaryDirectory() as d:
+    if sys.argv[1] == "--memory":
+        memory(sys.argv[2:], d)
+    else:
+        sys.exit(check(os.path.abspath(sys.argv[1]), d) > 0)

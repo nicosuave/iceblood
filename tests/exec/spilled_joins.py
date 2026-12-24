@@ -2,8 +2,8 @@
 
 Joins two or three tables of up to 300,000 rows by numbers, texts or both, with nulls, keys that repeat and keys that
 most rows share, and ends in rows, groups, totals or the first rows. A table may be read a second time after it was a
-build side. Each query runs with --memory of 2 to 64 MB. Says how many of them wrote to disk, and stops at the first
-wrong answer."""
+build side, in a UNION ALL with a third table, or below a window. Each query runs with --memory of 2 to 64 MB. Says how
+many of them wrote to disk, and stops at the first wrong answer."""
 import collections
 import csv
 import io
@@ -60,7 +60,7 @@ def query():
     tail = ' where ' + ' and '.join(where) if where else ''
     totals = rng.sample(['count(*)', f'count({q}.s)', f'sum({p}.v)', f'sum({q}.d)', f'min({q}.s)', f'max({p}.t)', f'max({q}.id)', f'avg({p}.v)',
                          f'count(distinct {q}.t)', f'count(distinct {q}.s)', f'sum({p}.v) filter ({q}.g > 3)', f'count(*) filter ({p}.v > 500)', f'min({p}.d)'], rng.randrange(1, 5))
-    end = rng.choice(['total', 'total', 'group', 'group', 'group', 'having', 'rows', 'top', 'again', 'rollup'])
+    end = rng.choice(['total', 'total', 'group', 'group', 'group', 'having', 'rows', 'top', 'again', 'rollup', 'union', 'ranked'])
     if end == 'total':
         return f'select {", ".join(totals)} from {source}{tail}'
     if end in ('group', 'having'):
@@ -74,6 +74,15 @@ def query():
     if end == 'top':
         order = ', '.join(f'{n}.id nulls first' for n in names)
         return f'select {", ".join(f"{n}.id, {n}.s" for n in names)} from {source}{tail} order by {order} limit {rng.choice([1, 10, 3000])} offset {rng.choice([0, 0, 5])}'
+    if end == 'union':
+        both = f'(select {p}.id as i, {p}.t as t, {q}.s as s, {q}.d as d, {p}.g as g from {source}{tail} union all select id, t, s, d, g from {z}) as u'
+        return rng.choice([f'select count(*), count(s), sum(d), min(t), max(s), sum(i) from {both}', f'select g, count(*), max(s), sum(d) from {both} group by g',
+                           f'select t, count(*) as n, sum(d) from {both} group by t order by n desc, t nulls first limit 20',
+                           f'select i, t, s, d from {both} order by i nulls first, t nulls first, s nulls first, d nulls first limit 500'])
+    if end == 'ranked':
+        part = rng.choice(['k', 'id'])
+        return (f'select * from (select {p}.{part} as i, {p}.v as v, sum({q}.d) over (partition by {p}.{part} order by {q}.v rows between unbounded preceding and unbounded following) as d, '
+                f'count(*) over (partition by {p}.{part}) as n from {source}{tail}) as r where n > {rng.choice([0, 0, 2])} order by i nulls {rng.choice(["first", "last"])}, v nulls first, d limit 100')
     if end == 'again':
         return f'select n, m, (select count(*) from {y} where v < 500), (select max(s) from {y}) from (select count(*) as n, max({p}.s) as m from {source}{tail})'
     few = f'{names[0]}.v < 20'
