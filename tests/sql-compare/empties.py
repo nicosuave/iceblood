@@ -44,6 +44,8 @@ def rel(d=0):
     if k < 6:
         l, r = R.choice([(rel(d + 1), rel(d + 1)), (rel(d + 1), nothing(d)), (nothing(d), rel(d + 1))])
         how = R.choice(['join', 'left join', 'right join', 'full join', 'left join', 'full join'])
+        if R.random() < .2:
+            return f'select coalesce(a.id, -1) id, b.g g, coalesce(a.s, b.s) s from ({l}) a asof {how} ({r}) b on a.g = b.g and a.id >= b.id'
         on = R.choice(['a.g = b.id', 'a.id = b.id', 'a.id = b.id and a.g > 1', 'a.id = b.id and b.g < 3', 'a.id = b.id and false'])
         return f'select coalesce(a.id, -1) id, b.g g, coalesce(a.s, b.s) s from ({l}) a {how} ({r}) b on {on}'
     if k == 6: return f'select a.id, a.g, a.s from ({rel(d + 1)}) a {R.choice(["semi join", "anti join"])} ({R.choice([rel, nothing])(d + 1)}) b on a.g = b.g'
