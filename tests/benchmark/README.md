@@ -9,7 +9,7 @@
 | `fallback.py DIR` | Rewrites Parquet files so that dictionaries overflow. `bench make --rewriter` calls it for the `fallback` layout |
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by ratio to each other engine |
 | `concurrent.py ENGINE STREAMS` | Runs TPC-H in several streams at once, checks the answers and counts what was read |
-| `conditions.py SUITE LAKE` | Runs iceblood and DuckDB on the Iceberg tables and on their plain Parquet files, with DuckDB's metadata caches off and on, at any network |
+| `conditions.py SUITE LAKE` | Runs iceblood and DuckDB on the Iceberg tables and on their plain Parquet files, with the tables' metadata at hand before the clock starts and without, at any network |
 | `memory.py` | Shows what `iceblood serve` holds in memory after each query |
 
 A full run at scale factor 10, on four cores with the store on the last one:
