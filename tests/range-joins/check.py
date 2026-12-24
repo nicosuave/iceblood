@@ -36,10 +36,13 @@ def make():
         with open(f'{LAKE}/{name}/metadata/version-hint.text', 'w') as f:
             f.write('1')
 
+    def day(d):
+        us = np.sort(g.integers(0, DAY, ROWS)) + (FIRST + d) * DAY
+        return us, np.full(ROWS, FIRST + d, 'i4')
+
     table('s', [pa.table({
-        'day': pa.array(np.full(ROWS, FIRST + d, 'i4'), pa.date32()),
-        'ts': pa.array(np.sort(g.integers(0, DAY, ROWS)) + (FIRST + d) * DAY, pa.timestamp('us')),
-        'k': g.integers(0, 1000, ROWS), 'v': g.integers(0, 1 << 40, ROWS)}) for d in range(DAYS)], 'day')
+        'day': pa.array(days, pa.date32()), 'ts': pa.array(us, pa.timestamp('us')), 'tz': pa.array(us, pa.timestamp('us', 'UTC')),
+        'k': g.integers(0, 1000, ROWS), 'v': g.integers(0, 1 << 40, ROWS)}) for us, days in map(day, range(DAYS))], 'day')
 
     def ranges(rows):
         x, y = [FIRST + a for a, _, _ in rows], [FIRST + a + n for a, n, _ in rows]
@@ -56,6 +59,8 @@ def make():
 ON = 's.day >= t.x AND s.day < t.y'
 SUM = 'SELECT count(*), sum(v) FROM '
 # The shape, its query, and how many of the 400 row groups hold a matching day.
+D = "WITH t AS (SELECT DATE '2025-08-22' AS d) "
+E = "WITH t AS (SELECT TIMESTAMPTZ '2025-08-22 00:00:00+00' AS e) "
 SHAPES = [
     ('constants', SUM + "s WHERE day >= DATE '2025-08-20' AND day < DATE '2025-08-22'", 8),
     ('dates', SUM + f's JOIN t1 t ON {ON}', 8),
@@ -68,6 +73,14 @@ SHAPES = [
     ('coalesce(bound, far date)', SUM + "s JOIN t1 t ON s.day >= t.x AND s.day < coalesce(t.y, DATE '2099-01-01')", 8),
     ('equality with an expression', SUM + 's JOIN t1 t ON s.day = t.x + 1', 4),
     ('scalar subqueries', SUM + 's WHERE day >= (SELECT min(x) FROM t1) AND day < (SELECT max(y) FROM t1)', 8),
+    ('one-row CTE, date arithmetic', D + SUM + 's, t WHERE s.day >= t.d - 2 AND s.day < t.d', 8),
+    ('one-row CTE, date to TIMESTAMP', D + SUM + 's, t WHERE s.ts >= t.d - 2 AND s.ts < t.d', 8),
+    ('one-row CTE, text to TIMESTAMPTZ', D + SUM + "s, t WHERE s.tz >= CAST(CAST(t.d - 2 AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ) AND s.tz < CAST(CAST(t.d AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ)", 8),
+    ('one-row CTE, TIMESTAMPTZ - INTERVAL', E + SUM + "s, t WHERE s.tz >= e - INTERVAL '2 days' AND s.tz < e", 8),
+    ('CTE read twice, date arithmetic', D + "SELECT (SELECT max(d) FROM t), count(*), sum(v) FROM s, t WHERE s.day >= t.d - 2 AND s.day < t.d", 8),
+    ('CTE read twice, text to TIMESTAMPTZ', D + "SELECT (SELECT max(d) FROM t), count(*), sum(v) FROM s, t WHERE s.tz >= CAST(CAST(t.d - 2 AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ) AND s.tz < CAST(CAST(t.d AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ)", 8),
+    ('CTE read twice, minus INTERVAL', E + "SELECT (SELECT count(e) FROM t), count(*), sum(v) FROM s, t WHERE s.tz >= e - INTERVAL '2 days' AND s.tz < e", 8),
+    ('LEFT JOIN ON a scalar subquery', E + SUM + "t3 r LEFT JOIN s ON s.k = r.k AND s.ts >= (SELECT e AT TIME ZONE 'UTC' FROM t) - INTERVAL '2 days'", 208),
     ('LEFT JOIN', SUM + f't1 t LEFT JOIN s ON {ON}', 8),
     ('LEFT JOIN with a key', SUM + f't1 t LEFT JOIN s ON s.k = t.k AND {ON}', 8),
     ('EXISTS over the small side', SUM + f's WHERE EXISTS (SELECT 1 FROM t1 t WHERE {ON})', 8),
@@ -82,6 +95,7 @@ SHAPES = [
 
 
 def cell(x):
+    x = str(x)
     try:
         return float(x)
     except (TypeError, ValueError):
@@ -102,7 +116,7 @@ db.execute('SET threads = 4')
 for n in ['s', 't1', 't3', 't200']:
     db.execute(f"CREATE VIEW {n} AS SELECT * FROM read_parquet('{LAKE}/{n}/data/*.parquet')")
 wrong = 0
-print(f'{"row groups of 400 scanned":<34}{"needed":>7}{"iceblood":>10}{"DuckDB":>8}{"MB":>9}')
+print(f'{"row groups of 400 scanned":<38}{"needed":>7}{"iceblood":>10}{"DuckDB":>8}{"MB":>9}')
 for name, sql, need in SHAPES:
     mine = [[cell(x) for x in line.split(',')] for line in ours(sql).strip().splitlines()[1:]]
     theirs = [[cell(x) for x in row] for row in db.execute(sql).fetchall()]
@@ -115,5 +129,5 @@ for name, sql, need in SHAPES:
             groups, mb = groups + int(m[2].replace(',', '')), m[3]
     plan = db.execute('EXPLAIN ANALYZE ' + sql).fetchone()[1]
     duck = sum(int(x) for x in re.findall(r'Row Groups Scanned: (\d+) / 400', plan))
-    print(f'{name:<34}{need:>7}{groups:>10}{duck:>8}{mb:>12}')
+    print(f'{name:<38}{need:>7}{groups:>10}{duck:>8}{mb:>12}')
 sys.exit(wrong > 0)
