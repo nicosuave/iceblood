@@ -15,6 +15,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
   builds answer differently. DuckDB's time to create its views is given apart. `N` is the number of rounds, `Q=q01,q02` picks queries.
 - `warm.py DIR BUCKET NAME=BIN..`: each query repeated in one process, `R` times.
 - `ib.sh BIN BUCKET args`: one run.
+- `to_store.py SRC DST URL`: copies a lake made with a local path into the store and rewrites the paths in its metadata. A lake linked in
+  as it is reads its data files from local disk. Check `network:` in `EXPLAIN ANALYZE` before quoting a time. Needs `fastavro`.
 - `many_manifests.py BUCKETS SOURCE TABLE NEW MANIFESTS FILES`: a table that lists the files of another one many times, to time planning. Needs
   `pyiceberg`. `$ICEBLOOD_TESTS/buckets h10 lineitem many 100 500` makes 50,000 files. Its counts are those of the copies.
 - `many_files.py NAME=BIN..`: repeated queries of tables with 50,000 files and with 5,000 files of 100 columns, which it makes with that script.
