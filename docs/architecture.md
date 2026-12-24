@@ -17,6 +17,7 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 
 | Package | Responsibility |
 |---|---|
+| `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
 | `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`) |
 | `pkg/sql` | SQL lexer, parser, AST, and session statement parser |
 | `pkg/engine` | Binder, optimizer, adaptive join driver, session/catalog manager, and `read_csv`/`read_json`/`read_parquet` planners |
