@@ -43,7 +43,8 @@ INSERT INTO sales.orders BY NAME SELECT 3 AS id, 'us' AS region;
 - **Manifest merging**: A commit that finds 100 small manifests (`commit.manifest.min-count-to-merge`) of one partition spec merges them, ordered by partition, into manifests of up to 5,000 files and 8 MiB (`commit.manifest.target-size-bytes`). `commit.manifest-merge.enabled` = `false` turns this off.
 - **Adaptive Parquet encoding**: Per row group and column, iceblood samples data to pick the cheapest encoding (`RLE_DICTIONARY`, `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, or `PLAIN`) and applies Zstd only when compression pays off. Set `write.parquet.compression-codec` (`zstd`, `gzip`, `snappy`, `lz4`, or `none`) to force a uniform codec (tables requesting `brotli` fall back to `zstd`). For compatibility with older Spark vectorized readers (before Iceberg 1.10 for delta integers or 1.11 for delta strings), set `'iceblood.parquet.delta-encodings' = 'false'`.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
-- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. Blocking operators (aggregation, `ORDER BY`) and partitioned writes spill past `--memory` and write in chunks. With `RETURNING` the rows must fit in memory.
+- **Streaming inserts**: `INSERT ... SELECT` and `CREATE TABLE AS` write row groups while the query still reads, and large files go to the store in parts as they grow, so memory use doesn't depend on how many rows there are. Blocking operators (aggregation, `ORDER BY`) spill past `--memory` and write in chunks. With `RETURNING` the rows must fit in memory.
+- **Partitioned writes**: Rows are buffered per partition, shared by all workers, and encoded as full row groups of 262,144 rows. Past a quarter of `--memory` the largest buffer becomes a smaller row group. Each partition has one file open, uploaded in 8 MiB parts, so a statement writes one file per partition up to the target size; if unsent data exceeds an eighth of `--memory` (at most 1 GiB), the largest files are closed early.
 
 ## `UPDATE`, `DELETE`, `MERGE`, and `TRUNCATE`
 
@@ -60,7 +61,7 @@ TRUNCATE sales.orders;
 ```
 
 - **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
-- **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `UPDATE` on v3 tables, partitioned tables, and `MERGE` with an `ERROR` branch collect the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
+- **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **Optimistic concurrency**: If another writer commits first, `INSERT` commits on top. `DELETE`, `UPDATE`, and `MERGE` check the new snapshots as Iceberg's `RowDelta` validation does: without a conflict only the manifests are rewritten, otherwise the statement runs again on the new snapshot, up to 30 times.
 
 | Concurrent change | Conflicts with `DELETE`, `UPDATE`, `MERGE` |

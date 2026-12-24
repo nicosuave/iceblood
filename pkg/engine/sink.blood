@@ -1,8 +1,9 @@
 /// Data files written while the rows come in.
 ///
-/// Rows come in pieces of any size, each clustered by partition. One file is open at a time, so what is in memory
-/// is a piece, the end of the open file, and small finished files on their way out: a large file is sent as it grows. A query whose rows are not in the order of
-/// their partitions still works, but every piece then starts files of its own.
+/// Rows come as row groups or in pieces of any size, each of which is clustered by partition. Every partition has one
+/// file open, which is sent in parts as it grows, so what is in memory is the end of each open file and small finished
+/// files on their way out. With so many partitions that these ends take more than their room, the largest files are
+/// finished early.
 namespace engine
 
 /// How a [[FileSink]] lays its files out.
@@ -27,11 +28,15 @@ pub struct FileSink {
     priv fields: Vec<iceberg.Field>,
     /// Whether the columns of variants are chosen, which takes some rows.
     priv shaped: bool = false,
-    /// The open file, and its partition.
-    priv f: pqwrite.File,
-    /// What the store has of it already.
-    priv begun: Option<objstore.Upload> = .None,
-    priv part: Vec<iceberg.Datum> = [],
+    /// A file for each partition so far, and where it is by the partition's name.
+    priv open: Vec<Growth> = [],
+    priv places: Map<str, u64> = Map.new(),
+    /// Bytes that the ends of open files may take together.
+    pub room: u64 = OPEN_BYTES,
+    /// Bytes added since the last ones were sent.
+    priv fresh: u64 = 0,
+    /// How many files have a name.
+    priv named: u64 = 0,
     priv out: Vec<iceberg.FileRecord> = [],
     priv ready: Vec<(str, Vec<u8>)> = [],
     /// Every file that may be there.
@@ -39,6 +44,16 @@ pub struct FileSink {
     /// What the query does to rows that are in files already.
     priv struck: Struck = Struck { acts: [] },
 }
+
+/// The file that a partition's rows go into. It is open once it has rows.
+priv struct Growth {
+    priv part: Vec<iceberg.Datum>,
+    priv f: pqwrite.File,
+    /// What the store has of it already.
+    priv begun: Option<objstore.Upload> = .None,
+}
+
+priv const OPEN_BYTES: u64 = 536_870_912
 
 /// How new data files of `o` are laid out.
 priv fn layout_of(o: ledger.Open) -> Layout needs { std.sys.Fs, std.sys.Random } fails { Error } {
@@ -49,7 +64,7 @@ priv fn layout_of(o: ledger.Open) -> Layout needs { std.sys.Fs, std.sys.Random }
 pub fn FileSink.new(shape: Layout, fields: Vec<iceberg.Field>, p: Picked) -> FileSink fails { Error } {
     let s: pqwrite.Schema = schema_of(fields, p, [])?
     s.want_blooms(shape.blooms)
-    FileSink { shape: shape.clone(), f: pqwrite.File.new(s), s: move s, fields: fields.clone(), shaped: !shape.split || !fields.any(|f: iceberg.Field| -> bool { f.typ == .Variant }) }
+    FileSink { shape: shape.clone(), s: move s, fields: fields.clone(), shaped: !shape.split || !fields.any(|f: iceberg.Field| -> bool { f.typ == .Variant }) }
 }
 
 /// Adds the rows of `a` that `p` picks, spread over partitions as `spread` says.
@@ -57,13 +72,16 @@ pub fn FileSink.add(mut k: FileSink, a: Answer, p: Picked, spread: Spread, pool:
     if !k.shaped && spread.ends.len() > 0 {
         k.s = schema_of(k.fields, p, shapes_of(a, p, k.fields))?
         k.s.want_blooms(k.shape.blooms)
-        k.f = pqwrite.File.new(k.s)
+        // The files so far are without rows.
+        k.open.clear()
+        k.places.clear()
         k.shaped = true
     }
     let batches: Vec<Batch> = []
     let at: u64 = 0
     for i in 0..spread.ends.len() {
-        let there: u64 = if k.f.rows > 0 && k.part == spread.parts[i] && k.f.rows < k.shape.most_rows { k.f.rows } else { 0 }
+        let there: u64 = match k.places.lookup("${spread.parts[i]}") { .Some(at) => k.open[at].f.rows, .None => 0 }
+        if there >= k.shape.most_rows { there = 0 }
         while at < spread.ends[i] {
             let to: u64 = std.num.min(at + std.num.min(k.shape.opt.group_rows, k.shape.most_rows - there), spread.ends[i])
             batches.push(Batch { part: i, from: at, to: to })
@@ -117,11 +135,8 @@ priv fn place_in_files(held: view std.sync.Mutex<Option<FileSink>>, made: Vec<En
 /// Adds row groups to the files of their partitions, and sends what is ready.
 fn FileSink.place(mut k: FileSink, made: Vec<Encoded>, spread: Spread, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
     for x in made {
-        let to: Vec<iceberg.Datum> = spread.parts[x.batch.part].clone()
-        if k.f.rows > 0 && (k.part != to || k.f.rows >= k.shape.most_rows || k.f.size() >= k.shape.most_bytes) { k.end_file(pool)? }
-        k.part = move to
         match x.chunks {
-            .Ok(chunks) => k.put(x.batch.to - x.batch.from, chunks, pool)?,
+            .Ok(chunks) => k.put(spread.parts[x.batch.part], x.batch.to - x.batch.from, chunks, pool)?,
             .Err(e) => fail write_error(e),
         }
     }
@@ -130,50 +145,127 @@ fn FileSink.place(mut k: FileSink, made: Vec<Encoded>, spread: Spread, pool: obj
     if waiting >= SEND_BYTES { k.send(pool)? }
 }
 
-/// Adds a row group to the open file.
-fn FileSink.put(mut k: FileSink, rows: u64, chunks: Vec<pqwrite.Chunk>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
-    k.f.add_group(k.s, rows, chunks, k.shape.opt)
-    if k.f.bytes.len() >= SEND_BYTES { k.push(pool)? }
+/// Adds a row group to the file of partition `part`.
+fn FileSink.put(mut k: FileSink, part: Vec<iceberg.Datum>, rows: u64, chunks: Vec<pqwrite.Chunk>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let name: str = "$part"
+    let at: u64 = k.places.lookup(name) ?? k.open.len()
+    if at == k.open.len() {
+        k.places.insert(name, at)
+        k.open.push(Growth { part: part.clone(), f: pqwrite.File.new(k.s) })
+    }
+    if k.open[at].f.rows > 0 && (k.open[at].f.rows >= k.shape.most_rows || k.open[at].f.size() >= k.shape.most_bytes) { k.end_files([at], pool)? }
+    let before: u64 = k.open[at].f.bytes.len()
+    k.open[at].f.add_group(k.s, rows, chunks, k.shape.opt)
+    k.fresh += k.open[at].f.bytes.len() - before
+    if k.fresh >= SEND_BYTES { k.push(pool)? }
 }
 
-/// Sends what there is of the open file.
+/// Bytes of the file in memory.
+priv fn Growth.held(g: Growth) -> u64 { g.f.bytes.len() + match g.begun { .Some(u) => u.held(), .None => 0 } }
+
+/// Sends what there is of open files, where it fills a part, and finishes the largest if the rest takes too much room.
 fn FileSink.push(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
-    let u: objstore.Upload = std.mem.take(mut k.begun) ?? (objstore.Upload.new(k.url()) catch { e => fail store_failed(e) })
-    let sent: Result<(), objstore.StoreError> = try u.add(pool, k.f.take())
-    k.begun = .Some(move u)
+    k.fresh = 0
+    let local: bool = objstore.is_local(k.shape.base)
+    k.push_files([i for i in 0..k.open.len() if k.open[i].f.rows > 0 && (local || k.open[i].held() >= k.part_bytes())], pool)?
+    let held: u64 = 0
+    for g in k.open { held += g.held() }
+    if held <= k.room { return }
+    let sizes: Vec<(u64, u64)> = [(k.open[i].held(), i) for i in 0..k.open.len()]
+    sizes.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering { b.0.cmp(a.0) })
+    let ended: Vec<u64> = []
+    let enough: u64 = held / 2
+    for (n, i) in sizes {
+        if held <= enough { break }
+        held -= n
+        ended.push(i)
+    }
+    k.end_files(ended, pool)?
+    k.send(pool)?
+}
+
+/// How large the parts of a new upload are. Files that grow side by side get smaller ones.
+priv fn FileSink.part_bytes(k: FileSink) -> u64 { if k.open.len() > 1 { objstore.SMALL_PART_BYTES } else { objstore.PART_BYTES } }
+
+/// Moves what there is of the open files `which` to their uploads, and sends the parts that are full.
+priv fn FileSink.push_files(mut k: FileSink, which: Vec<u64>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let us: Vec<objstore.Upload> = []
+    let bad: Option<objstore.StoreError> = .None
+    for i in which {
+        if k.open[i].begun is .None {
+            let url: str = k.next_url()
+            k.open[i].begun = .Some(objstore.Upload.new(url, k.part_bytes()) catch { e => fail store_failed(e) })
+        }
+    }
+    for i in which {
+        if std.mem.take(mut k.open[i].begun) is .Some(u) {
+            let kept: Result<(), objstore.StoreError> = try u.keep(k.open[i].f.take())
+            if kept is .Err(e) { bad = .Some(e.clone()) }
+            us.push(move u)
+        }
+    }
+    let sent: Result<(), objstore.StoreError> = if bad is .Some(e) { .Err(e) } else { try objstore.send_full(pool, mut us) }
+    k.put_back(which, move us)
     if sent is .Err(e) { fail store_failed(e) }
 }
 
-/// What the open file is called.
-fn FileSink.url(k: FileSink) -> str { "${k.shape.base}-${padded(k.out.len() + 1)}.parquet" }
+/// Gives the open files `which` their uploads back.
+priv fn FileSink.put_back(mut k: FileSink, which: Vec<u64>, move us: Vec<objstore.Upload>) {
+    let i: u64 = us.len()
+    while us.try_pop() is .Some(u) {
+        i -= 1
+        k.open[which[i]].begun = .Some(move u)
+    }
+}
 
-priv fn FileSink.end_file(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
-    k.f.finish(k.s, k.shape.opt)
-    let url: str = k.url()
-    let r: iceberg.FileRecord = record_of(k.f, k.s, url, k.part)
-    r.order = .Some(k.shape.order)
-    if k.begun is .Some(_) {
-        k.push(pool)?
-        k.sent.push(url.clone())
-        if std.mem.take(mut k.begun) is .Some(u) {
-            let done: Result<(), objstore.StoreError> = try u.finish(pool)
-            if done is .Err(e) { k.begun = .Some(move u); fail store_failed(e) }
+/// What the next file is called.
+priv fn FileSink.next_url(mut k: FileSink) -> str {
+    k.named += 1
+    "${k.shape.base}-${padded(k.named)}.parquet"
+}
+
+/// Finishes the open files `which`. Small ones wait until [[FileSink.send]].
+priv fn FileSink.end_files(mut k: FileSink, which: Vec<u64>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let begun: Vec<u64> = []
+    for i in which {
+        if k.open[i].f.rows == 0 { continue }
+        k.open[i].f.finish(k.s, k.shape.opt)
+        let url: str = match k.open[i].begun { .Some(u) => u.url.clone(), .None => k.next_url() }
+        let r: iceberg.FileRecord = record_of(k.open[i].f, k.s, url, k.open[i].part)
+        r.order = .Some(k.shape.order)
+        k.out.push(move r)
+        if k.open[i].begun is .Some(_) {
+            begun.push(i)
+            k.sent.push(move url)
+            continue
         }
-    } else { k.ready.push((move url, k.f.take())) }
-    k.out.push(move r)
-    k.f = pqwrite.File.new(k.s)
+        k.ready.push((move url, k.open[i].f.take()))
+        k.open[i].f = pqwrite.File.new(k.s)
+    }
+    if begun.len() == 0 { return }
+    k.push_files(begun, pool)?
+    let us: Vec<objstore.Upload> = []
+    for i in begun { if std.mem.take(mut k.open[i].begun) is .Some(u) { us.push(move u) } }
+    let done: Result<(), objstore.StoreError> = try objstore.finish_all(pool, mut us)
+    if done is .Err(e) {
+        k.put_back(begun, move us)
+        fail store_failed(e)
+    }
+    for i in begun { k.open[i].f = pqwrite.File.new(k.s) }
 }
 
 /// Removes everything that was written.
 fn FileSink.undo(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
-    if std.mem.take(mut k.begun) is .Some(u) { u.drop(pool) }
+    for g in mut k.open { if std.mem.take(mut g.begun) is .Some(u) { u.drop(pool) } }
     pool.remove_all(std.mem.take(mut k.sent)) ?? ()
 }
 
 /// Starts over, as if nothing had been added.
 fn FileSink.reset(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } {
     k.undo(pool)
-    k.f = pqwrite.File.new(k.s)
+    k.open.clear()
+    k.places.clear()
+    k.fresh = 0
     k.out.clear()
     k.ready.clear()
     k.struck.clear()
@@ -188,14 +280,13 @@ fn FileSink.follow(mut k: FileSink, o: exec.Outlet, pool: objstore.Pool) -> Resu
         if bad is .Some(_) { continue }
         let done: Result<(), Error> = try {
             match s {
-                .Group { rows: n, chunks, lead } => {
+                .Group { rows: n, chunks, lead, part } => {
                     if lead.len() > 0 {
                         let _ = k.struck.take(lead[0], lead[1], lead[0].vals.len())
                         if k.struck.twice { fail matched_twice() }
                     }
                     if n == 0 { continue }
-                    if k.f.size() >= k.shape.most_bytes { k.end_file(pool)? }
-                    k.put(n, chunks, pool)?
+                    k.put(part, n, chunks, pool)?
                     rows += n
                 }
                 .Again => { k.reset(pool); rows = 0 }
@@ -212,9 +303,9 @@ priv fn FileSink.send(mut k: FileSink, pool: objstore.Pool) needs { std.sys.Fs, 
     pool.put_all(std.mem.take(mut k.ready)) catch { e => fail .Ledger { error: .Store { error: e.clone() } } }
 }
 
-/// Finishes the last file, and returns what there is.
-pub fn FileSink.finish(mut k: FileSink, pool: objstore.Pool) -> Vec<iceberg.FileRecord> needs { std.sys.Fs, objstore.Host } fails { Error } {
-    if k.f.rows > 0 { k.end_file(pool)? }
+/// Finishes the open files, and returns what there is.
+pub fn FileSink.finish(mut k: FileSink, pool: objstore.Pool) -> Vec<iceberg.FileRecord> needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    k.end_files([i for i in 0..k.open.len()], pool)?
     if k.ready.len() > 0 { k.send(pool)? }
     std.mem.take(mut k.out)
 }
