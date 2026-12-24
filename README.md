@@ -4,25 +4,24 @@ An analytical SQL query engine for Apache Iceberg tables on object storage, writ
 
 The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, object storage clients, and TLS stack are all written in Blood with zero C, C++, or Rust dependencies.
 
-> [!WARNING]
-> **Early-stage software.** Blood is pre-alpha, its TLS implementation has not been audited, and iceblood has mostly been tested against simulated S3 and GCS/Azure emulators rather than live cloud services. Do not run it on production data you cannot afford to lose.
-
 ## Features
 
-- **DuckDB-compatible SQL**: Joins, correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, set operations, `SUMMARIZE`, `VARIANT`, geometry/geography types, and 568 of 569 DuckDB 2.0.1 functions. Runs all TPC-H and TPC-DS queries.
+- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and all 569 [listed DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
 - **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
-- **Full DML, DDL, and maintenance**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), tables, views, schemas, `ALTER TABLE`, compaction (`binpack`, sort, Hilbert, Z-order), snapshot expiration, orphan file cleanup, and rollback.
-- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet.
-- **Built-in search**: Full-text search with BM25 ranking and optional Puffin inverted indexes, plus exact and IVF-indexed approximate vector nearest-neighbor search.
-- **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit (see [Memory](docs/performance.md#memory) for exceptions).
+- **Full DML, DDL, and maintenance**: `INSERT`, `UPDATE`, `DELETE`, `MERGE` (with `RETURNING`), [transactions](docs/tables.md#transactions), tables, views, schemas, `ALTER TABLE`, compaction (`binpack`, sort, Hilbert, Z-order), snapshot expiration, orphan file cleanup, and rollback.
+- **Multi-cloud and standalone files**: S3 (and S3-compatible stores like R2), Google Cloud Storage, Azure Blob/ADLS Gen2, HTTP/HTTPS servers, direct `read_parquet` / `read_csv` / `read_json` queries without a catalog, and `COPY TO` for Parquet, CSV, and JSON.
+- **Built-in search**: Full-text search with BM25 ranking, stemming, prefix/fuzzy terms, and optional Puffin inverted indexes; exact and IVF-indexed approximate vector nearest-neighbor search; and hybrid ranking with `fuse`.
+- **Out-of-core execution**: Automatic spill-to-disk for aggregations, joins, and sorts that exceed the memory limit.
 - **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
+- **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
+- **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server (see [WebAssembly](docs/webassembly.md)).
 
 ## Quick start
 
-Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts on every [CI run](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain).
+Prebuilt binaries for Linux (x86-64), macOS (Apple Silicon), and Windows (x86-64) are uploaded as 7-day artifacts by [CI runs](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain) that build code. Linux ARM64 binaries come from a [separate workflow](https://github.com/nicosuave/iceblood/actions/workflows/arm64.yml?query=branch%3Amain) that does not run the tests. Downloading artifacts requires a GitHub login; run `chmod +x` on the binary after unzipping.
 
 ### Build from source
 
@@ -91,8 +90,12 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 
 ## Current limitations
 
-- **SQL**: No subqueries inside lambdas, or map-producing aggregates. See [SQL](docs/sql.md) and the [function list](docs/functions-list.md).
+- **Maturity**: Blood is pre-alpha, and its TLS implementation, which iceblood uses, has not been audited.
+- **Cloud services**: AWS S3 Tables has been tested live, read-only. Google Cloud Storage and Azure with credentials have only been tested against emulators and mock servers. See [Object stores](docs/storage.md#object-stores).
+- **SQL**: No subqueries inside lambdas, `SAVEPOINT`, `BIGNUM`, or language-specific collations, and no geometric computations such as distance or area. See [Unsupported SQL features](docs/sql.md#unsupported-sql-features).
+- **Memory**: Non-equi joins, window functions without `PARTITION BY`, and `list()` without `GROUP BY` have to fit in memory. See [Memory](docs/performance.md#memory).
 - **File formats**: Parquet pages with Brotli, LZO, or legacy `LZ4` compression and encrypted Parquet files are not supported. ORC files do not support LZO/Brotli compression, union columns, or encryption.
+- **Platforms**: Blood 0.0.19 builds the notebook window on macOS only. The WebAssembly build is read-only and single-threaded.
 
 ## Documentation
 
@@ -109,6 +112,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Arrow over HTTP, auth/TLS, and ADBC clients
 - [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits
+- [Tracing](docs/tracing.md) — OpenTelemetry spans, trace context, and privacy
 - [Architecture](docs/architecture.md) — query lifecycle and package overview
 
 ## Development
