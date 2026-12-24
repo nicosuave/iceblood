@@ -381,6 +381,7 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
             let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k) }
+            io.begin()
             work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
             // After a failure there may be requests nobody waits for any more.
@@ -1454,7 +1455,7 @@ priv fn queue_units<C, S: Sink<C>>(
     let queue: Vec<Unit> = []
     for given in move units {
         let u: Unit = move given
-        if from.local && want > 1 { find_pages(mut u, bytes) }
+        if from.local && want > 1 { let _ = find_pages(mut u, bytes, objstore.ReadPlan.identity(bytes.len())) }
         let n: u64 = live_bytes(u, true) + live_bytes(u, false)
         let parts: u64 = std.num.max(n / plan.opt.part + 1, std.num.min(want, n / least + 1))
         // Pages of other columns don't end where a part does, so the parts on both sides read them.
@@ -1592,9 +1593,14 @@ priv fn start_unit<C, S: Sink<C>>(
         // Another worker may have pushed some of it out since.
         if l.missing.len() == 0 {
             if set_warm(lock, true) { pool.crew.wake() }
-            w.stats.early += 1
-            w.stats.memory_bytes += l.total()
             let r: Unit = move u
+            if !r.cut { w.stats.memory_bytes += l.total() }
+            let parts: u64 = cuts_for(lock, plan, r)
+            if parts > 1 && l.with<bool>(|b: [u8], at: objstore.ReadPlan| -> bool { find_pages(mut r, b, at) }) {
+                l.free()
+                return share_out(lock, pool, split_unit(move r, parts, false))
+            }
+            w.stats.early += 1
             let ran: Result<(), parquet.Error> = try run_kept(mut w, shared, lock, url, plan, pool, mut r, l)
             l.free()
             if ran is .Err(e) {
@@ -1644,6 +1650,37 @@ priv fn start_unit<C, S: Sink<C>>(
     if later { w.stats.late += 1 } else { w.stats.early += 1 }
     let run = Run { u: move unit, pass: if later { .Filter } else { .Whole }, early: nothing(), late: nothing(), held: 0 }
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
+}
+
+/// The fewest rows that are worth a piece of their own.
+priv const LEAST_PIECE: u64 = 65_536
+
+/// Into how many pieces to cut `u`, whose bytes are in memory. [[queue_units]] makes parts that are worth a request, and with many
+/// workers there may be hardly more of these than workers, so that most wait for the last. Cutting costs no request here, but each
+/// piece decodes the dictionaries again. So a unit is cut only once fewer are left than there are workers, and finer the fewer they are.
+priv fn cuts_for(lock: std.sync.Mutex<State>, plan: Plan, u: Unit) -> u64 {
+    if plan.opt.workers < 2 || u.cut || u.orc.len() > 0 || plan.spec.brief || plan.spec.order is .Some(_) || u.rows < LEAST_PIECE * 2 { return 1 }
+    // Files that are yet to be opened count as one unit each.
+    let left: u64 = 1 + lock.with(|mut s: State| -> u64 { s.ready.len() + s.landed.len() + s.footers + plan.files.len() - s.next_file })
+    if left >= plan.opt.workers { return 1 }
+    let live: u64 = 0
+    for x in u.live { live += std.u64.popcount(x) }
+    std.num.min((plan.opt.workers + left - 1) / left, live / LEAST_PIECE)
+}
+
+/// Queues the pieces of a unit that a worker had taken.
+priv fn share_out(lock: std.sync.Mutex<State>, pool: objstore.Pool, move parts: Vec<Unit>) {
+    let queue: Vec<Unit> = move parts
+    let n: u64 = queue.len()
+    for p in mut queue { p.cut = true }
+    pool.progress.plan(n - 1, false)
+    lock.with(|mut s: State| {
+        s.open += n - 1
+        // [[next_job]] counts the pieces when they are taken.
+        s.begun -= 1
+        while queue.try_pop() is .Some(p) { s.ready.push(move p) }
+    })
+    pool.crew.wake_some(n - 1)
 }
 
 /// Runs a unit whose bytes are all in `l`, from the data cache.
@@ -1937,7 +1974,7 @@ priv fn run_read<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: Pl
     let _: bool = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
     if short { fail .Store { error: .Local { path: path.clone() } } }
     let src = parquet.Source { bytes: raw.view_of(), kept: pool.pages }
-    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, pool.paged(path, plan.files[u.file].frozen), src, at, src, at, .Whole)
+    let ran: Result<(), parquet.Error> = try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, pool.paged(plan.files[u.file].url, plan.files[u.file].frozen), src, at, src, at, .Whole)
     w.raw = move raw
     let .Err(e) = ran else { return true }
     if e != .DictionaryNotFetched { fail parquet_error(path, e) }
@@ -1955,5 +1992,5 @@ priv fn run_mapped<C, S: Sink<C>>(mut w: Worker<S>, shared: C, path: str, plan: 
         return
     }
     let src = parquet.Source { bytes: data, kept: pool.pages }
-    run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, pool.paged(path, plan.files[r.file].frozen), src, at, src, at, .Whole) catch { e => fail parquet_error(path, e) }
+    run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, pool.paged(plan.files[r.file].url, plan.files[r.file].frozen), src, at, src, at, .Whole) catch { e => fail parquet_error(path, e) }
 }

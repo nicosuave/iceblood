@@ -54,4 +54,6 @@ The simulator's `--crowd-conns` lowers the shared bandwidth by the square root o
 
 With many workers, units wait for parts that others have requested. Taking one off that queue copied all the others with their row bitmaps, under the scan's lock, every 2 ms (`due` in `scan/sched.blood`). They are moved now.
 
-It is slower on EC2 all the same: with fewer and longer requests the limit falls instead of growing. That has to be solved first.
+It is slower on EC2 all the same, most of all with large delete files. The limit isn't what holds them back. The worker that opens a file sends all of its requests, over its own share of the connections (16 of 256 with 16 such workers), while main reads the file's row groups from all workers that issue requests.
+
+**The same with the parts in a queue** that every worker with a free connection takes from, until the file's footer lands and the row groups read the rest. In the simulator 3% faster than main, on EC2 slower. The cause wasn't found: delete files finished later, with fewer requests in flight. Together the variants would save one round trip at most.

@@ -1,0 +1,135 @@
+/// Struct columns as group keys and in `max` and `min`: `GROUP BY s` becomes a grouping by the fields of `s` and by whether
+/// it is null, and the greatest `s` that of a struct of its fields, which [[rows_that_win]] finds by a sort with a limit.
+/// A struct is only put together for each group that is asked for. DuckDB hashes and compares child vectors
+/// (`StructLoopHash`, `TemplatedMatchNested`), so that it never has the struct in one piece either.
+namespace engine
+
+/// A struct with more fields is hashed in one piece.
+priv const MOST_FIELDS: u64 = 8
+
+/// Whether some grouping of the statement has a struct among its keys, or asks for the greatest or least of any nested value.
+priv fn groups_structs(s: Statement) -> bool {
+    has_struct_group(s.plan, s.shapes, s.columns) || s.params.any(|q: Param| -> bool { has_struct_group(q.plan, s.shapes, s.columns) })
+        || s.shared.any(|p: Plan| -> bool { has_struct_group(p, s.shapes, s.columns) })
+}
+
+priv fn has_struct_group(p: Plan, shapes: Vec<Vec<iceberg.Part>>, columns: Vec<ColumnInfo>) -> bool {
+    if p is .Aggregate { agg, .. } {
+        for (_, e) in agg.keys { if struct_fields(e.typ, shapes).len() > 0 { return true } }
+        if agg.aggs.any(|a: exec.Agg| -> bool { a.kind is .Max | .Min && a.arg[0].op == .Call(.OrderOf) }) { return true }
+    }
+    for i in p.inputs() { if has_struct_group(i, shapes, columns) { return true } }
+    false
+}
+
+/// The types of the fields of type `t`, a struct whose fields can be keys. Empty for anything else.
+priv fn struct_fields(t: exec.Type, shapes: Vec<Vec<iceberg.Part>>) -> Vec<exec.Type> {
+    let .Nested(k) = t else { return [] }
+    let shape: [iceberg.Part] = shapes[k.to_u64()]
+    if shape[0].form != .Struct || iceberg.is_union(shape, 0) || shape.len() - 1 > MOST_FIELDS { return [] }
+    let out: Vec<exec.Type> = []
+    for p in shape[1..shape.len()] {
+        // Intervals are told apart by their length, and enums, bits and the like only by a name.
+        if p.form != .Value || p.typ == .Interval || p.detail.len() > 0 { return [] }
+        match exec.type_of(p.typ) {
+            .Some(.Null) | .None => { return [] }
+            .Some(x) => out.push(x),
+        }
+    }
+    out
+}
+
+/// Where column `c` comes from: `.Some(false)` for a scan or an UNNEST, which have it in child vectors, `.Some(true)` for a
+/// struct that the query makes, and `.None` for a table in memory, whose structs are in one piece already.
+priv fn made_or_read(p: Plan, c: u64) -> Option<bool> {
+    match p {
+        .Scan { ids, .. } => if ids.contains(c) { .Some(false) } else { .None },
+        .Filter { input, .. } => made_or_read(input, c),
+        .Unnest { input, ids, keep, .. } => if ids.contains(c) { if keep { .None } else { .Some(false) } } else { made_or_read(input, c) },
+        .Project { input, items } => {
+            for (id, e) in items {
+                if id != c { continue }
+                if e.op == .Pack { return .Some(true) }
+                return if e.op == .Col { made_or_read(input, e.v.to_u64()) } else { .None }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn fields_read(e: exec.Ex, types: Vec<exec.Type>) -> Vec<exec.Ex> { [call_of(.FieldOf, types[i], [e.clone(), exec.Ex.int(i.to_i64())]) for i in 0..types.len()] }
+
+/// `p` with such groupings done by fields.
+priv fn by_struct_fields(p: Plan, shapes: Vec<Vec<iceberg.Part>>, mut columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Aggregate { input, agg } => {
+            let below: Plan = by_struct_fields(input, shapes, mut columns)
+            if agg.sets.len() > 0 || agg.grouping.len() > 0 { return Plan.Aggregate { input: move below, agg: agg.clone() } }
+            if agg.keys.len() == 0 {
+                if winner_apart(below, agg, shapes) is .Some((rows, one)) { return Plan.Aggregate { input: move rows, agg: move one } }
+                return Plan.Aggregate { input: move below, agg: agg.clone() }
+            }
+            keys_apart(move below, agg, shapes, mut columns)
+        }
+        .Project { input, items } => Plan.Project { input: by_struct_fields(input, shapes, mut columns), items: items.clone() },
+        .Filter { input, all } => Plan.Filter { input: by_struct_fields(input, shapes, mut columns), all: all.clone() },
+        .Sort { input, keys, limit, offset } => Plan.Sort { input: by_struct_fields(input, shapes, mut columns), keys: keys.clone(), limit: limit, offset: offset },
+        .Join { left, right, join } => Plan.Join { left: by_struct_fields(left, shapes, mut columns), right: by_struct_fields(right, shapes, mut columns), join: join.clone() },
+        _ => if p.inputs().len() == 0 { p.clone() } else { p.over([by_struct_fields(i, shapes, mut columns) for i in p.inputs()]) },
+    }
+}
+
+/// The grouping `agg` of `input` with the fields of its structs as keys.
+priv fn keys_apart(move input: Plan, agg: AggInfo, shapes: Vec<Vec<iceberg.Part>>, mut columns: Vec<ColumnInfo>) -> Plan {
+    let mine = AggInfo { keys: [], aggs: agg.aggs.clone() }
+    let out: Vec<(u64, exec.Ex)> = [(a.id, exec.Ex.col(a.id, columns[a.id].typ)) for a in agg.aggs]
+    let some: bool = false
+    for (id, e) in agg.keys {
+        let types: Vec<exec.Type> = struct_fields(e.typ, shapes)
+        let from: Option<bool> = if e.op == .Pack { .Some(true) } else if e.op == .Col && types.len() > 0 { made_or_read(input, e.v.to_u64()) } else { .None }
+        // A constant field is no key.
+        let varied: bool = e.op != .Pack || e.args.any(|a: exec.Ex| -> bool { !(a.op is .Const | .Null) })
+        if types.len() == 0 || !varied || from is .None {
+            mine.keys.push((id, e.clone()))
+            out.push((id, exec.Ex.col(id, e.typ)))
+            continue
+        }
+        some = true
+        let fields: Vec<exec.Ex> = if e.op == .Pack { e.args.clone() } else { fields_read(e, types) }
+        let whole = exec.Ex { op: .Pack, typ: e.typ }
+        for x in fields {
+            if x.op is .Const | .Null {
+                whole.args.push(x.clone())
+                continue
+            }
+            columns.push(ColumnInfo { name: "", typ: x.typ })
+            mine.keys.push((columns.len() - 1, x.clone()))
+            whole.args.push(exec.Ex.col(columns.len() - 1, x.typ))
+        }
+        if from == .Some(false) {
+            // A null is another key than a struct of nulls.
+            columns.push(ColumnInfo { name: "", typ: .Bool })
+            mine.keys.push((columns.len() - 1, is_null(e)))
+            whole = exec.Ex { op: .Case, typ: e.typ, args: [exec.Ex.col(columns.len() - 1, .Bool), exec.Ex.null(e.typ), move whole] }
+        }
+        out.push((id, move whole))
+    }
+    if !some { return Plan.Aggregate { input: move input, agg: agg.clone() } }
+    Plan.Project { input: .Aggregate { input: move input, agg: move mine }, items: move out }
+}
+
+/// What the greatest or least struct of all rows is taken from, if that is all `agg` asks for: the rows that have one, and
+/// structs of its fields.
+priv fn winner_apart(input: Plan, agg: AggInfo, shapes: Vec<Vec<iceberg.Part>>) -> Option<(Plan, AggInfo)> {
+    if agg.aggs.len() != 1 { return .None }
+    let a: exec.Agg = agg.aggs[0].clone()
+    if !(a.kind is .Max | .Min) || a.filter.len() > 0 || a.arg[0].op != .Call(.OrderOf) || a.arg[0].args[0].op != .Col { return .None }
+    let e: exec.Ex = a.arg[0].args[0].clone()
+    let types: Vec<exec.Type> = struct_fields(e.typ, shapes)
+    if types.len() == 0 || made_or_read(input, e.v.to_u64()) != .Some(false) { return .None }
+    for i in 0..types.len() { if !sorts_alone(types[i], i + 1 == types.len()) { return .None } }
+    a.arg[0].args[0] = exec.Ex { op: .Pack, typ: e.typ, args: fields_read(e, types) }
+    let rows: Plan = Plan.Filter { input: input.clone(), all: [exec.Ex.call1(.Not, .Bool, is_null(e))] }
+    .Some((move rows, AggInfo { keys: [], aggs: [move a] }))
+}
