@@ -59,9 +59,11 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `plain_queries.py QDIR LAKE OUT` and `plain_vs_duckdb.py QDIR PLAIN LAKE BIN`: the suites over a lake's Parquet files, named in a WITH, and their times beside DuckDB's.
 - `words.py BIN`: every word of DuckDB's grammar in every place where a name may stand. Fails when we read a query that DuckDB refuses, or read it differently.
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
+- `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
 
 ## Speed and shared paths
 
+- `distinct_memory.py BIN...`: time, peak RSS and spilled bytes of two large `count(DISTINCT)` over strings (few groups over a `UNION ALL`, and nearly unique values), beside DuckDB. `LIMITS="0 2000 1000"` are the memory limits in MB.
 - `abn.py QDIR LAKE BIN...`: times of several builds, best of 9, taken in turns.
 - `cores.py BIN LAKE QDIR`: how many cores each query keeps busy. `profall.sh BIN LAKE QDIR [PERF]`: profiles all queries and adds the time up by function.
 - `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. `truths.py BIN SEED N`: AND, OR and NOT with nulls, as filters, in CASE and as values. `argmax.py BIN SEED N`: `arg_min` and `arg_max` by numbers, dates, times and texts. `firstgroups.py BIN SEED N`: the first groups by one of their keys. All against DuckDB, over the tables of mk.py.
