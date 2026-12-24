@@ -3,6 +3,21 @@ namespace avro
 
 /// More than a sane block unpacks to, and a limit on what a hostile one can make us allocate.
 priv const MAX_BLOCK: u64 = 1_073_741_824
+/// A block of any size may unpack to this much, and a larger one to so many times its size. Writers end a block after
+/// some 64 KB to 16 MB.
+priv const BLOCK_SMALL: u64 = 268_435_456
+priv const BLOCK_TIMES: u64 = 200
+
+/// How many levels the blank parts of rows may add before they are written. Where a record is null, each column in it gets
+/// one for a single byte.
+priv const MOST_BLANK: u64 = 134_217_728
+
+/// The most rows in a block of `n` bytes. Each takes at least one byte once it is unpacked, and that is as far as each
+/// codec can pack bytes that are all the same.
+priv fn most_rows(codec: str, n: u64) -> u64 {
+    let times: u64 = match codec { "null" => 1, "deflate" => 1_100, "snappy" => 64, _ => 50_000 }
+    std.num.min(std.u64.saturating_mul(n, times), MAX_BLOCK)
+}
 
 /// A block of rows by its place in the bytes at hand: its rows are in `from..to`, and `next` is where
 /// the block after it starts.
@@ -20,6 +35,7 @@ pub fn Header.block_at(h: Header, b: [u8], start: u64) -> Block fails { Error } 
     let rows: i64 = read_long(b, mut at)?
     let size: i64 = read_long(b, mut at)?
     if rows < 0 || size < 0 { fail corrupt("a block's head") }
+    if rows.to_u64() > most_rows(h.codec, size.to_u64()) { fail corrupt("a block with more rows than bytes") }
     let from: u64 = pass(b, mut at, size.to_u64())?
     let to: u64 = at
     let sync: u64 = pass(b, mut at, 16)?
@@ -44,6 +60,8 @@ pub struct Rows {
     priv pages: Vec<parquet.PageMaker>,
     /// Rows gathered so far.
     pub count: u64 = 0,
+    /// Levels of what isn't there.
+    priv blank: u64 = 0,
     priv block: Vec<u8> = [],
     priv room: Vec<u8> = [],
 }
@@ -66,18 +84,20 @@ pub fn Rows.new(h: Header, leaves: Vec<u64>) -> Rows fails { Error } {
 pub fn Rows.size(r: Rows) -> u64 {
     let n: u64 = 0
     for p in r.pages { n = std.num.max(n, std.num.max(p.plain.len(), p.defs.len() * 8)) }
-    n
+    // Many columns of nothing count together.
+    std.num.max(n, r.blank / 4)
 }
 
 priv fn unpack(codec: str, b: [u8], mut room: Vec<u8>, mut out: Vec<u8>) fails { Error } {
+    let most: u64 = std.num.min(BLOCK_SMALL + b.len() * BLOCK_TIMES, MAX_BLOCK)
     if codec == "deflate" {
-        let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: MAX_BLOCK, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("a deflated block") }
+        let _ = std.compress.deflate.inflate_into(b, std.compress.deflate.Options { max_out: most, max_blocks: std.u64.MAX, size_hint: 0 }, mut out) catch { _ => fail corrupt("a deflated block") }
     } else if codec == "zstandard" {
-        let _ = std.compress.zstd.decompress_into(b, MAX_BLOCK, mut out) catch { _ => fail corrupt("a Zstandard block") }
+        let _ = std.compress.zstd.decompress_into(b, most, mut out) catch { _ => fail corrupt("a Zstandard block") }
     } else if codec == "snappy" {
         // A checksum follows.
         if b.len() < 4 { fail corrupt("a Snappy block") }
-        parquet.unsnappy(b[0..b.len() - 4], MAX_BLOCK, mut room, mut out) catch { _ => fail corrupt("a Snappy block") }
+        parquet.unsnappy(b[0..b.len() - 4], most, mut room, mut out) catch { _ => fail corrupt("a Snappy block") }
     } else { fail .Unsupported { what: "the codec $codec" } }
 }
 
@@ -99,7 +119,10 @@ priv fn Rows.take_rows(mut r: Rows, h: Header, d: [u8], n: u64) fails { Error } 
     if !r.any[h.root] { r.count += n; return }
     // A row takes no bytes only where all of it is null, and such files aren't worth trusting.
     if n > d.len() { fail corrupt("a block with more rows than bytes") }
-    for _ in 0..n { r.value(h, h.root, d, mut at, 0) catch { e => fail within_block(e) } }
+    for _ in 0..n {
+        r.value(h, h.root, d, mut at, 0) catch { e => fail within_block(e) }
+        if r.blank > MOST_BLANK { fail .Unsupported { what: "a block with more than $MOST_BLANK nulls" } }
+    }
     if at != d.len() { fail corrupt("a block that goes on after its rows") }
     r.count += n
 }
@@ -113,6 +136,7 @@ priv fn Rows.absent(mut r: Rows, s: Spot, def: u32, rep: u32) {
         if !r.wanted[k] { continue }
         r.pages[k].defs.push(def)
         if r.pages[k].most_rep > 0 { r.pages[k].reps.push(rep) }
+        r.blank += 1
     }
 }
 
@@ -129,7 +153,7 @@ priv fn Rows.value(mut r: Rows, h: Header, i: u64, d: [u8], mut at: u64, rep: u3
         }
         // A map's keys share its node.
         if s.form == .Value(.Bytes) { let _ = read_bytes(d, mut at)?; return }
-        return skip_value(h.nodes, node, d, mut at)?
+        return skip_value(h.nodes, node, d, mut at, 0)?
     }
     if s.branches > 0 {
         let k: i64 = read_long(d, mut at)?
@@ -236,8 +260,12 @@ priv fn put_decimal(v: [u8], wide: bool, mut out: Vec<u8>) fails { Error } {
     put_i64(mut out, x.to_i64())
 }
 
+priv const MOST_NESTED: u64 = 1_000
+
 /// Passes over a value that nothing asks for.
-priv fn skip_value(nodes: Vec<Node>, i: u64, d: [u8], mut at: u64) fails { Error } {
+priv fn skip_value(nodes: Vec<Node>, i: u64, d: [u8], mut at: u64, depth: u64) fails { Error } {
+    // A type may contain itself where a value can be left out, and then the file says how deep it goes.
+    if depth > MOST_NESTED { fail corrupt("a value nested too deep") }
     let n: view Node = nodes[i]
     match n.shape {
         .Null => {}
@@ -247,11 +275,11 @@ priv fn skip_value(nodes: Vec<Node>, i: u64, d: [u8], mut at: u64) fails { Error
         .Double => { let _ = pass(d, mut at, 8)? }
         .Bytes | .Text => { let _ = read_bytes(d, mut at)? }
         .Fixed => { let _ = pass(d, mut at, n.size)? }
-        .Record => { for k in n.kids { skip_value(nodes, k, d, mut at)? } }
+        .Record => { for k in n.kids { if !nodes[k].empty { skip_value(nodes, k, d, mut at, depth + 1)? } } }
         .Union => {
             let k: i64 = read_long(d, mut at)?
             if k < 0 || k.to_u64() >= n.kids.len() { fail corrupt("a union") }
-            skip_value(nodes, n.kids[k.to_u64()], d, mut at)?
+            skip_value(nodes, n.kids[k.to_u64()], d, mut at, depth + 1)?
         }
         .Array | .Map => {
             loop {
@@ -267,7 +295,7 @@ priv fn skip_value(nodes: Vec<Node>, i: u64, d: [u8], mut at: u64) fails { Error
                 for _ in 0..count.to_u64() {
                     let before: u64 = at
                     if n.shape == .Map { let _ = read_bytes(d, mut at)? }
-                    skip_value(nodes, n.kids[0], d, mut at)?
+                    skip_value(nodes, n.kids[0], d, mut at, depth + 1)?
                     if at == before { fail corrupt("a list of nothing") }
                 }
             }
@@ -277,6 +305,7 @@ priv fn skip_value(nodes: Vec<Node>, i: u64, d: [u8], mut at: u64) fails { Error
 
 pub fn Rows.clear(mut r: Rows) {
     r.count = 0
+    r.blank = 0
     for i in 0..r.pages.len() { r.pages[i].clear() }
 }
 
