@@ -22,6 +22,8 @@ def qs(t):
     out+=[f'select id,{s} from {{t}} order by {x}{o},id limit 20' for x in ('id','seq',s,'ts','d38','d','dt','grow') for o in ('',' desc')]
     out+=[f'select * from {{t}} order by seq desc,id limit 7',f'select low,count(*),sum(i),sum(d9),max(ts) from {{t}} group by low order by low nulls first',f'select seq,count(*) from {{t}} where i<10 group by seq order by seq',
       f'select count(*) from (select id from {{t}} limit 1000)',f'select sum(d38),sum(grow),avg(d18) from {{t}} where grow>50000',f'select count(*),sum(x) from {{t}},unnest(li) g(x)',f'select a.id from {{t}} a join {{t}} b on a.id=b.grow where b.seq=9 order by a.id']
+    # rowid order depends on file paths, which differ between formats: check only uniqueness and consistency across scans.
+    out+=[f'select count(distinct rowid),count(*),min(rowid)>=0 from {{t}}',f'select count(*),sum(a.id-b.id) from {{t}} a join {{t}} b on a.rowid=b.rowid where a.seq between 40 and 60',f'select id from {{t}} where rowid in (select rowid from {{t}} where id%4001=5) order by id',f'select a.id from {{t}} a join (select max(rowid) as r from {{t}} group by seq) b on a.rowid=b.r where a.id<>(select id from {{t}} where rowid=b.r)']
     return out
 jobs=[(t,k,q) for t in ('v1','del','part','evo') for k in KINDS for q in qs(t)]
 base={}
