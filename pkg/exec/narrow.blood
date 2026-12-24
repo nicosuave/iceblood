@@ -1,0 +1,188 @@
+/// Windows over wide rows. They run on a view of the few columns they read and each row's position, and their results are
+/// put beside the wide rows by position. Rows that went to disk aren't read for it, split or written again.
+///
+/// DuckDB moves all columns: `PhysicalWindow` partitions whole rows by hash, sorts them, and does so again for each window
+/// operator, though its pages leave memory only under pressure. Its `LateMaterialization` covers LIMIT, top N and SAMPLE only.
+namespace exec
+
+/// Stretches whose new columns go in one buffer or file.
+priv const ADDED_AT_ONCE: u64 = 16
+
+/// The columns `ids` of a table under the same names, with each row's position as column `place`. Nothing is copied: a table on
+/// disk lends its files. Those columns are then loaded if `calls` windows have the room to sort them.
+pub fn Context.narrowed(mut cx: Context, table: u64, ids: Vec<u64>, place: u64, calls: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let store: u64 = cx.tables[table].store
+    let at: Vec<u64> = places(cx, table, ids)?
+    if !cx.on_disk(table) {
+        let n: u64 = cx.stores[store].n
+        let col: Col = Col.new(.Int, 0)
+        col.vals = Vec.filled<i64>(n, 0)
+        std.tasks.par_for_chunks_mut<i64>(mut col.vals.slice_mut(0, n), STRETCH_ROWS, |k: u64, mut out: [i64]| { count_up(k * STRETCH_ROWS, mut out) })
+        let names: Vec<u64> = Vec.filled<u64>(cx.stores[store].cols.len(), NO_NAME)
+        for i in 0..ids.len() { names[at[i]] = ids[i] }
+        names.push(place)
+        cx.stores[store].cols.push(move col)
+        cx.tables.push(Table { store: store, ids: move names })
+        return cx.tables.len() - 1
+    }
+    let out = Rows { n: cx.stores[store].n, cols: [Col.new(cx.stores[store].cols[c].typ, 0) for c in at], lent: true }
+    out.cols.push(Col.new(.Int, 0))
+    let from: i64 = 0
+    for k in cx.stores[store].chunks {
+        let x: Chunk = k.only(at)
+        let end: i64 = from + k.n.to_i64()
+        x.segs.push(Seg { at: 0, typ: .Int, base: from, width: 0, high: false, nulls: false, strings: 0, text: 0, lo: from, hi: end - 1, rising: true })
+        from = end
+        out.chunks.push(move x)
+    }
+    let names: Vec<u64> = ids.clone()
+    names.push(place)
+    let made: u64 = cx.add(move out, names)
+    let bytes: u64 = cx.window_bytes(made, calls)
+    if bytes <= cx.disk.memory / 2 {
+        cx.settle([made], bytes)?
+        cx.load(made)?
+    }
+    made
+}
+
+@overflow(wrap)
+priv fn count_up(from: u64, mut out: [i64]) { for i in 0..out.len() { out[i] = (from + i).to_i64() } }
+
+/// A stretch with only the columns at `at`, in that order.
+priv fn Chunk.only(k: Chunk, at: Vec<u64>) -> Chunk {
+    let texts: Vec<Option<u64>> = if k.texts.len() == 0 { [] } else { [if c < k.texts.len() { k.texts[c] } else { .None } for c in at] }
+    Chunk { path: k.path.clone(), n: k.n, segs: [k.segs[c] for c in at], held: k.held, texts: move texts, more: k.more.clone() }
+}
+
+/// Whether columns `ids` take at most half of what a table does.
+pub fn Context.is_wider(cx: Context, table: u64, ids: Vec<u64>) -> bool fails { Error } {
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let few: u64 = 0
+    for c in places(cx, table, ids)? {
+        for k in r.chunks { few += chunk_size(Chunk { path: "", n: k.n, segs: [k.segs[c]] }) }
+        let x: view Col = r.cols[c]
+        few += x.bytes()
+        if x.typ.is_bytes() && x.vals.len() > 0 { few += if cx.nest_of(x) is .Some(k) { cx.nests[k].size() } else { cx.dicts[x.dict].size() } }
+    }
+    few <= cx.size(table) / 2
+}
+
+/// How many columns the store of a table has, with those that the table has no names for.
+pub fn Context.store_width(cx: Context, table: u64) -> u64 { cx.stores[cx.tables[table].store].cols.len() }
+
+/// Whether `calls` windows over a table have to go through its rows on disk.
+pub fn Context.windows_spill(cx: Context, table: u64, calls: u64) -> bool {
+    cx.on_disk(table) || cx.disk.memory != std.u64.MAX && cx.rows(table) > BATCH && cx.window_bytes(table, calls) > cx.disk.memory
+}
+
+/// The rows of `table`, its columns `from` as `to`, with the columns `ids` of `made`, whose column `place` says for each row
+/// which one it belongs to. `made` has each once and isn't read afterwards. The store of `table` had `width` columns before
+/// windows added theirs to it.
+pub fn Context.attached(mut cx: Context, table: u64, width: u64, from: Vec<u64>, to: Vec<u64>, made: u64, ids: Vec<u64>, place: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error }
+    requires from.len() == to.len()
+{
+    cx.settle([made], cx.size(made))?
+    cx.load(made)?
+    let new: Vec<Col> = cx.by_place(made, ids, place)?
+    let store: u64 = cx.tables[table].store
+    let at: Vec<u64> = places(cx, table, from)?
+    if cx.on_disk(table) {
+        let chunks: Vec<Chunk> = cx.stretched(cx.stores[store].chunks, at, new)?
+        let out = Rows { n: cx.stores[store].n, cols: [Col.new(cx.stores[store].cols[c].typ, 0) for c in at], chunks: move chunks, lent: true }
+        for c in new { out.cols.push(Col.new(c.typ, 0)) }
+        let names: Vec<u64> = to.clone()
+        names.append_copy(ids)
+        cx.empty(made)
+        return cx.add(move out, names)
+    }
+    let names: Vec<u64> = Vec.filled<u64>(width, NO_NAME)
+    for i in 0..at.len() { names[at[i]] = to[i] }
+    names.append_copy(ids)
+    cx.swap_columns(store, width, move new)
+    if cx.tables[made].store != store { cx.empty(made) }
+    cx.tables.push(Table { store: store, ids: move names })
+    cx.tables.len() - 1
+}
+
+/// Columns `ids` of a table in memory in the order of its column `place`.
+priv fn Context.by_place(cx: Context, table: u64, ids: Vec<u64>, place: u64) -> Vec<Col> needs { std.tasks.Tasks } fails { Error } {
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let xs: view Vec<i64> = r.cols[cx.column(table, place)?].vals
+    let order: Vec<u32> = Vec.filled<u32>(r.n, 0)
+    std.tasks.par_for_chunks_mut<u32>(mut order.slice_mut(0, r.n), STRETCH_ROWS, |k: u64, mut to: [u32]| { narrow_to(xs[k * STRETCH_ROWS..k * STRETCH_ROWS + to.len()], mut to) })
+    let out: Vec<Col> = []
+    for c in places(cx, table, ids)? { out.push(put_back(order, [(0, 0, r.n)], [(r.cols[c].clone(), parquet.StrTable.gone())], 0)) }
+    out
+}
+
+@overflow(wrap)
+priv fn narrow_to(xs: [i64], mut out: [u32]) requires xs.len() == out.len() { for i in 0..out.len() { out[i] = xs[i].to_u64().to_u32() } }
+
+/// Puts `new` in the place of a store's columns from `width` on, which only tables that nobody reads any more have names for.
+priv fn Context.swap_columns(mut cx: Context, store: u64, width: u64, move new: Vec<Col>) {
+    let gone = Rows { n: 0, cols: [] }
+    while cx.stores[store].cols.len() > width { if cx.stores[store].cols.try_pop() is .Some(c) { gone.cols.push(c) } }
+    for t in mut cx.tables { if t.store == store { t.ids.truncate(width) } }
+    cx.highs = [h for h in cx.highs if h.0 != store || h.2 < width]
+    for c in move new { cx.stores[store].cols.push(move c) }
+    // Strings that the new columns still name stay.
+    cx.release(store, gone)
+}
+
+/// The columns at `at` of the stretches, and after them `new`, which has a value for each of their rows in turn. Those stay in
+/// memory if there is room.
+priv fn Context.stretched(mut cx: Context, chunks: Vec<Chunk>, at: Vec<u64>, new: Vec<Col>) -> Vec<Chunk> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let bytes: u64 = 0
+    for c in new { bytes += c.bytes() + (if c.typ.is_bytes() { cx.dicts[c.dict].size() } else { 0 }) }
+    let stays: bool = cx.may_hold(bytes, true)
+    if !stays { cx.make_dir()? }
+    let starts: Vec<u64> = [0]
+    for k in chunks { starts.push(starts[starts.len() - 1] + k.n) }
+    let groups: Vec<u64> = [g for g in 0..(chunks.len() + ADDED_AT_ONCE - 1) / ADDED_AT_ONCE]
+    let c: view Context = cx
+    let made: Vec<Result<AddedTo, Error>> = std.tasks.par_map_dynamic<u64, Result<AddedTo, Error>>(groups, 1, |g: u64| -> Result<AddedTo, Error> { try c.add_to(chunks, at, new, starts, g * ADDED_AT_ONCE, stays) })
+    let out: Vec<Chunk> = []
+    for m in move made {
+        let x: AddedTo = m?
+        for k in mut x.chunks {
+            if stays { k.more.push(Added { path: "", held: .Some(cx.disk.held.bytes.len()) }) }
+            out.push(k.clone())
+        }
+        if stays { cx.disk.held.bytes.push(std.mem.replace<Vec<u8>>(mut x.bytes, [])) }
+    }
+    cx.disk.held.recount()
+    out
+}
+
+/// Stretches with their new columns, and the bytes of those if they aren't in a file.
+priv struct AddedTo {
+    chunks: Vec<Chunk>,
+    bytes: Vec<u8>,
+}
+
+/// [[Context.stretched]] for the stretches from `first` on that go together.
+priv fn Context.add_to(cx: Context, chunks: Vec<Chunk>, at: Vec<u64>, new: Vec<Col>, starts: Vec<u64>, first: u64, stays: bool) -> AddedTo needs { std.sys.Fs } fails { Error } {
+    let out = AddedTo { chunks: [], bytes: [] }
+    let place: Vec<i64> = []
+    let path: str = if stays { "" } else { cx.new_path() }
+    for i in first..std.num.min(first + ADDED_AT_ONCE, chunks.len()) {
+        let k: Chunk = chunks[i].only(at)
+        for c in new {
+            let names: Names = if c.typ.is_bytes() { .Shared(c.dict) } else { .None }
+            let s: Seg = encode(c, starts[i], k.n, table_of([], cx.dicts, names), mut place, mut out.bytes)
+            s.part = k.more.len() + 1
+            k.segs.push(s)
+        }
+        if !stays { k.more.push(Added { path: path.clone() }) }
+        out.chunks.push(move k)
+    }
+    if !stays { save(cx.disk, path, std.mem.replace<Vec<u8>>(mut out.bytes, []))? }
+    out
+}
+
+/// Empties the tables made since `m` but `keep`, once nothing reads them.
+pub fn Context.empty_since(mut cx: Context, m: Mark, keep: u64) needs { std.sys.Fs } {
+    let store: u64 = cx.tables[keep].store
+    for t in m.tables..cx.tables.len() { if cx.tables[t].store != store && cx.tables[t].store >= m.stores { cx.discard(t) } }
+}
