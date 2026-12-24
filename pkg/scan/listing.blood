@@ -8,47 +8,103 @@ pub struct ToList {
     pub manifest: iceberg.Manifest,
 }
 
-/// The data files of each manifest of `want`, from every worker, each over its own connections. Files
-/// keep the bounds of columns `ids[table]`, or of every column where that is `.None`.
+/// The data files of each manifest of `want`. Files keep the bounds of columns `ids[table]`, or of every column where that
+/// is `.None`. Delete manifests are only fetched: a scan reads them when it finds that they matter.
 pub fn list_files(tables: Vec<iceberg.Table>, want: Vec<ToList>, ids: Vec<Option<Vec<i32>>>, pool: objstore.Pool) -> Vec<Vec<iceberg.Entry>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
 {
-    let out: Vec<Vec<iceberg.Entry>> = [[] for _ in want]
-    let n: u64 = std.num.min(pool.workers(), want.len())
-    if n == 0 { return out }
-    let got: Vec<Result<Vec<(u64, Vec<iceberg.Entry>)>, ScanError>> = std.tasks.run_workers<Result<Vec<(u64, Vec<iceberg.Entry>)>, ScanError>>(n, |k: u64| -> Result<Vec<(u64, Vec<iceberg.Entry>)>, ScanError> {
-        try list_share(tables, want, ids, pool, k, n)
+    let out: Vec<Vec<iceberg.Entry>> = []
+    for l in move read_listed(tables, want, [], ids, false, pool)? { out.push(move l.entries) }
+    out
+}
+
+/// The packed bytes of manifest blocks that one task decodes. Larger manifests are decoded by several workers.
+priv const RUN_BYTES: u64 = 262_144
+
+/// What one task decodes: manifest `at`, whole or only the blocks of `run`.
+@derive(Copy)
+priv struct Decode {
+    priv at: u64,
+    priv run: Option<(u64, u64)>,
+}
+
+/// Reads the manifests `want` and decodes them on all workers, the large ones in runs of blocks. Compaction leaves most
+/// files of a table in a single manifest, which would keep one worker busy. Entries come in the order of `want`. Without
+/// `deletes`, delete manifests are fetched, but not decoded.
+priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<iceberg.Pred>, ids: Vec<Option<Vec<i32>>>, deletes: bool, pool: objstore.Pool) -> Vec<Listed>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
+{
+    let out: Vec<Listed> = [Listed { entries: [], stats: iceberg.PruneStats {} } for _ in want]
+    if want.len() == 0 { return out }
+    for w in want { check_named(tables[w.table], w.manifest.url)? }
+    let bodies: Vec<Body> = fetch_bodies([w.manifest.clone() for w in want], pool)?
+    let opened: Vec<Option<iceberg.OpenManifest>> = []
+    let tasks: Vec<Decode> = []
+    for i in 0..want.len() {
+        let w: view ToList = want[i]
+        let o: Option<iceberg.OpenManifest> = .None
+        if deletes || !w.manifest.deletes {
+            // One that was read before is packed now, as a whole.
+            if bodies[i] is .File(b, again) && !again && b.len() >= RUN_BYTES * 2 {
+                let m: iceberg.OpenManifest = iceberg.open_manifest(b, tables[w.table], w.manifest) catch { e => fail table_error(w.manifest.url, e) }
+                for r in m.runs(RUN_BYTES) { tasks.push(Decode { at: i, run: .Some(r) }) }
+                o = .Some(move m)
+            } else { tasks.push(Decode { at: i, run: .None }) }
+        }
+        opened.push(move o)
+    }
+    let parts: Vec<Result<Listed, ScanError>> = std.tasks.par_map_dynamic<Decode, Result<Listed, ScanError>>(tasks, 1, |d: Decode| -> Result<Listed, ScanError> {
+        let w: view ToList = want[d.at]
+        try decode(bodies[d.at], opened[d.at], d.run, tables[w.table], w.manifest, preds, ids[w.table], pool)
     })
+    let k: u64 = 0
+    for p in move parts {
+        match move p {
+            .Err(e) => fail e,
+            .Ok(l) => {
+                let i: u64 = tasks[k].at
+                out[i].stats.files += l.stats.files
+                out[i].stats.files_pruned += l.stats.files_pruned
+                if tasks[k].run is .None { out[i].entries = move l.entries } else { for e in move l.entries { out[i].entries.push(move e) } }
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+/// The files that a manifest or a run of its blocks lists. It keeps the bounds of columns `ids`, or of all.
+priv fn decode(b: Body, o: Option<iceberg.OpenManifest>, run: Option<(u64, u64)>, t: iceberg.Table, m: iceberg.Manifest, preds: Vec<iceberg.Pred>, ids: Option<Vec<i32>>, pool: objstore.Pool) -> Listed
+    needs { std.sys.Fs, objstore.Host } fails { ScanError }
+{
+    let l = Listed { entries: [], stats: iceberg.PruneStats {} }
+    if run is .Some(r) && o is .Some(x) && b is .File(bytes, _) {
+        x.read_run(bytes, t, m, r, preds, ids ?? [], ids is .None, mut l.stats, mut l.entries) catch { e => fail table_error(m.url, e) }
+    } else { add_entries(b, t, m, preds, ids ?? [], ids is .None, pool, mut l.stats, mut l.entries)? }
+    check_entries(t, l.entries)?
+    l
+}
+
+/// Reads manifests over the connections of all workers.
+priv fn fetch_bodies(ms: Vec<iceberg.Manifest>, pool: objstore.Pool) -> Vec<Body> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+    let n: u64 = std.num.min(pool.workers(), ms.len())
+    if n <= 1 { return read_bodies(ms, pool, 0)? }
+    let got: Vec<Result<Vec<Body>, ScanError>> = std.tasks.run_workers<Result<Vec<Body>, ScanError>>(n, |k: u64| -> Result<Vec<Body>, ScanError> {
+        try read_bodies([ms[i].clone() for i in 0..ms.len() if i % n == k], pool, k)
+    })
+    let out: Vec<Body> = [.Packed([]) for _ in ms]
+    let k: u64 = 0
     for r in move got {
+        let i: u64 = k
         match move r {
             .Err(e) => fail e,
-            .Ok(parts) => { for (i, es) in move parts { out[i] = move es } }
+            .Ok(bs) => for b in move bs {
+                out[i] = move b
+                i += n
+            }
         }
+        k += 1
     }
-    out
-}
-
-priv fn list_share(tables: Vec<iceberg.Table>, want: Vec<ToList>, ids: Vec<Option<Vec<i32>>>, pool: objstore.Pool, k: u64, n: u64) -> Vec<(u64, Vec<iceberg.Entry>)>
-    needs { std.sys.Fs, objstore.Host } fails { ScanError } requires n > 0
-{
-    let mine: Vec<(u64, ToList)> = [(i, want[i].clone()) for i in 0..want.len() if i % n == k]
-    for (_, w) in mine { check_named(tables[w.table], w.manifest.url)? }
-    let bodies: Vec<Body> = read_bodies([w.manifest.clone() for (_, w) in mine], pool, k)?
-    let out: Vec<(u64, Vec<iceberg.Entry>)> = []
-    for j in 0..mine.len() {
-        let (i, w): (u64, ToList) = mine[j].clone()
-        // Deletes are read when a scan finds that they matter. Here they were only fetched.
-        if !w.manifest.deletes { out.push((i, files_of(tables[w.table], w.manifest, bodies[j], ids[w.table].clone(), pool)?)) }
-    }
-    out
-}
-
-priv fn files_of(t: iceberg.Table, m: iceberg.Manifest, body: Body, ids: Option<Vec<i32>>, pool: objstore.Pool) -> Vec<iceberg.Entry> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
-    let every: bool = ids is .None
-    let stats = iceberg.PruneStats {}
-    let out: Vec<iceberg.Entry> = []
-    add_entries(body, t, m, [], ids ?? [], every, pool, mut stats, mut out)?
-    check_entries(t, out)?
     out
 }
 
@@ -63,15 +119,17 @@ priv enum Body {
 priv fn read_bodies(ms: Vec<iceberg.Manifest>, pool: objstore.Pool, k: u64) -> Vec<Body> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let out: Vec<Body> = []
     let missing: Vec<str> = []
+    let sizes: Vec<u64> = []
     let slots: Vec<u64> = []
     for m in ms {
         if pool.cache.get(packed_name(m)) is .Some(b) { out.push(.Packed(b.clone())); continue }
         if pool.cache.get(m.url) is .Some(b) { out.push(.File(b.clone(), true)); continue }
         missing.push(m.url.clone())
+        sizes.push(m.size)
         slots.push(out.len())
         out.push(.File([], false))
     }
-    let got: Vec<Vec<u8>> = pool.read_frozen_on(k, missing) catch { e => fail .Store { error: e.clone() } }
+    let got: Vec<Vec<u8>> = pool.read_sized_on(k, missing, sizes) catch { e => fail .Store { error: e.clone() } }
     for i in 0..got.len() { out[slots[i]] = .File(std.mem.take(mut got[i]), false) }
     out
 }
