@@ -1,0 +1,261 @@
+/// The latest earlier row of another table: `SELECT a.id, max(b.t), arg_max(b.v, (b.t, b.v)) FROM a JOIN b ON b.k = a.k AND b.t <= a.t
+/// GROUP BY a.id`. Of the pairs that a row of `a` makes, these aggregates look only at those with the greatest `b.t`, so the join
+/// is told to make no others. Aggregates, windows and conditions stay as they are over the pairs that are left, hence so do ties,
+/// repeated ids and nulls. An aggregate that leaves rows out, by `FILTER` or for a null, needs the greatest `b.t` among the others.
+///
+/// DuckDB has the join for it (`ASOF`), but only runs it where the query says so.
+namespace engine
+
+/// What of the pairs is needed: see [[exec.Latest]].
+pub struct Latest {
+    pub below: bool,
+    pub until: Vec<exec.Ex>,
+}
+
+priv fn latest_all(mut s: Statement) {
+    s.plan = latest_pairs(s.plan)
+    for q in mut s.params { q.plan = latest_pairs(q.plan) }
+    for p in mut s.shared { p = latest_pairs(p) }
+}
+
+/// `p` with such joins made latest ones. Chains without one aren't copied.
+priv fn latest_pairs(p: Plan) -> Plan {
+    if !has_latest(p) { return p.clone() }
+    if p is .Aggregate { input, agg } { if latest_input(input, agg) is .Some(x) { return .Aggregate { input: latest_pairs(x), agg: agg.clone() } } }
+    p.over([latest_pairs(i) for i in p.inputs()])
+}
+
+/// Whether there is a grouping over inner joins with an inequality in `p`.
+priv fn has_latest(p: Plan) -> bool {
+    if p is .Aggregate { input, .. } { if joins_below(input) is .Some(reg) { if has_bound(reg.all) || reg.hung.any(|h: Hung| -> bool { h.join.kind == .Left && has_bound(h.join.on) }) { return true } } }
+    p.inputs().any(|i: Plan| -> bool { has_latest(i) })
+}
+
+priv fn has_bound(all: Vec<exec.Ex>) -> bool { all.any(|e: exec.Ex| -> bool { e.op is .Less | .LessEq }) }
+
+/// The joins under `p` with nothing between but columns and windows.
+priv fn joins_below(p: Plan) -> Option<Region> {
+    match p {
+        .Project { input, .. } | .Window { input, .. } => joins_below(input),
+        .Region { inner } => .Some(inner.clone()),
+        _ => .None,
+    }
+}
+
+/// `input`, which `agg` groups, with a latest join.
+priv fn latest_input(input: Plan, agg: AggInfo) -> Option<Plan> {
+    if agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    let .Some(reg) = joins_below(input) else { return .None }
+    let n: u64 = reg.parts.len()
+    for i in 0..n + reg.hung.len() {
+        // Without another part there is nothing to join it to.
+        if i < n && n < 2 { continue }
+        let joined: Hung = if i < n { Hung { plan: reg.parts[i].clone(), join: JoinInfo { kind: .Inner, on: reg.all.clone() } } } else { reg.hung[i - n].clone() }
+        let rest: Region = reg.clone()
+        if i < n {
+            rest.parts = [reg.parts[k].clone() for k in 0..n if k != i]
+            rest.all = [e.clone() for e in reg.all if !e.touches(joined.plan.outputs())]
+        } else { rest.hung = [reg.hung[k].clone() for k in 0..reg.hung.len() if k != i - n] }
+        let ids: Vec<u64> = joined.plan.outputs()
+        let .Some((near, below)) = only_near(rest, joined.join, ids) else { continue }
+        let .Some(want) = wanted_pairs(input, agg, ids, near, below) else { continue }
+        return .Some(with_joins(input, latest_region(move rest, joined, reg.ids, Latest { below: below, until: want })))
+    }
+    .None
+}
+
+/// The column that `join`, which adds the columns `ids` to `rest`, has one bound for on one side, and whether it is an upper one, if the other
+/// conditions are such that a row further from the bound never meets them where a nearer one doesn't: equalities, and bounds
+/// on the other side.
+priv fn only_near(rest: Region, join: JoinInfo, ids: Vec<u64>) -> Option<(u64, bool)> {
+    if !(join.kind is .Inner | .Left) || join.single || join.null_aware || join.nearest { return .None }
+    if rest.all.any(|e: exec.Ex| -> bool { e.touches(ids) }) || rest.hung.any(|h: Hung| -> bool { h.join.on.any(|e: exec.Ex| -> bool { e.touches(ids) }) || h.join.keeps_right() }) { return .None }
+    let near: Option<u64> = .None
+    let (above, below): (u64, u64) = (0, 0)
+    for e in join.on {
+        if e.draws() { return .None }
+        if !e.touches(ids) || e.within(ids) { continue }
+        if e.op == .Eq && [0u64, 1].any(|k: u64| -> bool { e.args[k].within(ids) && !e.args[1 - k].touches(ids) && e.args[1 - k].column_list().len() > 0 }) { continue }
+        let .Some((far, x, under, _)) = near_by(e, ids) else { return .None }
+        // Types that differ, or that have more than 64 bits, keep the join from finding its place by halving.
+        if x.op != .Col || near is .Some(old) && old != x.v.to_u64() || !is_whole(x.typ) || can_be_wide(x.typ) || far.typ != x.typ { return .None }
+        near = .Some(x.v.to_u64())
+        if under { below += 1 } else { above += 1 }
+    }
+    let .Some(id) = near else { return .None }
+    if below == 1 { .Some((id, true)) } else if above == 1 { .Some((id, false)) } else { .None }
+}
+
+/// The conditions on the rows of the part `ids` for each of which the latest pair has to be there, or `.None` if `agg` can tell that others
+/// are missing.
+priv fn wanted_pairs(input: Plan, agg: AggInfo, ids: Vec<u64>, near: u64, below: bool) -> Option<Vec<exec.Ex>> {
+    let made: Vec<Vec<(u64, exec.Ex)>> = []
+    let calls: Vec<exec.WindowCall> = []
+    if !note_between(input, mut made, mut calls) { return .None }
+    let called: Vec<u64> = [c.id for c in calls]
+    let used: bool = false
+    let until: Vec<exec.Ex> = []
+    let keys: Vec<exec.Ex> = [as_made(e, made) for (_, e) in agg.keys]
+    // Pairs of one row must be of one group.
+    for e in keys { if can_fail(e) || e.touches(ids) || e.touches(called) { return .None } }
+    for a in agg.aggs {
+        if a.distinct { return .None }
+        let arg: Vec<exec.Ex> = [as_made(e, made) for e in a.arg]
+        let all: Vec<exec.Ex> = [as_made(e, made) for e in a.filter]
+        let by: Option<exec.Ex> = .None
+        match a.kind {
+            .Max | .Min => { if arg[0].touches(ids) { if (a.kind == .Max) != below { return .None }; by = .Some(arg[0].clone()) } }
+            .MostBy | .LeastBy => {
+                if (a.kind == .MostBy) != below { return .None }
+                by = .Some(arg[1].clone())
+                all.push(negate(is_null(arg[0])))
+            }
+            .LastBy(_) => { if !below { return .None }; by = .Some(arg[1].clone()) }
+            .FirstBy(_) => { if below { return .None }; by = .Some(arg[1].clone()) }
+            .Any => {
+                // One of a group's values, or the first element of a list in an order.
+                let call: Vec<exec.WindowCall> = [c.clone() for c in calls if arg[0].op == .Col && arg[0].v.to_u64() == c.id]
+                if call.len() == 1 {
+                    let c: view exec.WindowCall = call[0]
+                    if c.kind != .List || c.n != 1 || !c.once || c.distinct || c.order.len() == 0 || c.rank.len() > 0 || c.from != .Start || c.to != .End || c.hole != .Nothing || a.filter.len() > 0 { return .None }
+                    if c.order[0].descending != below || !same_columns(c.partition, agg.keys, made) { return .None }
+                    by = .Some(first_field(column_made(c.order[0].id, made)))
+                    for id in c.keep { all.push(column_made(id, made)) }
+                    arg = [column_made(id, made) for id in c.args]
+                    for o in c.order { arg.push(column_made(o.id, made)) }
+                } else if arg[0].touches(ids) { return .None }
+            }
+            _ => { return .None }
+        }
+        for e in arg { if can_fail(e) || e.touches(called) { return .None } }
+        if by is .Some(x) {
+            if x.op != .Col || x.v.to_u64() != near { return .None }
+            used = true
+        }
+        // The rows that count for it.
+        let mine: Vec<exec.Ex> = []
+        let conjuncts: Vec<exec.Ex> = []
+        for e in all { e.conjuncts(mut conjuncts) }
+        for e in conjuncts {
+            if can_fail(e) || e.touches(called) { return .None }
+            // What is matched by its order isn't null.
+            if !e.touches(ids) || e.op == .Not && e.args[0].op == .IsNull && e.args[0].args[0].op == .Col && e.args[0].args[0].v.to_u64() == near { continue }
+            if !e.within(ids) { return .None }
+            if !mine.contains(e) { mine.push(e.clone()) }
+        }
+        if mine.len() == 0 { continue }
+        let both: exec.Ex = exec.Ex.all(mine)
+        if !until.contains(both) { until.push(move both) }
+    }
+    if used && until.len() <= exec.MOST_UNTIL { .Some(move until) } else { .None }
+}
+
+/// Notes the columns that are computed between a grouping and the joins under `p`, a list for each operator from the top, and the windows. False
+/// if computing one can fail, which would no longer come up for the pairs that aren't made.
+priv fn note_between(p: Plan, mut made: Vec<Vec<(u64, exec.Ex)>>, mut calls: Vec<exec.WindowCall>) -> bool {
+    match p {
+        .Project { input, items } => {
+            if items.any(|i: (u64, exec.Ex)| -> bool { can_fail(i.1) || i.1.draws() }) { return false }
+            made.push(items.clone())
+            note_between(input, mut made, mut calls)
+        }
+        .Window { input, calls: more } => {
+            calls.append_cloned(more)
+            note_between(input, mut made, mut calls)
+        }
+        _ => true,
+    }
+}
+
+/// `e` over the columns of the joins. A column keeps its number for as long as it is the same.
+priv fn as_made(e: exec.Ex, made: Vec<Vec<(u64, exec.Ex)>>) -> exec.Ex {
+    let out: exec.Ex = e.clone()
+    for items in made { out = out.replace([id for (id, _) in items], [x.clone() for (_, x) in items]) }
+    out
+}
+
+priv fn column_made(id: u64, made: Vec<Vec<(u64, exec.Ex)>>) -> exec.Ex { as_made(exec.Ex.col(id, .Null), made) }
+
+/// Whether a window has a part for each group.
+priv fn same_columns(partition: Vec<u64>, keys: Vec<(u64, exec.Ex)>, made: Vec<Vec<(u64, exec.Ex)>>) -> bool {
+    let (a, b): (Vec<exec.Ex>, Vec<exec.Ex>) = ([column_made(id, made) for id in partition], [as_made(e, made) for (_, e) in keys])
+    are_among(a, b) && are_among(b, a)
+}
+
+priv fn are_among(some: Vec<exec.Ex>, all: Vec<exec.Ex>) -> bool { some.all(|e: exec.Ex| -> bool { all.any(|x: exec.Ex| -> bool { x == e || x.op == .Col && e.op == .Col && x.v == e.v }) }) }
+
+/// What structs made of several fields are ordered by first.
+priv fn first_field(e: exec.Ex) -> exec.Ex { if e.op == .Call(.OrderOf) && e.args[0].op == .Pack { e.args[0].args[0].clone() } else { e.clone() } }
+
+/// `p` over `new` instead of the joins under it.
+priv fn with_joins(p: Plan, new: Plan) -> Plan {
+    match p {
+        .Project { input, .. } | .Window { input, .. } => p.over([with_joins(input, new)]),
+        _ => new.clone(),
+    }
+}
+
+/// `rest` with `joined` joined last, and only to the pairs that `want` tells of. `read` are the columns that are read above.
+priv fn latest_region(move rest: Region, joined: Hung, read: Vec<u64>, want: Latest) -> Plan {
+    let ids: Vec<u64> = joined.plan.outputs()
+    let inner: bool = joined.join.kind == .Inner
+    // What only one side is asked of: an inner join has the left side's among the conditions of `rest`.
+    let mine: Vec<exec.Ex> = [e.clone() for e in joined.join.on if e.touches(ids) && e.within(ids)]
+    let on: Vec<exec.Ex> = [e.clone() for e in joined.join.on if if e.touches(ids) { !e.within(ids) } else { !inner }]
+    rest.ids = [id for id in read if !ids.contains(id)]
+    for e in on { for id in e.column_list() { if !ids.contains(id) && !rest.ids.contains(id) { rest.ids.push(id) } } }
+    let whole: bool = rest.parts.len() == 1 && rest.hung.len() == 0 && rest.all.len() == 0
+    let left: Plan = if whole { rest.parts[0].clone() } else { .Region { inner: move rest } }
+    .Join { left: move left, right: only_with(joined.plan, mine), join: JoinInfo { kind: joined.join.kind, on: move on, latest: .Some(want.clone()) } }
+}
+
+/// Runs a latest join. The smaller side goes first, and its keys and the last moment it has filter the scan of the other one. If the left
+/// side turns out to have each key once, no row of the right side is in two pairs, and an ordinary join needs no order.
+priv fn latest_join(mut r: Runner, left: Plan, right: Plan, join: JoinInfo, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let kind: exec.JoinKind = if join.kind == .Left { .Left } else { .Inner }
+    let (li, ri): (Vec<u64>, Vec<u64>) = (left.outputs(), right.outputs())
+    if !r.opt.takes(.Keys) { return joined(mut r, lower(mut r, left, [], pool)?, lower(mut r, right, [], pool)?, ri, kind, join, pool)? }
+    if quiet_guess(mut r, left) > quiet_guess(mut r, right) {
+        let b: Pipe = lower(mut r, right, [], pool)?
+        // A left join keeps the rows whose keys the right side doesn't have.
+        if kind == .Left { return joined(mut r, lower(mut r, left, [], pool)?, move b, ri, kind, join, pool)? }
+        let t: u64 = store(mut r, b, ri, pool)?
+        let (ks, _) = keys_across(mut r, t, ri, left, join.on, pool)?
+        return joined(mut r, lower(mut r, if r.ctx.rows(t) == 0 { no_rows(left) } else { left.clone() }, ks, pool)?, table_pipe(t), ri, kind, join, pool)?
+    }
+    let a: Pipe = lower(mut r, left, [], pool)?
+    let t: u64 = store(mut r, a, li, pool)?
+    let (ks, once) = keys_across(mut r, t, li, right, join.on, pool)?
+    let b: Pipe = lower(mut r, if r.ctx.rows(t) == 0 { no_rows(right) } else { right.clone() }, ks, pool)?
+    if once && (kind == .Inner || r.opt.takes(.Turned)) {
+        let plain: JoinInfo = JoinInfo { latest: .None, ..join.clone() }
+        return if kind == .Left { turned(mut r, t, li, move b, ri, plain, pool)? } else { joined(mut r, move b, table_pipe(t), li, kind, plain, pool)? }
+    }
+    joined(mut r, table_pipe(t), move b, ri, kind, join, pool)?
+}
+
+/// What the conditions `on` leave of `other`, given table `t`, which has the columns `ids`. And whether an equality has a column of the table that
+/// is known to have each value once.
+priv fn keys_across(mut r: Runner, t: u64, ids: Vec<u64>, other: Plan, on: Vec<exec.Ex>, pool: objstore.Pool) -> (Vec<Keys>, bool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let ks: Vec<Keys> = []
+    let once: bool = false
+    if r.ctx.rows(t) == 0 { return (move ks, false) }
+    let ahead: f64 = quiet_reading(mut r, other)
+    for e in on {
+        if e.within(ids) || !e.touches(ids) { continue }
+        if e.op == .Eq && e.args[0].op == .Col && e.args[1].op == .Col && e.args[0].typ == e.args[1].typ {
+            let k: u64 = if e.args[0].within(ids) { 0 } else { 1 }
+            if keys_in(r, t, e.args[k].v.to_u64(), e.args[1 - k].v.to_u64(), ahead)? is .Some(found) {
+                once = once || (found.bits is .Some(_) || found.far.len() > 0) && found.count == r.ctx.rows(t).to_f64()
+                ks.push(move found)
+            }
+            continue
+        }
+        for s in ranges_from(mut r, t, ids, e, pool) { ks.push(Keys { id: s.id, lo: s.lo, hi: s.hi, bits: .None, count: 0.0 }) }
+    }
+    (move ks, once)
+}
