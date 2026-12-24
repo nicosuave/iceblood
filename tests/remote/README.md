@@ -55,6 +55,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `s3_probe.py [REGION BUCKET KEY OTHER_BUCKET]`: how real S3 treats connections: tickets, idle timeouts, requests a connection, pipelining,
   other buckets on one connection, times by range size. Reads a public bucket without credentials.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
+- `columns.py ICEBLOOD|duckdb BUCKET QUERY.sql`: bytes requested by table and column, for iceblood or DuckDB on the same Iceberg tables. Needs `nginx`, `pyarrow`
+  and DuckDB's extensions.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
 - `tl.py BIN BUCKET FILE..`: cores in use and MB/s, every 50 ms.
 - `prof.sh BIN BUCKET FILE..`: `perf` over several queries. `PERF` names the program.
