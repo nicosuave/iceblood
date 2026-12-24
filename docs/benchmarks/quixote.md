@@ -38,7 +38,7 @@ Geometric mean speedup of iceblood, and the number of queries on which it is slo
 - Quixote's default query memory limit is a quarter of the runtime's; it is raised to 8 GiB here.
 - Differences under 10% are within noise.
 
-Reproduce with [local_parquet.py](../../tests/benchmark/local_parquet.py).
+Reproduce with [make_local.py](../../tests/benchmark/make_local.py) and [local_parquet.py](../../tests/benchmark/local_parquet.py).
 
 ## Per-query latency
 
