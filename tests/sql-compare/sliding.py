@@ -65,7 +65,7 @@ for _ in range(N):
     got = {int(r[0]): [shown(v) for v in r] for r in list(csv.reader(io.StringIO(p.stdout)))[1:] if r}
     if p.returncode or got != want:
         bad += 1
-        print('BAD', q.replace(home, ''), p.stderr[-300:], len(got), len(want), next(((got.get(k), want[k]) for k in want if got.get(k) != want[k]), ''), flush=True)
+        print('BAD', q.replace(home, ''), p.stderr[:900], len(got), len(want), next(((got.get(k), want[k]) for k in want if got.get(k) != want[k]), ''), flush=True)
     else: ok += 1
 print(seed, 'ok', ok, 'bad', bad, 'skipped', skipped, 'not supported', refused)
 sys.exit(bad > 0 or skipped + refused > N / 2)
