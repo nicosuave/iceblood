@@ -1,5 +1,5 @@
 """keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
-together or far apart, dates and texts, with nulls. Compares random queries, filters on the keys among them, with DuckDB over the rows
+together or far apart, dates and texts, with nulls, in several encodings. Compares random queries, filters on the keys among them, with DuckDB over the rows
 that are left. The answers of a second run in the same process must be the same.
 At the end rows are deleted by random filters, of whole files among them, and the rest is compared."""
 from fx import *
@@ -11,6 +11,7 @@ rnd=random.Random(SEED); con=duckdb.connect(); S3=store()
 TYPES={'near':(LongType(),pa.int64(),lambda n:rnd.randrange(n)),'far':(LongType(),pa.int64(),lambda n:rnd.randrange(n)*(1<<44)-(1<<58)),
        'day':(DateType(),pa.date32(),lambda n:datetime.date(2020,1,1)+datetime.timedelta(rnd.randrange(n))),'word':(StringType(),pa.string(),lambda n:'w%d'%rnd.randrange(n))}
 def lit(c,v): return 'NULL' if v is None else f"DATE '{v}'" if c=='day' else f"'{v}'" if c=='word' else str(v)
+def how(): return rnd.choice([{},{'use_dictionary':False},{'use_dictionary':False,'column_encoding':{'word':'DELTA_LENGTH_BYTE_ARRAY'}},{'use_dictionary':False,'column_encoding':{'word':'DELTA_BYTE_ARRAY'}}])
 def text(v): return 'NULL' if v is None else str(v)
 wrong=asked=0
 for k in range(TABLES):
@@ -29,7 +30,7 @@ for k in range(TABLES):
     for j in range(rnd.randrange(2,9)):
         p=rnd.randrange(2)
         if rnd.random()<.45:
-            t=rows(rnd.randrange(1,3000),p); q,sz=w.put(f'd{j}.parquet',t.cast(pa.schema([pa.field(f.name,f.type,metadata={'PARQUET:field_id':str(i+1)}) for i,f in enumerate(schema)])))
+            t=rows(rnd.randrange(1,3000),p); q,sz=w.put(f'd{j}.parquet',t.cast(pa.schema([pa.field(f.name,f.type,metadata={'PARQUET:field_id':str(i+1)}) for i,f in enumerate(schema)])),**how())
             w.parent=w.sid; w.sid=random.getrandbits(62); w.seq+=1; w.ts+=1000
             f=DataFile.from_args(2,content=DataFileContent.DATA,file_path=q,file_format=FileFormat.PARQUET,partition=Record(p) if part else Record(),record_count=t.num_rows,file_size_in_bytes=sz)
             with ManifestWriterV2(w.t.spec(),w.t.schema(),w.t.io.new_output(w.path(f'metadata/data-{w.sid}.avro')),w.sid,'gzip') as mw: mw.add_entry(ManifestEntry.from_args(2,status=ManifestEntryStatus.ADDED,snapshot_id=w.sid,data_file=f))
