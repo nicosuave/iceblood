@@ -23,6 +23,7 @@ Every technique from our research, with what the source engine really does, its 
 - [Table maintenance](research/table-maintenance.md)
 - [Row patterns](research/match-recognize.md)
 - [JIT and SQL functions](research/jit.md)
+- [Request concurrency](research/request-concurrency.md)
 - [Memory](research/memory.md)
 - [Object storage reads and caches](research/object-storage.md)
 - [Aggregation, sorting and windows](research/aggregation-sorting-windows.md)
