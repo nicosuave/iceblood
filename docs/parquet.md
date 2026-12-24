@@ -34,6 +34,19 @@ SELECT * FROM glob('data/*');
 
 Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type fail the query. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
 
+### File metadata
+
+Each function takes a path, a glob, or a list, and returns DuckDB's columns. Only footers are read.
+
+| Function | One row per |
+|---|---|
+| `parquet_schema(...)` | Schema element: physical, converted, and logical type, repetition, field id, and the resulting SQL type (`duckdb_type`) |
+| `parquet_metadata(...)` | Column chunk: row group, statistics, codec, encodings, sizes, and offsets of pages, page indexes, and Bloom filters. `encoding_stats`, `geo_types`, and `key_value_metadata` are missing |
+| `parquet_file_metadata(...)` | File: writer, row and row group counts, file and footer size |
+| `parquet_kv_metadata(...)` | Key-value pair of the footer (`BLOB`; `decode(value)` for text) |
+
+`read_text('notes/*.md')` and `read_blob(...)` return whole files of any format, one per row, as `filename`, `content`, `size`, and `last_modified`.
+
 ## Writing Parquet files (`COPY`)
 
 `COPY ... TO` exports a table or query result to Parquet on local disk or in any writable [object store](storage.md#object-stores):
