@@ -4,32 +4,170 @@
 /// pipelines from the start (`PhysicalUnion::BuildPipelines`) unless one can saturate all threads, see [[MANY_GROUPS]].
 namespace engine
 
-/// The aggregates at the root of each UNION ALL branch of `p`, below filters, projections and windows only. A branch may also
-/// join several aggregates (TPC-DS Q77). Empty if any input of such a join is not an aggregate.
-priv fn groupings_in(mut r: Runner, p: Plan) -> Vec<Plan> {
+/// An aggregate of a batch, and what serial execution would know when it came to run it.
+priv struct Grouped {
+    priv plan: Plan,
+    /// Join keys known already for its output columns.
+    priv ks: Vec<Keys>,
+    /// Whether results of other aggregates of the batch could prune its scans.
+    priv tied: bool,
+}
+
+/// What [[note_groupings]] finds: `ready` aggregates have only base tables and finished results below them, `waiting` counts
+/// those that read one of `ready`.
+priv struct Groupings {
+    priv ready: Vec<Grouped> = [],
+    priv waiting: u64 = 0,
+}
+
+/// Collects the aggregates below `p` that run in any case, whatever other parts of the query return. `ks` are the keys for the
+/// output of `p`, and `tied` says whether more could come. Joins with predicates between their inputs are left to
+/// [[batch_inputs]], which knows the keys of the inputs that have run.
+priv fn note_groupings(mut r: Runner, p: Plan, ks: Vec<Keys>, tied: bool, mut to: Groupings) {
     match p {
-        .Aggregate { .. } => [p.clone()],
-        .Set { kind: .UnionAll, .. } | .Filter { .. } | .Project { .. } | .Window { .. } => {
-            let out: Vec<Plan> = []
-            for x in p.inputs() { out.append_cloned(groupings_in(mut r, x)) }
-            out
+        .Aggregate { input, agg } => {
+            let ids: Vec<u64> = p.outputs()
+            if to.ready.any(|x: Grouped| -> bool { x.plan.outputs() == ids }) { return }
+            if reads_only_tables(r, input) {
+                to.ready.push(Grouped { plan: p.clone(), ks: ks.clone(), tied: tied })
+                return
+            }
+            let before: u64 = to.ready.len()
+            note_groupings(mut r, input, if agg.sets.len() == 0 { keys_through(ks, [id for (id, _) in agg.keys], [e.clone() for (_, e) in agg.keys]) } else { [] }, tied, mut to)
+            if to.ready.len() > before { to.waiting += 1 }
+        }
+        .Filter { input, .. } => { note_groupings(mut r, input, ks, tied, mut to) }
+        .Project { input, items } => { note_groupings(mut r, input, keys_through(ks, [id for (id, _) in items], [e.clone() for (_, e) in items]), tied, mut to) }
+        .Window { input, .. } => { note_groupings(mut r, input, [], false, mut to) }
+        // With a limit, `first_groups` and `winners` compute only some groups.
+        .Sort { input, limit, .. } => { if limit is .None || !is_direct(input) { note_groupings(mut r, input, [], false, mut to) } }
+        .Set { left, right, ids, left_ids, right_ids, .. } => {
+            note_groupings(mut r, left, keys_through(ks, ids, [exec.Ex.col(id, r.columns[id].typ) for id in left_ids]), tied, mut to)
+            note_groupings(mut r, right, keys_through(ks, ids, [exec.Ex.col(id, r.columns[id].typ) for id in right_ids]), tied, mut to)
+        }
+        .Join { left, right, join } => {
+            if join.nearest { return }
+            note_groupings(mut r, left, [], false, mut to)
+            note_groupings(mut r, right, [], false, mut to)
         }
         .Region { .. } => {
-            let out: Vec<Plan> = []
-            let least: f64 = std.f64.INFINITY
-            let most: f64 = 0.0
-            for x in p.inputs() {
-                let some: Vec<Plan> = groupings_in(mut r, x)
-                if some.len() == 0 { return [] }
-                out.append_cloned(some)
-                let n: f64 = quiet_guess(mut r, x)
-                least = std.num.min(least, n)
-                most = std.num.max(most, n)
-            }
-            // Join keys of a much smaller input would prune most of the larger scans.
-            if most > least * MUCH_SMALLER { [] } else { out }
+            let free: bool = has_no_ties(p)
+            for x in p.inputs() { if free { note_groupings(mut r, x, ks, tied, mut to) } else { note_shared(mut r, x, mut to) } }
         }
-        _ => [],
+        .Shared { .. } => { note_shared(mut r, p, mut to) }
+        _ => {},
+    }
+}
+
+/// [[note_groupings]] for the CTEs below `p` that are materialized without keys from their readers. Those that one region
+/// reads may get keys that all readers agree on, see [[agreed_keys]].
+priv fn note_shared(mut r: Runner, p: Plan, mut to: Groupings) {
+    if p is .Recurse { .. } { return }
+    if p is .Shared { query, .. } {
+        if r.made[query] is .Some(_) || r.once[query] || !blocks(r, p) { return }
+        let q: Plan = r.shared[query].clone()
+        note_groupings(mut r, q, [], false, mut to)
+        return
+    }
+    for x in p.inputs() { note_shared(mut r, x, mut to) }
+}
+
+/// Whether `p` is an aggregate below filters and projections only.
+priv fn is_direct(p: Plan) -> bool {
+    match p {
+        .Aggregate { .. } => true,
+        .Filter { input, .. } | .Project { input, .. } => is_direct(input),
+        _ => false,
+    }
+}
+
+/// Runs the aggregates below `p` that no join key could prune concurrently, and returns `p` with their results.
+priv fn grouped_together(mut r: Runner, p: Plan, pool: objstore.Pool) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let out: Plan = p.clone()
+    loop {
+        let b = Groupings {}
+        note_groupings(mut r, out, [], false, mut b)
+        // A single one is worth running first if several others wait for it.
+        if b.ready.len() < 2 && (b.ready.len() == 0 || b.waiting < 2) { return out }
+        let made: Vec<(Vec<u64>, u64)> = run_groupings(mut r, b.ready, pool)?
+        if made.len() == 0 { return out }
+        put_tables(mut r, made)
+        out = with_tables(out, made)
+    }
+}
+
+/// [[grouped_together]] for the subqueries used as values and `p`, which reads them. Whatever reads a value itself has to wait
+/// for it.
+priv fn values_together(mut r: Runner, p: Plan, pool: objstore.Pool) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let values: Vec<u64> = [k for k in 0..r.params.len()]
+    let late: Vec<u64> = []
+    loop {
+        let more: Vec<u64> = [q for q in 0..r.shared.len() if !late.contains(q) && depends(r.shared[q], late, values)]
+        if more.len() == 0 { break }
+        late.append_copy(more)
+    }
+    let out: Plan = p.clone()
+    loop {
+        let b = Groupings {}
+        for k in values {
+            let q: Param = r.params[k].clone()
+            if !q.inner { note_groupings(mut r, q.plan, [], false, mut b) }
+        }
+        note_groupings(mut r, out, [], false, mut b)
+        let ready: Vec<Grouped> = [x.clone() for x in b.ready if !depends(x.plan, late, values)]
+        if ready.len() < 2 && (ready.len() == 0 || b.waiting < 2) { return out }
+        let made: Vec<(Vec<u64>, u64)> = run_groupings(mut r, ready, pool)?
+        if made.len() == 0 { return out }
+        put_tables(mut r, made)
+        for k in values { r.params[k].plan = with_tables(r.params[k].plan, made) }
+        out = with_tables(out, made)
+    }
+}
+
+/// Puts the results `made` into the CTEs that are still to run.
+priv fn put_tables(mut r: Runner, made: Vec<(Vec<u64>, u64)>) {
+    for q in 0..r.shared.len() { if r.made[q] is .None { r.shared[q] = with_tables(r.shared[q], made) } }
+}
+
+/// Runs the aggregates among the inputs of a region concurrently, once its small inputs have run. An input joined by an outer,
+/// semi or anti join whose left side is smaller waits for that side's keys, and then runs along with the others that did.
+priv fn batch_inputs(mut r: Runner, mut s: Steps, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if !r.opt.takes(.Together) || s.order is .Some(_) { return }
+    let some: Vec<u64> = [i for i in 0..s.w.inputs.len() if s.w.inputs[i].table is .None && !s.w.inputs[i].gone && !(s.w.inputs[i].plan is .Scan { .. })]
+    if some.len() < 2 { return }
+    if !s.settling { if next_early(mut r, s.w) is .Some(i) { if !blocks(r, s.w.inputs[i].plan) { return } } }
+    let whole: u64 = 0
+    for i in 0..s.w.inputs.len() { if s.w.inputs[i].join is .None && !s.w.inputs[i].gone { whole = whole | (1 << i) } }
+    let b = Groupings {}
+    let from: Vec<u64> = []
+    for i in some {
+        let plan: Plan = s.w.inputs[i].plan.clone()
+        if !blocks(r, plan) { continue }
+        let tied: bool = true
+        if s.w.inputs[i].join is .Some(j) {
+            let left: bool = [k for k in 0..s.w.inputs.len() if (whole >> k) & 1 == 1].all(|k: u64| -> bool { s.w.inputs[k].table is .Some(_) })
+            if !left && left_first(s.w, i, j, whole) { continue }
+            tied = false
+        }
+        let ks: Vec<Keys> = s.w.keys.clone()
+        ks.append_cloned(hung_keys(s.w, i))
+        from.push(i)
+        if read_by(plan) is .Some((q, _)) {
+            if r.made[q] is .Some(_) { continue }
+            let all: Vec<Keys> = if r.opt.takes(.Split) && s.w.inputs[i].join is .None { if agreed_keys(r, s.w, i) is .Some((_, agreed)) { agreed.clone() } else { [] } } else { [] }
+            let body: Plan = r.shared[q].clone()
+            note_groupings(mut r, body, all, tied && r.once[q], mut b)
+        } else { note_groupings(mut r, plan, ks, tied, mut b) }
+    }
+    if b.ready.len() < 2 { return }
+    let made: Vec<(Vec<u64>, u64)> = run_groupings(mut r, b.ready, pool)?
+    put_tables(mut r, made)
+    for i in from {
+        s.w.inputs[i].plan = with_tables(s.w.inputs[i].plan, made)
+        let plan: Plan = s.w.inputs[i].plan.clone()
+        let (n, raw) = estimate(mut r, plan)
+        s.w.inputs[i].rows = n
+        s.w.inputs[i].raw = raw
     }
 }
 
@@ -52,95 +190,51 @@ priv fn is_total(p: Plan) -> bool {
     }
 }
 
-/// Whether the fact scans in `jobs` are small enough that saving round trips beats semi-join pruning between them.
-priv fn are_quick(r: Runner, jobs: Vec<(Pipe, exec.Finish)>) -> bool {
+/// Round trips that a scan takes after its footer: the filter columns, then the others.
+priv const TRIPS: f64 = 2.0
+/// The least latency assumed, in ns, so that small local tables run together as well.
+priv const LEAST_WAIT: f64 = 1_000_000.0
+/// Worker time to decode, probe and aggregate a row, in ns, which a semi-join filter would save at best. TPC-DS Q4 at SF10 on local
+/// disk (20M rows in 3 scans) takes 0.7 s concurrently against 0.35 s serially, where each scan's keys prune 99% of the next.
+priv const ROW_NS: f64 = 100.0
+/// Extra time for a row in an aggregate with over [[MANY_GROUPS]], in ns, when others share the caches with it.
+priv const CROWDED_NS: f64 = 460.0
+
+/// What running side `i` along with the others costs, in ns, for its rows and the bytes that keys of tied sides could prune.
+/// Of those, only pages without any row left are saved, and only if another side has far fewer keys.
+priv fn cost_beside(r: Runner, sides: Vec<UnionSide>, i: u64, p: Pipe, link: u64) -> f64 {
+    let x: view UnionSide = sides[i]
     let rows: f64 = 0.0
-    for (p, _) in jobs { for x in branches_of(p) { if x.source is .Scan(d) { rows += scan_guess(r, d) } } }
-    rows <= ROWS_A_WAIT * (std.num.max(jobs.len(), 1) - 1).to_f64()
+    let bytes: f64 = 0.0
+    for y in branches_of(p) { if y.source is .Scan(d) {
+        rows += scan_guess(r, d)
+        bytes += scan_bytes(r, d)
+    } }
+    let each: f64 = (if x.tied { ROW_NS } else { 0.0 }) + (if x.many { CROWDED_NS } else { 0.0 })
+    let out: f64 = rows * each / std.num.max(r.opt.workers, 1).to_f64()
+    if !x.tied || link == 0 { return out }
+    let least: f64 = x.groups
+    for k in 0..sides.len() { if k != i && sides[k].tied && sides[k].last is .Some(_) { least = std.num.min(least, sides[k].groups) } }
+    if least * 2.0 > x.groups { out } else { out + bytes * (1.0 - least / x.groups) * 1e9 / link.to_f64() }
 }
 
-/// Rows that 4 cores decode, join and aggregate in about one round of object storage latency, so the budget per wait saved.
-/// TPC-DS Q4 at SF10 on local disk (20M rows in 3 scans): 0.7 s concurrent against 0.35 s serial, where each scan's keys prune
-/// 99% of the next. At SF1 over simulated S3 (2M rows) concurrent execution saves 80 ms.
-priv const ROWS_A_WAIT: f64 = 1_200_000.0
+/// About how many bytes scan `d` fetches: the sizes of its columns, for the share of rows that it delivers.
+priv fn scan_bytes(r: Runner, d: ScanDraft) -> f64 {
+    let st: view TableStats = r.stats[d.table]
+    let out: f64 = 0.0
+    for f in st.files { for (id, n) in f.sizes { if d.spec.columns.any(|c: scan.Column| -> bool { c.field_id == id }) { out += n.to_f64() } } }
+    out * std.num.min(scan_guess(r, d) / std.num.max(st.rows, 1.0), 1.0)
+}
 
-/// Whether aggregate `p` has only base tables below it. Results of a nested aggregate would be discarded if [[are_quick]]
-/// rejects the batch.
-priv fn is_over_tables(p: Plan) -> bool {
+/// Whether `p` reads only base tables, literal rows and results.
+priv fn reads_only_tables(r: Runner, p: Plan) -> bool {
     match p {
-        .Aggregate { input, .. } => reads_only_tables(input),
+        .Scan { .. } | .Rows { .. } | .Held { .. } | .Stored { .. } | .One => true,
+        .Shared { query, .. } => r.made[query] is .Some(_) || !blocks(r, p) && reads_only_tables(r, r.shared[query]),
+        .Filter { .. } | .Project { .. } | .Region { .. } => p.inputs().all(|x: Plan| -> bool { reads_only_tables(r, x) }),
         _ => false,
     }
 }
-
-priv fn reads_only_tables(p: Plan) -> bool {
-    match p {
-        .Scan { .. } => true,
-        .Filter { .. } | .Project { .. } | .Region { .. } => p.inputs().all(|x: Plan| -> bool { reads_only_tables(x) }),
-        _ => false,
-    }
-}
-
-/// Runs the materialized CTEs that `p` reads and that are aggregates concurrently, and returns `p` with their results. With
-/// `inputs`, the aggregates joined directly in `p` are part of the batch. Join keys connect these, so [[are_quick]] decides once
-/// the dimension scans are done.
-priv fn tied_together(mut r: Runner, p: Plan, inputs: bool, pool: objstore.Pool) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
-    let all: Vec<u64> = []
-    note_shared(r, p, mut all)
-    let groups: Vec<Plan> = []
-    let mine: Vec<u64> = []
-    for q in all {
-        let plan: Plan = r.shared[q].clone()
-        let some: Vec<Plan> = groupings_in(mut r, plan)
-        if some.len() == 0 || !some.all(|x: Plan| -> bool { is_over_tables(x) }) { continue }
-        mine.push(q)
-        groups.append_move(move some)
-    }
-    if inputs { groups.append_move(joined_groupings(mut r, p)) }
-    if groups.len() < 2 { return p.clone() }
-    let made: Vec<(Vec<u64>, u64)> = run_groupings(mut r, groups, true, pool)?
-    for q in mine { r.shared[q] = with_tables(r.shared[q], made) }
-    with_tables(p, made)
-}
-
-/// The base table aggregates that region `p` joins. Empty if it joins anything but those and CTEs, or if cardinalities differ
-/// by more than [[MUCH_SMALLER]].
-priv fn joined_groupings(mut r: Runner, p: Plan) -> Vec<Plan> {
-    let out: Vec<Plan> = []
-    let least: f64 = std.f64.INFINITY
-    let most: f64 = 0.0
-    for x in p.inputs() {
-        let n: f64 = quiet_guess(mut r, x)
-        least = std.num.min(least, n)
-        most = std.num.max(most, n)
-        if is_shared(x) { continue }
-        let some: Vec<Plan> = groupings_in(mut r, x)
-        if some.len() == 0 || !some.all(|g: Plan| -> bool { is_over_tables(g) }) { return [] }
-        out.append_move(move some)
-    }
-    if most > least * MUCH_SMALLER { [] } else { out }
-}
-
-priv fn is_shared(p: Plan) -> bool {
-    match p {
-        .Shared { .. } => true,
-        .Filter { input, .. } | .Project { input, .. } => is_shared(input),
-        _ => false,
-    }
-}
-
-/// Collects the CTEs below `p` that are not materialized yet and never evaluated per reader, see [[blocks]].
-priv fn note_shared(r: Runner, p: Plan, mut to: Vec<u64>) {
-    if p is .Recurse { .. } { return }
-    if p is .Shared { query, .. } {
-        if r.made[query] is .None && blocks(r, p) && !to.contains(query) { to.push(query) }
-        return
-    }
-    for x in p.inputs() { note_shared(r, x, mut to) }
-}
-
-/// Cardinality ratio between join inputs from which semi-join pruning is worth serial execution.
-priv const MUCH_SMALLER: f64 = 10.0
 
 /// Execution state of one aggregate of the batch.
 priv struct UnionSide {
@@ -154,62 +248,55 @@ priv struct UnionSide {
     priv last: Option<Unended> = .None,
     /// Whether its group count is over [[MANY_GROUPS]].
     priv many: bool = false,
+    priv groups: f64 = 1.0,
+    priv ks: Vec<Keys> = [],
+    /// See [[Grouped]].
+    priv tied: bool = false,
+    /// Whether it is left out, to run once the keys of the others are known.
+    priv later: bool = false,
 }
 
-/// `p` with each of its aggregates `groups` replaced by its result.
-priv fn grouped_together(mut r: Runner, p: Plan, groups: Vec<Plan>, pool: objstore.Pool) -> Plan
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
-{
-    with_tables(p, run_groupings(mut r, groups, false, pool)?)
-}
-
-/// Runs `groups` concurrently and returns output columns and result table of each. If they are `tied` by join keys and
-/// [[are_quick]] rejects their fact scans, returns those finished so far. Dimension tables already read stay cached.
-priv fn run_groupings(mut r: Runner, groups: Vec<Plan>, tied: bool, pool: objstore.Pool) -> Vec<(Vec<u64>, u64)>
+/// Runs `groups` concurrently and returns output columns and result table of each, but for tied ones that had better wait for
+/// the keys of the others. Dimension tables that were read for those stay cached.
+priv fn run_groupings(mut r: Runner, groups: Vec<Grouped>, pool: objstore.Pool) -> Vec<(Vec<u64>, u64)>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let sides: Vec<UnionSide> = []
     for x in groups { sides.push(start_side(mut r, x, pool)?) }
-    while sides.any(|x: UnionSide| -> bool { x.done is .None }) {
-        if !next_round(mut r, mut sides, tied, pool)? { break }
-    }
+    while sides.any(|x: UnionSide| -> bool { x.done is .None && !x.later }) { next_round(mut r, mut sides, pool)? }
     let out: Vec<(Vec<u64>, u64)> = []
-    for i in 0..groups.len() { if sides[i].done is .Some(t) { out.push((groups[i].outputs(), t)) } }
+    for i in 0..groups.len() { if sides[i].done is .Some(t) { out.push((groups[i].plan.outputs(), t)) } }
     out
 }
 
-priv fn start_side(mut r: Runner, p: Plan, pool: objstore.Pool) -> UnionSide
+priv fn start_side(mut r: Runner, g: Grouped, pool: objstore.Pool) -> UnionSide
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    let .Aggregate { input, agg } = p else { fail wrong("a side without a grouping") }
-    match plan_groups(mut r, input, agg, [], false, pool)? {
+    let .Aggregate { input, agg } = g.plan else { fail wrong("a side without a grouping") }
+    match plan_groups(mut r, input, agg, g.ks, false, pool)? {
         .Done(t) => UnionSide { done: .Some(t), input: .One, agg: agg.clone(), steps: .None },
         .Go { input: below, agg: rest, .. } => {
             let other: bool = r.opt.takes(.Gather) && rows_that_win(mut r, below, rest) is .Some(_)
-            let steps: Option<Steps> = if other { .None } else if below is .Region { inner } { .Some(start_region(mut r, inner, [], pool)?) } else { .None }
-            UnionSide { done: .None, input: below.clone(), agg: rest.clone(), steps: move steps }
+            let ks: Vec<Keys> = if rest.sets.len() == 0 { keys_through(g.ks, [id for (id, _) in rest.keys], [e.clone() for (_, e) in rest.keys]) } else { [] }
+            let steps: Option<Steps> = if other { .None } else if below is .Region { inner } { .Some(start_region(mut r, inner, ks, pool)?) } else { .None }
+            UnionSide { done: .None, input: below.clone(), agg: rest.clone(), steps: move steps, ks: g.ks.clone(), tied: g.tied }
         }
     }
 }
 
-/// Runs the next pipeline of each side concurrently: small tables while any side still needs one, then all fact scans. False
-/// if the sides are `tied` and [[are_quick]] rejects those.
-priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, tied: bool, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+/// Runs the next pipeline of each side concurrently: small tables while any side still needs one, then the fact scans, for which
+/// [[weigh_sides]] decides.
+priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     for x in mut sides { advance(mut r, mut x, pool)? }
     let who: Vec<u64> = []
     let jobs: Vec<(Pipe, exec.Finish)> = []
-    let alone: Option<u64> = .None
     for small in [true, false] {
+        let alone: Vec<u64> = if small { [] } else { weigh_sides(r, mut sides, pool) }
         let asks: Vec<Ask> = []
         for i in 0..sides.len() {
-            if sides[i].done is .Some(_) { continue }
+            if sides[i].done is .Some(_) || sides[i].later || alone.contains(i) { continue }
             if sides[i].last is .Some(e) {
                 if small && !is_small(r, e.from) { continue }
-                if sides[i].many {
-                    // Last, and alone.
-                    if alone is .None { alone = .Some(i) }
-                    continue
-                }
                 who.push(i)
                 jobs.push((e.from.clone(), e.end.clone()))
                 continue
@@ -221,10 +308,9 @@ priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, tied: bool, pool: o
             jobs.push((a.from.clone(), .Collect { ids: a.ids.clone() }))
             asks.push(move a)
         }
-        if tied && !small && (alone is .Some(_) || !are_quick(r, jobs)) { return false }
         if jobs.len() > 0 { break }
-        if alone is .Some(i) { if sides[i].last is .Some(e) {
-            who.push(i)
+        if alone.len() > 0 { if sides[alone[0]].last is .Some(e) {
+            who.push(alone[0])
             jobs.push((e.from.clone(), e.end.clone()))
             break
         } }
@@ -243,7 +329,33 @@ priv fn next_round(mut r: Runner, mut sides: Vec<UnionSide>, tied: bool, pool: o
         take_step(mut r, mut s, made[k], pool)?
         sides[i].steps = .Some(move s)
     }
-    true
+}
+
+/// Weighs for each side whether the wait it would share pays for [[cost_beside]]. Tied ones for which it doesn't are put off
+/// until the keys of the others are known, all but the smallest. Returns those with too many groups, to run last, each alone.
+priv fn weigh_sides(r: Runner, mut sides: Vec<UnionSide>, pool: objstore.Pool) -> Vec<u64> {
+    let net: objstore.TransportStats = pool.stats()
+    let gain: f64 = std.num.max(net.ttfb_ns.to_f64(), LEAST_WAIT) * TRIPS
+    let first: Option<u64> = .None
+    let least: f64 = std.f64.INFINITY
+    let costs: Vec<f64> = []
+    for i in 0..sides.len() {
+        let cost: f64 = 0.0
+        if sides[i].done is .None && !sides[i].later {
+            if sides[i].last is .Some(e) { cost = cost_beside(r, sides, i, e.from, net.link_bps) } else if asked_by(sides[i]) is .Some(a) { cost = cost_beside(r, sides, i, a.from, net.link_bps) }
+            if sides[i].tied && cost < least {
+                least = cost
+                first = .Some(i)
+            }
+        }
+        costs.push(cost)
+    }
+    let alone: Vec<u64> = []
+    for i in 0..sides.len() {
+        if costs[i] <= gain { continue }
+        if sides[i].tied && first != .Some(i) { sides[i].later = true } else if sides[i].many && sides[i].last is .Some(_) { alone.push(i) }
+    }
+    alone
 }
 
 /// Above this group count hash aggregation dominates I/O latency, and concurrent aggregates thrash the caches: 3 times 2M
@@ -255,7 +367,7 @@ priv fn asked_by(x: UnionSide) -> Option<Ask> { if x.steps is .Some(s) { s.ask.c
 
 /// Advances a side until it needs a pipeline run.
 priv fn advance(mut r: Runner, mut x: UnionSide, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
-    if x.done is .Some(_) || x.last is .Some(_) { return }
+    if x.done is .Some(_) || x.last is .Some(_) || x.later { return }
     let below: Option<Pipe> = .None
     if std.mem.replace<Option<Steps>>(mut x.steps, .None) is .Some(was) {
         let s: Steps = move was
@@ -271,8 +383,9 @@ priv fn advance(mut r: Runner, mut x: UnionSide, pool: objstore.Pool) needs { st
         }
         below = .Some(end_region(mut r, move s, pool)?)
     }
-    x.last = .Some(last_step(mut r, x.input, x.agg, [], .None, below, pool)?)
-    x.many = x.agg.keys.len() > 0 && quiet_guess(mut r, .Aggregate { input: x.input.clone(), agg: x.agg.clone() }) > MANY_GROUPS
+    x.last = .Some(last_step(mut r, x.input, x.agg, x.ks, .None, below, pool)?)
+    if x.agg.keys.len() > 0 { x.groups = quiet_guess(mut r, .Aggregate { input: x.input.clone(), agg: x.agg.clone() }) }
+    x.many = x.groups > MANY_GROUPS
 }
 
 /// Tables up to this row count take about one round trip to read.
@@ -293,14 +406,13 @@ priv fn is_same_scan(a: Ask, b: Ask) -> bool {
 
 /// `p` with each aggregate whose output columns are in `made` replaced by that table.
 priv fn with_tables(p: Plan, made: Vec<(Vec<u64>, u64)>) -> Plan {
+    if p is .Aggregate { .. } {
+        let ids: Vec<u64> = p.outputs()
+        for (of, t) in made { if of == ids { return .Stored { table: t, ids: move ids } } }
+    }
     match p {
-        .Aggregate { .. } => {
-            let ids: Vec<u64> = p.outputs()
-            for (of, t) in made { if of == ids { return .Stored { table: t, ids: move ids } } }
-            p.clone()
-        }
-        .Set { .. } | .Filter { .. } | .Project { .. } | .Window { .. } | .Region { .. } => p.over([with_tables(x, made) for x in p.inputs()]),
-        _ => p.clone(),
+        .Recurse { .. } => p.clone(),
+        _ => p.over([with_tables(x, made) for x in p.inputs()]),
     }
 }
 
