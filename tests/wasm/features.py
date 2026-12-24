@@ -1,0 +1,57 @@
+"""features.py WASM SET: what a page does besides reading a folder of tables, with JSPI and without it. SET is one of make.py's h sets.
+
+A REST catalog with a token and vended keys, a page's own files, errors and the session after them, refused writes, spilling,
+statements sent together, refused requests, a server without CORS, and closing a session during a query."""
+import base64,os,shutil,sys,time; import serve
+import duckdb,pyarrow as pa
+from playwright.sync_api import sync_playwright
+serve.wasm,name=sys.argv[1:3]; here=serve.start(); plain=f'{serve.root}/plain/{name}'; bad=0; native=duckdb.connect()
+os.makedirs(f'{serve.root}/plain/closed',exist_ok=True); shutil.copy(f'{plain}/nation.parquet',f'{serve.root}/plain/closed/')
+def check(what,got,want):
+    global bad; ok=want(got) if callable(want) else got==want; bad+=not ok; print('ok  ' if ok else 'BAD ',what,'' if ok else f'{str(got)[:400]}',flush=True)
+native_rows=lambda q: native.execute(q).fetchall()
+GROUPS="select count(*), sum(s)::double, max(l_orderkey) from (select l_orderkey, l_linenumber, sum(l_quantity) as s from {} group by all)" # spills at 300 MB
+BIG="select l_orderkey, l_linenumber, l_comment, row_number() over (order by l_comment, l_orderkey, l_linenumber) as n from {} qualify n % 100000 = 0 order by n"
+with sync_playwright() as pw:
+    for suspend in (True,False):
+        page=serve.page(pw,here); print('with JSPI' if suspend else 'without JSPI')
+        page.evaluate("""async (here) => {
+          Object.assign(window, await import('/js/iceblood.js'))
+          const text = (b) => { let s = ''; for (let i = 0; i < b.length; i += 32768) s += String.fromCharCode(...b.subarray(i, i + 32768)); return btoa(s) }
+          window.open_ = async (o) => { window.db = await Client.open({ module: here + '/iceblood.wasm', ...o }) }
+          window.ask = async (sql) => { try { const r = await db.query(sql); return { rows: text(r.arrow), stats: r.stats } } catch (e) { return { error: e.message, state: e.sqlstate, line: e.line, column: e.column } } }
+        }""",here)
+        def opened(**o): t=time.time(); page.evaluate('open_',{'suspend':suspend,**o}); return time.time()-t
+        def ask(q):
+            r=page.evaluate('ask',q)
+            if 'error' in r: return r
+            b=base64.b64decode(r['rows']); t=pa.ipc.open_stream(b).read_all() if b else None
+            return list(zip(*(c.to_pylist() for c in t.columns))) if t is not None else []
+        check('open',opened(),lambda s: s<20)
+        check('no table without a catalog',ask('select * from nation'),lambda r: 'error' in r)
+        check('ATTACH',ask(f"ATTACH '' AS c (TYPE iceberg, URI '{here}/catalog', TOKEN 'letmein', DEFAULT_SCHEMA '{name}')"),[])
+        check('USE',ask(f'USE c.{name}'),[])
+        q='select n_name, count(*), sum(c_acctbal)::double from {} join {} on n_nationkey = c_nationkey group by all order by 1'
+        check('tables of a REST catalog',ask(q.format('nation','customer')),lambda r: [x[:2] for x in r]==[x[:2] for x in native_rows(q.format(f"'{plain}/nation.parquet'",f"'{plain}/customer.parquet'"))])
+        check('a table that is not there',ask('select * from nothing'),lambda r: r.get('state')=='42P01')
+        ask(f"ATTACH '' AS wrong (TYPE iceberg, URI '{here}/catalog', TOKEN 'no')")
+        check('a wrong token',ask(f'select * from wrong.{name}.nation'),lambda r: '401' in r.get('error',''))
+        urls=page.evaluate("""async (u) => { const b = await (await fetch(u)).blob(); return [await db.addFile('a b.parquet', b), await db.addFile('n.parquet', new Uint8Array(await b.arrayBuffer())), await db.addFile('t.csv', new Blob(['a,b\\n1,x\\n2,y\\n']))] }""",f'{here}/plain/{name}/nation.parquet')
+        for u in urls[:2]: check('a file of the page',ask(f"select count(*), max(n_name) from '{u}'"),[(25,'VIETNAM')])
+        check('a CSV file of the page',ask(f"select sum(a)::bigint, max(b) from '{urls[2]}'"),[(3,'y')])
+        check('where an error is',ask('select 1,\n  nope from nation'),lambda r: (r.get('line'),r.get('column'))==(2,3))
+        check('the session after it',ask('select 42::int'),[(42,)])
+        check('INSERT',ask('insert into nation select * from nation'),lambda r: r.get('state')=='25006' and 'WebAssembly' in r['error'])
+        check('CREATE TABLE',ask('create table t (a int)'),lambda r: r.get('state')=='25006')
+        many=page.evaluate("(qs) => Promise.all(qs.map(ask))",[f'select {i}::int as a' for i in range(20)])
+        check('statements sent together',[pa.ipc.open_stream(base64.b64decode(r['rows'])).read_all()[0][0].as_py() for r in many],list(range(20)))
+        serve.refusals[:]=[503,503]; check('a server that is busy at first',ask(f"select count(*) from '{here}/plain/{name}/region.parquet'"),[(5,)]); serve.refusals.clear()
+        check('a file that is not there',ask(f"select * from '{here}/plain/{name}/none.parquet'"),lambda r: 'error' in r)
+        check('a server without CORS',ask(f"select * from '{here.replace('localhost','127.0.0.1')}/plain/closed/nation.parquet'"),lambda r: 'error' in r)
+        check('the session after them',ask('select count(*) from region'),[(5,)])
+        page.evaluate('() => db.close()'); opened(memory=300,cache=50)
+        ask(f"ATTACH '' AS c (TYPE iceberg, URI '{here}/catalog', TOKEN 'letmein')"); ask(f'USE c.{name}')
+        check('groups beyond its memory',ask(GROUPS.format('lineitem')),native_rows(GROUPS.format(f"'{plain}/lineitem.parquet'")))
+        r=page.evaluate("async (q) => { const p = ask(q); setTimeout(() => db.close(), 50); return p }",BIG.format('lineitem')); check('closed during a query',r.get('error'),'the session was closed')
+        opened(); check('a session after that',ask('select 1::int'),[(1,)]); page.close()
+print(bad,'bad'); os._exit(bad>0)
