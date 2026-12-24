@@ -12,6 +12,7 @@ and ends with an error when more differ than the known ones below.
 - `lambdas.py BIN N SEED [options]`: random lambdas, list functions and comprehensions, nested and with captures. Reads the tables that `../sql-compare/mk.py` makes.
 - `gathers.py BIN N SEED [options]`: random aggregates and windows that put values together (`list`, `string_agg`, `arg_max`, `max(x, n)`). Same tables.
 - `grouped.py BIN N SEED [options]`: random queries that take apart the lists a grouping makes, or need them whole: elements, lambdas, UNNEST, joins, beside other aggregates. Same tables.
+- `by_fields.py BIN N SEED [options]`: random queries that group by structs, or want the greatest or least one. Same tables.
 - `corr.py BIN N SEED [options]`: random correlated subqueries, up to three levels deep. Needs no tables.
 - `inner.py BIN N SEED`: random filters on what is in lists and maps, over files that it makes with several page and row group sizes. Compares the bytes read with those of `--without skip` too, as a skip that never happens gives right answers.
 - `ask.py BIN < lists.sql`: queries written by hand, one a line, on slices, lambdas, list aggregates and list functions. 13 of the 225 lines differ, all known: `list(DISTINCT x)` is sorted here and in hash order in DuckDB, `list_distinct` of variants tells `1::INT` from `1::BIGINT` in DuckDB only, and constant errors in a lambda fail even over an empty list. The rest are things one of the two refuses.
