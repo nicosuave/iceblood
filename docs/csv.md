@@ -20,7 +20,7 @@ SELECT * FROM sniff_csv('orders.csv');
 
 Detection follows DuckDB's sniffer on a sample from the start of the file:
 
-- **Dialect**: The delimiter, quote, escape, comment character, line ending, and number of leading lines to skip are the combination that splits the sample into the most consistent rows.
+- **Dialect**: The delimiter, quote, escape, comment character, line ending, and number of leading lines to skip are chosen as the combination that yields the most consistent column count across the sample.
 - **Types**: Each column gets the first of `BOOLEAN`, `BIGINT`, `DOUBLE`, `TIME`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, and `VARCHAR` that accepts every sampled value. Date and timestamp formats are detected as well.
 - **Header**: The first row is a header when its values do not fit the types of the rows below it.
 
