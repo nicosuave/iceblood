@@ -22,6 +22,7 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |
 | `check_damaged.py` | Results with random bytes changed don't crash the process |
+| `check_lost_commit.py` | `08007` for a commit with a lost response and no recorded outcome. Starts its own server |
 | `check_hostile.py` | Rejection of malformed Arrow dictionary batches. Starts its own server |
 | `check_old_server.py` | A server without parameters gets a clear error |
 | `check_tls.py` | TLS, untrusted certificates, tokens |
@@ -32,6 +33,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | --- | --- |
 | `check_server.py` | Every value of a table of 2 million rows, metadata, cancelling, threads, 1,500 queries in a row, Polars, pandas, DuckDB |
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
+| `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
 | `check_tls.py` | The same as above, against the real server |
 
 To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` names the driver's library:

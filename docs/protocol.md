@@ -24,7 +24,9 @@ where they say something.
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
-| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true}` |
+| `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
+| `POST /v1/transaction/commit`, `POST /v1/transaction/rollback` | Ends the transaction named by `Iceblood-Transaction`: `{}` |
+| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
 REST catalogs, and each part is percent-encoded. A table's own schema is that of
@@ -38,6 +40,7 @@ REST catalogs, and each part is percent-encoded. A table's own schema is that of
 | `Accept: application/vnd.apache.arrow.stream; codecs="zstd, lz4"` | The compression the client can read, best first. Without `codecs`, buffers aren't compressed |
 | `Iceblood-Max-Streams: 8` | How many streams the client will read side by side. 1 when absent |
 | `Iceblood-Query-Id: ID` | An id for the query, chosen by the client so that it can cancel before the answer starts. 1 to 64 letters, digits, `-` and `_`, and hard to guess: an id is a key to its result. The server makes one when absent |
+| `Iceblood-Transaction: ID` | Runs the request in this transaction. Applies to `/v1/query`, `/v1/schema`, `/v1/namespaces` and `/v1/tables` |
 | `Iceblood-Profile: 1` | Records the query's profile, for `GET /v1/query/ID/profile` |
 | `traceparent`, `tracestate` | The client's span, as in [W3C Trace Context](https://www.w3.org/TR/trace-context/). The server's spans go under it when it [exports traces](tracing.md) |
 
@@ -67,6 +70,34 @@ The stream has one row, and its column `k` is parameter `k`, whatever the column
 
 Any other type is refused with 501 `0A000`. `"parameters":true` in `/v1/server` says that the server takes
 parameters.
+
+## Transactions
+
+Servers with `"transactions":true` in `/v1/server` (started with `--allow-writes`) support multi-statement transactions
+with the [isolation and conflict rules](tables.md#transactions) of the CLI. `BEGIN`, `COMMIT` and `ROLLBACK` as SQL text are
+refused with 501 `0A000`.
+
+```sh
+S=http://127.0.0.1:8123/v1
+TX=$(curl -s -X POST $S/transaction | jq -r .id)
+curl -s -H "Iceblood-Transaction: $TX" --data 'DELETE FROM sales.orders WHERE id = 1' $S/query > /dev/null
+curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
+```
+
+- **Ownership**: The id has 128 random bits and is the only credential of the transaction besides the server's token. The server
+  never repeats it in errors, logs or traces.
+- **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
+  `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
+- **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
+- **Maximum duration**: `--transaction-timeout`, 1 hour by default. Afterwards statements and commit get 409 `25P04`, also in an active
+  transaction.
+- **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled
+  statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
+- **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
+  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome. Commit of an aborted transaction returns why it was aborted, and rollback of
+  one succeeds. A failed commit, such as a write conflict (`40001`), aborts the transaction.
+- **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
+  running the transaction again.
 
 ## Results
 
@@ -135,20 +166,33 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `08P01` | The request is wrong |
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
+| 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
 | 401 | `28000` | The token is missing or wrong |
+<<<<<<< HEAD
+| 403 | `28000` | The server has no token, and the request names it by something else than `localhost` or a loopback address, or comes from a web page |
+| 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
+=======
 | 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site` |
 | 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
+>>>>>>> origin/main
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
 | 405 | `08P01` | The address takes another method |
+| 404 | `25P01` | There is no such transaction, or its outcome has expired |
+| 409 | `25P01` | The transaction was already committed or rolled back |
+| 409 | `25P02`, `25P03`, `25P04` | The transaction was aborted: engine loss, idle timeout, maximum duration |
+| 409 | `55006` | Another statement of the transaction is running, or its commit or rollback |
+| 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
 | 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory`. Queries on other engines are unaffected |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
-| 503 | `53300` | Too many queries at once. `Retry-After` says when to try again |
+| 502 | `08007` | Commit outcome unknown |
+| 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
+| 503 | `53300` | Too many queries or open transactions at once. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those
 responses carry `Connection: close`.

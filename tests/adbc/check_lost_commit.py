@@ -1,0 +1,65 @@
+"""Commits whose response is lost while the server forgets the outcome. It has its own server, which drops connections."""
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pyarrow as pa
+
+from common import *
+
+drops = commits = 0
+ROWS = pa.record_batch([pa.array([1])], names=["n"])
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body, kind="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Iceblood-Query-Id", self.headers.get("Iceblood-Query-Id", "q"))
+        self.send_header("Iceblood-Streams", "1")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.answer(200, json.dumps({"name": "iceblood", "version": "0.1.0", "protocol": 1, "max_streams": 1, "parameters": True, "transactions": True}).encode())
+
+    def do_DELETE(self):
+        self.answer(204, b"")
+
+    def do_POST(self):
+        global drops, commits
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path == "/v1/transaction":
+            return self.answer(200, b'{"id":"abc","idle_seconds":60}')
+        if self.path == "/v1/transaction/commit":
+            commits += 1
+            if drops:
+                drops -= 1
+                self.close_connection = True
+                return None
+            return self.answer(404, b'{"error":{"message":"no such transaction","sqlstate":"25P01"}}')
+        if self.path == "/v1/transaction/rollback":
+            return self.answer(200, b"{}")
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, ROWS.schema) as writer:
+            writer.write_batch(ROWS)
+        self.answer(200, out.getvalue().to_pybytes(), "application/vnd.apache.arrow.stream")
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+conn = dbapi.connect(driver=LIB, db_kwargs={"uri": f"http://127.0.0.1:{server.server_port}"})
+# The driver repeats a request once by itself if a pooled connection turns out closed, and the commit after that.
+for lost, state in ((0, "25P01"), (1, "08007"), (2, "08007")):
+    query(conn, "insert into t values (1)")
+    drops, commits = lost, 0
+    refuse(f"{lost} responses lost, outcome forgotten", conn.commit, state)
+    check(f"{lost + 1} commit requests", lambda: commits == lost + 1 or [][0])
+conn.close()
+server.shutdown()
+finish()
