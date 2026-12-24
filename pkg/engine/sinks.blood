@@ -1,0 +1,134 @@
+/// Several files of a table that isn't partitioned, written side by side while a query runs.
+///
+/// One task takes the row groups at first. For each file's worth of bytes one more joins, with a file of its own, so that little data
+/// doesn't become many small files. The kernel lets one buffered write at a time into a file, and an upload sends its parts in rounds,
+/// so that one file limits how fast many workers' rows leave. DuckDB has a file for each thread, and Spark one for each task.
+namespace engine
+
+/// The most files that grow at once.
+priv const SINKS: u64 = 8
+
+/// How many files a statement's memory is enough for, each of which gathers bytes for a write.
+priv fn sinks_for(j: Job) -> u64 { std.num.clamp(j.limits.memory / 8 / SEND_BYTES, 1, std.num.min(std.num.max(j.limits.scan.workers, 1), SINKS)) }
+
+/// What the tasks that write files share.
+priv struct Beside {
+    /// Whoever has the turn takes the next row group.
+    priv turn: std.sync.Mutex<u64>,
+    /// One permit for each task that may begin.
+    priv start: std.sync.Semaphore,
+    /// Bytes that went into files.
+    priv bytes: std.sync.Atomic<u64>,
+    /// The bytes for each of which one more task begins.
+    priv each: u64,
+    priv sinks: u64,
+}
+
+/// What a task leaves: its files, and how many rows went into them.
+priv struct Left {
+    priv k: FileSink,
+    priv rows: u64,
+    /// How often the query had started over when it took its last row group.
+    priv era: u64,
+    priv bad: Option<Error>,
+}
+
+/// [[run_pouring]] with up to `sinks` files side by side.
+priv fn run_beside(j: Job, p: Prepared, sinks: u64, mut k: FileSink, pool: objstore.Pool) -> (u64, Answer) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let made: Vec<FileSink> = []
+    for i in 0..sinks {
+        let shape: Layout = k.shape.clone()
+        shape.base = "${shape.base}-${i + 1}"
+        let one: FileSink = FileSink.new(shape, k.fields, Picked {})?
+        one.room = k.room / sinks
+        made.push(move one)
+    }
+    let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, 0, [], [], piles_room(j), .None, true, j.limits.memory / 8)
+    let given: Vec<std.sync.Mutex<Option<FileSink>>> = []
+    for one in move made { given.push(std.sync.Mutex.new<Option<FileSink>>(.Some(move one))) }
+    let b = Beside { turn: std.sync.Mutex.new<u64>(0), start: std.sync.Semaphore.new(1), bytes: std.sync.Atomic.new(0u64), each: k.shape.most_bytes, sinks: sinks }
+    let ks: Vec<u64> = [i for i in 0..sinks]
+    let (each, ran): (Vec<Option<Left>>, Result<Answer, Error>) = scope {
+        let writers: std.tasks.Task<Vec<Option<Left>>, std.tasks.NoError> = fork {
+            std.tasks.par_map_dynamic<u64, Option<Left>>(ks, 1, |i: u64| -> Option<Left> { b.fill(given[i], o, pool) })
+        }
+        let ran: Result<Answer, Error> = try run_out(j, p, o, pool)
+        for _ in ks { o.end() }
+        b.start.release(sinks)
+        (writers.join_ok(), move ran)
+    }
+    o.close()
+    for g in move given { let _ = g.into_inner() }
+    let Beside { turn, .. } = move b
+    let era: u64 = turn.into_inner()
+    let (rows, bad): (u64, Option<Error>) = (0, .None)
+    for x in move each {
+        let .Some(l) = move x else { continue }
+        let Left { k: mine, rows: n, era: last, bad: why } = move l
+        if last != era { mine.reset(pool) } else { rows += n }
+        if why is .Some(e) { if bad is .None { bad = .Some(e.clone()) } }
+        k.take_over(move mine)
+    }
+    // The query's own failure says less, if a writer had one.
+    if bad is .Some(e) {
+        if ran is .Ok(a) { a.close() }
+        fail e
+    }
+    (rows, ran?)
+}
+
+/// Takes row groups until the query ends, once there is enough for one more file.
+priv fn Beside.fill(b: Beside, given: view std.sync.Mutex<Option<FileSink>>, o: exec.Outlet, pool: objstore.Pool) -> Option<Left> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+    b.start.acquire(1)
+    let .Some(k) = take_sink(given) else { return .None }
+    let l = Left { k: move k, rows: 0, era: 0, bad: .None }
+    loop {
+        // What came before the query started over must be known as such, so its count is read with the row group.
+        let (next, era): (Option<exec.Sent>, u64) = b.turn.with(|mut n: u64| -> (Option<exec.Sent>, u64) {
+            let x: Option<exec.Sent> = o.next()
+            if x is .Some(.Again) { n += 1 }
+            (move x, n)
+        })
+        let .Some(s) = move next else { break }
+        if era != l.era {
+            l.k.reset(pool)
+            l.rows = 0
+            l.era = era
+        }
+        // What is still on its way has to be taken, or its sender waits forever.
+        if l.bad is .Some(_) { continue }
+        let done: Result<(), Error> = try {
+            match move s {
+                .Group { rows, chunks, .. } => {
+                    if rows == 0 { continue }
+                    let size: u64 = s_bytes(chunks)
+                    l.k.put_whole([], rows, move chunks, pool)?
+                    l.rows += rows
+                    let before: u64 = b.bytes.fetch_add(size, .AcqRel)
+                    let more: u64 = (before + size) / b.each - before / b.each
+                    if more > 0 { b.start.release(more) }
+                }
+                .Again => {}
+                .Bad { error } => fail write_error(error),
+            }
+        }
+        if done is .Err(e) { l.bad = .Some(e.clone()); o.shut() }
+    }
+    .Some(move l)
+}
+
+priv fn s_bytes(chunks: Vec<pqwrite.Chunk>) -> u64 { chunks.fold(0u64, |n: u64, c: pqwrite.Chunk| -> u64 { n + c.bytes.len() }) }
+
+/// Makes the files of `x` its own. The first that is open takes further rows, and all are finished together.
+priv fn FileSink.take_over(mut k: FileSink, move x: FileSink) {
+    let FileSink { open, out, ready, sent, .. } = move x
+    for r in move out { k.out.push(move r) }
+    for r in move ready { k.ready.push(move r) }
+    for u in move sent { k.sent.push(move u) }
+    for g in move open {
+        if g.f.rows == 0 { continue }
+        let name: str = "${g.part}"
+        k.places.insert(if k.places.contains(name) { "$name ${k.open.len()}" } else { move name }, k.open.len())
+        k.open.push(move g)
+    }
+}
