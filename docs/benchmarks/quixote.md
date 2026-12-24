@@ -14,6 +14,9 @@ Geometric mean speedup of iceblood, and the number of queries on which it is slo
 | TPC-DS SF1 | 2.20x (7 of 95) | 3.00x (0 of 95) | 2.30x (6 of 95) | 1.92x (1 of 99) | 2.38x (1 of 99) |
 | TPC-DS SF10 | 2.92x (3 of 94) | 4.58x (0 of 94) | 3.00x (4 of 94) | 1.94x (1 of 99) | 2.89x (0 of 99) |
 
+- **Hardware**: these results hold for 4 x86 cores and this harness. In Quixote's own benchmark suite on an Apple M5 Pro laptop (18 threads, TPC-H SF10, iceblood
+  2bb1fd09), first-run speedup is 0.85x vs. Quixote 0.5.1 (slower on 19 of 22) and 0.77x vs. its main branch (20 of 22); warm, it is 1.47x with
+  iceblood's data cache and 0.92x without it.
 - **Data cache**: iceblood keeps data file contents in memory between runs of a process; Quixote and DuckDB reread local files from the OS page cache. Most of
   the warm lead over Quixote on TPC-H is due to this cache.
 - **Slower than Quixote, TPC-H SF10 first run**: Q1 (0.89x), Q12 (0.91x), Q13 (0.93x), Q16 (0.94x), Q2 (0.96x), Q5 (0.99x).
