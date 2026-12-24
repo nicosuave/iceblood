@@ -6,7 +6,7 @@ iceblood's plan has a step that DuckDB's hasn't:
 | Finding | Meaning |
 |---|---|
 | `window`, `sort` | a window or sort where DuckDB has only groupings |
-| `scan` | a table scanned more often |
+| `scan` | a table scanned more often; scans with the same filter count once, since they usually share their rows at run time |
 | `filter` | a condition on one table that isn't in its scan, or stays above a window or union |
 | `loose join` | a join without equal keys, with the place DuckDB gives it |
 | `join` | more joins |
