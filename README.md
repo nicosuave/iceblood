@@ -98,6 +98,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 
 - [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
 - [Interactive shell](docs/shell.md) — line editing, dot commands, and output formats
+- [Notebook](docs/notebook.md) — SQL and Markdown cells in a native window
 - [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`

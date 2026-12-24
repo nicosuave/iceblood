@@ -1,0 +1,197 @@
+/// `iceblood notebook`: opens the window, a program of its own, and answers it.
+///
+/// The window starts `iceblood notebook --engine` and talks to it through its standard input and output. So what isn't saved
+/// yet outlives a query that ends the engine.
+namespace iceblood
+
+/// The most rows, and about the most bytes, of a result that the window gets.
+priv const MOST_ROWS: u64 = 10_000
+priv const MOST_BYTES: u64 = 8_388_608
+/// The most of one value.
+priv const MOST_OF_ONE: u64 = 65_536
+
+/// Runs the window's program, which is beside this one.
+priv fn open_window(a: Args, given: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs } fails { BadArg, std.sys.IoError } {
+    if a.words.len() > 2 { fail BadArg { msg: "notebook takes one file" } }
+    let me: str = std.sys.Process.self_path()?
+    let window: str = std.path.join((try std.path.parent(me)).ok() ?? ".", if std.os.target() is .Windows { "iceblood-notebook.exe" } else { "iceblood-notebook" })
+    if !((try std.sys.Fs.exists(window)).ok() ?? false) { fail BadArg { msg: "the notebook's window is a program of its own, which isn't at $window" } }
+    let cmd: std.sys.Command = std.sys.command(window)
+    cmd.args = [me, if a.words.len() > 1 { a.words[1].clone() } else { "" }]
+    cmd.args.append_cloned(given)
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    let end: std.sys.Exit = child.wait()?
+    if end is .Code { code: 0 } { 0 } else { 1 }
+}
+
+/// Answers the window until it closes standard input.
+priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { engine.Error, objstore.StoreError, std.sys.IoError }
+{
+    let lake: engine.Lake = engine.Lake.start(a.start)?
+    defer lake.close()
+    let pool: objstore.Pool = open_pool(a, lake.grants())?
+    defer pool.close()
+    let names = Suggester.new(false)
+    tell(.Ready { version: server.VERSION.clone(), place: std.text.join(lake.whereabouts(), "."), loud: engine.words().loud.clone() })?
+    let watch: Watch = watcher(a)
+    watch.shown.timer = false
+    let asks: std.sync.Channel<notebook.Ask> = std.sync.Channel.unbounded<notebook.Ask>()
+    defer asks.release()
+    let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    scope {
+        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, stop) }
+        defer ear.join_ok()
+        while (try asks.recv()).ok() is .Some(ask) {
+            match ask {
+                .Run { id, text } => {
+                    let (reply, forget): (notebook.Reply, bool) = run_cell(a, id, text, stop, mut lake, mut pool, out, mut watch)
+                    if forget { names.forget() }
+                    tell(reply)?
+                }
+                .Stop { .. } => {}
+                .Look { path } => tell(look(path, mut lake, pool))?,
+                .Columns { path } => tell(columns(a, path, mut lake, pool))?,
+                .Suggest { id, text, at } => tell(suggest(a, id, text, at, mut names, mut lake, pool))?,
+            }
+        }
+    }
+    0
+}
+
+priv fn tell(r: notebook.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? }
+
+/// Passes on what comes through standard input until that ends.
+priv fn listen(asks: std.sync.Channel<notebook.Ask>, stop: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
+    let heard = std.bytes.Bytes.new()
+    let into: std.sync.Sink<notebook.Ask> = asks.sink()
+    defer into.release()
+    while ((try std.sys.Stdio.read_in(mut heard)).ok() ?? 0) > 0 {
+        for line in notebook.lines(mut heard) {
+            // Only another version of the window says something else.
+            let .Ok(ask) = try std.json.decode<notebook.Ask>(line) else { continue }
+            if ask is .Stop { id } { stop.store(id, .Release) } else { let _ = into.send(ask) }
+        }
+    }
+    stop.store(std.u64.MAX, .Release)
+    asks.close()
+}
+
+/// Stops `pool` when the window says so, or is gone, before `done`.
+priv fn stop_when_told(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, pool: objstore.Pool) {
+    while !done.wait_timeout(LOOK_NS) {
+        if stop.load(.Acquire) is std.u64.MAX || stop.load(.Acquire) == id {
+            pool.stop()
+            return
+        }
+    }
+}
+
+/// Runs the statements of a cell, whose result is that of the last one with any. Also says whether names may have changed.
+priv fn run_cell(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> (notebook.Reply, bool)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+{
+    let t0: u64 = std.sys.Clock.now()
+    let table = notebook.Table {}
+    let at: u64 = sql.script_start(text, 0)
+    let wrong: Option<(u64, u64, str)> = try {
+        while at < text.len() {
+            let end: u64 = sql.statement_end(text, at)
+            let one: str = text[at..end].clone()
+            if one != ";" && run_piece(a, id, one, stop, mut lake, mut pool, out, mut watch)? is .Some(t) { table = t }
+            at = sql.script_start(text, end)
+        }
+        .None
+    } catch {
+        engine.Error.Query { line, column, what } => if engine.error_at_text(.Query { line: line, column: column, what: what.clone() }, text, at) is .Query { line, column, what } { .Some((line, column, what.clone())) } else { .Some((0, 0, what.clone())) },
+        std.sys.IoError { .. } => .Some((0, 0, "can't write a file")),
+        e => .Some((0, 0, reason(e))),
+    }
+    pool.resume()
+    let us: u64 = (std.sys.Clock.now() - t0) / 1000
+    let forget: bool = !shell.only_reads(text)
+    if wrong is .Some((line, column, what)) { return (.Failed { id: id, line: line, column: column, what: what, us: us }, forget) }
+    table.us = us
+    (.Done { id: id, table: table, place: std.text.join(lake.whereabouts(), ".") }, forget)
+}
+
+/// Runs one statement. `.None` if it has nothing to show.
+priv fn run_piece(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<notebook.Table>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { engine.Error, std.sys.IoError }
+{
+    let keys: Vec<objstore.Grant> = lake.grants()
+    if engine.set_up(text, mut lake)? {
+        if lake.grants() != keys { renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) } }
+        return .None
+    }
+    let memory: u64 = a.memory ?? objstore.total_memory(a.cache ?? objstore.spare_memory())
+    pool.limit_pages(memory)
+    let done = std.sync.WaitFlag.new()
+    let r: engine.Answer = scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { stop_when_told(id, stop, done, pool) }
+        defer beside.join_ok()
+        defer done.notify_all()
+        run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone() }, mut lake, pool, out, mut watch, false, true)?
+    }
+    defer r.close()
+    if r.silent { return .None }
+    .Some(first_rows(mut r)?)
+}
+
+/// The rows of `r` that the window gets.
+priv fn first_rows(mut r: engine.Answer) -> notebook.Table needs { std.sys.Fs, std.tasks.Tasks } fails { engine.Error } {
+    let t = notebook.Table { names: r.names.clone(), types: r.said.clone(), rows: r.rows() }
+    let bytes: u64 = 0
+    let at = engine.Piece.of(MOST_ROWS)
+    while t.held() < MOST_ROWS && bytes < MOST_BYTES && r.open_piece(mut at)? {
+        for i in 0..std.num.min(r.rows(), MOST_ROWS - t.held()) {
+            for c in 0..r.names.len() {
+                let v: Option<str> = if r.is_null(i, c) { .None } else { .Some(shortened(r.show(i, c))) }
+                bytes += (v ?? "").len() + 8
+                t.cells.push(v)
+            }
+            if bytes >= MOST_BYTES { break }
+        }
+    }
+    t
+}
+
+priv fn shortened(s: str) -> str { if s.len() <= MOST_OF_ONE { s.clone() } else { "${s[0..s.floor_char_boundary(MOST_OF_ONE)]}…" } }
+
+/// The tables, views and namespaces in `path`. The empty path has the catalogs, or the current namespace's tables without one.
+priv fn look(path: Vec<str>, mut lake: engine.Lake, pool: objstore.Pool) -> notebook.Reply needs { std.sys.Fs, objstore.Host } {
+    try {
+        let tables: Vec<str> = last_parts(lake.tables(path, pool)?)
+        tables.append_cloned(last_parts(lake.views(path, pool)?))
+        if path.len() == 0 { tables.append_cloned(lake.temporary()) }
+        tables.sort()
+        let spaces: Vec<str> = last_parts(lake.spaces_in(path, pool)?)
+        spaces.sort()
+        .Names { path: path.clone(), tables: tables, spaces: spaces, what: "" }
+    } catch { e => .Names { path: path.clone(), tables: [], spaces: [], what: reason(e) } }
+}
+
+priv fn last_parts(xs: Vec<Vec<str>>) -> Vec<str> { [x[x.len() - 1].clone() for x in xs] }
+
+priv fn columns(a: Args, path: Vec<str>, mut lake: engine.Lake, pool: objstore.Pool) -> notebook.Reply needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let name: str = std.text.join(["\"${p.replace("\"", "\"\"")}\"" for p in path], ".")
+    try {
+        let found: Vec<(str, str)> = lake.typed_columns(name, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() })?
+        .Columns { path: path.clone(), names: [n.clone() for (n, _) in found], types: [t.clone() for (_, t) in found], what: "" }
+    } catch { e => .Columns { path: path.clone(), names: [], types: [], what: reason(e) } }
+}
+
+priv fn suggest(a: Args, id: u64, text: str, at: u64, mut names: Suggester, mut lake: engine.Lake, pool: objstore.Pool) -> notebook.Reply
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, objstore.Host }
+{
+    // The shell's commands aren't for cells.
+    if at > text.len() || !text.is_char_boundary(at) || text.trim().starts_with(".") { return .Suggested { id: id, from: at, names: [], texts: [] } }
+    let p: shell.Place = shell.place(text, at)
+    let found: Vec<shell.Choice> = shell.fitting(p, names.choices(p, mut lake, pool, engine.Limits { scan: a.opt, dir: a.temp.clone() }))
+    if found.len() > MOST_CHOICES { found.truncate(MOST_CHOICES) }
+    .Suggested { id: id, from: p.from, names: [c.text.clone() for c in found], texts: [shell.inserted(p, c, names.reserved) for c in found] }
+}
+
+priv const MOST_CHOICES: u64 = 200
