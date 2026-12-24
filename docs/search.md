@@ -84,6 +84,21 @@ LIMIT 10;
 - Without an index, `bm25` scans the full text column. With a text index, it reads only the index plus any data files not yet covered by the index.
 - **Top-k pruning**: `ORDER BY score DESC LIMIT k` runs block-max MAXSCORE on a text index, then materializes only the selected rows. Data files not yet covered are scored by reading them. All kinds of deletes are supported; equality deletes add a scan of their key columns. Filters that read the text column fall back to scoring every matching row.
 
+### Ranking over several columns
+
+`bm25f([columns], query [, [weights]] [, stemmer])` ranks rows by several text columns of one table as a single weighted document (BM25F):
+
+```sql
+SELECT id, bm25f([title, body], 'disk failure') AS score FROM tickets ORDER BY score DESC, id LIMIT 10;
+SELECT id, bm25f([title, body], 'disk failure', [3, 1], 'english') AS score FROM tickets ORDER BY score DESC, id LIMIT 10;
+```
+
+- **Weights**: One constant per column, above 0; the default is 1 each. A weight multiplies the term frequencies and the length of its column.
+- **Statistics**: As in Lucene's `CombinedFieldQuery`, term frequencies and lengths are weighted sums over the columns. The document frequency of a term and the number of documents are those of the column with the highest value.
+- **Compared with a sum**: `3 * bm25(title, q) + bm25(body, q)` also works, but saturates each column separately, so one term in both columns can outweigh two different terms, and a term that is common in `body` counts as rare in `title`.
+- **NULL**: A `NULL` column counts as empty; the score is `NULL` if all columns are.
+- **Indexes**: If each column has a text index with the same stemmer, `ORDER BY score DESC LIMIT k` reads the indexes and the selected rows only. It scores every row that has a term, without the block-max pruning of `bm25`: on 4 million rows, 56 ms for a rare term and 400 ms for two of the most frequent, against 12 to 18 s by scanning.
+
 ### Inverted text indexes
 
 ```sql
