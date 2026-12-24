@@ -19,6 +19,7 @@ sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const FEW_TEXTS: u64 = \).*/\14/; s/^\(priv const MOST_STEPS: u64 = \).*/\13/' pkg/exec/text_order.blood
 sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
+sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
