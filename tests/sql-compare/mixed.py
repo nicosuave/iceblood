@@ -1,0 +1,244 @@
+"""mixed.py BIN SEED N [BIN2..]: random queries that mix features which were built apart, over tables with position deletes, deletion
+vectors and equality deletes (mixed_mk.py makes them), against DuckDB. Joins on =, IS NOT DISTINCT FROM, OR and ranges of every kind,
+ANY, ALL, IN and EXISTS, repeated groupings, count(DISTINCT), conditional totals, ROLLUP, windows, first groups, UNION ALL, set operations, JSON.
+
+Each query runs with one of the binaries, 1 to 16 workers, no memory limit or one of 1 to 64 MB, from local files or, if S3SIM names the
+built s3sim, from a simulated store that answers late, stalls and refuses. A query that takes 30 s counts as hung. ONLY=17 runs one
+query, SHOW=1 prints queries. A build of tiny.sh as BIN or BIN2 takes the ways of large tables."""
+import collections, concurrent.futures, csv, io, os, random, subprocess, sys, threading, urllib.request
+import duckdb
+from place import TESTS
+
+SEED, N = int(sys.argv[2]), int(sys.argv[3])
+BINS = [sys.argv[1]] + sys.argv[4:]
+OUT = f'{TESTS}/mixed'
+LIMIT = 30
+PORT = 9170 + SEED % 100
+S3 = os.environ.get('S3SIM')
+COLUMNS = ['id', 'k', 'g', 'n', 'd', 'ts', 'm', 'x', 's', 'p']
+
+
+class Gen:
+    def __init__(self, r): self.r, self.names = r, 0
+
+    def c(self, *a): return self.r.choice(a)
+
+    def chance(self, p): return self.r.random() < p
+
+    def name(self):
+        self.names += 1
+        return f'r{self.names}'
+
+    def table(self, large=True): return self.c(*('ffggguuvv' if large else 'uuuvv')) if not self.chance(.03) else 'z'
+
+    def const(self, col):
+        r = self.r
+        return {'id': lambda: str(r.choice([0, 7, 100, 1500, 11000, 40000, 119999, r.randrange(3000)])), 'k': lambda: str(r.choice([0, 1, 2, 3, r.randrange(3000), r.randrange(60)])),
+                'g': lambda: str(r.randrange(7)), 'n': lambda: str(r.randrange(3000) * 1000003 - 900000000),
+                'd': lambda: f"date '2024-{r.randrange(1, 8):02}-{r.randrange(1, 28):02}'", 'ts': lambda: f"timestamp '2024-{r.randrange(1, 8):02}-{r.randrange(1, 28):02} 06:30:00'",
+                'm': lambda: r.choice(['0', '12.5', '-7.25', '100']), 'x': lambda: r.choice(['0', '1.5', '-10', '60']),
+                's': lambda: r.choice(["''", "'a1'", "'mm'", "'zzz'"]), 'p': lambda: r.choice(["'ios'", "'web'", "'Web'", "'none'"]), 'j': lambda: "'{}'"}[col]()
+
+    def pred(self, a, depth=1):
+        """A filter on the columns of `a`, which has those of the tables."""
+        r = self.r
+        if depth and self.chance(.25): return f"({self.pred(a, 0)} {self.c('and', 'or', 'or')} {self.pred(a, 0)})"
+        col = r.choice(['id', 'k', 'k', 'g', 'n', 'd', 'ts', 'm', 'x', 's', 'p'])
+        kinds = [f'{a}.{col} {self.c("<", ">=", "=", "<>", "<>", "<=", ">")} {self.const(col)}', f'{a}.{col} is {self.c("", "not ")}null',
+                 f"{a}.{col} {self.c('', 'not ')}in ({', '.join(self.const(col) for _ in range(r.randrange(1, 5)))}{self.c('', '', ', null')})",
+                 f"{a}.p {self.c('like', 'ilike', 'not like')} {self.c(chr(39) + 'w%' + chr(39), chr(39) + '%o%' + chr(39))}",
+                 f"{a}.k % {self.c(3, 10)} = {self.c(0, 1)}", f"date_trunc('month', {a}.ts) = timestamp '2024-0{r.randrange(1, 7)}-01'",
+                 f"json_extract_string({a}.j, '$.b.c') = '{self.c('x', 'zz')}'", f"({a}.j->>'$.a')::int < {self.c(5, 40)}",
+                 f"{a}.{col} is {self.c('', 'not ')}distinct from {self.c(self.const(col), 'null')}"]
+        return r.choice(kinds)
+
+    def range(self, a):
+        """A filter that leaves files or pages out."""
+        d = self.r.randrange(1, 7)
+        return self.c(f"{a}.ts >= timestamp '2024-0{d}-05' and {a}.ts < timestamp '2024-0{d}-{self.c(6, 20, 28):02}'", f"{a}.d between date '2024-0{d}-01' and date '2024-0{d}-20'",
+                      f'{a}.id < {self.c(500, 9000, 50000)}', f'{a}.k < {self.c(5, 40, 700)}')
+
+    def match(self, a, b, kind):
+        """A condition that joins two relations. Loose ones only where few rows meet."""
+        eq = self.c('=', '=', 'is not distinct from')
+        key = self.c('k', 'k', 'n', 'n', 'id', 's')
+        one = f'{a}.{key} {eq} {b}.{key}'
+        if key == 'k' and self.chance(.2): one = self.c(f'{a}.k + 1 = {b}.k', f'{a}.k = {b}.id', f'{a}.k::varchar = {b}.k::varchar', f'{a}.id = {b}.k')
+        k = self.r.randrange(8)
+        if k == 0: return f"({one} or {a}.{self.c('n', 'id')} = {b}.{self.c('n', 'id')})"
+        if k == 1: return f"{one} and {a}.g {self.c('=', 'is not distinct from')} {b}.g"
+        if k == 2: return f"{one} and {a}.{(c := self.c('d', 'ts', 'm', 'x', 'id'))} {self.c('<', '>=', '<>')} {b}.{c}"
+        if k == 3 and kind in ('join', 'left join'): return f'{one} and {self.pred(b, 0)}'
+        if k == 4 and kind in ('join', 'left join', 'right join'): return f'({one} or ({a}.id = {b}.id and {a}.g is not distinct from {b}.g) or {a}.n = {b}.n)'
+        return one
+
+    def subquery(self, a, depth):
+        """A condition on `a` that another table decides."""
+        b, t = self.name(), self.table()
+        near = self.c(f'{b}.k = {a}.k', f'{b}.n = {a}.n', f'{b}.k is not distinct from {a}.k', f'{b}.id = {a}.id', f'({b}.k = {a}.k or {b}.n = {a}.n)', f'{b}.n is not distinct from {a}.n and {b}.g = {a}.g')
+        col = self.c('k', 'n', 'id', 's', 'd', 'g')
+        w = f' where {self.pred(b)}' if self.chance(.7) else ''
+        k = self.r.randrange(10)
+        if k < 3:
+            more = f" and {self.c(self.pred(b), f'{b}.ts < {a}.ts', f'{b}.m <> {a}.m')}" if self.chance(.6) else ''
+            return f"{self.c('', 'not ', 'not ')}exists (select 1 from {t} {b} where {near}{more})"
+        if k < 5: return f"{a}.{col} {self.c('in', 'not in')} (select {b}.{col} from {t} {b}{w})"
+        if k < 7: return f"{a}.{col} {self.c('=', '<>', '<', '>=', '>')} {self.c('any', 'all')} (select {b}.{col} from {t} {b}{w})"
+        if k == 7: return f"{a}.{col} {self.c('=', '<', '>=')} (select {self.c('max', 'min')}({b}.{col}) from {t} {b}{w})"
+        if k == 8: return f"{a}.{self.c('m', 'id')} {self.c('<', '>')} (select {self.c('avg', 'max', 'min')}({b}.m) from {t} {b} where {b}.{(c := self.c('k', 'n', 'g'))} {self.c('=', 'is not distinct from')} {a}.{c})"
+        return f"(select count({self.c('*', f'distinct {b}.s')}) from {t} {b} where {near}) {self.c('=', '>', '<')} {self.c(0, 1, 3)}"
+
+    def relation(self, depth, large=True):
+        """Something with the columns of the tables, and what it is called."""
+        a, t = self.name(), self.table(large)
+        if depth == 0 or self.chance(.4): return f'{t} {a}', a
+        b, k = self.name(), self.r.randrange(8)
+        inner, i = self.relation(depth - 1, large)
+        if k < 3: q = f'select {i}.* from {inner} where {self.c(self.pred(i), self.range(i), self.subquery(i, depth))}'
+        elif k == 3:
+            other, o = self.relation(0, large)
+            q = f'select {i}.* from {inner} where {self.pred(i)} union all select {o}.* from {other} where {self.pred(o)}'
+        elif k == 4: q = f"select * exclude (rk) from (select {i}.*, {self.c('row_number', 'rank')}() over (partition by {i}.{self.c('k', 'n', 'p', 's')} order by {i}.{self.c('ts', 'm')} desc nulls last, {i}.id) rk from {inner}) where rk <= {self.c(1, 1, 2)}"
+        elif k == 5: q = f"select max({i}.id) id, {i}.k, max({i}.g) g, max({i}.n) n, min({i}.d) d, max({i}.ts) ts, sum({i}.m)::decimal(18, 2) m, max({i}.x) x, min({i}.s) s, max({i}.p) p, max({i}.j) j from {inner} where {self.pred(i)} group by {i}.k"
+        elif k == 6: q = f'select distinct {i}.* from {inner} where {self.range(i)}'
+        else: q = f"select {i}.* from {inner} order by {i}.{self.c('ts', 'm', 'x', 'n')} {self.c('', 'desc ')}nulls {self.c('first', 'last')}, {i}.id, {i}.k limit {self.c(1, 50, 3000)}"
+        return f'({q}) {a}', a
+
+    def aggregate(self, xs, keys):
+        a, r = self.r.choice(xs), self.r
+        col = self.c('k', 'n', 's', 'p', 'd', 'm', 'id', 'x')
+        only = f' filter (where {self.pred(a, 0)})' if self.chance(.2) else ''
+        g = r.randrange(6)
+        return r.choice([f'count(*){only}', f'count({a}.{col}){only}', f'count(distinct {a}.{col}){only}', f'count(distinct {a}.{self.c("s", "n", "id")}){only}', f'count(distinct {a}.{self.c("s", "n", "id")})',
+                         f"sum({a}.{self.c('m', 'k', 'n')}){only}", f'{self.c("min", "max")}({a}.{col}){only}', f'avg({a}.k){only}', f'sum(distinct {a}.k){only}',
+                         f"sum(case when {a}.g = {g} then {a}.m {self.c('', 'else 0 ')}end)", f"count(case when {a}.p = 'web' then 1 end)", f"arg_max({a}.id, ({a}.ts, {a}.id)){only}",
+                         f"max(json_extract_string({a}.j, '$.b.c'))", f"sum(({a}.j->>'a')::int)"])
+
+    def select(self, depth):
+        r, xs = self.r, []
+        first, a = self.relation(depth)
+        xs.append(a)
+        q = first
+        for _ in range(self.c(0, 1, 1, 1, 2, 2, 3)):
+            kind = self.c('join', 'join', 'left join', 'left join', 'right join', 'full join', 'semi join', 'anti join')
+            other, b = self.relation(depth - 1 if depth else 0, large=len(xs) == 1)
+            q += f' {kind} {other} on {self.match(r.choice(xs), b, kind)}'
+            if kind not in ('semi join', 'anti join'): xs.append(b)
+        where = [self.pred(r.choice(xs)) for _ in range(self.c(0, 0, 1))]
+        if self.chance(.2): where.append(self.range(r.choice(xs)))
+        if self.chance(.35): where.append(self.subquery(r.choice(xs), depth))
+        if self.chance(.12): where.append(f'({self.subquery(r.choice(xs), depth)} or {self.pred(r.choice(xs), 0)})')
+        return q + (' where ' + ' and '.join(where) if where else ''), xs
+
+    def grouped(self, depth):
+        """A grouping, its keys and its values by name."""
+        body, xs = self.select(depth)
+        r = self.r
+        keys = [f'{r.choice(xs)}.{c}' for c in r.sample(['k', 'g', 'p', 'n', 's', 'd', 'id'], self.c(0, 1, 1, 2))]
+        if keys and self.chance(.15): keys[0] = self.c(f"date_trunc('month', {xs[0]}.ts)", f'{xs[0]}.k % 7', f'lower({xs[0]}.p)')
+        vals = [self.aggregate(xs, keys) for _ in range(self.c(1, 2, 3))]
+        if keys and self.chance(.1): vals.append(f'sum(count(*)) over (partition by {keys[0]})')
+        cols = [f'{k} c{i}' for i, k in enumerate(keys)] + [f'{v} v{i}' for i, v in enumerate(vals)]
+        q = f"select {', '.join(cols)} from {body}"
+        if keys: q += ' group by ' + (f"{self.c('rollup', 'cube')}({', '.join(keys)})" if self.chance(.12) else ', '.join(keys))
+        if keys and self.chance(.15): q += f' having count(*) {self.c(">", "<=")} {self.c(1, 5)}'
+        return q, len(keys), len(vals)
+
+    def query(self):
+        r, k = self.r, self.r.randrange(12)
+        depth = self.c(0, 1, 1, 2)
+        if k < 5:
+            q, n, m = self.grouped(depth)
+            if self.chance(.3): q += f" order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in range(n + m))} limit {self.c(1, 10, 500)}"
+            return q
+        if k == 5:
+            # Any groups will do, but they have to be right.
+            q, n, m = self.grouped(depth)
+            if n == 0: return q
+            same = ' and '.join(f'l.{c} is not distinct from w.{c}' for c in [f'c{i}' for i in range(n)] + [f'v{i}' for i in range(m)])
+            return f'select count(*) from (select * from ({q}) q limit {self.c(1, 7, 100)}) l join (select distinct * from ({q}) q) w on {same}'
+        if k == 6:
+            q, n, m = self.grouped(depth)
+            if n == 0: return q
+            on = self.c('a.c0 = b.c0', 'a.c0 is not distinct from b.c0', 'a.v0 = b.v0 and a.c0 is not distinct from b.c0')
+            return f"with w as {self.c('', 'materialized ')}({q}) select count(*), count(a.c0), count(b.v0), min(a.v0), max(b.v0) from w a {self.c('join', 'left join', 'full join')} w b on {on}"
+        if k == 7:
+            q, n, _ = self.grouped(depth)
+            return f'select count(*), count(c0), max(v0)::varchar from ({q}) q' if n else q
+        if k == 8:
+            c, d = self.c('k', 'n', 's', 'g', 'd'), self.c('g', 'p', 'k')
+            (p, a), (q, b) = self.select(depth), self.select(0)
+            return f"select {a[0]}.{c}, {a[-1]}.{d} from {p} {self.c('union', 'intersect', 'except', 'intersect all', 'except all')} select {b[0]}.{c}, {b[-1]}.{d} from {q}"
+        body, xs = self.select(depth)
+        cols = [f'{r.choice(xs)}.{c}' for c in r.sample(COLUMNS, self.c(1, 2, 3, 4))]
+        if self.chance(.2): cols.append(f"{self.c('sum', 'max', 'count')}({xs[0]}.k) over (partition by {xs[-1]}.{self.c('g', 'n', 'p')})")
+        if k == 9:
+            ids = ', '.join(cols)
+            return f"select {ids} from {body} order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in range(len(cols)))} limit {self.c(1, 20, 1000)}"
+        if k == 10: return f"select distinct {', '.join(cols)} from {body}"
+        return f"select count(*), {', '.join(f'min(c{i}), max(c{i}), count(distinct c{i})' for i in range(len(cols)))} from (select {', '.join(f'{c} c{i}' for i, c in enumerate(cols))} from {body}) q"
+
+
+def norm(v):
+    if v is None: return 'NULL'
+    if isinstance(v, bool): return str(v).lower()
+    try: return '%.9g' % (float(v) + 0.0)
+    except (ValueError, TypeError): return str(v)
+
+
+def config(r):
+    out = {'bin': r.choice(BINS), 'args': ['--workers', str(r.choice([1, 2, 3, 4, 7, 16]))], 'far': bool(S3) and r.random() < .5}
+    if r.random() < .5: out['args'] += ['--memory', str(r.choice([1, 1, 4, 16, 64])), '--temp', f'{OUT}/temp']
+    if r.random() < .1: out['args'] += ['--payload', r.choice(['early', 'late'])]
+    if r.random() < .15: out['args'] += ['--cache-memory', '0']
+    return out
+
+
+def ours(q, how):
+    env = {k: v for k, v in os.environ.items() if k.upper() not in ('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY')}
+    env |= {'AWS_ENDPOINT_URL': f'http://127.0.0.1:{PORT}', 'AWS_ACCESS_KEY_ID': 'x', 'AWS_SECRET_ACCESS_KEY': 'y', 'AWS_REGION': 'us-east-1'}
+    place = 's3://mixed' if how['far'] else f'{OUT}/lake'
+    try: p = subprocess.run([how['bin'], '--no-init', '--folder', place, *how['args'], q], env=env, capture_output=True, text=True, timeout=LIMIT)
+    except subprocess.TimeoutExpired: return 'HUNG', None
+    if p.returncode: return 'ERROR ' + p.stderr.strip()[-300:], None
+    return '', [x or [''] for x in csv.reader(io.StringIO(p.stdout))][1:]
+
+
+def one(i):
+    r = random.Random(SEED * 1_000_003 + i)
+    q, how = Gen(r).query(), config(r)
+    cur = duck.cursor()
+    stop = threading.Timer(10, cur.interrupt)
+    stop.start()
+    try: want = cur.execute(q).fetchmany(200_001)
+    except duckdb.Error as e: return i, q, how, 'slow in DuckDB' if 'INTERRUPT' in str(e) else 'refused by DuckDB', str(e)[:200]
+    finally: stop.cancel()
+    if len(want) > 200_000: return i, q, how, 'too large', ''
+    error, got = ours(q, how)
+    if error == 'HUNG': return i, q, how, 'HUNG', ''
+    if error: return i, q, how, 'ERROR', error
+    a, b = (collections.Counter(tuple(norm(v) for v in x) for x in rows) for rows in (want, got))
+    if a == b: return i, q, how, 'same' if any(v is not None and v != 0 for x in want[:50] for v in x) else 'same, empty', ''
+    return i, q, how, 'DIFFERS', f'only DuckDB {list((a - b).items())[:3]} only ours {list((b - a).items())[:3]} rows {len(want)} and {len(got)}'
+
+
+duck = duckdb.connect()
+duck.execute("set threads = 2; set memory_limit = '3GB'; set temp_directory = '%s/duck'" % OUT)
+for t in 'fguvz': duck.execute(f"create table {t} as from '{OUT}/{t}.parquet'")
+os.makedirs(f'{OUT}/temp', exist_ok=True)
+store = None
+if S3:
+    store = subprocess.Popen([S3, '--port', str(PORT), '--latency-us', '3000', '--jitter-us', '15000', '--tail-permille', '30', '--tail-us', '150000',
+                              '--stall-permille', '60', '--stall-us', '300000', '--conn-mbps', '60', '--fail-every', '41', f'{OUT}/buckets'], stdout=subprocess.DEVNULL)
+count = collections.Counter()
+try:
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('JOBS', 3))) as pool:
+        for i, q, how, state, more in pool.map(one, [int(os.environ['ONLY'])] if 'ONLY' in os.environ else range(N)):
+            count[state] += 1
+            if state in ('HUNG', 'ERROR', 'DIFFERS') or 'SHOW' in os.environ:
+                print(f"#{i} {state} {os.path.basename(how['bin'])} {' '.join(how['args'])}{' far' if how['far'] else ''}\n{q}\n{more}\n", flush=True)
+            elif state == 'refused by DuckDB' and count[state] < 4: print(f'#{i} {state}: {more}\n', flush=True)
+finally:
+    if store: store.kill()
+print(SEED, dict(count))
+sys.exit(any(count[s] for s in ('HUNG', 'ERROR', 'DIFFERS')))
