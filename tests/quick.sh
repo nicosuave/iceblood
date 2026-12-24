@@ -24,6 +24,7 @@ sql-compare/joins.py 1 400
 syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
+syntax/collate.py 1 300
 zones/clocks.py 1 100
 zones/session.py 1 25
 syntax/frames.py 1 200
