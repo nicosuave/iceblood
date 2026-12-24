@@ -16,7 +16,9 @@ with tempfile.TemporaryDirectory() as d:
         def call():
             x=v(); k=R.randrange(6)
             if k==0: return f"median({R.choice(['n','d'])})"
-            if k==1: return f"quantile_cont({R.choice(['n','d'])}, {R.choice([0,.1,.9,1])})"
+            if k==1:
+                sign=R.choice([1,1,1,-1]); q=lambda: sign*R.choice([.01,.1,.25,.5,.9,.999,1] if sign<0 else [0,.01,.1,.25,.5,.9,.999,1])
+                return f"quantile_{R.choice(['cont','disc'])}({R.choice(['n','d','n%50'])}, {R.choice([q(),str([q() for _ in range(R.randrange(1,6))])])})"
             if k==2: return f"len(list({x}))"
             if k==3: return f"list_sort(list(distinct {x}))[1]"
             if k==4: return f"list({x} order by i{R.choice(['',' desc'])})[{R.randrange(1,4)}]"

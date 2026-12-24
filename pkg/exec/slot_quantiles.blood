@@ -1,4 +1,4 @@
-/// One quantile of lists of numbers that are there by their parts. A copy of one list at a time is sorted as far as needed,
+/// Quantiles of lists of numbers that are there by their parts. A copy of one list at a time is sorted as far as needed,
 /// instead of all lists of a batch being written as bytes and read back, which took 9 bytes for each element.
 /// DuckDB selects in the group's own vector too (`QuantileState`).
 namespace exec
@@ -13,15 +13,35 @@ pub struct Quantile {
     priv to: Type,
 }
 
-/// `e`, a quantile of a list, if that is there by its parts and has numbers of 64 bits.
-pub fn Compiler.quantile(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+/// Several quantiles of the same list.
+@derive(Copy, Eq)
+pub struct Quantiles {
+    priv first: Quantile,
+    /// Which of [[Prog.shares]] has the shares.
+    priv shares: u64,
+}
+
+/// A quantile of a list that is there by its parts: the list's register, tree and part, the quantile with share 0, and its shares.
+priv struct Asked {
+    r: u32,
+    tree: u64,
+    part: u64,
+    ask: Quantile,
+    shares: Vec<f64>,
+}
+
+/// What `e` asks for, if it is a quantile of a list that is there by its parts and has numbers of 64 bits, with results of type `to`.
+priv fn Compiler.asked_quantile(mut c: Compiler, e: Ex, to: Type) -> Option<Asked> fails { Error } {
     let .Call(.Statistic(kind)) = e.op else { return .None }
-    if !(kind is .Between | .OneOf | .Before) || e.v == 1 || is_wide_type(e.typ) || e.typ is .Nested(_) { return .None }
+    if !(kind is .Between | .OneOf | .Before) || is_wide_type(to) || to is .Nested(_) { return .None }
     if e.args[1].op != .Const { return .None }
-    // A count, whether there is a value, and that.
-    let share: Vec<u8> = bytes_of(e.args[1].typ, e.args[1].s)
-    if share.len() != 13 || share[4] == 0 { return .None }
-    let q: i64 = std.bytes.load_i64_le(share, 5)
+    // A count, and for each share whether there is a value, and that.
+    let bytes: Vec<u8> = bytes_of(e.args[1].typ, e.args[1].s)
+    let shares: Vec<f64> = []
+    for i in 0..count_at(bytes, 0) {
+        if bytes.len() < 13 + i * 9 || bytes[4 + i * 9] == 0 { return .None }
+        shares.push(real(std.bytes.load_i64_le(bytes, 5 + i * 9)))
+    }
     let .Some(r) = c.slots(e.args[0])? else { return .None }
     let .Slot { tree, part } = c.p.meta[r.to_u64()].names else { return .None }
     let shape: Vec<iceberg.Part> = c.p.trees[tree].shape.clone()
@@ -29,30 +49,98 @@ pub fn Compiler.quantile(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } 
     let of: iceberg.Part = shape[iceberg.parts_of(shape, part)[0]].clone()
     if !is_small(of) { return .None }
     let .Some(from) = type_of(of.typ) else { return .None }
-    let ask = Quantile { kind: kind, q: q, from: from, reals: is_real(of), to: e.typ }
-    .Some(c.emit(.Slot { ask: .Quantile(ask), tree: tree, part: part }, [r], e.typ, .None))
+    .Some(Asked { r: r, tree: tree, part: part, ask: Quantile { kind: kind, q: 0, from: from, reals: is_real(of), to: to }, shares: move shares })
+}
+
+/// `e`, one quantile of a list, if [[Compiler.asked_quantile]] has it.
+pub fn Compiler.quantile(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+    if e.v == 1 { return .None }
+    let .Some(a) = c.asked_quantile(e, e.typ)? else { return .None }
+    if a.shares.len() != 1 { return .None }
+    .Some(c.emit(.Slot { ask: .Quantile(Quantile { q: unreal(a.shares[0]), ..a.ask }), tree: a.tree, part: a.part }, [a.r], e.typ, .None))
+}
+
+/// The slots of `e`, a list of quantiles of a list, if [[Compiler.asked_quantile]] has it.
+pub fn Compiler.quantile_slots(mut c: Compiler, e: Ex) -> Option<u32> fails { Error } {
+    if !(e.op is .Call(.Statistic(_))) || e.v != 1 { return .None }
+    let shape: Vec<iceberg.Part> = c.shape(e.typ)
+    if shape[0].form != .List || shape.len() != 2 { return .None }
+    let .Some(to) = type_of(shape[1].typ) else { return .None }
+    if !holds_plain(shape, 1, to) { return .None }
+    let .Some(a) = c.asked_quantile(e, to)? else { return .None }
+    let ask = Quantiles { first: a.ask, shares: 0 }
+    while ask.shares < c.p.shares.len() && c.p.shares[ask.shares] != a.shares { ask.shares += 1 }
+    if ask.shares == c.p.shares.len() { c.p.shares.push(a.shares.clone()) }
+    for i in c.known {
+        let x: view Ins = c.p.ins[i]
+        if x.op is .Slot { ask: .Quantiles(o), .. } && o == ask && x.args[0] == a.r { return .Some(x.dst) }
+    }
+    let tree: u64 = c.sprout(shape, [.None, .None], .Worker)
+    .Some(c.emit(.Slot { ask: .Quantiles(ask), tree: tree, part: 0 }, [a.r], e.typ, .Slot { tree: tree, part: 0 }))
+}
+
+/// The numbers in the list at slot `p`, without its nulls, so that they sort as the values do.
+priv fn numbers_at(lists: scan.Slots, items: scan.Slots, p: u64, reals: bool) -> Vec<i64> {
+    let (from, to): (u64, u64) = (lists.vals[p].to_u64(), (lists.vals[p] + lists.lens[p]).to_u64())
+    let xs: Vec<i64> = if items.nulls { [items.vals[j] for j in from..to if bit(items.valid, j)] } else { items.vals[from..to].to_vec() }
+    if reals { for v in mut xs { v = ordered(v) } }
+    xs
+}
+
+/// Runs [[Ask.Quantiles]]. Places are found from the first to the last, each only among what follows the one before.
+pub fn Worker.quantiles_in(mut w: Worker, cx: Context, b: scan.Batch, x: Ins, ask: Quantiles, mut kids: Vec<scan.Slots>, mut d: Reg, n: u64) {
+    let p: view Prog = cx.progs[w.branch]
+    let .Slot { tree, part } = p.meta[x.args[0].to_u64()].names else { return }
+    let qs: view Vec<f64> = p.shares[ask.shares]
+    if !w.holds(n * qs.len()) { return }
+    let of: view Tree = p.trees[tree]
+    let all: view Vec<scan.Slots> = w.parts_in(cx, b, of, tree)
+    let items: view scan.Slots = all[iceberg.parts_of(of.shape, part)[0]]
+    let at: view Reg = w.regs[x.args[0].to_u64()]
+    let q: Quantile = ask.first
+    for i in 0..n {
+        kids[0].vals.push((i * qs.len()).to_i64())
+        kids[0].lens.push(qs.len().to_i64())
+        let xs: Vec<i64> = if has_slot(all[part], at.vals[i]) { numbers_at(all[part], items, at.vals[i].to_u64(), q.reals) } else { [] }
+        if xs.len() == 0 {
+            d.lose(i)
+            for _ in 0..qs.len() { kids[1].vals.push(0) }
+            continue
+        }
+        let places: Vec<(u64, u64, f64)> = [places_of(q.kind, xs.len(), qs[k]) for k in 0..qs.len()]
+        let order: Vec<u64> = []
+        for (low, high, _) in places {
+            order.push(low)
+            order.push(high)
+        }
+        order.sort()
+        // What is before `from` is in its place.
+        let from: u64 = 0
+        for k in order {
+            if k < from { continue }
+            let _ = select_nth(mut xs.slice_mut(from, xs.len()), k - from)
+            from = k + 1
+        }
+        for (low, high, way) in places {
+            let (a, z): (Wide, Wide) = pair_at(xs, low, high, q.reals, q.from, q.to)
+            let v: Option<i64> = part_way(a, z, way, q.from, q.to).narrow()
+            if v is .None { d.fail_row(i) }
+            kids[1].vals.push(v ?? 0)
+        }
+    }
+    kids[0].n = n
+    kids[1].n = n * qs.len()
 }
 
 /// Puts the quantile of the lists `lists` in the slots `at` into `d`.
 priv fn quantiles_of(x: Quantile, lists: scan.Slots, items: scan.Slots, at: Reg, mut d: Reg, n: u64) {
     let q: f64 = real(x.q)
-    let xs: Vec<i64> = []
     for i in 0..n {
-        let p: i64 = at.vals[i]
-        if !has_slot(lists, p) {
-            d.set_null(i)
-            continue
-        }
-        let from: u64 = lists.vals[p.to_u64()].to_u64()
-        if items.nulls {
-            xs.clear()
-            for j in from..from + lists.lens[p.to_u64()].to_u64() { if bit(items.valid, j) { xs.push(items.vals[j]) } }
-        } else { xs = items.vals[from..from + lists.lens[p.to_u64()].to_u64()].to_vec() }
+        let xs: Vec<i64> = if has_slot(lists, at.vals[i]) { numbers_at(lists, items, at.vals[i].to_u64(), x.reals) } else { [] }
         if xs.len() == 0 {
             d.set_null(i)
             continue
         }
-        if x.reals { for v in mut xs { v = ordered(v) } }
         let (low, high, way): (u64, u64, f64) = places_of(x.kind, xs.len(), q)
         let (a, b): (Wide, Wide) = small_pair(mut xs, low, high, x.reals, x.from, x.to)
         if part_way(a, b, way, x.from, x.to).narrow() is .Some(v) { d.vals[i] = v } else { d.fail_row(i) }

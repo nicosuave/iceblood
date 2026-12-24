@@ -96,6 +96,7 @@ remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150
+scan-random/text_lists.py 1 150
 history/past.py
 history/metadata.py
 history/listed_counts.py
