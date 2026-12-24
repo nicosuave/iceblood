@@ -1,6 +1,6 @@
 # Storage and catalogs
 
-This page explains how iceblood connects to Iceberg REST catalogs, resolves table names, authenticates with cloud object stores, and troubleshoots common connection errors.
+A REST catalog maps table names to metadata files, commits writes atomically, and can issue short-lived storage credentials for each table. Use one if other engines write to the tables, or if clients should not hold storage keys. Without a catalog, [`--folder`](#table-name-resolution-and---folder-mode) reads and writes tables directly in a directory or bucket.
 
 ## Iceberg REST catalogs
 
@@ -76,20 +76,129 @@ Statements from DuckDB's Iceberg catalog guides generally run unchanged, with th
 - Secrets last for the session, so `CREATE PERSISTENT SECRET` is refused; `init.sql` recreates them each time. A few storage settings are missing (see [Storage secrets](#storage-secrets)).
 - DuckDB-internal settings (such as `SUPPORT_NESTED_NAMESPACES` or `MAX_TABLE_STALENESS`) are ignored; unsupported settings fail with an error that gives their position.
 
-Example for AWS Glue and S3 Tables:
+### Catalog examples
+
+Each example goes into `init.sql`. The path of `ATTACH` is the catalog's warehouse, whose meaning differs between catalogs:
+
+| Catalog | `ATTACH` path | Sign-in | Tested with iceblood |
+|---|---|---|---|
+| [Apache Polaris](#apache-polaris-and-snowflake) | Catalog name | OAuth2 | Reads and writes against 1.7.0 |
+| [Snowflake Horizon](#apache-polaris-and-snowflake) | Database name, in uppercase | Programmatic access token | No |
+| [Lakekeeper](#lakekeeper) | Warehouse name | OAuth2, or none | Reads and writes |
+| [AWS Glue](#aws-glue-and-s3-tables) | AWS account ID | AWS credentials | No |
+| [Amazon S3 Tables](#aws-glue-and-s3-tables) | Table bucket ARN | AWS credentials | Reads against the live service |
+| [Cloudflare R2 Data Catalog](#cloudflare-r2-data-catalog) | Warehouse name shown by Cloudflare | API token | No |
+| [Databricks Unity Catalog](#databricks-unity-catalog) | Unity catalog name | OAuth2 or personal access token | No |
+| [Google BigLake](#google-biglake) | `gs://bucket` | Google access token | No |
+
+#### Apache Polaris and Snowflake
+
+Polaris grants a session no privileges unless the scope names a principal role:
 
 ```sql
-ATTACH '123456789012' AS glue_cat (
+CREATE SECRET polaris (
     TYPE iceberg,
-    ENDPOINT_TYPE 'glue',
-    DEFAULT_REGION 'us-east-1'
+    CLIENT_ID getenv('POLARIS_CLIENT_ID'),
+    CLIENT_SECRET getenv('POLARIS_CLIENT_SECRET'),
+    OAUTH2_SCOPE 'PRINCIPAL_ROLE:ALL'
 );
+ATTACH 'sales' AS prod (TYPE iceberg, URI 'https://polaris.example.com/api/catalog', SECRET 'polaris');
+```
 
-ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/analytics' AS s3t (
+Snowflake's Horizon Catalog serves Snowflake-managed Iceberg tables with the same API. The secret is a programmatic access token, without a client ID, and the scope names a Snowflake role:
+
+```sql
+CREATE SECRET snowflake (TYPE iceberg, CLIENT_SECRET getenv('SNOWFLAKE_PAT'), OAUTH2_SCOPE 'session:role:DATA_ENGINEER');
+ATTACH 'SALES' AS snow (TYPE iceberg, URI 'https://myorg-account.snowflakecomputing.com/polaris/api/catalog', SECRET 'snowflake');
+```
+
+#### Lakekeeper
+
+Lakekeeper doesn't issue tokens itself, so `OAUTH2_SERVER_URI` is the token endpoint of its identity provider:
+
+```sql
+CREATE SECRET lakekeeper (
     TYPE iceberg,
-    ENDPOINT_TYPE 's3_tables'
+    CLIENT_ID getenv('LAKEKEEPER_CLIENT_ID'),
+    CLIENT_SECRET getenv('LAKEKEEPER_CLIENT_SECRET'),
+    OAUTH2_SERVER_URI 'https://auth.example.com/realms/iceberg/protocol/openid-connect/token',
+    OAUTH2_SCOPE 'lakekeeper'
+);
+ATTACH 'lake' AS lk (TYPE iceberg, URI 'https://lakekeeper.example.com/catalog', SECRET 'lakekeeper');
+```
+
+Without authentication, omit the secret: `ATTACH 'lake' AS lk (TYPE iceberg, URI 'http://localhost:8181/catalog', AUTHORIZATION_TYPE 'none')`.
+
+#### AWS Glue and S3 Tables
+
+Requests are signed with the [AWS credential chain](#aws-credentials), or with the keys of a `TYPE s3` secret:
+
+```sql
+ATTACH '123456789012' AS glue_cat (TYPE iceberg, ENDPOINT_TYPE 'glue', DEFAULT_REGION 'us-east-1');
+ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/analytics' AS s3t (TYPE iceberg, ENDPOINT_TYPE 's3_tables');
+```
+
+#### Cloudflare R2 Data Catalog
+
+Cloudflare shows the warehouse name and the catalog URI in the bucket's settings, once its data catalog is enabled. The API token needs permissions for both R2 storage and the data catalog; "Admin Read only" covers both for reading:
+
+```sql
+CREATE SECRET r2_catalog (TYPE iceberg, TOKEN getenv('R2_TOKEN'));
+ATTACH 'warehouse-name' AS r2_cat (TYPE iceberg, URI 'https://catalog-uri.example.com', SECRET 'r2_catalog');
+```
+
+#### Databricks Unity Catalog
+
+External data access must be enabled on the metastore, and the service principal needs `EXTERNAL USE SCHEMA` on the schema. Delta tables are read-only and must have Iceberg reads enabled:
+
+```sql
+CREATE SECRET databricks (
+    TYPE iceberg,
+    CLIENT_ID getenv('DATABRICKS_CLIENT_ID'),
+    CLIENT_SECRET getenv('DATABRICKS_CLIENT_SECRET'),
+    OAUTH2_SERVER_URI 'https://my-workspace.cloud.databricks.com/oidc/v1/token',
+    OAUTH2_SCOPE 'all-apis'
+);
+ATTACH 'main' AS unity (
+    TYPE iceberg,
+    URI 'https://my-workspace.cloud.databricks.com/api/2.1/unity-catalog/iceberg-rest',
+    SECRET 'databricks'
 );
 ```
+
+For a personal access token, use `CREATE SECRET databricks (TYPE iceberg, TOKEN getenv('DATABRICKS_TOKEN'))`.
+
+#### Google BigLake
+
+The token of `gcloud auth print-access-token` expires after about an hour and isn't renewed by iceblood:
+
+```sql
+CREATE SECRET biglake (TYPE iceberg, TOKEN getenv('GOOGLE_TOKEN'));
+ATTACH 'gs://my-bucket' AS biglake_cat (
+    TYPE iceberg,
+    URI 'https://biglake.googleapis.com/iceberg/v1/restcatalog',
+    EXTRA_HTTP_HEADERS MAP {'x-goog-user-project': 'my-project'},
+    SECRET 'biglake'
+);
+```
+
+### Checking a connection
+
+`ATTACH` doesn't contact the catalog. These statements test one step each:
+
+```sh
+iceblood "SHOW DATABASES"                               # init.sql was read; contacts nobody
+iceblood "SHOW SCHEMAS FROM prod"                       # sign-in, warehouse, and namespaces
+iceblood "SHOW TABLES FROM prod.shop"                   # tables of a namespace
+iceblood "SELECT * FROM prod.shop.orders LIMIT 1"       # storage credentials
+```
+
+| Failure | Cause |
+|---|---|
+| `.../v1/oauth/tokens: status 401` | Client ID, secret, or `OAUTH2_SCOPE` |
+| `.../v1/config?...: status 400` or `404` | Unknown warehouse: the path of `ATTACH` |
+| `.../v1/config: can't connect` | Host or port of `URI`, or a proxy |
+| Schemas are listed, but the query fails with `status 403` from the object store | The catalog doesn't vend credentials: create a [storage secret](#storage-secrets) |
 
 ### Configuring a catalog with environment variables
 

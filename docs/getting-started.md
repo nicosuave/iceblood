@@ -19,7 +19,7 @@ blood pkg fetch    # dependencies pinned in package.lock
 blood build iceblood.main --release -o iceblood
 ```
 
-This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all CLI flags.
+This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all options, or see [Command line](cli.md).
 
 ## Connect to an Iceberg REST catalog
 
@@ -124,6 +124,7 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 
 ## Next steps
 
+- [Command line](cli.md) — options, output, and exit codes
 - [Interactive shell](shell.md) — line editing, dot commands, and output formats
 - [Notebook](notebook.md) — SQL and Markdown cells in a native window
 - [Queries](queries.md) — joins, windows, CTEs, and `PIVOT` by example
