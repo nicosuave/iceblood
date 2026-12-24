@@ -1,30 +1,23 @@
 #!/usr/bin/env python3
-"""Compares cold runs of iceblood and DuckDB, each reading the Iceberg tables and reading their Parquet files directly.
+"""Cold-latency comparison of iceblood and DuckDB over Iceberg tables and over their Parquet files.
 
 Usage: conditions.py SUITE LAKE [options]     SUITE is tpch or tpcds, LAKE as in lake/tpch-sf10-plain
 
-`bench run` has both read Iceberg tables. Given a list of the data files instead, an engine has no Iceberg
-metadata to fetch, but someone else must know which files are the table's: that works only for a table
-without deletes. This runs all four, and each again with the metadata at hand, at the network that --latency-us and the rest set, to tell what the
-metadata costs each engine and how they compare without it.
+`bench run` scans Iceberg tables in both engines. This adds direct Parquet scans, which skip Iceberg metadata resolution (valid
+only for tables without deletes), and variants with warm metadata. Each run is a new process.
 
-Each run is a new process, and what is timed differs:
+Latency:
+- iceblood: process wall time. "startup ms" is the part outside the statement's time_us: exec, TLS setup, output, exit.
+- DuckDB: query execution only, in a running process with open connections. "CREATE VIEW ms" is reported separately; view
+  binding over Parquet reads footers.
 
-- DuckDB's time is the query alone. Its process has started and its views exist, over connections that the query may
-  use again. Creating them has a column of its own, "views ms". Over Parquet files it already reads footers.
-- iceblood's time is the whole process, so its start and exit count against it. "start ms" says how much of the time that is
-  (all but the statement's own time_us), and a summary line leaves it out.
+Warm-metadata variants:
+- DuckDB, "metadata cache": enable_http_metadata_cache and parquet_metadata_cache, populated by view binding.
+- iceblood, "warm metadata": DESCRIBE of each Iceberg table, or CREATE TEMP VIEW over each file list, in the same process.
+  Latency is the query's time_us; "bind ms" is the rest of the process.
 
-Two more pairs of conditions have the tables' metadata before the clock starts:
-
-- DuckDB, "caches on": with enable_http_metadata_cache and parquet_metadata_cache, the query doesn't fetch again
-  what creating the views fetched.
-- iceblood, "opened": the same process first runs DESCRIBE on each Iceberg table, or creates a view over each table's files.
-  Its time is then the query alone, as DuckDB's is, and "opening ms" is the rest of the process.
-
-Summary lines count these two as well.
-
-Requests are GET, HEAD and LIST, and with the bytes they include what views and opening fetched. Takes the median of the rounds (the lower one of two). Checks no answers: `bench run` does.
+Requests are GET + HEAD + LIST. Requests and bytes include view binding and warm-up. Reports the median of the rounds (the lower of
+two). Doesn't verify results; `bench run` does.
 """
 import argparse
 import glob
@@ -108,13 +101,13 @@ def parquet(t):
     return f"read_parquet({files(t)!r})"
 
 
-# How each of DuckDB's conditions reads a table, and its settings beyond the usual ones.
+# Table function and extra settings of each DuckDB variant.
 VIEWS = {"DuckDB, Iceberg": (iceberg, []), "DuckDB, Parquet": (parquet, []),
-         "DuckDB, Iceberg, caches on": (iceberg, CACHES), "DuckDB, Parquet, caches on": (parquet, CACHES)}
+         "DuckDB, Iceberg, metadata cache": (iceberg, CACHES), "DuckDB, Parquet, metadata cache": (parquet, CACHES)}
 
 
 def over_files(sql):
-    """The query with its tables as the lists of their files."""
+    """Binds each table to its Parquet files through a CTE."""
     names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
     with_ = ", ".join(f"{t} AS (SELECT * FROM read_parquet({files(t)!r}))" for t in names)
     own = re.match(r"\s*WITH\s+(RECURSIVE\s+)?", sql, re.I)
@@ -123,20 +116,20 @@ def over_files(sql):
     return f"WITH {with_} {sql}"
 
 
-def opening(engine, sql):
-    """What an iceblood that has its tables open runs before the query."""
+def warm_up(engine, sql):
+    """Statements that warm the metadata of the query's tables."""
     names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
-    if engine == "iceblood, Iceberg, opened":
+    if engine == "iceblood, Iceberg, warm metadata":
         return "".join(f"DESCRIBE {t};\n" for t in names)
     return "".join(f"CREATE TEMP VIEW {t} AS FROM read_parquet({files(t)!r});\n" for t in names)
 
 
 def run(engine, sql):
-    """The time in ms, the requests, the MB, and the time in ms of what comes beside the query (see above)."""
+    """Latency in ms, requests, MB, and startup, bind or CREATE VIEW time in ms."""
     ask("reset", True)
-    if engine in OURS or engine in OPENED:
-        if engine in OPENED:
-            sql = opening(engine, sql) + sql
+    if engine in OURS or engine in WARM:
+        if engine in WARM:
+            sql = warm_up(engine, sql) + sql
         elif engine == "iceblood, Parquet":
             sql = over_files(sql)
         with tempfile.NamedTemporaryFile("w", suffix=".sql") as f:
@@ -149,7 +142,7 @@ def run(engine, sql):
         if r.returncode == 0:
             query = int(re.findall(r"^time_us=(\d+)$", r.stderr, re.M)[-1]) / 1e6
             beside = took - query
-            if engine in OPENED:
+            if engine in WARM:
                 took = query
     else:
         names = [t for t in tables if re.search(rf"\b{t}\b", sql, re.I)]
@@ -165,11 +158,11 @@ def run(engine, sql):
 
 ask(f"set?latency-us={a.latency_us}&jitter-us={a.jitter_us}&conn-mbps={a.conn_mbps}&total-mbps={a.total_mbps}&fail-every=0", True)
 OURS = ["iceblood, Iceberg", "iceblood, Parquet"]
-OPENED = ["iceblood, Iceberg, opened", "iceblood, Parquet, opened"]
-engines = [*OURS, *OPENED, *VIEWS]
+WARM = ["iceblood, Iceberg, warm metadata", "iceblood, Parquet, warm metadata"]
+engines = [*OURS, *WARM, *VIEWS]
 times = {e: {} for e in engines}
 beside = {e: {} for e in engines}
-WORD = {**{e: "start" for e in OURS}, **{e: "opening" for e in OPENED}, **{e: "views" for e in VIEWS}}
+WORD = {**{e: "startup" for e in OURS}, **{e: "bind" for e in WARM}, **{e: "CREATE VIEW" for e in VIEWS}}
 print(f"{a.lake}, {a.latency_us / 1000:g} to {(a.latency_us + a.jitter_us) / 1000:g} ms, {a.conn_mbps} MB/s a connection, {a.total_mbps} in all\n")
 print("| Query | " + " | ".join(f"{e} ms | requests | MB | {WORD[e]} ms" for e in engines) + " |\n|---|" + "---:|" * (4 * len(engines)))
 for n in chosen:
@@ -188,8 +181,8 @@ def compare(o, mine, e, theirs):
     ratio = {n: theirs[n] / mine[n] for n in chosen}
     lost = ", ".join(f"Q{n} ({r:.2f})" for n, r in sorted(ratio.items(), key=lambda x: x[1]) if r < 1)
     ours, total = sum(mine.values()) / 1000, sum(theirs.values()) / 1000
-    print(f"- {o} against {e}: {statistics.geometric_mean(ratio.values()):.2f}x typical, {total / ours:.2f}x in total "
-          f"({ours:.1f} s against {total:.1f}), behind on {sum(r < 1 for r in ratio.values())}: {lost or 'none'}")
+    print(f"- {o} against {e}: {statistics.geometric_mean(ratio.values()):.2f}x geomean, {total / ours:.2f}x in total "
+          f"({ours:.1f} s against {total:.1f}), slower on {sum(r < 1 for r in ratio.values())}: {lost or 'none'}")
 
 
 def both(e, sign=1):
@@ -200,10 +193,10 @@ print()
 for e, (_, caches) in VIEWS.items():
     for o in OURS:
         compare(o, times[o], e, times[e])
-        compare(f"{o} without its start", both(o, -1), e, times[e])
+        compare(f"{o}, excl. startup", both(o, -1), e, times[e])
     if caches:
         for o in OURS:
-            compare(o, times[o], f"{e} with its views counted", both(e))
-        for o in OPENED:
+            compare(o, times[o], f"{e}, incl. CREATE VIEW", both(e))
+        for o in WARM:
             compare(o, times[o], e, times[e])
-            compare(f"{o} with opening counted", both(o), f"{e} with its views counted", both(e))
+            compare(f"{o}, incl. bind", both(o), f"{e}, incl. CREATE VIEW", both(e))

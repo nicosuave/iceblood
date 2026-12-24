@@ -252,13 +252,13 @@ ALTER TABLE sales.orders WRITE ORDERED BY region, placed_at DESC;
 | `compute_table_stats` | Computes approximate distinct counts (NDV) for all columns (or `columns => [...]`) as Puffin statistics for query planning |
 | `compute_partition_stats` | Computes per-partition row counts, file counts, delete counts, and last-modified timestamps |
 | `add_files` | In-place registration of existing Parquet files (`source_table => '`parquet`.`s3://bucket/dir`'`). Infers partitions from Hive directories or footers; matches columns by Iceberg field ID or name |
-| `register_table` | Registers an existing table metadata JSON file in the catalog |
+| `register_table` | Registers an existing table metadata JSON file in the catalog. Sets `gc.enabled = 'false'` there, as another table may have the same files; set it to `'true'` once the new table is the only one |
 | `repair_table` | Fixes mismatched file sizes/row counts in metadata (`repair_column_metrics` repairs column counts/bounds; `dry_run` reports issues only) |
 | `rewrite_table_path` | Rewrites metadata paths from `source_prefix` to `target_prefix` and outputs a `from,to` copy list without modifying the source table (follow with copy + `register_table`; supports `start_version` for incremental migration; run `REINDEX` afterward for search indexes) |
 | `maintenance_report` | Read-only diagnostic recommending prioritized maintenance actions with ready-to-run `CALL` statements |
 | `ancestors_of` | Lists ancestor snapshots of the current snapshot |
 
-Safety guards: File deletion is strictly restricted to the table's own root directory, refuses tables with `gc.enabled = 'false'` or shallow-copied tables, and preserves active search index Puffin files when their originating snapshots expire.
+Safety guards: File deletion is strictly restricted to the table's `location` (files that `write.data.path` put elsewhere stay, since other tables may use that directory), requires a catalog's table to have its current metadata file there, refuses tables with `gc.enabled = 'false'` (`DROP TABLE` too, where it removes files) or shallow-copied tables, and preserves active search index Puffin files when their originating snapshots expire.
 
 ### Compaction
 

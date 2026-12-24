@@ -1,37 +1,30 @@
-# TPC-H in several streams at once
+# TPC-H SF10: concurrent streams
 
-`iceblood serve`, a ClickHouse server and DuckDB in one process, each answering 1, 4 or 8 streams at once on the same
-Iceberg tables: scale factor 10 on a simulated S3 store over HTTPS, 2026-12-23. Each stream runs all 22 queries in its
-own order. [tests/benchmark/concurrent.py](../../tests/benchmark/README.md) runs it.
+Throughput of `iceblood serve`, a ClickHouse server and in-process DuckDB at 1, 4 and 8 concurrent query streams over the same Iceberg tables,
+2026-12-23. Each stream executes all 22 queries in its own permutation. Harness: [concurrent.py](../../tests/benchmark/README.md).
 
-- One small machine: three cores for the engine, one for the store, which takes 20 ms to the first byte and sends
-  100 MB/s per connection, 600 MB/s in all.
-- Every engine may use 10 GB of memory. iceblood and ClickHouse may keep 4 GB of file contents in it.
-- iceblood runs 3 threads for each query, the others 12 (ClickHouse for each query, DuckDB in all).
-- Pass 1 starts empty, and pass 2 repeats it with the caches filled. DuckDB and ClickHouse have opened the tables
-  before pass 1, which favours them. Each pass was timed once, so treat gaps under 10% as noise.
-- The runs with one stream are from an hour earlier and an iceblood from before #179.
+## Results
 
-**iceblood is ahead of both with one, four and eight streams.** With eight it took 163 and 164 s against DuckDB's 195 and
-187, and both read about as little.
+At 8 streams iceblood completes in 163 s (cold cache) and 164 s (warm), vs. 195 s and 187 s for DuckDB, at comparable bytes read. It has the highest
+throughput at 1, 4 and 8 streams.
 
-## With a shared cache
+### Shared data cache
 
-iceblood at a81b905, whose engine processes share one cache (#181, Linux only), and DuckDB beside it:
+iceblood a81b905, with the data cache in shared memory across engine processes (#181, Linux only):
 
-| Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |
+| Engine | Streams | Pass | Seconds | Queries/h | p50 s | p95 s | GB read | Incorrect or failed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | iceblood | 8 | 1 | 163.2 | 3882 | 6.00 | 18.95 | 1.7 | 0 |
 | iceblood | 8 | 2 | 164.3 | 3857 | 6.08 | 19.58 | 0.0 | 0 |
 | duckdb | 8 | 1 | 194.6 | 3256 | 6.95 | 19.45 | 1.5 | 0 |
 | duckdb | 8 | 2 | 186.5 | 3397 | 6.03 | 20.48 | 0.0 | 0 |
 
-## Before that
+### Per-process data cache
 
-Each engine process had a cache of its own, a tenth of the 4 GB with four streams and an eighteenth with eight. That is
-less than the queries read, so iceblood read everything again and was only level with DuckDB with eight streams.
+Before #181 the 4 GB cache was partitioned per engine process (1/10 each at 4 streams, 1/18 at 8). Each partition was smaller than the working set, so
+iceblood re-read evicted data and only matched DuckDB at 8 streams.
 
-| Engine | Streams | Pass | Seconds | Queries an hour | Middle s | 95th percentile s | GB read | Wrong or failed |
+| Engine | Streams | Pass | Seconds | Queries/h | p50 s | p95 s | GB read | Incorrect or failed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | iceblood | 1 | 1 | 20.7 | 3817 | 0.86 | 1.73 | 2.2 | 0 |
 | iceblood | 1 | 2 | 19.4 | 4077 | 0.79 | 1.68 | 1.7 | 0 |
@@ -52,6 +45,18 @@ less than the queries read, so iceblood read everything again and was only level
 | clickhouse | 8 | 1 | 219.5 | 2887 | 10.05 | 19.91 | 1.9 | 1 |
 | clickhouse | 8 | 2 | 223.4 | 2836 | 10.14 | 21.09 | 0.9 | 1 |
 
-ClickHouse's one wrong answer is Q8, whose decimal division keeps four digits.
+- ClickHouse's one incorrect result is Q8 (decimal division limited to scale 4).
+- The single-stream runs were taken an hour earlier, with an iceblood build that predates #179. Before #179, iceblood was OOM-killed at 4 streams and dropped queries in every run.
 
-Before #179 iceblood ran out of memory with four streams and lost queries in every run.
+## Setup
+
+| Parameter | Value |
+|---|---|
+| Host | 4 cores; engine pinned to 3, store on the fourth |
+| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
+| Memory limit | 10 GB per engine, including a 4 GB data cache for iceblood and ClickHouse |
+| Threads | iceblood 3 per query, ClickHouse 12 per query, DuckDB 12 in total |
+| Passes | Pass 1 with empty caches, pass 2 with populated caches; one measurement each |
+
+- DuckDB and ClickHouse bind the tables before pass 1, which favors both.
+- Differences under 10% are within noise.

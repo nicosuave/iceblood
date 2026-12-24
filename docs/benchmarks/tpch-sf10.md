@@ -1,31 +1,37 @@
-# TPC-H at scale factor 10
+# TPC-H SF10
 
-Simulated S3 store over HTTPS on one small machine (4 cores, 16 GB), 2026-12-23. iceblood main at 2f7a2ad,
-DuckDB 2.0.1, ClickHouse 26.12.4. Every engine ran the same SQL over the same Iceberg tables: plain layout,
-scale factor 10.
+iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg tables (`plain` layout), 2026-12-23.
 
-- Engines are pinned to three cores; the store and its TLS server run on the fourth. iceblood has 3 threads,
-  the others 12.
-- The store takes 20 ms to the first byte and sends 100 MB/s per connection, 600 MB/s in all.
-- iceblood and ClickHouse may each keep 4,000 MB of file contents. DuckDB can't limit that alone and kept its
-  default memory limit, 80% of the machine's. No query reads as much as any of these.
-- Two cold processes and three warm runs for each query. Times are medians; the median of two is the lower one.
-- Cold leaves out the statements that name each table in DuckDB and ClickHouse (Opening), though they already
-  fetch its metadata. That favours those two.
+## Results
 
-DuckDB is much closer when it is handed the Parquet files instead: [what the comparison depends on](conditions.md).
-[apps/bench](../../apps/bench/README.md) says what the columns mean and what this setup can't show. Treat gaps under
-10% as noise. How to run it again: [tests/benchmark](../../tests/benchmark/README.md).
+Geometric mean speedup of iceblood, and the number of queries on which it is faster:
 
-| iceblood against | Cold | Warm |
-|---|---|---|
-| DuckDB | 1.4x faster, ahead on 22 of 22 | 1.9x faster, ahead on 22 of 22 |
-| ClickHouse | 2.6x faster, ahead on 22 of 22 | 2.0x faster, ahead on 22 of 22 |
+| Baseline | Cold | Warm |
+|---|---:|---:|
+| DuckDB | 1.4x (22 of 22) | 1.9x (22 of 22) |
+| ClickHouse | 2.6x (22 of 22) | 2.0x (22 of 22) |
 
-Speeds are geometric means. The thinnest leads are Q15 (1.09) and Q6 (1.12) over DuckDB cold, and Q9 (1.18) over
-ClickHouse warm. iceblood reads the same bytes as DuckDB, within 3%, and sends about twice as many requests as
-ClickHouse, which reads half as much again. All answers match DuckDB's own tables, except ClickHouse's Q8, whose
-decimal division keeps four digits.
+- **Smallest margins**: Q15 (1.09x) and Q6 (1.12x) vs. DuckDB cold; Q9 (1.18x) vs. ClickHouse warm.
+- **I/O**: bytes read are within 3% of DuckDB. Compared with ClickHouse, iceblood issues about 2x the requests, and ClickHouse reads about 1.5x the bytes.
+- **Correctness**: all results match DuckDB native tables, except ClickHouse Q8 (decimal division limited to scale 4).
+
+## Setup
+
+| Parameter | Value |
+|---|---|
+| Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
+| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
+| Versions | iceblood 2f7a2ad, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Threads | iceblood 3, DuckDB and ClickHouse 12 |
+| Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
+| Runs per query | 2 cold processes, 3 warm runs; median reported (lower of two) |
+
+- Cold latency excludes DuckDB's and ClickHouse's `CREATE VIEW`/`CREATE TABLE` (**Opening**), which already fetch table metadata. This favors both.
+- Differences under 10% are within noise.
+- DuckDB is closer, and at SF1 faster, when scanning the Parquet files directly with metadata caching enabled: see [DuckDB scan configurations](conditions.md).
+- Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
+
+## Per-query results
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

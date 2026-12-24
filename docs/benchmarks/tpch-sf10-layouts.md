@@ -1,51 +1,52 @@
-# TPC-H on harder files
+# TPC-H SF10: file layouts
 
-Simulated S3 store over HTTPS on one small machine (4 cores, 16 GB), 2026-12-23. iceblood main at 2f7a2ad,
-DuckDB 2.0.1, ClickHouse 26.12.4. Every engine ran the same SQL over the same Iceberg tables: three layouts,
-scale factor 10.
+TPC-H over Snappy-compressed, dictionary-fallback and skewed variants of the `plain` layout, 2026-12-23.
 
-- Engines are pinned to three cores; the store and its TLS server run on the fourth. iceblood has 3 threads,
-  the others 12.
-- The store takes 20 ms to the first byte and sends 100 MB/s per connection, 600 MB/s in all.
-- iceblood and ClickHouse may each keep 4,000 MB of file contents. DuckDB can't limit that alone and kept its
-  default memory limit, 80% of the machine's. No query reads as much as any of these.
-- One cold process and two warm runs for each query. Times are medians; the median of two is the lower one.
-- Cold leaves out the statements that name each table in DuckDB and ClickHouse (Opening), though they already
-  fetch its metadata. That favours those two.
+## Results
 
-DuckDB is much closer when it is handed the Parquet files instead: [what the comparison depends on](conditions.md).
-[apps/bench](../../apps/bench/README.md) says what the columns mean and what this setup can't show. Treat gaps under
-10% as noise. How to run it again: [tests/benchmark](../../tests/benchmark/README.md).
-
-| Layout | What is different |
+| Layout | Difference from `plain` |
 |---|---|
 | `snappy` | Snappy instead of Zstd |
-| `fallback` | Dictionaries overflow, and the rest of the column is stored plain |
-| `skewed` | A few customers and parts have 40% of the rows |
+| `fallback` | Column chunks exceed the dictionary size limit and fall back to PLAIN encoding |
+| `skewed` | Heavy hitters: ten customers hold 40% of orders and ten parts 40% of lineitems |
+
+Geometric mean speedup of iceblood, and the number of queries (of 22) on which it is faster:
 
 | Layout | DuckDB cold | DuckDB warm | ClickHouse cold | ClickHouse warm |
 |---|---:|---:|---:|---:|
-| `snappy` | 1.36 (21 of 22) | 1.90 (22) | 2.57 (22) | 1.97 (22) |
-| `fallback` | 1.39 (22 of 22) | 1.78 (22) | 2.46 (22) | 1.82 (22) |
-| `skewed` | 1.45 (20 of 22) | 1.85 (21) | 2.46 (22) | 1.85 (21) |
+| `snappy` | 1.36x (21) | 1.90x (22) | 2.57x (22) | 1.97x (22) |
+| `fallback` | 1.39x (22) | 1.78x (22) | 2.46x (22) | 1.82x (22) |
+| `skewed` | 1.45x (20) | 1.85x (21) | 2.46x (22) | 1.85x (21) |
 
-How many times faster iceblood is (geometric mean), and on how many queries it is ahead.
+- **Regressions**: Q9 on `skewed`, warm vs. DuckDB (0.84x) and ClickHouse (0.80x) and cold vs. DuckDB (0.96x), since fixed (below). Q1 cold vs. DuckDB on `skewed` (0.96x) and `snappy` (0.98x).
+- **Correctness**: all iceblood results match. ClickHouse Q8 differs on every layout (decimal division limited to scale 4).
 
-- **Lost:** Q9 on skewed data, warm to DuckDB (0.84) and ClickHouse (0.80) and cold to DuckDB (0.96). Q1 cold to
-  DuckDB, on `skewed` (0.96) and `snappy` (0.98).
-- All of iceblood's answers match. ClickHouse's Q8 differs on each layout, because its decimal division keeps four
-  digits.
+### Q9 on `skewed` after #158
 
-## Q9 on skewed data, again
-
-Workers now share the pairs of common join keys (#158). With iceblood at a81b905, two cold processes and three warm runs,
-Q9 is ahead of both, warm by 1.5 and 1.4 times:
+#158 parallelizes the probe output of heavy-hitter join keys across workers. At a81b905 (2 cold processes, 3 warm runs), iceblood is 1.5x and 1.4x
+faster warm than DuckDB and ClickHouse:
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
 | Q9 | iceblood | 3769 | 0 | 3769-3939 | 2116 | 2012-2861 | 3825 | 461 | 675 | 3 | 0 | matches |
 | Q9 | duckdb | 4447 | 532 | 4447-4726 | 3229 | 3069-3346 | 5302 | 508 | 675 | 18 | 0 | matches |
 | Q9 | clickhouse | 5242 | 768 | 5242-5473 | 2923 | 2905-3183 | 6177 | 169 | 812 | 6 | 0 | matches |
+
+## Setup
+
+| Parameter | Value |
+|---|---|
+| Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
+| Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
+| Versions | iceblood 2f7a2ad, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Threads | iceblood 3, DuckDB and ClickHouse 12 |
+| Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
+| Runs per query | 1 cold process, 2 warm runs; median reported (lower of two) |
+
+- Cold latency excludes DuckDB's and ClickHouse's `CREATE VIEW`/`CREATE TABLE` (**Opening**), which already fetch table metadata. This favors both.
+- Differences under 10% are within noise.
+- DuckDB is closer, and at SF1 faster, when scanning the Parquet files directly with metadata caching enabled: see [DuckDB scan configurations](conditions.md).
+- Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
 
 ## snappy
 

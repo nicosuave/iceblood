@@ -41,6 +41,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
+| [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [tracing](tracing/README.md) | Profiles, and traces through a real OpenTelemetry Collector and past broken ones; what they cost |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
@@ -48,6 +49,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
 | [spark](spark/README.md) | Spark and iceblood changing the same tables in turn through a REST catalog. Needs Java and Maven |
+| [security](security/README.md) | Attacks on servers and through catalogs, each of which has to be refused |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
