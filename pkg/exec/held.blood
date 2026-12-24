@@ -1,0 +1,210 @@
+/// Stretches of rows that stay in memory. What a worker flushes is as narrow there as in a file, often a quarter of what the
+/// rows took, so a query goes to disk later. Operators read them as they read files, a piece at a time.
+namespace exec
+
+/// What stretches have in memory.
+pub struct Held {
+    /// The bytes of a stretch each, empty once no table has it.
+    priv bytes: Vec<Vec<u8>>,
+    /// Strings that many stretches have in common, once each.
+    priv names: Vec<parquet.StrTable>,
+    /// For each list of strings that a worker had, which of `names` has them, and the numbers they have there. No numbers
+    /// says that they are as they were.
+    priv lists: Vec<(u64, Vec<i64>)>,
+    /// Bytes of all of it, with those that workers of the running pipeline still have themselves.
+    priv kept: std.sync.Atomic<u64>,
+    /// Those of them that are strings.
+    priv named: std.sync.Atomic<u64>,
+}
+
+/// A list of strings is kept beside the stretches if so many rows have each of its strings on average.
+priv const ROWS_A_TEXT: u64 = 4
+
+pub fn Held.new() -> Held { Held { bytes: [], names: [], lists: [], kept: std.sync.Atomic.new(0u64), named: std.sync.Atomic.new(0u64) } }
+
+pub fn Held.size(h: Held) -> u64 {
+    let out: u64 = 0
+    for b in h.bytes { out += b.cap() }
+    for t in h.names { out += t.size() }
+    for (_, map) in h.lists { out += map.cap() * 8 }
+    out
+}
+
+priv fn Held.count(h: Held) {
+    let names: u64 = 0
+    for t in h.names { names += t.size() }
+    h.named.store(names, .Relaxed)
+    h.kept.store(h.size(), .Relaxed)
+}
+
+/// What the strings beside `chunks` take.
+pub fn Held.texts_size(h: Held, chunks: Vec<Chunk>) -> u64 {
+    if h.names.len() == 0 { return 0 }
+    let used: Vec<bool> = Vec.filled<bool>(h.names.len(), false)
+    for k in chunks { for t in k.texts { if t is .Some(i) { used[h.lists[i].0] = true } } }
+    let out: u64 = 0
+    for i in 0..used.len() { if used[i] { out += h.names[i].size() } }
+    out
+}
+
+/// Which of the lists of strings column `c` of a stretch has its strings in, if they aren't among its bytes.
+pub fn Held.names_of(h: Held, k: Chunk, c: u64) -> Option<u64> { if c < k.texts.len() && k.texts[c] is .Some(i) { .Some(h.lists[i].0) } else { .None } }
+
+/// Gives the columns of a stretch that were read the strings that aren't among its bytes, or with `bare` only their numbers in
+/// [[Held.names]].
+@overflow(wrap)
+pub fn Held.name(h: Held, k: Chunk, mut r: Rows, mut names: Vec<parquet.StrTable>, bare: bool) {
+    for c in 0..k.texts.len() {
+        let .Some(i) = k.texts[c] else { continue }
+        if r.cols[c].vals.len() == 0 { continue }
+        let t: view parquet.StrTable = h.names[h.lists[i].0]
+        if h.lists[i].1.len() > 0 { renumber(mut r.cols[c], h.lists[i].1) }
+        if bare { continue }
+        if t.len() <= k.n {
+            names[c] = h.names[h.lists[i].0].clone()
+            continue
+        }
+        // Only those that its rows have.
+        let place: Vec<i64> = Vec.filled<i64>(t.len(), -1)
+        let used: Vec<u64> = []
+        for i in 0..k.n {
+            if !r.cols[c].has(i) { continue }
+            let id: u64 = r.cols[c].vals[i].to_u64()
+            if place[id] < 0 {
+                place[id] = used.len().to_i64()
+                used.push(id)
+            }
+            r.cols[c].vals[i] = place[id]
+        }
+        let (some, ends): (Vec<u8>, Vec<u64>) = ([], [])
+        for id in used {
+            some.push_bytes(t.at(id))
+            ends.push(some.len())
+        }
+        names[c] = parquet.StrTable.of(move some, move ends)
+    }
+}
+
+/// Whether `more` bytes may stay in memory: half of it at most with the tables that are there, and a quarter while a pipeline
+/// still gathers rows, which may take the other half. In the end, what workers flush gets smaller.
+pub fn Context.may_hold(cx: Context, more: u64, last: bool) -> bool {
+    let all: u64 = cx.disk.memory
+    let kept: u64 = cx.disk.held.kept.load(.Relaxed) + more
+    all != std.u64.MAX && kept <= all / (if last { 2 } else { 4 }) && kept + (cx.held() - cx.disk.held.size()) <= all / 2
+}
+
+/// Puts strings that rows `r` have often beside them, so that stretches needn't have copies. They get no `names` then:
+/// what says where they are is returned, as in [[Chunk]].
+pub fn Worker.share_texts(mut w: Worker, cx: Context, mut r: Rows, mut names: Vec<Names>, own: Vec<parquet.StrTable>) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    // Rows that go on in memory look their strings up as they did.
+    if cx.progs[w.branch].kept.len() > 0 { return out }
+    for c in 0..names.len() {
+        out.push(.None)
+        let (mine, d): (bool, u64) = match names[c] {
+            .Own(d) => (true, d),
+            .Shared(d) => (false, d),
+            _ => continue,
+        }
+        let all: view parquet.StrTable = if mine { own[d] } else { cx.dicts[d] }
+        let many: u64 = all.len()
+        if many == 0 || many > r.n / 2 { continue }
+        // The worker has one list for each column, so what is there from earlier flushes takes no more room.
+        while w.text_of.len() <= c { w.text_of.push(.None) }
+        let at: u64 = w.text_of[c] ?? w.texts.len()
+        if at == w.texts.len() { w.texts.push(parquet.StrTable.new()) }
+        let map: Vec<i64> = Vec.filled<i64>(many, -1)
+        // Those it doesn't have yet. Equal ones of several row groups are one.
+        let new: parquet.StrTable = parquet.StrTable.new()
+        for i in 0..many { if w.texts[at].find(all.at(i)) is .Some(id) { map[i] = id.to_i64() } else { map[i] = -1 - new.intern(all.at(i)).to_i64() } }
+        // They stay in memory where the stretches go to files, too, so they get room of their own.
+        if new.len() * ROWS_A_TEXT > r.n || cx.disk.held.named.load(.Relaxed) + new.used() > cx.disk.memory / 16 {
+            if w.text_of[c] is .None { let _ = w.texts.try_pop() }
+            continue
+        }
+        let _ = cx.disk.held.named.fetch_add(new.used(), .Relaxed)
+        let _ = cx.disk.held.kept.fetch_add(new.used(), .Relaxed)
+        let first: i64 = w.texts[at].len().to_i64()
+        for i in 0..new.len() { let _ = w.texts[at].intern(new.at(i)) }
+        for m in mut map { if m < 0 { m = first - 1 - m } }
+        renumber(mut r.cols[c], map)
+        w.text_of[c] = .Some(at)
+        out[c] = .Some(at)
+        names[c] = .None
+    }
+    if out.all(|t: Option<u64>| -> bool { t is .None }) { [] } else { out }
+}
+
+/// Takes over what workers kept in memory. Strings that they have in the same column get one list.
+pub fn Context.take_held(mut cx: Context, mut ws: Vec<Worker>) needs { std.tasks.Tasks } {
+    let first: u64 = cx.disk.held.lists.len()
+    let lists: Vec<parquet.StrTable> = []
+    let column: Vec<u64> = []
+    let columns: u64 = 0
+    for w in mut ws {
+        let (at, from): (u64, u64) = (cx.disk.held.bytes.len(), first + lists.len())
+        cx.disk.held.bytes.append_move(std.mem.replace<Vec<Vec<u8>>>(mut w.held, []))
+        let many: u64 = w.texts.len()
+        for _ in 0..many { column.push(0) }
+        for (_, x) in mut w.chunks {
+            if x.held is .Some(h) { x.held = .Some(at + h) }
+            columns = std.num.max(columns, x.texts.len())
+            for c in 0..x.texts.len() {
+                let .Some(t) = x.texts[c] else { continue }
+                x.texts[c] = .Some(from + t)
+                column[from + t - first] = c
+            }
+        }
+        lists.append_move(std.mem.replace<Vec<parquet.StrTable>>(mut w.texts, []))
+    }
+    for _ in lists { cx.disk.held.lists.push((0, [])) }
+    for c in 0..columns {
+        let mine: Vec<u64> = [i for i in 0..lists.len() if column[i] == c]
+        if mine.len() == 0 { continue }
+        let some: Vec<parquet.StrTable> = []
+        for i in mine { some.push(std.mem.replace<parquet.StrTable>(mut lists[i], parquet.StrTable.gone())) }
+        let (one, maps) = parquet.StrTable.unite(move some)
+        for i in 0..mine.len() { cx.disk.held.lists[first + mine[i]] = (cx.disk.held.names.len(), std.mem.replace<Vec<i64>>(mut maps[i], [])) }
+        cx.disk.held.names.push(move one)
+    }
+    cx.disk.held.count()
+}
+
+/// Frees what no table's stretches need any more.
+pub fn Context.let_go(mut cx: Context) {
+    if cx.disk.held.bytes.len() == 0 && cx.disk.held.names.len() == 0 { return }
+    let bytes: Vec<bool> = Vec.filled<bool>(cx.disk.held.bytes.len(), false)
+    let names: Vec<bool> = Vec.filled<bool>(cx.disk.held.names.len(), false)
+    for r in cx.stores {
+        for k in r.chunks {
+            if k.held is .Some(h) { bytes[h] = true }
+            for t in k.texts { if t is .Some(i) { names[cx.disk.held.lists[i].0] = true } }
+        }
+    }
+    for i in 0..bytes.len() { if !bytes[i] { cx.disk.held.bytes[i] = [] } }
+    for i in 0..names.len() { if !names[i] { cx.disk.held.names[i] = parquet.StrTable.gone() } }
+    cx.disk.held.count()
+}
+
+/// Writes the stretches in memory to files, to make room.
+pub fn Context.put_down(mut cx: Context) needs { std.sys.Fs } fails { Error } {
+    if cx.disk.held.bytes.all(|b: Vec<u8>| -> bool { b.len() == 0 }) { return }
+    cx.make_dir()?
+    let paths: Vec<str> = []
+    for i in 0..cx.disk.held.bytes.len() {
+        if cx.disk.held.bytes[i].len() == 0 { paths.push(""); continue }
+        paths.push(cx.new_path())
+        save(cx.disk, paths[i], std.mem.replace<Vec<u8>>(mut cx.disk.held.bytes[i], []))?
+    }
+    for r in mut cx.stores {
+        for k in mut r.chunks {
+            if k.held is .Some(h) {
+                // Columns of one value each take no bytes, so there is no file.
+                if paths[h].len() == 0 { continue }
+                k.path = paths[h].clone()
+                k.held = .None
+            }
+        }
+    }
+    cx.disk.held.count()
+}
