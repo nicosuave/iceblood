@@ -292,7 +292,7 @@ export class Host {
       web_put: (what, at, n) => {
         const bytes = this.view(at, n).slice()
         if (what === 0) this.answer.rows.push(bytes)
-        else this.answer[what === 1 ? 'error' : 'stats'] = JSON.parse(new TextDecoder().decode(bytes))
+        else this.answer[{ 1: 'error', 2: 'stats', 3: 'text' }[what]] = JSON.parse(new TextDecoder().decode(bytes))
       },
     }
   }
