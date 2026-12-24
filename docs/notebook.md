@@ -263,6 +263,7 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
   - Folders are read ahead, 2,000 at most, nearest first. Those beyond, and those directly in the home directory or above it, are read when they are opened and listed without knowing whether they hold a notebook.
   - A window opened from the Finder without a file starts in `~/iceblood`, which is created with the first notebook.
   - **+**: *New notebook*, *New folder*, and *Open*, which takes a path. The menu of a folder creates notebooks and folders in it.
+  - A notebook saved without a name is called `Untitled.sql`. Files called just `.sql` are listed, so that they can be renamed.
   - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. Deleting is permanent.
   - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
