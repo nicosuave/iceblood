@@ -11,11 +11,11 @@ pub struct ToList {
 /// The data files of each manifest of `want`. Files keep the bounds of columns `ids[table]`, or of every column where that
 /// is `.None`. Delete manifests are only fetched: a scan reads them when it finds that they matter. Files that none of the
 /// scans with filters `scans[table]` can want are marked: see [[iceberg.Entry.unwanted]]. Manifests that are `here` aren't read again.
-pub fn list_files(tables: Vec<iceberg.Table>, want: Vec<ToList>, ids: Vec<Option<Vec<i32>>>, scans: Vec<Vec<Vec<iceberg.Pred>>>, move here: Map<str, Vec<u8>>, pool: objstore.Pool) -> Vec<Vec<iceberg.Entry>>
+pub fn list_files(tables: Vec<iceberg.Table>, want: Vec<ToList>, ids: Vec<Option<Vec<i32>>>, scans: Vec<Vec<Vec<iceberg.Pred>>>, move here: Map<str, Vec<u8>>, pool: objstore.Pool, unknown: Vec<bool> = []) -> Vec<Vec<iceberg.Entry>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
 {
     let out: Vec<Vec<iceberg.Entry>> = []
-    for l in move read_listed(tables, want, [], ids, scans, false, move here, pool)? { out.push(move l.entries) }
+    for l in move read_listed(tables, want, [], ids, scans, false, move here, pool, unknown)? { out.push(move l.entries) }
     out
 }
 
@@ -34,8 +34,9 @@ priv struct Decode {
 
 /// Reads the manifests `want` and decodes them on all workers, the large ones in runs of blocks. Compaction leaves most
 /// files of a table in a single manifest, which would keep one worker busy. Entries come in the order of `want`. Without
-/// `deletes`, delete manifests are fetched, but not decoded.
-priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<iceberg.Pred>, ids: Vec<Option<Vec<i32>>>, scans: Vec<Vec<Vec<iceberg.Pred>>>, deletes: bool, move here: Map<str, Vec<u8>>, pool: objstore.Pool) -> Vec<Listed>
+/// `deletes`, delete manifests are fetched, but not decoded. Of tables with `unknown` keys, data files also get the bounds of the columns by which
+/// the delete manifests in `want` match rows, as far as their first files tell.
+priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<iceberg.Pred>, ids: Vec<Option<Vec<i32>>>, scans: Vec<Vec<Vec<iceberg.Pred>>>, deletes: bool, move here: Map<str, Vec<u8>>, pool: objstore.Pool, unknown: Vec<bool> = []) -> Vec<Listed>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0
 {
     let out: Vec<Listed> = [Listed { entries: [], stats: iceberg.PruneStats {} } for _ in want]
@@ -57,6 +58,17 @@ priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<ic
     }
     let bodies: Vec<Body> = fetch_bodies(asks, pinned, move here, pool)?
     pool.trace.end(reading)
+    for k in 0..unknown.len() {
+        if !unknown[k] { continue }
+        let keys: Vec<i32> = first_keys(tables[k], [i for i in 0..want.len() if want[i].table == k && want[i].manifest.deletes], want, bodies)
+        pool.saw_keys(tables[k].location, keys)
+        if ids[k] is .Some(some) {
+            let more: Vec<i32> = some.clone()
+            more.append_cloned(keys)
+            // Of a packed one only the columns asked for are at hand, so fewer deletes are ruled out.
+            for i in 0..want.len() { if want[i].table == k && !want[i].manifest.deletes && bodies[i] is .File(_, _) { asks[i] = ask_for(want[i].manifest, preds, .Some(more.clone()), deletes) } }
+        }
+    }
     let decoding: u64 = pool.trace.begin("decode manifests")
     defer pool.trace.end(decoding)
     let opened: Vec<Opened> = []
@@ -117,7 +129,29 @@ priv struct WantedList {
     priv decoded: bool,
 }
 
-/// `ids` and the columns of `preds`. Delete manifests keep the bounds of every column.
+/// The columns by which equality deletes `files` match rows.
+priv fn keys_of(files: Vec<iceberg.Entry>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for e in files { for id in e.equality_ids { if !out.contains(id) { out.push(id) } } }
+    out
+}
+
+/// The keys that the first files of the delete manifests `which` name.
+priv fn first_keys(t: iceberg.Table, which: Vec<u64>, want: Vec<ToList>, bodies: Vec<Body>) -> Vec<i32> needs { std.tasks.Tasks } {
+    let out: Vec<i32> = []
+    for keys in std.tasks.par_map_dynamic<u64, Vec<i32>>(which, 1, |i: u64| -> Vec<i32> {
+        let .File(b, _) = bodies[i] else { return [] }
+        // Whoever decodes it says what is wrong with it.
+        let .Ok(m) = try iceberg.open_manifest(b, t, want[i].manifest) else { return [] }
+        let files: Vec<iceberg.Entry> = []
+        let stats = iceberg.PruneStats {}
+        let .Ok(_) = try m.read_run(b, t, want[i].manifest, (0, std.num.min(m.whole().1, 1)), [], [], false, mut stats, mut files) else { return [] }
+        keys_of(files)
+    }) { for id in keys { if !out.contains(id) { out.push(id) } } }
+    out
+}
+
+/// `ids` and the columns of `preds`. Delete manifests keep those of their keys.
 priv fn ask_for(m: iceberg.Manifest, preds: Vec<iceberg.Pred>, ids: Option<Vec<i32>>, deletes: bool) -> WantedList {
     let out: Vec<i32> = []
     if ids is .Some(xs) {
@@ -368,11 +402,25 @@ priv const EVERY_SHARE: u64 = 64
 
 /// Those of `files`, data files of `t`, that may hold a row the scan wants. They may have been listed for `scans`.
 pub fn files_for(t: iceberg.Table, spec: ScanSpec, files: Vec<iceberg.Entry>, scans: Vec<Vec<iceberg.Pred>> = []) -> Vec<iceberg.Entry> {
-    let preds: Vec<iceberg.Pred> = predicates(spec, t, files.len())
+    let f: FileFilter = FileFilter.new(t, spec, scans, files.len())
+    [e.clone() for e in files if f.takes(t, e)]
+}
+
+/// What a scan goes by to choose files.
+pub struct FileFilter {
+    priv preds: Vec<iceberg.Pred>,
+    /// Whether it wants none of the files marked as [[iceberg.Entry.unwanted]].
+    priv marked: bool,
+}
+
+pub fn FileFilter.new(t: iceberg.Table, spec: ScanSpec, scans: Vec<Vec<iceberg.Pred>>, files: u64) -> FileFilter {
+    let preds: Vec<iceberg.Pred> = predicates(spec, t, files)
     // What a scan with a part of these filters can't want, this one can't either.
     let marked: bool = scans.any(|ps: Vec<iceberg.Pred>| -> bool { ps.all(|p: iceberg.Pred| -> bool { preds.any(|q: iceberg.Pred| -> bool { q.is_part_of(p) }) }) })
-    [e.clone() for e in files if !(marked && e.unwanted) && entry_may_match(t, e, preds)]
+    FileFilter { preds: move preds, marked: marked }
 }
+
+pub fn FileFilter.takes(f: FileFilter, t: iceberg.Table, e: iceberg.Entry) -> bool { !(f.marked && e.unwanted) && entry_may_match(t, e, f.preds) }
 
 /// The filters of each of `specs`, scans of `t`, for [[list_files]] and [[files_for]].
 pub fn filters_of(t: iceberg.Table, specs: Vec<ScanSpec>) -> Vec<Vec<iceberg.Pred>> {
