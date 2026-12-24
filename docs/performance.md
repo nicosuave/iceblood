@@ -14,7 +14,7 @@ Run the query with [`EXPLAIN ANALYZE`](#reading-explain-analyze) and find the st
 | `planning` is a large share of the total | Many small manifests, or a slow catalog | `CALL system.rewrite_manifests(...)`, `expire_snapshots`. On `iceblood serve` and in the shell, metadata stays cached between queries |
 | Many MB in few requests, workers `waited for the network` | Bandwidth-bound scan | Select fewer columns, run closer to the bucket, or keep the process running to use the [cache](#caching) |
 | `decoded` and later steps dominate, little waiting | CPU-bound | More cores (`--workers`), or fewer rows from the scan |
-| `expected` and `rows` differ by orders of magnitude at a join | Missing distinct counts | `CALL system.compute_table_stats(...)` |
+| `expected` and `rows` differ by orders of magnitude at a join | Missing distinct counts | [`compute_table_stats`](maintenance.md#statistics) after the last write |
 | `written to temporary files` | Operator state exceeds the memory limit | Raise [`--memory`](#memory), or point `--temp` at a fast disk |
 
 `CALL system.maintenance_report('sales.orders')` checks a table for small files, delete files, fragmented manifests, and missing statistics, and returns the `CALL` statement for each problem, most urgent first.
@@ -74,7 +74,7 @@ Each file costs at least one request for its footer and one for its data, regard
 CALL system.rewrite_data_files('demo.events');
 ```
 
-It took 4.9 s to compact and sort the 600 files above. See [Compaction](tables.md#compaction) for options and a [maintenance schedule](tables.md#recommended-maintenance-schedule).
+It took 4.9 s to compact and sort the 600 files above. See [Compaction](maintenance.md#compaction) for options and a [maintenance schedule](maintenance.md#maintenance-schedule).
 
 ### Bloom filters
 
