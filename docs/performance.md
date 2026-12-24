@@ -262,7 +262,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
 | `--temp DIR` | system temp dir | Directory for spilled temporary files |
-| `--fetch-memory N` | auto | Prefetch buffer size in bytes, shared by concurrent scans. Default: 512 MB, on faster links half a second of measured traffic, at most 1/8 of `--memory` |
+| `--fetch-memory N` | auto | Prefetch buffer size in bytes, shared by concurrent scans. Default: the largest of 512 MB, 64 MB per worker and half a second of measured traffic, at most 1/8 of `--memory` |
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
