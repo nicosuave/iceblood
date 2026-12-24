@@ -29,13 +29,13 @@ def run(sql):
         out.seek(0)
         return code, out.read().decode('utf-8', 'replace'), memory
 
-def check(name, sql, want, size, answer=None):
+def check(name, sql, want, size, answer=None, most=MEGABYTES):
     """Runs `sql`, which must fail with `want` in its message, or give `answer`."""
     if only and name.split(':')[0] not in only: return
     start = time.time()
     code, text, memory = run(sql)
     if code is None: wrong = f'still ran after {SECONDS} s'
-    elif memory > MEGABYTES: wrong = f'took {memory} MB'
+    elif memory > most: wrong = f'took {memory} MB'
     elif answer is not None: wrong = '' if code == 0 and text.split('\n')[1].strip() == answer else f'gave {text[:300]!r}, not {answer!r}'
     else: wrong = '' if code == 1 and want in text else f'exit {code}: {text[:300]!r}, not {want!r}'
     print(f'{"FAILED" if wrong else "ok"} {name} ({size:,} bytes), {time.time() - start:.1f} s, {memory} MB {wrong}')
@@ -182,8 +182,8 @@ def plain(v):
     if isinstance(v, dict): return thrift(v)
     return (bytes([len(v) << 4 | kind(v[0])]) if len(v) < 15 else bytes([0xf0 | kind(v[0])]) + varint(len(v))) + b''.join(plain(x) for x in v)
 
-def chunk(typ, at, size, values, encoding=0, stats=None):
-    m = {1: I32(typ), 2: [I32(encoding)], 3: ['c'], 4: I32(0), 5: values, 6: size, 7: size, 9: at}
+def chunk(typ, at, size, values, encoding=0, stats=None, codec=0):
+    m = {1: I32(typ), 2: [I32(encoding)], 3: ['c'], 4: I32(codec), 5: values, 6: size, 7: size, 9: at}
     if stats: m[12] = stats
     return {2: 0, 3: m}
 
@@ -194,7 +194,22 @@ def parquet(name, schema, groups, rows, body=b'x' * 30):
 
 def group(n, name='root', repeats=None): return {4: name, 5: I32(n), **({3: I32(repeats)} if repeats is not None else {})}
 def leaf(name, typ=2, repeats=0): return {1: I32(typ), 3: I32(repeats), 4: name}
-def page(n, encoding, b): return thrift({1: I32(0), 2: I32(len(b)), 3: I32(len(b)), 5: {1: I32(n), 2: I32(encoding), 3: I32(3), 4: I32(3)}}) + b
+def page(n, encoding, b, unpacked=None): return thrift({1: I32(0), 2: I32(len(b) if unpacked is None else unpacked), 3: I32(len(b)), 5: {1: I32(n), 2: I32(encoding), 3: I32(3), 4: I32(3)}}) + b
+
+def zeros(mib):
+    """A Zstandard frame of blocks that each repeat a zero 131,072 times."""
+    return bytes.fromhex('28b52ffd0050') + b''.join(((k == mib * 8 - 1) | 1 << 1 | 131072 << 3).to_bytes(3, 'little') + b'\0' for k in range(mib * 8))
+
+def zstd():
+    # Pages may have up to 2 GiB, so what they claim must fit both what is there and the memory for large pages.
+    for name, what, columns, mib, claim, want, most in [('claim', '40 bytes that claim 1 GB', 1, 0, 1_000_000_000, 'InvalidPage', MEGABYTES),
+            ('zeros', 'a page of 1.5 GB', 1, 1536, None, 'PageMemory', MEGABYTES), ('wide', '16 pages of 200 MB', 16, 200, None, 'PageMemory', 1600),
+            ('zerosgood', 'a page of 200 MB', 1, 200, None, None, MEGABYTES)]:
+        rows = max(1, mib << 18)
+        b = page(rows, 0, zeros(mib) if mib else bytes(40), claim or mib << 20)
+        schema = [group(columns)] + [leaf(f'c{c}', 6) for c in range(columns)]
+        p, n = parquet(name + '.parquet', schema, [{1: [chunk(6, 4 + c * len(b), len(b), rows, codec=6) for c in range(columns)], 2: 10, 3: rows}], rows, b * columns)
+        check(f'{name}: {what}', 'SELECT ' + ', '.join(f"count(nullif(c{c}, 'a'))" for c in range(columns)) + f" FROM '{p}'", want, n, None if want else str(rows), most)
 
 def parquets():
     for rows, k in [(1 << 35, 1), ((1 << 63) - 1, 3)]:
@@ -202,8 +217,8 @@ def parquets():
         for what in ['count(*)', 'sum(i)']: check(f'rows{k}: {what} of {k} times {rows:,} rows', f"SELECT {what} FROM '{p}'", 'SizeLimit', n)
     p, n = parquet('nulls.parquet', [group(1), leaf('i', repeats=1)], [{1: [chunk(2, 4, 10, 1, stats={3: (1 << 63) - 1})], 2: 10, 3: 1}] * 3, 3)
     check('nulls: counts of nulls that overflow', f"SELECT count(i) FROM '{p}'", 'Error.', n)
-    # A string of 60,000 bytes and then 16,896 times the same.
-    count, long = 16_897, 60_000
+    # A string of 60,000 bytes and then 22,016 times the same.
+    count, long = 22_017, 60_000
     def deltas(first, second):
         step, rest = second - first, (count - 1) // 128 - 1
         low = min(0, step)
@@ -212,7 +227,8 @@ def parquets():
         return varint(128) + varint(4) + varint(count) + zigzag(first) + zigzag(low) + b'\x11' * 4 + bits + (b'\0' * 5) * rest
     b = page(count, 7, deltas(0, long) + deltas(long, 0) + b'A' * long)
     p, n = parquet('delta.parquet', [group(1), leaf('s', 6)], [{1: [chunk(6, 4, len(b), count, 7)], 2: len(b), 3: count}], count, b)
-    check('delta: strings that repeat the one before, 1 GB', f"SELECT max(s) FROM '{p}'", 'SizeLimit', n)
+    check('delta: strings that repeat the one before, 1.3 GB', f"SELECT max(s) FROM '{p}'", 'PageMemory', n)
+    zstd()
     deep = [group(1)]
     for _ in range(30_000): deep.append(group(1, 'a', 1))
     p, n = parquet('deep.parquet', deep + [leaf('i')], [{1: [chunk(2, 4, 10, 1)], 2: 10, 3: 1}], 1)

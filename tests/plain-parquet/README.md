@@ -5,6 +5,7 @@ temporary directory (`data.py`). They need Python with `duckdb==2.0.1` and `pyar
 
 ```sh
 python3 compare.py path/to/iceblood                  # local files
+python3 large_pages.py path/to/iceblood              # pages and dictionaries of 80 MB, 20 million values in a page
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 ```

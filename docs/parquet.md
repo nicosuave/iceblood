@@ -70,6 +70,15 @@ COPY sales.orders FROM 'orders.parquet';
 - **Large writes & multipart uploads**: Rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
 - **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options).
 
+### Reader limits
+
+| Limit | Value |
+|---|---|
+| Page or dictionary size, values per page | 2³¹ − 1, the format's maximum |
+| Rows per row group | 2³¹ − 1 |
+| Rows per file | 2³⁰ + 16,384 per byte of the file |
+| Memory for pages over 64 MiB, over all threads | `--memory`, at least 1 GiB. Exceeding it raises `PageMemory` with the column, the page's offset, its decoded size and the limit |
+
 ## Unsupported formats and codecs
 
 - **Parquet**: Pages compressed with Brotli, LZO, or legacy `LZ4` (distinct from `LZ4_RAW`), and Parquet Modular Encryption are not supported.

@@ -200,6 +200,15 @@ def cases(binary, work, http, https):
     TABLES["cat1.t"] = table("s3://b/t", f"{evil}/l.avro?sig=USERSECRET")
     code, said = run(binary, work, "SELECT * FROM evil.default.t", {}, one)
     check("a signature in a message", code == 1 and "/l.avro?..." in said and "USERSECRET" not in said, (code, said))
+    # The same in what is said about files and locations, by statements that change tables.
+    signed = f"{evil}/t?sig=USERSECRET"
+    for name, t, sql, want in [
+        ("a location beside a local path", table(signed, None, {}, {"write.data.path": f"{work}/x"}), "INSERT INTO evil.default.t VALUES (1)", "which only tables on this machine can do"),
+        ("a location that has no metadata", {**table(signed), "metadata-location": f"{evil}/u/1.metadata.json"}, "CALL evil.system.remove_orphan_files(table => 'default.t')", "isn't in its location"),
+    ]:
+        TABLES["cat1.t"] = t
+        code, said = run(binary, work, sql, {}, one)
+        check(f"a signature in a message: {name}", code == 1 and want in said and "/t?..." in said and "USERSECRET" not in said, (code, said))
     open(f"{work}/ca.pem", "w").close()
     code, said = run(binary, work, "SELECT 1", {}, one)
     check("a CA file without a certificate", code != 0 and "AWS_CA_BUNDLE" in said, (code, said))
