@@ -97,7 +97,9 @@ Reusing one connection for several buckets goes beyond these pools, which key by
 
 ## DNS
 
-Polars keeps one cache per process: 5 s TTL, then the old addresses for up to 300 s while a single background task refreshes them, and a lookup repeated after 500 ms without an answer. Iceblood has the same 5 s, but `refresh` calls the resolver from `dial` on the event loop. A slow resolver therefore stalls every connection of that worker, and each worker repeats the lookup.
+Polars keeps one cache per process: 5 s TTL, then the old addresses for up to 300 s while a single background task refreshes them, and a lookup repeated after 500 ms without an answer. Iceblood shares one lookup between the event loops of a pool, with the same 5 s, and a second loop repeats it after 300 ms. The resolver still runs on the event loop that asks, so a loop with requests in flight accepts addresses up to 60 s old.
+
+glibc repeats a lost packet after 5 s, and with the `ndots:5` of Kubernetes pods it tries every search domain before the name of a bucket: 10 packets a lookup with four domains. `iceblood` sets `RES_OPTIONS="ndots:2 timeout:1 attempts:5"` unless the variable is set. A name with fewer than two dots still goes through the search domains first, and any other name does if it doesn't exist as it stands.
 
 ## Hedging and timeouts
 

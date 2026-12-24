@@ -23,6 +23,10 @@ priv struct Input {
     priv filtered: bool = false,
     /// Whether the keys it has are noted for all inputs, hung ones too.
     priv told: bool = false,
+    /// How many rows the scans below a grouping read that equalities with the left side can filter.
+    priv grouped: f64 = 0.0,
+    /// How many rows a row on the left becomes when this one is left joined to it, by estimate.
+    priv fan: f64 = 1.0,
 }
 
 priv struct Work {
@@ -44,7 +48,24 @@ priv fn scan_rows(mut r: Runner, d: ScanDraft, t: iceberg.Table, ids: Vec<(u64, 
     let st: view TableStats = r.stats[d.table]
     let all: bool = covers(st, t, d)
     for some in [ids.clone(), extra.clone()] { for (id, f) in some { if f != PLACE { r.known.insert(id, column_stats(t, st, t.fields[f], all)) } } }
-    (draft_rows(d, t, st, r.known), st.rows)
+    let n: f64 = draft_rows(d, t, st, r.known)
+    for x in d.spec.ranges {
+        if r.known.lookup(d.ids[x.col]) is .Some(s) { r.known.insert(d.ids[x.col], within_range(s, x.lo, x.hi)) }
+    }
+    (n, st.rows)
+}
+
+/// What is known of a column once only its values in `lo..=hi` are left. Without an end that is one of the type's limits.
+priv fn within_range(s: ColumnStats, lo: i64, hi: i64) -> ColumnStats {
+    let ends: bool = lo != std.i64.MIN && hi != std.i64.MAX
+    if !s.bounded && !ends { return s }
+    let least: i64 = if s.bounded { std.num.max(s.lo, lo) } else { lo }
+    let last: i64 = if s.bounded { std.num.min(s.hi, hi) } else { hi }
+    if least > last { return ColumnStats { distinct: 1.0, bounded: s.bounded, ..s } }
+    let range: f64 = last.to_f64() - least.to_f64() + 1.0
+    // Values are taken to be spread evenly.
+    let share: f64 = if s.bounded { range / (s.hi.to_f64() - s.lo.to_f64() + 1.0) } else { 1.0 }
+    ColumnStats { distinct: std.num.max(std.num.min(s.distinct * share, range), 1.0), bounded: true, lo: least, hi: last, counted: s.counted, assumed: s.assumed && range > s.distinct * share }
 }
 
 /// About how many rows `p` gives, noting what is known of its columns.
@@ -196,13 +217,16 @@ priv fn periods(r: Runner, e: exec.Ex) -> Option<f64> {
         .Call(.TruncYear) => 365.0,
         _ => return .None,
     }
-    let x: view exec.Ex = e.args[0]
+    let arg: exec.Ex = e.args[0].clone()
+    // `AT TIME ZONE` moves a time by less than a day.
+    let x: exec.Ex = arg.clone()
+    if arg.op is .Call(.Word(.Zone(_))) { for a in arg.args { if a.op == .Col { x = a.clone() } } }
     if x.op != .Col { return periods(r, x) }
     let one: f64 = if x.typ == .Date { 1.0 } else if x.typ.is_moment() { 86_400_000_000.0 } else { return .None }
     let known: Option<ColumnStats> = r.known.lookup(x.v.to_u64())
     let .Some(s) = known else { return .None }
     if !s.bounded { return .None }
-    // Both ends may be cut off.
+    // Both ends may be cut off, or moved.
     .Some(std.f64.floor((s.hi.to_f64() - s.lo.to_f64()) / one / days) + 2.0)
 }
 
@@ -375,6 +399,8 @@ priv fn ranges_from(mut r: Runner, t: u64, ids: Vec<u64>, e: exec.Ex, pool: objs
     for side in 0..2u64 {
         let near: exec.Ex = e.args[side].clone()
         let far: exec.Ex = e.args[1 - side].clone()
+        // `learn_computed` has more to say of those.
+        if computed_key(e, ids) is .Some(_) { continue }
         if !is_whole(near.typ) || near.column_list().len() == 0 || !near.within(ids) || far.touches(ids) { continue }
         let (at, id): (u64, u64) = if near.op == .Col { (t, near.v.to_u64()) } else {
             if r.ctx.rows(t) > MOST_BOUND_ROWS || !near.column_list().all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { continue }
@@ -409,7 +435,7 @@ priv fn learn_hung_ranges(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, poo
 
 /// Puts the values of table `t`, which has one row, into condition `e`, and gives that to the scan of the one input it is
 /// about: `s.day = t.first OR s.day = t.last`. The condition stays where it was too.
-priv fn give_constants(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, e: exec.Ex) needs { std.sys.Fs } fails { exec.Error } {
+priv fn give_constants(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, e: exec.Ex) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
     let mine: Vec<u64> = [c for c in e.column_list() if ids.contains(c)]
     if mine.len() == 0 || !mine.all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { return }
     r.ctx.load(t)?
@@ -520,8 +546,11 @@ priv fn took_input(mut r: Runner, mut w: Work, i: u64, made: u64, ks: Vec<Keys>,
     }
     let all: Vec<exec.Ex> = semi ?? [e.clone() for (e, _) in w.others]
     if r.opt.takes(.Keys) {
+        learn_computed(mut r, mut w, t, ids, all, pool)?
+        if semi is .None { learn_computed(mut r, mut w, t, ids, hung_equalities(w), pool)? }
         learn_ranges(mut r, mut w, t, ids, all, pool)?
         learn_hung_ranges(mut r, mut w, t, ids, pool)?
+        if semi is .None { skip_rest(mut r, mut w, t) }
     }
     drop_if_done(mut r, mut w, i, t)?
 }
@@ -713,10 +742,12 @@ priv fn units(r: Runner, w: Work, live: Vec<u64>) -> Vec<Unit> {
                     fan = u.rows / d
                 } }
             }
+            // A predicate that reads its columns drops rows once it is joined on.
+            let keep: f64 = if w.others.any(|e: (exec.Ex, u64)| -> bool { (e.1 >> i) & 1 == 1 }) { 0.5 } else { 1.0 }
             u.share = match j.kind {
                 .Semi => match_share,
                 .Anti => std.num.max(1.0 - match_share, 0.1),
-                .Left => std.num.max(fan * match_share, 1.0),
+                .Left => std.num.max(fan * match_share, 1.0) * keep,
                 _ => 1.0,
             }
         }
@@ -787,8 +818,12 @@ priv fn learn_all(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, s: u64, poo
         if same.len() > 0 { learn(mut r, mut w, t, id, same)? }
     }
     if r.opt.takes(.Keys) {
-        learn_ranges(mut r, mut w, t, ids, [e.clone() for (e, _) in w.others], pool)?
+        let all: Vec<exec.Ex> = [e.clone() for (e, _) in w.others]
+        learn_computed(mut r, mut w, t, ids, all, pool)?
+        learn_computed(mut r, mut w, t, ids, hung_equalities(w), pool)?
+        learn_ranges(mut r, mut w, t, ids, all, pool)?
         learn_hung_ranges(mut r, mut w, t, ids, pool)?
+        skip_rest(mut r, mut w, t)
     }
 }
 
@@ -847,12 +882,44 @@ priv fn first_in(w: Work, c: Vec<u64>, s: u64) -> Option<u64> {
     .None
 }
 
+/// How many times as many rows as the left side has a grouping must read for the left side to go into a table first.
+priv const WORTH_KEYS: f64 = 8.0
+
 /// Whether the inputs in `ls` run before input `i`, which is hung on them by `j`: when they are the smaller side, their keys
-/// filter it.
+/// filter it. The keys of a grouping filter what it reads, however few groups there may be.
 priv fn left_first(w: Work, i: u64, j: JoinInfo, ls: u64) -> bool {
+    let most: f64 = left_rows(w, ls)
+    w.inputs[i].table is .None && (w.inputs[i].filtered || !j.null_aware && (most * 2.0 < w.inputs[i].rows || most * WORTH_KEYS < w.inputs[i].grouped))
+}
+
+/// About how many rows the inputs in `ls` have once joined. Hung ones add none, but for left joined ones with several rows a key.
+priv fn left_rows(w: Work, ls: u64) -> f64 {
     let most: f64 = 1.0
-    for k in 0..w.inputs.len() { if (ls >> k) & 1 == 1 { most = std.num.max(most, w.inputs[k].rows) } }
-    w.inputs[i].table is .None && (w.inputs[i].filtered || most * 2.0 < w.inputs[i].rows && !j.null_aware)
+    let fan: f64 = 1.0
+    for k in 0..w.inputs.len() {
+        if (ls >> k) & 1 == 0 { continue }
+        if w.inputs[k].join is .Some(_) { fan *= w.inputs[k].fan } else { most = std.num.max(most, w.inputs[k].rows) }
+    }
+    most * fan
+}
+
+/// How many of the `n` rows of `h` a row on the left finds, by estimate: one if they are groups by the columns it is joined on.
+priv fn fan_of(r: Runner, h: Hung, n: f64) -> f64 {
+    if h.join.kind != .Left { return 1.0 }
+    let mine: Vec<u64> = h.plan.outputs()
+    let equal: Vec<u64> = []
+    let most: f64 = 1.0
+    for e in h.join.on {
+        if e.op != .Eq { continue }
+        for x in e.args {
+            let ids: Vec<u64> = x.column_list()
+            if ids.len() != 1 || !mine.contains(ids[0]) { continue }
+            if x.op == .Col { equal.push(ids[0]) }
+            if r.known.lookup(ids[0]) is .Some(s) { most = std.num.max(most, s.distinct) }
+        }
+    }
+    if all_differ(h.plan, equal) { return 1.0 }
+    std.num.max(n / most, 1.0)
 }
 
 /// Joins hung input `i` to the inputs in `ls`.
