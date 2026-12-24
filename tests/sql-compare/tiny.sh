@@ -32,5 +32,7 @@ sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
+sed -i 's/^\(priv const HANDED: u64 = \).*/\164/; s/^\(priv const HANDED_LEAST: u64 = \).*/\116/; s/^\(priv const HANDED_MOST: u64 = \).*/\1512/; s/^\(priv const PAIRS_A_GROUP: u64 = \).*/\12/' pkg/exec/distinct.blood
+sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/' pkg/exec/distinct.blood
 git diff --shortstat
 blood build iceblood.main -o "$out" --symbols 2>&1 | tail -1
