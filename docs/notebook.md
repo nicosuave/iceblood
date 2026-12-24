@@ -79,7 +79,7 @@ Sorting, filters, search, and hidden columns apply to the received rows of the t
 
 The button at the right of the title bar opens a panel with two tabs:
 
-- **Results**: Each column of a result with its type, share of nulls, and distribution, or its most frequent values. Select a column for its statistics: distinct values, minimum, maximum, mean, standard deviation, and quartiles. Computed from the received rows; the panel says so if the result has more.
+- **Results**: Each column of a result with its type, share of nulls, and distribution, or its most frequent values. Select a column for its statistics: distinct values, minimum, maximum, mean, standard deviation, and quartiles. Computed from the received rows; the panel says so if the result has more. *Compute for all rows* then runs `SUMMARIZE` over the statement: the statistics of a column cover the whole result, with approximate quartiles and distinct counts, while histograms and frequent values stay those of the received rows.
 - **Queries**: The last 200 runs with time, duration, and row count or error. Kept while the window is open.
 
 ## Pivot tables
@@ -171,6 +171,26 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `yFormat` | Shortest | Number format of the y axis, data labels, and tooltips, in [d3-format](https://d3js.org/d3-format) notation, e.g. `$,.0f` or `.1%`. Types `f`, `%`, `d`, `e`, `g`, `r`, `s`, `p`; no fill, alignment, or width |
 | `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
 
+### Mixed series
+
+`series` changes how single value columns of a bar, line, or area chart are drawn, or adds columns. All series share the y axis.
+
+```sql
+-- bar { x: "month", y: "revenue", series: [{ y: "margin", type: "line", label: "Margin" }] }
+```
+
+`type` is `bar`, `line`, `area`, or `scatter`; `label` replaces the column name. Bars stack with bars and areas with areas. *Series type* in *Customize* sets the type once a chart has several value columns.
+
+### Reference lines
+
+`references` draws constant lines across bar, line, area, and scatter charts. The axes extend to include them.
+
+```sql
+-- line { x: "day", y: "latency", references: [{ axis: "y", value: 250, label: "SLO" }] }
+```
+
+`axis` is `y` by default. `x` requires a numeric axis. On a logarithmic axis, values of zero or less are omitted. *Reference lines* in *Customize* takes the lines of the y axis as `250 SLO; 100`.
+
 ### Chart cells
 
 A cell without a statement can show the result of another cell, so that one result has several charts. *Add chart cell* in the cell menu adds one:
@@ -202,7 +222,21 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 ## Sidebar
 
 - **Files**: `.sql` and `.sqlnb` files in the notebook's folder, searchable by name. The menu of a file renames, duplicates, or deletes it. Deleting is permanent.
-- **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. Tables have actions to preview 100 rows, insert the name into the cell, and copy it.
+- **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
+
+### Table details
+
+| Tab | Content |
+|---|---|
+| Preview | The first 50 rows |
+| Columns | Names and types. *Compute statistics* reads the whole table with `SUMMARIZE` |
+| Definition | The `CREATE VIEW` statement, or a `CREATE TABLE` statement with the current columns and partition spec. Table properties are not included |
+
+*Query in new cell* adds a cell with a `SELECT` of 100 rows. The menu renames the table or view, or drops it after a confirmation. Tables in a `--folder` cannot be renamed.
+
+### File import
+
+The plus in *Data* creates a view or table from a file, by path or URL. A view reads the file with every query; a table copies its rows. The file name determines the reader: `.csv`, `.tsv`, and `.txt` use `read_csv`, `.parquet` uses `read_parquet`, `.json`, `.jsonl`, and `.ndjson` use `read_json`, each also with `.gz` or `.zst`. An existing table is never replaced.
 
 ## Command palette
 
@@ -231,14 +265,25 @@ Ctrl-K lists all actions and shortcuts. With a search text it also finds the not
 | Ctrl-S | Save |
 | Ctrl-= / Ctrl-- / Ctrl-0 | Zoom in / out / reset |
 
+## Settings
+
+The settings apply to all notebooks and are kept in `~/.iceblood/notebook.settings`, one `key = value` per line.
+
+| Key | Default | Description |
+|---|---|---|
+| `appearance` | `system` | `system` (read when the window opens), `light`, or `dark` |
+| `code_size` | `13` | Size of code in points: 11, 12, 13, 14, 16, or 18 |
+| `zoom` | `100` | Percent, 80 to 160 |
+| `autosave` | `false` | Saves a changed notebook about every 1.5 seconds, once it has a file |
+
 ## Process model
 
 The window starts `iceblood notebook --engine` and exchanges JSON lines with it over standard input and output, so no port is opened. If the engine process ends, unsaved text stays in the window and a new engine starts; session state is lost.
 
 ## Current limitations
 
-- Other chart types, and reference lines are not implemented.
+- Other chart types, such as box plots, waterfalls, and radial charts, are not implemented.
 - Charts are exported as SVG only, not as PNG.
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
-- Light or dark mode follows the system when the window opens, and can be switched in the sidebar.
+- A change of the system's appearance is noticed when the next window opens.
