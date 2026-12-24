@@ -1,12 +1,15 @@
 #!/bin/bash
-# quick.sh ICEBLOOD: the random checks that need nothing but the binary, with fixed seeds, three at a time.
+# quick.sh ICEBLOOD: the random checks that need nothing but the binary, with fixed seeds, one for each core.
+# The slowest are first, so that none of them runs alone at the end.
 b=$(realpath "${1:-./iceblood}"); cd "$(dirname "$0")" || exit 2
 export ICEBLOOD_TESTS=$(mktemp -d "${TMPDIR:-/tmp}/iceblood-quick-XXXXXX") B=$b
 for m in mk text_mk late_mk deletes_mk; do python3 sql-compare/$m.py || exit 2; done
 one(){ s=$SECONDS; o=$ICEBLOOD_TESTS/$(basename $1).$3.out; if python3 $1 "$B" $2 > "$o" 2>&1; then r=ok; else r=FAILED; fi
 echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { tail -20 "$o" | cut -c1-600; false; }; }
 export -f one
-xargs -P3 -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
+xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
+remote/trips.py
+sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
 security/files.py
@@ -35,7 +38,6 @@ zones/clocks.py 1 100
 zones/session.py 1 25
 syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
-sql-compare/words.py
 sql-compare/unions.py 1 200
 sql-compare/sides.py 1 100
 sql-compare/apart.py 1 100
@@ -56,7 +58,6 @@ match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
-remote/trips.py
 scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150
 history/past.py
