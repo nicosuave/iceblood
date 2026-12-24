@@ -20,6 +20,9 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 | `mk_set.py DATA LAKE` | Makes `emb` and `q.npy` from another of VectorDBBench's sets, such as `openai_medium_500k` |
 | `unlike.py DATA` | Makes queries unlike the data for `recall.py` |
 | `measure_lists.py`, `measure_codes.py`, `measure_centroids.py`, each with `DATA`, in this order | The measurements of the design. They need 16 GB of memory and some minutes each |
+| `measure_probes.py DATA [ROWS...]` | How many lists reach the true neighbours at 50,000, 200,000 and 1,000,000 rows. Leaves `ivf.npz` for the next two. The largest size takes about 3 minutes and 6 GB |
+| `measure_layout.py DATA [QUERIES] [PROCESSES]` | Requests and bytes by the order of lists and raw vectors, and recall by the width of codes, for [the second review](../../docs/research/search-second-review.md) |
+| `measure_bound.py DATA [QUERIES] [PROCESSES]` | Candidates ranked exactly: a fixed number against RaBitQ's error bound |
 
 The vectors are VectorDBBench's Cohere set: 1,000,000 of 768 floats, 1,000 queries, and the true neighbours of each. Put
 `train.parquet`, `test.parquet` and `neighbors.parquet` from

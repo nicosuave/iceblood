@@ -4,6 +4,13 @@ B=sys.argv[1]; D=tempfile.mkdtemp().replace('\\','/'); P=f'{D}/t.parquet'
 duckdb.execute(f"copy (select i as id, i%3 as g, case when i%4>0 then i*2 end as x, 'n'||i as s from range(12) r(i)) to '{P}'"); duckdb.execute(f"copy (select 100 as id, 9 as g, 1 as x, 'z' as s) to '{D}/u.parquet'")
 T=f"'{P}'"
 SAME=[
+ 'with n as (select 5 as m) select x > (select m from n) as o, count(*) as c from (values (1), (2), (3), (9)) v(x) group by all order by 1',
+ 'with n as (select 5 as m) select x > (select m from n) as o, count(*) as c from (values (1), (2), (3), (9)) v(x) group by x > (select m from n) order by x > (select m from n)',
+ "with n as (select 5 as m) select case when x > (select m from n) then 'a' when x > (select m - 3 from n) then 'b' end as k, count(*), sum(x) from (values (1), (2), (3), (9)) v(x) group by k having k is not null order by k",
+ 'with n as (select max(x) as m from (values (1), (2), (3), (9)) v(x)) select x = (select m from n) as o, x < (select m from n) as p, count(*) from (values (1), (2), (3), (9)) v(x) group by rollup(1, 2) order by all',
+ 'select x - (select min(x) from (values (1), (2), (3), (9)) v(x)) as d, (select min(x) from (values (1), (2), (3), (9)) v(x)) + sum(x) as t from (values (1), (2), (3), (9)) v(x) group by d order by d',
+ 'select x in (select 9) as i, exists(select 1 from (values (2)) w(y) where y = x) as e, count(*) from (values (1), (2), (3), (9)) v(x) group by all order by all',
+ 'select x > (select 2) as o, x > (select 3) as p, count(*) from (values (1), (2), (3), (9)) v(x) group by all order by all',
  "set variable v = 5; select getvariable('v') + 1, getvariable('V'), getvariable('w') is null",
  f"set variable v = (select max(x) from {T}); select id from {T} where x = getvariable('v')",
  "set variable v = (select 7); set variable v = getvariable('v') + 1; select getvariable('v')",

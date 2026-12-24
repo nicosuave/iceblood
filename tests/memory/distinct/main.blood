@@ -1,0 +1,382 @@
+/// One way to count distinct strings by group a run, on synthetic rows: `distinct WAY [options]`.
+///
+/// Rows come in STREAMS streams, as from the workers and `UNION ALL` branches of a query.
+/// Few groups take most rows and few strings come back often, both by a power law.
+namespace distinct
+
+priv const USAGE: str = "usage: distinct WAY [options]
+
+  streams    a set for each stream, merged by value hash at the end
+  buffers    each stream appends to buffers by value hash, which drop their repeats as they fill;
+             a set for each partition is built at the end (ClickHouse, RadixUniqExactTransform)
+  shared     one set for each partition, which all streams fill as they go
+  hashed     shared, with 128 bits of hash in place of the string
+
+  --rows N       default 40000000
+  --ids N        different strings, default 6000000
+  --streams N    default 12, run by BLOOD_THREADS threads
+  --groups N     default 220
+  --skew N       1 for ids drawn evenly, more for more repeats of a few (default 2)
+"
+
+priv const PRIME: u64 = 0x9e37_79b9_7f4a_7c15
+priv const FREE: u64 = std.u64.MAX
+priv const PARTS: u64 = 256
+priv const TEXT: u64 = 36
+/// Rows a stream makes before the next step.
+priv const BATCH: u64 = 65_536
+
+@inline
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h: u64 = (x ^ (x >> 32)) * PRIME
+    h = (h ^ (h >> 29)) * 0xbf58_476d_1ce4_e5b9
+    h ^ (h >> 32)
+}
+
+/// The rows of a batch: groups, hashes, and strings of TEXT bytes end to end.
+priv struct Batch {
+    groups: Vec<u64>,
+    hashes: Vec<u64>,
+    text: Vec<u8>,
+}
+
+priv struct Sizes {
+    rows: u64 = 40_000_000,
+    ids: u64 = 6_000_000,
+    streams: u64 = 12,
+    groups: u64 = 220,
+    skew: u64 = 2,
+}
+
+/// Draws a number below `n`, the low ones more often.
+@inline
+@overflow(wrap)
+priv fn draw(seed: u64, n: u64, skew: u64) -> u64 {
+    let u: f64 = (seed >> 11).to_f64() / 9007199254740992.0
+    let x: f64 = u
+    for _ in 1..skew { x = x * u }
+    std.num.min((x * n.to_f64()).to_u64(), n - 1)
+}
+
+@overflow(wrap)
+priv fn hash_text(t: [u8], at: u64) -> u64 {
+    let h: u64 = TEXT * PRIME
+    for k in 0u64..4 {
+        h = (h ^ std.bytes.load_u64_le(t, at + k * 8)) * PRIME
+        h ^= h >> 32
+    }
+    h = (h ^ std.bytes.load_u32_le(t, at + 32).to_u64()) * PRIME
+    h ^ (h >> 32)
+}
+
+/// Rows `from..from + n`, the same ones whoever asks.
+@overflow(wrap)
+priv fn make(z: Sizes, from: u64, n: u64, mut b: Batch) {
+    b.groups.clear()
+    b.hashes.clear()
+    b.text.clear()
+    for i in from..from + n {
+        let r: u64 = mix(i + 1)
+        b.groups.push(draw(mix(r ^ 7), z.groups, 4))
+        let id: u64 = draw(r, z.ids, z.skew)
+        let at: u64 = b.text.len()
+        let x: u64 = mix(id + 11)
+        for _ in 0u64..4 {
+            b.text.push_u64_le((x & 0x0f0f_0f0f_0f0f_0f0f) + 0x6161_6161_6161_6161)
+            x = mix(x + id)
+        }
+        b.text.push_u32_le((x & 0x0f0f_0f0f).to_u32() + 0x6161_6161)
+        b.hashes.push(hash_text(b.text, at))
+    }
+}
+
+// ---- Sets ----
+
+/// Strings numbered in the order they came, and the pairs of a group and a string.
+priv struct Pairs {
+    text: Vec<u8> = [],
+    /// The upper half of a string's hash above its number.
+    slots: Vec<u64> = [],
+    n: u64 = 0,
+    /// A group above a string's number.
+    pairs: Vec<u64> = [],
+    pair_n: u64 = 0,
+    /// Whether `text` has 16 bytes of hash a string.
+    hashed: bool = false,
+}
+
+priv fn Pairs.empty(hashed: bool) -> Pairs { Pairs { slots: Vec.filled<u64>(16, FREE), pairs: Vec.filled<u64>(16, FREE), hashed: hashed } }
+
+priv fn Pairs.size(p: Pairs) -> u64 { p.text.cap() + (p.slots.cap() + p.pairs.cap()) * 8 }
+
+@inline
+@overflow(wrap)
+priv fn same(a: [u8], x: u64, b: [u8], y: u64, n: u64) -> bool {
+    let k: u64 = 0
+    while k + 8 <= n {
+        if std.bytes.load_u64_le(a, x + k) != std.bytes.load_u64_le(b, y + k) { return false }
+        k += 8
+    }
+    k == n || std.bytes.load_u32_le(a, x + k) == std.bytes.load_u32_le(b, y + k)
+}
+
+@overflow(wrap)
+priv fn grow_slots(mut p: Pairs) {
+    let mask: u64 = p.slots.len() * 2 - 1
+    let to: Vec<u64> = Vec.filled<u64>(mask + 1, FREE)
+    for s in p.slots {
+        if s == FREE { continue }
+        let i: u64 = (s >> 32) & mask
+        while to[i] != FREE { i = (i + 1) & mask }
+        to[i] = s
+    }
+    p.slots = move to
+}
+
+@overflow(wrap)
+priv fn grow_pairs(mut p: Pairs) {
+    let mask: u64 = p.pairs.len() * 2 - 1
+    let to: Vec<u64> = Vec.filled<u64>(mask + 1, FREE)
+    for s in p.pairs {
+        if s == FREE { continue }
+        let i: u64 = mix(s) & mask
+        while to[i] != FREE { i = (i + 1) & mask }
+        to[i] = s
+    }
+    p.pairs = move to
+}
+
+/// Adds the string at `at` of `t`, whose hash is `h`, to group `g`.
+@overflow(wrap)
+priv fn Pairs.add(mut p: Pairs, g: u64, h: u64, t: [u8], at: u64) {
+    let len: u64 = if p.hashed { 16 } else { TEXT }
+    // The low bits chose the partition.
+    let half: u64 = mix(h) >> 32
+    let mask: u64 = p.slots.len() - 1
+    let i: u64 = half & mask
+    let id: u64 = FREE
+    while p.slots[i] != FREE {
+        let s: u64 = p.slots[i]
+        if s >> 32 == half && same(p.text, (s & 0xffff_ffff) * len, t, at, len) {
+            id = s & 0xffff_ffff
+            break
+        }
+        i = (i + 1) & mask
+    }
+    if id == FREE {
+        id = p.n
+        p.n += 1
+        p.slots[i] = (half << 32) | id
+        p.text.push_bytes(t[at..at + len])
+        if p.n * 4 > p.slots.len() * 3 { grow_slots(mut p) }
+    }
+    let pair: u64 = (g << 32) | id
+    let last: u64 = p.pairs.len() - 1
+    let k: u64 = mix(pair) & last
+    while p.pairs[k] != FREE {
+        if p.pairs[k] == pair { return }
+        k = (k + 1) & last
+    }
+    p.pairs[k] = pair
+    p.pair_n += 1
+    if p.pair_n * 4 > p.pairs.len() * 3 { grow_pairs(mut p) }
+}
+
+priv fn Pairs.counts(p: Pairs, mut out: Vec<u64>) { for s in p.pairs { if s != FREE { out[s >> 32] = out[s >> 32] + 1 } } }
+
+// ---- Buffers ----
+
+/// Rows of one partition: a group's number and hash, and the string or its 128-bit hash.
+priv struct Rows {
+    groups: Vec<u64> = [],
+    hashes: Vec<u64> = [],
+    text: Vec<u8> = [],
+    /// How many were left when repeats were last dropped.
+    kept: u64 = 0,
+}
+
+priv struct Stream {
+    batch: Batch,
+    set: Vec<Pairs>,
+    rows: Vec<Rows>,
+    /// The pairs of `set` by partition.
+    order: Vec<Vec<u64>> = [],
+}
+
+priv fn Stream.sort_pairs(mut s: Stream) {
+    if s.set.len() == 0 { return }
+    for _ in 0..PARTS { s.order.push([]) }
+    for pair in s.set[0].pairs { if pair != FREE { s.order[hash_text(s.set[0].text, (pair & 0xffff_ffff) * TEXT) % PARTS].push(pair) } }
+}
+
+/// Writes the string at `at` of `t` as `len` bytes: itself, or two hashes.
+@inline
+@overflow(wrap)
+priv fn put_key(mut out: Vec<u8>, t: [u8], at: u64, h: u64, hashed: bool) {
+    if !hashed {
+        out.push_bytes(t[at..at + TEXT])
+        return
+    }
+    let y: u64 = 0x2545_f491_4f6c_dd1d
+    for k in 0u64..4 { y = mix(y ^ std.bytes.load_u64_le(t, at + k * 8)) }
+    out.push_u64_le(h)
+    out.push_u64_le(mix(y ^ std.bytes.load_u32_le(t, at + 32).to_u64()))
+}
+
+/// Drops the repeats of a buffer that holds enough new rows.
+priv fn Rows.drop_repeats(mut r: Rows) {
+    if r.groups.len() < std.num.max(r.kept * 2, 4096) { return }
+    let p = Pairs.empty(false)
+    let out = Rows {}
+    for i in 0..r.groups.len() {
+        let before: u64 = p.pair_n
+        p.add(r.groups[i], r.hashes[i], r.text, i * TEXT)
+        if p.pair_n == before { continue }
+        out.groups.push(r.groups[i])
+        out.hashes.push(r.hashes[i])
+        out.text.push_bytes(r.text[i * TEXT..(i + 1) * TEXT])
+    }
+    out.kept = out.groups.len()
+    r = move out
+}
+
+// ---- Ways ----
+
+priv fn report(way: str, z: Sizes, counts: Vec<u64>, held: u64, began: u64, fed: u64) needs { std.sys.Stdio } {
+    let total: u64 = 0
+    for c in counts { total += c }
+    let end: u64 = std.perf.now_ns()
+    let peak: u64 = std.perf.peak_rss_bytes() ?? 0
+    std.sys.Stdio.write_out("{\"way\":\"$way\",\"streams\":${z.streams},\"skew\":${z.skew},\"pairs\":$total,\"feed_ms\":${(fed - began) / 1_000_000},\"end_ms\":${(end - fed) / 1_000_000},\"held_mb\":${held / 1_000_000},\"peak_mb\":${peak / 1_000_000}}\n") ?? ()
+}
+
+/// Batch `turn` of stream `s`, if it has one.
+priv fn feed(z: Sizes, s: u64, turn: u64, mut b: Batch) {
+    let each: u64 = z.rows / z.streams
+    let from: u64 = turn * BATCH
+    if from >= each {
+        make(z, 0, 0, mut b)
+        return
+    }
+    make(z, s * each + from, std.num.min(BATCH, each - from), mut b)
+}
+
+priv fn split(mut s: Stream, hashed: bool) {
+    let b: view Batch = s.batch
+    for i in 0..b.groups.len() {
+        let q: u64 = b.hashes[i] % PARTS
+        s.rows[q].groups.push(b.groups[i])
+        s.rows[q].hashes.push(b.hashes[i])
+        put_key(mut s.rows[q].text, b.text, i * TEXT, b.hashes[i], hashed)
+    }
+}
+
+priv fn run(way: str, z: Sizes) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let began: u64 = std.perf.now_ns()
+    let own: bool = way == "streams"
+    let shared: bool = way == "shared" || way == "hashed"
+    let hashed: bool = way == "hashed"
+    let all: Vec<Stream> = []
+    for _ in 0..z.streams {
+        let s = Stream { batch: Batch { groups: [], hashes: [], text: [] }, set: [], rows: [] }
+        if own { s.set.push(Pairs.empty(false)) } else { for _ in 0..PARTS { s.rows.push(Rows {}) } }
+        all.push(move s)
+    }
+    let sets: Vec<Pairs> = []
+    for _ in 0..PARTS { sets.push(Pairs.empty(hashed)) }
+    let turns: u64 = (z.rows / z.streams + BATCH - 1) / BATCH
+    for turn in 0..turns {
+        std.tasks.par_for_chunks_mut<Stream>(mut all.slice_mut(0, all.len()), 1, |k: u64, mut some: [Stream]| {
+            feed(z, k, turn, mut some[0].batch)
+            if own {
+                let b: Batch = std.mem.replace<Batch>(mut some[0].batch, Batch { groups: [], hashes: [], text: [] })
+                for i in 0..b.groups.len() { some[0].set[0].add(b.groups[i], b.hashes[i], b.text, i * TEXT) }
+                some[0].batch = move b
+            } else {
+                split(mut some[0], hashed)
+                if !shared { for q in 0..PARTS { some[0].rows[q].drop_repeats() } }
+            }
+        })
+        if shared {
+            let given: view Vec<Stream> = all
+            let len: u64 = if hashed { 16 } else { TEXT }
+            std.tasks.par_for_chunks_mut<Pairs>(mut sets.slice_mut(0, PARTS), 1, |q: u64, mut some: [Pairs]| {
+                for t in 0..given.len() { let s: view Stream = given[t]; for i in 0..s.rows[q].groups.len() { some[0].add(s.rows[q].groups[i], s.rows[q].hashes[i], s.rows[q].text, i * len) } }
+            })
+            std.tasks.par_for_chunks_mut<Stream>(mut all.slice_mut(0, all.len()), 1, |_k: u64, mut some: [Stream]| {
+                for q in 0..PARTS {
+                    some[0].rows[q].groups.clear()
+                    some[0].rows[q].hashes.clear()
+                    some[0].rows[q].text.clear()
+                }
+            })
+        }
+    }
+    let fed: u64 = std.perf.now_ns()
+    let held: u64 = 0
+    for s in all {
+        for p in s.set { held += p.size() }
+        for r in s.rows { held += r.text.cap() + (r.groups.cap() + r.hashes.cap()) * 8 }
+    }
+    for p in sets { held += p.size() }
+    let counts: Vec<u64> = Vec.filled<u64>(z.groups, 0)
+    if shared {
+        for p in sets { p.counts(mut counts) }
+    } else {
+        // Which pairs go to which partition, so that each is read once.
+        std.tasks.par_for_chunks_mut<Stream>(mut all.slice_mut(0, all.len()), 1, |_k: u64, mut some: [Stream]| { some[0].sort_pairs() })
+        // Each partition is built, counted and dropped by itself.
+        let given: view Vec<Stream> = all
+        let parts: Vec<u64> = [q for q in 0..PARTS]
+        let made: Vec<Vec<u64>> = std.tasks.par_map_dynamic(parts, 1, |q: u64| {
+            let p = Pairs.empty(false)
+            for t in 0..given.len() {
+                let s: view Stream = given[t]
+                if s.rows.len() > 0 { for i in 0..s.rows[q].groups.len() { p.add(s.rows[q].groups[i], s.rows[q].hashes[i], s.rows[q].text, i * TEXT) } }
+                if s.set.len() == 0 { continue }
+                for pair in s.order[q] {
+                    let at: u64 = (pair & 0xffff_ffff) * TEXT
+                    p.add(pair >> 32, hash_text(s.set[0].text, at), s.set[0].text, at)
+                }
+            }
+            let out: Vec<u64> = Vec.filled<u64>(z.groups, 0)
+            p.counts(mut out)
+            out
+        })
+        for m in made { for g in 0..z.groups { counts[g] = counts[g] + m[g] } }
+    }
+    report(way, z, counts, held, began, fed)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args: Vec<str> = std.os.args()
+        let z = Sizes {}
+        let way: str = ""
+        let i: u64 = 0
+        let ok: bool = true
+        while i < args.len() {
+            let a: str = args[i].clone()
+            i += 1
+            if !a.starts_with("--") { way = a.clone(); continue }
+            let v: u64 = if i < args.len() { std.text.parse_u64(args[i]) catch { _ => 0 } } else { 0 }
+            i += 1
+            if v == 0 { ok = false }
+            match a[2..a.len()] {
+                "rows" => { z.rows = v }
+                "ids" => { z.ids = v }
+                "streams" => { z.streams = v }
+                "groups" => { z.groups = v }
+                "skew" => { z.skew = v }
+                _ => { ok = false }
+            }
+        }
+        if !ok || !(way == "streams" || way == "buffers" || way == "shared" || way == "hashed") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        provide { std.tasks.PoolTasks } { run(way, z) }
+        0
+    }
+}
