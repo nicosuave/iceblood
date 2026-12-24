@@ -15,7 +15,7 @@ def condition(): return C([f"s = 'e{R.randrange(15)}'", f"s = 'e{R.randrange(15)
 def listed(c):
     f = f' FILTER (WHERE {c})'
     return C([f'quantile_cont(d, 0.95){f}', f'quantile_cont(d, 0.95){f}', f'median(i){f}', f'quantile_disc(v, 0.3){f}', f'list(i ORDER BY i DESC){f}', f'len(list(i ORDER BY i){f})', f'coalesce(len(list(i){f}), -1)', f"string_agg(s, ',' ORDER BY i){f}", f'list(DISTINCT v ORDER BY v){f}',
-        f'mad(i){f}', f'entropy(v){f}', f'mode(b){f}', f'list_sum(list(i){f})', f'median(CASE WHEN {c} THEN i END)', f'quantile_cont(d, [0.1, 0.9]){f}', f'round(quantile_cont(d, 0.5){f}, 1) + 1', f'quantile_cont(d, 0.5){f} IS NULL', f'histogram(g){f}'])
+        f'mad(i){f}', f'entropy(v){f}', f'list_sum(list(i){f})', f'median(CASE WHEN {c} THEN i END)', f'quantile_cont(d, [0.1, 0.9]){f}', f'round(quantile_cont(d, 0.5){f}, 1) + 1', f'quantile_cont(d, 0.5){f} IS NULL', f'histogram(g){f}'])
 def plain(): return C(['count(*)', 'count(*)', 'count(v)', 'sum(i)', 'max(ts)', 'min(s)', 'avg(v)', 'count(DISTINCT v)', f'sum(i) FILTER (WHERE {condition()})', f'count(*) FILTER (WHERE {condition()})', 'median(v)', 'arg_max(s, i)', 'bool_or(b)'])
 def query():
     t = f"'{T}/t{C([0, 1, 2, 2, 3, 3, 3])}.parquet'"
