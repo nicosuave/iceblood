@@ -1,7 +1,8 @@
 # sides.py BIN SEED N: random queries for the concurrent aggregates of pkg/engine/together.blood, checked against DuckDB with
 # and without `--without together`, over the tables of mk.py. UNION ALL branches over joins (TPC-DS Q5, Q33, Q60, Q80) and over
 # joined aggregates (Q77), cross-joined aggregates (Q61), aggregates and CTEs connected by join keys (Q4, Q31, Q58), aggregates
-# outer-joined to a table, a list of values or each other, and scalar subqueries.
+# outer-joined to a table, a list of values or each other, scalar subqueries, and UNION ALL branches that are joins without a
+# grouping (Q5, Q75, Q76), for pkg/engine/branches.blood.
 from place import TESTS
 import csv, io, random, re, subprocess, sys, threading, duckdb
 
@@ -96,7 +97,35 @@ def scalars():
     return f'select o.id, {out} from {R.choice(["t1", "t2"])} o where o.id < 30' + R.choice(['', f' and o.k > {one()}', f' and {one()} is not null'])
 
 
+def joins(number, depth=0):
+    """One branch of rows of a join, most often of a few rows with a left joined table: what was sold with what came back."""
+    t, u, w = R.choice(TABLES), R.choice(TABLES), R.choice(TABLES)
+    if depth == 0 and R.random() < 0.15: return f'select n, y, g, v from ({joins(number, 1)} union all {joins(number, 1)}) i' + R.choice(['', ' where g > 1'])
+    if R.random() < 0.15: return f'select {number} n, a.k y, a.g, a.id v from {t} a' + R.choice(['', f' where a.id < {R.randrange(1, 60)}'])
+    few = R.choice([f' and a.id < {R.randrange(1, 60)}', f' and a.id < {R.randrange(1, 60)}', f' and a.id % {R.randrange(2, 7)} = 0', ' and a.id < 0', ''])
+    how = R.choice(['left join', 'left join', 'left join', 'join', 'semi join', 'anti join', 'full join'])
+    on = f'a.{R.choice(["k", "g", "id", "id"])} = b.{R.choice(["id", "id", "k"])}' + R.choice(['', '', ' and a.g = b.g', ' and b.g > 1'])
+    both = how not in ('semi join', 'anti join')
+    src = f'{t} a {how} {u} b on {on}'
+    if R.random() < 0.6: src += f' {R.choice(["join", "join", "left join"])} {w} c on c.id = a.{R.choice("gk")}' + R.choice(['', ' and c.id < 9'])
+    v = R.choice(['a.id - coalesce(b.id, 0)', 'coalesce(b.g, a.g)', 'b.id', 'a.id']) if both else 'a.id'
+    return f'select {number} n, a.k y, {R.choice(["a.g", "b.g"]) if both else "a.g"} g, {v} v from {src} where true{few}' + (R.choice(['', '', ' and b.id is null', ' and b.g > 0']) if both else '')
+
+
+def branches():
+    """UNION ALL of joins that aren't grouped, by itself, below a grouping or joined to others (TPC-DS Q5, Q75, Q76)."""
+    body = lambda: ' union all '.join(joins(n) for n in range(R.randrange(2, 5)))
+    shape = R.random()
+    if shape < 0.2: return f'select count(*), sum(v), min(y), max(g), count(distinct v) from ({body()}) q'
+    if shape < 0.4: return f'select n, g, count(*), sum(v), max(y) from ({body()}) q group by n, g'
+    if shape < 0.5: return f'select y, count(*), sum(v) from (select distinct n, y, g, v from ({body()}) i) q group by y'
+    over = lambda: f'({body()}) q join {R.choice(["t1", "t2"])} z on z.id = q.{R.choice("yg")}' + R.choice(['', f' where z.g = {R.randrange(4)}', f' where z.id < {R.randrange(1, 40)}', f' where z.g > 1 and q.n <> 1'])
+    if shape < 0.7: return f'select z.g, count(*), sum(q.v), min(q.n) from {over()} group by z.g'
+    return ' union all '.join(f'select {i} i, z.g, count(*) c, sum(q.v) v from {over()} group by z.g' for i in range(R.randrange(2, 4)))
+
+
 def query():
+    if R.random() < 0.3: return branches()
     shape = R.random()
     if shape < 0.3: return hung()
     if shape < 0.4: return scalars()
