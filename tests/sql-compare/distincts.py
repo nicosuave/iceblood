@@ -5,7 +5,7 @@ from place import TESTS
 import sys,os,math,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
 D=f'{TESTS}/distincts'; os.makedirs(D,exist_ok=True)
-for name,n in [('a',150_000),('b',40_000),('e',300)]:
+for name,n in [('a',150_000),('b',40_000),('e',300),('f',6_000)]:
     if not os.path.exists(f'{D}/{name}.parquet'):
         c.execute(f"""copy (select i::bigint id, (hash(i,1)%7)::int g, case when hash(i,2)%9=0 then null else ['ios','android','web','tv'][1+(hash(i,3)%4)::int] end p,
           'e'||(sqrt(hash(i,4)%2500))::int ev, case when hash(i,5)%11=0 then null else cast(md5(((hash(i,6)%60000))::varchar) as uuid)::varchar end u,
@@ -21,7 +21,7 @@ F=['sum','sum','sum','avg','avg','stddev_samp','var_pop','count','min','max']
 def gen():
     keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3','id//20000','greatest(id//3,40000)'],C([0,1,1,2,2,3]))
     where=lambda: C(['','','',f' where k<{C([1,20,150])}'," where regexp_matches(ev,'^e[1-4]')",' where id<0',' where u is not null'])
-    one=lambda: f"select * from '{D}/{C('aaabbe')}.parquet'{where()}"
+    one=lambda: f"select * from '{D}/{C('aaabbeff')}.parquet'{where()}"
     src=C([one(),one(),' union all '.join(one() for _ in range(C([2,3,5]))),f"select x.* from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<100",
         # Keys named by the build side's dictionary.
         f"select x.* replace (y.ev as ev, y.p as p) from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<{C([20,300])}",
