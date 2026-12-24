@@ -224,7 +224,24 @@ This is for pipelines that end in totals or few rows. With `GROUP BY` on the joi
 | 800 MB | 8.0 s, 716 MB | 6.1 s, 695 MB | 5.2 s, 877 MB |
 | 400 MB | 8.5 s, 524 MB | 6.1 s, 403 MB | 11.0 s, 483 MB |
 
-What is left against DuckDB: between 800 and 1,000 MB we are up to 10% slower. Most of that is splitting and encoding rows. The grouped join takes 1.2 times as long at 800 MB, where the greatest strings of all workers' groups are merged on one core. Numbers alone at 200 MB pass the limit by two thirds, as DuckDB does by half: the scan's buffers and the cache are most of it.
+**What an index takes.** The direct table of a build side had up to eight places a row, whatever the limit: 268 MB for 4.6 million rows of 32 bytes in TPC-DS Q51 at SF10, nearly twice what the rows took and not foreseen by the estimate of 16 bytes a row. Once a sparse index could take an eighth of the limit, direct tables now have at most four places a row, 16 bytes, and hash tables fill to two thirds.
+
+**Full joins, unions and windows over tables on disk.** A full join with a side on disk ran as a left and an anti join, and both sides were split for each. Now the build side is loaded if it needs at most half of the limit, and the probe side is read from disk once. `ORDER BY key LIMIT n` above a window partitioned by the key ranks only the first sixteenth of the partitions, from a sample of the key, for inputs on disk too.
+
+TPC-DS at SF10 on 4 cores, medians of five runs of ours with the greatest resident size of a typical run, and single runs of DuckDB 2.0.1 (private memory, `tests/memory/limits.py`):
+
+| Query | Limit | Before | After | DuckDB 2.0.1 |
+|---|---|---:|---:|---:|
+| Q97, full join of two groupings | 500 MB | 1.16 s, 498 MB | 0.55 s, 346 MB | 0.63 s, 333 MB |
+| | 250 MB | 1.07 s, 314 MB | 0.60 s, 260 MB | 0.86 s, 261 MB |
+| Q51, windows above a full join | 500 MB | 1.94 s, 776 MB | 1.32 s, 529 MB | 1.73 s, 491 MB |
+| | 250 MB | 2.98 s, 364 MB | 1.74 s, 330 MB | 3.26 s, 275 MB |
+| Q78, two left joins of groupings | 500 MB | 1.82 s, 643 MB | 1.96 s, 502 MB | 5.31 s, 526 MB |
+| | 250 MB | 2.11 s, 523 MB | 2.53 s, 455 MB | 7.40 s, 273 MB |
+
+Q78 is slower because its build sides now count together: the larger one is split where both used to be loaded past the limit. At 250 MB it is still over by 80%, most of it the groups of `store_sales` and the tables held beside them.
+
+What is left against DuckDB on the join above: between 800 and 1,000 MB we are up to 10% slower. Most of that is splitting and encoding rows. The grouped join takes 1.2 times as long at 800 MB, where the greatest strings of all workers' groups are merged on one core. Numbers alone at 200 MB pass the limit by two thirds, as DuckDB does by half: the scan's buffers and the cache are most of it.
 
 **DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
 
