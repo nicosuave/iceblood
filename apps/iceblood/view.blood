@@ -6,6 +6,12 @@ priv const WRITE_SIZE: u64 = 1_048_576
 /// The same for somebody who may press Ctrl-C, which is seen between writes, and whose terminal may be slow.
 priv const LIVE_WRITE_SIZE: u64 = 32_768
 
+/// Rows of an answer on disk to have in memory at a time.
+priv const PIECE_ROWS: u64 = 1_048_576
+/// Rows that a worker turns into CSV at a time, and how many times that is held.
+priv const CSV_ROWS: u64 = 16_384
+priv const CSV_BLOCKS: u64 = 64
+
 /// How answers are printed, and where.
 pub struct View {
     pub format: shell.Format = shell.Format {},
@@ -36,32 +42,49 @@ pub fn View.put(v: View, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { 
 
 priv fn View.write_size(v: View) -> u64 { if v.live && v.path.len() + v.once.len() == 0 { LIVE_WRITE_SIZE } else { WRITE_SIZE } }
 
-/// Prints `r`, unless `pool` is stopped.
-pub fn View.print(v: View, r: engine.Answer, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Prints `r`, unless `pool` is stopped. Of an answer on disk a piece at a time is in memory.
+pub fn View.print(v: View, mut r: engine.Answer, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { engine.Error, std.sys.IoError } {
     if r.silent { return }
-    // A plan is to be read, not to be a table.
-    if r.names == ["explain_key", "explain_value"] && r.rows() == 1 { return v.put("${r.show(0, 1)}\n")? }
     let n: u64 = r.rows()
     // What a statement without rows answers with.
     if v.live && n == 0 && r.names == ["Success"] { return }
-    if v.format.mode == .Csv { return v.print_csv(r, pool)? }
+    let at = engine.Piece.of(PIECE_ROWS, true)
+    defer r.rewind(at)
+    // A plan is to be read, not to be a table.
+    if r.names == ["explain_key", "explain_value"] && n == 1 {
+        if r.open_piece(mut at)? { v.put("${r.show(0, 1)}\n")? }
+        return
+    }
+    if v.format.mode == .Csv {
+        if v.format.headers { v.put("${std.text.join([shell.csv_field(n) for n in r.names], ",")}\n")? }
+        while r.open_piece(mut at)? { if !v.print_csv(r, pool)? { return } }
+        return
+    }
     // Colors are for the terminal.
     let f = shell.Format { color: v.format.color && v.path.len() + v.once.len() == 0, ..v.format.clone() }
     let head = shell.Head { names: r.names.clone(), types: r.said.clone() }
+    // How many rows came before the piece.
+    let past: u64 = 0
     if f.mode.is_aligned() {
         let (top, low): (u64, u64) = f.shown(n)
-        let rows: Vec<Vec<Option<str>>> = [cells(r, i) for i in 0..top]
-        for i in low..n { rows.push(cells(r, i)) }
+        let rows: Vec<Vec<Option<str>>> = []
+        while r.open_piece(mut at)? {
+            for i in 0..r.rows() { if past + i < top || past + i >= low { rows.push(cells(r, i)) } }
+            past += r.rows()
+        }
         return v.put(f.aligned(head, rows, n, top, v.cols))?
     }
     let out: str = f.begin(head)
-    for i in 0..n {
-        out.push(f.row(head, i, cells(r, i)))
-        if out.len() >= v.write_size() {
-            if pool.stopped() { return }
-            v.put(out)?
-            out = ""
+    while r.open_piece(mut at)? {
+        for i in 0..r.rows() {
+            out.push(f.row(head, past + i, cells(r, i)))
+            if out.len() >= v.write_size() {
+                if pool.stopped() { return }
+                v.put(out)?
+                out = ""
+            }
         }
+        past += r.rows()
     }
     out.push(f.end())
     v.put(out)?
@@ -69,23 +92,65 @@ pub fn View.print(v: View, r: engine.Answer, pool: objstore.Pool) needs { std.sy
 
 priv fn cells(r: engine.Answer, i: u64) -> Vec<Option<str>> { [if r.is_null(i, c) { .None } else { .Some(r.show(i, c)) } for c in 0..r.names.len()] }
 
-/// The rows as CSV, with a line of names first.
-pub fn View.print_csv(v: View, r: engine.Answer, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let out: str = if v.format.headers { "${std.text.join([shell.csv_field(n) for n in r.names], ",")}\n" } else { "" }
-    let other: bool = v.format.null != "NULL"
-    for i in 0..r.rows() {
-        for c in 0..r.names.len() {
-            if c > 0 { out.push(",") }
-            out.push(if other && r.is_null(i, c) { shell.csv_field(v.format.null) } else { shell.csv_field(r.show(i, c)) })
+/// The rows of `r` as CSV. Returns whether all of them went out, which isn't so once `pool` is stopped.
+priv fn View.print_csv(v: View, r: engine.Answer, pool: objstore.Pool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let null: str = shell.csv_field(v.format.null)
+    let n: u64 = r.rows()
+    let at: u64 = 0
+    while at < n {
+        // As many blocks as workers have at once are held before they are written.
+        let from: Vec<u64> = []
+        while at < n && from.len() < CSV_BLOCKS {
+            from.push(at)
+            at += CSV_ROWS
         }
-        out.push("\n")
-        if out.len() >= v.write_size() {
-            if pool.stopped() { return }
-            v.put(out)?
-            out = ""
+        let texts: Vec<str> = std.tasks.par_map_dynamic<u64, str>(from, 1, |i: u64| -> str { std.text.from_utf8_lossy(csv_rows(r, i, std.num.min(i + CSV_ROWS, n), null)) })
+        for t in texts {
+            let sent: u64 = 0
+            while sent < t.len() {
+                if pool.stopped() { return false }
+                let end: u64 = t.floor_char_boundary(std.num.min(sent + v.write_size(), t.len()))
+                v.put(t[sent..end])?
+                sent = end
+            }
         }
     }
-    v.put(out)?
+    true
+}
+
+/// Rows `from` to `to` as lines of CSV, with `null` for null.
+priv fn csv_rows(r: engine.Answer, from: u64, to: u64, null: str) -> Vec<u8> {
+    let width: u64 = r.names.len()
+    let vals: Vec<Vec<u8>> = [[] for _ in 0..width]
+    let ends: Vec<Vec<u64>> = [[] for _ in 0..width]
+    for c in 0..width { r.show_all(c, from, to, null, mut vals[c], mut ends[c]) }
+    let plain: Vec<bool> = [!is_special(v) for v in vals]
+    let out: Vec<u8> = []
+    for i in 0..to - from {
+        for c in 0..width {
+            if c > 0 { out.push(',') }
+            let s: [u8] = vals[c][if i == 0 { 0u64 } else { ends[c][i - 1] }..ends[c][i]]
+            if plain[c] || !is_special(s) || r.is_null(from + i, c) { out.push_bytes(s) } else { quote(s, mut out) }
+        }
+        out.push('\n')
+    }
+    out
+}
+
+/// Whether text has to be in quotes.
+priv fn is_special(s: [u8]) -> bool {
+    for b in s { if b == ',' || b == '"' || b == '\n' || b == '\r' { return true } }
+    false
+}
+
+/// Appends `s` in quotes, with those in it twice.
+priv fn quote(s: [u8], mut out: Vec<u8>) {
+    out.push('"')
+    for b in s {
+        if b == '"' { out.push(b) }
+        out.push(b)
+    }
+    out.push('"')
 }
 
 pub fn View.tell_time(v: View, us: u64) needs { std.sys.Stdio } {
