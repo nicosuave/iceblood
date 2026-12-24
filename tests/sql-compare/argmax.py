@@ -86,7 +86,7 @@ def query():
     calls = ', '.join(two() for _ in range(rng.randrange(1, 3))) if rng.random() < .3 else several() if rng.random() < .3 else ', '.join(ordered() if rng.random() < .4 else call() for _ in range(rng.randrange(1, 4)))
     calls += rng.choice(['', '', ', count(*)', ', sum(a.k), max(a.s)', ', count(distinct a.k)'])
     where = rng.choice(['', '', ' where a.k > 3', ' where a.id < 0'])
-    t = rng.choice(TABLES)
+    t = rng.choice(TABLES + ['(select * from t3 union all select * replace (id + 50000 as id) from t5)'])
     keys = rng.choice(['', '', 'a.g', 'a.k', 'a.s', 'a.id % 1000', 'a.g, a.b', 'a.id'])
     if not keys:
         return f'select {calls} from {t} a{where}'
