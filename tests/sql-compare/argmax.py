@@ -71,8 +71,19 @@ def several():
     return ', '.join(f"{rng.choice(['first', 'any_value'])}({value()} order by {order})" for _ in range(rng.randrange(1, 3)))
 
 
+def two():
+    """The first or last value by two things that rows may share, so the value depends on nothing but them."""
+    y, z = rng.choice([shared(), 'a.g', '-0e0 * a.k']), rng.choice([shared(), shared(), 'a.g', '-a.k', 'nullif(a.id, 7)'])
+    while z == y:
+        z = shared()
+    way = [rng.choice(['', ' desc']) + rng.choice(['', '', ' nulls first', ' nulls last']) for _ in range(2)]
+    x = rng.choice([z, z, y if not y.startswith('-0e0') else z, f'cast({z} as varchar)', f'case when {z} is null then 1 end'])
+    keep = rng.choice(['', '', '', ' filter (where a.g = 2)', ' filter (where a.b)', ' filter (where a.id < 0)'])
+    return f"{rng.choice(['first', 'last', 'any_value'])}({x} order by {y}{way[0]}, {z}{way[1]}){keep}"
+
+
 def query():
-    calls = several() if rng.random() < .3 else ', '.join(ordered() if rng.random() < .4 else call() for _ in range(rng.randrange(1, 4)))
+    calls = ', '.join(two() for _ in range(rng.randrange(1, 3))) if rng.random() < .3 else several() if rng.random() < .3 else ', '.join(ordered() if rng.random() < .4 else call() for _ in range(rng.randrange(1, 4)))
     calls += rng.choice(['', '', ', count(*)', ', sum(a.k), max(a.s)', ', count(distinct a.k)'])
     where = rng.choice(['', '', ' where a.k > 3', ' where a.id < 0'])
     t = rng.choice(TABLES)
