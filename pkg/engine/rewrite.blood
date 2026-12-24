@@ -12,30 +12,32 @@ priv struct Gather {
     priv to: Vec<exec.Ex>,
 }
 
+/// Those of `preds` that hold for whole groups, over the rows to group, and the others.
+priv fn below_groups(agg: AggInfo, preds: Vec<exec.Ex>) -> (Vec<exec.Ex>, Vec<exec.Ex>) {
+    if agg.keys.len() == 0 || agg.sets.len() > 0 { return ([], preds.clone()) }
+    let ids: Vec<u64> = [id for (id, _) in agg.keys]
+    let to: Vec<exec.Ex> = [e.clone() for (_, e) in agg.keys]
+    let down: Vec<exec.Ex> = []
+    let keep: Vec<exec.Ex> = []
+    for e in preds { if e.within(ids) { down.push(e.replace(ids, to)) } else { keep.push(e.clone()) } }
+    for e in weaker(keep, ids) { down.push(e.replace(ids, to)) }
+    (move down, move keep)
+}
+
 /// Rewrites `p` to keep only rows for which all of `preds` hold.
 priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan {
     match p {
         .Filter { .. } | .Project { .. } | .Scan { .. } => gathered(p, preds, columns),
         .Join { left, right, join } => {
             if !join.stands() { return gathered(p, preds, columns) }
+            if reduced(p, preds) is .Some(q) { return rewrite(q, preds, columns) }
             filter_over(Plan.Join { left: rewrite(left, [], columns), right: rewrite(right, [], columns), join: join.clone() }, preds)
         }
         .Aggregate { input, agg } => {
-            let ids: Vec<u64> = []
-            let to: Vec<exec.Ex> = []
-            for (id, e) in agg.keys {
-                ids.push(id)
-                to.push(e.clone())
-            }
-            let down: Vec<exec.Ex> = []
-            let keep: Vec<exec.Ex> = []
-            for e in preds {
-                if ids.len() > 0 && agg.sets.len() == 0 && e.within(ids) { down.push(e.replace(ids, to)) } else { keep.push(e.clone()) }
-            }
-            if ids.len() > 0 && agg.sets.len() == 0 { for e in weaker(keep, ids) { down.push(e.replace(ids, to)) } }
+            let (down, keep): (Vec<exec.Ex>, Vec<exec.Ex>) = below_groups(agg, preds)
             let below: Plan = rewrite(if only_distinct(agg) { repeated(input) } else { input.clone() }, down, columns)
             // Rows that all differ need no search for repeats.
-            if only_distinct(agg) && all_differ(below, [e.v.to_u64() for e in to if e.op == .Col]) { return filter_over(Plan.Project { input: move below, items: agg.keys.clone() }, keep) }
+            if only_distinct(agg) && all_differ(below, [e.v.to_u64() for (_, e) in agg.keys if e.op == .Col]) { return filter_over(Plan.Project { input: move below, items: agg.keys.clone() }, keep) }
             filter_over(Plan.Aggregate { input: move below, agg: agg.clone() }, keep)
         }
         .Sort { input, keys, limit, offset } => {
@@ -76,7 +78,7 @@ priv fn rewrite(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan 
                 ids: ids.clone(), left_ids: left_ids.clone(), right_ids: right_ids.clone(),
             }
         }
-        .Recurse { base, step, .. } => filter_over(p.over([rewrite(base, [], columns), rewrite(step, [], columns)]), preds),
+        .Recurse { .. } => filter_over(p.over([rewrite(q, [], columns) for q in p.inputs()]), preds),
         _ => filter_over(p.clone(), preds),
     }
 }
@@ -187,24 +189,6 @@ priv fn equal_columns(all: Vec<exec.Ex>) -> Vec<Vec<u64>> {
 /// Adds a filter unless it is there. Among very many it isn't looked for: twice does no harm, and looking takes longer.
 priv fn add_new(mut to: Vec<exec.Ex>, e: exec.Ex) { if !e.is_true() && (to.len() > MOST_IMPLIED || !to.contains(e)) { to.push(e.clone()) } }
 
-/// A left join whose missing rows a filter would drop anyway is an inner join.
-priv fn promote(mut g: Gather) {
-    loop {
-        let at: Option<u64> = .None
-        for i in 0..g.hung.len() {
-            if at is .Some(_) || g.hung[i].join.kind != .Left || g.hung[i].join.single { continue }
-            let ids: Vec<u64> = g.hung[i].plan.outputs()
-            for e in g.all { if drops_nulls(e, ids) { at = .Some(i) } }
-        }
-        let .Some(i) = at else { return }
-        let h: Hung = g.hung[i].clone()
-        g.hung = [g.hung[k].clone() for k in 0..g.hung.len() if k != i]
-        gather(mut g, h.plan)
-        for e in h.join.on { g.all.push(e.clone()) }
-        settle(mut g)
-    }
-}
-
 /// Whether `e` asks for null in a column of `right` that isn't null in any row that `on` joins.
 priv fn wants_none(e: exec.Ex, right: Vec<u64>, on: Vec<exec.Ex>) -> bool {
     if e.op != .IsNull || e.args[0].op != .Col { return false }
@@ -247,18 +231,27 @@ priv fn sole_part(e: exec.Ex, outs: Vec<Vec<u64>>) -> Option<u64> {
 priv const MOST_IMPLIED: u64 = 1000
 
 priv fn gathered(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan {
-    let wanted: Vec<u64> = p.outputs()
     if p is .Scan { table, ids, fields, filter, extra } {
         let all: Vec<exec.Ex> = filter.clone()
         for e in preds { add_new(mut all, e) }
         return Plan.Scan { table: table, ids: ids.clone(), fields: fields.clone(), filter: move all, extra: extra.clone() }
     }
+    let .Some((g, down, keep)) = distributed(p, preds, columns) else { return Plan.Rows { ids: p.outputs(), rows: [] } }
+    let r = Region { parts: [], hung: [], all: move keep, ids: [] }
+    for i in 0..g.parts.len() { r.parts.push(rewrite(g.parts[i], down[i], columns)) }
+    for h in g.hung { r.hung.push(rewrite_hung(h, g.all, columns)) }
+    regathered(p, g, r, columns)
+}
+
+/// `p` as a region whose filters aren't in place yet: the filters for each part, and those that belong to no part alone.
+/// `.None` when no row can pass. It isn't part of [[gathered]], as that is on the stack once for every level of a query.
+priv fn distributed(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Option<(Gather, Vec<Vec<exec.Ex>>, Vec<exec.Ex>)> {
     let g = Gather { parts: [], hung: [], all: [], from: [], to: [] }
     gather(mut g, p)
     for e in preds { settled_filter(e.replace(g.from, g.to)).conjuncts(mut g.all) }
-    for e in g.all { if e.op == .Null || (e.op == .Const && e.v == 0) { return Plan.Rows { ids: move wanted, rows: [] } } }
+    for e in g.all { if e.op == .Null || (e.op == .Const && e.v == 0) { return .None } }
     promote(mut g)
-    if unmatched(mut g, columns) { for e in g.all { if e.op == .Null || e.is_false() { return Plan.Rows { ids: move wanted, rows: [] } } } }
+    if unmatched(mut g, columns) { for e in g.all { if e.op == .Null || e.is_false() { return .None } } }
     let outs: Vec<Vec<u64>> = [q.outputs() for q in g.parts]
     // What a semi join asks of its left side alone is an ordinary filter.
     for i in 0..g.hung.len() {
@@ -297,9 +290,13 @@ priv fn gathered(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan
             .None => { keep.push(e.clone()) }
         }
     }
-    let r = Region { parts: [], hung: [], all: move keep, ids: [] }
-    for i in 0..g.parts.len() { r.parts.push(rewrite(g.parts[i], down[i], columns)) }
-    for h in g.hung { r.hung.push(rewrite_hung(h, g.all, columns)) }
+    .Some((move g, move down, move keep))
+}
+
+/// What stands for `p`: region `made`, gathered as `g`, with the columns of `p`.
+priv fn regathered(p: Plan, g: Gather, made: Region, columns: Vec<ColumnInfo>) -> Plan {
+    let r: Region = made.clone()
+    let outs: Vec<Vec<u64>> = [q.outputs() for q in g.parts]
     let core: Plan = if r.parts.len() == 0 && r.hung.len() == 0 { filter_over(Plan.One, r.all) }
         else if r.parts.len() == 1 && r.hung.len() == 0 { filter_over(r.parts[0], r.all) }
         else {
@@ -313,7 +310,7 @@ priv fn gathered(p: Plan, preds: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Plan
         }
     if g.from.len() == 0 && !(p is .Project { .. }) { return core }
     let items: Vec<(u64, exec.Ex)> = []
-    for id in wanted { items.push((id, exec.Ex.col(id, columns[id].typ).replace(g.from, g.to))) }
+    for id in p.outputs() { items.push((id, exec.Ex.col(id, columns[id].typ).replace(g.from, g.to))) }
     Plan.Project { input: move core, items: move items }
 }
 
@@ -331,7 +328,8 @@ priv fn rewrite_hung(h: Hung, all: Vec<exec.Ex>, columns: Vec<ColumnInfo>) -> Hu
         if !right.contains(mine) { continue }
         for e in all { if e.column_list() == [theirs] { add_new(mut down, e.replace([theirs], [exec.Ex.col(mine, columns[mine].typ)])) } }
     }
-    Hung { plan: rewrite(h.plan, down, columns), join: move j }
+    // A right row that can't match is as good as none.
+    Hung { plan: rewrite(reduced_below(h.plan, h.join.on), down, columns), join: move j }
 }
 
 // ---- Dropping columns ----
@@ -443,9 +441,9 @@ priv fn prune(p: Plan, need: Vec<u64>, mut shared: Vec<Vec<u64>>) -> Plan {
             let r: Vec<u64> = [right_ids[i] for i in keep]
             Plan.Set { kind: kind, left: prune(left, l, mut shared), right: prune(right, r, mut shared), ids: [ids[i] for i in keep], left_ids: l.clone(), right_ids: r.clone() }
         }
-        .Recurse { base, step, ids, step_ids, .. } => {
+        .Recurse { .. } => {
             // The step may read any of them.
-            p.over([prune(base, ids, mut shared), prune(step, step_ids, mut shared)])
+            p.over([prune(q, q.outputs(), mut shared) for q in p.inputs()])
         }
         .Shared { query, ids, from } => {
             let keep: Vec<u64> = [i for i in 0..ids.len() if need.contains(ids[i])]
@@ -514,7 +512,10 @@ priv fn drop_unread(mut s: Statement) {
 priv fn count_uses(p: Plan, mut uses: Vec<u64>) {
     if p is .Shared { query, .. } { uses[query] += 1 }
     // The rows a step reads are no query to put in its place.
-    if p is .Recurse { cycle, .. } { uses[cycle.work] += 2 }
+    if p is .Recurse { cycle, .. } {
+        uses[cycle.work] += 2
+        for k in cycle.keyed { for q in [k.fresh, k.state, k.found, k.past ?? k.fresh] { uses[q] += 2 } }
+    }
     for i in p.inputs() { count_uses(i, mut uses) }
 }
 
@@ -629,7 +630,8 @@ pub fn optimize(given: Statement, opt: scan.ScanOptions = scan.ScanOptions {}) -
         for q in mut s.params { q.plan = plainly(q.plan) }
         for p in mut s.shared { p = plainly(p) }
     }
-    if opt.takes(.Apart) { fold_rows(mut s) }
+    let folds: bool = opt.takes(.Apart) && fold_rows(mut s)
+    if opt.takes(.Empty) { empty_all(mut s) }
     keep_draws(mut s)
     if opt.takes(.Bar) { cut_all(mut s) }
     count_apart(mut s)
@@ -656,6 +658,7 @@ pub fn optimize(given: Statement, opt: scan.ScanOptions = scan.ScanOptions {}) -
         out.shared[i] = prune(out.shared[i], need, mut read)
     }
     drop_unread(mut out)
+    if folds { fold_conditions(mut out) }
     if opt.takes(.WholeWindows) { group_windows(mut out) }
     if opt.takes(.Fuse) { fuse_all(mut out) }
     if opt.takes(.Semi) { thin_all(mut out) }

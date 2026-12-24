@@ -5,7 +5,9 @@
 import csv, datetime as dt, decimal, io, os, random, re, shutil, subprocess, sys, tempfile
 import duckdb, pyarrow as pa
 from pyiceberg.catalog.memory import InMemoryCatalog
+from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
+from pyiceberg.transforms import MonthTransform
 from pyiceberg.types import *
 
 BIN, seed, N = os.path.abspath(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
@@ -14,13 +16,14 @@ T = tempfile.mkdtemp(prefix='iceblood-ranges-')
 cat = InMemoryCatalog('t', warehouse=f'file://{T}/lake')
 cat.create_namespace('d')
 C = duckdb.connect()
+C.execute("set timezone = 'UTC'")
 START = dt.date(2026, 1, 1)
 S = Schema(NestedField(1, 'x', LongType()), NestedField(2, 'day', DateType()), NestedField(3, 'ts', TimestampType()), NestedField(4, 'p', DecimalType(9, 2)), NestedField(5, 's', StringType()), NestedField(6, 'k', IntegerType()))
 W = Schema(NestedField(1, 'n', StringType()), NestedField(2, 'lo', DateType()), NestedField(3, 'hi', DateType()), NestedField(4, 'a', LongType()), NestedField(5, 'b', IntegerType()), NestedField(6, 'q', DecimalType(9, 2)))
 
 
-def make(name, schema, parts):
-    t = cat.create_table(f'd.{name}', schema, location=f'file://{T}/lake/{name}')
+def make(name, schema, parts, spec=PartitionSpec()):
+    t = cat.create_table(f'd.{name}', schema, location=f'file://{T}/lake/{name}', partition_spec=spec)
     A = schema.as_arrow()
     parts = [pa.table({f.name: pa.array([r[i] for r in p], f.type) for i, f in enumerate(A)}, schema=A) for p in parts]
     for p in parts: t.append(p)
@@ -47,6 +50,12 @@ make('solid', S, big(False)); make('gaps', S, big(True))
 for name, rows, gaps in ('few', 4, 0), ('holes', 5, .3), ('lone', 1, 0), ('none', 0, 0):
     one = lambda i: [f'w{i}', (lo := START + dt.timedelta(days=R.randrange(-3, 36))), lo + dt.timedelta(days=R.randrange(6)), R.randrange(-50, 1250), R.randrange(0, 5), decimal.Decimal(R.randrange(4800)) / 100]
     make(name, W, [[[None if R.random() < gaps else v for v in one(i)] for i in range(rows)]])
+
+
+# One partition, file and manifest a month.
+make('months', Schema(NestedField(1, 'x', LongType()), NestedField(2, 'tz', TimestamptzType())),
+     [[[m * 100 + i, dt.datetime(2026, m, R.randrange(1, 29), R.randrange(24), R.randrange(60), tzinfo=dt.timezone.utc)] for i in range(50)] for m in range(1, 13)],
+     PartitionSpec(PartitionField(2, 1000, MonthTransform(), 'tz_month')))
 
 
 def day(): return f"date '{START + dt.timedelta(days=R.randrange(-3, 40))}'"
@@ -136,6 +145,18 @@ for q, most in [(f"{T1} select max(today), count(*) from solid s, t where s.day 
     out = subprocess.run([BIN, '--folder', T + '/lake', 'explain analyze ' + q], capture_output=True, text=True).stdout
     seen = [int(m[1]) for m in re.finditer(r' of 12 files', out) for m in [re.search(r'(\d+)$', out[:m.start()])]]
     if min(seen or [99]) > most: bad += 1; print('BAD opens', seen, 'files, not', most, q)
+E = "with c as (select timestamptz '2026-08-20 03:30:00+00' as e)"
+D = "with c as (select cast(timestamptz '2026-08-20 03:30:00+00' at time zone 'America/New_York' as date) as d)"
+zone = lambda v: f"cast(cast({v} as varchar) || ' 00:00:00 UTC' as timestamptz)"
+for q, most in [(f"{E} select (select e from c), count(*), sum(x) from months s, c where s.tz >= e - interval '60 days' and s.tz < e", 3),
+                (f"{D} select (select d from c), count(*), sum(x) from months s, c where s.tz >= {zone('d - 16')} and s.tz < {zone('d')}", 1),
+                (f"with c as (select max(tz) - interval '100 days' as e from months) select max(e), count(*), sum(x) from months s, c where s.tz >= e - interval '20 days' and s.tz < e", 3)]:
+    want = C.execute(q).fetchone()[1:]
+    got = ice(q)
+    if [x[1:] for x in got] != [[plain(v) for v in want]]: bad += 1; print('BAD', q, got, want)
+    out = subprocess.run([BIN, '--folder', T + '/lake', '--stats', q], capture_output=True, text=True).stderr
+    scans = [[int(v) for v in m] for m in re.findall(r'months: ScanStats { files: (\d+), files_pruned: \d+, manifests: (\d+)', out)]
+    if not scans or min(scans)[0] > most or min(scans)[1] > most: bad += 1; print('BAD opens', scans, 'files and manifests, not', most, q)
 print(f'{seed}: {N} queries, {refused} refused by DuckDB, {empty} without rows, {bad} bad')
 shutil.rmtree(T)
 sys.exit(bad > 0)

@@ -1,7 +1,8 @@
 /// The command line: `iceblood [options] QUERY`, and a few commands named by their first word.
 namespace iceblood
 
-priv const USAGE: str = "usage: iceblood [options] STATEMENT
+priv const USAGE: str = "usage: iceblood [options]               (an interactive shell; from a pipe, runs what it reads)
+       iceblood [options] STATEMENT
        iceblood [options] --file PATH
        iceblood tables [NAMESPACE]
        iceblood serve [options]       (`iceblood serve --help` lists them)
@@ -22,6 +23,8 @@ or an s3://, gs://, abfss://, az:// or http(s):// URL, of a table's directory or
   --init PATH        run this file first instead of ~/.iceblood/init.sql, as the variable ICEBLOOD_INIT does
   --no-init          run neither
   --folder PLACE     look names up in this directory or URL instead, with one directory for each table and no catalog
+  --mode NAME        print results as duckbox (the shell's default), box, table, column, markdown, csv (the default otherwise), tabs, list,
+                     line, json, jsonlines, html or trash
   --explain          print the plan and don't run it
   --workers N        threads (default one for each core that the process may use, and at most one per GB of --memory)
   --memory MB        what the process may hold, cache included, before queries spill to temporary files (default 80% of the machine's)
@@ -72,6 +75,7 @@ priv struct Args {
     priv cold: bool,
     priv profile: bool,
     priv profile_path: str,
+    priv mode: Option<shell.Mode> = .None,
 }
 
 priv struct BadArg { msg: str }
@@ -116,6 +120,11 @@ priv fn parse(xs: Vec<str>) -> Args needs { objstore.Machine, std.sys.Env, std.s
             }
             i += 1
         }
+        else if x == "--mode" {
+            let name: str = word(xs, i, x)?
+            a.mode = .Some(shell.mode_called(name) ?? fail BadArg { msg: "--mode needs one of ${std.text.join(shell.mode_names(), ", ")}" })
+            i += 1
+        }
         else if x == "--no-page-index" { a.opt.page_index = false }
         else if x == "--without" {
             if i >= xs.len() { fail BadArg { msg: "--without needs the names of shortcuts" } }
@@ -130,7 +139,8 @@ priv fn parse(xs: Vec<str>) -> Args needs { objstore.Machine, std.sys.Env, std.s
         else if x.starts_with("--") { fail BadArg { msg: "unknown option $x" } }
         else { a.words.push(xs[i - 1].clone()) }
     }
-    a.opt.workers = workers ?? objstore.workers_within(objstore.machine_cores(), query_memory(a))
+    let wanted: u64 = workers ?? objstore.workers_within(objstore.machine_cores(), query_memory(a))
+    a.opt.workers = objstore.workers_for_files(wanted, objstore.raise_files())
     a
 }
 
@@ -146,17 +156,18 @@ priv fn open_pool(a: Args, grants: Vec<objstore.Grant>) -> objstore.Pool needs {
     cfg.disk_bytes = a.disk_bytes
     cfg.others.append_cloned(grants)
     cfg.folder = a.start.folder.clone()
+    cfg.max_conns = objstore.conns_within(objstore.raise_files(), a.opt.workers, cfg.max_conns)
     objstore.Pool.open(cfg, a.opt.workers)?
 }
 
 priv fn complain(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("iceblood: $msg") }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, objstore.Machine, objstore.Memory = objstore.SystemMemory, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemEnv, std.sys.SystemStdio, objstore.Host, objstore.Machine, objstore.Memory = objstore.SystemMemory, std.tasks.PoolTasks, std.sys.Tty.Live, std.sys.Signals.Live } {
         let given: Vec<str> = std.os.args()
         provide { std.sys.ProcSys } { use_large_pages(given) }
         let serves: bool = given.len() > 0 && given[0] == "serve"
-        if serves { objstore.raise_files() }
+        objstore.raise_files()
         // Before anything starts a thread.
         objstore.grow_file_table(if serves { objstore.FILES } else { objstore.COMMAND_FILES })
         if serves { return server.command(given[1..given.len()].to_vec()) }
@@ -165,8 +176,8 @@ pub fn main() -> u8 {
 }
 
 /// Does what `words` ask for, and says what went wrong. Statements are traced by `out`.
-priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>, stop: bool) -> u8
+    needs { std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
     try {
         if words.contains("--help") {
@@ -178,6 +189,7 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>) -> u8
         match first {
             "tables" => list(a)?,
             "fetch" => fetch(a)?,
+            "" if a.file.len() == 0 => run_shell(a, out, stop)?,
             _ => run_sql(a, out)?,
         }
     } catch {
@@ -186,24 +198,6 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>) -> u8
             std.sys.Stdio.eprintln(USAGE)
             2
         }
-        engine.Error.Query { line, column, what } => { complain(if line > 0 { "$line:$column: $what" } else { what.clone() }); 1 }
-        engine.Error.Unsupported { what } => { complain("not supported yet: $what"); 1 }
-        engine.Error.Scan { error: .Store { error } } => {
-            complain(if engine.missing_table(error) is .Some(place) { "there is no table at ${objstore.shown_url(place)}" } else { objstore.error_text(error) })
-            1
-        }
-        engine.Error.Scan { error: .Json { url, line, row, at, what } } => { complain(scan.json_error_text(url, line, row, at, what)); 1 }
-        engine.Error.Scan { error: .Csv { url, line, what } } => { complain(scan.csv_error_text(url, line, what)); 1 }
-        engine.Error.Scan { error: .Packed { url, what } } => { complain("${objstore.shown_url(url)}: $what"); 1 }
-        engine.Error.Scan { error } => { complain("$error"); 1 }
-        engine.Error.Memory { what } => { complain(what); 1 }
-        engine.Error.Disk { what } => { complain(what); 1 }
-        engine.Error.Catalog { error } => { complain(catalog.error_text(error)); 1 }
-        engine.Error.MissingValues { wanted, given } | engine.Error.ExtraValues { wanted, given } => { complain(engine.values_text(wanted, given)); 1 }
-        engine.Error.Ledger { error } => { complain(error.text()); 1 }
-        engine.Error.ReadOnly => { complain("these tables were opened for reading only"); 1 }
-        engine.Error.Value { what } => { complain(what); 1 }
-        engine.Error.Overflow { what } => { complain("out of range: $what"); 1 }
         objstore.StoreError.Http { url, status } => { complain(objstore.error_text(.Http { url: url.clone(), status: status })); 1 }
         objstore.StoreError.Credentials { what } => { complain(what); 1 }
         objstore.StoreError.BadUrl { url } => { complain(objstore.error_text(.BadUrl { url: url.clone() })); 1 }
@@ -212,5 +206,26 @@ priv fn run(words: Vec<str>, out: Option<view otlp.Exporter>) -> u8
         objstore.StoreError.TooLarge { url } => { complain(objstore.error_text(.TooLarge { url: url.clone() })); 1 }
         std.sys.IoError { .. } => { complain("can't read or write a file"); 1 }
         std.Malformed { .. } => { complain("the query isn't UTF-8 text"); 1 }
+        e => { complain(reason(e)); 1 }
+    }
+}
+
+/// What went wrong with a statement, with its place in front where that is known.
+priv fn reason(e: engine.Error) -> str {
+    match e {
+        .Query { line, column, what } => if line > 0 { "$line:$column: $what" } else { what.clone() },
+        .Unsupported { what } => "not supported yet: $what",
+        .Scan { error: .Cancelled } => "interrupted",
+        .Scan { error: .Store { error } } => if engine.missing_table(error) is .Some(place) { "there is no table at ${objstore.shown_url(place)}" } else { objstore.error_text(error) },
+        .Scan { error: .Json { url, line, row, at, what } } => scan.json_error_text(url, line, row, at, what),
+        .Scan { error: .Csv { url, line, what } } => scan.csv_error_text(url, line, what),
+        .Scan { error: .Packed { url, what } } => "${objstore.shown_url(url)}: $what",
+        .Scan { error } => "$error",
+        .Catalog { error } => catalog.error_text(error),
+        .MissingValues { wanted, given } | .ExtraValues { wanted, given } => engine.values_text(wanted, given),
+        .Ledger { error } => error.text(),
+        .ReadOnly => "these tables were opened for reading only",
+        .Overflow { what } => "out of range: $what",
+        .Memory { what } | .Disk { what } | .Value { what } => what.clone(),
     }
 }
