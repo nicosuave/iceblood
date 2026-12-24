@@ -4,6 +4,7 @@ B=sys.argv[1]; D=tempfile.mkdtemp().replace('\\','/'); P=f'{D}/t.parquet'
 duckdb.execute(f"copy (select i as id, i%3 as g, case when i%4>0 then i*2 end as x, 'n'||i as s from range(12) r(i)) to '{P}'"); duckdb.execute(f"copy (select 100 as id, 9 as g, 1 as x, 'z' as s) to '{D}/u.parquet'")
 T=f"'{P}'"
 SAME=[
+ "select 'abc' ~~~ 'a*', 'abc' ~~~ 'b*', 'a' ~~~ '?' and true",
  "select typeof(0.0), typeof(0.05), typeof(00.5), typeof(1.50), typeof(.5), typeof(12.), typeof(-0.0)",
  "with recursive t(n, d) as (select 1, 0.0 union select n + 1, 1.5 from t where n < 3) select * from t order by n",
  'with n as (select 5 as m) select x > (select m from n) as o, count(*) as c from (values (1), (2), (3), (9)) v(x) group by all order by 1',
