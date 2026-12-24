@@ -9,6 +9,7 @@ echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] ||
 export -f one
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
+server/descriptor_table.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
