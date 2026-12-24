@@ -207,11 +207,11 @@ Read at 4cdf0da. Ordinary tables and SQL.
 | top 10 for `garbage collector` | 19.2 | none | 804 | 0.3 |
 | top 10 for `the best database` | 26.4 | none | 2256 | 20.6 |
 | top 10 for `the` | 33.9 | none | 1911 | 12.5 |
-| Size of the index, MB | 521 | 182 | 151 | 589 |
+| Size of the index, MB | 481 | 182 | 151 | 589 |
 | Time to make it, seconds | 16 | 20 | 45 | 30 |
 
 - Tantivy's searches count rows, the others also look up the largest id. Tantivy is a library called in a process with the index open, the others plan SQL each time. It was filled through Python, which takes part of its 30 seconds.
-- ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 280 MB are positions. Little can be won there: on a sample of 4 million words the packed gaps take 86% of that and each row's count, kept a second time, 14%. The fewest bytes that could say where the words are, given each text's length and the counts, are 76% of the gaps', and only with arithmetic coding.
+- ClickHouse's index and DuckDB's have no positions. ClickHouse reads the text to check a phrase, and DuckDB can't search for one. Of ours 241 MB are positions. They were 280 MB while each block of them had its rows' counts too, which the list has already; a phrase search now reads those from there, which takes as many bytes and no longer. Little more can be won: the fewest bytes that could say where the words are, given each text's length and the counts, are 76% of what is left, and only with arithmetic coding. The rest is 155 MB of rows (137 is the least for rows in random order), 39 of counts, 12 of directories, 30 of dictionary and 4 of the texts' lengths.
 - The best row is the same everywhere, and Tantivy's scores are ours times 2.2, the factor `k1 + 1` that Lucene left out. DuckDB's have that factor too and take the logarithm to base 10: turned into ours, they agree to within 0.01%. The counts of `the` differ by up to 0.02%, since words are split by ASCII there and by Unicode here.
 - The rankings are of a later build than the searches. They took 126, 519 and 340 ms before the index chose the best rows by itself (T9).
 - With every 50th row deleted the rankings take 36, 65 and 72 ms: the deleted rows are looked up in the index too, to take them off the statistics.
