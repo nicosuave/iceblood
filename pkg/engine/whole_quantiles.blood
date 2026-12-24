@@ -1,0 +1,96 @@
+/// Quantiles over all rows. Bound, they are a statistic of a list with every value (statistics.blood). Where nothing else
+/// wants that list it isn't made: the rows are stored, and [[exec.Context.quantiles]] finds the values in their column.
+namespace engine
+
+/// A quantile that `e` is: the column with the list, and the constant shares.
+priv fn quantile_in(e: exec.Ex) -> Option<(u64, exec.Statistic, view exec.Ex)> {
+    let .Call(.Statistic(f)) = e.op else { return .None }
+    if !(f is .Between | .OneOf | .Before) || e.args[0].op != .Col || e.args[1].op != .Const { return .None }
+    .Some((e.args[0].v.to_u64(), f, e.args[1]))
+}
+
+/// The quantiles in `e` of the lists `made`. Says whether these are used in no other way.
+priv fn find_quantiles(e: exec.Ex, made: Vec<u64>, mut out: Vec<exec.Ex>) -> bool {
+    if quantile_in(e) is .Some((id, _, shares)) {
+        if made.contains(id) {
+            if exec.bytes_of(shares.typ, shares.s).len() > 4 + exec.MOST_SHARES * 9 { return false }
+            if !out.contains(e) { out.push(e.clone()) }
+            return true
+        }
+    }
+    if e.op == .Col { return !made.contains(e.v.to_u64()) }
+    e.args.all(|a: exec.Ex| -> bool { find_quantiles(a, made, mut out) })
+}
+
+/// The pipe of `items` over `input` if that is an aggregate of all rows, and its lists are only there for quantiles.
+priv fn whole_quantiles(mut r: Runner, input: Plan, items: Vec<(u64, exec.Ex)>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Aggregate { input: .Window { input: below, calls }, agg } = input else { return .None }
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || !r.opt.takes(.Gather) { return .None }
+    // The order of a list makes no difference to its quantiles.
+    if !calls.all(|c: exec.WindowCall| -> bool { c.kind == .List && c.n == std.i64.MAX && !c.distinct && c.partition.len() == 0 && c.rank.len() == 0 && c.args.len() == 1 && c.keep.len() <= 1 && exec.can_select(r.columns[c.args[0]].typ) }) { return .None }
+    let lists: Vec<u64> = [c.id for c in calls]
+    // The lists' names above the aggregate, and which call makes each.
+    let (made, of): (Vec<u64>, Vec<u64>) = ([], [])
+    let rest: Vec<exec.Agg> = []
+    for a in agg.aggs {
+        let at: Option<u64> = if a.kind == .Any && a.filter.len() == 0 && a.arg.len() == 1 && a.arg[0].op == .Col { (try lists.index_of(a.arg[0].v.to_u64())).ok() } else { .None }
+        if at is .Some(k) {
+            made.push(a.id)
+            of.push(k)
+        } else {
+            if a.arg.any(|e: exec.Ex| -> bool { e.touches(lists) }) || a.filter.any(|e: exec.Ex| -> bool { e.touches(lists) }) { return .None }
+            rest.push(a.clone())
+        }
+    }
+    if made.len() == 0 { return .None }
+    let asked: Vec<exec.Ex> = []
+    if !items.all(|x: (u64, exec.Ex)| -> bool { find_quantiles(x.1, made, mut asked) }) { return .None }
+    let t: u64 = rows_to_rank(mut r, below, [], [], .None, pool)?
+    let rows: Plan = .Stored { table: t, ids: below.outputs() }
+    let known: Vec<exec.Ex> = []
+    let begin: Since = begun(r, pool)
+    if !r.ctx.on_disk(t) { for e in asked { if quantile_const(r, t, calls, made, of, e)? is .Some(x) { known.push(x.clone()) } } }
+    if known.len() < asked.len() {
+        // With the lists after all, as the table is on disk or a value has no number.
+        let out: Pipe = lower(mut r, .Aggregate { input: .Window { input: move rows, calls: calls.clone() }, agg: agg.clone() }, [], pool)?
+        out.steps.push(.Compute { items: items.clone() })
+        return .Some(out)
+    }
+    noted(mut r, "find ${asked.len()} quantiles", begin, 1, [], pool)
+    let left: Plan = if rest.len() == 0 { .One } else { .Aggregate { input: move rows, agg: AggInfo { aggs: move rest, ..agg.clone() } } }
+    .Some(lower(mut r, .Project { input: move left, items: [(id, regroup_to(x, asked, known)) for (id, x) in items] }, [], pool)?)
+}
+
+/// `e` with each of `from` replaced by what is at its place in `to`.
+priv fn regroup_to(e: exec.Ex, from: Vec<exec.Ex>, to: Vec<exec.Ex>) -> exec.Ex {
+    if (try from.index_of(e)) is .Ok(k) { return to[k].clone() }
+    let out: exec.Ex = e.clone()
+    for i in 0..out.args.len() { out.args[i] = regroup_to(e.args[i], from, to) }
+    out
+}
+
+/// What the quantile `e` is over table `t`, or nothing if its type has no number for it.
+priv fn quantile_const(r: Runner, t: u64, calls: Vec<exec.WindowCall>, made: Vec<u64>, of: Vec<u64>, e: exec.Ex) -> Option<exec.Ex>
+    needs { std.tasks.Tasks } fails { exec.Error }
+{
+    let .Some((id, f, shares)) = quantile_in(e) else { return .None }
+    let .Ok(k) = try made.index_of(id) else { return .None }
+    let c: view exec.WindowCall = calls[of[k]]
+    let from: exec.Type = r.columns[c.args[0]].typ
+    let many: bool = e.v == 1
+    let to: exec.Type = if f != .Between { from } else if from.is_whole() { .Double } else if from == .Date { .Timestamp } else { from }
+    if !many && e.typ != to { return .None }
+    let keep: Option<u64> = if c.keep.len() > 0 { .Some(c.keep[0]) } else { .None }
+    let .Some(found) = r.ctx.quantiles(t, c.args[0], keep, f, exec.bytes_of(shares.typ, shares.s), to)? else { return .Some(exec.Ex.null(e.typ)) }
+    let bytes: Vec<u8> = []
+    bytes.push_u32_le(found.len().to_u32())
+    for v in found {
+        let .Some(x) = v else { return .None }
+        if !many { return .Some(exec.Ex { op: .Const, typ: e.typ, v: x }) }
+        bytes.push(1)
+        bytes.push_u64_le(x.to_u64())
+    }
+    .Some(const_of(e.typ, bytes))
+}
