@@ -1,6 +1,6 @@
 # text_extremes.py BIN SEED N: random MIN and MAX of strings against DuckDB, with and without groups, filters, FILTER clauses,
 # DISTINCT, joins and unions, also below a GROUP BY, count(DISTINCT) or join on the result,
-# and of the text of the row that a number and then the text itself put first. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
+# and of the text or other value of the row that a number, a text or a struct of two to five fields puts first. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
@@ -28,8 +28,8 @@ def query():
             # Another text decides, and the values of its row are asked for, whatever their type. Rows level in both have the same i.
             t = C(['s', 'z']); one = f"({C(['s', 'z'])} || '-' || i)"; v = [C([one, 's', 'z', 'g', 'i', "i * 0.5::DOUBLE", "i::HUGEINT * 10000000000000000000000", "DATE '2020-01-01' + i::INT", "CASE WHEN i % 4 = 0 THEN NULL ELSE i END", 'i % 2 = 0', "[i, g]"]) for _ in range(C([1, 1, 2, 3]))]
             u = f"(CASE WHEN i <> 14 THEN coalesce({t}, '') || '-' || i END)"
-            by = C([f'({k}, {u})', f"{{'a': {k}, 'b': {u}}}", u])
-            order = C([f'{k}{way()}, {u}{way()}', f'{u}{way()}'])
+            by = C([f'({k}, {u})', f"{{'a': {k}, 'b': {u}}}", u, f'({k}, i % 4, i)', f'({k}, i)', f'({t}, {k}, i)', f"{{'a': {k}, 'b': {t}, 'c': [i, g]}}", f'({k}, 7, {t}, i % 11, i)'])
+            order = C([f'{k}{way()}, {u}{way()}', f'{u}{way()}', f'{k}{way()}, i{way()}'])
             return ', '.join(C([f'arg_min({x}, {by}){f}', f'arg_max({x}, {by}){f}', f'first({x} ORDER BY {order}){f}', f'last({x} ORDER BY {order}){f}']) for x in v)
         return C([f'arg_min({e}, ({k}, {e})){f}', f"arg_max({e}, {{'a': {k}, 'b': {e}}}){f}", f'first({e} ORDER BY {k}{way()}, {e}{way()}){f}', f'last({e} ORDER BY {k}{way()}, {e}{way()}){f}', f"({C(['min', 'max'])}({{'a': {C(['i % 10', 'g'])}, 'b': {e}}}){f}).{C('ab')}"])
     if R.random() < .4: agg = pick
