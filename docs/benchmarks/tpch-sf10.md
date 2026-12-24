@@ -4,12 +4,13 @@ iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg ta
 
 ## Results
 
-Geometric mean speedup of iceblood, and the number of queries on which it is faster:
+Geometric mean time per query (lower is better), and the number of queries on which iceblood is faster:
 
-| Baseline | Cold | Warm |
+| Engine | Cold | Warm |
 |---|---:|---:|
-| DuckDB | 1.7x (22 of 22) | 4.7x (22 of 22) |
-| ClickHouse | 3.0x (22 of 22) | 4.9x (22 of 22) |
+| **iceblood** | **961 ms** | **232 ms** |
+| DuckDB | 1,626 ms (iceblood 1.7x faster, on 22 of 22) | 1,099 ms (iceblood 4.7x faster, on 22 of 22) |
+| ClickHouse | 2,920 ms (iceblood 3.0x faster, on 22 of 22) | 1,139 ms (iceblood 4.9x faster, on 22 of 22) |
 
 - **Regressions**: none.
 - **Smallest margins vs. DuckDB**: cold Q15 (1.22x), Q4 (1.24x), Q6 (1.27x); warm Q1 (1.96x), Q12 (2.86x), Q4 (3.34x). Vs. ClickHouse: cold Q13 (2.04x), Q9 (2.11x), Q8 (2.54x); warm Q9 (2.31x), Q13 (2.46x), Q1 (3.16x).

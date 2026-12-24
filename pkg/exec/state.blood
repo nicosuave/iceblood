@@ -711,8 +711,48 @@ priv fn count_valid(valid: [u64], gid: [u32], n: u64, mut out: [i64]) requires n
     for i in 0..n { out[gid[i].to_u64()] += ((valid[i >> 6] >> (i & 63)) & 1).to_i64() }
 }
 
+// Loops that the compiler turns into SIMD instructions: no store and no choice of what to do within.
+priv fn lowest(xs: [i64], n: u64, old: i64) -> i64 requires n <= xs.len() {
+    let m: i64 = old
+    for i in 0..n { m = if xs[i] < m { xs[i] } else { m } }
+    m
+}
+
+priv fn highest(xs: [i64], n: u64, old: i64) -> i64 requires n <= xs.len() {
+    let m: i64 = old
+    for i in 0..n { m = if xs[i] > m { xs[i] } else { m } }
+    m
+}
+
+priv fn least_real(xs: [i64], n: u64, most: bool, old: i64) -> i64 requires n <= xs.len() {
+    let (lo, hi): (i64, i64) = (old, old)
+    for i in 0..n {
+        let v: i64 = order_bits(xs[i])
+        lo = if v < lo { v } else { lo }
+        hi = if v > hi { v } else { hi }
+    }
+    if most { hi } else { lo }
+}
+
+/// The sum of `xs`, which 64 bits may not hold, as the high and the low half of 128: halves of 32 bits add up without a carry.
+@overflow(wrap)
+priv fn sum_wide(xs: [i64], n: u64) -> (i64, i64) requires n <= xs.len() && n < 0x8000_0000 {
+    let (high, low): (i64, i64) = (0, 0)
+    for i in 0..n {
+        high += xs[i] >> 32
+        low += xs[i] & 0xffff_ffff
+    }
+    let part: u64 = high.to_u64() << 32
+    let l: u64 = part + low.to_u64()
+    ((high >> 32) + (if l < part { 1i64 } else { 0i64 }), l.to_i64())
+}
+
 @overflow(wrap)
 priv fn keep_least(xs: [i64], gid: [u32], n: u64, most: bool, reals: bool, mut a: [i64]) requires n <= xs.len() && n <= gid.len() {
+    if a.len() == 1 {
+        a[0] = if reals { least_real(xs, n, most, a[0]) } else if most { highest(xs, n, a[0]) } else { lowest(xs, n, a[0]) }
+        return
+    }
     for i in 0..n {
         let v: i64 = if reals { order_bits(xs[i]) } else { xs[i] }
         let g: u64 = gid[i].to_u64()
@@ -756,7 +796,7 @@ pub fn State.update(mut s: State, regs: Vec<Reg>, gid: Vec<u32>, n: u64, groups:
     let big: bool = r.is_wide(n)
     if big && !s.wide && kind is .MinInt | .MaxInt | .Any { s.widen(rows) }
     s.grow(groups)
-    if r.nulls && !big && s.counted && groups > 1 && kind == .SumInt && s.add_few(r, gid, n) { return }
+    if r.nulls && !big && s.takes_few(groups) && valid_among(r.valid, n) * 3 <= n && s.add_few(r, gid, n) { return }
     if s.counted && !kind.counts() {
         if r.nulls { count_valid(r.valid, gid, n, mut s.count.slice_mut(0, groups)) } else { count_rows(gid, n, groups, mut s.count.slice_mut(0, groups)) }
     }
@@ -773,7 +813,10 @@ pub fn State.update(mut s: State, regs: Vec<Reg>, gid: Vec<u32>, n: u64, groups:
                 if !s.wide || s.bound > 0 { s.spill() }
                 let hi: [i64] = s.hi.slice_mut(0, groups)
                 let lo: [i64] = s.lo.slice_mut(0, groups)
-                for i in 0..n { add_words(mut hi, mut lo, gid[i].to_u64(), r.vals[i] >> 63, r.vals[i]) }
+                if groups == 1 {
+                    let (h, l): (i64, i64) = sum_wide(r.vals, n)
+                    add_words(mut hi, mut lo, 0, h, l)
+                } else { for i in 0..n { add_words(mut hi, mut lo, gid[i].to_u64(), r.vals[i] >> 63, r.vals[i]) } }
                 return
             }
             let more: u64 = n << bits
@@ -908,16 +951,40 @@ pub fn State.put_couple(mut s: State, g: u64, x: Couple) {
     s.lo[g] = unreal(x.both)
 }
 
-/// Whether so few of the rows have a value that it added those alone, as with `sum(case when .. end)`.
+/// Whether [[State.add_few]] knows its kind, and a loop over all rows, which for one group may be a sum of vectors, takes longer.
+priv fn State.takes_few(s: State, groups: u64) -> bool {
+    match s.spec.kind {
+        .SumInt | .Count => s.counted && groups > 1
+        .SumReal => s.counted
+        .MinInt | .MaxInt | .MinReal | .MaxReal => !s.wide
+        _ => false,
+    }
+}
+
+/// Adds the rows that have a value alone, as pays where few do: `sum(case when .. end)` or an aggregate with a `FILTER`. Says no,
+/// with nothing added, if sums could overflow.
 @overflow(wrap)
-pub fn State.add_few(mut s: State, r: Reg, gid: Vec<u32>, n: u64) -> bool {
-    if valid_among(r.valid, n) * 3 > n { return false }
-    let bits: u64 = 64 - std.u64.leading_zeros(magnitude(r.vals, n))
-    if bits > 48 { return false }
-    let more: u64 = n << bits
-    if s.bound + more > MAX_BOUND { s.spill() }
-    s.bound += more
-    add_valid(r.vals, r.valid, gid, n, mut s.a, mut s.count)
+fn State.add_few(mut s: State, r: Reg, gid: Vec<u32>, n: u64) -> bool {
+    if s.spec.kind == .SumInt {
+        let bits: u64 = 64 - std.u64.leading_zeros(magnitude(r.vals, n))
+        if bits > 48 { return false }
+        let more: u64 = n << bits
+        if s.bound + more > MAX_BOUND { s.spill() }
+        s.bound += more
+    }
+    let kind: StateKind = s.spec.kind
+    // Each kind gets a loop of its own.
+    match kind {
+        .Count => count_few(r.valid, gid, n, mut s.count)
+        .SumInt => take_few(.SumInt, r.vals, r.valid, gid, n, mut s.a)
+        .SumReal => take_few(.SumReal, r.vals, r.valid, gid, n, mut s.a)
+        .MinInt => take_few(.MinInt, r.vals, r.valid, gid, n, mut s.a)
+        .MaxInt => take_few(.MaxInt, r.vals, r.valid, gid, n, mut s.a)
+        .MinReal => take_few(.MinReal, r.vals, r.valid, gid, n, mut s.a)
+        .MaxReal => take_few(.MaxReal, r.vals, r.valid, gid, n, mut s.a)
+        _ => { return false }
+    }
+    if s.counted && kind != .Count { count_few(r.valid, gid, n, mut s.count) }
     true
 }
 
@@ -928,16 +995,40 @@ priv fn valid_among(valid: [u64], n: u64) -> u64 requires n <= valid.len() * 64 
     c
 }
 
+/// Adds one to the group of each row that `valid` has.
 @overflow(wrap)
-priv fn add_valid(xs: [i64], valid: [u64], gid: [u32], n: u64, mut a: [i64], mut count: [i64]) requires n <= xs.len() && n <= gid.len() && n <= valid.len() * 64 {
+priv fn count_few(valid: [u64], gid: [u32], n: u64, mut count: [i64]) requires n <= gid.len() && n <= valid.len() * 64 {
+    for w in 0..(n + 63) / 64 {
+        let left: u64 = valid[w]
+        if w == n / 64 { left &= (1u64 << (n % 64)) - 1 }
+        while left != 0 {
+            let g: u64 = gid[w * 64 + std.u64.trailing_zeros(left)].to_u64()
+            count[g] = count[g] + 1
+            left &= left - 1
+        }
+    }
+}
+
+/// Offers each row that `valid` has to its group of a state of kind `kind`.
+@inline
+@overflow(wrap)
+priv fn take_few(kind: StateKind, xs: [i64], valid: [u64], gid: [u32], n: u64, mut a: [i64]) requires n <= xs.len() && n <= gid.len() && n <= valid.len() * 64 {
     for w in 0..(n + 63) / 64 {
         let left: u64 = valid[w]
         if w == n / 64 { left &= (1u64 << (n % 64)) - 1 }
         while left != 0 {
             let i: u64 = w * 64 + std.u64.trailing_zeros(left)
             let g: u64 = gid[i].to_u64()
-            a[g] = a[g] + xs[i]
-            count[g] = count[g] + 1
+            let had: i64 = a[g]
+            a[g] = match kind {
+                .SumInt => had + xs[i]
+                .SumReal => std.f64.to_bits(real(had) + real(xs[i])).to_i64()
+                .MinInt => std.num.min(had, xs[i])
+                .MaxInt => std.num.max(had, xs[i])
+                .MinReal => std.num.min(had, order_bits(xs[i]))
+                .MaxReal => std.num.max(had, order_bits(xs[i]))
+                _ => had,
+            }
             left &= left - 1
         }
     }
@@ -1521,5 +1612,29 @@ pub fn State.blank() -> State {
     State {
         spec: StateSpec { kind: .Count, arg: 0, distinct: false, names: .None }, a: [], hi: [], lo: [], far: [], wide: false, over: false, bound: 0, count: [], counted: false,
         seen: [],
+    }
+}
+
+test "sums, minima and maxima of one group are those of its rows" {
+    let x: u64 = 9
+    for n in [0u64, 1, 7, 64, 1000] {
+        let xs: Vec<i64> = []
+        for i in 0..n {
+            x = std.u64.wrapping_add(std.u64.wrapping_mul(x, 6364136223846793005), 1442695040888963407)
+            xs.push(if i % 5 == 0 { std.i64.MIN } else if i % 7 == 0 { std.i64.MAX } else { x.to_i64() })
+        }
+        let (hi, lo): (Vec<i64>, Vec<i64>) = ([3], [-5])
+        let (least, most): (i64, i64) = (40, 40)
+        for v in xs {
+            add_words(mut hi, mut lo, 0, v >> 63, v)
+            least = std.num.min(least, v)
+            most = std.num.max(most, v)
+        }
+        let (h, l): (Vec<i64>, Vec<i64>) = ([3], [-5])
+        let (a, b): (i64, i64) = sum_wide(xs, n)
+        add_words(mut h, mut l, 0, a, b)
+        assert h == hi && l == lo
+        assert lowest(xs, n, 40) == least && highest(xs, n, 40) == most
+        assert least_real(xs, n, false, 40) == [order_bits(v) for v in xs].fold(40, |m: i64, v: i64| -> i64 { std.num.min(m, v) })
     }
 }
