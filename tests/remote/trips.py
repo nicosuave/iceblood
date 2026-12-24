@@ -10,12 +10,24 @@ BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 from fx import mk,pin,R,pa
 import pyarrow.parquet as pq
-DELAY=.15; LOG=[]; ANSWERED=[]; LISTS=True
+DELAY=.15; LOG=[]; LISTS=True
+class Together:
+    """Holds the column requests of `tables` until each table has sent one. Whether they are sent together then doesn't depend on
+    how fast the machine is. If they aren't, the first one held gives up after a while."""
+    def __init__(self,tables): self.tables=tables; self.came=set(); self.all=threading.Event(); self.late=False
+    def hold(self,path,start,size):
+        for t in self.tables:
+            # The footer is at the end, the first column in the first half.
+            if f'/{t}/data/' in path and start<size//2:
+                self.came.add(t)
+                if len(self.came)==len(self.tables): self.all.set()
+                if not self.all.wait(20): self.late=True; self.all.set()
+TOGETHER=None
 class Store(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'
     def log_message(self,*a): pass
     def answer(self,code,body,more={}):
-        time.sleep(DELAY); ANSWERED.append((time.monotonic(),self.path)); self.send_response(code)
+        time.sleep(DELAY); self.send_response(code)
         for k,v in {'Content-Length':len(body),'ETag':'"1"',**more}.items(): self.send_header(k,str(v))
         self.end_headers(); self.wfile.write(body)
     def do_GET(self):
@@ -32,6 +44,7 @@ class Store(BaseHTTPRequestHandler):
         s=os.stat(f); n=s.st_size; r=self.headers.get('Range'); tag={'ETag':f'"{s.st_mtime_ns}"'}
         if not r: return self.answer(200,open(f,'rb').read(),tag)
         a,z=r[6:].split('-'); a,z=(n-int(z),n-1) if a=='' else (int(a),min(int(z or n),n-1)); a=max(a,0)
+        if TOGETHER: TOGETHER.hold(u.path,a,n)
         with open(f,'rb') as h: h.seek(a); b=h.read(z+1-a)
         self.answer(206,b,{'Content-Range':f'bytes {a}-{z}/{n}',**tag})
 class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
@@ -78,7 +91,7 @@ import numpy as np
 want=[]
 for i in range(3):
     t=mk(f'side{i}',pa.table({'a':pa.array([0],pa.int64()),'b':pa.array([0],pa.int64())}).slice(0,0)); x=np.random.default_rng(i).integers(0,1<<40,(2,3000000)); t.append(pa.table({'a':x[0],'b':x[1]})); pin(t); want.append(f'{x[0][x[1]%7!=i].sum()},{(x[1]%7!=i).sum()}')
-DELAY=.4; ANSWERED.clear(); a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); column=lambda log: [sorted(t for t,p in log if f'/side{i}/data/' in p and 'list-type' not in p)[1] for i in range(3)]; check('three scans: columns requested together',max(column(LOG))<min(column(ANSWERED)),True); DELAY=.15
+TOGETHER=Together([f'side{i}' for i in range(3)]); a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); check('three scans: columns requested together',len(TOGETHER.came)==3 and not TOGETHER.late,True); TOGETHER=None
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
