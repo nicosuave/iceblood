@@ -112,7 +112,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I5 | Typed statistics (CH 138394, 139244) | | **Partly:** bounds stay bytes until compared |
 | I6 | Build a pruner once a spec (CH 133243) | | Built: `iceberg.prepare` |
 | I7 | Metadata from the REST catalog's answer (CH 139175, 128354) | | Built. Asks for the snapshots that branches and tags name, not the whole history (`snapshots=refs`), and for all of them after a 400: Iceberg 1.12's own `CatalogHandlers` fails when one it leaves out has statistics |
-| I8 | Load a query's tables together (DI 1646) | | Built |
+| I8 | Load a query's tables together (DI 1646) | | Built, also for tables read at a snapshot, a time, a branch or a tag, which were loaded one after the other until 2026-12-24. **Partly:** where a query has both, those as of an earlier version are loaded first; tables of several catalogs, one catalog after the other |
 | I9 | Keep metadata apart from credentials (DI 1739) | | Built: credentials live in the pool |
 | I10 | Row counts per partition, kept in the background (SR 87640), or per snapshot and filter (CH 144291) | Subtract deletion vectors only | **Missing** |
 | I11 | Distinct counts from Puffin statistics (DI 1772) | Only from a matching snapshot; never proof of uniqueness | Built: the `ndv` that a theta sketch's writer leaves in the metadata, for the very snapshot that is read, as D does. The Puffin file isn't opened. Estimates only |
