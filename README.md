@@ -112,3 +112,5 @@ blood test $(ls -d pkg/*/)
 ```
 
 See [Architecture](docs/architecture.md) for package boundaries and integration tests, and [Writing Blood](docs/writing-blood.md) before modifying Blood code.
+
+Vendored and adapted code is listed in [Third-party notices](THIRD_PARTY_NOTICES.md) with its licenses.
