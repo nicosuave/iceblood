@@ -28,6 +28,17 @@ def unique():
                        f'cast({x} as decimal(38, 0)) * 100000000000000000000', f"cast({x} as varchar)", f'case when a.g > 1 then {x} end'])
 
 
+def struct():
+    """A struct of two fields, or three with a constant, of which one is different in each row."""
+    alone = unique()
+    while alone.startswith('case'):
+        alone = unique()
+    fields = [alone, shared()]
+    rng.shuffle(fields)
+    if rng.random() < 0.3: fields.insert(rng.randrange(3), '1')
+    return f"({', '.join(fields)})"
+
+
 def shared():
     return rng.choice(['a.k', 'a.m', 'a.d', 'a.ts', 'a.b', 'a.k * 1.5e0', 'a.s', 'cast(a.k as decimal(38, 0)) * 100000000000000000000'])
 
@@ -39,7 +50,7 @@ def value():
 def call():
     name = rng.choice(['arg_min', 'arg_max', 'max_by', 'min_by'])
     if rng.random() < .6:
-        x, y = value(), unique()
+        x, y = value(), rng.choice([unique, unique, struct])()
     else:
         y = shared()
         x = rng.choice([y, f'cast({y} as varchar)', f'case when {y} is null then 1 else 2 end'])
