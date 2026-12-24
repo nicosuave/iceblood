@@ -23,6 +23,7 @@ and ends with an error when more differ than the known ones below.
 - `made.py BIN SEED N`: random expressions that make texts, lists and structs over several batches, for reading parts of them, groups, joins, DISTINCT, set operations, windows and COPY. Needs no tables.
 - `apart.py BIN SEED N`: random lists and structs put together from columns and each other, then taken apart: fields, elements, UNNEST of up to three lists, lambdas that give or filter structs, groups, joins and text. Needs no tables.
 - `ordered.py BIN SEED N`: `list_sort`, `list_distinct`, `list_min`, `list_max`, `list_sum` and comparisons of elements, and `max`, `min` and ORDER BY of lists and structs, on random lists of twelve types, read from files or made in the query. Needs no tables.
+- `struct_keys.py BIN SEED N`: GROUP BY, DISTINCT, `max` and `min` of struct columns whose rows and fields can be null, read from files. Needs no tables. `SHOW=1` prints the queries that both refuse.
 - `shown.py BIN SEED N [OTHER BIN]`: random lists, maps and structs as text, in order, and the least and greatest. With another build, both must give the same answers. Needs no tables.
 - `u.py`, `hand.py BIN`: UNNEST by hand. `u.py` prints DuckDB's answers, `hand.py` compares the same queries. Both use `nf.py`, which makes a small table with a list `l`, a map `m` and a struct `s`. Four differ, all known: two lists in one UNNEST, which DuckDB refuses; `WITH ORDINALITY` without an order; a null in a list, which Python prints as `None`; and `LATERAL (SELECT ...)`, which iceblood does not have.
 
@@ -44,6 +45,7 @@ and ends with an error when more differ than the known ones below.
 - `keydel.py BIN SEED TABLES`: random tables whose data and equality deletes come in turns, against DuckDB over the rows that are left.
 - `key_deletes.py NAME=BIN..`: repeated queries of tables with keys deleted by equality, which it makes. Runs over the store that `tests/remote/up.sh` starts.
 - `upserts.py NAME=BIN..`: repeated queries of tables that an upserting writer fills, 10,000 data files and as many equality deletes, and of tables whose deletes hit nearly no row, and the first query after a commit. Makes them too, for the same store.
+- `few_groups.py NAME=BIN..`: repeated queries of tables with hardly more row groups than workers, which it makes, with the time that workers were idle. Same store; `CORES=0-3` for four cores.
 - `eqwide.py BIN SEED`: equality deletes on wide decimals, over the simulated store.
 - `dns.py BIN`: a store that moves to another address while the server runs. It changes `/etc/hosts` for the run, so it needs root; use a container.
 - `fx.py`: helpers that write tables with delete files, for `nestdel.py` and `eqwide.py`. `mapio.py` maps `s3://wh` to a folder.

@@ -234,12 +234,12 @@ pub fn PlainFile.entry_as(f: PlainFile, format: str, values: Vec<iceberg.Datum>)
 // ---- Footers ----
 
 /// The footers of `files`, read on every worker. Those in a store stay in memory for the scan.
-pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = false) -> Vec<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
+pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = false, mentioned: Option<Vec<str>> = .None) -> Vec<parquet.FileMetaData> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let out: Vec<parquet.FileMetaData> = []
     let n: u64 = std.num.min(pool.workers(), files.len())
     if n == 0 { return out }
     let parts: Vec<Result<Vec<parquet.FileMetaData>, ScanError>> = std.tasks.run_workers<Result<Vec<parquet.FileMetaData>, ScanError>>(n, |k: u64| -> Result<Vec<parquet.FileMetaData>, ScanError> {
-        try footers_share(files, k, n, pool, whole)
+        try footers_share(files, k, n, pool, whole, mentioned)
     })
     // Footers of many row groups are large, so they are moved and not copied.
     let slots: Vec<Option<parquet.FileMetaData>> = [.None for _ in 0..files.len()]
@@ -262,7 +262,7 @@ pub fn read_footers(files: Vec<PlainFile>, pool: objstore.Pool, whole: bool = fa
 }
 
 /// The footer of every `n`th of `files` from the `k`th on.
-priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool) -> Vec<parquet.FileMetaData>
+priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool, whole: bool, mentioned: Option<Vec<str>>) -> Vec<parquet.FileMetaData>
     needs { std.sys.Fs, objstore.Host } fails { ScanError } requires n > 0
 {
     let mine: Vec<u64> = [i for i in 0..files.len() if i % n == k]
@@ -285,8 +285,8 @@ priv fn footers_share(files: Vec<PlainFile>, k: u64, n: u64, pool: objstore.Pool
         for j in 0..mine.len() {
             if read[j] is .Some(_) { continue }
             let f: view PlainFile = files[mine[j]]
-            if objstore.is_local(f.url) { read[j] = .Some(local_footer(f.url, whole)?); continue }
-            let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { parquet.read_metadata_for(ends[j], f.size, .None)? } } catch { e => fail parquet_error(f.url, e) }
+            if objstore.is_local(f.url) { read[j] = .Some(local_footer(f.url, whole, mentioned)?); continue }
+            let r: Result<parquet.FileMetaData, u64> = try { if whole { parquet.read_metadata_tail(ends[j], f.size)? } else { footer_naming(ends[j], f.size, mentioned)? } } catch { e => fail parquet_error(f.url, e) }
             match move r {
                 .Ok(m) => {
                     if !objstore.may_change(f.url) {
@@ -321,10 +321,42 @@ priv fn fetch_ends(files: Vec<PlainFile>, mine: Vec<u64>, want: Vec<(u64, u64)>,
     for i in 0..want.len() { ends[want[i].0] = got[i].clone() }
 }
 
-priv fn local_footer(url: str, whole: bool) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
+priv fn local_footer(url: str, whole: bool, mentioned: Option<Vec<str>>) -> parquet.FileMetaData needs { std.sys.Fs } fails { ScanError } {
     let m: std.ReadMap = open_map(objstore.local_path(url).clone())?
     defer close_map(move m)
-    try { if whole { parquet.read_metadata_slice(m.view_of())? } else { parquet.read_metadata_slice_for(m.view_of(), .None)? } } catch { e => fail parquet_error(url, e) }
+    let data: [u8] = m.view_of()
+    try {
+        if whole || mentioned is .None || parquet.footer_length(data) < FEW_BYTES { return (if whole { parquet.read_metadata_slice(data)? } else { parquet.read_metadata_slice_for(data, .None)? }) }
+        let .Ok(got) = footer_naming(data, data.len(), mentioned)? else { fail parquet.Error.InvalidFooterLength }
+        got
+    } catch { e => fail parquet_error(url, e) }
+}
+
+/// A footer shorter than this is decoded for all columns, as that takes no time.
+priv const FEW_BYTES: u64 = 65_536
+
+/// A footer with the statistics of the columns whose names, or those of the groups around them, are `mentioned`, or of all.
+priv fn footer_naming(tail: [u8], size: u64, mentioned: Option<Vec<str>>) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
+    if mentioned is .Some(names) && parquet.footer_length(tail) >= FEW_BYTES {
+        let s: parquet.FileMetaData = match parquet.read_schema(tail, size)? { .Ok(m) => m, .Err(n) => return .Err(n) }
+        let read: Result<parquet.FileMetaData, u64> = parquet.read_metadata_for(tail, size, .Some(leaves_named(s, names)))?
+        // The bytes of all columns together say where each is in a file of one row group.
+        if !(read is .Ok(m) && m.row_groups.len() == 1) { return read }
+    }
+    parquet.read_metadata_for(tail, size, .None)?
+}
+
+priv fn leaves_named(meta: parquet.FileMetaData, names: Vec<str>) -> Vec<bool> {
+    let set: Map<str, bool> = Map.new()
+    for n in names { set.insert(std.text.lower(n), true) }
+    [leaf_path(n).any(|p: str| -> bool { set.lookup(p) is .Some(_) }) for n in leaf_names(meta)]
+}
+
+/// A leaf's name with its groups, also cut up. Names can have dots themselves.
+priv fn leaf_path(name: str) -> Vec<str> {
+    let out: Vec<str> = std.text.split(name, ".")
+    if out.len() > 1 { out.push(name.clone()) }
+    out
 }
 
 // ---- Schemas ----
@@ -584,14 +616,16 @@ priv fn leaf_sizes(t: iceberg.Table, meta: parquet.FileMetaData) -> Vec<(i32, u6
     if own.len() != meta.leaves.len() { return [] }
     for i in 1..own.len() { if own[i] >= own[i - 1] { return [] } }
     let out: Vec<(i32, u64)> = [(id, 0) for id in own]
+    // Those that the statement doesn't mention aren't decoded.
+    let known: Vec<bool> = [true for _ in own]
     for g in meta.row_groups {
         if g.columns.len() != own.len() { return [] }
         for i in 0..own.len() {
-            let .Some(m) = g.columns[i].meta_data else { return [] }
+            let .Some(m) = g.columns[i].meta_data else { known[i] = false; continue }
             out[i].1 = out[i].1 + std.num.max(m.total_compressed_size, 0).to_u64()
         }
     }
-    out
+    [out[i] for i in 0..own.len() if known[i]]
 }
 
 /// [[measure]] for `files[i]` of each `i` in `which`, whose footers are read for it.

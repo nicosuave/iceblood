@@ -19,6 +19,7 @@ def call(over='',lists=False):
     x=R.choice(WAY if g in('quantile_cont','avg') else ANY); d='distinct ' if R.random()<.15 and not over else ''; f=f' filter (where {R.choice(["ok","n>1","d>0","m=3","id<0"])})' if R.random()<.2 else ''; t=f+over
     if lists and g in('within','avg','reservoir_quantile','bins','quantile'): g='median'
     if lists: d=t=''
+    if g in('quantile_cont','quantile_disc') and not lists and R.random()<.3: return g,f"{g}({d}{x},{shares(True).replace("[]","1")} order by {x}{R.choice(['',' desc',' desc nulls last'])}){t}"
     if g=='mad': x=R.choice([y for y in WAY if y not in('day','ts','tz','tod')])
     if g=='within':
         if over: g='mode'
@@ -37,10 +38,12 @@ def mixed():
     k=R.choice(['','m','n','m,n','ok','id%50']); w=R.choice(['','','where n>1','where id<0']); some=R.sample(all[:2],R.choice([1,2]))+R.sample(all[2:],R.randrange(5)); R.shuffle(some)
     h=R.choice(['','','having count(*)>2',f'having entropy({x})>0.5'])
     return ['mixed'],k,'['+','.join(f'({y})::varchar' for y in some)+']',f"from f {w}{f' group by {k} {h} order by '+','.join(str(i+1) for i in range(k.count(',')+1)) if k else ''}"
+# Values of every type that has an end of its own, near that end, for lines that leave it.
+TYPED=[f'({e})::{t}' for t,e in [('tinyint','id%120'),('utinyint','abs(id)%250'),('smallint','(id%5)*8000'),('usmallint','abs(id)%5*16000'),('integer','(id%5)*536870000'),('uinteger','abs(id)%4*1431655000'),('bigint','(id%5)*2305843009213693900'),('ubigint','(abs(id)%4)::hugeint*6148914691236517000'),('hugeint','w'),('uhugeint','abs(id)'),('timestamp_s','ts'),('timestamp_ms','ts')]]
 def lines():
     # Orders without ties, as DuckDB takes any of the equal rows.
     k=R.choice(['','m','ok']); by=R.choice(['id','-id','id*1.5','case when id%7<>0 then id end','id*id*1000003','cast(id as decimal(20,3))'])
-    x=R.choice([y for y in WAY if y!='tod']); x=R.choice([x,x,f'case when id%{R.choice([2,3,5])}=0 then {x} end',f'case when id%{R.choice([11,40])}=0 then {x} end']); q=R.random()
+    x=R.choice([y for y in WAY if y!='tod']+TYPED); x=R.choice([x,x,f'case when id%{R.choice([2,3,5])}=0 then {x} end',f'case when id%{R.choice([11,40])}=0 then {x} end']); q=R.random()
     if q<.4: return ['fill'],'id',f"fill({x}) over ({f'partition by {k} ' if k else ''}order by {by} {R.choice(['','desc','nulls first'])})",'from f order by 1'
     g=f" from f{f' group by {k} order by 1' if k else ''}"
     if q<.6: return ['lttb'],k,f"lttb({R.choice(['id','ts','day','n','d*0+id'])},{R.choice(['n','m','w','id%7','e'])},{R.choice([2,3,4,7,20,1000])} order by id)",g
