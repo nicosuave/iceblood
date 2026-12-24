@@ -50,6 +50,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
 - `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries. Needs the tables of mk.py.
 - `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and nine queries with independent aggregates over them.
+- `empties.py BIN SEED N`: nested queries with relations that are empty by definition (`LIMIT 0`, `WHERE false`) under joins, set operations, grouping sets, CTEs, recursion and subqueries, with and without `--without empty`. Needs the tables of mk.py.
 - `range_joins.py BIN SEED N`: inequality joins between a clustered table and a small one whose bounds are columns, expressions, constants or aggregates, with every kind of join, and how many files they open.
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
@@ -69,6 +70,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `mark_screen.py BIN SEED N`: late materialization for filters on mark joins (`OR` of `EXISTS` and `IN`) of varying selectivity, against DuckDB and `--without screen`.
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
 - `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
+- `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `sorted_groups.py BIN SEED N`: `GROUP BY` several keys over input sorted by one of them, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
@@ -79,6 +81,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `simenv.sh`: environment for the simulated S3 on port 9100. Its keys are made up.
 - `rest_stub.py LAKE`: the smallest REST catalog that serves a lake, on port 8181.
 - `events_day_mk.py OUT`: a wide events table partitioned by day and sorted by event, with the rows of an event in arbitrary or in time order.
+- `events_keys_mk.py LAKE [SHARE]`: adds an equality delete file on the text column `event_id` to `day_any` of `events_day_mk.py`, 1.4 million keys by default. Shows what a scan costs per worker.
   `events_day.sql` filters it by hour and event, and groups by two JSON fields.
 
 The TPC-H and TPC-DS queries come from DuckDB: `from tpch_queries()` and `from tpcds_queries()`, one file each, after `load tpch`
