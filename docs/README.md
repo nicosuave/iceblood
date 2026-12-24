@@ -27,7 +27,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 
 | Page | Description |
 |---|---|
-| [Architecture](architecture.md) | Query execution lifecycle, package map, and testing overview |
+| [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
 | [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
 | [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
 | [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
