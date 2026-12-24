@@ -90,6 +90,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | P10 | Sort and hash an IN set once a query (CH 129502) | | Built: `sort_names`, `iceberg.prepare` |
 | P11 | IN sets with far-apart values | | Built: `Members.far`, a sorted list for bounds, partitions and Bloom filters, and a hash table for rows. For join keys up to 65,536 rows |
 | P12 | Page index into row intervals (design 4) | Check it starts at row 0 (CH 114530) | Built and checked |
+| P22 | No dictionary page for data pages after the ones that use it (ours) | `encoding_stats` counts pages, it doesn't say which: a page whose header names the dictionary after all has it fetched | Built: `UnitColumn.plain_from`, where the offset index has as many pages as the counts. A query for one event in files sorted by event read 5.2 MB instead of 9.4, and D 2.0.1 reads 9.0 |
 | P13 | Strict bounds stepped before the transform (DI 1861) | | Built: ranges are inclusive |
 | P14 | Adaptive filter order (CH 136498, D `AdaptiveFilter`) | Both try swaps and time them; we count what each filter keeps and compare pairs by cost, so nothing is tried or timed. A pair swaps at a tenth cheaper | Built (`scan/order.blood`) |
 | P15 | Remember blocks without a match, per file and filter (CH 124154) | Never for a filter that depends on another table (CH 119823) | **Missing** |
