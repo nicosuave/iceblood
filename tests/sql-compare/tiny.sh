@@ -30,6 +30,7 @@ sed -i 's/^\(priv const MAX_LISTED: u64 = \).*/\116/; s/^\(priv const LOOKED: u6
 sed -i 's/^\(priv const SPARSE_WORDS: u64 = \).*/\164/' pkg/engine/region.blood
 sed -i 's/^\(priv const BIG_SCAN: f64 = \).*/\11000.0/; s/^\(priv const MOST_TEXTS: u64 = \).*/\150/' pkg/engine/region.blood
 sed -i 's/^\(priv const MOST_BOUND_ROWS: u64 = \).*/\1100/' pkg/engine/region.blood
+sed -i 's/^\(priv const NARROW_ROWS: f64 = \).*/\1100.0/' pkg/engine/turned.blood
 sed -i 's/^\(priv const JUDGED: u64 = \).*/\1500/' pkg/scan/sieve.blood
 sed -i 's/^\(priv const SCREEN_ROWS: u64 = \).*/\11000/' pkg/scan/exec.blood
 sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
