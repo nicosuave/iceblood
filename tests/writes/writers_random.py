@@ -57,8 +57,11 @@ def race(seed, writers, steps):
 
     def statement(tag):
         i, g, k = rnd.randrange(60), rnd.randrange(4), rnd.randrange(12)
-        where = rnd.choice([f"g = {g}", f"i = {i}", f"i between {i} and {i + k}", f"g = {g} and i < {i}", f"n > {i * 10}", f"g = {g} and n < (select max(n) from t where g = {(g + 1) % 4})"])
+        where = rnd.choice([f"g = {g}", f"i = {i}", f"i between {i} and {i + k}", f"g = {g} and i < {i}", f"i in ({i % 40}, {(i + 7) % 40}, {(i + 20) % 40})", f"n > {i * 10}", f"g = {g} and n < (select max(n) from t where g = {(g + 1) % 4})"])
         new = f"select r.i + {i} as i, {g} as g, r.i * 7 as n from range({k + 1}) r(i)"
+        # Rows of the same files, mostly not the same ones.
+        if rnd.random() < .4: return rnd.choice([f"delete from t where i in ({i % 40}, {(i + k + 1) % 40})", f"update t set n = n + 1, tag = {tag} where i in ({i % 40}, {(i + k + 1) % 40})",
+            f"merge into t using (values ({i % 40}), ({(i + k + 1) % 40})) u(k) on t.i = u.k when matched then update set n = t.n * 2, tag = {tag}"])
         return rnd.choice([f"insert into t select i, g, n, {tag} from ({new})", f"update t set n = n + {k + 1}, tag = {tag} where {where}", f"update t set g = {g}, tag = {tag} where {where}",
             f"update t set n = u.n, tag = {tag} from ({new}) u where t.i = u.i", f"update t set n = -n, tag = {tag} where {where}",
             f"merge into t using ({new}) u on t.i = u.i when matched then update set n = t.n + u.n, tag = {tag} when not matched then insert values (u.i, u.g, u.n, {tag})",
@@ -99,8 +102,8 @@ def race(seed, writers, steps):
         else: now.append((s, None))
     unknown = [d for d in done if d not in dict((t, s) for s, t in now)]
     for s, tag in now:
-        # A MERGE that only deletes leaves no number. It is one of those that nobody has seen.
-        for guess in [tag] if tag else [u for u in unknown if "then delete" in done[u]]:
+        # A DELETE leaves no number, nor does a MERGE that only deletes. It is one of those that nobody has seen.
+        for guess in [tag] if tag else [u for u in unknown if "then delete" in done[u] or done[u].startswith("delete")]:
             con.execute("begin")
             qs = done[guess].replace("begin; ", "").replace("; commit", "").split("; ")
             # An UPDATE that finds no rows commits nothing and conflicts with nothing: transactions have snapshot isolation.
