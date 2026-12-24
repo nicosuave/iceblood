@@ -32,7 +32,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 | Category | Statements |
 |---|---|
 | Session & catalogs | `ATTACH`, `DETACH`, `USE`, `CREATE [OR REPLACE] SECRET`, `DROP SECRET` |
-| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
+| [Session state](#session-state) | `SET`, `RESET`, `SET VARIABLE`, `CREATE [OR REPLACE] MACRO`, `DROP MACRO`, `CREATE [OR REPLACE] TYPE`, `DROP TYPE`, `CREATE [OR REPLACE] SEQUENCE`, `DROP SEQUENCE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `CREATE [OR REPLACE] TEMP TABLE`, `CREATE [OR REPLACE] TEMP VIEW` |
 | DDL | `CREATE [OR REPLACE] TABLE [AS]`, `ALTER TABLE`, `DROP TABLE`, `TRUNCATE`, `CREATE [OR REPLACE] VIEW`, `ALTER VIEW`, `DROP VIEW`, `CREATE SCHEMA`, `DROP SCHEMA` |
 | DML | `INSERT`, `UPDATE`, `DELETE`, `MERGE` (all supporting `WITH` CTEs and `RETURNING`) |
 | [Transactions](tables.md#transactions) | `BEGIN [TRANSACTION] [READ ONLY]`, `COMMIT`, `ROLLBACK` |
@@ -48,6 +48,10 @@ See [Tables and maintenance](tables.md), [Parquet files](parquet.md), [CSV files
 
 ```sql
 SET VARIABLE since = (SELECT max(day) FROM loads);
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE SEQUENCE ids START 100;
+INSERT INTO visits SELECT NEXTVAL('ids'), name FROM visitors;
+
 CREATE MACRO margin(price, cost := 0) AS (price - cost) / price;
 CREATE MACRO top_customers(n) AS TABLE SELECT customer, sum(total) AS total FROM orders GROUP BY ALL ORDER BY total DESC LIMIT n;
 PREPARE recent AS SELECT * FROM orders WHERE day > getvariable('since') AND region = $region;
@@ -60,13 +64,15 @@ EXECUTE recent(region := 'eu');
 ```
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
-- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views.
+- **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
 - **Macros**: A form for each number of parameters (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. An argument's columns are always those of the query that calls the macro.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory` and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
-- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, and macros, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
+- **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It stands for the type it had when the statement ran, so dropping it does not affect what was made with it.
+- **Sequences**: `NEXTVAL`, `CURRVAL`, and `SETVAL`, with `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, and `CYCLE`. Numbers follow the row order of an ordered subquery. A table scan has no guaranteed order. `ROLLBACK` does not return numbers.
+- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
-- **Views** can't use macros, variables, or temporary tables, since other sessions and engines read them.
+- **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 
 | Option | Default | Description |
 |---|---|---|
@@ -189,6 +195,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
+- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.
 - **`COLLATE`**: Lists and structs, `mode`, and `GLOB` compare text without its collation, and `CREATE TABLE AS` does not store it.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
@@ -204,7 +211,8 @@ The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
-- `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`
+- `rowid`
+- `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries inside lambdas and map-producing aggregate functions
 
 ## `VARIANT`
