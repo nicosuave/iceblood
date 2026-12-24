@@ -59,13 +59,27 @@ ORDER BY revenue DESC, o_orderdate
 LIMIT 10;
 ```
 
-With TPC-H's table proportions, the engine is designed to run it in these stages. `EXPLAIN ANALYZE` prints the stages that actually ran.
+`EXPLAIN ANALYZE` at SF1, over one Parquet file per table, shows these stages:
 
-1. **Metadata**: The three tables are opened concurrently. Manifests give row counts and column bounds for the first estimates.
-2. **`customer`**: The smallest input runs first and returns the `c_custkey` values of one market segment.
-3. **`orders`**: The scan filters on `o_orderdate` and on the set of customer keys. No other column of `customer` is used and the scan applies its unique keys exactly, so that join is removed.
-4. **`lineitem`**: The `o_orderkey` values of the remaining orders become a filter on `l_orderkey`, which prunes files, row groups, and pages where the layout allows. `l_orderkey` and `l_shipdate` are filter columns; `l_extendedprice` and `l_discount` are payload, which the scheduler may defer until the filters have run.
-5. **Probe, aggregate, top-N**: The same pipeline probes the `orders` hash table and aggregates into per-worker group tables. These are merged, and a bounded heap keeps ten rows.
+| Stage | Expected rows | Actual rows | Runtime filter applied |
+|---|---:|---:|---|
+| 1. Read metadata for statistics | | | |
+| 2. Scan `customer` | 15,000 | 30,142 | |
+| 3. Scan `orders` | 728,798 | 147,126 | `o_custkey` in the keys of stage 2 |
+| 4. Scan `lineitem` | 3,223,866 | 30,519 | `l_orderkey` in the keys of stage 3 |
+| 5. Join and aggregate | 156,640 | 11,620 | |
+| 6. Top 10 | | 10 | |
+
+- **Expected rows** of a scan count only the predicates in the query, not the keys from earlier stages.
+- **`customer`** runs first as the smallest input. No other column of it is needed and the scan of `orders` applies its unique keys exactly, so it is dropped from the join.
+- **`orders`** runs next: its estimate, reduced by the customer keys, is well below that of `lineitem`.
+- **`lineitem`** is filtered by `l_shipdate` and the order keys inside the scan. `l_extendedprice` and `l_discount` are payload, which the scheduler may defer until the filters have run.
+- **Join**: Few `lineitem` rows are left, so they become the build side, and the `orders` rows from stage 3 probe them. The same pipeline aggregates into groups. A bounded heap then keeps ten rows.
+
+The keys prune no row groups here, because the order keys and customer keys that qualify are spread over the whole key range. On a layout clustered by the join key they also prune files, row groups, and pages.
+
+> [!NOTE]
+> Row counts are from the [WebAssembly build](webassembly.md), which uses the same planner, on data from DuckDB's `dbgen`. Iceberg tables take their statistics from manifests instead of footers. Other scale factors and layouts can change the order of stages.
 
 ## Table metadata
 
@@ -118,7 +132,7 @@ flowchart LR
     Run --> Keys["Derive runtime filters<br/>from its join keys"]
     Keys --> Est
     Pick -->|no| Order["Order remaining joins"]
-    Order --> Probe["Build hash tables,<br/>scan the probe side"]
+    Order --> Probe["Build join indexes,<br/>run the probe pipeline"]
 ```
 
 - **Selection**: An input runs early if at most 100,000 rows are expected, or a tenth of the largest input, or if it has to be materialized in any case, like an aggregate. The cheapest runs first.
