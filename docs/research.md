@@ -40,6 +40,8 @@ Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB
 
 Worker counts, idle workers and I/O apart from decoding: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
 
+Worker counts, idle workers and I/O apart from decoding: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
+
 ## Bytes read against DuckDB 2.0.1
 
 TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` with 20 ms to first byte. Single runs.
@@ -100,6 +102,23 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2 |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
 | R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it matters only on networks with jumbo frames. D's is an open pull request |
+
+## Worker and I/O scheduling
+
+Ranked by expected gain. Sources, commits and measurements: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| H1 | Idle workers block and are woken per unit of work (D `task_scheduler.cpp`, CH `ExecutorTasks.cpp`) | D checks for completion under the completion's own lock before it parks. CH wakes one thread, which wakes the next | **Missing:** an idle worker sleeps 50 µs and rescans under the scan's mutex, or polls its own loop for 2 ms. Link-bound scan, 3 cores: 16 workers use 2.7 times the CPU of one, and a 2 ms sleep removes two thirds of the excess |
+| H2 | Workers per scan grow with runnable work (CH lazy CPU slots, Trino `SplitConcurrencyController`, Velox `ScaledScanController`) | CH stops when threads are idle. Trino caps growth by free memory | **Missing:** every scan starts all workers. At 88 MB/s one worker is as fast as 16 |
+| H3 | Receiving goes on while all workers decode (D ASYNC pool, CH I/O runner, AnyBlob retrievers) | CH: one privileged row group, against deadlock on a full budget | **Missing:** a worker's sockets wait until it has decoded its unit. Any worker may decode what landed. Needs a trial above 1 GB/s |
+| H4 | CPU slots shared by running queries, returned while blocked (CH `ConcurrencyControl`, Trino `FairScheduler`) | CH: at least one slot a query; nested executors don't count twice | **Missing:** each query's worker count is fixed when its engine process starts |
+| H5 | Retrieval held to the speed of processing (AnyBlob 4.3, SR `connector_scan_operator.cpp`) | SR keeps a floor on slow storage | **Differs:** bounded only by the scan's memory budget (R8). Costs memory, not time |
+| H6 | Units shrink toward the end of a scan (Umbra, 2 ms morsels) | | **Missing:** row groups are split evenly at the start (R12) |
+| H7 | Time slices, with priority falling by CPU time used (Umbra, SR driver queue, Trino) | SR: a level that was long empty is caught up | Different by design: queries are processes, so the operating system does it |
+| H8 | Queues by cached bytes and NUMA node, with stealing (D `scan_affinity_queue.cpp`, HyPer) | D: a window of 256 jobs, and a pass over all shards before giving up | **Missing:** one queue and one mutex a scan. For warm data on many cores |
+| H9 | Pin workers to cores (D `pin_threads`) | From 64 threads, Linux with glibc, a wide enough affinity mask, never I/O threads | **Missing**, for machines of that size only |
+| H10 | io_uring for sockets | | **Set aside:** its authors measured 1.1 times as a drop-in for epoll, and TLS still copies |
 
 ## Worker and I/O scheduling
 
@@ -231,6 +250,8 @@ Ranked by expected gain. Sources, commits and measurements: [CPU and I/O schedul
 | J31 | Text join keys passed on by a semi join (ours; sideways information passing) | Only when at most half the rows are likely to stay | Built: `among_texts`. A scan can't take them, as each table numbers its texts its own way |
 | J32 | One look for duplicates in a chain of `UNION`s (D `SetOperationNode`, which has any number of children) | A `UNION ALL` between two plain ones must keep its own duplicates only above the last `UNION` | Built another way: `only_distinct` and `repeated` in `rewrite.blood` drop the inner steps, those of nested `SELECT DISTINCT` and of filters and columns between them too |
 | J33 | A `WITH` query read by several places, given to each instead of run once (D `CTEInlining`) | D copies where the query has a limit and never a grouping, a distinct or a window; views always | Built: `read_apart`, only for tables with cheap filters and renamed columns on top, with or without a limit. Scans that read the same are put together again (`twins.blood`, `fuse.blood`). Without it, plain Parquet files named in a `WITH` were kept in memory whole: TPC-DS SF10 Q88 took 2.0 s instead of 0.09 |
+| J38 | A `WITH` query or scalar subquery that is one row of constants is folded into every reader (D `CTEInlining` with `EndsInDummyScan`, then `ExpressionRewriter`) | D: never volatile, `MATERIALIZED` or with side effects; an expression that fails is left in place | Built: `pkg/engine/constants.blood`, under shortcut `apart`. Only what folds to literals counts, so nothing volatile does. `MATERIALIZED` is folded too, as there is nothing to materialize |
+| J39 | Min and max of the build side of an inequality join bound the probe side's scan (D `JoinFilterPushdownOptimizer`, which takes comparisons of plain columns) | Not for joins that keep unmatched probe rows; a bound that fails to compute is dropped | Built: `learn_ranges` and `learn_hung_ranges` in `pkg/engine/region.blood`, under shortcut `keys`. **Goes further** than D: bounds may be expressions (`t.day - 16`, casts, `interval`), and `LEFT JOIN` and `EXISTS` conditions count. A finished input of one row has its values put into the remaining conditions, so `OR` and `IN` prune as well (Databricks does so between stages, PVLDB 17, p. 3947). With several rows only the envelope of their ranges is passed. Checked by `sql-compare/range_joins.py` |
 | J34 | `ASOF` joins (D `PhysicalAsOfJoin`, `PlanAsOfLoopJoin`) | D sorts both sides and merges them, or with few left rows or a condition that isn't a comparison joins everything and keeps the best row | Built another way: only the right side is ordered, inside each key of the ordinary join index, and each left row halves its way to its match, so the left side streams (`Index.nearest`). Conditions over both sides besides the one inequality take all pairs and the first of each, as in D (`nearest_of_all`). Not for text or numbers past 64 bits, nor such conditions in `RIGHT` and `FULL` |
 | J35 | `POSITIONAL` joins (D `PhysicalPositionalJoin`) | D zips two streams that keep their order | Built another way: scans end in any order here, so rows are numbered by their place in the files or by the query's order, and joined by number (`positional.blood`). Slower: 1.6 s against 0.6 for two tables of 15 million rows |
 | J36 | A profile of the whole statement for tools: phases, operators, storage requests (D `enable_profiling`, `profiling_output`, [metrics](https://duckdb.org/docs/2.0/dev/metrics)) | D measures more with a wider `profiling_coverage`, since measuring costs time | Built: `pkg/trace`, `--profile`, `--profile-output`, `Iceblood-Profile`. **Differs:** a tree of spans with start times rather than D's totals for each operator, requests one by one, and values left out of the SQL. No choice of metrics, and no HTML or graph output |

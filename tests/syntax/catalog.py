@@ -18,7 +18,9 @@ QUERIES = ["from information_schema.tables where table_schema in ('a', 'b', 'mai
            "from duckdb_tables()", "from duckdb_columns() where not internal", "from duckdb_views() where not internal", "from duckdb_schemas() where schema_name in ('a', 'b')", "from pragma_table_info('a.t')", "from pragma_table_info('own')", "from pragma_show('a.t')",
            "select table_schema, count(*) as n from information_schema.columns where data_type = 'INTEGER' and table_schema in ('a', 'b', 'main') group by table_schema",
            "select t.table_name, c.column_name from information_schema.tables t join information_schema.columns c using (table_schema, table_name) where t.table_type = 'VIEW' and table_schema in ('b', 'main')",
-           "pragma table_info('b.v')", "pragma table_info(a.t)"]
+           "from duckdb_keywords()", "from duckdb_constraints() where schema_name in ('a', 'b')", "from duckdb_indexes()", "from duckdb_temporary_files()", "from duckdb_variables()", "from duckdb_sequences()",
+           "select distinct lower(type_name) as type_name, logical_type, type_category from duckdb_types() where logical_type not in ('BIGNUM', 'TYPE') and lower(type_name) not like '%time zone' and type_name not ilike 'parquet_variant'",
+           "select extension_name, loaded, installed from duckdb_extensions() where extension_name in ('json', 'parquet', 'core_functions')", "pragma table_info('b.v')", "pragma table_info(a.t)"]
 REFUSED = ["from pragma_table_info('a.nothing')", 'from pragma_table_info()', 'from duckdb_tables(1)', 'from information_schema.nothing', 'pragma table_info']
 
 def run(q):
@@ -31,7 +33,7 @@ for q in DDL:
     if code: sys.exit(f'{q}\n{err}')
 for q in SESSION.split(';'): C.execute(q)
 
-def text(v): return 'NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v)
+def text(v): return 'NULL' if v is None else '[' + ', '.join(map(text, v)) + ']' if isinstance(v, list) else str(v).lower() if isinstance(v, bool) else str(v)
 
 bad = 0
 for q in QUERIES:
