@@ -22,10 +22,12 @@ c.execute(f"SET threads={x['threads']}"); c.execute(f"SET memory_limit='{x['memo
 for t in sorted(os.listdir(x['lake'])):
     c.execute(f"CREATE VIEW {t} AS FROM read_parquet({sorted(glob.glob(x['lake'] + '/' + t + '/data/**/*.parquet', recursive=True))!r})")
 norm = lambda v: f"{v:.6g}" if isinstance(v, float) else str(v)
+loaded = set(sys.modules)
 for n, q in x['queries']:
     t = time.monotonic()
     try:
         r = c.execute(q).fetchall(); t = time.monotonic() - t
+        if set(sys.modules) - loaded: sys.exit(f'imported inside a timed run: {set(sys.modules) - loaded}')
         print(json.dumps([n, t * 1000, hashlib.md5(repr(sorted([norm(v) for v in row] for row in r)).encode()).hexdigest()]), flush=True)
     except duckdb.Error as e:
         print(json.dumps([n, None, str(e)[:200]]), flush=True)

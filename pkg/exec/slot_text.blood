@@ -1,0 +1,230 @@
+/// Lists, maps and structs that a batch holds by their parts, written as text or JSON without being bytes first. DuckDB
+/// casts child vectors to vectors of strings and joins those (`StructToVarcharCast`, `ListToVarcharCast`), and makes JSON of
+/// a document per row (`CreateValuesStruct`). Here a row is written once, into the buffer that has the whole batch.
+namespace exec
+
+/// How they are written.
+pub struct AsText {
+    /// As `to_json` does, or as a cast to text.
+    priv json: bool,
+    /// The worker's dictionary for the results.
+    priv into: u64,
+    /// What stands before each part that is a field, name included.
+    priv heads: Vec<Vec<u8>>,
+}
+
+/// Whether all parts are written alike wherever they stand: tuples, unions, variants, geometries and types that only a
+/// name tells aren't.
+priv fn writes_plainly(shape: [iceberg.Part]) -> bool {
+    for i in 0..shape.len() {
+        let good: bool = match shape[i].form {
+            .Value => !shape[i].typ.is_rich() && kind_told(shape[i].detail) is .None && type_of(shape[i].typ) is .Some(_),
+            .Struct => shape[i].size > 1 && !iceberg.is_tuple(shape, i) && !iceberg.is_union(shape, i),
+            .Map => i + 1 < shape.len() && shape[i + 1].form == .Value,
+            .List => true,
+        }
+        if !good { return false }
+    }
+    shape.len() > 1
+}
+
+/// `e`, a nested value, as text or JSON, if it is there by its parts.
+pub fn Compiler.write_slots(mut c: Compiler, e: Ex, to: Type, as_json: bool) -> Option<u32> fails { Error } {
+    if !(e.typ is .Nested(_)) || !(may_have_slots(e) || e.op is .Pack | .MapList) || !writes_plainly(c.shape(e.typ)) { return .None }
+    let .Some(r) = c.slots(e)? else { return .None }
+    let .Slot { tree, part } = c.p.meta[r.to_u64()].names else { return .None }
+    // Names are those of the type asked for, which another one's slots may stand for.
+    let shape: Vec<iceberg.Part> = c.shape(e.typ)
+    if c.p.trees[tree].shape[part].size != shape.len() || !same_words(c.p.trees[tree].shape[part..part + shape.len()], shape) { return .None }
+    for i in c.known {
+        let x: view Ins = c.p.ins[i]
+        if x.op is .Slot { ask: .Write(k), .. } && x.args[0] == r && c.p.written[k].json == as_json && c.p.meta[x.dst.to_u64()].typ == to { return .Some(x.dst) }
+    }
+    let w = AsText { json: as_json, into: c.p.owns, heads: [[] for _ in shape] }
+    for i in 0..shape.len() {
+        if shape[i].form != .Struct { continue }
+        for q in iceberg.parts_of(shape, i) {
+            let head: Vec<u8> = []
+            if as_json {
+                head.push(if q == i + 1 { '{' } else { ',' })
+                json.put_text(std.bytes.of_str(shape[q].name), mut head)
+                head.push(':')
+            } else {
+                head.push_bytes(if q == i + 1 { "{" } else { ", " })
+                push_quoted(mut head, std.bytes.of_str(shape[q].name))
+                head.push_bytes(": ")
+            }
+            w.heads[q] = move head
+        }
+    }
+    c.p.owns += 1
+    let into: u64 = w.into
+    c.p.written.push(move w)
+    .Some(c.emit(.Slot { ask: .Write(c.p.written.len() - 1), tree: tree, part: part }, [r], to, .Own(into)))
+}
+
+/// See [[Ask.Write]].
+pub fn Worker.put_written(mut w: Worker, cx: Context, all: Vec<scan.Slots>, names: [parquet.StrTable], t: Tree, part: u64, r: u32, k: u64, mut d: Reg, n: u64) {
+    let how: view AsText = cx.progs[w.branch].written[k]
+    let out: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.made, [])
+    let to = SlotText { how: how.json, base: part, key: [] }
+    let from: u64 = 0
+    for i in 0..n {
+        let p: i64 = w.regs[r.to_u64()].vals[i]
+        if has_slot(all[part], p) { to.body(how, all, t, w.own, cx.dicts, names, part, p.to_u64(), true, mut out) } else { d.set_null(i) }
+        d.vals[i] = (out.len() - from).to_i64()
+        if out.len() - from > LARGE && !w.fits(out.len() - from) || out.len() > w.most && !w.fits_all(out.len()) {
+            // The query fails.
+            for j in i..n { d.vals[j] = 0 }
+            break
+        }
+        from = out.len()
+    }
+    w.store_run(how.into, out, mut d, n)
+    out.clear()
+    w.made = move out
+}
+
+priv struct SlotText {
+    priv how: bool,
+    /// The part that is written, from which [[AsText.heads]] counts.
+    priv base: u64,
+    priv key: Vec<u8>,
+}
+
+/// Writes slot `at` of part `i`. `listed` is as in [[show_body]].
+priv fn SlotText.part(mut x: SlotText, w: AsText, all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dicts: Vec<parquet.StrTable>, names: [parquet.StrTable], i: u64, at: u64, listed: bool, mut out: Vec<u8>) {
+    if has_slot(all[i], at.to_i64()) { x.body(w, all, t, own, dicts, names, i, at, listed, mut out) } else { out.push_bytes(if x.how { "null" } else { "NULL" }) }
+}
+
+/// The same for one that isn't null.
+priv fn SlotText.body(mut x: SlotText, w: AsText, all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dicts: Vec<parquet.StrTable>, names: [parquet.StrTable], i: u64, at: u64, listed: bool, mut out: Vec<u8>) {
+    // Whoever keeps it refuses one that is longer than this.
+    if out.len() > 2 * LONGEST { return }
+    let s: view scan.Slots = all[i]
+    match t.shape[i].form {
+        .Value => {
+            let typ: iceberg.Type = t.shape[i].typ
+            if typ.is_bytes() {
+                let text: [u8] = string_of(own, dicts, names, t.names[i], s.vals[at])
+                if x.how { put_json_single(type_of(typ) ?? .Null, Wide.of(0), text, mut out) } else { show_leaf(typ, listed, Wide.of(0), text, mut out) }
+                return
+            }
+            let v = Wide { hi: if s.high.len() > 0 { s.high[at] } else { s.vals[at] >> 63 }, lo: s.vals[at].to_u64() }
+            if x.how { put_json_single(type_of(typ) ?? .Null, v, "", mut out) } else { show_leaf(typ, listed, v, "", mut out) }
+        }
+        .Struct => {
+            let k: u64 = i + 1
+            while k < i + t.shape[i].size {
+                out.push_bytes(w.heads[k - x.base])
+                x.part(w, all, t, own, dicts, names, k, at, false, mut out)
+                k += t.shape[k].size
+            }
+            out.push('}')
+        }
+        .List => {
+            out.push('[')
+            let from: u64 = s.vals[at].to_u64()
+            let to: u64 = from + s.lens[at].to_u64()
+            if t.shape[i + 1].form == .Value && t.shape[i + 1].typ is .Int | .Long { put_numbers(all[i + 1], from, to, x.how, mut out) } else {
+                for e in from..to {
+                    if e > from { out.push_bytes(if x.how { "," } else { ", " }) }
+                    x.part(w, all, t, own, dicts, names, i + 1, e, true, mut out)
+                }
+            }
+            out.push(']')
+        }
+        .Map => {
+            out.push('{')
+            let from: u64 = s.vals[at].to_u64()
+            for e in from..from + s.lens[at].to_u64() {
+                if e > from { out.push_bytes(if x.how { "," } else { ", " }) }
+                if !x.how {
+                    x.part(w, all, t, own, dicts, names, i + 1, e, false, mut out)
+                    out.push('=')
+                } else {
+                    let key: iceberg.Type = t.shape[i + 1].typ
+                    if key is .Text | .Json { json.put_text(string_of(own, dicts, names, t.names[i + 1], all[i + 1].vals[e]), mut out) } else {
+                        let one: Vec<u8> = std.mem.replace<Vec<u8>>(mut x.key, [])
+                        one.clear()
+                        let k: view scan.Slots = all[i + 1]
+                        show_leaf(key, true, Wide { hi: if k.high.len() > 0 { k.high[e] } else { k.vals[e] >> 63 }, lo: k.vals[e].to_u64() }, if key.is_bytes() { string_of(own, dicts, names, t.names[i + 1], k.vals[e]) } else { "" }, mut one)
+                        json.put_text(one, mut out)
+                        x.key = move one
+                    }
+                    out.push(':')
+                }
+                x.part(w, all, t, own, dicts, names, i + 2, e, false, mut out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+/// Makes JSON of values that aren't nested, `json_object('a', a)`, for all of `n` rows. False if `call` needs more than that.
+pub fn Worker.write_objects(mut w: Worker, cx: Context, names: [parquet.StrTable], call: TextCall, mut out: Vec<u8>, mut d: Reg, n: u64) -> bool {
+    let keyed: bool = call.v >= 2
+    let varying: u64 = 0
+    for k in 0..call.args.len() {
+        let g: view TextArg = call.args[k]
+        if g.typ is .Nested(_) || keyed && k % 2 == 0 && (g.reg is .Some(_) || g.null) { return false }
+        if g.reg is .Some(_) { varying += 1 }
+    }
+    // What a dictionary's texts give is remembered.
+    if varying < 2 || call.v == 0 { return false }
+    // What stands before each value that varies, and after the last.
+    let between: Vec<Vec<u8>> = [[]]
+    if call.v is 1 | 2 { between[0].push(if keyed { '{' } else { '[' }) }
+    let which: Vec<u64> = []
+    for k in 0..call.args.len() {
+        let g: view TextArg = call.args[k]
+        let z: u64 = which.len()
+        if k > 0 { between[z].push(if keyed && k % 2 == 1 { ':' } else { ',' }) }
+        if g.reg is .Some(_) {
+            which.push(k)
+            between.push([])
+        } else if g.null { between[z].push_bytes("null") } else if g.typ.is_bytes() { put_json_single(g.typ, Wide.of(0), g.s, mut between[z]) } else { put_json_single(g.typ, Wide.of(g.v), "", mut between[z]) }
+    }
+    let last: u64 = which.len()
+    if call.v is 1 | 2 { between[last].push(if keyed { '}' } else { ']' }) }
+    let from: u64 = 0
+    for i in 0..n {
+        if !d.bad || !bit(d.err, i) {
+            for z in 0..last {
+                out.push_bytes(between[z])
+                let g: view TextArg = call.args[which[z]]
+                let y: view Reg = w.regs[(g.reg ?? 0).to_u64()]
+                if y.nulls && !bit(y.valid, i) {
+                    out.push_bytes("null")
+                    continue
+                }
+                put_json_single(g.typ, if g.typ.is_bytes() { Wide.of(0) } else { y.at(i) }, if g.typ.is_bytes() { w.arg_text(cx, names, g, i) } else { "" }, mut out)
+            }
+            out.push_bytes(between[last])
+        }
+        d.vals[i] = (out.len() - from).to_i64()
+        if out.len() - from > LARGE && !w.fits(out.len() - from) || out.len() > w.most && !w.fits_all(out.len()) {
+            for j in i..n { d.vals[j] = 0 }
+            break
+        }
+        from = out.len()
+    }
+    true
+}
+
+/// Writes the whole numbers in slots `from..to`, which are alike in JSON and text but for the blank between them.
+@overflow(wrap)
+priv fn put_numbers(s: scan.Slots, from: u64, to: u64, close: bool, mut out: Vec<u8>) {
+    for e in from..to {
+        if e > from {
+            out.push(',')
+            if !close { out.push(' ') }
+        }
+        if s.nulls && !bit(s.valid, e) {
+            out.push_bytes(if close { "null" } else { "NULL" })
+            continue
+        }
+        if s.vals[e] < 0 { out.push('-') }
+        push_number(s.vals[e].unsigned_abs(), 1, mut out)
+    }
+}
