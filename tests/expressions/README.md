@@ -5,6 +5,8 @@ The measurements behind [the research](../../docs/research/expressions-strings-j
 | Script | What it does |
 |---|---|
 | `speed.py BINARY [REGEX]` | Times 60 queries over 1.5 million events, 4 threads each, best of 4: iceblood, DuckDB, and the ratio. About two minutes; `REGEX` picks queries by name. |
+| `calls.py BINARY [REGEX]` | Nanoseconds per row of 70 functions and casts over 10 million generated rows whose values mostly differ, 4 threads each: iceblood, DuckDB, and the ratio, worst first. About four minutes. Its table of 1.3 GB stays in the temp folder. |
+| `replaced.py BINARY SEED N` | `regexp_replace` with constant patterns and replacements against DuckDB, over pages with and without a dictionary, printed, grouped, filtered and nested. |
 | `anchored.py BINARY SEED N` | `regexp_replace`, `regexp_extract` and `regexp_matches` against DuckDB with random patterns that mostly are matched without an automaton, over 3,000 texts like URLs. |
 | `prune.py BINARY [REGEX]` | Row groups that each predicate leaves to read, of 30, and the bytes read for all columns, in both, and `DIFFER` when the counts of rows do. |
 | `ranges.py BINARY SEED N` | Random filters and joins on functions of times and texts, near changes of clocks and in several session zones, against DuckDB, over Iceberg tables of small files. Then how many files such filters open. Also needs `pyiceberg[sql-sqlite,pyiceberg-core]`. |
