@@ -24,6 +24,8 @@ with the peak memory of iceblood's process.
 
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` over UUIDs stored as text with and without `id-texts`, and in DuckDB.
 
+`repeated_values_speed.py BIN...` times `count(DISTINCT)` over integers and texts that repeat 5 to 8 times, far apart, without and with 200 groups, with peak RSS, in each build and in DuckDB.
+
 `heavy_first_speed.py BIN...` times distinct aggregates of many small groups after a few heavy ones, in each build and in DuckDB.
 
 `fan_out_speed.py BIN...` times a join that turns each row of one row group into 200, as a branch of `UNION ALL`, in each build and in DuckDB.
