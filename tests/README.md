@@ -48,6 +48,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [writes](writes/README.md) | `CREATE TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `TRUNCATE`, and commits through a REST catalog |
 | [maintenance](maintenance/README.md) | Tables that iceblood has maintained, read by other engines |
 | [spark](spark/README.md) | Spark and iceblood changing the same tables in turn through a REST catalog. Needs Java and Maven |
+| [security](security/README.md) | Attacks on servers and through catalogs, each of which has to be refused |
 | [lint](lint/README.md) | Blood's linter, against a list of what was there before |
 
 A pull request that says "compared with DuckDB" or "read back with PyIceberg" adds the script that did it, here,
