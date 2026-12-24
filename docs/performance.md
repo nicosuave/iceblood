@@ -38,7 +38,7 @@ Reading the output:
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
 - **`memory`**: Peak private memory of the process (RSS without mapped files; footprint on macOS), sampled every 10 ms, and the part of it that was cache. Then the peak of what is counted: tables and hash tables, bytes fetched but not decoded, and delete bitmaps. The peaks need not coincide.
 - **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. High time to first byte indicates store latency; long receive time indicates a bandwidth bound.
-- **`workers decoded ... waited`**: Wall time summed over worker threads. `decoded` covers the scan's jobs without the pipeline steps after it, so it includes time without a core when there are more threads than cores. On Linux the line also gives the CPU time of the scan's workers, network code and later steps included, and how long they were runnable without a core.
+- **`workers decoded ... waited`**: Wall time summed over worker threads. `decoded` covers the scan's jobs without the pipeline steps after it, so it includes time without a core when there are more threads than cores. Workers have nothing to do when they decode faster than data arrives, or when what is left can't be split further. On Linux the line also gives the CPU time of the scan's workers, network code and later steps included, and how long they were runnable without a core.
 - **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
 - **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
 
@@ -91,7 +91,7 @@ sort 1 keys
 The number of concurrent bulk reads adapts to the link, between 8 and 256 connections per process:
 
 - **Bandwidth-bound**: The limit starts at 32 connections (two per worker on larger machines) and rises only while delivered bandwidth rises with it. If a higher limit lowers bandwidth, as on many client links, it is reduced.
-- **Latency-bound**: The limit doubles within a round trip while requests spend most of their time waiting for the first byte.
+- **Latency-bound**: The limit grows 2 to 4 times within a round trip while requests spend most of their time waiting for the first byte, or while connections run near S3's per-connection rate.
 - **Small requests**: Reads up to 64 KiB, `HEAD` requests, and catalog calls are exempt, so footers and page indexes never queue behind column data. Reads under 1 MiB count for part of a connection.
 - **Sharing**: Connections are divided evenly among the workers that issue requests. A worker with more reads queued than its share, as for the last row group of a scan, also uses connections that the others leave idle.
 

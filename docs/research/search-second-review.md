@@ -185,7 +185,7 @@ The size was the open question. A directory entry grows by the pairs beyond the 
 
 ## Hybrid ranking
 
-There is no function that fuses a text and a vector ranking. SQL can express it with two subqueries, a full join and window functions.
+There was no function that fuses a text and a vector ranking when this was written; `fuse(..)` was built since. SQL can express it with two subqueries, a full join and window functions.
 
 | Engine | Methods |
 |---|---|
