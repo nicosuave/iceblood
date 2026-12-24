@@ -89,6 +89,7 @@ sql-compare/text_cmp.py 1 300
 sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 sql-compare/repeats.py 1 150
+sql-compare/relisted.py 1 100
 reals/check.py 1 60
 match/compare.py 1 1500
 writes/dml_random.py 1 350
