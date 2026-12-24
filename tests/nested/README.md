@@ -21,6 +21,7 @@ and ends with an error when more differ than the known ones below.
 - `speed.py BIN LAKE LINEITEM.parquet`: times of queries that build lists, over TPC-H.
 - `lits.py BIN [options]`: list, struct and map literals, slices, and their order. Two lines differ, both from how DuckDB prints.
 - `made.py BIN SEED N`: random expressions that make texts, lists and structs over several batches, for reading parts of them, groups, joins, DISTINCT, set operations, windows and COPY. Needs no tables.
+- `apart.py BIN SEED N`: random lists and structs put together from columns and each other, then taken apart: fields, elements, UNNEST of up to three lists, lambdas that give or filter structs, groups, joins and text. Needs no tables.
 - `shown.py BIN SEED N [OTHER BIN]`: random lists, maps and structs as text, in order, and the least and greatest. With another build, both must give the same answers. Needs no tables.
 - `u.py`, `hand.py BIN`: UNNEST by hand. `u.py` prints DuckDB's answers, `hand.py` compares the same queries. Both use `nf.py`, which makes a small table with a list `l`, a map `m` and a struct `s`. Four differ, all known: two lists in one UNNEST, which DuckDB refuses; `WITH ORDINALITY` without an order; a null in a list, which Python prints as `None`; and `LATERAL (SELECT ...)`, which iceblood does not have.
 

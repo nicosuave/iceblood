@@ -11,4 +11,5 @@ What [docs/research/parquet-decoding.md](../../docs/research/parquet-decoding.md
 | `lists.py BINARY` | Strings in lists as `DELTA_LENGTH_BYTE_ARRAY`, in several page sizes and versions: answers against DuckDB |
 | `row_groups.py BINARY S3SIM DIR [LATENCY_US CONN_MBPS TOTAL_MBPS]` | One table with four row group sizes, read from the simulated S3 server |
 | `alp.py BINARY` | Reads `alp.parquet` and compares the ALP column with its plain copy |
+| `wide_footers.py DIR BINARY...` | Cold queries on an Iceberg table of 8 files with 301 columns and 200 row groups each, where footers are most of the work, for one or more builds; compares answers (also needs `pyiceberg`) |
 | `alp.parquet` | 2,000 rows written by parquet-rs 60.2.0: `i` plain, `d` ALP (encoding 10), `e` plain with the same values as `d`, every 500th a NaN |

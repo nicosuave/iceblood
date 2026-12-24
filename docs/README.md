@@ -11,7 +11,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Notebook](notebook.md) | `iceblood notebook`: SQL and Markdown cells in a native window, file format, and shortcuts |
 | [SQL reference](sql.md) | Supported statements, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
 | [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
-| [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (568/569) |
+| [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (569/569) |
 | [Storage and catalogs](storage.md) | `ATTACH`, `CREATE SECRET`, `init.sql`, REST catalogs, AWS Glue/S3 Tables, cloud credentials, and troubleshooting |
 | [Parquet files](parquet.md) | Querying standalone Parquet files (`read_parquet`, globs, Hive partitioning) and writing with `COPY` |
 | [JSON files](json.md) | Querying JSON and NDJSON files (`read_json`, `read_ndjson`), schema inference, and options |

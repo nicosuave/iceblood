@@ -14,12 +14,12 @@ for name,n in [('a',150_000),('b',40_000),('e',300)]:
           ((hash(i,14)%20000)::int/8.0)::double x, date '2020-01-01'+(hash(i,15)%4000)::int d, (hash(i,16)%100000)::decimal(12,2)/100 m, hash(i,17)%2=0 b
           from range({n}) t(i)) to '{D}/{name}.{os.getpid()}' (format parquet, row_group_size 20000)""")
         os.replace(f'{D}/{name}.{os.getpid()}',f'{D}/{name}.parquet')
-V=['u','u','u','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)',"case when g=1 then u end",'length(s)']
+V=['u','u','u','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)','n::hugeint*id','(id%1000)*9007199254740993::hugeint*n',"case when g=1 then u end",'length(s)']
 # Other aggregates of distinct numbers. The doubles are multiples of 1/8, so their sums are exact in any order.
 X=['n','n','k','id','id%1000','n%1000','m','x','x','k::double','(id%1000)*9007199254740993','-n','n::hugeint*id',"case when g=1 then n end",'length(s)']
 F=['sum','sum','sum','avg','avg','stddev_samp','var_pop','count','min','max']
 def gen():
-    keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3','greatest(id//3,40000)'],C([0,1,1,2,2,3]))
+    keys=R.sample(['g','p','ev','lower(ev)','b','k','id%3','s','n%7','d','id//3','id//20000','greatest(id//3,40000)'],C([0,1,1,2,2,3]))
     where=lambda: C(['','','',f' where k<{C([1,20,150])}'," where regexp_matches(ev,'^e[1-4]')",' where id<0',' where u is not null'])
     one=lambda: f"select * from '{D}/{C('aaabbe')}.parquet'{where()}"
     src=C([one(),one(),' union all '.join(one() for _ in range(C([2,3,5]))),f"select x.* from '{D}/a.parquet' x join '{D}/e.parquet' y on x.k=y.k where y.id<100",

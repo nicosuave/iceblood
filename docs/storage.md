@@ -222,7 +222,7 @@ Configuration variables:
 - **Applies to AWS catalogs**: The same chain signs requests to AWS Glue and S3 Tables.
 - **MFA & `aws login`**: Profiles requiring MFA prompts or `aws login` should use a profile configured with `credential_process = aws configure export-credentials --profile NAME`.
 
-This credential chain is verified against boto3 across 1,000+ configuration combinations using local mock servers for S3, STS, SSO, ECS, and IMDS in [tests/cloud-stores](../tests/cloud-stores), though it has not yet been tested against live AWS endpoints.
+This credential chain is verified against boto3 across 1,000+ configuration combinations using local mock servers for S3, STS, SSO, ECS, and IMDS in [tests/cloud-stores](../tests/cloud-stores), though most of its providers have not been tested against live AWS endpoints.
 
 ## Troubleshooting
 
@@ -239,4 +239,4 @@ This credential chain is verified against boto3 across 1,000+ configuration comb
 | `can't connect` | Check `AWS_ENDPOINT_URL`, `ICEBERG_CATALOG_URI`, proxy settings, or firewall rules. For self-signed/internal CAs, set `AWS_CA_BUNDLE`. |
 
 > [!NOTE]
-> Aside from public Google Cloud Storage objects, cloud backends have primarily been verified against emulators and simulators. Failures against live cloud services may indicate a bug in iceblood.
+> Aside from AWS S3 Tables (read-only) and public Google Cloud Storage objects, cloud backends have primarily been verified against emulators and simulators. Failures against live cloud services may indicate a bug in iceblood.

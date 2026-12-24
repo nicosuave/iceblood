@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """count(*) over a table with 300 MB of position delete files, which is all that the query reads.
 
-usage: S3SIM=.. large_deletes.py ICEBLOOD.. [--rounds N] [--net OPTIONS] [--no-sizes]
+usage: S3SIM=.. large_deletes.py ICEBLOOD.. [--rounds N] [--workers N] [--net OPTIONS] [--no-sizes]
 
 Four delete files of 13 to 132 MB with incompressible positions, one for each data file, in row groups of 1M rows. The store waits 100 ms and
-sends 50 MB/s over a connection, 1,200 MB/s in all: the ratio of latency to link of an EC2 instance at 25 ms and 40 Gbit/s, slow enough for a
-container of 4 cores. A second round runs over a client's link (40 ms, 88 MB/s), where nothing may get worse. `--no-sizes` leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
+sends 22 MB/s over a connection, 1,000 MB/s in all: an EC2 instance at 25 ms, 88 MB/s and 32 Gbit/s, slowed down four times for a container of
+4 cores. Runs with 4 workers and with 16. Only with more workers than files does it show what it costs when the workers that open the files
+also send all of their requests, since each has its share of the connections: whole-file requests (#493) took 1,084 instead of 1,532 ms with 4
+workers, 1,762 instead of 1,434 with 16, and were slower on S3. A client's link (40 ms, 88 MB/s) comes last, where nothing may get worse. `--no-sizes` leaves the column sizes out of the manifest. Prints medians. Needs pyiceberg."""
 import argparse,json,os,re,shutil,socket,random,statistics,subprocess,sys,tempfile,time,urllib.request
 ap=argparse.ArgumentParser(); ap.add_argument('bins',nargs='+'); ap.add_argument('--rounds',type=int,default=5)
-ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); a=ap.parse_args()
-NETS=a.net or ['latency-us=100000&jitter-us=5000&conn-mbps=50&total-mbps=1200','latency-us=40000&jitter-us=0&conn-mbps=22&total-mbps=88']
+ap.add_argument('--workers',type=int,action='append'); ap.add_argument('--net',action='append'); ap.add_argument('--no-sizes',action='store_true'); a=ap.parse_args()
+NETS=a.net or ['latency-us=100000&jitter-us=20000&conn-mbps=22&total-mbps=1000','latency-us=40000&jitter-us=0&conn-mbps=22&total-mbps=88']
 SIM=os.environ['S3SIM']; ROOT=tempfile.mkdtemp(prefix='iceblood-large-deletes-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
 from fx import DataFile,DataFileContent,FileFormat,R,Record,Work,mk,pa,pq
@@ -41,11 +43,11 @@ try:
         except OSError: time.sleep(.05)
     env={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
     op=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for net in NETS:
-        op.open(urllib.request.Request(f'http://127.0.0.1:{port}/_sim/set?{net}',data=b'',method='POST')).read(); print(net); runs={b:[] for b in a.bins}
+    for net,workers in [(n,w) for n in NETS for w in a.workers or [4,16]]:
+        op.open(urllib.request.Request(f'http://127.0.0.1:{port}/_sim/set?{net}',data=b'',method='POST')).read(); print(net,workers,'workers'); runs={b:[] for b in a.bins}
         for _ in range(a.rounds):
             for b in random.sample(a.bins,len(a.bins)):
-                r=subprocess.run([b,'--init',ROOT+'/init.sql','--workers','4','--stats','select count(*) from big.d.gone'],capture_output=True,text=True,env=env); o=r.stdout+r.stderr
+                r=subprocess.run([b,'--init',ROOT+'/init.sql','--workers',str(workers),'--stats','select count(*) from big.d.gone'],capture_output=True,text=True,env=env); o=r.stdout+r.stderr
                 if r.returncode or str(left) not in r.stdout.split(): print('WRONG',o[:500],'not',left); bad+=1; continue
                 n=o[o.index('TransportStats'):]; runs[b].append([int(re.search(r'time_us=(\d+)',o)[1])/1000,*(int(re.search(rf'\b{k}: (\d+)',n)[1]) for k in ('requests','max_inflight','bulk_limit')),int(re.search(r'\bbytes: (\d+)',n)[1])/1e6])
         for b,x in runs.items(): print('  {}: {:.0f} ms, {:.0f} requests, {:.0f} in flight, limit {:.0f}, {:.0f} MB'.format(os.path.basename(b),*map(statistics.median,zip(*x))),flush=True)
