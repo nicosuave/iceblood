@@ -14,6 +14,9 @@ queries over TPC-H's `lineitem` that want the first rows, groups or values of so
 python tests/exec/against_duckdb.py ./iceblood /data/tpch_sf1 lineitem tests/exec/first
 ```
 
+`spilled_joins.py BIN [ROUNDS [SEED]]` compares random joins that don't fit in 2 to 64 MB with DuckDB: every kind of join, on numbers
+and texts, ending in rows, totals, groups or first rows.
+
 `large_pages.py BIN LAKE QUERIES` adds up what a folder of queries takes with and without large memory pages.
 
 `range_speed.py BIN [RANGES..]` measures inequality joins against DuckDB by build side size: point in range with and
