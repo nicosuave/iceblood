@@ -55,6 +55,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sides_fused.py BIN SEED N`: UNIONs of filters and projections over the same tables, with and without `--without fuse`, and how many scans some have.
 - `outer.py BIN SEED N`: trees of outer joins below filters, joins, `IN` and `EXISTS` that reject the nulls of either side, both or neither.
 - `unions.py BIN SEED N`: a WITH query, often a UNION ALL with a constant for each side, joined to itself by numbers and texts.
+- `ordered_unions.py BIN SEED N`: `ORDER BY .. LIMIT` over `UNION ALL`, of tables split by the key or overlapping, against DuckDB and `--without bar`.
 - `sides.py BIN SEED N`: aggregates that can be computed at the same time, with and without `--without together`: sides of a UNION ALL, joined and outer-joined aggregates, scalar subqueries, and joins without an aggregate below UNION ALL. Needs the tables of mk.py.
 - `steps_mk.py BUCKET QUERIES`: 30M rows in six fact tables partitioned by day, in a bucket of s3sim, and twelve queries with independent aggregates over them.
 - `latest_mk.py BUCKET QUERIES`: two event tables in a bucket of s3sim, and queries for the latest of two timestamps of each.
