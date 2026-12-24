@@ -175,7 +175,16 @@ For a remote scan the probe side should stream, so an index over the finished bu
 - Outer joins append unmatched rows from a chain of anti joins. Semi joins are a chain of mark joins.
 - Not for volatile predicates or ones that can fail. Inputs are shared as CTEs.
 
-For a remote probe side two scans would be the wrong cost. One scan, filtered by the union of both key sets (`ScanSpec.either`), can probe both indexes per row and apply the exclusion there.
+For a remote probe side two scans would be the wrong cost, so iceblood repeats rows instead of scans (`pkg/engine/either.blood`), 4 threads:
+
+| 4M rows against | Before | Now | DuckDB 2.0.1 |
+|---|---:|---:|---:|
+| 1,000, `s.o = d.i OR s.o = d.j` | 14.4 s | 24 ms | 1,553 ms |
+| 1,000, `s.o = d.i OR s.h = d.j` | 18 s | 165 ms | |
+| 10, `s.o = d.i OR s.h = d.j` | 190 ms | 190 ms | |
+| 2, `s.o = d.i OR s.h = d.j` | 81 ms | 187 ms | |
+
+In the first, each row of `d` comes once per distinct key, and `s` streams through a plain hash join that also filters its scan. In the others `s` comes once a branch, which costs more than comparing all pairs below about 10 rows. The scan of a repeated side isn't filtered by the keys yet: `ScanSpec.either` could take the union of both key sets.
 
 ## Build side
 
