@@ -1,6 +1,6 @@
 """sizes.py ICEBLOOD [ROWS..]: hash joins of 10 million rows with builds of ROWS rows, beside DuckDB, on local files.
 
-Keys are dense, scattered (hashed, so no bitmap or range can stand for them), text, or a pair; all or a tenth of the rows
+Keys are dense, scattered (hashed, so no bitmap or range can stand for them), or a pair; all or a tenth of the rows
 have a match, and joins are inner, left, anti or null-safe. Prints ms, best of 4 warm runs in one process, 4 threads.
 Needs pyarrow, numpy and duckdb 2.0.1.
 """

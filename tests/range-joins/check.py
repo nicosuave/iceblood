@@ -80,7 +80,7 @@ SHAPES = [
     ('CTE read twice, date arithmetic', D + "SELECT (SELECT max(d) FROM t), count(*), sum(v) FROM s, t WHERE s.day >= t.d - 2 AND s.day < t.d", 8),
     ('CTE read twice, text to TIMESTAMPTZ', D + "SELECT (SELECT max(d) FROM t), count(*), sum(v) FROM s, t WHERE s.tz >= CAST(CAST(t.d - 2 AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ) AND s.tz < CAST(CAST(t.d AS VARCHAR) || ' 00:00:00 UTC' AS TIMESTAMPTZ)", 8),
     ('CTE read twice, minus INTERVAL', E + "SELECT (SELECT count(e) FROM t), count(*), sum(v) FROM s, t WHERE s.tz >= e - INTERVAL '2 days' AND s.tz < e", 8),
-    ('LEFT JOIN ON a scalar subquery', E + SUM + "t3 r LEFT JOIN s ON s.k = r.k AND s.ts >= (SELECT e AT TIME ZONE 'UTC' FROM t) - INTERVAL '2 days'", 208),
+    ('LEFT JOIN ON a scalar subquery', E + SUM + "t3 r LEFT JOIN s ON s.k = r.k AND s.ts >= (SELECT e AT TIME ZONE 'UTC' FROM t) - INTERVAL '2 days'", 200),
     ('LEFT JOIN', SUM + f't1 t LEFT JOIN s ON {ON}', 8),
     ('LEFT JOIN with a key', SUM + f't1 t LEFT JOIN s ON s.k = t.k AND {ON}', 8),
     ('EXISTS over the small side', SUM + f's WHERE EXISTS (SELECT 1 FROM t1 t WHERE {ON})', 8),
