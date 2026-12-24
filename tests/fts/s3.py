@@ -7,8 +7,9 @@ D=tempfile.gettempdir(); root=os.path.join(D,'hns3'); shutil.rmtree(root,ignore_
 class Local(PyArrowFileIO):
     """Reads and writes s3://BUCKET/KEY as root/BUCKET/KEY."""
     def at(self,x): return 'file://'+x.replace('s3://',root+'/')
-    def new_input(self,x): return super().new_input(self.at(x))
-    def new_output(self,x): return super().new_output(self.at(x))
+    # Manifests and snapshots name a file by its location, which must stay that of the bucket.
+    def new_input(self,x): f=super().new_input(self.at(x)); f._location=x; return f
+    def new_output(self,x): f=super().new_output(self.at(x)); f._location=x; return f
 sys.modules['local_io']=types.ModuleType('local_io'); sys.modules['local_io'].Local=Local
 c=SqlCatalog('x',uri=f'sqlite:///{root}/cat.db',warehouse='s3://hn',**{'py-io-impl':'local_io.Local'}); c.create_namespace('m'); t=None
 for f in sorted(glob.glob(os.path.join(D,'hn/lake/hn/data/*.parquet'))):
