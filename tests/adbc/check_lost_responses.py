@@ -1,4 +1,4 @@
-"""Commits whose response is lost while the server forgets the outcome. It has its own server, which drops connections."""
+"""Lost responses: commits whose outcome the server forgets, and statements on pooled connections. It has its own server, which drops connections."""
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -7,6 +7,7 @@ import pyarrow as pa
 from common import *
 
 drops = commits = 0
+runs = []
 ROWS = pa.record_batch([pa.array([1])], names=["n"])
 
 
@@ -33,7 +34,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global drops, commits
-        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         if self.path == "/v1/transaction":
             return self.answer(200, b'{"id":"abc","idle_seconds":60}')
         if self.path == "/v1/transaction/commit":
@@ -45,6 +46,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(404, b'{"error":{"message":"no such transaction","sqlstate":"25P01"}}')
         if self.path == "/v1/transaction/rollback":
             return self.answer(200, b"{}")
+        runs.append(body)
+        if drops:
+            drops -= 1
+            self.close_connection = True
+            return None
         out = pa.BufferOutputStream()
         with pa.ipc.new_stream(out, ROWS.schema) as writer:
             writer.write_batch(ROWS)
@@ -60,6 +66,18 @@ for lost, state in ((0, "25P01"), (1, "08007"), (2, "08007")):
     drops, commits = lost, 0
     refuse(f"{lost} responses lost, outcome forgotten", conn.commit, state)
     check(f"{lost + 1} commit requests", lambda: commits == lost + 1 or [][0])
+conn.rollback()
+conn.adbc_connection.set_autocommit(True)
+# The first statement leaves a connection in the pool.
+for sql, times in (("select 1", 2), ("insert into t values (1)", 1), ("with a as (select 1) insert into t from a", 1)):
+    query(conn, "select 0")
+    drops = 1
+    runs.clear()
+    if times == 2:
+        check(f"retried: {sql}", lambda: query(conn, sql))
+    else:
+        refuse(f"not retried: {sql}", lambda: query(conn, sql), "was lost")
+    check(f"received {times} times", lambda: runs == [sql] * times or [][0])
 conn.close()
 server.shutdown()
 finish()
