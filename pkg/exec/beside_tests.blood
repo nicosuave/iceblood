@@ -1,0 +1,130 @@
+/// Joins whose build side goes to disk in pieces, some of which come back while the probe side is read.
+namespace exec
+
+/// `n` rows of a key, `i` and a text of its own. The keys go round `spread` values, but `same` of ten rows have key 3. Every 11th key is null.
+priv fn keyed_table(mut cx: Context, n: u64, spread: u64, same: u64, ids: Vec<u64>) -> u64 {
+    let t = parquet.StrTable.new()
+    let cols: Vec<Col> = [Col.new(.Int, 0), Col.new(.Int, 0), Col.new(.Text, 0)]
+    cols[0].nulls = true
+    cols[0].valid = Vec.filled<u64>((n + 63) / 64, 0)
+    for i in 0..n {
+        cols[0].vals.push(if i % 11 == 0 { 0 } else if i % 10 < same { 3 } else { (i * 7 % spread).to_i64() })
+        if i % 11 != 0 { cols[0].valid[i >> 6] = cols[0].valid[i >> 6] | (1u64 << (i & 63)) }
+        cols[1].vals.push(i.to_i64())
+        cols[2].vals.push(t.intern(std.bytes.of_str("text number $i")).to_i64())
+    }
+    cols[2].dict = cx.add_dict(move t)
+    cx.add(Rows { n: n, cols: move cols }, ids)
+}
+
+/// How many build rows have each key, and the sum of their `i`.
+priv fn by_key(n: u64, spread: u64, same: u64) -> (Vec<i64>, Vec<i64>) {
+    let (count, sum): (Vec<i64>, Vec<i64>) = (Vec.filled<i64>(spread, 0), Vec.filled<i64>(spread, 0))
+    for i in 0..n {
+        if i % 11 == 0 { continue }
+        let k: u64 = if i % 10 < same { 3 } else { i * 7 % spread }
+        count[k] = count[k] + 1
+        sum[k] = sum[k] + i.to_i64()
+    }
+    (move count, move sum)
+}
+
+test "pieces that stay in memory beside the split of the probe side give the rows of the whole join" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let (nb, np, spread): (u64, u64, u64) = (60_000, 100_000, 50_000)
+        // With nine of ten rows in one piece, all keys together split the build side anew.
+        for same in [0u64, 9] {
+            let (count, sum) = by_key(nb, spread, same)
+            for kind in [JoinKind.Inner, .Left, .Semi, .Anti, .Mark] {
+                let cx: Context = Context.new(3)
+                let given: u64 = keyed_table(mut cx, nb, spread, same, [11, 12, 13])
+                let p: u64 = keyed_table(mut cx, np, spread + 5000, 0, [1, 2, 3])
+                cx.limit_memory(2_000_000, "/spill")
+                let b: u64 = run_tables(mut cx, Pipeline { source: .Table { table: given }, steps: [], finish: .Heap { ids: [11, 12, 13], keys: [], by: .Some(11) } })?
+                cx.discard(given)
+                assert cx.on_disk(b) && cx.stores[cx.tables[b].store].split == .Some(0)
+                assert cx.rows(b) == nb
+                let of_build: bool = kind is .Inner | .Left
+                let aggs: Vec<Agg> = [Agg { id: 21, kind: .Count, arg: [] }, Agg { id: 22, kind: .Sum, arg: [Ex.col(if of_build { 12 } else { 2 }, .Int)] }, Agg { id: 23, kind: .Max, arg: [Ex.col(if of_build { 13 } else { 3 }, .Text)] }]
+                if kind == .Mark { aggs.push(Agg { id: 24, kind: .Min, arg: [Ex.col(99, .Bool)] }) }
+                let q = Pipeline {
+                    source: .Table { table: p },
+                    steps: [.Join { join: Join { kind: kind, build: b, probe: [Ex.col(1, .Int)], built: [11], residual: [], mark: 99 } }],
+                    finish: .Aggregate { keys: [], aggs: move aggs, sets: [], grouping: [] },
+                }
+                assert cx.join_apart(q) == .Some(0)
+                if same == 0 && kind == .Inner {
+                    let (built, keys) = cx.split_build(q, 0)?
+                    let (first, _) = cx.before_join(q, 0, built.len(), keys)?
+                    cx.keep_pieces(q, 0, built, first, .None, false)?
+                    assert built.len() == EARLY_PIECES && keys == [0]
+                    if cx.beside is .Some(x) { assert x.kept.contains(true) && x.kept.contains(false) } else { assert false }
+                    cx.beside = .None
+                }
+                let (rows, total): (i64, i64) = (0, 0)
+                for i in 0..np {
+                    let k: u64 = i * 7 % (spread + 5000)
+                    let hits: i64 = if i % 11 == 0 || k >= spread { 0 } else { count[k] }
+                    match kind {
+                        .Inner | .Left => {
+                            rows += if kind == .Left { std.num.max(hits, 1) } else { hits }
+                            if hits > 0 { total += sum[k] }
+                        }
+                        .Mark => {
+                            rows += 1
+                            total += i.to_i64()
+                        }
+                        _ => if (hits > 0) == (kind == .Semi) {
+                            rows += 1
+                            total += i.to_i64()
+                        }
+                    }
+                }
+                let t: u64 = run_tables(mut cx, q)?
+                cx.load(t)?
+                assert cx.rows(t) == 1
+                assert cx.value(t, 0, 21) == .Some(rows)
+                assert cx.value(t, 0, 22) == .Some(total)
+                assert cx.show(t, 0, 23).starts_with("text number 9")
+                if kind == .Mark { assert cx.value(t, 0, 24) == .Some(0) }
+                cx.close()
+            }
+        }
+    }
+}
+
+test "rows that all have the same value take a file, though an empty one" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let n: u64 = 500_000
+        let given: u64 = cx.add(Rows { n: n, cols: [Col { vals: Vec.filled<i64>(n, 7), ..Col.new(.Int, 0) }] }, [1])
+        cx.limit_memory(4_000_000, "/spill")
+        let b: u64 = run_tables(mut cx, Pipeline { source: .Table { table: given }, steps: [], finish: .Collect { ids: [1] } })?
+        assert cx.on_disk(b)
+        cx.load(b)?
+        assert cx.rows(b) == n && cx.value(b, 0, 1) == .Some(7) && cx.value(b, n - 1, 1) == .Some(7)
+        cx.close()
+    }
+}
+
+test "collected rows leave for disk in files of a few megabytes, all of them once" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let cx: Context = Context.new(1)
+        let n: u64 = 400_000
+        let given: u64 = keyed_table(mut cx, n, n, 0, [1, 2, 3])
+        cx.limit_memory(4_000_000, "/spill")
+        let b: u64 = run_tables(mut cx, Pipeline { source: .Table { table: given }, steps: [], finish: .Collect { ids: [1, 2, 3] } })?
+        cx.load(given)?
+        assert cx.on_disk(b)
+        cx.load(b)?
+        let seen: Vec<bool> = Vec.filled<bool>(n, false)
+        for i in 0..n {
+            let at: u64 = (cx.value(b, i, 2) ?? 0).to_u64()
+            assert !seen[at]
+            seen[at] = true
+            assert cx.value(b, i, 1) == (if at % 11 == 0 { .None } else { .Some((at * 7 % n).to_i64()) })
+            if at % 1000 == 0 { assert cx.show(b, i, 3) == "text number $at" }
+        }
+        cx.close()
+    }
+}
