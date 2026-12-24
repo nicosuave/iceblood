@@ -48,6 +48,7 @@ def query():
         f'SELECT {SUM} FROM {small} LEFT JOIN {big} ON {on}',
         f'SELECT {SUM} FROM {big} LEFT JOIN {small} ON {on}',
         f'SELECT {SUM}, count(u.i) FROM {small} JOIN {big} ON {on} LEFT JOIN {BIG} u ON u.{c} IS NOT DISTINCT FROM b.{c}',
+        f'SELECT {SUM} FROM {R.choice(SMALL)} l LEFT JOIN {small} ON t.{c} {R.choice(["=", eq])} l.{c}{R.choice(["", " AND t.v > 2"])} LEFT JOIN {big} ON {on}',
         f'SELECT {SUM} FROM {big} WHERE {R.choice(["", "NOT "])}EXISTS (SELECT 1 FROM {small} WHERE {on})',
         f'SELECT count(*) FROM {small} WHERE {R.choice(["", "NOT "])}EXISTS (SELECT 1 FROM {big} WHERE {on})',
         f'SELECT count(*), min({c}), max({c}) FROM ({sides[0]} {R.choice(["INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"])} {sides[1]})',
