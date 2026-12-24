@@ -301,7 +301,7 @@ From [research/aggregation-sorting-windows.md](research/aggregation-sorting-wind
 | Y8 | A bounded heap for rank filters without `PARTITION BY`, and for `DENSE_RANK` (D 29107, DataFusion 27197) | Not if the heap would be too large; ties of `RANK` are kept | **Missing**, extends L13 |
 | Y9 | Running aggregates of one partition on every core (Polars 31062) | Double sums depend on the split | **Missing**, extends L11 |
 | Y10 | `DISTINCT` over distinct input, keys computed from other keys, and `SUM(x + c)` rewritten (D 28792, 22294, 28889) | Proof by plan structure, never statistics or identifier fields | **Partly:** `DISTINCT` goes where `all_differ` proves that rows differ, as for O4 |
-| Y11 | String sort keys ranked in parallel (D's sort since 1.4) | | **Missing:** `text_ranks` runs on one core |
+| Y11 | String sort keys ranked in parallel (D's sort since 1.4) | | Built: `text_ranks_wide` in `exec/text_order.blood`. A sample splits the distinct strings into ranges, and each is sorted by words of the next 5 to 7 bytes beside the string's place, then again by the bytes after them where those are level. **Differs:** D sorts rows by a normalized key with the first 12 bytes of a string and compares the rest through a pointer; here distinct strings get ranks, which pack into one word with the other sort keys |
 | Y12 | `RANGE` frame bounds searched from the previous row's (Velox 20452) | Correct for bounds out of order too | **Missing:** `near_places` does a full binary search per row |
 | Y13 | Sketches fed once per dictionary entry (CH 127940) | | **Missing** |
 | Y14 | Aggregate states prefetched while probing (Velox 19739; D 29593 interleaves probes) | Velox: only rows of 64 bytes or more | **Missing** |
