@@ -15,7 +15,7 @@
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
-  much and little memory, with every column compared with DuckDB. Inserts that fail in their last rows must leave no file.
+  much and little memory, with every column compared with DuckDB, many of them into tables with small files, several of which grow at once. Inserts that fail in their last rows must leave no file.
 - `inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: inserts with `ORDER BY` by random keys. The data files, read from
   front to back, must have the keys as DuckDB sorts them, and the same rows.
 - `changes_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: random `UPDATE`, `MERGE` and `DELETE` of a million rows, with much and
