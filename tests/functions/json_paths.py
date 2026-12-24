@@ -38,7 +38,6 @@ def one(j):
     for _ in range(R.choice([0, 0, 0, 1, 1, 2])): x += '->' + (quoted(R.choice(STEPS[:27])) if R.random() < .85 else R.choice(['0', '1', '-1']))
     p = quoted(R.choice(STEPS))
     r = R.random()
-    if '*' in p and r >= .7: r = 0 # json_array_length with a wildcard isn't read as a list yet
     if r < .55: return f'({x}->>{p})'
     if r < .7: return f'({x}->{p})'
     return R.choice([f'json_type({x},{p})', f'json_exists({x},{p})', f'json_array_length({x},{p})', f'json_keys({x},{p})', f'json_value({x},{p})', f"json_extract_string({x},['a','$.b.a','/a/0'])", f"json_extract({x},['$.a','$[0]'])"])
