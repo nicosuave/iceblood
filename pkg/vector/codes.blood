@@ -120,70 +120,80 @@ pub fn encode(off: [f32], center: [f32], mut out: Vec<u8>) -> Factors requires o
     Factors { times: times, add: len + times * of_center }
 }
 
-/// 4-bit asymmetric query quantization as interleaved bit-planes (`4` `u64` words per 64 dimensions).
-/// Fits in L1d (384 B at 768D, 768 B at 1536D) and scores 64 dimensions per 5 hardware popcounts.
+/// The query's rotated numbers rounded to 4 bits, or 8, 12 or 16, as bit planes: for each 64 dimensions a word with the lowest bit of each number, then one
+/// with the next, and so on. A code's sum of signs then takes a popcount for each plane and one more (RaBitQ, section 3.3.2). The planes stay
+/// in the first cache: 384 bytes for 768 dimensions and 4 bits.
 pub struct Lookup {
-    /// Four bit-planes per 64-dimension word: `[w0_b0, w0_b1, w0_b2, w0_b3, w1_b0, ...]`.
     planes: Vec<u64>,
     words: u64,
-    lo2: f32,
-    delta2: f32,
-    neg_sum: f32,
+    bits: u64,
+    /// A number is `lo + step * v`, with `v` in the planes, and `all` is the sum of these.
+    lo: f32,
+    step: f32,
+    all: i64,
 }
 
+/// How much of the deviation that estimates have anyway may come from 4 bits. Then the whole is 6% more at most.
+const ROUNDING: f32 = 0.35
+
+/// Rounds the numbers of a query to which estimates have the deviation `noise`, in units of a sum, at least.
+///
+/// The paper rounds what the query is off each cluster's centroid. Here a code is compared with the query itself, so that one rounding does for all
+/// clusters, and its error grows with the query's length instead of its distance from the cluster. Far from the origin 4 bits would drown the estimate.
 @overflow(wrap)
-pub fn Lookup.new(query: [f32]) -> Lookup {
+pub fn Lookup.new(query: [f32], noise: f32) -> Lookup {
     let words: u64 = query.len() / 64
-    let n: u64 = words * 64
-    if n == 0 {
-        return Lookup { planes: [], words: 0, lo2: 0.0, delta2: 0.0, neg_sum: 0.0 }
+    let (lo, hi): (f32, f32) = (std.f32.INFINITY, 0.0f32 - std.f32.INFINITY)
+    for v in query { if v < lo { lo = v }; if v > hi { hi = v } }
+    if !(hi > lo) { return Lookup { planes: Vec.filled<u64>(words * 4, 0), words: words, bits: 4, lo: if words == 0 { 0.0 } else { lo }, step: 0.0, all: 0 } }
+    let bits: u64 = 4
+    while bits < 16 && deviation(query.len(), (hi - lo) / ((1u64 << bits) - 1).to_f32()) > noise * ROUNDING { bits += 4 }
+    let most: u64 = (1u64 << bits) - 1
+    let step: f32 = (hi - lo) / most.to_f32()
+    let planes: Vec<u64> = Vec.filled<u64>(words * bits, 0)
+    let all: u64 = 0
+    for i in 0..words * 64 {
+        let v: u64 = std.num.min(((query[i] - lo) / step + 0.5).to_u64(), most)
+        all += v
+        for b in 0..bits { planes[i / 64 * bits + b] |= ((v >> b) & 1) << (i % 64) }
     }
-    let (lo, hi, sum_q): (f32, f32, f32) = (query[0], query[0], 0.0)
-    for i in 0..n {
-        let v: f32 = query[i]
-        if v < lo { lo = v }
-        if v > hi { hi = v }
-        sum_q += v
-    }
-    let span: f32 = hi - lo
-    let delta: f32 = span / 15.0f32
-    let inv: f32 = if span > 0.0f32 { 15.0f32 / span } else { 0.0f32 }
-    let planes: Vec<u64> = Vec<u64> { items: std.buf.filled<u64>(words * 4, 0) }
-    for w in 0..words {
-        let (p0, p1, p2, p3): (u64, u64, u64, u64) = (0, 0, 0, 0)
-        let base: u64 = w * 64
-        for b in 0..64u64 {
-            let scaled: f32 = (query[base + b] - lo) * inv + 0.5f32
-            let q: u64 = if scaled > 0.0f32 { std.num.min(scaled.to_u64(), 15) } else { 0 }
-            let bit: u64 = 1u64 << b
-            if (q & 1) != 0 { p0 |= bit }
-            if (q & 2) != 0 { p1 |= bit }
-            if (q & 4) != 0 { p2 |= bit }
-            if (q & 8) != 0 { p3 |= bit }
-        }
-        planes[w * 4] = p0
-        planes[w * 4 + 1] = p1
-        planes[w * 4 + 2] = p2
-        planes[w * 4 + 3] = p3
-    }
-    Lookup { planes: move planes, words: words, lo2: 2.0f32 * lo, delta2: 2.0f32 * delta, neg_sum: 0.0f32 - sum_q }
+    Lookup { planes: move planes, words: words, bits: bits, lo: lo, step: step, all: all.to_i64() }
 }
 
-/// The sum for one code via 4-bit asymmetric bit-plane popcount.
+/// The deviation of a sum with signs of `n` numbers that were each rounded to a multiple of `step`.
+fn deviation(n: u64, step: f32) -> f32 { step * (n.to_f32() / 12.0).sqrt() }
+
+/// What a sum is off by, as a deviation, because the query's numbers were rounded.
+pub fn Lookup.error(l: Lookup) -> f32 { deviation(l.words * 64, l.step) }
+
+/// The sum for one code: the query's numbers whose bits are set, less the others.
 @inline
 @overflow(wrap)
-pub fn Lookup.sum(l: Lookup, code: [u8]) -> f32 {
-    if code.len() < l.words * 8 || l.planes.len() < l.words * 4 { return 0.0 }
-    let (ca, c0, c1, c2, c3): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
-    for w in 0..l.words {
-        let cw: u64 = std.bytes.load_u64_le(code, w * 8)
-        let base: u64 = w * 4
-        ca += std.u64.popcount(cw)
-        c0 += std.u64.popcount(cw & l.planes[base])
-        c1 += std.u64.popcount(cw & l.planes[base + 1])
-        c2 += std.u64.popcount(cw & l.planes[base + 2])
-        c3 += std.u64.popcount(cw & l.planes[base + 3])
+pub fn Lookup.sum(l: Lookup, code: [u8]) -> f32 requires code.len() >= l.words * 8 {
+    let (ones, set): (u64, u64) = (0, 0)
+    if l.bits == 4 {
+        for w in 0..l.words {
+            let c: u64 = std.bytes.load_u64_le(code, w * 8)
+            ones += std.u64.popcount(c)
+            set += four_planes(c, l.planes[w * 4..w * 4 + 4])
+        }
+    } else {
+        for w in 0..l.words {
+            let c: u64 = std.bytes.load_u64_le(code, w * 8)
+            ones += std.u64.popcount(c)
+            let b: u64 = 0
+            while b < l.bits {
+                set += four_planes(c, l.planes[w * l.bits + b..w * l.bits + b + 4]) << b
+                b += 4
+            }
+        }
     }
-    let qsum: u64 = c0 + (c1 << 1) + (c2 << 2) + (c3 << 3)
-    l.lo2 * ca.to_f32() + l.delta2 * qsum.to_f32() + l.neg_sum
+    // The differences are taken between whole numbers, so nothing is lost where `lo` is far from 0. Rounding errors have the code's signs as well.
+    l.lo * (2 * ones.to_i64() - (l.words * 64).to_i64()).to_f32() + l.step * (2 * set.to_i64() - l.all).to_f32()
+}
+
+@inline
+@overflow(wrap)
+fn four_planes(c: u64, p: [u64]) -> u64 requires p.len() >= 4 {
+    std.u64.popcount(c & p[0]) + (std.u64.popcount(c & p[1]) << 1) + (std.u64.popcount(c & p[2]) << 2) + (std.u64.popcount(c & p[3]) << 3)
 }
