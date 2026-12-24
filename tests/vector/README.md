@@ -7,6 +7,7 @@ They compare `iceblood` with DuckDB on the same Iceberg tables, or measure what 
 
 | Script | What it does |
 |---|---|
+| `early.py BIN N` | Builds an index on `N` tables of two remote files each, which must not hang: the scan that finds the length of a vector ends early for all workers. Needs `S3SIM` as [../nested](../nested/README.md) does, and no data |
 | `mix.py BIN LAKE SEED N` | Makes a table from `SEED`, of files written in many ways (pages that cut rows, both page versions, dictionaries, split bytes, with and without indexes, deletes), with nulls and vectors of other lengths, and compares `N` random queries. Needs no data. The table stays if something differs |
 | `mk.py DATA LAKE [ROWS]` | Makes the tables `small` (random, 3,000 rows) and `emb` (100,000 real vectors, or `ROWS`) |
 | `mk_s3.py DATA ROOT [ROWS]` | Makes `emb` as `s3://lake/emb` below `ROOT`, to be served by `s3sim ROOT` |

@@ -9,4 +9,15 @@ come from the environment.
 python3 tests/shared-cache/streams.py ./iceblood WAREHOUSE DIRECTORY_OF_SQL_FILES 4
 ```
 
+`crossing.py` runs pairs of queries on two engines, each of which filters on the column that the other one delivers. It
+fails if one of them waited for the other's fetch until its patience ended (3 s). It makes its table, serves it with
+`s3sim` at 20 to 80 ms a request, and takes about 20 s. It needs `numpy` too, and `ICEBLOOD_TESTS` and `S3SIM` as
+[../nested](../nested/README.md) does.
+
+```sh
+S3SIM=./s3sim python3 tests/shared-cache/crossing.py ./iceblood
+```
+
+The protocol between the engines is also [model-checked](../../docs/verification.md).
+
 [../benchmark/concurrent.py](../benchmark/concurrent.py) measures what this saves.
