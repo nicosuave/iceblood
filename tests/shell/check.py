@@ -120,6 +120,7 @@ def completion():
 
     tab("sel", "select")
     tab("CREA", "CREATE")
+    tab("select 1 betw", "select 1 between")
     tab("select approx_q", "select approx_quantile(")
     tab("from or", "from or")
     holds(t.text(), "order_items  orders       orphans\niceblood>")
