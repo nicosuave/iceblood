@@ -115,7 +115,7 @@ These read every file:
 
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
-- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files.
+- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files `min(x)` and `max(x)` of numbers, dates and timestamps, or of functions that keep their order such as `year(x)`.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline

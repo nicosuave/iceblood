@@ -1,0 +1,169 @@
+/// `COUNT`, `MIN` and `MAX` over whole tables from what is known of each file: its rows, its nulls and, for plain Parquet
+/// files, the bounds in its footer. No data is read, and no batch is made of rows that nobody looks at.
+///
+/// DuckDB does the same for counts and bounds of files that its catalog has statistics of. The bounds in Iceberg's
+/// manifests may lie outside of the values, so there the scan looks for the ends, see [[extreme_rows]].
+namespace engine
+
+/// `agg` over all rows of a table: its number, and the aggregates by its columns, each with the column's field.
+priv struct OverFiles {
+    priv table: u64,
+    priv aggs: Vec<exec.Agg>,
+    priv ids: Vec<u64>,
+    priv fields: Vec<u64>,
+}
+
+/// How much of what is asked of a table its files may tell of themselves.
+@derive(Copy, Eq)
+priv enum Telling {
+    Nothing
+    /// Some of the aggregates over all its rows.
+    Part
+    All
+}
+
+/// `agg` over `input`, if that is all rows of a table.
+priv fn over_files(input: Plan, agg: AggInfo) -> Option<OverFiles> {
+    if agg.keys.len() > 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.len() == 0 { return .None }
+    match input {
+        .Project { input: below, items } => {
+            let (ids, made): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in items], [e.clone() for (_, e) in items])
+            over_files(below, AggInfo { aggs: [exec.Agg { arg: [e.replace(ids, made) for e in a.arg], filter: [e.replace(ids, made) for e in a.filter], ..a.clone() } for a in agg.aggs], ..agg.clone() })
+        }
+        .Scan { table, ids, fields, filter, .. } => {
+            if filter.len() > 0 { return .None }
+            .Some(OverFiles { table: table, aggs: agg.aggs.clone(), ids: ids.clone(), fields: fields.clone() })
+        }
+        _ => .None,
+    }
+}
+
+priv fn may_tell(a: exec.Agg) -> bool {
+    if a.filter.len() > 0 { return false }
+    if a.kind == .Count { return a.arg.len() == 0 || (a.arg.len() == 1 && a.arg[0].op == .Col && !a.distinct) }
+    a.kind is .Min | .Max && a.arg.len() == 1 && ends_tell(a.arg[0]) is .Some(_)
+}
+
+/// The one column that `e` is made of, if the files' bounds of it can tell the ends of `e`.
+priv fn ends_tell(e: exec.Ex) -> Option<(u64, exec.Type)> {
+    let cols: Vec<u64> = e.column_list()
+    if cols.len() != 1 { return .None }
+    let typ: exec.Type = type_in(e, cols[0])?
+    // An hour that a clock repeats turns the order around between times with a zone and those without.
+    if !has_bar(typ) || typ == .Text || (e.op != .Col && names_zone(e)) { return .None }
+    .Some((cols[0], typ))
+}
+
+priv fn names_zone(e: exec.Ex) -> bool { e.typ is .TimestampTz | .TimestampTzNs || e.args.any(|a: exec.Ex| -> bool { names_zone(a) }) }
+
+/// Notes the tables that `p` scans, and how much of what is above each scan they may tell.
+priv fn note_over_files(p: Plan, mut out: Vec<(u64, Telling)>) {
+    if p is .Scan { table, .. } { out.push((table, .Nothing)); return }
+    if p is .Aggregate { input, agg } && over_files(input, agg) is .Some(o) {
+        out.push((o.table, if o.aggs.all(|a: exec.Agg| -> bool { may_tell(a) }) { .All } else if o.aggs.any(|a: exec.Agg| -> bool { may_tell(a) }) { .Part } else { .Nothing }))
+        return
+    }
+    for i in p.inputs() { note_over_files(i, mut out) }
+}
+
+/// The least that all scans of `s` may be told of each of `tables` tables.
+priv fn telling(s: Statement, tables: u64) -> Vec<Telling> {
+    let all: Vec<(u64, Telling)> = []
+    note_over_files(s.plan, mut all)
+    for q in s.params { note_over_files(q.plan, mut all) }
+    for q in s.shared { note_over_files(q, mut all) }
+    let out: Vec<Telling> = []
+    for k in 0..tables {
+        let mine: Vec<Telling> = [t for (table, t) in all if table == k]
+        out.push(if mine.len() == 0 || mine.contains(.Nothing) { .Nothing } else if mine.contains(.Part) { .Part } else { .All })
+    }
+    out
+}
+
+/// `s` with the aggregates that `stats` tell as literals, or nothing if there are none.
+priv fn with_file_totals(s: Statement, tables: Vec<TableInfo>, stats: Vec<TableStats>) -> Option<Statement> fails { exec.Error } {
+    let all: Vec<(u64, Telling)> = []
+    note_over_files(s.plan, mut all)
+    for q in s.params { note_over_files(q.plan, mut all) }
+    for q in s.shared { note_over_files(q, mut all) }
+    if !all.any(|c: (u64, Telling)| -> bool { c.1 != .Nothing && tells_rows(stats[c.0]) }) { return .None }
+    let out: Statement = s.clone()
+    out.plan = totals_in(s.plan, tables, stats, s.columns)?
+    for i in 0..out.shared.len() { out.shared[i] = totals_in(s.shared[i], tables, stats, s.columns)? }
+    for i in 0..out.params.len() { out.params[i].plan = totals_in(s.params[i].plan, tables, stats, s.columns)? }
+    .Some(move out)
+}
+
+priv fn totals_in(p: Plan, tables: Vec<TableInfo>, stats: Vec<TableStats>, columns: Vec<ColumnInfo>) -> Plan fails { exec.Error } {
+    if p is .Aggregate { input, agg } && over_files(input, agg) is .Some(o) {
+        let st: view TableStats = stats[o.table]
+        if tells_rows(st) {
+            let items: Vec<(u64, exec.Ex)> = []
+            let rest: Vec<exec.Agg> = []
+            for i in 0..o.aggs.len() {
+                let (a, typ): (exec.Agg, exec.Type) = (o.aggs[i].clone(), columns[o.aggs[i].id].typ)
+                let told: Option<exec.Ex> = if may_tell(a) { total_told(a, o, tables[o.table].table, st, typ)? } else { .None }
+                if told is .None { rest.push(agg.aggs[i].clone()) }
+                items.push((a.id, told ?? exec.Ex.col(a.id, typ)))
+            }
+            if rest.len() == 0 { return Plan.Rows { ids: [a.id for a in o.aggs], rows: [[e.clone() for (_, e) in items]] } }
+            if rest.len() < o.aggs.len() {
+                let used: Vec<u64> = []
+                for a in rest {
+                    for e in a.arg { used.append_copy(e.column_list()) }
+                    for e in a.filter { used.append_copy(e.column_list()) }
+                }
+                let shared: Vec<Vec<u64>> = []
+                return .Project { input: .Aggregate { input: prune(input, used, mut shared), agg: AggInfo { aggs: move rest, ..agg.clone() } }, items: move items }
+            }
+        }
+    }
+    let new: Vec<Plan> = []
+    for i in p.inputs() { new.push(totals_in(i, tables, stats, columns)?) }
+    p.over(new)
+}
+
+/// Whether `st` lists all files of the table with the rows in each, and none of these is deleted.
+priv fn tells_rows(st: TableStats) -> bool {
+    if st.partly || st.deletes || st.unread.len() > 0 || st.listed is .Some(_) || st.files.len() == 0 { return false }
+    st.files.all(|e: iceberg.Entry| -> bool { e.content == .Data && !e.unwanted && e.counted })
+}
+
+/// The value of `a`, of type `typ`, if the files of `st` tell it.
+priv fn total_told(a: exec.Agg, o: OverFiles, t: iceberg.Table, st: TableStats, typ: exec.Type) -> Option<exec.Ex> fails { exec.Error } {
+    if a.kind == .Count && a.arg.len() == 0 {
+        let rows: u64 = 0
+        for e in st.files { rows = std.u64.checked_add(rows, e.rows) ?? { return .None } }
+        return if rows > std.i64.MAX.to_u64() { .None } else { .Some(cast(exec.Ex.int(rows.to_i64()), typ)?) }
+    }
+    let id: u64 = a.arg[0].column_list()[0]
+    let .Ok(i) = try o.ids.index_of(id) else { return .None }
+    if o.fields[i] == PLACE { return .None }
+    let f: view iceberg.Field = t.fields[o.fields[i]]
+    if f.nested.len() > 0 || f.inside { return .None }
+    if a.kind == .Count {
+        let rows: u64 = 0
+        for e in st.files {
+            if e.rows == 0 { continue }
+            let .Some(n) = iceberg.null_count(e, f.id) else { return .None }
+            rows = std.u64.checked_add(rows, e.rows - n) ?? { return .None }
+        }
+        return if rows > std.i64.MAX.to_u64() { .None } else { .Some(cast(exec.Ex.int(rows.to_i64()), typ)?) }
+    }
+    if f.id > iceberg.PLAIN_ID { return .None }
+    let ends: Option<(i64, i64)> = .None
+    for e in st.files {
+        if e.rows == 0 || iceberg.null_count(e, f.id) == .Some(e.rows) { continue }
+        let .Some((lo, hi)) = file_bounds(e, f) else { return .None }
+        ends = if ends is .Some((x, y)) { .Some((std.num.min(x, lo), std.num.max(y, hi))) } else { .Some((lo, hi)) }
+    }
+    let .Some((lo, hi)) = ends else { return .Some(exec.Ex.null(typ)) }
+    let e: view exec.Ex = a.arg[0]
+    let from: exec.Type = type_in(e, id) ?? { return .None }
+    let .Some(way) = direction(unchecked(e), id, from, lo, hi) else { return .None }
+    // What can be computed of both ends can be of all values between, so no row's failure is lost.
+    let .Ok(x) = try refold(e.replace([id], [constant(from, lo)])) else { return .None }
+    let .Ok(y) = try refold(e.replace([id], [constant(from, hi)])) else { return .None }
+    if x.op != .Const || y.op != .Const { return .None }
+    .Some(cast(if (a.kind == .Min) == (way >= 0) { x.clone() } else { y.clone() }, typ)?)
+}
