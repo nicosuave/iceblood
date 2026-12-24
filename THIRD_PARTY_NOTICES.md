@@ -23,6 +23,7 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 | `pkg/engine/csv_shape.blood` | Type and header detection, name normalization and its keyword list: `csv_scanner/sniffer/` |
 | `pkg/engine/json_shape.blood` | JSON type inference and its format list: `json_schema_inference.cpp` |
 | `pkg/engine/catalog_views.blood` | Keyword categories and type list of the catalog functions |
+| `pkg/engine/keyed.blood` | Binding rules and checks of `USING KEY`: `bind_recursive_cte_node.cpp` |
 | `pkg/engine/odds.blood` | `EQUI_WIDTH_BINS`: `binning.cpp` |
 | `pkg/exec/chance.blood` | Random engine seeding and UUID layout: `random_engine.cpp`, `uuid.cpp` |
 | `pkg/exec/geometry.blood` | WKT and GeoJSON conversion: `geometry.cpp`, `json_geojson.cpp` |
