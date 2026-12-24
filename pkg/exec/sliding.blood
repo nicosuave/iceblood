@@ -1,0 +1,158 @@
+/// Frames that move along with the row, `ROWS BETWEEN 100 PRECEDING AND CURRENT ROW`, in constant time per row: whole
+/// numbers are added and taken back ([[sliding_ints]]), and what can't be taken back is kept in two stacks
+/// ([[moving_folds]]; Tangwongsan et al., [General Incremental Sliding-Window Aggregation](https://doi.org/10.14778/2752939.2752940)).
+/// DuckDB asks a segment tree for each frame (`WindowSegmentTree`).
+///
+/// Calls whose value at a row can be found without the values of the rows before let several workers share a partition,
+/// as DuckDB's threads share its blocks.
+namespace exec
+
+/// The longest frame that is worth starting anew for each stretch of a partition.
+priv const SHARED_FRAME: i64 = 4096
+
+/// Whether the values of `c` can be computed from any row of a partition on. `col` is what it aggregates.
+priv fn starts_anywhere(c: WindowCall, col: Option<Type>) -> bool {
+    if placing(c) is .Some(_) || c.distinct || c.hole != .Nothing || !is_near(c.from) || !is_near(c.to) { return false }
+    match c.kind {
+        .RowNumber | .Rank | .PercentRank | .CumeDist | .Ntile | .Lag | .Lead | .FirstValue | .LastValue | .NthValue => true,
+        .Aggregate(kind) => {
+            if c.from is .Start || c.to is .End { return false }
+            if kind == .Count || kind is .Sum | .Avg && col != .Some(.Double) { return true }
+            // Every worker starts with a frame of its own.
+            let most: i64 = if kind is .Min | .Max | .Sum | .Avg { SHARED_FRAME } else { (FAN * 4).to_i64() }
+            c.from is .Row(a) && c.to is .Row(b) && std.i64.saturating_sub(b, a) < most
+        }
+        _ => false,
+    }
+}
+
+/// Whether an edge is known without looking for a key's value.
+priv fn is_near(e: FrameEdge) -> bool { e is .Start | .Row(_) | .Peers | .End }
+
+/// Counts, sums and means of whole numbers in frames that start and end near their row, when 64 bits hold every sum.
+/// `.None` for anything else.
+@overflow(wrap)
+priv fn sliding_ints(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, counts: bool, typ: Type, lo: u64, hi: u64) -> Option<Col> {
+    if c.from is .Start || c.to is .End || !(kind is .Count | .Sum | .Avg) || kind == .Avg && has_mean(col.typ) { return .None }
+    if kind != .Count && (col.high.len() > 0 || col.typ.is_bytes() || col.typ == .Double) { return .None }
+    let out: Col = Col.new(typ, col.dict)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    let unit: f64 = unit_of(col.typ.scale())
+    let some: bool = counts && col.nulls
+    let (count, total): (i64, i64) = (0, 0)
+    // The frame's rows are those from `gone` up to `seen`.
+    let (gone, seen): (u64, u64) = (lo, lo)
+    for i in lo..hi {
+        let (from, to) = frame(l, c, near, lo, i)
+        if i == lo || from >= seen || l.part[i].to_u64() == i {
+            count = 0
+            total = 0
+            gone = from
+            seen = from
+        }
+        while seen < to {
+            let row: u64 = l.order[seen].to_u64()
+            seen += 1
+            if some && !bit(col.valid, row) { continue }
+            count += 1
+            if kind != .Count { total = std.i64.checked_add(total, col.vals[row]) catch { _ => return .None } }
+        }
+        while gone < from {
+            let row: u64 = l.order[gone].to_u64()
+            gone += 1
+            if some && !bit(col.valid, row) { continue }
+            count -= 1
+            if kind != .Count { total = std.i64.checked_sub(total, col.vals[row]) catch { _ => return .None } }
+        }
+        if kind == .Count { out.vals[i - lo] = count } else if count == 0 { out.put_null(i - lo) } else {
+            out.vals[i - lo] = if kind == .Avg { unreal(mean_of(Wide.of(total), count, unit)) } else { total }
+        }
+    }
+    .Some(move out)
+}
+
+/// The least or greatest numbers in frames that start and end near their row, and sums and means of doubles in long ones.
+/// A frame is `front[k..]`, each with all after it folded in, and then `back`, the fold of the rows since. When the last
+/// of the front leaves, the rows of the back become the front. `.None` for anything else.
+@overflow(wrap)
+priv fn moving_folds(l: Lane, c: WindowCall, near: (Vec<u32>, Vec<u32>), kind: AggKind, col: Col, typ: Type, lo: u64, hi: u64) -> Option<Col> {
+    if c.from is .Start || c.to is .End || !(kind is .Min | .Max | .Sum | .Avg) || col.high.len() > 0 || col.typ.is_bytes() { return .None }
+    let reals: bool = col.typ == .Double
+    let adds: bool = kind is .Sum | .Avg
+    if adds && !reals { return .None }
+    let none: i64 = if adds { 0 } else if kind == .Min { std.i64.MAX } else { std.i64.MIN }
+    let out: Col = Col.new(typ, col.dict)
+    out.vals = Vec.filled<i64>(hi - lo, 0)
+    if adds && c.from is .Row(a) && c.to is .Row(b) && std.i64.saturating_sub(b, a) < (FAN * 4).to_i64() {
+        // A short sum is added up in its rows' order.
+        for i in lo..hi {
+            let (from, to) = frame(l, c, near, lo, i)
+            let (sum, count): (f64, i64) = (0.0, 0)
+            for k in from..to {
+                let row: u64 = l.order[k].to_u64()
+                if col.nulls && !bit(col.valid, row) { continue }
+                sum += real(col.vals[row])
+                count += 1
+            }
+            if count == 0 { out.put_null(i - lo) } else { out.vals[i - lo] = unreal(if kind == .Avg { sum / count.to_f64() } else { sum }) }
+        }
+        return .Some(move out)
+    }
+    let front: Vec<i64> = []
+    let back: i64 = none
+    // The rows of the frame are those from `gone` up to `seen`, of which the front has those before `mid`.
+    let (gone, mid, seen, count): (u64, u64, u64, i64) = (lo, lo, lo, 0)
+    for i in lo..hi {
+        let (from, to) = frame(l, c, near, lo, i)
+        if i == lo || from >= seen || l.part[i].to_u64() == i {
+            gone = from
+            mid = from
+            seen = from
+            count = 0
+            back = none
+        }
+        while seen < to {
+            let row: u64 = l.order[seen].to_u64()
+            seen += 1
+            if col.nulls && !bit(col.valid, row) { continue }
+            count += 1
+            back = folded(kind, back, folding(kind, col.vals[row], reals))
+        }
+        while gone < from {
+            if !col.nulls || bit(col.valid, l.order[gone].to_u64()) { count -= 1 }
+            gone += 1
+        }
+        if gone > mid {
+            // The front counts from its end, which leaves last.
+            front.clear()
+            let all: i64 = none
+            for k in 0..seen - gone {
+                let row: u64 = l.order[seen - 1 - k].to_u64()
+                if !col.nulls || bit(col.valid, row) { all = folded(kind, folding(kind, col.vals[row], reals), all) }
+                front.push(all)
+            }
+            mid = seen
+            back = none
+        }
+        if count == 0 {
+            out.put_null(i - lo)
+            continue
+        }
+        let all: i64 = if gone < mid { folded(kind, front[mid - 1 - gone], back) } else { back }
+        out.vals[i - lo] = if !adds { if reals { order_bits(all) } else { all } } else if kind == .Avg { unreal(real(all) / count.to_f64()) } else { unreal(real(all)) }
+    }
+    .Some(move out)
+}
+
+/// A value as [[folded]] takes it.
+@inline
+priv fn folding(kind: AggKind, v: i64, reals: bool) -> i64 { if reals && kind is .Min | .Max { order_bits(v) } else { v } }
+
+@inline
+priv fn folded(kind: AggKind, a: i64, b: i64) -> i64 {
+    match kind {
+        .Min => std.num.min(a, b),
+        .Max => std.num.max(a, b),
+        _ => std.f64.to_bits(real(a) + real(b)).to_i64(),
+    }
+}
