@@ -341,11 +341,11 @@ priv const MAX_ROOM: u64 = 268_435_456
 priv const TURN_BYTES: u64 = 2_097_152
 
 /// A loop of its own. Those of a [[Pool]] share the tokens they get.
-pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll } fails { StoreError } {
-    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1) }))?
+pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1), shelf: Vec.new_linear<Shelved>() }))?
 }
 
-priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>) -> Loop needs { std.sys.Poll } fails { StoreError } {
+priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let opened: Option<std.sys.Poller> = (try std.sys.Poll.open()).ok()
     let p: std.sys.Poller = match move opened {
         .Some(x) => move x,
@@ -367,7 +367,12 @@ priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Boa
     out
 }
 
-priv fn drop_board(move b: Shared<Mutex<Board>>) { Shared.release_mutex<Board>(move b) }
+priv fn drop_board(move b: Shared<Mutex<Board>>) needs { std.sys.Net } {
+    Shared.release_mutex_with<Board>(move b, |move x: Board| {
+        let Board { shelf, .. } = move x
+        close_shelved(move shelf)
+    })
+}
 
 /// Uses `g` for objects under its prefix from now on.
 priv fn add_grant(mut l: Loop, given: Grant, wall_ms: u64) {
@@ -562,6 +567,7 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     l.stats.wait_ns += woke - now
     l.stats.receive_ns += later - woke
     if later >= l.check_ns { look_over(mut l, later) }
+    if l.open == 0 { shelve_idle(mut l) }
     l.left_ns = std.sys.Clock.now()
     l.done.try_pop()
 }
@@ -994,21 +1000,47 @@ priv fn range_of(p: Part) -> str {
 /// Sends `p` on an idle connection to its server, or on a new one.
 priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
     let idle: Option<u64> = .None
-    let gone: Option<u64> = .None
     for c in 0..l.conns.len() {
         if l.conns[c].link is .Free {
-            if l.conns[c].job is .None && l.conns[c].freed_turn != l.turn { gone = .Some(c) }
-        } else if l.conns[c].job is .None && l.conns[c].server == host { idle = .Some(c); break }
+            continue
+        } else if l.conns[c].job is .None && l.conns[c].server == host {
+            idle = .Some(c)
+            if is_up(l, c) { break }
+        }
     }
     l.busy += 1
     l.stats.max_inflight = std.num.max(l.stats.max_inflight, l.busy)
+    if idle is .Some(c) && !is_up(l, c) {
+        let k: u64 = free_slot(mut l, host)
+        // One that is on its way sends the request once it is there. Another loop may have one that is open.
+        let up: bool = unshelve(mut l, k, host)
+        l.conns[if up { k } else { c }].job = .Some(p)
+        if !up { return start_clock(mut l, c, std.sys.Clock.now()) }
+        send_request(mut l, k)
+        flush_plain(mut l, k)
+        return
+    }
     if idle is .Some(c) {
         l.conns[c].job = .Some(p)
         send_request(mut l, c)
         flush_plain(mut l, c)
         return
     }
-    let c: u64 = gone ?? l.conns.len()
+    let c: u64 = free_slot(mut l, host)
+    let ready: bool = unshelve(mut l, c, host)
+    l.conns[c].job = .Some(p)
+    if !ready { return dial(mut l, c) }
+    send_request(mut l, c)
+    flush_plain(mut l, c)
+}
+
+/// Whether connection `c` can take a request.
+priv fn is_up(l: Loop, c: u64) -> bool { l.conns[c].link is .Plain { .. } || l.conns[c].link is .Tls { .. } }
+
+/// A slot without a connection, for one to server `host`.
+priv fn free_slot(mut l: Loop, host: u64) -> u64 {
+    let c: u64 = l.conns.len()
+    for i in 0..l.conns.len() { if l.conns[i].link is .Free && l.conns[i].job is .None && l.conns[i].freed_turn != l.turn { c = i } }
     if c == l.conns.len() {
         l.conns.push(Conn {
             link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
@@ -1017,8 +1049,7 @@ priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
     }
     l.conns[c].server = host
     l.conns[c].served = 0
-    l.conns[c].job = .Some(p)
-    dial(mut l, c)
+    c
 }
 
 priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
@@ -1159,6 +1190,7 @@ priv fn step_shake(mut l: Loop, c: u64) needs { objstore.Host } {
                         put_link(mut l, c, Link.Shaking { hs: move again })
                     }
                     .Open { stream } => {
+                        rewatch(mut l, c, stream.borrow_fd(), stream.wants_write())
                         put_link(mut l, c, Link.Tls { s: move stream })
                         send_request(mut l, c)
                     }
@@ -1474,8 +1506,9 @@ priv fn recv_plain(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> Receiv
 /// Consumes what `rx` holds, after `direct` bytes that went straight to the group. Returns false
 /// once the connection has nothing more to read for now.
 priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, std.sys.Fs } fails { StoreError } {
-    // An idle connection has no business sending anything.
     let .Some(p) = l.conns[c].job else {
+        // TLS may still have something to say, but the store has no business sending anything.
+        if l.conns[c].rx.len() == 0 { return true }
         broken(mut l, c, FAULT_PROTOCOL)
         return false
     }
