@@ -272,6 +272,8 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
 
+Decoded footers of local Parquet files are kept as well, up to about 128 MB, so later queries neither read nor parse them again. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
+
 ### Local disk cache (`--disk-cache`)
 
 `--disk-cache DIR` persists fetched table blocks, manifests, and Parquet footers to local disk, shared across processes and restarts on the same machine up to `--disk-cache-size` (default: 10,000 MB).
