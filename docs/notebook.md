@@ -52,11 +52,12 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 
 ## Results
 
-The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above the table is that of the whole result.
+The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above a result shows how many of its rows the table, chart, or pivot table covers, for example *10k of 2.3M rows*; the exact numbers appear on hover.
 
 - **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
 - **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, freezes, hides, or inspects the column.
 - **Frozen columns**: *Freeze column* keeps a column at the left while the others scroll. Tables wider than the window have a scroll bar below the rows.
+- **Scrolling**: vertical scrolling moves the page until a cell of the table is clicked; the clicked table then scrolls its rows and returns to the page at its first or last row with the next gesture. Horizontal scrolling (or Shift and the wheel) always goes to the table under the pointer. A gesture stays with the target it started on, momentum included.
 - **Column filters**: Shown above the table, where they can be changed or removed. All must hold.
 - **Columns**: Lists the columns, to show and hide them.
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
@@ -326,3 +327,6 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
 - A change of the system's appearance is noticed when the next window opens.
+- Blood's `ui` package does not report the phases of trackpad gestures. A pause of 200 ms (500 ms for a notched wheel) ends a gesture.
+- On macOS, `ui` draws emoji inside text without color. Table cells and code show them as separate color glyphs; Markdown and labels do not.
+- Accessibility elements expose their name as the value, not as the title.
