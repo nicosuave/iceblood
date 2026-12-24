@@ -10,6 +10,7 @@ sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOOSE_RO
 sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
 sed -i 's/^\(priv const SPLIT_PAIRS: u64 = \).*/\164/' pkg/exec/merge.blood
 sed -i 's/^\(priv const WINNER_ROWS: u64 = \).*/\164/' pkg/exec/winners.blood
+sed -i 's/^\(priv const LEAST_STRETCH: u64 = \).*/\14/' pkg/exec/merge.blood
 sed -i 's/^\(priv const HEAVY_PAIRS: u64 = \).*/\1200/; s/^\(priv const SHARED_PAIRS: u64 = \).*/\11024/' pkg/exec/worker.blood
 sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u64 = \).*/\1256/' pkg/exec/build.blood
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
@@ -33,6 +34,7 @@ sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
+sed -i 's/^\(priv const MAX_PAIRS: u64 = \).*/\164/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_SPAN: u64 = \).*/\12/; s/^\(priv const SPAN_BITS: u64 = \).*/\11/' pkg/exec/spans.blood
 sed -i 's/^\(priv const SORTED_BUILD: u64 = \).*/\1100/' pkg/engine/lower.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
