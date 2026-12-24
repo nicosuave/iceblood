@@ -11,10 +11,12 @@ for name,n in [('a',150_000),('b',40_000),('e',300),('f',6_000)]:
           'e'||(sqrt(hash(i,4)%2500))::int ev, case when hash(i,5)%11=0 then null else cast(md5(((hash(i,6)%60000))::varchar) as uuid)::varchar end u,
           case when hash(i,7)%50=0 then '' else repeat(chr(97+(hash(i,8)%26)::int),(hash(i,9)%40)::int)||(hash(i,10)%3000) end s,
           case when hash(i,11)%13=0 then null else (hash(i,12)%50000)::bigint*1000003-9000000000 end n, (hash(i,13)%200)::int k,
-          ((hash(i,14)%20000)::int/8.0)::double x, date '2020-01-01'+(hash(i,15)%4000)::int d, (hash(i,16)%100000)::decimal(12,2)/100 m, hash(i,17)%2=0 b
-          from range({n}) t(i)) to '{D}/{name}.{os.getpid()}' (format parquet, row_group_size 20000)""")
+          ((hash(i,14)%20000)::int/8.0)::double x, date '2020-01-01'+(hash(i,15)%4000)::int d, (hash(i,16)%100000)::decimal(12,2)/100 m, hash(i,17)%2=0 b,
+          -- UUIDs, some in upper case or cut short, between the least and the greatest.
+          case when hash(i,18)%90=0 and w between '1' and 'e' then upper(w) when hash(i,18)%90=1 and w between '1' and 'e' then w[:20] when hash(i,18)%90<9 then null else w end w
+          from (select i, cast(md5((hash(i,19)%30000)::varchar) as uuid)::varchar w from range({n}) t(i))) to '{D}/{name}.{os.getpid()}' (format parquet, row_group_size 20000)""")
         os.replace(f'{D}/{name}.{os.getpid()}',f'{D}/{name}.parquet')
-V=['u','u','u','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)','n::hugeint*id','(id%1000)*9007199254740993::hugeint*n',"case when g=1 then u end",'length(s)']
+V=['u','u','u','w','w','s','s','n','n','k','x','d','m','b','id','u||p','lower(s)','n%1000','coalesce(u,s)','n::hugeint*id','(id%1000)*9007199254740993::hugeint*n',"case when g=1 then u end",'length(s)']
 # Other aggregates of distinct numbers. The doubles are multiples of 1/8, so their sums are exact in any order.
 X=['n','n','k','id','id%1000','n%1000','m','x','x','k::double','(id%1000)*9007199254740993','-n','n::hugeint*id',"case when g=1 then n end",'length(s)']
 F=['sum','sum','sum','avg','avg','stddev_samp','var_pop','count','min','max']
@@ -51,7 +53,7 @@ for i in range(N):
     try: want=[[norm(v) for v in x] for x in c.execute(q).fetchall()]
     except duckdb.Error as e: err+=1; print(str(e)[:150]) if err<3 else 0; continue
     rows+=len(want)>0
-    opt=C([[],[],['--memory',C(['1','4','16','40'])]])+C([[],['--without','pairs-first']])
+    opt=C([[],[],['--memory',C(['1','4','16','40'])]])+C([[],['--without','pairs-first'],['--without','id-texts']])
     r=subprocess.run([B,'--no-init',*opt,q],capture_output=True,text=True)
     got=[[norm(v) for v in (x or [''])] for x in csv.reader(io.StringIO(r.stdout))][1:]
     if r.returncode or len(got)!=len(want) or not all(len(x)==len(y) and all(map(same,x,y)) for x,y in zip(got,want)):

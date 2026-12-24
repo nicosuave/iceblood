@@ -72,7 +72,8 @@ The standard variables apply. Variables named `OTEL_EXPORTER_OTLP_TRACES_*` take
 
 - **Queries never wait for the collector**: a background thread exports spans. When the queue is full, new traces are dropped. An unreachable collector is reported on `stderr` once per outage.
 - **CLI exit**: the CLI waits up to 1 second at exit for the last batch.
-- **Server exit**: termination by signal drops request spans from the last `OTEL_BSP_SCHEDULE_DELAY`; engine processes still export their spans.
+- **Stopped statements**: a statement that fails, is cancelled, or is ended by `SIGINT` or `SIGTERM` is exported with `iceblood.incomplete` on its span, the running step, and requests without an answer. The trace doesn't wait for the statement's workers.
+- **Server exit**: termination by signal drops request spans from the last `OTEL_BSP_SCHEDULE_DELAY`; engine processes still export their spans, those of running statements included.
 - **Overhead**: over the 22 TPC-H queries at SF1 on local files (4 cores), CPU time with tracing off was within 1% of a build without it, which is the noise of the measurement. With tracing on, the CLI used about 5% more CPU and 1% more wall time ([script](../tests/tracing/overhead.py)).
 
 ## Current limitations

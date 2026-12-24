@@ -16,31 +16,62 @@ priv struct Watch {
 /// How long the program stays after its work for the traces to leave.
 priv const LINGER_MS: u64 = 1000
 
+/// What a signal does to the statements that run. See [[heed]].
+priv struct Stops {
+    /// Whether Ctrl-C ends a statement and not the program.
+    priv shell: bool,
+    /// Whether SIGTERM, and outside the shell SIGINT, has to wait for a profile.
+    priv watched: bool,
+    /// The code that the program ends with because of a signal, or 0.
+    priv code: std.sync.Atomic<u32>,
+    /// Whether a statement runs that wants to be told about first.
+    priv busy: std.sync.Atomic<bool>,
+}
+
 /// Runs the statements in `a` and sends traces of them if the `OTEL_` variables ask for it. The statements never wait for
 /// the collector; the end of the program does, for a second at most.
 priv fn run_traced(given: Vec<str>) -> u8
     needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
+    let found: otlp.Found = otlp.from_env(server.VERSION)
+    let shell: bool = wants_shell(given)
+    let asked: bool = found.settings is .Some(_) || given.contains("--profile") || given.contains("--profile-output")
+    let watched: bool = asked && !(given.len() > 0 && given[0] is "notebook" | "tables" | "fetch")
+    let wanted: Vec<std.sys.Signal> = [x for x in [std.sys.Signal.Term, std.sys.Signal.Int] if watched && !(shell && x == .Int) && !is_ignored(x)]
     // Threads inherit the signal mask, so this comes before the first of them. Without it Ctrl-C ends the shell.
-    if wants_shell(given) && (try std.sys.Signals.open([.Int])).ok() is .Some(w) {
-        let code: u8 = run_exported(given, true)
-        std.sys.Signals.close(move w) ?? ()
-        return code
-    }
-    run_exported(given, false)
+    let held: Option<std.sys.SignalWatcher> = if shell { (try std.sys.Signals.open([.Int])).ok() } else { .None }
+    let ends: Option<std.sys.SignalWatcher> = if wanted.len() > 0 { (try std.sys.Signals.open(wanted)).ok() } else { .None }
+    if ends is .None { wanted.clear() }
+    let stops = Stops { shell: held is .Some(_), watched: ends is .Some(_), code: std.sync.Atomic.new(0u32), busy: std.sync.Atomic.new(false) }
+    let code: u8 = run_exported(given, found, stops, wanted)
+    if move ends is .Some(w) { std.sys.Signals.close(move w) ?? () }
+    if move held is .Some(w) { std.sys.Signals.close(move w) ?? () }
+    code
 }
 
-priv fn run_exported(given: Vec<str>, stop: bool) -> u8
+/// Whether who started the program had it ignore `x`, as a script does with SIGINT for what it puts in the background.
+priv fn is_ignored(x: std.sys.Signal) -> bool needs { std.sys.Fs } {
+    let said: str = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let bit: u64 = if x == .Int { 1 } else { 14 }
+    for line in said.split("\n") {
+        if !line.starts_with("SigIgn:") { continue }
+        let mask: u64 = 0
+        for c in std.bytes.of_str(line[7..].trim()) { mask = mask << 4 | (std.enc.hex_nibble(c) ?? 0).to_u64() }
+        return mask >> bit & 1 == 1
+    }
+    false
+}
+
+priv fn run_exported(given: Vec<str>, found: otlp.Found, stops: Stops, ends: Vec<std.sys.Signal>) -> u8
     needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
 {
-    let found: otlp.Found = otlp.from_env(server.VERSION)
     for w in found.warnings { complain(w) }
-    let .Some(settings) = found.settings else { return run(given, .None, stop) }
+    let .Some(settings) = found.settings else { return run_heeding(given, .None, stops, ends) }
     let e: otlp.Exporter = otlp.Exporter.new(settings, server.VERSION)
     let proxy: str = std.sys.Env.var("HTTPS_PROXY") ?? ""
     let code: u8 = scope {
         let sender: std.tasks.Task<(), std.tasks.NoError> = fork { e.run(proxy, |why: str| { complain(why) }) }
-        let c: u8 = run(given, .Some(e), stop)
+        let c: u8 = run_heeding(given, .Some(e), stops, ends)
         e.finish(std.num.min(LINGER_MS, settings.timeout_ms))
         // It may hang in a look-up of the collector's name, which nothing can stop.
         if !e.has_ended() { std.sys.Process.exit(c) }
@@ -51,14 +82,78 @@ priv fn run_exported(given: Vec<str>, stop: bool) -> u8
     code
 }
 
+/// [[run]], while another thread listens for `ends`.
+priv fn run_heeding(given: Vec<str>, out: Option<view otlp.Exporter>, stops: Stops, ends: Vec<std.sys.Signal>) -> u8
+    needs { std.sys.Tty, std.sys.Signals, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+{
+    if ends.len() == 0 { return run(given, out, stops) }
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { heed(ends, done, out, stops) }
+        defer beside.join_ok()
+        defer done.notify_all()
+        run(given, out, stops)
+    }
+}
+
+/// How long a signal waits for the profile of the statement that runs: a file system may hang.
+priv const TELL_NS: u64 = 2_000_000_000
+
+/// Ends the program when one of `ends` comes before `done`, as soon as the profile of the statement that runs is out. The
+/// statement itself isn't waited for. Without a profile to write the signal would have ended the program too.
+priv fn heed(ends: Vec<std.sys.Signal>, done: std.sync.WaitFlag, out: Option<view otlp.Exporter>, stops: Stops) needs { std.sys.Signals, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let w: std.sys.SignalWatcher = std.sys.Signals.open(ends) catch { std.sys.IoError { .. } => return }
+    defer { std.sys.Signals.close(move w) ?? () }
+    while !done.wait_timeout(LOOK_NS) {
+        let .Some(.Some(x)) = (try std.sys.Signals.try_recv(w)).ok() else { continue }
+        let code: u8 = if x == .Int { 130 } else { 143 }
+        stops.code.store(code.to_u32(), .Release)
+        let until: u64 = std.sys.Clock.now() + TELL_NS
+        while stops.busy.load(.Acquire) && std.sys.Clock.now() < until && !((try std.sys.Signals.try_recv(w)).ok() is .Some(.Some(_))) { std.sys.Clock.sleep(std.time.millis(1)) }
+        if out is .Some(e) {
+            e.finish(std.num.min(LINGER_MS, e.settings.timeout_ms))
+            let _ = e.has_ended()
+        }
+        complain("interrupted")
+        std.sys.Process.exit(code)
+    }
+}
+
+/// Who hears about one statement, and whether they have.
+priv struct Telling {
+    priv place: Option<otlp.Place>,
+    priv shown: bool,
+    /// The statement's span once it is recorded.
+    priv root: std.sync.Atomic<u64>,
+    priv told: std.sync.Atomic<bool>,
+    /// The line of `--profile-output` if the statement was told about before its end.
+    priv line: std.sync.Mutex<str>,
+}
+
+pub fn Telling.new(watch: Watch, out: Option<view otlp.Exporter>, last: bool) -> Telling needs { std.sys.Random } {
+    Telling { place: if out is .Some(e) { e.place(watch.from) } else { .None }, shown: last && (watch.print || watch.path.len() > 0), root: std.sync.Atomic.new(0u64), told: std.sync.Atomic.new(false), line: std.sync.Mutex.new("") }
+}
+
+/// Tells of `text`, which is stopped now, what there is so far. `watch` is a copy, as the statement has the other.
+priv fn tell_cut(t: Telling, text: str, pool: objstore.Pool, out: Option<view otlp.Exporter>, watch: Watch) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let root: u64 = t.root.load(.Acquire)
+    if root == 0 || t.told.swap(true, .AcqRel) { return }
+    let log: trace.Recording = pool.recorded_cut()
+    otlp.describe(mut log, root, text, if out is .Some(e) { e.settings.sql } else { .Redacted }, server.sqlstate(.Scan { error: .Cancelled }), .None)
+    if out is .Some(e) && t.place is .Some(p) { e.send(p, log) }
+    if !t.shown { return }
+    let w: Watch = watch.clone()
+    w.tell(log) catch { std.sys.IoError { .. } => complain("can't write the profile") }
+    if w.path.len() > 0 { t.line.with(|mut l: str| { l = w.lines[w.lines.len() - 1].clone() }) }
+}
+
 /// Runs `text` under watch: records it if somebody wants to know, and passes the recording on.
-priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.Lake, pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch, first: bool, last: bool, bar: Option<view Bar> = .None) -> engine.Answer
+priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.Lake, pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch, tell: Telling, first: bool, bar: Option<view Bar> = .None) -> engine.Answer
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error, std.sys.IoError }
 {
-    let place: Option<otlp.Place> = if out is .Some(e) { e.place(watch.from) } else { .None }
-    let shown: bool = last && (watch.print || watch.path.len() > 0)
-    if place is .Some(_) || shown { pool.record() }
+    if tell.place is .Some(_) || tell.shown { pool.record() }
     let root: u64 = pool.trace.begin("statement")
+    tell.root.store(root, .Release)
     let t0: u64 = std.sys.Clock.now()
     let got: Result<engine.Answer, engine.Error> = pool.governed(|| -> Result<engine.Answer, engine.Error> { try engine.execute(text, [], mut lake, pool, limits) })
     let us: u64 = (std.sys.Clock.now() - t0) / 1000
@@ -66,7 +161,7 @@ priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.
     let r: engine.Answer = match move got {
         .Ok(x) => move x,
         .Err(e) => {
-            if root > 0 { pass_on(root, text, server.sqlstate(e), .None, pool, out, place, mut watch, shown)? }
+            if root > 0 { pass_on(root, text, server.sqlstate(e), .None, pool, out, tell, mut watch)? }
             fail e
         }
     }
@@ -75,7 +170,7 @@ priv fn run_watched(a: Args, text: str, limits: engine.Limits, mut lake: engine.
     let printed: Result<(), std.sys.IoError> = if first { try print_answer(watch.shown, mut r, pool, mut unread) } else { .Ok(()) }
     if printed is .Err(_) || unread is .Some(_) { r.close() }
     pool.trace.end(id)
-    if root > 0 { pass_on(root, text, "", .Some(r.rows()), pool, out, place, mut watch, shown)? }
+    if root > 0 { pass_on(root, text, "", .Some(r.rows()), pool, out, tell, mut watch)? }
     printed?
     if unread is .Some(e) { fail e }
     watch.shown.tell_time(us + r.sorting / 1000)
@@ -90,14 +185,15 @@ priv fn print_answer(v: View, mut r: engine.Answer, pool: objstore.Pool, mut unr
     }
 }
 
-/// Ends the recording of `text`, whose span is `root`, and hands it to whoever wants it.
-priv fn pass_on(root: u64, text: str, failed: str, rows: Option<u64>, pool: objstore.Pool, out: Option<view otlp.Exporter>, place: Option<otlp.Place>, mut watch: Watch, shown: bool)
+/// Ends the recording of `text`, whose span is `root`, and hands it to whoever wants it and hasn't had it at a signal.
+priv fn pass_on(root: u64, text: str, failed: str, rows: Option<u64>, pool: objstore.Pool, out: Option<view otlp.Exporter>, tell: Telling, mut watch: Watch)
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError }
 {
     let log: trace.Recording = pool.recorded()
+    if tell.told.swap(true, .AcqRel) { return }
     otlp.describe(mut log, root, text, if out is .Some(e) { e.settings.sql } else { .Redacted }, failed, rows)
-    if out is .Some(e) && place is .Some(p) { e.send(p, log) }
-    if shown { watch.tell(log)? }
+    if out is .Some(e) && tell.place is .Some(p) { e.send(p, log) }
+    if tell.shown { watch.tell(log)? }
 }
 
 priv fn Watch.tell(mut w: Watch, log: trace.Recording) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
