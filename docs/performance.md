@@ -37,8 +37,8 @@ Reading the output:
 - **Execution order**: Stages are printed in the order they executed; adaptive planning uses observed sizes of earlier stages to order subsequent joins.
 - **`expected` vs. `rows`**: Estimated vs. actual output rows per operator. For scans, `expected` reflects static scan predicates only (not runtime join keys pushed down from earlier stages). Blank estimates indicate unestimated operators.
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
-- **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. A high time to first byte points at the store, a long receive time at bandwidth.
-- **`workers decoded ... waited`**: Time summed over worker threads, so that slow storage and slow decoding can be told apart.
+- **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. High time to first byte indicates store latency; long receive time indicates a bandwidth bound.
+- **`workers decoded ... waited`**: Summed over worker threads; separates I/O stall from decode CPU.
 - **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
 - **Bytes**: Stage headers show bytes transferred over the network; page byte counts reflect compressed page sizes (which may be served from cache).
 
@@ -118,7 +118,7 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 `--memory MB` caps query execution memory (default: 80% of system RAM minus `--cache-memory`) by spilling hash tables, aggregations, and sort runs to `--temp`.
 
 - **Overhead**: Scan buffers, the cache, and the materialized query result sit outside `--memory`; leave ~100 MB of extra headroom for wide string columns.
-- **Large pages (Linux)**: iceblood restarts itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, so memory comes in 2 MB pages where the kernel leaves that to the program (`madvise`, the usual default). TPC-DS at SF10 takes 6% less CPU. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
+- **Large pages (Linux)**: iceblood restarts itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, enabling 2 MB transparent huge pages when THP is in `madvise` mode (the common default). TPC-DS at SF10 takes 6% less CPU. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
 - **In-memory exceptions**: Non-equi joins (joins without an equality predicate) and window functions without `PARTITION BY` currently require their input to fit in memory.
 
 ## Benchmarks

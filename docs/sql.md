@@ -17,12 +17,12 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - `LIMIT 10%`, `LIMIT (SELECT ...)`, and `OFFSET (SELECT ...)`
 - Projection modifiers: `SELECT * EXCLUDE (...)`, `REPLACE (...)`, `RENAME (...)`, `* LIKE 'x%'`
 - `COLUMNS(...)` for one expression over many columns: `max(COLUMNS(*))`, `COLUMNS('^pay_(.*)') AS '\1'`, `COLUMNS(['a', 'b']) > 1` in `WHERE`, `COLUMNS(lambda c: c LIKE 'a%')`, and `coalesce(*COLUMNS(...))` for all of them as arguments
-- Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. A column goes before a name
+- Names of the select list in the rest of it and in `WHERE`: `SELECT a + b AS c, c * 2 WHERE c > 1`. Column references take precedence over aliases
 - Window frames by `ROWS`, `RANGE`, and `GROUPS`, with `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`; `lag(x IGNORE NULLS)`; `DISTINCT` aggregates; and functions with an order of their own, which looks at the frame only: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)`
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
-- `ts AT TIME ZONE 'Europe/Berlin'`: the moment when clocks there show a `TIMESTAMP`, or what they show at a `TIMESTAMPTZ`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
-- `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. A group shows one of its own values
+- `ts AT TIME ZONE 'Europe/Berlin'`: converts a local `TIMESTAMP` in that zone to `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local `TIMESTAMP`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
+- `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. Each group returns one of its input values
 - `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
 - `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
@@ -65,12 +65,12 @@ EXECUTE recent(region := 'eu');
 
 - **Lifetime**: Everything lasts until the session ends. Put statements into [`init.sql`](storage.md#configuring-catalogs-with-initsql-and-attach) to have them in every session. `SET VARIABLE` there takes a constant, not a query.
 - **Server**: Clients can use the macros, variables, and prepared statements of the server's `init.sql`, but can't change them or create temporary tables and views. Sequences are not available there, since every request starts from the same session.
-- **Macros**: A form for each number of parameters (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. An argument's columns are always those of the query that calls the macro.
+- **Macros**: Overloading by arity (`AS a, (a, b) AS a + b`), defaults, named arguments, and `AS TABLE` for use in `FROM`. Column references in arguments always resolve in the calling query.
 - **Temporary tables**: Support everything that Iceberg tables do, including `UPDATE`, `MERGE`, `ALTER TABLE`, and indexes. Their files are kept in `temp_directory` and removed when the session ends.
 - **Temporary names**: `big`, `temp.big`, and `temp.main.big` are the same table. A temporary table or view hides a table of the same name in the current schema. No catalog is needed.
-- **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It stands for the type it had when the statement ran, so dropping it does not affect what was made with it.
+- **Types**: `CREATE TYPE name AS` any type, or `AS ENUM (SELECT ...)` for the distinct values of a query. A name works in casts, columns, macro parameters, and other types. It is resolved at statement execution, so dropping it does not affect dependent objects.
 - **Sequences**: `NEXTVAL`, `CURRVAL`, and `SETVAL`, with `START`, `INCREMENT`, `MINVALUE`, `MAXVALUE`, and `CYCLE`. Numbers follow the row order of an ordered subquery. A table scan has no guaranteed order. `ROLLBACK` does not return numbers.
-- **Transactions**: `ROLLBACK` takes back changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
+- **Transactions**: `ROLLBACK` reverts changes to temporary tables, temporary views, macros, types, and sequences, but not to variables. A transaction can change any number of temporary tables besides the tables that [its catalog allows](tables.md#transactions).
 - **Temporary views** can use macros, variables, and temporary tables, whose values are read each time that the view is.
 - **Views** can't use macros, types, sequences, variables, or temporary tables, since other sessions and engines read them.
 
@@ -206,7 +206,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 ## Unsupported SQL features
 
-The most used first. `tests/syntax` tries each form in DuckDB's documentation.
+Ordered by expected usage. `tests/syntax` covers every form in DuckDB's documentation.
 
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`

@@ -1,12 +1,19 @@
-# Hostile files
+# Security regression tests
 
-Small files that claim more than they hold, each made to keep a reader busy or have it fill the memory without end.
-Every one must be refused, or answered, within seconds and in little memory. Beside them are files that are unusual but
-right, which must still be read.
+Regression tests for path confinement, delete safety and decoding of malformed files. Each script starts its own servers
+and stub catalogs on loopback.
 
 ```sh
-python3 tests/security/files.py ./iceblood
+pip install -r tests/requirements.txt
+blood build iceblood.main --release -o iceblood
+python3 tests/security/places.py ./iceblood
+python3 tests/security/files.py ./iceblood            # or: files.py ./iceblood dv variant
 ```
 
-It needs PyArrow and takes a few seconds. `files.py ./iceblood dv variant` runs only those cases. The same checks one by
-one, on bytes made by hand, are in `hostile_tests.blood` of `pkg/iceberg`, `pkg/avro`, `pkg/orc`, `pkg/parquet` and `pkg/fts`.
+| Script | Coverage |
+|---|---|
+| `places.py` | Out-of-root reads, writes and deletes through a server without `--allow-paths`, table locations supplied by a REST catalog, `COPY TO` and `register_table` against a `READ_ONLY` catalog, expression and CTE nesting limits |
+| `files.py` | Malformed Parquet, ORC, Avro, Puffin and manifest files, checked for error text, runtime and peak RSS, plus unusual but valid files that must still be read |
+
+Related: `tests/cloud-stores/hostile.py` (credential scoping, endpoint validation), `tests/adbc/check_hostile.py` (malformed
+Arrow IPC), and `hostile_tests.blood` in `pkg/iceberg`, `pkg/avro`, `pkg/orc`, `pkg/parquet` and `pkg/fts`.

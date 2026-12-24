@@ -12,6 +12,7 @@ priv const USAGE: str = "usage: iceblood serve [options]
   --queries N        queries that run at once (default 2)
   --memory MB        move what a query gathers to temporary files past this much (default 80% of the
                      machine's memory less the cache, shared by the queries that may run at once)
+  --engine-memory MB  end a query's process past this much (default over twice --memory, 0 for no limit; only on Linux)
   --cache-memory MB  what was read of data files and is kept, over all engines (default a quarter of the machine's)
   --disk-cache DIR   keep what was read of tables in files there too, for all engines and after a restart
   --disk-cache-size MB  the most that may take (default 10000)
@@ -45,6 +46,24 @@ priv fn number(x: str, v: str, most: u64) -> u64 fails { BadArg } {
     n
 }
 
+/// An engine that does nothing has 600 MB, most of it the stacks of its threads.
+priv fn engine_number(x: str, v: str) -> u64 fails { BadArg } {
+    let n: u64 = number(x, v, 1_000_000_000)?
+    if n < 1000 { fail BadArg { msg: "$x takes 1000 or more, or 0 for no limit" } }
+    n * 1_000_000
+}
+
+/// The most memory an engine may have of its own when nobody says: queries have `memory`, but not all that they
+/// use is counted there, and results that nobody read yet stay too. So it is only for what went wrong. `cache`
+/// is the engine's own, and `machine` what there is.
+priv fn engine_limit(memory: u64, cache: u64, workers: u64, machine: Option<u64>) -> u64 {
+    if memory == std.u64.MAX { return std.u64.MAX }
+    let fixed: u64 = std.u64.saturating_add(2_000_000_000, workers * 16_000_000)
+    let least: u64 = std.u64.saturating_add(memory, fixed)
+    let want: u64 = std.u64.saturating_add(std.u64.saturating_add(least, memory), cache)
+    std.num.max(least, std.num.min(want, machine ?? std.u64.MAX))
+}
+
 priv fn parse(xs: Vec<str>, token: str) -> Args needs { std.sys.Fs, std.sys.Env, objstore.Machine } fails { BadArg } {
     let a = Args { cfg: Config { token: token.clone(), temp: std.sys.temp_dir() }, start: engine.Start {}, cert: "", key: "", paths: false, writes: false }
     let i: u64 = 0
@@ -74,6 +93,7 @@ priv fn parse(xs: Vec<str>, token: str) -> Args needs { std.sys.Fs, std.sys.Env,
             "--workers" => { a.cfg.workers = number(x, v, 256)? }
             "--queries" => { a.cfg.queries = number(x, v, 32)? }
             "--memory" => { a.cfg.memory = number(x, v, 1_000_000_000)? * 1_000_000 }
+            "--engine-memory" => { a.cfg.engine_memory = .Some(if v == "0" { std.u64.MAX } else { engine_number(x, v)? }) }
             "--cache-memory" => { a.cfg.cache = .Some(if v == "0" { 0 } else { number(x, v, 1_000_000_000)? * 1_000_000 }) }
             // Only the server says these, to its engines.
             "--shared-cache" => { a.cfg.shared = move v }
@@ -141,6 +161,7 @@ priv fn open_slots(a: Args) -> Vec<Slot> needs { objstore.Host, objstore.Machine
                 break
             } }
             cfg.others.append_cloned(start.grants())
+            cfg.folder = a.start.folder.clone()
             let pool: objstore.Pool = objstore.Pool.open(cfg, a.cfg.workers)?
             let lake: Result<engine.Lake, engine.Error> = try open_lake(a, move start, pool)
             match move lake {
@@ -160,6 +181,15 @@ priv fn open_slots(a: Args) -> Vec<Slot> needs { objstore.Host, objstore.Machine
     slots
 }
 
+/// How many clients may be connected when `files` may be open: some are kept for the workers and `engines`, so
+/// that clients can't use them all up. A worker needs a poller and a connection to an engine, of which as many
+/// again may wait for their next use, and an engine two pipes.
+priv fn most_conns(want: u64, files: Option<u64>, engines: u64) -> u64 {
+    let .Some(n) = files else { return want }
+    let ours: u64 = WORKERS * 3 + engines * 4 + 32
+    std.num.min(want, std.num.max(if n > ours { n - ours } else { 0 }, n / 4))
+}
+
 /// The first argument of an engine, which [[launch]] starts.
 priv const ENGINE: str = "--as-engine"
 
@@ -174,6 +204,7 @@ priv fn run_engine(xs: Vec<str>) -> u8
     a.cfg.address = "127.0.0.1:0"
     // Each engine has a cache of its own, so the memory for them is split.
     a.cfg.cache = .Some((a.cfg.cache ?? objstore.spare_memory()) / fleet_size(a.cfg.queries))
+    objstore.limit_memory(a.cfg.engine_memory ?? engine_limit(a.cfg.memory, a.cfg.cache ?? 0, a.cfg.workers, objstore.machine_memory()))
     a.cfg.queries = 1
     a.cfg.engine = true
     let out: Option<std.sync.Shared<otlp.Exporter>> = open_traces(true)
@@ -184,7 +215,7 @@ priv fn run_engine(xs: Vec<str>) -> u8
         let leash: std.tasks.Task<(), std.tasks.NoError> = fork {
             while (std.sys.Stdio.read_in(mut std.bytes.Bytes.new()) ?? 0) > 0 {}
             // The server is gone, perhaps in the middle of a query, so nobody else will.
-            if a.cfg.memory != std.u64.MAX { sweep_out(a.cfg.temp) }
+            if a.cfg.memory != std.u64.MAX { leave_home(a.cfg.temp) }
             if a.cfg.shared.len() > 0 { sweep_out(a.cfg.shared) }
             end_traces(out)
             std.sys.Process.exit(0)
@@ -232,6 +263,7 @@ pub fn command(xs: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll
         a.cfg.program = std.sys.Process.self_path() catch { _ => fail BadArg { msg: "can't find this program's own file" } }
         a.cfg.engine_args = ["serve", ENGINE]
         a.cfg.engine_args.append_cloned(xs)
+        a.cfg.max_conns = most_conns(a.cfg.max_conns, objstore.raise_files(), fleet_size(a.cfg.queries))
         let shared: SharedMemory = SharedMemory.open(a.cfg.cache ?? objstore.spare_memory())
         defer shared.close()
         a.cfg.engine_args.append_cloned(shared.args())
