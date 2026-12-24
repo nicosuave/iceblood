@@ -1,0 +1,107 @@
+/// Deletion vectors as files of rows, one for each deleted position, which the metadata table `position_deletes` reads. A
+/// few bytes can encode a run of any length, so positions are listed a window at a time from the bitmap.
+namespace scan
+
+/// What [[format_of]] knows them by.
+priv const POSITIONS_FORMAT: str = "deletion vector"
+
+/// Positions that one unit lists.
+priv const POSITIONS_AT_ONCE: u64 = 4_194_304
+
+/// The deletion vector `d` as a file with the columns of a position delete file. `d.blob_at` is part of the URL, since a
+/// scan tells files apart by theirs and a Puffin file may have many vectors.
+pub fn positions_of(d: iceberg.Entry) -> iceberg.Entry { iceberg.Entry { url: "${d.url}#${d.blob_at}", format: POSITIONS_FORMAT, ..d.clone() } }
+
+/// Reads the vectors among the files of `p`, which are those of `data`.
+priv fn open_positions(mut p: Plan, data: Vec<iceberg.Entry>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+    let at: Vec<u64> = []
+    let urls: Vec<str> = []
+    let ranges: Vec<objstore.Range> = []
+    for i in 0..data.len() {
+        if p.files[i].format != .Positions || p.files[i].live is .Some(_) { continue }
+        let e: view iceberg.Entry = data[i]
+        at.push(i)
+        urls.push(e.url[..e.url.rfind("#") catch { std.NotFound => e.url.len() }].clone())
+        ranges.push(objstore.Range { off: e.blob_at, len: e.blob_len })
+    }
+    if at.len() == 0 { return }
+    let blobs: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+    for k in 0..at.len() {
+        let i: u64 = at[k]
+        let url: str = urls[k].clone()
+        let bits: bitmap.Roaring64 = iceberg.read_deletion_vector(blobs[k], data[i].rows) catch { e => fail table_error(url, e) }
+        if bits.len() > 0 && (bits.select(bits.len() - 1) ?? 0) >= std.i64.MAX.to_u64() { fail bad_table(url, "a deletion vector with a position past 2^63 - 2") }
+        p.files[i].listed = move bits
+    }
+}
+
+/// Every row has the same path, which the manifest tells.
+priv fn set_path(mut f: DataFile, e: iceberg.Entry, spec: ScanSpec) {
+    if f.same.len() == 0 { f.same = [false for _ in spec.columns] }
+    for c in 0..spec.columns.len() {
+        if spec.columns[c].field_id != iceberg.DELETE_PATH_ID { continue }
+        f.absent[c] = if e.referenced is .Some(url) { .Text(std.bytes.of_str(url).clone()) } else { .Null }
+        f.same[c] = true
+    }
+}
+
+priv fn start_positions(lock: std.sync.Mutex<State>, plan: Plan, i: u64) {
+    let f: view DataFile = plan.files[i]
+    let n: u64 = f.listed.len()
+    let out: Vec<Unit> = []
+    let from: u64 = 0
+    while from < n {
+        let to: u64 = std.num.min(from + POSITIONS_AT_ONCE, n)
+        out.push(avro_unit(i, f, AvroPart { from: from, to: to, cut: false, slack: 0, row: from }))
+        from = to
+    }
+    queue_parts(lock, move out)
+}
+
+/// Runs the positions `p.from..p.to` of the vector, counted from its first.
+priv fn run_positions<C, S: Sink<C>>(mut w: Worker<S>, shared: C, plan: Plan, i: u64, p: AvroPart) needs { std.sys.Fs } fails { ScanError } {
+    let f: view DataFile = plan.files[i]
+    let pos: parquet.SchemaElement = json_element("pos", .Some(.Int64), .None)
+    pos.field_id = .Some(iceberg.DELETE_POS_ID)
+    let g: Gathered = Gathered.new([json_element("root", .None, .None), pos]) catch { e => fail parquet_error(f.url, e) }
+    let mask: Vec<u64> = Vec.filled<u64>(WINDOW_ROWS / 64, 0)
+    let found: Vec<u8> = []
+    let done: u64 = p.from
+    let at: u64 = f.listed.select(done) ?? 0
+    let base: u64 = p.row
+    while done < p.to {
+        if plan.spec.brief && w.sink.full(shared) { return }
+        let had: u64 = found.len()
+        list_window(f.listed, at, p.to - done, mut mask, mut found)
+        done += (found.len() - had) / 8
+        at += WINDOW_ROWS
+        if found.len() == had { at = f.listed.select(done) ?? at }
+        g.count = found.len() / 8
+        if g.count < WINDOW_ROWS && done < p.to { continue }
+        for page in mut g.pages {
+            page.there = g.count
+            page.plain.append_copy(found)
+        }
+        found.clear()
+        base += run_gathered(mut w, shared, plan, i, mut g, base)?
+    }
+}
+
+/// Appends the members of `bits` in the window of [[WINDOW_ROWS]] positions from `at` on, but not more than `most`, to
+/// `out` as plain encoding has them.
+priv fn list_window(bits: bitmap.Roaring64, at: u64, most: u64, mut mask: Vec<u64>, mut out: Vec<u8>) {
+    for x in mut mask { x = std.u64.MAX }
+    bits.clear_in(mut mask, at, WINDOW_ROWS)
+    let left: u64 = most
+    let from: u64 = at
+    for kept in mask {
+        let gone: u64 = ~kept
+        while gone != 0 {
+            if left == 0 { return }
+            out.push_u64_le(from + std.u64.trailing_zeros(gone))
+            gone &= gone - 1
+            left -= 1
+        }
+        from += 64
+    }
+}

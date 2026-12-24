@@ -367,6 +367,7 @@ priv fn bind_body(mut b: Binder, body: sql.Body, order: Vec<sql.OrderItem>) -> (
             order_outputs(mut b, p, out, order)?
         }
         .Set { op, all, named, left, right } => {
+            let by: Vec<sql.OrderItem> = [by_output(body, o) for o in order]
             let (l, lo) = bind_body(mut b, left, [])?
             let (r, ro) = bind_body(mut b, right, [])?
             if named {
@@ -374,10 +375,10 @@ priv fn bind_body(mut b: Binder, body: sql.Body, order: Vec<sql.OrderItem>) -> (
                 let (x, xo) = in_order(mut b, l, lo, names, ro)
                 let (y, yo) = in_order(mut b, r, ro, names, lo)
                 let (p, out) = bind_set(mut b, op, all, x, xo, y, yo)?
-                return order_outputs(mut b, p, out, order)?
+                return order_outputs(mut b, p, out, by)?
             }
             let (p, out) = bind_set(mut b, op, all, l, lo, r, ro)?
-            order_outputs(mut b, p, out, order)?
+            order_outputs(mut b, p, out, by)?
         }
     }
 }
@@ -534,6 +535,39 @@ priv fn ordinal(e: sql.Expr, n: u64, clause: str) -> Option<u64> fails { exec.Er
     let k: u64 = std.text.parse_u64(text) catch { _ => return .None }
     if k == 0 || k > n { fail wrong("$clause $k is not one of the $n columns") }
     .Some(k - 1)
+}
+
+/// `ORDER BY t.x` of a set operation, as the name or place of the output that one of its queries reads from `t.x`.
+priv fn by_output(body: sql.Body, o: sql.OrderItem) -> sql.OrderItem {
+    let .Column { path, .. } = o.expr else { return o.clone() }
+    if path.len() < 2 { return o.clone() }
+    let found: sql.Expr = output_reading(body, path, false) ?? return o.clone()
+    sql.OrderItem { expr: move found, ..o.clone() }
+}
+
+priv fn output_reading(body: sql.Body, path: Vec<str>, by_name: bool) -> Option<sql.Expr> {
+    match body {
+        .Set { named, left, right, .. } => match output_reading(left, path, by_name || named) {
+            .Some(e) => .Some(e.clone()),
+            .None => output_reading(right, path, by_name || named),
+        },
+        .Select { select } => {
+            for i in 0..select.items.len() {
+                let item: sql.SelectItem = select.items[i].clone()
+                let .Column { path: reads, at } = item.expr else { continue }
+                if reads.len() != path.len() { continue }
+                let equal: bool = true
+                for k in 0..path.len() { if !std.text.eq_ignore_ascii_case(reads[k], path[k]) { equal = false } }
+                if !equal { continue }
+                if by_name { return .Some(sql.Expr.Column { path: [if item.alias.len() > 0 { item.alias.clone() } else { reads[reads.len() - 1].clone() }], at: at }) }
+                // Before a `*` the place isn't known.
+                if select.items[0..i].any(|x: sql.SelectItem| -> bool { x.expr is .Star { .. } || x.expr is .Columns { .. } }) { return .None }
+                return .Some(sql.Expr.Number { text: "${i + 1}" })
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 /// Sorts a query whose own columns are all there is to sort by.
@@ -1557,6 +1591,15 @@ priv fn attach_columns(a: Attach) -> Vec<u64> {
     a.plan.outputs()
 }
 
+/// `e` over the columns that `made` gives, unless it reads another.
+priv fn over_made(e: exec.Ex, made: Vec<(u64, exec.Ex)>) -> Option<exec.Ex> {
+    for (id, x) in made { if x == e { return .Some(exec.Ex.col(id, e.typ)) } }
+    if e.op == .Col { return .None }
+    let args: Vec<exec.Ex> = []
+    for a in e.args { args.push(over_made(a, made)?) }
+    .Some(exec.Ex { args: move args, ..e.clone() })
+}
+
 /// The select list, `DISTINCT` and the order.
 priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.SelectItem>, exprs: Vec<exec.Ex>, order: Vec<sql.OrderItem>, sort: Vec<exec.Ex>) -> (Plan, Vec<Output>) fails { exec.Error } {
     let made: Vec<(u64, exec.Ex)> = []
@@ -1572,11 +1615,19 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
     }
     let shown: u64 = made.len()
     let keys: Vec<exec.SortKey> = []
+    // Sort keys computed from the distinct rows.
+    let late: Vec<(u64, exec.Ex)> = []
     for i in 0..order.len() {
         let id: Option<u64> = .None
         for (k, e) in made { if id is .None && e == sort[i] { id = .Some(k) } }
         if id is .None {
-            if unique { fail wrong("with DISTINCT, ORDER BY can only use the selected columns") }
+            if unique {
+                let .Some(x) = over_made(sort[i], made) else { fail wrong("with DISTINCT, ORDER BY can only use the selected columns") }
+                let k: u64 = new_column(mut b, "", sort[i].typ)
+                late.push((k, move x))
+                keys.push(sort_key(b, k, order[i])?)
+                continue
+            }
             let k: u64 = new_column(mut b, "", sort[i].typ)
             made.push((k, sort[i].clone()))
             id = .Some(k)
@@ -1593,6 +1644,13 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
     if unique {
         let (p, named) = distinct(mut b, plan, out)
         for i in 0..keys.len() { for k in 0..out.len() { if keys[i].id == out[k].id { keys[i].id = named[k].id; break } } }
+        if late.len() > 0 {
+            let kept: Vec<(u64, exec.Ex)> = [(o.id, col(b, o.id)) for o in named]
+            let from: Vec<(u64, exec.Ex)> = [(named[k].id, col(b, out[k].id)) for k in 0..out.len()]
+            for (id, e) in late { kept.push((id, over_made(e, from) ?? e.clone())) }
+            p = Plan.Project { input: move p, items: move kept }
+            hidden = true
+        }
         plan = move p
         out = move named
     }

@@ -62,7 +62,7 @@ elif E=='iceblood':
     # The table's own place is where it was made, so the index lies there.
     P=set(re.findall(r'"statistics-path":"file://([^"]+)"',open(m+'/v2.metadata.json').read())); print(f'index: {sum(map(os.path.getsize,P))/1e6:.0f} MB')
     def runs(name,sql):
-        r=subprocess.run([B,'--folder',D,'--repeat',str(K+1),sql],capture_output=True,text=True); x=r.stdout+r.stderr
+        r=subprocess.run([B,'--workers','4','--folder',D,'--repeat',str(K+1),sql],capture_output=True,text=True); x=r.stdout+r.stderr
         ts=[int(n)/1000 for n in re.findall(r'time_us=(\d+)',x)]; assert len(ts)==K+1,x
         print(f'{name}: {r.stdout.splitlines()[1].replace(","," ")} first {ts[0]:.0f} ms, then {min(ts[1:]):.1f} ms',flush=True)
     F={'any':'hasAnyTokens','all':'hasAllTokens','phrase':'hasPhrase'}

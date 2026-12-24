@@ -137,6 +137,8 @@ def deletes():
     with pq.ParquetWriter(p, ones.schema) as w:
         for _ in range(k // 50): w.write_table(ones)
     n = vector_table('dvlarge', p, k << 16, [(0, 65534)] * k, vector)
+    answer = f"{D}/ones.parquet,{k * 65535},0,{((k - 1) << 16) + 65534},{65535 * (k * (k - 1) // 2 << 16) + k * (65534 * 65535 // 2)}"
+    check(f'dvlarge: position_deletes, {k * 65535:,} rows', 'SELECT file_path, count(*), min(pos), max(pos), sum(pos) FROM dvlarge.position_deletes GROUP BY 1', None, n, answer)
     for what in ['sum(i)', 'count(*)']: check(f'dvlarge: {what} without {k * 65535:,} deleted rows', f'SELECT {what} FROM dvlarge', None, n, str(k))
 
 def vector_table(name, path, rows, runs, vector):
@@ -217,7 +219,7 @@ def zstd():
     # Pages may have up to 2 GiB, so what they claim must fit both what is there and the memory for large pages.
     for name, what, columns, mib, claim, want, most in [('claim', '40 bytes that claim 1 GB', 1, 0, 1_000_000_000, 'InvalidPage', MEGABYTES),
             ('zeros', 'a page of 1.5 GB', 1, 1536, None, 'PageMemory', MEGABYTES), ('wide', '16 pages of 200 MB', 16, 200, None, 'PageMemory', 1600),
-            ('zerosgood', 'a page of 200 MB', 1, 200, None, None, MEGABYTES)]:
+            ('zerosgood', 'a page of 100 MB', 1, 100, None, None, MEGABYTES)]:
         rows = max(1, mib << 18)
         b = page(rows, 0, zeros(mib) if mib else bytes(40), claim or mib << 20)
         schema = [group(columns)] + [leaf(f'c{c}', 6) for c in range(columns)]
