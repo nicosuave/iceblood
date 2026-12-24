@@ -13,6 +13,8 @@ pub enum Error {
     Value { what: str }
     /// A temporary file couldn't be written or read.
     Disk { what: str }
+    /// It held more memory than it may, none of which could be spilled.
+    Memory { what: str }
     /// The query needs `wanted` values and got fewer.
     MissingValues { wanted: u64, given: u64 }
     /// It got more values than it has parameters.
@@ -107,7 +109,7 @@ priv fn chance() -> exec.Luck needs { objstore.Host } {
 /// Whether a name is itself a path or a URL, which stands for the table there.
 priv fn is_place(path: Vec<str>) -> bool { path.len() == 1 && (path[0].contains("/") || path[0].ends_with(".json")) }
 
-priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> needs { std.sys.Fs, objstore.Host } fails { Error } {
+priv fn open_places(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     scan.open_tables(urls, pool) catch { e => fail .Scan { error: e.clone() } }
 }
 
@@ -188,12 +190,12 @@ priv fn open_noted(names: Names, text: str, known: Vec<exec.Ex>, mut lake: Lake,
 }
 
 /// Opens the tables called `names`, side by side.
-priv fn open_tables(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, objstore.Host } fails { Error } {
+priv fn open_tables(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     if lake.turn is .Some(_) { open_in_turn(names, mut lake, pool)? } else { open_now(names, mut lake, pool)? }
 }
 
 /// The same, as they are now.
-priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, objstore.Host } fails { Error } {
+priv fn open_now(names: Vec<Vec<str>>, mut lake: Lake, pool: objstore.Pool) -> Vec<TableInfo> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let out: Vec<TableInfo> = []
     let urls: Vec<str> = []
     let placed: Vec<Vec<str>> = []
@@ -399,27 +401,37 @@ priv fn Prepared.run_as(p: Prepared, pool: objstore.Pool, opt: scan.ScanOptions,
     defer pool.trace.end(run)
     let from: Since = if measure || run > 0 { Since { ns: std.perf.now_ns(), net: pool.stats() } } else { Since {} }
     let sizes: u64 = pool.trace.begin("read statistics")
-    let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool) catch { e => fail located("", e) }
+    let stats: Vec<TableStats> = read_stats(p.statement, p.tables, pool, opt.takes(.Counts)) catch { e => fail located("", e) }
     pool.trace.end(sizes)
-    let settled: Option<Statement> = if opt.takes(.Counts) { without_nulls(p.statement, p.tables, stats) catch { e => fail located("", e) } } else { .None }
+    let counted: Option<Statement> = with_listed_counts(p.statement, stats) catch { e => fail located("", e) }
+    let asked: Statement = counted ?? p.statement.clone()
+    let settled: Option<Statement> = if opt.takes(.Counts) { without_nulls(asked, p.tables, stats) catch { e => fail located("", e) } } else { .None }
     match settled {
         .Some(s) => run_bound(s, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet)?,
-        .None => run_bound(p.statement, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet)?,
+        .None => run_bound(asked, p.tables, move stats, from, pool, opt, memory, dir, whole, measure, run, outlet)?,
     }
 }
 
 /// Runs `s` over `tables`, of which `stats` were read since `from`, within span `run` if there is a recording.
+/// Fetched bytes that scans may hold where an eighth of the memory is less: what a remote store needs for its latency.
+priv const LEAST_FETCHED: u64 = 67_108_864
+
 priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableStats>, from: Since, pool: objstore.Pool, opt: scan.ScanOptions, memory: u64, dir: str, whole: bool, measure: bool, run: u64, outlet: Option<view exec.Outlet> = .None) -> Answer
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let ctx: exec.Context = exec.Context.new(opt.workers)
+    // What is on its way from the store is a part of what the query holds.
+    let within: scan.ScanOptions = scan.ScanOptions { memory: std.num.min(opt.memory, std.num.max(memory / 8, std.num.min(memory / 2, LEAST_FETCHED))), ..opt }
     ctx.shapes = s.shapes.clone()
     let numbered: bool = pool.sequences.with(|mut s: Vec<sequence.Sequence>| -> bool { s.len() > 0 })
     if numbered { ctx.lend(pool.sequences.with(|mut s: Vec<sequence.Sequence>| -> Vec<sequence.Sequence> { s.clone() })) }
     let watched: bool = measure || run > 0
-    if memory != std.u64.MAX { ctx.limit_memory(memory, dir) }
+    if memory != std.u64.MAX {
+        ctx.limit_memory(memory, dir)
+        pool.spills_to(ctx.temporary())
+    }
     let r = Runner {
-        ctx: move ctx, opt: opt, tables: tables.clone(), scans: [], trace: [], stats: move stats,
+        ctx: move ctx, opt: within, tables: tables.clone(), scans: [], trace: [], stats: move stats,
         columns: s.columns.clone(), shared: s.shared.clone(), made: [.None for _ in s.shared], uses: uses_of(s), once: read_once(s.plan, uses_of(s)), params: s.params.clone(),
         values: [], known: Map.new(), wholes: Map.new(), kept: [], ahead: [], sure: [], begun: false, twins: [], profile: [],
     }
@@ -427,7 +439,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
         r.ctx.measure = true
         noted(mut r, "read metadata for statistics", from, 0, [], pool)
     }
-    if opt.takes(.Ahead) { r.ahead = footers_ahead(s, tables, r.stats) }
+    if opt.takes(.Ahead) { r.ahead = footers_ahead(s, tables, r.stats, opt.takes(.Counts), pool) }
     let done: Result<(u64, Vec<u64>), exec.Error> = try run_statement(s, mut r, pool, whole, outlet)
     // Numbers that were taken stay so, whatever became of the statement.
     if numbered { pool.sequences.with(|mut s: Vec<sequence.Sequence>| { s = r.ctx.lent() }) }
@@ -446,6 +458,7 @@ priv fn run_bound(s: Statement, tables: Vec<TableInfo>, move stats: Vec<TableSta
 priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: bool, outlet: Option<view exec.Outlet> = .None) -> (u64, Vec<u64>) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     // A query used as a value only reads values and shared queries bound before it.
     let every: Vec<u64> = [i for i in 0..r.shared.len()]
+    let main: Plan = if s.params.len() > 0 && r.opt.takes(.Together) { values_together(mut r, s.plan, pool)? } else { s.plan.clone() }
     for k in 0..s.params.len() {
         if s.params[k].inner {
             r.values.push(exec.Ex { op: .Param, typ: s.params[k].typ, v: k.to_i64() })
@@ -455,7 +468,8 @@ priv fn run_statement(s: Statement, mut r: Runner, pool: objstore.Pool, whole: b
         r.values.push(move v)
     }
     fill_shared(mut r, every, r.values.clone())?
-    let plan: Plan = s.plan.with_params(r.values)?
+    let plan: Plan = main.with_params(r.values)?
+    if r.opt.takes(.Together) { plan = grouped_together(mut r, plan, pool)? }
     let ids: Vec<u64> = s.output.clone()
     // Columns that only sort the rows are hidden by a projection, which would lose the order.
     if plan is .Project { input: .Sort { input, keys, limit, offset }, items } && all_columns(items) {

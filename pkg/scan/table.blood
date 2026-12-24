@@ -58,7 +58,7 @@ priv fn unsupported(url: str, what: str) -> ScanError { .Table { url: objstore.s
 /// `version-hint.text` tells the version. Without one it is the newest that the directory holds, as in
 /// Iceberg's own reader of such tables and in ClickHouse. DuckDB does that only when told to, because a
 /// catalog may know of a newer or an older version than the files let on.
-pub fn open_tables(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+pub fn open_tables(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let docs: Vec<(str, Vec<u8>)> = read_metadata(urls, pool)?
     let out: Vec<iceberg.Table> = []
     for (url, b) in docs {
@@ -70,7 +70,7 @@ pub fn open_tables(urls: Vec<str>, pool: objstore.Pool) -> Vec<iceberg.Table> ne
 }
 
 /// The metadata file of each table, with its URL.
-pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+pub fn read_metadata(urls: Vec<str>, pool: objstore.Pool) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
     let at: Vec<str> = []
     let hints: Vec<str> = []
     // A directory is listed along with its first hint. That costs no time, and saves two waits: see [[early_reads]].
@@ -555,7 +555,7 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, want
     let answered: u64 = 0
     for e in data {
         let .Some(format) = format_of(e.format) else { fail unsupported(e.url, "data files in ${e.format}") }
-        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq }
+        let f = DataFile { url: e.url.clone(), size: e.size, format: format, frozen: !objstore.may_change(e.url), absent: absent_values(e, t, spec)?, no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows }
         if numbers { f.start = starts.lookup(e.url) ?? 0 }
         if format == .Json { f.form = json_form(e.format) }
         if format == .Csv { f.csv = csv_form(e.format) }
@@ -595,7 +595,7 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, want
             uncount(mut p.files[i], data[i].rows)
         }
     } else {
-        apply_vectors(mut p, data, deletes, pool)?
+        apply_vectors(mut p, data, deletes, pool, .Some(opt))?
         apply_positions(mut p, data, deletes, pool, opt)?
     }
     apply_keys(mut p, t, data, deletes, preds, pool, opt)?
@@ -642,6 +642,7 @@ priv fn count_together(mut p: Plan) {
             files[k].live = .Some((files[k].live ?? 0) + rows)
             for c in 0..files[k].blanks.len() { files[k].blanks[c] += f.blanks[c] }
             files[k].beside += 1
+            p.merged.push(f.url.clone())
             continue
         }
         seen.insert(move key, files.len())
@@ -665,7 +666,7 @@ priv fn narrowed(only: Vec<FileRows>, data: Vec<iceberg.Entry>, found: Vec<Optio
 pub fn want_of(t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec) -> Vec<Want> {
     if e.format != "parquet" || spec.brief || spec.order is .Some(_) || spec.only is .Some(_) || spec.nearest is .Some(_) { return [] }
     let .Ok(absent) = try absent_values(e, t, spec) else { return [] }
-    let f = DataFile { url: e.url.clone(), size: e.size, frozen: !objstore.may_change(e.url), absent: absent.clone(), no_nans: no_nans(e, spec), seq: e.seq }
+    let f = DataFile { url: e.url.clone(), size: e.size, frozen: !objstore.may_change(e.url), absent: absent.clone(), no_nans: no_nans(e, spec), seq: e.seq, rows: e.rows }
     set_same(mut f, e, t, spec)
     [Want { file: move f, spec: spec.clone() }]
 }
@@ -712,15 +713,28 @@ priv fn count_files(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, del
         if some && deletes.len() > 0 { continue }
         // Nor which rows' words are left to count.
         if deletes.len() > 0 && p.files[i].tallies.any(|x: Tally| -> bool { x.of.len() > 0 }) { continue }
-        let .Some(blanks) = blanks_of(p.files[i], e, p.spec, deletes.len() == 0 && !some) else { continue }
-        if e.rows == 0 || !iceberg.entry_all_match(t, e, preds) { continue }
-        let keyed: bool = false
-        for d in deletes { if d.content == .EqualityDeletes && key_reaches(t, d, e) { keyed = true } }
-        if keyed { continue }
+        let .Some(blanks) = blanks_if_counted(p.files[i], t, e, p.spec, deletes, preds, some) else { continue }
         p.files[i].live = .Some(if some { p.files[i].keep.len() } else { e.rows })
         p.files[i].blanks = move blanks
         for c in 0..p.spec.columns.len() { if p.spec.columns[c].counted && !p.files[i].same[c] { p.files[i].absent[c] = if p.spec.columns[c].kind == .Str { .Text([]) } else { .Int(0) } } }
     }
+}
+
+/// [[blanks_of]] `f`, whose entry is `e`, if it needn't be opened. `some` says that only some rows are kept.
+priv fn blanks_if_counted(f: DataFile, t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>, some: bool) -> Option<Vec<u64>> {
+    let blanks: Vec<u64> = blanks_of(f, e, spec, deletes.len() == 0 && !some)?
+    if e.rows == 0 || !iceberg.entry_all_match(t, e, preds) { return .None }
+    if deletes.any(|d: iceberg.Entry| -> bool { d.content == .EqualityDeletes && key_reaches(t, d, e) }) { return .None }
+    .Some(blanks)
+}
+
+/// Whether metadata is all that a scan by `spec` needs of file `e`, so that its footer isn't worth fetching early.
+pub fn counted_alone(t: iceberg.Table, e: iceberg.Entry, spec: ScanSpec, deletes: Vec<iceberg.Entry>) -> bool {
+    if spec.order is .Some(_) || spec.blind || spec.only is .Some(_) || spec.search.len() > 0 || spec.nearest is .Some(_) { return false }
+    let .Ok(absent) = try absent_values(e, t, spec) else { return false }
+    let f = DataFile { url: e.url.clone(), size: e.size, absent: absent.clone(), seq: e.seq }
+    set_same(mut f, e, t, spec)
+    blanks_if_counted(f, t, e, spec, deletes, predicates(spec, t), false) is .Some(_)
 }
 
 /// How many nulls each column of `f` that is delivered has, if that and the one value of the others is all
@@ -745,7 +759,9 @@ priv fn key_reaches(t: iceberg.Table, d: iceberg.Entry, e: iceberg.Entry) -> boo
 
 /// Reads the deletion vectors of surviving files. A file whose rows only need counting takes the number
 /// deleted from the manifest.
-priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+/// Reads the deletion vectors of `data`. If a scan of the files follows, by the options `scans`, their ends come with them,
+/// which saves it a round trip.
+priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, pool: objstore.Pool, scans: Option<ScanOptions>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let where_at: Map<str, u64> = Map.new()
     for i in 0..data.len() { where_at.insert(data[i].url.clone(), i) }
     let target: Vec<u64> = []
@@ -773,6 +789,12 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
     }
     if target.len() == 0 { return }
     p.stats.deletes += target.len()
+    if scans is .Some(opt) {
+        for (url, r) in ends_beside(p, pool, opt) {
+            urls.push(url.clone())
+            ranges.push(r)
+        }
+    }
     let blobs: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
     for k in 0..target.len() {
         let i: u64 = target[k]
@@ -781,6 +803,50 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
         p.files[i].vector = true
         uncount(mut p.files[i], data[i].rows)
     }
+}
+
+/// The ends of the files of `p` that its scan is sure to open first and that aren't in memory.
+priv fn ends_beside(p: Plan, pool: objstore.Pool, opt: ScanOptions) -> Vec<(str, objstore.Range)> needs { std.sys.Fs, std.sys.Clock } {
+    // A scan that may stop early, or that takes files in order, opens them as it goes.
+    if p.spec.brief || p.spec.order is .Some(_) { return [] }
+    let out: Vec<(str, objstore.Range)> = []
+    pool.loops[0].with(|mut l: objstore.Loop| {
+        for i in 0..p.files.len() {
+            let f: view DataFile = p.files[i]
+            if out.len() >= FOOTERS_AHEAD { break }
+            if f.format != .Parquet || !f.frozen || p.src[i].local || f.size == 0 || f.live is .Some(_) || pool.cache.get(f.url) is .Some(_) { continue }
+            let n: u64 = tail_length(l, f.size, p.files.len(), opt)
+            out.push((f.url.clone(), objstore.Range { off: f.size - n, len: n }))
+        }
+    })
+    out
+}
+
+/// The deletion vectors of `files`, for a scan that comes later: a [[Coming]] for each Puffin file. The delete manifests
+/// that `spec` wants are in memory, or it is left to the scan to find out.
+pub fn vectors_ahead(t: iceberg.Table, files: Vec<iceberg.Entry>, specs: Vec<ScanSpec>, pool: objstore.Pool) -> Vec<Coming>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
+{
+    let .Some(snap) = t.snapshot else { return [] }
+    if t.version < 3 || files.len() == 0 || snap.list.len() == 0 || pool.workers() == 0 { return [] }
+    let .Some(list) = pool.cache.get(snap.list) else { return [] }
+    let .Ok(all) = try iceberg.parse_manifest_list(list) else { return [] }
+    let ms: Vec<iceberg.Manifest> = []
+    for m in all { if m.deletes && specs.any(|s: ScanSpec| -> bool { may_list(t, s, [m.clone()]) }) { ms.push(m.clone()) } }
+    if ms.len() == 0 || ms.any(|m: iceberg.Manifest| -> bool { pool.cache.get(m.url) is .None }) { return [] }
+    let .Ok(found) = try read_manifests(t, ms, [], [], pool) else { return [] }
+    let wanted: Map<str, bool> = Map.new()
+    for f in files { wanted.insert(f.url.clone(), true) }
+    let parts: Map<str, Vec<objstore.Range>> = Map.new()
+    for l in found {
+        for d in l.entries {
+            if d.format != "puffin" || d.content != .PositionDeletes || d.blob_len == 0 { continue }
+            if d.referenced is .Some(u) && wanted.contains(u) { parts.push_entry(d.url.clone(), objstore.Range { off: d.blob_at, len: d.blob_len }) }
+        }
+    }
+    let out: Vec<Coming> = []
+    for i in 0..parts.len() { out.push(Coming { url: parts.keys_view()[i].clone(), size: 0, beside: parts.len(), parts: parts.values_view()[i].clone() }) }
+    out
 }
 
 /// Takes the deleted positions of a file of `rows` rows off its count. A file with a count isn't read, so they are freed.
@@ -919,6 +985,8 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
     let sorted: Vec<str> = paths.clone()
     sorted.sort()
     let files: Vec<DataFile> = []
+    // Without filters no data file was pruned, so that all of a delete file is wanted.
+    let whole: bool = p.spec.ranges.len() == 0 && p.spec.members.len() == 0 && p.spec.only is .None
     for d in deletes {
         if d.content != .PositionDeletes || d.format == "puffin" { continue }
         let .Some(_) = format_of(d.format) else { fail unsupported(d.url, "delete files in ${d.format}") }
@@ -928,7 +996,7 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
             p.stats.deletes_pruned += 1
             continue
         }
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true })
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if whole || is_for_one(d) { delete_pieces(d) } else { [] } })
         ages.deletes.push(d.seq)
         ages.delete_parts.push(part)
     }
@@ -957,6 +1025,21 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
         if !p.files[k].vector { uncount(mut p.files[k], data[k].rows) }
         k += 1
     }
+}
+
+/// The length of the pieces that a guess at a delete file's rows comes in.
+priv const DELETE_PIECE: u64 = 262_144
+
+/// All of delete file `d`, which has nothing but what a scan reads, to be asked for together with its footer.
+/// In pieces, because a guess is cut off after so many bytes.
+priv fn delete_pieces(d: iceberg.Entry) -> Vec<objstore.Range> {
+    if d.format != "parquet" { return [] }
+    [objstore.Range { off: k * DELETE_PIECE, len: std.num.min(DELETE_PIECE, d.size - k * DELETE_PIECE) } for k in 0..(d.size + DELETE_PIECE - 1) / DELETE_PIECE]
+}
+
+/// Whether position delete file `d` names a single data file.
+priv fn is_for_one(d: iceberg.Entry) -> bool {
+    d.referenced is .Some(_) || d.bounds.any(|b: iceberg.Bounds| -> bool { b.field_id == iceberg.DELETE_PATH_ID && b.lo is .Some(_) && b.lo == b.hi })
 }
 
 /// Whether delete file `d` can name one of the `sorted` data files.
@@ -1148,7 +1231,7 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         if g == lead.len() { lead.push(d.clone()) }
         kf.group.push(g)
         kf.seq.push(d.seq)
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true })
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
     }
     kf.groups = lead.len()
     let dp: Plan = Plan.new(move files, spec, opt)
@@ -1165,9 +1248,10 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         }
         let c: Column = spec.columns[i].clone()
         c.output = false
-        for k in 0..r.tables[i].len() { c.known.push(r.tables[i].at(k).to_vec()) }
-        // No key has text here, but the table must still not grow.
-        if c.kind == .Str && c.known.len() == 0 { c.known.push([]) }
+        if c.kind == .Str {
+            c.known = .Some(p.sets.names.len())
+            p.sets.names.push(std.mem.replace<parquet.StrTable>(mut r.tables[i], parquet.StrTable.gone()))
+        }
         cols.push(p.spec.columns.len())
         p.spec.columns.push(move c)
     }
@@ -1183,9 +1267,9 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         for e in data { if !other_partition(t, lead[g], e) { last = std.num.max(last, e.seq) } }
         let set: KeySet = KeySet.of(rows[0..rows.len()], [cols[c] for (c, _) in kf.words], [second for (_, second) in kf.words], last)
         for i in 0..data.len() {
-            if data[i].seq < set.newest && !other_partition(t, lead[g], data[i]) { p.files[i].keyed.push(p.sets.len()) }
+            if data[i].seq < set.newest && !other_partition(t, lead[g], data[i]) { p.files[i].keyed.push(p.sets.all.len()) }
         }
-        p.sets.push(move set)
+        p.sets.all.push(move set)
     }
 }
 

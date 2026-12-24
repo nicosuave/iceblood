@@ -43,6 +43,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [rest-catalog](rest-catalog/README.md) | REST catalogs: kinds of credentials, table keys, keys that run out during a query, and several catalogs at once |
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
+| [events](events/README.md) | Latency, CPU time, peak RSS and bytes of analytics query shapes on synthetic event tables, against DuckDB and between builds |
 | [estimates](estimates/README.md) | The planner's expected rows against real ones, and pruning by values from elsewhere in the query, against DuckDB |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
 | [range-joins](range-joins/README.md) | Pruning and speed of inequality joins against DuckDB |
@@ -53,6 +54,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [shared-cache](shared-cache/README.md) | Queries side by side on a server whose engines share a cache, and pairs that could wait for each other |
+| [memory](memory/README.md) | Peak private memory of queries under a low `--memory`, and the error past it |
 | [server](server/README.md) | `iceblood serve` from outside: every type, bad requests, crashes, cancelling, memory limits |
 | [tracing](tracing/README.md) | Profiles, and traces through a real OpenTelemetry Collector and past broken ones; what they cost |
 | [adbc](adbc/README.md) | The ADBC driver from Python, against the server and against one that misbehaves |
