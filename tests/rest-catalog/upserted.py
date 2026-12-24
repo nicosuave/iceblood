@@ -145,6 +145,8 @@ class Table:
 
 def change(t):
     kind = R.choice(["upsert"] * 9 + ["insert", "insert", "large", "delete", "delete", "update", "compact", "compact", "rename", "add", "replace", "back", "back", "tag", "tag", "expire"] + ["file out", "file back", "file back", "file again", "file again", "widen"] * 2 + ["file twice"] * int(os.environ.get("TWICE", "0")))
+    # Position deletes reach only one of two entries of a file, on main too.
+    if t.odd and kind in ('delete', 'update'): kind = 'upsert'
     run = lambda q: (w.run(q.replace("T ", t.name + " ")), db.execute(q.replace("T ", t.name + " ")))
     if kind == "upsert": t.upsert()
     elif kind == "insert": t.insert(R.choice([1, 30]))
@@ -177,6 +179,8 @@ def change(t):
         left = {s.snapshot_id for s in lake.load_table(("default", t.name)).metadata.snapshots}
         gone.extend((t.name, x) for x in t.old if x[0] not in left)
         t.old = [x for x in t.old if x[0] in left]
+        # Files that were taken out are deleted now.
+        t.off = []
     return kind
 
 
