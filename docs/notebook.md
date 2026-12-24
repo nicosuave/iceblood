@@ -2,12 +2,30 @@
 
 `iceblood notebook [FILE]` opens a native window with SQL and Markdown cells. A notebook is a plain `.sql` file: it diffs cleanly, and `iceblood --file` runs it unchanged unless its cells read each other or use inputs. The options of the command line (`--folder`, `--memory`, `--no-init`, and so on) apply, and `~/.iceblood/init.sql` runs first.
 
+## Install on macOS
+
+*Iceblood Notebook.app* contains the window and the engine and needs nothing else. It requires Apple silicon and macOS 15 or newer.
+
+1. Open the latest successful [CI run of `main`](https://github.com/nicosuave/iceblood/actions/workflows/ci.yml?query=branch%3Amain+is%3Asuccess) and download **Iceblood Notebook.zip** under *Artifacts*. This requires a GitHub account; artifacts are kept for 7 days.
+2. Unpack it and move *Iceblood Notebook* to *Applications*.
+3. Open it. The app is signed ad hoc and not notarized by Apple, so macOS blocks the first start of a downloaded copy. Choose *Done*, then *Open Anyway* in *System Settings > Privacy & Security*, and confirm. Each new version asks again.
+
+`xattr -dr com.apple.quarantine "/Applications/Iceblood Notebook.app"` has the same effect as step 3.
+
+- **Files**: `.sql` and `.sqlnb` files open with *Open With* in the Finder, or when dropped on the app's icon. The app has one window, so a file replaces the open notebook, after asking about unsaved changes; of several files the first is opened.
+- **Catalogs**: The app attaches them from `~/.iceblood/init.sql`. It does not see environment variables that a shell profile sets, such as `ICEBERG_CATALOG_URI` or `AWS_PROFILE`. Command line options are not available; use `iceblood notebook` for them.
+- **Command line**: The app contains the `iceblood` command at `/Applications/Iceblood Notebook.app/Contents/MacOS/iceblood`.
+
+## Build from source
+
 The window is a separate program written with Blood's UI package. Build it next to `iceblood`:
 
 ```sh
-blood build iceblood.main --release -o iceblood
-apps/notebook/build.sh iceblood-notebook --release     # opened by `iceblood notebook`
-./iceblood notebook report.sql
+mkdir -p dist
+blood build iceblood.main --release -o dist/iceblood
+apps/notebook/build.sh dist/iceblood-notebook --release     # opened by `iceblood notebook`
+dist/iceblood notebook report.sql
+apps/notebook/mac/app.sh dist                               # dist/Iceblood Notebook.app
 ```
 
 On macOS, `build.sh` links against the macOS 26 SDK or newer if an installed Xcode has it; the window still runs on macOS 15. With an older SDK, macOS draws the window buttons and corners in their older style.

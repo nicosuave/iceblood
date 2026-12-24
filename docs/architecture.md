@@ -93,6 +93,8 @@ Opening a table takes up to four dependent reads: catalog response, manifest lis
 - **Metadata cache**: Decoded manifests stay in memory in a compact columnar encoding ([packed.blood](../pkg/iceberg/packed.blood)). Manifests and data files are immutable, so only the table's current metadata location has to be revalidated.
 - **Speculative execution on cached metadata**: A repeated query starts on the cached snapshot while a conditional `loadTable` request is in flight. The result is released only once the catalog confirms the snapshot; otherwise execution is cancelled and restarts on the new one. Tables that keep changing back off exponentially. Transactions don't use this ([speculate.blood](../pkg/engine/speculate.blood)).
 
+Other table formats plug in as [table sources](table-sources.md), which give the scan the same tables and file entries ([sources.blood](../pkg/engine/sources.blood), [source.blood](../pkg/scan/source.blood)).
+
 Each statement reads one snapshot per table. In a transaction, the snapshot is pinned until `COMMIT` or `ROLLBACK`.
 
 ## Planning
@@ -440,6 +442,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | Package | Responsibility |
 |---|---|
 | `pkg/iceberg` | Iceberg metadata JSON, manifests, partition transforms, schema evolution, and deletion vectors (pure, no I/O) |
+| `pkg/listing` | Reference table source: a table described by one JSON document |
 | `pkg/ledger` | Table/view mutations, snapshot commits, compaction, and maintenance procedures |
 | `pkg/catalog` | Iceberg REST catalog client (OAuth2, AWS SigV4, vended credentials, remote signing, multi-catalog links) |
 | `pkg/puffin` | Iceberg Puffin file reader/writer for statistics and search indexes |
