@@ -25,7 +25,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `many_files.py NAME=BIN..`: repeated queries of tables with 50,000 files and with 5,000 files of 100 columns, which it makes with that script.
 - `wide_footers.py NAME=BIN..`: a cold scan of files whose footers are 1.1 MB long, which counts the round trips before the first data. It makes the table.
 - `side_reads.py LAKE BINARY`: joins whose fact table is read ahead on the side. It fails if a run never finishes.
-- `large_metadata.py BUCKETS`: a table with large metadata behind a REST catalog: 10,000 files, a manifest of 8 MB beside 96 small ones, 92 delete
+- `large_metadata.py BUCKETS [even]`: a table with large metadata behind a REST catalog: 10,000 files, a manifest of 8 MB beside 96 small ones, 92 delete
   manifests, 5,200 snapshots, 80 schemas. The catalog's answers are files that s3sim serves. Needs `fastavro`; takes half a minute.
 - `large_metadata_time.py NAME=BIN.. [duck]`: cold queries of that table: time, CPU, requests, bytes. `HOST_PORT` names another endpoint, such as `far.py`'s.
 - `far.py PORT TARGET_PORT RTT_MS`: a TCP relay that adds a round trip time and slow start, for containers whose kernel has no `netem`.
