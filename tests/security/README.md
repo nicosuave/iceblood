@@ -12,7 +12,7 @@ python3 tests/security/files.py ./iceblood            # or: files.py ./iceblood 
 
 | Script | Coverage |
 |---|---|
-| `places.py` | Out-of-root reads, writes and deletes through a server without `--allow-paths`, table locations supplied by a REST catalog, `COPY TO` and `register_table` against a `READ_ONLY` catalog, expression and CTE nesting limits |
+| `places.py` | Out-of-root reads, writes and deletes through a server without `--allow-paths`, table locations supplied by a REST catalog, `COPY TO`, `register_table`, snapshot expiry and orphan removal against a `READ_ONLY` catalog, expression and CTE nesting limits |
 | `files.py` | Malformed Parquet, ORC, Avro, Puffin and manifest files, checked for error text, runtime and peak RSS, plus unusual but valid files that must still be read |
 
 Related: `tests/cloud-stores/hostile.py` (credential scoping, endpoint validation), `tests/adbc/check_hostile.py` (malformed

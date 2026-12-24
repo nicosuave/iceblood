@@ -15,16 +15,29 @@ Each implementation is compared with a reference written from the format specifi
 
 | Code | Properties | Cases | Seeded bugs |
 |---|---|---|---|
-| Parquet RLE / bit-packed hybrid, definition levels (`pkg/parquet`) | Full decode, batched decode, skip and positional decode equal the reference at bit widths 0 to 32 | 15,000 | Truncated run header, truncated run value, 32-bit load window, dropped partial group, unchecked maximum level |
+| Parquet RLE / bit-packed hybrid, definition levels (`pkg/parquet`) | Full decode, batched decode, skip and positional decode equal the reference at bit widths 0 to 32; varints of 1 to 11 bytes | 18,000 | Truncated run header, truncated run value, 32-bit load window, dropped partial group, unchecked maximum level |
 | Dictionary predicates and aggregates (`pkg/parquet`) | Equality, set membership, code marking and 128-bit sums equal row-at-a-time evaluation | 17,000 | Unchecked dictionary bound |
 | `DELTA_BINARY_PACKED`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BYTE_ARRAY`, `BYTE_STREAM_SPLIT` (`pkg/parquet`) | Values and end offset equal the reference | 5,500 | Missing 32-bit wraparound |
 | SIMD range filter and null spreading (`pkg/parquet`) | SIMD and scalar paths equal the reference | 4,000 | |
 | Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
 | Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
-| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap | 5,500 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
-| Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec) | 1,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
+| Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap; an offset index that contradicts the pages is rejected | 6,000 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec); unsorted arrays are rejected and adjacent runs merged at any position | 6,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
 | Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
 | Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+
+### Production mutants
+
+`verify.breaks` seeds bugs in the references. To measure how sensitive the properties are to the production code, 62 one-line mutants of the kernels, decoders and delete masks were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
+
+| Package | Mutants | Detected | Equivalent |
+|---|---|---|---|
+| `pkg/parquet` | 43 | 41 | 2 |
+| `pkg/bitmap` | 7 | 6 | 1 |
+| `pkg/lz4` | 7 | 7 | |
+| `pkg/scan` | 5 | 5 | |
+
+The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 12 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, and page row counts that contradict the offset index. The properties now generate these inputs.
 
 ## Commits and maintenance
 
@@ -34,4 +47,4 @@ Each implementation is compared with a reference written from the format specifi
 |---|---|---|---|---|
 | Commits to a REST catalog (`pkg/ledger/settle.blood`) | `commit_model_tests.blood`: one appending client; requests and responses are lost, delayed or granted late; other writers append, write to a branch, roll back and expire snapshots | No referenced file is deleted; rows are appended at most once; a reported success or failure is correct | 3 attempts of 3 requests, 4 changes by others: 1,003,610 states. Conformance on real table metadata: 2 attempts of 2 requests, 2 changes | Moved branch, missing snapshot, late conflict or lost response taken for a failure; lost response taken for a success; files deleted in doubt |
 | Maintenance through a REST catalog (`pkg/ledger/history.blood`, `expire.blood`) | `upkeep_model_tests.blood`: two cherry-picks, an expiry, a compaction, a row delete, an append and a rollback | No referenced file is deleted; every snapshot has the rows of the serial order of commits; a snapshot is picked at most once | One of each statement, 403,057 states. Conformance on real table metadata without the compaction and the delete, 2,310 states | Pick retried blindly, pick of an expired snapshot, restored rows ignored, new deletes ignored, expiry after a branch moved, shared files deleted |
-| Commits to a table directory (`pkg/engine`, `pkg/ledger`) | `interleave_tests.blood`: no model, runs one SQL statement inside another on the real engine, before each metadata operation and each file removal | Row contents and reported results equal those of a serial order; no referenced file is deleted | 2 statements, 1 context switch; `INSERT`, `DELETE`, `UPDATE`, `rewrite_data_files`, `rewrite_position_delete_files`, `rewrite_manifests`, `expire_snapshots`, `rollback_to_snapshot`, `cherrypick_snapshot`. A third of the pairs by default, all with `ICEBLOOD_TEST_ALL=1` | |
+| Commits to a table directory (`pkg/engine`, `pkg/ledger`) | `interleave_tests.blood`: no model, runs one SQL statement inside another on the real engine, before each metadata operation and each file removal | Row contents and reported results equal those of a serial order; no referenced file is deleted | 2 statements, 1 context switch; `INSERT`, `DELETE`, `UPDATE`, `rewrite_data_files`, `rewrite_position_delete_files`, `rewrite_manifests`, `expire_snapshots`, `rollback_to_snapshot`, `cherrypick_snapshot`. A third of the pairs by default, a ninth on Windows, all with `ICEBLOOD_TEST_ALL=1` | |

@@ -32,7 +32,14 @@ pub struct Groups {
     priv slides: bool = false,
     /// Whether every key so far, all in one column and none null, is greater than the one before. No table has them
     /// then, as only the last can come again as long as that goes on.
+    ///
+    /// With several columns, the same of column `lead` alone, not strictly. A key can then only equal one of the
+    /// groups from `run_from` on, those of the last leading value.
     rising: bool = false,
+    priv lead: u64 = 0,
+    priv run_from: u64 = 0,
+    /// How often a small table was given up because the next row group is sorted too, but begins lower.
+    priv restarts: u64 = 0,
     /// The bits that keys which keep moving get at most. A new start has to clear them all.
     priv slide_bits: u64 = 0,
     /// Whether to fill the hash table to two thirds rather than a half, when memory is short. Any fuller,
@@ -61,6 +68,13 @@ priv const SAMPLED: u64 = 4
 /// Fewer groups than this aren't worth a new start.
 priv const MIN_SLIDE: u64 = 8192
 
+/// The groups of one leading value that a key is compared with at most, and the average number of rows a leading
+/// value may have in the first batch. Past these a hash table is cheaper.
+priv const RUN_GROUPS: u64 = 64
+priv const RUN_ROWS: u64 = 16
+/// Tables of fewer than `MIN_SLIDE` groups that a worker leaves for another row group.
+priv const RESTARTS: u64 = 64
+
 pub fn Groups.new(nk: u64, max_bits: u64) -> Groups {
     let g = Groups {
         nk: nk, n: 0, keys: [], marks: [], direct: nk > 0, max_bits: max_bits, base: [], width: [], table: [], slots: [],
@@ -73,7 +87,7 @@ pub fn Groups.new(nk: u64, max_bits: u64) -> Groups {
 /// Starts over with room for `room` keys. The next ones may fit a direct table even if these didn't.
 pub fn Groups.clear(mut g: Groups, room: u64) {
     g.n = 0
-    g.rising = g.slides && g.nk == 1
+    g.rising = g.slides && g.nk > 0
     for k in 0..g.nk { g.keys[k] = Vec.with_capacity<i64>(room) }
     g.marks = []
     if g.direct {
@@ -393,13 +407,17 @@ priv fn has_runs(regs: Vec<Reg>, ks: Vec<u32>, n: u64) -> bool {
 /// it `slides` and the keys have moved on: the caller should put the groups aside, clear and ask again.
 pub fn Groups.assign(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u32>) -> bool {
     if g.rising {
-        if g.append_rising(regs[ks[0].to_u64()], n, mut out) { return true }
+        if g.nk > 1 { if g.append_led(regs, ks, n, mut out) { return true } } else if g.append_rising(regs[ks[0].to_u64()], n, mut out) { return true }
         g.rising = false
         if g.n >= MIN_SLIDE { return false }
+        if g.nk > 1 && g.n > 0 && g.restarts < RESTARTS && !ks.any(|k: u32| -> bool { regs[k.to_u64()].nulls }) && find_lead(regs, ks, n) is .Some(_) {
+            g.restarts += 1
+            return false
+        }
         if g.n > 0 {
             // From here on it takes a table, with the keys so far in it.
-            g.base = [0]
-            g.width = [1]
+            g.base = Vec.filled<i64>(g.nk, 0)
+            g.width = Vec.filled<u64>(g.nk, 1)
             g.refit(regs, ks, n)
         }
     }
@@ -462,6 +480,87 @@ priv fn Groups.append_rising(mut g: Groups, r: Reg, n: u64, mut out: Vec<u32>) -
         out[i] = id.to_u32()
     }
     g.n = id + 1
+    true
+}
+
+/// The column by which the batch is sorted, if any has few enough rows a value for [[Groups.append_led]].
+@overflow(wrap)
+priv fn find_lead(regs: Vec<Reg>, ks: Vec<u32>, n: u64) -> Option<u64> {
+    for k in 0..ks.len() {
+        let xs: [i64] = regs[ks[k].to_u64()].vals
+        let falls: bool = false
+        for i in 1..std.num.min(n, 16) { falls = falls || xs[i] < xs[i - 1] }
+        if falls || !rises(xs, n) { continue }
+        let runs: u64 = 1
+        for i in 1..n { runs += if xs[i] != xs[i - 1] { 1u64 } else { 0u64 } }
+        if runs * RUN_ROWS >= n { return .Some(k) }
+    }
+    .None
+}
+
+/// Streaming aggregation on a prefix of the key: numbers the rows' keys if column `lead` is sorted, by comparing each
+/// with the groups of the same leading value. Otherwise nothing changes.
+@overflow(wrap)
+priv fn Groups.append_led(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u32>) -> bool {
+    for k in ks { if regs[k.to_u64()].nulls { return false } }
+    if n == 0 { return true }
+    let had: u64 = g.n
+    if had == 0 {
+        let .Some(k) = find_lead(regs, ks, n) else { return false }
+        g.lead = k
+        g.run_from = 0
+    }
+    let xs: [i64] = regs[ks[g.lead].to_u64()].vals
+    if had > 0 && (xs[0] < g.keys[g.lead][had - 1] || !rises(xs, n)) { return false }
+    if g.fresh.len() < n { g.fresh = Vec.filled<u32>(BATCH, 0) }
+    let rows: Vec<u32> = std.mem.replace<Vec<u32>>(mut g.fresh, [])
+    // One other column is compared first, with its keys at hand. Those of any more are rarely needed.
+    let next: u64 = if g.lead == 0 { 1 } else { 0 }
+    let known: Vec<i64> = std.mem.replace<Vec<i64>>(mut g.keys[next], [])
+    if known.cap() < had + n { known.reserve(std.num.max(had + n, known.cap() * 2) - had) }
+    let ys: [i64] = regs[ks[next].to_u64()].vals
+    let from: u64 = g.run_from
+    let all: u64 = had
+    let last: i64 = if had > 0 { g.keys[g.lead][had - 1] } else { xs[0] }
+    let ok: bool = for i in 0..n {
+        let y: i64 = ys[i]
+        if xs[i] != last {
+            last = xs[i]
+            from = all
+        }
+        let e: u64 = all
+        while e > from {
+            if known[e - 1] == y && (g.nk == 2 || g.alike_rest(regs, ks, next, had, rows, e - 1, i)) { break }
+            e -= 1
+        }
+        if e > from {
+            out[i] = (e - 1).to_u32()
+            continue
+        }
+        if all - from >= RUN_GROUPS { break false }
+        rows[all - had] = i.to_u32()
+        known.push(y)
+        out[i] = all.to_u32()
+        all += 1
+    } else { true }
+    if ok {
+        for k in 0..g.nk { if k != next { append_rows(mut g.keys[k], regs[ks[k].to_u64()].vals, rows[0..all - had]) } }
+        g.n = all
+        g.run_from = from
+    } else { known.truncate(had) }
+    g.keys[next] = move known
+    g.fresh = move rows
+    ok
+}
+
+/// Whether group `e` and row `i` are equal in the columns other than `lead` and `next`. The groups from `had` on are
+/// those of `rows`.
+priv fn Groups.alike_rest(g: Groups, regs: Vec<Reg>, ks: Vec<u32>, next: u64, had: u64, rows: Vec<u32>, e: u64, i: u64) -> bool {
+    for k in 0..g.nk {
+        if k == g.lead || k == next { continue }
+        let xs: view Vec<i64> = regs[ks[k].to_u64()].vals
+        if xs[i] != (if e < had { g.keys[k][e] } else { xs[rows[e - had].to_u64()] }) { return false }
+    }
     true
 }
 

@@ -36,6 +36,12 @@ class Catalog(BaseHTTPRequestHandler):
         p = [unquote(x) for x in urlsplit(self.path).path.strip("/").split("/")][1:]
         if p == ["config"]:
             return self.answer(200, {"defaults": {}, "overrides": {}})
+        self.server.asked.append((self.command, p, self.headers.get("X-Iceberg-Access-Delegation")))
+        if self.command == "GET" and p == ["namespaces"]:
+            # Ignores `parent`, as catalogs with a single level do.
+            return self.answer(200, {"namespaces": [["n"]]})
+        if self.command == "GET" and p == ["namespaces", "n", "tables"]:
+            return self.answer(200, {"identifiers": [{"namespace": ["n"], "name": t} for t in [*tables, "dropped"]]})
         if p[-1] == "register":
             tables[body["name"]] = body["metadata-location"]
             return self.table(body["name"])
@@ -53,7 +59,7 @@ class Catalog(BaseHTTPRequestHandler):
 
 def catalog(tables):
     s = ThreadingHTTPServer(("127.0.0.1", 0), Catalog)
-    s.tables = tables
+    s.tables, s.asked = tables, []
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s
 
@@ -100,19 +106,41 @@ def read_only(d):
     ro, rw = catalog({"gold": newest(gold)}), catalog({})
     both = attach("ro", ro, ", read_only") + attach("rw", rw)
     register = f"call rw.system.register_table(table => 'rw.n.g', metadata_file => '{newest(gold)}'); "
-    bad("READ_ONLY", both + "select count(*) from ro.n.gold; " + register)
-    # Without a look at the first catalog nothing tells, but the table is marked as sharing its files.
-    good(both + register)
+    look = "select count(*) from ro.n.gold; "
+    data = f"{gold.as_posix()}/data"
+    expire = "call rw.system.expire_snapshots(table => 'rw.n.g', older_than => timestamp '2100-01-01', retain_last => 1)"
+    # Whether or not the session has loaded the table.
+    for seen in [look, ""]:
+        bad("READ_ONLY", both + seen + register)
+        bad("READ_ONLY", both + seen + f"copy (select 1 a) to '{data}' (format parquet, per_thread_output, overwrite)")
+        bad("READ_ONLY", both + seen + f"copy (select 1 a) to '{data}' (format parquet, per_thread_output, append)")
+        bad("READ_ONLY", both + seen + f"copy (select 1 a) to '{data}/{before[-1]}' (format parquet)")
+        bad("READ_ONLY", both + seen + f"copy (select 1 a) to '{data}/new/x.csv'")
+        bad("READ_ONLY", both + seen + f"create table rw.n.o (a int) with ('write.data.path' = '{data}')")
+        bad("Iceberg table", both + seen + f"copy (select 1 a) to '{(d / 'ro').as_posix()}' (format parquet, per_thread_output, overwrite)")
+    # Registered by a session without the first catalog, the table is marked as sharing its files.
+    alone = attach("rw", rw)
+    good(alone + register)
     good(both + "delete from rw.n.g")
-    bad("gc.enabled", both + "call rw.system.expire_snapshots(table => 'rw.n.g', older_than => timestamp '2100-01-01', retain_last => 1)")
-    bad("gc.enabled", both + "call rw.system.remove_orphan_files(table => 'rw.n.g')")
+    bad("gc.enabled", alone + expire)
+    bad("gc.enabled", alone + "call rw.system.remove_orphan_files(table => 'rw.n.g')")
     bad("gc.enabled", attach("rw", rw, ", purge_requested true") + "drop table rw.n.g")
     good(both + "alter table rw.n.g set ('gc.enabled' = 'true')")
-    bad("READ_ONLY", both + "select count(*) from ro.n.gold; call rw.system.expire_snapshots(table => 'rw.n.g', older_than => timestamp '2100-01-01', retain_last => 1)")
-    look = "select count(*) from ro.n.gold; "
-    bad("READ_ONLY", both + look + f"copy (select 1 a) to '{gold.as_posix()}/data' (format parquet, per_thread_output, overwrite)")
-    bad("Iceberg table", both + look + f"copy (select 1 a) to '{(d / 'ro').as_posix()}' (format parquet, per_thread_output, overwrite)")
-    bad("READ_ONLY", both + look + f"copy (select 1 a) to '{gold.as_posix()}/data/{before[-1]}' (format parquet)")
+    for seen in [look, ""]:
+        bad("READ_ONLY", both + seen + expire)
+        bad("READ_ONLY", both + seen + "call rw.system.remove_orphan_files(table => 'rw.n.g')")
+        bad("READ_ONLY", attach("ro", ro, ", read_only") + attach("rw", rw, ", purge_requested true") + seen + "drop table rw.n.g")
+    assert all(vended is None for _, p, vended in ro.asked if p[-1] == "dropped"), ro.asked
+    # What isn't near a table asks nothing of the catalogs.
+    ro.asked.clear()
+    good(both + f"copy (select 1 a) to '{(d / 'out.csv').as_posix()}'")
+    assert ro.asked == []
+    # A table that can't be checked isn't touched, unless its catalog is detached.
+    gone = attach("ro", ro, ", read_only").replace(str(ro.server_port), "1")
+    bad("DETACH ro", gone + attach("rw", rw) + expire)
+    bad("READ_ONLY", both + "use rw; detach ro; " + attach("ro", ro, ", read_only") + expire)
+    # The files are in the location of a table that may not change, but a catalog attached for writing says nothing of it.
+    good(attach("ro", ro) + attach("rw", rw) + look + "call rw.system.remove_orphan_files(table => 'rw.n.g', dry_run => true)")
     assert [f for f in before if f not in files(gold / "data")] == []
 
 
