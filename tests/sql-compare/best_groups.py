@@ -11,13 +11,15 @@ C = duckdb.connect()
 C.execute(f'select setseed({R.random()})')
 # `u` is nearly unique, `s` sorted, `t` a text that few rows share, `z` one with nulls, `d` a double with NaN and infinities, `w` too large to sum in 64 bits.
 # `hot` and `hut` have a few very large groups and many small ones, for pkg/exec/count_bins.blood. `top + 1` doesn't fit for its largest value.
+# `ran` has the same key in eight rows in a row.
 C.execute("""create table b as select (random() * 60000)::bigint u, i // 3 s, 'text ' || (random() * 30000)::int t, case when random() < .9 then 'z' || (random() * 9000)::int end z, i % 50 few,
     case when random() < .3 then null else (random() * 100)::int end h, case i % 997 when 0 then 'nan'::double when 1 then 'inf'::double when 2 then '-inf'::double else (random() * 1000)::int / 8.0 end d,
     9000000000000000000 - i w, (i % 5000 / 4)::decimal(12, 2) p, date '1990-01-01' + (i % 7000)::int a, i v,
     (power(random(), 8) * 60000)::int hot, case when random() < .95 then 'hut ' || (power(random(), 6) * 40000)::int end hut,
-    (2147483647 - (power(random(), 8) * 60000)::int)::int top from range(150000) x(i)""")
+    (2147483647 - (power(random(), 8) * 60000)::int)::int top,
+    (power((hash(i // 8) % 100000) / 100000.0, 4) * 60000)::int ran from range(150000) x(i)""")
 C.execute(f"copy b to '{T}/b.parquet' (row_group_size 20000)")
-KEYS = ['u', 's', 't', 'z', 'few', 'h', 'p', 'a', "t || 'x'", 'u % 1000', 'u + 1', 'upper(z)', 'hot', 'hot', 'hut', 'hut', 'hut']
+KEYS = ['u', 's', 't', 'z', 'few', 'h', 'p', 'a', "t || 'x'", 'u % 1000', 'u + 1', 'upper(z)', 'hot', 'hot', 'hut', 'hut', 'hut', 'ran', 'ran', 'ran']
 AGGS = ['count(*)', 'count(*)', 'count(h)', 'sum(v)', 'sum(h)', 'sum(w)', 'max(v)', 'min(h)', 'max(d)', 'min(d)', 'avg(h)', 'sum(p)', 'avg(p)', 'min(a)', 'max(z)', 'min(t)', 'count(distinct h)', 'count(distinct z)',
         'sum(v) filter (where few > 25)', 'stddev(h)', 'kurtosis(h)', 'max(p)']
 
@@ -32,7 +34,7 @@ asked = []
 for i in range(N):
     keys = R.sample(KEYS, R.choice([1, 1, 1, 2, 3]))
     # Keys that others determine, of which some fail.
-    if R.random() < .25: keys = R.choice([['hot', 'hot - 1', '5 - hot * 3'], ['u', 'u + 7'], ['top', 'top + 1'], ['top', 'top + 1', 'top - 1'], ['h', 'h + 100']])
+    if R.random() < .25: keys = R.choice([['hot', 'hot - 1', '5 - hot * 3'], ['u', 'u + 7'], ['top', 'top + 1'], ['top', 'top + 1', 'top - 1'], ['h', 'h + 100'], ['ran', 'ran - 1']])
     aggs = R.sample(AGGS, R.choice([1, 1, 2, 3]))
     cols = keys + aggs
     by = [f'{len(keys) + 1}{R.choice([" desc", " desc", " asc", ""])}{R.choice(["", "", " nulls first", " nulls last"])}']
