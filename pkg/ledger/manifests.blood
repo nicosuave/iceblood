@@ -2,6 +2,78 @@
 /// Iceberg's `RewriteManifestsSparkAction` and `BaseRewriteManifests`.
 namespace ledger
 
+/// The size of a manifest, and how many small ones a commit joins, unless `commit.manifest.*` say otherwise. Iceberg's
+/// defaults.
+priv const MANIFEST_BYTES: i64 = 8_388_608
+const MANY_MANIFESTS: i64 = 100
+
+/// The most files of a manifest that is made by joining others. The manifest list has one range of partitions for each, and
+/// what it can't rule out is decoded whole, by one worker, so that fewer files are better than fewer manifests here. Delta's
+/// tree of manifests has up to 50,000 a leaf, which are Parquet and can be read by column.
+priv const MANIFEST_FILES: i64 = 5_000
+
+priv fn manifest_bytes(o: Open) -> i64 { std.num.max(o.number("commit.manifest.target-size-bytes", MANIFEST_BYTES), 1) }
+
+/// Whether joining `m` with others makes manifests of a better size.
+fn is_small(o: Open, m: iceberg.ManifestRecord) -> bool { m.size < (manifest_bytes(o) + 1) / 2 && m.added + m.existing < MANIFEST_FILES / 2 }
+
+/// How many manifests to make for `n` files that took `bytes`.
+priv fn manifest_count(o: Open, n: i64, bytes: i64) -> i64 { std.num.max((bytes + manifest_bytes(o) - 1) / manifest_bytes(o), (n + MANIFEST_FILES - 1) / MANIFEST_FILES) }
+
+/// Manifests of `fs`, which took `bytes` in others. With `by` they are in the order of those partition fields, or of all if
+/// it is empty. Without, their order stays unless they need more than one manifest.
+fn write_clustered(o: Open, h: iceberg.ManifestHead, move fs: Vec<iceberg.FileRecord>, by: Option<Vec<u64>>, bytes: i64) -> Vec<(iceberg.ManifestRecord, Vec<u8>)> {
+    let count: u64 = manifest_count(o, fs.len().to_i64(), bytes).to_u64()
+    let order: Vec<u64> = by ?? []
+    if order.len() == 0 { order = [i for i in 0..h.columns.len()] }
+    let runs: Vec<(u64, u64)> = [(0, fs.len())]
+    if by is .Some(_) || count > 1 {
+        sort_by_partition(mut fs, order)
+        if order.len() > 0 { runs = without_outliers([if order[0] < f.partition.len() { f.partition[order[0]].clone() } else { .Null } for f in fs]) }
+    }
+    let each: u64 = std.num.max((fs.len() + count - 1) / std.num.max(count, 1), 1)
+    let out: Vec<(iceberg.ManifestRecord, Vec<u8>)> = []
+    for (from, end) in runs {
+        let at: u64 = from
+        while at < end {
+            let to: u64 = std.num.min(at + each, end)
+            let (b, m) = iceberg.write_manifest(h, fs[at..to].to_vec())
+            out.push((move m, move b))
+            at = to
+        }
+    }
+    out
+}
+
+/// So far apart, at least, are partition values before what is beyond the gap counts as an outlier, and so many times as far as
+/// all others.
+priv const OUTLIER_GAP: i64 = 100
+priv const OUTLIER_TIMES: i64 = 4
+
+/// Cuts ascending `xs` where a few values are far from all others, such as a row dated 1970: in one manifest with them, they
+/// would stretch its range over everything in between. Returns the stretches.
+fn without_outliers(xs: Vec<iceberg.Datum>) -> Vec<(u64, u64)> {
+    let cuts: Vec<u64> = [0, xs.len()]
+    let (from, end): (u64, u64) = (0, xs.len())
+    while from < end && !(xs[from] is .Int(_)) { from += 1 }
+    // One at either end.
+    for _ in 0..2 {
+        if end < from + 2 { break }
+        let (gap, at): (i64, u64) = (0, from)
+        for i in from + 1..end { if spread(xs[i - 1], xs[i]) > gap { gap = spread(xs[i - 1], xs[i]); at = i } }
+        let rest: i64 = spread(xs[from], xs[end - 1]) - gap
+        if gap < OUTLIER_GAP || gap / OUTLIER_TIMES <= rest { break }
+        cuts.push(at)
+        if at - from < end - at { from = at } else { end = at }
+    }
+    cuts.sort()
+    cuts.dedup()
+    [(cuts[i - 1], cuts[i]) for i in 1..cuts.len()]
+}
+
+/// How far `b` is above `a`, up to the largest number.
+priv fn spread(a: iceberg.Datum, b: iceberg.Datum) -> i64 { match (a, b) { (.Int(x), .Int(y)) => std.i64.saturating_sub(y, x), _ => 0 } }
+
 /// How many manifests were replaced, and by how many.
 @derive(Eq, Show)
 pub struct Rewritten {
@@ -25,11 +97,10 @@ pub fn due_manifests(o: Open, least: u64, pool: objstore.Pool) -> Rewritten need
 
 /// The manifests to rewrite, and how many to make of them.
 priv fn manifests_due(o: Open, all: Vec<iceberg.ManifestRecord>, spec: i32, deletes: bool) -> (Vec<iceberg.ManifestRecord>, u64) {
-    let target: i64 = std.num.max(o.number("commit.manifest.target-size-bytes", MANIFEST_BYTES), 1)
     let mine: Vec<iceberg.ManifestRecord> = [m.clone() for m in all if m.spec_id == spec && m.deletes == deletes && m.added + m.existing > 0]
-    let bytes: i64 = 0
-    for m in mine { bytes += m.size }
-    let count: u64 = ((bytes + target - 1) / target).to_u64()
+    let (bytes, files): (i64, i64) = (0, 0)
+    for m in mine { bytes += m.size; files += m.added + m.existing }
+    let count: u64 = manifest_count(o, files, bytes).to_u64()
     if count == 1 && mine.len() == 1 { ([], 0) } else { (mine, count) }
 }
 
@@ -56,7 +127,7 @@ priv fn plan_manifests(o: Open, spec: i32, by: Vec<str>, pool: objstore.Pool) ->
     let w = Work { operation: "replace" }
     let entries: u64 = 0
     for deletes in [false, true] {
-        let (mine, count) = manifests_due(o, all, spec, deletes)
+        let (mine, _) = manifests_due(o, all, spec, deletes)
         if mine.len() == 0 { continue }
         let head: iceberg.ManifestHead = head_for(o, spec, deletes) catch {
             std.json.Bad { .. } => fail bad_metadata(o.table.location)
@@ -73,16 +144,10 @@ priv fn plan_manifests(o: Open, spec: i32, by: Vec<str>, pool: objstore.Pool) ->
             g.status = .Existing
             live.push(move g)
         })?
-        sort_by_partition(mut live, order)
         entries += live.len()
-        let each: u64 = std.num.max((live.len() + count - 1) / std.num.max(count, 1), 1)
-        let at: u64 = 0
-        while at < live.len() {
-            let to: u64 = std.num.min(at + each, live.len())
-            let (b, m) = iceberg.write_manifest(head, live[at..to].to_vec())
-            w.manifests.push((move m, move b))
-            at = to
-        }
+        let bytes: i64 = 0
+        for m in mine { bytes += m.size }
+        for x in write_clustered(o, head, move live, .Some(order), bytes) { w.manifests.push(x.clone()) }
         for m in mine { w.replaced.push(m.url.clone()) }
     }
     let done = Rewritten { before: w.replaced.len(), after: w.manifests.len() }

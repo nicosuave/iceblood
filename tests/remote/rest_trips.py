@@ -45,6 +45,9 @@ for k in range(3):
 M=200000; days=[wide({'ts':stamp(T0+d*DAY+g.integers(0,DAY,M))},M) for d in range(4)]; t=mk('days',days[0].slice(0,0),[('ts',DayTransform(),'day')],{'write.parquet.page-row-limit':'2000'})
 for d in days: t.append(d)
 publish(t)
+# Page indexes of 0.6 MB, for bounds as long as these texts and short pages, where the manifest lets one expect much less.
+K=100000; when=np.sort(T0+g.integers(0,30*DAY,K)); some=wide({'ts':stamp(when),**{f't{i}':pa.array([f'{i:040}{x:020}' for x in g.integers(0,1<<60,K)]) for i in range(40)}},K)
+t=mk('texts',some.slice(0,0),props={'write.parquet.row-group-limit':'50000','write.parquet.page-row-limit':'1000','write.parquet.page-size-bytes':'4000','write.parquet.dict-size-bytes':'1000'}); t.append(some); publish(t)
 TO=T0+30*DAY-DAY//48; at="timestamptz '2025-01-30 23:30:00+00'"
 one=lambda k: f"select 'f{k}' t,max(a_ts) a,max(b_ts) b,count(*) n from l.d.f{k} where a_ts>={at}-interval '24 hours' and a_ts<={at}"
 def answer(k):
@@ -56,7 +59,7 @@ bad=0
 def check(name,got,want,quiet=False):
     global bad; ok=got==want; bad+=not (ok or quiet); print('ok  ' if ok else 'old ' if quiet else 'BAD ',name,got if ok else f'{got}, not {want}',flush=True)
 for j,b in enumerate(BINS):
-    for name,q,want,waits,tables in ('three tables',' union all '.join(map(one,range(3))),[answer(k) for k in range(3)],6,3),('one table',one(0),[answer(0)],6,1),('max of a day a file','select max(ts) from l.d.days',[(whole,)],5,1):
+    for name,q,want,waits,tables in ('three tables',' union all '.join(map(one,range(3))),[answer(k) for k in range(3)],6,3),('one table',one(0),[answer(0)],6,1),('max of a day a file','select max(ts) from l.d.days',[(whole,)],5,1),('long page indexes',"select max(ts),count(*) from l.d.texts where ts>=timestamptz '2025-01-06 00:00:00+00'",[(int(when.max()),int((when>=T0+5*DAY).sum()))],5,1):
         LOG.clear(); CONNS.clear(); r=subprocess.run([b,'--init',INIT,'--workers','4',q],capture_output=True,text=True,env=ENV)
         if r.returncode: sys.exit(r.stderr)
         # Requests that go out before the first of them can be answered are one wait.
