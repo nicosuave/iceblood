@@ -38,6 +38,7 @@ sql-compare/text_extremes.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
+sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60

@@ -87,13 +87,13 @@ priv fn first_rows(needs: Vec<Need>, k: u64) -> Option<u64> {
     most
 }
 
-/// Leaves the manifests of `all` from `first` on, but for `keep` of them, for later. Not worth it for few, and
+/// Leaves the manifests of `all`, but for `keep` of them, for later. Not worth it for few, and
 /// deletes are matched to all files at once.
-priv fn put_off(ms: Vec<iceberg.Manifest>, keep: u64, first: u64, mut all: Vec<scan.ToList>, mut st: TableStats) {
-    if all.len() - first <= keep * 2 || ms.any(|m: iceberg.Manifest| -> bool { m.deletes || m.rows < 0 }) { return }
-    let later: Vec<iceberg.Manifest> = [x.manifest.clone() for x in all[first + keep..all.len()]]
+priv fn put_off(ms: Vec<iceberg.Manifest>, keep: u64, mut all: Vec<scan.ToList>, mut st: TableStats) {
+    if all.len() <= keep * 2 || ms.any(|m: iceberg.Manifest| -> bool { m.deletes || m.rows < 0 }) { return }
+    let later: Vec<iceberg.Manifest> = [x.manifest.clone() for x in all[keep..all.len()]]
     for m in later { st.rows += m.rows.to_f64() }
-    all.truncate(first + keep)
+    all.truncate(keep)
     later.append_cloned(st.unread)
     st.unread = move later
     st.partly = true
@@ -108,6 +108,38 @@ priv fn enough_for(ms: Vec<iceberg.Manifest>, n: u64) -> Option<u64> {
         if rows >= n { return .Some(i + 1) }
     }
     .None
+}
+
+/// What a table's manifest list says, and which manifests to read for the rest.
+priv struct FromList {
+    priv stats: TableStats,
+    priv read: Vec<scan.ToList> = [],
+    /// Whether files keep the bounds of all columns.
+    priv every_column: bool = false,
+}
+
+/// Picks from `ms`, the manifests of table `k`, those that some scan of it with `w` can want, or enough of them for all `needs`.
+/// One that is only `counted` needs none if the list says how many rows there are.
+priv fn from_list(t: TableInfo, w: Wants, needs: Vec<Need>, ms: Vec<iceberg.Manifest>, k: u64, counted: bool, workers: u64) -> FromList {
+    if counted && listed_rows(ms) is .Some(n) { return FromList { stats: TableStats { rows: n.to_f64(), files: [], listed: .Some(n) } } }
+    let out = FromList { stats: TableStats { rows: 0.0, files: [] } }
+    // Equality deletes are matched to files by the bounds of any column.
+    out.every_column = scan.matches_keys(t.table) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes })
+    // Row offsets need every data file, so no manifest is pruned.
+    if w.specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) {
+        out.read = [scan.ToList { table: k, manifest: m.clone() } for m in ms]
+        return out
+    }
+    let first: Option<u64> = if first_rows(needs, k) is .Some(n) { enough_for(ms, n) } else { .None }
+    if first is .Some(m) {
+        out.stats = pick_manifests(t.table, w.specs, ms[0..m].to_vec(), k, mut out.read)
+        for x in ms[m..ms.len()] { out.stats.rows += x.rows.to_f64() }
+        return out
+    }
+    out.stats = pick_manifests(t.table, w.specs, ms, k, mut out.read)
+    let mine: Vec<Need> = needs.filter({ (n: Need) -> bool => n.table == k })
+    if mine.len() == 1 && mine[0].stops { put_off(ms, workers * 2, mut out.read, mut out.stats) }
+    out
 }
 
 /// Reads the manifests of every table at once, for what they say about sizes and for the scans that
@@ -138,51 +170,50 @@ priv fn read_stats(s: Statement, tables: Vec<TableInfo>, pool: objstore.Pool, co
         if !counted[i] && scan.likely_manifest(s) is .Some(m) { maybe.push(m.clone()) }
         at.push(i)
     }
-    if lists.len() > 0 {
-        if pool.workers() == 0 { fail wrong("a scan needs workers") }
-        let bodies: Vec<Vec<u8>> = pool.read_frozen_and(lists, maybe) catch { e => fail store_error(e) }
-        for i in 0..lists.len() {
-            let k: u64 = at[i]
-            known[k] = manifests_in(lists[i], bodies[i])?
-        }
-    }
-    let kept: Vec<Option<Vec<i32>>> = [.Some(w.ids.clone()) for w in wants]
     let needs: Vec<Need> = []
     note_needs(s.plan, .None, false, mut needs)
     for q in s.params { note_needs(q.plan, .None, false, mut needs) }
     for q in s.shared { note_needs(q, .None, false, mut needs) }
+    let here: Map<str, Vec<u8>> = Map.new()
+    let picked: Vec<Option<FromList>> = [.None for _ in tables]
+    if lists.len() > 0 {
+        if pool.workers() == 0 { fail wrong("a scan needs workers") }
+        // The manifests of one table don't wait for the lists of others.
+        let wrong_list: Option<exec.Error> = .None
+        let (_, early) = pool.read_frozen_then(lists, maybe, |i: u64, body: Vec<u8>| -> Vec<(str, u64)> {
+            let k: u64 = at[i]
+            let got: Result<Vec<iceberg.Manifest>, exec.Error> = try manifests_in(lists[i], body)
+            match move got {
+                .Err(e) => {
+                    wrong_list = .Some(e)
+                    []
+                }
+                .Ok(ms) => {
+                    let p: FromList = from_list(tables[k], wants[k], needs, ms, k, counted[k], pool.workers())
+                    let urls: Vec<(str, u64)> = [(x.manifest.url.clone(), x.manifest.size) for x in p.read if (try scan.check_named(tables[k].table, x.manifest.url)) is .Ok(_)]
+                    picked[k] = .Some(move p)
+                    urls
+                }
+            }
+        }) catch { e => fail store_error(e) }
+        if wrong_list is .Some(e) { fail e.clone() }
+        here = move early
+    }
+    let kept: Vec<Option<Vec<i32>>> = [.Some(w.ids.clone()) for w in wants]
     let all: Vec<scan.ToList> = []
     for k in 0..tables.len() {
-        let ms: view Vec<iceberg.Manifest> = known[k]
-        if ms.len() == 0 { continue }
-        if counted[k] && listed_rows(ms) is .Some(n) {
-            out[k] = TableStats { rows: n.to_f64(), files: [], listed: .Some(n) }
-            continue
-        }
-        // Equality deletes are matched to files by the bounds of any column.
-        if scan.matches_keys(tables[k].table) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes }) { kept[k] = .None }
-        // Row offsets need every data file, so no manifest is pruned.
-        if wants[k].specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) {
-            for m in ms[0..ms.len()] { all.push(scan.ToList { table: k, manifest: m.clone() }) }
-            continue
-        }
-        out[k] = if first_rows(needs, k) is .Some(n) && enough_for(ms, n) is .Some(m) {
-            let some: TableStats = pick_manifests(tables[k].table, wants[k].specs, ms[0..m].to_vec(), k, mut all)
-            for x in ms[m..ms.len()] { some.rows += x.rows.to_f64() }
-            some
-        } else {
-            let first: u64 = all.len()
-            let some: TableStats = pick_manifests(tables[k].table, wants[k].specs, ms, k, mut all)
-            if needs.filter({ (n: Need) -> bool => n.table == k }).len() == 1 && needs.any({ (n: Need) -> bool => n.table == k && n.stops }) { put_off(ms, pool.workers() * 2, first, mut all, mut some) }
-            some
-        }
+        if picked[k] is .None && known[k].len() > 0 { picked[k] = .Some(from_list(tables[k], wants[k], needs, known[k], k, counted[k], pool.workers())) }
+        let .Some(p) = std.mem.take(mut picked[k]) else { continue }
+        if p.every_column { kept[k] = .None }
+        all.append_move(move p.read)
+        out[k] = move p.stats
     }
     for k in 0..tables.len() { if tables[k].files.len() > 0 { out[k] = file_stats(tables[k].table, tables[k].files, wants[k].specs, pool)? } }
     if all.len() == 0 { return out }
     let whole: Vec<iceberg.Table> = [t.table.clone() for t in tables]
     // A scan with row offsets takes every file.
     let scans: Vec<Vec<Vec<iceberg.Pred>>> = [if wants[k].specs.any(|s: scan.ScanSpec| -> bool { s.counts() }) { [] } else { scan.filters_of(tables[k].table, wants[k].specs) } for k in 0..tables.len()]
-    let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, scans, pool) catch { e => fail .Scan { error: e.clone() } }
+    let found: Vec<Vec<iceberg.Entry>> = scan.list_files(whole, all, kept, scans, move here, pool) catch { e => fail .Scan { error: e.clone() } }
     add_found(all, move found, mut out)
     for k in 0..tables.len() { out[k].scans = scans[k].clone() }
     out
