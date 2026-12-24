@@ -51,11 +51,13 @@ ASK={
  'sum(distinct)':f'select sum(distinct v) from {T}',
  'distinct rollup':f'select k%10,count(distinct v) from {T} group by rollup(1) order by 1',
  'window':f'select count(*),sum(r) from (select k,row_number() over (partition by k%1000 order by v) r from {T})',
+ 'lists':f'select count(*),sum(len(x)),sum(y) from (select k,list(v order by v) x,sum(v) y from {T} group by k)',
+ 'string_agg':f"select count(*),sum(length(x)) from (select k,string_agg(cast(v as varchar),',') x from {T} group by k)",
  'join':f'select count(*),max(a.s) from {T} a join {T} b on a.k=b.k and a.v<b.v',
  'wide join':f"with x as (select id,j from {W}), y as (select * from x union all select id+1000000,j from x) select sum(length(y.j)),sum(cast(json_extract(z.j,'$.a') as bigint)) from y left join (select * from x where id%8=0) z on y.id=z.id",
 }
-# Every list of a group stays in memory.
-HUGE=('list',f'select max(length(x)) from (select k%3 g,list(s) x from {T} group by 1)',100)
+# The one list stays in memory.
+HUGE=('list',f'select length(string_agg(s,\',\' order by v)) from {T}',100)
 
 def run(b,sql,*opts):
     """The answer, what went wrong, the most private memory in MB, and seconds."""

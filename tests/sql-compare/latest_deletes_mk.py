@@ -25,6 +25,8 @@ queries = {
     'a_two': f"{part(0, '')} union all {part(1, '')}",
     'b_three': ' union all '.join(part(t, " and kind = 'k1'") for t in range(3)),
     'c_one': part(0, " and kind = 'k1'"),
+    # e1 is read for its last row, and again by joins that spare none of it.
+    'd_twice': f"select (select max(ts) from e1) latest, count(*) n, sum(amount) a from e1 where {day} and (id in (select id from e0 where {day} and kind = 'k1') or kind = 'k2')",
 }
 for name, q in queries.items():
     with open(f'{Q}/{name}.sql', 'w') as f: f.write(q + '\n')
