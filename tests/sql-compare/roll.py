@@ -13,7 +13,7 @@ for i in range(N):
     t=R.choice(T); m=R.choice([1,2,2,3,3,4,5]); big=R.random()<.5
     allk=[f'{a}.{x}' for a in (['q','j'] if big else ['q']) for v in C.values() for x in v]+['q.id % 7','q.k + 1']
     ks=R.sample(allk,m)
-    f=f"{t} q"+(f" left join {R.choice(T[:3])} j on q.k = j.id" if big else '')
+    f=f"{t} q"+(f" {R.choice(['left join','join'])} {R.choice(T[:3])} j on q.k = j.id" if big else '')
     k=R.randrange(4)
     if k<2: g=f"rollup({', '.join(ks)})"
     elif k==2 and m<5: g=f"cube({', '.join(ks)})"
