@@ -33,6 +33,9 @@
   DuckDB's. Estimates are held against the exact values.
 - `store_drop.py ICEBLOOD BUCKET`: drops tables and views in a store without a catalog, and looks at what is left.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
+- `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
+  rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
+  `UPDATE`s of 3 million rows beside `INSERT`s into another partition, for comparing two builds.
 - `metadata_costs.py ICEBLOOD [starve] [manifests] [converge] [clustering]`: an `UPDATE` beside appends to another partition,
   manifests read by a one-row `DELETE`, compactions one after the other, and a query before and after `rewrite_manifests`.
   Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.
