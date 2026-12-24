@@ -74,7 +74,8 @@ def tables(w, name, reuses):
     w.ask(count)
     check(f'{name}: server', w.during(lambda: [w.ask(count) for _ in range(5)]), (0, 5) if reuses else (5, 0))
     w.run('insert into t values (4)')
-    check(f'{name}: server after a change', w.ask(count), 4)
+    # The answer that says that the table has changed is also what the query goes on with.
+    check(f'{name}: loads after a change', w.during(lambda: check(f'{name}: server after a change', w.ask(count), 4)), (1, 0))
     w.run('drop table t; create table t (a varchar); insert into t values (\'new\')')
     check(f'{name}: server after a new table of the same name', w.ask('select max(a) from t'), 'new')
 
