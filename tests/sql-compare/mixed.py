@@ -79,7 +79,13 @@ class Gen:
         near = self.c(f'{b}.k = {a}.k', f'{b}.n = {a}.n', f'{b}.k is not distinct from {a}.k', f'{b}.id = {a}.id', f'({b}.k = {a}.k or {b}.n = {a}.n)', f'{b}.n is not distinct from {a}.n and {b}.g = {a}.g')
         col = self.c('k', 'n', 'id', 's', 'd', 'g')
         w = f' where {self.pred(b)}' if self.chance(.7) else ''
-        k = self.r.randrange(10)
+        k = self.r.randrange(11)
+        if k == 10:
+            # Two that may be answered from one grouping, if they differ in their filters alone.
+            b2, less, more = self.name(), self.pred(b, 0), self.pred(b, 0)
+            other = self.c('', *(f' and {b}.{x} <> {a}.{x}' for x in ('m', 'id', 'g', 's')))
+            wide, narrow = f'{near}{other}{self.c("", f" and {less}")}', f'{near}{other} and {more}'
+            return f"({self.c('', 'not ')}exists (select 1 from {t} {b} where {wide}) {self.c('and', 'and', 'or')} {self.c('', 'not ', 'not ')}exists (select 1 from {t} {b2} where {narrow.replace(b + '.', b2 + '.')}))"
         if k < 3:
             more = f" and {self.c(self.pred(b), f'{b}.ts < {a}.ts', f'{b}.m <> {a}.m')}" if self.chance(.6) else ''
             return f"{self.c('', 'not ', 'not ')}exists (select 1 from {t} {b} where {near}{more})"
@@ -146,10 +152,17 @@ class Gen:
         keys = [f'{r.choice(xs)}.{c}' for c in r.sample(['k', 'g', 'p', 'n', 's', 'd', 'id'], self.c(0, 1, 1, 2))]
         if keys and self.chance(.15): keys[0] = self.c(f"date_trunc('month', {xs[0]}.ts)", f'{xs[0]}.k % 7', f'lower({xs[0]}.p)')
         vals = [self.aggregate(xs, keys) for _ in range(self.c(1, 2, 3))]
+        if self.chance(.12):
+            # Sums that one sum and a count give.
+            x = f"{r.choice(xs)}.{self.c('k', 'n', 'm', 'g::tinyint', 'id::integer')}"
+            only = f' filter (where {self.pred(r.choice(xs), 0)})' if self.chance(.2) else ''
+            vals += [f"{self.c('sum', 'sum', 'sum', 'avg')}({self.c(f'{x} + {i}', f'{x} - {i}', f'{i} - {x}', f'{x} * {i}', x)}){only}" for i in range(1, self.c(3, 5))]
         if keys and self.chance(.1): vals.append(f'sum(count(*)) over (partition by {keys[0]})')
+        sets = self.c('rollup', 'cube') if keys and self.chance(.12) else ''
+        if sets and self.chance(.5): vals.append(f"grouping({', '.join(r.sample(keys, r.randrange(1, len(keys) + 1)))})")
         cols = [f'{k} c{i}' for i, k in enumerate(keys)] + [f'{v} v{i}' for i, v in enumerate(vals)]
         q = f"select {', '.join(cols)} from {body}"
-        if keys: q += ' group by ' + (f"{self.c('rollup', 'cube')}({', '.join(keys)})" if self.chance(.12) else ', '.join(keys))
+        if keys: q += ' group by ' + (f"{sets}({', '.join(keys)})" if sets else ', '.join(keys))
         if keys and self.chance(.15): q += f' having count(*) {self.c(">", "<=")} {self.c(1, 5)}'
         return q, len(keys), len(vals)
 
@@ -177,7 +190,7 @@ class Gen:
         if k == 8:
             c, d = self.c('k', 'n', 's', 'g', 'd'), self.c('g', 'p', 'k')
             (p, a), (q, b) = self.select(depth), self.select(0)
-            return f"select {a[0]}.{c}, {a[-1]}.{d} from {p} {self.c('union', 'intersect', 'except', 'intersect all', 'except all')} select {b[0]}.{c}, {b[-1]}.{d} from {q}"
+            return f"select {a[0]}.{c}, {a[-1]}.{d} from {p} {self.c('union', 'union all', 'union all', 'intersect', 'except', 'intersect all', 'except all')} select {b[0]}.{c}, {b[-1]}.{d} from {q}"
         body, xs = self.select(depth)
         cols = [f'{r.choice(xs)}.{c}' for c in r.sample(COLUMNS, self.c(1, 2, 3, 4))]
         if self.chance(.2): cols.append(f"{self.c('sum', 'max', 'count')}({xs[0]}.k) over (partition by {xs[-1]}.{self.c('g', 'n', 'p')})")

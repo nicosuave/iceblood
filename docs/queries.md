@@ -181,7 +181,7 @@ FROM orders GROUP BY ALL ORDER BY region;
 └─────────┴───────┴───────────────┴───────────────────┘
 ```
 
-`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. This returns the months of one region, the subtotals of both, and the total:
+`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. This returns the months of one region, the subtotals of both, and the total:
 
 ```sql
 SELECT region, date_trunc('month', day) AS month, sum(total) AS total

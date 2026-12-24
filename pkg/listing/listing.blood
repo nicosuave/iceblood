@@ -1,0 +1,129 @@
+/// A table format of one JSON document. It has what a source can tell the engine and no more: columns and their names in
+/// files, partition values, file sizes, row counts, column statistics, and deletion vectors.
+///
+///     {"schema": {"fields": [{"id": 1, "name": "id", "type": "long", "required": false}]},
+///      "names": [{"field-id": 1, "names": ["col-1"]}],
+///      "partitioned_by": ["day"],
+///      "files": [{"path": "a.parquet", "size": 1000, "rows": 10, "partition": {"day": "2024-01-31"},
+///                 "stats": {"id": {"min": 1, "max": 9, "nulls": 0}},
+///                 "deleted": {"rows": 2, "path": "d.bin", "offset": 1, "length": 48}}]}
+///
+/// `schema`, `names` and values are written as in Iceberg's table metadata. A path is relative to the document's directory
+/// or absolute. `files` may be the path of a second document that has the list. `deleted` may have the vector in base64 as `inline`, instead of a place in a file.
+namespace listing
+
+/// An open table.
+pub struct Listing {
+    /// The directory that relative paths start from.
+    priv dir: str,
+    priv doc: Vec<u8>,
+}
+
+/// Opens the tables that `calls` name with one round of requests.
+pub fn open(calls: Vec<scan.SourceCall>, pool: objstore.Pool) -> Vec<(iceberg.Table, Listing)> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    for c in calls { for (key, _) in c.options { fail unsupported(c.url, "the option $key") } }
+    let docs: Vec<Vec<u8>> = pool.read_all([c.url.clone() for c in calls]) catch { e => fail .Store { error: e.clone() } }
+    let out: Vec<(iceberg.Table, Listing)> = []
+    for doc in move docs {
+        let url: str = calls[out.len()].url.clone()
+        let t: iceberg.Table = table_of(url, std.json.Cursor.new(doc)) catch { std.json.Bad { at, .. } => fail corrupt(url, "a listing that can't be read near byte $at") }
+        out.push((move t, Listing { dir: url[0..(url.rfind("/") catch { std.NotFound => 0 })].clone(), doc: move doc }))
+    }
+    out
+}
+
+priv fn corrupt(url: str, what: str) -> scan.ScanError { .Table { url: objstore.shown_url(url), error: .Corrupt { what: what.clone() } } }
+
+priv fn unsupported(url: str, what: str) -> scan.ScanError { .Table { url: objstore.shown_url(url), error: .Unsupported { what: what.clone() } } }
+
+priv fn table_of(url: str, c: std.json.Cursor) -> iceberg.Table fails { std.json.Bad } {
+    let fields: Vec<iceberg.Field> = iceberg.parse_fields(c.field("schema")?)?
+    let names: Vec<(i32, Vec<str>)> = []
+    if c.opt_field("names")? is .Some(list) { iceberg.parse_names(list, [""], 0, mut names)? }
+    let by: Vec<i32> = []
+    if c.opt_field("partitioned_by")? is .Some(list) {
+        while list.next_elem()? is .Some(p) { by.push(id_of(fields, p)?) }
+    }
+    scan.source_table(url, fields, names, by)
+}
+
+/// The id of the column whose name is at `c`.
+priv fn id_of(fields: Vec<iceberg.Field>, c: std.json.Cursor) -> i32 fails { std.json.Bad } {
+    let name: str = c.as_str()?
+    for f in fields { if f.name == name { return f.id } }
+    // Asking for a number where a string is says where in the document it went wrong.
+    c.as_i64()?.to_i32()
+}
+
+/// The files of `t` with their deletion vectors. Statistics are parsed only for files that some scan may want.
+pub fn Listing.list(l: Listing, t: iceberg.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<iceberg.Entry> needs { std.sys.Fs, objstore.Host } fails { scan.ScanError } {
+    let place: Option<str> = l.files_at() catch { std.json.Bad { at, .. } => fail corrupt(t.location, "a listing that can't be read near byte $at") }
+    let .Some(url) = place else { return l.entries(t, want, l.doc, false) catch { std.json.Bad { at, .. } => fail corrupt(t.location, "a listing that can't be read near byte $at") } }
+    scan.check_named(t, url)?
+    let docs: Vec<Vec<u8>> = pool.read_all([url.clone()]) catch { e => fail .Store { error: e.clone() } }
+    l.entries(t, want, docs[0], true) catch { std.json.Bad { at, .. } => fail corrupt(url, "a list of files that can't be read near byte $at") }
+}
+
+/// Where the list of files is, if it isn't in the document itself.
+priv fn Listing.files_at(l: Listing) -> Option<str> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(l.doc).field("files")?
+    if c.kind()? == .Str { .Some(l.url_of(c.as_str()?)) } else { .None }
+}
+
+/// The files in `doc`, which is a list, or has one as `files`.
+priv fn Listing.entries(l: Listing, t: iceberg.Table, want: scan.Demand, doc: [u8], apart: bool) -> Vec<iceberg.Entry> fails { std.json.Bad } {
+    let out: Vec<iceberg.Entry> = []
+    let files: std.json.Cursor = std.json.Cursor.new(doc)
+    if !apart { files = files.field("files")? }
+    while files.next_elem()? is .Some(f) {
+        let e: iceberg.Entry = scan.source_file(l.url_of(f.field("path")?.as_str()?), count(f.field("size")?)?, count(f.field("rows")?)?, partition_of(t, f)?)
+        // The partition alone may rule a file out before its statistics are parsed.
+        e.unwanted = !want.allows(t, e)
+        if !e.unwanted && f.opt_field("stats")? is .Some(stats) {
+            e.bounds = bounds_of(t, stats, want, e.rows)?
+            e.unwanted = !want.allows(t, e)
+        }
+        if f.opt_field("deleted")? is .Some(d) {
+            let rows: u64 = count(d.field("rows")?)?
+            out.push(match d.opt_field("inline")? {
+                .Some(b) => scan.inline_vector(e, b.as_str()?, rows),
+                .None => scan.stored_vector(e, l.url_of(d.field("path")?.as_str()?), count(d.field("offset")?)?, count(d.field("length")?)?, rows),
+            })
+        }
+        out.push(move e)
+    }
+    out
+}
+
+priv fn Listing.url_of(l: Listing, path: str) -> str { if path.starts_with("/") || path.contains("://") || l.dir.len() == 0 { path.clone() } else { "${l.dir}/$path" } }
+
+priv fn count(c: std.json.Cursor) -> u64 fails { std.json.Bad } { std.num.max(c.as_i64()?, 0).to_u64() }
+
+/// The partition values of file `f`, in the order of the table's spec.
+priv fn partition_of(t: iceberg.Table, f: std.json.Cursor) -> Vec<iceberg.Datum> fails { std.json.Bad } {
+    let out: Vec<iceberg.Datum> = []
+    for p in t.specs[0].fields {
+        let .Some(field) = t.field_by_id(p.source_id) else { continue }
+        out.push(iceberg.parse_default(f.field("partition")?.field(field.name)?, field.typ)?)
+    }
+    out
+}
+
+/// The statistics of the columns that the planner uses.
+priv fn bounds_of(t: iceberg.Table, stats: std.json.Cursor, want: scan.Demand, rows: u64) -> Vec<iceberg.Bounds> fails { std.json.Bad } {
+    let out: Vec<iceberg.Bounds> = []
+    let it: std.json.Cursor = stats
+    while it.next_field()? is .Some(s) {
+        let .Some(field) = t.field(s.key_str()?) else { continue }
+        if !want.columns.contains(field.id) { continue }
+        out.push(iceberg.Bounds { field_id: field.id, lo: bound(s.value, "min", field.typ)?, hi: bound(s.value, "max", field.typ)?, values: rows.to_i64(), nulls: s.value.i64_or("nulls", -1)? })
+    }
+    out
+}
+
+/// A bound that can't be read is left out, as an unknown one prunes nothing.
+priv fn bound(c: std.json.Cursor, key: str, t: iceberg.Type) -> Option<Vec<u8>> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    let d: iceberg.Datum = iceberg.parse_default(v, t)?
+    if d is .Raw(b) && b.len() == 0 { .None } else { iceberg.encode_value(t, d) }
+}
