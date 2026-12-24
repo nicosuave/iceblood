@@ -68,6 +68,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `fuse.py BIN SEED N`: several totals over the same tables that differ in their filters. `texts.py BIN SEED N`: functions of text, dates and numbers. `truths.py BIN SEED N`: AND, OR and NOT with nulls, as filters, in CASE and as values. `argmax.py BIN SEED N`: `arg_min` and `arg_max` by numbers, dates, times and texts. `firstgroups.py BIN SEED N`: the first groups by one of their keys. All against DuckDB, over the tables of mk.py.
 - `mark_screen.py BIN SEED N`: late materialization for filters on mark joins (`OR` of `EXISTS` and `IN`) of varying selectivity, against DuckDB and `--without screen`.
 - `spilled_groups.py BIN SEED N`: random groupings with every kind of aggregate state under `--memory 1`, against DuckDB. It prints how many spilled.
+- `inequality_joins.py BIN SEED N`: random inequality joins of every type, with and without equality keys, against DuckDB. It prints how many probed a sorted build side.
 - `sorted_groups.py BIN SEED N`: `GROUP BY` several keys over input sorted by one of them, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
