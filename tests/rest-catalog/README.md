@@ -23,6 +23,11 @@ metadata they have while the catalog is asked. Earlier versions, by snapshot, ti
 It takes a minute. `time_unchanged.py OLD NEW` times the current and an earlier version of a table with thousands of snapshots, without a
 network's delay.
 
+`s3_tables.py /path/to/iceblood` is about Amazon S3 Tables, whose own call names a table's metadata file sooner than a load does: a table that was
+loaded before goes by that call, only the two ends of a new metadata file are read, a new table of the same name or a dropped one is noticed, and
+after a refusal tables are loaded as from any catalog. It takes 40 seconds. `time_s3_tables.py OLD NEW` times the first query after a commit with
+the delays of S3 Tables and S3. `s3_tables_probe.py` measures those delays on a real table bucket, with reads only; its top says how.
+
 `together.py /path/to/iceblood` checks that the tables of a query are loaded from the catalog in one round trip and each once, also at
 snapshots, tags and branches. It takes 5 seconds.
 
