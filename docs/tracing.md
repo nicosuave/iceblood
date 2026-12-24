@@ -23,6 +23,7 @@ For a profile on the terminal or as JSON, without a collector, see [profiling](p
 | `scan`, `join`, `aggregate`, ... | internal | Operators of a stage: `iceblood.step`, rows, expected rows, summed worker time |
 | `GET`, `PUT`, ... | client | Object-store and catalog requests: URL, range, status, bytes, time to first byte, retries, hedges |
 | `connect` | client | A new connection to an object store or catalog: server, time for DNS, TCP and TLS. The wait of a request that dialed is part of its own span too |
+| `look up` | internal | One DNS lookup, for all event loops: host name |
 
 Attributes follow the OpenTelemetry [database](https://opentelemetry.io/docs/specs/semconv/database/database-spans/) and [HTTP](https://opentelemetry.io/docs/specs/semconv/http/http-spans/) semantic conventions. Those without a convention start with `iceblood.`. A statement keeps up to 4,096 spans.
 

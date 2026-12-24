@@ -22,7 +22,6 @@ Before fetching data pages, each scan eliminates work in stages:
 7 rows in 91.73 ms, of which planning 32.58 ms, 1.39 MB in 17 requests
 before the first step: open tables 32.23 ms, bind 0.22 ms, optimize 0.09 ms, read statistics 0.62 ms
 network: 27 requests, 1.41 MB, first byte 15.33 ms median, 15.49 ms slowest
-memory: 1.96 MB at most in tables and groups
 
 2. scan lineitem: 76,742 rows in 35.28 ms, 820,825 bytes in 5 requests
    read 98,304 rows of 1 of 1 files, 1 of 23 row groups, 33 pages with 264,999 bytes; skipped 25 pages
@@ -37,6 +36,7 @@ Reading the output:
 - **Execution order**: Stages are printed in the order they executed; adaptive planning uses observed sizes of earlier stages to order subsequent joins.
 - **`expected` vs. `rows`**: Estimated vs. actual output rows per operator. For scans, `expected` reflects static scan predicates only (not runtime join keys pushed down from earlier stages). Blank estimates indicate unestimated operators.
 - **`all workers` vs. `elapsed`**: `all workers` sums CPU + network-wait time across worker threads (and may exceed wall-clock stage time). `elapsed` measures single-threaded pre-/post-worker work.
+- **`memory`**: Peak private memory of the process (RSS without mapped files; footprint on macOS), sampled every 10 ms, and the part of it that was cache. Then the peak of what is counted: tables and hash tables, bytes fetched but not decoded, and delete bitmaps. The peaks need not coincide.
 - **`network`**: All requests of the query, metadata included. The first line counts those of the stages only. High time to first byte indicates store latency; long receive time indicates a bandwidth bound.
 - **`workers decoded ... waited`**: Summed over worker threads; separates I/O stall from decode CPU.
 - **Spilling**: Stages that spill show the bytes written to and read from `--temp`.
@@ -82,6 +82,7 @@ sort 1 keys
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
 | `retries`, `throttles`, `timeouts`, `hedges` | Transient storage errors and speculative hedged requests issued for slow responses |
+| `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 
 ## Request concurrency
 
@@ -96,10 +97,10 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at one worker per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
+| `--cache-memory MB` | `25% RAM` | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
-| `--memory MB` | `80% RAM - cache` | Query memory limit before spilling operators to disk |
+| `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
 | `--temp DIR` | system temp dir | Directory for spilled temporary files |
 | `--fetch-memory N` | auto | Per-scan prefetch buffer size in bytes |
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on measured store throughput), `early`, or `late` |
@@ -124,12 +125,19 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 
 ## Memory
 
-`--memory MB` caps query execution memory (default: 80% of system RAM minus `--cache-memory`) by spilling hash tables, aggregations, and sort runs to `--temp`.
+`--memory MB` (default: 80% of system RAM) limits the private memory of the process, the block cache included. Every 10 ms iceblood compares what the operating system reports with the limit. Near it, memory is reclaimed in this order:
 
-- **Overhead**: Scan buffers, the cache, and the materialized query result sit outside `--memory`; leave ~100 MB of extra headroom for wide string columns.
+1. The block and page cache shrinks to what the query leaves of 90% of the limit, down to nothing.
+2. The allocator returns free memory to the system (glibc's `malloc_trim`).
+3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
+
+Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least three quarters of the limit. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows.
+
+- **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
+- **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
+- **In-memory exceptions**: Non-equi joins (joins without an equality predicate), window functions without `PARTITION BY`, and `list()` states currently have to fit in memory.
 - **Large pages (Linux)**: iceblood restarts itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, enabling 2 MB transparent huge pages when THP is in `madvise` mode (the common default). TPC-DS at SF10 takes 6% less CPU. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
-- **In-memory exceptions**: Non-equi joins (joins without an equality predicate) and window functions without `PARTITION BY` currently require their input to fit in memory.
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB and ClickHouse, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.

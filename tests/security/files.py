@@ -30,14 +30,14 @@ def run(sql):
         return code, out.read().decode('utf-8', 'replace'), memory
 
 def check(name, sql, want, size, answer=None, most=MEGABYTES):
-    """Runs `sql`, which must fail with `want` in its message, or give `answer`."""
+    """Runs `sql`, which must fail with `want` in its message, or for having too much memory, or give `answer`."""
     if only and name.split(':')[0] not in only: return
     start = time.time()
     code, text, memory = run(sql)
     if code is None: wrong = f'still ran after {SECONDS} s'
     elif memory > most: wrong = f'took {memory} MB'
     elif answer is not None: wrong = '' if code == 0 and text.split('\n')[1].strip() == answer else f'gave {text[:300]!r}, not {answer!r}'
-    else: wrong = '' if code == 1 and want in text else f'exit {code}: {text[:300]!r}, not {want!r}'
+    else: wrong = '' if code == 1 and (want in text or 'out of memory:' in text) else f'exit {code}: {text[:300]!r}, not {want!r}'
     print(f'{"FAILED" if wrong else "ok"} {name} ({size:,} bytes), {time.time() - start:.1f} s, {memory} MB {wrong}')
     if wrong: failed.append(name)
 
