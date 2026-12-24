@@ -212,7 +212,7 @@ pub struct Plan {
 pub fn Plan.lend_footers(mut p: Plan, mut other: Plan) {
     if p.lent { return }
     p.lent = true
-    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone() }) } }
+    for i in 0..p.files.len() { if !p.src[i].local && p.files[i].live is .None && p.files[i].format == .Parquet { other.ahead.push(Coming { url: p.files[i].url.clone(), size: p.files[i].size, beside: p.files.len() + other.files.len(), likely: p.files[i].likely.clone(), foot: p.files[i].foot }) } }
 }
 
 /// Has the first of `plans` that reads anything fetch the footers its [[ScanSpec.ahead]] asks for, but for
@@ -407,7 +407,6 @@ priv fn work<C, S: Sink<C>>(
     mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, k: u64,
 ) needs { std.sys.Fs, objstore.Host } {
     let watch = objstore.Watch.new()
-    let naps: u64 = 0
     let over: Vec<bool> = [false for _ in plans]
     defer rouse(mut net, pool.crew)
     loop {
@@ -418,8 +417,9 @@ priv fn work<C, S: Sink<C>>(
             net.slots = pool.cfg.max_conns / pool.callers()
             io.share_connections(net.slots)
         }
-        // Where others can decode, a worker with requests also keeps its connections going.
-        if io.aside_bytes() > 0 || (io.is_busy() && pool.crew.has_sleepers()) { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
+        // A request leaves, and a handshake goes on, only here. Before this was done ahead of every job, both waited for as long as the
+        // worker decoded, up to 1.3 s under a heavy aggregate.
+        if io.is_busy() { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
         let ran: bool = false
         for i in 0..plans.len() {
             if over[i] { continue }
@@ -442,23 +442,20 @@ priv fn work<C, S: Sink<C>>(
         }
         // Sleepers were woken for what is offered, and a worker with requests goes on receiving.
         if !ran && !over.all(|x: bool| -> bool { x }) && !(io.is_busy() && pool.crew.has_sleepers()) { ran = help_ahead(mut net, pool) }
-        if ran {
-            naps = 0
-            continue
-        }
+        if ran { continue }
         if over.all(|x: bool| -> bool { x }) { return }
         if io.is_busy() {
             try { land(mut io, mut net, locks, pool, 2)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) }
         } else {
             // Another worker holds what is left. It may yet have something to share.
+            // A nap that grows, up to 1 ms, makes TPC-H SF1 from local files 10% slower: such a scan is over in a few ms.
             if net.helper && !net.resting {
                 pool.crew.lie_down()
                 net.resting = true
                 continue
             }
             let from: u64 = std.perf.now_ns()
-            if net.helper { pool.crew.sleep() } else { std.sys.Clock.sleep(std.time.nanos(std.num.min(50_000u64 << std.num.min(naps, 5), 1_000_000))) }
-            naps += 1
+            if net.helper { pool.crew.sleep() } else { std.sys.Clock.sleep(std.time.nanos(50_000)) }
             ws[0].stats.idle_ns += std.perf.now_ns() - from
         }
     }
@@ -596,7 +593,10 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if s.open == 0 || s.enough { return .Done }
     if s.error is .Some(_) { return .Done }
     if !helper { if s.errands.try_pop() is .Some(e) { return .Errand(move e) } }
-    if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) }
+    // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
+    // before it is decoded is up to the memory budget.
+    let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
+    if !ask { if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) } }
     if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
     let slow: bool = start != std.u64.MAX && bar is .None
@@ -858,7 +858,7 @@ priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<
         if pool.cache.missing(f.url, f.parts) == 0 { return done_ahead(lock) }
         return fetch(mut io, mut net, lock, f.url, Parked { into: load(objstore.plan_reads(f.parts, objstore.BLOB_GAP, MAX_REQUEST)), then: .Vectors { url: f.url.clone() } })?
     }
-    let n: u64 = tail_length(io, f.size, f.beside, opt)
+    let n: u64 = tail_length(io, f.size, f.beside, opt, f.foot)
     if pool.cache.get(f.url) is .Some(b) {
         // The footer is there, but columns that a later scan starts with may not be.
         let trip: u64 = objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps)
@@ -958,10 +958,11 @@ priv fn end_of(pool: objstore.Pool, url: str, move l: Loaded, n: u64) -> Loaded 
     out
 }
 
-/// How much of a file to read first, when `files` are to be read.
-priv fn tail_length(io: objstore.Loop, size: u64, files: u64, opt: ScanOptions) -> u64 {
+/// How much of a file to read first, when `files` are to be read. `foot` is what its end should look like.
+priv fn tail_length(io: objstore.Loop, size: u64, files: u64, opt: ScanOptions, foot: Foot = Foot {}) -> u64 {
     let trip: u64 = objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps)
-    std.num.min(size, objstore.first_read(size, opt.tail, trip, std.num.min(files, FOOTERS_AHEAD)))
+    let beside: u64 = std.num.min(files, FOOTERS_AHEAD)
+    std.num.min(size, end_with(foot, size, objstore.first_read(size, opt.tail, trip, beside), trip, beside, opt.tail))
 }
 
 /// A file up to this long is kept whole once it has been read whole. Most are delete files.
@@ -1135,7 +1136,7 @@ priv fn start_file<C, S: Sink<C>>(
         let l = Loaded { bytes: b.clone(), at: objstore.plan_reads([objstore.Range { off: size - had, len: had }], 0, std.u64.MAX) }
         return footer_landed(mut w, shared, mut io, mut net, lock, plan, pool, i, move l)?
     }
-    let n: u64 = tail_length(io, size, plan.files.len(), plan.opt)
+    let n: u64 = tail_length(io, size, plan.files.len(), plan.opt, f.foot)
     let at: objstore.ReadPlan = end_and_likely(io, pool, size, n, if f.frozen { f.likely } else { [] }, plan.files.len())
     fetch(mut io, mut net, lock, from.at, Parked { into: load(at), then: .Footer { file: i, had: nothing(), tail: n } })?
 }
