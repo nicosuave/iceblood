@@ -5,6 +5,7 @@ need. They are Python because those engines are; iceblood and its build are not,
 folder. The unit tests are in the packages, in Blood (`blood test`).
 
 ```sh
+blood pkg fetch
 blood build iceblood.main --release -o iceblood
 python3 -m venv .venv && .venv/bin/pip install -r tests/requirements.txt
 PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
