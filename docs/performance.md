@@ -8,7 +8,7 @@ Before fetching data pages, each scan eliminates work in stages:
 
 1. **Manifest & file pruning**: Drops manifests and data files using Iceberg partition values and column min/max bounds.
 2. **Row-group & page skipping**: Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters.
-3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates.
+3. **Column projection & late materialization**: Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
 4. **Metadata-only execution**: Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
 5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans.
 

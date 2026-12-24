@@ -12,6 +12,8 @@ priv struct Parked {
     priv then: Then,
     /// The rest of the read, when some of it was in memory.
     priv fill: Option<Fill> = .None,
+    /// The scan it belongs to, as an index into the plans of [[run_plans]].
+    priv scan: u64 = 0,
 }
 
 /// A buffer for a whole read that has only what was in memory so far.
@@ -20,7 +22,7 @@ priv struct Fill {
     priv at: objstore.ReadPlan,
 }
 
-/// What waits for one worker's requests.
+/// One worker's outstanding requests, over all scans of [[run_plans]].
 priv struct Local {
     priv parked: Vec<Option<Parked>>,
     priv free: Vec<u64>,
@@ -29,6 +31,8 @@ priv struct Local {
     priv asked: u64,
     /// Requests that may be open at once. More than these wait their turn.
     priv slots: u64,
+    /// The scan whose job is running, for [[fetch]] to tag requests with.
+    priv scan: u64 = 0,
 }
 
 /// What to do when a fetch lands.
@@ -127,6 +131,16 @@ priv enum Job {
     /// Nothing to start now, but fetches or other workers may bring more.
     Wait
     Done
+}
+
+/// What [[step]] did.
+@derive(Copy)
+priv enum Step {
+    Ran
+    /// Nothing is runnable until a request lands or another worker finishes.
+    Idle
+    /// This worker has nothing left to do in the scan.
+    Over
 }
 
 pub struct ScanResult<S> {
@@ -267,8 +281,8 @@ priv fn start_state(plan: Plan) -> State fails { ScanError } {
     }
 }
 
-/// Runs several plans, each with a sink of its own. A worker goes on to the next plan as soon as the
-/// others have all that is left of one, so that a plan with few units leaves no worker idle.
+/// Runs several plans, each with a sink of its own. Workers multiplex all plans over one set of requests, so the scans'
+/// round trips overlap. Earlier plans have priority.
 pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     plans: Vec<Plan>, pool: objstore.Pool, shared: C, sinks: Vec<S>,
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
@@ -285,13 +299,10 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            for i in 0..plans.len() {
-                let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.workers() }
-                work(mut mine[i], shared, mut io, mut net, locks[i], plans[i], pool, plans[i].opt.memory / pool.workers(), i + 1 < plans.len())
-                // After a failure there may be requests nobody waits for any more.
-                io.reset()
-                if locks[i].with(|mut s: State| -> bool { s.error is .Some(_) }) { break }
-            }
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.workers() }
+            work(mut mine, shared, mut io, mut net, locks, plans, pool)
+            // After a failure there may be requests nobody waits for any more.
+            io.reset()
             io.tend(false)
         })
         if mine.len() > 0 { mine[0].stats.worker_ns += std.perf.now_ns() - from }
@@ -329,85 +340,115 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     out
 }
 
-/// Whether other workers have all that is left of a plan, and nothing they do can leave this one
-/// something to do that they wouldn't get to as soon.
-priv fn State.is_out(s: State, plan: Plan) -> bool {
-    !plan.spec.brief && s.next_file == plan.files.len() && s.next_ahead == plan.ahead.len() && s.footers == 0 && s.in_flight == 0
-        && s.ready.len() == 0 && s.landed.len() == 0 && s.put_off.len() == 0 && s.waiting.len() == 0
-}
-
-/// Works on a plan until it is done, or with `more` to do afterwards, until others have what is left.
+/// Works on `plans` until all are done or one has failed. Blocks on the network only when no scan has a runnable job.
 priv fn work<C, S: Sink<C>>(
-    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, share: u64, more: bool,
+    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool,
 ) needs { std.sys.Fs, objstore.Host } {
+    let over: Vec<bool> = [false for _ in plans]
     loop {
-        if pool.stopped() { give_up(lock, .Cancelled) }
-        if plan.spec.brief && w.sink.full(shared) { return }
+        if pool.stopped() { return give_up_all(locks, .Cancelled) }
         // What is read on the side may be what another worker waits for, so it is taken in between any two jobs.
-        if io.aside_bytes() > 0 { try { land(mut io, mut net, lock, pool, 0)? } catch { e => give_up(lock, .Store { error: e.clone() }) } }
-        let bar: Option<i64> = if plan.spec.order is .Some(o) { share_bar(mut w, shared, lock, o, plan.spec.columns[o.col].kind == .Str) } else { .None }
-        // Until it is known how much the sink wants, only a little is read ahead of it: a small piece
-        // for each worker at first, and more and larger ones as those get done. An order goes on that way,
-        // because the first bar is far from the last, and what promises most brings it down fastest.
-        let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { pool.workers() } else { std.u64.MAX }
-        let job: Job = lock.with(|mut s: State| -> Job { next_job(mut s, plan, if net.coming < share { plan.opt.memory } else { 0 }, bar, w.bar_text, start) })
-        match move job {
-            .Done => { return }
-            .Landed(p) => {
-                try { resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? } catch { e => give_up(lock, e) }
-            }
-            .Again(r) => {
-                try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => give_up(lock, e) }
-            }
-            .Wait => {
-                let now: u64 = std.sys.Clock.now()
-                let next: Option<Waiting> = lock.with(|mut s: State| -> Option<Waiting> { due(mut s, now) })
-                if move next is .Some(x) {
-                    let q: Waiting = move x
-                    let url: str = plan.src[q.run.u.file].at.clone()
-                    try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move q.run, q.wanted)? } catch { e => give_up(lock, e) }
-                    continue
+        if io.aside_bytes() > 0 { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
+        let ran: bool = false
+        for i in 0..plans.len() {
+            if over[i] { continue }
+            net.scan = i
+            match step(mut ws[i], shared, mut io, mut net, locks[i], plans[i], pool, memory_for(locks, plans, i)) {
+                .Ran => {
+                    ran = true
+                    break
                 }
-                if io.is_busy() {
-                    try { land(mut io, mut net, lock, pool, 2)? } catch { e => give_up(lock, .Store { error: e.clone() }) }
-                } else if more && lock.with(|mut s: State| -> bool { s.is_out(plan) }) { return } else {
-                    // Another worker holds what is left. It may yet have something to share.
-                    let from: u64 = std.perf.now_ns()
-                    std.sys.Clock.sleep(std.time.nanos(50_000))
-                    w.stats.idle_ns += std.perf.now_ns() - from
+                .Over => {
+                    // The other workers may wait for what this one has requested for other scans.
+                    if locks[i].with(|mut s: State| -> Option<ScanError> { s.error.clone() }) is .Some(e) { return give_up_all(locks, e) }
+                    over[i] = true
                 }
-            }
-            .File(i) => {
-                try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => give_up(lock, e) }
-            }
-            .Ahead(i) => {
-                let f: view Coming = plan.ahead[i]
-                try { fetch_ahead(mut io, mut net, lock, pool, f, plan.opt)? } catch { e => give_up(lock, e) }
-            }
-            .Unit(next) => {
-                let whole: Unit = move next
-                if bar is .Some(b) && plan.spec.order is .Some(o) && !within_bar(mut whole, o, b, w.bar_text) {
-                    w.stats.past_bar += 1
-                    finish(lock, 0)
-                    continue
+                .Idle => {
+                    // A scan that may stop early, for a LIMIT, can make reading the next ones needless.
+                    if plans[i].spec.brief { break }
                 }
-                let piece: Option<Unit> = if start == std.u64.MAX { .Some(move whole) } else { first_piece(lock, move whole, plan.spec.order) }
-                let .Some(u) = move piece else {
-                    finish(lock, 0)
-                    continue
-                }
-                let from: view Source = plan.src[u.file]
-                try {
-                    if from.local {
-                        run_local(mut w, shared, from.at, plan, pool, move u)?
-                        finish(lock, 0)
-                    } else {
-                        start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
-                    }
-                } catch { e => give_up(lock, e) }
             }
         }
+        if ran { continue }
+        if over.all(|x: bool| -> bool { x }) { return }
+        if io.is_busy() {
+            try { land(mut io, mut net, locks, pool, 2)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) }
+        } else {
+            // Another worker holds what is left. It may yet have something to share.
+            let from: u64 = std.perf.now_ns()
+            std.sys.Clock.sleep(std.time.nanos(50_000))
+            ws[0].stats.idle_ns += std.perf.now_ns() - from
+        }
     }
+}
+
+/// The memory budget of scan `i`, less what the others hold.
+priv fn memory_for(locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, i: u64) -> u64 {
+    let left: u64 = plans[i].opt.memory
+    if plans.len() == 1 { return left }
+    for k in 0..plans.len() { if k != i { left = std.u64.saturating_sub(left, locks[k].with(|mut s: State| -> u64 { s.memory })) } }
+    left
+}
+
+/// Runs the next job of one scan, if it has any.
+priv fn step<C, S: Sink<C>>(
+    mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, plan: Plan, pool: objstore.Pool, memory: u64,
+) -> Step needs { std.sys.Fs, objstore.Host } {
+    if plan.spec.brief && w.sink.full(shared) { return .Over }
+    let bar: Option<i64> = if plan.spec.order is .Some(o) { share_bar(mut w, shared, lock, o, plan.spec.columns[o.col].kind == .Str) } else { .None }
+    // Until it is known how much the sink wants, only a little is read ahead of it: a small piece
+    // for each worker at first, and more and larger ones as those get done. An order goes on that way,
+    // because the first bar is far from the last, and what promises most brings it down fastest.
+    let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { pool.workers() } else { std.u64.MAX }
+    let free: u64 = if net.coming < plan.opt.memory / pool.workers() { memory } else { 0 }
+    let job: Job = lock.with(|mut s: State| -> Job { next_job(mut s, plan, free, bar, w.bar_text, start) })
+    match move job {
+        .Done => { return .Over }
+        .Landed(p) => {
+            try { resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? } catch { e => give_up(lock, e) }
+        }
+        .Again(r) => {
+            try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => give_up(lock, e) }
+        }
+        .Wait => {
+            let now: u64 = std.sys.Clock.now()
+            let next: Option<Waiting> = lock.with(|mut s: State| -> Option<Waiting> { due(mut s, now) })
+            let .Some(x) = move next else { return .Idle }
+            let q: Waiting = move x
+            let url: str = plan.src[q.run.u.file].at.clone()
+            try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move q.run, q.wanted)? } catch { e => give_up(lock, e) }
+        }
+        .File(i) => {
+            try { start_file(mut w, shared, mut io, mut net, lock, plan, pool, i)? } catch { e => give_up(lock, e) }
+        }
+        .Ahead(i) => {
+            let f: view Coming = plan.ahead[i]
+            try { fetch_ahead(mut io, mut net, lock, pool, f, plan.opt)? } catch { e => give_up(lock, e) }
+        }
+        .Unit(next) => {
+            let whole: Unit = move next
+            if bar is .Some(b) && plan.spec.order is .Some(o) && !within_bar(mut whole, o, b, w.bar_text) {
+                w.stats.past_bar += 1
+                finish(lock, 0)
+                return .Ran
+            }
+            let piece: Option<Unit> = if start == std.u64.MAX { .Some(move whole) } else { first_piece(lock, move whole, plan.spec.order) }
+            let .Some(u) = move piece else {
+                finish(lock, 0)
+                return .Ran
+            }
+            let from: view Source = plan.src[u.file]
+            try {
+                if from.local {
+                    run_local(mut w, shared, from.at, plan, pool, move u)?
+                    finish(lock, 0)
+                } else {
+                    start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
+                }
+            } catch { e => give_up(lock, e) }
+        }
+    }
+    .Ran
 }
 
 /// The unit that has waited longest, if it is time to look again whether its bytes are here.
@@ -520,6 +561,8 @@ priv fn give_up(lock: std.sync.Mutex<State>, e: ScanError) {
     })
 }
 
+priv fn give_up_all(locks: Vec<std.sync.Mutex<State>>, e: ScanError) { for k in 0..locks.len() { give_up(locks[k], e) } }
+
 /// Closes one unit and returns the memory it held.
 priv fn finish(lock: std.sync.Mutex<State>, bytes: u64) {
     lock.with(|mut s: State| {
@@ -562,15 +605,17 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     io.submit(id, url, p.into.at) catch { e => fail .Store { error: e.clone() } }
     net.coming += p.into.at.total
     net.asked += p.into.at.offs.len()
-    net.parked[id] = .Some(move p)
+    let q: Parked = move p
+    q.scan = net.scan
+    net.parked[id] = .Some(move q)
     lock.with(|mut s: State| { s.in_flight += 1 })
 }
 
 /// Waits up to `wait` ms for the network and shares whatever landed.
-priv fn land(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, pool: objstore.Pool, wait: u64) needs { objstore.Host, std.sys.Fs } fails { objstore.StoreError } {
+priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, pool: objstore.Pool, wait: u64) needs { objstore.Host, std.sys.Fs } fails { objstore.StoreError } {
     let most: u64 = wait
     // Whoever waits for it may look at once.
-    defer if pool.take_asides(mut io) { lock.with(|mut s: State| { for q in mut s.waiting { q.at_ns = 0 } }) }
+    defer if pool.take_asides(mut io) { for k in 0..locks.len() { locks[k].with(|mut s: State| { for q in mut s.waiting { q.at_ns = 0 } }) } }
     while io.next(most)? is .Some(f) {
         most = 0
         let .Some(p) = std.mem.replace(mut net.parked[f.id], .None) else { continue }
@@ -579,12 +624,13 @@ priv fn land(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>,
         net.coming -= q.into.at.total
         net.asked -= q.into.at.offs.len()
         if f.status != 0 {
-            give_up(lock, .Store { error: .Http { url: "", status: f.status } })
+            give_up(locks[q.scan], .Store { error: .Http { url: "", status: f.status } })
             return
         }
         q.into.bytes = move f.bytes
+        let scan: u64 = q.scan
         let slot: Option<Parked> = .Some(move q)
-        lock.with(|mut s: State| {
+        locks[scan].with(|mut s: State| {
             s.in_flight -= 1
             if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
         })

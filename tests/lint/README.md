@@ -11,3 +11,5 @@ list allows is no error.
 If a finding is wrong or the code is right as it is, `run.py --raise` allows what is there now. Say why in the
 pull request. `silent_catch` is the one that most often is deliberate: a comment beside the `catch` should say
 why the failure doesn't matter.
+
+The findings of packages that tests depend on (`.blood/pkgs`) are left out.
