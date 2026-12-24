@@ -36,6 +36,8 @@ sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
+sql-compare/text_bars.py 1 100
+sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
@@ -94,6 +96,7 @@ remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150
+scan-random/text_lists.py 1 150
 history/past.py
 history/metadata.py
 history/listed_counts.py

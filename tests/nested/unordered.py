@@ -25,6 +25,7 @@ def query():
     if r<.4: return f'select {k}, {", ".join(c([text,alist,other])() for _ in range(R.randint(1,3)))} from {src} group by {k}'
     q=f'(select {ks[0]} a, {text()} x, {other()} n from {src} group by {k})'
     if r<.55: return f'select x, count(*), min(a) from {q} group by x'
+    if r<.6: return f'select x, n, count(*), count(distinct a) from {q} group by {c(["rollup(x, n)","rollup(n, x)","cube(x, n)"])}'
     if r<.65: return f'select count(distinct x), min(x), max(length(x)), count(x) from {q}'
     if r<.75: return f'select distinct x from {q}'
     if r<.83: return f'select x, row_number() over (partition by x order by a, n) from {q} qualify count(*) over (partition by x) > 1'
