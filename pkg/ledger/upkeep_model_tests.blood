@@ -1,0 +1,502 @@
+/// Maintenance through a REST catalog, model-checked with Blood's pkg/verify: compaction, expiry, cherry-picks and rollbacks
+/// against each other, against a row delete and against an append.
+///
+/// The table starts with file A, rows 0 and 1, and a staged snapshot that adds file B, row 2. Every statement that takes more than
+/// one step reads a version of the metadata, works, and commits with the requirements that the code sends. Any other statement may
+/// commit in between. Each snapshot carries the rows that it should have, worked out as if the statements ran one after the other
+/// in the order of their commits.
+///
+/// Properties, in every reachable state:
+/// - `lost`: every file of every snapshot in the metadata exists. So a reader only misses files of a snapshot that has been expired
+///   since it opened the table, and fails then.
+/// - `wrong`: every snapshot has exactly the rows that it should have.
+/// - `twice`: no snapshot has the picked rows twice.
+///
+/// Lost requests and answers are left to commit_model_tests.blood. The pickers, the expiry and the rollbacks are replayed on
+/// [[pickable]], [[only_with]], [[choose_expired]], [[refs_as_they_are]] and [[apply]] with real metadata. Compaction is only a
+/// model here; interleave_tests.blood in pkg/engine runs it in a directory.
+namespace ledger
+
+@derive(Copy)
+priv struct Upkeep {
+    /// Rollbacks, to any snapshot.
+    priv moves: u8,
+    priv pickers: u8,
+    /// Whether there are a delete and a compaction, too.
+    priv rewrites: bool = true,
+    priv flaw: Slip = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Slip {
+    None
+    /// A second try of a cherry-pick doesn't check again whether it was picked.
+    PickBlind
+    /// A cherry-pick's commit doesn't need the staged snapshot.
+    PickUnguarded
+    /// Compaction doesn't notice that deleted rows are back.
+    ForgetRestored
+    /// Compaction doesn't carry over deletes made since it started.
+    ForgetDeleted
+    /// Expiry commits although branches have moved.
+    ExpireUnpinned
+    /// Expiry removes files that other snapshots have, too.
+    SweepAll
+}
+
+// Files, a bit for each. The two delete files are about row 0 of A and of C.
+priv const A: u8 = 1
+priv const B: u8 = 2
+priv const C: u8 = 4
+priv const A_GONE: u8 = 8
+priv const C_GONE: u8 = 16
+priv const E: u8 = 32
+
+/// The snapshot to pick.
+priv const STAGED: u8 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Version {
+    priv id: u8,
+    priv parent: u8,
+    priv files: u8,
+    /// Whether it says that it is a pick of the staged one, and how often B was added to it.
+    priv pick: bool,
+    priv picks: u8,
+    /// The rows it should have, a bit for each.
+    priv rows: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase {
+    Idle
+    /// Compaction has written C.
+    Written
+    /// Commits what it worked out from the version whose current snapshot is `base`, when the next snapshot was to be `next`.
+    Ready { base: u8, next: u8 }
+    /// Expiry is committed, or knows what to remove.
+    Expired
+    Known
+    Done
+}
+
+@derive(Eq, Hash, Show)
+priv struct Ward {
+    /// By id.
+    priv all: Vec<Version>,
+    priv main: u8,
+    /// The id of the next snapshot, which is its sequence number too.
+    priv next: u8,
+    /// Files that were removed.
+    priv gone: u8,
+    priv moves: u8,
+    priv appended: bool,
+    priv picking: [Phase; 2],
+    /// Which pickers only move the branch on.
+    priv ahead: [bool; 2],
+    priv delete: Phase,
+    /// Compaction, the rows of A that C has, and whether C needs [[C_GONE]] by now.
+    priv compact: Phase,
+    priv packed: u8,
+    priv late: bool,
+    priv expire: Phase,
+    /// The snapshots that expiry wants to go, a bit for each id, and the files to remove.
+    priv going: u8,
+    priv waste: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Deed {
+    PickRead { who: u8 }
+    PickCommit { who: u8 }
+    DeleteRead
+    DeleteCommit
+    /// Reads A and writes C.
+    CompactStart
+    /// Works out what has happened to the rows of A since.
+    CompactRead
+    CompactCommit
+    ExpireRead
+    ExpireCommit
+    /// Reads the version after the commit.
+    ExpireLook
+    ExpireSweep
+    Append
+    Rollback { to: u8 }
+}
+
+priv fn Ward.first() -> Ward {
+    Ward {
+        all: [Version { id: 1, parent: 0, files: A, pick: false, picks: 0, rows: 3 }, Version { id: STAGED, parent: 1, files: A | B, pick: false, picks: 1, rows: 7 }],
+        main: 1, next: 3, gone: 0, moves: 0, appended: false, picking: [.Idle, .Idle], ahead: [false, false], delete: .Idle,
+        compact: .Idle, packed: 0, late: false, expire: .Idle, going: 0, waste: 0,
+    }
+}
+
+priv fn Ward.find(w: Ward, id: u8) -> Option<Version> {
+    for v in w.all { if v.id == id { return .Some(v) } }
+    .None
+}
+
+priv fn Ward.now(w: Ward) -> Version { w.find(w.main) ?? Version { id: 0, parent: 0, files: 0, pick: false, picks: 0, rows: 0 } }
+
+/// The rows in `files`.
+priv fn Ward.read(w: Ward, files: u8) -> u8 {
+    let out: u8 = 0
+    if files & A != 0 { out = out | (if files & A_GONE != 0 { 2u8 } else { 3u8 }) }
+    if files & C != 0 { out = out | (if files & C_GONE != 0 { w.packed & 2 } else { w.packed }) }
+    if files & B != 0 { out = out | 4 }
+    if files & E != 0 { out = out | 8 }
+    out
+}
+
+/// Whether the table has the staged changes, as far as its snapshots tell.
+priv fn Ward.has_pick(w: Ward) -> bool {
+    let at: u8 = w.main
+    while w.find(at) is .Some(v) {
+        if v.pick || v.id == STAGED { return true }
+        at = v.parent
+    }
+    false
+}
+
+/// What the current snapshot becomes with the staged changes, a delete of row 0, compaction, and one more row.
+priv fn Ward.with_pick(w: Ward) -> Version {
+    let v: Version = w.now()
+    Version { id: w.next, parent: v.id, files: v.files | B, pick: true, picks: v.picks + 1, rows: v.rows | 4 }
+}
+
+priv fn Ward.with_delete(w: Ward) -> Version {
+    let v: Version = w.now()
+    Version { id: w.next, parent: v.id, files: v.files | (if v.files & A != 0 { A_GONE } else { C_GONE }), pick: false, picks: v.picks, rows: v.rows & ~1u8 }
+}
+
+priv fn Ward.with_compact(w: Ward) -> Version {
+    let v: Version = w.now()
+    Version { id: w.next, parent: v.id, files: v.files & ~(A | A_GONE) | C | (if w.late { C_GONE } else { 0u8 }), pick: false, picks: v.picks, rows: v.rows }
+}
+
+priv fn Ward.with_append(w: Ward) -> Version {
+    let v: Version = w.now()
+    Version { id: w.next, parent: v.id, files: v.files | E, pick: false, picks: v.picks, rows: v.rows | 8 }
+}
+
+priv fn Ward.add(mut w: Ward, v: Version) {
+    w.all.push(v)
+    w.main = v.id
+    w.next += 1
+}
+
+priv fn Ward.ready(w: Ward) -> Phase { .Ready { base: w.main, next: w.next } }
+
+/// Whether a commit with a new snapshot that was worked out at `p` is granted. A rollback can bring the branch back to where it
+/// was, but the sequence number is taken then.
+priv fn Ward.fits(w: Ward, p: Phase) -> bool { p == w.ready() }
+
+/// Compares the rows of A now with those in C. Returns none if C is of no use any more.
+priv fn Ward.rework(w: Ward, flaw: Slip) -> Option<bool> {
+    let v: Version = w.now()
+    if v.files & A == 0 { return .None }
+    let rows: u8 = w.read(v.files & (A | A_GONE))
+    if rows & ~w.packed != 0 && flaw != .ForgetRestored { return .None }
+    .Some(w.packed & ~rows != 0 && flaw != .ForgetDeleted)
+}
+
+priv fn Ward.files_of(w: Ward, ids: u8) -> u8 {
+    let out: u8 = 0
+    for v in w.all { if ids & bit(v.id) != 0 { out = out | v.files } }
+    out
+}
+
+impl verify.Model<Ward, Deed> for Upkeep {
+    fn init(_m: Self, mut out: Vec<Ward>) { out.push(Ward.first()) }
+
+    fn actions(m: Self, w: Ward, mut out: Vec<Deed>) {
+        for k in 0u8..m.pickers { match w.picking[k.to_u64()] { .Idle => out.push(.PickRead { who: k }), .Ready { .. } => out.push(.PickCommit { who: k }), _ => {} } }
+        if m.rewrites {
+            match w.delete { .Idle => out.push(.DeleteRead), .Ready { .. } => out.push(.DeleteCommit), _ => {} }
+            match w.compact { .Idle => out.push(.CompactStart), .Written => out.push(.CompactRead), .Ready { .. } => out.push(.CompactCommit), _ => {} }
+        }
+        match w.expire { .Idle => out.push(.ExpireRead), .Ready { .. } => out.push(.ExpireCommit), .Expired => out.push(.ExpireLook), .Known => out.push(.ExpireSweep), _ => {} }
+        if !w.appended { out.push(.Append) }
+        if w.moves < m.moves { for v in w.all { if v.id != w.main { out.push(.Rollback { to: v.id }) } } }
+    }
+
+    fn step(m: Self, s: Ward, a: Deed) -> Option<Ward> {
+        let w: Ward = s.clone()
+        match a {
+            .PickRead { who } => {
+                let k: u64 = who.to_u64()
+                if w.picking[k] != .Idle { return .None }
+                if w.has_pick() || w.find(STAGED) is .None { w.picking[k] = .Done; return .Some(w) }
+                w.ahead[k] = w.main == 1
+                w.picking[k] = w.ready()
+            }
+            .PickCommit { who } => {
+                let k: u64 = who.to_u64()
+                let .Ready { base, .. } = w.picking[k] else { return .None }
+                let there: bool = w.find(STAGED) is .Some(_)
+                if w.ahead[k] {
+                    if w.main != base { w.picking[k] = .Idle; return .Some(w) }
+                    if there { w.main = STAGED }
+                } else {
+                    if !w.fits(w.picking[k]) && m.flaw != .PickBlind { w.picking[k] = .Idle; return .Some(w) }
+                    if there || m.flaw == .PickUnguarded { w.add(w.with_pick()) }
+                }
+                w.picking[k] = .Done
+            }
+            .DeleteRead => {
+                if w.delete != .Idle { return .None }
+                w.delete = if w.read(w.now().files) & 1 != 0 { w.ready() } else { .Done }
+            }
+            .DeleteCommit => {
+                if !(w.delete is .Ready { .. }) { return .None }
+                if !w.fits(w.delete) { w.delete = .Idle; return .Some(w) }
+                w.add(w.with_delete())
+                w.delete = .Done
+            }
+            .CompactStart => {
+                if w.compact != .Idle { return .None }
+                w.packed = w.read(w.now().files & (A | A_GONE))
+                w.compact = .Written
+            }
+            .CompactRead => {
+                if w.compact != .Written { return .None }
+                match w.rework(m.flaw) {
+                    .Some(late) => { w.late = late; w.compact = w.ready() }
+                    .None => { w.gone = w.gone | C; w.compact = .Done }
+                }
+            }
+            .CompactCommit => {
+                if !(w.compact is .Ready { .. }) { return .None }
+                if !w.fits(w.compact) { w.compact = .Written; w.late = false; return .Some(w) }
+                w.add(w.with_compact())
+                w.compact = .Done
+            }
+            .ExpireRead => {
+                if w.expire != .Idle { return .None }
+                w.going = 0
+                for v in w.all { if v.id != w.main { w.going = w.going | bit(v.id) } }
+                w.waste = w.files_of(w.going)
+                w.expire = if w.going == 0 { .Done } else { w.ready() }
+            }
+            .ExpireCommit => {
+                let .Ready { base, .. } = w.expire else { return .None }
+                // It adds no snapshot, so only the branch counts.
+                if w.main != base && m.flaw != .ExpireUnpinned { w.expire = .Idle; w.going = 0; w.waste = 0; return .Some(w) }
+                w.all = [v for v in w.all if w.going & bit(v.id) == 0]
+                w.expire = .Expired
+            }
+            .ExpireLook => {
+                if w.expire != .Expired { return .None }
+                if m.flaw != .SweepAll { w.waste = w.waste & ~w.files_of(255) }
+                w.expire = .Known
+            }
+            .ExpireSweep => {
+                if w.expire != .Known { return .None }
+                w.gone = w.gone | w.waste
+                w.waste = 0
+                w.going = 0
+                w.expire = .Done
+            }
+            .Append => {
+                if w.appended { return .None }
+                w.add(w.with_append())
+                w.appended = true
+            }
+            .Rollback { to } => {
+                if w.moves == m.moves || to == w.main || w.find(to) is .None { return .None }
+                w.main = to
+                w.moves += 1
+            }
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: Ward, mut broken: Vec<verify.FailureId>) {
+        if w.find(w.main) is .None { broken.push(broke("lost")) }
+        for v in w.all {
+            if v.files & w.gone != 0 { broken.push(broke("lost")) }
+            if w.read(v.files) != v.rows { broken.push(broke("wrong")) }
+            if v.picks > 1 { broken.push(broke("twice")) }
+        }
+    }
+}
+
+impl verify.Named<Deed> for Upkeep {
+    fn action_name(_m: Self, a: Deed) -> str { "$a" }
+}
+
+priv fn kept_up(m: Upkeep) -> verify.Proof<Deed> { verify.spec<Upkeep, Ward, Deed>(m).try_explore(.{ name: "upkeep" }).verdict }
+
+test "maintenance next to other writers loses no file and no row" {
+    let p = kept_up(Upkeep { moves: 1, pickers: 2 })
+    p.assert_proved()
+}
+
+priv fn slipped(f: Slip, name: str) -> verify.BreakVerdict { verify.breaks(name, kept_up(Upkeep { moves: 1, pickers: 2, flaw: f }), .{}) }
+
+test "the properties catch planted bugs in maintenance" {
+    verify.assert_all_break([
+        slipped(.PickBlind, "a cherry-pick is tried again without looking"),
+        slipped(.PickUnguarded, "a cherry-pick of a snapshot that is gone"),
+        slipped(.ForgetRestored, "compaction ignores restored rows"),
+        slipped(.ForgetDeleted, "compaction ignores new deletes"),
+        slipped(.ExpireUnpinned, "expiry ignores moved branches"),
+        slipped(.SweepAll, "expiry removes shared files"),
+    ])
+}
+
+// ---- The same steps with the code itself ----
+
+/// A catalog with real table metadata. [[pickable]], [[only_with]], [[choose_expired]], [[refs_as_they_are]] and [[pick_target]]
+/// decide, [[asking]] and [[verdict]] do the commit, and [[apply]] makes the changes. What isn't in the metadata, such as who has
+/// got how far, is in `w`.
+priv struct Shed {
+    priv w: Ward,
+    priv doc: Doc,
+    /// What each picker and the expiry read, and what they commit.
+    priv plans: Vec<Option<Asking>>,
+    /// Leaves out what makes sure that the staged snapshot is there, to see that the comparison notices.
+    priv bare: bool = false,
+    priv start: Vec<Shed> = [],
+}
+
+priv const EXPIRY: u64 = 2
+
+/// A snapshot's id is random in practice, so two writers never choose the same one. Here it is the model's id and `who`, in hundreds.
+priv fn own_id(v: Version, who: u8) -> i64 { v.id.to_i64() + who.to_i64() * 100 }
+
+priv fn version_text(v: Version, who: u8, parent: Option<i64>) -> str {
+    let (d, seq): (Doc, i64) = (Doc {}, v.id.to_i64())
+    d.set("snapshot-id", "${own_id(v, who)}")
+    if parent is .Some(p) { d.set("parent-snapshot-id", "$p") }
+    d.set("sequence-number", "$seq")
+    d.set("timestamp-ms", "$seq")
+    let from: str = if v.pick { ",\"source-snapshot-id\":\"$STAGED\"" } else { "" }
+    d.set("summary", "{\"operation\":\"append\",\"files\":\"${v.files}\",\"picks\":\"${v.picks}\",\"rows\":\"${v.rows}\"$from}")
+    d.set_text("manifest-list", "s3://b/t/metadata/${own_id(v, who)}.avro")
+    d.set("schema-id", "0")
+    d.encode()
+}
+
+priv fn noted_in(s: Snap) -> Version {
+    Version {
+        id: (s.id % 100).to_u8(), parent: ((s.parent ?? 0) % 100).to_u8(), files: count_in(s, "files"), pick: s.summary.text("source-snapshot-id") is .Some(_),
+        picks: count_in(s, "picks"), rows: count_in(s, "rows"),
+    }
+}
+
+priv fn count_in(s: Snap, key: str) -> u8 { (std.text.parse_u64(s.summary.text(key) ?? "0") ?? 0).to_u8() }
+
+priv fn Shed.new() -> Shed {
+    let d: Doc = Doc.parse(first_metadata(NewTable { name: ["t"], columns: [NewColumn { name: "a", typ: Shape.One { name: "int" } }] }, "s3://b/t", "0-0", 0) ?? "{}") ?? Doc {}
+    let w: Ward = Ward.first()
+    for v in w.all { let _ = grant(mut d, [], [.AddSnapshot { snapshot: version_text(v, 0, if v.parent == 0 { .None } else { .Some(v.parent.to_i64()) }) }, .SetMain { snapshot: 1 }]) }
+    Shed { w: move w, doc: move d, plans: [.None, .None, .None] }
+}
+
+/// The versions as the metadata has them.
+priv fn Shed.look(mut x: Shed) {
+    x.w.all = [noted_in(s) for s in snaps_now(x.doc)]
+    x.w.main = ((main_of(x.doc) ?? 0) % 100).to_u8()
+    x.w.next = (x.doc.long("last-sequence-number") ?? 0).to_u8() + 1
+}
+
+priv fn Shed.adding(x: Shed, v: Version, who: u8) -> Vec<Update> {
+    [.AddSnapshot { snapshot: version_text(v, who, main_of(x.doc)) }, .SetMain { snapshot: own_id(v, who) }]
+}
+
+/// Sends plan `k` as [[settle]] does when no answer gets lost.
+priv fn Shed.send(mut x: Shed, k: u64) -> Verdict {
+    let .Some(q) = x.plans[k].clone() else { return .Unsure }
+    x.plans[k] = .None
+    let heard: Heard = grant(mut x.doc, q.needs_, q.updates)
+    let seen: Vec<Option<Standing>> = if must_look(0, heard, [q.clone()]) { [.Some(standing(as_open(x.doc), q))] } else { [] }
+    let v: Verdict = verdict(0, heard, seen)
+    x.look()
+    v
+}
+
+impl verify.Sut<Ward, Deed> for Shed {
+    fn reset(mut x: Self) {
+        let (start, bare): (Vec<Shed>, bool) = (std.mem.take(mut x.start), x.bare)
+        x = if start.len() > 0 { start[0].clone() } else { Shed.new() }
+        x.start = if start.len() > 0 { move start } else { [x.clone()] }
+        x.bare = bare
+    }
+
+    fn apply(mut x: Self, a: Deed) fails { verify.Refused } {
+        let o: Open = as_open(x.doc)
+        let id: i64 = STAGED.to_i64()
+        match a {
+            .PickRead { who } => {
+                let k: u64 = who.to_u64()
+                let found: Result<(Snap, bool), LedgerError> = try pickable(o, id)
+                let .Ok((_, forward)) = found else { x.w.picking[k] = .Done; return }
+                let us: Vec<Update> = []
+                if forward { us.push(.SetRef { ref: Ref { name: "main", branch: true, snapshot: id } }) } else {
+                    let v: Version = x.w.with_pick()
+                    us = x.adding(v, who + 1)
+                    if !x.bare { us.append_cloned(only_with(id, own_id(v, who + 1))) }
+                }
+                let needs_: Vec<Need> = if forward { refs_as_they_are(o, []) catch { _ => fail verify.Refused {} } } else { [o.stands()] }
+                x.plans[k] = .Some(asking(o, needs_, us))
+                x.w.ahead[k] = forward
+                x.w.picking[k] = x.w.ready()
+            }
+            .PickCommit { who } => {
+                // It is done, too, if the snapshot is gone.
+                x.w.picking[who.to_u64()] = if x.send(who.to_u64()) == .Conflict { .Idle } else { .Done }
+            }
+            .ExpireRead => {
+                let chosen: Result<(Vec<i64>, Vec<str>), LedgerError> = try choose_expired(o, Expiry { older_than: .Some(1_000), keep_last: .Some(1) }, 1_000)
+                let .Ok((ids, _)) = chosen else { fail verify.Refused {} }
+                x.w.going = 0
+                for i in ids { x.w.going = x.w.going | bit((i % 100).to_u8()) }
+                x.w.waste = x.w.files_of(x.w.going)
+                if ids.len() == 0 { x.w.expire = .Done; return }
+                let us: Vec<Update> = [.RemoveSnapshots { ids: ids }]
+                x.plans[EXPIRY] = .Some(asking(o, refs_as_they_are(o, us) catch { _ => fail verify.Refused {} }, us))
+                x.w.expire = x.w.ready()
+            }
+            .ExpireCommit => {
+                if x.send(EXPIRY) == .Conflict { x.w.expire = .Idle; x.w.going = 0; x.w.waste = 0 } else { x.w.expire = .Expired }
+            }
+            .ExpireLook => { x.w.waste = x.w.waste & ~x.w.files_of(255); x.w.expire = .Known }
+            .ExpireSweep => { x.w.gone = x.w.gone | x.w.waste; x.w.waste = 0; x.w.going = 0; x.w.expire = .Done }
+            .Append => {
+                let v: Version = x.w.with_append()
+                x.plans.push(.Some(asking(o, [o.stands()], x.adding(v, 0))))
+                let done: Verdict = x.send(x.plans.len() - 1)
+                let _ = try x.plans.pop()
+                if done != .Made { fail verify.Refused {} }
+                x.w.appended = true
+            }
+            .Rollback { to } => {
+                let ids: Vec<i64> = [s.id for s in snaps_now(x.doc) if s.id % 100 == to.to_i64()]
+                if ids.len() != 1 { fail verify.Refused {} }
+                let there: Result<i64, LedgerError> = try pick_target(o, .Snapshot { id: ids[0] })
+                let .Ok(at) = there else { fail verify.Refused {} }
+                let us: Vec<Update> = [.SetRef { ref: Ref { name: "main", branch: true, snapshot: at } }]
+                x.plans.push(.Some(asking(o, refs_as_they_are(o, us) catch { _ => fail verify.Refused {} }, us)))
+                let done: Verdict = x.send(x.plans.len() - 1)
+                let _ = try x.plans.pop()
+                if done != .Made { fail verify.Refused {} }
+                x.w.moves += 1
+            }
+            _ => fail verify.Refused {},
+        }
+    }
+
+    fn observe(x: Self) -> Ward { x.w.clone() }
+}
+
+test "cherry-picks, expiry and rollbacks do as the model does on real metadata" {
+    let sp = verify.spec<Upkeep, Ward, Deed>(Upkeep { moves: 1, pickers: 2, rewrites: false })
+    let space = sp.explore(.{ name: "upkeep" })
+    let x: Shed = Shed.new()
+    sp.conform(space, mut x, .{ name: "upkeep" })
+    x.bare = true
+    verify.breaks("a cherry-pick that doesn't need its snapshot", sp.try_conform(space, mut x, .{ name: "upkeep" }), .{ kind: .Some(.ConformDrift) }).assert_caught()
+}
