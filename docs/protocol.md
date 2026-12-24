@@ -26,7 +26,7 @@ where they say something.
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |
 | `POST /v1/transaction` | Begins a transaction: `{"id":"ID","idle_seconds":60}` |
 | `POST /v1/transaction/commit`, `POST /v1/transaction/rollback` | Ends the transaction named by `Iceblood-Transaction`: `{}` |
-| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
+| `GET /v1/server` | `{"name":"iceblood","version":"0.1.0","commit":"15bc42b0","protocol":1,"codecs":["lz4","zstd"],"max_streams":16,"parameters":true,"transactions":false}` |
 
 Bodies are UTF-8. A namespace of several parts is written with `%1F` between them, as in Iceberg's
 REST catalogs, and each part is percent-encoded. A table's own schema is that of
