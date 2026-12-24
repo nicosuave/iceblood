@@ -19,8 +19,9 @@ them, views, `READ_ONLY`, a folder beside catalogs, and the server. It takes 20 
 
 `unchanged.py /path/to/iceblood` checks that a table that hasn't changed isn't sent again, in a session and in the server, and that a change
 by another process is seen by the next query, 40 times in a row, with and without ETags. Later statements of a session must start on the
-metadata they have while the catalog is asked. It takes a minute. `time_unchanged.py OLD NEW` times it for a table
-with thousands of snapshots, without a network's delay.
+metadata they have while the catalog is asked. Earlier versions, by snapshot, time and a tag that moves, must stay right from query to query.
+It takes a minute. `time_unchanged.py OLD NEW` times the current and an earlier version of a table with thousands of snapshots, without a
+network's delay.
 
 `together.py /path/to/iceblood` checks that the tables of a query are loaded from the catalog in one round trip and each once, also at
 snapshots, tags and branches. It takes 5 seconds.
