@@ -40,7 +40,7 @@ Polars doubles its budget while bandwidth grows by at least 1.25x a round (three
 
 ## Limits
 
-The simulator's `--crowd-conns` lowers the shared bandwidth by the square root of the excess in connections. That fits the measurements at 64 connections; beyond that it is an extrapolation. The limit isn't remembered between processes.
+The simulator's `--crowd-conns` lowers the shared bandwidth by the square root of the excess in connections. That fits the measurements at 64 connections; beyond that it is an extrapolation. `--rtt-us` adds two round trips of handshakes to a new connection and lets its window grow from ten segments as in slow start, without loss. The limit isn't remembered between processes.
 
 ## Tried and dropped
 
