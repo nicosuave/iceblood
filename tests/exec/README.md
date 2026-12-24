@@ -21,6 +21,9 @@ without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million
 
 `text_extremes_speed.py BIN..` measures `MIN` and `MAX` of strings on one thread against DuckDB, for each build given.
 
+`exists_speed.py BIN DIR [CASE..]` measures `EXISTS`, `NOT EXISTS`, `IN`, `ANY` and `LEFT JOIN .. IS NULL` with residual conditions
+against DuckDB, at 10, 1,000 and 10,000 matches per row and with either side as the build side.
+
 The checks of the answers are in [sql-compare](../sql-compare/README.md). Build with its `tiny.sh` for them:
 tables large enough for every core's paths would take too long to compare.
 
