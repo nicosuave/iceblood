@@ -94,10 +94,12 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled
   statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
 - **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
-  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome. Commit of an aborted transaction returns why it was aborted, and rollback of
-  one succeeds. A failed commit, such as a write conflict (`40001`), aborts the transaction.
+  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome, also if the first one was answered with 503 `55006`.
+  Commit of an aborted transaction returns why it was aborted, and rollback of one succeeds. Rollback of a committed transaction gets 409 `25P01`. A failed commit, such as a write conflict (`40001`), aborts the transaction.
 - **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
   running the transaction again.
+- **Lost statement response**: A statement that may write and whose response is lost may or may not be part of the transaction, so roll it
+  back. The ADBC driver does: after such a failure `Commit` sends a rollback and fails with `25P02`. A lost `SELECT` can be repeated.
 
 ## Results
 
@@ -168,13 +170,8 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
 | 401 | `28000` | The token is missing or wrong |
-<<<<<<< HEAD
-| 403 | `28000` | The server has no token, and the request names it by something else than `localhost` or a loopback address, or comes from a web page |
-| 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
-=======
 | 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site` |
-| 403 | `25006` | The statement changes a table, and the server was started without `--allow-writes` |
->>>>>>> origin/main
+| 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
 | 400 | `42P02` | The query has a parameter without a value |
 | 404 | `42P01` | There is no such table |
 | 404 | `02000` | There is no such query or stream, or it was read already |
@@ -206,6 +203,7 @@ responses carry `Connection: close`.
 | Request body | 30 s + 1 s per 64 KB |
 | Keep-alive idle | 2 min |
 | Response throughput | At least 17 KB/s, averaged over 1 min |
+| Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
 | `GET /v1/query/ID/N` on a running query | 30 s, then 503 |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 
