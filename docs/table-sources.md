@@ -64,7 +64,7 @@ test "a table of mine is read with its deletes" {
         std.sys.Fs.make_dir_all(d)?
         let _ = told_in(d, "copy (select i as id from range(10) t(i)) to '$d/a.parquet'")?
         let size: u64 = std.sys.Fs.read("$d/a.parquet")?.len()
-        let gone: str = std.enc.base64_str(iceberg.write_deletion_vector([0, 9]), .Standard)
+        let gone: str = std.enc.base64_str(tabular.write_deletion_vector([0, 9]), .Standard)
         std.sys.Fs.write("$d/t.json", std.bytes.of_str("{\"schema\":{\"fields\":[{\"id\":1,\"name\":\"id\",\"type\":\"long\"}]},\"files\":[{\"path\":\"a.parquet\",\"size\":$size,\"deleted\":{\"rows\":2,\"inline\":\"$gone\"}}]}"))?
         // With shortcuts on and off: the second run doesn't trust statistics.
         for off in [0u64, std.u64.MAX] {
@@ -81,7 +81,7 @@ The run with all shortcuts off answers from the data alone. If the two runs diff
 
 | Part | Location | Content |
 |---|---|---|
-| Format | `pkg/NAME`, depends on `iceberg`, `objstore`, and `scan`, never on `engine` | Parsing the format's metadata, `open`, and `list` |
+| Format | `pkg/NAME`, depends on `tabular`, `objstore`, and `scan`, never on `engine` | Parsing the format's metadata, `open`, and `list` |
 | Contract | [pkg/scan/source.blood](../pkg/scan/source.blood) | `SourceCall`, `Demand`, and constructors for tables, files, and deletion vectors |
 | Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `source_called`, `open_kind`, and `Source.list` |
 
@@ -90,10 +90,10 @@ Blood has neither trait objects nor stored closures with I/O, so sources are dis
 ## Contract
 
 ```blood
-pub fn open(calls: Vec<scan.SourceCall>, pool: objstore.Pool) -> Vec<(iceberg.Table, MyTable)>
+pub fn open(calls: Vec<scan.SourceCall>, pool: objstore.Pool) -> Vec<(tabular.Table, MyTable)>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
 
-pub fn MyTable.list(m: MyTable, t: iceberg.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<iceberg.Entry>
+pub fn MyTable.list(m: MyTable, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
 ```
 
@@ -109,15 +109,15 @@ pub fn MyTable.list(m: MyTable, t: iceberg.Table, want: scan.Demand, pool: objst
 
 ### Names a source may use
 
-The engine's table model is Iceberg's, so the shared types live in `pkg/iceberg`. A source for another format uses them without having Iceberg metadata, and needs only these names:
+The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blood). It follows Iceberg's types, statistics, and partitioning. A source needs only these names:
 
 | Kind | Names |
 |---|---|
-| Types | `iceberg.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
-| Values and schemas | `iceberg.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
+| Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
+| Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
 | Contract | `scan.SourceCall`, `Demand`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `Cell`, `ScanError` |
 
-Everything else in `pkg/iceberg` is specific to Iceberg. Blood has no type aliases or re-exports, so if the shared types move to a package of their own, a source has to change the prefix `iceberg.` and its dependency; the names stay.
+`pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 
 ## Tables
 
@@ -125,10 +125,10 @@ Everything else in `pkg/iceberg` is specific to Iceberg. Blood has no type alias
 
 | Fact | Representation |
 |---|---|
-| Columns | `iceberg.Field` with an ID, name, and type. A struct is followed by its fields, named `struct.field`, with `inside` set. `iceberg.parse_fields` reads them from an Iceberg schema in JSON. For a format with its own schema language, translate it to that JSON, nested types included, and number the fields if the format doesn't |
+| Columns | `tabular.Field` with an ID, name, and type. A struct is followed by its fields, named `struct.field`, with `inside` set. `tabular.parse_fields` reads them from an Iceberg schema in JSON. For a format with its own schema language, translate it to that JSON, nested types included, and number the fields if the format doesn't |
 | Data files with Parquet field IDs | Columns are matched by `Field.id` |
 | Data files without field IDs | Columns are matched by name, then by `aliases`, a list of names in files per field ID. This covers physical column names |
-| Matching by name only | With IDs from `iceberg.PLAIN_ID` (-1001) down, columns are matched by name and `aliases` even if files have field IDs, and by name in any case if that finds none. Use them if the format doesn't define what field IDs in its files mean |
+| Matching by name only | With IDs from `tabular.PLAIN_ID` (-1001) down, columns are matched by name and `aliases` even if files have field IDs, and by name in any case if that finds none. Use them if the format doesn't define what field IDs in its files mean |
 | Partition columns | Field IDs in `partitioned_by`. Data files don't have to contain them |
 | Columns added later | Read as `NULL` from files that lack them, or as `Field.initial` |
 
@@ -139,11 +139,11 @@ Everything else in `pkg/iceberg` is specific to Iceberg. Blood has no type alias
 | Field | Content |
 |---|---|
 | `partition` | One `Datum` per partition column: `Int` for integers, booleans (0 or 1), dates (days), timestamps (µs), and decimals (unscaled) that fit 64 bits; `Text` for strings; `Raw` for bytes, for larger decimals as 9 to 16 bytes, big-endian, and for floating-point values as 8 bytes, little-endian; `Null` |
-| `bounds` | `iceberg.Bounds` per column, encoded with `iceberg.encode_value(type, datum)`. `lo` and `hi` are `.None` if unknown, `nulls` is -1 if unknown, `values` is the row count including nulls |
+| `bounds` | `tabular.Bounds` per column, encoded with `tabular.encode_value(type, datum)`. `lo` and `hi` are `.None` if unknown, `nulls` is -1 if unknown, `values` is the row count including nulls |
 | `sizes` | Compressed bytes per field ID, if known. Used to size requests and to estimate distinct strings |
 | `unwanted` | Whether no scan can use the file, see below |
 
-`iceberg.parse_text(text, type)` makes a `Datum` from text such as a partition value or a statistic: `-14.2` for `decimal(12, 2)`, `2024-01-31 12:00:00.123`, `2024-01-31T12:00:00.123-08:00`. It returns `.None` for text that isn't a value of the type. Leave a bound out then, and refuse the table if it is a partition value.
+`tabular.parse_text(text, type)` makes a `Datum` from text such as a partition value or a statistic: `-14.2` for `decimal(12, 2)`, `2024-01-31 12:00:00.123`, `2024-01-31T12:00:00.123-08:00`. It returns `.None` for text that isn't a value of the type. Leave a bound out then, and refuse the table if it is a partition value.
 
 ### Statistics
 
@@ -168,7 +168,7 @@ Statistics prune files, and equal bounds or exact null counts also replace readi
 | A range of a file | `scan.stored_vector(data, url, offset, length, deleted)`. Fetched together with the footers, and only for data files that survive pruning |
 | In the metadata | `scan.inline_vector(data, base64, deleted)` |
 
-The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big-endian), magic number `D1 D3 39 64`, a portable 64-bit Roaring bitmap, and CRC-32 (4 bytes, big-endian). `offset` and `length` include all of them. Length, magic number, and checksum are verified. `iceberg.framed_vector(bytes)` adds length and checksum to a magic number and bitmap that a format stores without them, and `iceberg.deletion_vector_of(bitmap)` encodes a bitmap.
+The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big-endian), magic number `D1 D3 39 64`, a portable 64-bit Roaring bitmap, and CRC-32 (4 bytes, big-endian). `offset` and `length` include all of them. Length, magic number, and checksum are verified. `tabular.framed_vector(bytes)` adds length and checksum to a magic number and bitmap that a format stores without them, and `tabular.deletion_vector_of(bitmap)` encodes a bitmap.
 
 `deleted` is the exact cardinality: `count(*)` subtracts it without reading the vector.
 
@@ -188,7 +188,7 @@ Pass every URL of a round trip in one call. Requests in one call run concurrentl
 
 ### Parquet metadata
 
-`scan.read_rows` takes URLs with sizes, and `fields` from `iceberg.parse_fields`. It returns the rows of each file in file order, as one `scan.Cell` per top-level column:
+`scan.read_rows` takes URLs with sizes, and `fields` from `tabular.parse_fields`. It returns the rows of each file in file order, as one `scan.Cell` per top-level column:
 
 | `Cell` | Content |
 |---|---|
