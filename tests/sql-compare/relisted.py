@@ -1,6 +1,6 @@
 """relisted.py ICEBLOOD SEED N: a session repeats a few queries about a table of 600 files while it writes to it between them: inserts,
 deletes, updates and columns that come and go, some of them in transactions. A repeat may use the files that the last one listed only
-if the table still has the same data manifests. Every answer is compared with DuckDB's, which runs the same statements."""
+if the table still has the same data manifests, and one that asks the same columns for other values has to filter them again. Every answer is compared with DuckDB's, which runs the same statements."""
 from place import TESTS
 import os,random,shutil,subprocess,sys,tempfile,duckdb,pyarrow as pa,pyarrow.parquet as pq
 from pyiceberg.catalog.sql import SqlCatalog
@@ -18,6 +18,9 @@ for f in range(FILES):
 t.add_files([f'file://{p}' for p in paths[:400]]); t.add_files([f'file://{p}' for p in paths[400:]])
 m=t.metadata_location.replace('file://',''); d=os.path.dirname(m); shutil.copy(m,f'{d}/v1.metadata.json'); open(f'{d}/version-hint.text','w').write('1')
 con=duckdb.connect(); con.execute(f"create table t as from read_parquet('{at}/data/*.parquet')")
+def moved():
+    a=R.randrange(5500); v=R.randrange(900)
+    return R.choice([f'select count(*), sum(k), max(b) from t where k between {a} and {a+R.randrange(500)}',f'select count(*), sum(k), max(b) from t where a between {v} and {v+R.randrange(99)}',f'select count(*), sum(k), max(b) from t where p = {R.randrange(7)} and a > {v}'])
 some=[f'select count(*), sum(k), max(b) from t where {w}' for w in ('p = 3',f'k between {R.randrange(3000)} and 5000','a < 200',"b = 'v005'",'p = 3 and a > 500')]+['select count(*), sum(a), min(b) from t']
 new=[FILES*ROWS]; extra=[False]
 def write():
@@ -32,7 +35,7 @@ def write():
     return 'alter table t add column extra bigint' if extra[0] else 'alter table t drop column extra'
 todo=[]; depth=0
 for _ in range(N):
-    if R.random()<.75: todo.append(R.choice(some)); continue
+    if R.random()<.75: todo.append(R.choice(some) if R.random()<.6 else moved()); continue
     if depth==0 and R.random()<.15: todo.append('begin'); depth=1
     w=write()
     # Its columns may only change outside of a transaction.
