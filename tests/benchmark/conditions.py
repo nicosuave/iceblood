@@ -64,11 +64,14 @@ import duckdb, json, sys, time
 x = json.loads(sys.argv[1])
 c = duckdb.connect()
 for s in x["setup"]: c.execute(s)
+loaded = set(sys.modules)
 t0 = time.monotonic()
 for s in x["views"]: c.execute(s)
 t1 = time.monotonic()
 c.execute(x["sql"]).fetchall()
-print(t1 - t0, time.monotonic() - t1)
+t2 = time.monotonic()
+if set(sys.modules) - loaded: sys.exit(f"imported inside a timed run: {set(sys.modules) - loaded}")
+print(t1 - t0, t2 - t1)
 """
 
 
