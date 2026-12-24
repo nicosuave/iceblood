@@ -12,6 +12,7 @@ only operators and functions keep their names. With --names FILE the numbers and
   --saved DIR            keeps the plans there, WITH names and constants, and uses those that are there already
 
 A finding is a place to look at, not a proof: the same step may be cheap in one engine and expensive in the other.
+Scans of a table with the same filter usually run once, see engine/twins.blood: they count as one unless --all is given.
 iceblood decides the order of joins and which side it stores while it runs, so EXPLAIN can't show them: a join without equal keys is printed with the
 place that DuckDB gives it. Compare with EXPLAIN ANALYZE."""
 import argparse, collections, concurrent.futures, glob, json, os, re, shlex, subprocess, sys, threading
@@ -247,6 +248,13 @@ def ranks(n):
     return any(re.fullmatch(r"Op\.(Eq|Less|LessEq)\(#\d+, \d+\)", e) and not set(ids(e)) & old for e in split(n.line[7:], " and "))
 
 
+def asked(n):
+    """The filter of scan `n`, alike for two scans of one table that want the same rows: their columns are numbered in the same order."""
+    f = n.line.split("]", 1)[-1]
+    least = min(ids(f), default=0)
+    return re.sub(r"#(\d+)", lambda m: f"#{int(m[1]) - least}", f)
+
+
 def compare(blocks, d):
     """(what kind, whether it's often harmless, text) of each finding."""
     s, out = Shown(), []
@@ -264,7 +272,8 @@ def compare(blocks, d):
     streaming, windows = has("STREAMING_WINDOW"), has("WINDOW")
     if kinds["window"] > windows:
         ranked = sum(n.kind == "filter" and ranks(n) for n in nodes)
-        say("window", f"{kinds['window']} windows, {ranked} of them only for their first rows, DuckDB {windows} and {has('GROUP_BY', 'AGGREGATE')} groupings", empty or kinds["window"] - ranked <= windows)
+        lists = sum(n.kind == "aggregate" and n.kids[0].kind == "window" for n in nodes)
+        say("window", f"{kinds['window']} windows, {ranked} of them only for their first rows and {lists} for lists, quantiles and the like of a grouping, DuckDB {windows} and {has('GROUP_BY', 'AGGREGATE')} groupings", empty or kinds["window"] - ranked <= windows)
     elif kinds["window"] and streaming:
         say("window", f"{streaming} of {windows} windows stream in DuckDB, ours sort or collect", True)
     sorts = [n for n in nodes if n.kind == "sort" and not n.line.startswith("sort 0")]
@@ -278,10 +287,11 @@ def compare(blocks, d):
             mine[int(re.match(r"scan (\d+)", n.line)[1])].append(n)
     scans = tables_of(d)
     total, d_total = sum(map(len, mine.values())), len(scans)
+    apart = sum(len({asked(n) for n in v}) for v in mine.values())
     named = collections.Counter(table_name(n) for n, _ in scans)
     many = sorted((len(v) for v in mine.values()), reverse=True)
     if total > d_total:
-        say("scan", f"{total} scans of {len(mine)} tables, DuckDB {d_total}. Ours for each table: {many}" + ("" if None in named else f", DuckDB's: {sorted(named.values(), reverse=True)}"), empty)
+        say("scan", f"{total} scans of {len(mine)} tables, DuckDB {d_total}. Ours for each table: {many}" + ("" if None in named else f", DuckDB's: {sorted(named.values(), reverse=True)}") + f", {total - apart} with the filter of another, which often share its rows", empty or apart <= d_total)
     elif None not in named:
         theirs_ = sorted(named.values(), reverse=True)
         if len(many) == len(theirs_) and any(a > b for a, b in zip(many, theirs_)):
