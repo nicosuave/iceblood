@@ -22,11 +22,14 @@ pub fn list_files(tables: Vec<iceberg.Table>, want: Vec<ToList>, ids: Vec<Option
 /// The packed bytes of manifest blocks that one task decodes. Larger manifests are decoded by several workers.
 priv const RUN_BYTES: u64 = 65_536
 
-/// What one task decodes: manifest `at`, whole or only the blocks of `run`.
+/// The same for packed manifests, without what is known of columns. They are read faster.
+priv const GROUP_BYTES: u64 = 131_072
+
+/// What one task decodes: of manifest `at` the runs `run`, or all if it isn't open yet.
 @derive(Copy)
 priv struct Decode {
     priv at: u64,
-    priv run: Option<(u64, u64)>,
+    priv run: (u64, u64),
 }
 
 /// Reads the manifests `want` and decodes them on all workers, the large ones in runs of blocks. Compaction leaves most
@@ -39,26 +42,39 @@ priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<ic
     let counted: Vec<i64> = [0 for _ in want]
     if want.len() == 0 { return out }
     for w in want { check_named(tables[w.table], w.manifest.url)? }
-    let bodies: Vec<Body> = fetch_bodies([w.manifest.clone() for w in want], move here, pool)?
-    let opened: Vec<Option<iceberg.OpenManifest>> = []
+    let asks: Vec<WantedList> = [ask_for(w.manifest, preds, ids[w.table], deletes) for w in want]
+    let reading: u64 = pool.trace.begin("read manifests")
+    let bodies: Vec<Body> = fetch_bodies(asks, move here, pool)?
+    pool.trace.end(reading)
+    let decoding: u64 = pool.trace.begin("decode manifests")
+    defer pool.trace.end(decoding)
+    let opened: Vec<Opened> = []
     let tasks: Vec<Decode> = []
     for i in 0..want.len() {
         let w: view ToList = want[i]
-        let o: Option<iceberg.OpenManifest> = .None
-        if deletes || !w.manifest.deletes {
-            // One that was read before is packed now, as a whole.
-            if bodies[i] is .File(b, again) && !again && b.len() >= RUN_BYTES * 2 {
-                let m: iceberg.OpenManifest = iceberg.open_manifest(b, tables[w.table], w.manifest) catch { e => fail table_error(w.manifest.url, e) }
-                for r in m.runs(RUN_BYTES) { tasks.push(Decode { at: i, run: .Some(r) }) }
-                o = .Some(move m)
-            } else { tasks.push(Decode { at: i, run: .None }) }
+        let o: Opened = .Not
+        if asks[i].decoded {
+            match bodies[i] {
+                .File(b, _) if b.len() >= RUN_BYTES * 2 => {
+                    let m: iceberg.OpenManifest = iceberg.open_manifest(b, tables[w.table], w.manifest) catch { e => fail table_error(w.manifest.url, e) }
+                    for r in m.runs(RUN_BYTES) { tasks.push(Decode { at: i, run: r }) }
+                    o = .File(move m)
+                }
+                .File(_, _) => { tasks.push(Decode { at: i, run: (0, 0) }) }
+                .Packed(p) => {
+                    let m: iceberg.OpenPacked = iceberg.open_packed(p) catch { e => fail table_error(w.manifest.url, e) }
+                    for r in m.groups(GROUP_BYTES) { tasks.push(Decode { at: i, run: r }) }
+                    o = .Packed(move m)
+                }
+            }
         }
         opened.push(move o)
     }
     let parts: Vec<Result<Listed, ScanError>> = std.tasks.par_map_dynamic<Decode, Result<Listed, ScanError>>(tasks, 1, |d: Decode| -> Result<Listed, ScanError> {
         let w: view ToList = want[d.at]
-        try decode(bodies[d.at], opened[d.at], d.run, tables[w.table], w.manifest, preds, ids[w.table], scans[w.table], pool)
+        try decode(bodies[d.at], opened[d.at], d.run, tables[w.table], asks[d.at], preds, scans[w.table])
     })
+    let packed: Vec<Vec<iceberg.PackedRun>> = [[] for _ in want]
     let k: u64 = 0
     for p in move parts {
         match move p {
@@ -69,30 +85,93 @@ priv fn read_listed(tables: Vec<iceberg.Table>, want: Vec<ToList>, preds: Vec<ic
                 counted[i] += l.counted
                 out[i].stats.files += l.stats.files
                 out[i].stats.files_pruned += l.stats.files_pruned
+                if l.packed is .Some(_) { if std.mem.take(mut l.packed) is .Some(r) { packed[i].push(move r) } }
                 if out[i].entries.len() == 0 { out[i].entries = move l.entries } else { out[i].entries.append_move(move l.entries) }
             }
         }
         k += 1
     }
+    for i in 0..want.len() { if packed[i].len() > 0 { keep_packed(asks[i], bodies[i] is .File(_, .Every), iceberg.join_runs(packed[i]), pool) } }
     out
 }
 
-/// The files that a manifest or a run of its blocks lists. It keeps the bounds of columns `ids`, or of all.
-priv fn decode(b: Body, o: Option<iceberg.OpenManifest>, run: Option<(u64, u64)>, t: iceberg.Table, m: iceberg.Manifest, preds: Vec<iceberg.Pred>, ids: Option<Vec<i32>>, scans: Vec<Vec<iceberg.Pred>>, pool: objstore.Pool) -> Listed
-    needs { std.sys.Fs, objstore.Host } fails { ScanError }
+/// What a query wants of manifest `m`: that it is `decoded`, with the bounds of columns `ids`, or of all.
+priv struct WantedList {
+    priv m: iceberg.Manifest,
+    priv ids: Option<Vec<i32>>,
+    priv decoded: bool,
+}
+
+/// `ids` and the columns of `preds`. Delete manifests keep the bounds of every column.
+priv fn ask_for(m: iceberg.Manifest, preds: Vec<iceberg.Pred>, ids: Option<Vec<i32>>, deletes: bool) -> WantedList {
+    let out: Vec<i32> = []
+    if ids is .Some(xs) {
+        for id in xs { if !out.contains(id) { out.push(id) } }
+        for p in preds { for id in p.fields() { if !out.contains(id) { out.push(id) } } }
+    }
+    WantedList { m: m.clone(), ids: if m.deletes || ids is .None { .None } else { .Some(move out) }, decoded: deletes || !m.deletes }
+}
+
+/// What is known of a manifest's parts before it is decoded.
+priv enum Opened {
+    Not
+    File(iceberg.OpenManifest)
+    Packed(iceberg.OpenPacked)
+}
+
+/// The files that runs `run` of a manifest list.
+priv fn decode(b: Body, o: Opened, run: (u64, u64), t: iceberg.Table, a: WantedList, preds: Vec<iceberg.Pred>, scans: Vec<Vec<iceberg.Pred>>) -> Listed
+    fails { ScanError }
 {
     let l = Listed { entries: [], stats: iceberg.PruneStats {} }
-    if run is .Some(r) && o is .Some(x) && b is .File(bytes, _) {
-        l.counted = x.read_run(bytes, t, m, r, preds, ids ?? [], ids is .None, mut l.stats, mut l.entries, scans) catch { e => fail table_error(m.url, e) }
-    } else { add_entries(b, t, m, preds, ids ?? [], ids is .None, scans, pool, mut l.stats, mut l.entries)? }
+    match b {
+        .Packed(p) => {
+            let .Packed(x) = o else { return l }
+            l.counted = x.read_runs(p, t, a.m, run, preds, a.ids is .None, mut l.stats, mut l.entries, scans) catch { e => fail table_error(a.m.url, e) }
+        }
+        .File(bytes, how) => {
+            // A small one isn't open yet.
+            let mine: Option<iceberg.OpenManifest> = if o is .File(_) { .None } else { .Some(iceberg.open_manifest(bytes, t, a.m) catch { e => fail table_error(a.m.url, e) }) }
+            let (x, r): (view iceberg.OpenManifest, (u64, u64)) = if o is .File(y) { (y, run) } else if mine is .Some(y) { (y, y.whole()) } else { return l }
+            l = decode_file(bytes, x, r, t, a, how, preds, scans) catch { e => fail table_error(a.m.url, e) }
+        }
+    }
     check_entries(t, l.entries)?
     l
 }
 
+/// The files that blocks `run` of `x` list, whose file is `b`. They are also packed, if `how` says so.
+priv fn decode_file(b: Vec<u8>, x: iceberg.OpenManifest, run: (u64, u64), t: iceberg.Table, a: WantedList, how: PackHow, preds: Vec<iceberg.Pred>, scans: Vec<Vec<iceberg.Pred>>) -> Listed fails { iceberg.Error } {
+    let l = Listed { entries: [], stats: iceberg.PruneStats {} }
+    if how == .No {
+        l.counted = x.read_run(b, t, a.m, run, preds, a.ids ?? [], a.ids is .None, mut l.stats, mut l.entries, scans)?
+        return l
+    }
+    let every: bool = a.ids is .None || how == .Every
+    let all: Vec<iceberg.Entry> = []
+    l.counted = x.read_run(b, t, iceberg.counted_from_zero(a.m), run, [], a.ids ?? [], every, mut l.stats, mut all)?
+    l.packed = .Some(iceberg.pack_files(all, l.counted, if every { .None } else { a.ids.clone() }))
+    iceberg.count_again(a.m, mut all)
+    l.entries = iceberg.keep_wanted(t, a.m, preds, scans, a.ids, mut l.stats, move all)
+    l
+}
+
+/// Whether a manifest is packed for later queries, and with which columns.
+@derive(Copy, Eq)
+priv enum PackHow { No, Asked, Every }
+
+/// How to pack a manifest of `bytes` bytes that was read before. A query that runs alone doesn't pay for it, and the second one only
+/// for the columns it asks about. The first to ask for others saves those after it from that, as it packs every column.
+priv fn packing_of(a: WantedList, bytes: u64, pool: objstore.Pool) -> PackHow needs { std.sys.Fs, std.sys.Clock } {
+    let most: u64 = pool.cache.limit()
+    if bytes >= most / PACKED_SHARE { return .No }
+    if a.ids is .None || (bytes < most / EVERY_SHARE && pool.cache.get(main_name(a.m.url)) is .Some(_)) { .Every } else { .Asked }
+}
+
 /// Reads manifests that aren't `here` over the connections of all workers.
-priv fn fetch_bodies(all: Vec<iceberg.Manifest>, move here: Map<str, Vec<u8>>, pool: objstore.Pool) -> Vec<Body> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+priv fn fetch_bodies(all: Vec<WantedList>, move here: Map<str, Vec<u8>>, pool: objstore.Pool) -> Vec<Body> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
     if here.len() == 0 { return fetch_missing(all, pool)? }
-    let out: Vec<Body> = [if here.remove(m.url) is .Some(b) { .File(move b, false) } else { .Packed([]) } for m in all]
+    let out: Vec<Body> = [if here.remove(a.m.url) is .Some(b) { .File(move b, .No) } else { unread() } for a in all]
     let rest: Vec<u64> = [i for i in 0..all.len() if out[i] is .Packed(_)]
     if rest.len() == 0 { return out }
     let got: Vec<Body> = fetch_missing([all[i].clone() for i in rest], pool)?
@@ -104,13 +183,13 @@ priv fn fetch_bodies(all: Vec<iceberg.Manifest>, move here: Map<str, Vec<u8>>, p
     out
 }
 
-priv fn fetch_missing(ms: Vec<iceberg.Manifest>, pool: objstore.Pool) -> Vec<Body> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
+priv fn fetch_missing(ms: Vec<WantedList>, pool: objstore.Pool) -> Vec<Body> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } requires pool.workers() > 0 {
     let n: u64 = std.num.min(pool.workers(), ms.len())
     if n <= 1 { return read_bodies(ms, pool, 0)? }
     let got: Vec<Result<Vec<Body>, ScanError>> = std.tasks.run_workers<Result<Vec<Body>, ScanError>>(n, |k: u64| -> Result<Vec<Body>, ScanError> {
         try read_bodies([ms[i].clone() for i in 0..ms.len() if i % n == k], pool, k)
     })
-    let out: Vec<Body> = [.Packed([]) for _ in ms]
+    let out: Vec<Body> = [unread() for _ in ms]
     let k: u64 = 0
     for r in move got {
         let i: u64 = k
@@ -126,54 +205,83 @@ priv fn fetch_missing(ms: Vec<iceberg.Manifest>, pool: objstore.Pool) -> Vec<Bod
     out
 }
 
-/// A manifest as the store has it, or as [[iceberg.pack_manifest]] made it.
+/// A manifest as the store has it, or packed: see [[iceberg.PackedManifest]].
 priv enum Body {
-    /// Whether it was read before, too.
-    File(Vec<u8>, bool)
-    Packed(Vec<u8>)
+    File(Vec<u8>, PackHow)
+    Packed(iceberg.PackedManifest)
 }
 
+priv fn unread() -> Body { .Packed(iceberg.PackedManifest { main: [], columns: [] }) }
+
 /// Reads manifests over worker `k`'s connections.
-priv fn read_bodies(ms: Vec<iceberg.Manifest>, pool: objstore.Pool, k: u64) -> Vec<Body> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+priv fn read_bodies(ms: Vec<WantedList>, pool: objstore.Pool, k: u64) -> Vec<Body> needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let out: Vec<Body> = []
     let missing: Vec<str> = []
     let sizes: Vec<u64> = []
     let slots: Vec<u64> = []
-    for m in ms {
-        if pool.cache.get(packed_name(m)) is .Some(b) { out.push(.Packed(b.clone())); continue }
-        if pool.cache.get(m.url) is .Some(b) { out.push(.File(b.clone(), true)); continue }
-        missing.push(m.url.clone())
-        sizes.push(m.size)
+    for a in ms {
+        if a.decoded && kept_packed(a, pool) is .Some(p) { out.push(.Packed(move p)); continue }
+        if pool.cache.get(a.m.url) is .Some(b) {
+            let how: PackHow = if a.decoded { packing_of(a, b.len(), pool) } else { .No }
+            out.push(.File(move b, how))
+            continue
+        }
+        missing.push(a.m.url.clone())
+        sizes.push(a.m.size)
         slots.push(out.len())
-        out.push(.File([], false))
+        out.push(.File([], .No))
     }
     let got: Vec<Vec<u8>> = pool.read_sized_on(k, missing, sizes) catch { e => fail .Store { error: e.clone() } }
-    for i in 0..got.len() { out[slots[i]] = .File(std.mem.take(mut got[i]), false) }
+    for i in 0..got.len() { out[slots[i]] = .File(std.mem.take(mut got[i]), .No) }
     out
 }
 
-/// What the cache calls a packed manifest.
-priv fn packed_name(m: iceberg.Manifest) -> str { "${m.url}#packed" }
+/// What the cache calls the parts of a packed manifest: the main one, the ids of its columns once it has all, and each column.
+priv fn main_name(url: str) -> str { "$url#files" }
+priv fn every_name(url: str) -> str { "$url#columns" }
+priv fn column_name(url: str, id: i32) -> str { "$url#column$id" }
 
-/// Only manifests smaller than this part of the cache are packed, as it wouldn't keep a large one.
-priv const PACKED_SHARE: u64 = 64
-
-/// Adds the files that can match, as [[iceberg.read_manifest]] does. A manifest that is read for the second time is
-/// packed for the times after that: a query that runs alone shouldn't pay for it.
-priv fn add_entries(b: Body, t: iceberg.Table, m: iceberg.Manifest, preds: Vec<iceberg.Pred>, also: Vec<i32>, all: bool, scans: Vec<Vec<iceberg.Pred>>, pool: objstore.Pool, mut stats: iceberg.PruneStats, mut out: Vec<iceberg.Entry>)
-    needs { std.sys.Fs, objstore.Host } fails { ScanError }
-{
-    match b {
-        .File(x, again) => {
-            if again && x.len() < pool.cache.limit() / PACKED_SHARE {
-                let packed: Vec<u8> = iceberg.pack_manifest(x, t, m) catch { e => fail table_error(m.url, e) }
-                pool.cache.put(packed_name(m), packed)
-            }
-            iceberg.read_manifest(x, t, m, preds, also, all, mut stats, mut out, scans) catch { e => fail table_error(m.url, e) }
-        }
-        .Packed(x) => { iceberg.read_packed(x, t, m, preds, also, all, mut stats, mut out, scans) catch { e => fail table_error(m.url, e) } }
+/// The packed manifest with the columns asked for, if the cache has all of them.
+priv fn kept_packed(a: WantedList, pool: objstore.Pool) -> Option<iceberg.PackedManifest> needs { std.sys.Fs, std.sys.Clock } {
+    let out = iceberg.PackedManifest { main: pool.cache.get(main_name(a.m.url)) ?? return .None, columns: [] }
+    let ids: Vec<i32> = if a.ids is .Some(xs) { xs.clone() } else { ids_in(pool.cache.get(every_name(a.m.url)) ?? return .None) }
+    for id in ids {
+        if pool.cache.get(column_name(a.m.url, id)) is .Some(b) { out.columns.push((id, move b)); continue }
+        // Asked for, but the manifest has nothing about it.
+        let every: Vec<u8> = pool.cache.get(every_name(a.m.url)) ?? return .None
+        if ids_in(every).contains(id) { return .None }
     }
+    .Some(move out)
 }
+
+/// Keeps the parts of a manifest, which has `every` column or those asked for.
+priv fn keep_packed(a: WantedList, every: bool, move p: iceberg.PackedManifest, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
+    if every { pool.cache.put(every_name(a.m.url), ids_out([id for (id, _) in p.columns])) }
+    pool.cache.put(main_name(a.m.url), p.main)
+    for (id, b) in p.columns { pool.cache.put(column_name(a.m.url, id), b) }
+}
+
+/// The ids in 4 bytes each, after a byte that shows that there may be none.
+priv fn ids_out(ids: Vec<i32>) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    for id in ids { for k in 0..4 { out.push(((id.to_u32() >> (k * 8).to_u32()) & 255).to_u8()) } }
+    out
+}
+
+priv fn ids_in(b: Vec<u8>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let at: u64 = 1
+    while at + 4 <= b.len() {
+        out.push((b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16 | b[at + 3].to_u32() << 24).to_i32())
+        at += 4
+    }
+    out
+}
+
+/// Only manifests smaller than this part of the cache are packed, and with every column only smaller ones, so that a table can't
+/// push out all else.
+priv const PACKED_SHARE: u64 = 8
+priv const EVERY_SHARE: u64 = 64
 
 /// Those of `files`, data files of `t`, that may hold a row the scan wants. They may have been listed for `scans`.
 pub fn files_for(t: iceberg.Table, spec: ScanSpec, files: Vec<iceberg.Entry>, scans: Vec<Vec<iceberg.Pred>> = []) -> Vec<iceberg.Entry> {
