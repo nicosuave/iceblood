@@ -8,7 +8,7 @@ As of 24 December 2026. How DuckDB, ClickHouse, Velox, Photon, Umbra, Trino, Sta
 - **Tracked memory is corrected or given headroom.** ClickHouse overwrites its counter from resident memory every 50 to 100 ms. Trino keeps 30% of the heap for what it doesn't track. We do neither.
 - **Freed is not returned.** On macOS the system allocator keeps up to 64 large freed blocks, and `malloc_zone_pressure_relief` does nothing in the allocator that current versions use on Apple silicon. Only `munmap` works on every version.
 - **count(distinct) with few groups** should be partitioned by value, not by group. DuckDB partitions by both, and ClickHouse does it by value since 26.11 for a query without `GROUP BY`. Measured: one set per value partition, shared by all streams, takes a third of the memory of a set per stream with 10 groups, and 40% with 220.
-- **A spilling join should be hybrid.** Ours took 5 times as long once it passed the limit. It now takes 1.7 times, DuckDB's 1.0 to 1.7 times, which keeps the pieces that fit in memory.
+- **A spilling join should be hybrid.** Ours took 5 times as long once it passed the limit. Since it keeps the pieces that fit in memory, it takes 1.9 times as long at a quarter of the memory, DuckDB 1.7 times.
 - **Wide strings: evaluate below the join first.** Extracting two fields of a 4 KB JSON column in the scan instead of above the join takes 4 times less memory. Fetching the column later by row number saves little unless few rows are left.
 
 - [Ranking](#ranking)
@@ -47,7 +47,7 @@ By expected effect on peak memory for remote Iceberg scans. Rows with a figure w
 | 1 | Partition count(distinct) by value hash, one set per partition shared by workers and by the branches of a `UNION ALL` | DuckDB, ClickHouse | Peak 2,220 to 741 MB, time 4.9 to 2.8 s | Locks per partition; untested above 4 cores |
 | 2 | Evaluate expressions that shrink a row below joins and `UNION ALL` | DuckDB, ClickHouse | Peak 2,994 to 730 MB, time 1.81 to 0.48 s | An expression that fails on a row the join would drop |
 | 3 | One process-wide total, with the block cache and read buffers in it, and the cache evicted first | DuckDB, ClickHouse, Velox | | Every large allocation has to report |
-| 4 | Hybrid join: write only the partitions that don't fit | DuckDB, Umami | Ours 2.4 to 11.9 s at the limit before it read and wrote on all cores, 2.4 to 3.9 s since | |
+| 4 | Hybrid join: write only the partitions that don't fit | DuckDB, Umami | Built. 2.7 instead of 3.8 s at 400 MB | |
 | 5 | Pack UUIDs into 128 bits | Photon | Another 17 to 24% off the shared set | Text that isn't canonical needs the slow path |
 | 6 | Correct the total from what the system reports | ClickHouse | | On macOS, resident size counts pages that are already free |
 | 7 | A pool of pages for tables and gathered columns | DuckDB, Umami | 38% less time, same peak | Holds its peak until the query ends |
@@ -186,27 +186,37 @@ A budget below bandwidth × latency leaves the link idle: 125 MB at 10 Gbit/s an
 
 ## Measured: joins past memory
 
-30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, ending in totals, at falling limits. Time and peak at the start, once pieces were read, written and aggregated in parallel, and once payload strings kept their repeats. The last two columns are from one session:
+30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, ending in totals, at falling limits. Time and peak at the start, once pieces were read, written and aggregated in parallel, once payload strings kept their repeats, and with the hybrid join. Columns 4 and 5, and the last two, are from one session each:
 
-| Limit | At `0fc321ce` | Parallel pieces | Iceblood now | DuckDB 2.0.1 |
-|---|---:|---:|---:|---:|
-| 3,200 MB | 2.5 s, 1,360 MB | 2.1 s, 1,362 MB | 1.6 s, 898 MB | 2.1 s, 1,250 MB |
-| 1,600 MB | 10.8 s, 1,381 MB | 3.5 s, 1,673 MB | 1.6 s, 908 MB | 2.0 s, 1,208 MB |
-| 1,200 MB | | | 4.0 s, 1,097 MB | 2.4 s, 1,248 MB |
-| 800 MB | 9.1 s, 655 MB | 3.6 s, 730 MB | 3.7 s, 742 MB | 3.1 s, 903 MB |
-| 400 MB | 8.5 s, 435 MB | 3.5 s, 374 MB | 4.1 s, 407 MB | 3.7 s, 479 MB |
-| Numbers only, 3,200 MB | 0.4 s, 337 MB | 0.4 s, 336 MB | 0.6 s, 339 MB | 1.2 s, 591 MB |
-| Numbers only, 200 MB | 1.1 s, 200 MB | 1.1 s, 203 MB | 1.4 s, 211 MB | 1.6 s, 305 MB |
-| Grouped by the join key, 1,600 MB | 13.6 s, 1,457 MB | 7.5 s, 1,675 MB | 7.4 s, 1,345 MB | 8.8 s, 1,659 MB |
-| Grouped by the join key, 800 MB | 11.4 s, 651 MB | 7.3 s, 758 MB | 8.8 s, 790 MB | 6.0 s, 878 MB |
+| Limit | At `0fc321ce` | Parallel pieces | With repeats | DuckDB 2.0.1 | Hybrid | DuckDB 2.0.1 |
+|---|---:|---:|---:|---:|---:|---:|
+| 3,200 MB | 2.5 s, 1,360 MB | 2.1 s, 1,362 MB | 1.6 s, 898 MB | 2.1 s, 1,250 MB | | |
+| 1,600 MB | 10.8 s, 1,381 MB | 3.5 s, 1,673 MB | 1.6 s, 908 MB | 2.0 s, 1,208 MB | 1.4 s, 1,154 MB | 1.8 s, 1,198 MB |
+| 1,200 MB | | | 4.0 s, 1,097 MB | 2.4 s, 1,248 MB | 1.4 s, 1,103 MB | 2.2 s, 1,249 MB |
+| 1,000 MB | | | | | 2.9 s, 868 MB | 2.7 s, 1,091 MB |
+| 800 MB | 9.1 s, 655 MB | 3.6 s, 730 MB | 3.7 s, 742 MB | 3.1 s, 903 MB | 3.0 s, 714 MB | 2.8 s, 900 MB |
+| 400 MB | 8.5 s, 435 MB | 3.5 s, 374 MB | 4.1 s, 407 MB | 3.7 s, 479 MB | 2.7 s, 438 MB | 3.1 s, 483 MB |
+| Numbers only, 3,200 MB | 0.4 s, 337 MB | 0.4 s, 336 MB | 0.6 s, 339 MB | 1.2 s, 591 MB | 0.5 s, 467 MB | 0.9 s, 593 MB |
+| Numbers only, 200 MB | 1.1 s, 200 MB | 1.1 s, 203 MB | 1.4 s, 211 MB | 1.6 s, 305 MB | 0.9 s, 334 MB | 1.4 s, 312 MB |
+| Grouped by the join key, 1,600 MB | 13.6 s, 1,457 MB | 7.5 s, 1,675 MB | 7.4 s, 1,345 MB | 8.8 s, 1,659 MB | 7.3 s, 1,364 MB | 7.0 s, 1,666 MB |
+| Grouped by the join key, 800 MB | 11.4 s, 651 MB | 7.3 s, 758 MB | 8.8 s, 790 MB | 6.0 s, 878 MB | 7.5 s, 709 MB | 5.1 s, 877 MB |
 
-The machine was up to a fifth slower in the last session, so compare columns 4 and 5 with each other only.
+The machine's speed differs between sessions by up to a fifth, so compare each of ours with the DuckDB column after it. In the last session main without the hybrid join took 1.4, 3.6, 3.4, 3.6 and 3.8 s from 1,600 down to 400 MB, and peaked at 559 MB at 400 MB.
 
 What was slow at first: one core loaded pieces and looked up every string, one core wrote what each worker still held, the build side was written whole and then split, and the join's result was written and read again before it was aggregated.
 
 What was slow after that: a string column of a stored table had one number per string, so 15 million payload strings that nearly all differ were hashed and looked up to find the few that don't. That took 0.5 of the 0.7 seconds of collecting the build side. Its size with the table to look strings up in then missed the bound for a join in memory by 2% at 1,600 MB, so both sides were written, 800 MB, and joined in 4 pieces. The peak above the limit was the build side in memory while it was split. DuckDB copies payload strings as they come. Now a build side's dictionary may hold a string more than once, and whatever compares a column by its numbers (a group key, `count(DISTINCT)`, a second join, a set operation, a window) settles that first.
 
-What is left against DuckDB: no piece stays in memory while the probe side is read, so a build side a little larger than the bound costs as much as one far larger. DuckDB's time grows with what doesn't fit.
+What changed with the hybrid join:
+
+- A build side that outgrows its room while it is collected goes to disk in 16 pieces by the hash of its first join key, so it isn't read and split again. If a piece has more than half of the rows, all keys split it anew.
+- While it is collected, its rows count with the 16 bytes that each will take in the index, against the same 3/4 of the limit that decides whether it is joined in memory. Before, it could be collected in memory and then turn out too large.
+- Pieces that fit in half of what the limit leaves above 100 MB are loaded before the probe side is read. Probe rows of those pieces run through the join and the pipeline's end at once, in a second program beside the one that splits, and only the others are written.
+- Rows on their way to disk become files of about 4 MB, each written before the next is made. A worker used to encode all it had first, so the rows were in memory twice.
+
+This is for pipelines that end in totals or few rows. With `GROUP BY` on the join key, the pieces kept took their room from the groups, which made it 15% slower at 1,600 MB, so nothing stays in memory there.
+
+What is left against DuckDB: between 800 and 1,000 MB we are up to 10% slower. Most of that is splitting and encoding rows. The grouped join takes 1.5 times as long at 800 MB. Numbers alone at 200 MB pass the limit by two thirds, as DuckDB does by half: the scan's buffers and the cache are most of it.
 
 **DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
 

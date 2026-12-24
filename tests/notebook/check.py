@@ -19,6 +19,9 @@ class Engine:
 
     def hear(self, kind):
         reply = json.loads(self.p.stdout.readline())
+        while "Going" in reply:
+            assert 0 < reply["Going"]["ppm"] <= 1_000_000, reply
+            reply = json.loads(self.p.stdout.readline())
         assert list(reply) == [kind], reply
         return reply[kind]
 

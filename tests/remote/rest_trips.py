@@ -2,7 +2,7 @@
 
 usage: rest_trips.py ICEBLOOD [OLD]
 Needs pyiceberg. Checks that no query waits more often than its requests depend on each other (settings, tables, manifest lists, manifests,
-footers, columns), that no byte is fetched twice, and that the connections for all tables are opened while the catalog's settings are on
+footers, columns; S3 Tables are requested with the settings), that no byte is fetched twice, and that the connections for all tables are opened while the catalog's settings are on
 their way. With OLD, also prints what another build does.
 Also checks that the manifests of one table don't wait for the lists of others."""
 import json,os,re,statistics,subprocess,sys,tempfile,threading,time,urllib.parse
@@ -30,6 +30,11 @@ class Server(ThreadingHTTPServer): request_queue_size=256; daemon_threads=True; 
 srv=Server(('127.0.0.1',0),Store); threading.Thread(target=srv.serve_forever,daemon=True).start(); AT=f'http://127.0.0.1:{srv.server_port}'
 ENV={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':AT,'AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1','TZ':'UTC'}
 INIT=ROOT+'/init.sql'; open(INIT,'w').write(f"ATTACH '' AS l (TYPE iceberg, URI '{AT}/cat', AUTHORIZATION_TYPE 'none');\n")
+# Two catalogs that sign for S3 Tables: one keeps its tables under the ARN of the table bucket, as AWS documents, the other elsewhere.
+ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/b'
+def s3_tables(name,prefix):
+    at=R+f'{name}/v1/'; os.makedirs(os.path.dirname(at+prefix),exist_ok=True); os.symlink(R+'cat/v1',at+prefix); open(at+'config','w').write(json.dumps({'defaults':{},'overrides':{'prefix':urllib.parse.quote(prefix,safe='')}}))
+    open(INIT,'a').write(f"ATTACH '{ARN}' AS {name} (TYPE iceberg, URI '{AT}/{name}', AUTHORIZATION_TYPE 'sigv4', SIGV4_SERVICE 's3tables', SIGV4_REGION 'us-east-1');\n")
 
 def publish(t):
     at=R+'cat/v1/namespaces/d/tables/'; os.makedirs(at,exist_ok=True); open(R+'cat/v1/config','w').write('{"defaults":{},"overrides":{}}')
@@ -48,9 +53,9 @@ for d in days: t.append(d)
 publish(t)
 # Page indexes of 0.6 MB, for bounds as long as these texts and short pages, where the manifest lets one expect much less.
 K=100000; when=np.sort(T0+g.integers(0,30*DAY,K)); some=wide({'ts':stamp(when),**{f't{i}':pa.array([f'{i:040}{x:020}' for x in g.integers(0,1<<60,K)]) for i in range(40)}},K)
-t=mk('texts',some.slice(0,0),props={'write.parquet.row-group-limit':'50000','write.parquet.page-row-limit':'1000','write.parquet.page-size-bytes':'4000','write.parquet.dict-size-bytes':'1000'}); t.append(some); publish(t)
+t=mk('texts',some.slice(0,0),props={'write.parquet.row-group-limit':'50000','write.parquet.page-row-limit':'1000','write.parquet.page-size-bytes':'4000','write.parquet.dict-size-bytes':'1000'}); t.append(some); publish(t); s3_tables('s3t',ARN); s3_tables('other','elsewhere')
 TO=T0+30*DAY-DAY//48; at="timestamptz '2025-01-30 23:30:00+00'"
-one=lambda k: f"select 'f{k}' t,max(a_ts) a,max(b_ts) b,count(*) n from l.d.f{k} where a_ts>={at}-interval '24 hours' and a_ts<={at}"
+one=lambda k,c='l': f"select 'f{k}' t,max(a_ts) a,max(b_ts) b,count(*) n from {c}.d.f{k} where a_ts>={at}-interval '24 hours' and a_ts<={at}"
 def answer(k):
     # The small files repeat rows of the large one.
     some=np.concatenate([np.arange(N),np.arange(N-2000,N-500)]); a=ts[some]+k; hit=(a>=TO-DAY)&(a<=TO); return f'f{k}',int(a[hit].max()),int((late[some]+k)[hit].max()),int(hit.sum())
@@ -60,7 +65,7 @@ bad=0
 def check(name,got,want,quiet=False):
     global bad; ok=got==want; bad+=not (ok or quiet); print('ok  ' if ok else 'old ' if quiet else 'BAD ',name,got if ok else f'{got}, not {want}',flush=True)
 for j,b in enumerate(BINS):
-    for name,q,want,waits,tables in ('three tables',' union all '.join(map(one,range(3))),[answer(k) for k in range(3)],6,3),('one table',one(0),[answer(0)],6,1),('max of a day a file','select max(ts) from l.d.days',[(whole,)],5,1),('long page indexes',"select max(ts),count(*) from l.d.texts where ts>=timestamptz '2025-01-06 00:00:00+00'",[(int(when.max()),int((when>=T0+5*DAY).sum()))],5,1):
+    for name,q,want,waits,tables in ('three tables',' union all '.join(map(one,range(3))),[answer(k) for k in range(3)],6,3),('one table',one(0),[answer(0)],6,1),('three S3 tables',' union all '.join(one(k,'s3t') for k in range(3)),[answer(k) for k in range(3)],5,4),('S3 tables elsewhere',' union all '.join(one(k,'other') for k in range(3)),[answer(k) for k in range(3)],6,4),('max of a day a file','select max(ts) from l.d.days',[(whole,)],5,1),('long page indexes',"select max(ts),count(*) from l.d.texts where ts>=timestamptz '2025-01-06 00:00:00+00'",[(int(when.max()),int((when>=T0+5*DAY).sum()))],5,1):
         LOG.clear(); CONNS.clear(); r=subprocess.run([b,'--init',INIT,'--workers','4',q],capture_output=True,text=True,env=ENV)
         if r.returncode: sys.exit(r.stderr)
         # Requests that go out before the first of them can be answered are one wait.
@@ -68,7 +73,7 @@ for j,b in enumerate(BINS):
         for t,p,a,z in log:
             if t-last>DELAY*.98: n+=1; last=t
             twice+=sum(max(0,min(z,y)-max(a,x)+1) for x,y in seen.get(p,[])); seen.setdefault(p,[]).append((a,z))
-        early=sum(c<log[0][0]+DELAY*1.9 for c in CONNS)
+        early=sum(c<log[0][0]+DELAY*(.9 if 'S3' in name else 1.9) for c in CONNS)
         check(f'{name}: answer',rows(r.stdout),want,j>0); check(f'{name}: waits',n,waits,j>0); check(f'{name}: bytes fetched twice',twice,0,j>0); check(f'{name}: connections until the tables came',early,tables,j>0)
     # One table's list takes twice as long, and the manifests of another. Neither waits for the other: footers come after 3 delays, not 4.
     LOG.clear(); SLOW[:]=['f0/metadata/snap-','f1/metadata/.*-m[0-9]+.avro']; r=subprocess.run([b,'--init',INIT,'--workers','4',' union all '.join(map(one,range(3)))],capture_output=True,text=True,env=ENV); SLOW.clear()
