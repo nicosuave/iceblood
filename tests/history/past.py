@@ -44,7 +44,7 @@ for version in (2, 3):
     for e in p.metadata.snapshot_log:
         want = rows(p.scan(snapshot_id=e.snapshot_id))
         moment = f"{e.timestamp_ms // 1000}.{e.timestamp_ms % 1000:03}"
-        for q in (f"{t} version as of {e.snapshot_id}", f"{t} for version as of '{e.snapshot_id}' as x", f"{t} at (version => {e.snapshot_id}) x",
+        for q in (f"{t} version as of {e.snapshot_id}", f"{t} for version as of '{e.snapshot_id}' as x", f"{t} at (version => {e.snapshot_id}) x", f"{t} as x at (version => {e.snapshot_id})",
                   f"{t}.snapshot_id_{e.snapshot_id}", f"{t} timestamp as of {moment}", f"{t}.at_timestamp_{e.timestamp_ms}",
                   f"{t} for system_time as of epoch_ms({e.timestamp_ms}) x", f"{t} at (timestamp => epoch_ms({e.timestamp_ms} + 1))"):
             same(ice(f"select * from {q}"), want, q)
