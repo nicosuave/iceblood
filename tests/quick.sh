@@ -47,6 +47,7 @@ syntax/session.py
 syntax/collate.py 1 300
 zones/clocks.py 1 100
 zones/session.py 1 25
+zones/date_sub.py
 syntax/frames.py 1 200
 syntax/frames.py 2 60 3000
 sql-compare/unions.py 1 200
