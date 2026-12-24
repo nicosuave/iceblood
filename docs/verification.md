@@ -22,22 +22,24 @@ Each implementation is compared with a reference written from the format specifi
 | Snappy, LZ4 raw blocks (`pkg/parquet`, `pkg/lz4`) | SIMD and scalar decoders equal the reference on arbitrary token streams; LZ4 compression round-trips | 18,500 | Overlapping match copied in one load, truncated offset, truncated length, match before the start of the block, unchecked output size, missing final literals |
 | Zstd, Gzip, LZ4 pages (`pkg/parquet`) | Round trip; a page whose size differs from its header is rejected | 800 | |
 | Column cursors (`pkg/parquet`) | Any sequence of read, selective read, range filter, dictionary filter and skip over chunks of mixed encodings, codecs, page versions and null patterns equals the input rows; corrupted chunks never trap; an offset index that contradicts the pages is rejected | 6,000 | Nulls read as values, skips that count values instead of rows, exclusive upper bound, filter that restores rows |
+| Size limits (`pkg/parquet`) | No valid file within the [documented maximums](parquet.md) is refused: pages at the maximum compression ratio of each codec, pages past 64 MiB and 16,777,216 values, dictionaries of 9 million values, a row group of 2³¹ − 1 rows, footers past 128 MiB, 65,536 columns and 65,536 metadata keys | 500 | |
 | Roaring bitmaps (`pkg/bitmap`) | Construction, set algebra, range updates, rank, select and serialization equal a sorted list; decoding equals a reader written from [RoaringFormatSpec](https://github.com/RoaringBitmap/RoaringFormatSpec); unsorted arrays are rejected and adjacent runs merged at any position | 6,260 | Containers cut at 4,096 values, lost last container, rejected empty buckets, rejected adjacent runs |
 | Deletion vectors (`pkg/iceberg`) | Round trip; every single-byte change and truncation is rejected; a blob with a valid checksum and corrupted bitmap yields ascending positions or an error | 4,500 | |
 | Row deletes (`pkg/scan`) | Selection masks, position merging and delete file pruning equal a list of rows; a scan of a file with 5 row groups returns the rows that are not deleted, with and without page indexes and split row groups | 12,250 | Whole words cleared, last word ignored |
+| Position delete planning (`pkg/bitmap`, `pkg/scan`) | Clearing a selection mask by a bitmap, unions of partial bitmaps, and positions gathered by several workers with sequence numbers, partitions and deletion vectors equal a list | 860 | |
 
 ### Production mutants
 
-`verify.breaks` seeds bugs in the references. To measure how sensitive the properties are to the production code, 62 one-line mutants of the kernels, decoders and delete masks were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
+`verify.breaks` seeds bugs in the references. To measure how sensitive the properties are to the production code, 81 one-line mutants of the kernels, decoders and delete planning were run against the property tests of their package, without the other unit tests: wrong run lengths, short SIMD tails, dropped buckets, misplaced nulls, weakened bounds checks.
 
 | Package | Mutants | Detected | Equivalent |
 |---|---|---|---|
 | `pkg/parquet` | 43 | 41 | 2 |
-| `pkg/bitmap` | 7 | 6 | 1 |
+| `pkg/bitmap` | 20 | 19 | 1 |
 | `pkg/lz4` | 7 | 7 | |
-| `pkg/scan` | 5 | 5 | |
+| `pkg/scan` | 11 | 11 | |
 
-The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 12 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, and page row counts that contradict the offset index. The properties now generate these inputs.
+The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
 
 ## Concurrency protocols
 
