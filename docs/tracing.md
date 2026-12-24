@@ -18,7 +18,7 @@ For a profile on the terminal or as JSON, without a collector, see [profiling](p
 | `POST /v1/query` and other routes | server | HTTP request to `iceblood serve`: method, route, status |
 | `wait for an engine`, `send the answer` | internal | Queueing for one of `--queries` slots, and streaming of the result |
 | `SELECT orders`, `INSERT`, ... | internal | The statement: tables, returned rows, SQLSTATE on failure |
-| `parse`, `open tables`, `bind`, `optimize`, `run`, `write files`, `commit` | internal | Phases of the statement. `run` carries peak memory and total network wait |
+| `parse`, `open tables`, `bind`, `optimize`, `run`, `write files`, `commit` | internal | Phases of the statement. `run` carries total network wait, the peak private memory of the process (`iceblood.peak_bytes`, sampled) and what operators, block cache, read buffers and delete bitmaps held of it |
 | `scan orders`, `sort by ...`, ... | internal | Stages, with files, row groups and pages read and skipped, decode time, spilled bytes |
 | `scan`, `join`, `aggregate`, ... | internal | Operators of a stage: `iceblood.step`, rows, expected rows, summed worker time |
 | `GET`, `PUT`, ... | client | Object-store and catalog requests: URL, range, status, bytes, time to first byte, retries, hedges |
