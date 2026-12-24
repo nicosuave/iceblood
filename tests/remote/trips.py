@@ -115,6 +115,18 @@ rest=[i for i in range(1000,4000) if i%10!=3]; LISTS=False
 for n,folder,first in ('pos','s3://wh','/gone'),('vec','s3://w3','.puffin'):
     a,_,_=run(' union all '.join(f"(select sum(a),count(b) from {n}{i} where a>=1000)" for i in range(3)),folder=folder); w=waves()
     check(f'deletes of three tables, {n}: answer',a,[f'{sum(rest)},{len(rest)}']*3); check(f'deletes of three tables, {n}: waits from the first of them on',len(w)-next(i for i,x in enumerate(w) if any(first in p for p in x)),1)
+# Position deletes come during the scan before, as deletion vectors do.
+run_all("create table few_days (a bigint); insert into few_days values (1001), (1002), (1003);",R+'made4'); subprocess.run([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'to_store.py'),R+'made4',R+'w4','s3://w4'],check=True); shutil.copytree(R+'w4/few_days',R+'wh/few_days')
+a,w,_=run('select sum(p.a),count(p.b) from pos0 p join few_days s on p.a=s.a'); check('position deletes of a second scan: answer',a,['2003,2']); check('position deletes of a second scan: waits for data',len(waves())-w,1)
+# What a later scan needs first comes with the deletes of the first ones, not after them.
+for n,folder in ('pos','s3://wh'),('vec','s3://w3'):
+    a,_,_=run(f"select u.a,(select count(b) from {n}0 where a>=1000) m,(select count(t.b) from {n}2 t where t.a=u.a) n from {n}1 u where u.a>=1000 and u.a<1003",folder=folder); w=waves()
+    at=[{t for x in ps for t in range(3) if f'/{n}{t}/data/' in x} for ps in w]
+    check(f'a later scan of {n}: answer',sorted(a),['1000,2700,1','1001,2700,1','1002,2700,1']); check(f'a later scan of {n}: files of all three in the first wait for data',next(x for x in at if x),{0,1,2})
+# Two scans of one table read its deletes and footers once.
+for n,folder in ('pos','s3://wh'),('vec','s3://w3'):
+    a,_,p=run(f"select (select count(b) from {n}0 where a>=1000) m,(select sum(a) from {n}0 where b>'x100') n,(select count(b) from {n}1 where a>=2000) k",folder=folder); again=[x for x in set(p) if '/data/' in x and p.count(x)>1]
+    check(f'two scans of {n}: files read again',again,[])
 LISTS=True
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
