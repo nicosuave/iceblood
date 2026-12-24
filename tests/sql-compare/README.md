@@ -95,7 +95,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
 - `made_extremes.py BIN SEED N`: `MIN`, `MAX`, `ARG_MIN` and `ARG_MAX` of texts that functions make, beside counts, lists and groups of the same texts. Run it on a build of tiny.sh too.
 - `gaps.py BIN SEED N`: intervals between moments: gaps by `LAG`, spans of groups, their least and greatest, order, groups and comparisons.
-- `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, with and without groups, filters, joins and unions, against DuckDB.
+- `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, and `arg_min` and the like by a number and then the string, with and without groups, filters, joins and unions, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.
 - `turned.py BIN SEED N`: random left and right joins of a small side with a larger one, on keys, ranges and `OR`, below and above other joins, aggregates, windows and limits, against DuckDB. It fails too when hardly any plan builds the kept side.

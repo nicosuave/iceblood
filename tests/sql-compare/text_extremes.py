@@ -1,5 +1,6 @@
 # text_extremes.py BIN SEED N: random MIN and MAX of strings against DuckDB, with and without groups, filters, FILTER clauses,
-# DISTINCT, joins and unions, also below a GROUP BY, count(DISTINCT) or join on the result. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
+# DISTINCT, joins and unions, also below a GROUP BY, count(DISTINCT) or join on the result,
+# and of the text of the row that a number and then the text itself put first. Strings come from dictionary and plain pages, share prefixes, and are empty, null or not ASCII.
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
@@ -18,6 +19,13 @@ def query():
     t = C(tables)
     s = lambda: C(['s', 's', 'z', "s || 'x'", 'upper(s)', 'left(z, 2)', "coalesce(s, 'none')"])
     agg = lambda: f"{C(['min', 'max'])}({C(['', '', '', 'DISTINCT '])}{s()}){C(['', '', '', f' FILTER (WHERE i % {C([2, 1000])} = 0)', ' FILTER (WHERE false)'])}"
+    def pick():
+        # The text of the row that a number and then the text itself put first.
+        e, k = s(), C(['i % 10', 'i % 3', 'g', 'CASE WHEN i % 7 = 0 THEN NULL ELSE i % 10 END', '(i % 5) * 0.5::DOUBLE - 1', "DATE '2025-01-01' + (i % 9)::INT", '(i % 10)::HUGEINT * 100000000000000000000'])
+        way = lambda: C(['', ' DESC']) + C(['', ' NULLS FIRST', ' NULLS LAST'])
+        f = C(['', '', f' FILTER (WHERE {e} IS NOT NULL)', f' FILTER (WHERE i % {C([3, 1000])} = 0)'])
+        return C([f'arg_min({e}, ({k}, {e})){f}', f"arg_max({e}, {{'a': {k}, 'b': {e}}}){f}", f'first({e} ORDER BY {k}{way()}, {e}{way()}){f}', f'last({e} ORDER BY {k}{way()}, {e}{way()}){f}', f"({C(['min', 'max'])}({{'a': {C(['i % 10', 'g'])}, 'b': {e}}}){f}).{C('ab')}"])
+    if R.random() < .4: agg = pick
     aggs = ', '.join([agg() for _ in range(R.randrange(1, 4))] + C([[], ['count(s)'], ['count(*)', 'max(i)'], ['any_value(g)'][:0]]))
     source = C([t, t, t, f'(SELECT * FROM {t} UNION ALL SELECT * FROM {C(tables)})', f'(SELECT a.i, a.g, b.s, a.z FROM {t} a JOIN {C(tables)} b ON a.i = b.i)', f'(SELECT i, g, max(s) s, min(z) z FROM {t} GROUP BY i, g)'])
     where = C(['', '', f'WHERE i % {C([2, 500])} = 1', "WHERE s > '5'", 'WHERE false'])
