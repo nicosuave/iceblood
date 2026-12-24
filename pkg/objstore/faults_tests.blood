@@ -492,6 +492,96 @@ test "a range that goes past the end of its object isn't asked for again" {
     }
 }
 
+test "a loop takes over the idle connection of another" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(start(1), 2)?
+        defer p.close()
+        let s: Fake = open_store([])?
+        for k in [0u64, 1, 1, 0] {
+            p.loops[k].with(|mut l: Loop| {
+                l.submit(0, PLACE, one_read(1000))?
+                let f: Fetched = finish(mut l, mut s)?
+                assert f.status == 0 && holds(f.bytes, 1000, 0)
+            })
+        }
+        assert s.asks.len() == 4 && s.peers.len() == 1
+    }
+}
+
+test "a request that waits for its connection goes out over one that another loop left" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(start(1), 2)?
+        defer p.close()
+        let s: Fake = open_store([])?
+        // Opening a connection takes loop 1 a second, and loop 0 no time.
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000 })
+        p.loops[1].with(|mut l: Loop| {
+            l.submit(0, PLACE, one_read(1000))?
+            assert l.next(0)? is .None && is_dialing_for(l, 0)
+        })
+        std.sim.Env.set_net_faults(std.sim.NetFaults {})
+        p.loops[0].with(|mut l: Loop| {
+            l.submit(0, PLACE, one_read(1000))?
+            let _ = finish(mut l, mut s)?
+        })
+        p.loops[1].with(|mut l: Loop| {
+            let f: Fetched = finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0) && s.peers.len() == 1
+            // Its own connection is open by now, and both carry the next two requests.
+            std.sim.Env.advance(std.time.seconds(1))
+            assert l.next(0)? is .None
+            for i in 0..2u64 { l.submit(i, PLACE, one_read(1000))? }
+            for _ in 0..2u64 { assert finish(mut l, mut s)?.status == 0 }
+            assert l.stats.retries == 0
+        })
+        assert s.asks.len() == 4 && s.peers.len() == 2
+    }
+}
+
+test "a connection that the store closed on the shelf costs no try" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let p: Pool = Pool.open(start(1), 2)?
+        defer p.close()
+        let s: Fake = open_store([])?
+        p.loops[0].with(|mut l: Loop| {
+            l.submit(0, PLACE, one_read(1000))?
+            let _ = finish(mut l, mut s)?
+        })
+        std.sim.NetCtrl.close(s.peers[0].fd, std.sim.ClockCtrl.peek_ns())?
+        s.peers.clear()
+        p.loops[1].with(|mut l: Loop| {
+            l.submit(0, PLACE, one_read(1000))?
+            let f: Fetched = finish(mut l, mut s)?
+            assert f.status == 0 && holds(f.bytes, 1000, 0)
+        })
+        assert s.peers.len() == 1
+    }
+}
+
+test "connections dialed ahead carry the requests that come after" {
+    // Requests that come before the dialing has ended wait for it, and those after it find open connections.
+    for turns in [0u64, 1, 50] {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+            let l: Loop = Loop.open(start(1), 8)?
+            defer (move l).close()
+            let s: Fake = open_store([])?
+            // As a catalog gives it: what the user names is a server of its own, see [[is_reserved]].
+            add_grant(mut l, Grant { prefix: "s3://bucket/", cfg: l.cfg.clone(), whose: "A", home: true }, 0)
+            warm(mut l, Ahead { url: PLACE, config: l.cfg.clone(), conns: 3 })
+            assert l.busy == 0 && l.conns.len() == 3
+            l.submit(9, PLACE, one_read(1000))?
+            for _ in 0..turns { s.turn() }
+            assert finish(mut l, mut s)?.id == 9
+            for i in 0..3u64 { l.submit(i, PLACE, one_read(1000))? }
+            for _ in 0..3u64 {
+                let f: Fetched = finish(mut l, mut s)?
+                assert f.status == 0 && holds(f.bytes, 1000, 0)
+            }
+            assert s.asks.len() == 4 && s.peers.len() == 3 && l.stats.retries == 0
+        }
+    }
+}
+
 test "a catalog that signs requests signs listings too" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
         let cfg: StoreConfig = start(1)
@@ -650,6 +740,27 @@ priv fn heard(answer: str, tries: u32) -> Fetched needs { objstore.Host, std.sys
     fail .Http { url: "", status: FAULT_TIMEOUT }
 }
 
+test "a request that gets no answer is sent again after its first wait, then after twice as long" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        // The store takes the connections and says nothing.
+        for (first, tries, least) in [(2_000u64, 1u32, 2_000u64), (2_000, 3, 14_000), (40_000, 3, 160_000), (0, 1, 60_000)] {
+            let l: Loop = Loop.open(start(1), 4)?
+            defer (move l).close()
+            let s: Fake = open_store([])?
+            let from: u64 = std.sys.Clock.now()
+            l.submit_call(7, Request { url: "http://store:$PORT/x", tries: tries, first_wait_ms: first })?
+            let f: Option<Fetched> = .None
+            while f is .None {
+                while (try std.sim.NetCtrl.accept(s.door, true, std.sim.ClockCtrl.peek_ns(), false)) is .Ok(_) {}
+                f = l.next(100)?
+            }
+            let took: u64 = (std.sys.Clock.now() - from) / 1_000_000
+            assert f is .Some(x) && x.status == FAULT_TIMEOUT && took >= least && took < least + 4_000
+            std.sim.NetCtrl.close(s.door, std.sim.ClockCtrl.peek_ns())?
+        }
+    }
+}
+
 test "a server that never gets past interim answers is given up" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
         let interim: str = "HTTP/1.1 100 Continue\r\n\r\n"
@@ -758,5 +869,22 @@ test "an idle loop's reads on the side leave the whole limit to other loops" {
             }
         })
         assert s.asks.len() - before == 8
+    }
+}
+
+test "a connection is noted once, with how long it took" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 4)?
+        defer (move l).close()
+        l.noted = .Some(Noted {})
+        let s: Fake = open_store([])?
+        for i in 0..2u64 {
+            l.submit(i, PLACE, one_read(1000))?
+            let _ = finish(mut l, mut s)?
+        }
+        let spans: Vec<trace.Span> = match l.noted { .Some(n) => n.spans.clone(), .None => [] }
+        let opened: Vec<trace.Span> = [x.clone() for x in spans if x.name == "connect"]
+        assert spans.len() == 3 && opened.len() == 1
+        assert opened[0].get(trace.TCP) is .Some(_) && opened[0].failed.len() == 0
     }
 }

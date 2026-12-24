@@ -141,7 +141,7 @@ def ours(q):
 def one(i):
     q=G(random.Random(seed*1000003+i)).top()
     cur=con.cursor()
-    import threading; tm=threading.Timer(6,cur.interrupt); tm.start()
+    import threading; tm=threading.Timer(30,cur.interrupt); tm.start()
     try: exp=[[txt(v) for v in r] for r in cur.execute(q).fetchmany(400000)]; ex=None
     except Exception as e: exp=None; ex=str(e)[:160]
     tm.cancel()
