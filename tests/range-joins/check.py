@@ -91,6 +91,12 @@ SHAPES = [
     ('three ranges and a key', SUM + f's JOIN t3 t ON s.k = t.k AND {ON}', 12),
     ('200 ranges on six days', SUM + f's JOIN t200 t ON {ON}', 24),
     ('200 ranges on six days and a key', SUM + f's JOIN t200 t ON s.k = t.k AND {ON}', 24),
+    ('three ranges, computed ends', SUM + 's JOIN t3 t ON s.ts >= t.x AND s.ts < t.x + INTERVAL 1 DAY', 12),
+    ('three ranges, a cast of the column', SUM + 's JOIN t3 t ON s.ts::DATE BETWEEN t.x AND t.y - 1', 12),
+    ('three days, a cast of the column', SUM + 's JOIN t3 t ON s.ts::DATE = t.x', 12),
+    ('three days through a view', 'WITH w AS (SELECT ts::DATE d, v FROM s) ' + SUM + 'w JOIN t3 t ON w.d = t.x', 12),
+    ('EXISTS over three ranges', SUM + f's WHERE EXISTS (SELECT 1 FROM t3 t WHERE {ON})', 12),
+    ('LEFT JOIN of three ranges', SUM + f't3 t LEFT JOIN s ON {ON}', 12),
 ]
 
 

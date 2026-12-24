@@ -77,6 +77,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sorted_groups.py BIN SEED N`: `GROUP BY` several keys over input sorted by one of them, against DuckDB. Run it on a build of tiny.sh as well, which partitions and merges small tables.
 - `groups.py BIN SEED N`: joins grouped by keys computed from one table, with HAVING of all kinds.
 - `stars.py BIN SEED N`: GROUP BY ALL, ORDER BY ALL, and `*` with EXCLUDE, REPLACE and RENAME. Run it and `texts.py` on a build of `tiny.sh` too, or small tables never take the new ways.
+- `extracts.py BIN SEED N`: JSON extractions above joins, `UNION ALL` and groupings, some from malformed documents that a join drops or keeps, against DuckDB and `--without extracts`. Run it on a build of tiny.sh too.
 - `events_mk.py OUT`: a wide events table partitioned by hour, in time order and sorted by event. `events_distinct.sql` groups it by event with two `count(distinct)` of strings.
 - `events_small_mk.py OUT`: one hour of the events table of `events_mk.py` as 40 files. `events_by_screen.sql` filters it by hour and event, and groups by two JSON fields.
 - `lake_mk.py SRC NAME`: a folder of Parquet files as Iceberg tables in lake/NAME. `lake_s3_mk.py SRC NAME`: the same with s3:// paths, in the folder that apps/s3sim serves (`S3_DIR`, else ./s3).
