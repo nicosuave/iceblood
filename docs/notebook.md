@@ -1,6 +1,6 @@
 # Notebook
 
-`iceblood notebook [FILE]` opens a native window with SQL and Markdown cells. A notebook is a plain `.sql` file: it diffs cleanly and `iceblood --file` runs it unchanged. The options of the command line (`--folder`, `--memory`, `--no-init`, and so on) apply, and `~/.iceblood/init.sql` runs first.
+`iceblood notebook [FILE]` opens a native window with SQL and Markdown cells. A notebook is a plain `.sql` file: it diffs cleanly, and `iceblood --file` runs it unchanged unless its cells read each other or use inputs. The options of the command line (`--folder`, `--memory`, `--no-init`, and so on) apply, and `~/.iceblood/init.sql` runs first.
 
 The window is a separate program written with Blood's UI package. Build it next to `iceblood`:
 
@@ -19,7 +19,10 @@ apps/notebook/build.sh iceblood-notebook --release     # opened by `iceblood not
 
 - **SQL**: One cell per statement. A cell may hold several statements while it is edited; it shows the result of the last one that returns rows, and saving splits them.
 - **Markdown**: Headings, lists, quotes, code, links, and emphasis. Double-click to edit.
+- **Titles**: Double-click a title, or *Rename* in the cell menu. The first title also names the cell (`Sales by day` becomes `sales_by_day`); double-click the name to change it. References in other cells are not renamed.
+- **References**: A named cell can be read like a table: `SELECT * FROM by_region` runs with the statement of `by_region` as a CTE, and with those of the cells that it reads. The name takes precedence over a table; qualify the table (`main.by_region`) to reach it. The cell must be a single query. Nothing is materialized, so the cell read runs again each time.
 - **Session state**: All cells share one session, so temporary tables, variables, `USE`, `ATTACH`, and open transactions carry over in the order the cells run.
+- **Completion**: Keywords, functions, tables, namespaces, and columns appear while typing. Up and Down choose, Tab or Enter inserts, Escape closes, and Ctrl-Space opens the list. Not available while a statement runs.
 - **Errors**: Shown under the cell with line and column. *Run all* stops at the first failing cell.
 - **Cancellation**: *Stop* cancels the running statement and keeps the session.
 
@@ -41,7 +44,7 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 | `-- @name [Title]` | Cell name and title |
 | `-- bar { x: "region", y: "total" }` | Chart of the result, see [Charts](#charts) |
 | `-- key: value` | Cell settings, kept as written but not used yet |
-| `/* input ... */` | Input cell, kept as written but not shown as a control yet |
+| `/* input ... */` followed by `;` | Input cell, see [Inputs](#inputs) |
 
 ## Results
 
@@ -50,7 +53,51 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 - **Sorting**: Click a column header for ascending, descending, and original order. Applies to the received rows.
 - **Search**: Filters the received rows, ignoring case.
 - **Copy**: Copies the visible rows with a header as tab-separated text.
+- **Export**: *Export result* in the cell menu writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
+
+## Pivot tables
+
+*Pivot* above a result groups the received rows by the values of columns:
+
+| Field | Meaning |
+|---|---|
+| Rows, Columns | Any number of columns each. Up to 200 columns are shown |
+| Value | The column that is aggregated; without one, rows are counted |
+| Show | `Count`, `Count distinct`, and for numeric values `Sum`, `Average`, `Min`, `Max` |
+
+Totals of rows and columns are aggregated from the underlying values, not from the cells of the pivot table. Sorting and copying work as in the table. The pivot table is kept while the notebook is open, but not saved in the file.
+
+## Inputs
+
+An input cell is a control whose value statements use as `{{name}}`:
+
+```sql
+/* input
+name: grain
+label: Time grain
+type: dropdown
+options: [day, week, month]
+default: month
+*/
+;
+
+SELECT date_trunc({{grain}}, day) AS bucket, sum(total) AS total FROM orders GROUP BY ALL;
+```
+
+| Type | Options | Literal in SQL |
+|---|---|---|
+| `text` | | `'O''Brien'` |
+| `number` | | `12.5` |
+| `slider` | `min` (0), `max` (100), `step` (1) | `30` |
+| `dropdown` | `options` | `'month'`, or `7` if all options are unquoted numbers |
+| `multiselect` | `options`, `default` as a list | `('east', 'west')` |
+| `date` | | `DATE '2026-01-31'` |
+| `checkbox` | | `TRUE`, `FALSE` |
+
+- **Values** are inserted as literals and never as SQL text. `{{name}}` inside strings and comments is left as written. An empty value is an error, or `NULL` with `optional: true`.
+- **Changes** rerun the cells that use the input, directly or through a cell they read, if they have run before. They are not saved; the file holds only `default`.
+- **Definition**: *Edit definition* in the cell menu, or double-click the label.
 
 ## Charts
 
@@ -101,6 +148,6 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, chart options (labels, sorting, scales), pivot tables, input cells, references to other cells, completion, and export are not implemented.
+- Other chart types, chart options (labels, sorting, scales), and chart-only cells (`dataset:`) are not implemented.
 - Emphasis is shown in a lighter color instead of italics.
 - Light or dark mode follows the system when the window opens, and can be switched in the sidebar.
