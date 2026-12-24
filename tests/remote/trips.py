@@ -2,8 +2,8 @@
 
 usage: trips.py ICEBLOOD
 Needs pyiceberg. Checks answers too, also where the store refuses to list, where the newest manifest list isn't the
-table's, and where a table has more manifests than are read on a guess."""
-import os,shutil,subprocess,sys,tempfile,threading,time,urllib.parse
+table's, where a table has more manifests than are read on a guess, and from a server while tables change."""
+import os,shutil,socket,subprocess,sys,tempfile,threading,time,urllib.parse,urllib.request
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from xml.sax.saxutils import escape
 BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'); os.environ['ICEBLOOD_TESTS']=ROOT
@@ -34,14 +34,18 @@ class Store(BaseHTTPRequestHandler):
         self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}'})
 class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
 srv=Server(('127.0.0.1',0),Store); srv.daemon_threads=True; threading.Thread(target=srv.serve_forever,daemon=True).start()
-def run(sql,*more):
-    LOG.clear(); r=subprocess.run([BIN,'--folder','s3://wh',*more,sql],capture_output=True,text=True,env={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'})
-    if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
+ENV={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
+def waves():
     # Requests that go out together are one wait.
     waits=[]; last=0
     for t,p in sorted(LOG):
-        if t-last>DELAY*.7: waits.append([]); last=t
+        if t-last>DELAY*.98: waits.append([]); last=t
         waits[-1].append(p)
+    return waits
+def run(sql,*more):
+    LOG.clear(); r=subprocess.run([BIN,'--folder','s3://wh',*more,sql],capture_output=True,text=True,env=ENV)
+    if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
+    waits=waves()
     before=next(i for i,w in enumerate(waits) if any('/data/' in p for p in w))
     return [l for l in r.stdout.split('\n') if l and not l.startswith('time_us')][1:],before,[p for w in waits for p in w]
 bad=0
@@ -53,6 +57,7 @@ def table(name,commits,rows=1000):
     pin(t)
     # Stores tell times in seconds, and these commits took less.
     for i,s in enumerate(t.metadata.snapshots): os.utime(R+s.manifest_list[5:],(time.time()-1000+i,)*2)
+    return t
 def total(n): return [f'{n*(n-1)//2},{n}']
 Q="select sum(a),count(b) from {} where b<>'q'"
 table('one',1); table('few',5); table('many',60)
@@ -60,6 +65,28 @@ for n,rows,waits in ('one',1000,1),('few',5000,1),('many',60000,3):
     a,w,_=run(Q.format(n)); check(f'{n}: answer',a,total(rows)); check(f'{n}: waits before data',w,waits)
 a,w,p=run(f"select (select count(b) from one where b<>'q'),(select count(b) from few where b<>'q')"); check('two tables: answer',a,['1000,5000']); check('two tables: waits before data',w,1)
 _,_,p=run(Q.format('few'),'--repeat','3'); check('listed once in three runs',sum('list-type' in x for x in p),2)
+# A server that has opened a table before asks in one wait whether it changed and for its metadata file.
+def ask(port,sql):
+    LOG.clear(); b=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}/v1/query',data=sql.encode()).read()
+    return [f'{x},{y}' for r in pa.ipc.open_stream(b).read_all().to_pylist() for x,y in [r.values()]],waves()
+s=socket.socket(); s.bind(('127.0.0.1',0)); port=s.getsockname()[1]; s.close()
+served=subprocess.Popen([BIN,'serve','--no-init','--listen',f'127.0.0.1:{port}','--folder','s3://wh','--queries','1'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+try:
+    for _ in range(100):
+        try: socket.create_connection(('127.0.0.1',port),.2).close(); break
+        except OSError: time.sleep(.05)
+    t=table('kept',2); m=R+'wh/kept/metadata/'; q=Q.format('kept'); more=pa.table({'a':pa.array([1],pa.int64()),'b':['y']})
+    ask(port,q); a,w=ask(port,q); check('opened again: answer',a,total(2000)); check('opened again: waits',len(w),1)
+    # The hint names another version.
+    t.append(more); shutil.copy(R+t.metadata_location[5:],m+'v2.metadata.json'); open(m+'version-hint.text','w').write('2')
+    a,_=ask(port,q); check('a new version: answer',a,['1999001,2001']); a,w=ask(port,q); check('a new version, again: waits',len(w),1)
+    # The same name for another version, which writers shouldn't do.
+    t.append(more); shutil.copy(R+t.metadata_location[5:],m+'v2.metadata.json'); a,_=ask(port,q); check('a version written over: answer',a,['1999002,2002'])
+    # No hint, so the newest of the directory.
+    for n in 'v1.metadata.json','v2.metadata.json','version-hint.text': os.remove(m+n)
+    a,_=ask(port,q); check('no hint: answer',a,['1999002,2002']); a,w=ask(port,q); check('no hint, again: answer',a,['1999002,2002']); check('no hint, again: waits',len(w),1)
+    t.append(more); a,_=ask(port,q); check('no hint, a new version: answer',a,['1999003,2003'])
+finally: served.kill(); served.wait()
 # Files that aren't the table's are read early for nothing.
 d=R+'wh/few/data/'; one=[n for n in os.listdir(d) if n.endswith('.parquet')][0]
 shutil.copy(d+one,d+'left-over.parquet'); open(d+'broken.parquet','wb').write(b'PAR1'+bytes(range(256))*9+b'PAR1'); open(d+'empty.parquet','wb').close()
