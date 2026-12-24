@@ -258,8 +258,12 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 
 ## Sidebar
 
-- **Files**: Folders and `.sql` and `.sqlnb` files below the notebook's folder, without hidden ones. Search covers the names in opened folders.
+- **Files**: Folders and `.sql` and `.sqlnb` files below the notebook's folder. Search covers the names in opened folders.
+  - Hidden folders, macOS packages (`.app`, `.framework`, and so on), and folders without a notebook at any depth are left out. Open folders and those created in the window stay listed.
+  - Folders are read ahead, 2,000 at most, nearest first. Those beyond, and those directly in the home directory or above it, are read when they are opened and listed without knowing whether they hold a notebook.
+  - A window opened from the Finder without a file starts in `~/iceblood`, which is created with the first notebook.
   - **+**: *New notebook*, *New folder*, and *Open*, which takes a path. The menu of a folder creates notebooks and folders in it.
+  - A notebook saved without a name is called `Untitled.sql`. Files called just `.sql` are listed, so that they can be renamed.
   - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. Deleting is permanent.
   - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
@@ -329,4 +333,5 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 - A change of the system's appearance is noticed when the next window opens.
 - Blood's `ui` package does not report the phases of trackpad gestures. A pause of 200 ms (500 ms for a notched wheel) ends a gesture.
 - On macOS, `ui` draws emoji inside text without color. Table cells and code show them as separate color glyphs; Markdown and labels do not.
+- `ui` does not report full screen. On macOS, a window as wide as the display that reaches over the menu bar counts as such, and its sidebar button moves to the edge.
 - Accessibility elements expose their name as the value, not as the title.
