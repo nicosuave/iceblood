@@ -1,13 +1,19 @@
 #!/bin/sh
 # launch.sh DIR [SECONDS]: opens a notebook with the iceblood and iceblood-notebook in DIR, and fails if the window
-# doesn't stay open for SECONDS (15). Needs a desktop. Prints the crash report on macOS.
+# doesn't stay open for SECONDS (15). Needs a desktop. On macOS it prints the crash report, and measures the window's
+# buttons in a screenshot (buttons.py), with FULL=1 also in full screen, for which the terminal needs the permission to
+# control the computer. ZOOM is the notebook's zoom in percent, SHOT a file for the last screenshot.
 set -u
+here=$(cd "$(dirname "$0")" && pwd)
 dir=$(cd "$1" && pwd)
 for_s=${2:-15}
 at=$(mktemp -d)
 printf -- '-- Numbers\nselect x, x %% 7 as y from generate_series(1, 20000) t(x);\n' > "$at/numbers.sql"
+# The settings are read from the home folder.
+mkdir "$at/.iceblood"
+printf 'appearance = light\nzoom = %s\n' "${ZOOM:-100}" > "$at/.iceblood/notebook.settings"
 touch "$at/before"
-"$dir/iceblood" notebook --no-init --folder "$at" "$at/numbers.sql" > "$at/log" 2>&1 &
+HOME=$at "$dir/iceblood" notebook --no-init --folder "$at" "$at/numbers.sql" > "$at/log" 2>&1 &
 pid=$!
 n=0
 while [ $n -lt "$for_s" ]; do
@@ -24,7 +30,35 @@ while [ $n -lt "$for_s" ]; do
   fi
 done
 echo "the window stayed open for $for_s s"
-[ -z "${SHOT:-}" ] || screencapture -x "$SHOT"
+code=0
+if [ "$(uname)" = Darwin ]; then
+  cat > "$at/place.js" <<'JS'
+ObjC.import('AppKit')
+ObjC.import('CoreGraphics')
+function run(argv) {
+  const all = ObjC.deepUnwrap(ObjC.castRefToObject($.CGWindowListCopyWindowInfo(1, 0)))
+  const ours = all.filter(w => w.kCGWindowOwnerPID == argv[0]).map(w => w.kCGWindowBounds)
+  const b = ours.sort((a, b) => b.Width * b.Height - a.Width * a.Height)[0]
+  return [b.X, b.Y, b.Width, $.NSScreen.mainScreen.backingScaleFactor].join(' ')
+}
+JS
+  # measure [full]: X, Y, width and scale are those of the program's largest window.
+  measure() {
+    place=$(osascript -l JavaScript "$at/place.js" "$(pgrep -P $pid)")
+    screencapture -x "$at/shot.png"
+    sips -s format bmp "$at/shot.png" --out "$at/shot.bmp" >/dev/null
+    # shellcheck disable=SC2086
+    python3 "$here/buttons.py" "$at/shot.bmp" $place "$@" || code=1
+  }
+  measure
+  if [ -n "${FULL:-}" ]; then
+    echo "in full screen:"
+    osascript -e 'tell application "System Events" to keystroke "f" using {command down, control down}' || code=1
+    sleep 4
+    measure full
+  fi
+  [ -z "${SHOT:-}" ] || cp "$at/shot.png" "$SHOT"
+fi
 pkill -P $pid
 wait $pid 2>/dev/null
-exit 0
+exit $code
