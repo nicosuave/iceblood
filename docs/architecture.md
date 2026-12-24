@@ -314,7 +314,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 - **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
 - **Approximate aggregates**: HyperLogLog with 4,096 registers and KLL quantile sketches ([sketch.blood](../pkg/exec/sketch.blood)).
 - **Sort**: On normalized key words. Small limits use a heap per worker; large ones derive a cutoff from a histogram of the keys and discard rows beyond it ([sort.blood](../pkg/exec/sort.blood), [cutoff.blood](../pkg/exec/cutoff.blood)).
-- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
+- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). A partition larger than memory is split into ranges of its first sort key, evaluated one after the other with counts, sums and the last few values carried over ([window_ranges.blood](../pkg/exec/window_ranges.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
 
 ## Memory and spilling
 
@@ -388,7 +388,7 @@ flowchart LR
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
-- **Operators that can't spill**: Non-equi joins, windows without `PARTITION BY`, and `list()` without `GROUP BY`. The server holds complete results in memory.
+- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) lists those that don't). The server holds complete results in memory.
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 
