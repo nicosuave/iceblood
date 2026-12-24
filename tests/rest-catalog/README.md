@@ -33,3 +33,8 @@ not at all to a catalog that is slow throughout. It takes 5 seconds.
 answer has arrived in full, and that a repeat without a change opens none. It takes 10 seconds.
 
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).
+
+`upserted.py /path/to/iceblood SEED ROUNDS` queries one server while other processes commit upserts (data and equality deletes in one
+snapshot), position deletes, updates, compactions, rollbacks and column changes, or replace a table, and compares with DuckDB, also for earlier
+snapshots and during a commit. It checks the kept index of deleted keys and planning on metadata that is still being validated. Needs
+`pip install moto[server] pyiceberg duckdb`. 100 rounds are about 600 queries and take a minute.
