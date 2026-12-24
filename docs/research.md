@@ -11,7 +11,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [CPU and I/O scheduling](research/cpu-io-scheduling.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -74,6 +74,23 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
 | R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it can only be seen and measured on real S3, where we never ran. D's is an open pull request |
 
+## Worker and I/O scheduling
+
+Ranked by expected gain. Sources, commits and measurements: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| H1 | Idle workers block and are woken per unit of work (D `task_scheduler.cpp`, CH `ExecutorTasks.cpp`) | D checks for completion under the completion's own lock before it parks. CH wakes one thread, which wakes the next | **Missing:** an idle worker sleeps 50 µs and rescans under the scan's mutex, or polls its own loop for 2 ms. Link-bound scan, 3 cores: 16 workers use 2.7 times the CPU of one, and a 2 ms sleep removes two thirds of the excess |
+| H2 | Workers per scan grow with runnable work (CH lazy CPU slots, Trino `SplitConcurrencyController`, Velox `ScaledScanController`) | CH stops when threads are idle. Trino caps growth by free memory | **Missing:** every scan starts all workers. At 88 MB/s one worker is as fast as 16 |
+| H3 | Receiving goes on while all workers decode (D ASYNC pool, CH I/O runner, AnyBlob retrievers) | CH: one privileged row group, against deadlock on a full budget | **Missing:** a worker's sockets wait until it has decoded its unit. Any worker may decode what landed. Needs a trial above 1 GB/s |
+| H4 | CPU slots shared by running queries, returned while blocked (CH `ConcurrencyControl`, Trino `FairScheduler`) | CH: at least one slot a query; nested executors don't count twice | **Missing:** each query's worker count is fixed when its engine process starts |
+| H5 | Retrieval held to the speed of processing (AnyBlob 4.3, SR `connector_scan_operator.cpp`) | SR keeps a floor on slow storage | **Differs:** bounded by the scan's memory budget only. Costs memory, not time |
+| H6 | Units shrink toward the end of a scan (Umbra, 2 ms morsels) | | **Missing:** row groups are split evenly at the start (R12) |
+| H7 | Time slices, with priority falling by CPU time used (Umbra, SR driver queue, Trino) | SR: a level that was long empty is caught up | Different by design: queries are processes, so the operating system does it |
+| H8 | Queues by cached bytes and NUMA node, with stealing (D `scan_affinity_queue.cpp`, HyPer) | D: a window of 256 jobs, and a pass over all shards before giving up | **Missing:** one queue and one mutex a scan. For warm data on many cores |
+| H9 | Pin workers to cores (D `pin_threads`) | From 64 threads, Linux with glibc, a wide enough affinity mask, never I/O threads | **Missing**, for machines of that size only |
+| H10 | io_uring for sockets | | **Set aside:** its authors measured 1.1 times as a drop-in for epoll, and TLS still copies |
+
 ## Pruning by predicates
 
 | # | Technique and source | Safeguards in the source | Status |
@@ -122,7 +139,7 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | I15 | Changes between two snapshots (DI 1372) | | **Missing** |
 | I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
 | I17 | Start scans while manifests are still being read (SR 73851) | | **Partly:** where the scan has a limit that any rows meet, also behind a filter (`engine/turns.blood`): the files of the first manifests (two a worker) are scanned before the others are listed, then those of eight times as many, and so on. On purpose in turns instead of side by side, since a scan has to know its files. Not with deletes, which are matched to all files at once. Other queries read all manifests first: 50,000 files in 100 manifests take about 0.3 s of a cold 0.45 s query, of which three round trips would remain |
-| I18 | Never poll for planning's results (SR 81855) | | Built: planning waits for its reads. The scan's own scheduler sleeps 50 µs at one place when it has nothing to do |
+| I18 | Never poll for planning's results (SR 81855) | | Built: planning waits for its reads. The scan's own scheduler still polls (H1) |
 | I19 | Estimate a scan by the rows left after pruning (D 28793) | | Built: from the files that the filter leaves (`stats.blood`) |
 | I20 | Key ranges, not only distinct counts, once an earlier join has cut a dimension down (CH 137422) | | Different by design: such a join has run by then and its real size counts (J12). Inputs still to come are estimated by bounds and distinct counts |
 | I21 | Histograms for skewed columns (SR 87301) | Rows divided by distinct values was up to 1,000 times too low | **Missing** |
