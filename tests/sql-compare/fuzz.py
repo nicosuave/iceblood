@@ -147,6 +147,8 @@ def one(i):
     tm.cancel()
     if exp is not None and len(exp)>=300000: return i,q,'big',''
     st,got=ours(q)
+    # The timer stopped DuckDB, which says nothing about the query.
+    if ex and ex.startswith('INTERRUPT'): return i,q,'duck slow',''
     if exp is None: return i,q,'duckerr' if st!='ok' else 'only duck errs',ex
     if st!='ok': return i,q,('unsupported' if 'not supported' in st else st[:60] if 'TIMEOUT' in st else 'ERR'),st
     k=lambda rs:collections.Counter(tuple(norm(v) for v in r) for r in rs)
@@ -158,7 +160,7 @@ if __name__=='__main__':
     with ThreadPoolExecutor(3) as ex:
         for i,q,st,m in ex.map(one,range(N)):
             cnt[st]+=1
-            if st not in('same','duckerr','big'): out.write(f'#{i} {st}\n{q}\n{m}\n\n')
+            if st not in('same','duckerr','big','duck slow'): out.write(f'#{i} {st}\n{q}\n{m}\n\n')
     print('differences are in',out.name)
     print(dict(cnt))
     sys.exit(any(cnt[s] for s in cnt if s in('DIFF','ERR','only duck errs')))
