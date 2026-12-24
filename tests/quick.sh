@@ -9,6 +9,7 @@ echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] ||
 export -f one
 xargs -P"$(getconf _NPROCESSORS_ONLN)" -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 remote/trips.py
+server/descriptor_table.py
 sql-compare/words.py
 sql-compare/fuzz.py 1 600
 security/places.py
@@ -30,6 +31,7 @@ sql-compare/fuse.py 1 150
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
+sql-compare/text_extremes.py 1 100
 sql-compare/witness.py 1 100
 sql-compare/sorted_groups.py 1 150
 scan-random/extremes.py 1 60
@@ -53,6 +55,7 @@ sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/truths.py 1 100
 sql-compare/argmax.py 1 120
+sql-compare/unused_joins.py 1 200
 sql-compare/firstgroups.py 1 150
 sql-compare/late_cmp.py 1 60
 sql-compare/rounding.py 1 200
