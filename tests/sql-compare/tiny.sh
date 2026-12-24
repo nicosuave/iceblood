@@ -23,6 +23,8 @@ sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
+sed -i 's/^\(priv const PICKED: u64 = \).*/\116/; s/^\(priv const NEAR_ROWS: u64 = \).*/\1128/; s/^\(priv const ROUND: u64 = \).*/\1256/' pkg/exec/window_rows.blood
+sed -i 's/^\(priv const FEW_WORDS: u64 = \).*/\18/; s/^\(priv const DIGIT: u64 = \).*/\14/; s/^\(priv const SHORT_DIGIT: u64 = \).*/\13/' pkg/exec/word_order.blood
 sed -i 's/^\(priv const SHARED_FRAME: i64 = \).*/\1200/' pkg/exec/sliding.blood
 sed -i 's/^\(priv const KEPT_ELEMENTS: u64 = \).*/\1300/' pkg/exec/unnest_seen.blood
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
@@ -44,7 +46,7 @@ sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
 sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 = \).*/\14/' pkg/engine/window_limit.blood
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const MANY_WANTED: u64 = \).*/\12/; s/^\(priv const CUTOFF_BLOCK: u64 = \).*/\13/; s/^\(priv const CUTOFF_BUCKET: u64 = \).*/\11/' pkg/exec/cutoff.blood
-sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/; s/^\(priv const COUNTED_KEYS: u64 = \).*/\18/; s/^\(priv const LOW_BITS: u64 = \).*/\12/; s/^\(priv const KEYS_A_ROW: u64 = \).*/\1512/' pkg/exec/counted.blood
+sed -i 's/^\(priv const LOOKED_AT: u64 = \).*/\164/; s/^\(priv const COUNTED_KEYS: u64 = \).*/\18/; s/^\(priv const LOW_BITS: u64 = \).*/\12/; s/^\(priv const KEYS_A_ROW: u64 = \).*/\1512/; s/^\(priv const RADIX_LEAST: u64 = \).*/\14/' pkg/exec/counted.blood
 sed -i 's/^\(priv const MANY_GROUPS: f64 = \).*/\112.0/; s/^\(priv const QUICK_TABLE: f64 = \).*/\1100.0/' pkg/engine/together.blood
 sed -i 's/^\(priv const MAX_PAIRS: u64 = \).*/\164/' pkg/exec/worker.blood
 sed -i 's/^\(priv const LEAST_SPAN: u64 = \).*/\12/; s/^\(priv const SPAN_BITS: u64 = \).*/\11/' pkg/exec/spans.blood
