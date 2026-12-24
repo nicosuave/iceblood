@@ -11,7 +11,25 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md), [aggregation, sorting and windows](research/aggregation-sorting-windows.md), [query optimizers](research/query-optimizer.md), [expressions, strings and JSON](research/expressions-strings-json.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): 
+[ClickHouse](research/clickhouse.md), 
+[StarRocks](research/starrocks.md), 
+[DuckDB](research/duckdb.md), 
+[DuckDB Iceberg](research/duckdb-iceberg.md), 
+[full-text search](research/full-text-search.md), 
+[vector search](research/vector-search.md), 
+[table maintenance](research/table-maintenance.md), 
+[row patterns](research/match-recognize.md), 
+[JIT and SQL functions](research/jit.md), 
+[memory](research/memory.md), 
+[aggregation, sorting and windows](research/aggregation-sorting-windows.md), 
+[query optimizers](research/query-optimizer.md), 
+[expressions, strings and JSON](research/expressions-strings-json.md) and 
+[lakehouse engines](research/lakehouse-engines.md) and 
+[academic papers](research/academic.md).
+The [design](design.md) came before them; rows that come from it say "design" and its section.
+New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too.
+Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -507,6 +525,25 @@ Nothing on main writes data files yet. These hold for what will.
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Lakehouse engines
+
+The whole write-up on Trino, Spark, Snowflake, BigQuery, Redshift, Athena and Dremio, with a ranking: [research/lakehouse-engines.md](research/lakehouse-engines.md). TR and SP stand for pull requests of Trino and Spark. Statuses are from fee043c. Techniques with rows elsewhere: I10 (partition statistics), I11 (NDVs), I17, J3, J5, K3 and P15 (predicate cache), K7 (history), K8 (fully matching row groups), K10 (aggregates per file).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| LH1 | Result cache keyed by plan and Iceberg snapshots (Dremio; Snowflake and BigQuery by query text) | Views expanded, user in the key, 20 MB at most, written after streaming completes, one writer among duplicates; no volatile functions | **Missing** |
+| LH2 | Materialized aggregates combined with the table's delta at query time (BigQuery), refreshed by snapshot (Redshift, Dremio) | Redshift: `MIN`, `MAX`, `AVG`, `DISTINCT`, outer joins and windows refresh in full | **Missing.** K10 and E3 (partial aggregates cached per data file) are the first step |
+| LH3 | Joins, grouping and windows partition by partition (Spark's storage-partitioned joins) | Same transform on both sides, one partition spec, skewed partitions split | **Missing.** One of 16 partitions needs 82 MB where the whole grouping needs over 1 GB, and 23 of 398 MB for a join |
+| LH4 | A Bloom filter for each partition of a build side too big for one (SP 59866, 60752, 61217) | Off by default; folded to the target false-positive rate; the build side must be deterministic | **Missing.** Build sides of over 4 million rows get no Bloom filter (J3) |
+| LH5 | NDVs from the nearest ancestor snapshot (Trino's `getLatestStatisticsFile`) | Parent chain only | **Missing**, see I11: one appended row brings estimates back to those without statistics |
+| LH6 | Blocks of one manifest decoded in parallel (ours) | Split at Avro's sync markers | **Missing:** 20,000 files in one manifest take 46 ms with 4 workers, in 40 manifests 21 ms |
+| LH7 | Any deterministic predicate tested on dictionaries before data pages are fetched (BigQuery) | Every page dictionary-encoded; not for predicates that can fail or are true for NULL | **Partly:** value lists are (C6, J7). `LIKE`, regular expressions and functions run once a distinct text, but after the pages are read |
+| LH8 | Wait for a runtime filter by its expected benefit (TR 32994, open) | No extra wait under 100 MB or when under half the rows go; 10 s and a quarter of the work saved at most | **Differs:** decided by table sizes, see J2 |
+| LH9 | Top-N bound as a scan filter through joins and aggregations (TR 32250, 32663, open) | Inclusive; every 50 ms at most; not for floating point | Straight over a scan built, see L2. Through joins and aggregations not compared with the source |
+| LH10 | Manifest sampling over a byte budget (TR 30942, open) | Partitioned tables only; straddling manifests first | **Not worth it here:** the scan reuses the entries that statistics decoded |
+| LH11 | Automatic indexes from the workload (Starburst Warp Speed, Snowflake Optima), closed source | Dropped when unused | **Missing**, see P15 and K3 |
+| LH12 | Millisecond timestamp bounds from Java's `add_files` (Iceberg 19319, open) | Metrics recomputed | **Loses rows** until `repair_table` is run with `repair_column_metrics => true`. Not detected |
 
 ## Optimizer and statistics
 
