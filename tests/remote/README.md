@@ -35,6 +35,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `dictionaries.py ICEBLOOD BUCKETS [SEED [N]]`: random range queries on chunks whose writer gave the dictionary up part of the way, some with footers that misstate
   which pages use it, compared with DuckDB and with `--without dictionaries`, and LIMIT over such chunks in memory. Needs a running s3sim, `pyarrow` and `duckdb`.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
+- `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
+- `open_files.py ICEBLOOD`: a query with hard limits of 4096 to 64 open files and several numbers of workers, all of which must answer. Needs the table of `large_metadata.py`.
 - `receive_buffers.py ICEBLOOD FOLDER [SIM]`: whether sockets left alone during decoding cost time, by the size of TCP receive buffers. Needs root.
 - `connections.py ICEBLOOD [RTT_MS [WORKERS..]]`: connections and handshake waves of cold queries over a TLS store that limits connections as S3 does,
   and the same queries with free handshakes. Needs `pyiceberg` and `openssl`.
