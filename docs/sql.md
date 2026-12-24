@@ -135,7 +135,7 @@ SELECT [x * 2 FOR x IN [1, 2, 3] IF x > 1], list_transform([1, 2], lambda x: x +
 SELECT unnest([1, 2]), '[1, 2]'::INT[], '{a: 1}'::STRUCT(a INT);
 ```
 
-Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. Subqueries inside lambda expressions are not supported.
+Lists, structs, and maps can be compared, sorted, grouped, joined on, and unnested. `GROUP BY`, `DISTINCT`, and an ungrouped `max` or `min` of a struct with up to 8 scalar fields run on its fields as separate columns; other nested keys are serialized per row. Subqueries inside lambda expressions are not supported.
 
 ## Row pattern matching
 
