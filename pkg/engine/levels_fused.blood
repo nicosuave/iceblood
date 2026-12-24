@@ -1,0 +1,127 @@
+/// One grouping for several over the same shared query, where the keys of one include those of all others:
+/// `WITH j AS (...) ... (SELECT a, b, sum(x) FROM j GROUP BY a, b) ... (SELECT a, max(y) FROM j GROUP BY a)`. The query's rows go into
+/// grouping sets instead of a table, and the lesser sets are made from the groups of the greatest.
+///
+/// After the fusion of groupings in "Computation Reuse via Fusion in Amazon Athena" (Bruno et al., ICDE 2022), which groups by the
+/// same keys only. DuckDB materializes the query and scans it once for each reader. Sets that don't include each other stay apart:
+/// rows would be grouped by all keys of both first, which may be hardly fewer groups than rows.
+namespace engine
+
+/// A reader: its keys and aggregates, over the columns that the shared query itself has.
+priv struct LevelRead {
+    priv keys: Vec<(u64, exec.Ex)>,
+    priv aggs: Vec<exec.Agg>,
+}
+
+/// More readers than this would have each row's group carry too many aggregates.
+priv const MOST_LEVELS: u64 = 4
+
+priv fn fuse_levels(mut s: Statement) {
+    // Making a grouping doesn't change how many places read a query.
+    let all: Vec<u64> = uses_of(s)
+    for q in 0..s.shared.len() {
+        let uses: u64 = all[q]
+        if uses < 2 || uses > MOST_LEVELS { continue }
+        let reads: Vec<LevelRead> = []
+        level_reads(s.plan, q, s.columns, mut reads)
+        for p in s.params { level_reads(p.plan, q, s.columns, mut reads) }
+        for p in s.shared { level_reads(p, q, s.columns, mut reads) }
+        if reads.len() != uses { continue }
+        let keys: Vec<exec.Ex> = []
+        let aggs: Vec<exec.Agg> = []
+        let sets: Vec<Vec<u64>> = []
+        for x in reads {
+            let set: Vec<u64> = []
+            for (_, e) in x.keys {
+                let at: u64 = key_place(keys, e)
+                if at == keys.len() { keys.push(e.clone()) }
+                if !set.contains(at) { set.push(at) }
+            }
+            set.sort()
+            if !sets.contains(set) { sets.push(move set) }
+            for a in x.aggs { if agg_place(aggs, a) == aggs.len() { aggs.push(a.clone()) } }
+        }
+        if !sets.any(|x: Vec<u64>| -> bool { x.len() == keys.len() }) { continue }
+        let made = AggInfo { keys: [], aggs: [], sets: if sets.len() > 1 { sets.clone() } else { [] }, grouping: [] }
+        for e in keys { made.keys.push((added_column(mut s.columns, e.typ), e.clone())) }
+        for a in aggs { made.aggs.push(exec.Agg { id: added_column(mut s.columns, s.columns[a.id].typ), ..a.clone() }) }
+        // What tells the sets apart: which keys that not all have are left out.
+        if sets.len() > 1 { for k in 0..keys.len() { if !sets.all(|x: Vec<u64>| -> bool { x.contains(k) }) { made.grouping.push((added_column(mut s.columns, .Int), k)) } } }
+        s.plan = with_levels(s.plan, q, made, mut s.columns)
+        for p in mut s.params { p.plan = with_levels(p.plan, q, made, mut s.columns) }
+        for p in mut s.shared { p = with_levels(p, q, made, mut s.columns) }
+        s.shared[q] = Plan.Aggregate { input: s.shared[q].clone(), agg: move made }
+    }
+}
+
+priv fn added_column(mut columns: Vec<ColumnInfo>, t: exec.Type) -> u64 {
+    columns.push(ColumnInfo { name: "", typ: t })
+    columns.len() - 1
+}
+
+/// Where `e` is in `all`, or how many there are.
+priv fn key_place(all: Vec<exec.Ex>, e: exec.Ex) -> u64 {
+    for i in 0..all.len() { if all[i] == e { return i } }
+    all.len()
+}
+
+/// The same for an aggregate, whatever its number.
+priv fn agg_place(all: Vec<exec.Agg>, a: exec.Agg) -> u64 {
+    for i in 0..all.len() { if all[i].kind == a.kind && all[i].arg == a.arg && all[i].filter == a.filter { return i } }
+    all.len()
+}
+
+priv fn level_reads(p: Plan, q: u64, columns: Vec<ColumnInfo>, mut out: Vec<LevelRead>) {
+    if level_read(p, q, columns) is .Some(x) { out.push(move x) }
+    for i in p.inputs() { level_reads(i, q, columns, mut out) }
+}
+
+/// `p` as a reader of shared query `q`, if it is a grouping of all its rows whose aggregates take a few words a group.
+priv fn level_read(p: Plan, q: u64, columns: Vec<ColumnInfo>) -> Option<LevelRead> {
+    let .Aggregate { input, agg } = p else { return .None }
+    let (below, items): (Plan, Vec<(u64, exec.Ex)>) = if input is .Project { input: i, items } { (i.clone(), items.clone()) } else { (input.clone(), []) }
+    let .Shared { query, ids, from } = below else { return .None }
+    if query != q || agg.sets.len() > 0 || agg.keys.len() == 0 { return .None }
+    let cols: Vec<exec.Ex> = []
+    let named: Vec<u64> = ids.clone()
+    for k in 0..ids.len() { cols.push(exec.Ex.col(from[k], columns[ids[k]].typ)) }
+    for (id, e) in items {
+        named.push(id)
+        cols.push(e.replace(ids, cols[0..ids.len()].to_vec()))
+    }
+    let out = LevelRead { keys: [(id, e.replace(named, cols)) for (id, e) in agg.keys], aggs: [] }
+    for a in agg.aggs {
+        if !(a.kind is .Count | .Sum | .Min | .Max | .Avg) || a.distinct || a.second is .Some(_) { return .None }
+        out.aggs.push(exec.Agg { arg: [e.replace(named, cols) for e in a.arg], filter: [e.replace(named, cols) for e in a.filter], keep: .None, ..a.clone() })
+    }
+    if out.keys.any(|x: (u64, exec.Ex)| -> bool { x.1.draws() }) || out.aggs.any(|a: exec.Agg| -> bool { a.arg.any(|e: exec.Ex| -> bool { e.draws() }) || a.filter.any(|e: exec.Ex| -> bool { e.draws() }) }) { return .None }
+    .Some(move out)
+}
+
+/// `p` with its readers of shared query `q`, which now ends in the grouping `made`, taking their own groups from it.
+priv fn with_levels(p: Plan, q: u64, made: AggInfo, mut columns: Vec<ColumnInfo>) -> Plan {
+    let .Some(x) = level_read(p, q, columns) else { return p.over([with_levels(i, q, made, mut columns) for i in p.inputs()]) }
+    let from: Vec<u64> = []
+    let items: Vec<(u64, exec.Ex)> = []
+    let ids: Vec<u64> = []
+    let mine: Vec<u64> = []
+    for (id, e) in x.keys {
+        let at: u64 = key_place([k.clone() for (_, k) in made.keys], e)
+        mine.push(at)
+        from.push(made.keys[at].0)
+        ids.push(added_column(mut columns, columns[id].typ))
+        items.push((id, exec.Ex.col(ids[ids.len() - 1], columns[id].typ)))
+    }
+    for a in x.aggs {
+        from.push(made.aggs[agg_place(made.aggs, a)].id)
+        ids.push(added_column(mut columns, columns[a.id].typ))
+        items.push((a.id, exec.Ex.col(ids[ids.len() - 1], columns[a.id].typ)))
+    }
+    let all: Vec<exec.Ex> = []
+    for (id, k) in made.grouping {
+        from.push(id)
+        ids.push(added_column(mut columns, .Int))
+        all.push(exec.Ex.eq(exec.Ex.col(ids[ids.len() - 1], .Int), exec.Ex.int(if mine.contains(k) { 0 } else { 1 })))
+    }
+    Plan.Project { input: filter_over(.Shared { query: q, ids: move ids, from: move from }, all), items: move items }
+}

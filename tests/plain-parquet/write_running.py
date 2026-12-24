@@ -7,6 +7,7 @@ numbers that outgrow the type their column was given at first.
 
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -79,6 +80,33 @@ def check(binary, d):
         if got != want or not kept or kept[-1] > 4 * 122880:
             wrong += 1
             print("WRONG", q, want, got, "rows kept", kept, said.stderr[-300:])
+    spread = [q.format(t=t) for q, options, order in QUERIES if not options and not order]
+    for q in spread:
+        shutil.rmtree(f"{d}/files", ignore_errors=True)
+        said = subprocess.run([binary, "--no-init", "--workers", "4", f"copy ({q}) to '{d}/files' (format parquet, per_thread_output)"], capture_output=True, text=True)
+        total = "select count(*), bit_xor(hash(x::varchar)) from {} x"
+        try:
+            want = c.execute(total.format(f"({q})")).fetchone()
+        except duckdb.Error:
+            want = None
+        left = os.listdir(f"{d}/files") if os.path.exists(f"{d}/files") else []
+        got = c.execute(total.format(f"read_parquet('{d}/files/*.parquet')")).fetchone() if said.returncode == 0 else None
+        names = sorted(left) == sorted(f"data_{i}.parquet" for i in range(len(left)))
+        if got != want or not names or (want is None and left):
+            wrong += 1
+            print("WRONG", "per_thread_output", q, want, got, left, said.stderr[-300:])
+    # A killed process leaves nothing under the file's name.
+    for target, options in [("killed.parquet", ""), ("killed", "(format parquet, per_thread_output)")]:
+        p = subprocess.Popen([binary, "--no-init", "--workers", "4", f"copy (select r, repeat(s, 600) w from {t}) to '{d}/{target}' {options}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        begun = lambda: any(".killed" in f or f.startswith(".data") for _, _, files in os.walk(d) for f in files)
+        while p.poll() is None and not begun():
+            time.sleep(0.005)
+        p.kill()
+        died = p.wait() != 0
+        there = [f for f in (os.listdir(f"{d}/killed") if os.path.isdir(f"{d}/killed") else os.listdir(d)) if f.startswith(("killed.", "data_"))]
+        if not died or there:
+            wrong += 1
+            print("WRONG", "killed", target, died, there)
     # 500 MB in 122,880 rows: a worker sends them as smaller row groups, also those it has at the end.
     wide = f"select r, repeat(s, 600) w from {t} where r < 300000"
     said = subprocess.run([binary, "--no-init", "--workers", "4", "--memory", "8000", f"copy ({wide}) to '{out}'"], capture_output=True, text=True)
@@ -89,7 +117,7 @@ def check(binary, d):
     if got != want or largest > 300 << 20:
         wrong += 1
         print("WRONG", wide, want, got, "largest row group", largest, said.stderr[-300:])
-    print(f"{len(QUERIES) + len(UNIONS) + 1} queries, {wrong} wrong")
+    print(f"{len(QUERIES) + len(UNIONS) + len(spread) + 3} queries, {wrong} wrong")
     return wrong
 
 

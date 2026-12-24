@@ -71,8 +71,10 @@ for n in range(rounds):
     how = rnd.choice(["ctas", "insert", "partitioned"])
     ours = named(q, SRC, DIM)
     by = f" partitioned by (bucket({rnd.choice([4, 60])}, id))" if how == "partitioned" else ""
+    # Small files, so that several of them grow side by side.
+    if not by and rnd.random() < 0.6: by = f" with ('write.target-file-size-bytes' = '{rnd.choice([200_000, 2_000_000])}')"
     if how == "insert":
-        run(f"create table t{n} as select * from ({ours}) limit 0")
+        run(f"create table t{n}{by} as select * from ({ours}) limit 0")
         code, _, err = run(f"insert into t{n} {ours}", *memory)
     else: code, _, err = run(f"create table t{n}{by} as {ours}", *memory)
     if code:
@@ -89,7 +91,7 @@ for n in range(rounds):
     subprocess.run(["rm", "-r", f"{home}/t{n}"])
 
 # A failure in the last rows, after row groups have been written.
-run("create table broken as select id, k from " + SRC + " limit 0")
+run("create table broken with ('write.target-file-size-bytes' = '500000') as select id, k from " + SRC + " limit 0")
 code, _, err = run(f"insert into broken select id, case when id = {rows - 1} then error('late') else k end from {SRC}")
 left = [f for _, _, fs in os.walk(f"{home}/broken/data") for f in fs]
 if code == 0 or left: wrong += 1; print("a failed insert:", code, err.strip()[-200:], left)

@@ -9,9 +9,9 @@ Iceberg tables in every engine with DuckDB's default settings. Two configuration
 
 ## Results
 
-Geometric mean speedup of iceblood scanning Iceberg tables, and the number of queries on which it is slower (of 22 for TPC-H, 99 for TPC-DS):
+How many times faster iceblood is on Iceberg tables than DuckDB in each configuration (geometric mean of DuckDB's time divided by iceblood's; below 1x DuckDB is faster), and the number of queries on which iceblood is slower (of 22 for TPC-H, 99 for TPC-DS):
 
-| DuckDB configuration | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+| iceblood vs. DuckDB on | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
 |---|---:|---:|---:|
 | Iceberg | 1.57x (0) | 2.74x (0) | 4.84x (0) |
 | Iceberg, metadata cache | 1.44x (0) | 2.27x (0) | 3.63x (0) |
@@ -21,7 +21,7 @@ Geometric mean speedup of iceblood scanning Iceberg tables, and the number of qu
 
 Both engines scanning Parquet directly:
 
-| DuckDB configuration | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
+| iceblood vs. DuckDB on | TPC-H SF10 | TPC-DS SF10 | TPC-DS SF1 |
 |---|---:|---:|---:|
 | Parquet | 1.25x (0) | 1.64x (1) | 1.90x (0) |
 | Parquet, metadata cache | 1.16x (5) | 1.36x (10) | 1.15x (29) |
