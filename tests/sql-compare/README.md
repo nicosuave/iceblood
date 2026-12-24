@@ -86,6 +86,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sets.py BIN SEED N`: random chains of INTERSECT, EXCEPT and UNION. `roll.py BIN SEED N`: random ROLLUP, CUBE and GROUPING SETS. `OPTS="--memory 1 --temp DIR"` adds options.
 - `distincts.py BIN SEED N`: `count(DISTINCT)` over numbers and texts and other aggregates of distinct numbers, with few and many groups, over joins and `UNION ALL`, a third under a memory limit. Run it with a build of `tiny.sh` too.
 - `heavy_first.py BIN SEED N [TABLES]`: several distinct aggregates by many groups of few rows, after a few groups with very many, so that values are moved to the shared tables and given back. Prints how often they were. With a build of `tiny.sh`, only the tables `ab`.
+- `fan_out.py BIN SEED N`: joins that give many rows for each row of a scan, alone and in `UNION ALL`, with texts, wide numbers and nulls that pass the join. With a build of `tiny.sh`, two matches a row are many.
 
 ## Speed and shared paths
 

@@ -1,0 +1,287 @@
+/// Joins with many matches a row, split over idle workers.
+///
+/// A scan hands out row groups. When a join turns each row into dozens, the few workers with the last row groups are left with most of the
+/// work of the query, whatever the planner expected. So a batch with [[PARCEL_MATCHES]] matches a row or more isn't joined at once: the
+/// registers that the rest of the program reads go to a [[Yard]] as a [[Parcel]], from which a worker that has nothing else to do takes
+/// it. A parcel holds the rows from before the join, a small part of what comes of them. What is left when the scan ends is run by all
+/// workers, and a parcel with very many matches by several.
+///
+/// Exchanges after a join do the same with its output: ClickHouse's `ResizeProcessor` and Trino's local exchange deal out whole blocks
+/// between threads. That copies every row, also where the work is spread evenly. DuckDB and HyPer's morsels split only the source.
+namespace exec
+
+/// The matches of a batch that are worth the copy, in all and for each row.
+priv const PARCEL_PAIRS: u64 = 32_768
+priv const PARCEL_MATCHES: u64 = 8
+/// What waits in a [[Yard]] at most, in bytes. Workers join what comes beyond that at once.
+priv const YARD_BYTES: u64 = 1_073_741_824
+
+/// What a worker needs besides the program to go on with the rows of a batch at a join.
+pub struct Parcel {
+    priv branch: u64,
+    /// The instruction to go on from, the rows, and the matches that they have, or 0 if one worker must go through all of them.
+    priv at: u64,
+    priv n: u64,
+    priv pairs: u64,
+    /// The registers read from there on, cut off after `n` rows.
+    priv regs: Vec<(u32, Reg)>,
+    /// The columns of the scan that are fetched later on, with row `i` in place `i`.
+    priv batch: scan.Batch,
+    /// The strings of those columns and registers: by scan column, and by dictionary of the worker.
+    priv names: Vec<parquet.StrTable>,
+    priv own: Vec<parquet.StrTable>,
+    priv bytes: u64,
+}
+
+/// The parcels that wait for a worker.
+pub struct Yard {
+    priv all: std.sync.Mutex<Vec<Parcel>>,
+    /// What they take, and may take.
+    priv bytes: std.sync.Atomic<u64>,
+    priv most: u64,
+}
+
+pub fn Yard.new(cx: Context) -> Yard {
+    let most: u64 = if cx.workers < 2 { 0 } else { std.num.min(YARD_BYTES, cx.disk.memory / 16) }
+    Yard { all: std.sync.Mutex.new<Vec<Parcel>>([]), bytes: std.sync.Atomic.new(0u64), most: most }
+}
+
+pub fn Yard.waits(y: Yard) -> bool { y.bytes.load(.Relaxed) > 0 }
+
+pub fn Yard.has_room(y: Yard) -> bool { y.bytes.load(.Relaxed) < y.most }
+
+/// Takes what a worker put aside.
+pub fn Yard.store(y: Yard, move given: Vec<Parcel>) {
+    let bytes: u64 = 0
+    for p in given { bytes += p.bytes }
+    let _ = y.bytes.fetch_add(bytes, .Relaxed)
+    let some: Vec<Parcel> = move given
+    y.all.with(|mut all: Vec<Parcel>| { while some.try_pop() is .Some(p) { all.push(move p) } })
+}
+
+/// Ends it, and gives what is left.
+pub fn Yard.close(move y: Yard) -> Vec<Parcel> {
+    let Yard { all, .. } = move y
+    all.into_inner()
+}
+
+/// A parcel of program `branch` that one worker is enough for.
+pub fn Yard.take(y: Yard, branch: u64) -> Option<Parcel> {
+    if y.bytes.load(.Relaxed) == 0 { return .None }
+    let got: Option<Parcel> = y.all.with(|mut all: Vec<Parcel>| -> Option<Parcel> {
+        for i in 0..all.len() {
+            if all[i].branch != branch || all[i].pairs > HEAVY_PAIRS { continue }
+            all.swap(i, all.len() - 1)
+            return all.try_pop()
+        }
+        .None
+    })
+    if got is .Some(p) { let _ = y.bytes.fetch_sub(p.bytes, .Relaxed) }
+    move got
+}
+
+/// What a [[Parcel]] has for each join that makes pairs: registers, and scan columns.
+pub struct Load {
+    priv regs: Vec<u32>,
+    priv cols: Vec<u64>,
+}
+
+/// By join, what goes on from its pairs. None where that takes more than registers and flat columns, where a row's order counts, or
+/// where a join never repeats rows.
+pub fn Compiler.loads(c: Compiler, made: Vec<u64>, read: Vec<u64>) -> Vec<Option<Load>> {
+    let out: Vec<Option<Load>> = [.None for _ in c.p.joins]
+    if c.p.sink is .Top || c.p.order.len() > 0 || c.p.keeps.len() > 0 || c.p.in_order() { return out }
+    let rows: u32 = c.p.rows
+    for i in 0..c.p.ins.len() {
+        let .Pairs(k) = c.p.ins[i].op else { continue }
+        let j: view JoinRun = c.p.joins[k]
+        if !(j.kind is .Inner | .Left) || j.single || j.nearest is .Some(_) || j.forks.len() > 0 { continue }
+        let before: Vec<bool> = [made[r] != std.u64.MAX && (made[r] < i || r == rows.to_u64()) for r in 0..read.len()]
+        let load = Load { regs: [], cols: [] }
+        let able: bool = true
+        for x in c.p.ins[i..] {
+            match x.op {
+                .Fetch { from: .Batch, col, .. } => {
+                    if x.args[0] != rows && before[x.args[0].to_u64()] { able = false }
+                    if !load.cols.contains(col) { load.cols.push(col) }
+                }
+                .Fetch { from: .Tree(_), .. } | .Fetch { from: .Chunk, .. } | .Fetch { from: .Spread(_), .. } | .Slot { .. } | .Spread(_) | .Each(_) => { able = false }
+                _ => {}
+            }
+        }
+        for r in 0..read.len() {
+            if !before[r] || read[r] < i { continue }
+            if c.p.meta[r].names is .Slot { .. } { able = false }
+            if r != rows.to_u64() { load.regs.push(r.to_u32()) }
+        }
+        if able { out[k] = .Some(move load) }
+    }
+    out
+}
+
+/// The first `n` rows of `r`.
+pub fn Reg.first(r: Reg, n: u64) -> Reg {
+    let words: u64 = (n + 63) / 64
+    Reg {
+        vals: r.vals[0..n].to_vec(), nulls: r.nulls, valid: if r.nulls { r.valid[0..words].to_vec() } else { [] }, wide: r.wide, high: if r.wide { r.high[0..n].to_vec() } else { [] },
+        bad: r.bad, err: if r.bad { r.err[0..words].to_vec() } else { [] }, why: r.why,
+    }
+}
+
+/// Makes `r` start with the rows of `from`.
+pub fn Reg.start_with(mut r: Reg, from: Reg) {
+    r.reset()
+    let _ = std.slice.copy_from<i64>(mut r.vals.slice_mut(0, from.vals.len()), from.vals)
+    if from.nulls {
+        r.nulls = true
+        let _ = std.slice.copy_from<u64>(mut r.valid.slice_mut(0, from.valid.len()), from.valid)
+    }
+    if from.wide {
+        r.widen()
+        let _ = std.slice.copy_from<i64>(mut r.high.slice_mut(0, from.high.len()), from.high)
+    }
+    if from.bad {
+        r.bad = true
+        r.why = from.why
+        let _ = std.slice.copy_from<u64>(mut r.err.slice_mut(0, from.err.len()), from.err)
+    }
+}
+
+/// Copies the strings that `vals` number in `from` to `into`, and numbers them there.
+priv fn take_names(mut r: Reg, from: parquet.StrTable, mut into: parquet.StrTable) {
+    if into.len() == 0 { into = parquet.StrTable.new() }
+    for i in 0..r.vals.len() { r.vals[i] = if r.nulls && !bit(r.valid, i) { 0 } else { into.intern(from.at(r.vals[i].to_u64())).to_i64() } }
+}
+
+/// Puts the batch at hand aside, which has `pairs` matches at join `j`, which is instruction `at`.
+pub fn Worker.put_aside(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], at: u64, j: u64, load: Load, n: u64, pairs: u64) {
+    let p: view Prog = cx.progs[w.branch]
+    let out = Parcel {
+        branch: w.branch, at: at, n: n, pairs: if splits(p.joins[j].kind, p.ins[at].cond is .Some(_)) { pairs } else { 0 }, regs: [], names: [parquet.StrTable.gone() for _ in names], own: [parquet.StrTable.gone() for _ in w.own], bytes: 0,
+        batch: scan.Batch { n: n, file: b.file, sel: [], ints: [[] for _ in b.ints], high: [[] for _ in b.ints], ids: [[] for _ in b.ints], has_nulls: Vec.filled<bool>(b.ints.len(), false), valid: [[] for _ in b.ints] },
+    }
+    for r in load.regs {
+        let x: Reg = w.regs[r.to_u64()].first(n)
+        match p.meta[r.to_u64()].names {
+            .Scan(c) => take_names(mut x, names[c], mut out.names[c]),
+            .Own(d) => take_names(mut x, w.own[d], mut out.own[d]),
+            _ => {}
+        }
+        out.bytes += (x.vals.len() + x.high.len() + x.valid.len() + x.err.len()) * 8
+        out.regs.push((r, move x))
+    }
+    let rows: [i64] = w.regs[p.rows.to_u64()].vals[0..n]
+    for c in load.cols {
+        if b.ids[c].len() > 0 && b.ints[c].len() == 0 || names[c].len() > 0 && b.ids[c].len() > 0 {
+            if out.names[c].len() == 0 { out.names[c] = parquet.StrTable.new() }
+            let ids: Vec<u32> = Vec.filled<u32>(BATCH, parquet.NULL_ID)
+            for i in 0..n {
+                let id: u32 = b.ids[c][rows[i].to_u64()]
+                if id < parquet.NULL_ID { ids[i] = out.names[c].intern(names[c].at(id.to_u64())) }
+            }
+            out.bytes += BATCH * 4
+            out.batch.ids[c] = move ids
+        }
+        if b.ints[c].len() == 0 { continue }
+        out.batch.ints[c] = picked_rows(b.ints[c], rows)
+        out.batch.high[c] = if b.high[c].len() > 0 { picked_rows(b.high[c], rows) } else { [] }
+        out.batch.has_nulls[c] = b.has_nulls[c]
+        if b.has_nulls[c] {
+            let valid: Vec<u64> = Vec.filled<u64>(WORDS, 0)
+            for i in 0..n { if bit(b.valid[c], rows[i].to_u64()) { valid[i >> 6] |= 1u64 << (i & 63) } }
+            out.batch.valid[c] = move valid
+        } else { out.batch.valid[c] = Vec.filled<u64>(WORDS, std.u64.MAX) }
+        out.bytes += (out.batch.ints[c].len() + out.batch.high[c].len() + WORDS) * 8
+    }
+    for t in out.names { out.bytes += t.size() }
+    for t in out.own { out.bytes += t.size() }
+    w.aside.push(move out)
+}
+
+priv fn picked_rows(xs: [i64], rows: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    for i in 0..rows.len() { out[i] = xs[rows[i].to_u64()] }
+    out
+}
+
+/// Goes on with a parcel, or with those of its matches that `share` says.
+@overflow(wrap)
+pub fn Worker.unpack(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>, p: Parcel, share: Option<(u64, u64)>, tight: bool) {
+    if halt.load(.Relaxed) { return w.stop(.Scan { error: .Cancelled }) }
+    let prog: view Prog = cx.progs[w.branch]
+    if w.ticks.len() > 0 { w.clock = std.perf.now_ns() }
+    // Its strings have numbers of their own.
+    w.renumbered(cx)
+    w.next_texts(cx)
+    for (r, x) in p.regs {
+        w.regs[r.to_u64()].start_with(x)
+        let .Own(d) = prog.meta[r.to_u64()].names else { continue }
+        let ids: Vec<u64> = [x.vals[i].to_u64() for i in 0..p.n if !x.nulls || bit(x.valid, i)]
+        let mine: Vec<i64> = []
+        store_all(w.storing[d], mut w.own[d], p.own[d], ids, 0, mut mine)
+        let k: u64 = 0
+        for i in 0..p.n {
+            if x.nulls && !bit(x.valid, i) { continue }
+            w.regs[r.to_u64()].vals[i] = mine[k]
+            k += 1
+        }
+    }
+    let at: u64 = prog.rows.to_u64()
+    w.regs[at].reset()
+    for i in 0..p.n { w.regs[at].vals[i] = i.to_i64() }
+    w.share = share
+    w.turn = share
+    w.sharing = false
+    let _ = w.exec(cx, halt, p.batch, p.names, p.at, prog.ins.len(), p.n)
+    w.share = .None
+    w.turn = .None
+    if outlet is .Some(o) { w.hand_over(cx, o) } else {
+        w.share_pairs(cx, sets, tight)
+        w.relieve(cx, tight)
+    }
+    if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }
+    // The next batch of the scan has the scan's numbers again.
+    w.renumbered(cx)
+}
+
+/// Runs a parcel while the scan has nothing for this worker. Gives false if there is none.
+pub fn Worker.help_out(mut w: Worker, shared: Work) -> bool {
+    if w.error is .Some(_) { return false }
+    let .Some(p) = shared.yard.take(w.branch) else { return false }
+    if !w.ready { w = Worker.new(shared.cx, w.branch) }
+    w.unpack(shared.cx, shared.halt, shared.sets, shared.outlet, p, .None, is_set(shared.tight))
+    true
+}
+
+/// Runs what is `left` in a yard after a scan, with all workers.
+pub fn Context.clear_yard(cx: Context, left: Vec<Parcel>, move done: Vec<Worker>, halt: std.sync.Atomic<bool>, sets: DistinctSets, outlet: Option<view Outlet>) -> Vec<Worker> needs { std.sys.Fs, std.tasks.Tasks } {
+    let ws: Vec<Worker> = move done
+    if left.len() == 0 || ws.any(|w: Worker| -> bool { w.error is .Some(_) }) { return ws }
+    for b in 0..cx.progs.len() {
+        let jobs: Vec<(u64, Option<(u64, u64)>)> = []
+        for i in 0..left.len() {
+            if left[i].branch != b { continue }
+            if left[i].pairs <= HEAVY_PAIRS {
+                jobs.push((i, .None))
+                continue
+            }
+            for k in 0..(left[i].pairs + SHARED_PAIRS - 1) / SHARED_PAIRS { jobs.push((i, .Some((k * SHARED_PAIRS, (k + 1) * SHARED_PAIRS)))) }
+        }
+        if jobs.len() == 0 { continue }
+        let (mine, rest): (Vec<Worker>, Vec<Worker>) = ([], [])
+        for w in move ws { if w.branch == b { mine.push(move w) } else { rest.push(move w) } }
+        while mine.len() < std.num.min(cx.workers, jobs.len()) { mine.push(Worker.new(cx, b)) }
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        std.tasks.par_for_chunks_mut<Worker>(mut mine.slice_mut(0, mine.len()), 1, |_k: u64, mut some: [Worker]| {
+            while some[0].error is .None {
+                let i: u64 = next.fetch_add(1u64, .Relaxed)
+                if i >= jobs.len() { break }
+                some[0].unpack(cx, halt, sets, outlet, left[jobs[i].0], jobs[i].1, false)
+                some[0].write_out(cx)
+            }
+        })
+        for w in move mine { rest.push(move w) }
+        ws = move rest
+    }
+    ws
+}
