@@ -37,6 +37,7 @@ sql-compare/sorted_groups.py 1 150
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
 sql-compare/joins.py 1 400
+sql-compare/outer.py 1 200
 syntax/queries.py 1 400
 syntax/samples.py
 syntax/session.py
