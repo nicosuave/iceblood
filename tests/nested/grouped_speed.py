@@ -13,7 +13,8 @@ if not os.path.exists(F):
         (random()*100)::decimal(7,2) as price, 'c'||(random()*99999)::int as name from range(28800000) t(i)) to '{F}.new' (format parquet, row_group_size 500000)"""); os.rename(F+'.new',F)
 def q(key,agg,size): return f"select count(*), max({size}(x)) from (select {key}, {agg} x from '{F}' group by {key})"
 Q={'lists by ticket':q('ticket','list(item)','len'),'lists by customer':q('customer','list(ticket)','len'),'lists by item':q('item','list(ticket)','len'),
- 'ordered lists by item':q('item','list(ticket order by ticket)','len'),'strings of numbers by ticket':q('ticket',"string_agg(item::varchar, ',')",'length'),
+ 'ordered lists by item':q('item','list(ticket order by ticket)','len'),'different values by item':q('item','list(distinct customer)','len'),'different values of few groups':q('item % 1000','list(distinct ticket)','len'),
+ 'strings of numbers by ticket':q('ticket',"string_agg(item::varchar, ',')",'length'),
  'strings of names by customer':q('customer',"string_agg(name, ',')",'length')}
 D='''import duckdb,sys,time
 c=duckdb.connect(); c.execute("set threads=4"); c.execute("set enable_progress_bar=false")
