@@ -1,0 +1,342 @@
+/// Whole column chunks through a cursor, against the list of values that went in: every encoding of integers, codec,
+/// page version and pattern of nulls, read, read in part, filtered and skipped in any order and amount.
+namespace parquet
+
+@derive(std.Show)
+priv struct PageCase {
+    priv xs: Vec<Option<i64>>,
+    /// As in Parquet: 0 plain, 5 delta, 8 dictionary, 9 byte stream split.
+    priv encoding: i64,
+    priv v2: bool,
+    /// Not fetched: its rows read as 0 and match nothing.
+    priv gone: bool,
+}
+
+@derive(std.Show, Copy)
+priv enum Step { Read, Some, Range, Keep, Skip }
+
+@derive(std.Show)
+priv struct ChunkCase {
+    priv narrow: bool,
+    priv optional: bool,
+    priv codec: CompressionCodec,
+    /// Whether an offset index says where the pages are.
+    priv indexed: bool,
+    priv dict: Vec<i64>,
+    priv pages: Vec<PageCase>,
+    /// What to do, with how many rows, and the seed of the rows wanted.
+    priv steps: Vec<(Step, u64, u64)>,
+    priv lo: i64,
+    priv hi: i64,
+}
+
+priv fn ChunkCase.rows(c: ChunkCase) -> u64 {
+    let n: u64 = 0
+    for p in c.pages { n += p.xs.len() }
+    n
+}
+
+priv fn draw_int(salt: u64, i: u64, narrow: bool) -> i64 {
+    // Near each other, or anywhere.
+    let v: i64 = if salt % 3 == 0 { salted(salt, i).to_i64() } else { (salted(salt, i) % 1000).to_i64() - 300 }
+    if narrow { v.to_i32().to_i64() } else { v }
+}
+
+priv fn draw_page_rows(mut t: std.Tape, optional: bool, encoding: i64, dict: Vec<i64>, narrow: bool) -> Vec<Option<i64>> {
+    let n: u64 = match t.pick(4) { 0 => t.uint_span(1, 9), 1 => t.uint_span(60, 130), 2 => t.uint_span(1, 5000), _ => t.uint_span(1, 600) }
+    let salt: u64 = t.draw<u64>()
+    // None is null, one of a few, most, runs of either, or all.
+    let nulls: u64 = if optional { t.pick(6) } else { 0 }
+    let run: u64 = t.uint_span(1, 200)
+    let holes: u64 = t.draw<u64>()
+    let out: Vec<Option<i64>> = []
+    for i in 0..n {
+        let null: bool = match nulls { 0 => false, 1 => salted(holes, i) % 9 == 0, 2 => salted(holes, i) % 9 != 0, 3 => salted(holes, i) % 2 == 0, 4 => i / run % 2 == 1, _ => true }
+        // Codes of one page may use only the first few values, or repeat.
+        let v: i64 = if encoding == 8 { dict[(if salt % 5 == 0 { salted(salt, i / 40) } else { salted(salt, i) }) % dict.len()] } else { draw_int(salt, i, narrow) }
+        out.push(if null { .None } else { .Some(v) })
+    }
+    out
+}
+
+priv fn draw_chunk(mut t: std.Tape) -> ChunkCase {
+    let narrow: bool = t.bool()
+    let optional: bool = t.pick(4) != 0
+    let indexed: bool = t.bool()
+    let salt: u64 = t.draw<u64>()
+    let size: u64 = match t.pick(4) { 0 => t.uint_span(1, 3), 1 => t.uint_span(250, 260), _ => t.uint_span(1, 70) }
+    let dict: Vec<i64> = [draw_int(salt, i, narrow) for i in 0..size]
+    let one: bool = t.bool()
+    let pages: Vec<PageCase> = []
+    for _ in 0..t.uint_span(1, 4) {
+        let encoding: i64 = if one { 8 } else { [8i64, 0, 5, 9][t.pick(4)] }
+        let xs: Vec<Option<i64>> = draw_page_rows(mut t, optional, encoding, dict, narrow)
+        pages.push(PageCase { xs: xs, encoding: encoding, v2: t.bool(), gone: indexed && t.pick(8) == 0 })
+    }
+    let c = ChunkCase {
+        narrow: narrow, optional: optional, indexed: indexed, dict: dict, pages: pages, steps: [], lo: 0, hi: 0,
+        codec: [CompressionCodec.Uncompressed, .Snappy, .Zstd, .Lz4Raw, .Gzip][t.pick(5)],
+    }
+    let left: u64 = c.rows()
+    while left > 0 && c.steps.len() < 40 {
+        let n: u64 = std.num.min(std.num.min(left, BATCH), match t.pick(4) { 0 => t.uint_span(1, 70), 1 => BATCH, _ => t.uint_span(1, 2000) })
+        c.steps.push((match t.pick(5) { 0 => Step.Read, 1 => .Some, 2 => .Range, 3 => .Keep, _ => .Skip }, n, t.draw<u64>()))
+        left -= n
+    }
+    let (a, b): (i64, i64) = (draw_int(t.draw<u64>(), 0, narrow), draw_int(t.draw<u64>(), 0, narrow))
+    c.lo = std.num.min(a, b)
+    c.hi = std.num.max(a, b)
+    c
+}
+
+/// A hybrid of `xs`: runs of 8 and more by their length, the rest packed.
+priv fn hybrid_of(xs: Vec<u64>, w: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < xs.len() {
+        let same: u64 = 1
+        while i + same < xs.len() && xs[i + same] == xs[i] { same += 1 }
+        if same >= 8 {
+            put_uvarint(mut out, same * 2)
+            put_bits([xs[i]], (w + 7) / 8 * 8, mut out)
+            i += same
+        } else {
+            put_uvarint(mut out, 3)
+            put_bits([if i + k < xs.len() { xs[i + k] } else { 0 } for k in 0..8], w, mut out)
+            i += 8
+        }
+    }
+    out
+}
+
+priv fn pack(codec: CompressionCodec, src: Vec<u8>) -> Vec<u8> {
+    match codec {
+        .Zstd => std.compress.zstd.compress(src),
+        .Gzip => std.compress.gzip.compress(src),
+        .Lz4Raw => if (try lz4.compress_block(src)) is .Ok(b) { b } else { [] },
+        .Snappy => {
+            let out: Vec<u8> = []
+            put_uvarint(mut out, src.len())
+            let at: u64 = 0
+            while at < src.len() {
+                // Copies of a byte before, where it repeats.
+                let same: u64 = 0
+                while at > 0 && at + same < src.len() && same < 64 && src[at + same] == src[at - 1] { same += 1 }
+                if same > 3 {
+                    out.push_bytes([((same - 1) * 4 + 2).to_u8(), 1, 0])
+                    at += same
+                } else {
+                    let n: u64 = std.num.min(60, src.len() - at)
+                    out.push(((n - 1) * 4).to_u8())
+                    out.push_bytes(src[at..at + n])
+                    at += n
+                }
+            }
+            out
+        },
+        _ => src,
+    }
+}
+
+/// A page header in Thrift's compact protocol, whose struct at `field` has just numbers, from its field 1 on.
+priv fn push_header(mut out: Vec<u8>, kind: i64, whole: u64, packed: u64, field: u8, numbers: Vec<i64>) {
+    for v in [kind, whole.to_i64(), packed.to_i64()] { push_field(mut out, v) }
+    out.push((field - 3) << 4 | CT_STRUCT)
+    for v in numbers { push_field(mut out, v) }
+    out.push_bytes([CT_STOP, CT_STOP])
+}
+
+/// The next field of a struct, a number of 32 bits that isn't negative.
+priv fn push_field(mut out: Vec<u8>, v: i64) {
+    out.push(1 << 4 | CT_I32)
+    put_uvarint(mut out, v.to_u64() * 2)
+}
+
+/// The chunk after one byte of something else, the length of its dictionary page, and its pages.
+priv fn chunk_bytes(c: ChunkCase) -> (Vec<u8>, u64, Vec<PageRef>) {
+    let bytes: u64 = if c.narrow { 4 } else { 8 }
+    let file: Vec<u8> = [0]
+    let plain: Vec<u8> = []
+    for v in c.dict { for k in 0..bytes { plain.push(((v >> (k * 8).to_i64()) & 255).to_u8()) } }
+    let packed: Vec<u8> = pack(c.codec, plain)
+    push_header(mut file, 2, plain.len(), packed.len(), 7, [c.dict.len().to_i64(), 0])
+    file.push_bytes(packed)
+    let dict: u64 = file.len() - 1
+    let refs: Vec<PageRef> = []
+    for p in c.pages {
+        let there: Vec<i64> = []
+        for x in p.xs { if x is .Some(v) { there.push(v) } }
+        let levels: Vec<u8> = if c.optional { hybrid_of([if x is .Some(_) { 1u64 } else { 0 } for x in p.xs], 1) } else { [] }
+        let values: Vec<u8> = []
+        if p.encoding == 8 {
+            let w: u64 = 64 - (c.dict.len() - 1).leading_zeros()
+            values.push(w.to_u8())
+            let codes: Vec<u64> = []
+            for v in there {
+                let k: u64 = 0
+                while c.dict[k] != v { k += 1 }
+                codes.push(k)
+            }
+            values.push_bytes(hybrid_of(codes, w))
+        } else if p.encoding == 5 { encode_delta(there, c.narrow, mut values) } else if p.encoding == 9 {
+            for k in 0..bytes { for v in there { values.push(((v >> (k * 8).to_i64()) & 255).to_u8()) } }
+        } else { for v in there { for k in 0..bytes { values.push(((v >> (k * 8).to_i64()) & 255).to_u8()) } } }
+        let from: u64 = file.len()
+        let n: i64 = p.xs.len().to_i64()
+        if p.v2 {
+            let body: Vec<u8> = pack(c.codec, values)
+            push_header(mut file, 3, levels.len() + values.len(), levels.len() + body.len(), 8, [n, n - there.len().to_i64(), n, p.encoding, levels.len().to_i64(), 0])
+            file.push_bytes(levels)
+            file.push_bytes(body)
+        } else {
+            let whole: Vec<u8> = []
+            if c.optional { for k in 0..4u64 { whole.push(((levels.len() >> (k * 8)) & 255).to_u8()) } }
+            whole.push_bytes(levels)
+            whole.push_bytes(values)
+            let body: Vec<u8> = pack(c.codec, whole)
+            push_header(mut file, 0, whole.len(), body.len(), 5, [n, p.encoding, 3, 3])
+            file.push_bytes(body)
+        }
+        refs.push(PageRef { rows: p.xs.len(), at: from, len: file.len() - from, fetched: !p.gone })
+    }
+    (file, dict, refs)
+}
+
+/// Whether row `i` of a step is wanted: all, a half, a few or none.
+priv fn wanted(salt: u64, i: u64) -> bool { match salt % 5 { 0 => true, 1 => salted(salt, i) % 2 == 0, 2 => salted(salt, i) % 50 == 0, 3 => i / 100 % 2 == 0, _ => false } }
+
+priv fn keeps(c: ChunkCase) -> bool {
+    for p in c.pages { if p.encoding != 8 { return false } }
+    true
+}
+
+/// What the steps give, value by value: a null as `.None`, a filter as the places it leaves.
+priv fn through_cursor(c: ChunkCase, damage: Option<(u64, u8)>) -> Vec<Option<i64>> fails { Error } {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let (file, dict, refs) = chunk_bytes(c)
+    if damage is .Some((at, b)) { file[at % file.len()] = b }
+    let from = Source { bytes: file, kept: none }
+    let spec = ChunkSpec { codec: c.codec, phys_type: if c.narrow { .Int32 } else { .Int64 }, optional: c.optional, rows: c.rows() }
+    let cur: ColumnCursor = if c.indexed { cursor_open_pages(file, spec, (1, dict), move refs)? } else { cursor_open(file, spec, 1, file.len() - 1)? }
+    let keep: bool = keeps(c)
+    if keep {
+        let n: u64 = cursor_dictionary(mut cur, from)? ?? 0
+        cursor_set_passing(mut cur, [if cursor_dictionary_int(cur, i) >= c.lo && cursor_dictionary_int(cur, i) <= c.hi { 1u8 } else { 0u8 } for i in 0..n])
+    }
+    let seen: Vec<Option<i64>> = []
+    for (step, n, salt) in c.steps {
+        let out: Vec<i64> = Vec.filled<i64>(n, 77)
+        let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+        let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+        for i in 0..n { if wanted(salt, i) { sel[i / 64] |= 1u64 << (i % 64) } }
+        match step {
+            .Read => {
+                let nulls: bool = cursor_read_i64(mut cur, from, n, mut out, mut valid)?
+                for i in 0..n { seen.push(if nulls && !bitset_test(valid, i) { if out[i] == 0 { .None } else { .Some(out[i]) } } else { .Some(out[i]) }) }
+            },
+            .Some => {
+                let nulls: bool = cursor_read_some_i64(mut cur, from, n, mut out, mut valid, sel)?
+                for i in 0..n { if wanted(salt, i) { seen.push(if nulls && !bitset_test(valid, i) { .None } else { .Some(out[i]) }) } }
+            },
+            .Range => {
+                cursor_and_range(mut cur, from, n, c.lo, c.hi, mut sel)?
+                for i in 0..n { if bitset_test(sel, i) { seen.push(.Some(i.to_i64())) } }
+            },
+            .Keep => {
+                if keep {
+                    let want: bool = salt / 8 % 2 == 0
+                    cursor_keep_passing(mut cur, from, n, want, mut out, mut valid, mut sel)?
+                    for i in 0..n { if bitset_test(sel, i) { seen.push(.Some(i.to_i64())); if want { seen.push(.Some(out[i])) } } }
+                } else { cursor_skip(mut cur, from, n)? }
+            },
+            .Skip => cursor_skip(mut cur, from, n)?,
+        }
+    }
+    seen
+}
+
+/// What a faulty cursor could get wrong.
+@derive(Copy, Eq)
+priv enum RowFault { None, NullsAsValues, SkipsValues, OpenRange, UnselectedKept }
+
+priv fn through_list(c: ChunkCase, fault: RowFault) -> Vec<Option<i64>> {
+    let rows: Vec<Option<i64>> = []
+    let gone: Vec<bool> = []
+    for p in c.pages { for x in p.xs {
+        rows.push(if p.gone { .Some(0) } else { x })
+        gone.push(p.gone)
+    } }
+    let keep: bool = keeps(c)
+    let seen: Vec<Option<i64>> = []
+    let at: u64 = 0
+    for (step, n, salt) in c.steps {
+        for i in 0..n {
+            let x: Option<i64> = rows[at + i]
+            if fault == .NullsAsValues { x = .Some(x ?? 0) }
+            let within: bool = !gone[at + i] && (if x is .Some(v) { v >= c.lo && (v < c.hi || (v == c.hi && fault != .OpenRange)) } else { false })
+            match step {
+                .Read => seen.push(x),
+                .Some => { if wanted(salt, i) { seen.push(x) } }
+                .Range => { if wanted(salt, i) && within { seen.push(.Some(i.to_i64())) } }
+                .Keep => { if keep && (wanted(salt, i) || fault == .UnselectedKept) && within { seen.push(.Some(i.to_i64())); if salt / 8 % 2 == 0 { seen.push(x) } } }
+                .Skip => {}
+            }
+        }
+        at += n
+        // As if only values were counted, so that rows after a null come early.
+        if fault == .SkipsValues && step is .Skip && n > 1 && rows[at - 1] is .None { at -= 1 }
+    }
+    seen
+}
+
+priv fn chunk_seen(c: ChunkCase) -> Option<Vec<Option<i64>>> { if (try through_cursor(c, .None)) is .Ok(xs) { .Some(xs) } else { .None } }
+
+test "a chunk's cursor gives the rows that went in, whatever is read, filtered or skipped" {
+    verify.compare<ChunkCase, Option<Vec<Option<i64>>>>(
+        .{ name: "chunks", seed: 51, trials: 2500 }, |mut t| draw_chunk(mut t),
+        chunk_seen, |c| .Some(through_list(c, .None)),
+    )
+}
+
+test "cursors that lose nulls, rows or bounds don't pass" {
+    let tried: Vec<verify.BreakVerdict> = []
+    for (name, fault) in [("nulls read as values", RowFault.NullsAsValues), ("skips count values", .SkipsValues), ("ranges leave out their end", .OpenRange), ("filters bring rows back", .UnselectedKept)] {
+        let p: verify.Proof<()> = verify.check_compare<ChunkCase, Option<Vec<Option<i64>>>>(.{ name: "chunks", seed: 51, trials: 2500 }, |mut t| draw_chunk(mut t), |c| .Some(through_list(c, fault)), |c| .Some(through_list(c, .None)))
+        tried.push(verify.breaks(name, p, .{ kind: .Some(.DiffDiverge) }))
+    }
+    verify.assert_all_break(tried)
+}
+
+test "a damaged chunk is refused or read, and stops nothing" {
+    verify.property(.{ name: "damaged_chunks", seed: 52, trials: 3000 }) { mut t =>
+        let c: ChunkCase = draw_chunk(mut t)
+        // Mostly in the headers, which come first.
+        let at: u64 = if t.bool() { t.pick(60) } else { t.pick(20_000) }
+        let _ = try through_cursor(c, .Some((at, t.pick(256).to_u8())))
+        true
+    }
+}
+
+/// Whether a chunk is refused whose offset index gives its first page a row of the second.
+priv fn refuses_shifted(c: ChunkCase) -> bool fails { Error } {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+    let (file, dict, refs) = chunk_bytes(c)
+    refs[0].rows += 1
+    refs[1].rows -= 1
+    let spec = ChunkSpec { codec: c.codec, phys_type: if c.narrow { .Int32 } else { .Int64 }, optional: c.optional, rows: c.rows() }
+    let cur: ColumnCursor = cursor_open_pages(file, spec, (1, dict), move refs)?
+    let out: Vec<i64> = [0]
+    let valid: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    (try cursor_read_i64(mut cur, Source { bytes: file, kept: none }, 1, mut out, mut valid)) is .Err(_)
+}
+
+test "an offset index whose rows aren't those of the pages is refused" {
+    verify.property(.{ name: "shifted_index", seed: 53, trials: 500 }) { mut t =>
+        let c: ChunkCase = draw_chunk(mut t)
+        if c.pages.len() < 2 { return true }
+        for i in 0..c.pages.len() { c.pages[i].gone = false }
+        (try refuses_shifted(c)) == Result<bool, Error>.Ok(true)
+    }
+}

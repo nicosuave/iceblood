@@ -1,0 +1,490 @@
+/// Multi-request transactions.
+///
+/// The front process maps a transaction id to one engine process, which is pinned to it: all statements that carry the
+/// id in `Iceblood-Transaction` run there, and nothing else does. The id has 128 random bits and is the only proof of
+/// ownership, as all clients share one token. It never appears in errors, traces, URLs or engine requests.
+///
+/// If the engine dies, the transaction is aborted. Outcomes are kept in the front process, so a client that loses the
+/// answer to a commit can repeat the request and gets the recorded outcome.
+namespace server
+
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// Between statements.
+    Idle
+    /// Executing a statement.
+    Busy
+    /// Commit or rollback in progress.
+    Ending
+    Over
+}
+
+/// Outcome of a transaction.
+@derive(Eq, Show)
+pub enum End {
+    Committed
+    /// By the client.
+    RolledBack
+    /// Aborted, or outcome unknown (`08007`).
+    Failed(Fault)
+}
+
+pub struct Transaction {
+    priv id: str,
+    priv at: Seat,
+    priv stage: Progress,
+    priv end: End,
+    /// End of the last request, or of the transaction.
+    priv touched_ns: u64,
+    /// After this it accepts no statement or commit.
+    priv deadline_ns: u64,
+    /// Requests waiting for the commit or rollback in progress.
+    priv waiters: u64,
+}
+
+pub struct Transactions {
+    priv all: Vec<Transaction>,
+    priv limit_ns: u64,
+}
+
+/// Idle timeouts: while other clients wait for a slot, and otherwise.
+priv const EVICT_IDLE_NS: u64 = 60_000_000_000
+priv const IDLE_TIMEOUT_NS: u64 = 600_000_000_000
+/// Retention of outcomes: age and count.
+priv const OUTCOME_NS: u64 = 600_000_000_000
+priv const OUTCOMES: u64 = 4096
+/// Wait for a slot, and the number of concurrent waiters. Each occupies a worker, and some must stay free to
+/// serve the commits that release slots.
+priv const BEGIN_WAIT_NS: u64 = 10_000_000_000
+priv const MAX_BEGIN_WAITERS: u64 = 16
+/// Engine call timeouts: begin and rollback (which deletes data files), and commit.
+priv const ENGINE_CALL_NS: u64 = 60_000_000_000
+priv const COMMIT_NS: u64 = 600_000_000_000
+/// Wait of a repeated commit or rollback request for the one in progress.
+priv const OUTCOME_WAIT_NS: u64 = 30_000_000_000
+/// Concurrent waiters, each occupying a worker: per transaction, and in total.
+priv const END_WAITERS: u64 = 2
+priv const MAX_END_WAITERS: u64 = 16
+
+/// Same answer for unknown and expired ids.
+priv fn unknown_transaction() -> Fault { fault(404, "25P01", "no such transaction, or it ended more than 10 minutes ago") }
+
+priv fn engine_lost() -> Fault { fault(409, "25P02", "transaction aborted: its engine process crashed or was terminated") }
+
+priv fn idle_timeout() -> Fault { fault(409, "25P03", "transaction aborted: idle timeout") }
+
+priv fn overdue() -> Fault { fault(409, "25P04", "transaction aborted: --transaction-timeout exceeded") }
+
+priv fn still_ending() -> Fault { fault(503, "55006", "commit or rollback still in progress: retry") }
+
+priv fn commit_unknown() -> Fault {
+    fault(502, "08007", "commit outcome unknown: the engine process was lost during the commit. Check the tables before retrying")
+}
+
+pub fn Transactions.new(limit_ns: u64) -> Transactions { Transactions { all: [], limit_ns: limit_ns } }
+
+pub fn Transactions.find(t: Transactions, id: str) -> Option<u64> {
+    // Constant time, so that response times leak nothing about ids.
+    let out: Option<u64> = .None
+    for i in 0..t.all.len() { if std.crypto.ct_eq(std.bytes.of_str(t.all[i].id), std.bytes.of_str(id)) { out = .Some(i) } }
+    out
+}
+
+pub fn Transactions.add(mut t: Transactions, id: str, at: Seat, now: u64) {
+    t.all.push(Transaction {
+        id: id.clone(), at: at, stage: .Idle, end: .RolledBack, touched_ns: now, deadline_ns: std.u64.saturating_add(now, t.limit_ns),
+        waiters: 0,
+    })
+}
+
+/// Reserves the transaction for a statement. Returns its engine.
+pub fn Transactions.claim(mut t: Transactions, id: str, now: u64) -> Seat fails { Fault } {
+    let .Some(i) = t.find(id) else { fail unknown_transaction() }
+    match t.all[i].stage {
+        // `overdue_idle` rolls it back.
+        .Idle => { if now >= t.all[i].deadline_ns { fail overdue() } }
+        .Busy => fail fault(409, "55006", "another statement of this transaction is running"),
+        .Ending => fail fault(409, "55006", "commit or rollback in progress"),
+        .Over => fail match t.all[i].end { .Failed(f) => f.clone(), .Committed => fault(409, "25P01", "transaction already committed"), .RolledBack => fault(409, "25P01", "transaction already rolled back") },
+    }
+    t.all[i].stage = .Busy
+    t.all[i].at
+}
+
+/// Back to idle after a statement, or after a commit that never reached the engine.
+pub fn Transactions.rest(mut t: Transactions, id: str, now: u64) {
+    let .Some(i) = t.find(id) else { return }
+    if t.all[i].stage is .Over { return }
+    t.all[i].stage = .Idle
+    t.all[i].touched_ns = now
+}
+
+/// How to proceed with a commit or rollback request.
+pub enum Ending {
+    /// Run it in this engine.
+    Go(Seat)
+    /// Another request is ending the transaction: wait.
+    Later
+    Over(End)
+}
+
+/// `waiting`: this request is registered as a waiter. A first `.Later` registers it, and [[Transactions.leave]] undoes that.
+pub fn Transactions.finish(mut t: Transactions, id: str, how: Step, waiting: bool, now: u64) -> Ending fails { Fault } {
+    let .Some(i) = t.find(id) else { fail unknown_transaction() }
+    match t.all[i].stage {
+        .Idle => {
+            if how == .Commit && now >= t.all[i].deadline_ns { fail overdue() }
+            t.all[i].stage = .Ending
+            .Go(t.all[i].at)
+        }
+        .Busy => fail fault(409, "55006", "a statement of this transaction is running"),
+        .Ending => {
+            if !waiting {
+                let total: u64 = 0
+                for x in t.all { total += x.waiters }
+                if t.all[i].waiters >= END_WAITERS || total >= MAX_END_WAITERS { fail still_ending() }
+                t.all[i].waiters += 1
+            }
+            .Later
+        }
+        .Over => .Over(t.all[i].end.clone()),
+    }
+}
+
+/// Unregisters a waiter.
+pub fn Transactions.leave(mut t: Transactions, id: str) { if t.find(id) is .Some(i) && t.all[i].waiters > 0 { t.all[i].waiters -= 1 } }
+
+/// Records the outcome. Returns the engine, or none if an outcome was already recorded.
+pub fn Transactions.close(mut t: Transactions, id: str, end: End, now: u64) -> Option<Seat> {
+    let i: u64 = t.find(id)?
+    if t.all[i].stage is .Over { return .None }
+    t.all[i].stage = .Over
+    t.all[i].end = end.clone()
+    t.all[i].touched_ns = now
+    .Some(t.all[i].at)
+}
+
+/// Reserves the longest-idle transaction for rollback, if idle for at least `least`.
+pub fn Transactions.expire(mut t: Transactions, least: u64, now: u64) -> Option<(str, Seat)> {
+    let oldest: Option<u64> = .None
+    for i in 0..t.all.len() {
+        if !(t.all[i].stage is .Idle) || now < t.all[i].touched_ns + least { continue }
+        if oldest is .Some(k) && t.all[k].touched_ns <= t.all[i].touched_ns { continue }
+        oldest = .Some(i)
+    }
+    let i: u64 = oldest?
+    t.all[i].stage = .Ending
+    .Some((t.all[i].id.clone(), t.all[i].at))
+}
+
+/// Reserves an idle transaction past its deadline for rollback.
+pub fn Transactions.overdue_idle(mut t: Transactions, now: u64) -> Option<(str, Seat)> {
+    for i in 0..t.all.len() {
+        if !(t.all[i].stage is .Idle) || now < t.all[i].deadline_ns { continue }
+        t.all[i].stage = .Ending
+        return .Some((t.all[i].id.clone(), t.all[i].at))
+    }
+    .None
+}
+
+/// Idle transactions and their engines.
+pub fn Transactions.idle(t: Transactions) -> Vec<(str, Seat)> { [(h.id.clone(), h.at) for h in t.all if h.stage is .Idle] }
+
+/// How much a client depends on the outcome, from 0.
+priv fn retention(e: End) -> u64 {
+    match e {
+        .RolledBack => 0,
+        .Failed(f) => if f.sqlstate == "08007" { 2 } else { 1 },
+        .Committed => 2,
+    }
+}
+
+/// Drops expired outcomes, and those over the limit.
+pub fn Transactions.sweep(mut t: Transactions, now: u64) {
+    t.all.retain { h => !(h.stage is .Over) || now < h.touched_ns + OUTCOME_NS }
+    let extra: u64 = std.u64.saturating_sub(t.all.len(), OUTCOMES)
+    let gone: u64 = 0
+    // Rollbacks first, so that a flood of them can't displace the outcome of a commit. Oldest first within a rank.
+    for rank in 0..3u64 {
+        t.all.retain { h => {
+            if gone >= extra || !(h.stage is .Over) || retention(h.end) != rank { return true }
+            gone += 1
+            false
+        } }
+    }
+}
+
+// ---- Front process ----
+
+/// The engine for a request: the transaction's pinned one, or any free one.
+priv fn seat_for(mut d: Desk, s: Site, r: Request) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault } {
+    if r.transaction.len() == 0 { return board_for(mut d, s)? }
+    let now: u64 = std.sys.Clock.now()
+    let got: Result<Seat, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Seat, Fault> { try t.claim(r.transaction, now) })
+    let at: Seat = got?
+    if !engine_alive(s, r.transaction, at) { fail engine_lost() }
+    wait_turn(s) catch { f => {
+        release_transaction(s, r.transaction, at)
+        fail f
+    } }
+    at
+}
+
+/// Releases the engine after a request.
+priv fn release_seat(s: Site, r: Request, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    if r.transaction.len() == 0 { return alight(s, at) }
+    s.permits.release(1)
+    release_transaction(s, r.transaction, at)
+}
+
+priv fn release_transaction(s: Site, id: str, at: Seat) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    if engine_alive(s, id, at) { s.transactions.with(|mut t: Transactions| { t.rest(id, now) }) }
+}
+
+/// Whether the transaction's engine process is alive. If not, aborts the transaction.
+priv fn engine_alive(s: Site, id: str, at: Seat) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    if s.fleet.with(|mut f: Fleet| -> bool { f.is(at) && f.alive(at.engine) }) { return true }
+    lose(s, at)
+    close_transaction(s, id, .Failed(engine_lost()))
+    false
+}
+
+/// Records the outcome, unpins the engine and releases the slot.
+priv fn close_transaction(s: Site, id: str, end: End) needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let .Some(at) = s.transactions.with(|mut t: Transactions| -> Option<Seat> { t.close(id, end, now) }) else { return }
+    s.fleet.with(|mut f: Fleet| {
+        f.keep(at, false)
+        f.leave(at, now)
+    })
+    s.transaction_slots.release(1)
+}
+
+/// Result of an internal engine request.
+priv enum Said {
+    Yes
+    No(Fault)
+    /// Not delivered.
+    Unheard(Fault)
+    /// Possibly delivered, no response. The engine has been terminated.
+    Nothing
+}
+
+/// Sends begin, commit or rollback to the engine at `at`.
+priv fn call_engine(mut d: Desk, s: Site, at: Seat, path: str, within: u64) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let r: Request = parse_request(std.bytes.of_str("POST $path HTTP/1.1\r\nContent-Length: 0\r\n\r\n")) catch { _ => return .Nothing } ?? { return .Nothing }
+    let (l, secret) = link_to(s, at) catch { f => return .Unheard(f) }
+    let text: std.bytes.Bytes = ask_text(d, secret, r, "", "")
+    let until: u64 = std.sys.Clock.now() + within
+    let heard: Result<bool, Lost> = try {
+        l.send(mut d.poller, text, "")?
+        l.receive()?
+    }
+    while heard is .Ok(false) && std.sys.Clock.now() < until {
+        heard = try {
+            l.wait(mut d.poller, std.num.min(until, std.sys.Clock.now() + 1_000_000_000))?
+            l.receive()?
+        }
+    }
+    if !(heard is .Ok(true)) {
+        l.close()
+        lose(s, at)
+        return .Nothing
+    }
+    // The caller reports an engine without a response as lost, whatever the reason.
+    let p: Reply = reply(mut d, s, at, move l) catch { _ => {
+        lose(s, at)
+        return .Nothing
+    } }
+    let status: u64 = p.status
+    let f: Fault = told(mut d, s, at, move p)
+    // `told` drops the engine if the error body is unreadable.
+    if status == 200 { .Yes } else if s.fleet.with(|mut x: Fleet| -> bool { x.is(at) }) { .No(f) } else { .Nothing }
+}
+
+/// Rolls back a transaction in stage `Ending`, with `end` as its recorded outcome.
+priv fn rollback_transaction(mut d: Desk, s: Site, id: str, at: Seat, end: End) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    // An unreachable engine is terminated, which discards its uncommitted changes.
+    match call_engine(mut d, s, at, "/v1/transaction/rollback", ENGINE_CALL_NS) { .Yes | .Nothing => {}, .No(_) | .Unheard(_) => lose(s, at) }
+    close_transaction(s, id, end)
+}
+
+/// Rolls back the longest-idle transaction, if idle for at least `least`. Returns whether there was one.
+priv fn evict_idle(mut d: Desk, s: Site, least: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    let .Some((id, at)) = s.transactions.with(|mut t: Transactions| -> Option<(str, Seat)> { t.expire(least, now) }) else { return false }
+    rollback_transaction(mut d, s, id, at, .Failed(idle_timeout()))
+    true
+}
+
+/// Background task: idle timeouts, dead engines, expired outcomes.
+priv fn reap_transactions(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    // Out of descriptors at startup. Idle transactions are still evicted when a slot is needed.
+    let p: std.sys.Poller = std.sys.Poll.open() catch { _ => return }
+    let d: Desk = open_desk(move p)
+    while std.sync.Channel.recv_timeout(stop, 2_000_000_000) is .Err(.Timeout) {
+        while evict_idle(mut d, s, IDLE_TIMEOUT_NS) {}
+        loop {
+            let at_now: u64 = std.sys.Clock.now()
+            let .Some((id, at)) = s.transactions.with(|mut t: Transactions| -> Option<(str, Seat)> { t.overdue_idle(at_now) }) else { break }
+            rollback_transaction(mut d, s, id, at, .Failed(overdue()))
+        }
+        for (id, at) in s.transactions.with(|mut t: Transactions| -> Vec<(str, Seat)> { t.idle() }) { let _ = engine_alive(s, id, at) }
+        let now: u64 = std.sys.Clock.now()
+        s.transactions.with(|mut t: Transactions| { t.sweep(now) })
+    }
+    close_desk(move d)
+}
+
+/// Acquires a transaction slot, evicting idle transactions past `EVICT_IDLE_NS`.
+priv fn reserve_transaction(mut d: Desk, s: Site) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let until: u64 = std.sys.Clock.now() + BEGIN_WAIT_NS
+    let full: Fault = fault(503, "53300", "too many open transactions (--transactions ${s.cfg.max_transactions})")
+    if s.waiting.fetch_add(1, .AcqRel) >= MAX_BEGIN_WAITERS {
+        let _ = s.waiting.fetch_sub(1, .AcqRel)
+        fail full
+    }
+    defer { let _ = s.waiting.fetch_sub(1, .AcqRel) }
+    while !s.transaction_slots.acquire_timeout(1, std.time.millis(200)) {
+        if !evict_idle(mut d, s, EVICT_IDLE_NS) && std.sys.Clock.now() >= until { fail full }
+    }
+}
+
+/// Begins a transaction.
+priv fn front_begin(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost, Fault }
+{
+    if s.cfg.max_transactions == 0 { fail fault(403, "25006", "transactions require --allow-writes") }
+    if r.transaction.len() > 0 { fail fault(400, "25001", "a transaction is already open") }
+    let id: str = new_id()?
+    reserve_transaction(mut d, s)?
+    let at: Seat = board_for(mut d, s) catch { f => {
+        s.transaction_slots.release(1)
+        fail f
+    } }
+    s.fleet.with(|mut f: Fleet| { f.keep(at, true) })
+    alight(s, at)
+    let now: u64 = std.sys.Clock.now()
+    s.transactions.with(|mut t: Transactions| { t.add(id, at, now) })
+    // The id is not published yet, so no other request can race with this.
+    match call_engine(mut d, s, at, "/v1/transaction", ENGINE_CALL_NS) {
+        .Yes => {}
+        .No(f) | .Unheard(f) => {
+            lose(s, at)
+            close_transaction(s, id, .Failed(f.clone()))
+            fail f.clone()
+        }
+        .Nothing => {
+            close_transaction(s, id, .Failed(engine_lost()))
+            fail crashed()
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"id\":\"$id\",\"idle_seconds\":${EVICT_IDLE_NS / 1_000_000_000}}")
+    send_json(mut c, mut d, 200, out, r.close) catch { Lost {} => {
+        // The client never received the id.
+        rollback_transaction(mut d, s, id, at, .RolledBack)
+        fail Lost {}
+    } }
+    true
+}
+
+/// Commits or rolls back a transaction. Client disconnects do not cancel it.
+priv fn front_end(mut c: Conn, mut d: Desk, s: Site, r: Request, commit: bool) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    if r.transaction.len() == 0 { fail fault(400, "08P01", "missing header Iceblood-Transaction") }
+    match end_transaction(mut c, mut d, s, r.transaction, commit)? {
+        .Committed => { if !commit { fail fault(409, "25P01", "transaction already committed") } }
+        .RolledBack => { if commit { fail fault(409, "25P01", "transaction already rolled back") } }
+        // Rollback of an aborted transaction succeeds, unless the commit outcome is unknown.
+        .Failed(f) => { if commit || f.sqlstate == "08007" { fail f.clone() } }
+    }
+    done(mut c, mut d, r)?
+}
+
+priv fn done(mut c: Conn, mut d: Desk, r: Request) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{}")
+    send_json(mut c, mut d, 200, out, r.close)?
+    true
+}
+
+priv fn end_transaction(mut c: Conn, mut d: Desk, s: Site, id: str, commit: bool) -> End
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } fails { Lost, Fault }
+{
+    let began: u64 = std.sys.Clock.now()
+    let at = Seat { engine: 0, life: 0 }
+    let waiting: bool = false
+    defer { if waiting { s.transactions.with(|mut t: Transactions| { t.leave(id) }) } }
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let got: Result<Ending, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Ending, Fault> { try t.finish(id, if commit { .Commit } else { .Rollback }, waiting, now) })
+        match got? {
+            .Go(there) => {
+                at = there
+                break
+            }
+            .Over(e) => return e.clone(),
+            .Later => {
+                waiting = true
+                if now - began >= OUTCOME_WAIT_NS { fail still_ending() }
+                if c.rx.len() < 65_536 { let _ = c.receive()? }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+        }
+    }
+    let end: End = .RolledBack
+    if !commit { rollback_transaction(mut d, s, id, at, end) } else if engine_alive(s, id, at) {
+        let step: u64 = d.trace.begin("commit")
+        let said: Said = call_engine(mut d, s, at, "/v1/transaction/commit", COMMIT_NS)
+        d.trace.end(step)
+        end = match said {
+            .Yes => .Committed,
+            .No(f) => .Failed(f.clone()),
+            .Nothing => .Failed(commit_unknown()),
+            .Unheard(f) => {
+                // The engine never received the commit: retryable if it is alive.
+                release_transaction(s, id, at)
+                fail if s.fleet.with(|mut x: Fleet| -> bool { x.is(at) }) { f.clone() } else { engine_lost() }
+            }
+        }
+        close_transaction(s, id, end)
+    } else { end = .Failed(engine_lost()) }
+    end
+}
+
+// ---- Engine process ----
+
+@derive(Copy, Eq, Show)
+pub enum Step {
+    Begin
+    Commit
+    Rollback
+}
+
+/// Runs begin, commit or rollback on the engine's lake.
+priv fn engine_transaction(mut c: Conn, mut d: Desk, s: Site, r: Request, how: Step) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, objstore.Host } fails { Lost, Fault }
+{
+    // Without engine processes, clients would share the slot and its transaction.
+    if !s.cfg.engine { fail fault(501, "0A000", "transactions require engine processes") }
+    let k: u64 = enter(s)?
+    defer leave(s, k)
+    s.slots[k].pool.resume()
+    let w: Watched = begin_watch(s, k, r, "", d)
+    let got: Result<(), engine.Error> = s.slots[k].lake.with(|mut l: engine.Lake| -> Result<(), engine.Error> {
+        try { if how == .Begin { l.begin(false)? } else { l.end(how == .Commit, s.slots[k].pool)? } }
+    })
+    end_watch(s, k, w, match how { .Begin => "begin", .Commit => "commit", .Rollback => "rollback" }, "", if got is .Err(e) { sqlstate(e) } else { "" }, .None)
+    if got is .Err(e) { fail fault_of(e) }
+    done(mut c, mut d, r)?
+}
+
+/// Rejects a request whose transaction state doesn't match the engine's. A routing bug in the front process would
+/// otherwise expose or commit another client's changes.
+priv fn check_affinity(s: Site, k: u64, r: Request) fails { Fault } {
+    let open: bool = s.slots[k].lake.with(|mut l: engine.Lake| -> bool { l.in_turn() })
+    if open != (r.transaction.len() > 0) { fail fault(500, "XX000", if open { "engine is pinned to another transaction" } else { "engine has no open transaction" }) }
+}

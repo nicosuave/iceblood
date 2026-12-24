@@ -80,7 +80,7 @@ INSERT INTO bank.transfers VALUES (1, 2, 10);
 COMMIT;
 ```
 
-`COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back.
+`COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
 - **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`.
 - **Conflicts**: A table that only received new rows is committed on top of what other writers did. If another writer changed a table that the transaction updated, deleted from, or altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.

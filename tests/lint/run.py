@@ -19,6 +19,13 @@ def place(f):
     return f["span"]["file"].replace("\\", "/") if f.get("span") else f["def_name"]
 
 
+def ours(where):
+    # The packages that tests depend on, such as Blood's `verify`, are linted too.
+    if where.startswith(".blood/"):
+        return False
+    return "/" in where or any((ROOT / top / where.split(".")[0]).is_dir() for top in ("pkg", "apps"))
+
+
 def read_known():
     known = collections.Counter()
     for line in KNOWN.read_text().splitlines() if KNOWN.exists() else []:
@@ -36,7 +43,8 @@ def main(args):
         sys.exit("usage: run.py [--write | --raise]")
     groups = collections.defaultdict(list)
     for f in lint():
-        groups[place(f), f["rule"]].append(f)
+        if ours(place(f)):
+            groups[place(f), f["rule"]].append(f)
     found = collections.Counter({key: len(fs) for key, fs in groups.items()})
     known = read_known()
     if args:

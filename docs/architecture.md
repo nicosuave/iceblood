@@ -44,7 +44,7 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 | `pkg/objstore` | Non-blocking HTTP/S3/GCS/Azure client, per-worker event loop, request coalescing, retries, hedging, caching, and signing |
 | `pkg/pages` | Decompressed Parquet page cache |
 | `pkg/tls`, `pkg/tls/io` | TLS stack from Blood 0.0.19 with bulk-read optimizations and RS256 support |
-| `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19 |
+| `pkg/bitmap` | Roaring bitmaps from Blood 0.0.19, with a decoder that accepts every valid portable bitmap |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
