@@ -44,22 +44,37 @@ export class Session {
   }
 
   /** Runs one statement: `{ arrow, stats }`, where `arrow` is a Uint8Array with an IPC stream, empty for ATTACH and the like. */
-  query(sql) {
-    const turn = this.#last.then(() => this.#query(sql))
+  async query(sql) {
+    const { rows, stats } = await this.#next(sql, 0)
+    return { arrow: new Uint8Array(await new Blob(rows).arrayBuffer()), stats }
+  }
+
+  /**
+   * Runs one statement and returns its first `limit` rows as text: `{ names, types, rows, stats }`. Values are strings as the
+   * command prints them, or null, and `stats.rows` counts all rows.
+   */
+  async show(sql, limit = 1000) {
+    const { text, stats } = await this.#next(sql, limit)
+    return { names: [], types: [], rows: [], ...text, stats }
+  }
+
+  // Statements run one after another.
+  #next(sql, most) {
+    const turn = this.#last.then(() => this.#query(sql, most))
     this.#last = turn.catch(() => {})
     return turn
   }
 
-  async #query(sql) {
-    const answer = (this.#host.answer = { rows: [], error: null, stats: null })
+  async #query(sql, most) {
+    const answer = (this.#host.answer = { rows: [], error: null, stats: null, text: null })
     let failed
     try {
-      failed = await this.#lend(sql, (at, n) => this.#run(this.#handle, at, n))
+      failed = await this.#lend(sql, (at, n) => this.#run(this.#handle, at, n, most))
     } catch (e) {
       throw new Error(`iceblood stopped: ${this.#trap() || e.message}`, { cause: e })
     }
     if (failed) throw new QueryError(answer.error)
-    return { arrow: new Uint8Array(await new Blob(answer.rows).arrayBuffer()), stats: answer.stats }
+    return answer
   }
 
   // Calls `body` with a copy of `text` in the module's memory, which is freed when the answer is there.
@@ -116,6 +131,10 @@ export class Client {
 
   query(sql) {
     return this.#ask('query', sql)
+  }
+
+  show(sql, limit) {
+    return this.#ask('show', [sql, limit])
   }
 
   addFile(name, data) {

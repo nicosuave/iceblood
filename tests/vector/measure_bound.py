@@ -29,6 +29,11 @@ def work(job):
             low = np.full(len(rows), -np.inf); np.maximum.at(low, entry, e - eps * error); o = np.argsort(low); m = BATCH
             while m < len(o) and low[o[m]] <= np.partition(exact[o[:m]], 9)[9]: m += BATCH
             add(f'bound, {eps} deviations', o[:m])
+        # As iceblood does: one batch, the deviation from the stored factor alone, and both bounds of a row's two entries.
+        times = 2 * n / np.abs(r).sum(1); short = np.sqrt(1 - 2 / np.pi) * times * np.sqrt((w ** 2).sum(1)); full = best(e, entry, len(rows)); o = np.argsort(full)[:300]
+        for eps in (1., 1.5, 1.9):
+            low = np.full(len(rows), -np.inf); np.maximum.at(low, entry, e - eps * short); high = best(e + eps * short, entry, len(rows))
+            keep = low[o] <= np.partition(high, 9)[9]; keep[:30] = True; add(f'one batch, {eps} deviations', o[keep])
         add('every row of the lists', np.arange(len(rows)))
     return out
 
