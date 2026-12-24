@@ -171,6 +171,16 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | `yFormat` | Shortest | Number format of the y axis, data labels, and tooltips, in [d3-format](https://d3js.org/d3-format) notation, e.g. `$,.0f` or `.1%`. Types `f`, `%`, `d`, `e`, `g`, `r`, `s`, `p`; no fill, alignment, or width |
 | `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
 
+### Reference lines
+
+`references` draws constant lines across bar, line, area, and scatter charts. The axes extend to include them.
+
+```sql
+-- line { x: "day", y: "latency", references: [{ axis: "y", value: 250, label: "SLO" }] }
+```
+
+`axis` is `y` by default. `x` requires a numeric axis. On a logarithmic axis, values of zero or less are omitted. *Reference lines* in *Customize* takes the lines of the y axis as `250 SLO; 100`.
+
 ### Chart cells
 
 A cell without a statement can show the result of another cell, so that one result has several charts. *Add chart cell* in the cell menu adds one:
@@ -262,7 +272,7 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, and reference lines are not implemented.
+- Charts that mix types and other chart types are not implemented.
 - Charts are exported as SVG only, not as PNG.
 - Right clicks are not reported on X11; use the arrow in the column header.
 - Emphasis is shown in a lighter color instead of italics.
