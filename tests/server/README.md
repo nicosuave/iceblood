@@ -20,6 +20,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `many_queries.py` | 9,800 small queries in a row and side by side, none refused |
 | `cancel_joins.py` | Cancelling in the middle of large joins, within a second |
 | `crash.py` | Engines killed while they send, and a client that leaves. With a crash build (below), crashes beside other queries |
+| `descriptor_table.py` | The command, the server, its engines and the ADBC driver (second argument) grow the kernel's descriptor table once, before they have threads. Shows first how long opens stall without that. Linux only, starts its own server |
 | `stuck.py` | An engine that ignores a cancel, or whose client left, is ended and replaced. Starts its own server |
 | `waiting.py` | With 100 requests waiting for one query, `GET /v1/server` answers within a second and those past the limit get 503. Starts its own server |
 | `stalled.py` | With 200 clients that stop reading their results, others are answered within a second, 128 of the 200 are kept, and a slow reader from another address gets everything. Starts its own server |

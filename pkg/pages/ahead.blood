@@ -1,0 +1,160 @@
+/// Pages decompressed by workers that have nothing else to do, for a unit that another one decodes. Writers such as DuckDB put
+/// a column of a whole row group in one page, so that rows can't be divided among workers without decompressing everything
+/// for each. Columns can.
+namespace pages
+
+/// A column chunk of a file, to be decompressed page by page.
+@derive(Eq, Show)
+pub struct Chunk {
+    pub url: str,
+    /// What [[Cache.file]] says of it.
+    pub file: u64,
+    pub off: u64,
+    pub len: u64,
+    pub gzip: bool,
+}
+
+/// The pages of `file` from `lo` to `hi` that somebody decodes.
+@derive(Copy)
+priv struct Reader {
+    priv ticket: u64,
+    priv file: u64,
+    priv lo: u64,
+    priv hi: u64,
+}
+
+priv linear struct Slot {
+    priv key: Key,
+    /// Its lock is held while the page is decompressed. `.None` for a page that its reader took up itself.
+    priv bytes: Option<Shared<Mutex<Vec<u8>>>>,
+    priv size: u64,
+}
+
+priv struct Board {
+    priv chunks: Vec<(u64, Chunk)>,
+    priv readers: Vec<Reader>,
+    priv slots: Vec<Slot>,
+    priv tickets: u64,
+    /// Of all slots.
+    priv bytes: u64,
+}
+
+pub struct Ahead {
+    priv board: std.sync.Mutex<Board>,
+    /// How many chunks wait, and how many readers there are, to be looked at without the lock.
+    priv waiting: std.sync.Atomic<u64>,
+    priv reading: std.sync.Atomic<u64>,
+}
+
+fn Ahead.new() -> Ahead {
+    Ahead { board: std.sync.Mutex.new<Board>(Board { chunks: [], readers: [], slots: Vec.new_linear<Slot>(), tickets: 0, bytes: 0 }), waiting: std.sync.Atomic.new(0), reading: std.sync.Atomic.new(0) }
+}
+
+fn Ahead.close(move a: Ahead) {
+    let Ahead { board, .. } = move a
+    let Board { slots, .. } = board.into_inner()
+    slots.drain_with(|move s: Slot| { drop_slot(move s) })
+}
+
+priv fn drop_slot(move s: Slot) {
+    let Slot { bytes, .. } = move s
+    if move bytes is .Some(b) { Shared.release_mutex(move b) }
+}
+
+/// Says that the caller is about to read `chunks`, in this order, and that others may decompress them. [[Cache.withdraw]] the
+/// ticket it returns when done.
+pub fn Cache.offer(c: Cache, chunks: Vec<Chunk>) -> u64 {
+    let t: u64 = c.ahead.board.with(|mut b: Board| -> u64 {
+        b.tickets += 1
+        for x in chunks {
+            b.readers.push(Reader { ticket: b.tickets, file: x.file, lo: x.off, hi: x.off + x.len })
+            b.chunks.push((b.tickets, x.clone()))
+        }
+        c.ahead.waiting.store(b.chunks.len(), .Release)
+        c.ahead.reading.store(b.readers.len(), .Release)
+        b.tickets
+    })
+    t
+}
+
+/// A chunk that is worth decompressing now.
+pub fn Cache.next_ahead(c: Cache) -> Option<Chunk> {
+    if c.ahead.waiting.load(.Acquire) == 0 { return .None }
+    c.ahead.board.with(|mut b: Board| -> Option<Chunk> {
+        if b.chunks.len() == 0 { return .None }
+        let x: Chunk = b.chunks[0].1.clone()
+        b.chunks = b.chunks[1..b.chunks.len()].to_vec()
+        c.ahead.waiting.store(b.chunks.len(), .Release)
+        .Some(x)
+    })
+}
+
+/// Has `make` decompress the page of `file` at `at`, of `size` bytes, if a reader still wants it and nobody else has it.
+/// `make` leaves the buffer empty if it can't.
+pub fn Cache.put_ahead(c: Cache, file: u64, at: u64, size: u64, make: |mut Vec<u8>| -> () from {}) -> bool {
+    let key = Key { file: file, at: at }
+    let page: Shared<Mutex<Vec<u8>>> = Shared.new_mutex<Vec<u8>>([])
+    // A reader that finds the page waits for this lock, so it is taken before the page can be found.
+    let ok: bool = Shared.with_mutex<Vec<u8>, bool>(page, |mut out: Vec<u8>| -> bool {
+        let mine: bool = c.ahead.board.with(|mut b: Board| -> bool {
+            if size == 0 || b.bytes + size > c.cap.load(.Relaxed) / 8 || !is_read(b, key) || place_of(b, key) is .Some(_) { return false }
+            b.bytes += size
+            b.slots.push_linear(Slot { key: key, bytes: .Some(Shared.share<Mutex<Vec<u8>>>(page)), size: size })
+            true
+        })
+        if mine { make(mut out) }
+        mine
+    })
+    Shared.release_mutex(move page)
+    ok
+}
+
+priv fn is_read(b: Board, key: Key) -> bool { b.readers.any(|r: Reader| -> bool { r.file == key.file && r.lo <= key.at && key.at < r.hi }) }
+
+priv fn place_of(b: Board, key: Key) -> Option<u64> {
+    for i in 0..b.slots.len() { if b.slots[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Puts the page of `file` at `at` in `out` if another worker decompressed it or is about to have. If not, the caller has to,
+/// and nobody else will.
+pub fn Cache.take_ahead(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> bool {
+    if c.ahead.reading.load(.Acquire) == 0 { return false }
+    let key = Key { file: file, at: at }
+    let got: Vec<Shared<Mutex<Vec<u8>>>> = Vec.new_linear<Shared<Mutex<Vec<u8>>>>()
+    c.ahead.board.with(|mut b: Board| {
+        match place_of(b, key) {
+            .Some(i) => { if std.mem.replace(mut b.slots[i].bytes, .None) is .Some(p) {
+                b.bytes -= b.slots[i].size
+                b.slots[i].size = 0
+                got.push_linear(move p)
+            } }
+            .None => if is_read(b, key) { b.slots.push_linear(Slot { key: key, bytes: .None, size: 0 }) }
+        }
+    })
+    let here: bool = got.len() > 0 && Shared.with_mutex<Vec<u8>, bool>(got[0], |mut b: Vec<u8>| -> bool {
+        if b.len() != size { return false }
+        std.mem.swap(mut b, mut out)
+        true
+    })
+    got.drain_with(|move p: Shared<Mutex<Vec<u8>>>| { Shared.release_mutex(move p) })
+    here
+}
+
+/// Ends what [[Cache.offer]] began.
+pub fn Cache.withdraw(c: Cache, ticket: u64) {
+    let gone: Vec<Slot> = c.ahead.board.with(|mut b: Board| -> Vec<Slot> {
+        b.chunks = [(t, x.clone()) for (t, x) in b.chunks if t != ticket]
+        b.readers = [r for r in b.readers if r.ticket != ticket]
+        c.ahead.waiting.store(b.chunks.len(), .Release)
+        c.ahead.reading.store(b.readers.len(), .Release)
+        let gone: Vec<Slot> = Vec.new_linear<Slot>()
+        let all: Vec<Slot> = std.mem.replace(mut b.slots, Vec.new_linear<Slot>())
+        all.drain_with(|move s: Slot| { if is_read(b, s.key) { b.slots.push_linear(move s) } else {
+            b.bytes -= s.size
+            gone.push_linear(move s)
+        } })
+        gone
+    })
+    gone.drain_with(|move s: Slot| { drop_slot(move s) })
+}

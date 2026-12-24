@@ -185,7 +185,7 @@ priv const MAX_REQUEST: u64 = 8_388_608
 pub struct Plan {
     pub files: Vec<DataFile>,
     pub spec: ScanSpec,
-    pub sets: Vec<KeySet>,
+    pub sets: KeySets,
     pub opt: ScanOptions,
     pub stats: ScanStats,
     /// See [[ScanResult.whole]].
@@ -234,7 +234,7 @@ priv fn plan_bound(move files: Vec<DataFile>, move full: ScanSpec, opt: ScanOpti
     let src: Vec<Source> = [source_of(f.url) for f in read]
     full.blind = full.blind || !opt.takes(.Skip)
     for c in 0..full.columns.len() { full.columns[c].sort_names() }
-    Plan { files: move read, spec: move full, sets: [], opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false, merged: [] }
+    Plan { files: move read, spec: move full, sets: KeySets { all: [], names: [] }, opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false, merged: [] }
 }
 
 /// How many files its scan is about, some of which may be counted together.
@@ -429,10 +429,12 @@ priv fn work<C, S: Sink<C>>(
                 }
                 .Idle => {
                     // A scan that may stop early, for a LIMIT, can make reading the next ones needless.
-                    if plans[i].spec.brief { break }
+                    if plans[i].spec.brief && !plans[i].spec.alone { break }
                 }
             }
         }
+        // Sleepers were woken for what is offered, and a worker with requests goes on receiving.
+        if !ran && !over.all(|x: bool| -> bool { x }) && !(io.is_busy() && pool.crew.has_sleepers()) { ran = help_ahead(pool) }
         if ran {
             if resting { pool.crew.get_up() }
             resting = false
@@ -551,8 +553,8 @@ priv fn step<C, S: Sink<C>>(
                     if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
                         let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
                         let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
-                        let longest: u64 = request_length(io)
-                        more = lock.with(|mut s: State| -> Vec<Unit> { neighbours(mut s, u, free, longest) })
+                        let (small, longest): (u64, u64) = (shared_length(io), request_length(io))
+                        more = lock.with(|mut s: State| -> Vec<Unit> { neighbours(mut s, u, free, small, longest) })
                     }
                     net.gathering = more.len() > 0
                     start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
@@ -761,18 +763,25 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     lock.with(|mut s: State| { s.in_flight += 1 })
 }
 
+/// The most bytes that a unit may have to share a request: those that a connection brings in a sixteenth of a round trip.
+/// Past that, sharing saves little waiting. Near the store many requests side by side bring more than fewer long ones, and
+/// what comes together has to be copied apart.
+priv fn shared_length(io: objstore.Loop) -> u64 { objstore.round_trip_bytes(io.stats.ttfb_ns, io.stats.conn_bps) / 16 }
+
 /// Takes further units of `u`'s file off the queue when more units are queued than the `free` connections could carry
-/// one by one: enough of them to spread the queue over those connections, up to `longest` bytes together.
-priv fn neighbours(mut s: State, u: Unit, free: u64, longest: u64) -> Vec<Unit> {
+/// one by one: enough of them to spread the queue over those connections, up to `longest` bytes together. Only units of up to
+/// `small` bytes are read together.
+priv fn neighbours(mut s: State, u: Unit, free: u64, small: u64, longest: u64) -> Vec<Unit> {
     let out: Vec<Unit> = []
     let queued: u64 = s.ready.len() + 1
-    if queued <= free { return out }
-    let each: u64 = (queued - 1) / std.num.max(free, 1) + 1
     let bytes: u64 = live_bytes(u, true) + live_bytes(u, false)
+    if queued <= free || bytes > small { return out }
+    let each: u64 = (queued - 1) / std.num.max(free, 1) + 1
     while out.len() + 1 < each && s.ready.len() > 0 {
         let next: view Unit = s.ready[s.ready.len() - 1]
-        bytes += live_bytes(next, true) + live_bytes(next, false)
-        if next.file != u.file || bytes > longest { break }
+        let more: u64 = live_bytes(next, true) + live_bytes(next, false)
+        bytes += more
+        if next.file != u.file || more > small || bytes > longest { break }
         if s.ready.try_pop() is .Some(x) { out.push(move x) }
         s.begun += 1
     }
@@ -879,7 +888,7 @@ pub fn wanted_ranges(bytes: [u8], size: u64, w: Want, opt: ScanOptions, most: u6
     // Without its page indexes there is no telling how much filters leave.
     if opt.page_index && index_ranges(meta, cols, nests, w.spec).any(|r: objstore.Range| -> bool { at.locate(r.off, r.len) is .None }) { return [] }
     let unused = ScanStats {}
-    let .Ok(units) = try plan_units(0, w.file, size, meta, bytes, at, w.spec, [], opt, mut unused) else { return [] }
+    let .Ok(units) = try plan_units(0, w.file, size, meta, bytes, at, w.spec, KeySets { all: [], names: [] }, opt, mut unused) else { return [] }
     let by_rank: Vec<Vec<objstore.Range>> = [[], [], []]
     for c in 0..w.spec.columns.len() {
         let rank: u64 = if is_filtered(w.spec, c) || is_in_either(w.spec, c) { 0 } else if w.spec.columns[c].kind == .Int { 1 } else { 2 }
@@ -1400,11 +1409,7 @@ priv fn start_unit<C, S: Sink<C>>(
             w.stats.early += 1
             w.stats.memory_bytes += l.total()
             let r: Unit = move u
-            let paged: u64 = pool.paged(url, plan.files[r.file].frozen)
-            let ran: Result<(), parquet.Error> = l.with<Result<(), parquet.Error>>(|b: [u8], at: objstore.ReadPlan| -> Result<(), parquet.Error> {
-                let src = parquet.Source { bytes: b, kept: pool.pages }
-                try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, paged, src, at, src, at, .Whole)
-            })
+            let ran: Result<(), parquet.Error> = try run_kept(mut w, shared, lock, url, plan, pool, mut r, l)
             l.free()
             if ran is .Err(e) {
                 if e != .DictionaryNotFetched { fail parquet_error(url, e) }
@@ -1453,6 +1458,17 @@ priv fn start_unit<C, S: Sink<C>>(
     if later { w.stats.late += 1 } else { w.stats.early += 1 }
     let run = Run { u: move unit, pass: if later { .Filter } else { .Whole }, early: nothing(), late: nothing(), held: 0 }
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
+}
+
+/// Runs a unit whose bytes are all in `l`, from the data cache.
+priv fn run_kept<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, mut u: Unit, l: objstore.Look) needs { std.sys.Fs } fails { parquet.Error } {
+    let paged: u64 = pool.paged(url, plan.files[u.file].frozen)
+    let ahead: Option<u64> = offer_ahead(lock, plan, pool, url, u, .Whole, paged)
+    defer withdraw_ahead(pool, ahead)
+    l.with<Result<(), parquet.Error>>(|b: [u8], at: objstore.ReadPlan| -> Result<(), parquet.Error> {
+        let src = parquet.Source { bytes: b, kept: pool.pages }
+        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole)
+    })?
 }
 
 /// Whether that changes anything.
@@ -1559,7 +1575,23 @@ priv fn run_landed<C, S: Sink<C>>(
     let frozen: bool = plan.files[r.u.file].frozen
     let before: u64 = if r.pass == .Deliver { 0 } else { live_bytes(r.u, false) }
     let whole: bool = r.pass == .Whole
+    if whole && frozen && r.early.keep && r.early.at.total <= pool.data.limit() / 8 && gains_ahead(lock, plan, r.u, .Whole) {
+        // Other workers can only help with what is in the cache.
+        let at: objstore.ReadPlan = r.early.at.clone()
+        let landed: Loaded = std.mem.replace(mut r.early, nothing())
+        pool.data.keep(url, landed.at, move landed.bytes)
+        let l: objstore.Look = pool.data.look(url, [objstore.Range { off: at.offs[i], len: at.lens[i] } for i in 0..at.offs.len()])
+        let here: bool = l.missing.len() == 0
+        let ran: Result<(), parquet.Error> = if here { try run_kept(mut w, shared, lock, url, plan, pool, mut r.u, l) } else { .Ok(()) }
+        l.free()
+        if ran is .Err(e) { fail parquet_error(url, e) }
+        if here { return close_run(lock, pool, url, frozen, move r) }
+        lock.with(|mut s: State| { s.memory -= r.held })
+        return start_unit(mut w, shared, mut io, mut net, lock, url, plan, pool, move r.u)?
+    }
     let paged: u64 = pool.paged(url, frozen)
+    let ahead: Option<u64> = offer_ahead(lock, plan, pool, url, r.u, r.pass, paged)
+    defer withdraw_ahead(pool, ahead)
     let early = parquet.Source { bytes: r.early.bytes, kept: pool.pages }
     let ran: Result<(), parquet.Error> = if whole {
         try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, paged, early, r.early.at, early, r.early.at, r.pass)
