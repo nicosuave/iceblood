@@ -13,7 +13,7 @@ n=0
 while [ $n -lt "$for_s" ]; do
   sleep 1
   n=$((n + 1))
-  if ! kill -0 $pid 2>/dev/null || ! pgrep -f iceblood-notebook >/dev/null; then
+  if ! kill -0 $pid 2>/dev/null || ! pgrep -P $pid >/dev/null; then
     wait $pid
     echo "the window closed after $n s, exit status $?" >&2
     cat "$at/log" >&2
@@ -25,6 +25,6 @@ while [ $n -lt "$for_s" ]; do
 done
 echo "the window stayed open for $for_s s"
 [ -z "${SHOT:-}" ] || screencapture -x "$SHOT"
-pkill -f iceblood-notebook
+pkill -P $pid
 wait $pid 2>/dev/null
 exit 0
