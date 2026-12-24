@@ -227,7 +227,7 @@ A query that exceeds one of these fails with an error that names the limit.
 | Terms in an `AND` or `OR` chain | 10,000 (`IN` lists can be longer) |
 | Other chained binary operators | 1,000 |
 | Expression and subquery nesting | 200 levels; `CASE` and some other forms count as two |
-| Plan depth, with CTEs and views inlined | 1,000 operators |
+| Plan depth, with CTEs and views inlined | About 500 operators other than projections |
 | Chained CTEs that each aggregate, sort, or join | About 80 to 120 |
 | Nested list and struct levels | 60 |
 
