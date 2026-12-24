@@ -1,0 +1,215 @@
+/// Joins on an `OR` of equalities: one index of the build side for each branch.
+///
+/// A probe row looks its keys up in all of them. The rows found are merged, each index having a key's rows in ascending
+/// order, so a build row that several branches find is one candidate. The probe side is read once and nothing is kept for it,
+/// so all join kinds work the same. DuckDB runs one join a branch instead (`DisjunctiveJoinRewriter`), with the pairs of
+/// earlier branches filtered out, and numbers the probe rows where unmatched ones are kept.
+namespace exec
+
+/// One branch: `probe` over the pipeline's columns equals column `built` of the build table.
+pub struct Fork {
+    pub probe: Ex,
+    pub built: u64,
+}
+
+/// The branches of a join without other equalities.
+pub struct Forks {
+    pub all: Vec<Fork>,
+    /// Which condition of the join's residual they come from, and whether they say all of it.
+    pub cond: u64,
+    pub exact: bool,
+}
+
+/// A branch as a program runs it.
+@derive(Copy)
+pub struct ForkRun {
+    priv index: u64,
+    priv key: u32,
+}
+
+/// The lookups for the branches of `j`, or none if some key may be past 64 bits. The residual loses what they answer.
+pub fn Compiler.forks(mut c: Compiler, mut cx: Context, mut j: Join) -> Vec<ForkRun> fails { Error } {
+    let .Some(f) = j.forks.clone() else { return [] }
+    let store: u64 = cx.tables[j.build].store
+    let cols: Vec<u64> = []
+    for x in f.all {
+        let at: u64 = cx.column(j.build, x.built)?
+        let col: view Col = cx.stores[store].cols[at]
+        if col.high.len() > 0 || c.words && takes_words(col.typ) { return [] }
+        cols.push(at)
+    }
+    let out: Vec<ForkRun> = []
+    for i in 0..cols.len() {
+        let key: u32 = c.join_key(mut cx, store, cols[i], f.all[i].probe)?
+        out.push(ForkRun { index: cx.index(store, [cols[i]]), key: key })
+    }
+    if f.exact { j.residual = [j.residual[i].clone() for i in 0..j.residual.len() if i != f.cond] }
+    out
+}
+
+/// How many rows key `g` has, and the `t`th of them.
+@overflow(wrap)
+priv fn Index.count_of(ix: Index, g: i64) -> u64 {
+    if g < 0 { 0 } else if ix.starts.len() == 0 { 1 } else { (ix.starts[g.to_u64() + 1] - ix.starts[g.to_u64()]).to_u64() }
+}
+
+@overflow(wrap)
+priv fn Index.row_of(ix: Index, g: i64, t: u64) -> u32 { if ix.starts.len() == 0 { g.to_u32() } else { ix.list[ix.starts[g.to_u64()].to_u64() + t] } }
+
+/// [[Worker.pair_up]] for a join with forks.
+@overflow(wrap)
+pub fn Worker.pair_forks(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, end: u64) {
+    let run: view JoinRun = cx.progs[w.branch].joins[j]
+    let exists: bool = run.kind is .Semi | .Anti | .Mark
+    let room: PairRoom = std.mem.replace<PairRoom>(mut w.rooms[j], PairRoom { pair: [], row: [], saved: [], hit: [] })
+    room.pair.clear()
+    room.row.clear()
+    std.slice.fill<i64>(mut room.hit.slice_mut(0, n), 0)
+    let keys: Vec<Vec<i64>> = []
+    for f in run.forks {
+        w.check_key(f.key, n)
+        let key: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+        cx.indexes[f.index].groups.find(w.regs, [f.key], false, n, mut w.codes, mut w.gid, mut key)
+        keys.push(move key)
+    }
+    for r in run.gates {
+        w.check(r, n)
+        let g: view Reg = w.regs[r.to_u64()]
+        for i in 0..n { if g.vals[i] == 0 || g.nulls && !bit(g.valid, i) { for key in mut keys { key[i] = -1 } } }
+    }
+    // The rows with a candidate.
+    let some: Vec<u32> = []
+    for i in 0..n {
+        let any: bool = false
+        for key in keys { any = any || key[i] >= 0 }
+        if any { some.push(i.to_u32()) }
+    }
+    if exists && x.cond is .None {
+        for i in some { room.hit[i.to_u64()] = 1 }
+        w.give_hits(x, n, room.hit)
+        w.rooms[j] = move room
+        return
+    }
+    // Joins after this one see its pairs in parts, which aren't the same for everyone.
+    if !exists { w.turn = .None }
+    let (pr, rr): (u64, u64) = (run.pair.to_u64(), run.row.to_u64())
+    let at: Vec<u64> = Vec.filled<u64>(run.forks.len(), 0)
+    let k: u64 = 0
+    let passed: bool = false
+    for i32 in some {
+        let i: u64 = i32.to_u64()
+        for a in mut at { a = 0 }
+        let only: Option<u64> = .None
+        let found: u64 = 0
+        for f in 0..at.len() {
+            if keys[f][i] < 0 { continue }
+            found += 1
+            only = .Some(f)
+        }
+        if only is .Some(f) && found == 1 {
+            // Its rows as they are listed.
+            let ix: view Index = cx.indexes[run.forks[f].index]
+            let g: i64 = keys[f][i]
+            let (t, past): (u64, u64) = (0, ix.count_of(g))
+            while t < past && w.error is .None && !(exists && room.hit[i] != 0) {
+                let m: u64 = std.num.min(BATCH - k, past - t)
+                for q in 0..m {
+                    w.regs[pr].vals[k + q] = i.to_i64()
+                    w.regs[rr].vals[k + q] = ix.row_of(g, t + q).to_i64()
+                }
+                k += m
+                t += m
+                if k == BATCH {
+                    passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed
+                    k = 0
+                    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+                }
+            }
+            continue
+        }
+        while w.error is .None {
+            let least: u32 = NONE
+            for f in 0..at.len() {
+                let ix: view Index = cx.indexes[run.forks[f].index]
+                if at[f] < ix.count_of(keys[f][i]) { least = std.num.min(least, ix.row_of(keys[f][i], at[f])) }
+            }
+            // One match is enough for a row that only asks for some.
+            if least == NONE || exists && room.hit[i] != 0 { break }
+            for f in 0..at.len() {
+                let ix: view Index = cx.indexes[run.forks[f].index]
+                if at[f] < ix.count_of(keys[f][i]) && ix.row_of(keys[f][i], at[f]) == least { at[f] = at[f] + 1 }
+            }
+            w.regs[pr].vals[k] = i.to_i64()
+            w.regs[rr].vals[k] = least.to_i64()
+            k += 1
+            if k == BATCH {
+                passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed
+                k = 0
+                // One batch can have billions of pairs.
+                if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+            }
+        }
+    }
+    if k > 0 && w.error is .None { passed = w.keep_pairs(cx, halt, b, names, x, pc, j, k, mut room, end) || passed }
+    if exists { w.give_hits(x, n, room.hit) } else if run.kind != .Left || passed || !w.pass_once(cx, halt, b, names, x, room, pr, rr, n, end) {
+        if run.kind == .Left {
+            for t in 0..n {
+                if room.hit[t] != 0 { continue }
+                room.pair.push(t.to_i64())
+                room.row.push(-1)
+            }
+        }
+        w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+    }
+    w.rooms[j] = move room
+}
+
+/// Checks the `k` pairs in the registers for them, and keeps or notes those that pass. Returns whether some
+/// were handed on already.
+@overflow(wrap)
+priv fn Worker.keep_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, k: u64, mut room: PairRoom, end: u64) -> bool {
+    let run: view JoinRun = cx.progs[w.branch].joins[j]
+    let (pr, rr): (u64, u64) = (run.pair.to_u64(), run.row.to_u64())
+    w.regs[pr].reset()
+    w.regs[rr].reset()
+    if x.cond is .Some(r) {
+        if w.exec_only(cx, halt, b, names, pc, x.end, k) == 0 { return false }
+        w.check(r, k)
+    }
+    for t in 0..k {
+        if x.cond is .Some(r) && w.regs[r.to_u64()].vals[t] == 0 { continue }
+        let at: i64 = w.regs[pr].vals[t]
+        let row: i64 = w.regs[rr].vals[t]
+        if run.kind is .BuildSemi | .BuildAnti | .BuildMark {
+            w.touched[row.to_u64()] = 1
+            continue
+        }
+        if run.single && room.hit[at.to_u64()] != 0 { w.stop(wrong("a scalar subquery gave more than one row")) }
+        room.hit[at.to_u64()] = 1
+        if run.kind is .Semi | .Anti | .Mark { continue }
+        if run.notes { w.touched[row.to_u64()] = 1 }
+        room.pair.push(at)
+        room.row.push(row)
+    }
+    if room.pair.len() < MAX_PAIRS { return false }
+    w.pass_pairs(cx, halt, b, names, x, mut room, pr, rr, end)
+    true
+}
+
+/// [[Worker.pass_pairs]] for a left join, if no row of the batch has two matches: the registers then stay as they are, and
+/// only the build rows are filled in. False if some row has more.
+@overflow(wrap)
+priv fn Worker.pass_once(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, room: PairRoom, pr: u64, rr: u64, n: u64, end: u64) -> bool {
+    let hits: i64 = 0
+    for t in 0..n { hits += room.hit[t] }
+    if hits != room.pair.len().to_i64() || w.error is .Some(_) { return false }
+    w.regs[pr].reset()
+    w.regs[rr].reset()
+    for t in 0..n {
+        w.regs[pr].vals[t] = t.to_i64()
+        w.regs[rr].vals[t] = -1
+    }
+    for t in 0..room.pair.len() { w.regs[rr].vals[room.pair[t].to_u64()] = room.row[t] }
+    let _ = w.exec(cx, halt, b, names, x.end, end, n)
+    true
+}
