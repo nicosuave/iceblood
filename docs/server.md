@@ -201,7 +201,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 ## Profiling and tracing
 
-Send `Iceblood-Profile: 1` and a query id with a query, then read its profile as JSON within a minute. It contains the phases, operators, and storage requests of the query, and its SQL without literals:
+Send `Iceblood-Profile: 1` and a query id with a query, then read its profile as JSON within a minute. It contains the phases, operators, and storage requests of the query, and its SQL without literals. The profile of a cancelled query is there as soon as the cancel is answered, marked as `incomplete`:
 
 ```sh
 curl -s -H 'Iceblood-Profile: 1' -H 'Iceblood-Query-Id: q1' --data 'SELECT count(*) FROM lineitem' http://127.0.0.1:8123/v1/query > result.arrows

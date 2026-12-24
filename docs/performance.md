@@ -214,6 +214,8 @@ SELECT                      8.45 ms
     ...
 ```
 
+A statement that fails or is stopped has a profile too, marked as `incomplete`, with the step that was running and the storage requests that had no answer. On `SIGINT`, `SIGTERM`, or Ctrl-C in the shell it is written at once, without waiting for the statement's workers.
+
 `--profile-output PATH` writes the same as JSON, one line per statement, with every storage request and with literals removed from the SQL. The server returns this [over HTTP](server.md#profiling-and-tracing), and [Tracing](tracing.md) exports it to OpenTelemetry.
 
 ## CLI diagnostics (`--explain` and `--stats`)
