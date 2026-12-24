@@ -188,20 +188,20 @@ A budget below bandwidth × latency leaves the link idle: 125 MB at 10 Gbit/s an
 
 30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, ending in totals, at falling limits. Time and peak, before and after pieces were read, written and aggregated in parallel:
 
-| Limit | Iceblood at `4795536` | Iceblood now | DuckDB 2.0.1 |
+| Limit | Iceblood at `0fc321ce` | Iceblood now | DuckDB 2.0.1 |
 |---|---:|---:|---:|
-| 3,200 MB | 2.4 s, 1,361 MB | 2.4 s, 1,364 MB | 1.6 s, 1,239 MB |
-| 1,600 MB | 11.8 s, 1,357 MB | 2.3 s, 1,359 MB | 1.6 s, 1,194 MB |
-| 800 MB | 9.6 s, 765 MB | 3.9 s, 795 MB | 2.3 s, 903 MB |
-| 400 MB | 8.8 s, 431 MB | 4.0 s, 512 MB | 2.7 s, 480 MB |
-| Numbers only, 3,200 MB | 0.5 s, 337 MB | 0.5 s, 337 MB | 0.9 s, 662 MB |
-| Numbers only, 200 MB | 1.3 s, 249 MB | 1.0 s, 220 MB | 1.5 s, 307 MB |
-| Grouped by the join key, 1,600 MB | 14.4 s, 1,544 MB | 8.0 s, 1,485 MB | 5.3 s, 1,629 MB |
-| Grouped by the join key, 800 MB | 12.5 s, 778 MB | 7.2 s, 851 MB | 12.1 s, 908 MB |
+| 3,200 MB | 2.5 s, 1,360 MB | 2.1 s, 1,362 MB | 1.5 s, 1,250 MB |
+| 1,600 MB | 10.8 s, 1,381 MB | 3.5 s, 1,673 MB | 1.6 s, 1,199 MB |
+| 800 MB | 9.1 s, 655 MB | 3.6 s, 730 MB | 2.4 s, 900 MB |
+| 400 MB | 8.5 s, 435 MB | 3.5 s, 374 MB | 2.6 s, 479 MB |
+| Numbers only, 3,200 MB | 0.4 s, 337 MB | 0.4 s, 336 MB | 0.8 s, 589 MB |
+| Numbers only, 200 MB | 1.1 s, 200 MB | 1.1 s, 203 MB | 1.2 s, 311 MB |
+| Grouped by the join key, 1,600 MB | 13.6 s, 1,457 MB | 7.5 s, 1,675 MB | 6.8 s, 1,685 MB |
+| Grouped by the join key, 800 MB | 11.4 s, 651 MB | 7.3 s, 758 MB | 4.6 s, 907 MB |
 
-What was slow: one core loaded pieces and looked up every string, one core wrote what each worker still held, the build side was written whole and then split, and the join's result was written and read again before it was aggregated. At 400 MB both engines pass the limit.
+What was slow: one core loaded pieces and looked up every string, one core wrote what each worker still held, the build side was written whole and then split, and the join's result was written and read again before it was aggregated.
 
-What is left against DuckDB is mostly the join in memory, 1.5 times its time. No piece stays in memory while the probe side is read, which DuckDB does.
+What is left against DuckDB: the join in memory takes 1.4 times its time. At 1,600 MB the build side is written while it is collected, although it is then joined in memory after all, which costs over a second and passes the limit by up to 5%. No piece stays in memory while the probe side is read, which DuckDB does.
 
 **DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
 
