@@ -137,6 +137,8 @@ def deletes():
     with pq.ParquetWriter(p, ones.schema) as w:
         for _ in range(k // 50): w.write_table(ones)
     n = vector_table('dvlarge', p, k << 16, [(0, 65534)] * k, vector)
+    answer = f"{D}/ones.parquet,{k * 65535},0,{((k - 1) << 16) + 65534},{65535 * (k * (k - 1) // 2 << 16) + k * (65534 * 65535 // 2)}"
+    check(f'dvlarge: position_deletes, {k * 65535:,} rows', 'SELECT file_path, count(*), min(pos), max(pos), sum(pos) FROM dvlarge.position_deletes GROUP BY 1', None, n, answer)
     for what in ['sum(i)', 'count(*)']: check(f'dvlarge: {what} without {k * 65535:,} deleted rows', f'SELECT {what} FROM dvlarge', None, n, str(k))
 
 def vector_table(name, path, rows, runs, vector):
