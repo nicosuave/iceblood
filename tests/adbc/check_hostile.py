@@ -1,4 +1,4 @@
-"""Results made to send a client outside their buffers. It has its own server, whose answers are whole but wrong.
+"""Results made to send a client outside their buffers, or to hand it text that isn't UTF-8. It has its own server, whose answers are whole but wrong.
 
 The C data interface has no lengths, so what the driver lets through here, a client reads from its own memory.
 """
@@ -44,7 +44,35 @@ def shared_dictionary():
     return schema.replace(one, bytes(8)) + first + batch + end
 
 
+def text(kind, offsets, data, missing=None):
+    """One column of text with the given ends, whatever they cut."""
+    wide = "q" if kind == pa.large_string() else "i"
+    valid = None if missing is None else pa.py_buffer(bytes([~(1 << missing) & 255]))
+    array = pa.Array.from_buffers(kind, len(offsets) - 1, [valid, pa.py_buffer(struct.pack(f"<{len(offsets)}{wide}", *offsets)), pa.py_buffer(data)])
+    parts, end = messages(pa.record_batch([array], names=["words"]))
+    return b"".join(parts) + end
+
+
+def claims(size):
+    """A compressed column that says it has `size` bytes."""
+    out, column = io.BytesIO(), pa.record_batch([pa.array(range(5000), pa.int64())], names=["x"])
+    with pa.ipc.new_stream(out, column.schema, options=pa.ipc.IpcWriteOptions(compression="zstd")) as writer:
+        writer.write_batch(column)
+    raw, whole = out.getvalue(), struct.pack("<q", 40_000)
+    assert raw.count(whole) >= 1, "the column isn't compressed"
+    at = raw.rindex(whole)
+    return raw[:at] + struct.pack("<q", size) + raw[at + 8:]
+
+
+WORD = "aé€z".encode()
+TEXT = {
+    "cut": ([0, 2, 7], WORD), "garbage": ([0, 1, 2], b"a\xff"), "cut at the end": ([0, 1, 2], WORD),
+}
+
 RESULTS = {
+    **{f"{kind} {name}": text(kind, *x) for kind in (pa.string(), pa.large_string()) for name, x in TEXT.items()},
+    "missing": text(pa.string(), [0, 1, 2, 3], b"a\xffb", 1), "bytes": text(pa.string(), [0, 1, 3, 6, 7], WORD),
+    "huge": claims(1 << 39), "right": claims(40_000),
     "sound": keys(0, 1, None), "far": keys(0, 50_000_000), "next": keys(0, 2), "negative": keys(0, -1), "shared": shared_dictionary(),
 }
 
@@ -85,5 +113,19 @@ for name in ("far", "next", "negative"):
     refuse(f"a key outside its dictionary: {name}", lambda: query(conn, name), "outside its dictionary")
 refuse("one dictionary under two types", lambda: query(conn, "shared"), "share a dictionary")
 check("a sound dictionary after those", sound)
+for kind in (pa.string(), pa.large_string()):
+    for name in TEXT:
+        refuse(f"{kind} that isn't UTF-8: {name}", lambda: query(conn, f"{kind} {name}"), '"words"', "UTF-8", "22021")
+
+
+def equal(sql, want):
+    got = query(conn, sql).column(0).to_pylist()
+    assert got == want, got[:10]
+
+
+check("text of characters of all lengths", lambda: equal("bytes", ["a", "é", "€", "z"]))
+check("bytes under a missing value", lambda: equal("missing", ["a", None, "b"]))
+check("a compressed column", lambda: equal("right", list(range(5000))))
+refuse("a compressed column that claims 512 GiB", lambda: query(conn, "huge"), "out of range")
 conn.close()
 finish()

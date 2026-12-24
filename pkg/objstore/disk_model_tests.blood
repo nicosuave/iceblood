@@ -1,0 +1,463 @@
+/// Model of the claims in the memory that a server's engines share ([[Disk]]), checked exhaustively and replayed
+/// against real [[Cache]]s on one directory.
+///
+/// Each process reads one unit in up to two passes, a range each, as `read_run` in `scan/sched.blood` does: ask whether
+/// the range is coming, look for it, claim it, fetch it, use it. A process may crash, or end its query with the fetch in
+/// flight (`LIMIT`, cancellation). A claim expires only once its owner has crashed, so that a deadlock that
+/// [[PATIENCE_NS]] would break after 3 s counts as one.
+///
+/// Bounds: 3 processes and 3 ranges, with every choice of ranges, at most one crash and one early end; the replay has 2
+/// of each. Allowed, and not a failure: a range is fetched a second time when its bytes land between another process's
+/// look and its claim, and overlapping ranges with other bounds are both fetched when asked for at the same time.
+namespace objstore
+
+priv const NO_RANGE: u8 = 9
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase {
+    /// The range isn't here, as far as it knows.
+    Asking
+    /// No other process was fetching it a moment ago.
+    Clear
+    /// It wasn't there a moment ago.
+    Missed
+    Fetching
+    /// The bytes are here, and in use.
+    Using
+    Ended
+    Crashed
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Reader {
+    priv phase: Phase,
+    /// The ranges of the filter pass and the payload pass. `NO_RANGE` without the second.
+    priv first: u8,
+    priv then: u8,
+    priv late: bool,
+}
+
+@derive(Eq, Hash)
+priv struct ClaimState {
+    priv readers: Vec<Reader>,
+    /// Bit `r` for range `r`.
+    priv stored: u8,
+    /// Who claims each range, from 1 on, or 0.
+    priv owners: Vec<u8>,
+    priv crashes: u8,
+    priv quits: u8,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ClaimStep {
+    Ask { p: u64 }
+    Look { p: u64 }
+    Claim { p: u64 }
+    Land { p: u64 }
+    Use { p: u64 }
+    Quit { p: u64 }
+    Crash { p: u64 }
+    Expire { r: u64 }
+    /// All are done, so that this isn't a deadlock.
+    Rest
+}
+
+@derive(Copy, Eq)
+priv enum ClaimBug {
+    None
+    /// The claim on a filter column lasts until the unit is done.
+    HoldWhileUsing
+    /// A query that ends leaves its claims.
+    LeaveOnQuit
+    /// Ranges are fetched whoever claims them.
+    IgnoreClaims
+    /// Bytes land without a trace for the others.
+    ForgetToStore
+}
+
+/// `jobs` has the ranges that each process reads. Without any, all choices for three processes are tried.
+priv struct ClaimModel { priv bug: ClaimBug = .None, priv ranges: u64 = 3, priv jobs: Vec<(u8, u8)> = [] }
+
+priv fn Reader.range(x: Reader) -> u64 { (if x.late { x.then } else { x.first }).to_u64() }
+
+priv fn Reader.is_over(x: Reader) -> bool { x.phase == .Ended || x.phase == .Crashed }
+
+priv fn ClaimState.has(s: ClaimState, r: u64) -> bool { (s.stored >> r.to_u8()) & 1 != 0 }
+
+/// Puts range `r` of process `p` where all find it.
+priv fn ClaimState.store(mut s: ClaimState, p: u64, r: u64) {
+    s.stored = s.stored | (1u8 << r.to_u8())
+    if s.owners[r].to_u64() == p + 1 { s.owners[r] = 0 }
+}
+
+priv fn claim_step(m: ClaimModel, s: ClaimState, a: ClaimStep) -> Option<ClaimState> {
+    let n: ClaimState = s.clone()
+    match a {
+        .Ask { p } => {
+            let x: Reader = s.readers[p]
+            let owner: u64 = s.owners[x.range()].to_u64()
+            if x.phase != .Asking { return .None }
+            if !s.has(x.range()) && owner != 0 && owner != p + 1 && m.bug != .IgnoreClaims { return .None }
+            n.readers[p].phase = .Clear
+        }
+        .Look { p } => {
+            let x: Reader = s.readers[p]
+            if x.phase != .Clear { return .None }
+            n.readers[p].phase = if s.has(x.range()) { .Using } else { .Missed }
+        }
+        .Claim { p } => {
+            let x: Reader = s.readers[p]
+            if x.phase != .Missed { return .None }
+            let r: u64 = x.range()
+            let owner: u64 = s.owners[r].to_u64()
+            let free: bool = owner == 0 || owner == p + 1 || m.bug == .IgnoreClaims
+            n.readers[p].phase = if free { .Fetching } else { .Asking }
+            if free { n.owners[r] = (p + 1).to_u8() }
+        }
+        .Land { p } => {
+            let x: Reader = s.readers[p]
+            if x.phase != .Fetching { return .None }
+            n.readers[p].phase = .Using
+            if m.bug == .ForgetToStore { n.owners[x.range()] = 0 } else if m.bug != .HoldWhileUsing { n.store(p, x.range()) }
+        }
+        .Use { p } => {
+            let x: Reader = s.readers[p]
+            if x.phase != .Using { return .None }
+            if !x.late && x.then != NO_RANGE {
+                n.readers[p].late = true
+                n.readers[p].phase = .Asking
+            } else {
+                n.readers[p].phase = .Ended
+                if m.bug == .HoldWhileUsing { for r in 0..m.ranges { if s.owners[r].to_u64() == p + 1 { n.store(p, r) } } }
+            }
+        }
+        .Quit { p } => {
+            if s.quits > 0 || s.readers[p].phase != .Fetching { return .None }
+            n.quits = 1
+            n.readers[p].phase = .Ended
+            if m.bug != .LeaveOnQuit { for r in 0..m.ranges { if s.owners[r].to_u64() == p + 1 { n.owners[r] = 0 } } }
+        }
+        .Crash { p } => {
+            if s.crashes > 0 || s.readers[p].is_over() { return .None }
+            n.crashes = 1
+            n.readers[p].phase = .Crashed
+        }
+        .Expire { r } => {
+            let owner: u64 = s.owners[r].to_u64()
+            if owner == 0 || s.readers[owner - 1].phase != .Crashed { return .None }
+            n.owners[r] = 0
+        }
+        .Rest => { if !s.readers.all(|x: Reader| -> bool { x.is_over() }) { return .None } }
+    }
+    .Some(move n)
+}
+
+impl verify.Model<ClaimState, ClaimStep> for ClaimModel {
+    fn init(m: Self, mut out: Vec<ClaimState>) {
+        if m.jobs.len() > 0 { return out.push(claim_start(m, m.jobs)) }
+        let jobs: Vec<(u8, u8)> = []
+        for a in 0..m.ranges { for b in 0..m.ranges { jobs.push((a.to_u8(), if a == b { NO_RANGE } else { b.to_u8() })) } }
+        // The names of ranges don't matter, so the first process begins with 0, and goes on with 1.
+        for x in jobs { if x.0 == 0 && x.1 != 2 { for y in jobs { for z in jobs { out.push(claim_start(m, [x, y, z])) } } } }
+    }
+    fn actions(m: Self, s: ClaimState, mut out: Vec<ClaimStep>) { for a in claim_steps(m, s) { if claim_step(m, s, a) is .Some(_) { out.push(a) } } }
+    fn step(m: Self, s: ClaimState, a: ClaimStep) -> Option<ClaimState> { claim_step(m, s, a) }
+    fn check(m: Self, s: ClaimState, mut broken: Vec<verify.FailureId>) {
+        for p in 0..s.readers.len() { for q in p + 1..s.readers.len() {
+            if s.readers[p].phase == .Fetching && s.readers[q].phase == .Fetching && s.readers[p].range() == s.readers[q].range() { broken.push(verify.FailureId.invariant("fetch", .Custom("twice"))) }
+        } }
+        for r in 0..m.ranges {
+            let owner: u64 = s.owners[r].to_u64()
+            // A crashed process can't release anything.
+            if owner != 0 && s.readers[owner - 1].phase == .Ended { broken.push(verify.FailureId.invariant("claim", .Custom("leaked"))) }
+        }
+        let whole: bool = s.crashes == 0 && s.quits == 0 && s.readers.all(|x: Reader| -> bool { x.is_over() })
+        if whole { for x in s.readers { if !s.has(x.first.to_u64()) { broken.push(verify.FailureId.invariant("bytes", .Custom("lost"))) } } }
+    }
+}
+
+impl verify.Named<ClaimStep> for ClaimModel {
+    fn action_name(_m: Self, a: ClaimStep) -> str { match a { .Ask { .. } => "ask", .Look { .. } => "look", .Claim { .. } => "claim", .Land { .. } => "land", .Use { .. } => "use", .Quit { .. } => "quit", .Crash { .. } => "crash", .Expire { .. } => "expire", .Rest => "rest" } }
+}
+
+@derive(Copy, Eq)
+priv enum ClaimGoal { AllOver }
+
+/// Every process takes its steps, and claims of a crashed one expire. That a query ends early or crashes isn't promised.
+impl verify.Temporal<ClaimState, ClaimStep, ClaimGoal, u8> for ClaimModel {
+    fn holds(_m: Self, _p: ClaimGoal, s: ClaimState) -> bool { s.readers.all(|x: Reader| -> bool { x.is_over() }) }
+    fn law(_m: Self, a: ClaimStep) -> Option<u8> { match a { .Ask { p } | .Look { p } | .Claim { p } | .Land { p } | .Use { p } => .Some(p.to_u8()), .Expire { r } => .Some((4 + r).to_u8()), _ => .None } }
+    fn law_bit(_m: Self, law: u8) -> u8 { law }
+    fn properties(m: Self, mut props: Vec<verify.Property<ClaimGoal>>, mut fair: Vec<verify.Fairness<u8>>) {
+        props.push(.Eventually { pred: .AllOver })
+        // Another process may take a range just before this one does, any number of times: that is why it is strong.
+        for k in 0..4 + m.ranges { fair.push(.Strong { law: k.to_u8() }) }
+    }
+}
+
+priv fn claim_start(m: ClaimModel, jobs: Vec<(u8, u8)>) -> ClaimState {
+    ClaimState { readers: [Reader { phase: .Asking, first: j.0, then: j.1, late: false } for j in jobs], stored: 0, owners: [0 for _ in 0..m.ranges], crashes: 0, quits: 0 }
+}
+
+priv fn claim_steps(m: ClaimModel, s: ClaimState) -> Vec<ClaimStep> {
+    let out: Vec<ClaimStep> = []
+    for p in 0..s.readers.len() { for a in [ClaimStep.Ask { p: p }, .Look { p: p }, .Claim { p: p }, .Land { p: p }, .Use { p: p }, .Quit { p: p }, .Crash { p: p }] { out.push(a) } }
+    for r in 0..m.ranges { out.push(.Expire { r: r }) }
+    out.push(.Rest)
+    out
+}
+
+/// The steps on real caches, one for each process, and one more that finds expired claims. A read of
+/// `scan/sched.blood` makes the same calls in the same order. A `Sut` of `verify` can't own caches, which are linear, so
+/// [[replays]] does what `conform` would.
+priv linear struct RealClaims {
+    priv dir: str,
+    priv caches: Vec<Cache>,
+    /// What the calls answered, and what [[RealClaims.see]] found.
+    priv now: ClaimState,
+}
+
+priv fn claimed_range(r: u64) -> Vec<Range> { [Range { off: r * 100, len: 50 }] }
+
+priv fn claimed_plan(r: u64) -> ReadPlan { plan_reads(claimed_range(r), 0, std.u64.MAX) }
+
+/// What is in the directory: which ranges are stored, and which are claimed.
+priv fn RealClaims.see(mut t: RealClaims) needs { std.sys.Fs } {
+    t.now.stored = 0
+    let names: Vec<str> = stored_files(t.dir)
+    for r in 0..t.now.owners.len() {
+        let name: str = "/${r * 100}-50"
+        if names.any(|f: str| -> bool { f.ends_with(name) || f.ends_with("$name-r") }) { t.now.stored = t.now.stored | (1u8 << r.to_u8()) }
+        if !names.any(|f: str| -> bool { f.ends_with("$name-w") }) { t.now.owners[r] = 0 }
+    }
+}
+
+priv fn RealClaims.start(dir: str, start: ClaimState) -> RealClaims needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    let caches: Vec<Cache> = Vec.new_linear<Cache>()
+    for _ in 0..start.readers.len() + 1 {
+        let d: Vec<Disk> = Vec.new_linear<Disk>()
+        d.push_linear(Disk.shared_memory(dir, 1 << 20, ""))
+        caches.push_linear(Cache.over(0, move d))
+    }
+    RealClaims { dir: dir.clone(), caches: move caches, now: start.clone() }
+}
+
+priv fn RealClaims.close(move t: RealClaims) needs { std.sys.Fs } {
+    let RealClaims { dir, caches, .. } = move t
+    caches.drain_with(|move c: Cache| { c.close() })
+    std.sys.Fs.remove_tree(dir) ?? ()
+}
+
+/// False if the process has to wait first.
+priv fn RealClaims.apply(mut t: RealClaims, a: ClaimStep) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match a {
+        .Ask { p } => {
+            let want: Vec<Range> = claimed_range(t.now.readers[p].range())
+            if t.caches[p].missing(CLAIMED, want) > 0 && t.caches[p].is_coming(CLAIMED, want) { return false }
+            t.now.readers[p].phase = .Clear
+        }
+        .Look { p } => {
+            let l: Look = t.caches[p].look(CLAIMED, claimed_range(t.now.readers[p].range()))
+            t.now.readers[p].phase = if l.missing.len() == 0 { .Using } else { .Missed }
+            l.free()
+        }
+        .Claim { p } => {
+            let r: u64 = t.now.readers[p].range()
+            let mine: bool = t.caches[p].claim(CLAIMED, claimed_plan(r))
+            t.now.readers[p].phase = if mine { .Fetching } else { .Asking }
+            if mine { t.now.owners[r] = (p + 1).to_u8() }
+        }
+        .Land { p } => {
+            let at: ReadPlan = claimed_plan(t.now.readers[p].range())
+            t.caches[p].publish(CLAIMED, at, told(at))
+            t.now.readers[p].phase = .Using
+        }
+        .Use { p } => {
+            let at: ReadPlan = claimed_plan(t.now.readers[p].range())
+            t.caches[p].keep(CLAIMED, at, told(at))
+            let more: bool = !t.now.readers[p].late && t.now.readers[p].then != NO_RANGE
+            if more { t.now.readers[p].late = true }
+            t.now.readers[p].phase = if more { .Asking } else { .Ended }
+        }
+        .Quit { p } => {
+            t.caches[p].release_claims()
+            t.now.readers[p].phase = .Ended
+            t.now.quits = 1
+        }
+        .Crash { p } => {
+            t.now.readers[p].phase = .Crashed
+            t.now.crashes = 1
+        }
+        .Expire { r } => {
+            let old = std.time.Timestamp { ns: std.sys.Clock.wall().ns - 2 * PATIENCE_NS }
+            for f in stored_files(t.dir) { if f.ends_with("/${r * 100}-50-w") { std.sys.Fs.set_times(f, .Omit, .At { value: old }) ?? () } }
+            if t.caches[t.now.readers.len()].is_coming(CLAIMED, claimed_range(r)) { return false }
+        }
+        .Rest => {}
+    }
+    t.see()
+    true
+}
+
+/// Takes every step of the model from every state it reaches, each time from the start and with new caches, and counts
+/// them. The first that ends elsewhere on real caches is returned as an error.
+priv fn replays(m: ClaimModel, dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let start: ClaimState = claim_start(m, m.jobs)
+    let seen: Map<ClaimState, bool> = Map.new()
+    seen.insert(start.clone(), true)
+    let todo: Vec<(ClaimState, Vec<ClaimStep>)> = [(start.clone(), [])]
+    let steps: u64 = 0
+    let i: u64 = 0
+    while i < todo.len() {
+        let (from, path): (ClaimState, Vec<ClaimStep>) = todo[i].clone()
+        i += 1
+        for a in claim_steps(m, from) {
+            let next: Option<ClaimState> = claim_step(m, from, a)
+            let waits: bool = next is .None && a is .Ask { p } && from.readers[p].phase == .Asking
+            if next is .None && !waits { continue }
+            let real: RealClaims = RealClaims.start(dir, start)
+            for b in path { let _ = real.apply(b) }
+            let same: bool = real.now == from
+            let went: bool = real.apply(a)
+            let right: bool = same && went == !waits && (waits || next == .Some(real.now.clone()))
+            real.close()
+            if !right { return .Err("$a after $path") }
+            steps += 1
+            if next is .Some(n) && seen.lookup(n) is .None {
+                seen.insert(n.clone(), true)
+                let far: Vec<ClaimStep> = path.clone()
+                far.push(a)
+                todo.push((n.clone(), move far))
+            }
+        }
+    }
+    .Ok(steps)
+}
+
+priv const CLAIMED: str = "s3://b/claimed"
+
+priv fn try_claims(bug: ClaimBug) -> verify.Proof<ClaimStep> { verify.spec<ClaimModel, ClaimState, ClaimStep>(ClaimModel { bug: bug }).try_explore(.{ name: "claims", deadlock: true }).verdict }
+
+test "processes that share memory never wait for each other forever, and never fetch the same range at once" {
+    let spec = verify.spec<ClaimModel, ClaimState, ClaimStep>(ClaimModel {})
+    let space = spec.explore(.{ name: "claims", deadlock: true })
+    spec.liveness(space, .{ name: "claims" })
+}
+
+test "the model of claims finds a claim held too long, one left behind, one ignored, and bytes not stored" {
+    verify.assert_all_break([
+        verify.breaks("a claim held while the unit is used", try_claims(.HoldWhileUsing), kind: .Some(.Deadlock)),
+        verify.breaks("claims left by a query that ended", try_claims(.LeaveOnQuit), op: .Some("claim")),
+        verify.breaks("claims ignored", try_claims(.IgnoreClaims), op: .Some("fetch")),
+        verify.breaks("bytes not stored", try_claims(.ForgetToStore), op: .Some("bytes")),
+    ])
+}
+
+test "real caches on one directory do what the model of claims says" {
+    // Only Linux has memory to share, and some file systems elsewhere would take a minute for this.
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        for second in [(0u8, 1u8), (1u8, 0u8)] {
+            let n: Result<u64, str> = replays(ClaimModel { ranges: 2, jobs: [(0, 1), second] }, dir)
+            assert n is .Ok(_)
+        }
+        // The replay itself must notice a difference.
+        assert replays(ClaimModel { bug: .HoldWhileUsing, ranges: 2, jobs: [(0, 1), (1, 0)] }, dir) is .Err(_)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum RangeCall {
+    Publish
+    Read { found: bool }
+}
+
+/// One range of the shared cache while nothing is dropped: it is there from its first `Publish` on.
+@derive(Copy)
+priv struct RangeModel {}
+
+impl verify.Model<bool, RangeCall> for RangeModel {
+    fn init(_m: Self, mut out: Vec<bool>) { out.push(false) }
+    fn actions(_m: Self, _there: bool, mut out: Vec<RangeCall>) { for a in [RangeCall.Publish, .Read { found: false }, .Read { found: true }] { out.push(a) } }
+    fn step(_m: Self, there: bool, a: RangeCall) -> Option<bool> {
+        match a {
+            .Publish => .Some(true),
+            .Read { found } => if found == there { .Some(there) } else { .None },
+        }
+    }
+    fn check(_m: Self, _there: bool, mut _broken: Vec<verify.FailureId>) {}
+}
+
+impl verify.Named<RangeCall> for RangeModel {
+    fn action_name(_m: Self, a: RangeCall) -> str { match a { .Publish => "publish", .Read { .. } => "read" } }
+}
+
+/// What `threads` threads, each with its own cache as a process has, saw while they read and stored `ranges` ranges.
+/// The second value is false if any read gave other bytes than were stored.
+priv fn cache_history(dir: str, threads: u64, ranges: u64, each: u64, seed: u64) -> (Vec<verify.Call<RangeCall>>, bool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let caches: Vec<Cache> = Vec.new_linear<Cache>()
+    for _ in 0..threads {
+        let d: Vec<Disk> = Vec.new_linear<Disk>()
+        d.push_linear(Disk.shared_memory(dir, 1 << 30, ""))
+        caches.push_linear(Cache.over(0, move d))
+    }
+    let all: Vec<(Vec<verify.Call<RangeCall>>, bool)> = std.tasks.run_workers<(Vec<verify.Call<RangeCall>>, bool)>(threads, |k: u64| -> (Vec<verify.Call<RangeCall>>, bool) {
+        let random = Dice { at: seed * 100 + k }
+        let calls: Vec<verify.Call<RangeCall>> = []
+        let right: bool = true
+        for i in 0..each {
+            // All threads go through the ranges together, so that most calls on a range overlap.
+            let r: u64 = std.num.min(i * ranges / each + random.pick(2), ranges - 1)
+            let at: ReadPlan = claimed_plan(r)
+            let stores: bool = random.pick(8) == 0
+            let from: u64 = std.perf.now_ns()
+            let found: bool = true
+            if stores { caches[k].publish(CLAIMED, at, told(at)) } else {
+                let l: Look = caches[k].look(CLAIMED, claimed_range(r))
+                found = l.missing.len() == 0
+                if found && !l.with<bool>(|b: [u8], _: ReadPlan| -> bool { b.to_vec()[0..50].to_vec() == told(at) }) { right = false }
+                l.free()
+            }
+            calls.push(verify.Call.completed<RangeCall>(k.to_u16(), from, std.perf.now_ns(), r, if stores { .Publish } else { .Read { found: found } }))
+        }
+        (move calls, right)
+    })
+    caches.drain_with(|move c: Cache| { c.close() })
+    let out: Vec<verify.Call<RangeCall>> = []
+    let right: bool = true
+    for (calls, fine) in all {
+        for c in calls { out.push(c) }
+        right = right && fine
+    }
+    (move out, right)
+}
+
+/// Asserts that `calls` are linearizable, and that they no longer are with one answer changed to a miss after a hit.
+priv fn check_history(calls: Vec<verify.Call<RangeCall>>) needs { std.test.Asserts } {
+    let spec = verify.spec<RangeModel, bool, RangeCall>(RangeModel {})
+    spec.linearizable(calls.clone(), .{ name: "shared cache" })
+    let hits: Vec<verify.Call<RangeCall>> = [c for c in calls if c.op == RangeCall.Read { found: true }]
+    // Calls take turns now and then, but not all of them.
+    assert hits.len() > calls.len() / 4
+    let wrong: Vec<verify.Call<RangeCall>> = calls.clone()
+    let last: verify.Call<RangeCall> = hits[hits.len() - 1]
+    wrong.push(verify.Call.completed<RangeCall>(last.client, (last.return_t ?? 0) + 1, (last.return_t ?? 0) + 2, last.key, .Read { found: false }))
+    verify.breaks("a miss after a hit", spec.try_linearizable(move wrong, .{ name: "shared cache" }), kind: .Some(.Linearizability)).assert_caught()
+}
+
+test "the cache that processes share is linearizable" {
+    // Only Linux has memory to share, and elsewhere a listing may lack a file that is being renamed.
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        for seed in 0..5 {
+            std.sys.Fs.make_dir_all(dir) ?? ()
+            let (calls, right): (Vec<verify.Call<RangeCall>>, bool) = cache_history(dir, 4, 100, 1000, seed)
+            std.sys.Fs.remove_tree(dir) ?? ()
+            assert right
+            check_history(calls)
+        }
+    }
+}
