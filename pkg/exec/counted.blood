@@ -1,6 +1,7 @@
-/// Rows put together by group where there are few groups. Counting each group's rows says where they go, which takes a
-/// fifth of the memory that sorting them does, and page faults are most of what a sort of this size costs. It is what a
-/// radix sort does once, for a key that fits its digit.
+/// Rows put together by group where the keys are close together. Counting each group's rows says where they go, which takes
+/// a fifth of the memory that sorting them does, and page faults are most of what a sort of this size costs. It is what a
+/// radix sort does once, for a key that fits its digit, and twice for a larger one: the high bits split the rows into parts,
+/// and each part is counted by the low bits.
 namespace exec
 
 /// A table's rows, group after group and otherwise in their order.
@@ -15,6 +16,13 @@ priv struct Grouped {
 priv const COUNTED_KEYS: u64 = 16_384
 /// A stretch has at least this many times as many rows as there may be keys.
 priv const ROWS_A_KEY: u64 = 16
+/// The low bits of a larger key, by which a part is counted, and how many parts there may be. A row's low bits and its place
+/// in a stretch share 32 bits, so there may be no more than 16 of them.
+priv const LOW_BITS: u64 = 13
+priv const MOST_LOW_BITS: u64 = 16
+priv const COUNTED_PARTS: u64 = 512
+/// Most keys for each row. With more, going over the counts costs more than sorting.
+priv const KEYS_A_ROW: u64 = 2
 
 /// A column as part of a key: 0 for a null, and otherwise how far a value is above the one below `lo`.
 @derive(Copy)
@@ -25,10 +33,10 @@ priv struct Digit {
     priv size: u64,
 }
 
-/// The columns `by` as digits of a number below [[COUNTED_KEYS]], if their values are that close together. Those of texts
+/// The columns `by` as digits of a number below `most`, if their values are that close together. Those of texts
 /// are their places in a dictionary, which has each once.
 @overflow(wrap)
-priv fn digits_of(r: Rows, by: Vec<u64>) -> Option<Vec<Digit>> needs { std.tasks.Tasks } {
+priv fn digits_of(r: Rows, by: Vec<u64>, most: u64) -> Option<Vec<Digit>> needs { std.tasks.Tasks } {
     let out: Vec<Digit> = []
     let all: u64 = 1
     let stretches: Vec<u64> = [k * RANKED for k in 0..(r.n + RANKED - 1) / RANKED]
@@ -44,11 +52,11 @@ priv fn digits_of(r: Rows, by: Vec<u64>) -> Option<Vec<Digit>> needs { std.tasks
         // Without a value there is only the null.
         let size: u64 = if lo > hi { 1 } else {
             let far: u64 = (hi - lo).to_u64()
-            if far >= COUNTED_KEYS { return .None }
+            if far >= most { return .None }
             far + 2
         }
         all *= size
-        if all > COUNTED_KEYS { return .None }
+        if all > most { return .None }
         out.push(Digit { col: b, lo: if lo > hi { 0 } else { lo - 1 }, size: size })
     }
     .Some(out)
@@ -70,9 +78,10 @@ priv fn keys_from(r: Rows, digits: Vec<Digit>, from: u64, mut out: [u16]) {
 /// The rows of `r` by their columns `by`, if the values of these are few enough to count.
 priv fn count_groups(cx: Context, r: Rows, by: Vec<u64>) -> Option<Grouped> needs { std.tasks.Tasks } {
     if r.n == 0 { return .None }
-    let digits: Vec<Digit> = digits_of(r, by)?
+    let digits: Vec<Digit> = digits_of(r, by, std.num.max(COUNTED_KEYS, std.num.min(r.n * KEYS_A_ROW, COUNTED_PARTS << MOST_LOW_BITS)))?
     let size: u64 = 1
     for d in digits { size *= d.size }
+    if size > COUNTED_KEYS { return count_parts(cx, r, digits, size) }
     let each: u64 = std.num.max(std.num.max(SPLIT_ROWS, size * ROWS_A_KEY), (r.n + cx.workers - 1) / cx.workers)
     let parts: Vec<u64> = [k * each for k in 0..(r.n + each - 1) / each]
     let done: Vec<(Vec<u32>, Vec<u32>)> = std.tasks.par_map_dynamic<u64, (Vec<u32>, Vec<u32>)>(parts, 1, |from: u64| -> (Vec<u32>, Vec<u32>) {
@@ -109,6 +118,114 @@ priv fn count_groups(cx: Context, r: Rows, by: Vec<u64>) -> Option<Grouped> need
             let x: Run = runs[q]
             if x.to >= from + to.len() { break }
             copy_part(done[x.part].0[x.from..x.from + x.n], x.to, from, mut to)
+        }
+    })
+    .Some(move out)
+}
+
+/// The keys of the rows from `from` on, for more than [[COUNTED_KEYS]].
+@overflow(wrap)
+priv fn wide_keys(r: Rows, digits: Vec<Digit>, from: u64, mut out: [u32]) {
+    for d in digits {
+        let c: view Col = r.cols[d.col]
+        let xs: [i64] = c.vals[from..from + out.len()]
+        let size: u32 = d.size.to_u32()
+        if c.nulls {
+            for i in 0..out.len() { out[i] = out[i] * size + (if c.has(from + i) { (xs[i] - d.lo).to_u32() } else { 0u32 }) }
+        } else { for i in 0..out.len() { out[i] = out[i] * size + (xs[i] - d.lo).to_u32() } }
+    }
+}
+
+/// A stretch's rows by the high bits of their keys: the low bits, then the place in the stretch. Those of part `k` are
+/// `starts[k]..starts[k + 1]`.
+priv struct Halves {
+    priv rows: Vec<u32>,
+    priv starts: Vec<u32>,
+}
+
+@overflow(wrap)
+priv fn halve_keys(keys: [u32], low: u64, parts: u64) -> Halves {
+    let next: Vec<u32> = Vec.filled<u32>(parts + 1, 0)
+    for x in keys {
+        let k: u64 = x.to_u64() >> low
+        next[k + 1] = next[k + 1] + 1
+    }
+    for k in 0..parts { next[k + 1] = next[k + 1] + next[k] }
+    let out = Halves { rows: Vec.filled<u32>(keys.len(), 0), starts: next.clone() }
+    let mask: u64 = low_mask(low)
+    for i in 0..keys.len() {
+        let x: u64 = keys[i].to_u64()
+        let k: u64 = x >> low
+        out.rows[next[k].to_u64()] = (((x & mask) << 16) | i).to_u32()
+        next[k] = next[k] + 1
+    }
+    out
+}
+
+/// Part `k` of the rows, whose first place is `at`, by the low bits of their keys.
+@overflow(wrap)
+priv fn count_low(all: Vec<Halves>, k: u64, low: u64, at: u64, n: u64) -> Grouped {
+    let next: Vec<u32> = Vec.filled<u32>((1u64 << low) + 1, 0)
+    for h in all {
+        for x in h.rows[h.starts[k].to_u64()..h.starts[k + 1].to_u64()] {
+            let v: u64 = (x >> 16).to_u64() + 1
+            next[v] = next[v] + 1
+        }
+    }
+    let out = Grouped { order: Vec.filled<u32>(n, 0), starts: [], ends: [] }
+    let sum: u32 = 0
+    for v in 0..1u64 << low {
+        let more: u32 = next[v + 1]
+        next[v] = sum
+        if more > 0 {
+            out.starts.push(at.to_u32() + sum)
+            out.ends.push(at.to_u32() + sum + more)
+        }
+        sum = sum + more
+    }
+    let base: u64 = 0
+    for h in all {
+        for x in h.rows[h.starts[k].to_u64()..h.starts[k + 1].to_u64()] {
+            let v: u64 = (x >> 16).to_u64()
+            out.order[next[v].to_u64()] = (base + (x & 0xffff).to_u64()).to_u32()
+            next[v] = next[v] + 1
+        }
+        base += RANKED
+    }
+    out
+}
+
+/// [[count_groups]] in two steps, unless one part gets more rows than a worker's share.
+priv fn count_parts(cx: Context, r: Rows, digits: Vec<Digit>, size: u64) -> Option<Grouped> needs { std.tasks.Tasks } {
+    let low: u64 = LOW_BITS
+    while size > COUNTED_PARTS << low { low += 1 }
+    let parts: u64 = ((size - 1) >> low) + 1
+    let stretches: Vec<u64> = [k * RANKED for k in 0..(r.n + RANKED - 1) / RANKED]
+    let all: Vec<Halves> = std.tasks.par_map_dynamic<u64, Halves>(stretches, 1, |from: u64| -> Halves {
+        let keys: Vec<u32> = Vec.filled<u32>(std.num.min(RANKED, r.n - from), 0)
+        wide_keys(r, digits, from, mut keys.slice_mut(0, keys.len()))
+        halve_keys(keys, low, parts)
+    })
+    let starts: Vec<u64> = [0]
+    for k in 0..parts {
+        let n: u64 = 0
+        for h in all { n += (h.starts[k + 1] - h.starts[k]).to_u64() }
+        if cx.workers > 1 && n > std.num.max(r.n / cx.workers, SPLIT_ROWS) { return .None }
+        starts.push(starts[k] + n)
+    }
+    let ks: Vec<u64> = [k for k in 0..parts]
+    let done: Vec<Grouped> = std.tasks.par_map_dynamic<u64, Grouped>(ks, 1, |k: u64| -> Grouped { count_low(all, k, low, starts[k], starts[k + 1] - starts[k]) })
+    let out = Grouped { order: Vec.filled<u32>(r.n, 0), starts: [], ends: [] }
+    for d in done {
+        out.starts.append_copy(d.starts)
+        out.ends.append_copy(d.ends)
+    }
+    std.tasks.par_for_chunks_mut<u32>(mut out.order.slice_mut(0, r.n), RANKED, |k: u64, mut to: [u32]| {
+        let from: u64 = k * RANKED
+        let q: u64 = std.slice.partition_point<u64>(starts, |s: u64| -> bool { s <= from }) - 1
+        while q < parts && starts[q] < from + to.len() {
+            if starts[q + 1] > from { copy_part(done[q].order, starts[q], from, mut to) }
+            q += 1
         }
     })
     .Some(move out)
