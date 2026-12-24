@@ -9,7 +9,8 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Getting started](getting-started.md) | Build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
 | [Interactive shell](shell.md) | Line editing, dot commands, output formats, scripts from standard input, and history |
 | [Notebook](notebook.md) | `iceblood notebook`: SQL and Markdown cells in a native window, file format, and shortcuts |
-| [SQL reference](sql.md) | Supported statements, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
+| [Queries](queries.md) | The clauses of `SELECT` by example: joins, aggregation, windows, CTEs, `PIVOT`, sampling, and time zones |
+| [SQL reference](sql.md) | Supported statements, session state, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
 | [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
 | [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (569/569) |
 | [Storage and catalogs](storage.md) | `ATTACH`, `CREATE SECRET`, `init.sql`, REST catalogs, AWS Glue/S3 Tables, cloud credentials, and troubleshooting |

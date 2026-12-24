@@ -30,17 +30,17 @@ for page in pages:
         if error:
             sys.exit(f"setup/{page}.sql: {error}")
         # The id and the time that the examples use stand for the first snapshot of the table that the setup file names.
-        known = {}
+        known = {"s3://bucket": "bucket", "gs://bucket": "bucket"}    # directories instead of object stores
         if table := re.match(r"-- first snapshot of (\S+)", setup):
             out, _ = run(folder, f"SELECT snapshot_id, strftime(committed_at + INTERVAL 1 MILLISECOND, '%Y-%m-%d %H:%M:%S.%f') FROM {table[1]}.snapshots ORDER BY committed_at LIMIT 1")
-            known = {SNAPSHOT: re.search(r"\d{15,}", out)[0], TIME: re.search(r"\d+-\d+-\d+ [\d:.]+", out)[0]}
+            known |= {SNAPSHOT: re.search(r"\d{15,}", out)[0], TIME: re.search(r"\d+-\d+-\d+ [\d:.]+", out)[0]}
         for block in BLOCK.finditer(text):
             reason, sql, expected = block.groups()
             if reason:
                 skipped += 1
                 continue
             line = text.count("\n", 0, block.start(2)) + 1
-            out, error = run(folder, re.sub("|".join(known), lambda m: known[m[0]], sql) if known else sql)
+            out, error = run(folder, re.sub("|".join(known), lambda m: known[m[0]], sql))
             ran += 1
             if expected:
                 compared += 1
