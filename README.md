@@ -6,14 +6,15 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ## Benchmarks
 
-Geometric mean speedup of iceblood on TPC-H and TPC-DS at SF10 (higher = iceblood is faster):
+Geometric mean time per query on TPC-H and TPC-DS at SF10 (lower is better):
 
-| Baseline | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
+| Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|
-| DuckDB 2.0.1 | 1.7x | 4.7x | 2.9x | 6.1x |
-| ClickHouse 26.12.4 | 3.0x | 4.9x | 4.6x | 6.0x |
+| **iceblood** | **961 ms** | **232 ms** | **446 ms** | **134 ms** |
+| DuckDB 2.0.1 | 1,626 ms (iceblood 1.7x faster) | 1,099 ms (iceblood 4.7x faster) | 1,317 ms (iceblood 3.0x faster) | 825 ms (iceblood 6.2x faster) |
+| ClickHouse 26.12.4 | 2,920 ms (iceblood 3.0x faster) | 1,139 ms (iceblood 4.9x faster) | 2,070 ms (iceblood 4.6x faster) | 803 ms (iceblood 6.0x faster) |
 
-- Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md). ClickHouse rejects 6 of the 99.
+- Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and all 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md). ClickHouse rejects 6 of the 99, so the TPC-DS times cover the 93 queries that every engine runs. On all 99, iceblood is 2.9x (cold) and 6.1x (warm) faster than DuckDB.
 - **Setup**: every engine reads the same Iceberg tables over HTTPS from a **simulated** S3 store on a single small machine (2026-12-24, 9163e068). All iceblood results were verified against DuckDB.
 - **Warm** runs repeat a query in the same process. iceblood's data cache also keeps decompressed Parquet pages; DuckDB and ClickHouse, as configured, cache file contents as stored.
 - **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. DuckDB is closer when it scans the Parquet files directly, and faster on 54 of 99 TPC-DS queries at SF1 with its metadata caches populated. See [Benchmark details](#benchmark-details).
