@@ -47,6 +47,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [range-joins](range-joins/README.md) | Pruning and speed of inequality joins against DuckDB |
 | [runtime-filters](runtime-filters/README.md) | What a big scan reads under equality, semi, anti and top-N joins, against DuckDB |
 | [hash-joins](hash-joins/README.md) | Hash joins by build size, build side and shape, against DuckDB |
+| [parquet-decoding](parquet-decoding/README.md) | Decode times by encoding, codec and row group size, against DuckDB |
 | [lakehouse](lakehouse/README.md) | Estimates, memory by partition and manifest decoding, for the research on lakehouse engines |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |

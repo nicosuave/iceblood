@@ -55,3 +55,11 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 
 > [!NOTE]
 > Results hold within these bounds and at the granularity of the modelled steps. Models have no clock: a claim expires only once its owner has crashed, so a wait that only a timeout ends counts as a deadlock.
+
+## Transactions over HTTP and ADBC
+
+| Code | Model | Properties | Bounds | Seeded bugs |
+|---|---|---|---|---|
+| Transaction registry (`pkg/server/transactions.blood`), client and driver (`pkg/client/transaction.blood`) | `transaction_model_tests.blood`: one `INSERT`, then commits and rollbacks. Requests and responses are lost, delayed or arrive after the client gave up; the engine crashes, the server restarts, idle transactions are evicted, outcomes are forgotten. Every transition calls the production functions, so no separate conformance run is needed | The `INSERT` takes effect at most once; a reported commit contains exactly the statements reported as successful; a reported rollback or failure means that nothing was committed; anything else is reported as unknown (`08007`) or still in progress (`55006`) | 2 calls of commit or rollback with 3 attempts each: 63,883 states. 3 calls, run once: 453,946 | `INSERT` resent after a lost response, commit after a lost `INSERT`, rollback of a committed transaction taken for a success, earlier lost commit forgotten, engine crash during a commit taken for a failure |
+
+Commits of autocommit statements are covered by the models above: the client resends only statements that read, and `tests/adbc/check_lost_responses.py` counts the requests that a server receives.

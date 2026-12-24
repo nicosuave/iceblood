@@ -1,0 +1,457 @@
+/// One transaction from the ADBC driver to the catalog, model-checked with Blood's pkg/verify.
+///
+/// The application runs one INSERT and then commits or rolls back, up to [[Trip.calls]] times while it is told that this is still in
+/// progress. Requests and answers get lost at any point, requests arrive late, the engine process crashes at any point, the
+/// front process restarts, an idle transaction is evicted, and an outcome is forgotten.
+///
+/// The decisions are the code's own: each step calls [[Transactions]] and [[refusal_of]] for the front process, and
+/// [[client.Transaction]] and [[client.Closing]] for the client. The network, the engine and the order of calls in
+/// [[end_transaction]] and [[run_on_engine]] are the model's.
+///
+/// Properties, in every reachable state:
+/// - `twice`: the INSERT takes effect at most once.
+/// - `false-success`: after a successful commit, the INSERT is in the table exactly if it was reported as successful, and after a
+///   successful rollback nothing is.
+///   A rollback that fails since the transaction was committed says so only if it was.
+/// - `false-failure`: after a commit reported as failed for certain, nothing was committed, nor will be.
+namespace server
+
+@derive(Copy)
+priv struct Trip {
+    /// Commits and rollbacks that the application asks for.
+    priv calls: u8,
+    priv flaw: Blunder = .None,
+}
+
+@derive(Copy, Eq)
+priv enum Blunder {
+    None
+    /// The client sends an INSERT again whose answer got lost.
+    Resend
+    /// A lost INSERT doesn't stop the commit.
+    NotDoomed
+    /// A rollback counts as done although the server says that the transaction was committed.
+    Swallow
+    /// A second call to commit doesn't know that the first one lost an answer.
+    ForgetEarlier
+    /// An engine that is lost during a commit counts as a failed commit.
+    CrashIsFailure
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Kind { Made, RolledBack, Conflict, Unknown, Crash, Idle }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Standing {
+    Idle
+    Busy
+    Ending
+    Over { kind: Kind }
+    /// Forgotten, or the front process was restarted.
+    Gone
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Insert { Unsent, Sent, Fine, Failed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Work { None, Claimed, Ran { ok: bool } }
+
+/// What the application was told last about the end. `TooLate`: a rollback was sent, by itself or for
+/// a commit that couldn't be made any more, and the transaction was already committed.
+@derive(Copy, Eq, Hash, Show)
+priv enum Word { None, Committed, RolledBack, Failed, TooLate, Unknown, Later }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Place { Flying, Calling, Waiting }
+
+/// A request to commit or roll back.
+@derive(Copy, Eq, Hash, Show)
+priv struct Plea {
+    priv commit: bool,
+    priv at: Place,
+    /// Whether the client still waits for it.
+    priv live: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Call { None, Commit, Rollback, Said { kind: Kind } }
+
+@derive(Eq, Hash, Show)
+priv struct Journey {
+    // The client.
+    priv open: bool,
+    priv doomed: bool,
+    priv ending: bool,
+    priv insert: Insert,
+    /// Whether a commit or rollback is under way, and what [[client.Closing]] says about it.
+    priv closing: bool,
+    priv commit: bool,
+    priv sends: bool,
+    priv maybe: bool,
+    priv tries: u8,
+    priv calls: u8,
+    priv word: Word,
+    // The network.
+    priv inserts: u8,
+    priv pleas: Vec<Plea>,
+    // The front process.
+    priv stage: Standing,
+    priv work: Work,
+    priv call: Call,
+    // The engine: whether it is alive, how often the INSERT ran, and whether a statement failed.
+    priv alive: bool,
+    priv held: u8,
+    priv broken: bool,
+    /// A commit whose front process is gone.
+    priv orphan: bool,
+    // The table.
+    priv made: bool,
+    priv rows: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Happening {
+    Insert
+    InsertVanishes
+    InsertArrives { told: bool }
+    InsertRuns { ok: bool }
+    InsertEnds { told: bool }
+    InsertGivenUp
+    End { commit: bool }
+    PleaVanishes { i: u8 }
+    PleaArrives { i: u8, told: bool }
+    /// A waiting request looks again.
+    PleaLooks { i: u8, told: bool }
+    PleaTimesOut { i: u8, told: bool }
+    PleaGivenUp
+    /// The engine commits or rolls back.
+    EngineEnds { how: Kind, made: bool }
+    CallReturns { told: bool }
+    Evict
+    Crash
+    Forget
+    Restart
+    OrphanCommits
+}
+
+priv const TX: str = "a"
+priv const WRITE: str = "insert into t values (1)"
+
+priv fn Journey.first() -> Journey {
+    Journey {
+        open: true, doomed: false, ending: false, insert: .Unsent, closing: false, commit: false, sends: false, maybe: false, tries: 0, calls: 0, word: .None,
+        inserts: 0, pleas: [], stage: .Idle, work: .None, call: .None, alive: true, held: 0, broken: false, orphan: false, made: false, rows: 0,
+    }
+}
+
+// ---- The front process ----
+
+priv fn fault_for(k: Kind) -> Option<Fault> {
+    match k {
+        .Made | .RolledBack => .None,
+        .Conflict => .Some(fault(409, "40001", "conflict")),
+        .Unknown => .Some(commit_unknown()),
+        .Crash => .Some(engine_lost()),
+        .Idle => .Some(idle_timeout()),
+    }
+}
+
+priv fn end_for(k: Kind) -> End { if fault_for(k) is .Some(f) { .Failed(f) } else if k == .Made { .Committed } else { .RolledBack } }
+
+priv fn kind_for(e: End) -> Kind {
+    for k in [Kind.Made, Kind.RolledBack, Kind.Conflict, Kind.Unknown, Kind.Crash, Kind.Idle] { if end_for(k) == e { return k } }
+    .Conflict
+}
+
+/// The registry as the state has it.
+priv fn Journey.registry(w: Journey) -> Transactions {
+    let t: Transactions = Transactions.new(LIMIT)
+    if w.stage == .Gone { return t }
+    t.add(TX, A, 0)
+    let waiting: u64 = 0
+    for p in w.pleas { if p.at == .Waiting { waiting += 1 } }
+    t.all[0].waiters = waiting
+    match w.stage {
+        .Busy => { t.all[0].stage = .Busy }
+        .Ending => { t.all[0].stage = .Ending }
+        .Over { kind } => { t.all[0].stage = .Over; t.all[0].end = end_for(kind) }
+        _ => {}
+    }
+    t
+}
+
+priv fn Journey.note(mut w: Journey, t: Transactions) {
+    w.stage = if t.all.len() == 0 { .Gone } else { match t.all[0].stage { .Idle => .Idle, .Busy => .Busy, .Ending => .Ending, .Over => .Over { kind: kind_for(t.all[0].end) } } }
+}
+
+priv fn Journey.close(mut w: Journey, k: Kind) {
+    let t: Transactions = w.registry()
+    let _ = t.close(TX, end_for(k), 0)
+    w.note(t)
+}
+
+/// [[engine_alive]].
+priv fn Journey.lives(mut w: Journey) -> bool {
+    if !w.alive { w.close(.Crash) }
+    w.alive
+}
+
+/// A request asks [[Transactions.finish]] how to proceed.
+priv fn Journey.finish(mut w: Journey, i: u64, told: bool, m: Trip) {
+    let p: Plea = w.pleas[i]
+    let t: Transactions = w.registry()
+    let got: Result<Ending, Fault> = try t.finish(TX, if p.commit { .Commit } else { .Rollback }, p.at == .Waiting, 0)
+    w.note(t)
+    match got {
+        .Err(f) => w.answer(i, .Some(f.clone()), told, m),
+        .Ok(.Over(e)) => w.answer(i, refusal_of(e, p.commit), told, m),
+        .Ok(.Later) => { w.pleas[i].at = .Waiting }
+        .Ok(.Go(_)) => {
+            if p.commit && !w.lives() { return w.answer(i, .Some(engine_lost()), told, m) }
+            w.pleas[i].at = .Calling
+            w.call = if p.commit { .Commit } else { .Rollback }
+        }
+    }
+}
+
+// ---- The client ----
+
+priv fn error_of(f: Fault) -> client.Error { client.Error { kind: .Invalid, message: f.message.clone(), sqlstate: f.sqlstate.clone(), status: f.status.to_u32() } }
+
+priv fn lost_answer() -> client.Error { client.Error { kind: .Io, message: "lost", sqlstate: "08006" } }
+
+priv fn Journey.known(w: Journey) -> client.Transaction { client.Transaction { id: if w.open { TX } else { "" }, doomed: w.doomed, ending: w.ending } }
+
+priv fn Journey.keep(mut w: Journey, t: client.Transaction) {
+    w.open = t.id.len() > 0
+    w.doomed = t.doomed
+    w.ending = t.ending
+}
+
+/// The client hears how the INSERT went.
+priv fn Journey.inserted(mut w: Journey, e: Option<client.Error>, m: Trip) {
+    let .Some(x) = e else { w.insert = .Fine; return }
+    if x.status == 0 && m.flaw == .Resend && w.inserts < 2 && w.rows + w.held < 2 {
+        w.inserts += 1
+        return
+    }
+    w.insert = .Failed
+    let t: client.Transaction = w.known()
+    if m.flaw != .NotDoomed { t.failed(TX, WRITE, x) }
+    w.keep(t)
+}
+
+/// The client hears how its commit or rollback went.
+priv fn Journey.hear(mut w: Journey, e: Option<client.Error>, m: Trip) {
+    let c = client.Closing { commit: w.commit, sends_commit: w.sends, maybe: w.maybe, tries: w.tries.to_u64() }
+    let x: Option<client.Error> = e.clone()
+    if m.flaw == .Swallow && !w.commit && e is .Some(y) { if y.status == 409 && y.sqlstate == "25P01" { x = .None } }
+    let next: client.Next = c.hear(x)
+    w.maybe = c.maybe
+    w.tries = c.tries.to_u8()
+    let over: Option<client.Error> = match next {
+        .Again { .. } => { w.send(); return }
+        .Done => { w.word = if w.commit { .Committed } else { .RolledBack }; .None }
+        .Failed { error } => {
+            w.word = if error.sqlstate == "08007" || error.sqlstate == "08006" { .Unknown } else if error.sqlstate.starts_with("55") { .Later } else if !w.sends && error.status == 409 { .TooLate } else { .Failed }
+            .Some(error.clone())
+        }
+    }
+    let t: client.Transaction = w.known()
+    t.closed(c, over)
+    w.keep(t)
+    w.closing = false
+    w.commit = false
+    w.sends = false
+    w.maybe = false
+    w.tries = 0
+}
+
+priv fn Journey.send(mut w: Journey) { w.pleas.push(Plea { commit: w.sends, at: .Flying, live: true }) }
+
+/// The answer to request `i`, none for success.
+priv fn Journey.answer(mut w: Journey, i: u64, f: Option<Fault>, told: bool, m: Trip) {
+    let live: bool = w.pleas[i].live
+    w.drop_plea(i)
+    if live && told { w.hear(if f is .Some(x) { .Some(error_of(x)) } else { .None }, m) }
+}
+
+priv fn Journey.drop_plea(mut w: Journey, i: u64) {
+    let left: Vec<Plea> = []
+    for k in 0..w.pleas.len() { if k != i { left.push(w.pleas[k]) } }
+    w.pleas = left
+}
+
+// ---- The model ----
+
+impl verify.Model<Journey, Happening> for Trip {
+    fn init(_m: Self, mut out: Vec<Journey>) { out.push(Journey.first()) }
+
+    fn actions(m: Self, w: Journey, mut out: Vec<Happening>) {
+        if w.insert == .Unsent && w.open && !w.closing { out.push(.Insert) }
+        if w.inserts > 0 {
+            out.push(.InsertVanishes)
+            for told in [true, false] { out.push(.InsertArrives { told: told }) }
+        }
+        if w.work == .Claimed { for ok in [true, false] { out.push(.InsertRuns { ok: ok }) } }
+        if w.work is .Ran { .. } || w.work == .Claimed && !w.alive { for told in [true, false] { out.push(.InsertEnds { told: told }) } }
+        if w.insert == .Sent { out.push(.InsertGivenUp) }
+        if w.open && !w.closing && w.insert != .Sent && w.calls < m.calls { for c in [true, false] { out.push(.End { commit: c }) } }
+        for i in 0u8..w.pleas.len().to_u8() {
+            match w.pleas[i.to_u64()].at {
+                .Flying => { out.push(.PleaVanishes { i: i }); for told in [true, false] { out.push(.PleaArrives { i: i, told: told }) } }
+                .Waiting => for told in [true, false] { out.push(.PleaLooks { i: i, told: told }); out.push(.PleaTimesOut { i: i, told: told }) },
+                .Calling => {}
+            }
+        }
+        if w.closing { out.push(.PleaGivenUp) }
+        if w.alive && w.call == .Commit {
+            if w.broken { out.push(.EngineEnds { how: .Conflict, made: false }) } else {
+                out.push(.EngineEnds { how: .Made, made: true })
+                out.push(.EngineEnds { how: .Conflict, made: false })
+                for made in [true, false] { out.push(.EngineEnds { how: .Unknown, made: made }) }
+            }
+        }
+        if w.alive && w.call == .Rollback { out.push(.EngineEnds { how: .RolledBack, made: false }) }
+        if w.call is .Said { .. } || w.call != .None && !w.alive { for told in [true, false] { out.push(.CallReturns { told: told }) } }
+        if w.stage == .Idle { out.push(.Evict) }
+        if w.alive { out.push(.Crash) }
+        if w.stage is .Over { .. } { out.push(.Forget) }
+        if w.stage != .Gone { out.push(.Restart) }
+        if w.orphan { out.push(.OrphanCommits) }
+    }
+
+    fn step(m: Self, s: Journey, a: Happening) -> Option<Journey> {
+        let w: Journey = s.clone()
+        match a {
+            .Insert => { w.insert = .Sent; w.inserts = 1 }
+            .InsertVanishes => { w.inserts -= 1 }
+            .InsertArrives { told } => {
+                w.inserts -= 1
+                let t: Transactions = w.registry()
+                let got: Result<Seat, Fault> = try t.claim(TX, 0)
+                w.note(t)
+                if got is .Ok(_) && w.lives() { w.work = .Claimed; return .Some(w) }
+                let f: Fault = if got is .Err(x) { x.clone() } else { engine_lost() }
+                if told && w.insert == .Sent { w.inserted(.Some(error_of(f)), m) }
+            }
+            .InsertRuns { ok } => {
+                if !w.alive { return .None }
+                if ok { w.held += 1 } else { w.broken = true }
+                w.work = .Ran { ok: ok }
+            }
+            .InsertEnds { told } => {
+                let fine: bool = w.work == .Ran { ok: true } && w.alive
+                let ran: bool = w.alive
+                w.work = .None
+                if w.lives() {
+                    let t: Transactions = w.registry()
+                    t.rest(TX, 0)
+                    w.note(t)
+                }
+                if told && w.insert == .Sent { w.inserted(if fine { .None } else { .Some(error_of(if ran { fault(400, "42000", "failed") } else { engine_lost() })) }, m) }
+            }
+            .InsertGivenUp => w.inserted(.Some(lost_answer()), m),
+            .End { commit } => {
+                let c: client.Closing = w.known().close(commit)
+                w.closing = true
+                w.commit = c.commit
+                w.sends = c.sends_commit
+                w.maybe = c.maybe && m.flaw != .ForgetEarlier
+                w.tries = 0
+                w.calls += 1
+                w.word = .None
+                w.send()
+            }
+            .PleaVanishes { i } => w.drop_plea(i.to_u64()),
+            .PleaArrives { i, told } => w.finish(i.to_u64(), told, m),
+            .PleaLooks { i, told } => {
+                if w.stage == .Ending { return .None }
+                w.finish(i.to_u64(), told, m)
+            }
+            .PleaTimesOut { i, told } => w.answer(i.to_u64(), .Some(still_ending()), told, m),
+            .PleaGivenUp => {
+                for i in 0..w.pleas.len() { w.pleas[i].live = false }
+                w.hear(.Some(lost_answer()), m)
+            }
+            .EngineEnds { how, made } => {
+                if made { w.made = true; w.rows += w.held }
+                w.held = 0
+                w.call = .Said { kind: how }
+            }
+            .CallReturns { told } => {
+                let commit: bool = false
+                let at: u64 = 0
+                for i in 0..w.pleas.len() { if w.pleas[i].at == .Calling { at = i; commit = w.pleas[i].commit } }
+                let end: Kind = if !commit { .RolledBack } else if w.call is .Said { kind } && w.alive { kind } else if m.flaw == .CrashIsFailure { .Crash } else { .Unknown }
+                w.call = .None
+                w.close(end)
+                w.answer(at, refusal_of(end_for(end), commit), told, m)
+            }
+            .Evict => {
+                let t: Transactions = w.registry()
+                if t.expire(0, 0) is .None { return .None }
+                w.note(t)
+                w.held = 0
+                w.close(.Idle)
+            }
+            .Crash => { w.alive = false; w.held = 0; w.orphan = false }
+            .Forget => {
+                let t: Transactions = w.registry()
+                t.sweep(OUTCOME_NS)
+                w.note(t)
+            }
+            .Restart => {
+                w.stage = .Gone
+                w.orphan = w.alive && w.call == .Commit && !w.broken
+                if !w.orphan { w.alive = false; w.held = 0 }
+                w.call = .None
+                w.work = .None
+                w.pleas = [p for p in w.pleas if p.at == .Flying]
+            }
+            .OrphanCommits => {
+                w.made = true
+                w.rows += w.held
+                w.held = 0
+                w.orphan = false
+            }
+        }
+        .Some(w)
+    }
+
+    fn check(_m: Self, w: Journey, mut broken: Vec<verify.FailureId>) {
+        if w.rows > 1 { broken.push(wrong("twice")) }
+        match w.word {
+            .Committed => if !w.made || (w.rows > 0) != (w.insert == .Fine) { broken.push(wrong("false-success")) },
+            .RolledBack => if w.made { broken.push(wrong("false-success")) },
+            .Failed => if w.made { broken.push(wrong("false-failure")) },
+            .TooLate => if !w.made { broken.push(wrong("false-success")) },
+            _ => {}
+        }
+    }
+}
+
+impl verify.Named<Happening> for Trip {
+    fn action_name(_m: Self, a: Happening) -> str { "$a" }
+}
+
+priv fn wrong(what: str) -> verify.FailureId { verify.FailureId.invariant("transaction", .Custom(what.clone())) }
+
+priv fn travelled(m: Trip) -> verify.Proof<Happening> { verify.spec<Trip, Journey, Happening>(m).try_explore(.{ name: "transaction" }).verdict }
+
+test "a transaction takes effect at most once and is reported as it ended" {
+    travelled(Trip { calls: 2 }).assert_proved()
+}
+
+priv fn blundered(f: Blunder, name: str) -> verify.BreakVerdict { verify.breaks(name, travelled(Trip { calls: 2, flaw: f }), .{}) }
+
+test "the properties catch planted bugs in transactions" {
+    verify.assert_all_break([
+        blundered(.Resend, "a lost INSERT is sent again"),
+        blundered(.NotDoomed, "a lost INSERT doesn't stop the commit"),
+        blundered(.Swallow, "a rollback after a commit"),
+        blundered(.ForgetEarlier, "an earlier commit is forgotten"),
+        blundered(.CrashIsFailure, "a crash during the commit is a failure"),
+    ])
+}

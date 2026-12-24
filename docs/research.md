@@ -19,6 +19,7 @@ Every technique from our research, with what the source engine really does, its 
 - [DuckDB Iceberg](research/duckdb-iceberg.md)
 - [Full-text search](research/full-text-search.md)
 - [Vector search](research/vector-search.md)
+- [Full-text and vector search, second review](research/search-second-review.md)
 - [Table maintenance](research/table-maintenance.md)
 - [Row patterns](research/match-recognize.md)
 - [JIT and SQL functions](research/jit.md)
@@ -33,6 +34,7 @@ Every technique from our research, with what the source engine really does, its 
 - [ClickHouse and StarRocks execution](research/clickhouse-starrocks-execution.md)
 - [CPU and I/O scheduling](research/cpu-io-scheduling.md)
 - [Iceberg metadata and writes](research/iceberg-metadata-writes.md)
+- [Parquet decoding, encodings and layout](research/parquet-decoding.md)
 - [Academic papers](research/academic.md)
 
 The [design](design.md) came before them; rows that come from it say "design" and its section.
@@ -394,13 +396,34 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 | C8e | Skip row groups and pages by the bounds of what is in lists and maps (Parquet's PageIndex.md and `Statistics` give them for every leaf) | A page of a repeated column starts with a row; a null or an empty list has no value there; two elements may meet two filters | Built: `engine/elements.blood` reads `l[1] = 5`, `list_contains(l, 5)`, `m['k'] = 5` or `l[1].a > 5` as a filter on some element, and `scan` applies it to the leaf. A comparison with `m['k']` needs the key too. On 1 M rows in order, `list_contains(l, x)` reads 1.2 MB instead of 13.5. **Differs:** DuckDB reads all of such a column. Manifests have no bounds of elements, so files are opened |
 | C8c | Choose the columns of a shredded variant from the rows (Iceberg `VariantShreddingAnalyzer`, Spark `InferVariantShreddingSchema`), and bounds for them in manifests (Iceberg's "Bounds for Variant") | A field needs a tenth of the rows, 300 columns and a depth of 50 at most, and 1000 names are counted in an object; bounds only for values that are all of one type | Built: `pqwrite/shape.blood` with the same limits, `pqwrite/variant.blood`, `pqwrite/area.blood` for the boxes of geometries. Off unless the table asks for it (`write.parquet.shred-variants`), as in Iceberg; tables made here ask for it, and for Spark's row by row reader, as its other one can't read such files. A shredded variant always has bounds, if only an empty object, because Spark tells by them. **Differs:** 4096 rows spread over the whole insert are looked at, not the first ones; the tenth is of the objects that could have the field, so that fields in arrays and in rare objects count alike; mixed types take the commonest, as in Iceberg, where Spark gives up on the column; decimals of several scales aren't brought to one, because the digits would change; a geography has a box only when all are points, since edges on a globe leave the box around their ends. **Missing:** shredding of variants inside lists and structs |
 | C9 | LIKE searches a whole column's bytes for text that a match must have, then looks only at the strings that have it (CH `MatchImpl`, `OptimizedRegularExpression`) | A hit that runs over the end of a string doesn't count; short needles are left to the plain way | Built for text without a dictionary: `like_all`. **Differs:** CH finds the text with Volnitsky's hash of byte pairs; ours compares the two rarest bytes of the text, 32 places at a time, and confirms hits with the whole pattern. ILIKE and patterns without two literal characters in a row go string by string |
-| C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a sixth of a batch is left | Built |
+| C10 | Later columns decode only the rows that filters left (D `ColumnReader::Select`, `PlainSelect`) | DuckDB picks among plain values and unpacks dictionary codes whole; we pick among the codes (`parquet/pick.blood`) when under a quarter of a batch is left | Built |
 | C11 | Null levels and dictionary codes in short runs (D `RleBpDecoder::GetBatch` takes them run by run) | Ours: a null here and there makes runs of about 8, so runs with one-byte headers are decoded in one loop, null levels without branches; nulls are spread by copying what is between them | Built |
 | C12 | Check a dictionary's text once (D 30112) | | **Differs:** text isn't checked at all. A file with text that isn't UTF-8 passes it on as it is |
 | C13 | Decode delta-packed values around skipped rows (D 30072) | | **Missing:** the whole page is decoded first |
 | C14 | Pass runs on as dictionary vectors (D 29075) | D did it for its own format | **Missing** |
 | C15 | Unpack bits with shuffles (D 29515) | | Built, since Blood has no 64-bit integer lanes or gathers: `kernels.blood` |
 | C16 | Any filter runs before the other columns are read, not only ranges (CH `PREWHERE`; D pushes expressions into the scan as `ExpressionFilter`) | CH moves a condition only if its columns are small beside the rest, and weighs it by selectivity. A filter that can fail must not meet rows that earlier filters or deletes took away | Built: `Sink.screen`. Also covers filters on mark joins (`OR` of `EXISTS`, `IN`), which CH and D evaluate after the scan: the joins are probed on the key columns, and payload is decoded for the survivors, which repeat the probes. Skipped for a worker's later row groups once over 1/4 of 65,536 rows pass (`screen_pays`). Ranges, sets, order and deletes come first; the wait for a round trip has to pay by what earlier row groups saved, else all is fetched at once. Not for fields of structs, nor before equality deletes that are read last |
+
+## Parquet decoding and layout
+
+From [Parquet decoding, encodings and file layout](research/parquet-decoding.md), in order of expected gain. Checked at 9c26148. Rows C4 to C16, P8 to P12 and W11 cover the rest of the area.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| PD1 | Strings of `DELTA_LENGTH_BYTE_ARRAY` taken from the page with their lengths (D `DeltaLengthByteArrayDecoder`) | Lengths checked against the page | **Differs:** rewritten as plain values, then copied again. 1.6 to 1.9 times slower than D, and our writer's choice for text without a dictionary. Trial: 32.2 to 17.3 ns a row (`tests/parquet-decoding/split-and-lengths.patch`) |
+| PD2 | Levels to offsets without an array for each kind (Velox 17993) | | **Missing:** two 32-bit arrays, checked, copied and scanned. Lists 1.3 to 2.0 times slower than D |
+| PD3 | Stop unpacking a page after its last selected row (Velox 17990 for delta) | | **Missing:** pages are decompressed whole, delta pages decoded whole (C13) |
+| PD4 | Unknown encodings and codecs fail only the chunk that has them | The page header's encoding counts, not the footer's list | **Missing:** the whole file fails, `COUNT(*)` too. D 2.0.1 fails as well |
+| PD5 | `BYTE_STREAM_SPLIT` in blocks (Velox 17992, D) | | **Differs:** byte by byte, 2.0 times slower than D. Trial: 7.8 to 3.2 ns a row, same patch |
+| PD6 | ALP, encoding 10 (Parquet 2.14.0, parquet-rs 60) | Exceptions are patched in after unpacking and lie outside a vector's bounds | **Missing** |
+| PD7 | Row groups large enough for remote reads | parquet-java 128 MB, parquet-rs 1,048,576 rows | **Differs:** 262,144 rows, as fast as larger ones on `s3sim`. `COPY` takes D's 122,880, which costs 10 to 25% there |
+| PD8 | `length(s)` and comparisons with `''` from lengths alone (D `byte_array_length_column_reader`) | | **Missing** |
+| PD9 | Iceberg's `write.parquet.row-group-size-bytes`, `page-size-bytes`, `page-row-limit`, `dict-size-bytes` | | **Missing:** ignored |
+| PD10 | Footer decoded for the projected columns only (arrow-rs 57) | | **Missing** |
+| PD11 | Delta values unpacked and summed in one step (Velox 17728) | Four values from a 64-bit load, widths up to 16 | **Missing.** 1.2 to 1.4 times slower than D; joining our two loops as they are gained nothing |
+| PD12 | Filters inside the run and dictionary decoder (CH 123618) | No gain when very few rows pass | **Differs:** C6 and C10 filter codes after unpacking |
+| PD13 | `SizeStatistics` and `nan_count` written (Parquet 2.10, 2.13) | | **Missing** |
+| PD14 | FSST or OnPair, PFOR, modular footer | Drafts without ids | Not built on purpose until the format has them |
 
 ## Object storage connections and caches
 
@@ -519,6 +542,25 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 | T15 | Keep a search's raw hits apart from the time range asked for, so that a moving range reuses them (Quickwit 6760, design 6) | Files never change; deletes are applied afterwards | **Missing** |
 | T16 | A layer above the indexes that says which of them have a rare term (design 6) | A missing entry means unknown, unless coverage is whole (F6) | **Missing** |
 | T17 | Stemming by [Snowball](https://github.com/snowballstem/snowball) 3.2 (Lucene, Tantivy, PostgreSQL, DuckDB) | F10 | Built for ten languages (`pkg/fts/stem.blood` and a file for each; the others of Snowball are missing). **Differs:** the search names the stemmer, not the index, so a table without an index answers the same. An index's head names its rules and their version; one of other rules is passed over. No stop words are dropped, as Lucene's and PostgreSQL's English do. Only words that start like a stem that is looked for are stemmed in a scan |
+
+## Search, second review
+
+The whole write-up, with the ranking, our measurements and the safeguards Z1 to Z9: [research/search-second-review.md](research/search-second-review.md). It rechecks T1 to T17 and N1 to N20 above at 9c26148. Request and byte counts come from simulations of our layout (`tests/vector/measure_*.py`, `tests/fts/measure_bounds.py`), not from iceblood.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| H1 | Lists in the order of a nearest-neighbour path through the centroids ([RemoteANN](https://arxiv.org/abs/2610.25172)) | None named | **Missing:** lists lie by cluster id, which is training sample order. Simulated: 31.2 to 16.9 requests for 32 lists, same bytes. Renumbering the centroids suffices, without a format change |
+| H2 | Raw vectors by cluster (our own design; RemoteANN) | | **Missing:** by row (N6). Simulated: 99.9 to 69.5 requests for 100 candidates, 0.31 to 1.07 MB. Needs the vector's place in each list entry |
+| H3 | As many candidates ranked exactly as RaBitQ's error bound asks for (RaBitQ, turbopuffer) | Lance 10778, 10779: never drop rows by the bound alone | **Missing:** 10 k, at least 100. Simulated: 37 rows on average at recall .973 instead of 100 at .978; for queries unlike the data 200 at .938 instead of 100 at .895 |
+| H4 | Clusters to read calibrated per index (Elasticsearch, [QASP](https://arxiv.org/abs/2607.29606)) | Elasticsearch calibrates from 10,000 vectors; a model from other data can fail | **Missing**, the concrete form of N12: always 32. Simulated for recall .97: 15 at 50,000 rows, 27 at 1 million |
+| H5 | Competitive (count, length) pairs per posting block (Lucene, Lance) | Round lengths down, so that a bound stays a bound | **Missing:** highest count with shortest text (T9). Simulated for `the`: 100% of the blocks reach the bar, 0.05% by their true best score |
+| H6 | Lists of common words, and lengths, read only at candidates (Lucene's MAXSCORE with skipping) | Cap the number of requests (Quickwit 7149) | **Missing:** every list and all lengths, about a byte a row, are read for each ranking. Saves at most 1.7 MB at 4 million rows, so only for larger tables |
+| H7 | Vector lists and postings joined by renumbering rows after a compaction (Doris, CH, Lance) | The row map is checked for order and coverage; other settings mean a rebuild | **Missing**, extends T10 and N11: texts and vectors are read again, though U3 has the map |
+| H8 | A score floor shared between index parts (Lance 13410) | Lowered by one float step to keep ties | Built: `scan/best.blood` shares the bar between all chunks of all parts, with a margin that keeps ties |
+| H9 | Text and vector rankings fused by a function: min-max with a weight, or reciprocal ranks (Lance 12572, Elasticsearch, turbopuffer) | Equal scores count 0.5, NULL and NaN nothing | **Missing**, the concrete form of N16. [One study](https://arxiv.org/abs/2610.30612) has min-max at 0.7 for vectors ahead of vectors alone on all its corpora, and reciprocal ranks behind on three |
+| H10 | `LIKE`, regular expressions, prefixes and fuzzy words by an automaton over the dictionary (CH, Lucene, Tantivy) | Recheck on the text; cap the number of words | **Missing**, extends T13 |
+| H11 | Centroids stored once for all parts of an index | | **Missing:** each part has them all, 15.5 MB at 20,000 clusters of 768 dimensions |
+| H12 | Columns carried in the text index, so that a top 10 needs no table read (Lance) | Field ids are checked | **Missing** |
 
 ## Writing files
 
@@ -744,7 +786,7 @@ The whole write-up, with a list of every operation (O1 to O28) and who has it: [
 | U19 | Manifest entries corrected after the files' footers (Iceberg's `RepairTableSparkAction`) | A dry run | Built, `CALL system.repair_table`, for Parquet |
 | U20 | Tables moved to another path (Iceberg's `RewriteTablePathSparkAction`) | Delete files by position are written again, as they name data files; statistics of partitions too; a path outside the source prefix fails | Built, `CALL system.rewrite_table_path`, `pkg/ledger/relocate.blood`. **Differs**: a delete file that a newer manifest names again is written again as well, so that its size there is right. Refused: version 1, and position deletes that aren't Parquet. Search indexes keep the old paths, so those files are scanned until a `REINDEX` |
 | U21 | Tables read as of a snapshot, a time, a branch or a tag (Iceberg's `SnapshotUtil`, Spark's `SparkCatalog`; the `AT` clause of DuckDB) | The columns of then, but a branch has those of now (`SnapshotUtil.schemaFor`); a time goes by the snapshot log, not by when snapshots were made, so that a rollback counts | Built, `pkg/ledger/moment.blood` and `pkg/engine/past.blood`. A name such as `t.branch_x` means a real table first |
-| U22 | Metadata tables (Iceberg's `MetadataTableType`) | `all_` tables read each manifest once; `readable_metrics` are sorted by name and leave out bounds that a type doesn't have | Built, `pkg/engine/sheets.blood`. `position_deletes` is one scan of the delete files, with deletion vectors opened beside it. **Differs**: it has no `row`, which hardly any writer fills; the others' rows are made whole in memory when the query opens them, 20,000 files in 0.3 s, where Iceberg reads manifests as a scan does and only the columns asked for; `metadata_log_entries` lacks `properties`, which takes reading every old metadata file |
+| U22 | Metadata tables (Iceberg's `MetadataTableType`) | `all_` tables read each manifest once; `readable_metrics` are sorted by name and leave out bounds that a type doesn't have | Built, `pkg/engine/sheets.blood`. `position_deletes` is one scan of the delete files and deletion vectors; a vector is kept as its Roaring bitmap and listed 65,536 positions at a time (`pkg/scan/positions.blood`). **Differs**: it has no `row`, which hardly any writer fills; the others' rows are made whole in memory when the query opens them, 20,000 files in 0.3 s, where Iceberg reads manifests as a scan does and only the columns asked for; `metadata_log_entries` lacks `properties`, which takes reading every old metadata file |
 | U23 | Changes between snapshots (Iceberg's `BaseIncrementalChangelogScan`, `CreateChangelogViewProcedure` and `ChangelogIterator`) | Rewrites are passed over; rows only copied to a new file are taken out; a row's last run of changes gives its net change | Built, `table_changes` and `CALL system.create_changelog_view`, `pkg/ledger/changes.blood` and `pkg/engine/changelog.blood`. Only a snapshot's own manifests are read, and all files without deletes are one scan. **Differs**: tables with delete files work, which Iceberg refuses; copied rows are found by grouping, not sorting; a net change isn't dated by a mere copy of its row; rows whose update can't be told apart stay a delete and an insert, where Iceberg fails; the view stays |
 | U24 | Writes to branches, and maintenance of them (Iceberg's `toBranch`) | A commit requires that very branch to be where it was | Built, for every change of rows, compaction, delete files and manifests, as `t.branch_x` or `branch => 'x'`. A table that is really called `t.branch_x` comes first |
 | U25 | Partition fields added, dropped and replaced one at a time (Iceberg's `BaseUpdatePartitionSpec`, Spark's `ALTER TABLE .. PARTITION FIELD`) | A field that comes back keeps its id and its name; adding one twice fails | Built, `parts_after` in `pkg/ledger/evolve.blood`. Refused on version 1, which would need void fields |
