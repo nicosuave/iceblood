@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from xml.sax.saxutils import escape
 BIN=os.path.abspath(sys.argv[1]); ROOT=tempfile.mkdtemp(prefix='iceblood-trips-'); os.environ['ICEBLOOD_TESTS']=ROOT
 sys.path.insert(0,os.path.join(os.path.dirname(os.path.abspath(__file__)),'..','nested'))
-from fx import mk,pin,R,pa
+from fx import DataFile,DataFileContent,FileFormat,R,Record,Work,mk,pa,pin
 import pyarrow.parquet as pq
 DELAY=.15; LOG=[]; LISTS=True
 class Together:
@@ -99,6 +99,23 @@ run_all(make,R+'made'); subprocess.run([sys.executable,os.path.join(os.path.dirn
 left=[i for i in range(1000) if i%10!=3]
 LISTS=False; a,_,_=run("select sum(a),count(b) from v where d >= date '2026-01-03'",folder='s3://wv'); w=waves(); check('deletion vectors: answer',a,[f'{sum(left)*5},{len(left)*5}']); check('deletion vectors: waits from the first of them on',len(w)-next(i for i,x in enumerate(w) if any('.puffin' in p for p in x)),1)
 a,w,_=run("select sum(a),count(b) from v join s on v.d = s.d where v.d >= date '2026-01-03'",folder='s3://wv'); check('deletion vectors of a second scan: answer',a,[f'{sum(left)*2},{len(left)*2}']); check('deletion vectors of a second scan: waits for data',len(waves())-w,1); LISTS=True
+# The delete files of all tables of a UNION ALL come in one wait, with the footers of the data files, which hold these small files' columns too.
+def with_position_deletes(name):
+    """Four files of 1,000 rows and, for each, a position delete file for every tenth row. No bounds name the data file, so the deletes are read by a scan."""
+    t=table(name,4); paths=sorted(x.file.file_path for x in t.scan().plan_files()); made=[]
+    schema=pa.schema([pa.field('file_path',pa.string(),False,{b'PARQUET:field_id':b'2147483546'}),pa.field('pos',pa.int64(),False,{b'PARQUET:field_id':b'2147483545'})])
+    for i,f in enumerate(paths):
+        d=f'wh/{name}/data/gone{i}.parquet'; pq.write_table(pa.table([pa.array([f]*100),pa.array(range(3,1000,10),pa.int64())],schema=schema),R+d)
+        made.append(DataFile.from_args(content=DataFileContent.POSITION_DELETES,file_path='s3://'+d,file_format=FileFormat.PARQUET,partition=Record(),record_count=100,file_size_in_bytes=os.path.getsize(R+d)))
+    w=Work(t.refresh()); w.commit(made); w.finish()
+for i in range(3): with_position_deletes(f'pos{i}')
+make=''.join(f"create table vec{i} (a bigint, b varchar) with ('format-version'='3'); insert into vec{i} select i, 'x' || i from range(4000) r(i); delete from vec{i} where a % 10 = 3;" for i in range(3))
+run_all(make,R+'made3'); subprocess.run([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'to_store.py'),R+'made3',R+'w3','s3://w3'],check=True)
+rest=[i for i in range(1000,4000) if i%10!=3]; LISTS=False
+for n,folder,first in ('pos','s3://wh','/gone'),('vec','s3://w3','.puffin'):
+    a,_,_=run(' union all '.join(f"(select sum(a),count(b) from {n}{i} where a>=1000)" for i in range(3)),folder=folder); w=waves()
+    check(f'deletes of three tables, {n}: answer',a,[f'{sum(rest)},{len(rest)}']*3); check(f'deletes of three tables, {n}: waits from the first of them on',len(w)-next(i for i,x in enumerate(w) if any(first in p for p in x)),1)
+LISTS=True
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')

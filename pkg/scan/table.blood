@@ -16,7 +16,7 @@ pub fn run<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 ) -> ScanResult<S> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
     requires pool.workers() > 0 && opt.part > 0
 {
-    let plans: Vec<Plan> = [plan_relation(rel.clone(), spec.clone(), pool, opt)?]
+    let plans: Vec<Plan> = plan_relations([rel.clone()], [spec.clone()], pool, opt)?
     fetch_more(mut plans, pool.cache)
     run_plan<C, S>(plans[0], pool, shared, sink)?
 }
@@ -27,26 +27,34 @@ pub fn run_all<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 ) -> Vec<ScanResult<S>> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
     requires pool.workers() > 0 && opt.part > 0 && rels.len() == specs.len() && rels.len() == sinks.len()
 {
-    let plans: Vec<Plan> = []
-    let wants: Vec<ScanSpec> = move specs
-    for r in move rels { plans.push(plan_relation(move r, std.mem.replace<ScanSpec>(mut wants[plans.len()], ScanSpec { columns: [], ranges: [] }), pool, opt)?) }
+    let plans: Vec<Plan> = plan_relations(move rels, move specs, pool, opt)?
     fetch_more(mut plans, pool.cache)
     run_plans<C, S>(plans, pool, shared, sinks)?
 }
 
-priv fn plan_relation(move rel: Relation, move spec: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError } {
-    let p: Plan = match move rel {
-        .Files(f) => Plan.new(move f, move spec, opt),
-        .Table(t) => plan_table(t, .None, move spec, pool, opt)?,
-        .Listed { table, files, seen } => {
-            let p: Plan = plan_table(table, .Some(move files), move spec, pool, opt)?
-            p.stats.files_pruned = std.u64.saturating_sub(seen, p.file_count())
-            p
+/// The deletes of all relations are read in one round. One relation after the other would start each scan a round trip later.
+priv fn plan_relations(move rels: Vec<Relation>, move specs: Vec<ScanSpec>, pool: objstore.Pool, opt: ScanOptions) -> Vec<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    let bare: Vec<Bare> = []
+    let wants: Vec<ScanSpec> = move specs
+    for one in move rels {
+        let spec: ScanSpec = std.mem.replace<ScanSpec>(mut wants[bare.len()], ScanSpec { columns: [], ranges: [] })
+        let b: Bare = match move one {
+            .Files(f) => Bare.of(Plan.new(move f, move spec, opt)),
+            .Table(t) => plan_bare(t, .None, move spec, pool, opt)?,
+            .Listed { table, files, seen } => {
+                let b: Bare = plan_bare(table, .Some(move files), move spec, pool, opt)?
+                b.seen = .Some(seen)
+                b
+            }
         }
+        bare.push(move b)
     }
+    let out: Vec<Plan> = finish_plans(move bare, pool, opt)?
     // Planning keeps the options it was given.
-    if p.opt.part == 0 { fail bad_table(p.spec.columns[0].name, "a unit of no size") }
-    p
+    for p in out { if p.opt.part == 0 { fail bad_table(p.spec.columns[0].name, "a unit of no size") } }
+    out
 }
 
 priv fn table_error(url: str, e: iceberg.Error) -> ScanError { .Table { url: objstore.shown_url(url), error: e.clone() } }
@@ -468,10 +476,53 @@ priv fn delivered_ids(spec: ScanSpec) -> Vec<i32> { [c.field_id for c in spec.co
 pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Plan
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
+    let bare: Bare = plan_bare(t, move known, move want, pool, opt)?
+    let some: Vec<Plan> = finish_plans([move bare], pool, opt)?
+    let .Some(p) = some.try_pop() else { fail nothing_ran() }
+    p
+}
+
+/// A scan planned up to the deletes that its files need.
+priv struct Bare {
+    priv plan: Plan,
+    priv table: Option<iceberg.Table> = .None,
+    priv data: Vec<iceberg.Entry> = [],
+    priv deletes: Vec<iceberg.Entry> = [],
+    priv preds: Vec<iceberg.Pred> = [],
+    /// Whether the deleted positions are in `plan` already.
+    priv placed: bool = false,
+    /// How many files there were to choose from, where the caller knows.
+    priv seen: Option<u64> = .None,
+}
+
+priv fn Bare.of(move p: Plan) -> Bare { Bare { plan: move p } }
+
+/// Applies the deletes of all of `bare`.
+priv fn finish_plans(move bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions) -> Vec<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    apply_deletes(mut bare, pool, opt, true)?
+    let out: Vec<Plan> = []
+    for one in move bare {
+        let b: Bare = move one
+        let p: Plan = move b.plan
+        if b.table is .Some(_) {
+            set_apart(mut p)
+            count_together(mut p)
+        }
+        if b.seen is .Some(n) { p.stats.files_pruned = std.u64.saturating_sub(n, p.file_count()) }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn plan_bare(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, move want: ScanSpec, pool: objstore.Pool, opt: ScanOptions) -> Bare
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
     check_filters(want)?
     let spec: ScanSpec = bind(move want, t)?
     spec.blind = !opt.takes(.Skip)
-    let .Some(snap) = t.snapshot else { return plan_bound([], move spec, opt) }
+    let .Some(snap) = t.snapshot else { return Bare.of(plan_bound([], move spec, opt)) }
     let preds: Vec<iceberg.Pred> = predicates(spec, t)
     // Row offsets need the record counts of all data files, so manifest and file pruning run after offset assignment.
     let numbers: bool = spec.counts()
@@ -585,24 +636,135 @@ pub fn plan_table(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, move
         // With few rows of a file wanted, most of a column may not be.
         if p.files[i].format == .Parquet && p.files[i].live is .None && p.files[i].keep.len() == 0 { p.files[i].likely = likely_reads(t, data[i], p.spec, p.files[i].same) }
     }
-    if data.len() == 0 || deletes.len() == 0 {
-        set_apart(mut p)
-        count_together(mut p)
-        return p
-    }
+    if data.len() == 0 { deletes = [] }
     if gone.len() > 0 {
         for i in 0..data.len() {
             if gone_at.lookup(data[i].url) is .Some(k) { p.files[i].deleted = bitmap.Roaring64.from_sorted(gone[k]) }
             uncount(mut p.files[i], data[i].rows)
         }
-    } else {
-        apply_vectors(mut p, data, deletes, pool, .Some(opt))?
-        apply_positions(mut p, data, deletes, pool, opt)?
     }
-    apply_keys(mut p, t, data, deletes, preds, pool, opt)?
-    set_apart(mut p)
-    count_together(mut p)
-    p
+    Bare { plan: move p, table: .Some(t.clone()), data: move data, deletes: move deletes, preds: move preds, placed: gone.len() > 0 }
+}
+
+/// Reads the deletes of all of `bare` in one round and applies them. If a scan of the data files follows, as `scans` says, their
+/// footers come with them, which saves it a round trip.
+priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions, scans: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    let vectors: Vec<Vectors> = []
+    let reads: Vec<DeleteRead> = []
+    let plans: Vec<Plan> = []
+    for k in 0..bare.len() {
+        if bare[k].deletes.len() == 0 {
+            vectors.push(Vectors {})
+            continue
+        }
+        let b: Bare = std.mem.replace<Bare>(mut bare[k], Bare.of(plan_bound([], ScanSpec { columns: [], ranges: [] }, opt)))
+        vectors.push(if b.placed { Vectors {} } else { find_vectors(mut b.plan, b.data, b.deletes)? })
+        let some: Vec<(Reading, Plan)> = []
+        if !b.placed { if read_positions(mut b.plan, b.data, b.deletes, opt)? is .Some(x) { some.push(x.clone()) } }
+        if b.table is .Some(t) { some.append_cloned(read_keys(mut b.plan, t, b.data, b.deletes, b.preds, opt)?) }
+        for (what, dp) in some {
+            let mine: Plan = dp.clone()
+            if scans { b.plan.lend_footers(mut mine) }
+            reads.push(DeleteRead { of: k, what: what.clone() })
+            plans.push(move mine)
+        }
+        bare[k] = move b
+    }
+    let blobs: Vec<Vec<Vec<u8>>> = []
+    if reads.len() == 0 {
+        if vectors.all(|v: Vectors| -> bool { v.target.len() == 0 }) { return }
+        let (urls, ranges): (Vec<str>, Vec<objstore.Range>) = ([], [])
+        for v in vectors {
+            urls.append_cloned(v.urls)
+            ranges.append_copy(v.ranges)
+        }
+        if scans { for b in bare { for (url, x) in ends_beside(b.plan, pool, opt) {
+            urls.push(url.clone())
+            ranges.push(x)
+        } } }
+        let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
+        // The vectors first, table by table, and then the footers.
+        let next: u64 = 0
+        for v in vectors {
+            let mine: Vec<Vec<u8>> = []
+            for _ in v.target {
+                mine.push(std.mem.take(mut got[next]))
+                next += 1
+            }
+            blobs.push(move mine)
+        }
+    } else if opt.part > 0 && pool.workers() > 0 {
+        for v in vectors { for c in v.coming(pool) { plans[0].ahead.push(c.clone()) } }
+        // Scans that take files in order, or may stop early, open them as they go.
+        if scans { for b in mut bare { if !b.plan.spec.brief && b.plan.spec.order is .None { b.plan.lend_footers(mut plans[0]) } } }
+        let sinks: Vec<Removed> = [Removed { of: i, places: Positions.new(), keys: Keys.empty() } for i in 0..plans.len()]
+        let whats: Vec<Reading> = [x.what.clone() for x in reads]
+        let got: Vec<ScanResult<Removed>> = run_plans<Vec<Reading>, Removed>(plans, pool, whats, sinks)?
+        // The vectors are in memory now.
+        for v in vectors { blobs.push(if v.target.len() == 0 { [] } else { pool.read_frozen_ranges(v.urls, v.ranges) catch { e => fail .Store { error: e.clone() } } }) }
+        let i: u64 = 0
+        for one in move got {
+            let x: ScanResult<Removed> = move one
+            let k: u64 = reads[i].of
+            let b: Bare = std.mem.replace<Bare>(mut bare[k], Bare.of(plan_bound([], ScanSpec { columns: [], ranges: [] }, opt)))
+            match reads[i].what {
+                .Places(_) => { place_positions(mut b.plan, b.data, b.deletes, move x.sink.places, pool) }
+                .Keys(kf) => { if b.table is .Some(t) { place_keys(mut b.plan, t, b.data, kf, move x.sink.keys, move x.tables)? } }
+            }
+            bare[k] = move b
+            i += 1
+        }
+    } else { return }
+    let k: u64 = 0
+    for b in mut bare {
+        place_vectors(mut b, vectors[k], blobs[k])?
+        k += 1
+    }
+}
+
+/// Decodes deletion vectors, `blobs` in the order of `v`, and applies them.
+priv fn place_vectors(mut b: Bare, v: Vectors, blobs: Vec<Vec<u8>>) fails { ScanError } {
+    for i in 0..v.target.len() {
+        let f: u64 = v.target[i]
+        let rows: u64 = b.data[f].rows
+        b.plan.files[f].deleted = iceberg.read_deletion_vector(blobs[i], rows) catch { e => fail table_error(v.urls[i], e) }
+        uncount(mut b.plan.files[f], rows)
+    }
+}
+
+/// A scan of delete files, for table `of`.
+priv struct DeleteRead {
+    priv of: u64,
+    priv what: Reading,
+}
+
+/// What a scan of delete files looks for: rows by position, or keys.
+priv enum Reading {
+    Places(Ages)
+    Keys(KeyFiles)
+}
+
+/// What the scan of delete files `of` found, by its [[Reading]].
+priv struct Removed {
+    priv of: u64,
+    priv places: Positions,
+    priv keys: Keys,
+}
+
+impl Sink<Vec<Reading>> for Removed {
+    fn batch(mut s: Self, all: Vec<Reading>, b: Batch, names: [parquet.StrTable]) {
+        match all[s.of] {
+            .Places(ages) => { s.places.batch(ages, b, names) }
+            .Keys(k) => { s.keys.batch(k, b, names) }
+        }
+    }
+    fn merge(mut s: Self, move other: Self, mut names: Vec<parquet.StrTable>, theirs: [parquet.StrTable]) {
+        let o: Removed = move other
+        if o.keys.words.len() > 0 { s.keys.merge(move o.keys, mut names, theirs) } else { s.places.merge(move o.places, mut names, theirs) }
+    }
+    fn fork(s: Self) -> Self { Removed { of: s.of, places: Positions.new(), keys: Keys.empty() } }
 }
 
 /// Sorts `data` by (sequence number, path) and returns each file's row offset.
@@ -760,11 +922,26 @@ priv fn key_reaches(t: iceberg.Table, d: iceberg.Entry, e: iceberg.Entry) -> boo
     e.seq < d.seq && !other_partition(t, d, e) && iceberg.bounds_overlap(t, d, e, d.equality_ids)
 }
 
-/// Reads the deletion vectors of surviving files. A file whose rows only need counting takes the number
-/// deleted from the manifest.
-/// Reads the deletion vectors of `data`. If a scan of the files follows, by the options `scans`, their ends come with them,
-/// which saves it a round trip.
-priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, pool: objstore.Pool, scans: Option<ScanOptions>) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
+/// Deletion vectors to read: for which data files, and where they are.
+priv struct Vectors {
+    priv target: Vec<u64> = [],
+    priv urls: Vec<str> = [],
+    priv ranges: Vec<objstore.Range> = [],
+}
+
+/// Those that aren't in memory, for another scan to fetch on the side.
+priv fn Vectors.coming(v: Vectors, pool: objstore.Pool) -> Vec<Coming> needs { std.sys.Fs, std.sys.Clock } {
+    let parts: Map<str, Vec<objstore.Range>> = Map.new()
+    for i in 0..v.urls.len() {
+        let l: objstore.Look = pool.cache.look(v.urls[i], [v.ranges[i]])
+        if l.missing.len() > 0 && !objstore.is_local(v.urls[i]) { parts.push_entry(v.urls[i].clone(), v.ranges[i]) }
+        l.free()
+    }
+    [Coming { url: parts.keys_view()[i].clone(), size: 0, beside: parts.len(), parts: parts.values_view()[i].clone() } for i in 0..parts.len()]
+}
+
+/// The deletion vectors of surviving files. A file whose rows only need counting takes the number deleted from the manifest.
+priv fn find_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>) -> Vectors fails { ScanError } {
     let where_at: Map<str, u64> = Map.new()
     for i in 0..data.len() { where_at.insert(data[i].url.clone(), i) }
     let target: Vec<u64> = []
@@ -786,26 +963,13 @@ priv fn apply_vectors(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceber
             p.files[i].vector = true
             continue
         }
+        p.files[i].vector = true
         target.push(i)
         urls.push(d.url.clone())
         ranges.push(objstore.Range { off: d.blob_at, len: d.blob_len })
     }
-    if target.len() == 0 { return }
     p.stats.deletes += target.len()
-    if scans is .Some(opt) {
-        for (url, r) in ends_beside(p, pool, opt) {
-            urls.push(url.clone())
-            ranges.push(r)
-        }
-    }
-    let blobs: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
-    for k in 0..target.len() {
-        let i: u64 = target[k]
-        let url: str = urls[k].clone()
-        p.files[i].deleted = iceberg.read_deletion_vector(blobs[k], data[i].rows) catch { e => fail table_error(url, e) }
-        p.files[i].vector = true
-        uncount(mut p.files[i], data[i].rows)
-    }
+    Vectors { target: move target, urls: move urls, ranges: move ranges }
 }
 
 /// The ends of the files of `p` that its scan is sure to open first and that aren't in memory.
@@ -968,9 +1132,8 @@ impl Sink<Ages> for Positions {
     fn fork(_s: Self) -> Self { Positions.new() }
 }
 
-/// Reads the position delete files that name a surviving file, with that as the scan's filter.
-priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, pool: objstore.Pool, opt: ScanOptions)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+/// The scan of the position delete files that name a surviving file, with that as its filter. [[find_vectors]] goes first.
+priv fn read_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, opt: ScanOptions) -> Option<(Reading, Plan)> fails { ScanError }
 {
     let paths: Vec<str> = []
     let ages = Ages { deletes: [], data: [], delete_parts: [], data_parts: [] }
@@ -1003,7 +1166,7 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
         ages.deletes.push(d.seq)
         ages.delete_parts.push(part)
     }
-    if files.len() == 0 { return }
+    if files.len() == 0 { return .None }
     p.stats.deletes += files.len()
     let spec = ScanSpec {
         columns: [
@@ -1012,11 +1175,11 @@ priv fn apply_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceb
         ],
         ranges: [],
     }
-    let dp: Plan = Plan.new(move files, spec, opt)
-    p.lend_footers(mut dp)
-    if dp.opt.part == 0 || pool.workers() == 0 { return }
-    let r: ScanResult<Positions> = run_plan<Ages, Positions>(dp, pool, ages, Positions.new())?
-    let got: Positions = move r.sink
+    .Some((.Places(move ages), Plan.new(move files, spec, opt)))
+}
+
+/// Applies the positions that scan found.
+priv fn place_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
     got.flush()
     let k: u64 = 0
     for ps in move got.parts {
@@ -1091,6 +1254,10 @@ priv struct KeyFiles {
     /// The words of a key: a column each, and whether it is the second word of its values.
     priv words: Vec<(u64, bool)>,
     priv groups: u64,
+    /// The key's columns.
+    priv columns: Vec<Column>,
+    /// One delete file of each group.
+    priv lead: Vec<iceberg.Entry>,
 }
 
 priv fn Keys.empty() -> Keys { Keys { rows: [], key: [], words: [] } }
@@ -1163,9 +1330,9 @@ priv fn other_partition(t: iceberg.Table, d: iceberg.Entry, e: iceberg.Entry) ->
     d.spec_id != e.spec_id || d.partition != e.partition
 }
 
-/// Reads equality deletes into key sets, and says which data files each applies to.
-priv fn apply_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>, pool: objstore.Pool, opt: ScanOptions)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+/// The scans of equality delete files, one for each set of columns.
+priv fn read_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, preds: Vec<iceberg.Pred>, opt: ScanOptions) -> Vec<(Reading, Plan)>
+    fails { ScanError }
 {
     let left: Vec<iceberg.Entry> = []
     for d in deletes {
@@ -1183,14 +1350,16 @@ priv fn apply_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, dele
         if hits && iceberg.bounds_match(t, d, preds, d.equality_ids) { left.push(d.clone()) } else { p.stats.deletes_pruned += 1 }
     }
     p.stats.deletes += left.len()
+    let out: Vec<(Reading, Plan)> = []
     while left.len() > 0 {
         let ids: Vec<i32> = left[0].equality_ids.clone()
         let rest: Vec<iceberg.Entry> = []
         let now: Vec<iceberg.Entry> = []
         for d in left { if d.equality_ids == ids { now.push(d.clone()) } else { rest.push(d.clone()) } }
         left = move rest
-        apply_same_columns(mut p, t, data, now, ids, pool, opt)?
+        out.push(read_same_columns(p, t, now, ids, opt)?)
     }
+    out
 }
 
 /// The column that has the numbers of field `id` for the sink, unless a filter on it reads them its own way.
@@ -1203,11 +1372,10 @@ priv fn delivered(spec: ScanSpec, id: i32) -> Option<u64> {
     .None
 }
 
-priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, now: Vec<iceberg.Entry>, ids: Vec<i32>, pool: objstore.Pool, opt: ScanOptions)
-    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+priv fn read_same_columns(p: Plan, t: iceberg.Table, now: Vec<iceberg.Entry>, ids: Vec<i32>, opt: ScanOptions) -> (Reading, Plan) fails { ScanError }
 {
     let spec = ScanSpec { columns: [], ranges: [] }
-    let kf = KeyFiles { group: [], seq: [], kinds: [], words: [], groups: 0 }
+    let kf = KeyFiles { group: [], seq: [], kinds: [], words: [], groups: 0, columns: [], lead: [] }
     for id in ids {
         let .Some(f) = t.field_by_id(id) else { fail bad_table(now[0].url, "an equality delete on an unknown column") }
         let wide: bool = if f.typ is .Decimal { precision, .. } { precision > 18 } else { false }
@@ -1237,23 +1405,26 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
     }
     kf.groups = lead.len()
-    let dp: Plan = Plan.new(move files, spec.clone(), opt)
-    p.lend_footers(mut dp)
-    if dp.opt.part == 0 || pool.workers() == 0 { return }
-    let r: ScanResult<Keys> = run_plan<KeyFiles, Keys>(dp, pool, kf.clone(), Keys.empty())?
+    kf.columns = spec.columns.clone()
+    kf.lead = move lead
+    (.Keys(move kf), Plan.new(move files, spec, opt))
+}
+
+/// Makes sets of the keys that scan found, and says which data files each applies to.
+priv fn place_keys(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entry>, kf: KeyFiles, move found: Keys, move names: Vec<parquet.StrTable>) fails { ScanError } {
     // The data's key columns join the scan as columns of their own, read only where a set reaches,
     // unless it delivers them anyway.
     let cols: Vec<u64> = []
-    for i in 0..ids.len() {
-        if delivered(p.spec, ids[i]) is .Some(c) {
+    for i in 0..kf.columns.len() {
+        if delivered(p.spec, kf.columns[i].field_id) is .Some(c) {
             cols.push(c)
             continue
         }
-        let c: Column = spec.columns[i].clone()
+        let c: Column = kf.columns[i].clone()
         c.output = false
         if c.kind == .Str {
             c.known = .Some(p.sets.names.len())
-            p.sets.names.push(std.mem.replace<parquet.StrTable>(mut r.tables[i], parquet.StrTable.gone()))
+            p.sets.names.push(std.mem.replace<parquet.StrTable>(mut names[i], parquet.StrTable.gone()))
         }
         cols.push(p.spec.columns.len())
         p.spec.columns.push(move c)
@@ -1263,14 +1434,14 @@ priv fn apply_same_columns(mut p: Plan, t: iceberg.Table, data: Vec<iceberg.Entr
         // What is known of the columns that were there before stands.
         for c in p.files[i].absent.len()..all.len() { p.files[i].absent.push(all[c].clone()) }
     }
-    for g in 0..r.sink.rows.len() {
-        let rows: view Vec<i64> = r.sink.rows[g]
+    for g in 0..found.rows.len() {
+        let rows: view Vec<i64> = found.rows[g]
         if rows.len() == 0 { continue }
         let last: i64 = std.i64.MIN
-        for e in data { if !other_partition(t, lead[g], e) { last = std.num.max(last, e.seq) } }
+        for e in data { if !other_partition(t, kf.lead[g], e) { last = std.num.max(last, e.seq) } }
         let set: KeySet = KeySet.of(rows[0..rows.len()], [cols[c] for (c, _) in kf.words], [second for (_, second) in kf.words], last)
         for i in 0..data.len() {
-            if data[i].seq < set.newest && !other_partition(t, lead[g], data[i]) { p.files[i].keyed.push(p.sets.all.len()) }
+            if data[i].seq < set.newest && !other_partition(t, kf.lead[g], data[i]) { p.files[i].keyed.push(p.sets.all.len()) }
         }
         p.sets.all.push(move set)
     }
