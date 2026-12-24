@@ -171,7 +171,10 @@ class Gen:
         depth = self.c(0, 1, 1, 2)
         if k < 5:
             q, n, m = self.grouped(depth)
-            if self.chance(.3): q += f" order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in range(n + m))} limit {self.c(1, 10, 500)}"
+            if self.chance(.4):
+                # The values may decide before the keys. All columns are in the order, so that a limit cuts it in one place.
+                by = r.sample(range(n + m), n + m) if self.chance(.6) else range(n + m)
+                q += f" order by {', '.join(str(i + 1) + self.c('', ' desc') + ' nulls ' + self.c('first', 'last') for i in by)} limit {self.c(1, 10, 500)}"
             return q
         if k == 5:
             # Any groups will do, but they have to be right.

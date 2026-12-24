@@ -25,6 +25,7 @@ sed -i 's/^\(priv const RANKED: u64 = \).*/\164/' pkg/exec/sort.blood
 sed -i 's/^\(priv const CLUSTER_ROWS: u64 = \).*/\164/; s/^\(priv const CLUSTER_FROM: u64 = \).*/\1128/' pkg/exec/cluster.blood
 sed -i 's/^\(priv const SEEN: u64 = \).*/\164/; s/^\(priv const SEEN_TRIED: u64 = \).*/\164/; s/^\(priv const SEEN_PAUSE: u64 = \).*/\12/; s/^\(priv const SEEN_KEPT: i64 = \).*/\13000/' pkg/exec/seen.blood
 sed -i 's/^\(priv const SAMPLED_DICT: u64 = \).*/\164/; s/^\(priv const ENOUGH: u64 = \).*/\14/' pkg/parquet/new_texts.blood
+sed -i 's/^\(priv const FARTHEST: i64 = \).*/\14/' pkg/exec/window_ranges.blood
 sed -i 's/^\(priv const STRETCH_ROWS: u64 = \).*/\164/' pkg/exec/window.blood
 sed -i 's/^\(priv const PICKED: u64 = \).*/\116/; s/^\(priv const NEAR_ROWS: u64 = \).*/\14096/; s/^\(priv const ROUND: u64 = \).*/\165536/' pkg/exec/window_rows.blood
 sed -i 's/^\(priv const FEW_WORDS: u64 = \).*/\18/; s/^\(priv const DIGIT: u64 = \).*/\14/; s/^\(priv const SHORT_DIGIT: u64 = \).*/\13/' pkg/exec/word_order.blood
@@ -60,6 +61,7 @@ sed -i 's/^\(priv const HANDED: u64 = \).*/\164/; s/^\(priv const HANDED_LEAST: 
 sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/' pkg/exec/distinct.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
+sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood
 sed -i 's/^\(priv const LEAST_TWOS: u64 = \).*/\116/' pkg/exec/twos.blood
 sed -i 's/^\(priv const MANY_SETS[A-Z_]*: f64 = \).*/\11.0/' pkg/engine/pairs_first.blood
 sed -i 's/^\(priv const PIVOT_ROWS: f64 = \).*/\10.0/; s/^\(priv const LEAST_PIVOT_ROWS: f64 = \).*/\10.0/' pkg/engine/pivoted.blood

@@ -1,0 +1,346 @@
+/// Windows over partitions that don't fit in memory. Such a partition is split into ranges of the window's first sort key, which
+/// go through memory one after the other, and what a call needs of the ranges before is kept in a few words.
+namespace exec
+
+/// The most rows that `lag` and `lead` may look away for that.
+priv const FARTHEST: i64 = 1_024
+
+/// What a call has to know of the rows outside the range at hand.
+@derive(Copy, Eq)
+priv enum Needs {
+    /// Of those before.
+    Before
+    /// Of the whole partition: it takes a look at all rows first.
+    All
+    /// Of those after, so the ranges go from last to first.
+    After
+}
+
+/// What one call keeps of one partition.
+priv struct Past {
+    /// Rows and runs of peers met.
+    priv rows: u64 = 0,
+    priv peers: u64 = 0,
+    /// Rows of the whole partition.
+    priv all: u64 = 0,
+    priv sum: Running = Running {},
+    /// The first value of the partition for `first_value`, or the nearest ones for `lag` and `lead`, the farthest last.
+    priv values: Vec<Option<Wide>> = [],
+}
+
+/// How the call is computed by ranges, or `.None` if it can't be.
+priv fn needs_of(r: Rows, c: WindowCall, args: Vec<u64>) -> Option<Needs> {
+    if c.hole != .Nothing || c.skip || c.distinct || c.keep.len() > 0 || c.rank.len() > 0 { return .None }
+    let plain: bool = args.len() == 0 || !(r.cols[args[0]].typ is .Nested(_) | .Null) && !r.cols[args[0]].typ.is_bytes()
+    // Without an order all rows are peers.
+    let whole: bool = c.to is .End || (c.to is .Peers && c.order.len() == 0)
+    let grows: bool = c.from is .Start && c.to is .Row(0) | .Peers | .End
+    match c.kind {
+        .RowNumber => .Some(.Before),
+        .Rank | .DenseRank => if c.order.len() > 0 { .Some(.Before) } else { .None },
+        .PercentRank | .CumeDist => if c.order.len() > 0 { .Some(.All) } else { .None },
+        .Ntile => .Some(.All),
+        .FirstValue => if grows && plain && c.order.len() > 0 { .Some(.Before) } else { .None },
+        .Lag | .Lead => if plain && c.order.len() > 0 && c.n > 0 && c.n <= FARTHEST { .Some(if c.kind == .Lag { .Before } else { .After }) } else { .None },
+        .Aggregate(.AboutDistinct | .Near(_) | .LeastBy | .MostBy | .FirstBy(_) | .LastBy(_) | .Any | .First) => .None,
+        .Aggregate(k) => if grows && (plain || k == .Count) { .Some(if whole { .All } else { .Before }) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The calls in the order in which windows on disk make their columns: those of a list go through the ranges together, and the
+/// last list is for those that need a partition in one piece.
+pub fn Context.by_ranges(cx: Context, table: u64, calls: Vec<WindowCall>) -> Vec<Vec<WindowCall>> fails { Error } {
+    let out: Vec<Vec<WindowCall>> = []
+    let back: Vec<bool> = []
+    let rest: Vec<WindowCall> = []
+    let any: Vec<WindowCall> = []
+    for i in 0..calls.len() {
+        let c: WindowCall = calls[i].clone()
+        let .Some(x) = needs_of(cx.stores[cx.tables[table].store], c, places(cx, table, c.args)?) else {
+            rest.push(c.clone())
+            continue
+        }
+        if c.kind is .Aggregate(_) && x == .All {
+            any.push(c.clone())
+            continue
+        }
+        let at: u64 = 0
+        while at < out.len() && !(back[at] == (x == .After) && out[at][0].order == c.order) { at += 1 }
+        if at == out.len() {
+            out.push([])
+            back.push(x == .After)
+        }
+        out[at].push(c.clone())
+    }
+    // Totals mind no order.
+    if out.len() == 0 && any.len() > 0 { out.push([]) }
+    for c in any { out[0].push(c.clone()) }
+    out.push(move rest)
+    out
+}
+
+/// The number of a row's partition, the same for equal keys. The strings of its column `c` are in `texts[c]`, or if `shared` in
+/// the dictionary that the column names.
+priv fn partition_of(r: Rows, partition: Vec<u64>, texts: Vec<parquet.StrTable>, shared: bool, row: u64, mut keys: parquet.StrTable, mut buf: Vec<u8>) -> u64 {
+    if partition.len() == 0 { return 0 }
+    buf.clear()
+    for at in partition {
+        let c: view Col = r.cols[at]
+        if !c.has(row) {
+            buf.push(0)
+            continue
+        }
+        let v: Wide = c.at(row)
+        buf.push(1)
+        if c.typ.is_bytes() {
+            let text: [u8] = texts[if shared { c.dict } else { at }].at(v.lo)
+            buf.push_u64_le(text.len())
+            for x in text { buf.push(x) }
+        } else {
+            buf.push_u64_le(v.lo)
+            buf.push_u64_le(v.hi.to_u64())
+        }
+    }
+    keys.intern(buf[0..buf.len()]).to_u64()
+}
+
+priv fn grow_kept(mut all: Vec<Vec<Past>>, id: u64) { for k in 0..all.len() { while all[k].len() <= id { all[k].push(Past {}) } } }
+
+/// Counts and adds up whole partitions of a table on disk for those of `calls` that need it.
+priv fn Context.total(cx: Context, table: u64, calls: Vec<WindowCall>, needs: Vec<Needs>, mut keys: parquet.StrTable, mut kept: Vec<Vec<Past>>) needs { std.sys.Fs } fails { Error } {
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let partition: Vec<u64> = places(cx, table, calls[0].partition)?
+    let args: Vec<Vec<u64>> = []
+    let want: Vec<bool> = Vec.filled<bool>(r.cols.len(), false)
+    for at in partition { want[at] = true }
+    for k in 0..calls.len() {
+        args.push(places(cx, table, calls[k].args)?)
+        if needs[k] == .All { for at in args[k] { want[at] = true } }
+    }
+    let every: Col = Col.new(.Int, 0)
+    let buf: Vec<u8> = []
+    for chunk in r.chunks {
+        let (rows, names) = read_chunk(cx.disk, chunk, .Some(want))?
+        let ids: Vec<u64> = []
+        for i in 0..rows.n { ids.push(partition_of(rows, partition, names, false, i, mut keys, mut buf)) }
+        grow_kept(mut kept, keys.len())
+        for k in 0..calls.len() {
+            if needs[k] != .All { continue }
+            for id in ids { kept[k][id].all += 1 }
+            let .Aggregate(kind) = calls[k].kind else { continue }
+            // Bound once, as an `if` in the arguments would copy the columns for every row.
+            let value: view Col = if args[k].len() > 0 { rows.cols[args[k][0]] } else { every }
+            let other: view Col = if args[k].len() > 1 { rows.cols[args[k][1]] } else { every }
+            for i in 0..rows.n { kept[k][ids[i]].sum.add(value, other, i, kind, []) }
+        }
+    }
+}
+
+/// A partition's rows among those at hand, by place, and its number.
+@derive(Copy)
+priv struct Spot { from: u64, to: u64, id: u64 }
+
+/// The column of one call, by place, and what it keeps of each spot for the ranges to come.
+@overflow(wrap)
+priv fn ranged_column(r: Rows, l: Lane, c: WindowCall, need: Needs, args: Vec<u64>, spots: Vec<Spot>, before: Vec<Past>) -> (Col, Vec<Past>) fails { Error } {
+    let every: Col = Col.new(.Int, 0)
+    let col: view Col = if args.len() > 0 { r.cols[args[0]] } else { every }
+    let other: view Col = if args.len() > 1 { r.cols[args[1]] } else { every }
+    let out: Col = Col.new(match c.kind {
+        .PercentRank | .CumeDist => .Double,
+        .Lag | .Lead | .FirstValue => col.typ,
+        .Aggregate(k) => agg_type(k, col.typ),
+        _ => .Int,
+    }, 0)
+    out.vals = Vec.filled<i64>(l.order.len(), 0)
+    if c.kind == .Ntile && c.n < 1 { fail wrong("ntile needs a positive count") }
+    let after: Vec<Past> = []
+    for x in spots {
+        let k: Past = before[x.id].clone()
+        let (s, e) = (x.from, x.to)
+        match c.kind {
+            .Lag | .Lead => { ranged_neighbors(l, c, col, if args.len() > 1 { .Some(other) } else { .None }, s, e, mut k, mut out) }
+            .FirstValue => {
+                if k.values.len() == 0 { k.values.push(value_at(col, l.order[s])) }
+                for i in s..e { out.set_value(i, k.values[0]) }
+            }
+            .Aggregate(kind) => {
+                let i: u64 = s
+                while i < e {
+                    let to: u64 = if need == .All { e } else if c.to is .Peers { l.peer_end[i].to_u64() } else { i + 1 }
+                    if need != .All { for p in i..to { k.sum.add(col, other, l.order[p].to_u64(), kind, []) } }
+                    let v: Option<Wide> = k.sum.value(kind, col.typ)?
+                    for p in i..to { out.set_value(p, v) }
+                    i = to
+                }
+            }
+            _ => {
+                let peers: u64 = k.peers
+                for i in s..e {
+                    let first: u64 = l.peer[i].to_u64()
+                    if first == i { peers += 1 }
+                    out.vals[i] = match c.kind {
+                        .RowNumber => (k.rows + i - s + 1).to_i64(),
+                        .Rank => (k.rows + first - s + 1).to_i64(),
+                        .DenseRank => peers.to_i64(),
+                        .Ntile => tile_of(k.rows + i - s, k.all, c.n.to_u64()),
+                        .PercentRank => unreal(if k.all < 2 { 0.0 } else { (k.rows + first - s).to_f64() / (k.all - 1).to_f64() }),
+                        _ => unreal((k.rows + l.peer_end[i].to_u64() - s).to_f64() / k.all.to_f64()),
+                    }
+                }
+                k.peers = peers
+            }
+        }
+        k.rows += e - s
+        after.push(move k)
+    }
+    (move out, move after)
+}
+
+priv fn value_at(c: Col, row: u32) -> Option<Wide> { if c.has(row.to_u64()) { .Some(c.at(row.to_u64())) } else { .None } }
+
+priv fn Col.set_value(mut c: Col, i: u64, v: Option<Wide>) { if v is .Some(x) { c.put(i, x) } else { c.put_null(i) } }
+
+/// `lag` and `lead` of places `s..e`. `k.values` has the nearest rows of the range done before, the farthest last.
+@overflow(wrap)
+priv fn ranged_neighbors(l: Lane, c: WindowCall, col: Col, fallback: Option<view Col>, s: u64, e: u64, mut k: Past, mut out: Col) {
+    let n: u64 = c.n.to_u64()
+    let back: bool = c.kind == .Lag
+    for i in s..e {
+        // How many rows of the partition are at hand on that side.
+        let near: u64 = if back { i - s } else { e - 1 - i }
+        if near >= n { out.set_value(i, value_at(col, l.order[if back { i - n } else { i + n }])) } else if n - near <= k.values.len() { out.set_value(i, k.values[n - near - 1]) } else if fallback is .Some(f) { out.set_value(i, value_at(f, l.order[i])) } else { out.put_null(i) }
+    }
+    let values: Vec<Option<Wide>> = []
+    for j in 0..std.num.min(n, e - s) { values.push(value_at(col, l.order[if back { e - 1 - j } else { s + j }])) }
+    for v in k.values { if values.len() < n { values.push(v) } }
+    k.values = move values
+}
+
+/// A table on disk as tables that fit in memory, in the order of `keys` and with peers together. Those that were split again
+/// go to `old`.
+priv fn Context.ranges(mut cx: Context, table: u64, keys: Vec<SortKey>, mut old: Vec<u64>) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let whole: u64 = cx.size(table)
+    let out: Vec<u64> = []
+    let others: Vec<SortKey> = keys[1..].to_vec()
+    for t in cx.key_ranges(table, keys[0])? {
+        if cx.rows(t) == 0 { continue }
+        let level: bool = cx.too_large(t) && cx.on_disk(t) && cx.one_value(t, keys[0].id)?
+        if !cx.too_large(t) || (level && keys.len() == 1) || (!level && cx.size(t) > whole / 5 * 4) {
+            out.push(t)
+            continue
+        }
+        if !cx.on_disk(t) { cx.evict(t)? }
+        old.push(t)
+        // Where the first key says nothing, the others split the piece.
+        out.append_copy(cx.ranges(t, if level { others } else { keys }, mut old)?)
+    }
+    out
+}
+
+/// A column to split rows by whose order doesn't matter, other than those in `none`.
+priv fn Context.any_key(cx: Context, table: u64, none: Vec<u64>) -> Option<SortKey> {
+    let r: view Rows = cx.stores[cx.tables[table].store]
+    let best: Option<u64> = .None
+    for at in cx.named_columns(table) {
+        let id: u64 = cx.tables[table].ids[at]
+        if none.contains(id) || r.cols[at].typ is .Nested(_) | .Null { continue }
+        let spread: bool = r.cols[at].typ is .Int | .Decimal { .. } | .Double | .Date | .Timestamp | .TimestampTz
+        if spread { return .Some(SortKey { id: id, descending: false, nulls_first: true }) }
+        if best is .None { best = .Some(id) }
+    }
+    if best is .Some(id) { .Some(SortKey { id: id, descending: false, nulls_first: true }) } else { .None }
+}
+
+/// Adds the columns of `calls`, a list of [[Context.by_ranges]], to a table on disk that is too large for memory. The rows come in any
+/// order. What nobody reads afterwards goes to `old`.
+priv fn Context.window_ranges(mut cx: Context, table: u64, calls: Vec<WindowCall>, mut old: Vec<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let order: Vec<SortKey> = []
+    for c in calls { if order.len() == 0 { order = c.order.clone() } }
+    let needs: Vec<Needs> = []
+    for c in calls { needs.push(needs_of(cx.stores[cx.tables[table].store], c, places(cx, table, c.args)?) ?? .Before) }
+    let kept: Vec<Vec<Past>> = [[] for _ in calls]
+    let keys: parquet.StrTable = parquet.StrTable.new()
+    grow_kept(mut kept, 0)
+    if needs.contains(.All) { cx.total(table, calls, needs, mut keys, mut kept)? }
+    if order.len() == 0 { if cx.any_key(table, calls[0].partition) is .Some(k) { order.push(k) } }
+    let parts: Vec<u64> = if order.len() > 0 { cx.ranges(table, order, mut old)? } else { [table] }
+    let back: bool = needs[0] == .After
+    if back { parts.reverse() }
+    let made: Vec<u64> = []
+    let buf: Vec<u8> = []
+    for t in parts {
+        cx.settle([t], cx.window_bytes(t, calls.len()))?
+        cx.load(t)?
+        let store: u64 = cx.tables[t].store
+        let by: Vec<u64> = places(cx, t, calls[0].partition)?
+        let sorted: Vec<u64> = []
+        for k in order { sorted.push(k.id) }
+        let args: Vec<Vec<u64>> = []
+        for c in calls {
+            let mine: Vec<u64> = places(cx, t, c.args)?
+            for x in places(cx, t, c.fallback)? { mine.push(x) }
+            args.push(move mine)
+        }
+        let l: Lane = make_lane(cx, cx.stores[store], by, order, places(cx, t, sorted)?)
+        let spots: Vec<Spot> = []
+        let at: u64 = 0
+        while at < l.order.len() {
+            let end: u64 = l.part_end[at].to_u64()
+            let id: u64 = partition_of(cx.stores[store], by, cx.dicts, true, l.order[at].to_u64(), mut keys, mut buf)
+            grow_kept(mut kept, id)
+            spots.push(Spot { from: at, to: end, id: id })
+            at = end
+        }
+        let r: view Rows = cx.stores[store]
+        let jobs: Vec<u64> = [k for k in 0..calls.len()]
+        let done: Vec<Result<(Col, Vec<Past>), Error>> = std.tasks.par_map_dynamic<u64, Result<(Col, Vec<Past>), Error>>(jobs, 1, |k: u64| -> Result<(Col, Vec<Past>), Error> { try ranged_column(r, l, calls[k], needs[k], args[k], spots, kept[k]) })
+        let pieces: Vec<(Col, parquet.StrTable)> = []
+        for m in move done {
+            match move m {
+                .Ok((c, after)) => {
+                    let k: u64 = pieces.len()
+                    pieces.push((move c, parquet.StrTable.gone()))
+                    for j in 0..spots.len() { kept[k][spots[j].id] = after[j].clone() }
+                }
+                .Err(e) => { fail e }
+            }
+        }
+        let spans: Vec<(u64, u64, u64)> = [(k, 0u64, l.order.len()) for k in jobs]
+        let cols: Vec<Col> = [put_back(l, spans, pieces, k) for k in jobs]
+        let ids: Vec<u64> = cx.tables[t].ids.clone()
+        while ids.len() < cx.stores[store].cols.len() { ids.push(NO_NAME) }
+        for c in calls { ids.push(c.id) }
+        for c in move cols { cx.stores[store].cols.push(move c) }
+        cx.tables.push(Table { store: store, ids: move ids })
+        made.push(cx.tables.len() - 1)
+        cx.ease(made)?
+    }
+    if back { made.reverse() }
+    let out: u64 = cx.stack(made)?
+    if made.len() > 1 { for t in made { cx.empty(t) } }
+    out
+}
+
+/// Adds the columns of all `lists`, which are what [[Context.by_ranges]] made of the calls, to a table whose partitions are complete.
+/// The rows come in any order. What nobody reads afterwards goes to `old`.
+pub fn Context.window_piece(mut cx: Context, table: u64, lists: Vec<Vec<WindowCall>>, mut old: Vec<u64>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    let all: Vec<WindowCall> = []
+    for x in lists { for c in x { all.push(c.clone()) } }
+    let now: u64 = table
+    if lists.len() > 1 && cx.rows(table) > BATCH && cx.window_bytes(table, all.len()) > cx.disk.memory / 2 {
+        for k in 0..lists.len() - 1 {
+            if !cx.on_disk(now) { cx.evict(now)? }
+            let next: u64 = cx.window_ranges(now, lists[k], mut old)?
+            // The table given may be somebody else's.
+            if now != table && now != next { old.push(now) }
+            now = next
+        }
+        all = lists[lists.len() - 1].clone()
+        if all.len() == 0 { return now }
+    }
+    cx.settle([now], cx.window_bytes(now, all.len()))?
+    cx.load(now)?
+    window_rows(mut cx, now, all, false)?
+}
