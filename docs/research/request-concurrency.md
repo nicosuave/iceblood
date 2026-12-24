@@ -42,13 +42,14 @@ Polars doubles its budget while bandwidth grows by at least 1.25x a round (three
 
 The simulator's `--crowd-conns` lowers the shared bandwidth by the square root of the excess in connections. That fits the measurements at 64 connections; beyond that it is an extrapolation. The limit isn't remembered between processes.
 
-## Tried and dropped
+## Delete files requested whole
 
-**Delete files requested whole beside their footers** ([#493](https://github.com/nicosuave/iceblood/pull/493), reverted in #636). The worker that opens a file sent all of the file's requests, and each worker has an equal share of the connections. With fewer files than workers most connections stay idle, whatever the limit is. 297 MB in 4 delete files at 100 ms, 22 MB/s per connection and 1 GB/s in all, `tests/remote/large_deletes.py`:
+Delete files whose rows all count are requested whole beside their footers (#493), so units wait for bytes that another worker has requested. #493 was reverted in #636, since queries over large delete files became slower with 16 and more workers. The cause wasn't the requests: taking the first unit off the queue of waiting ones copied all the others with their row bitmaps, under the scan's lock, every 2 ms (`due` in `scan/sched.blood`). They are moved now. 297 MB in 4 delete files at 100 ms, 22 MB/s per connection and 1 GB/s in all, `tests/remote/large_deletes.py`:
 
-| Workers | Footers first | Whole files |
-|---:|---:|---:|
-| 4 | 1,523 ms | 1,060 ms |
-| 16 | 1,433 ms | 2,365 ms |
+| Workers | Footers first | Whole files, copied | Whole files, moved |
+|---:|---:|---:|---:|
+| 4 | 1,514 ms | 1,060 ms | 1,043 ms |
+| 16 | 1,433 ms | 2,365 ms | 1,053 ms |
+| 64 | 1,317 ms | 22,000 ms | 1,039 ms |
 
-Another attempt has to spread a file's requests over all workers that issue requests.
+Tried and dropped: spreading a file's parts over all workers that issue requests, up to each one's part of the limit and until the footer lands. 1,352, 1,172 and 1,166 ms, since fewer bytes leave in the first round trip.
