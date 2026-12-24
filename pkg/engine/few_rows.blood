@@ -1,0 +1,106 @@
+/// Filters that a scan gets from the few rows on the other side of a join, whatever the join's condition.
+namespace engine
+
+/// The most rows of a joined table that are put into a scan's filter. More than [[MOST_SEARCHES]] of them are only worth
+/// it if they come down to fewer searches.
+priv const MOST_FEW_ROWS: u64 = 64
+priv const MOST_SEARCHES: u64 = 16
+
+/// Gives the scans still to come what table `t` with the columns `ids` implies through the conditions in `all` that compare
+/// it with columns of one input: that the conditions hold for at least one of its rows. So `x LIKE '%' || t.p || '%'` drops rows of `x`
+/// before they are joined to anything else. The conditions stay where they were, as a row may match several of `t`.
+priv fn give_rows(mut r: Runner, mut w: Work, t: u64, ids: Vec<u64>, all: Vec<exec.Ex>) needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
+    let n: u64 = r.ctx.rows(t)
+    if n == 0 || n > 1 && (n > MOST_FEW_ROWS || !r.opt.takes(.FewRows)) { return }
+    for i in 0..w.inputs.len() {
+        if w.inputs[i].table is .Some(_) || w.inputs[i].gone || w.inputs[i].join is .Some(_) { continue }
+        let .Scan { table, ids: have, fields, filter, extra } = w.inputs[i].plan.clone() else { continue }
+        let both: Vec<u64> = ids.clone()
+        both.append_copy(w.inputs[i].ids)
+        let on: Vec<exec.Ex> = [e.clone() for e in all if e.touches(ids) && e.touches(w.inputs[i].ids) && e.within(both)]
+        let .Some(x) = for_any_row(mut r, t, ids, exec.Ex.all(on))? else { continue }
+        let more: Vec<exec.Ex> = filter.clone()
+        x.conjuncts(mut more)
+        r.trace.push("input $i filtered by $n row${if n == 1 { "" } else { "s" }}")
+        w.inputs[i].plan = Plan.Scan { table: table, ids: move have, fields: move fields, filter: move more, extra: move extra }
+    }
+}
+
+/// `on` with the values of each row of table `t` in place of its columns `ids`, any of which may hold. `.None` if that isn't worth
+/// asking, or could fail on rows that other conditions would have kept from it.
+priv fn for_any_row(mut r: Runner, t: u64, ids: Vec<u64>, on: exec.Ex) -> Option<exec.Ex> needs { std.sys.Fs, std.tasks.Tasks } fails { exec.Error } {
+    let mine: Vec<u64> = [c for c in on.column_list() if ids.contains(c)]
+    if mine.len() == 0 || !mine.all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { return .None }
+    r.ctx.load(t)?
+    let any: Vec<exec.Ex> = []
+    for row in 0..r.ctx.rows(t) {
+        let to: Vec<exec.Ex> = []
+        for c in mine { to.push(r.ctx.constant(t, row, c)?) }
+        let .Ok(x) = try refold(on.replace(mine, to)) else { return .None }
+        if x.is_true() || can_fail(x) { return .None }
+        // No row passes a condition that is null.
+        if !x.is_false() && x.op != .Null && !any.contains(x) { any.push(move x) }
+    }
+    if any.len() == 0 { return .Some(exec.Ex.truth(false)) }
+    let out: exec.Ex = if any.len() == 1 { any[0].clone() } else { tidy(exec.Ex { op: .Or, typ: .Bool, args: move any }) }
+    if out.op == .Or && out.args.len() > MOST_SEARCHES { return .None }
+    .Some(move out)
+}
+
+/// The fewest searches of one text for which a single pass over it is faster than one for each.
+priv const FEWEST_TOGETHER: u64 = 3
+
+/// The branches of an `OR` with those that look for a plain text anywhere in the same value as one regular expression, which finds
+/// all of them in one pass. Patterns tied to the start or end stay, as their ends can skip data.
+priv fn searched_together(move any: Vec<exec.Ex>) -> Vec<exec.Ex> {
+    let out: Vec<exec.Ex> = []
+    let done: Vec<bool> = [false for _ in any]
+    for i in 0..any.len() {
+        if done[i] { continue }
+        if text_within(any[i]) is .Some(_) {
+            let same: Vec<u64> = [k for k in i..any.len() if !done[k] && any[k].args.len() > 0 && any[k].args[0] == any[i].args[0] && text_within(any[k]) is .Some(_)]
+            if same.len() >= FEWEST_TOGETHER {
+                let texts: Vec<str> = []
+                for k in same {
+                    done[k] = true
+                    if text_within(any[k]) is .Some(s) { texts.push(exec.regex_literal(s)) }
+                }
+                let args: Vec<exec.Ex> = [any[i].args[0].clone(), exec.Ex.text(std.text.join(texts, "|")), exec.Ex.int(0)]
+                out.push(call_of(.Word(.Regex(.Found)), .Bool, args))
+                continue
+            }
+        }
+        out.push(any[i].clone())
+    }
+    out
+}
+
+/// The text that `e` looks for anywhere in its first argument, if that is all it does and case matters.
+priv fn text_within(e: exec.Ex) -> Option<str> {
+    if e.op == .Call(.Contains) { return if is_text_const(e.args[1]) && e.args[0].typ == .Text && e.args[1].s.len() > 0 { .Some(e.args[1].s.clone()) } else { .None } }
+    if e.op != .Like || e.w != 0 { return .None }
+    let p: Vec<u8> = std.bytes.of_str(e.s)
+    if p.len() < 3 || p[0] != '%' || p[p.len() - 1] != '%' { return .None }
+    for c in p[1..p.len() - 1] { if c is '%' | '_' || e.v != 0 && c == e.v.to_u8() { return .None } }
+    .Some(std.text.from_utf8_lossy(p[1..p.len() - 1]))
+}
+
+/// Takes what `all`, the conditions of a join without keys, compute from the columns of one side out of them, into `mine` for the
+/// probing side and `theirs` for the build side, whose columns are `ids`. That is then done once for each row and not for each pair.
+priv fn computed_once(mut r: Runner, all: Vec<exec.Ex>, ids: Vec<u64>, mut mine: Vec<(u64, exec.Ex)>, mut theirs: Vec<(u64, exec.Ex)>) -> Vec<exec.Ex> {
+    [taken_out(mut r, e, ids, mut mine, mut theirs) for e in all]
+}
+
+priv fn taken_out(mut r: Runner, e: exec.Ex, ids: Vec<u64>, mut mine: Vec<(u64, exec.Ex)>, mut theirs: Vec<(u64, exec.Ex)>) -> exec.Ex {
+    if e.args.len() == 0 || e.column_list().len() == 0 { return e.clone() }
+    let built: bool = e.within(ids)
+    if (built || !e.touches(ids)) && !can_fail(e) && !e.counts() && !e.draws() {
+        for (id, x) in if built { theirs } else { mine } { if x == e { return exec.Ex.col(id, e.typ) } }
+        let id: u64 = new_id(mut r, e.typ)
+        if built { theirs.push((id, e.clone())) } else { mine.push((id, e.clone())) }
+        return exec.Ex.col(id, e.typ)
+    }
+    let out = exec.Ex { op: e.op, typ: e.typ, v: e.v, w: e.w, s: e.s.clone() }
+    for a in e.args { out.args.push(taken_out(mut r, a, ids, mut mine, mut theirs)) }
+    out
+}
