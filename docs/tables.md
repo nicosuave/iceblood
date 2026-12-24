@@ -149,6 +149,10 @@ DESCRIBE sales.orders;
 DESCRIBE SELECT region, count(*) FROM sales.orders GROUP BY region;
 SUMMARIZE sales.orders;
 SUMMARIZE SELECT * FROM sales.orders WHERE region = 'eu';
+
+SELECT table_schema, table_name FROM information_schema.tables;       -- names only, no metadata loads
+SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'orders';
+SELECT table_name, estimated_size, column_count FROM duckdb_tables();
 ```
 
 Output schemas match DuckDB. `DESCRIBE <table>` reports stored column types; `DESCRIBE <query>` reports execution types (for example, `ENUM('a')` where the table stores `VARCHAR`). `SHOW INDEXES FROM` is iceblood's own: see [Index introspection](search.md#index-introspection).
