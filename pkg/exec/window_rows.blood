@@ -51,47 +51,31 @@ priv const NEAR_ROWS: u64 = 131_072
 /// Places taken before those that were found are written.
 priv const ROUND: u64 = 4_194_304
 
-/// Places of one stretch grouped by the range of [[NEAR_ROWS]] table rows that each belongs to.
+/// The places of one stretch, next to each other by the range of [[NEAR_ROWS]] rows that each is of.
 priv struct RowRanges {
-    /// The first place in the lane's order covered by this stretch.
-    priv base: u64,
-    /// The table rows, and their places from `base` on.
+    /// The first place of the stretch.
+    priv first: u64,
+    /// The rows, and their places from `first` on.
     priv rows: Vec<u32>,
     priv places: Vec<u32>,
     /// Where each range starts.
     priv starts: Vec<u32>,
 }
 
-/// Column `call`, whose values `pieces` has by place, by row.
-priv fn put_back(l: Lane, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, parquet.StrTable)>, call: u64) -> Col needs { std.tasks.Tasks } {
-    let cols: Vec<Col> = put_back_lane(l, spans, pieces, [call])
-    std.mem.replace<Col>(mut cols[0], Col.new(.Null, 0))
-}
-
-/// All calls' columns placed back in table order, computing the radix partition once per lane.
-priv fn put_back_all(lanes: Vec<Lane>, lane_of: Vec<u64>, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, parquet.StrTable)>) -> Vec<Col> needs { std.tasks.Tasks } {
-    let by_lane: Vec<Vec<u64>> = [[] for _ in 0..lanes.len()]
-    for i in 0..lane_of.len() { by_lane[lane_of[i]].push(i) }
-    let placed: Vec<Col> = [Col.new(.Null, 0) for _ in 0..lane_of.len()]
-    for k in 0..lanes.len() {
-        if by_lane[k].len() == 0 { continue }
-        let cols: Vec<Col> = put_back_lane(lanes[k], spans, pieces, by_lane[k])
-        for j in 0..by_lane[k].len() { placed[by_lane[k][j]] = std.mem.replace<Col>(mut cols[j], Col.new(.Null, 0)) }
-    }
-    placed
-}
-
-/// Columns `calls`, all sharing lane `l`, placed back in table order. Places are radix-partitioned
-/// by [[NEAR_ROWS]] output range once per round and reused for every call on `l`.
+/// The columns of `calls`, whose values `pieces` has by place, by row. Rows can't be written as they come, as two workers would
+/// write next to each other: places are split by range of rows first, and then each range has one writer. Calls of one order share
+/// that split.
 @overflow(wrap)
-priv fn put_back_lane(l: Lane, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, parquet.StrTable)>, calls: Vec<u64>) -> Vec<Col> needs { std.tasks.Tasks } {
-    let n: u64 = l.order.len()
+priv fn put_back(order: Vec<u32>, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, parquet.StrTable)>, calls: Vec<u64>) -> Vec<Col> needs { std.tasks.Tasks } {
+    let n: u64 = order.len()
     let outs: Vec<Col> = []
-    let call_spans: Vec<Vec<u64>> = []
+    // The spans of each call, in order, and where any of them starts: no stretch has places of two spans of a call.
+    let mine: Vec<Vec<u64>> = []
+    let cuts: Vec<u64> = []
     for call in calls {
         let out: Col = Col.new(.Null, 0)
         out.vals = Vec.filled<i64>(n, 0)
-        let mine: Vec<u64> = []
+        let of: Vec<u64> = []
         for k in 0..spans.len() {
             if spans[k].0 != call { continue }
             let x: view Col = pieces[k].0
@@ -99,147 +83,93 @@ priv fn put_back_lane(l: Lane, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, pa
             out.dict = x.dict
             out.nulls = out.nulls || x.nulls
             if x.high.len() > 0 && out.high.len() == 0 { out.high = Vec.filled<i64>(n, 0) }
-            mine.push(k)
+            of.push(k)
+            cuts.push(spans[k].1)
         }
         if out.nulls { out.valid = Vec.filled<u64>((n + 63) / 64, 0) }
         outs.push(move out)
-        call_spans.push(move mine)
+        mine.push(move of)
     }
-    let chunks: u64 = (n + STRETCH_ROWS - 1) / STRETCH_ROWS
-    let round: u64 = ROUND / STRETCH_ROWS
-    let cur: Vec<u64> = Vec.filled<u64>(calls.len(), 0)
-    let done: u64 = 0
-    while done < chunks {
-        let to: u64 = std.num.min(done + round, chunks)
-        let jobs: Vec<u64> = [c * STRETCH_ROWS for c in done..to]
-        let sent: Vec<RowRanges> = std.tasks.par_map_dynamic<u64, RowRanges>(jobs, 1, |base: u64| -> RowRanges {
-            send(l.order[base..std.num.min(base + STRETCH_ROWS, n)], base, n)
-        })
-        for j in 0..calls.len() {
-            let my_spans: view Vec<u64> = call_spans[j]
-            let first_span: Vec<u64> = Vec.with_capacity<u64>(sent.len())
-            for ci in 0..sent.len() {
-                let base: u64 = sent[ci].base
-                while cur[j] + 1 < my_spans.len() && spans[my_spans[cur[j]]].2 <= base { cur[j] += 1 }
-                first_span.push(cur[j])
-            }
-            scatter_round(sent, spans, my_spans, first_span, pieces, n, mut outs[j])
+    cuts.push(n)
+    cuts.sort()
+    let parts: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for to in cuts {
+        while at < to {
+            let end: u64 = std.num.min(at + STRETCH_ROWS, to)
+            parts.push((at, end))
+            at = end
         }
-        done = to
+    }
+    let round: u64 = ROUND / STRETCH_ROWS
+    let next: Vec<u64> = Vec.filled<u64>(calls.len(), 0)
+    let done: u64 = 0
+    while done < parts.len() {
+        let now: Vec<(u64, u64)> = parts[done..std.num.min(done + round, parts.len())].to_vec()
+        let sent: Vec<RowRanges> = std.tasks.par_map_dynamic<(u64, u64), RowRanges>(now, 1, |p: (u64, u64)| -> RowRanges { send(order[p.0..p.1], p.0, n) })
+        for j in 0..calls.len() {
+            // Which span each stretch is of.
+            let of: Vec<u64> = []
+            for s in sent {
+                while spans[mine[j][next[j]]].2 <= s.first { next[j] += 1 }
+                of.push(mine[j][next[j]])
+            }
+            put_stretches(sent, of, spans, pieces, mut outs[j])
+        }
+        done += now.len()
     }
     outs
 }
 
+/// Writes the values at the places `sent`, each stretch of which is of the span `of` says.
 @overflow(wrap)
-priv fn scatter_round(sent: Vec<RowRanges>, spans: Vec<(u64, u64, u64)>, my_spans: Vec<u64>, first_span: Vec<u64>, pieces: Vec<(Col, parquet.StrTable)>, n: u64, mut out: Col) needs { std.tasks.Tasks } {
+priv fn put_stretches(sent: Vec<RowRanges>, of: Vec<u64>, spans: Vec<(u64, u64, u64)>, pieces: Vec<(Col, parquet.StrTable)>, mut out: Col) needs { std.tasks.Tasks } {
+    let n: u64 = out.vals.len()
     std.tasks.par_for_chunks_mut<i64>(mut out.vals.slice_mut(0, n), NEAR_ROWS, |k: u64, mut to: [i64]| {
-        scatter_vals_chunk(sent, spans, my_spans, first_span, pieces, k, mut to)
+        for i in 0..sent.len() {
+            let s: view RowRanges = sent[i]
+            let xs: [i64] = pieces[of[i]].0.vals
+            let first: u64 = s.first - spans[of[i]].1
+            for q in s.starts[k].to_u64()..s.starts[k + 1].to_u64() { to[s.rows[q].to_u64() - k * NEAR_ROWS] = xs[first + s.places[q].to_u64()] }
+        }
     })
     if out.high.len() > 0 {
         std.tasks.par_for_chunks_mut<i64>(mut out.high.slice_mut(0, n), NEAR_ROWS, |k: u64, mut to: [i64]| {
-            scatter_high_chunk(sent, spans, my_spans, first_span, pieces, k, mut to)
+            for i in 0..sent.len() {
+                let s: view RowRanges = sent[i]
+                let x: view Col = pieces[of[i]].0
+                let first: u64 = s.first - spans[of[i]].1
+                for q in s.starts[k].to_u64()..s.starts[k + 1].to_u64() {
+                    let place: u64 = first + s.places[q].to_u64()
+                    to[s.rows[q].to_u64() - k * NEAR_ROWS] = if x.high.len() > 0 { x.high[place] } else { x.vals[place] >> 63 }
+                }
+            }
         })
     }
     if out.nulls {
         let words: u64 = out.valid.len()
         std.tasks.par_for_chunks_mut<u64>(mut out.valid.slice_mut(0, words), NEAR_ROWS / 64, |k: u64, mut to: [u64]| {
-            scatter_valid_chunk(sent, spans, my_spans, first_span, pieces, k, mut to)
+            for i in 0..sent.len() {
+                let s: view RowRanges = sent[i]
+                let x: view Col = pieces[of[i]].0
+                let first: u64 = s.first - spans[of[i]].1
+                for q in s.starts[k].to_u64()..s.starts[k + 1].to_u64() {
+                    let row: u64 = s.rows[q].to_u64() - k * NEAR_ROWS
+                    if x.has(first + s.places[q].to_u64()) { to[row >> 6] = to[row >> 6] | (1u64 << (row & 63)) }
+                }
+            }
         })
     }
 }
 
 @overflow(wrap)
-priv fn scatter_vals_chunk(sent: [RowRanges], spans: Vec<(u64, u64, u64)>, my_spans: [u64], first_span: [u64], pieces: Vec<(Col, parquet.StrTable)>, k: u64, mut to: [i64]) {
-    let base_row: u64 = k * NEAR_ROWS
-    for ci in 0..sent.len() {
-        let s: view RowRanges = sent[ci]
-        let idx: u64 = first_span[ci]
-        let sp0: u64 = my_spans[idx]
-        let q0: u64 = s.starts[k].to_u64()
-        let q1: u64 = s.starts[k + 1].to_u64()
-        if s.base + s.rows.len() <= spans[sp0].2 {
-            let xs: [i64] = pieces[sp0].0.vals
-            let off: u64 = s.base - spans[sp0].1
-            for q in q0..q1 { to[s.rows[q].to_u64() - base_row] = xs[off + s.places[q].to_u64()] }
-        } else {
-            for q in q0..q1 {
-                let pos: u64 = s.base + s.places[q].to_u64()
-                let t: u64 = idx
-                while pos >= spans[my_spans[t]].2 { t += 1 }
-                let sp: u64 = my_spans[t]
-                to[s.rows[q].to_u64() - base_row] = pieces[sp].0.vals[pos - spans[sp].1]
-            }
-        }
-    }
-}
-
-@overflow(wrap)
-priv fn scatter_high_chunk(sent: [RowRanges], spans: Vec<(u64, u64, u64)>, my_spans: [u64], first_span: [u64], pieces: Vec<(Col, parquet.StrTable)>, k: u64, mut to: [i64]) {
-    let base_row: u64 = k * NEAR_ROWS
-    for ci in 0..sent.len() {
-        let s: view RowRanges = sent[ci]
-        let idx: u64 = first_span[ci]
-        let sp0: u64 = my_spans[idx]
-        let q0: u64 = s.starts[k].to_u64()
-        let q1: u64 = s.starts[k + 1].to_u64()
-        if s.base + s.rows.len() <= spans[sp0].2 {
-            let x: view Col = pieces[sp0].0
-            let off: u64 = s.base - spans[sp0].1
-            for q in q0..q1 {
-                let place: u64 = off + s.places[q].to_u64()
-                to[s.rows[q].to_u64() - base_row] = if x.high.len() > 0 { x.high[place] } else { x.vals[place] >> 63 }
-            }
-        } else {
-            for q in q0..q1 {
-                let pos: u64 = s.base + s.places[q].to_u64()
-                let t: u64 = idx
-                while pos >= spans[my_spans[t]].2 { t += 1 }
-                let sp: u64 = my_spans[t]
-                let x: view Col = pieces[sp].0
-                let place: u64 = pos - spans[sp].1
-                to[s.rows[q].to_u64() - base_row] = if x.high.len() > 0 { x.high[place] } else { x.vals[place] >> 63 }
-            }
-        }
-    }
-}
-
-@overflow(wrap)
-priv fn scatter_valid_chunk(sent: [RowRanges], spans: Vec<(u64, u64, u64)>, my_spans: [u64], first_span: [u64], pieces: Vec<(Col, parquet.StrTable)>, k: u64, mut to: [u64]) {
-    let base_row: u64 = k * NEAR_ROWS
-    for ci in 0..sent.len() {
-        let s: view RowRanges = sent[ci]
-        let idx: u64 = first_span[ci]
-        let sp0: u64 = my_spans[idx]
-        let q0: u64 = s.starts[k].to_u64()
-        let q1: u64 = s.starts[k + 1].to_u64()
-        if s.base + s.rows.len() <= spans[sp0].2 {
-            let x: view Col = pieces[sp0].0
-            let off: u64 = s.base - spans[sp0].1
-            for q in q0..q1 {
-                let row: u64 = s.rows[q].to_u64() - base_row
-                if x.has(off + s.places[q].to_u64()) { to[row >> 6] = to[row >> 6] | (1u64 << (row & 63)) }
-            }
-        } else {
-            for q in q0..q1 {
-                let pos: u64 = s.base + s.places[q].to_u64()
-                let t: u64 = idx
-                while pos >= spans[my_spans[t]].2 { t += 1 }
-                let sp: u64 = my_spans[t]
-                let row: u64 = s.rows[q].to_u64() - base_row
-                if pieces[sp].0.has(pos - spans[sp].1) { to[row >> 6] = to[row >> 6] | (1u64 << (row & 63)) }
-            }
-        }
-    }
-}
-
-@overflow(wrap)
-priv fn send(rows: [u32], base: u64, n: u64) -> RowRanges {
+priv fn send(rows: [u32], first: u64, n: u64) -> RowRanges {
     let shift: u64 = std.u64.trailing_zeros(NEAR_ROWS)
     let starts: Vec<u32> = Vec.filled<u32>((n + NEAR_ROWS - 1) / NEAR_ROWS + 1, 0)
     for x in rows { starts[(x.to_u64() >> shift) + 1] = starts[(x.to_u64() >> shift) + 1] + 1 }
     for k in 1..starts.len() { starts[k] = starts[k] + starts[k - 1] }
     let next: Vec<u32> = starts.clone()
-    let out = RowRanges { base: base, rows: Vec.filled<u32>(rows.len(), 0), places: Vec.filled<u32>(rows.len(), 0), starts: move starts }
+    let out = RowRanges { first: first, rows: Vec.filled<u32>(rows.len(), 0), places: Vec.filled<u32>(rows.len(), 0), starts: move starts }
     for i in 0..rows.len() {
         let k: u64 = rows[i].to_u64() >> shift
         let to: u64 = next[k].to_u64()
