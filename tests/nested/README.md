@@ -42,7 +42,7 @@ and ends with an error when more differ than the known ones below.
 - `keydrop.py BIN`: an equality delete by a column that is dropped later, then an expiry with `clean_expired_metadata`. Fails until the expiry keeps the schema that the delete needs.
 - `keydel.py BIN SEED TABLES`: random tables whose data and equality deletes come in turns, against DuckDB over the rows that are left.
 - `key_deletes.py NAME=BIN..`: repeated queries of tables with keys deleted by equality, which it makes. Runs over the store that `tests/remote/up.sh` starts.
-- `upserts.py NAME=BIN..`: repeated queries of tables that an upserting writer fills, 10,000 data files and as many equality deletes, and of tables whose deletes hit nearly no row. Makes them too, for the same store.
+- `upserts.py NAME=BIN..`: repeated queries of tables that an upserting writer fills, 10,000 data files and as many equality deletes, and of tables whose deletes hit nearly no row, and the first query after a commit. Makes them too, for the same store.
 - `eqwide.py BIN SEED`: equality deletes on wide decimals, over the simulated store.
 - `dns.py BIN`: a store that moves to another address while the server runs. It changes `/etc/hosts` for the run, so it needs root; use a container.
 - `fx.py`: helpers that write tables with delete files, for `nestdel.py` and `eqwide.py`. `mapio.py` maps `s3://wh` to a folder.

@@ -1,0 +1,397 @@
+/// Equality deletes as hash sets. Keys of every delete file with the same columns and partition go
+/// in one set that remembers the newest delete of each key, so a row costs one lookup however many
+/// delete files there are. Most rows aren't deleted, and a lookup in a large set waits for memory, so a row is first
+/// looked up in bits that fit a processor's cache: one for each number from the least key to the greatest, or a Bloom filter
+/// where those are far apart. Numbers close together, which the ids of texts always are, then index an array and need no hash
+/// table. All workers build a set.
+namespace keyset
+
+/// One set of deleted keys over the scan's columns `cols`.
+pub struct KeySet {
+    /// A column whose values take 128 bits is there twice, the second time for its high words.
+    pub cols: Vec<u64>,
+    pub high: Vec<bool>,
+    pub extent: KeyExtent,
+    /// Bit `v - lo[0]` for each key `v`, when keys are one number each. Else [[Sieve]]'s blocks.
+    priv bits: Vec<u64> = [],
+    priv dense: bool = false,
+    /// Whether every key was deleted after all rows it is asked about, so that `bits` alone tell. There is nothing else then,
+    /// unless the set is to be kept.
+    priv plain: bool = false,
+    /// By `v - lo[0]`, the sequence number of key `v`'s newest delete less `oldest`, plus 1, or 0 if it has none. For numbers close
+    /// together, which have no `shares`: a look costs one wait for memory, not two.
+    priv since: Vec<u32> = [],
+    /// The same for the null among them, as a sequence number.
+    priv null_since: i64 = std.i64.MIN,
+    /// The keys by certain bits of their hashes, a power of two of them.
+    priv shares: Vec<KeyShare> = [],
+}
+
+/// What is known of a set's keys together.
+pub struct KeyExtent {
+    /// Bounds of each column over all keys, and whether any key has a null there.
+    priv lo: Vec<i64>,
+    priv hi: Vec<i64>,
+    priv nulls: Vec<bool>,
+    /// The greatest and the least of the sequence numbers.
+    pub newest: i64 = std.i64.MIN,
+    priv oldest: i64 = std.i64.MAX,
+}
+
+/// A hash table with the keys that one worker put in it.
+priv struct KeyShare {
+    /// `cols.len() + 2` words a key: its values, a bit per null value, and the sequence number of its newest delete.
+    priv keys: Vec<i64>,
+    /// Open addressing over a power of two: a key's number plus 1, or 0.
+    priv slots: Vec<u32>,
+}
+
+/// Fewer keys than this are gathered by one worker.
+priv const GATHERED_ALONE: u64 = 8_192
+
+/// About as many keys go in a share, so that its table fits a processor's cache. And the most shares.
+priv const KEYS_A_SHARE: u64 = 16_384
+priv const MOST_KEY_SHARES: u64 = 256
+
+/// As many words of bits as this for each key take no more memory than the keys themselves.
+priv const DENSE_WORDS: u64 = 4
+
+/// As many numbers as this for each key in `since` take no more memory than a hash table.
+priv const MOST_SPREAD: u64 = 8
+
+/// Of a key's values and null bits. The upper bits depend on all of them. The lower ones don't: they are zero for numbers whose own
+/// are, as those of ids made from a time may be.
+@inline
+@overflow(wrap)
+priv fn hash_values(k: [i64], n: u64) -> u64 requires n < k.len() {
+    let h: u64 = k[n].to_u64()
+    for i in 0..n {
+        h = (h ^ k[i].to_u64()) * 0x9e37_79b9_7f4a_7c15
+        h ^= h >> 32
+    }
+    h * 0xd6e8_feb8_6659_fd93
+}
+
+priv fn KeyExtent.none(n: u64) -> KeyExtent { KeyExtent { lo: Vec.filled<i64>(n, std.i64.MAX), hi: Vec.filled<i64>(n, std.i64.MIN), nulls: Vec.filled<bool>(n, false) } }
+
+/// The extent of keys of `n` values each.
+@overflow(wrap)
+priv fn KeyExtent.of(rows: Vec<i64>, n: u64) -> KeyExtent {
+    let x: KeyExtent = KeyExtent.none(n)
+    for e in 0..rows.len() / (n + 2) {
+        let at: u64 = e * (n + 2)
+        let seq: i64 = rows[at + n + 1]
+        x.newest = std.num.max(x.newest, seq)
+        x.oldest = std.num.min(x.oldest, seq)
+        for i in 0..n {
+            if ((rows[at + n] >> i.to_i64()) & 1) != 0 { x.nulls[i] = true; continue }
+            x.lo[i] = std.num.min(x.lo[i], rows[at + i])
+            x.hi[i] = std.num.max(x.hi[i], rows[at + i])
+        }
+    }
+    x
+}
+
+priv fn KeyExtent.join(mut x: KeyExtent, y: KeyExtent) {
+    x.newest = std.num.max(x.newest, y.newest)
+    x.oldest = std.num.min(x.oldest, y.oldest)
+    for i in 0..x.lo.len() {
+        x.lo[i] = std.num.min(x.lo[i], y.lo[i])
+        x.hi[i] = std.num.max(x.hi[i], y.hi[i])
+        x.nulls[i] = x.nulls[i] || y.nulls[i]
+    }
+}
+
+pub fn KeySet.none() -> KeySet { KeySet { cols: [], high: [], extent: KeyExtent.none(0) } }
+
+/// The set of the keys in `given`, which workers gathered: of each key, its values, 0 for a null, then its null bits and its
+/// sequence number. The rows it will be asked about have sequence numbers up to `last`, unless the set is `kept` for others.
+@overflow(wrap)
+pub fn KeySet.of(move given: Vec<Vec<i64>>, cols: Vec<u64>, high: Vec<bool>, last: i64, kept: bool = false) -> KeySet needs { std.tasks.Tasks } requires cols.len() == high.len() {
+    let n: u64 = cols.len()
+    let parts: Vec<Vec<i64>> = []
+    let count: u64 = 0
+    for one in move given {
+        count += one.len() / (n + 2)
+        if one.len() > 0 { parts.push(move one) }
+    }
+    if parts.len() > 1 && count < GATHERED_ALONE {
+        for k in 1..parts.len() {
+            let some: Vec<i64> = std.mem.take(mut parts[k])
+            parts[0].append_copy(some)
+        }
+        parts.truncate(1)
+    }
+    let s = KeySet { cols: cols.clone(), high: high.clone(), extent: KeyExtent.none(n) }
+    if count == 0 { return s }
+    for x in std.tasks.par_map<Vec<i64>, KeyExtent>(parts, |rows: Vec<i64>| -> KeyExtent { KeyExtent.of(rows, n) }) { s.extent.join(x) }
+    if n == 1 && !high[0] {
+        let (lo, hi): (i64, i64) = (s.extent.lo[0], s.extent.hi[0])
+        let words: u64 = if lo <= hi { (hi - lo).to_u64() / 64 + 1 } else { 1 }
+        s.dense = words <= std.num.max(count * DENSE_WORDS, 1024)
+        s.plain = s.dense && s.extent.oldest > last
+        if s.dense {
+            s.bits = Vec.filled<u64>(words, 0)
+            for rows in parts { for e in 0..rows.len() / 3 {
+                if rows[e * 3 + 1] != 0 { continue }
+                let x: u64 = (rows[e * 3] - lo).to_u64()
+                s.bits[x >> 6] = s.bits[x >> 6] | (1u64 << (x & 63))
+            } }
+        }
+        if (s.plain && !kept) || (s.dense && s.list_newest(parts, words * 64, count)) { return s }
+    }
+    s.share_out(parts, count)
+    s
+}
+
+/// Fills `since`, if `span` numbers are few enough for `count` keys, and says whether they are.
+@overflow(wrap)
+priv fn KeySet.list_newest(mut s: KeySet, parts: Vec<Vec<i64>>, span: u64, count: u64) -> bool {
+    let (lo, oldest): (i64, i64) = (s.extent.lo[0], s.extent.oldest)
+    if span > std.num.max(count * MOST_SPREAD, 1024) || (s.extent.newest - oldest).to_u64() >= std.u32.MAX.to_u64() { return false }
+    s.since = Vec.filled<u32>(span, 0)
+    for rows in parts { for e in 0..rows.len() / 3 {
+        let seq: i64 = rows[e * 3 + 2]
+        if rows[e * 3 + 1] != 0 { s.null_since = std.num.max(s.null_since, seq); continue }
+        let x: u64 = (rows[e * 3] - lo).to_u64()
+        s.since[x] = std.num.max(s.since[x], ((seq - oldest).to_u64() + 1).to_u32())
+    } }
+    true
+}
+
+/// The keys of a part ordered by share, those of share `k` from `starts[k]` on.
+priv struct SharedOut {
+    priv order: Vec<u32>,
+    priv starts: Vec<u64>,
+}
+
+@inline
+@overflow(wrap)
+priv fn share_with(h: u64, shares: u64) -> u64 { (h >> 32) & (shares - 1) }
+
+/// Where the look for hash `h` begins among `slots`, at most 2^24.
+@inline
+@overflow(wrap)
+priv fn slot_with(h: u64, slots: u64) -> u64 { (h >> 40) & (slots - 1) }
+
+@overflow(wrap)
+priv fn SharedOut.of(rows: Vec<i64>, n: u64, shares: u64) -> SharedOut {
+    let count: u64 = rows.len() / (n + 2)
+    let to: Vec<u32> = Vec.with_capacity<u32>(count)
+    let starts: Vec<u64> = Vec.filled<u64>(shares + 1, 0)
+    for e in 0..count {
+        let k: u64 = share_with(hash_values(rows[e * (n + 2)..e * (n + 2) + n + 1], n), shares)
+        to.push(k.to_u32())
+        starts[k + 1] += 1
+    }
+    for k in 1..starts.len() { starts[k] += starts[k - 1] }
+    let at: Vec<u64> = starts.clone()
+    let order: Vec<u32> = Vec.filled<u32>(count, 0)
+    for e in 0..count {
+        let k: u64 = to[e].to_u64()
+        order[at[k]] = e.to_u32()
+        at[k] += 1
+    }
+    SharedOut { order: move order, starts: move starts }
+}
+
+/// Makes the hash tables and the Bloom filter.
+@overflow(wrap)
+priv fn KeySet.share_out(mut s: KeySet, parts: Vec<Vec<i64>>, count: u64) needs { std.tasks.Tasks } {
+    let n: u64 = s.cols.len()
+    let shares: u64 = 1
+    while shares < MOST_KEY_SHARES && shares * KEYS_A_SHARE < count { shares = shares * 2 }
+    let out: Vec<SharedOut> = std.tasks.par_map<Vec<i64>, SharedOut>(parts, |rows: Vec<i64>| -> SharedOut { SharedOut.of(rows, n, shares) })
+    let every: Vec<u64> = [k for k in 0..shares]
+    s.shares = std.tasks.par_map<u64, KeyShare>(every, |k: u64| -> KeyShare {
+        let most: u64 = 0
+        for o in out { most += o.starts[k + 1] - o.starts[k] }
+        let one: KeyShare = KeyShare.for_keys(most)
+        for q in 0..parts.len() { for e in out[q].order[out[q].starts[k]..out[q].starts[k + 1]] {
+            let at: u64 = e.to_u64() * (n + 2)
+            one.add(parts[q][at..at + n + 2], n)
+        } }
+        one
+    })
+    if s.dense { return }
+    let words: u64 = parquet.bloom_words(count)
+    let hashes: Vec<Vec<i64>> = std.tasks.par_map<KeyShare, Vec<i64>>(s.shares, |x: KeyShare| -> Vec<i64> { [hash_values(x.keys[e * (n + 2)..e * (n + 2) + n + 1], n).to_i64() for e in 0..x.keys.len() / (n + 2)] })
+    let blocks: Vec<u64> = [k for k in 0..(if shares < 8 { 1u64 } else { 8 })]
+    let made: Vec<Vec<u64>> = std.tasks.par_map<u64, Vec<u64>>(blocks, |b: u64| -> Vec<u64> {
+        let some: Vec<u64> = Vec.filled<u64>(words / blocks.len(), 0)
+        for h in hashes { parquet.bloom_add(h, words, b, blocks.len(), mut some) }
+        some
+    })
+    s.bits = Vec.with_capacity<u64>(words)
+    for some in made { s.bits.append_copy(some) }
+}
+
+/// A share with room for `count` keys.
+priv fn KeyShare.for_keys(count: u64) -> KeyShare {
+    let slots: u64 = 16
+    while slots < count * 2 { slots = slots * 2 }
+    KeyShare { keys: [], slots: Vec.filled<u32>(slots, 0) }
+}
+
+/// Adds a key of `n` values, given with its null bits and sequence number.
+@overflow(wrap)
+priv fn KeyShare.add(mut x: KeyShare, k: [i64], n: u64) requires k.len() == n + 2 {
+    let mask: u64 = x.slots.len() - 1
+    let i: u64 = slot_with(hash_values(k, n), x.slots.len())
+    loop {
+        let e: u64 = x.slots[i].to_u64()
+        if e == 0 { break }
+        let from: u64 = (e - 1) * (n + 2)
+        let same: bool = true
+        for j in 0..n + 1 { if x.keys[from + j] != k[j] { same = false } }
+        if same {
+            x.keys[from + n + 1] = std.num.max(x.keys[from + n + 1], k[n + 1])
+            return
+        }
+        i = (i + 1) & mask
+    }
+    for v in k { x.keys.push(v) }
+    x.slots[i] = (x.keys.len() / (n + 2)).to_u32()
+}
+
+/// The sequence number of the newest delete of key `k`, values and null bits, or the least number if there is none. The look
+/// starts at slot `at`.
+@inline
+@overflow(wrap)
+priv fn KeyShare.newest(x: KeyShare, k: [i64], n: u64, at: u64) -> i64 requires k.len() > n {
+    let mask: u64 = x.slots.len() - 1
+    let i: u64 = at
+    loop {
+        let e: u64 = x.slots[i].to_u64()
+        if e == 0 { return std.i64.MIN }
+        let from: u64 = (e - 1) * (n + 2)
+        let same: bool = true
+        for j in 0..n + 1 { if x.keys[from + j] != k[j] { same = false } }
+        if same { return x.keys[from + n + 1] }
+        i = (i + 1) & mask
+    }
+}
+
+/// Readies a set that was kept for rows with sequence numbers up to `last` and for the scan's columns `cols`.
+pub fn KeySet.lend(mut s: KeySet, cols: Vec<u64>, last: i64) requires cols.len() == s.high.len() {
+    s.cols = cols.clone()
+    s.plain = s.dense && s.extent.oldest > last
+}
+
+/// The keys of a set that was kept, as [[KeySet.of]] takes them.
+@overflow(wrap)
+pub fn KeySet.rows(s: KeySet) -> Vec<Vec<i64>> needs { std.tasks.Tasks } {
+    if s.since.len() == 0 { return [x.keys.clone() for x in s.shares] }
+    let (lo, oldest): (i64, i64) = (s.extent.lo[0], s.extent.oldest)
+    let every: Vec<u64> = [k for k in 0..(s.since.len() + LISTED - 1) / LISTED]
+    let out: Vec<Vec<i64>> = std.tasks.par_map<u64, Vec<i64>>(every, |k: u64| -> Vec<i64> {
+        let some: Vec<i64> = []
+        for x in k * LISTED..std.num.min((k + 1) * LISTED, s.since.len()) {
+            if s.since[x] == 0 { continue }
+            some.push(lo + x.to_i64())
+            some.push(0)
+            some.push(oldest - 1 + s.since[x].to_i64())
+        }
+        some
+    })
+    if s.extent.nulls[0] { out.push([0, 1, s.null_since]) }
+    out
+}
+
+/// So many places of `since` are listed by one worker at a time.
+priv const LISTED: u64 = 262_144
+
+/// The memory it takes.
+pub fn KeySet.size(s: KeySet) -> u64 {
+    let n: u64 = s.bits.len() * 8 + s.since.len() * 4
+    for x in s.shares { n += x.keys.len() * 8 + x.slots.len() * 4 }
+    n
+}
+
+/// Whether a file or row group with column `i` of the key in `lo..=hi`, and nulls or not, could hold
+/// a deleted row.
+pub fn KeySet.reaches(s: KeySet, i: u64, lo: i64, hi: i64, nulls: bool) -> bool {
+    (nulls && s.extent.nulls[i]) || (s.extent.lo[i] <= hi && s.extent.hi[i] >= lo)
+}
+
+/// Room for the keys of 64 rows that are looked up together.
+pub struct KeyRoom {
+    /// `cols.len() + 1` words a row: values, 0 for a null, and the null bits.
+    pub keys: Vec<i64>,
+    /// The bit that each row has in the selection's word.
+    pub rows: Vec<u64>,
+    /// The rows that may be deleted, by their place in `rows`.
+    priv some: Vec<u64>,
+    /// Where the looks for those go on: a share and a slot.
+    priv share: Vec<u64>,
+    priv slot: Vec<u64>,
+    /// What there was.
+    priv there: Vec<i64>,
+}
+
+pub fn KeyRoom.new() -> KeyRoom {
+    KeyRoom { keys: [], rows: Vec.filled<u64>(64, 0), some: Vec.filled<u64>(64, 0), share: Vec.filled<u64>(64, 0), slot: Vec.filled<u64>(64, 0), there: Vec.filled<i64>(64, 0) }
+}
+
+/// The bits of those of the `m` rows in `room` whose key was deleted after `seq`. The steps of a look, each of which may wait for
+/// memory, are loops over the rows, so that a core waits for all of them at once.
+@overflow(wrap)
+pub fn KeySet.gone(s: KeySet, m: u64, seq: i64, mut room: KeyRoom) -> u64 {
+    let some: u64 = s.pick(m, mut room)
+    if !s.plain && s.since.len() > 0 {
+        for r in 0..some {
+            let at: u64 = room.some[r] * 2
+            room.there[r] = if room.keys[at + 1] != 0 { s.null_since } else { s.extent.oldest - 1 + s.since[(room.keys[at] - s.extent.lo[0]).to_u64()].to_i64() }
+        }
+    } else if !s.plain { s.look(some, mut room) }
+    let out: u64 = 0
+    for r in 0..some { out = out | ((if s.plain || room.there[r] > seq { 1u64 } else { 0 }) << room.rows[room.some[r]]) }
+    out
+}
+
+/// Lists those of the `m` rows in `room` whose key `bits` don't rule out, and says how many they are.
+@overflow(wrap)
+priv fn KeySet.pick(s: KeySet, m: u64, mut room: KeyRoom) -> u64 {
+    let n: u64 = s.cols.len()
+    let some: u64 = 0
+    if s.dense {
+        for r in 0..m {
+            let x: u64 = (room.keys[r * 2] - s.extent.lo[0]).to_u64()
+            let hit: bool = if room.keys[r * 2 + 1] != 0 { s.extent.nulls[0] } else { x >> 6 < s.bits.len() && ((s.bits[x >> 6] >> (x & 63)) & 1) != 0 }
+            room.some[some] = r
+            some += if hit { 1 } else { 0 }
+        }
+        return some
+    }
+    if s.bits.len() == 0 { return 0 }
+    for r in 0..m {
+        let h: u64 = hash_values(room.keys[r * (n + 1)..(r + 1) * (n + 1)], n)
+        room.some[some] = r
+        some += if parquet.bloom_has(s.bits, h.to_i64()) { 1 } else { 0 }
+    }
+    some
+}
+
+/// Leaves in `there` the sequence number of the newest delete of each of the `some` rows, or the least number.
+@overflow(wrap)
+fn KeySet.look(s: KeySet, some: u64, mut room: KeyRoom) {
+    let n: u64 = s.cols.len()
+    for r in 0..some {
+        let at: u64 = room.some[r] * (n + 1)
+        let h: u64 = hash_values(room.keys[at..at + n + 1], n)
+        let k: u64 = share_with(h, s.shares.len())
+        room.share[r] = k
+        room.slot[r] = slot_with(h, s.shares[k].slots.len())
+        room.there[r] = s.shares[k].slots[room.slot[r]].to_i64()
+    }
+    // The first word of the key there. That it is another one says only that the look goes on.
+    for r in 0..some {
+        let e: u64 = room.there[r].to_u64()
+        if e != 0 { room.there[r] = s.shares[room.share[r]].keys[(e - 1) * (n + 2)] }
+    }
+    for r in 0..some {
+        let at: u64 = room.some[r] * (n + 1)
+        room.there[r] = s.shares[room.share[r]].newest(room.keys[at..at + n + 1], n, room.slot[r])
+    }
+}
+
