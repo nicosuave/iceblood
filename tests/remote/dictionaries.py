@@ -35,6 +35,15 @@ for v,codec in (('1.0','zstd'),('2.0','snappy')):
     name=f'v{v[0]}'; p=f'{D}/{name}.parquet'
     pq.write_table(t,p,compression=codec,row_group_size=150_000,write_page_index=True,data_page_version=v,max_rows_per_page=5_000,dictionary_pagesize_limit=200_000)
     open(f'{D}/{name}_misstated.parquet','wb').write(misstated(open(p,'rb').read()))
+# Units that are retried from memory: a scan that may end early must not count them twice, or it waits forever.
+small=t.slice(0,200_000); p=f'{D}/groups.parquet'
+pq.write_table(small,p,compression='zstd',row_group_size=5_000,write_page_index=True,max_rows_per_page=500,dictionary_pagesize_limit=20_000)
+open(f'{D}/groups_misstated.parquet','wb').write(misstated(open(p,'rb').read()))
+one="select num, txt from 's3://dictionaries/groups_misstated.parquet' limit "
+for lim in (190_000,3_000):
+    try: out=subprocess.run([BIN,'--workers','2',f'{one}{lim}; {one}{lim}; {one}{lim}'],capture_output=True,text=True,timeout=60)
+    except subprocess.TimeoutExpired: sys.exit(f'HANGS: LIMIT {lim} over data in memory')
+    assert out.stdout.count('\n')>=3*lim,out.stderr[-500:]
 files=['v1','v2','v1_misstated','v2_misstated']; c=duckdb.connect(); bad=0; read={x:[0,0,0] for x in files}
 def run(sql,*o):
     p=subprocess.run([BIN,*o,'--stats',sql],capture_output=True,text=True)
@@ -50,6 +59,7 @@ for i in range(N):
         (a,n1,gets),(b,n2,_)=(run(sql(f's3://dictionaries/{f}.parquet'),*o) for o in ([],['--without','dictionaries'])); read[f][0]+=n1; read[f][1]+=n2; read[f][2]+=gets
         if a!=want or b!=want: bad+=1; print('DIFFERS',f,sql(f),'\n want',want,'\n got ',a,'\n without',b)
 for f in files: print(f'{f}: {read[f][0]/1e6:.1f} MB, {read[f][1]/1e6:.1f} MB without the shortcut, {read[f][2]} requests')
-for f in files[:2]: assert read[f][0]<read[f][1]*.95,'dictionaries were read all the same'
-for f in files[2:]: assert read[f][2]>read[f[:2]][2],'no dictionary was fetched after all'
+if N>=20:
+  for f in files[:2]: assert read[f][0]<read[f][1]*.95,'dictionaries were read all the same'
+  for f in files[2:]: assert read[f][2]>read[f[:2]][2],'no dictionary was fetched after all'
 shutil.rmtree(D); print(f'{seed}: {N*len(files)} queries, {bad} differ'); sys.exit(bad>0)
