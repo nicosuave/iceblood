@@ -24,7 +24,7 @@ for n in range(rounds):
         turn = list(ways.items())
         for name, (binary, env) in turn[n % 3:] + turn[:n % 3]:
             t = used()
-            p = subprocess.run([binary, "--no-init", "--repeat", str(repeat), "--folder", lake, "--file", f], capture_output=True, text=True, env=env)
+            p = subprocess.run([binary, "--no-init", "--workers", "4", "--repeat", str(repeat), "--folder", lake, "--file", f], capture_output=True, text=True, env=env)
             if p.returncode: sys.exit(f"{name} {f}: {p.stderr[:300]}")
             cpu[name][f].append((used() - t) / repeat)
             wall[name][f].append(min(int(x) / 1000 for x in re.findall(r"time_us=(\d+)", p.stderr)))
