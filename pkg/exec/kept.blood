@@ -1,0 +1,425 @@
+/// Nested columns that a pipeline gathers by their parts, for files. Each batch adds its slots to those of the worker, and
+/// Parquet's levels are read off the lengths of lists, so that no value is written as bytes and parsed again. DuckDB's
+/// writer works the same way: `ColumnDataCollection` holds child vectors and `ListColumnWriter::Prepare` makes the levels.
+namespace exec
+
+/// Output `col` of a program, whose slots of part `part` of tree `tree` are in register `reg`.
+@derive(Copy)
+pub struct Keep {
+    priv col: u64,
+    priv reg: u32,
+    priv tree: u64,
+    priv part: u64,
+}
+
+/// What a worker has of one such column. The column itself then has the slots of the first part.
+pub struct Kept {
+    priv kids: Vec<scan.Slots>,
+    /// The texts of each part, unless a dictionary of the context has them.
+    priv words: Vec<parquet.StrTable>,
+    /// By part, what the texts of the scan became.
+    priv seen: Vec<Cache>,
+}
+
+fn Kept.new(parts: u64) -> Kept {
+    Kept { kids: [scan.Slots {} for _ in 0..parts], words: [parquet.StrTable.new() for _ in 0..parts], seen: [Cache { state: [], vals: [] } for _ in 0..parts] }
+}
+
+/// The memory it takes, with room to grow or without.
+pub fn Kept.size(k: Kept, room: bool) -> u64 {
+    let out: u64 = 0
+    for s in k.kids { out += if room { s.vals.cap() + s.high.cap() + s.lens.cap() + s.valid.cap() } else { s.vals.len() + s.high.len() + s.lens.len() + s.valid.len() } * 8 }
+    for t in k.words { out += if room { t.size() } else { t.used() } }
+    out
+}
+
+/// Whether files can take a column of these parts as they are. A HUGEINT may have more digits than any of their types.
+priv fn suits_files(shape: [iceberg.Part]) -> bool { !shape.any(|p: iceberg.Part| -> bool { p.typ == .Variant || p.detail == "HUGEINT" }) }
+
+/// The slots of column `id`, if it can be gathered by its parts.
+pub fn Compiler.keep_slots(mut c: Compiler, id: u64, col: u64) -> Option<u32> {
+    if !c.by_parts { return .None }
+    let .Some(r) = c.slots_of(id) else { return .None }
+    let .Slot { tree, part } = c.p.meta[r.to_u64()].names else { return .None }
+    let t: view Tree = c.p.trees[tree]
+    if !suits_files(t.shape[part..part + t.shape[part].size]) { return .None }
+    c.p.keeps.push(Keep { col: col, reg: r, tree: tree, part: part })
+    .Some(r)
+}
+
+// ---- Gathering ----
+
+/// Adds the first `n` rows of the batch to the columns that are gathered by their parts.
+pub fn Worker.keep_parts(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.StrTable], n: u64) {
+    let p: view Prog = cx.progs[w.branch]
+    for k in 0..p.keeps.len() {
+        let x: Keep = p.keeps[k]
+        let t: view Tree = p.trees[x.tree]
+        while w.apart.len() <= k { w.apart.push(Kept.new(p.trees[p.keeps[w.apart.len()].tree].shape[p.keeps[w.apart.len()].part].size)) }
+        let mine: Kept = std.mem.replace<Kept>(mut w.apart[k], Kept.new(0))
+        let r: view Reg = w.regs[x.reg.to_u64()]
+        let at: Vec<i64> = r.vals[0..n].to_vec()
+        if r.nulls { for i in 0..n { if !bit(r.valid, i) { at[i] = -1 } } }
+        let from: u64 = mine.kids[0].n
+        let all: view Vec<scan.Slots> = w.parts_in(cx, b, t, x.tree)
+        let lost: bool = mine.take(all, t, w.own, cx.dicts, names, x.part, x.part, at)
+        let rows: Vec<i64> = [(from + i).to_i64() for i in 0..n]
+        let there: Vec<u64> = if lost { bits_from(mine.kids[0].valid, from, n) } else { [] }
+        w.cols[x.col].append(rows, lost, there, n)
+        w.apart[k] = move mine
+    }
+}
+
+/// Bits `from..from + n` of `xs`.
+@overflow(wrap)
+priv fn bits_from(xs: [u64], from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>((n + 63) / 64, 0)
+    for i in 0..n { if bit(xs, from + i) { out[i >> 6] = out[i >> 6] | (1u64 << (i & 63)) } }
+    out
+}
+
+/// Whether the slots `at` follow each other and all have a value.
+@overflow(wrap)
+priv fn in_line(at: [i64], s: scan.Slots) -> bool {
+    if s.nulls || at.len() == 0 { return false }
+    let first: i64 = at[0]
+    let off: i64 = if first < 0 { 1 } else { 0 }
+    for i in 0..at.len() { off = off | (at[i] ^ (first + i.to_i64())) }
+    off == 0
+}
+
+/// Adds the slots `at` of part `i`, below 0 for none, to those here. Part `base` of the tree is the first one here. Whether some have no value.
+priv fn Kept.take(mut k: Kept, all: Vec<scan.Slots>, t: Tree, own: Vec<parquet.StrTable>, dicts: Vec<parquet.StrTable>, names: [parquet.StrTable], base: u64, i: u64, at: [i64]) -> bool {
+    let s: view scan.Slots = all[i]
+    let q: u64 = i - base
+    let from: u64 = k.kids[q].n
+    let n: u64 = at.len()
+    let line: bool = in_line(at, s)
+    let lost: bool = !line && add_validity(mut k.kids[q], s, at)
+    if !lost {
+        if k.kids[q].nulls {
+            while k.kids[q].valid.len() < (from + n + 63) / 64 { k.kids[q].valid.push(0) }
+            set_bits(mut k.kids[q].valid, from, n)
+        }
+    }
+    k.kids[q].n = from + n
+    match t.shape[i].form {
+        .Struct => { for f in iceberg.parts_of(t.shape, i) { let _ = k.take(all, t, own, dicts, names, base, f, at) } }
+        .List | .Map => {
+            let inside: Vec<u64> = iceberg.parts_of(t.shape, i)
+            if inside.len() == 0 { return lost }
+            let next: Vec<i64> = add_lists(mut k.kids[q], s, at, k.kids[inside[0] - base].n)
+            for f in inside { let _ = k.take(all, t, own, dicts, names, base, f, next) }
+        }
+        .Value => {
+            if t.shape[i].typ.is_bytes() && !(t.names[i] is .Shared(_)) { k.take_texts(s, t.names[i], own, dicts, names, q, at) } else if line {
+                append_slice(mut k.kids[q].vals, s.vals[at[0].to_u64()..at[0].to_u64() + n])
+            } else { add_values(mut k.kids[q].vals, s, s.vals, at) }
+            if s.high.len() > 0 && k.kids[q].high.len() < from { for j in k.kids[q].high.len()..from { k.kids[q].high.push(k.kids[q].vals[j] >> 63) } }
+            if s.high.len() > 0 { add_values(mut k.kids[q].high, s, s.high, at) } else if k.kids[q].high.len() > 0 { for j in from..from + n { k.kids[q].high.push(k.kids[q].vals[j] >> 63) } }
+        }
+    }
+    lost
+}
+
+/// Notes which of `at` have a value, if some haven't.
+@overflow(wrap)
+priv fn add_validity(mut o: scan.Slots, s: scan.Slots, at: [i64]) -> bool {
+    let all: bool = true
+    for p in at { all = all && has_slot(s, p) }
+    if all { return false }
+    if !o.nulls {
+        o.nulls = true
+        o.valid = ones(o.n)
+    }
+    while o.valid.len() < (o.n + at.len() + 63) / 64 { o.valid.push(0) }
+    for i in 0..at.len() {
+        let to: u64 = o.n + i
+        if has_slot(s, at[i]) { o.valid[to >> 6] = o.valid[to >> 6] | (1u64 << (to & 63)) }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn add_values(mut out: Vec<i64>, s: scan.Slots, xs: [i64], at: [i64]) {
+    let from: u64 = out.len()
+    grow_to(mut out, from + at.len())
+    let to: [i64] = out.slice_mut(from, from + at.len())
+    for i in 0..at.len() { to[i] = if has_slot(s, at[i]) { xs[at[i].to_u64()] } else { 0 } }
+}
+
+/// Adds lists whose elements come after the `next` there are, and returns the slots of those.
+@overflow(wrap)
+priv fn add_lists(mut o: scan.Slots, s: scan.Slots, at: [i64], next: u64) -> Vec<i64> {
+    let to: i64 = next.to_i64()
+    let sum: u64 = 0
+    for p in at {
+        let n: i64 = if has_slot(s, p) { s.lens[p.to_u64()] } else { 0 }
+        o.vals.push(to)
+        o.lens.push(n)
+        to += n
+        sum += n.to_u64()
+    }
+    let out: Vec<i64> = Vec.with_capacity<i64>(sum)
+    for p in at {
+        if !has_slot(s, p) { continue }
+        let first: i64 = s.vals[p.to_u64()]
+        for e in 0..s.lens[p.to_u64()] { out.push(first + e) }
+    }
+    out
+}
+
+/// Adds texts, each different one once until there are too many for a dictionary. From then on, looking each up is in vain.
+priv fn Kept.take_texts(mut k: Kept, s: scan.Slots, from: Names, own: Vec<parquet.StrTable>, dicts: Vec<parquet.StrTable>, names: [parquet.StrTable], q: u64, at: [i64]) {
+    let table: view parquet.StrTable = match from { .Scan(c) => names[c], .Shared(d) => dicts[d], .Own(d) => own[d], _ => names[0] }
+    // The worker's own may start anew with each batch.
+    let lasting: u64 = if from is .Scan(_) { table.stable() } else { 0 }
+    let seen: Cache = std.mem.replace<Cache>(mut k.seen[q], Cache { state: [], vals: [] })
+    if seen.state.len() < lasting {
+        let size: u64 = std.num.max(lasting, seen.state.len() * 2)
+        seen.state.append_copy(Vec.filled<u8>(size - seen.state.len(), 0))
+        grow_to(mut seen.vals, size)
+    }
+    let out: Vec<i64> = std.mem.take(mut k.kids[q].vals)
+    let first: u64 = out.len()
+    let (rows, ids): (Vec<u64>, Vec<u64>) = ([], [])
+    let again: Vec<u64> = []
+    for i in 0..at.len() {
+        out.push(0)
+        if !has_slot(s, at[i]) { continue }
+        let id: u64 = s.vals[at[i].to_u64()].to_u64()
+        if id < lasting && seen.state[id] == 1 { out[first + i] = seen.vals[id] } else if id < lasting && seen.state[id] == 2 { again.push(i) } else {
+            if id < lasting { seen.state[id] = 2 }
+            rows.push(i)
+            ids.push(id)
+        }
+    }
+    let new: Vec<i64> = Vec.with_capacity<i64>(ids.len())
+    if k.words[q].len() > pqwrite.DICT_VALUES { for id in ids { new.push(k.words[q].keep(table.at(id)).to_i64()) } } else { k.words[q].intern_from(table, ids, mut new) }
+    for j in 0..new.len() {
+        out[first + rows[j]] = new[j]
+        if ids[j] < lasting {
+            seen.state[ids[j]] = 1
+            seen.vals[ids[j]] = new[j]
+        }
+    }
+    for i in again { out[first + i] = seen.vals[s.vals[at[i].to_u64()].to_u64()] }
+    k.seen[q] = move seen
+    k.kids[q].vals = move out
+}
+
+/// Makes nests of what the workers gathered, for the columns of `out`, which has their rows one worker after the other.
+pub fn Context.finish_kept(mut cx: Context, p: Prog, move given: Vec<Vec<Kept>>, fed: Vec<u64>, mut out: Rows) needs { std.tasks.Tasks } {
+    let all: Vec<Vec<Kept>> = move given
+    // Without a file to read, no worker began.
+    if all.len() == 0 { all.push([]) }
+    for k in 0..p.keeps.len() {
+        let x: Keep = p.keeps[k]
+        let t: view Tree = p.trees[x.tree]
+        let shape: Vec<iceberg.Part> = t.shape[x.part..x.part + t.shape[x.part].size].to_vec()
+        let nest = Nest { dict: 0, shape: shape.clone(), names: [.None for _ in shape], kids: [] }
+        // Without a row there is no slot either.
+        for w in mut all { if w.len() <= k { w.push(Kept.new(shape.len())) } }
+        let sizes: Vec<Vec<u64>> = [[s.n for s in w[k].kids] for w in all]
+        for q in 0..shape.len() {
+            let cols: Vec<Vec<Col>> = []
+            let inner: Vec<u64> = iceberg.parts_of(shape, q)
+            let maps: Vec<Vec<i64>> = []
+            if shape[q].form == .Value && shape[q].typ.is_bytes() {
+                if t.names[x.part + q] is .Shared(d) { nest.names[q] = .Shared(d) } else {
+                    let each: Vec<parquet.StrTable> = []
+                    for w in mut all { each.push(std.mem.replace<parquet.StrTable>(mut w[k].words[q], parquet.StrTable.gone())) }
+                    // More than a dictionary holds needn't have one number each.
+                    let many: bool = each.any(|x: parquet.StrTable| -> bool { x.len() > pqwrite.DICT_VALUES })
+                    let (one, to) = if many && each.len() > 1 { parquet.StrTable.put_in_line(move each) } else { parquet.StrTable.unite(move each) }
+                    maps = move to
+                    nest.names[q] = .Shared(cx.add_dict(move one))
+                }
+            }
+            let before: i64 = 0
+            for i in 0..all.len() {
+                let s: scan.Slots = std.mem.replace<scan.Slots>(mut all[i][k].kids[q], scan.Slots {})
+                if shape[q].form is .List | .Map {
+                    for v in mut s.vals { v += before }
+                    before += sizes[i][inner[0]].to_i64()
+                } else if i < maps.len() { renumber_all(mut s.vals, maps[i]) }
+                // A struct has no values, but its nulls need rows.
+                if shape[q].form == .Struct && all.len() > 1 { grow_to(mut s.vals, s.n) }
+                let scan.Slots { vals, high, lens, nulls, valid, .. } = move s
+                let mine: Vec<Col> = [Col { typ: .Int, vals: move vals, high: move high, nulls: nulls, valid: move valid }]
+                if shape[q].form is .List | .Map { mine.push(Col { typ: .Int, vals: move lens }) }
+                cols.push(move mine)
+            }
+            let n: u64 = 0
+            for z in sizes { n += z[q] }
+            let width: u64 = cols[0].len()
+            let one: Vec<Col> = concat(move cols, width)
+            let lens: Vec<i64> = if width > 1 { std.mem.take(mut one[1].vals) } else { [] }
+            let Col { vals, high, nulls, valid, .. } = std.mem.replace<Col>(mut one[0], Col.new(.Int, 0))
+            nest.kids.push(scan.Slots { n: n, vals: move vals, high: move high, lens: move lens, nulls: nulls, valid: move valid })
+        }
+        nest.dict = cx.add_dict(parquet.StrTable.new())
+        out.cols[x.col].dict = nest.dict
+        let (row, before): (u64, i64) = (0, 0)
+        for i in 0..fed.len() {
+            for j in row..row + fed[i] { out.cols[x.col].vals[j] += before }
+            row += fed[i]
+            before += sizes[i][0].to_i64()
+        }
+        cx.nests.push(move nest)
+    }
+}
+
+// ---- Writing ----
+
+/// The entries of the first part's levels as they go down: the slot that each has, or -1 less the definition level where there is none.
+priv struct Levels {
+    priv at: Vec<i64>,
+    /// Empty when all are 0.
+    priv reps: Vec<u32>,
+}
+
+/// How a column's parts are written: what names their texts, and the number of rows.
+priv struct PartPlan {
+    priv names: Vec<Names>,
+    priv rows: u64,
+    priv opt: pqwrite.Options,
+}
+
+/// Encodes column `c` of `s` from its parts `all`: a chunk for each single value of it, in the rows `at.0..at.1` of `order`,
+/// or in those rows when that is empty. `x` has their slots, and `names` says which of the dictionaries `own` and `shared` has
+/// the texts of each part.
+priv fn put_parts(s: pqwrite.Schema, c: u64, x: Col, all: Vec<scan.Slots>, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+    let top = Levels { at: Vec.with_capacity<i64>(at.1 - at.0), reps: [] }
+    for i in at.0..at.1 {
+        let r: u64 = row_at(order, i)
+        top.at.push(if x.has(r) { x.vals[r] } else { -1 })
+    }
+    let must: bool = s.fields[c].required
+    if must && top.at.any(|p: i64| -> bool { !has_slot(all[0], p) }) { fail .Missing { name: s.fields[c].name.clone() } }
+    put_part(s, s.fields[c].nested, all, own, shared, PartPlan { names: names.clone(), rows: at.1 - at.0, opt: opt }, 0, top, 0, must, 0, mut sc, mut out)?
+}
+
+/// Writes part `i`. `def` is the level of what it is in, and `depth` how many lists that is in. With `always` it is never null.
+priv fn put_part(s: pqwrite.Schema, shape: Vec<iceberg.Part>, all: Vec<scan.Slots>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, w: PartPlan, i: u64, l: Levels, def: u32, always: bool, depth: u32, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) fails { pqwrite.WriteError } {
+    let x: view scan.Slots = all[i]
+    let here: u32 = if always { def } else { def + 1 }
+    match shape[i].form {
+        .Value => {
+            let e: pqwrite.Entries = entries_of_part(x, l, def, here, w.rows)
+            let none: parquet.StrTable = parquet.StrTable.new()
+            let t: Option<view parquet.StrTable> = table_of(own, shared, w.names[i])
+            if t is .Some(words) { unite_ids(mut e.vals, words) }
+            out.push(pqwrite.encode_chunk(s.leaves[out.len()], e, t ?? none, w.opt, mut sc)?)
+        }
+        .Struct => {
+            let some: Option<Levels> = if x.nulls { .Some(Levels { at: gaps_in(x, l.at, def), reps: l.reps.clone() }) } else { .None }
+            for q in iceberg.parts_of(shape, i) { put_part(s, shape, all, own, shared, w, q, if some is .Some(y) { y } else { l }, here, false, depth, mut sc, mut out)? }
+        }
+        .List | .Map => {
+            let next: Levels = levels_inside(x, l, def, here, depth + 1)
+            for q in iceberg.parts_of(shape, i) { put_part(s, shape, all, own, shared, w, q, next, here + 1, shape[i].form == .Map && q == i + 1, depth + 1, mut sc, mut out)? }
+        }
+    }
+}
+
+/// `at` with a gap at level `def` where a slot has no value.
+@overflow(wrap)
+priv fn gaps_in(s: scan.Slots, at: [i64], def: u32) -> Vec<i64> {
+    let gap: i64 = -1 - def.to_i64()
+    [if p < 0 || bit(s.valid, p.to_u64()) { p } else { gap } for p in at]
+}
+
+/// The entries inside the lists that the entries of `l` have: one for each element, and one for a list without any.
+@overflow(wrap)
+priv fn levels_inside(s: scan.Slots, l: Levels, def: u32, here: u32, depth: u32) -> Levels {
+    let n: u64 = 0
+    for p in l.at { n += if has_slot(s, p) { std.num.max(s.lens[p.to_u64()], 1).to_u64() } else { 1 } }
+    let out = Levels { at: Vec.with_capacity<i64>(n), reps: Vec.with_capacity<u32>(n) }
+    for e in 0..l.at.len() {
+        let p: i64 = l.at[e]
+        let rep: u32 = if l.reps.len() > 0 { l.reps[e] } else { 0 }
+        if !has_slot(s, p) || s.lens[p.to_u64()] == 0 {
+            out.at.push(if p < 0 { p } else if has_slot(s, p) { -1 - here.to_i64() } else { -1 - def.to_i64() })
+            out.reps.push(rep)
+            continue
+        }
+        let first: i64 = s.vals[p.to_u64()]
+        for k in 0..s.lens[p.to_u64()] {
+            out.at.push(first + k)
+            out.reps.push(if k == 0 { rep } else { depth })
+        }
+    }
+    out
+}
+
+/// The entries of single values: `here` is the level of one that is there, `def` of a null.
+@overflow(wrap)
+priv fn entries_of_part(s: scan.Slots, l: Levels, def: u32, here: u32, rows: u64) -> pqwrite.Entries {
+    let n: u64 = l.at.len()
+    let e = pqwrite.Entries { rows: rows, reps: l.reps.clone() }
+    if in_line(l.at, s) {
+        let from: u64 = l.at[0].to_u64()
+        e.vals = s.vals[from..from + n].to_vec()
+        if s.high.len() > 0 { e.high = s.high[from..from + n].to_vec() }
+        return e
+    }
+    e.vals.reserve(n)
+    let all: bool = true
+    for p in l.at { all = all && has_slot(s, p) }
+    if !all {
+        e.defs = [if has_slot(s, p) { here } else if p < 0 { (-1 - p).to_u32() } else { def } for p in l.at]
+    }
+    for p in l.at { if has_slot(s, p) { e.vals.push(s.vals[p.to_u64()]) } }
+    if s.high.len() > 0 { for p in l.at { if has_slot(s, p) { e.high.push(s.high[p.to_u64()]) } } }
+    e
+}
+
+/// Gives equal texts one number, if there may be a dictionary of them: workers number them on their own.
+priv fn unite_ids(mut ids: Vec<i64>, words: parquet.StrTable) {
+    if !words.may_repeat() || all_apart(ids, words) { return }
+    let to: Vec<i64> = Vec.filled<i64>(words.len(), -1)
+    let seen: parquet.StrTable = parquet.StrTable.new()
+    let first: Vec<i64> = []
+    for v in ids {
+        if to[v.to_u64()] >= 0 { continue }
+        let k: u64 = seen.intern(words.at(v.to_u64())).to_u64()
+        if k == first.len() { first.push(v) }
+        if first.len() > pqwrite.DICT_VALUES { return }
+        to[v.to_u64()] = first[k]
+    }
+    for v in mut ids { v = to[v.to_u64()] }
+}
+
+/// Whether a sample says that nearly all of the texts `ids` are different.
+priv fn all_apart(ids: [i64], words: parquet.StrTable) -> bool {
+    let drawn: Vec<u64> = pqwrite.drawn_rows(ids.len())
+    if drawn.len() == 0 { return false }
+    let (some, next): (parquet.StrTable, Vec<i64>) = (parquet.StrTable.new(), [])
+    let runs: u64 = 0
+    for i in drawn {
+        let one: [u8] = words.at(ids[i].to_u64())
+        next.push(some.intern(one).to_i64())
+        if i + 1 < ids.len() && std.slice.eq<u8>(one, words.at(ids[i + 1].to_u64())) { runs += 1 }
+    }
+    pqwrite.mostly_apart(move next, runs, ids.len())
+}
+
+/// [[put_column]] for a column of a table whose lists and structs are held by their parts. Whether `x` is one.
+pub fn Context.put_nest(cx: Context, s: pqwrite.Schema, c: u64, x: Col, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) -> bool fails { pqwrite.WriteError } {
+    let .Some(k) = cx.nest_of(x) else { return false }
+    put_parts(s, c, x, cx.nests[k].kids, cx.nests[k].names, [], cx.dicts, order, at, opt, mut sc, mut out)?
+    true
+}
+
+/// The same for what the worker gathered as output `c` of program `p`.
+pub fn Worker.put_kept(w: Worker, cx: Context, p: Prog, s: pqwrite.Schema, c: u64, col: u64, x: Col, order: Vec<u32>, at: (u64, u64), opt: pqwrite.Options, mut sc: pqwrite.Scratch, mut out: Vec<pqwrite.Chunk>) -> bool fails { pqwrite.WriteError } {
+    for k in 0..p.keeps.len() {
+        if p.keeps[k].col != col || k >= w.apart.len() { continue }
+        let (t, part): (view Tree, u64) = (p.trees[p.keeps[k].tree], p.keeps[k].part)
+        let names: Vec<Names> = [if t.names[part + q] is .Shared(d) { Names.Shared(d) } else if t.shape[part + q].form == .Value && t.shape[part + q].typ.is_bytes() { Names.Own(q) } else { Names.None } for q in 0..w.apart[k].kids.len()]
+        put_parts(s, c, x, w.apart[k].kids, names, w.apart[k].words, cx.dicts, order, at, opt, mut sc, mut out)?
+        return true
+    }
+    false
+}
