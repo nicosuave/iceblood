@@ -176,7 +176,7 @@ One run costs about 50 ns however few its rows, measured with 200 more instructi
 
 ### 1. Encoding and codec chosen per column
 
-See [above](#encodings). Related: [Oasis](https://arxiv.org/abs/2608.02268) on layout for lakehouse files, and [overlay bitmaps](https://www.vldb.org/pvldb/vol19/p3834-aluc.pdf) and [bit slicing](https://arxiv.org/abs/2608.26368), which need formats that other Iceberg readers can't read. Those would only fit a cache of ours or a sidecar.
+See [above](#encodings). Related: [Oasis](https://arxiv.org/abs/2608.02268) offloads Parquet decoding to an FPGA SmartNIC rather than changing lakehouse file layouts, and [overlay bitmaps](https://www.vldb.org/pvldb/vol19/p3834-aluc.pdf) and [bit slicing](https://arxiv.org/abs/2608.26368) need formats that other Iceberg readers can't read. Those would only fit a cache of ours or a sidecar.
 
 ### 2. Grouping tables that grow while running
 

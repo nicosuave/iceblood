@@ -16,7 +16,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood pkg fetch    # dependencies pinned in package.lock
-blood build iceblood.main --release -o iceblood
+pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
 
 This produces a single `iceblood` binary. Run `./iceblood --help` (and `./iceblood serve --help`) to list all options, or see [Command line](cli.md).
