@@ -15,6 +15,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
   builds answer differently. DuckDB's time to create its views is given apart. `N` is the number of rounds, `Q=q01,q02` picks queries.
 - `warm.py DIR BUCKET NAME=BIN..`: each query repeated in one process, `R` times.
 - `ib.sh BIN BUCKET args`: one run.
+- `workers.py BUCKET NAME=BIN..`: one scan with 1 to 16 workers (`W`): time, CPU, context switches, requests, bytes. `N` is the number of rounds, `SQL` the statement.
+  Start the store with `NET='latency-us=30000&jitter-us=0&conn-mbps=22&total-mbps=88' ./up.sh` for a scan that the link bounds.
 - `to_store.py SRC DST URL`: copies a lake made with a local path into the store and rewrites the paths in its metadata. A lake linked in
   as it is reads its data files from local disk. Check `network:` in `EXPLAIN ANALYZE` before quoting a time. Needs `fastavro`.
 - `many_manifests.py BUCKETS SOURCE TABLE NEW MANIFESTS FILES`: a table that lists the files of another one many times, to time planning. Needs
