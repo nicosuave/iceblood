@@ -6,6 +6,7 @@ numbers that outgrow the type their column was given at first.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,14 @@ QUERIES = [  # a query, options of COPY, what the rows are ordered by
     ("select r, s from {t}", "(row_group_size 100, compression zstd)", None),
     ("select cast(case when r = 1999999 then 'x' else '1' end as int) x from {t}", "", None),
 ]
+UNIONS = [  # branches that have to be written while they are read
+    ["select r, s from {t}", "select r + 5, 'q' from {t}"],
+    ["select r, r::decimal(9, 2) d from {t}", "select r, 0 from {t}", "select null, r::decimal(18, 2) / 4 from {t}"],
+    ["select r a, 'x' b from {t}", "select r::int, null from {t}", "select r::hugeint, s from {t}"],
+    ["select a.r, b.s from {t} a left join {t} b on a.r = b.r + 3", "select r, s from {t} where r % 5 > 0"],
+    ["select r k, count(*) n from {t} group by all", "select r, r::decimal(9, 0) from {t}"],
+    ["select r::decimal(5, 0) / 1000 k from {t} where r < 99999", "select r * 1000000 from {t}"],
+]
 DUCK = "import duckdb, sys; c = duckdb.connect(); c.execute('set threads = 4'); c.execute(f\"set memory_limit = '{sys.argv[2]}MB'\"); c.execute(sys.argv[1])"
 
 
@@ -57,7 +66,18 @@ def check(binary, d):
         wrong += not ok
         if not ok:
             print("WRONG", q, options, want, got, said.stderr[-300:])
-    print(f"{len(QUERIES)} queries, {wrong} wrong")
+    for branches in UNIONS:
+        q = " union all ".join(branches).format(t=t)
+        said = subprocess.run([binary, "--no-init", "--workers", "4", "--profile", f"copy ({q}) to '{out}'"], capture_output=True, text=True)
+        same = "select count(*), bit_xor(hash(x::varchar)) from {} x"
+        want = c.execute(same.format(f"({q})")).fetchone()
+        got = c.execute(same.format(f"read_parquet('{out}')")).fetchone() if said.returncode == 0 else None
+        # Each worker keeps less than a row group for the end.
+        kept = [int(n.replace(",", "")) for n in re.findall(r"into a table .*?([\d,]+) rows", said.stdout + said.stderr)]
+        if got != want or not kept or kept[-1] > 4 * 122880:
+            wrong += 1
+            print("WRONG", q, want, got, "rows kept", kept, said.stderr[-300:])
+    print(f"{len(QUERIES) + len(UNIONS)} queries, {wrong} wrong")
     return wrong
 
 

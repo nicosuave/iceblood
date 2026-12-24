@@ -1,7 +1,7 @@
 """unchanged.py BIN: tables that haven't changed aren't sent again, and one that has changed is always read anew. Runs a session and
 `iceblood serve` against ../writes/rest_catalog.py while other processes change its tables. Ends with an error if an answer is old, or
 if a table was sent more or less often than it should have been."""
-import contextlib, json, os, socket, subprocess, sys, tempfile, time, urllib.request
+import contextlib, json, os, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 import boto3
 import pyarrow as pa
@@ -90,6 +90,28 @@ def race(w):
     check('answers that miss a commit', old, [])
 
 
+def earlier(w, name):
+    """A server keeps earlier versions that were read, but a tag, a time or a table of the same name may stand for another one later."""
+    w.run('create table e (a int); insert into e values (1)')
+    first = w.ask("select max(snapshot_id) from e.snapshots")
+    w.run('insert into e values (2)')
+    w.run('alter table e create tag mark')
+    both = f"select 10 * (select count(*) from e at (version => {first})) + (select count(*) from e at (tag => 'mark')) as n"
+    now = "select count(*) as n from e at (timestamp => now()::timestamp)"
+    check(f'{name}: earlier versions', [w.ask(both) for _ in range(3)] + [w.ask(now) for _ in range(2)], [12] * 3 + [2] * 2)
+    # More versions than are kept, so that one falls out in a statement that also reads another.
+    many = f"select 10 * (select count(*) from e at (timestamp => now()::timestamp)) + (select count(*) from e at (version => {first})) as n"
+    check(f'{name}: many earlier versions', {w.ask(many) for _ in range(40)}, {21})
+    w.run('insert into e values (3)')
+    check(f'{name}: earlier versions after a change', [w.ask(both), w.ask(both), w.ask(now)], [12, 12, 3])
+    w.run('alter table e create or replace tag mark')
+    check(f'{name}: a tag that moved', [w.ask(both), w.ask(both)], [13, 13])
+    w.run('drop table e; create table e (a int); insert into e values (1), (2), (3), (4)')
+    try: got = w.ask(both)
+    except urllib.error.HTTPError: got = 'refused'
+    check(f'{name}: a snapshot of a dropped table', got, 'refused')
+
+
 def ahead(w, name, expected):
     """Later statements of a session run on the metadata they have while the catalog is asked, so they open no table first."""
     out = w.home + '/profile.json'
@@ -122,6 +144,7 @@ def main():
             try:
                 tables(w, name, reuses)
                 if name in ('tags', 'no tags', 'keys for an hour'): race(w)
+                earlier(w, name)
                 ahead(w, name, name not in ('keys for a minute', 'keys that may run out'))
             finally: w.close()
     print('wrong:', bad); sys.exit(bad > 0)
