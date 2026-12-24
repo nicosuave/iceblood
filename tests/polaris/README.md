@@ -10,6 +10,8 @@ Runs iceblood against [Apache Polaris](https://polaris.apache.org), with moto as
 `all.sh` sets the catalog up with an `init.sql`, then runs `changes.py` of [../lakekeeper](../lakekeeper/README.md) and
 `dml_random.py`, `ddl_random.py` and `writers_race.py` of [../writes](../writes/README.md).
 
+`transactions_http.py` commits and rolls back a transaction over two tables through `iceblood serve`.
+
 `storm.py` has many writers change one table through `lossy.py`, a proxy that loses, delays and refuses a third of all
 commits, while one writer in seven is killed. No row may be lost or doubled, and no file that the table names may be gone.
 Then the writers move money between accounts, in transactions over three tables that must agree at the end.
