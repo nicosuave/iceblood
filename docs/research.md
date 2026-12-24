@@ -362,11 +362,11 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| MM1 | One process-wide total against the limit (CH `MemoryTracker`, V pools) | CH fails an allocation only after shrinking caches; V only the root pool checks | **Missing:** `Context.room` is a fixed share per worker and branch |
-| MM2 | Cache inside the limit, evicted before anything spills (D eviction queues, CH `PageCache::autoResize`) | CH sizes it from the peak of other memory over a window, so it doesn't oscillate | **Missing:** `--cache-memory` is set apart and never shrinks |
-| MM3 | Correct the total from what the system reports (CH `MemoryWorker`, every 50 to 100 ms) | Reserves the last tick's growth; on macOS compare `phys_footprint`, not the resident size | **Missing** |
+| MM1 | One process-wide total against the limit (CH `MemoryTracker`, V pools) | CH fails an allocation only after shrinking caches; V only the root pool checks | Built: `Pool.govern` compares the private memory of the process with `--memory`, `Context.gathered` totals what workers hold. **Differs:** nothing is reserved before an allocation; a query fails at 125% of the limit plus 512 MB |
+| MM2 | Cache inside the limit, evicted before anything spills (D eviction queues, CH `PageCache::autoResize`) | CH sizes it from the peak of other memory over a window, so it doesn't oscillate | Built: the cache gets what the rest leaves of 90% of the limit (`judge`). **Differs:** sized from the last sample, not from a window, as nothing is evicted before the process is that large |
+| MM3 | Correct the total from what the system reports (CH `MemoryWorker`, every 50 to 100 ms) | Reserves the last tick's growth; on macOS compare `phys_footprint`, not the resident size | Built: `RssAnon`, `phys_footprint`, or committed private bytes on Windows, every 10 ms. **Differs:** the growth of the last tick isn't reserved |
 | MM4 | Headroom for untracked memory (TR 30% of the heap, DataFusion about 10%) | | **Differs:** half of the budget is kept for merging, none for what isn't tracked |
-| MM5 | Return freed memory during a query (D: freed reaches 1/16 of the limit and used plus freed exceeds it) | Not on every free, as it costs page faults | **Partly:** `malloc_trim` on Linux, only between a server's queries |
+| MM5 | Return freed memory during a query (D: freed reaches 1/16 of the limit and used plus freed exceeds it) | Not on every free, as it costs page faults | **Partly:** `malloc_trim` near the limit, at most every 200 ms, and between a server's queries; `malloc_zone_pressure_relief` on macOS, which does nothing in xzone malloc |
 | MM6 | `mmap` and `munmap` for large buffers (V) | Large contiguous allocations only | **Missing.** The only way on macOS that doesn't depend on the version: `malloc_zone_pressure_relief` is a stub in xzone malloc |
 | MM7 | Spill the largest holder (V arbitration, Photon, Umami) | Reserve before a batch, where spilling is allowed, then allocate without | **Missing:** each worker spills itself past its share |
 | MM8 | count(distinct) partitioned by value (D by group and value, CH `RadixUniqExactTransform`) | Deduplicate buffers as they fill; a local set first, for few values; a slot hash independent of the partition's | **Missing:** pairs are cut by group first |
@@ -420,19 +420,20 @@ From [Parquet decoding, encodings and file layout](research/parquet-decoding.md)
 
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
-| PD1 | Strings of `DELTA_LENGTH_BYTE_ARRAY` taken from the page with their lengths (D `DeltaLengthByteArrayDecoder`) | Lengths checked against the page | **Differs:** rewritten as plain values, then copied again. 1.6 to 1.9 times slower than D, and our writer's choice for text without a dictionary. Trial: 32.2 to 17.3 ns a row (`tests/parquet-decoding/split-and-lengths.patch`) |
-| PD2 | Levels to offsets without an array for each kind (Velox 17993) | | **Missing:** two 32-bit arrays, checked, copied and scanned. Lists 1.3 to 2.0 times slower than D |
+| PD1 | Strings of `DELTA_LENGTH_BYTE_ARRAY` taken from the page with their lengths (D `DeltaLengthByteArrayDecoder`) | Lengths checked against the page | Built: `PageMode.Lengths` in `parquet/cursor.blood`. The strings of a batch are copied at once. 31.9 to 16.4 ns a row, with 1% selected 25.0 to 7.8; D takes 18.0 and 14.1. |
+| PD2 | Levels to offsets in bulk (Velox 17993) | | **Differs:** still two 32-bit arrays, as Blood has no PEXT, but checked, copied and counted by whole batches, and a batch without null or empty lists takes its offsets from the repetition levels alone (`full_lists` in `scan/apart.blood`). `sum(len(l))` 29.7 to 13.0 ns a row, D 17.7; `sum(l[1])` 38.1 to 19.7, D 20.3 to 24.3; with 1% of rows selected 41.6 to 20.3, D 24.3 |
 | PD3 | Stop unpacking a page after its last selected row (Velox 17990 for delta) | | **Missing:** pages are decompressed whole, delta pages decoded whole (C13) |
 | PD4 | Unknown encodings and codecs fail only the chunk that has them | The page header's encoding counts, not the footer's list | Built: `Encoding.Unknown` and `CompressionCodec.Unknown` carry the code, and only a page of it fails. D 2.0.1 refuses the file |
-| PD5 | `BYTE_STREAM_SPLIT` in blocks (Velox 17992, D) | | **Differs:** byte by byte, 2.0 times slower than D. Trial: 7.8 to 3.2 ns a row, same patch |
+| PD5 | `BYTE_STREAM_SPLIT` in blocks (Velox 17992, D) | | Built: `join_eight` and `join_four` in `parquet/encoding/rewrite.blood` transpose 8 values at a time in 64-bit registers; other widths go stream by stream. Doubles 8.8 to 2.8 ns a row, D 3.3; floats 4.8 to 3.8, D 2.4 |
 | PD6 | ALP, encoding 10 (Parquet 2.14.0, parquet-rs 60) | Exceptions are patched in after unpacking and lie outside a vector's bounds | Built for reading: `encoding/alp.blood`, 9.4 ns a value on one core against 3.5 for plain. **Differs:** rewritten as plain values, no filter on the packed integers. Not written |
 | PD7 | Row groups large enough for remote reads | parquet-java 128 MB, parquet-rs 1,048,576 rows | **Differs:** 262,144 rows, as fast as larger ones on `s3sim`. `COPY` takes D's 122,880, which costs 10 to 25% there |
 | PD8 | `length(s)` and comparisons with `''` from lengths alone (D `byte_array_length_column_reader`) | | **Missing** |
 | PD9 | Iceberg's `write.parquet.row-group-size-bytes`, `page-size-bytes`, `page-row-limit`, `dict-size-bytes` | | **Missing:** ignored |
 | PD10 | Footer decoded for the projected columns only (arrow-rs 57) | | **Missing** |
-| PD11 | Delta values unpacked and summed in one step (Velox 17728) | Four values from a 64-bit load, widths up to 16 | **Missing.** 1.2 to 1.4 times slower than D; joining our two loops as they are gained nothing |
+| PD11 | Delta values unpacked and summed in one step (Velox 17728) | Four values from a 64-bit load, widths up to 16 | Built: `add_deltas` in `parquet/encoding/delta.blood`, one value from each unaligned 64-bit load for widths up to 57. INT64 keys 4.3 to 2.8 ns a row, D 3.2; INT32 4.8 to 2.9, D 3.6. **Differs:** no skipping inside a page (C13) |
 | PD12 | Filters inside the run and dictionary decoder (CH 123618) | No gain when very few rows pass | **Differs:** C6 and C10 filter codes after unpacking |
 | PD13 | `SizeStatistics` and `nan_count` written (Parquet 2.10, 2.13) | | **Missing** |
+| PD15 | LZ4 pages unpacked in place, at the size their header gives | The size is within what the compressed bytes can stand for and within the memory budget | Built: 7.8 to 4.1 ns a row, D 5.0. Before, `lz4.decompress_block` grew its output without the fast loops, and the page was copied |
 | PD14 | FSST or OnPair, PFOR, modular footer | Drafts without ids | Not built on purpose until the format has them |
 
 ## Object storage connections and caches

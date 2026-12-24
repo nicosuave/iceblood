@@ -2,7 +2,7 @@
 
 *Written on 24 December 2026. Timings marked "measured" come from [tests/parquet-decoding](../../tests/parquet-decoding/README.md): iceblood at 9c26148 against DuckDB 2.0.1 on a 4-core x86-64 container. All other numbers are the authors' own. The status of each technique is in [the list](../research.md#parquet-decoding-and-layout).*
 
-In full scans, iceblood decodes plain, dictionary and Zstandard columns at or above DuckDB's speed. It is 1.3 to 2.0 times slower on `BYTE_STREAM_SPLIT`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, LZ4 and lists. Our own writer picks `DELTA_LENGTH_BYTE_ARRAY` for text without a dictionary. A trial patch puts it and `BYTE_STREAM_SPLIT` ahead of DuckDB.
+In full scans, iceblood decodes plain, dictionary and Zstandard columns at or above DuckDB's speed. It is 1.3 to 2.0 times slower on `BYTE_STREAM_SPLIT`, `DELTA_LENGTH_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, LZ4 and lists. Our own writer picks `DELTA_LENGTH_BYTE_ARRAY` for text without a dictionary. A trial patch, since merged, puts it and `BYTE_STREAM_SPLIT` ahead of DuckDB.
 
 Row group size turned out to matter less than expected: between 262,144 and 4,194,304 rows, remote scans take the same time within about 10%.
 
@@ -29,7 +29,7 @@ Ordered by expected gain on remote Iceberg tables: how common the data is, times
 
 ### Flat columns
 
-One worker, 8 M rows, nanoseconds per row, best of 4. The filter is on a second, scattered plain column, whose cost is included. "Trial" is the patch beside the scripts.
+One worker, 8 M rows, nanoseconds per row, best of 4. The filter is on a second, scattered plain column, whose cost is included. "Trial" is the patch that was merged later.
 
 | Encoding, codec | Rows selected | iceblood | Trial | DuckDB |
 |---|---|---:|---:|---:|
