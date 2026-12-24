@@ -266,7 +266,55 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `latest`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`, `few-rows`) |
+| `--without NAMES` | none | Comma-separated list of [optimizations](#optimizations-for---without) to disable for differential testing |
+
+### Optimizations for `--without`
+
+| Name | Optimization |
+|---|---|
+| `ahead` | Footers of later scans are fetched beside the first |
+| `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
+| `bar` | The scan stops looking at rows that can't be among the first of an order |
+| `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `counts` | Counts and columns of one value come from metadata |
+| `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
+| `early-groups` | The right side of a left join is grouped before it is joined |
+| `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
+| `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
+| `extracts` | Values are extracted from JSON columns below joins, not above them |
+| `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
+| `fewer-keys` | Group keys computed from other keys are computed after grouping |
+| `fuse` | Totals over the same tables are computed in one reading |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
+| `id-texts` | Counts distinct UUIDs that are stored as text by their 128 bits |
+| `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
+| `kept-sides` | A limit over left joins also limits their left side |
+| `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
+| `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
+| `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
+| `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
+| `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
+| `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
+| `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
+| `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
+| `plainly` | Filters said more plainly, so that they compare columns with constants |
+| `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
+| `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them |
+| `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
+| `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
+| `semi` | Joins that only check for a match become semi joins |
+| `share` | Scans that read the same rows run once |
+| `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
+| `some-groups` | Only as many groups as an unordered limit asks for are made |
+| `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
+| `text-index` | Text indexes say which rows can have the words that a filter wants |
+| `together` | The groupings that the sides of a union end in run side by side |
+| `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
+| `whole-windows` | Windows over whole partitions become groupings where repeated rows don't count |
+| `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
+| `winners` | The first rows of an order are found before their other columns are read, over one table |
 
 ## Caching
 
