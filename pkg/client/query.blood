@@ -27,6 +27,8 @@ pub struct QueryOptions {
     pub codec: Codec = .Auto,
     /// The caller's span, as in the W3C header `traceparent`, or empty.
     pub trace_parent: str = "",
+    /// Transaction id from [[Client.begin]], or empty.
+    pub transaction: str = "",
 }
 
 /// What the server says about itself.
@@ -38,6 +40,8 @@ pub struct ServerInfo {
     pub max_streams: u64,
     /// Whether queries may have parameters.
     pub parameters: bool,
+    /// Whether the server supports transactions.
+    pub transactions: bool = false,
 }
 
 pub struct Client {
@@ -48,6 +52,8 @@ pub struct Client {
     /// Open connections with nothing to do.
     priv idle: Vec<Link>,
     priv scratch: Scratch,
+    /// Requests sent twice because an idle connection had closed.
+    priv resent: u64,
 }
 
 /// One small request.
@@ -59,6 +65,8 @@ pub struct Request {
     pub body: str = "",
     /// The values of the parameters in a body of SQL: an Arrow stream of one row. Empty when there are none.
     pub parameters: Vec<u8> = [],
+    /// Transaction id, or empty.
+    pub transaction: str = "",
 }
 
 @derive(Eq, Show)
@@ -73,6 +81,10 @@ priv const MAX_CALLS: u64 = 16
 /// Idle connections kept for later.
 priv const MAX_IDLE: u64 = 16
 priv const CALL_NS: u64 = 60_000_000_000
+/// Timeouts of begin, and of commit and rollback.
+priv const BEGIN_NS: u64 = 90_000_000_000
+priv const END_NS: u64 = 660_000_000_000
+priv const END_TRIES: u64 = 3
 /// How long a dropped result may hold up its caller.
 priv const FAREWELL_NS: u64 = 2_000_000_000
 priv const MAX_ANSWER: u64 = 1_073_741_824
@@ -89,7 +101,7 @@ pub fn Client.connect(cfg: Config) -> (Client, ServerInfo) needs { client.Host }
         if cfg.token.byte(i) <= ' ' || cfg.token.byte(i) >= 127 { fail Error.new(.Invalid, "the token has a blank or a character that isn't ASCII") }
     }
     let server: Server = resolve(cfg.url, cfg.ca_pem)?
-    let c = Client { server: server, token: cfg.token.clone(), parameters: false, poller: open_poller()?, idle: [], scratch: Scratch.new() }
+    let c = Client { server: server, token: cfg.token.clone(), parameters: false, poller: open_poller()?, idle: [], scratch: Scratch.new(), resent: 0 }
     let info: Result<ServerInfo, Error> = try { c.info()? }
     match info {
         .Ok(i) => {
@@ -110,7 +122,7 @@ priv fn Client.info(mut c: Client) -> ServerInfo needs { client.Host } fails { E
         .Some(ServerInfo {
             name: j.field("name")?.as_str()?, version: j.field("version")?.as_str()?, protocol: j.field("protocol")?.as_i64()?,
             max_streams: std.num.max(j.i64_or("max_streams", 1)?, 1).to_u64(),
-            parameters: j.bool_or("parameters", false)?,
+            parameters: j.bool_or("parameters", false)?, transactions: j.bool_or("transactions", false)?,
         })
     } catch { _ => .None }
     let .Some(i) = info else { fail protocol("${authority(c.server.address)} isn't an iceblood server") }
@@ -120,7 +132,7 @@ priv fn Client.info(mut c: Client) -> ServerInfo needs { client.Host } fails { E
 
 /// Another client of the same server, with connections of its own. Nothing is sent.
 pub fn Client.twin(c: Client) -> Client needs { std.sys.Poll } fails { Error } {
-    Client { server: c.server.clone(), token: c.token.clone(), parameters: c.parameters, poller: open_poller()?, idle: [], scratch: Scratch.new() }
+    Client { server: c.server.clone(), token: c.token.clone(), parameters: c.parameters, poller: open_poller()?, idle: [], scratch: Scratch.new(), resent: 0 }
 }
 
 pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
@@ -158,6 +170,7 @@ priv fn Client.request(c: Client, r: Request, extra: str) -> std.bytes.Bytes {
     let head: str = "${r.method} ${a.base}${r.path} HTTP/1.1\r\nHost: ${authority(a)}\r\nUser-Agent: iceblood\r\n$extra"
     if c.token.len() > 0 { head = "${head}Authorization: Bearer ${c.token}\r\n" }
     if r.method == "POST" { head = "${head}Content-Type: application/sql; charset=utf-8\r\nContent-Length: ${r.body.len() + r.parameters.len()}\r\n" }
+    if r.transaction.len() > 0 { head = "${head}Iceblood-Transaction: ${r.transaction}\r\n" }
     if r.parameters.len() > 0 { head = "${head}Iceblood-Sql-Length: ${r.body.len()}\r\n" }
     let out = std.bytes.Bytes.new()
     out.push_str("$head\r\n${r.body}")
@@ -177,6 +190,62 @@ pub fn Client.call(mut c: Client, r: Request) -> Answer needs { client.Host } fa
     if a.status >= 400 { fail read_error(a.status, a.body) }
     a
 }
+
+/// Begins a transaction. Returns its id.
+pub fn Client.begin(mut c: Client) -> str needs { client.Host } fails { Error } {
+    let all: Vec<Answer> = c.call_within([Request { method: "POST", path: "/v1/transaction" }], BEGIN_NS)?
+    let .Some(a) = all.try_pop() else { fail protocol("no answer came") }
+    if a.status >= 400 { fail read_error(a.status, a.body) }
+    let id: str = try { std.json.Cursor.new(a.body).field("id")?.as_str()? } catch { _ => fail protocol("the server began a transaction without an id") }
+    // Sent as a header value, so reject anything that could inject one.
+    if id.len() == 0 || id.len() > 64 || !is_plain(id) { fail protocol("the server began a transaction with an id that can't be used") }
+    id
+}
+
+priv fn is_plain(id: str) -> bool {
+    for x in std.bytes.of_str(id) {
+        let l: u8 = std.text.ascii_lower(x)
+        if !((l >= 'a' && l <= 'z') || (x >= '0' && x <= '9') || x == '-' || x == '_') { return false }
+    }
+    true
+}
+
+/// Commits or rolls back a transaction. Retries after a lost response: the server records outcomes, which makes the
+/// request idempotent.
+pub fn Client.end(mut c: Client, id: str, commit: bool) needs { client.Host } fails { Error } {
+    let r = Request { method: "POST", path: if commit { "/v1/transaction/commit" } else { "/v1/transaction/rollback" }, transaction: id.clone() }
+    let was: Error = io("no answer came")
+    // Whether an earlier attempt may have reached the server.
+    let lost: bool = false
+    let resent: u64 = c.resent
+    for _ in 0..END_TRIES {
+        let got: Result<Vec<Answer>, Error> = try c.call_within([r.clone()], END_NS)
+        match got {
+            .Err(e) => {
+                was = e.clone()
+                lost = true
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            .Ok(all) => {
+                if all.len() == 0 { continue }
+                if all[0].status < 400 { return }
+                let e: Error = read_error(all[0].status, all[0].body)
+                // 503: still in progress.
+                if e.status != 503 {
+                    // The server has no outcome any more, or restarted.
+                    if commit && e.status == 404 && (lost || c.resent != resent) { fail unsure(e.message) }
+                    fail e
+                }
+                was = e
+                std.sys.Clock.sleep(std.time.millis(1000))
+            }
+        }
+    }
+    if !commit || was.status > 0 { fail was }
+    fail unsure(was.message)
+}
+
+priv fn unsure(why: str) -> Error { Error { kind: .Io, message: "commit outcome unknown: $why", sqlstate: CUT } }
 
 /// Sends many small requests side by side and returns their answers in order, whatever their status.
 pub fn Client.call_all(mut c: Client, rs: Vec<Request>) -> Vec<Answer> needs { client.Host } fails { Error } {
@@ -260,6 +329,7 @@ priv fn start_call(mut c: Client, mut l: Link, token: u64, r: Request) needs { s
 /// as a request leaves, which says nothing about the request, so that is tried again. Once.
 priv fn redial(mut c: Client, mut l: Link) needs { client.Host } fails { Error } {
     if !l.reused || l.heard { fail io("the connection to ${authority(c.server.address)} was lost") }
+    c.resent += 1
     replace_link(mut c, mut l)?
 }
 
@@ -328,7 +398,7 @@ priv fn accept(codec: Codec, rtt_ns: u64) -> str {
 pub fn Client.query(mut c: Client, sql: str, parameters: Vec<u8>, id: str, o: QueryOptions) -> Query needs { client.Host } fails { Error } {
     if parameters.len() > 0 { c.want_parameters()? }
     let extra: str = "${accept(o.codec, c.server.rtt_ns)}Iceblood-Query-Id: $id\r\nIceblood-Max-Streams: ${std.num.max(o.max_streams, 1)}\r\n${if o.trace_parent.len() > 0 { "traceparent: ${o.trace_parent}\r\n" } else { "" }}"
-    let text: std.bytes.Bytes = c.request(Request { method: "POST", path: "/v1/query", body: sql.clone(), parameters: parameters.clone() }, extra)
+    let text: std.bytes.Bytes = c.request(Request { method: "POST", path: "/v1/query", body: sql.clone(), parameters: parameters.clone(), transaction: o.transaction.clone() }, extra)
     let q = Query { id: id.clone(), rows: .None, streams: [], turn: 0, poller: open_poller()?, events: [], scratch: Scratch.new(), done: false }
     let r: Result<(), Error> = try { start_query(mut c, mut q, text)? }
     if r is .Err(e) {
