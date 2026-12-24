@@ -17,6 +17,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `repeats.py`: many queries of a session about tables with hundreds of files, compared with DuckDB and with a process for each, for what is kept of manifests.
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
+- `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, and `length`, `=` and `<>` of texts without a dictionary. Makes its own file.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
 - leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. Seed 1 has the known difference below.
 - anymatch.py (`BIN SEED N`): groups with two or three left joins, one of which has to have a match, over the tables of mk.py. Best on a build of tiny.sh.

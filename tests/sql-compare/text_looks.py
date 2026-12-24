@@ -1,0 +1,47 @@
+"""Random conditions over several text columns against DuckDB: most of them drop nearly all rows by one column, so that the pages of
+the others are read late or not at all. Also `length`, `=` and `<>` of texts without a dictionary, in ASCII and beyond, with nulls:
+python3 tests/sql-compare/text_looks.py BIN SEED N"""
+import csv, io, os, random, subprocess, sys, tempfile
+import duckdb
+
+BIN, SEED, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+rnd = random.Random(SEED)
+place = os.path.join(tempfile.mkdtemp(), 't.parquet')
+con = duckdb.connect()
+con.execute(f"select setseed({(SEED % 100) / 100})")
+con.execute(f"""copy (select i, i % 7 g,
+  case when random() < .1 then '' when random() < .05 then null when i % 20000 < 9000 and random() < .02 then 'über ' || md5(i::varchar) || 'ß日' else 'http://' || md5(i::varchar) || '/' || repeat('x', (random() * 40)::int) end a,
+  case when random() < .0005 then 'needle ' || i when random() < .3 then '' else 'title ' || md5((i * 3)::varchar) || case when random() < .001 then 'é' else '' end end b,
+  case when random() < .8 then '' else 'word ' || (random() * 50)::int end c,
+  case when random() < .5 then md5((i // 3)::varchar) end d
+  from range(120000) t(i)) to '{place}' (format parquet, compression snappy, dictionary_size_limit 2000, row_group_size {rnd.choice([30000, 120000])})""")
+
+def ours(q, *more):
+    p = subprocess.run([BIN, '--no-init', *more, q], capture_output=True, text=True)
+    return list(csv.reader(io.StringIO(p.stdout)))[1:] if p.returncode == 0 else p.stderr[:300]
+
+def cond():
+    x = rnd.choice('abcd')
+    rare = f"b like '%{rnd.choice(['needle', 'needle 1', 'le 77', 'é', 'abc', 'title%99'])}%'"
+    return rnd.choice([rare, rare, rare, f"{x} <> ''", f"{x} = ''", f"{x} not like '%{rnd.choice(['a1', 'x', 'needle', 'ß', '日'])}%'", f"{x} is not null", f"{x} is null", f"{x} in ('', 'word 7', 'word 8')",
+        f"length({x}) > {rnd.choice([0, 6, 40, 60])}", f"{x} <> 'word 3'", f"{x} = 'word 3'", f"a like 'ü%'", f"{x} >= 'http://f'", f"i % 3 = 1", f"i > {rnd.randint(0, 120000)}", "a <> b", f"({x} = '' or g = 3)", f"{x} not in ('word 1', '')", f"lower({x}) <> 'word 5'"])
+
+wrong = 0
+for _ in range(N):
+    where = ' and '.join(cond() for _ in range(rnd.randint(1, 4)))
+    x, y = rnd.choice('abcd'), rnd.choice('abcd')
+    q = rnd.choice([
+        f"select g, count(*), min({x}), max({y}), sum(length({x})) from t where {where} group by g order by g",
+        f"select count(*), count({x}), sum(length({x})), avg(length({y})), sum(strlen({y})) from t where {where}",
+        f"select i, {x}, length({y}) from t where {where} order by i limit 20",
+        f"select {x}, count(*) n, count(distinct i) from t where {where} group by {x} order by n desc, {x} nulls last limit 5",
+        f"select sum(length({x})), count(*) filter ({x} = ''), count(*) filter ({y} <> '') from t where {where}",
+    ]).replace('from t', f"from '{place}'")
+    want = [['NULL' if v is None else str(v) for v in r] for r in con.execute(q).fetchall()]
+    for more in ([], ['--without', 'screen']):
+        got = ours(q, *more)
+        if isinstance(got, str) or [[v or '' for v in r] for r in got] != want:
+            wrong += 1
+            print('WRONG', more, q, '\n  ours', str(got)[:400], '\n  duck', str(want)[:400])
+print(f'seed {SEED}: {N} queries, {wrong} wrong')
+sys.exit(wrong > 0)
