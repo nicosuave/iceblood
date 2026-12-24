@@ -123,7 +123,7 @@ try:
     a,_=ask(port,q); check('no hint: answer',a,['1999002,2002']); a,w=ask(port,q); check('no hint, again: answer',a,['1999002,2002']); check('no hint, again: waits',len(w),1)
     t.append(more); a,_=ask(port,q); check('no hint, a new version: answer',a,['1999003,2003'])
     # Cached metadata, uncached data: validation and the data read share one round trip.
-    LISTS=False; t=table('wide',1,600000); ask(port,'select count(*),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
+    LISTS=False; t=table('wide',1,600000); ask(port,'select count(b),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
     # Parquet file overwritten in place.
     f="read_parquet('s3://wh/plain/p0.parquet')"; q=f'select sum(a),count(*) from {f}'; a,_=ask(port,q); check('a file: answer',a,total(1000)); a,w=ask(port,q); check('a file, again: answer',a,total(1000)); check('a file, again: waits',len(w),1)
     pq.write_table(pa.table({'a':pa.array([7]*1000,pa.int64())}),R+'wh/plain/p0.parquet'); a,_=ask(port,q); check('a file written over: answer',a,['7000,1000'])
@@ -145,4 +145,8 @@ os.utime(d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro',(time.time()+60,
 a,w,_=run(Q.format('few')); check('a wrong newest list: answer',a,total(5000)); check('a wrong newest list: waits before data',w,1)
 LISTS=False
 for n,rows,waits in ('one',1000,3),('few',5000,4): a,w,_=run(Q.format(n)); check(f'{n} without listing: answer',a,total(rows)); check(f'{n} without listing: waits before data',w,waits)
+# Metadata has these counts: the footers of the files aren't read, and for a whole table no manifest either.
+for q,n in ('count(*) from few',0),('count(*) from few where a>=0',5),('count(a) from few',5):
+    LOG.clear(); a=run_all('select '+q); check(f'{q}: answer',a,['5000']); paths=[p.split('?')[0] for w in waves() for p in w]
+    check(f'{q}: data files read',sum('/data/' in p for p in paths),0); check(f'{q}: manifests read',sum(p.endswith('.avro') and 'snap-' not in p for p in paths),n)
 shutil.rmtree(ROOT); sys.exit(bad>0)

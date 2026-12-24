@@ -252,7 +252,7 @@ ALTER TABLE sales.orders WRITE ORDERED BY region, placed_at DESC;
 | `rewrite_data_files` | Compacts small files, splits oversized files, applies deletes, and optionally sorts rows (see [Compaction](#compaction)) |
 | `rewrite_position_delete_files` | Consolidates position delete files per partition (or upgrades them to deletion vectors on v3) |
 | `convert_equality_deletes` | Converts equality delete files into position deletes to avoid key-lookup overhead at read time (iceblood extension) |
-| `expire_snapshots` | Expires old snapshots and deletes unreferenced files (default: older than 5 days; preserves current snapshot and all branch/tag targets). `clean_expired_metadata` also prunes unused schemas and partition specs |
+| `expire_snapshots` | Expires old snapshots and deletes unreferenced files (default: older than 5 days; preserves current snapshot and all branch/tag targets). `clean_expired_metadata` also prunes schemas and partition specs that no kept snapshot, equality delete or partition field needs |
 | `remove_orphan_files` | Deletes files under the table root unreferenced by any snapshot and older than 3 days (intervals <24h are rejected to protect in-flight writers). Pass `dry_run => true` to preview |
 | `rewrite_manifests` | Rewrites manifest files grouped/sorted by partition (or `sort_by`) to minimize manifest reads during planning |
 | `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot` | Reset the table's current snapshot to an earlier state |
@@ -279,6 +279,7 @@ Default strategy is `binpack` (preserves row order). Use `strategy => 'sort'` to
 | `zorder(a, b)` | Multi-dimensional clustering (slightly less locality than Hilbert) |
 
 - **Options** (standard Iceberg defaults): `target-file-size-bytes`, `min-file-size-bytes`, `max-file-size-bytes`, `min-input-files`, `max-file-group-size-bytes`, `delete-file-threshold`, `delete-ratio-threshold`, `rewrite-all`, `remove-dangling-deletes`, `partial-progress.enabled`, `partial-progress.max-commits`, and `output-spec-id`.
+- **Selection**: Per partition, files outside the size bounds are rewritten if there are at least `min-input-files` of them or they exceed the target size together, and only if fewer files result, so repeated calls converge. Oversized files and files past a delete threshold are always rewritten.
 - **Filtering & partition evolution**: `where` restricts compaction to matching files. Files written under older partition specs are migrated to the current spec (or `output-spec-id`).
 - **Branches**: Pass `branch => 'dev'` (or target `orders.branch_dev`) for `rewrite_data_files`, `rewrite_position_delete_files`, and `rewrite_manifests`.
 - **Concurrent writers**: Safe alongside active writers—concurrent row deletes against a file being compacted are re-applied to the compacted output (and v3 row IDs are preserved). If a concurrent commit replaces a target file or introduces equality deletes during a partition-spec migration, compaction aborts cleanly without corrupting the table.
