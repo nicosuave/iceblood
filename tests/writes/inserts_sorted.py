@@ -33,7 +33,7 @@ for round in range(rounds):
     db.execute(f"copy (select {', '.join(f'({e})::{t} as {c}' for c, (t, e) in COLUMNS.items())} from (select i, {n} as n, ({h})::bigint as h from range({n}) r(i))) to '{dir}/in.parquet' (format parquet)")
     keys = rnd.sample([c for c in COLUMNS if c != "id"], rnd.choice([1, 1, 2, 3]))
     by = [f"{k} {rnd.choice(['asc', 'desc'])} nulls {rnd.choice(['first', 'last'])}" for k in keys]
-    memory = rnd.choice([4000, 4000, 300])
+    memory = rnd.choice([4000, 4000, 300, 120])
     sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}); insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
     p = subprocess.run([ice, "--no-init", "--folder", dir, "--memory", str(memory), sql], capture_output=True, text=True)
     what = f"{n} rows, {memory} MB, order by {', '.join(by)}"
