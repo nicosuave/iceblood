@@ -38,10 +38,6 @@ The [design](design.md) came before them; rows that come from it say "design" an
 New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too.
 Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
-Worker counts, idle workers and I/O apart from decoding: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
-
-Worker counts, idle workers and I/O apart from decoding: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
-
 ## Bytes read against DuckDB 2.0.1
 
 TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` with 20 ms to first byte. Single runs.
@@ -102,23 +98,6 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2 |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
 | R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it matters only on networks with jumbo frames. D's is an open pull request |
-
-## Worker and I/O scheduling
-
-Ranked by expected gain. Sources, commits and measurements: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
-
-| # | Technique and source | Safeguards in the source | Status |
-|---|---|---|---|
-| H1 | Idle workers block and are woken per unit of work (D `task_scheduler.cpp`, CH `ExecutorTasks.cpp`) | D checks for completion under the completion's own lock before it parks. CH wakes one thread, which wakes the next | **Missing:** an idle worker sleeps 50 µs and rescans under the scan's mutex, or polls its own loop for 2 ms. Link-bound scan, 3 cores: 16 workers use 2.7 times the CPU of one, and a 2 ms sleep removes two thirds of the excess |
-| H2 | Workers per scan grow with runnable work (CH lazy CPU slots, Trino `SplitConcurrencyController`, Velox `ScaledScanController`) | CH stops when threads are idle. Trino caps growth by free memory | **Missing:** every scan starts all workers. At 88 MB/s one worker is as fast as 16 |
-| H3 | Receiving goes on while all workers decode (D ASYNC pool, CH I/O runner, AnyBlob retrievers) | CH: one privileged row group, against deadlock on a full budget | **Missing:** a worker's sockets wait until it has decoded its unit. Any worker may decode what landed. Needs a trial above 1 GB/s |
-| H4 | CPU slots shared by running queries, returned while blocked (CH `ConcurrencyControl`, Trino `FairScheduler`) | CH: at least one slot a query; nested executors don't count twice | **Missing:** each query's worker count is fixed when its engine process starts |
-| H5 | Retrieval held to the speed of processing (AnyBlob 4.3, SR `connector_scan_operator.cpp`) | SR keeps a floor on slow storage | **Differs:** bounded only by the scan's memory budget (R8). Costs memory, not time |
-| H6 | Units shrink toward the end of a scan (Umbra, 2 ms morsels) | | **Missing:** row groups are split evenly at the start (R12) |
-| H7 | Time slices, with priority falling by CPU time used (Umbra, SR driver queue, Trino) | SR: a level that was long empty is caught up | Different by design: queries are processes, so the operating system does it |
-| H8 | Queues by cached bytes and NUMA node, with stealing (D `scan_affinity_queue.cpp`, HyPer) | D: a window of 256 jobs, and a pass over all shards before giving up | **Missing:** one queue and one mutex a scan. For warm data on many cores |
-| H9 | Pin workers to cores (D `pin_threads`) | From 64 threads, Linux with glibc, a wide enough affinity mask, never I/O threads | **Missing**, for machines of that size only |
-| H10 | io_uring for sockets | | **Set aside:** its authors measured 1.1 times as a drop-in for epoll, and TLS still copies |
 
 ## Worker and I/O scheduling
 
