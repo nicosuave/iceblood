@@ -1,0 +1,238 @@
+/// Inequality joins: point in range, overlap, containment, with or without equality keys.
+///
+/// The build rows of each key are sorted by one column, as for `ASOF`. Binary searches for the predicates on that
+/// column bound a contiguous candidate range. A predicate on a second column enumerates its matches in that range with
+/// a 16-ary max tree over the column (an implicit interval tree), which skips every block without a match. The cost is
+/// O(log n) for each probe row plus the matches, not the pairs.
+///
+/// DuckDB sorts both sides and marks matches in a bitmap (`PhysicalIEJoin`), and evaluates the inequalities on every
+/// pair of a key when there is an equality too. Here the probe side is neither sorted nor materialized.
+namespace exec
+
+/// An inequality between a column of the build side and a value of the probing one.
+pub struct Bound {
+    pub built: u64,
+    pub probe: Ex,
+    /// Whether the built value is the lesser one, and whether the two may not be equal.
+    pub below: bool,
+    pub strict: bool,
+    /// Which condition of the join's residual says the same.
+    pub cond: u64,
+}
+
+/// The column that build rows are ordered by for `all`: the first with a bound on both sides, or else the first.
+pub fn span_order(all: Vec<Bound>) -> u64 requires all.len() > 0 {
+    for x in all { for y in all { if x.built == y.built && x.below != y.below { return x.built } } }
+    all[0].built
+}
+
+/// Average rows per key from which on sorting them pays. Keyless build sides are always sorted.
+priv const LEAST_SPAN: u64 = 32
+/// Log2 of the fan-out of the max tree.
+priv const SPAN_BITS: u64 = 4
+
+/// A bound as a program runs it: `reg` has the probing value.
+@derive(Copy)
+priv struct Limit {
+    reg: u32,
+    below: bool,
+    strict: bool,
+}
+
+/// How a join finds the stretch of a key's rows that match, and which of those do.
+@derive(Copy)
+pub struct Spans {
+    /// The built value is more than this, and less than that.
+    priv least: Option<Limit>,
+    priv most: Option<Limit>,
+    /// On another column.
+    priv other: Option<Limit>,
+}
+
+/// The stretch of the index's list where each probing row's matches are, and what the second column's values are at least.
+pub struct Stretches {
+    priv from: Vec<u32> = [],
+    priv past: Vec<u32> = [],
+    priv want: Vec<i64> = [],
+}
+
+/// Which bounds a join goes by, as places in `Join.bounds`.
+priv struct Chosen {
+    by: u64,
+    least: Option<u64>,
+    most: Option<u64>,
+    /// The second column, turned round if its values have to be small.
+    second: Option<(u64, bool)>,
+    other: Option<u64>,
+}
+
+/// The bounds that an index can answer. Numbers past 64 bits, and types that differ, are left to the conditions.
+pub fn Context.choose(cx: Context, j: Join, words: bool) -> Option<Chosen> fails { Error } {
+    let store: u64 = cx.tables[j.build].store
+    let good: Vec<Bound> = []
+    let places: Vec<u64> = []
+    for i in 0..j.bounds.len() {
+        let c: view Col = cx.stores[store].cols[cx.column(j.build, j.bounds[i].built)?]
+        if c.typ != j.bounds[i].probe.typ || c.high.len() > 0 || c.typ.is_bytes() || words && takes_words(c.typ) { continue }
+        good.push(j.bounds[i].clone())
+        places.push(i)
+    }
+    if good.len() == 0 { return .None }
+    let first: u64 = span_order(good)
+    let out = Chosen { by: cx.column(j.build, first)?, least: .None, most: .None, second: .None, other: .None }
+    for i in 0..good.len() {
+        if good[i].built == first {
+            if good[i].below && out.most is .None { out.most = .Some(places[i]) }
+            if !good[i].below && out.least is .None { out.least = .Some(places[i]) }
+        } else if out.other is .None {
+            out.other = .Some(places[i])
+            out.second = .Some((cx.column(j.build, good[i].built)?, good[i].below))
+        }
+    }
+    .Some(move out)
+}
+
+/// The index for `j` with its rows in order, if its keys have enough rows each.
+@overflow(wrap)
+pub fn Context.span_index(mut cx: Context, store: u64, cols: Vec<u64>, how: Chosen) -> Option<u64> {
+    for i in 0..cx.indexes.len() {
+        let x: view Index = cx.indexes[i]
+        if x.store == store && x.cols == cols && x.by == .Some(how.by) && x.second == how.second { return .Some(i) }
+    }
+    let k: u64 = cx.index(store, cols)
+    if cx.indexes[k].unique || cols.len() > 0 && cx.indexes[k].rows < cx.indexes[k].groups.n * LEAST_SPAN { return .None }
+    let rows: view Rows = cx.stores[store]
+    let ix: Index = build_index(rows, store, cols, rows.n * 32 > cx.disk.memory / 4)
+    let part: Ordered = ordered_part(ix, rows.cols[how.by], 0, ix.groups.n)
+    ix.take_order([move part], rows.cols[how.by], how.by)
+    if how.second is .Some((c, turned)) { ix.add_tops(rows.cols[c], c, turned) }
+    cx.indexes.push(move ix)
+    .Some(cx.indexes.len() - 1)
+}
+
+/// The column by which index `k` has the rows of `s`'s build side in order, if any.
+pub fn Context.ordered_by(cx: Context, s: Step, k: u64) -> Option<u64> {
+    let .Join { join } = s else { return .None }
+    if cx.indexes[k].by is .Some(c) { .Some(cx.tables[join.build].ids[c]) } else { .None }
+}
+
+/// Adds the maxima of a second column's values in the order of `list`.
+@overflow(wrap)
+pub fn Index.add_tops(mut ix: Index, c: Col, at: u64, turned: bool) {
+    ix.second = .Some((at, turned))
+    ix.second_reals = c.typ == .Double
+    let xs: Vec<i64> = Vec.with_capacity<i64>(ix.list.len())
+    for i in ix.list {
+        let r: u64 = i.to_u64()
+        let v: i64 = if ix.second_reals { ordered(c.vals[r]) } else { c.vals[r] }
+        // A null matches nothing. The condition stays where it could.
+        xs.push(if c.nulls && !bit(c.valid, r) { std.i64.MIN } else if turned { v ^ -1 } else { v })
+    }
+    ix.tops = [move xs]
+    while ix.tops[ix.tops.len() - 1].len() > 1u64 << SPAN_BITS {
+        let up: Vec<i64> = []
+        let i: u64 = 0
+        let last: view Vec<i64> = ix.tops[ix.tops.len() - 1]
+        while i < last.len() {
+            let end: u64 = std.num.min(i + (1u64 << SPAN_BITS), last.len())
+            up.push(slice_bounds(last[i..end]).1)
+            i = end
+        }
+        ix.tops.push(move up)
+    }
+}
+
+/// The first place from `from` on and before `to` whose second value is at least `want`, or `to`.
+@overflow(wrap)
+pub fn Index.next_in(ix: Index, from: u64, to: u64, want: i64) -> u64 {
+    let xs: [i64] = ix.tops[0]
+    let i: u64 = from
+    while i < to {
+        if i & ((1u64 << SPAN_BITS) - 1) == 0 && ix.tops.len() > 1 && ix.tops[1][i >> SPAN_BITS] < want {
+            // The largest block from here that has none.
+            let l: u64 = 1
+            while l + 1 < ix.tops.len() && (i >> (l * SPAN_BITS)) & ((1u64 << SPAN_BITS) - 1) == 0 && ix.tops[l + 1][i >> ((l + 1) * SPAN_BITS)] < want { l += 1 }
+            i += 1u64 << (l * SPAN_BITS)
+            continue
+        }
+        if xs[i] >= want { return i }
+        i += 1
+    }
+    to
+}
+
+/// What the second column's values are at least when they meet `x` with probing value `v`. None if none can.
+@overflow(wrap)
+priv fn least_of(x: Limit, v: i64) -> Option<i64> {
+    let w: i64 = if x.below { v ^ -1 } else { v }
+    if !x.strict { .Some(w) } else if w == std.i64.MAX { .None } else { .Some(w + 1) }
+}
+
+/// Finds the stretches for `n` probing rows with the keys `key`.
+@overflow(wrap)
+pub fn Index.stretch(ix: Index, key: [i64], regs: Vec<Reg>, how: Spans, n: u64, mut out: Stretches) {
+    out.from.clear()
+    out.past.clear()
+    out.want.clear()
+    for i in 0..n {
+        if key[i] < 0 {
+            out.from.push(0)
+            out.past.push(0)
+            continue
+        }
+        let g: u64 = key[i].to_u64()
+        out.from.push(ix.starts[g])
+        out.past.push(if ix.ends.len() > 0 { ix.ends[g] } else { ix.starts[g + 1] })
+    }
+    for some in [how.least, how.most] {
+        let .Some(x) = some else { continue }
+        let r: view Reg = regs[x.reg.to_u64()]
+        // From above, past what is less, or less and equal. From below, past what is less and maybe equal.
+        let over: bool = x.below != x.strict
+        for i in 0..n {
+            if out.from[i] >= out.past[i] { continue }
+            if r.nulls && !bit(r.valid, i) {
+                out.past[i] = out.from[i]
+                continue
+            }
+            let v: i64 = if ix.reals { ordered(r.vals[i]) } else { r.vals[i] }
+            let at: u32 = first_past(ix.values, out.from[i].to_u64(), out.past[i].to_u64(), if over { v } else { v - 1 }, !over && v == std.i64.MIN).to_u32()
+            if x.below { out.past[i] = at } else { out.from[i] = at }
+        }
+    }
+    let .Some(x) = how.other else { return }
+    let r: view Reg = regs[x.reg.to_u64()]
+    for i in 0..n {
+        let w: Option<i64> = if r.nulls && !bit(r.valid, i) { .None } else { least_of(x, if ix.second_reals { ordered(r.vals[i]) } else { r.vals[i] }) }
+        if w is .None { out.past[i] = out.from[i] }
+        out.want.push(w ?? 0)
+    }
+}
+
+/// Whether row `i` has a match.
+pub fn Index.any_in(ix: Index, s: Stretches, i: u64) -> bool {
+    let (from, past): (u64, u64) = (s.from[i].to_u64(), s.past[i].to_u64())
+    from < past && (s.want.len() == 0 || ix.next_in(from, past, s.want[i]) < past)
+}
+
+/// How many places all stretches have, and about how many matches, by a sample of 64 rows.
+@overflow(wrap)
+pub fn Index.count_in(ix: Index, s: Stretches, n: u64) -> (u64, u64) {
+    let all: u64 = 0
+    for i in 0..n { all += (s.past[i] - s.from[i]).to_u64() }
+    if s.want.len() == 0 || all <= HEAVY_PAIRS { return (all, all) }
+    let (tried, found): (u64, u64) = (0, 0)
+    for k in 0..64u64 {
+        let i: u64 = k * n / 64
+        let (at, past): (u64, u64) = (s.from[i].to_u64(), s.past[i].to_u64())
+        tried += past - at
+        while at < past {
+            at = ix.next_in(at, past, s.want[i])
+            if at < past {
+                found += 1
+                at += 1
+            }
+        }
+    }
+    (all, (all.to_f64() * found.to_f64() / std.num.max(tried, 1).to_f64()).to_u64())
+}
