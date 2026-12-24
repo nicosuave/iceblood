@@ -9,6 +9,7 @@ python3 large_pages.py path/to/iceblood              # pages and dictionaries of
 python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 python3 write_running.py path/to/iceblood            # COPY of 2 million rows, which are written while the query runs
+python3 file_size.py path/to/iceblood                # sizes of files written from joins and window functions
 python3 write_nested.py path/to/iceblood SEED N     # COPY and CREATE TABLE AS of random lists, structs and maps
 python3 write_reals.py path/to/iceblood ..           # seconds to write reals, for several builds and DuckDB
 python3 write_lists.py path/to/iceblood ..           # the same for lists, maps and structs of strings
