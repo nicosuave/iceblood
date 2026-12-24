@@ -247,29 +247,115 @@ priv fn Pred.takes_nan(p: Pred) -> bool { p.hi == NAN_KEY }
 
 priv fn Bounds.ends(b: Bounds, t: Type) -> (Datum, Datum) { ends(t, b.lo, b.hi, b.nans != 0) }
 
-/// A partition value as bounds have it. Doubles come from a manifest as their bytes.
-priv fn part_datum(t: Type, d: Datum) -> Datum {
-    if t is .Float | .Double && d is .Raw(x) { if real_bits(x) is .Some(v) { return .Int(real_key(v)) } }
-    d.clone()
+/// The type and required flag of field `id` in `t`, without cloning [[Field]].
+priv fn field_info(t: Table, id: i32) -> Option<(Type, bool)> {
+    let n: u64 = t.fields.len()
+    // Iceberg assigns 1-based contiguous field ids, so t.fields[id - 1] hits in O(1) for the common case.
+    if id > 0 {
+        let guess: u64 = (id - 1).to_u64()
+        if guess < n && t.fields[guess].id == id {
+            return .Some((t.fields[guess].typ, t.fields[guess].required))
+        }
+    }
+    // Speculative binary search for ascending field ids with gaps (e.g. after DROP COLUMN); falls through on miss.
+    if n > 8 {
+        let lo: u64 = 0
+        let hi: u64 = n
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let cur: i32 = t.fields[mid].id
+            if cur == id { return .Some((t.fields[mid].typ, t.fields[mid].required)) }
+            if cur < id { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    for f in t.fields { if f.id == id { return .Some((f.typ, f.required)) } }
+    for i in 0..t.past.len() {
+        let k: u64 = t.past.len() - 1 - i
+        if t.past[k].id == id { return .Some((t.past[k].typ, t.past[k].required)) }
+    }
+    .None
+}
+
+/// The type of field `id` in `t`, without cloning [[Field]].
+priv fn field_type(t: Table, id: i32) -> Option<Type> {
+    if field_info(t, id) is .Some((typ, _)) { .Some(typ) } else { .None }
+}
+
+/// The index of partition spec `id` in `t.specs`, without cloning [[PartSpec]].
+priv fn spec_index(t: Table, id: i32) -> Option<u64> {
+    if id >= 0 {
+        let guess: u64 = id.to_u64()
+        if guess < t.specs.len() && t.specs[guess].id == id { return .Some(guess) }
+    }
+    for i in 0..t.specs.len() { if t.specs[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Pre-resolved field types for predicates evaluated across every file in a manifest.
+priv struct TypeIndex {
+    priv direct: Vec<Option<Type>>,
+    priv other: Map<i32, Type>,
+}
+
+priv fn type_index_add(t: Table, id: i32, mut idx: TypeIndex) {
+    if id >= 0 && id.to_u64() < SMALL_IDS {
+        let u: u64 = id.to_u64()
+        if u < idx.direct.len() && idx.direct[u] is .Some(_) { return }
+        let .Some(typ) = field_type(t, id) else { return }
+        if idx.direct.len() <= u {
+            idx.direct.reserve(u + 1 - idx.direct.len())
+            while idx.direct.len() <= u { idx.direct.push(.None) }
+        }
+        idx.direct[u] = .Some(typ)
+        return
+    }
+    if idx.other.contains(id) { return }
+    if field_type(t, id) is .Some(typ) { idx.other.insert(id, typ) }
+}
+
+priv fn type_index_collect(t: Table, preds: Vec<Pred>, mut idx: TypeIndex) {
+    for p in preds {
+        if p.any_of.len() > 0 {
+            for ps in p.any_of { type_index_collect(t, ps, mut idx) }
+        } else {
+            type_index_add(t, p.field_id, mut idx)
+        }
+    }
+}
+
+/// Resolves every field id named in `preds` and `scans` once before a per-file loop.
+priv fn type_index_for(t: Table, preds: Vec<Pred>, scans: Vec<Vec<Pred>>) -> TypeIndex {
+    let idx = TypeIndex { direct: [], other: Map.new() }
+    type_index_collect(t, preds, mut idx)
+    for ps in scans { type_index_collect(t, ps, mut idx) }
+    idx
+}
+
+@inline
+priv fn type_index_lookup(idx: TypeIndex, id: i32) -> Option<Type> {
+    if id >= 0 && id.to_u64() < idx.direct.len() { return idx.direct[id.to_u64()] }
+    if id >= 0 && id.to_u64() < SMALL_IDS { return .None }
+    idx.other.lookup(id)
 }
 
 /// Whether any file of `m` can hold a row matching every filter.
 pub fn manifest_may_match(t: Table, m: Manifest, preds: Vec<Pred>) -> bool {
     if m.files == 0 { return false }
-    let .Some(spec) = t.spec(m.spec_id) else { return true }
+    let .Some(si) = spec_index(t, m.spec_id) else { return true }
+    let spec: view PartSpec = t.specs[si]
     if m.parts.len() != spec.fields.len() { return true }
     for p in preds { if p.any_of.len() > 0 && !p.any_of.any(|ps: Vec<Pred>| -> bool { manifest_may_match(t, m, ps) }) { return false } }
     for i in 0..spec.fields.len() {
         let pf: PartField = spec.fields[i]
-        let .Some(src) = t.field_by_id(pf.source_id) else { continue }
+        let .Some(src_typ) = field_type(t, pf.source_id) else { continue }
         let s: view PartSummary = m.parts[i]
-        let pt: Type = part_type(pf.transform, src.typ)
+        let pt: Type = part_type(pf.transform, src_typ)
         for p in preds {
             if p.field_id != pf.source_id || p.looks_inside() { continue }
             // No bounds and a null: every value of the partition column is null.
             let empty: bool = s.lo is .None && s.hi is .None && s.has_null && !(pt is .Float | .Double && s.has_nan)
             let (lo, hi): (Datum, Datum) = if empty { (.Null, .Null) } else { ends(pt, s.lo, s.hi, s.has_nan && p.takes_nan()) }
-            if !may_match_or_null(pf.transform, src.typ, p, lo, hi, s.has_null) { return false }
+            if !may_match_or_null(pf.transform, src_typ, p, lo, hi, s.has_null) { return false }
         }
     }
     true
@@ -280,39 +366,55 @@ pub fn manifest_may_match(t: Table, m: Manifest, preds: Vec<Pred>) -> bool {
 priv struct Kept {
     priv all: bool,
     priv ids: Vec<i32>,
-    /// Whether each of the ids that are small numbers is one of `ids`.
+    /// Whether each of the ids that are small numbers is one of `ids`, grown only to the highest wanted id.
     priv small: Vec<bool>,
     /// Where the next one most likely is.
     priv next: u64 = 0,
-    /// The places by id, once there are more than [[FEW_BOUNDS]].
+    /// Generation-stamped O(1) index into `e.bounds` for small ids, reused across files without clearing or allocating a map.
+    priv gen: u64 = 1,
+    priv place_gen: Vec<u64> = [],
+    priv place_idx: Vec<u64> = [],
+    /// The places by id for ids outside `0..SMALL_IDS`.
     priv places: Map<i32, u64>,
     /// The entry's column sizes, until it is known which of them to keep.
     priv sizes: Vec<(i32, u64)> = [],
 }
 
-/// So many bounds are found again by looking at each.
-priv const FEW_BOUNDS: u64 = 64
-/// Column ids below this have a flag of their own.
+/// Column ids below this have a direct slot of their own.
 priv const SMALL_IDS: u64 = 4_096
 
+priv fn mark_small(mut small: Vec<bool>, id: i32) {
+    if id < 0 || id.to_u64() >= SMALL_IDS { return }
+    let u: u64 = id.to_u64()
+    if small.len() <= u {
+        small.reserve(u + 1 - small.len())
+        while small.len() <= u { small.push(false) }
+    }
+    small[u] = true
+}
+
 fn Kept.new(all: bool, ids: Vec<i32>) -> Kept {
-    let small: Vec<bool> = [false for _ in 0..SMALL_IDS]
-    for id in ids { if id >= 0 && id.to_u64() < SMALL_IDS { small[id.to_u64()] = true } }
+    let small: Vec<bool> = []
+    if !all { for id in ids { mark_small(mut small, id) } }
     Kept { all: all, ids: ids.clone(), small: move small, places: Map.new() }
 }
 
 @inline
-fn Kept.wants(k: Kept, id: i32) -> bool { k.all || (if id >= 0 && id.to_u64() < SMALL_IDS { k.small[id.to_u64()] } else { k.ids.contains(id) }) }
+fn Kept.wants(k: Kept, id: i32) -> bool {
+    if k.all { return true }
+    if id >= 0 && id.to_u64() < SMALL_IDS { id.to_u64() < k.small.len() && k.small[id.to_u64()] } else { k.ids.contains(id) }
+}
 
 /// Keeps the metrics of columns `ids` as well.
 priv fn Kept.learn(mut k: Kept, ids: Vec<i32>) {
-    for id in ids { if id >= 0 && id.to_u64() < SMALL_IDS { k.small[id.to_u64()] = true } }
+    if !k.all { for id in ids { mark_small(mut k.small, id) } }
     k.ids.append_cloned(ids)
 }
 
 /// Forgets the entry before.
 priv fn Kept.begin(mut k: Kept) {
     k.next = 0
+    k.gen += 1
     if k.places.len() > 0 { k.places = Map.new() }
     k.sizes.clear()
 }
@@ -323,18 +425,38 @@ priv fn bounds_for(mut e: Entry, id: i32, mut k: Kept) -> Option<u64> {
     let n: u64 = e.bounds.len()
     let i: u64 = if k.next < n { k.next } else { 0 }
     if i < n && e.bounds[i].field_id == id { k.next = i + 1; return .Some(i) }
-    if n > FEW_BOUNDS {
-        if k.places.len() == 0 { for j in 0..n { k.places.insert(e.bounds[j].field_id, j) } }
-        if k.places.lookup(id) is .Some(j) { k.next = j + 1; return .Some(j) }
-    } else { for j in 0..n { if e.bounds[j].field_id == id { k.next = j + 1; return .Some(j) } } }
+    if id >= 0 && id.to_u64() < SMALL_IDS {
+        let u: u64 = id.to_u64()
+        if u < k.place_gen.len() && k.place_gen[u] == k.gen {
+            let j: u64 = k.place_idx[u]
+            k.next = j + 1
+            return .Some(j)
+        }
+        if k.place_gen.len() <= u {
+            let add: u64 = u + 1 - k.place_gen.len()
+            k.place_gen.reserve(add)
+            k.place_idx.reserve(add)
+            while k.place_gen.len() <= u { k.place_gen.push(0); k.place_idx.push(0) }
+        }
+        e.bounds.push(Bounds { field_id: id, lo: .None, hi: .None, values: -1, nulls: -1 })
+        k.place_gen[u] = k.gen
+        k.place_idx[u] = n
+        k.next = n + 1
+        return .Some(n)
+    }
+    if k.places.lookup(id) is .Some(j) { k.next = j + 1; return .Some(j) }
     e.bounds.push(Bounds { field_id: id, lo: .None, hi: .None, values: -1, nulls: -1 })
-    if k.places.len() > 0 { k.places.insert(id, n) }
+    k.places.insert(id, n)
     k.next = n + 1
     .Some(n)
 }
 
 /// Reads one of the per-column maps, which Avro holds as an array of key and value records.
 priv fn read_metric(a: Avro, node: u64, mut at: u64, id: i32, mut e: Entry, mut kept: Kept) fails { Error } {
+    if !kept.all && kept.ids.len() == 0 {
+        skip_value(a, node, mut at, 0)?
+        return
+    }
     let k: u64 = branch(a, node, mut at)?
     if a.nodes[k].shape != .Array {
         skip_value(a, k, mut at, 0)?
@@ -408,6 +530,33 @@ priv fn read_ids(a: Avro, node: u64, mut at: u64) -> Vec<i32> fails { Error } {
     out
 }
 
+/// Counts the elements of an array without allocating a vector, jumping negative-count blocks in O(1).
+priv fn count_array(a: Avro, node: u64, mut at: u64) -> u64 fails { Error } {
+    let k: u64 = branch(a, node, mut at)?
+    if a.nodes[k].shape != .Array {
+        skip_value(a, k, mut at, 0)?
+        return 0
+    }
+    let item: u64 = item_of(a, k)?
+    let plain: bool = a.nodes[item].shape is .Int | .Long
+    let total: u64 = 0
+    loop {
+        let (n, block_bytes) = read_block_info(a.data, mut at)?
+        if n == 0 { break }
+        total += n
+        if block_bytes is .Some(skip) {
+            at += skip
+            continue
+        }
+        if plain {
+            for _ in 0..n { let _ = read_long(a.data, mut at)? }
+        } else {
+            for _ in 0..n { skip_value(a, item, mut at, 0)? }
+        }
+    }
+    total
+}
+
 priv fn read_partition(a: Avro, node: u64, mut at: u64, spec: PartSpec) -> Vec<Datum> fails { Error } {
     let out: Vec<Datum> = []
     for _ in spec.fields { out.push(.Null) }
@@ -415,11 +564,29 @@ priv fn read_partition(a: Avro, node: u64, mut at: u64, spec: PartSpec) -> Vec<D
     if r.shape != .Record { fail corrupt("a partition that isn't a record") }
     for i in 0..r.kids.len() {
         let v: Datum = read_datum(a, r.kids[i], mut at)?
+        let fid: i32 = r.ids[i]
+        if i < spec.fields.len() && spec.fields[i].field_id == fid {
+            out[i] = move v
+            continue
+        }
         for k in 0..spec.fields.len() {
-            if spec.fields[k].field_id == r.ids[i] { out[k] = v.clone() }
+            if spec.fields[k].field_id == fid { out[k] = move v; break }
         }
     }
     out
+}
+
+priv fn format_of(b: [u8]) -> str {
+    if std.slice.cmp(b, "PARQUET") == .Equal || std.slice.cmp(b, "parquet") == .Equal { return "parquet" }
+    if std.slice.cmp(b, "ORC") == .Equal || std.slice.cmp(b, "orc") == .Equal { return "orc" }
+    if std.slice.cmp(b, "AVRO") == .Equal || std.slice.cmp(b, "avro") == .Equal { return "avro" }
+    if std.slice.cmp(b, "PUFFIN") == .Equal || std.slice.cmp(b, "puffin") == .Equal { return "puffin" }
+    std.text.lower(text(b))
+}
+
+priv fn read_format(a: Avro, node: u64, mut at: u64) -> str fails { Error } {
+    let .Some(b) = read_opt_bytes(a, node, mut at)? else { fail corrupt("a manifest path is missing") }
+    format_of(b)
 }
 
 priv fn read_file(a: Avro, node: u64, mut at: u64, spec: PartSpec, mut e: Entry, mut kept: Kept) fails { Error } {
@@ -438,12 +605,12 @@ priv fn read_file(a: Avro, node: u64, mut at: u64, spec: PartSpec, mut e: Entry,
                 }
             }
             100 => { e.url = required_text(a, f, mut at)? }
-            101 => { e.format = std.text.lower(required_text(a, f, mut at)?) }
+            101 => { e.format = read_format(a, f, mut at)? }
             102 => { e.partition = read_partition(a, f, mut at, spec)? }
             103 => { e.rows = to_size(read_opt_long(a, f, mut at)?) }
             104 => { e.size = to_size(read_opt_long(a, f, mut at)?) }
             108 => { read_sizes(a, f, mut at, mut kept.sizes)? }
-            132 => { e.groups = read_ids(a, f, mut at)?.len() }
+            132 => { e.groups = count_array(a, f, mut at)? }
             109 | 110 | 125 | 128 | 137 => { read_metric(a, f, mut at, id, mut e, mut kept)? }
             135 => { e.equality_ids = read_ids(a, f, mut at)? }
             142 => { e.first_row = read_opt_long(a, f, mut at)? }
@@ -515,22 +682,45 @@ pub fn bounds_match(t: Table, e: Entry, preds: Vec<Pred>, ids: Vec<i32>) -> bool
     true
 }
 
+/// Whether the bounds `e` has for a column of type `src_typ` allow a row that matches `p`.
+priv fn column_may_match_typed(src_typ: Type, e: Entry, p: Pred) -> bool {
+    let .Some(bi) = bounds_index(e, p.field_id) else { return true }
+    bounds_may_match(src_typ, p, e.bounds[bi])
+}
+
 /// Whether the bounds `e` has for the column of `p` allow a row that matches it.
 priv fn column_may_match(t: Table, e: Entry, p: Pred) -> bool {
     if p.any_of.len() > 0 { return p.any_of.any(|ps: Vec<Pred>| -> bool { ps.all(|q: Pred| -> bool { column_may_match(t, e, q) }) }) }
-    let .Some(src) = t.field_by_id(p.field_id) else { return true }
-    for b in e.bounds { if b.field_id == p.field_id && !bounds_may_match(src.typ, p, b) { return false } }
-    true
+    let .Some(src_typ) = field_type(t, p.field_id) else { return true }
+    column_may_match_typed(src_typ, e, p)
 }
 
-priv fn bounds_of(e: Entry, id: i32) -> Option<Bounds> {
-    for b in e.bounds { if b.field_id == id { return .Some(b.clone()) } }
+/// Index of column `id` in `e.bounds` without cloning [[Bounds]].
+priv fn bounds_index(e: Entry, id: i32) -> Option<u64> {
+    let n: u64 = e.bounds.len()
+    if id > 0 {
+        let guess: u64 = (id - 1).to_u64()
+        if guess < n && e.bounds[guess].field_id == id { return .Some(guess) }
+    }
+    // Speculative binary search for ascending field ids with gaps; falls through to linear scan on miss.
+    if n > 8 {
+        let lo: u64 = 0
+        let hi: u64 = n
+        while lo < hi {
+            let mid: u64 = lo + (hi - lo) / 2
+            let cur: i32 = e.bounds[mid].field_id
+            if cur == id { return .Some(mid) }
+            if cur < id { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    for i in 0..n { if e.bounds[i].field_id == id { return .Some(i) } }
     .None
 }
 
 /// Whether file `e` is partitioned by the value of field `f`, which every row of it then has.
 pub fn is_partition(t: Table, e: Entry, f: Field) -> bool {
-    let .Some(s) = t.spec(e.spec_id) else { return false }
+    let .Some(si) = spec_index(t, e.spec_id) else { return false }
+    let s: view PartSpec = t.specs[si]
     for i in 0..std.num.min(s.fields.len(), e.partition.len()) { if s.fields[i].source_id == f.id && s.fields[i].transform == .Identity { return true } }
     false
 }
@@ -538,7 +728,8 @@ pub fn is_partition(t: Table, e: Entry, f: Field) -> bool {
 /// The value that every row of file `e` has in column `f`, if its counts and bounds show that there is only
 /// one. Every value lies between the bounds, so bounds that are equal are exact, however loose they may be.
 pub fn only_value(f: Field, e: Entry) -> Option<Datum> {
-    let .Some(b) = bounds_of(e, f.id) else { return .None }
+    let .Some(bi) = bounds_index(e, f.id) else { return .None }
+    let b: view Bounds = e.bounds[bi]
     if e.rows == 0 || b.values != e.rows.to_i64() || b.nulls < 0 { return .None }
     if b.nulls == b.values { return .Some(.Null) }
     // Both zeros are equal, and yet two values.
@@ -558,7 +749,8 @@ priv const MIN_CUT: u64 = 16
 
 /// How many rows of file `e` have no value in column `id`, where that is recorded.
 pub fn null_count(e: Entry, id: i32) -> Option<u64> {
-    let .Some(b) = bounds_of(e, id) else { return .None }
+    let .Some(bi) = bounds_index(e, id) else { return .None }
+    let b: view Bounds = e.bounds[bi]
     // A count of none beside no bounds may come from a writer that counted nothing.
     if b.nulls == 0 && b.lo is .None { return .None }
     if b.values == e.rows.to_i64() && b.nulls >= 0 && b.nulls <= b.values { .Some(b.nulls.to_u64()) } else { .None }
@@ -589,32 +781,36 @@ priv fn key_of(d: Datum) -> Option<i64> {
 /// The least and greatest values of column `id` in file `e`, where they are recorded, and whether it
 /// may hold nulls. Text goes by its [[text_key]].
 pub fn extent(t: Table, e: Entry, id: i32) -> (Option<i64>, Option<i64>, bool) {
-    let .Some(f) = t.field_by_id(id) else { return (.None, .None, true) }
-    let .Some(b) = bounds_of(e, id) else { return (.None, .None, true) }
-    let (lo, hi) = b.ends(f.typ)
+    let .Some(typ) = field_type(t, id) else { return (.None, .None, true) }
+    let .Some(bi) = bounds_index(e, id) else { return (.None, .None, true) }
+    let b: view Bounds = e.bounds[bi]
+    let (lo, hi) = b.ends(typ)
     (key_of(lo), key_of(hi), b.nulls != 0)
 }
 
 /// The least and greatest strings of column `id` in file `e`, or a bit beyond where they were cut
 /// short. Empty where they aren't recorded.
 pub fn text_extent(t: Table, e: Entry, id: i32) -> (Vec<u8>, Vec<u8>) {
-    let .Some(f) = t.field_by_id(id) else { return ([], []) }
-    let .Some(b) = bounds_of(e, id) else { return ([], []) }
-    let lo: Vec<u8> = if bound_datum(f.typ, b.lo) is .Text(x) { x.clone() } else { [] }
-    let hi: Vec<u8> = if bound_datum(f.typ, b.hi) is .Text(x) { x.clone() } else { [] }
+    let .Some(typ) = field_type(t, id) else { return ([], []) }
+    let .Some(bi) = bounds_index(e, id) else { return ([], []) }
+    let b: view Bounds = e.bounds[bi]
+    let lo: Vec<u8> = match bound_datum(typ, b.lo) { .Text(x) => move x, _ => [] }
+    let hi: Vec<u8> = match bound_datum(typ, b.hi) { .Text(x) => move x, _ => [] }
     (lo, hi)
 }
 
 /// Whether two files could share a key over columns `ids`, going by their bounds.
 pub fn bounds_overlap(t: Table, a: Entry, b: Entry, ids: Vec<i32>) -> bool {
     for id in ids {
-        let .Some(f) = t.field_by_id(id) else { continue }
-        let .Some(x) = bounds_of(a, id) else { continue }
-        let .Some(y) = bounds_of(b, id) else { continue }
+        let .Some(typ) = field_type(t, id) else { continue }
+        let .Some(xi) = bounds_index(a, id) else { continue }
+        let .Some(yi) = bounds_index(b, id) else { continue }
+        let x: view Bounds = a.bounds[xi]
+        let y: view Bounds = b.bounds[yi]
         // Nulls equal nulls here and aren't in the bounds, so both sides must be known to have none.
         if x.nulls != 0 && y.nulls != 0 { continue }
-        let (xl, xh) = x.ends(f.typ)
-        let (yl, yh) = y.ends(f.typ)
+        let (xl, xh) = x.ends(typ)
+        let (yl, yh) = y.ends(typ)
         // Bounds the wrong way round say nothing.
         if below(xh, xl) || below(yh, yl) { continue }
         if below(xh, yl) || below(yh, xl) { return false }
@@ -631,6 +827,44 @@ priv fn below(a: Datum, b: Datum) -> bool {
     }
 }
 
+priv fn part_may_match(pf: PartField, src_typ: Type, p: Pred, d: Datum) -> bool {
+    if src_typ is .Float | .Double && d is .Raw(x) {
+        if real_bits(x) is .Some(v) {
+            let k: Datum = .Int(real_key(v))
+            return may_match(pf.transform, src_typ, p, k, k)
+        }
+    }
+    may_match(pf.transform, src_typ, p, d, d)
+}
+
+priv fn part_all_match(src_typ: Type, p: Pred, d: Datum) -> bool {
+    if src_typ is .Float | .Double && d is .Raw(x) {
+        if real_bits(x) is .Some(v) {
+            let k: Datum = .Int(real_key(v))
+            return all_match(p, k, k)
+        }
+    }
+    all_match(p, d, d)
+}
+
+/// Whether file `e` can hold a row matching every filter, using pre-resolved field types in `types`.
+priv fn entry_may_match_indexed(types: TypeIndex, spec: PartSpec, e: Entry, preds: Vec<Pred>) -> bool {
+    for p in preds {
+        if p.any_of.len() > 0 {
+            if p.any_of.any(|ps: Vec<Pred>| -> bool { entry_may_match_indexed(types, spec, e, ps) }) { continue }
+            return false
+        }
+        let .Some(src_typ) = type_index_lookup(types, p.field_id) else { continue }
+        for i in 0..std.num.min(spec.fields.len(), e.partition.len()) {
+            let pf: PartField = spec.fields[i]
+            if pf.source_id != p.field_id || p.looks_inside() { continue }
+            if !part_may_match(pf, src_typ, p, e.partition[i]) { return false }
+        }
+        if !column_may_match_typed(src_typ, e, p) { return false }
+    }
+    true
+}
+
 /// Whether file `e` can hold a row matching every filter, by its partition and its column bounds.
 pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) -> bool {
     for p in preds {
@@ -638,14 +872,13 @@ pub fn entry_may_match(t: Table, spec: PartSpec, e: Entry, preds: Vec<Pred>) -> 
             if p.any_of.any(|ps: Vec<Pred>| -> bool { entry_may_match(t, spec, e, ps) }) { continue }
             return false
         }
-        let .Some(src) = t.field_by_id(p.field_id) else { continue }
+        let .Some(src_typ) = field_type(t, p.field_id) else { continue }
         for i in 0..std.num.min(spec.fields.len(), e.partition.len()) {
             let pf: PartField = spec.fields[i]
             if pf.source_id != p.field_id || p.looks_inside() { continue }
-            let v: Datum = part_datum(src.typ, e.partition[i])
-            if !may_match(pf.transform, src.typ, p, v, v) { return false }
+            if !part_may_match(pf, src_typ, p, e.partition[i]) { return false }
         }
-        if !column_may_match(t, e, p) { return false }
+        if !column_may_match_typed(src_typ, e, p) { return false }
     }
     true
 }
@@ -662,19 +895,20 @@ priv fn column_all_match(t: Table, e: Entry, p: Pred) -> bool {
         return false
     }
     if p.looks_inside() { return false }
-    let .Some(src) = t.field_by_id(p.field_id) else { return false }
-    if t.spec(e.spec_id) is .Some(s) {
+    let .Some((src_typ, src_req)) = field_info(t, p.field_id) else { return false }
+    if spec_index(t, e.spec_id) is .Some(si) {
+        let s: view PartSpec = t.specs[si]
         for i in 0..std.num.min(s.fields.len(), e.partition.len()) {
             let pf: PartField = s.fields[i]
             if pf.source_id != p.field_id || pf.transform != .Identity { continue }
-            let v: Datum = part_datum(src.typ, e.partition[i])
-            return all_match(p, v, v)
+            return part_all_match(src_typ, p, e.partition[i])
         }
     }
-    let .Some(b) = bounds_of(e, p.field_id) else { return false }
+    let .Some(bi) = bounds_index(e, p.field_id) else { return false }
+    let b: view Bounds = e.bounds[bi]
     // Bounds leave nulls out, and those never match.
-    if b.nulls != 0 && !(b.nulls < 0 && src.required) { return false }
-    let (lo, hi) = b.ends(src.typ)
+    if b.nulls != 0 && !(b.nulls < 0 && src_req) { return false }
+    let (lo, hi) = b.ends(src_typ)
     all_match(p, lo, hi)
 }
 
@@ -727,24 +961,27 @@ pub fn OpenManifest.read_run(o: OpenManifest, b: [u8], t: Table, m: Manifest, ru
     // Of a delete file only its keys matter, and which data file it is about.
     if m.deletes { wanted.append_cloned([DELETE_PATH_ID, DELETE_POS_ID]) }
     let kept: Kept = Kept.new(all && !m.deletes, wanted)
+    let types: TypeIndex = type_index_for(t, preds, scans)
     let a: Avro = o.file.avro.clone()
+    let zstd: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
     let (packed, unpacked, rows): (u64, u64, u64) = (0, 0, 0)
     let counted: i64 = 0
     for k in o.file.blocks[run.0..run.1] {
         packed += k.to - k.from
         // One block at a time stays in the CPU's cache.
         a.data.clear()
-        unpack(o.file.codec, b[k.from..k.to], std.u64.saturating_sub(most_unpacked(packed), unpacked), mut a.data)?
+        unpack(o.file.codec, b[k.from..k.to], std.u64.saturating_sub(most_unpacked(packed), unpacked), mut zstd, mut a.data)?
         unpacked += a.data.len()
         rows = std.u64.saturating_add(rows, k.rows)
         check_rows(a, rows, unpacked)?
-        read_entries(a, k.rows, o.spec, t, m, preds, scans, mut kept, mut stats, mut out, mut counted)?
+        read_entries(a, k.rows, o.spec, types, m, preds, scans, mut kept, mut stats, mut out, mut counted)?
     }
     counted
 }
 
-/// The file of the entry at `at`, with its status and sequence number.
-priv fn read_entry(a: Avro, r: Node, mut at: u64, spec: PartSpec, mut kept: Kept) -> (Entry, i64, Option<i64>) fails { Error } {
+/// The live file of the entry at `at`, with its sequence number, or `.None` for a `DELETED` entry
+/// whose `data_file` is skipped directly in Avro bytes without decoding or allocating fields.
+priv fn read_entry(a: Avro, r: Node, mut at: u64, spec: PartSpec, mut kept: Kept) -> Option<(Entry, Option<i64>)> fails { Error } {
     let e = Entry {
         content: .Data, url: "", format: "", spec_id: spec.id, partition: [], rows: 0, size: 0, seq: 0,
         bounds: [], equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0,
@@ -753,6 +990,10 @@ priv fn read_entry(a: Avro, r: Node, mut at: u64, spec: PartSpec, mut kept: Kept
     let seq: Option<i64> = .None
     for i in 0..r.kids.len() {
         let f: u64 = r.kids[i]
+        if status == 2 {
+            skip_value(a, f, mut at, 0)?
+            continue
+        }
         match r.ids[i] {
             0 => { status = read_opt_long(a, f, mut at)? ?? 0 }
             3 => { seq = read_opt_long(a, f, mut at)? }
@@ -760,34 +1001,34 @@ priv fn read_entry(a: Avro, r: Node, mut at: u64, spec: PartSpec, mut kept: Kept
             _ => { skip_value(a, f, mut at, 0)? }
         }
     }
-    (move e, status, seq)
+    if status == 2 { return .None }
+    .Some((move e, seq))
 }
 
 /// Adds the files of the `rows` entries in `a`. `counted` rows of entries before them count from the manifest's first row id.
-priv fn read_entries(a: Avro, rows: u64, spec: PartSpec, t: Table, m: Manifest, preds: Vec<Pred>, scans: Vec<Vec<Pred>>, mut kept: Kept, mut stats: PruneStats, mut out: Vec<Entry>, mut counted: i64) fails { Error } {
+priv fn read_entries(a: Avro, rows: u64, spec: PartSpec, types: TypeIndex, m: Manifest, preds: Vec<Pred>, scans: Vec<Vec<Pred>>, mut kept: Kept, mut stats: PruneStats, mut out: Vec<Entry>, mut counted: i64) fails { Error } {
     let r: view Node = a.nodes[record_in(a, a.root)?]
     let at: u64 = 0
     for _ in 0..rows {
         let start: u64 = at
-        let (e, status, seq) = read_entry(a, r, mut at, spec, mut kept)?
+        let .Some((e, seq)) = read_entry(a, r, mut at, spec, mut kept)? else { continue }
         // The keys come after the bounds. Files of one table mostly have the same ones, so few are read twice.
         if e.equality_ids.any(|id: i32| -> bool { !kept.wants(id) }) {
             kept.learn(e.equality_ids)
             at = start
-            let again: (Entry, i64, Option<i64>) = read_entry(a, r, mut at, spec, mut kept)?
-            e = again.0.clone()
+            let .Some((again, _)) = read_entry(a, r, mut at, spec, mut kept)? else { continue }
+            e = move again
         }
-        if status == 2 { continue }
         // Files a commit adds don't know their sequence number yet: it is the manifest's.
         e.seq = seq ?? m.seq
         e.count_rows(m, mut counted)
         stats.files += 1
         // A delete's bounds describe deleted rows; its reader decides what to skip.
-        if !m.deletes && !entry_may_match(t, spec, e, preds) {
+        if !m.deletes && !entry_may_match_indexed(types, spec, e, preds) {
             stats.files_pruned += 1
             continue
         }
-        e.unwanted = !m.deletes && no_scan_wants(t, spec, e, scans)
+        e.unwanted = !m.deletes && no_scan_wants_indexed(types, spec, e, scans)
         e.sizes = if e.unwanted { [x for x in kept.sizes if kept.wants(x.0)] } else { kept.sizes.clone() }
         out.push(move e)
     }
@@ -803,4 +1044,6 @@ fn Entry.count_rows(mut e: Entry, m: Manifest, mut counted: i64) {
 }
 
 /// Whether there are `scans`, and the metadata of data file `e` rules it out for each.
-priv fn no_scan_wants(t: Table, spec: PartSpec, e: Entry, scans: Vec<Vec<Pred>>) -> bool { scans.len() > 0 && !scans.any(|ps: Vec<Pred>| -> bool { entry_may_match(t, spec, e, ps) }) }
+priv fn no_scan_wants_indexed(types: TypeIndex, spec: PartSpec, e: Entry, scans: Vec<Vec<Pred>>) -> bool {
+    scans.len() > 0 && !scans.any(|ps: Vec<Pred>| -> bool { entry_may_match_indexed(types, spec, e, ps) })
+}
