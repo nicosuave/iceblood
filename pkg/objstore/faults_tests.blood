@@ -538,6 +538,40 @@ test "a request that waits for its connection goes out over one that another loo
     }
 }
 
+test "a connect that isn't answered gets a second one beside it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let cfg: StoreConfig = start(1)
+        let s: Fake = open_store([])?
+        for (known, call) in [(false, true), (false, false), (true, false)] {
+            let l: Loop = Loop.open(cfg, 8)?
+            defer (move l).close()
+            if known { for _ in 0..ENOUGH { Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { note_usual(mut b.connects, 3_000_000) }) } }
+            let from: u64 = std.sys.Clock.now()
+            std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 1_000_000_000 })
+            if call { l.submit_call(0, Request { url: "http://store:$PORT/keys" })? } else { l.submit(0, PLACE, one_read(1000))? }
+            assert l.next(0)? is .None
+            std.sim.Env.set_net_faults(std.sim.NetFaults {})
+            assert finish(mut l, mut s)?.status == (if call { 200 } else { 0 })
+            let took: u64 = std.sys.Clock.now() - from
+            let limit: u64 = if known { RACE_LEAST_NS } else { RACE_COLD_NS }
+            assert took >= limit && took < limit + 60_000_000
+            assert l.stats.races == 1 && l.stats.race_wins == 1 && l.stats.retries == 0
+        }
+    }
+}
+
+test "of many slow connects only a few are raced" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 16)?
+        defer (move l).close()
+        let s: Fake = open_store([])?
+        std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: 400_000_000 })
+        for i in 0..12u64 { l.submit(i, PLACE, one_read(1000))? }
+        for _ in 0..12u64 { assert finish(mut l, mut s)?.status == 0 }
+        assert l.stats.races <= 2 * MOST_RACES && s.peers.len() <= 12 + 2 * MOST_RACES
+    }
+}
+
 test "a connection that the store closed on the shelf costs no try" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
         let p: Pool = Pool.open(start(1), 2)?
@@ -579,6 +613,22 @@ test "connections dialed ahead carry the requests that come after" {
             }
             assert s.asks.len() == 4 && s.peers.len() == 3 && l.stats.retries == 0
         }
+    }
+}
+
+test "connections for the requests that follow are dialed beside a call" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(1), 8)?
+        defer (move l).close()
+        let s: Fake = open_store([])?
+        let ask = Request { url: "http://store:$PORT/bucket?list-type=2&prefix=t%2F", near: true }
+        let g: u64 = submit_group(mut l, 9, ask)?
+        if l.groups[g] is .Some(x) { dial_to(mut l, x.host, 3) }
+        assert finish(mut l, mut s)?.id == 9
+        assert s.peers.len() == 3
+        for i in 0..3u64 { l.submit_call(i, ask)? }
+        for _ in 0..3u64 { let _ = finish(mut l, mut s)? }
+        assert s.peers.len() == 3 && l.stats.retries == 0
     }
 }
 
@@ -886,5 +936,51 @@ test "a connection is noted once, with how long it took" {
         let opened: Vec<trace.Span> = [x.clone() for x in spans if x.name == "connect"]
         assert spans.len() == 3 && opened.len() == 1
         assert opened[0].get(trace.TCP) is .Some(_) && opened[0].failed.len() == 0
+    }
+}
+
+priv fn flying(l: Loop) -> u64 { Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 { b.flying }) }
+
+test "a loop with many reads borrows the connections that others leave unused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let cfg: StoreConfig = start(1)
+        cfg.max_conns = 64
+        let p: Pool = Pool.open(cfg, 8)?
+        defer p.close()
+        let s: Fake = open_store([])?
+        for k in 0..8u64 { p.loops[k].with(|mut l: Loop| { l.share_connections(8) }) }
+        // Another loop's share is its own, whatever is lent.
+        p.loops[1].with(|mut l: Loop| {
+            for i in 0..8u64 { l.submit(i, PLACE, one_read(1000))? }
+            assert l.next(0)? is .None && l.busy == 8 && flying(l) == 8
+        })
+        p.loops[0].with(|mut l: Loop| {
+            for i in 0..100u64 { l.submit(i, PLACE, one_read(1000))? }
+            assert l.next(0)? is .None && l.busy == 28 && flying(l) == 36
+            for _ in 0..8 { let _ = l.next(0)? }
+            start_parts(mut l, std.sys.Clock.now())?
+            assert l.busy > 28 && flying(l) <= 64
+        })
+        s.turn()
+        p.loops[2].with(|mut l: Loop| {
+            for i in 0..100u64 { l.submit(i, PLACE, one_read(1000))? }
+            assert l.next(0)? is .None && l.window >= 8 && l.busy >= 8
+            l.reset()
+        })
+        p.loops[0].with(|mut l: Loop| {
+            for _ in 0..100u64 { assert finish(mut l, mut s)?.status == 0 }
+            assert l.busy == 0 && l.lent == 0 && flying(l) == 8
+            let open: u64 = 0
+            for c in 0..l.conns.len() { if is_up(l, c) { open += 1 } }
+            assert open <= l.cap
+            // Long reads stay within the share.
+            for i in 0..20u64 { l.submit(i, PLACE, one_read(2_000_000))? }
+            assert l.next(0)? is .None && l.busy == l.cap
+            for _ in 0..20u64 { assert finish(mut l, mut s)?.status == 0 }
+        })
+        p.loops[1].with(|mut l: Loop| {
+            l.reset()
+            assert flying(l) == 0
+        })
     }
 }
