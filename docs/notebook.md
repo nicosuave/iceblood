@@ -52,7 +52,7 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 
 ## Results
 
-The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above the table is that of the whole result.
+The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above a result shows how many of its rows the table, chart, or pivot table covers, for example *10k of 2.3M rows*; the exact numbers appear on hover.
 
 - **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
 - **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, freezes, hides, or inspects the column.
