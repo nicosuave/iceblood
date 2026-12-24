@@ -4,6 +4,8 @@ namespace exec
 
 /// Rows a stretch holds at most.
 priv const CHUNK: u64 = 65_536
+/// And of text, so that a worker that reads one back holds little however long the strings are.
+priv const CHUNK_TEXT: u64 = 16_777_216
 
 /// How a column of a stretch is stored: `n` values of `width` bytes above `base`, then second words,
 /// validity, and the strings that values number.
@@ -57,6 +59,9 @@ pub fn Context.limit_memory(mut cx: Context, bytes: u64, dir: str) needs { std.s
     cx.disk.root = dir.clone()
     cx.disk.dir = "$dir/iceblood-$pid-$nonce"
 }
+
+/// Where its temporary files go.
+pub fn Context.temporary(cx: Context) -> str { cx.disk.dir.clone() }
 
 /// Removes the query's temporary files. Tables that were on disk are gone after this.
 pub fn Context.close(mut cx: Context) needs { std.sys.Fs } {
@@ -233,13 +238,27 @@ priv fn table_of(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, name
     }
 }
 
+/// How many rows from `from` on make a stretch: at least one. A string that several rows have counts for each of them,
+/// though it is written once, but only where all strings together are more than a stretch may have.
+priv fn rows_at_once(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, from: u64) -> u64 {
+    let n: u64 = std.num.min(CHUNK, r.n - from)
+    let texts: Vec<u64> = [c for c in 0..r.cols.len() if table_of(own, shared, names[c]) is .Some(t) && t.size() > CHUNK_TEXT]
+    if texts.len() == 0 { return n }
+    let bytes: u64 = 0
+    for i in 0..n {
+        for c in texts { if table_of(own, shared, names[c]) is .Some(t) && r.cols[c].has(from + i) { bytes += t.at(r.cols[c].vals[from + i].to_u64()).len() } }
+        if bytes > CHUNK_TEXT && i > 0 { return i }
+    }
+    n
+}
+
 /// Adds rows to a file's bytes, as many stretches as they need. `place` is as [[encode]] wants it: it gets as long as the
 /// dictionaries, so it should serve many calls.
 priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>) -> Vec<Chunk> {
     let out: Vec<Chunk> = []
     let from: u64 = 0
     while from < r.n {
-        let n: u64 = std.num.min(CHUNK, r.n - from)
+        let n: u64 = rows_at_once(r, names, own, shared, from)
         let segs: Vec<Seg> = []
         for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes)) }
         out.push(Chunk { path: path.clone(), n: n, segs: move segs })
@@ -420,6 +439,8 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             w.finish_part(cx)
             let parts: Vec<Part> = std.mem.replace<Vec<Part>>(mut w.parts, [])
             w.parted = 0
+            w.paired = 0
+            w.paired_groups = 0
             if p.sets_of.len() == 0 {
                 for given in move parts {
                     let x: Part = move given
@@ -681,7 +702,10 @@ pub fn Worker.drop_strings(mut w: Worker, cx: Context) {
     // Which dictionaries belong to what only grows.
     let kept: Vec<bool> = Vec.filled<bool>(w.own.len(), false)
     if !(p.sink is .Top) { for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { kept[d] = true } } }
-    for s in p.states { if s.distinct && p.meta[s.arg.to_u64()].names is .Own(d) { kept[d] = true } }
+    // Not those of pairs that were moved to the table of all workers.
+    for s in 0..p.states.len() {
+        if p.states[s].distinct && (w.states[s].seen[0].n > 0 || w.parts.any(|x: Part| -> bool { x.states[s].seen[0].n > 0 })) && p.meta[p.states[s].arg.to_u64()].names is .Own(d) { kept[d] = true }
+    }
     for d in 0..w.own.len() {
         if kept[d] || w.own[d].len() == 0 { continue }
         let live: Vec<i64> = Vec.filled<i64>(w.own[d].len(), -1)
@@ -691,8 +715,13 @@ pub fn Worker.drop_strings(mut w: Worker, cx: Context) {
             mark_live(w.states[s].a, mut live)
             for x in w.parts { mark_live(x.states[s].a, mut live) }
         }
+        // A new one would grow through all sizes again, which many workers at once make the system wait for.
+        if !live.contains(0) && w.own[d].size() <= std.num.min(FRONT_BYTES * 2, p.room / 8) {
+            w.own[d].clear()
+            continue
+        }
         let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
-        for i in 0..live.len() { if live[i] == 0 { live[i] = w.own[d].intern(old.at(i)).to_i64() } }
+        for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at(i)) } else { w.own[d].intern(old.at(i)) }).to_i64() } }
         if p.sink is .Top { for k in 0..p.outs.len() { if p.meta[p.outs[k].to_u64()].names == .Own(d) { move_ids(mut w.cols[k].vals.slice_mut(0, w.cols[k].vals.len()), live) } } }
         for s in 0..p.states.len() {
             if p.states[s].names != .Own(d) { continue }
@@ -730,13 +759,13 @@ pub fn Context.budget(cx: Context, p: Prog) -> u64 { std.u64.saturating_mul(p.ro
 
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
-/// is still in memory too, so holding more than a worker's share gains nothing.
-fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog) -> bool {
+/// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
+fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool {
     let mine: u64 = w.gathered(p)
     let was: u64 = cx.gathered.fetch_add(mine, .Relaxed)
     let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
     if !cx.spilling.load(.Relaxed) {
-        if std.u64.saturating_sub(std.u64.saturating_add(was, mine), w.counted) <= cx.budget(p) {
+        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, mine), w.counted) <= cx.budget(p) {
             w.counted = mine
             return false
         }
@@ -744,11 +773,11 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog) -> bool {
     }
     w.counted = mine
     // Empty tables take some room too, and a write should be worth its while however little there is.
-    mine > std.num.max(p.room, w.floor * 2)
+    mine > std.num.max(if tight { p.room / 4 } else { p.room }, w.floor * 2)
 }
 
-/// Makes room between batches when the workers have gathered what they may.
-pub fn Worker.relieve(mut w: Worker, cx: Context) {
+/// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
     let p: view Prog = cx.progs[w.branch]
     if w.own.len() > 0 { w.drop_strings(cx) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
@@ -758,7 +787,7 @@ pub fn Worker.relieve(mut w: Worker, cx: Context) {
         .Group => !w.states.any(|s: State| -> bool { s.spec.kind is .Distinct | .Sample }),
         _ => false,
     }
-    if able && w.over_budget(cx, p) { w.flush(cx) }
+    if able && w.over_budget(cx, p, tight) { w.flush(cx) }
 }
 
 // ---- Reading ----
@@ -1010,6 +1039,48 @@ pub fn Context.keep_only(mut cx: Context, table: u64) {
     for c in cx.stores[store].cols { if c.typ.is_bytes() && c.dict < used.len() { used[c.dict] = true } }
     for d in 0..used.len() { if !used[d] { cx.dicts[d] = parquet.StrTable.new() } }
     for s in 0..cx.stores.len() { if s != store { cx.stores[s] = Rows { n: 0, cols: [] } } }
+}
+
+priv fn index_in(xs: Vec<u64>, x: u64) -> Option<u64> {
+    for i in 0..xs.len() { if xs[i] == x { return .Some(i) } }
+    .None
+}
+
+/// Forgets the tables made since `m` but `tables`, which get new numbers, returned in their order. `.None` if that can't be
+/// done without more work: with lists among them, or rows on disk.
+pub fn Context.keep_since(mut cx: Context, m: Mark, tables: Vec<u64>) -> Option<Vec<u64>> {
+    if cx.nests.any(|x: Nest| -> bool { x.dict >= m.dicts }) { return .None }
+    for s in m.stores..cx.stores.len() { if cx.stores[s].chunks.len() > 0 { return .None } }
+    let (stores, dicts): (Vec<u64>, Vec<u64>) = ([], [])
+    for t in tables {
+        let s: u64 = cx.tables[t].store
+        if s < m.stores || stores.contains(s) { continue }
+        stores.push(s)
+        for c in cx.stores[s].cols { if c.typ.is_bytes() && c.dict >= m.dicts && !dicts.contains(c.dict) { dicts.push(c.dict) } }
+    }
+    // In their order, so that each only moves towards the front.
+    stores.sort()
+    dicts.sort()
+    for i in 0..dicts.len() { if dicts[i] < cx.dicts.len() { cx.dicts.swap(m.dicts + i, dicts[i]) } }
+    cx.dicts.truncate(m.dicts + dicts.len())
+    for i in 0..stores.len() {
+        cx.stores.swap(m.stores + i, stores[i])
+        for c in mut cx.stores[m.stores + i].cols { if index_in(dicts, c.dict) is .Some(d) { c.dict = m.dicts + d } }
+    }
+    cx.stores.truncate(m.stores + stores.len())
+    let moved: Vec<Table> = [cx.tables[t].clone() for t in tables]
+    let out: Vec<u64> = []
+    cx.tables.truncate(m.tables)
+    for i in 0..tables.len() {
+        if tables[i] < m.tables { out.push(tables[i]); continue }
+        if index_in(stores, moved[i].store) is .Some(s) { moved[i].store = m.stores + s }
+        out.push(cx.tables.len())
+        cx.tables.push(moved[i].clone())
+    }
+    let all: Vec<Index> = std.mem.replace<Vec<Index>>(mut cx.indexes, [])
+    for x in move all { if x.store < m.stores { cx.indexes.push(move x) } }
+    cx.highs = [h for h in cx.highs if h.0 < m.stores]
+    .Some(move out)
 }
 
 /// Moves a table to disk.

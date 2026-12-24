@@ -57,8 +57,8 @@ def waves():
         if t-last>DELAY*.98: waits.append([]); last=t
         waits[-1].append(p)
     return waits
-def run(sql,*more):
-    LOG.clear(); r=subprocess.run([BIN,'--folder','s3://wh',*more,sql],capture_output=True,text=True,env=ENV)
+def run(sql,*more,folder='s3://wh'):
+    LOG.clear(); r=subprocess.run([BIN,'--folder',folder,*more,sql],capture_output=True,text=True,env=ENV)
     if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
     waits=waves()
     before=next(i for i,w in enumerate(waits) if any('/data/' in p for p in w))
@@ -92,6 +92,13 @@ want=[]
 for i in range(3):
     t=mk(f'side{i}',pa.table({'a':pa.array([0],pa.int64()),'b':pa.array([0],pa.int64())}).slice(0,0)); x=np.random.default_rng(i).integers(0,1<<40,(2,3000000)); t.append(pa.table({'a':x[0],'b':x[1]})); pin(t); want.append(f'{x[0][x[1]%7!=i].sum()},{(x[1]%7!=i).sum()}')
 TOGETHER=Together([f'side{i}' for i in range(3)]); a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); check('three scans: columns requested together',len(TOGETHER.came)==3 and not TOGETHER.late,True); TOGETHER=None
+# Deletion vectors come with the footers of their files, and both during the scan before, also where the filter leaves out manifests.
+make="create table s (d date); insert into s values (date '2026-01-05'), (date '2026-01-06'); create table v (d date, a bigint, b varchar) partitioned by (d) with ('format-version'='3');"
+make+=''.join(f"insert into v select date '2026-01-0{k}', i, 'x' || i from range(1000) r(i);" for k in range(1,8))+"delete from v where a % 10 = 3;"
+run_all(make,R+'made'); subprocess.run([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'to_store.py'),R+'made',R+'wv','s3://wv'],check=True)
+left=[i for i in range(1000) if i%10!=3]
+LISTS=False; a,_,_=run("select sum(a),count(b) from v where d >= date '2026-01-03'",folder='s3://wv'); w=waves(); check('deletion vectors: answer',a,[f'{sum(left)*5},{len(left)*5}']); check('deletion vectors: waits from the first of them on',len(w)-next(i for i,x in enumerate(w) if any('.puffin' in p for p in x)),1)
+a,w,_=run("select sum(a),count(b) from v join s on v.d = s.d where v.d >= date '2026-01-03'",folder='s3://wv'); check('deletion vectors of a second scan: answer',a,[f'{sum(left)*2},{len(left)*2}']); check('deletion vectors of a second scan: waits for data',len(waves())-w,1); LISTS=True
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')

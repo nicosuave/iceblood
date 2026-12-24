@@ -1,6 +1,6 @@
 """steps_mk.py BUCKET QUERIES: six fact tables partitioned by day and a user dimension as Iceberg tables with s3:// paths, in
-BUCKET of the simulated store (tests/remote/place.py), and nine queries over them in the folder QUERIES, whose independent aggregates can be
-scanned at the same time: joined by LEFT JOIN, FULL JOIN or JOIN on dates or user ids, scalar subqueries, UNION ALL. 30M rows,
+BUCKET of the simulated store (tests/remote/place.py), and twelve queries over them in the folder QUERIES, whose independent aggregates can be
+scanned at the same time: joined by LEFT JOIN, FULL JOIN or JOIN on dates or user ids, scalar and correlated subqueries, UNION ALL. 30M rows,
 1 minute. Time them with tests/remote/remote.py. Needs pyiceberg."""
 import duckdb, os, shutil, sys
 B, Q = sys.argv[1], sys.argv[2]
@@ -57,6 +57,9 @@ queries = {
     'g_cohort': f"with cohort as (select id, country from users where created >= timestamp '2025-08-01' and plan = 'plan_3'), {grouped(5, 'f.user_id', 'cohort', 40)} select u.country, count(*) n, {sums(5)} from {joined('left join', 'cohort u', 5, 1)} group by 1 order by 1",
     'h_first_event': 'with firsts as (select user_id id, min(ts) t0 from f4 where kind = 3 group by 1), ' + ', '.join(f'c{i} as (select f.user_id k, {CENTS} v from f{i} f join firsts x on x.id = f.user_id and f.ts >= x.t0 where {DAYS} group by 1)' for i in range(4)) + f" select cast(x.t0 as date) d, count(*) n, {sums(4)} from {joined('left join', 'firsts x', 4, 1)} group by 1 order by 1",
     'i_distinct': f"with {grouped(4, DAY, value='count(distinct f.user_id)')} select c0.k, c0.v, c1.v, c2.v, c3.v from {joined('left join', 'c0', 4, 0)} order by 1",
+    'j_extremes': f"select (select max(created) from users) a, (select max(ts) from f4) b, (select min(ts) from f3) c, (select count(distinct user_id) from f0 where {DAYS.replace('f.', '')} and note like '99%') d",
+    'k_correlated': "select u.id, " + ', '.join(f'(select count(*) from f{i} f where f.user_id = u.id) n{i}' for i in range(4)) + " from users u left join f5 x on x.id = u.id where not coalesce(x.kind < 9, false) and u.plan = 'plan_3' and u.country = 7 and u.id not in (select user_id from f4 where kind = 3 and amount < 1) order by 1",
+    'l_last_days': f"with a as (select {DAY} d, count(distinct f.user_id) n from f1 f where {DAYS} group by 1), z as (select max(d) m from a where n > 1000), b as (select {DAY} d, {CENTS} v from f0 f where {DAYS} group by 1) select a.d, a.n, b.v from a join z on a.d > z.m - 5 left join b on b.d = a.d order by 1",
 }
 for name, sql in queries.items():
     with open(f'{Q}/{name}.sql', 'w') as f: f.write(sql + '\n')

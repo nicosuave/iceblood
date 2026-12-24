@@ -1,0 +1,313 @@
+/// The interactive shell, and scripts of statements and dot commands.
+namespace iceblood
+
+/// What a shell keeps besides the lake and the pool.
+priv struct Session {
+    priv a: Args,
+    priv watch: Watch,
+    /// Whether an error ends a script.
+    priv bail: bool = true,
+    priv echo: bool = false,
+    /// Files that `.read` is in.
+    priv depth: u64 = 0,
+}
+
+/// What becomes of a script or an entry.
+@derive(Copy, Eq)
+priv enum Next {
+    Go
+    Failed
+    Quit
+}
+
+/// Files that read each other end here.
+priv const DEEPEST: u64 = 32
+/// How often a running statement looks for Ctrl-C.
+priv const LOOK_NS: u64 = 20_000_000
+
+/// Whether the command line asks for the shell: no query, no file and a terminal.
+priv fn wants_shell(given: Vec<str>) -> bool needs { objstore.Machine, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if given.contains("--help") || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { return false }
+    // What is wrong with it is told later.
+    let a: Args = (try parse(given)).ok() ?? { return false }
+    a.words.len() == 0 && a.file.len() == 0
+}
+
+priv fn run_shell(a: Args, out: Option<view otlp.Exporter>, stop: bool) -> u8
+    needs { std.sys.Tty, std.sys.Signals, std.sys.Process, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { engine.Error, objstore.StoreError, std.sys.IoError, std.Malformed }
+{
+    let live: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && std.sys.enable_vt_if_console(1)
+    let lake: engine.Lake = engine.Lake.start(a.start)?
+    defer lake.close()
+    let pool: objstore.Pool = open_pool(a, lake.grants())?
+    defer pool.close()
+    let s = Session { a: a.clone(), watch: watcher(a) }
+    let next: Next = if live {
+        s.watch.shown = View {
+            live: true,
+            format: shell.Format { mode: a.mode ?? .Duckbox, color: (std.sys.Env.var("NO_COLOR") ?? "").len() == 0 && std.sys.Env.var("TERM") != .Some("dumb") },
+        }
+        converse(mut s, mut lake, mut pool, out, stop)?
+    } else {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        s.script(input.to_str()?, mut lake, mut pool, out, stop)
+    }
+    end_turn(mut lake, pool)
+    if next == .Failed { 1 } else { 0 }
+}
+
+/// Reads entries from the terminal until the user leaves.
+priv fn converse(mut s: Session, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, stop: bool) -> Next
+    needs { std.sys.Tty, std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+    fails { std.sys.IoError }
+{
+    let e = shell.Editor.new()
+    let input = std.bytes.Bytes.new()
+    let path: str = history_path()
+    if path.len() > 0 { e.past = shell.load(path) }
+    std.sys.Stdio.write_out("iceblood ${server.VERSION}\nEnter \".help\" for the commands. Statements end with a semicolon.\n")?
+    loop {
+        e.reset()
+        let star: str = if lake.in_transaction() { "*" } else { "" }
+        let place: Vec<str> = lake.whereabouts()
+        let prompt: str = "${if place.len() > 0 { std.text.join(place, ".") } else { "iceblood" }}$star> "
+        let .Some(text) = read_entry(mut e, mut input, prompt, s.watch.shown)? else { return .Go }
+        if text.trim().len() == 0 { continue }
+        e.remember(text)
+        // Losing an entry of the history isn't worth a message every time.
+        if path.len() > 0 { shell.store(path, text) ?? () }
+        if shell.is_farewell(text) { return .Go }
+        s.watch.shown.cols = terminal_size().0
+        if s.script(text, mut lake, mut pool, out, stop) == .Quit { return .Go }
+    }
+}
+
+/// The history's file, in a directory that is there, or empty.
+priv fn history_path() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("ICEBLOOD_HISTORY") is .Some(p) { return p }
+    let home: str = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if home.len() == 0 { return "" }
+    if (try std.sys.Fs.make_dir_all("$home/.iceblood")).is_err() { return "" }
+    "$home/.iceblood/history"
+}
+
+/// Columns and rows.
+priv fn terminal_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd: std.os.Fd = std.os.from_raw(1)
+    defer { let _ = std.os.into_raw(move fd) }
+    // Some terminals say 0.
+    let .Ok(w) = try std.sys.Tty.winsize(fd) else { return (80, 24) }
+    (if w.cols > 0 { w.cols.to_u64() } else { 80 }, if w.rows > 0 { w.rows.to_u64() } else { 24 })
+}
+
+/// Lets the user edit one entry. `.None` when they leave. Bytes after the entry stay in `input`.
+priv fn read_entry(mut e: shell.Editor, mut input: std.bytes.Bytes, prompt: str, view: View) -> Option<str> needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let before: std.sys.TtyMode = std.sys.Tty.raw_mode(fd)?
+    let got: Result<Option<str>, std.sys.IoError> = try edit(mut e, mut input, prompt, view)
+    std.sys.Stdio.write_out(shell.PASTE_OFF) ?? ()
+    std.sys.Tty.restore(fd, before)?
+    got?
+}
+
+priv fn edit(mut e: shell.Editor, mut input: std.bytes.Bytes, prompt: str, view: View) -> Option<str> needs { std.sys.Tty, std.sys.Stdio } fails { std.sys.IoError } {
+    let screen = shell.Screen.new()
+    std.sys.Stdio.write_out("${shell.PASTE_ON}${screen.draw(page(e, prompt, view), terminal_size().1)}")?
+    loop {
+        while shell.next_key(input.view_of()) is .Some((key, n)) {
+            let rest: Vec<u8> = input.view_of()[n..input.len()].to_vec()
+            input.clear()
+            input.push_bytes(rest)
+            match e.press(key) {
+                .Draw | .Complete => {}
+                .Clear => {
+                    std.sys.Stdio.write_out("\u{1b}[H\u{1b}[2J")?
+                    screen = shell.Screen.new()
+                }
+                .Submit => {
+                    std.sys.Stdio.write_out(screen.leave(page(e, prompt, view), terminal_size().1))?
+                    return .Some(e.text.clone())
+                }
+                .Cancel => {
+                    std.sys.Stdio.write_out(screen.leave(page(e, prompt, view), terminal_size().1))?
+                    e.reset()
+                }
+                .Leave => {
+                    std.sys.Stdio.write_out("\r\n")?
+                    return .None
+                }
+            }
+        }
+        std.sys.Stdio.write_out(screen.draw(page(e, prompt, view), terminal_size().1))?
+        if std.sys.Stdio.read_in(mut input)? == 0 { return .None }
+    }
+}
+
+priv fn page(e: shell.Editor, prompt: str, view: View) -> shell.Page needs { std.sys.Tty } {
+    let shown: str = if e.search is .Some(x) { "(${if x.failed { "failed " } else { "" }}search) ${x.words}: " } else { prompt.clone() }
+    let more: str = "${std.text.repeat(" ", std.u64.saturating_sub(std.text.str_width(prompt), 5))}...> "
+    shell.lay_out(e.text, e.at, shown, more, terminal_size().0, [])
+}
+
+/// Runs the statements and dot commands in `text`, and says what goes wrong.
+priv fn Session.script(mut s: Session, text: str, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, stop: bool) -> Next
+    needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+{
+    let at: u64 = sql.script_start(text, 0)
+    let next: Next = .Go
+    while at < text.len() {
+        let dot: bool = text.byte(at) == '.'
+        let end: u64 = if dot { (try text.find_from("\n", at)).ok() ?? text.len() } else { sql.statement_end(text, at) }
+        let one: str = text[at..end].clone()
+        if s.echo { s.watch.shown.put("$one\n") ?? () }
+        let got: Next = if dot { s.command(one, mut lake, mut pool, out, stop) } else if one == ";" { .Go } else { s.statement(one, text, at, mut lake, mut pool, out, stop) }
+        if got == .Quit { return got }
+        if got == .Failed {
+            next = got
+            if s.bail || s.watch.shown.live { return got }
+        }
+        at = sql.script_start(text, end)
+    }
+    next
+}
+
+/// Runs the statement `one`, which is at `at` in `text`.
+priv fn Session.statement(mut s: Session, one: str, text: str, at: u64, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, stop: bool) -> Next
+    needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+{
+    let wrong: Option<(u64, u64, str)> = try {
+        run_one(s.a, one, mut lake, mut pool, out, mut s.watch, stop)?
+        .None
+    } catch {
+        engine.Error.Query { line, column, what } => .Some((line, column, what.clone())),
+        std.sys.IoError { .. } => .Some((0, 0, "can't write the output")),
+        e => .Some((0, 0, reason(e))),
+    }
+    pool.resume()
+    s.watch.shown.once = ""
+    let .Some((line, column, what)) = wrong else { return .Go }
+    s.watch.shown.complain_at(line, column, what, one, text, at)
+    .Failed
+}
+
+/// Says what is wrong at a place in statement `one`, which starts at `at` in `text`. To a person it shows the line.
+pub fn View.complain_at(v: View, line: u64, column: u64, what: str, one: str, text: str, at: u64) needs { std.sys.Stdio } {
+    if !v.live {
+        return complain(if line == 0 { what.clone() } else { reason(engine.error_at_text(.Query { line: line, column: column, what: what.clone() }, text, at)) })
+    }
+    std.sys.Stdio.eprintln("${if v.format.color { "\u{1b}[31mError:${shell.RESET}" } else { "Error:" }} $what")
+    let lines: Vec<str> = one.split("\n")
+    if line == 0 || line > lines.len() { return }
+    let shown: str = lines[line - 1].replace("\t", " ")
+    // Columns count bytes.
+    let to: u64 = shown.floor_char_boundary(std.num.min(column - 1, shown.len()))
+    let head: str = "LINE $line: "
+    std.sys.Stdio.eprintln("$head$shown")
+    std.sys.Stdio.eprintln("${std.text.repeat(" ", head.len() + std.text.str_width(shown[0..to]))}^")
+}
+
+/// Runs the dot command in `line`.
+priv fn Session.command(mut s: Session, line: str, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, stop: bool) -> Next
+    needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+{
+    try {
+        match shell.parse_command(line)? {
+            .Quit => return .Quit,
+            .Help { of } => s.watch.shown.put(shell.help(of))?,
+            .Mode { mode, separator } => {
+                s.watch.shown.format.mode = mode
+                if separator is .Some(x) { s.watch.shown.format.separator = x }
+            }
+            .ShowMode => s.watch.shown.put("${s.watch.shown.format.mode.name()}\n")?,
+            .Headers { on } => { s.watch.shown.format.headers = on }
+            .Null { text } => { s.watch.shown.format.null = text }
+            .Separator { text } => { s.watch.shown.format.separator = text }
+            .MaxRows { n } => { s.watch.shown.format.max_rows = n }
+            .MaxWidth { n } => { s.watch.shown.format.max_width = n }
+            .Timer { on } => { s.watch.shown.timer = on }
+            .Stats { on } => { s.a.stats = on }
+            .Bail { on } => { s.bail = on }
+            .Echo { on } => { s.echo = on }
+            .Output { path } => {
+                if path.len() > 0 { std.sys.Fs.write(path, [])? }
+                s.watch.shown.path = path
+            }
+            .Once { path } => {
+                std.sys.Fs.write(path, [])?
+                s.watch.shown.once = path
+            }
+            .Print { text } => s.watch.shown.put("$text\n")?,
+            .Show => s.watch.shown.put(s.settings())?,
+            .Read { path } => {
+                if s.depth >= DEEPEST { fail shell.BadCommand { what: "$path is read by a file that it reads" } }
+                let text: str = std.sys.Fs.read_text(path)?
+                s.depth += 1
+                let next: Next = s.script(text, mut lake, mut pool, out, stop)
+                s.depth -= 1
+                return next
+            }
+            .Statement { sql } => return s.statement(sql, sql, 0, mut lake, mut pool, out, stop),
+            .Schema { name } => {
+                let parts: Vec<str> = [p.replace("'", "''") for p in name.split(".")]
+                let of: str = if name.len() == 0 { "" } else { " WHERE table_name = '${parts[parts.len() - 1]}'${if parts.len() > 1 { " AND schema_name = '${std.text.join(parts[0..parts.len() - 1].to_vec(), ".")}'" } else { "" }}" }
+                let was: shell.Format = s.watch.shown.format.clone()
+                s.watch.shown.format = shell.Format { mode: .List, headers: false }
+                let q: str = "SELECT sql FROM duckdb_tables()$of"
+                let next: Next = s.statement(q, q, 0, mut lake, mut pool, out, stop)
+                s.watch.shown.format = move was
+                return next
+            }
+        }
+        .Go
+    } catch {
+        shell.BadCommand { what } => { s.watch.shown.complain_at(0, 0, what, "", "", 0); .Failed }
+        std.sys.IoError { .. } => { s.watch.shown.complain_at(0, 0, "can't read or write a file in: ${line.trim()}", "", "", 0); .Failed }
+        std.Malformed { .. } => { s.watch.shown.complain_at(0, 0, "the file isn't UTF-8 text", "", "", 0); .Failed }
+    }
+}
+
+priv fn Session.settings(s: Session) -> str {
+    let v: view View = s.watch.shown
+    let turned = [("bail", s.bail), ("echo", s.echo), ("headers", v.format.headers), ("stats", s.a.stats), ("timer", v.timer)]
+    let out: Vec<str> = ["${std.text.repeat(" ", 9 - n.len())}$n: ${if on { "on" } else { "off" }}" for (n, on) in turned]
+    out.push("  maxrows: ${v.format.max_rows}")
+    out.push(" maxwidth: ${v.format.max_width}")
+    out.push("     mode: ${v.format.mode.name()}")
+    out.push("nullvalue: ${v.format.null}")
+    out.push("   output: ${if v.path.len() > 0 { v.path.clone() } else { "stdout" }}")
+    out.push("separator: ${v.format.separator}")
+    "${std.text.join(out, "\n")}\n"
+}
+
+/// [[run_watched]], which Ctrl-C stops if it is to `stop`.
+priv fn run_interruptible(stop: bool, a: Args, text: str, limits: engine.Limits, mut lake: engine.Lake, pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch, first: bool, last: bool) -> engine.Answer
+    needs { std.sys.Signals, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { engine.Error, std.sys.IoError }
+{
+    if !stop { return run_watched(a, text, limits, mut lake, pool, out, mut watch, first, last)? }
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { stop_at_signal(done, pool) }
+        defer beside.join_ok()
+        defer done.notify_all()
+        run_watched(a, text, limits, mut lake, pool, out, mut watch, first, last)?
+    }
+}
+
+/// Stops `pool` at the first Ctrl-C before `done`. Merging and sorting may not look at that for a while, so the third ends the process.
+priv fn stop_at_signal(done: std.sync.WaitFlag, pool: objstore.Pool) needs { std.sys.Signals, std.sys.Process, std.sys.Stdio } {
+    // The one that is open since before the first thread keeps the signal blocked in all of them.
+    let w: std.sys.SignalWatcher = std.sys.Signals.open([.Int]) catch { std.sys.IoError { .. } => return }
+    while (try std.sys.Signals.try_recv(w)).ok() is .Some(.Some(_)) {}
+    let n: u64 = 0
+    while !done.wait_timeout(LOOK_NS) {
+        if !((try std.sys.Signals.try_recv(w)).ok() is .Some(.Some(_))) { continue }
+        n += 1
+        if n == 1 { pool.stop() }
+        if n == 2 { std.sys.Stdio.eprintln("still stopping. Ctrl-C again ends iceblood at once") }
+        if n == 3 { std.sys.Process.exit(130) }
+    }
+    std.sys.Signals.close(move w) ?? ()
+}
