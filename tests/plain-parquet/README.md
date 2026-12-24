@@ -13,6 +13,7 @@ python3 write_wide.py [--spread] path/to/iceblood .. # seconds, memory and row g
 python3 file_size.py path/to/iceblood                # sizes of files written from joins and window functions
 python3 write_nested.py path/to/iceblood SEED N     # COPY and CREATE TABLE AS of random lists, structs and maps
 python3 write_reals.py path/to/iceblood ..           # seconds to write reals, for several builds and DuckDB
+python3 write_nans.py path/to/iceblood [seed [files]] # filters on reals with NaNs, NULLs and signed zeros in files that iceblood wrote
 python3 write_lists.py path/to/iceblood ..           # the same for lists, maps and structs of strings
 python3 copies.py path/to/iceblood SEED N [MORE ..]  # COPY of N random joins and unions, against DuckDB and the rows on the console
 python3 copy_stopped.py path/to/iceblood             # COPY that a signal, Ctrl-C in the shell or a full disk ends halfway
