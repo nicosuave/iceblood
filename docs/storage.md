@@ -35,7 +35,7 @@ USE prod.shop;
 - **Override or skip `init.sql`**: Pass `--init PATH` (or set `ICEBLOOD_INIT=PATH`) to load a different file, or `--no-init` to skip startup files. Only `ATTACH`, `DETACH`, `USE`, `CREATE SECRET`, [session state](sql.md#session-state) (`SET`, `CREATE MACRO`, `PREPARE`), and `DROP SECRET` statements are permitted in `init.sql`.
 - **Inline session setup**: In the CLI (not the HTTP server), you can also run `ATTACH`, `CREATE SECRET`, and `USE` inline in a semicolon-separated statement list.
 - **Lazy connections**: Attached catalogs are not contacted until a query references them.
-- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, make sure that only you can read the file. Errors, plans, and logs never show the values in a secret.
+- **Keep keys out of the file**: Use `getenv('VAR')` for client secrets, tokens, and storage keys. If a key has to be in `init.sql`, restrict its file permissions to your user. Errors, plans, and logs never show the values in a secret.
 - **Inspecting catalogs**: Run `SHOW DATABASES` to list attached catalogs and `SHOW SCHEMAS [FROM catalog]` to list namespaces.
 
 #### `ATTACH` and `CREATE SECRET` options
@@ -63,7 +63,7 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `READ_ONLY` | Refuse every statement that would change the catalog |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. This guards against mistakes; to keep others from writing, give them credentials that can't.
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. It is a client-side guard, not access control; enforce read-only access with credentials.
 
 #### DuckDB Iceberg documentation compatibility
 
@@ -127,7 +127,7 @@ Catalog sources apply in the following precedence order (later overrides earlier
 
 Name resolution rules:
 - **With an attached catalog**: `catalog.namespace.table`, `namespace.table` (in the active catalog), or `table` (in the active catalog and namespace).
-- **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it lists `metadata/` and `data/` in any case, to read manifests and footers sooner; that needs no permission to list, only goes faster with it.
+- **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it also lists `metadata/` and `data/` to prefetch manifests and footers. `LIST` permission is optional and only improves latency.
 - **Quoted paths and URLs**: Double-quoted or single-quoted paths/URLs can reference a directory-backed Iceberg table directly, or standalone [Parquet](parquet.md) and [JSON](json.md) files.
 - **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
