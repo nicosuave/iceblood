@@ -22,6 +22,7 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Named windows: `WINDOW w AS (PARTITION BY a)`, then `OVER w` and `OVER (w ORDER BY b)`
 - `x > ANY (SELECT ...)` and `ALL`, `x IN list`, `x IS TRUE`, `GLOB`, `ARRAY(SELECT ...)`, functions as methods (`name.upper().length()`), `INTEGER '5'`, `1_000_000`, aliases in front (`total: sum(x)`), and a comma after the last item of a list
 - `ts AT TIME ZONE 'Europe/Berlin'`: the moment when clocks there show a `TIMESTAMP`, or what they show at a `TIMESTAMPTZ`. Zones are IANA names or offsets such as `GMT+3`, and can come from a column
+- `s COLLATE NOCASE`, `NOACCENT`, or both as `NOCASE.NOACCENT`: comparison, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY` without regard to case or accents. The collation passes through expressions, subqueries, and views. A group shows one of its own values
 - `FROM (DESCRIBE t)`, `FROM (SUMMARIZE t)`, and `FROM (SHOW TABLES)`: the results of these statements as tables
 - `FROM query('SELECT ...')` and `FROM query_table('t')`, or `query_table(['t', 'u'])` for several tables: queries and table names from constant text, such as variables
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
@@ -188,6 +189,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`infinity`**: `DATE` and `TIMESTAMP` do not support `infinity`.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, `date_part` with a list of parts, and `%z` in `strftime` are not supported for `TIMESTAMPTZ`.
+- **`COLLATE`**: Lists and structs, `mode`, and `GLOB` compare text without its collation, and `CREATE TABLE AS` does not store it.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -199,7 +201,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 The most used first. `tests/syntax` tries each form in DuckDB's documentation.
 
-- `COLLATE`
+- Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
 - `SAVEPOINT`, and transactions over HTTP or ADBC
 - `rowid`, `CREATE TYPE`, `CREATE SEQUENCE`

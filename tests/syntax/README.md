@@ -9,4 +9,5 @@ The scripts make their own small tables in the temporary directory.
   `ANY` and `ALL`, `IS TRUE` and method calls, answers and column names, against DuckDB. "Only we take" counts those that DuckDB refuses.
 - `samples.py BIN`: how many rows each form of a sample gives, and that every part of a table is drawn as often as the others.
 - `frames.py BIN SEED N [ROWS]`: random window calls with `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, `DISTINCT` and an order of their own.
+- `collate.py BIN SEED N`: random filters, joins, groups, sorts and windows over text with `COLLATE` against DuckDB.
 - `session.py BIN`: scripts with `SET`, variables, macros, prepared statements, temporary tables, and `DESCRIBE` or `query()` in `FROM` against DuckDB, and what has to be refused. `-v` shows the errors.
