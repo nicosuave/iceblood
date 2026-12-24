@@ -43,7 +43,8 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 | `/* md ... */` followed by `;` | Markdown cell |
 | `-- @name [Title]` | Cell name and title |
 | `-- bar { x: "region", y: "total" }` | Chart of the result, see [Charts](#charts) |
-| `-- key: value` | Cell settings, kept as written but not used yet |
+| `-- time: day` | Time column of the result for the date range of the [app view](#app-view), or `none` |
+| `-- key: value` | Other cell settings, kept as written but not used yet |
 | `/* input ... */` followed by `;` | Input cell, see [Inputs](#inputs) |
 
 ## Results
@@ -114,18 +115,33 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 | Type | `bar`, `line`, `area`, `scatter`, `pie`, `donut`, `histogram`, or `heatmap` |
 | `x` | Column of the x axis. `DATE`, `TIMESTAMP`, and numbers have a continuous axis, except under bars, where each distinct value has a place of its own |
 | `y` | Numeric column, or a list of them (`["total", "cost"]`) with a series each. Rows with the same `x` and `color` are summed, except in scatter plots |
-| `color` | Optional column that splits the values into series. Bars, areas, and histograms are stacked |
+| `color` | Optional column that splits the values into series. Bars and areas are stacked, histogram bars are grouped |
 
 | Type | Fields |
 |---|---|
-| `pie`, `donut` | `x` is the category and `y` the value. Sectors are in descending order; from the 12th on they are merged. Negative values are omitted |
-| `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins; `bins` (1 to 512) sets their number |
+| `pie`, `donut` | `x` is the category and `y` the value. Sectors are in descending order. Negative values are omitted |
+| `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins |
 | `heatmap` | `x` and `y` are the columns and rows of the grid. `value` is the numeric column that is summed per cell; without it, rows are counted |
 
 - **Defaults**: The first temporal or text column over the first other numeric column, colored by the next text column; a line for temporal `x`, bars otherwise.
-- **Limits**: Charts use the received rows only. They show the 12 largest series, 400 bars, 4,000 points, and heatmaps of 200 by 60 cells; longer lines are reduced to the extremes of 300 ranges.
+- **Limits**: Charts use the received rows only. They show 400 bars, 4,000 points, and heatmaps of 200 by 60 cells; longer lines are reduced to the extremes of 300 ranges.
 - **Block form**: A chart in a block comment (`line:` with an indented `key: value` per line) is read as well. Changing it in the window rewrites it as a single line.
 - **Other fields and types** of a directive are kept as written but not drawn.
+
+### Chart options
+
+*Customize* at the right of a chart sets options in its directive. Options that a new chart type lacks are dropped when the type changes.
+
+| Option | Default | Description |
+|---|---|---|
+| `sort` | `x-asc` for bars, else `none` | Order of a categorical x axis or of sectors: `none` (row order; descending sectors), `x-asc`, `x-desc`, `value-asc`, `value-desc` |
+| `stacked` | `true`; `false` for histograms | Stacks the series of bars, areas, and histograms. Otherwise bars are grouped and areas overlap |
+| `maxSeries` | `12` | Number of series or sectors shown, largest first, at most 50 |
+| `showOther` | `true` for sectors, histograms, and stacked bars and areas | Sums the remaining series as *Other* instead of omitting them |
+| `bins` | Automatic | Number of histogram bins, 1 to 512 |
+| `legend` | `auto` | `auto` (above the chart), `bottom`, or `none` |
+| `xLabel`, `yLabel` | None | Axis titles |
+| `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
 
 ### Chart cells
 
@@ -138,6 +154,22 @@ A cell without a statement can show the result of another cell, so that one resu
 ```
 
 Running it runs the cell it is about, and every run of that cell updates it. It can be referenced by other cells like the cell it is about.
+
+## App view
+
+*App* in the title bar shows the results without their statements, as a grid of charts and tables under a bar of inputs and filters. Cells that return no rows and Markdown are left out. Filters are kept while the notebook is open, not saved in the file, and do not affect the notebook view.
+
+| Control | Applies to | Condition |
+|---|---|---|
+| Inputs | Cells that use the input | See [Inputs](#inputs) |
+| Date | The time column of each result: the `time` directive, else the chart's `x` if it is temporal, else the first temporal column | Both ends inclusive. Presets such as *Last 7 days* end on the current UTC date |
+| *Filter*, numeric column | Results with a column of that name | Minimum, maximum, or both |
+| *Filter*, other column | Results with a column of that name | Any of the selected values, or *Contains* for a case-insensitive substring |
+
+- **Evaluation**: A filter applies to the result of a cell, not to the tables it reads. The last statement runs again as `SELECT * FROM (...) WHERE ...`, so filters cover all rows and not only the received ones; the statement's `ORDER BY` is preserved. Earlier statements of the cell do not run again. Filters are applied to queries only, not to `DESCRIBE` or `SHOW`.
+- **Uncovered results**: A result without a filtered column keeps all of its rows and is labeled *Not filtered by* with the column.
+- **Values** offered for selection come from the received rows, at most 100 at a time.
+- **Auto-run**: On by default. When off, changes to filters wait for *Apply*.
 
 ## Sidebar
 
@@ -167,6 +199,6 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, and chart options (labels, sorting, scales) are not implemented.
+- Other chart types, and other chart options (data labels, number formats, reference lines) are not implemented.
 - Emphasis is shown in a lighter color instead of italics.
 - Light or dark mode follows the system when the window opens, and can be switched in the sidebar.

@@ -354,7 +354,7 @@ priv fn predicates(spec: ScanSpec, t: iceberg.Table) -> Vec<iceberg.Pred> {
     }
     for lists in spec.either {
         if lists.any(|rs: Vec<IntRange>| -> bool { rs.any(|r: IntRange| -> bool { spec.columns[r.col].part is .Some(_) }) }) { continue }
-        out.push(iceberg.Pred.either([[iceberg.Pred { field_id: spec.columns[r.col].field_id, lo: r.lo, hi: r.hi, names: [] } for r in rs] for rs in lists]))
+        out.push(iceberg.Pred.either([[iceberg.Pred { field_id: spec.columns[r.col].field_id, lo: r.lo, hi: r.hi, names: [], or_null: r.or_null } for r in rs] for rs in lists]))
     }
     // A list says something only where all its ranges and texts are about a field of a variant.
     for lists in spec.inside { out.push(iceberg.Pred.either([[iceberg.Pred { inside: .Some(spec.inside_of(r.col)), field_id: spec.columns[spec.fields[r.col].col].field_id, lo: r.lo, hi: r.hi, names: [] } for r in rs] for rs in lists])) }
@@ -426,7 +426,7 @@ priv fn read_manifests(t: iceberg.Table, ms: Vec<iceberg.Manifest>, preds: Vec<i
     // Equality deletes prune by the bounds of columns only their entries name, so data files keep
     // the bounds of every column when there are deletes.
     let all: bool = matches_keys(t) && ms.any(|m: iceberg.Manifest| -> bool { m.deletes })
-    read_listed([t.clone()], [ToList { table: 0, manifest: m.clone() } for m in ms], preds, [if all { .None } else { .Some(also.clone()) }], true, pool)?
+    read_listed([t.clone()], [ToList { table: 0, manifest: m.clone() } for m in ms], preds, [if all { .None } else { .Some(also.clone()) }], [[]], true, pool)?
 }
 
 /// Notes which columns have one value all through `e`, and takes it from the metadata: that of an identity
@@ -586,6 +586,8 @@ priv fn plan_bare(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, move
         stats.deletes_pruned += read.deletes_pruned
         for i in 0..data.len() { gone_at.insert(data[i].url.clone(), i) }
     }
+    // Those of equality deletes aren't known yet and take places all the same.
+    if spec.nearest is .Some(n) && deletes.any(|e: iceberg.Entry| -> bool { e.content == .EqualityDeletes }) { spec.nearest = .Some(Nearest { least: std.num.max(n.least, n.aim), ..n }) }
     let found: Vec<Option<Found>> = if spec.nearest is .Some(_) { nearest_rows(t, data, gone, spec, pool, mut stats, mut fars)? } else if spec.only is .None && opt.takes(.TextIndex) { search_files(t, data, spec, pool, mut stats)? } else { [] }
     if spec.only is .Some(only) && found.len() > 0 { spec.only = .Some(narrowed(only, data, found)) }
     if found.len() > 0 {
@@ -647,15 +649,36 @@ priv fn plan_bare(t: iceberg.Table, move known: Option<Vec<iceberg.Entry>>, move
 }
 
 /// Reads the deletes of all of `bare` in one round and applies them. If a scan of the data files follows, as `scans` says, their
-/// footers come with them, which saves it a round trip.
+/// footers come with them, which saves it a round trip. A second scan of a table finds the deletes of the first in the cache, for
+/// which it waits.
 priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions, scans: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
+{
+    // How many earlier scans with deletes each table has.
+    let seen: Map<str, u64> = Map.new()
+    let turns: Vec<u64> = []
+    let rounds: u64 = 0
+    for b in bare {
+        let n: u64 = 0
+        if b.table is .Some(t) && b.deletes.len() > 0 {
+            n = seen.lookup(t.location) ?? 0
+            seen.insert(t.location.clone(), n + 1)
+        }
+        turns.push(n)
+        rounds = std.num.max(rounds, n + 1)
+    }
+    for r in 0..rounds { delete_round(mut bare, [n == r for n in turns], pool, opt, scans)? }
+}
+
+/// [[apply_deletes]] for those of `bare` that `now` names, with the footers of all.
+priv fn delete_round(mut bare: Vec<Bare>, now: Vec<bool>, pool: objstore.Pool, opt: ScanOptions, scans: bool)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { ScanError }
 {
     let vectors: Vec<Vectors> = []
     let reads: Vec<DeleteRead> = []
     let plans: Vec<Plan> = []
     for k in 0..bare.len() {
-        if bare[k].deletes.len() == 0 {
+        if !now[k] || bare[k].deletes.len() == 0 {
             vectors.push(Vectors {})
             continue
         }
@@ -672,6 +695,8 @@ priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
         }
         bare[k] = move b
     }
+    // What later scans need first comes now too, rather than after this wait.
+    let ahead: Vec<Coming> = if scans { ahead_of(bare, pool.cache) } else { [] }
     let blobs: Vec<Vec<Vec<u8>>> = []
     if reads.len() == 0 {
         if vectors.all(|v: Vectors| -> bool { v.target.len() == 0 }) { return }
@@ -680,10 +705,20 @@ priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
             urls.append_cloned(v.urls)
             ranges.append_copy(v.ranges)
         }
-        if scans { for b in bare { for (url, x) in ends_beside(b.plan, pool, opt) {
-            urls.push(url.clone())
-            ranges.push(x)
-        } } }
+        if scans {
+            for b in bare { for (url, x) in ends_beside(b.plan, pool, opt) {
+                urls.push(url.clone())
+                ranges.push(x)
+            } }
+            for c in ahead {
+                if urls.len() >= FOOTERS_AHEAD { break }
+                let some: Vec<objstore.Range> = if c.parts.len() > 0 { c.parts.clone() } else { [end_of_file(c, pool, opt)] }
+                for x in some {
+                    urls.push(c.url.clone())
+                    ranges.push(x)
+                }
+            }
+        }
         let got: Vec<Vec<u8>> = pool.read_frozen_ranges(urls, ranges) catch { e => fail .Store { error: e.clone() } }
         // The vectors first, table by table, and then the footers.
         let next: u64 = 0
@@ -698,7 +733,20 @@ priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
     } else if opt.part > 0 && pool.workers() > 0 {
         for v in vectors { for c in v.coming(pool) { plans[0].ahead.push(c.clone()) } }
         // Scans that take files in order, or may stop early, open them as they go.
+        for c in ahead { plans[0].ahead.push(c.clone()) }
         if scans { for b in mut bare { if !b.plan.spec.brief && b.plan.spec.order is .None { b.plan.lend_footers(mut plans[0]) } } }
+        // Two scans of a table lend the same footers, and what comes for later scans has these delete files too.
+        let lent: Map<str, bool> = Map.new()
+        for p in plans { for f in p.files { lent.insert(f.url.clone(), true) } }
+        for p in mut plans {
+            let some: Vec<Coming> = []
+            for c in std.mem.replace<Vec<Coming>>(mut p.ahead, []) {
+                if lent.contains(c.url) { continue }
+                lent.insert(c.url.clone(), true)
+                some.push(c.clone())
+            }
+            p.ahead = move some
+        }
         let sinks: Vec<Removed> = [Removed { of: i, places: Positions.new(), keys: Keys.empty() } for i in 0..plans.len()]
         let whats: Vec<Reading> = [x.what.clone() for x in reads]
         let got: Vec<ScanResult<Removed>> = run_plans<Vec<Reading>, Removed>(plans, pool, whats, sinks)?
@@ -722,6 +770,28 @@ priv fn apply_deletes(mut bare: Vec<Bare>, pool: objstore.Pool, opt: ScanOptions
         place_vectors(mut b, vectors[k], blobs[k])?
         k += 1
     }
+}
+
+/// Of what the first of `bare` that has files is to fetch for later scans, that which isn't in memory and which none of
+/// `bare` reads itself.
+priv fn ahead_of(bare: Vec<Bare>, cache: objstore.Cache) -> Vec<Coming> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Coming> = []
+    for b in bare {
+        if b.plan.files.len() == 0 { continue }
+        for c in b.plan.spec.ahead {
+            let known: bool = if c.parts.len() > 0 { cache.missing(c.url, c.parts) == 0 } else { cache.get(c.url) is .Some(_) }
+            if known || objstore.is_local(c.url) || bare.any(|x: Bare| -> bool { x.plan.reads(c.url) }) || out.any(|m: Coming| -> bool { m.url == c.url }) { continue }
+            out.push(c.clone())
+        }
+        break
+    }
+    out
+}
+
+/// The end of file `c`, as much as is worth reading at first.
+priv fn end_of_file(c: Coming, pool: objstore.Pool, opt: ScanOptions) -> objstore.Range {
+    let n: u64 = pool.loops[0].with(|mut l: objstore.Loop| -> u64 { tail_length(l, c.size, c.beside, opt, c.foot) })
+    objstore.Range { off: c.size - n, len: n }
 }
 
 /// Decodes deletion vectors, `blobs` in the order of `v`, and applies them.
@@ -764,6 +834,7 @@ impl Sink<Vec<Reading>> for Removed {
         let o: Removed = move other
         if o.keys.words.len() > 0 { s.keys.merge(move o.keys, mut names, theirs) } else { s.places.merge(move o.places, mut names, theirs) }
     }
+    fn close(mut s: Self) { s.places.close() }
     fn fork(s: Self) -> Self { Removed { of: s.of, places: Positions.new(), keys: Keys.empty() } }
 }
 
@@ -989,13 +1060,13 @@ priv fn ends_beside(p: Plan, pool: objstore.Pool, opt: ScanOptions) -> Vec<(str,
     out
 }
 
-/// The deletion vectors of `files`, for a scan that comes later: a [[Coming]] for each Puffin file. The delete manifests
+/// The deletes by position of `files`, for a scan that comes later: a [[Coming]] for each delete file. The delete manifests
 /// that `spec` wants are in memory, or it is left to the scan to find out.
-pub fn vectors_ahead(t: iceberg.Table, files: Vec<iceberg.Entry>, specs: Vec<ScanSpec>, pool: objstore.Pool) -> Vec<Coming>
+pub fn deletes_ahead(t: iceberg.Table, files: Vec<iceberg.Entry>, specs: Vec<ScanSpec>, pool: objstore.Pool) -> Vec<Coming>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host }
 {
     let .Some(snap) = t.snapshot else { return [] }
-    if t.version < 3 || files.len() == 0 || snap.list.len() == 0 || pool.workers() == 0 { return [] }
+    if t.version < 2 || files.len() == 0 || snap.list.len() == 0 || pool.workers() == 0 { return [] }
     let .Some(list) = pool.cache.get(snap.list) else { return [] }
     let .Ok(all) = try iceberg.parse_manifest_list(list) else { return [] }
     let ms: Vec<iceberg.Manifest> = []
@@ -1004,15 +1075,31 @@ pub fn vectors_ahead(t: iceberg.Table, files: Vec<iceberg.Entry>, specs: Vec<Sca
     let .Ok(found) = try read_manifests(t, ms, [], [], pool) else { return [] }
     let wanted: Map<str, bool> = Map.new()
     for f in files { wanted.insert(f.url.clone(), true) }
+    let paths: Vec<str> = [f.url.clone() for f in files]
+    paths.sort()
+    let homes: Map<str, bool> = Map.new()
+    for f in files { homes.insert(part_key(f), true) }
+    // A vector replaces the position deletes of its file.
+    let vectored: Map<str, bool> = Map.new()
+    for l in found { for d in l.entries { if d.format == "puffin" && d.content == .PositionDeletes { if d.referenced is .Some(u) { vectored.insert(u.clone(), true) } } } }
+    let out: Vec<Coming> = []
     let parts: Map<str, Vec<objstore.Range>> = Map.new()
     for l in found {
         for d in l.entries {
-            if d.format != "puffin" || d.content != .PositionDeletes || d.blob_len == 0 { continue }
+            if d.content != .PositionDeletes { continue }
+            if d.format == "parquet" {
+                if d.referenced is .Some(u) && vectored.contains(u) || !homes.contains(part_key(d)) || !names_any(d, paths) || objstore.is_local(d.url) { continue }
+                // Those of other files may be in there too, which the scan steps over.
+                out.push(Coming { url: d.url.clone(), size: d.size, beside: 1, likely: if is_for_one(d) { delete_pieces(d) } else { [] } })
+                continue
+            }
+            if d.format != "puffin" || d.blob_len == 0 { continue }
             if d.referenced is .Some(u) && wanted.contains(u) { parts.push_entry(d.url.clone(), objstore.Range { off: d.blob_at, len: d.blob_len }) }
         }
     }
-    let out: Vec<Coming> = []
-    for i in 0..parts.len() { out.push(Coming { url: parts.keys_view()[i].clone(), size: 0, beside: parts.len(), parts: parts.values_view()[i].clone() }) }
+    let n: u64 = out.len() + parts.len()
+    for c in mut out { c.beside = n }
+    for i in 0..parts.len() { out.push(Coming { url: parts.keys_view()[i].clone(), size: 0, beside: n, parts: parts.values_view()[i].clone() }) }
     out
 }
 
@@ -1039,7 +1126,7 @@ priv const GATHER_AT_ONCE: u64 = 131_072
 /// Partial bitmaps per data file before they are merged.
 priv const MOST_PARTS: u64 = 16
 
-priv fn ascends(xs: Vec<u64>) -> bool {
+priv fn ascends(xs: [u64]) -> bool {
     for i in 1..xs.len() { if xs[i - 1] > xs[i] { return false } }
     true
 }
@@ -1061,6 +1148,23 @@ fn Positions.add(mut s: Positions, k: u64, at: u64) {
     s.next.push(at)
 }
 
+/// Adds the 64 positions of `at` from `i` on, if rows `i` and after, whose data files are in `ids`, are all of data file `k`.
+@inline
+priv fn Positions.add_word(mut s: Positions, k: u32, ids: [u32], at: [i64], i: u64) -> bool {
+    let other: u32 = 0
+    let signs: i64 = 0
+    for j in i..i + 64 {
+        other = other | (ids[j] ^ k)
+        signs = signs | at[j]
+    }
+    if other != 0 || signs < 0 { return false }
+    if s.next.len() >= GATHER_AT_ONCE { s.flush() }
+    if s.runs.len() == 0 || s.runs[s.runs.len() - 1].0 != k.to_u64() { s.runs.push((k.to_u64(), s.next.len())) }
+    s.next.reserve(64)
+    for j in i..i + 64 { s.next.push(at[j].to_u64()) }
+    true
+}
+
 /// Turns the buffer into a partial bitmap for each data file in it.
 fn Positions.flush(mut s: Positions) {
     let ends: Vec<u64> = [if i + 1 < s.runs.len() { s.runs[i + 1].1 } else { s.next.len() } for i in 0..s.runs.len()]
@@ -1070,6 +1174,13 @@ fn Positions.flush(mut s: Positions) {
     let i: u64 = 0
     while i < order.len() {
         let k: u64 = s.runs[order[i]].0
+        let run: view [u64] = s.next[s.runs[order[i]].1..ends[order[i]]]
+        if (i + 1 == order.len() || s.runs[order[i + 1]].0 != k) && ascends(run) {
+            let part: bitmap.Roaring64 = bitmap.Roaring64.from_sorted(run)
+            s.add_part(k, move part)
+            i += 1
+            continue
+        }
         let xs: Vec<u64> = []
         while i < order.len() && s.runs[order[i]].0 == k {
             for j in s.runs[order[i]].1..ends[order[i]] { xs.push(s.next[j]) }
@@ -1091,6 +1202,35 @@ priv fn Positions.add_part(mut s: Positions, k: u64, move part: bitmap.Roaring64
     }
 }
 
+/// The deleted positions of a data file: whether there are any, and whether they are all of its rows.
+priv struct Deleted {
+    priv rows: bitmap.Roaring64,
+    priv any: bool,
+    priv all: bool,
+}
+
+/// Deleted positions from which their parts are united in parallel. That takes about as long as starting the threads.
+priv const UNITE_APART: u64 = 1_048_576
+
+/// Unites the parts of each data file, of which `counts` has the numbers of rows, 0 where unknown.
+priv fn deleted_sets(move parts: Vec<Vec<bitmap.Roaring64>>, counts: Vec<u64>) -> Vec<Deleted> needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    for ps in parts { for p in ps { n += p.len() } }
+    let files: u64 = parts.len()
+    let given: Vec<std.sync.Mutex<Vec<bitmap.Roaring64>>> = []
+    for ps in move parts { given.push(std.sync.Mutex.new(move ps)) }
+    let ks: Vec<u64> = [k for k in 0..files]
+    let out: Vec<Deleted> = std.tasks.par_map_dynamic<u64, Deleted>(ks, if n < UNITE_APART { std.num.max(files, 1) } else { 1 }, |k: u64| -> Deleted {
+        let mine: Vec<bitmap.Roaring64> = given[k].with(|mut ps: Vec<bitmap.Roaring64>| -> Vec<bitmap.Roaring64> { std.mem.take(mut ps) })
+        let any: bool = mine.len() > 0
+        let rows: bitmap.Roaring64 = bitmap.Roaring64.union_all(mut mine)
+        let all: bool = any && counts[k] > 0 && rows.rank(counts[k] - 1) == counts[k]
+        Deleted { rows: move rows, any: any, all: all }
+    })
+    for m in move given { let _ = m.into_inner() }
+    out
+}
+
 /// Sequence numbers of the delete files and of the data files, and the partition each is in.
 priv struct Ages {
     priv deletes: Vec<i64>,
@@ -1110,6 +1250,11 @@ impl Sink<Ages> for Positions {
         let part: u32 = ages.delete_parts[b.file]
         for w in 0..b.sel.len() {
             let bits: u64 = b.sel[w]
+            // Mostly every row counts and thousands in a row are of one data file.
+            if bits == ~0u64 {
+                let f: u32 = b.ids[0][w * 64]
+                if seq >= ages.data[f.to_u64()] && part == ages.data_parts[f.to_u64()] && s.add_word(f, b.ids[0], b.ints[1], w * 64) { continue }
+            }
             while bits != 0 {
                 let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
                 bits = bits & (bits - 1)
@@ -1119,13 +1264,16 @@ impl Sink<Ages> for Positions {
             }
         }
     }
+    fn close(mut s: Self) { s.flush() }
+    /// Only gathers the parts, as [[deleted_sets]] unites those of all data files in parallel.
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) {
         s.flush()
         let o: Positions = move other
         o.flush()
         let k: u64 = 0
         for ps in move o.parts {
-            for p in move ps { s.add_part(k, move p) }
+            s.hold(k)
+            for p in move ps { s.parts[k].push(move p) }
             k += 1
         }
     }
@@ -1162,7 +1310,7 @@ priv fn read_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<icebe
             p.stats.deletes_pruned += 1
             continue
         }
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if whole || is_for_one(d) { delete_pieces(d) } else { [] } })
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if whole || is_for_one(d) { delete_pieces(d) } else { [] }, sure: has_only(d, [iceberg.DELETE_PATH_ID, iceberg.DELETE_POS_ID]) || is_lean(d) })
         ages.deletes.push(d.seq)
         ages.delete_parts.push(part)
     }
@@ -1179,14 +1327,13 @@ priv fn read_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<icebe
 }
 
 /// Applies the positions that scan found.
-priv fn place_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
-    got.flush()
+priv fn place_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let k: u64 = 0
-    for ps in move got.parts {
-        let parts: Vec<bitmap.Roaring64> = move ps
+    for d in deleted_sets(move got.parts, [e.rows for e in data]) {
+        let one: Deleted = move d
         // After a vector's positions, which are all there are for its file.
-        if parts.len() > 0 { p.files[k].deleted = bitmap.Roaring64.union_all(mut parts) }
-        if !p.files[k].vector && data[k].rows > 0 && p.files[k].deleted.rank(data[k].rows - 1) == data[k].rows { remember_dead(data[k], deletes, pool) }
+        if one.all && !p.files[k].vector { remember_dead(data[k], deletes, pool) }
+        if one.any { p.files[k].deleted = move one.rows }
         // Of a file that is only counted, no more than their number matters.
         if !p.files[k].vector { uncount(mut p.files[k], data[k].rows) }
         k += 1
@@ -1202,6 +1349,18 @@ priv fn delete_pieces(d: iceberg.Entry) -> Vec<objstore.Range> {
     if d.format != "parquet" { return [] }
     [objstore.Range { off: k * DELETE_PIECE, len: std.num.min(DELETE_PIECE, d.size - k * DELETE_PIECE) } for k in 0..(d.size + DELETE_PIECE - 1) / DELETE_PIECE]
 }
+
+/// Whether columns `ids` are all that delete file `d` has, going by its column sizes. Writers may add others: the deleted rows, or
+/// columns that aren't keys.
+priv fn has_only(d: iceberg.Entry, ids: Vec<i32>) -> bool { d.sizes.len() > 0 && d.sizes.all(|x: (i32, u64)| -> bool { ids.contains(x.0) || x.1 == 0 }) }
+
+/// Bytes a position from which on a position delete file may have the deleted rows as well. A position alone takes at most 8, and a path
+/// next to nothing in a dictionary.
+priv const LEAN: u64 = 10
+
+/// Whether position delete file `d` has little beside paths and positions, for manifests without column sizes. If it has the deleted
+/// rows too, they are small, and few bytes are read in vain.
+priv fn is_lean(d: iceberg.Entry) -> bool { d.sizes.len() == 0 && d.rows > 0 && d.size / d.rows < LEAN }
 
 /// Whether position delete file `d` names a single data file.
 priv fn is_for_one(d: iceberg.Entry) -> bool {
@@ -1402,7 +1561,7 @@ priv fn read_same_columns(p: Plan, t: iceberg.Table, now: Vec<iceberg.Entry>, id
         if g == lead.len() { lead.push(d.clone()) }
         kf.group.push(g)
         kf.seq.push(d.seq)
-        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] } })
+        files.push(DataFile { url: d.url.clone(), size: d.size, format: format_of(d.format) ?? .Parquet, frozen: true, likely: if spec.ranges.len() == 0 { delete_pieces(d) } else { [] }, sure: has_only(d, ids) })
     }
     kf.groups = lead.len()
     kf.columns = spec.columns.clone()

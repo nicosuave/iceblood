@@ -77,7 +77,7 @@ DROP INDEX tickets_body_idx ON tickets;                             -- the defau
 
 - **Exact & optional**: Text indexes never change query results. They are stored as Iceberg Puffin files referenced in table `statistics` (safely ignored by other engines).
 - **Incremental coverage**: Data files added after indexing are scanned normally and combined with index results. New rows are always found even before running `REINDEX`, which also merges small index parts, keeping the part count low, and rewrites parts created by an older version that lack the current format's features. Until then such parts are still used.
-- **Automatic updates**: iceblood's own writes update text and IVF indexes after their commit. Compaction (`rewrite_data_files`) indexes every file it writes. `INSERT`, `UPDATE`, `MERGE`, `COPY`, and `add_files` index new files once 16 of them, or 8 MiB of the indexed column, are uncovered. Rows added inside a transaction are covered by the first update after it. A failed update never fails the statement; its files are scanned until the next update. Set the table property `iceblood.index.follow = 'false'` to turn this off. Files written by other engines are covered by the next update or `REINDEX`.
+- **Automatic updates**: iceblood's own writes update text and IVF indexes after their commit. Compaction (`rewrite_data_files`) indexes every file it writes. Text indexes are merged by renumbering rows, without reading the text of rows that are already indexed: on 4 million comments this adds 5 seconds to a compaction of 5.5. `INSERT`, `UPDATE`, `MERGE`, `COPY`, and `add_files` index new files once 16 of them, or 8 MiB of the indexed column, are uncovered. Rows added inside a transaction are covered by the first update after it. A failed update never fails the statement; its files are scanned until the next update. Set the table property `iceblood.index.follow = 'false'` to turn this off. Files written by other engines are covered by the next update or `REINDEX`.
 - **Late column reads**: If a text column is only filtered/scored and not projected, the underlying Parquet text column is skipped for indexed files (`NOT hasToken(...)` still reads the text column).
 - **Build cost example**: Indexing 4 million Hacker News comments (586 MB compressed) took 12 seconds and 1.5 GB RAM on 4 cores, producing a 493 MB Puffin index (241 MB for token positions, which `positions = false` leaves out).
 - **Spark interop**: Because Iceberg keeps one statistics file per snapshot, running Spark's `compute_table_stats` on the snapshot holding a text index (or Spark's `expire_snapshots` when that snapshot expires) drops the index. Queries continue returning exact results. The definition of each index, text or IVF, is also kept in a table property (`iceblood.index.<kind>.<column id>`), and `REINDEX` rebuilds a dropped index from it.
@@ -117,7 +117,7 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
 ```
 
 - **Probe count (`nprobe`)**: The optional third argument sets how many IVF clusters to probe (default: `32`). Higher values improve recall at higher latency.
-- **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances.
+- **Exact re-ranking**: Candidate rows retrieved from the index are scored and ordered by their exact distances. The quantizer's error bound sets their number per query: from $\max(30, 2k)$ to $\max(300, 10k)$ for the top $k$.
 - **Freshness & deletes**: Unindexed data files are scanned exhaustively and merged with index candidates; deleted rows are excluded. Position deletes and deletion vectors are applied inside the index search, and more clusters are probed the more rows are deleted, so recall holds without a `REINDEX`. Rows removed by equality deletes still take up candidate slots.
 - **Filtered search**: With a `WHERE` clause, iceblood evaluates the filter first and adaptively probes more clusters when selectivity is high or when matching rows are concentrated in clusters far from the query vector.
 - **Automatic exact fallback**: Queries fall back to an exact scan if no index matches the requested metric, if there is a predicate on the vector or distance, or if the `ORDER BY` is above a join.
@@ -126,6 +126,31 @@ DROP INDEX docs_embedding_idx ON docs;                                      -- d
   - By default, the index embeds quantized/raw copies of `FLOAT` vectors so queries fetch only candidate vectors rather than full Parquet pages (~3.3 KB/row for 768-dim floats). Set `WITH (vectors = false)` to omit vector copies (~0.2 KB/row). `DOUBLE` vectors are never copied into the index.
   - Stored as Puffin files alongside table metadata. Index builds use up to 50% of `--memory`, splitting large tables across multiple Puffin files.
 - **Incremental `REINDEX`**: Indexes newly added data files (no-op if none exist) and merges them with existing index parts up to 2x their row count to keep part count low. When a merge spans all parts, IVF clusters are recomputed for the current table size; parts dominated by removed data files are rebuilt cleanly. Replaced Puffin files remain intact for historical snapshots until those snapshots expire.
+
+## Hybrid search
+
+`fuse` in `FROM` combines two rankings, such as a text and a vector search, into one:
+
+```sql
+SELECT d.id, d.title, f.score
+FROM fuse(
+  (SELECT id, bm25(body, 'disk failure') AS s FROM docs ORDER BY s DESC LIMIT 100),
+  (SELECT id, approx_array_cosine_distance(embedding, [0.12, -0.5, 0.33]) AS dist FROM docs ORDER BY dist LIMIT 100)
+) f JOIN docs d USING (id)
+ORDER BY f.score DESC LIMIT 10;
+```
+
+- **Inputs**: Two subqueries with the same number of columns: one or more key columns, then the score. Each has to be ordered by its score. `DESC` means that the highest value is the best. The subqueries use their indexes as they would alone, and `LIMIT` sets the number of candidates.
+- **Output**: One row per key, with the columns of the key, `score` (highest is best), `first_score`, and `second_score` (the input values, `NULL` if the key is only in the other input). The rows have no order.
+- **Edge cases**: A key that is in one input only gets that input's part. `NULL` and `NaN` scores add nothing. If all scores of an input are equal, each counts as 0.5 with `minmax`.
+
+| Option | Default | Description |
+|---|---|---|
+| `method` | `'minmax'` | `'minmax'` scales each input's scores to 0..1 and adds them weighted. `'rrf'` is reciprocal rank fusion: the sum of `1 / (k + rank)`, where equal scores share a rank. |
+| `weight` | `0.7` | `minmax` only: the weight of the second input, from 0 to 1. The first gets the rest. |
+| `k` | `60` | `rrf` only. |
+
+The default weight suits a vector search as the second input; [the research notes](research/search-second-review.md) name the study it is from.
 
 ## Index introspection
 
