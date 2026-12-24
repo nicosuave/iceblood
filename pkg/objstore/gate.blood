@@ -9,14 +9,9 @@
 /// - The limit is held once found, and probed again at growing intervals, a quarter up and a quarter down in turn.
 /// - A rate that collapses starts the search over.
 ///
-/// Until the knee is found, the limit also grows as soon as half of what it lets in flight arrives within a round trip: to twice as
-/// much, or up to [[MOST_TIMES]] if that took a fraction of the trip.
+/// Until the knee is found, the limit also doubles as soon as half of what it lets in flight arrives within a round trip.
 /// Requests then spend their time waiting for the store, and the link has room for twice as many (BBR's window of two
 /// bandwidth-delay products). That takes one round trip where a measurement takes several.
-///
-/// Requests of several MiB never arrive that fast, since S3 sends at most 80 to 100 MB/s over one connection, however wide the link.
-/// So the limit also doubles while its connections average [[WIDE_BPS]]. A query that reads 300 MB over 25 Gbit/s takes 0.15 s, which is
-/// over before the first measurement is.
 ///
 /// Different from Polars: requests are counted rather than bytes, since the number of flows is what costs throughput, and small
 /// requests count for less. The search starts at [[START]] connections instead of a few, so that a fast link needs no ramp.
@@ -33,11 +28,8 @@ priv const LEAST: u64 = 8
 /// How long to measure for: two round trips within these bounds.
 priv const SAMPLE_NS: u64 = 100_000_000
 priv const MAX_SAMPLE_NS: u64 = 500_000_000
-/// Bytes a second and connection, waits for first bytes included, that say a link isn't full: about half of what S3 sends over one
-/// connection. 32 connections at this rate are 10 Gbit/s, more than a client's link, where more connections lower throughput.
-priv const WIDE_BPS: u64 = 40_000_000
-/// The most that the limit grows by at once. Bytes that waited in sockets while a worker decoded look like a faster link than there is.
-priv const MOST_TIMES: u64 = 4
+/// About what S3 sends over one connection once a body has started.
+priv const S3_BPS: u64 = 90_000_000
 /// The first pause between two probes of a limit that was found. It doubles with each that finds nothing better.
 priv const PROBE_NS: u64 = 3_000_000_000
 priv const MAX_PROBE_NS: u64 = 60_000_000_000
@@ -78,6 +70,10 @@ priv struct Gate {
     priv from_ns: u64 = 0,
     priv from_bytes: u64 = 0,
     priv timing: bool = false,
+    /// Weight and bytes in flight, times microseconds, since `from_ns`, up to `seen_ns`.
+    priv held_us: u64 = 0,
+    priv coming_us: u64 = 0,
+    priv seen_ns: u64 = 0,
     /// When a request last had to wait.
     priv denied_ns: u64 = 0,
     priv probe_at: u64 = 0,
@@ -104,22 +100,32 @@ priv fn let_in(mut g: Gate, w: u64, len: u64, holds: u64, now: u64) -> bool {
         g.denied_ns = now
         return false
     }
+    pass_time(mut g, now)
     g.held += w
     g.coming += len
     true
 }
 
+/// Counts what was in flight until `now`. To be called before that changes.
+priv fn pass_time(mut g: Gate, now: u64) {
+    if now <= g.seen_ns { return }
+    let us: u64 = (now - g.seen_ns) / 1000
+    g.held_us += g.held * us
+    g.coming_us += g.coming * us
+    g.seen_ns += us * 1000
+}
+
 /// Measures, and moves the limit when a measurement is complete. `trip` is the time to a first byte.
 priv fn step_gate(mut g: Gate, now: u64, trip: u64) {
     let settle: u64 = std.num.clamp(trip, 10_000_000, MAX_SAMPLE_NS)
+    pass_time(mut g, now)
     if now > g.denied_ns + 2 * settle || g.held * 4 > g.limit * 5 {
         g.from_ns = 0
         g.trip_ns = 0
         return
     }
-    let times: u64 = g.has_room(now, settle)
-    if times > 1 {
-        g.limit = std.num.min(g.limit * times, g.most)
+    if g.has_room(now, settle) {
+        g.limit = std.num.min(g.limit * 2, g.most)
         g.phase = .First
         return g.restart(now, false)
     }
@@ -132,27 +138,43 @@ priv fn step_gate(mut g: Gate, now: u64, trip: u64) {
     }
     if now < g.from_ns + std.num.clamp(2 * trip, SAMPLE_NS, MAX_SAMPLE_NS) { return }
     let before: u64 = g.limit
-    g.judge((g.bytes - g.from_bytes) * 1_000_000 / ((now - g.from_ns) / 1000), now)
+    let rate: u64 = g.full_rate((now - g.from_ns) / 1000, trip)
+    if rate > 0 { g.judge(rate, now) }
     g.restart(now, g.limit == before)
 }
 
-/// How many times the limit there is room for: 1 for none, or at least 2 if half of what the limit lets in flight arrived within one round trip, or [[WIDE_BPS]] a connection, before the knee is found.
-/// What came in a quarter of a round trip leaves the link idle for the rest of it, so there is room for four times as much.
-priv fn Gate.has_room(mut g: Gate, now: u64, trip: u64) -> u64 {
-    if (g.phase != .First && g.phase != .Up) || g.limit >= g.most || g.held == 0 { return 1 }
+/// Whether half of what the limit lets in flight arrived within one round trip, before the knee is found.
+priv fn Gate.has_room(mut g: Gate, now: u64, trip: u64) -> bool {
+    if (g.phase != .First && g.phase != .Up) || g.limit >= g.most || g.held == 0 { return false }
     if g.trip_ns == 0 || g.bytes == g.trip_bytes || now > g.trip_ns + trip {
         g.trip_ns = now
         g.trip_bytes = g.bytes
-        return 1
+        return false
     }
-    let enough: u64 = std.num.min(g.coming / g.held * g.limit / 2, g.limit / FULL * (WIDE_BPS / 1000) * (trip / 1000) / 1000)
-    if g.bytes - g.trip_bytes < enough { return 1 }
-    let took: u64 = now - g.trip_ns
+    let len: u64 = g.coming / g.held * FULL
+    // Half of what is in flight, or three fifths of what comes over connections that share nothing.
+    let enough: u64 = std.num.min(len / 2, alone_bps(len, trip) / 1000 * (trip / 1000) / 1000 * 3 / 5) * g.limit / FULL
+    if g.bytes - g.trip_bytes < enough { return false }
     g.trip_ns = 0
-    std.num.clamp(trip / std.num.max(took, 1), 2, MOST_TIMES)
+    true
+}
+
+/// The bytes a second that a request of `len` bytes gets over a connection that shares nothing, with the wait for the first one.
+priv fn alone_bps(len: u64, trip: u64) -> u64 { len * 1_000_000 / (trip / 1000 + len / (S3_BPS / 1_000_000) + 1) }
+
+/// Bytes a second that the limit gives in the `us` microseconds since `from_ns`, had as much been asked for as it allows, and in
+/// requests of 1 MiB. 0 if less than half as much was in flight, since then the link may be full for all we know.
+priv fn Gate.full_rate(g: Gate, us: u64, trip: u64) -> u64 {
+    if g.held_us * 2 < g.limit * us { return 0 }
+    let len: u64 = std.num.max(g.coming_us / g.held_us * FULL, 1)
+    let rate: u64 = (g.bytes - g.from_bytes) * 1000 / std.num.max(g.held_us / g.limit, 1) * 1000
+    (rate.to_f64() * alone_bps(1_048_576, trip).to_f64() / std.num.max(alone_bps(len, trip), 1).to_f64()).to_u64()
 }
 
 priv fn Gate.restart(mut g: Gate, now: u64, timing: bool) {
+    g.held_us = 0
+    g.coming_us = 0
+    g.seen_ns = now
     g.from_ns = now
     g.from_bytes = g.bytes
     g.timing = timing
@@ -241,10 +263,14 @@ priv fn tell_gate(mut l: Loop, now: u64) {
     l.held_bytes = coming
     l.told = l.stats.bytes
     l.stats.bulk_limit = Shared.with_mutex<Board, u64>(l.board, |mut b: Board| -> u64 {
+        pass_time(mut b.gate, now)
         b.gate.held = b.gate.held + holds - had
         b.gate.coming = b.gate.coming + coming - had_bytes
         b.gate.bytes += came
+        let was: Gate = b.gate
         step_gate(mut b.gate, now, trip)
+        let judged: bool = was.timing && was.from_ns > 0 && b.gate.from_ns == now
+        if judged || b.gate.limit != was.limit || b.gate.phase != was.phase { b.log.push("gate at ${now / 1000} us: ${phase_name(was.phase)} to ${phase_name(b.gate.phase)}, limit ${was.limit / FULL} to ${b.gate.limit / FULL}, judged $judged, open ${b.gate.held / FULL}, coming ${b.gate.coming / 1000000} MB, got ${b.gate.bytes / 1000000} MB, best ${b.gate.best_bps / 1000000} MB/s, rate ${(b.gate.bytes - was.from_bytes) * 1000 / (now - was.from_ns + 1)} MB/s over ${(now - was.from_ns) / 1000000} ms, trip ${trip / 1000} us") }
         b.gate.limit / FULL
     })
 }
@@ -271,3 +297,7 @@ priv fn leave_gate(l: Loop) {
         b.gate.coming -= bytes
     })
 }
+
+priv fn phase_name(p: GateStep) -> str { match p { .First => "first", .Up => "up", .Down => "down", .Hold => "hold", .Probe => "probe", .Dip => "dip" } }
+
+pub fn Pool.gate_log(p: Pool) -> Vec<str> { p.loops[0].with(|mut l: Loop| -> Vec<str> { Shared.with_mutex<Board, Vec<str>>(l.board, |mut b: Board| -> Vec<str> { b.log.clone() }) }) }
