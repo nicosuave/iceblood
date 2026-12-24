@@ -1,0 +1,99 @@
+/// When the preserved side of a left join to a grouping is stored before the grouping runs, so that its keys filter what the
+/// grouping reads, and when it is streamed through the join instead. See [[left_first]].
+///
+/// DuckDB always aggregates first and streams the preserved side, unless `BuildProbeSideOptimizer` swaps the sides by their
+/// estimated size in bytes. Storing it pays here only because of the keys, so not where they can't drop a row or where the rows
+/// that hold them would have to be spilled.
+namespace engine
+
+/// Whether every row that grouping `h` joins with has its key from a scan of the same rows as the left side's only part. The
+/// left side's keys then drop none of its groups.
+priv fn has_own_keys(reg: Region, h: Hung) -> bool {
+    if h.join.kind != .Left || reg.parts.len() != 1 || reg.hung.any(|x: Hung| -> bool { x.join.kind is .Semi | .Anti }) { return false }
+    for e in h.join.on {
+        let .Some((a, z)) = column_pair(e) else { continue }
+        for (mine, other) in [(a, z), (z, a)] {
+            if grouped_column(h.plan, mine) is .Some((inner, c)) { if has_rows_of(inner, c, reg.parts[0], other) { return true } }
+        }
+    }
+    false
+}
+
+/// The scan that column `id` of `p` comes from unchanged, through a grouping by it, and its number there.
+priv fn grouped_column(p: Plan, id: u64) -> Option<(Plan, u64)> {
+    match p {
+        .Scan { ids, .. } => if ids.contains(id) { .Some((p.clone(), id)) } else { .None },
+        .Filter { input, .. } => grouped_column(input, id),
+        .Project { input, items } => {
+            for (to, e) in items { if to == id && e.op == .Col { return grouped_column(input, e.v.to_u64()) } }
+            .None
+        }
+        .Aggregate { input, agg } => {
+            if agg.sets.len() > 0 { return .None }
+            for (to, e) in agg.keys { if to == id && e.op == .Col { return grouped_column(input, e.v.to_u64()) } }
+            .None
+        }
+        .Region { inner } => {
+            for q in inner.parts { if grouped_column(q, id) is .Some(s) { return .Some(move s) } }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Whether the values of `b`, a column of scan `inner`, are among those of column `a` of scan `outer`: both read one column of a
+/// table, and each filter of `outer` is one of `inner`.
+priv fn has_rows_of(inner: Plan, b: u64, outer: Plan, a: u64) -> bool {
+    let .Scan { table, ids, fields, filter, extra } = outer else { return false }
+    let .Scan { table: table2, ids: ids2, fields: fields2, filter: filter2, extra: extra2 } = inner else { return false }
+    if table != table2 || fields.contains(PLACE) || fields2.contains(PLACE) { return false }
+    let mine: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+    mine.append_copy(extra)
+    let theirs: Vec<(u64, u64)> = [(ids2[i], fields2[i]) for i in 0..ids2.len()]
+    theirs.append_copy(extra2)
+    let (from, to): (Vec<u64>, Vec<u64>) = ([], [])
+    for (id, f) in mine { for (id2, g) in theirs { if f == g && !from.contains(id) {
+        from.push(id)
+        to.push(id2)
+    } } }
+    if place_in(from, a) is .Some(k) { if to[k] != b { return false } } else { return false }
+    filter.all(|e: exec.Ex| -> bool { filter2.any(|x: exec.Ex| -> bool { same_but_names(x, e, from, to) }) })
+}
+
+/// About how many bytes the scans below `p` read, by the sizes of their columns in the files and the share of the rows that
+/// their filters keep. Files that don't give sizes count as none.
+priv fn bytes_read(mut r: Runner, p: Plan) -> f64 {
+    let known: Map<u64, f64> = Map.new()
+    bytes_past(mut r, p, mut known)
+}
+
+priv fn bytes_past(mut r: Runner, p: Plan, mut known: Map<u64, f64>) -> f64 {
+    if p is .Scan { table, fields, extra, .. } {
+        let wanted: Vec<i32> = [r.tables[table].table.fields[f].id for f in fields if f != PLACE]
+        for (_, f) in extra { if f != PLACE { wanted.push(r.tables[table].table.fields[f].id) } }
+        let sum: f64 = 0.0
+        for f in r.stats[table].files { for (id, n) in f.sizes { if wanted.contains(id) { sum += n.to_f64() } } }
+        let (n, raw) = estimate(mut r, p)
+        return sum * std.num.min(n / raw, 1.0)
+    }
+    if p is .Shared { query, .. } {
+        if r.made[query] is .Some(_) { return 0.0 }
+        if known.lookup(query) is .Some(n) { return n }
+        let q: Plan = r.shared[query].clone()
+        let n: f64 = bytes_past(mut r, q, mut known)
+        known.insert(query, n)
+        return n
+    }
+    let sum: f64 = 0.0
+    for i in p.inputs() { sum += bytes_past(mut r, i, mut known) }
+    sum
+}
+
+/// Whether the left side of `h` wouldn't fit into memory and is more than the grouping reads. Writing and reading it once more
+/// then costs more than its keys could save.
+priv fn spills_more(mut r: Runner, reg: Region, h: Hung) -> bool {
+    if h.join.kind != .Left { return false }
+    let left: f64 = 0.0
+    for p in reg.parts { left = std.num.max(left, bytes_read(mut r, p)) }
+    left * 2.0 > r.ctx.memory().to_f64() && left > bytes_read(mut r, h.plan)
+}
