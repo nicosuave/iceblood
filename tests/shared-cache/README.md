@@ -18,6 +18,13 @@ fails if one of them waited for the other's fetch until its patience ended (3 s)
 S3SIM=./s3sim python3 tests/shared-cache/crossing.py ./iceblood
 ```
 
+`private.py` reads twenty columns of 32 MB once each and fails if an engine then holds more than 300 MB of private
+memory. It needs the same as `crossing.py`.
+
+```sh
+S3SIM=./s3sim python3 tests/shared-cache/private.py ./iceblood
+```
+
 The protocol between the engines is also [model-checked](../../docs/verification.md).
 
 [../benchmark/concurrent.py](../benchmark/concurrent.py) measures what this saves.
