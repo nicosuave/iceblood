@@ -79,6 +79,7 @@ def main():
             run("check_leaks.py", url)
             run("check_damaged.py", url, chosen.damaged)
             run("check_hostile.py")
+            run("check_lost_commit.py")
             run("check_old_server.py", f"http://127.0.0.1:{standin(STANDIN_OLD='1')}")
             run("check_tls.py", f"https://localhost:{standin(certificate, key, STANDIN_TOKEN='sesame')}", ca)
 

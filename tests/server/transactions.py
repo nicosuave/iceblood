@@ -1,7 +1,7 @@
 """Transactions over HTTP: what other clients see of them, how they end, and whose they are.
 
 Starts its own servers on tables of its own. Takes about two minutes, one of them waiting for a transaction to be idle for too long."""
-import http.client, json, os, signal, socket, subprocess, sys, tempfile, threading, time
+import http.client, json, os, re, signal, socket, subprocess, sys, tempfile, threading, time
 import pyarrow as pa
 
 B = os.environ['ICEBLOOD']
@@ -15,7 +15,7 @@ def ask(method, path, body=None, turn=None, port=PORT, **headers):
     c.request(method, path, body, headers)
     r = c.getresponse()
     data = r.read()
-    assert path == '/v1/transaction' or not any(k.encode() in data or k in str(r.headers) for k in list(known)), 'an answer has the id of a transaction'
+    assert path == '/v1/transaction' or known.isdisjoint(re.findall('[0-9a-f]{32}', data.decode('latin-1') + str(r.headers))), 'an answer has the id of a transaction'
     return r.status, data
 
 
@@ -183,6 +183,28 @@ try:
     assert [state(g) for g in got] == [(502, '08007')] * 2 and state(rollback(x)) == (502, '08007'), got
     say('one that crashes during the commit, of which nobody knows')
 
+    # Repeated commits don't take the workers of others, and rollbacks don't displace the outcome of a commit.
+    kept = begin()
+    sql("insert into t values (7, 'g')", kept)
+    assert commit(kept)[0] == 200
+    x = begin()
+    sql('select 1', x)
+    for e in engines(p): os.kill(e, signal.SIGSTOP)
+    got = []
+    ts = [threading.Thread(target=lambda: got.append((commit(x), time.time()))) for _ in range(80)]
+    start = time.time()
+    for t in ts: t.start()
+    time.sleep(1)
+    assert ask('GET', '/v1/server')[0] == 200 and time.time() - start < 5
+    assert len(got) == 77 and all(state(g) == (503, '55006') for g, _ in got), len(got)
+    for e in engines(p): os.kill(e, signal.SIGCONT)
+    for t in ts: t.join()
+    assert sum(g[0] == 200 for g, _ in got) == 3
+    for _ in range(4200): assert rollback(begin())[0] == 200
+    assert commit(kept)[0] == 200 and sql('select count(*) from t') == [(1004,)]
+    sql('delete from t where k = 7')
+    say('repeated commits, and more rollbacks than outcomes are kept')
+
     # Idle ones keep nobody's query waiting, and make way for others after a minute.
     old = [begin() for _ in range(4)]
     idle = time.time()
@@ -235,6 +257,7 @@ finally:
 
 q = serve(port=PORT + 1)
 r = serve('--allow-writes', port=PORT + 2, ICEBLOOD_TOKEN='sesame')
+short = serve('--allow-writes', '--transaction-timeout', '3', port=PORT + 3)
 try:
     assert json.loads(ask('GET', '/v1/server', port=PORT + 1)[1])['transactions'] is False
     assert state(ask('POST', '/v1/transaction', port=PORT + 1)) == (403, '25006')
@@ -247,7 +270,17 @@ try:
     assert ask('POST', '/v1/transaction/commit', b'', x, port=PORT + 2)[0] == 401
     assert ask('POST', '/v1/transaction/commit', b'', x, port=PORT + 2, Authorization='Bearer sesame')[0] == 200
     say('servers that only read, and those with a token')
+
+    ids = [json.loads(ask('POST', '/v1/transaction', port=PORT + 3)[1])['id'] for _ in range(2)]
+    start, ran = time.time(), 0
+    while (last := ask('POST', '/v1/query', b"insert into t values (9, 'i')", ids[0], port=PORT + 3))[0] == 200: ran += 1
+    assert ran and 2 < time.time() - start < 6 and state(last) == (409, '25P04')
+    time.sleep(3)
+    for x in ids: assert state(ask('POST', '/v1/transaction/commit', b'', x, port=PORT + 3)) == (409, '25P04')
+    assert ask('POST', '/v1/transaction/rollback', b'', ids[0], port=PORT + 3)[0] == 200
+    assert ask('POST', '/v1/query', b'select 1 from t where k = 9 limit 1', port=PORT + 3)[0] == 200
+    say('one that lasts too long, although it is busy')
 finally:
-    for s in (q, r): s.kill()
-    for s in (q, r): s.wait()
+    for s in (q, r, short): s.kill()
+    for s in (q, r, short): s.wait()
 print('all passed')

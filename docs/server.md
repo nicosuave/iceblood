@@ -29,6 +29,7 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--workers N` | `4` | Worker threads per query |
 | `--queries N` | `2` | Maximum concurrent queries |
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
+| `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
 | `--memory MB` | `(80% RAM - cache) / queries` | Per-query spill threshold |
 | `--engine-memory MB` | `2 * --memory` + cache share + about 2 GB, at most the RAM | Hard limit on each engine process's own memory (Linux only; at least 1000, or `0` for none) |
 | `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |

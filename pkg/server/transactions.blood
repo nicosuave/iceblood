@@ -36,9 +36,16 @@ pub struct Transaction {
     priv end: End,
     /// End of the last request, or of the transaction.
     priv touched_ns: u64,
+    /// After this it accepts no statement or commit.
+    priv deadline_ns: u64,
+    /// Requests waiting for the commit or rollback in progress.
+    priv waiters: u64,
 }
 
-pub struct Transactions { priv all: Vec<Transaction> }
+pub struct Transactions {
+    priv all: Vec<Transaction>,
+    priv limit_ns: u64,
+}
 
 /// Idle timeouts: while other clients wait for a slot, and otherwise.
 priv const EVICT_IDLE_NS: u64 = 60_000_000_000
@@ -55,6 +62,9 @@ priv const ENGINE_CALL_NS: u64 = 60_000_000_000
 priv const COMMIT_NS: u64 = 600_000_000_000
 /// Wait of a repeated commit or rollback request for the one in progress.
 priv const OUTCOME_WAIT_NS: u64 = 30_000_000_000
+/// Concurrent waiters, each occupying a worker: per transaction, and in total.
+priv const END_WAITERS: u64 = 2
+priv const MAX_END_WAITERS: u64 = 16
 
 /// Same answer for unknown and expired ids.
 priv fn unknown_transaction() -> Fault { fault(404, "25P01", "no such transaction, or it ended more than 10 minutes ago") }
@@ -63,11 +73,15 @@ priv fn engine_lost() -> Fault { fault(409, "25P02", "transaction aborted: its e
 
 priv fn idle_timeout() -> Fault { fault(409, "25P03", "transaction aborted: idle timeout") }
 
+priv fn overdue() -> Fault { fault(409, "25P04", "transaction aborted: --transaction-timeout exceeded") }
+
+priv fn still_ending() -> Fault { fault(503, "55006", "commit or rollback still in progress: retry") }
+
 priv fn commit_unknown() -> Fault {
     fault(502, "08007", "commit outcome unknown: the engine process was lost during the commit. Check the tables before retrying")
 }
 
-pub fn Transactions.new() -> Transactions { Transactions { all: [] } }
+pub fn Transactions.new(limit_ns: u64) -> Transactions { Transactions { all: [], limit_ns: limit_ns } }
 
 pub fn Transactions.find(t: Transactions, id: str) -> Option<u64> {
     // Constant time, so that response times leak nothing about ids.
@@ -76,13 +90,19 @@ pub fn Transactions.find(t: Transactions, id: str) -> Option<u64> {
     out
 }
 
-pub fn Transactions.add(mut t: Transactions, id: str, at: Seat, now: u64) { t.all.push(Transaction { id: id.clone(), at: at, stage: .Idle, end: .RolledBack, touched_ns: now }) }
+pub fn Transactions.add(mut t: Transactions, id: str, at: Seat, now: u64) {
+    t.all.push(Transaction {
+        id: id.clone(), at: at, stage: .Idle, end: .RolledBack, touched_ns: now, deadline_ns: std.u64.saturating_add(now, t.limit_ns),
+        waiters: 0,
+    })
+}
 
 /// Reserves the transaction for a statement. Returns its engine.
-pub fn Transactions.claim(mut t: Transactions, id: str) -> Seat fails { Fault } {
+pub fn Transactions.claim(mut t: Transactions, id: str, now: u64) -> Seat fails { Fault } {
     let .Some(i) = t.find(id) else { fail unknown_transaction() }
     match t.all[i].stage {
-        .Idle => {}
+        // `overdue_idle` rolls it back.
+        .Idle => { if now >= t.all[i].deadline_ns { fail overdue() } }
         .Busy => fail fault(409, "55006", "another statement of this transaction is running"),
         .Ending => fail fault(409, "55006", "commit or rollback in progress"),
         .Over => fail match t.all[i].end { .Failed(f) => f.clone(), .Committed => fault(409, "25P01", "transaction already committed"), .RolledBack => fault(409, "25P01", "transaction already rolled back") },
@@ -108,18 +128,31 @@ pub enum Ending {
     Over(End)
 }
 
-pub fn Transactions.finish(mut t: Transactions, id: str) -> Ending fails { Fault } {
+/// `waiting`: this request is registered as a waiter. A first `.Later` registers it, and [[Transactions.leave]] undoes that.
+pub fn Transactions.finish(mut t: Transactions, id: str, commit: bool, waiting: bool, now: u64) -> Ending fails { Fault } {
     let .Some(i) = t.find(id) else { fail unknown_transaction() }
     match t.all[i].stage {
         .Idle => {
+            if commit && now >= t.all[i].deadline_ns { fail overdue() }
             t.all[i].stage = .Ending
             .Go(t.all[i].at)
         }
         .Busy => fail fault(409, "55006", "a statement of this transaction is running"),
-        .Ending => .Later,
+        .Ending => {
+            if !waiting {
+                let total: u64 = 0
+                for x in t.all { total += x.waiters }
+                if t.all[i].waiters >= END_WAITERS || total >= MAX_END_WAITERS { fail still_ending() }
+                t.all[i].waiters += 1
+            }
+            .Later
+        }
         .Over => .Over(t.all[i].end.clone()),
     }
 }
+
+/// Unregisters a waiter.
+pub fn Transactions.leave(mut t: Transactions, id: str) { if t.find(id) is .Some(i) && t.all[i].waiters > 0 { t.all[i].waiters -= 1 } }
 
 /// Records the outcome. Returns the engine, or none if an outcome was already recorded.
 pub fn Transactions.close(mut t: Transactions, id: str, end: End, now: u64) -> Option<Seat> {
@@ -144,20 +177,41 @@ pub fn Transactions.expire(mut t: Transactions, least: u64, now: u64) -> Option<
     .Some((t.all[i].id.clone(), t.all[i].at))
 }
 
+/// Reserves an idle transaction past its deadline for rollback.
+pub fn Transactions.overdue_idle(mut t: Transactions, now: u64) -> Option<(str, Seat)> {
+    for i in 0..t.all.len() {
+        if !(t.all[i].stage is .Idle) || now < t.all[i].deadline_ns { continue }
+        t.all[i].stage = .Ending
+        return .Some((t.all[i].id.clone(), t.all[i].at))
+    }
+    .None
+}
+
 /// Idle transactions and their engines.
 pub fn Transactions.idle(t: Transactions) -> Vec<(str, Seat)> { [(h.id.clone(), h.at) for h in t.all if h.stage is .Idle] }
 
-/// Drops expired outcomes.
+/// How much a client depends on the outcome, from 0.
+priv fn retention(e: End) -> u64 {
+    match e {
+        .RolledBack => 0,
+        .Failed(f) => if f.sqlstate == "08007" { 2 } else { 1 },
+        .Committed => 2,
+    }
+}
+
+/// Drops expired outcomes, and those over the limit.
 pub fn Transactions.sweep(mut t: Transactions, now: u64) {
     t.all.retain { h => !(h.stage is .Over) || now < h.touched_ns + OUTCOME_NS }
     let extra: u64 = std.u64.saturating_sub(t.all.len(), OUTCOMES)
     let gone: u64 = 0
-    // Ordered by begin time: drop the oldest.
-    t.all.retain { h => {
-        if gone >= extra || !(h.stage is .Over) { return true }
-        gone += 1
-        false
-    } }
+    // Rollbacks first, so that a flood of them can't displace the outcome of a commit. Oldest first within a rank.
+    for rank in 0..3u64 {
+        t.all.retain { h => {
+            if gone >= extra || !(h.stage is .Over) || retention(h.end) != rank { return true }
+            gone += 1
+            false
+        } }
+    }
 }
 
 // ---- Front process ----
@@ -165,7 +219,8 @@ pub fn Transactions.sweep(mut t: Transactions, now: u64) {
 /// The engine for a request: the transaction's pinned one, or any free one.
 priv fn seat_for(mut d: Desk, s: Site, r: Request) -> Seat needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Fault } {
     if r.transaction.len() == 0 { return board_for(mut d, s)? }
-    let got: Result<Seat, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Seat, Fault> { try t.claim(r.transaction) })
+    let now: u64 = std.sys.Clock.now()
+    let got: Result<Seat, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Seat, Fault> { try t.claim(r.transaction, now) })
     let at: Seat = got?
     if !engine_alive(s, r.transaction, at) { fail engine_lost() }
     wait_turn(s) catch { f => {
@@ -270,6 +325,11 @@ priv fn reap_transactions(s: Site, stop: std.sync.Channel<u64>) needs { std.sys.
     let d: Desk = open_desk(move p)
     while std.sync.Channel.recv_timeout(stop, 2_000_000_000) is .Err(.Timeout) {
         while evict_idle(mut d, s, IDLE_TIMEOUT_NS) {}
+        loop {
+            let at_now: u64 = std.sys.Clock.now()
+            let .Some((id, at)) = s.transactions.with(|mut t: Transactions| -> Option<(str, Seat)> { t.overdue_idle(at_now) }) else { break }
+            rollback_transaction(mut d, s, id, at, .Failed(overdue()))
+        }
         for (id, at) in s.transactions.with(|mut t: Transactions| -> Vec<(str, Seat)> { t.idle() }) { let _ = engine_alive(s, id, at) }
         let now: u64 = std.sys.Clock.now()
         s.transactions.with(|mut t: Transactions| { t.sweep(now) })
@@ -356,8 +416,11 @@ priv fn end_transaction(mut c: Conn, mut d: Desk, s: Site, id: str, commit: bool
 {
     let began: u64 = std.sys.Clock.now()
     let at = Seat { engine: 0, life: 0 }
+    let waiting: bool = false
+    defer { if waiting { s.transactions.with(|mut t: Transactions| { t.leave(id) }) } }
     loop {
-        let got: Result<Ending, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Ending, Fault> { try t.finish(id) })
+        let now: u64 = std.sys.Clock.now()
+        let got: Result<Ending, Fault> = s.transactions.with(|mut t: Transactions| -> Result<Ending, Fault> { try t.finish(id, commit, waiting, now) })
         match got? {
             .Go(there) => {
                 at = there
@@ -365,7 +428,8 @@ priv fn end_transaction(mut c: Conn, mut d: Desk, s: Site, id: str, commit: bool
             }
             .Over(e) => return e.clone(),
             .Later => {
-                if std.sys.Clock.now() - began >= OUTCOME_WAIT_NS { fail fault(503, "55006", "commit or rollback still in progress: retry") }
+                waiting = true
+                if now - began >= OUTCOME_WAIT_NS { fail still_ending() }
                 if c.rx.len() < 65_536 { let _ = c.receive()? }
                 std.sys.Clock.sleep(std.time.millis(20))
             }

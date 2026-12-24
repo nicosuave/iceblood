@@ -89,10 +89,12 @@ curl -s -H "Iceblood-Transaction: $TX" -X POST $S/transaction/commit
 - **Concurrency**: One statement at a time per transaction; a second one gets 409 `55006`. Transactions beyond
   `--transactions` wait up to 10 seconds for a slot, then get 503 `53300`.
 - **Idle timeout**: 60 seconds when another client waits for a slot, 10 minutes otherwise. Afterwards requests get 409 `25P03`.
+- **Maximum duration**: `--transaction-timeout`, 1 hour by default. Afterwards statements and commit get 409 `25P04`, also in an active
+  transaction.
 - **Engine loss**: The transaction is pinned to one engine process. If that crashes, or is terminated because a cancelled
   statement didn't stop, the transaction is aborted (409 `25P02`). Data files it had written stay until `remove_orphan_files`.
-- **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (the last 4,096), so commit and rollback are
-  idempotent: after a lost response, repeat the request. Commit of an aborted transaction returns why it was aborted, and rollback of
+- **Commit**: Not cancelled by a client disconnect. The outcome is kept for 10 minutes (4,096 outcomes, commits longest), so commit and
+  rollback are idempotent: after a lost response, repeat the request. A repeated commit that gets 404 `25P01` has an unknown outcome. Commit of an aborted transaction returns why it was aborted, and rollback of
   one succeeds. A failed commit, such as a write conflict (`40001`), aborts the transaction.
 - **Unknown outcome**: 502 `08007` means that the engine or the catalog's answer was lost during the commit. Check the tables before
   running the transaction again.
@@ -174,7 +176,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 405 | `08P01` | The address takes another method |
 | 404 | `25P01` | There is no such transaction, or its outcome has expired |
 | 409 | `25P01` | The transaction was already committed or rolled back |
-| 409 | `25P02`, `25P03` | The transaction was aborted: engine loss, idle timeout |
+| 409 | `25P02`, `25P03`, `25P04` | The transaction was aborted: engine loss, idle timeout, maximum duration |
 | 409 | `55006` | Another statement of the transaction is running, or its commit or rollback |
 | 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
@@ -184,7 +186,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Commit outcome unknown |
-| 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one |
+| 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
 | 503 | `53300` | Too many queries or open transactions at once. `Retry-After` says when to try again |
 
 The connection stays open after an error, except after a malformed request or one refused with 401 or for
