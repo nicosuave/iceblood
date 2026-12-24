@@ -12,7 +12,7 @@
 
 `xattr -dr com.apple.quarantine "/Applications/Iceblood Notebook.app"` has the same effect as step 3.
 
-- **Files**: `.sql` and `.sqlnb` files open with *Open With* in the Finder, or when dropped on the app's icon. The app has one window, so a file replaces the open notebook, after asking about unsaved changes; of several files the first is opened.
+- **Files**: `.sql` and `.sqlnb` files open with *Open With* in the Finder, or when dropped on the app's icon. The app has one window, so a file replaces the open notebook, which is saved first; of several files the first is opened.
 - **Catalogs**: The app attaches them from `~/.iceblood/init.sql`. It does not see environment variables that a shell profile sets, such as `ICEBERG_CATALOG_URI` or `AWS_PROFILE`. Command line options are not available; use `iceblood notebook` for them.
 - **Command line**: The app contains the `iceblood` command at `/Applications/Iceblood Notebook.app/Contents/MacOS/iceblood`.
 
@@ -283,8 +283,8 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
   - Folders are read ahead, 2,000 at most, nearest first. Those beyond, and those directly in the home directory or above it, are read when they are opened and listed without knowing whether they hold a notebook.
   - A window opened from the Finder without a file starts in `~/iceblood`, which is created with the first notebook.
   - **+**: *New notebook*, *New folder*, and *Open*, which takes a path. The menu of a folder creates notebooks and folders in it.
-  - A notebook saved without a name is called `Untitled.sql`. Files called just `.sql` are listed, so that they can be renamed.
-  - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. Deleting is permanent.
+  - Files called just `.sql` are listed, so that they can be renamed.
+  - **File menu**: Renames, duplicates, or deletes the file. A path relative to its folder (`../reports/sales`) moves it. The version history moves with it.
   - Folders can be renamed but not deleted.
 - **Data**: Attached catalogs, namespaces, tables, views, and columns, read when they are opened. The search covers the names that have been read, including columns. Tables have actions to show their details, insert the name into the cell, and copy it.
 
@@ -301,6 +301,29 @@ Running it runs the cell it is about, and every run of that cell updates it. It 
 ### File import
 
 The plus in *Data* creates a view or table from a file, by path or URL. A view reads the file with every query; a table copies its rows. The file name determines the reader: `.csv`, `.tsv`, and `.txt` use `read_csv`, `.parquet` uses `read_parquet`, `.json`, `.jsonl`, and `.ndjson` use `read_json`, each also with `.gz` or `.zst`. An existing table is never replaced.
+
+## Saving and version history
+
+Edits are saved without being asked for: one second after the last key, every 5 seconds while typing goes on, and when another notebook is opened or the window is closed. Nothing is written without a change.
+
+- **New notebooks** get the file `Untitled.sql`, or the next free `Untitled-2.sql`, in the notebook's folder with the first text. A double click on the title renames the file.
+- **Atomic writes**: The text goes to a temporary file in the same folder, which is synced and renamed over the notebook. A crash leaves the old or the new file, never a part. Symbolic links and permissions are kept.
+- **Text that can't be saved**, such as an unclosed quote or comment, is reported in the title bar and written once it is complete. Closing the window asks what to do with it.
+- **Changes by other programs**, such as an editor or `git checkout`, are detected within 2 seconds and shown; cells with the same text keep their results. If there are unsaved edits too, the file is left alone, both texts go to the history, and the window asks which one to keep.
+
+The clock in the title bar opens the version history: when each version was made and why, the lines that have changed since, and *Restore*, which writes the old text as a new version.
+
+| Property | Value |
+|---|---|
+| A version is made | After 3 minutes without an edit, after 15 minutes of editing, on Ctrl-S, when the notebook is closed, and before a restore, a deletion, or a change from outside replaces the text |
+| Thinning | All versions of the last day, one per hour for the last week, one per day before that |
+| Limits per notebook | 90 days, 200 versions, 16 MiB; the newest version always stays |
+| Location | `~/.iceblood/history`, laid out like the file system, one `.sql` file per version, readable only by the user |
+
+The history of a deleted notebook is kept. Opening its path again (`iceblood notebook orders.sql`) shows it.
+
+> [!NOTE]
+> Versions hold the whole text of a notebook, including credentials written into it. To forget them, delete the notebook's directory in `~/.iceblood/history`.
 
 ## Command palette
 
@@ -326,7 +349,7 @@ Ctrl-K lists all actions and shortcuts. With a search text it also finds the not
 | Ctrl-F, then Enter / Shift-Enter | Find in SQL and Markdown cells, next / previous match |
 | Ctrl-Alt-O | Format the SQL of the cell |
 | Ctrl-. | Stop the running statements |
-| Ctrl-S | Save |
+| Ctrl-S | Keep the current state as a version; asks for a path if the notebook has no file |
 | Ctrl-= / Ctrl-- / Ctrl-0 | Zoom in / out / reset |
 
 ## Settings
@@ -338,7 +361,6 @@ The settings apply to all notebooks and are kept in `~/.iceblood/notebook.settin
 | `appearance` | `system` | `system` (read when the window opens), `light`, or `dark` |
 | `code_size` | `13` | Size of code in points: 11, 12, 13, 14, 16, or 18 |
 | `zoom` | `100` | Percent, 80 to 160 |
-| `autosave` | `false` | Saves a changed notebook about every 1.5 seconds, once it has a file |
 
 ## Process model
 
