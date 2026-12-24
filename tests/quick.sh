@@ -36,6 +36,7 @@ sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
 sql-compare/text_extremes.py 1 100
+sql-compare/whole_quantiles.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/gaps.py 1 100
 sql-compare/witness.py 1 100
@@ -74,6 +75,7 @@ sql-compare/asof.py 1 200
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
+sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
 sql-compare/real_keys.py 1 100
