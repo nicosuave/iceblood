@@ -766,6 +766,7 @@ impl Sink<Vec<Reading>> for Removed {
         let o: Removed = move other
         if o.keys.words.len() > 0 { s.keys.merge(move o.keys, mut names, theirs) } else { s.places.merge(move o.places, mut names, theirs) }
     }
+    fn close(mut s: Self) { s.places.close() }
     fn fork(s: Self) -> Self { Removed { of: s.of, places: Positions.new(), keys: Keys.empty() } }
 }
 
@@ -1041,7 +1042,7 @@ priv const GATHER_AT_ONCE: u64 = 131_072
 /// Partial bitmaps per data file before they are merged.
 priv const MOST_PARTS: u64 = 16
 
-priv fn ascends(xs: Vec<u64>) -> bool {
+priv fn ascends(xs: [u64]) -> bool {
     for i in 1..xs.len() { if xs[i - 1] > xs[i] { return false } }
     true
 }
@@ -1063,6 +1064,23 @@ fn Positions.add(mut s: Positions, k: u64, at: u64) {
     s.next.push(at)
 }
 
+/// Adds the 64 positions of `at` from `i` on, if rows `i` and after, whose data files are in `ids`, are all of data file `k`.
+@inline
+priv fn Positions.add_word(mut s: Positions, k: u32, ids: [u32], at: [i64], i: u64) -> bool {
+    let other: u32 = 0
+    let signs: i64 = 0
+    for j in i..i + 64 {
+        other = other | (ids[j] ^ k)
+        signs = signs | at[j]
+    }
+    if other != 0 || signs < 0 { return false }
+    if s.next.len() >= GATHER_AT_ONCE { s.flush() }
+    if s.runs.len() == 0 || s.runs[s.runs.len() - 1].0 != k.to_u64() { s.runs.push((k.to_u64(), s.next.len())) }
+    s.next.reserve(64)
+    for j in i..i + 64 { s.next.push(at[j].to_u64()) }
+    true
+}
+
 /// Turns the buffer into a partial bitmap for each data file in it.
 fn Positions.flush(mut s: Positions) {
     let ends: Vec<u64> = [if i + 1 < s.runs.len() { s.runs[i + 1].1 } else { s.next.len() } for i in 0..s.runs.len()]
@@ -1072,6 +1090,13 @@ fn Positions.flush(mut s: Positions) {
     let i: u64 = 0
     while i < order.len() {
         let k: u64 = s.runs[order[i]].0
+        let run: view [u64] = s.next[s.runs[order[i]].1..ends[order[i]]]
+        if (i + 1 == order.len() || s.runs[order[i + 1]].0 != k) && ascends(run) {
+            let part: bitmap.Roaring64 = bitmap.Roaring64.from_sorted(run)
+            s.add_part(k, move part)
+            i += 1
+            continue
+        }
         let xs: Vec<u64> = []
         while i < order.len() && s.runs[order[i]].0 == k {
             for j in s.runs[order[i]].1..ends[order[i]] { xs.push(s.next[j]) }
@@ -1093,6 +1118,35 @@ priv fn Positions.add_part(mut s: Positions, k: u64, move part: bitmap.Roaring64
     }
 }
 
+/// The deleted positions of a data file: whether there are any, and whether they are all of its rows.
+priv struct Deleted {
+    priv rows: bitmap.Roaring64,
+    priv any: bool,
+    priv all: bool,
+}
+
+/// Deleted positions from which their parts are united in parallel. That takes about as long as starting the threads.
+priv const UNITE_APART: u64 = 1_048_576
+
+/// Unites the parts of each data file, of which `counts` has the numbers of rows, 0 where unknown.
+priv fn deleted_sets(move parts: Vec<Vec<bitmap.Roaring64>>, counts: Vec<u64>) -> Vec<Deleted> needs { std.tasks.Tasks } {
+    let n: u64 = 0
+    for ps in parts { for p in ps { n += p.len() } }
+    let files: u64 = parts.len()
+    let given: Vec<std.sync.Mutex<Vec<bitmap.Roaring64>>> = []
+    for ps in move parts { given.push(std.sync.Mutex.new(move ps)) }
+    let ks: Vec<u64> = [k for k in 0..files]
+    let out: Vec<Deleted> = std.tasks.par_map_dynamic<u64, Deleted>(ks, if n < UNITE_APART { std.num.max(files, 1) } else { 1 }, |k: u64| -> Deleted {
+        let mine: Vec<bitmap.Roaring64> = given[k].with(|mut ps: Vec<bitmap.Roaring64>| -> Vec<bitmap.Roaring64> { std.mem.take(mut ps) })
+        let any: bool = mine.len() > 0
+        let rows: bitmap.Roaring64 = bitmap.Roaring64.union_all(mut mine)
+        let all: bool = any && counts[k] > 0 && rows.rank(counts[k] - 1) == counts[k]
+        Deleted { rows: move rows, any: any, all: all }
+    })
+    for m in move given { let _ = m.into_inner() }
+    out
+}
+
 /// Sequence numbers of the delete files and of the data files, and the partition each is in.
 priv struct Ages {
     priv deletes: Vec<i64>,
@@ -1112,6 +1166,11 @@ impl Sink<Ages> for Positions {
         let part: u32 = ages.delete_parts[b.file]
         for w in 0..b.sel.len() {
             let bits: u64 = b.sel[w]
+            // Mostly every row counts and thousands in a row are of one data file.
+            if bits == ~0u64 {
+                let f: u32 = b.ids[0][w * 64]
+                if seq >= ages.data[f.to_u64()] && part == ages.data_parts[f.to_u64()] && s.add_word(f, b.ids[0], b.ints[1], w * 64) { continue }
+            }
             while bits != 0 {
                 let i: u64 = w * 64 + std.u64.trailing_zeros(bits)
                 bits = bits & (bits - 1)
@@ -1121,13 +1180,16 @@ impl Sink<Ages> for Positions {
             }
         }
     }
+    fn close(mut s: Self) { s.flush() }
+    /// Only gathers the parts, as [[deleted_sets]] unites those of all data files in parallel.
     fn merge(mut s: Self, move other: Self, mut _names: Vec<parquet.StrTable>, _theirs: [parquet.StrTable]) {
         s.flush()
         let o: Positions = move other
         o.flush()
         let k: u64 = 0
         for ps in move o.parts {
-            for p in move ps { s.add_part(k, move p) }
+            s.hold(k)
+            for p in move ps { s.parts[k].push(move p) }
             k += 1
         }
     }
@@ -1181,14 +1243,13 @@ priv fn read_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<icebe
 }
 
 /// Applies the positions that scan found.
-priv fn place_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock } {
-    got.flush()
+priv fn place_positions(mut p: Plan, data: Vec<iceberg.Entry>, deletes: Vec<iceberg.Entry>, move got: Positions, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let k: u64 = 0
-    for ps in move got.parts {
-        let parts: Vec<bitmap.Roaring64> = move ps
+    for d in deleted_sets(move got.parts, [e.rows for e in data]) {
+        let one: Deleted = move d
         // After a vector's positions, which are all there are for its file.
-        if parts.len() > 0 { p.files[k].deleted = bitmap.Roaring64.union_all(mut parts) }
-        if !p.files[k].vector && data[k].rows > 0 && p.files[k].deleted.rank(data[k].rows - 1) == data[k].rows { remember_dead(data[k], deletes, pool) }
+        if one.all && !p.files[k].vector { remember_dead(data[k], deletes, pool) }
+        if one.any { p.files[k].deleted = move one.rows }
         // Of a file that is only counted, no more than their number matters.
         if !p.files[k].vector { uncount(mut p.files[k], data[k].rows) }
         k += 1
