@@ -14,6 +14,8 @@ makes a run repeatable. A script ends with an error when an answer differs.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
 - `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
 - `plainly.py BIN SEED N`: filters said in a roundabout way (`CASE`, `abs`, `greatest`, rounding, casts to text, lists of days, rows of columns), and that they open only the files they need.
+- `weak.py BIN SEED N`: filters that pass most rows beside the keys of a join, with columns read at once, after the filters and as the engine likes. Reads through
+  the simulated store, as `eqbyt.py` does.
 - `nest.py BIN N`: fields of structs, with nulls at each level.
 - `tz.py BIN N SEED`: timestamps with and without a zone, and partitions by year, month, day and hour.
 - `sess.py BIN N SEED [CACHE_MB [TABLES]]`: many queries on one server, so that later ones are answered from its caches. TPC-H at scale
