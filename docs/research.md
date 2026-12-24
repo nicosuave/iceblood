@@ -141,7 +141,8 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | D4 | Position deletes by `file_path` bounds (DI 1752, 1754, CH 142899) | Ignore inverted bounds (CH 118181) | Built, guarded |
 | D5 | Read delete files beside data footers (design 3) | | Built: `lend_footers` |
 | D6 | Puffin reads side by side (DI 1766) | | Built, over one worker's connections |
-| D7 | Walk deleted positions, not rows (CH 113437, DI 1840) | | Built: cleared once a row group |
+| D7 | Walk deleted positions, not rows (CH 113437, DI 1840) | | Built: `Roaring64.clear_in` clears a row group's selection mask per container, bitset containers 64 rows at a time |
+| D13 | Positions of delete files kept as Roaring bitmaps (Iceberg's `BitmapPositionDeleteIndex`) | Files may repeat positions, name them out of order, or overlap | Built (`scan/table.blood`): each worker builds partial bitmaps per data file from 131,072 positions at a time, merged by pairwise union. A flat bitset is 17% faster where half of all rows are deleted, but takes a bit per row for every worker and data file |
 | D8 | Cache the delete index and vectors (SR 81796, CH 122899, DI 1737, 1738) | Only position deletes and vectors can be shared; key by object, offset and size | Dropped after measuring: their bytes are cached, and making the index from them took about 30 ms of a repeated query for 2 million deleted positions and nothing measurable for vectors. Equality deletes took half a second, but most of it was looking rows up, which no cache saves: see D3 |
 | D9 | Force file order only where position deletes need it (CH 131203) | | Built: rows carry their position in the file, so nothing needs an order |
 | D10 | A deletion vector by the manifest's offset, without its Puffin footer (DI 1787) | | Built |
