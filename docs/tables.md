@@ -68,7 +68,8 @@ TRUNCATE sales.orders;
 | Concurrent change | Conflicts with `DELETE`, `UPDATE`, `MERGE` |
 |---|---|
 | New data file whose partition and column bounds may match the statement's filter on the table (`ON` for `MERGE`) | Yes. No if `write.{delete,update,merge}.isolation-level` = `snapshot` |
-| Position deletes or deletion vectors for a data file that the statement changes, or removal of that file (compaction included) | Yes |
+| Position deletes or deletion vectors for a data file that the statement changes | Only if a row was changed by both. Otherwise the deletes are merged, unless running the statement again is as fast |
+| Removal of a data file that the statement changes (compaction included) | Yes |
 | Deletes in other files | Only for `MERGE` with `WHEN NOT MATCHED`, under `serializable` |
 | Equality deletes, schema or partition spec changes, rollback | Yes |
 | Any, if the statement also reads the table in a subquery | Yes |
