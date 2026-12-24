@@ -1,4 +1,4 @@
-# iceblood
+# <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
 An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
 
@@ -48,7 +48,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/nicosuave/iceblood && cd iceblood
 blood pkg fetch    # dependencies pinned in package.lock
-blood build iceblood.main --release -o iceblood
+pkg/version/stamp.sh blood build iceblood.main --release -o iceblood
 ```
 
 ### Connect to an Iceberg REST catalog

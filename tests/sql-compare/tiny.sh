@@ -43,6 +43,8 @@ sed -i 's/^\(priv const MOST_BOUND_ROWS: u64 = \).*/\1100/' pkg/engine/region.bl
 sed -i 's/^\(priv const NARROW_ROWS: f64 = \).*/\1100.0/' pkg/engine/turned.blood
 sed -i 's/^\(priv const JUDGED: u64 = \).*/\1500/' pkg/scan/sieve.blood
 sed -i 's/^\(priv const SCREEN_ROWS: u64 = \).*/\11000/' pkg/scan/exec.blood
+sed -i 's/^\(priv const LEAST_RUN_NS: u64 = \).*/\10/' pkg/scan/relay.blood
+sed -i 's/^\(priv const SETUP_PARTS: u64 = \).*/\10/' pkg/scan/relay.blood
 sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
 sed -i 's/^\(priv const LAZY_PART: u64 = \).*/\11/; s/^\(priv const LEAST_NEAR: u64 = \).*/\14/' pkg/exec/best_groups.blood
@@ -58,7 +60,7 @@ sed -i 's/^\(priv const LEAST_SPAN: u64 = \).*/\12/; s/^\(priv const SPAN_BITS: 
 sed -i 's/^\(priv const SORTED_BUILD: u64 = \).*/\1100/' pkg/engine/lower.blood
 sed -i 's/^\(priv const MIN_SLIDE: u64 = \).*/\164/' pkg/exec/groups.blood
 sed -i 's/^\(priv const HANDED: u64 = \).*/\164/; s/^\(priv const HANDED_LEAST: u64 = \).*/\116/; s/^\(priv const HANDED_MOST: u64 = \).*/\1512/; s/^\(priv const PAIRS_A_GROUP: u64 = \).*/\12/' pkg/exec/distinct.blood
-sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/' pkg/exec/distinct.blood
+sed -i 's/^\(priv const LEAST_SHARED: u64 = \).*/\1262_144/; s/^\(priv const BLOCK: u64 = \).*/\1512/; s/^\(priv const SHORT_BITS: u64 = \).*/\18/; s/^\(priv const KEPT_BYTES: u64 = \).*/\116_384/' pkg/exec/distinct.blood
 sed -i 's/^\(priv const LEAST_IDS: f64 = \).*/\110.0/' pkg/engine/id_texts.blood
 sed -i 's/^\(priv const MANY_LEFT: u64 = \).*/\164/' pkg/exec/given_back.blood
 sed -i 's/^\(priv const PARCEL_PAIRS: u64 = \).*/\164/; s/^\(priv const PARCEL_MATCHES: u64 = \).*/\12/' pkg/exec/parcels.blood

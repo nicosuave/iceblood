@@ -66,8 +66,8 @@ pub struct Table {
     pub version: i64,
     /// Columns and, right after each struct, the fields inside it.
     pub fields: Vec<Field>,
-    /// Fields of every schema the table ever had, oldest first: old deletes may name a column
-    /// that has since been dropped.
+    /// Fields of every schema the table ever had, oldest first and each once for as long as it stayed the same: old deletes may
+    /// name a column that has since been dropped.
     pub past: Vec<Field>,
     pub specs: Vec<PartSpec>,
     /// `.None` for a table without data.
@@ -85,6 +85,9 @@ pub struct Table {
     /// Whether every file must have every column that is read of it. Of a real table's files, one that lacks a
     /// column is older than that.
     pub strict: bool = false,
+    /// Whether metadata gives the types of columns with ids from [[PLAIN_ID]] down. Otherwise they are those of the first file,
+    /// and other files have to agree.
+    pub typed: bool = false,
 }
 
 /// A Puffin file. Of its blobs only those that this engine writes are listed.
@@ -191,29 +194,59 @@ const MAX_STRUCTS: u64 = 32
 /// whether what they are in always has a value.
 priv fn add_fields(schema: std.json.Cursor, within: str, required: bool, depth: u64, mut out: Vec<Field>) fails { std.json.Bad } {
     let it: std.json.Cursor = schema.field("fields")?
+    while it.next_elem()? is .Some(f) { add_field(f, within, required, depth, mut out)? }
+}
+
+/// Field `f` and those in it.
+priv fn add_field(f: std.json.Cursor, within: str, required: bool, depth: u64, mut out: Vec<Field>) fails { std.json.Bad } {
+    let typ: std.json.Cursor = f.field("type")?
+    let t: Type = parse_type(typ)?
+    let nested: bool = typ.kind()? == .Object
+    let name: str = "$within${f.field("name")?.as_str()?}"
+    let must: bool = required && f.bool_or("required", false)?
+    let parts: Vec<Part> = []
+    if (nested || t.is_rich()) && !parse_nested(typ, f.field("id")?.as_i64()?.to_i32(), "", 0, false, mut parts)? { parts.clear() }
+    let label: str = if nested { typ.field("type")?.as_str()? } else { typ.as_str()? }
+    out.push(Field {
+        id: f.field("id")?.as_i64()?.to_i32(),
+        name: name.clone(),
+        typ: t,
+        required: must,
+        initial: match f.opt_field("initial-default")? {
+            .Some(d) => parse_default(d, t)?,
+            .None => .Null,
+        },
+        inside: depth > 0,
+        label: label.clone(),
+        nested: move parts,
+    })
+    if nested && label == "struct" && depth < MAX_STRUCTS { add_fields(typ, "$name.", must, depth + 1, mut out)? }
+}
+
+/// The top fields of the last schema read, as JSON text. A schema mostly repeats the one before it.
+priv struct Told {
+    priv texts: Vec<Vec<u8>> = [],
+    /// Which of `texts` the schema has, in order.
+    priv has: Vec<u64> = [],
+}
+
+/// Adds the fields of `schema` that differ from those of the schema before it.
+priv fn add_changed(schema: std.json.Cursor, mut told: Told, mut out: Vec<Field>) fails { std.json.Bad } {
+    let it: std.json.Cursor = schema.field("fields")?
+    let had: Vec<u64> = std.mem.take(mut told.has)
+    let next: u64 = 0
     while it.next_elem()? is .Some(f) {
-        let typ: std.json.Cursor = f.field("type")?
-        let t: Type = parse_type(typ)?
-        let nested: bool = typ.kind()? == .Object
-        let name: str = "$within${f.field("name")?.as_str()?}"
-        let must: bool = required && f.bool_or("required", false)?
-        let parts: Vec<Part> = []
-        if (nested || t.is_rich()) && !parse_nested(typ, f.field("id")?.as_i64()?.to_i32(), "", 0, false, mut parts)? { parts.clear() }
-        let label: str = if nested { typ.field("type")?.as_str()? } else { typ.as_str()? }
-        out.push(Field {
-            id: f.field("id")?.as_i64()?.to_i32(),
-            name: name.clone(),
-            typ: t,
-            required: must,
-            initial: match f.opt_field("initial-default")? {
-                .Some(d) => parse_default(d, t)?,
-                .None => .Null,
-            },
-            inside: depth > 0,
-            label: label.clone(),
-            nested: move parts,
-        })
-        if nested && label == "struct" && depth < MAX_STRUCTS { add_fields(typ, "$name.", must, depth + 1, mut out)? }
+        let text: [u8] = f.raw()?
+        let at: u64 = next
+        while at < had.len() && told.texts[had[at]].view_of() != text { at += 1 }
+        if at < had.len() {
+            told.has.push(had[at])
+            next = at + 1
+            continue
+        }
+        told.has.push(told.texts.len())
+        told.texts.push(text.to_vec())
+        add_field(f, "", true, 0, mut out)?
     }
 }
 
@@ -345,26 +378,46 @@ priv fn parse_statistics(mut list: std.json.Cursor, named: Map<str, str>) -> Vec
 }
 
 /// The properties that list blobs of this engine, by the name of the file.
-priv fn blob_lists(c: std.json.Cursor) -> Map<str, str> fails { std.json.Bad } {
+priv fn blob_lists(props: Option<std.json.Cursor>) -> Map<str, str> fails { std.json.Bad } {
     let out: Map<str, str> = Map.new()
-    let .Some(props) = c.opt_field("properties")? else { return out }
-    while props.next_field()? is .Some(f) {
+    let .Some(it) = props else { return out }
+    while it.next_field()? is .Some(f) {
         // A key that is no such name is none of ours.
         if (try std.text.strip_prefix(f.key_str()?, BLOBS_KEY)) is .Ok(name) { out.insert(name, f.value.as_str()?) }
     }
     out
 }
 
+/// The text of each of the members `names` of object `c`, empty for those that are absent. A lookup reads all that comes before the
+/// member, which in a table's metadata may be thousands of snapshots or a hundred schemas, so this takes one pass for all.
+pub fn members_of(c: std.json.Cursor, names: Vec<str>) -> Vec<Vec<u8>> fails { std.json.Bad } {
+    let out: Vec<Vec<u8>> = [[] for _ in names]
+    let it: std.json.Cursor = c
+    while it.next_field()? is .Some(f) {
+        let .Ok(k) = try names.index_of(f.key_str()?) else { continue }
+        // Of two with the same name the first counts, as in a lookup.
+        if out[k].len() == 0 { out[k].push_bytes(f.value.raw()?) }
+    }
+    out
+}
+
+/// The member `text`, or none if it is absent or null.
+priv fn opened(text: Vec<u8>) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let c: std.json.Cursor = std.json.Cursor.new(text)
+    if text.len() == 0 || c.kind()? == .Null { .None } else { .Some(c) }
+}
+
 /// Reads table metadata that is part of a larger document, such as a catalog's answer.
 pub fn parse_metadata_at(c: std.json.Cursor, want: Option<i64>) -> Table fails { std.json.Bad, Error } {
+    let all: Vec<Vec<u8>> = members_of(c, ["current-snapshot-id", "current-schema-id", "partition-specs", "partition-spec", "properties", "statistics"])?
     let t = Table {
         location: c.field("location")?.as_str()?,
         version: c.field("format-version")?.as_i64()?,
         fields: [], past: [], specs: [], snapshot: .None, aliases: [],
     }
     if t.version < 1 || t.version > 3 { fail .Unsupported { what: "Iceberg format version ${t.version}" } }
-    let snap: i64 = want ?? c.i64_or("current-snapshot-id", -1)?
-    let schema_id: i64 = c.i64_or("current-schema-id", 0)?
+    let snap: i64 = want ?? (if opened(all[0])? is .Some(x) { x.as_i64()? } else { -1 })
+    let schema_id: i64 = if opened(all[1])? is .Some(x) { x.as_i64()? } else { 0 }
     if snap != -1 && c.opt_field("snapshots")? is .Some(list) {
         let it: std.json.Cursor = list
         while it.next_elem()? is .Some(s) {
@@ -377,38 +430,37 @@ pub fn parse_metadata_at(c: std.json.Cursor, want: Option<i64>) -> Table fails {
     }
     if snap != -1 && t.snapshot is .None { fail .Corrupt { what: "snapshot $snap is not in the metadata" } }
     if c.opt_field("schemas")? is .Some(list) {
+        let told = Told {}
         let it: std.json.Cursor = list
         while it.next_elem()? is .Some(s) {
-            let fields: Vec<Field> = parse_fields(s)?
-            if s.i64_or("schema-id", 0)? == schema_id { t.fields = fields.clone() }
-            t.past.append_move(move fields)
+            if s.i64_or("schema-id", 0)? == schema_id { t.fields = parse_fields(s)? }
+            add_changed(s, mut told, mut t.past)?
         }
     } else {
         t.fields = parse_fields(c.field("schema")?)?
     }
     if t.fields.len() == 0 { fail corrupt("schema $schema_id is not in the metadata") }
-    if c.opt_field("partition-specs")? is .Some(list) {
+    if opened(all[2])? is .Some(list) {
         let it: std.json.Cursor = list
         while it.next_elem()? is .Some(s) {
             t.specs.push(PartSpec { id: s.i64_or("spec-id", 0)?.to_i32(), fields: parse_part_fields(s.field("fields")?)? })
         }
-    } else if c.opt_field("partition-spec")? is .Some(list) {
+    } else if opened(all[3])? is .Some(list) {
         t.specs.push(PartSpec { id: 0, fields: parse_part_fields(list)? })
     }
-    if c.opt_field("properties")? is .Some(props) && props.opt_str("schema.name-mapping.default")? is .Some(text) {
+    if opened(all[4])? is .Some(props) && props.opt_str("schema.name-mapping.default")? is .Some(text) {
         parse_names(std.json.Cursor.new(text), [""], 0, mut t.aliases)?
     }
-    // To look up what comes after the snapshots takes as long as to skip them all, so once is enough.
-    if c.opt_field("statistics")? is .Some(list) {
+    if opened(all[5])? is .Some(list) {
         if snap != -1 {
             // Only estimates, so ones that can't be read are none.
-            let all: std.json.Cursor = list
-            let got: Result<Vec<Counted>, std.json.Bad> = try parse_distinct(mut all)
+            let counts: std.json.Cursor = list
+            let got: Result<Vec<Counted>, std.json.Bad> = try parse_distinct(mut counts)
             if got is .Ok(ns) { take_counts(mut t, ns, snap, c.opt_field("snapshots")?)? }
         }
         // Without an index there is a scan.
         let it: std.json.Cursor = list
-        let got: Result<Vec<StatFile>, std.json.Bad> = try parse_statistics(mut it, blob_lists(c)?)
+        let got: Result<Vec<StatFile>, std.json.Bad> = try parse_statistics(mut it, blob_lists(opened(all[4])?)?)
         if got is .Ok(fs) { t.statistics = fs.clone() }
     }
     t

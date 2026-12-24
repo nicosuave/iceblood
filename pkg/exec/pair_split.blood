@@ -2,7 +2,8 @@
 ///
 /// Every worker has its pairs of a group and a value once. They are scattered into partitions one time, and each partition is
 /// deduplicated by one worker, in a table that fits its cache. DuckDB partitions the same pairs by radix (`RadixPartitionedHashTable`),
-/// ClickHouse merges the 256 buckets of its two-level sets in parallel (`UniqExactSet`).
+/// ClickHouse merges the 256 buckets of its two-level sets in parallel (`UniqExactSet`). Values of 128 bits take the same way, in tables
+/// as [[Partition.add_two]] fills them.
 namespace exec
 
 /// About how many pairs a partition gets, and the most partitions, which each are a write stream while scattering.
@@ -17,6 +18,8 @@ priv const FEW_GROUPS: u64 = 16
 priv struct Scattered {
     priv gids: Vec<u32>,
     priv vals: Vec<i64>,
+    /// The upper words, if values have two.
+    priv high: Vec<i64>,
     priv starts: Vec<u64>,
 }
 
@@ -30,6 +33,8 @@ priv struct PairSplit {
     priv lists: bool,
     /// Whether the pairs of one part may repeat: nobody looked ([[State.unique]]), or some of its groups became one.
     priv folded: bool,
+    /// Whether values take two words each.
+    priv two: bool,
 }
 
 /// What a partition gives: counts of groups, or the groups to count.
@@ -40,9 +45,10 @@ priv struct PairCounts {
 
 @inline
 @overflow(wrap)
-priv fn PairSplit.of(p: PairSplit, g: u32, v: i64) -> u64 {
-    if p.by_value { return (scatter(v.to_u64()) >> 32) * p.parts >> 32 }
-    g.to_u64() * p.parts / p.groups
+priv fn PairSplit.of(p: PairSplit, g: u32, from: Groups, i: u64) -> u64 {
+    if !p.by_value { return g.to_u64() * p.parts / p.groups }
+    let h: u64 = if p.two { hash_two(from.keys[1][i].to_u64(), from.keys[2][i].to_u64()) } else { scatter(from.keys[1][i].to_u64()) }
+    (h >> 32) * p.parts >> 32
 }
 
 /// Where groups `g * parts / groups == k` start.
@@ -55,7 +61,7 @@ priv fn counts_pairs(specs: Vec<StateSpec>) -> bool {
     let any: bool = false
     for s in specs {
         if !s.distinct { continue }
-        if s.kind != .Count || s.two { return false }
+        if s.kind != .Count { return false }
         any = true
     }
     any
@@ -65,12 +71,8 @@ priv fn counts_pairs(specs: Vec<StateSpec>) -> bool {
 @overflow(wrap)
 priv fn partition_sizes(from: Groups, map: Vec<u32>, split: PairSplit) -> Vec<u64> {
     let out: Vec<u64> = Vec.filled<u64>(split.parts, 0)
-    let vals: [i64] = from.keys[1]
-    let i: u64 = 0
-    for g in from.keys[0] {
-        out[split.of(map[g.to_u64()], vals[i])] += 1
-        i += 1
-    }
+    let gids: [i64] = from.keys[0]
+    for i in 0..from.n { out[split.of(map[gids[i].to_u64()], from, i)] += 1 }
     out
 }
 
@@ -82,18 +84,19 @@ priv fn scatter_pairs(from: Groups, map: Vec<u32>, split: PairSplit) -> Scattere
     let starts: Vec<u64> = Vec.filled<u64>(split.parts + 1, 0)
     let of: Vec<u8> = Vec.filled<u8>(from.n, 0)
     for i in 0..from.n {
-        let k: u64 = split.of(map[gids[i].to_u64()], vals[i])
+        let k: u64 = split.of(map[gids[i].to_u64()], from, i)
         of[i] = k.to_u8()
         starts[k + 1] += 1
     }
     for k in 0..split.parts { starts[k + 1] += starts[k] }
     let next: Vec<u64> = starts.clone()
-    let out = Scattered { gids: Vec.filled<u32>(from.n, 0), vals: Vec.filled<i64>(from.n, 0), starts: move starts }
+    let out = Scattered { gids: Vec.filled<u32>(from.n, 0), vals: Vec.filled<i64>(from.n, 0), high: Vec.filled<i64>(if split.two { from.n } else { 0 }, 0), starts: move starts }
     for i in 0..from.n {
         let k: u64 = of[i].to_u64()
         let to: u64 = next[k]
         out.gids[to] = map[gids[i].to_u64()]
         out.vals[to] = vals[i]
+        if split.two { out.high[to] = from.keys[2][i] }
         next[k] = to + 1
     }
     out
@@ -117,12 +120,17 @@ priv fn count_partition(all: Vec<Scattered>, k: u64, split: PairSplit) -> PairCo
     }
     let list: Vec<u32> = []
     let size: u64 = slots_of(n)
-    let words: Vec<i64> = Vec.filled<i64>(size, 0)
-    let owners: Vec<u32> = Vec.filled<u32>(size, NONE)
+    let words: Vec<i64> = Vec.filled<i64>(if split.two { 0 } else { size }, 0)
+    let owners: Vec<u32> = Vec.filled<u32>(if split.two { 0 } else { size }, NONE)
+    let twos: Vec<u64> = Vec.filled<u64>(if split.two { size * ENTRY } else { 0 }, FREE)
     for x in all {
         for i in x.starts[k]..x.starts[k + 1] {
             let g: u32 = x.gids[i]
-            if !put_word(mut words, mut owners, x.vals[i], scatter(x.vals[i].to_u64()), g) { continue }
+            let new: bool = if split.two {
+                let (lo, hi): (u64, u64) = (x.vals[i].to_u64(), x.high[i].to_u64())
+                put_two(mut twos, size - 1, lo, hi, hash_two(lo, hi), g.to_u64())
+            } else { put_word(mut words, mut owners, x.vals[i], scatter(x.vals[i].to_u64()), g) }
+            if !new { continue }
             if split.lists { list.push(g) } else { counts[g.to_u64() - base] += 1 }
         }
     }
@@ -130,15 +138,15 @@ priv fn count_partition(all: Vec<Scattered>, k: u64, split: PairSplit) -> PairCo
 }
 
 /// The number of distinct values of each of `groups` final groups in state `s` of `parts`. `maps` has the final
-/// numbers of each part's groups, `folded` whether several of a part's can have the same.
+/// numbers of each part's groups, `folded` whether several of a part's can have the same, `two` whether values take two words.
 @overflow(wrap)
-priv fn count_distinct(parts: Vec<Part>, s: u64, maps: Vec<Vec<u32>>, groups: u64, folded: bool, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+priv fn count_distinct(parts: Vec<Part>, s: u64, maps: Vec<Vec<u32>>, groups: u64, folded: bool, two: bool, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
     let pairs: u64 = 0
     for x in parts { pairs += x.states[s].seen[0].n }
     if pairs == 0 { return Vec.filled<i64>(groups, 0) }
     let repeats: bool = folded
     for x in parts { repeats = repeats || x.states[s].unique }
-    let split = PairSplit { parts: 1, groups: groups, by_value: false, lists: false, folded: repeats }
+    let split = PairSplit { parts: 1, groups: groups, by_value: false, lists: false, folded: repeats, two: two }
     if pairs > SPLIT_PAIRS { while split.parts < PAIR_PARTITIONS && (split.parts < workers * 2 || split.parts * PARTITION_PAIRS < pairs) { split.parts *= 2 } }
     let jobs: Vec<u64> = [q for q in 0..parts.len()]
     split.by_value = split.parts > 1 && groups < split.parts * FEW_GROUPS
@@ -192,7 +200,7 @@ priv fn count_into(mut done: [Part], parts: Vec<Part>, specs: Vec<StateSpec>, ma
     for x in done { groups += x.n }
     for s in 0..specs.len() {
         if !specs[s].distinct { continue }
-        let counts: Vec<i64> = count_distinct(parts, s, maps, groups, folded, workers)
+        let counts: Vec<i64> = count_distinct(parts, s, maps, groups, folded, specs[s].two, workers)
         let from: u64 = 0
         for x in mut done {
             x.states[s].count = counts[from..from + x.n].to_vec()

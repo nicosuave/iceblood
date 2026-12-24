@@ -18,10 +18,15 @@ pub struct Outlet {
     priv last: Option<u64>,
     /// Whether whoever gets the rows that are left takes lists and structs by their parts, as nests.
     priv parts: bool,
-    priv queue: std.sync.Mutex<Vec<Sent>>,
+    priv queue: std.sync.Mutex<Vec<(u64, Sent)>>,
     /// How many are in it, and how many more it takes.
     priv full: std.sync.Semaphore,
     priv free: std.sync.Semaphore,
+    /// How many more [[QUEUE_UNIT]]s of row groups may be in it, and how many there are in all.
+    priv space: std.sync.Semaphore,
+    priv units: u64,
+    /// A worker sends its rows once they take so many bytes, though they don't fill a row group.
+    priv most: u64,
     /// How the rows go into partitions. Without any they are all in one.
     priv splits: Vec<Split>,
     priv piles: std.sync.Mutex<Piles>,
@@ -40,9 +45,13 @@ pub enum Sent {
     Again
 }
 
-/// Room for `waiting` row groups that nobody has taken yet.
-pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false) -> Outlet requires last is .None || lead > (last ?? 0) {
-    Outlet { last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<Sent>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+priv const QUEUE_UNIT: u64 = 1_048_576
+
+/// Room for `waiting` row groups that nobody has taken yet, of `held` bytes together, or a single larger one. A worker gathers up to
+/// `most` bytes for one, or its share of the memory if that is less.
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false, held: u64 = std.u64.MAX, most: u64 = std.u64.MAX) -> Outlet requires last is .None || lead > (last ?? 0) {
+    let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
+    Outlet { units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
 }
 
 /// Whether rows may come with lists and structs by their parts.
@@ -51,9 +60,12 @@ pub fn Outlet.takes_parts(o: Outlet) -> bool { o.parts && o.lead == 0 && o.split
 /// The next thing sent. None after [[Outlet.end]].
 pub fn Outlet.next(o: Outlet) -> Option<Sent> {
     o.full.acquire(1)
-    let s: Option<Sent> = o.queue.with(|mut q: Vec<Sent>| -> Option<Sent> { q.try_remove(0) })
+    let first: Option<(u64, Sent)> = o.queue.with(|mut q: Vec<(u64, Sent)>| -> Option<(u64, Sent)> { q.try_remove(0) })
     o.free.release(1)
-    s
+    let .Some(x) = move first else { return .None }
+    let (units, s) = move x
+    o.space.release(units)
+    .Some(move s)
 }
 
 /// Says that nothing more will be sent.
@@ -78,11 +90,19 @@ priv fn Outlet.picks(o: Outlet, lead: Vec<Col>, n: u64) -> Vec<u32> {
     out
 }
 
+priv fn Sent.bytes(s: Sent) -> u64 {
+    let out: u64 = 0
+    if s is .Group { chunks, .. } { for c in chunks { out += c.bytes.len() } }
+    out
+}
+
 /// Waits while too many are there.
 fn Outlet.put(o: Outlet, move s: Sent) {
+    let units: u64 = std.num.clamp((s.bytes() + QUEUE_UNIT - 1) / QUEUE_UNIT, 1, o.units)
     o.free.acquire(1)
-    let one: Vec<Sent> = [move s]
-    o.queue.with(|mut q: Vec<Sent>| -> () { while one.try_pop() is .Some(x) { q.push(move x) } })
+    o.space.acquire(units)
+    let one: Vec<(u64, Sent)> = [(units, move s)]
+    o.queue.with(|mut q: Vec<(u64, Sent)>| -> () { while one.try_pop() is .Some(x) { q.push(move x) } })
     o.full.release(1)
 }
 
@@ -107,9 +127,24 @@ fn Outlet.send_made(o: Outlet, move made: Result<Vec<pqwrite.Chunk>, pqwrite.Wri
 /// Sends what the worker gathered, once it is a row group or takes more than its room.
 pub fn Worker.hand_over(mut w: Worker, cx: Context, o: Outlet) {
     let p: view Prog = cx.progs[w.branch]
-    if w.error is .Some(_) || w.fed == 0 || (w.fed + BATCH <= o.opt.group_rows && w.gathered(p) <= std.num.max(p.room, w.floor * 2)) { return }
+    if w.error is .Some(_) || w.fed == 0 || (w.fed + BATCH <= o.opt.group_rows && w.gathered(p) <= std.num.max(std.num.min(p.room, o.most), w.floor * 2)) { return }
     w.hand_all(cx, o)
 }
+
+/// Sends what workers still have at the end: with partitions all of it, else what makes a row group worth reading. The rest is the
+/// query's answer, whose rows make common row groups.
+fn Context.hand_last(cx: Context, mut ws: Vec<Worker>, o: Outlet) needs { std.tasks.Tasks } {
+    if o.has_piles() {
+        for w in mut ws { w.hand_all(cx, o) }
+        return
+    }
+    std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_: u64, mut some: [Worker]| {
+        if some[0].ready && some[0].is_worth_sending(cx, o) { some[0].hand_all(cx, o) }
+    })
+}
+
+/// Whether what the worker gathered takes an eighth of the bytes that it may.
+priv fn Worker.is_worth_sending(w: Worker, cx: Context, o: Outlet) -> bool { w.fed > 0 && w.gathered(cx.progs[w.branch]) >= o.most / 8 }
 
 /// Sends all that the worker gathered.
 pub fn Worker.hand_all(mut w: Worker, cx: Context, o: Outlet) {
