@@ -34,7 +34,7 @@ for round in range(rounds):
     keys = rnd.sample([c for c in COLUMNS if c != "id"], rnd.choice([1, 1, 2, 3]))
     by = ", ".join([f"{k} {rnd.choice(['asc', 'desc'])} nulls {rnd.choice(['first', 'last'])}" for k in keys] + ["id"])
     out = rnd.choice(["*", "*", ", ".join(rnd.sample(list(COLUMNS), 4)), f"{keys[0]}, id as a, id as b"])
-    cut = rnd.choice(["", "", f" limit {rnd.randrange(1, n)}", f" limit {rnd.randrange(1, n)} offset {rnd.randrange(n)}", f" limit 10 offset {rnd.randrange(n)}"])
+    cut = rnd.choice(["", "", f" limit {rnd.randrange(n // 5, n // 2)}", f" limit {rnd.randrange(1, n)}", f" limit {rnd.randrange(1, n)} offset {rnd.randrange(n)}", f" limit 10 offset {rnd.randrange(n)}"])
     memory = rnd.choice([120, 120, 200, 400, 4000])
     table = f"'{dir}/in.parquet'"
     if round % 4 == 3:
