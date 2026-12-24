@@ -19,6 +19,9 @@ and texts, ending in rows, totals, groups or first rows.
 
 `large_pages.py BIN LAKE QUERIES` adds up what a folder of queries takes with and without large memory pages.
 
+`distinct_merge_speed.py BIN [OTHER_BIN]` times count(distinct) over 20 values a group, one heavy group and ROLLUP, with 4
+and 32 workers.
+
 `range_speed.py BIN [RANGES..]` measures inequality joins against DuckDB by build side size: point in range with and
 without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
 
