@@ -100,9 +100,10 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the research. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 | R22 | Manifest work of each query in its own lane, and cached metadata on its own CPU pool, so that a light query doesn't wait for heavy ones (SR 85402, 85611) | | Different by design: on a server each running query has an engine process of its own, with its own workers and connections. Not measured under load |
-| R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2 |
+| R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2. Requests that open a query (listings, hints, metadata, footers) are spread over the connections of all workers, at least four requests a worker, so their TLS handshakes run on every core and the first data requests find open connections (`Pool.ask_all`; ours). When a worker's queue is shorter than its open idle connections, ranges of 1 MiB and more are halved over them, down to 512 KiB (`objstore/fanout.blood`; ours) |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
 | R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it matters only on networks with jumbo frames. D's is an open pull request |
+| R26 | Idle workers decompress columns of a unit that another worker decodes (ours; not compared with what CH and D do) | Only pages of 32 KiB and more, at most 32 MiB at once, in at most an eighth of the page cache | Built: `scan/ahead.blood`, `parquet/ahead.blood`, `pages/ahead.blood`. Decoding stays with one worker. A column that its reader reaches first is withdrawn |
 
 ## Worker and I/O scheduling
 
