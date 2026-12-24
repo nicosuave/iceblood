@@ -20,7 +20,7 @@ for name, n, span in ('o', 3000, 9000), ('b', 20000, 9000), ('c', 9000, 9000):
 def key(a, b):
     """An equality between a column or expression of `a` and one of `b`."""
     n = R.randrange(1, 9)
-    e = R.choice([('t', 'k::varchar'), ('w', 'k::varchar'), ('k::varchar', 'k::varchar'), ('k', f'k + {n}'), ('k', f'k // {n}'), ('k', 't::bigint'), ('k', f'k::int'), ('k::varchar', 't'), ('k::varchar', 'w'),
+    e = R.choice([('t', 'k::varchar'), ('w', 'k::varchar'), ('k::varchar', 'k::varchar'), ('k', f'k + {n}'), ('k', f'k // {n}'), ('k', 't::bigint'), ('t::bigint', 'k'), ('t::bigint', 't::bigint'), ('try_cast(w as bigint)', 'k'), (f'k // {n}', 'k'), ('k', f'k::int'), ('k::varchar', 't'), ('k::varchar', 'w'),
                   ('d', f'd + {n}'), ('d::varchar', 'd::varchar'), ('d::varchar', 'w'), ('w', 'd::varchar'), ('p', f'(p + {n})::decimal(9, 2)'), ('t', "coalesce(t, '7')"), ('t', "lower(w)"), ('k', 'coalesce(k, 5)'), ('k', 'k'), ('p::varchar', 'p::varchar'), ('t', "k || ''")])
     l, r = e if R.random() < .7 else e[::-1]
     at = lambda s, x: re.sub(r'\b([kdptwx])\b(?!\()', s + r'.\1', x)
@@ -82,6 +82,11 @@ for name, q, most in [('text = cast', f'select {sub("z.t = o.k::varchar")} from 
     # The one that spans two row groups may need both.
     read = [int(x) for x in re.findall(r'scan \S*/big\.parquet: (\d+) rows read', r.stdout + r.stderr)]
     if r.returncode or any(n > 2 * most for n in read) or not read and most: bad += 1; print('BAD reads', name, read, 'rows, not', most, r.stderr[:200] if r.returncode else '')
+# No page of texts can be ruled out for a number, but the other column is only read where one is met.
+r = ice(f'select {sub("z.t::bigint = o.k").replace("count(*)", "max(id)")} from o where o.id = 7', '--stats')
+said = r.stdout + r.stderr
+pages = re.search(r'big\.parquet: ScanStats .*?pages: (\d+)', said)
+if '1500000 rows read, 10 kept' not in said or not pages or int(pages[1]) > 40: bad += 1; print('BAD late reads', said[:600])
 print(f'{seed}: {N} queries, {refused} refused by DuckDB, {empty} without rows, {bad} bad')
 shutil.rmtree(T)
 sys.exit(bad > 0)
