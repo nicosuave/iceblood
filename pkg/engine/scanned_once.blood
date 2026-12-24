@@ -1,0 +1,244 @@
+/// One scan for several consumers of a table whose filters are the same or imply each other, whatever columns each reads and
+/// whatever follows: a join, a window over the same rows, an anti join with some of them. The scan with the weakest filter
+/// delivers the columns of all, its rows are materialized, and each consumer applies what its own filter has beyond that. This is
+/// the covering subexpression of Zhou et al. (SIGMOD 2007), for scans alone; DuckDB's `CommonSubplanOptimizer` only shares
+/// subplans that are the same throughout. [[Twin]] covers scans that join keys, not filters, leave few rows of.
+namespace engine
+
+/// The rows kept may be this share of the table's. Of more rows the copy costs what decoding them again does.
+priv const FEW_OF_TABLE: f64 = 0.1
+/// Tables with fewer rows are read again.
+priv const WORTH_KEEPING: f64 = 1_000_000.0
+/// The least share of the kept rows that a consumer reads for which columns of its own are kept.
+priv const HALF_KEPT: f64 = 0.5
+/// Scans of which join keys are expected to leave less than this share read their own rows, pruned by those keys.
+priv const MOST_WANTED: f64 = 0.5
+
+/// A scan that may share its rows. Its filter is written with field numbers for columns.
+priv struct Consumer {
+    priv plan: Plan,
+    priv filter: Vec<exec.Ex>,
+    priv rows: f64,
+    /// Whether it is in the main query, not in a shared one.
+    priv main: bool,
+}
+
+/// `p`, and the shared queries still to run, with one scan each for consumers that can share it.
+priv fn scanned_once(mut r: Runner, p: Plan) -> Plan {
+    let seen: Vec<Consumer> = []
+    consumers_in(r, p, true, mut seen)
+    for q in 0..r.shared.len() { if r.made[q] is .None { consumers_in(r, r.shared[q], false, mut seen) } }
+    if seen.len() < 2 { return p.clone() }
+    let pruned: Vec<Vec<u64>> = []
+    pruned_by_keys(mut r, p, false, mut pruned)
+    for q in 0..r.shared.len() { if r.made[q] is .None {
+        let plan: Plan = r.shared[q].clone()
+        pruned_by_keys(mut r, plan, false, mut pruned)
+    } }
+    seen = [x.clone() for x in seen if !pruned.contains(x.plan.outputs())]
+    let out: Plan = p.clone()
+    while seen.len() > 1 {
+        let one: Consumer = seen[0].clone()
+        let (here, rest): (Vec<Consumer>, Vec<Consumer>) = ([], [])
+        for x in seen { if table_of(x.plan) == table_of(one.plan) { here.push(x.clone()) } else { rest.push(x.clone()) } }
+        seen = move rest
+        if here.len() < 2 { continue }
+        for x in mut here { x.rows = quiet_guess(mut r, x.plan) }
+        while weakest(r, here) is .Some((k, group)) {
+            out = share_rows(mut r, out, here[k], [here[i].clone() for i in group])
+            here = [here[i].clone() for i in 0..here.len() if !group.contains(i)]
+        }
+    }
+    out
+}
+
+priv fn table_of(p: Plan) -> u64 { if p is .Scan { table, .. } { table } else { std.u64.MAX } }
+
+/// Adds the scans with a filter below `p` to `out`, but for those that a limit or an extreme may stop early.
+priv fn consumers_in(r: Runner, p: Plan, main: bool, mut out: Vec<Consumer>, stops: bool = false) {
+    let below: bool = stops
+    match p {
+        .Recurse { .. } => { return },
+        .Scan { ids, fields, filter, extra, .. } => {
+            if stops || ids.len() == 0 || filter.len() == 0 || filter.any(|e: exec.Ex| -> bool { e.draws() }) || fields.contains(PLACE) || counts_words(r, p) { return }
+            if ids.any(|id: u64| -> bool { r.picked.contains(id) || r.columns[id].paths.len() > 0 }) || extra.any(|x: (u64, u64)| -> bool { r.columns[x.0].paths.len() > 0 }) { return }
+            let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+            for (id, f) in columns_read(p) {
+                from.push(id)
+                to.push(exec.Ex.col(f, r.columns[id].typ))
+            }
+            out.push(Consumer { plan: p.clone(), filter: [e.replace(from, to) for e in filter], rows: 0.0, main: main })
+            return
+        }
+        .Sort { limit: .Some(_), .. } | .Cut { .. } => { below = true }
+        .Aggregate { agg, .. } => { below = agg.keys.len() == 0 && agg.aggs.all(|a: exec.Agg| -> bool { a.kind is .Min | .Max }) }
+        .Window { .. } => { below = false }
+        _ => {}
+    }
+    for x in p.inputs() { consumers_in(r, x, main, mut out, below) }
+}
+
+/// Adds the output columns of the scans below `p` of which join keys are expected to leave little to `out`: all of them if `few`.
+priv fn pruned_by_keys(mut r: Runner, p: Plan, few: bool, mut out: Vec<Vec<u64>>) {
+    match p {
+        .Recurse { .. } => { return },
+        .Scan { ids, .. } => {
+            if few { out.push(ids.clone()) }
+            return
+        }
+        .Region { inner } => {
+            let on: Vec<exec.Ex> = inner.all.clone()
+            for h in inner.hung { on.append_cloned(h.join.on) }
+            let classes: Vec<Vec<u64>> = equal_columns(on)
+            // Inputs that drop rows of the others.
+            let some: Vec<Plan> = inner.parts.clone()
+            for h in inner.hung { if h.join.kind == .Semi { some.push(h.plan.clone()) } }
+            let rows: Vec<f64> = [quiet_guess(mut r, x) for x in some]
+            for x in p.inputs() {
+                let mine: Vec<u64> = x.outputs()
+                let met: Vec<(u64, f64)> = []
+                for i in 0..some.len() {
+                    let theirs: Vec<u64> = some[i].outputs()
+                    if theirs == mine { continue }
+                    for c in classes { for a in c { if mine.contains(a) && c.any(|b: u64| -> bool { theirs.contains(b) }) { met.push((a, rows[i])) } } }
+                    // A computed key prunes as well.
+                    for e in on {
+                        if e.op != .Eq { continue }
+                        for c in 0..2u64 {
+                            let (a, b): (exec.Ex, exec.Ex) = (e.args[c].clone(), e.args[1 - c].clone())
+                            if a.op == .Col && mine.contains(a.v.to_u64()) && b.op != .Col && b.touches(theirs) && b.within(theirs) { met.push((a.v.to_u64(), rows[i])) }
+                        }
+                    }
+                }
+                pruned_by_keys(mut r, x, few || leave_little(mut r, x, met), mut out)
+            }
+            return
+        }
+        _ => {}
+    }
+    for x in p.inputs() { pruned_by_keys(mut r, x, few, mut out) }
+}
+
+/// Whether one of `keys`, columns of `p` and how many values they must be among, is expected to leave little of `p`.
+priv fn leave_little(mut r: Runner, p: Plan, keys: Vec<(u64, f64)>) -> bool {
+    if keys.len() == 0 { return false }
+    let was: Map<u64, iceberg.ColumnStats> = r.known.clone()
+    let (n, _) = estimate(mut r, p)
+    // Without statistics, a column is taken to have as many values as its table has rows.
+    let out: bool = keys.any(|k: (u64, f64)| -> bool { if r.known.lookup(k.0) is .Some(s) { k.1 < std.num.min(s.distinct, n) * MOST_WANTED } else { false } })
+    r.known = move was
+    out
+}
+
+/// The columns that scan `p` reads, with their fields.
+priv fn columns_read(p: Plan) -> Vec<(u64, u64)> {
+    let .Scan { ids, fields, extra, .. } = p else { return [] }
+    let out: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+    out.append_copy(extra)
+    out
+}
+
+/// The one of `all`, scans of one table, whose rows serve the most others, and these with it.
+priv fn weakest(r: Runner, all: Vec<Consumer>) -> Option<(u64, Vec<u64>)> {
+    if all.len() < 2 { return .None }
+    let raw: f64 = r.stats[table_of(all[0].plan)].rows
+    if raw < WORTH_KEEPING { return .None }
+    let best: Option<(u64, Vec<u64>)> = .None
+    for k in 0..all.len() {
+        if all[k].rows > raw * FEW_OF_TABLE { continue }
+        let group: Vec<u64> = [i for i in 0..all.len() if i == k || all[k].filter.all(|e: exec.Ex| -> bool { all[i].filter.any(|x: exec.Ex| -> bool { implies(x, e) }) })]
+        // Columns that few of the rows need are better read for these alone, but for numbers and dates to filter by.
+        let shown: Vec<u64> = []
+        for i in group { if all[i].rows >= all[k].rows * HALF_KEPT { for f in fields_kept(all[k], all[i]) { if !shown.contains(f) { shown.push(f) } } } }
+        group = [i for i in group if i == k || fields_kept(all[k], all[i]).all(|f: u64| -> bool { shown.contains(f) || is_narrow_filter(r, all[i], f) })]
+        for i in group { for f in fields_kept(all[k], all[i]) { if !shown.contains(f) { shown.push(f) } } }
+        if group.len() < 2 || all[k].rows * shown.len().to_f64() * 16.0 > r.ctx.memory().to_f64() / 8.0 { continue }
+        if best is .Some((_, had)) { if had.len() >= group.len() { continue } }
+        best = .Some((k, move group))
+    }
+    best
+}
+
+/// Whether rows that pass `x` pass `e`.
+priv fn implies(x: exec.Ex, e: exec.Ex) -> bool {
+    if x == e { return true }
+    if x.op != e.op || !(e.op is .Less | .LessEq) { return false }
+    for c in 0..2u64 {
+        let (a, b): (exec.Ex, exec.Ex) = (x.args[1 - c].clone(), e.args[1 - c].clone())
+        if x.args[c] != e.args[c] || a.op != .Const || b.op != .Const || a.typ != b.typ || !(a.typ is .Int | .Date) && !a.typ.is_moment() { continue }
+        return if c == 0 { a.v <= b.v } else { a.v >= b.v }
+    }
+    false
+}
+
+/// What the filter of `x` asks beyond that of `lead`.
+priv fn beyond(lead: Consumer, x: Consumer) -> Vec<exec.Ex> { [e.clone() for e in x.filter if !lead.filter.contains(e)] }
+
+/// The fields that consumer `x` needs of the rows of `lead`.
+priv fn fields_kept(lead: Consumer, x: Consumer) -> Vec<u64> {
+    let .Scan { fields, .. } = x.plan else { return [] }
+    let out: Vec<u64> = fields.clone()
+    for e in beyond(lead, x) { for f in e.column_list() { if !out.contains(f) { out.push(f) } } }
+    out
+}
+
+/// Whether field `f` is only filtered by in `x`, and its values have a fixed width.
+priv fn is_narrow_filter(r: Runner, x: Consumer, f: u64) -> bool {
+    if x.plan is .Scan { fields, .. } { if fields.contains(f) { return false } }
+    columns_read(x.plan).any(|c: (u64, u64)| -> bool { c.1 == f && (r.columns[c.0].typ is .Int | .Date | .Decimal { .. } | .Double | .Bool || r.columns[c.0].typ.is_moment()) })
+}
+
+/// `p`, and the shared queries still to run, with the scans `group` over the rows of `lead`, in a new shared query.
+priv fn share_rows(mut r: Runner, p: Plan, lead: Consumer, group: Vec<Consumer>) -> Plan {
+    let fields: Vec<u64> = []
+    for x in group { for f in fields_kept(lead, x) { if !fields.contains(f) { fields.push(f) } } }
+    let kept: u64 = fields.len()
+    for e in lead.filter { for f in e.column_list() { if !fields.contains(f) { fields.push(f) } } }
+    let ids: Vec<u64> = []
+    for f in fields {
+        let info: Option<ColumnInfo> = .None
+        for x in group { for (id, g) in columns_read(x.plan) { if g == f && info is .None { info = .Some(r.columns[id].clone()) } } }
+        let .Some(c) = info else { return p.clone() }
+        ids.push(r.columns.len())
+        r.columns.push(c.clone())
+    }
+    let q: u64 = r.shared.len()
+    let table: u64 = table_of(lead.plan)
+    let cols: Vec<exec.Ex> = [exec.Ex.col(id, r.columns[id].typ) for id in ids]
+    r.shared.push(.Scan { table: table, ids: ids[0..kept].to_vec(), fields: fields[0..kept].to_vec(), filter: [e.replace(fields, cols) for e in lead.filter], extra: [(ids[i], fields[i]) for i in kept..ids.len()] })
+    r.made.push(.None)
+    r.once.push(group.all(|x: Consumer| -> bool { x.main }))
+    r.uses.push(group.len())
+    r.scanned[table] -= group.len() - 1
+    r.trace.push("shared $q for ${group.len()} scans of ${std.text.join(r.tables[table].path, ".")}")
+    let moved: Vec<(Vec<u64>, Plan)> = []
+    for x in group {
+        let .Scan { ids: mine, fields: theirs, .. } = x.plan else { continue }
+        let (all, at): (Vec<u64>, Vec<u64>) = (mine.clone(), theirs.clone())
+        for f in fields_kept(lead, x) {
+            if at.contains(f) { continue }
+            for (id, g) in columns_read(x.plan) { if g == f && !at.contains(f) {
+                all.push(id)
+                at.push(f)
+            } }
+        }
+        let from: Vec<u64> = [ids[place_in(fields, f) ?? 0] for f in at]
+        let own: Vec<exec.Ex> = [exec.Ex.col(id, r.columns[id].typ) for id in all]
+        let rest: Vec<exec.Ex> = [e.replace(at, own) for e in beyond(lead, x)]
+        let new: Plan = .Shared { query: q, ids: all.clone(), from: move from }
+        if rest.len() > 0 { new = .Filter { input: new, all: move rest } }
+        if all.len() > mine.len() { new = .Project { input: new, items: [(mine[i], own[i].clone()) for i in 0..mine.len()] } }
+        moved.push((mine.clone(), move new))
+    }
+    for k in 0..q { if r.made[k] is .None { r.shared[k] = reading_kept(r.shared[k], moved) } }
+    reading_kept(p, moved)
+}
+
+/// `p` with the scans whose output columns are in `moved` replaced.
+priv fn reading_kept(p: Plan, moved: Vec<(Vec<u64>, Plan)>) -> Plan {
+    if p is .Scan { ids, .. } {
+        for (mine, new) in moved { if mine == ids { return new.clone() } }
+        return p.clone()
+    }
+    p.over([reading_kept(x, moved) for x in p.inputs()])
+}
