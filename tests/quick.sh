@@ -22,12 +22,14 @@ sql-compare/fulltop.py 1 150
 sql-compare/toprank.py 1 150
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
+sql-compare/window_keys.py 1 100
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
+sql-compare/inequality_joins.py 1 100
 sql-compare/sorted_groups.py 1 150
 scan-random/extremes.py 1 60
 sql-compare/joins.py 1 400
@@ -42,6 +44,7 @@ syntax/frames.py 2 60 3000
 sql-compare/unions.py 1 200
 sql-compare/sides.py 1 100
 sql-compare/range_joins.py 1 100
+expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
@@ -65,6 +68,7 @@ scan-random/no_nulls.py 1 150
 scan-random/plainly.py 1 150
 history/past.py
 history/metadata.py
+history/listed_counts.py
 history/branches.py 1 30
 history/changes.py 1 30
 X

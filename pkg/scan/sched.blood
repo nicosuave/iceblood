@@ -33,6 +33,18 @@ priv struct Local {
     priv slots: u64,
     /// The scan whose job is running, for [[fetch]] to tag requests with.
     priv scan: u64 = 0,
+    /// Reads of adjacent units, held back by [[fetch]] while `gathering` to go out as one request.
+    priv gathering: bool = false,
+    priv gathered: Vec<Parked> = [],
+    /// Whether this worker only decodes, and leaves requests to others as an [[Errand]]: see [[objstore.Crew]].
+    priv helper: bool = false,
+}
+
+/// What a worker that only decodes has another one request.
+priv enum Errand {
+    Fetch { url: str, what: Parked }
+    /// The next pass of a unit. Whoever makes the requests also decides how to cut them, by what its connections measured.
+    Read { run: Run, wanted: Vec<objstore.Range> }
 }
 
 /// What to do when a fetch lands.
@@ -46,6 +58,8 @@ priv enum Then {
     /// Bloom filters that may rule out some of `units`.
     Blooms { file: u64, units: Vec<Unit> }
     Work { run: Run }
+    /// Reads of several units of a file that share their requests.
+    Batch { parts: Vec<Parked> }
     /// The footers and row indexes of an ORC file's stripes.
     Stripes { file: u64, orc: orc.File, had: Loaded }
     /// The start of an Avro file.
@@ -95,6 +109,9 @@ priv struct State {
     priv put_off: Vec<Run>,
     /// Units whose bytes another process is fetching, and when to look again.
     priv waiting: Vec<Waiting>,
+    priv errands: Vec<Errand> = [],
+    /// Whether units need no requests: the files are local, or the unit started last was in memory. Only then do helpers start any.
+    priv warm: bool = false,
     priv in_flight: u64,
     priv footers: u64,
     /// Files and units not yet finished.
@@ -130,6 +147,7 @@ priv enum Job {
     Unit(Unit)
     Landed(Parked)
     Again(Run)
+    Errand(Errand)
     /// Nothing to start now, but fetches or other workers may bring more.
     Wait
     Done
@@ -174,6 +192,8 @@ pub struct Plan {
     /// Files whose footers this scan reads for the one that follows it.
     priv ahead: Vec<Coming>,
     priv lent: bool,
+    /// Files counted from metadata whose rows [[count_together]] added to another's in `files`.
+    priv merged: Vec<str>,
 }
 
 /// Has `other`, a scan of this one's deletes, fetch this one's footers on the side. That saves a
@@ -201,7 +221,8 @@ priv fn fetch_more(mut plans: Vec<Plan>, cache: objstore.Cache) needs { std.sys.
     for f in move more { plans[k].ahead.push(move f) }
 }
 
-priv fn Plan.reads(p: Plan, url: str) -> bool { p.files.any(|f: DataFile| -> bool { f.url == url }) || p.ahead.any(|f: Coming| -> bool { f.url == url }) }
+/// Whether `p` has file `url` or needn't open it, or fetches its footer already.
+priv fn Plan.reads(p: Plan, url: str) -> bool { p.merged.contains(url) || p.whole.any(|w: (str, u64)| -> bool { w.0 == url }) || p.files.any(|f: DataFile| -> bool { f.url == url }) || p.ahead.any(|f: Coming| -> bool { f.url == url }) }
 
 pub fn Plan.new(move files: Vec<DataFile>, spec: ScanSpec, opt: ScanOptions) -> Plan { plan_bound(move files, with_member_ranges(spec), opt) }
 
@@ -211,7 +232,7 @@ priv fn plan_bound(move files: Vec<DataFile>, move full: ScanSpec, opt: ScanOpti
     let src: Vec<Source> = [source_of(f.url) for f in read]
     full.blind = full.blind || !opt.takes(.Skip)
     for c in 0..full.columns.len() { full.columns[c].sort_names() }
-    Plan { files: move read, spec: move full, sets: [], opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false }
+    Plan { files: move read, spec: move full, sets: [], opt: opt, stats: ScanStats {}, whole: [], src: move src, ahead: [], lent: false, merged: [] }
 }
 
 /// How many files its scan is about, some of which may be counted together.
@@ -279,8 +300,33 @@ priv fn start_state(plan: Plan) -> State fails { ScanError } {
     }
     State {
         next_file: 0, next_ahead: 0, begun: 0, past: 0, edge: std.i64.MAX, bar: .None, firsts: [], bar_text: [], words: [], barred: 0, ready: [], landed: [], put_off: [], waiting: [], in_flight: 0, footers: 0,
-        open: if empty { 0 } else { plan.files.len() + plan.ahead.len() }, memory: 0, error: .None,
+        open: if empty { 0 } else { plan.files.len() + plan.ahead.len() }, memory: 0, warm: plan.src.all(|x: Source| -> bool { x.local }), error: .None,
     }
+}
+
+/// Compressed bytes, or rows, that are worth another worker. Decoding them takes about as long as starting one.
+priv const WORKER_BYTES: u64 = 262_144
+priv const WORKER_ROWS: u64 = 65_536
+/// The same where the number of rows isn't known, as well-compressed columns have many rows in few bytes.
+priv const BLIND_BYTES: u64 = 32_768
+
+/// How many workers `f` can occupy.
+priv fn worth(f: DataFile) -> u64 { 1 + (if f.rows == 0 { f.size / BLIND_BYTES } else { std.num.max(f.size / WORKER_BYTES, f.rows / WORKER_ROWS) }) }
+
+/// How many of the pool's workers `plans` can occupy, counting those whose loops still have reads in flight that others may wait for.
+priv fn useful_workers(plans: Vec<Plan>, pool: objstore.Pool) -> u64 {
+    let most: u64 = pool.workers()
+    let n: u64 = 0
+    for p in plans {
+        n += p.ahead.len()
+        for f in p.files {
+            // The size of a file isn't always known.
+            if f.size == 0 { return most }
+            n += worth(f)
+            if n >= most { return most }
+        }
+    }
+    std.num.clamp(std.num.max(n, pool.loops_aside()), 1, most)
 }
 
 /// Runs several plans, each with a sink of its own. Workers multiplex all plans over one set of requests, so the scans'
@@ -296,13 +342,14 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
     for s in move states { locks.push(std.sync.Mutex.new(move s)) }
     pool.share_pace()
     pool.tend_all()
-    let done: Vec<Vec<Worker<S>>> = std.tasks.run_workers<Vec<Worker<S>>>(pool.workers(), |k: u64| -> Vec<Worker<S>> {
+    let done: Vec<Vec<Worker<S>>> = std.tasks.run_workers<Vec<Worker<S>>>(useful_workers(plans, pool), |k: u64| -> Vec<Worker<S>> {
         let from: u64 = std.perf.now_ns()
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.workers() }
-            work(mut mine, shared, mut io, mut net, locks, plans, pool)
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k) }
+            work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
+            pool.crew.wake_all()
             // After a failure there may be requests nobody waits for any more.
             io.reset()
             io.tend(false)
@@ -346,13 +393,23 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 
 /// Works on `plans` until all are done or one has failed. Blocks on the network only when no scan has a runnable job.
 priv fn work<C, S: Sink<C>>(
-    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool,
+    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, k: u64,
 ) needs { std.sys.Fs, objstore.Host } {
+    let watch = objstore.Watch.new()
+    let naps: u64 = 0
     let over: Vec<bool> = [false for _ in plans]
+    let resting: bool = false
+    defer if resting { pool.crew.get_up() }
     loop {
         if pool.stopped() { return give_up_all(locks, .Cancelled) }
         // What is read on the side may be what another worker waits for, so it is taken in between any two jobs.
-        if io.aside_bytes() > 0 { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
+        if net.helper { net.helper = !pool.crew.calls_out(k) } else if pool.workers() > 1 { pool.crew.watch(mut watch, io, std.perf.now_ns()) }
+        if !net.helper {
+            net.slots = pool.cfg.max_conns / pool.callers()
+            io.share_connections(net.slots)
+        }
+        // Where others can decode, a worker with requests also keeps its connections going.
+        if io.aside_bytes() > 0 || (io.is_busy() && pool.crew.has_sleepers()) { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
         let ran: bool = false
         for i in 0..plans.len() {
             if over[i] { continue }
@@ -373,14 +430,25 @@ priv fn work<C, S: Sink<C>>(
                 }
             }
         }
-        if ran { continue }
+        if ran {
+            if resting { pool.crew.get_up() }
+            resting = false
+            naps = 0
+            continue
+        }
         if over.all(|x: bool| -> bool { x }) { return }
         if io.is_busy() {
             try { land(mut io, mut net, locks, pool, 2)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) }
         } else {
             // Another worker holds what is left. It may yet have something to share.
+            if net.helper && !resting {
+                pool.crew.lie_down()
+                resting = true
+                continue
+            }
             let from: u64 = std.perf.now_ns()
-            std.sys.Clock.sleep(std.time.nanos(50_000))
+            if net.helper { pool.crew.sleep() } else { std.sys.Clock.sleep(std.time.nanos(std.num.min(50_000u64 << std.num.min(naps, 5), 1_000_000))) }
+            naps += 1
             ws[0].stats.idle_ns += std.perf.now_ns() - from
         }
     }
@@ -409,11 +477,17 @@ priv fn step<C, S: Sink<C>>(
     }
     let bar: Option<i64> = if plan.spec.order is .Some(o) { share_bar(mut w, shared, lock, o, plan.spec.columns[o.col].kind == .Str) } else { .None }
     // Until it is known how much the sink wants, only a little is read ahead of it: a small piece
-    // for each worker at first, and more and larger ones as those get done. An order goes on that way,
+    // for each of a few workers at first, and more and larger ones as those get done. An order goes on that way,
     // because the first bar is far from the last, and what promises most brings it down fastest.
-    let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { pool.workers() } else { std.u64.MAX }
-    let share: bool = net.coming < plan.opt.memory / pool.workers()
-    let job: Job = lock.with(|mut s: State| -> Job { next_job(mut s, plan, memory, share, bar, w.bar_text, start) })
+    let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { std.num.min(pool.workers(), BRIEF_UNITS) } else { std.u64.MAX }
+    let share: bool = net.coming < plan.opt.memory / pool.callers()
+    // Whoever has requests in flight leaves decoding to workers that sleep, and goes on receiving.
+    let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
+    let (job, more): (Job, bool) = lock.with(|mut s: State| -> (Job, bool) {
+        let j: Job = next_job(mut s, plan, memory, share, bar, w.bar_text, start, net.helper, leave)
+        (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0))
+    })
+    if more { pool.crew.wake() }
     match move job {
         .Done => { return .Over }
         .Landed(p) => {
@@ -422,7 +496,19 @@ priv fn step<C, S: Sink<C>>(
         .Again(r) => {
             try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => give_up(lock, e) }
         }
+        .Errand(e) => {
+            try {
+                match move e {
+                    .Fetch { url, what } => fetch(mut io, mut net, lock, url, move what)?,
+                    .Read { run, wanted } => {
+                        let url: str = plan.src[run.u.file].at.clone()
+                        read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
+                    }
+                }
+            } catch { x => give_up(lock, x) }
+        }
         .Wait => {
+            if net.helper { return .Idle }
             let now: u64 = std.sys.Clock.now()
             let next: Option<Waiting> = lock.with(|mut s: State| -> Option<Waiting> { due(mut s, now) })
             let .Some(x) = move next else { return .Idle }
@@ -458,7 +544,17 @@ priv fn step<C, S: Sink<C>>(
                     run_local(mut w, shared, from.at, plan, pool, move u)?
                     finish(lock, 0)
                 } else {
+                    let more: Vec<Unit> = []
+                    if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
+                        let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
+                        let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
+                        let longest: u64 = request_length(io)
+                        more = lock.with(|mut s: State| -> Vec<Unit> { neighbours(mut s, u, free, longest) })
+                    }
+                    net.gathering = more.len() > 0
                     start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
+                    for x in move more { start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move x)? }
+                    if net.gathering { send_gathered(mut io, mut net, lock, from.at)? }
                 }
             } catch { e => give_up(lock, e) }
         }
@@ -475,8 +571,9 @@ priv fn due(mut s: State, now: u64) -> Option<Waiting> {
 }
 
 /// `memory` is the scan's budget now, and `share` whether this worker may ask for more bytes. `sched_model_tests.blood`
-/// checks that workers that go by this never wait for each other forever.
-priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], start: u64) -> Job {
+/// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request,
+/// and with `leave` this worker leaves it what only has to be decoded.
+priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], start: u64, helper: bool, leave: bool) -> Job {
     if bar is .Some(b) && plan.spec.order is .Some(o) {
         // Files go in order, so past the first one that is out, all are.
         while s.next_file < plan.files.len() && (plan.files[s.next_file].best > b || (plan.files[s.next_file].best == b && o.past(plan.files[s.next_file].best_text, text))) {
@@ -487,7 +584,9 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     }
     if s.open == 0 || s.enough { return .Done }
     if s.error is .Some(_) { return .Done }
-    if s.landed.try_pop() is .Some(p) { return .Landed(move p) }
+    if !helper { if s.errands.try_pop() is .Some(e) { return .Errand(move e) } }
+    if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) }
+    if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
     let slow: bool = start != std.u64.MAX && bar is .None
     let most: u64 = std.u64.saturating_add(start, s.past)
@@ -524,6 +623,19 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         return .Ahead(s.next_ahead - 1)
     }
     .Wait
+}
+
+/// The last of `landed`, or with `leave` the last that may lead to more requests.
+priv fn take_landed(mut landed: Vec<Parked>, leave: bool) -> Option<Parked> {
+    if !leave { return landed.try_pop() }
+    let i: u64 = landed.len()
+    while i > 0 {
+        i -= 1
+        if landed[i].then is .Work { run } && run.u.avro is .None && (run.pass == .Whole || run.pass == .Deliver) { continue }
+        landed.swap(i, landed.len() - 1)
+        return landed.try_pop()
+    }
+    .None
 }
 
 /// More wanted rows than this aren't worth sorting under the lock.
@@ -597,6 +709,10 @@ priv fn finish(lock: std.sync.Mutex<State>, bytes: u64) {
 /// The bytes of the first pieces of work of a scan that may be over soon.
 priv const BRIEF_PART: u64 = 1_048_576
 
+/// Units under way before the first is done, in a scan that may be over soon. Each unit done lets one more start, so their number
+/// doubles from there, and more workers don't read more for a LIMIT that the first units satisfy.
+priv const BRIEF_UNITS: u64 = 4
+
 /// Cuts a small piece off `u`, larger the more is done, and gives the rest back. It is from the front,
 /// or for a scan with an order the pages that promise the first rows.
 priv fn first_piece(lock: std.sync.Mutex<State>, move u: Unit, order: Option<ScanOrder>) -> Option<Unit> {
@@ -619,8 +735,18 @@ priv fn first_piece(lock: std.sync.Mutex<State>, move u: Unit, order: Option<Sca
     first
 }
 
+priv fn send_out(lock: std.sync.Mutex<State>, move e: Errand) {
+    let slot: Option<Errand> = .Some(move e)
+    lock.with(|mut s: State| { if std.mem.replace(mut slot, .None) is .Some(x) { s.errands.push(move x) } })
+}
+
 /// Starts `p`'s fetch and keeps it until the bytes land.
 priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, move p: Parked) needs { std.sys.Dns, std.sys.Clock } fails { ScanError } {
+    if net.helper { return send_out(lock, .Fetch { url: url.clone(), what: move p }) }
+    if net.gathering && p.then is .Work { .. } {
+        net.gathered.push(move p)
+        return
+    }
     let id: u64 = net.free.try_pop() ?? net.parked.len()
     if id == net.parked.len() { net.parked.push(.None) }
     io.submit(id, url, p.into.at) catch { e => fail .Store { error: e.clone() } }
@@ -630,6 +756,52 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     q.scan = net.scan
     net.parked[id] = .Some(move q)
     lock.with(|mut s: State| { s.in_flight += 1 })
+}
+
+/// Takes further units of `u`'s file off the queue when more units are queued than the `free` connections could carry
+/// one by one: enough of them to spread the queue over those connections, up to `longest` bytes together.
+priv fn neighbours(mut s: State, u: Unit, free: u64, longest: u64) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let queued: u64 = s.ready.len() + 1
+    if queued <= free { return out }
+    let each: u64 = (queued - 1) / std.num.max(free, 1) + 1
+    let bytes: u64 = live_bytes(u, true) + live_bytes(u, false)
+    while out.len() + 1 < each && s.ready.len() > 0 {
+        let next: view Unit = s.ready[s.ready.len() - 1]
+        bytes += live_bytes(next, true) + live_bytes(next, false)
+        if next.file != u.file || bytes > longest { break }
+        if s.ready.try_pop() is .Some(x) { out.push(move x) }
+        s.begun += 1
+    }
+    out
+}
+
+/// Sends the gathered reads, as shared requests where that takes fewer of them.
+priv fn send_gathered(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str) needs { std.sys.Dns, std.sys.Clock } fails { ScanError } {
+    net.gathering = false
+    let parts: Vec<Parked> = std.mem.take(mut net.gathered)
+    let wanted: Vec<objstore.Range> = []
+    for p in parts { for i in 0..p.into.at.offs.len() { wanted.push(objstore.Range { off: p.into.at.offs[i], len: p.into.at.lens[i] }) } }
+    let at: objstore.ReadPlan = objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST)
+    if at.offs.len() < wanted.len() { return fetch(mut io, mut net, lock, url, Parked { into: load(at), then: .Batch { parts: move parts } })? }
+    for p in move parts { fetch(mut io, mut net, lock, url, move p)? }
+}
+
+/// Gives every part of a landed batch its bytes.
+priv fn take_apart(move parts: Vec<Parked>, l: Loaded, scan: u64) -> Vec<Parked> {
+    let out: Vec<Parked> = []
+    for given in move parts {
+        let p: Parked = move given
+        p.scan = scan
+        let bytes: Vec<u8> = objstore.zeroed(p.into.at.total)
+        for i in 0..p.into.at.offs.len() {
+            let n: u64 = p.into.at.lens[i]
+            if l.at.locate(p.into.at.offs[i], n) is .Some(from) { objstore.copy_into(mut bytes, p.into.at.ats[i], l.bytes[from..from + n]) }
+        }
+        p.into.bytes = move bytes
+        out.push(move p)
+    }
+    out
 }
 
 /// Waits up to `wait` ms for the network and shares whatever landed.
@@ -650,10 +822,14 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
         }
         q.into.bytes = move f.bytes
         let scan: u64 = q.scan
-        let slot: Option<Parked> = .Some(move q)
+        let Parked { into, then, fill, .. } = move q
+        let ready: Vec<Parked> = match move then {
+            .Batch { parts } => take_apart(move parts, into, scan),
+            t => [Parked { into: move into, then: move t, fill: move fill, scan: scan }],
+        }
         locks[scan].with(|mut s: State| {
             s.in_flight -= 1
-            if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
+            while ready.try_pop() is .Some(x) { s.landed.push(move x) }
         })
     }
 }
@@ -839,6 +1015,8 @@ priv fn resume<C, S: Sink<C>>(
             if l.keep { pool.data.keep(url, l.at, move l.bytes) }
         }
         .Head { file } => head_landed(mut io, mut net, lock, plan, file, l.bytes)?,
+        // Taken apart when it landed.
+        .Batch { .. } => {}
         .Work { run } => {
             let r: Run = move run
             if r.u.avro is .Some(_) { return avro_landed(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, move l)? }
@@ -1207,6 +1385,7 @@ priv fn start_unit<C, S: Sink<C>>(
         let l: objstore.Look = pool.data.look(url, all)
         // Another worker may have pushed some of it out since.
         if l.missing.len() == 0 {
+            if set_warm(lock, true) { pool.crew.wake() }
             w.stats.early += 1
             w.stats.memory_bytes += l.total()
             let r: Unit = move u
@@ -1231,6 +1410,7 @@ priv fn start_unit<C, S: Sink<C>>(
         }
         l.free()
     }
+    if all.len() > 0 { let _ = set_warm(lock, false) }
     let unit: Unit = move u
     let weak: bool = put_off_weak(mut unit, plan.spec)
     let (first, payload): (u64, u64) = (to_fetch(pool, url, unit, true), to_fetch(pool, url, unit, false))
@@ -1264,6 +1444,9 @@ priv fn start_unit<C, S: Sink<C>>(
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
 }
 
+/// Whether that changes anything.
+priv fn set_warm(lock: std.sync.Mutex<State>, now: bool) -> bool { lock.with(|mut s: State| -> bool { std.mem.replace(mut s.warm, now) != now }) }
+
 /// Leaves a unit until another process has fetched what it wants.
 priv fn wait_for(lock: std.sync.Mutex<State>, move r: Run, wanted: Vec<objstore.Range>) needs { std.sys.Clock } {
     let slot: Option<Waiting> = .Some(Waiting { run: move r, wanted: wanted.clone(), at_ns: std.sys.Clock.now() + LOOK_AGAIN_NS })
@@ -1277,6 +1460,7 @@ priv fn read_run<C, S: Sink<C>>(
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Run = move run
     let frozen: bool = plan.files[r.u.file].frozen
+    if net.helper && pool.data.missing(url, wanted) > 0 { return send_out(lock, .Read { run: move r, wanted: wanted.clone() }) }
     if frozen && pool.data.missing(url, wanted) > 0 && pool.data.is_coming(url, wanted) { return wait_for(lock, move r, wanted) }
     if frozen {
         // Some of it is on its way since an earlier scan. What isn't leaves now, on the side as well.
