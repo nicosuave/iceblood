@@ -1,4 +1,4 @@
-# iceblood
+# <img src="assets/icon-128.png" alt="" width="44" align="top"> iceblood
 
 An analytical SQL query engine for Apache Iceberg tables on object storage, written from scratch in [Blood](https://github.com/anomalyco/blood).
 
