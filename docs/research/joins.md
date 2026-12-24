@@ -108,7 +108,7 @@ Row groups scanned, of 400 in one table or 800 in two:
 | `EXISTS` with one inequality | 1 | 1 | 400 |
 | `IS NOT DISTINCT FROM` | 1 | **400**, 1 since | 1 |
 | Small `EXCEPT` big, small `INTERSECT` big | 1 | **400**, 1 since | 400 |
-| `< ANY`, `< ALL`, `NOT EXISTS` with one inequality | 1 | **400** | 400 |
+| `< ANY`, `< ALL`, `NOT EXISTS` with one inequality | 1 | **400**, 1 since | 400 |
 | Key cast to text | 1 | **400** | 400 |
 | Below a window partitioned by the key | 1 | **400** | 401 |
 | 200,000 keys at the two ends | 8 | **400** | 400 |

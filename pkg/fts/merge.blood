@@ -1,0 +1,246 @@
+/// Makes one index part from others, without their texts: the words and the lists of all are merged, and every row gets the number
+/// that it has in the new part. After the merges of ClickHouse and of Doris's index compaction.
+///
+/// Where rows keep their order, as in a compaction that only joins files, lists are only decoded and encoded. Where they don't,
+/// each list is sorted as well.
+namespace fts
+
+/// The new number of a row that the new part doesn't have.
+pub const GONE: u32 = 0xffff_ffff
+
+/// A part to merge: all of its blob, and for each of its rows the new number, or [[GONE]].
+pub struct Source {
+    pub part: Part,
+    pub bytes: Vec<u8>,
+    pub to: Vec<u32>,
+}
+
+/// Whether a part with the settings `places` and `by` can be made from `p`.
+pub fn Part.can_merge(p: Part, places: bool, by: Option<Stemmer>) -> bool { p.places == places && p.by == by && p.longest == MAX_WORD }
+
+/// Makes the part that covers `files`, whose rows are those of `sources` that aren't [[GONE]]. It is the one that a [[Builder]] would
+/// make from their texts.
+pub fn merge_parts(sources: Vec<Source>, files: Vec<(str, u64)>, field: i32, workers: u64) -> Built needs { std.tasks.Tasks } fails { Damaged } requires sources.len() > 0 && workers > 0 {
+    let rows: u64 = 0
+    for (_, n) in files { rows += n }
+    if rows > MOST { fail damaged("the number of rows") }
+    for s in sources { if s.to.len() != s.part.rows || s.bytes.len() < s.part.pieces[s.part.pieces.len() - 1] { fail damaged("the length of a part") } }
+    // Checksums of the lengths are looked at in here.
+    let sizes: Vec<u32> = Vec.filled(rows, 0u32)
+    for s in sources {
+        for i in 0..s.part.pieces.len() - 1 {
+            let at: Span = s.part.sizes_at(i)
+            let mine: Vec<u32> = s.part.sizes(i, s.bytes[at.from..at.to])?
+            for k in 0..mine.len() {
+                let to: u32 = s.to[i * SIZES + k]
+                if to == GONE { continue }
+                if to.to_u64() >= rows { fail damaged("the new number of a row") }
+                sizes[to.to_u64()] = mine[k]
+            }
+        }
+    }
+    let covered: Vec<Covered> = []
+    let words: u64 = 0
+    let base: u64 = 0
+    for (path, n) in files {
+        let f = Covered { path: path.clone(), rows: n }
+        for x in sizes[base..base + n] { if x > 0 { f.texts += 1; f.words += (x - 1).to_u64() } }
+        words += f.words
+        base += n
+        covered.push(move f)
+    }
+    if words > MOST { fail damaged("the number of words") }
+    let cuts: Vec<Vec<u8>> = cut_words(sources, workers)
+    let made: Vec<Result<PartWriter, Damaged>> = std.tasks.run_workers<Result<PartWriter, Damaged>>(cuts.len() + 1, |k: u64| -> Result<PartWriter, Damaged> {
+        try merge_range(sources, sizes, if k == 0 { .None } else { .Some(k - 1) }, if k < cuts.len() { .Some(k) } else { .None }, cuts)
+    })
+    let parts: Vec<PartWriter> = []
+    for r in move made {
+        match move r {
+            .Ok(p) => parts.push(move p),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    join_parts(move parts, sources[0].part.places, sources[0].part.by, field, covered, sizes)
+}
+
+/// The words, ascending, at which ranges for up to `workers` start, but for the first. The largest part's dictionary blocks tell where
+/// about as many bytes of lists lie before each.
+priv fn cut_words(sources: Vec<Source>, workers: u64) -> Vec<Vec<u8>> {
+    let big: u64 = 0
+    for i in 0..sources.len() { if sources[i].part.lists + sources[i].part.places_len > sources[big].part.lists + sources[big].part.places_len { big = i } }
+    let p: view Part = sources[big].part
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 1
+    for k in 1..workers {
+        while i < p.firsts.len() && p.bases[i].0 + p.bases[i].1 < (p.lists + p.places_len) / workers * k { i += 1 }
+        if i >= p.firsts.len() { break }
+        out.push(p.firsts[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// A place in a part's dictionary, with the word there.
+priv struct Cursor {
+    /// The dictionary block, and where in the blob the next word and the block's checksum are.
+    priv block: u64,
+    priv at: u64 = 0,
+    priv end: u64 = 0,
+    priv word: Vec<u8> = [],
+    priv n: u64 = 0,
+    /// Where a list in the dictionary is.
+    priv here: Option<Span> = .None,
+    priv there: Where = Where { at: 0, dir: 0, rows: 0, ranks: 0, places_at: 0, places: 0 },
+    /// Where the checksums of another are.
+    priv sums: u64 = 0,
+    priv done: bool = false,
+}
+
+/// Moves on to the next word.
+priv fn Cursor.next(mut c: Cursor, s: Source) fails { Damaged } {
+    let p: view Part = s.part
+    if c.at == c.end {
+        if c.block == p.firsts.len() { c.done = true; return }
+        c.at = p.starts[c.block]
+        c.end = c.at + checked(s.bytes[c.at..p.starts[c.block + 1]])?.len()
+        c.block += 1
+        c.word.clear()
+        if c.at == c.end { fail damaged("a dictionary block") }
+    }
+    let b: [u8] = s.bytes[0..c.end]
+    let kept: u64 = small(b, mut c.at)
+    let rest: [u8] = take_text(b, mut c.at)?
+    if kept > c.word.len() { fail damaged("a word") }
+    c.word.truncate(kept)
+    c.word.push_bytes(rest)
+    c.n = small(b, mut c.at)
+    let how: u64 = small(b, mut c.at)
+    if ran_out(b, c.at) || c.n == 0 || c.n > p.rows { fail damaged("an entry in the dictionary") }
+    if how > 0 {
+        if how - 1 > b.len() - c.at { fail damaged("a list in the dictionary") }
+        c.here = .Some(Span { from: c.at, to: c.at + how - 1 })
+        c.at += how - 1
+        return
+    }
+    c.here = .None
+    let w = Where { at: small(b, mut c.at), dir: small(b, mut c.at), rows: small(b, mut c.at), ranks: small(b, mut c.at), places_at: small(b, mut c.at), places: small(b, mut c.at) }
+    if ran_out(b, c.at) || b.len() - c.at < 12 || (w.at | w.dir | w.rows | w.ranks | w.places_at | w.places) >> 60 != 0 { fail damaged("an entry in the dictionary") }
+    c.sums = c.at
+    c.at += 12
+    let (lists, places) = p.bases[c.block - 1]
+    w.at += lists
+    w.places_at += places
+    if w.at + w.dir + w.rows + w.ranks > p.lists || w.places_at + w.places > p.places_len { fail damaged("the place of a list") }
+    w.places_at += p.lists
+    c.there = w
+}
+
+/// The list of the word at `c`. What a new part has gets new checksums, so the old ones are all looked at.
+priv fn Cursor.hits(c: Cursor, s: Source) -> Hits fails { Damaged } {
+    if c.here is .Some(x) { return read_inline(s.bytes[x.from..x.to], c.n, s.part)? }
+    let w: Where = c.there
+    let split: u64 = w.at + w.dir + w.rows
+    let ranks: [u8] = s.bytes[split..split + w.ranks]
+    let places: [u8] = s.bytes[w.places_at..w.places_at + w.places]
+    let sums: [[u8]; 3] = [s.bytes[w.at..split], ranks, places]
+    for i in 0..3 { if std.hash.crc32c(sums[i]) != std.bytes.load_u32_le(s.bytes, c.sums + i * 4) { fail damaged("the checksum of a list") } }
+    let d: Blocks = read_blocks(s.bytes[w.at..w.at + w.dir], c.n, w, s.part.rows, s.part.pairs)?
+    let h = Hits { rows: d.read_rows(s.bytes[w.at + w.dir..split])?, counts: d.read_ranks(ranks)? }
+    if s.part.places {
+        let every: Vec<u32> = [i.to_u32() for i in 0..c.n]
+        let (at, _) = d.read_places(places, if s.part.counts_once { .Some(ranks) } else { .None }, every)?
+        h.places = move at
+    }
+    h
+}
+
+/// Writes the words from cut `from` up to cut `to`.
+priv fn merge_range(sources: Vec<Source>, sizes: Vec<u32>, from: Option<u64>, to: Option<u64>, cuts: Vec<Vec<u8>>) -> PartWriter fails { Damaged } {
+    let cs: Vec<Cursor> = []
+    for s in sources {
+        let c = Cursor { block: 0 }
+        if from is .Some(k) {
+            c.block = s.part.number_of(cuts[k]) ?? 0
+            c.next(s)?
+            while !c.done && std.slice.cmp<u8>(c.word, cuts[k]) == .Less { c.next(s)? }
+        } else { c.next(s)? }
+        cs.push(move c)
+    }
+    let out: PartWriter = PartWriter.new(sources[0].part.places)
+    let word: Vec<u8> = []
+    let h = Hits {}
+    loop {
+        // There are few parts, so the least word is looked for among all.
+        let least: Option<u64> = .None
+        for i in 0..cs.len() {
+            if cs[i].done { continue }
+            if least is .Some(k) && std.slice.cmp<u8>(cs[i].word, cs[k].word) != .Less { continue }
+            least = .Some(i)
+        }
+        let .Some(first) = least else { break }
+        if to is .Some(k) && std.slice.cmp<u8>(cs[first].word, cuts[k]) != .Less { break }
+        word.clear()
+        word.push_bytes(cs[first].word)
+        h.rows.clear()
+        h.counts.clear()
+        h.sizes.clear()
+        h.places.clear()
+        let sorted: bool = true
+        for i in first..cs.len() {
+            if cs[i].done || !std.slice.eq<u8>(cs[i].word, word) { continue }
+            if !add_moved(cs[i].hits(sources[i])?, sources[i].to, sizes, mut h)? { sorted = false }
+            cs[i].next(sources[i])?
+            if !cs[i].done && std.slice.cmp<u8>(cs[i].word, word) != .Greater { fail damaged("the order of words") }
+        }
+        if h.rows.len() == 0 { continue }
+        if !sorted { h = in_order(h)? }
+        out.add(word, h)
+    }
+    out.end_block()
+    out
+}
+
+/// Adds the rows of `from` that are still there to `h`, by their new numbers. Whether those ascend.
+@overflow(wrap)
+priv fn add_moved(from: Hits, to: Vec<u32>, sizes: Vec<u32>, mut h: Hits) -> bool fails { Damaged } {
+    let sorted: bool = true
+    let last: u64 = if h.rows.len() > 0 { h.rows[h.rows.len() - 1].to_u64() + 1 } else { 0 }
+    let at: u64 = 0
+    let with_places: bool = from.places.len() > 0
+    for i in 0..from.rows.len() {
+        let n: u64 = from.counts[i].to_u64()
+        let row: u32 = to[from.rows[i].to_u64()]
+        if row != GONE {
+            let size: u32 = sizes[row.to_u64()]
+            if size == 0 { fail damaged("a row without a text") }
+            if row.to_u64() < last { sorted = false }
+            last = row.to_u64() + 1
+            h.rows.push(row)
+            h.counts.push(from.counts[i])
+            h.sizes.push(size - 1)
+            if with_places { for x in from.places[at..at + n] { h.places.push(x) } }
+        }
+        at += n
+    }
+    sorted
+}
+
+/// The same list with its rows ascending.
+priv fn in_order(h: Hits) -> Hits fails { Damaged } {
+    let by: Vec<(u32, u32)> = [(h.rows[i], i.to_u32()) for i in 0..h.rows.len()]
+    std.slice.sort_unstable_by<(u32, u32)>(mut by) { (x: (u32, u32), y: (u32, u32)) -> Ordering => x.0.cmp(y.0) }
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    if h.places.len() > 0 { for n in h.counts { starts.push(at); at += n.to_u64() } }
+    let out = Hits {}
+    for k in 0..by.len() {
+        let (row, i): (u32, u64) = (by[k].0, by[k].1.to_u64())
+        if k > 0 && by[k - 1].0 == row { fail damaged("the new number of a row") }
+        out.rows.push(row)
+        out.counts.push(h.counts[i])
+        out.sizes.push(h.sizes[i])
+        if starts.len() > 0 { for x in h.places[starts[i]..starts[i] + h.counts[i].to_u64()] { out.places.push(x) } }
+    }
+    out
+}
