@@ -1,0 +1,197 @@
+diff --git a/pkg/parquet/cursor.blood b/pkg/parquet/cursor.blood
+index 83223a9..38336d3 100644
+--- a/pkg/parquet/cursor.blood
++++ b/pkg/parquet/cursor.blood
+@@ -19,6 +19,8 @@ priv enum PageMode {
+     Plain
+     Dict
+     Delta
++    /// Strings end to end from `val_at` on, with their lengths in `sc.delta_vals` from `len_at` on.
++    Lengths
+     /// The page wasn't fetched: its rows read as zeros that match nothing.
+     Absent
+ }
+@@ -124,6 +126,7 @@ pub struct ColumnCursor {
+     priv in_buf: bool,
+     priv val_at: u64,
+     priv val_end: u64,
++    priv len_at: u64 = 0,
+     priv rle: RleState,
+     // The chunk's dictionary, decoded on first use.
+     priv dict_hdr: Option<PageHeader>,
+@@ -462,6 +465,13 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
+         c.val_end = c.sc.delta_vals.len()
+     } else if pp.encoding == .Plain {
+         c.mode = .Plain
++    } else if pp.encoding == .DeltaLengthByteArray && c.pt == .ByteArray && !c.leveled && !c.rowed {
++        let src: [u8] = if c.in_buf { c.sc.page_buf[c.val_at..c.val_end] } else { file.bytes[c.val_at..c.val_end] }
++        let p: u64 = decode_delta_prefix_i64(src, pp.non_null, true, mut c.sc.delta_vals)?
++        check_lengths(c.sc.delta_vals, src.len() - p)?
++        c.mode = .Lengths
++        c.val_at += p
++        c.len_at = 0
+     } else if pp.encoding == .DeltaLengthByteArray || pp.encoding == .DeltaByteArray || pp.encoding == .ByteStreamSplit {
+         // Rewritten as plain values, which then replace the page in its buffer.
+         let plain: Vec<u8> = std.mem.take(mut c.sc.dict_buf)
+@@ -554,6 +564,7 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: Source, rows: u64) fails {
+             if nn > c.val_end - c.val_at { fail .Truncated }
+             c.val_at += nn
+         }
++        .Lengths => { let _ = use_lengths(mut c, nn)? }
+         .Absent => {}
+         .Plain => {
+             if c.pt == .ByteArray {
+@@ -725,6 +736,7 @@ priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64])
+             for i in 0..nn { out[i] = c.sc.delta_vals[c.val_at + i] }
+             c.val_at += nn
+         }
++        .Lengths => fail .UnsupportedType { code: physical_type_code(c.pt) },
+         .Absent => {
+             for i in 0..nn { out[i] = 0 }
+         }
+@@ -943,6 +955,22 @@ pub fn cursor_read_some_ids(mut c: ColumnCursor, file: Source, n: u64, mut names
+             gather_u32(c.codes[0..nn], c.remap, mut out[at..at + nn])
+         } else if c.mode == .Absent {
+             for i in 0..nn { out[at + i] = NO_ID }
++        } else if c.mode == .Lengths {
++            let from: u64 = c.len_at
++            let p: u64 = c.val_at
++            let end: u64 = use_lengths(mut c, nn)?
++            let src: [u8] = if c.in_buf { c.sc.page_buf[p..end] } else { file.bytes[p..end] }
++            if names.loose && among.len() == 0 {
++                let id: u32 = names.add_all(src, c.sc.delta_vals[from..from + nn])
++                for i in 0..nn { out[at + i] = id + i.to_u32() }
++            } else {
++                let q: u64 = 0
++                for i in 0..nn {
++                    let x: [u8] = src[q..q + c.sc.delta_vals[from + i].to_u64()]
++                    out[at + i] = if !bloom_has_text(among, x) { NO_ID } else if names.loose { names.add(x) } else { names.intern(x) }
++                    q += x.len()
++                }
++            }
+         } else if c.raw {
+             let src: [u8] = if c.in_buf { c.sc.page_buf[0..c.val_end] } else { file.bytes[0..c.val_end] }
+             let p: u64 = c.val_at
+@@ -1006,3 +1034,24 @@ pub fn footer_length(tail: [u8]) -> u64 {
+     if tail.len() < 8 { return tail.len() }
+     std.bytes.load_u32_le(tail, tail.len() - 8).to_u64() + 8
+ }
++
++/// Whether lengths are of strings that lie in `room` bytes.
++@overflow(wrap)
++priv fn check_lengths(lens: Vec<i64>, room: u64) fails { Error } {
++    let all: i64 = 0
++    let size: i64 = 0
++    for x in lens { all = all | x; size = size + x }
++    // Fewer than 2^32 lengths of under 2^31 each can't overflow.
++    if all < 0 || all >= 0x8000_0000 || size.to_u64() > room { fail .Truncated }
++}
++
++/// Moves past the next `n` strings of a page of lengths, and returns where they end.
++@overflow(wrap)
++priv fn use_lengths(mut c: ColumnCursor, n: u64) -> u64 fails { Error } {
++    if n > c.sc.delta_vals.len() - c.len_at { fail .Truncated }
++    let size: i64 = 0
++    for x in c.sc.delta_vals[c.len_at..c.len_at + n] { size = size + x }
++    c.len_at += n
++    c.val_at += size.to_u64()
++    c.val_at
++}
+diff --git a/pkg/parquet/encoding/rewrite.blood b/pkg/parquet/encoding/rewrite.blood
+index e52d335..4d91342 100644
+--- a/pkg/parquet/encoding/rewrite.blood
++++ b/pkg/parquet/encoding/rewrite.blood
+@@ -79,12 +79,64 @@ priv fn drop_lengths(mut plain: Vec<u8>, w: u64) fails { Error } {
+ /// `BYTE_STREAM_SPLIT`: byte `k` of every `w`-byte value is in the `k`th of `w` runs.
+ @overflow(wrap)
+ priv fn plain_from_split(src: [u8], w: u64, n: u64, mut out: Vec<u8>) fails { Error } requires w > 0 {
+-    out.clear()
+     if n > src.len() / w { fail .Truncated }
+-    out.reserve(n * w)
+-    for i in 0..n {
+-        for k in 0..w { out.push(src[k * n + i]) }
++    if out.len() != n * w { out = Vec<u8> { items: std.buf.filled<u8>(n * w, 0) } }
++    let dst: [u8] = out.slice_mut(0, n * w)
++    if w == 8 { join_eight(src[0..n * 8], n, mut dst) } else { join_streams(src[0..n * w], w, n, 0, mut dst) }
++}
++
++/// Writes values `from..n` of `w` bytes, a stream at a time.
++@overflow(wrap)
++priv fn join_streams(src: [u8], w: u64, n: u64, from: u64, mut dst: [u8]) {
++    for k in 0..w {
++        let s: [u8] = src[k * n..k * n + n]
++        for i in from..n { dst[i * w + k] = s[i] }
++    }
++}
++
++/// The same for 8 bytes: takes 8 bytes of each stream and transposes that square.
++@overflow(wrap)
++priv fn join_eight(src: [u8], n: u64, mut dst: [u8]) {
++    let i: u64 = 0
++    while i + 8 <= n {
++        let (a0, a1, a2, a3) = (std.bytes.load_u64_le(src, i), std.bytes.load_u64_le(src, n + i), std.bytes.load_u64_le(src, n * 2 + i), std.bytes.load_u64_le(src, n * 3 + i))
++        let (a4, a5, a6, a7) = (std.bytes.load_u64_le(src, n * 4 + i), std.bytes.load_u64_le(src, n * 5 + i), std.bytes.load_u64_le(src, n * 6 + i), std.bytes.load_u64_le(src, n * 7 + i))
++        let (b0, b4) = swap_parts(a0, a4, 32, 0x0000_0000_ffff_ffff)
++        let (b1, b5) = swap_parts(a1, a5, 32, 0x0000_0000_ffff_ffff)
++        let (b2, b6) = swap_parts(a2, a6, 32, 0x0000_0000_ffff_ffff)
++        let (b3, b7) = swap_parts(a3, a7, 32, 0x0000_0000_ffff_ffff)
++        let (c0, c2) = swap_parts(b0, b2, 16, 0x0000_ffff_0000_ffff)
++        let (c1, c3) = swap_parts(b1, b3, 16, 0x0000_ffff_0000_ffff)
++        let (c4, c6) = swap_parts(b4, b6, 16, 0x0000_ffff_0000_ffff)
++        let (c5, c7) = swap_parts(b5, b7, 16, 0x0000_ffff_0000_ffff)
++        let (d0, d1) = swap_parts(c0, c1, 8, 0x00ff_00ff_00ff_00ff)
++        let (d2, d3) = swap_parts(c2, c3, 8, 0x00ff_00ff_00ff_00ff)
++        let (d4, d5) = swap_parts(c4, c5, 8, 0x00ff_00ff_00ff_00ff)
++        let (d6, d7) = swap_parts(c6, c7, 8, 0x00ff_00ff_00ff_00ff)
++        put_eight(mut dst[i * 8..i * 8 + 64], (d0, d1, d2, d3), (d4, d5, d6, d7))
++        i += 8
+     }
++    join_streams(src, 8, n, i, mut dst)
++}
++
++@inline(always)
++priv fn put_eight(mut to: [u8], a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) requires to.len() == 64 {
++    std.bytes.store_u64_le_slice(mut to, 0, a.0)
++    std.bytes.store_u64_le_slice(mut to, 8, a.1)
++    std.bytes.store_u64_le_slice(mut to, 16, a.2)
++    std.bytes.store_u64_le_slice(mut to, 24, a.3)
++    std.bytes.store_u64_le_slice(mut to, 32, b.0)
++    std.bytes.store_u64_le_slice(mut to, 40, b.1)
++    std.bytes.store_u64_le_slice(mut to, 48, b.2)
++    std.bytes.store_u64_le_slice(mut to, 56, b.3)
++}
++
++/// Swaps the upper parts of `a` with the lower ones of `b`.
++@inline(always)
++@overflow(wrap)
++priv fn swap_parts(a: u64, b: u64, by: u64, low: u64) -> (u64, u64) {
++    let t: u64 = ((a >> by) ^ b) & low
++    (a ^ (t << by), b ^ t)
+ }
+ 
+ /// Booleans as integers, from plain bits or from run lengths.
+diff --git a/pkg/parquet/strings.blood b/pkg/parquet/strings.blood
+index d100e0d..ca19bbe 100644
+--- a/pkg/parquet/strings.blood
++++ b/pkg/parquet/strings.blood
+@@ -254,6 +254,20 @@ pub fn StrTable.add(mut t: StrTable, s: [u8]) -> u32 {
+     (t.ends.len() - 1).to_u32()
+ }
+ 
++/// Adds the strings that lie end to end in `bytes`, as [[StrTable.add]] does. Returns the number of the first.
++@overflow(wrap)
++pub fn StrTable.add_all(mut t: StrTable, bytes: [u8], lens: [i64]) -> u32 {
++    let first: u32 = t.ends.len().to_u32()
++    let end: u64 = t.bytes.len()
++    t.bytes.push_bytes(bytes)
++    t.ends.reserve(lens.len())
++    for x in lens {
++        end += x.to_u64()
++        t.ends.push(end)
++    }
++    first
++}
++
+ /// Holds only the strings of `bytes` that stop at `ends`, all of them temporary, and leaves its old room in those.
+ pub fn StrTable.swap_all(mut t: StrTable, mut bytes: Vec<u8>, mut ends: Vec<u64>) {
+     if t.kept > 0 {

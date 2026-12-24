@@ -215,6 +215,13 @@ pub struct Loop {
     priv cap_max: u64,
     priv queue: Vec<Part>,
     priv queue_at: u64,
+    /// Long reads that wait for the pool's limit, in order, and the first that still does. See gate.blood.
+    priv later: Vec<Part> = [],
+    priv later_at: u64 = 0,
+    /// This loop's share of the pool's [[Gate]], and how many of its bytes that has counted.
+    priv held: u64 = 0,
+    priv held_bytes: u64 = 0,
+    priv told: u64 = 0,
     priv groups: Vec<Option<Group>>,
     /// Each group's bytes. See [[put_at]] for how they fill up.
     priv bufs: Vec<std.bytes.Bytes>,
@@ -306,6 +313,8 @@ priv const MAX_CAUTION: u32 = 4
 priv const CALM_NS: u64 = 1_000_000_000
 /// Two connections that share a link each get their turn before the other gets this much.
 priv const FAIR_BYTES: u64 = 131_072
+/// How often to see whether the pool has room for a read that waits for it.
+priv const ROOM_NS: u64 = 2_000_000
 /// The longest time between two looks at the connections.
 priv const LOOK_NS: u64 = 20_000_000
 /// The least time to measure the rate over.
@@ -333,7 +342,7 @@ priv const TURN_BYTES: u64 = 2_097_152
 
 /// A loop of its own. Those of a [[Pool]] share the tokens they get.
 pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], shelf: Vec.new_linear<Shelved>() }))?
+    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1), shelf: Vec.new_linear<Shelved>() }))?
 }
 
 priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
@@ -352,6 +361,7 @@ priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Boa
         ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
         throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
+    out.stats.bulk_limit = Shared.with_mutex<Board, u64>(out.board, |mut b: Board| -> u64 { b.gate.limit / FULL })
     if cfg.renew is .Some(r) { out.leased[0] = .Some(take_lease(mut out.leases, r, "", cfg.until_ms, 0)) }
     for g in own_grants(cfg)[1..] { add_grant(mut out, g, 0) }
     out
@@ -546,6 +556,8 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     let wait: u64 = if l.done.len() > 0 { 0 } else { timeout_ms * 1_000_000 }
     if l.soonest_ns != std.u64.MAX { wait = std.num.min(wait, std.num.max(l.soonest_ns, now) - now + 500_000) }
     if l.busy > 0 { wait = std.num.min(wait, std.num.max(l.check_ns, now) - now) }
+    // Another loop's read may end and make room.
+    if l.later.len() > 0 { wait = std.num.min(wait, ROOM_NS) }
     let evs: Vec<std.sys.PollEvent> = std.mem.take(mut l.events)
     let _: u64 = std.sys.Poll.wait(mut l.poller, mut evs, .Some(wait)) catch { _ => fail .Http { url: "", status: FAULT_IO } }
     let woke: u64 = std.sys.Clock.now()
@@ -562,6 +574,10 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
 
 /// Drops everything in flight, but for what is read on the side. Idle connections stay for the next scan.
 pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    // What stays on its way counts again once somebody drives the loop. Until then it may not keep others waiting.
+    leave_gate(l)
+    l.held = 0
+    l.held_bytes = 0
     if may_drift(l) { return drop_others(mut l) }
     drop_asides(mut l)
     for i in 0..l.conns.len() {
@@ -574,6 +590,8 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     l.open = 0
     l.queue.clear()
     l.queue_at = 0
+    l.later.clear()
+    l.later_at = 0
     l.groups.clear()
     l.bufs.clear()
     l.tags.clear()
@@ -585,6 +603,7 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
 }
 
 pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
+    leave_gate(l)
     let Loop { poller, conns, board, .. } = move l
     drop_board(move board)
     for c in move conns {
@@ -850,6 +869,17 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
     l.soonest_ns = std.u64.MAX
     l.wall_ms = wall_ms()
     for k in 0..l.leases.len() { if l.leases[k].aws is .Some(_) { tend_aws(mut l, k, now)? } }
+    tell_gate(mut l, now)
+    while l.later_at < l.later.len() && l.busy < l.cap {
+        let p: Part = l.later[l.later_at]
+        if !admitted(mut l, p, now) { break }
+        l.later_at += 1
+        start_part(mut l, p, now)?
+    }
+    if l.later_at == l.later.len() {
+        l.later.clear()
+        l.later_at = 0
+    }
     let i: u64 = l.queue_at
     while i < l.queue.len() && l.busy < l.cap {
         let p: Part = l.queue[i]
@@ -862,33 +892,44 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
         l.queue[i] = l.queue[l.queue_at]
         l.queue_at += 1
         i = std.num.max(i, l.queue_at)
-        if lease_of(l, p) is .Some(k) && !may_go(mut l, k)? {
-            l.waiting.push(p)
+        if weight(p) > 0 && (l.later.len() > 0 || !admitted(mut l, p, now)) {
+            l.later.push(p)
             continue
         }
-        if lease_of(l, p) is .Some(k) && shut_out(l.leases[k]) != 0 {
-            settle(mut l, p, FAULT_TOKEN - std.num.max(shut_out(l.leases[k]), 0))
-            continue
-        }
-        find_region(mut l, p.group)
-        let .Some(g) = l.groups[p.group] else { continue }
-        // The caller gets the group's failure, so what is left of it needn't be fetched.
-        if g.status != 0 {
-            settle(mut l, p, g.status)
-            continue
-        }
-        // A request to the catalog has no grant, and so no signer.
-        if p.ticket == 0 && signer_of(l, g) is .Some(s) {
-            get_signed(mut l, p, s)?
-            continue
-        }
-        let host: u64 = g.host
-        launch(mut l, p, host)
+        start_part(mut l, p, now)?
     }
     if l.queue_at == l.queue.len() {
         l.queue.clear()
         l.queue_at = 0
     }
+}
+
+/// Sends `p`, or first gets the key or the signature that it needs.
+priv fn start_part(mut l: Loop, p: Part, now: u64) needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+    if lease_of(l, p) is .Some(k) {
+        if !may_go(mut l, k)? {
+            l.waiting.push(p)
+            return
+        }
+        if shut_out(l.leases[k]) != 0 {
+            settle(mut l, p, FAULT_TOKEN - std.num.max(shut_out(l.leases[k]), 0))
+            return
+        }
+    }
+    find_region(mut l, p.group)
+    let .Some(g) = l.groups[p.group] else { return }
+    // The caller gets the group's failure, so what is left of it needn't be fetched.
+    if g.status != 0 {
+        settle(mut l, p, g.status)
+        return
+    }
+    // A request to the catalog has no grant, and so no signer.
+    if p.ticket == 0 && signer_of(l, g) is .Some(s) {
+        get_signed(mut l, p, s)?
+        return
+    }
+    let host: u64 = g.host
+    launch(mut l, p, host)
 }
 
 priv fn lease_of(l: Loop, p: Part) -> Option<u64> { if l.groups[p.group] is .Some(g) { g.lease } else { .None } }

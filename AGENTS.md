@@ -12,6 +12,9 @@ as `blood test pkg/engine` (70 seconds; `pkg/exec` with `--release`). Two change
 other: one rewrites a filter by its shape, the other gives it a new one. This is a local run only. If it passes, merge at once
 and don't wait for new checks.
 
+CI skips a system that has already passed with the same code diff, so a push that only edits `docs/`, `tests/` or Markdown, or merges
+main without changing the pull request's code, is green within a minute.
+
 Write commits, pull requests, docs and code comments for database engineers. Use the standard technical term (predicate pushdown,
 row group, cold cache, p50 latency), be precise and dense, and don't paraphrase or explain terms the reader knows.
 
