@@ -32,6 +32,7 @@ Against `iceblood serve` over the tables that `make_tables.py` writes with PyIce
 | --- | --- |
 | `check_server.py` | Every value of a table of 2 million rows, metadata, cancelling, threads, 1,500 queries in a row, Polars, pandas, DuckDB |
 | `check_parameters.py` | Parameters of every type there and back, in filters, limits and lists, and wrong ones |
+| `check_transactions.py` | Autocommit off: commit, rollback, conflicts, metadata inside a transaction, close, threads. Server with `--allow-writes` |
 | `check_tls.py` | The same as above, against the real server |
 
 To run one script alone, start its server and give its address. `ICEBLOOD_ADBC` names the driver's library:

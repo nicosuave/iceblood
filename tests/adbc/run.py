@@ -88,6 +88,10 @@ def main():
             url = f"http://127.0.0.1:{start([*serve, f'127.0.0.1:{port}'], port)}"
             run("check_server.py", url, folder)
             run("check_parameters.py", url, folder)
+            (folder / "changing").mkdir()
+            port = free_port()
+            changing = [serve[0], "serve", "--allow-writes", "--folder", folder / "changing", "--listen", f"127.0.0.1:{port}"]
+            run("check_transactions.py", f"http://127.0.0.1:{start(changing, port)}", url)
             port = free_port()
             start([*serve, f"127.0.0.1:{port}", "--cert", certificate, "--key", key], port, ICEBLOOD_TOKEN="sesame")
             run("check_tls.py", f"https://localhost:{port}", ca, "select * from items")
