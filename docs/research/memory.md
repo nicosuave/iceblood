@@ -186,22 +186,27 @@ A budget below bandwidth × latency leaves the link idle: 125 MB at 10 Gbit/s an
 
 ## Measured: joins past memory
 
-30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, ending in totals, at falling limits. Time and peak, before and after pieces were read, written and aggregated in parallel:
+30 million rows joined to 15 million, a string of 10 to 20 bytes on each side, ending in totals, at falling limits. Time and peak at the start, once pieces were read, written and aggregated in parallel, and once payload strings kept their repeats. The last two columns are from one session:
 
-| Limit | Iceblood at `0fc321ce` | Iceblood now | DuckDB 2.0.1 |
-|---|---:|---:|---:|
-| 3,200 MB | 2.5 s, 1,360 MB | 2.1 s, 1,362 MB | 1.5 s, 1,250 MB |
-| 1,600 MB | 10.8 s, 1,381 MB | 3.5 s, 1,673 MB | 1.6 s, 1,199 MB |
-| 800 MB | 9.1 s, 655 MB | 3.6 s, 730 MB | 2.4 s, 900 MB |
-| 400 MB | 8.5 s, 435 MB | 3.5 s, 374 MB | 2.6 s, 479 MB |
-| Numbers only, 3,200 MB | 0.4 s, 337 MB | 0.4 s, 336 MB | 0.8 s, 589 MB |
-| Numbers only, 200 MB | 1.1 s, 200 MB | 1.1 s, 203 MB | 1.2 s, 311 MB |
-| Grouped by the join key, 1,600 MB | 13.6 s, 1,457 MB | 7.5 s, 1,675 MB | 6.8 s, 1,685 MB |
-| Grouped by the join key, 800 MB | 11.4 s, 651 MB | 7.3 s, 758 MB | 4.6 s, 907 MB |
+| Limit | At `0fc321ce` | Parallel pieces | Iceblood now | DuckDB 2.0.1 |
+|---|---:|---:|---:|---:|
+| 3,200 MB | 2.5 s, 1,360 MB | 2.1 s, 1,362 MB | 1.6 s, 898 MB | 2.1 s, 1,250 MB |
+| 1,600 MB | 10.8 s, 1,381 MB | 3.5 s, 1,673 MB | 1.6 s, 908 MB | 2.0 s, 1,208 MB |
+| 1,200 MB | | | 4.0 s, 1,097 MB | 2.4 s, 1,248 MB |
+| 800 MB | 9.1 s, 655 MB | 3.6 s, 730 MB | 3.7 s, 742 MB | 3.1 s, 903 MB |
+| 400 MB | 8.5 s, 435 MB | 3.5 s, 374 MB | 4.1 s, 407 MB | 3.7 s, 479 MB |
+| Numbers only, 3,200 MB | 0.4 s, 337 MB | 0.4 s, 336 MB | 0.6 s, 339 MB | 1.2 s, 591 MB |
+| Numbers only, 200 MB | 1.1 s, 200 MB | 1.1 s, 203 MB | 1.4 s, 211 MB | 1.6 s, 305 MB |
+| Grouped by the join key, 1,600 MB | 13.6 s, 1,457 MB | 7.5 s, 1,675 MB | 7.4 s, 1,345 MB | 8.8 s, 1,659 MB |
+| Grouped by the join key, 800 MB | 11.4 s, 651 MB | 7.3 s, 758 MB | 8.8 s, 790 MB | 6.0 s, 878 MB |
 
-What was slow: one core loaded pieces and looked up every string, one core wrote what each worker still held, the build side was written whole and then split, and the join's result was written and read again before it was aggregated.
+The machine was up to a fifth slower in the last session, so compare columns 4 and 5 with each other only.
 
-What is left against DuckDB: the join in memory takes 1.4 times its time. At 1,600 MB the build side is written while it is collected, although it is then joined in memory after all, which costs over a second and passes the limit by up to 5%. No piece stays in memory while the probe side is read, which DuckDB does.
+What was slow at first: one core loaded pieces and looked up every string, one core wrote what each worker still held, the build side was written whole and then split, and the join's result was written and read again before it was aggregated.
+
+What was slow after that: a string column of a stored table had one number per string, so 15 million payload strings that nearly all differ were hashed and looked up to find the few that don't. That took 0.5 of the 0.7 seconds of collecting the build side. Its size with the table to look strings up in then missed the bound for a join in memory by 2% at 1,600 MB, so both sides were written, 800 MB, and joined in 4 pieces. The peak above the limit was the build side in memory while it was split. DuckDB copies payload strings as they come. Now a build side's dictionary may hold a string more than once, and whatever compares a column by its numbers (a group key, `count(DISTINCT)`, a second join, a set operation, a window) settles that first.
+
+What is left against DuckDB: no piece stays in memory while the probe side is read, so a build side a little larger than the bound costs as much as one far larger. DuckDB's time grows with what doesn't fit.
 
 **DuckDB's external join** (`physical_hash_join.cpp`, `join_hashtable.cpp`):
 

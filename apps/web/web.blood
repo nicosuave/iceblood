@@ -1,0 +1,137 @@
+/// What JavaScript calls. A session is a catalog, its connections and caches; it runs one statement at a time.
+namespace web
+
+/// An open session, behind a checked handle.
+pub struct Session {
+    lake: engine.Lake,
+    pool: objstore.Pool,
+    /// What statements may gather, in bytes, cache included.
+    memory: u64,
+    connections: u64,
+    cache: u64,
+    folder: str,
+}
+
+/// Opens a session. `memory` and `cache` are in bytes, and `connections` is the most requests open at once.
+/// Names are looked up in `folder` first if that is given. Returns the session's handle, or 0 after giving [[Browser.put]]
+/// the failure.
+@export("web_session")
+pub fn web_session(memory: f64, cache: f64, connections: u32, folder: [u8]) -> u64 {
+    provide { Browser, WebNet, WebPoll, WebClock, std.sys.MemFs(), std.sys.Env.Empty } {
+        open_session(memory.to_u64(), cache.to_u64(), connections.to_u64(), std.text.from_utf8_lossy(folder)) catch { e => {
+            report(fault_of(e))
+            0
+        } }
+    }
+}
+
+priv fn open_session(memory: u64, cache: u64, connections: u64, folder: str) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll } fails { engine.Error } {
+    let lake: engine.Lake = engine.Lake.start(engine.Start { folder: folder.clone(), bare: true })?.read_only()
+    let pool: objstore.Pool = open_pool(lake, folder, cache, connections) catch { e => fail store_error(e) }
+    match std.hot.try_box_new_shared<Session>(Session { lake: move lake, pool: move pool, memory: memory, connections: connections, cache: cache, folder: folder.clone() }) {
+        .Ok(h) => h
+        .Err(back) => {
+            back.close()
+            fail .Unsupported { what: "another session in this module" }
+        }
+    }
+}
+
+priv fn Session.close(move s: Session) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Session { lake, pool, .. } = move s
+    pool.close()
+    lake.close()
+}
+
+priv fn open_pool(lake: engine.Lake, folder: str, cache: u64, connections: u64) -> objstore.Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { objstore.StoreError } {
+    let cfg = objstore.StoreConfig { max_conns: connections, cache_bytes: cache, relay: true, folder: folder.clone() }
+    cfg.others.append_cloned(lake.grants())
+    objstore.Pool.open(cfg, 1)?
+}
+
+/// What [[Browser.put]] is given: a part of an Arrow IPC stream, a failure as JSON, or how the statement went.
+priv const ROWS: i32 = 0
+priv const FAILED: i32 = 1
+priv const STATS: i32 = 2
+
+/// Runs one statement, or returns 1 if it failed. The answer goes to [[Browser.put]].
+@export("web_run")
+pub fn web_run(session: u64, text: [u8]) -> i32 {
+    provide { Browser, WebNet, WebPoll, WebDns, WebClock, WebRandom, WebRoots, WebProcess, std.sys.MemFs(), std.sys.Env.Empty, std.tasks.PoolTasks } {
+        let key: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
+        match std.hot.try_box_lease<Session>(session, key) {
+            .Claimed { value: held } => {
+                let (lease, s) = move held
+                let done: Result<(), engine.Error> = try run(mut s, std.text.from_utf8_lossy(text))
+                let failed: Option<server.Fault> = if done is .Err(e) { .Some(fault_of(e)) } else { .None }
+                std.hot.box_restore(move lease, move s)
+                let .Some(f) = failed else { return 0 }
+                report(f)
+            }
+            .Invalid => report(server.Fault { status: 500, sqlstate: "08003", message: "the session is closed" })
+            .Busy => report(server.Fault { status: 500, sqlstate: "08003", message: "the session runs another statement" })
+        }
+        1
+    }
+}
+
+priv fn fault_of(e: engine.Error) -> server.Fault {
+    let f: server.Fault = server.fault_of(e)
+    if e is .ReadOnly { server.Fault { status: f.status, sqlstate: f.sqlstate, message: "iceblood only reads tables in WebAssembly" } } else { f }
+}
+
+priv fn report(f: server.Fault) needs { Browser } {
+    let b = std.bytes.Bytes.new()
+    server.push_fault(mut b, f)
+    Browser.put(FAILED, b.view_of())
+}
+
+priv fn store_error(e: objstore.StoreError) -> engine.Error { .Scan { error: .Store { error: e.clone() } } }
+
+priv fn run(mut s: Session, text: str) needs { Browser, std.sys.Fs, std.sys.Env, std.tasks.Tasks, objstore.Host } fails { engine.Error } {
+    let before: Vec<objstore.Grant> = s.lake.grants()
+    if engine.set_up(text, mut s.lake)? {
+        if s.lake.grants() != before {
+            let fresh: objstore.Pool = open_pool(s.lake, s.folder, s.cache, s.connections) catch { e => fail store_error(e) }
+            std.mem.replace<objstore.Pool>(mut s.pool, move fresh).close()
+            s.lake.restart()
+        }
+        return
+    }
+    s.pool.limit_pages(s.memory)
+    let limits = engine.Limits { scan: scan.ScanOptions { workers: 1 }, memory: s.memory, dir: "/tmp" }
+    let a: engine.Answer = engine.execute(text, [], mut s.lake, s.pool, limits)?
+    send(a) catch { _ => fail .Unsupported { what: "a value too large for Arrow" } }
+    let t: objstore.TransportStats = s.pool.stats()
+    Browser.put(STATS, std.bytes.of_str("{\"requests\":${t.requests},\"bytes\":${t.bytes},\"rows\":${a.rows()}}"))
+}
+
+/// Sends the answer as an Arrow IPC stream, a part for each batch.
+priv fn send(a: engine.Answer) needs { Browser } fails { arrow.Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    results.write_schema(mut out, results.schema(a.names, results.types_of(a), a.shapes()), .None)?
+    Browser.put(ROWS, out.view_of())
+    let shape: results.Shape = results.Shape.of(a)
+    let body: arrow.BatchBody = arrow.BatchBody.new(.None)
+    for b in 0..shape.batches() {
+        out.clear()
+        results.encode(a, shape, b, mut body, mut out)?
+        Browser.put(ROWS, out.view_of())
+        Browser.put(ROWS, body.bytes())
+    }
+    out.clear()
+    arrow.write_end_of_stream(mut out)
+    Browser.put(ROWS, out.view_of())
+}
+
+@export("web_close_session")
+pub fn web_close_session(session: u64) {
+    provide { Browser, WebNet, WebPoll, std.sys.MemFs() } {
+        let key: std.hot.BoxKey<Session> = std.hot.box_key<Session>()
+        if move (std.hot.try_box_lease<Session>(session, key)) is .Claimed { value: held } {
+            let (lease, s) = move held
+            s.close()
+            std.hot.box_retire(move lease)
+        }
+    }
+}

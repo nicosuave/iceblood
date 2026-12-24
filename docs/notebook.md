@@ -111,14 +111,48 @@ SELECT date_trunc('month', day) AS month, region, sum(total) AS total FROM order
 
 | Field | Value |
 |---|---|
-| Type | `bar`, `line`, `area`, or `scatter` |
+| Type | `bar`, `line`, `area`, `scatter`, `pie`, `donut`, `histogram`, or `heatmap` |
 | `x` | Column of the x axis. `DATE`, `TIMESTAMP`, and numbers have a continuous axis, except under bars, where each distinct value has a place of its own |
-| `y` | Numeric column. Rows with the same `x` and `color` are summed, except in scatter plots |
-| `color` | Optional column that splits the values into series. Bars and areas are stacked |
+| `y` | Numeric column, or a list of them (`["total", "cost"]`) with a series each. Rows with the same `x` and `color` are summed, except in scatter plots |
+| `color` | Optional column that splits the values into series. Bars and areas are stacked, histogram bars are grouped |
+
+| Type | Fields |
+|---|---|
+| `pie`, `donut` | `x` is the category and `y` the value. Sectors are in descending order. Negative values are omitted |
+| `histogram` | `x` is a numeric column. The bin width follows the Freedman-Diaconis rule, with at most 100 bins |
+| `heatmap` | `x` and `y` are the columns and rows of the grid. `value` is the numeric column that is summed per cell; without it, rows are counted |
 
 - **Defaults**: The first temporal or text column over the first other numeric column, colored by the next text column; a line for temporal `x`, bars otherwise.
-- **Limits**: Charts use the received rows only. They show the 12 largest series, 400 bars, and 4,000 points; longer lines are reduced to the extremes of 300 ranges.
+- **Limits**: Charts use the received rows only. They show 400 bars, 4,000 points, and heatmaps of 200 by 60 cells; longer lines are reduced to the extremes of 300 ranges.
+- **Block form**: A chart in a block comment (`line:` with an indented `key: value` per line) is read as well. Changing it in the window rewrites it as a single line.
 - **Other fields and types** of a directive are kept as written but not drawn.
+
+### Chart options
+
+*Customize* at the right of a chart sets options in its directive. Options that a new chart type lacks are dropped when the type changes.
+
+| Option | Default | Description |
+|---|---|---|
+| `sort` | `x-asc` for bars, else `none` | Order of a categorical x axis or of sectors: `none` (row order; descending sectors), `x-asc`, `x-desc`, `value-asc`, `value-desc` |
+| `stacked` | `true`; `false` for histograms | Stacks the series of bars, areas, and histograms. Otherwise bars are grouped and areas overlap |
+| `maxSeries` | `12` | Number of series or sectors shown, largest first, at most 50 |
+| `showOther` | `true` for sectors, histograms, and stacked bars and areas | Sums the remaining series as *Other* instead of omitting them |
+| `bins` | Automatic | Number of histogram bins, 1 to 512 |
+| `legend` | `auto` | `auto` (above the chart), `bottom`, or `none` |
+| `xLabel`, `yLabel` | None | Axis titles |
+| `yScale` | `linear` | `log` draws a logarithmic y axis. A chart with zero or negative values stays linear and says so |
+
+### Chart cells
+
+A cell without a statement can show the result of another cell, so that one result has several charts. *Add chart cell* in the cell menu adds one:
+
+```sql
+-- bar { x: "region", y: "total" }
+-- dataset: monthly
+;
+```
+
+Running it runs the cell it is about, and every run of that cell updates it. It can be referenced by other cells like the cell it is about.
 
 ## Sidebar
 
@@ -148,6 +182,6 @@ The window starts `iceblood notebook --engine` and exchanges JSON lines with it 
 
 ## Current limitations
 
-- Other chart types, chart options (labels, sorting, scales), and chart-only cells (`dataset:`) are not implemented.
+- Other chart types, and other chart options (data labels, number formats, reference lines) are not implemented.
 - Emphasis is shown in a lighter color instead of italics.
 - Light or dark mode follows the system when the window opens, and can be switched in the sidebar.
