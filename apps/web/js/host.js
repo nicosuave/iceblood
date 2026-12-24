@@ -1,0 +1,299 @@
+// The functions that the module imports: connections that `fetch` answers, a clock, and where answers go.
+//
+// The module writes HTTP/1.1 requests in absolute form, as to a forward proxy, and reads HTTP/1.1 responses. With JSPI the
+// module is suspended while it waits, and requests run side by side. Without it they run one after another over synchronous
+// XMLHttpRequest, which browsers allow in workers.
+
+const decoder = new TextDecoder('latin1')
+const encoder = new TextEncoder()
+
+/** Whether the browser can suspend a module that waits. */
+export const canSuspend = typeof WebAssembly.Suspending === 'function' && typeof WebAssembly.promising === 'function'
+
+// `fetch` sets or refuses these. Leaving out User-Agent avoids a preflight request.
+const OWN = new Set(['host', 'user-agent', 'accept-encoding', 'content-length', 'connection'])
+
+/** The origin of files that were registered with `Host.addFile`. */
+export const FILES = 'http://files.localhost/'
+
+class Connection {
+  constructor(host) {
+    this.host = host
+    this.parts = [] // what was sent of a request
+    this.closed = false
+    this.asked = null // a request that a synchronous host has yet to make
+    this.start()
+  }
+
+  start() {
+    this.queue = [] // chunks of the response
+    this.at = 0 // how far the first one was read
+    this.failed = false
+    this.abort = null
+  }
+
+  send(bytes) {
+    this.parts.push(bytes)
+    const all = this.parts.length === 1 ? bytes : join(this.parts)
+    this.parts = [all]
+    const end = headEnd(all)
+    if (end < 0) return
+    const lines = decoder.decode(all.subarray(0, end)).split('\r\n')
+    const [method, url] = lines[0].split(' ')
+    const headers = {}
+    let length = 0
+    for (const line of lines.slice(1)) {
+      const colon = line.indexOf(':')
+      const name = line.slice(0, colon).toLowerCase()
+      const value = line.slice(colon + 1).trim()
+      if (name === 'content-length') length = Number(value)
+      if (!OWN.has(name)) headers[name] = value
+    }
+    if (all.length < end + 4 + length) return
+    const body = length > 0 ? all.slice(end + 4, end + 4 + length) : undefined
+    this.parts = []
+    this.start()
+    const request = { method, url, headers, body }
+    if (!this.host.suspends) this.asked = request
+    else if (url.startsWith(FILES)) this.run(() => this.readFile(request, (blob) => blob.arrayBuffer()))
+    else this.run((signal) => this.fetch(request, signal))
+  }
+
+  async run(work) {
+    const abort = new AbortController()
+    this.abort = abort
+    try {
+      await work(abort.signal)
+    } catch {
+      if (!abort.signal.aborted) this.failed = true
+    }
+    if (!abort.signal.aborted) this.host.wake()
+  }
+
+  push(chunk) {
+    if (chunk.length === 0 || this.closed) return
+    this.queue.push(chunk)
+    this.host.wake()
+  }
+
+  async fetch({ method, url, headers, body }, signal) {
+    const response = await fetch(url, { method, headers, body, signal, credentials: 'omit', cache: 'no-store' })
+    const known = Object.fromEntries(response.headers)
+    if (!this.pushHead(response.status, known, headers.range, method)) {
+      const all = new Uint8Array(await response.arrayBuffer())
+      return this.pushWhole(response.status, known, headers.range, all)
+    }
+    if (method === 'HEAD' || !response.body) return
+    const reader = response.body.getReader()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done || signal.aborted) return
+      this.push(value)
+    }
+  }
+
+  // Makes the request while the module waits on the stack.
+  ask() {
+    const { method, url, headers, body } = this.asked
+    this.asked = null
+    if (url.startsWith(FILES)) {
+      try {
+        this.readFile({ method, url, headers }, (blob) => new FileReaderSync().readAsArrayBuffer(blob))
+      } catch {
+        this.failed = true
+      }
+      return
+    }
+    const x = new XMLHttpRequest()
+    try {
+      x.open(method, url, false)
+      x.responseType = 'arraybuffer'
+      for (const name in headers) x.setRequestHeader(name, headers[name])
+      x.send(body)
+    } catch {
+      this.failed = true
+      return
+    }
+    const known = {}
+    for (const line of x.getAllResponseHeaders().split('\r\n')) {
+      const colon = line.indexOf(':')
+      if (colon > 0) known[line.slice(0, colon).toLowerCase()] = line.slice(colon + 1).trim()
+    }
+    const all = new Uint8Array(x.response ?? new ArrayBuffer(0))
+    if (method === 'HEAD') this.pushHead(x.status, known, headers.range, method)
+    else this.pushWhole(x.status, known, headers.range, all)
+  }
+
+  // A response whose length the browser doesn't tell, or tells of the encoded body, is sent once it is all here.
+  pushHead(status, known, range, method) {
+    if (method !== 'HEAD' && (known['content-encoding'] || !known['content-length'])) return false
+    this.push(head(status, known, range, Number(known['content-length'] ?? 0)))
+    return true
+  }
+
+  pushWhole(status, known, range, all) {
+    this.push(head(status, known, range, all.length))
+    this.push(all)
+  }
+
+  // Answers from a file of the page. `read` gives the bytes of a Blob.
+  readFile({ method, url, headers }, read) {
+    const file = this.host.files.get(decodeURIComponent(url.slice(FILES.length)))
+    if (!file) return this.pushWhole(404, {}, undefined, new Uint8Array(0))
+    const [from, to] = span(headers.range, file.size)
+    const known = { 'accept-ranges': 'bytes', etag: file.tag }
+    const status = headers.range ? 206 : 200
+    if (headers.range) known['content-range'] = `bytes ${from}-${to - 1}/${file.size}`
+    if (method === 'HEAD') return this.push(head(status, known, headers.range, to - from))
+    const give = (bytes) => this.pushWhole(status, known, headers.range, new Uint8Array(bytes))
+    if (file.bytes) return this.pushWhole(status, known, headers.range, file.bytes.subarray(from, to))
+    const bytes = read(file.blob.slice(from, to))
+    return bytes instanceof Promise ? bytes.then(give) : give(bytes)
+  }
+
+  recv(into) {
+    let n = 0
+    while (n < into.length && this.queue.length > 0) {
+      const chunk = this.queue[0]
+      const take = Math.min(into.length - n, chunk.length - this.at)
+      into.set(take === chunk.length ? chunk : chunk.subarray(this.at, this.at + take), n)
+      n += take
+      this.at += take
+      if (this.at === chunk.length) {
+        this.queue.shift()
+        this.at = 0
+      }
+    }
+    return n > 0 ? n : this.failed ? -2 : -1
+  }
+
+  close() {
+    this.abort?.abort()
+    this.asked = null
+    this.closed = true
+    this.queue = []
+  }
+}
+
+function join(parts) {
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0))
+  let at = 0
+  for (const p of parts) {
+    all.set(p, at)
+    at += p.length
+  }
+  return all
+}
+
+function headEnd(b) {
+  for (let i = 0; i + 3 < b.length; i++) if (b[i] === 13 && b[i + 1] === 10 && b[i + 2] === 13 && b[i + 3] === 10) return i
+  return -1
+}
+
+function span(range, size) {
+  if (!range) return [0, size]
+  const [, a, b] = /^bytes=(\d*)-(\d*)$/.exec(range)
+  if (a === '') return [Math.max(0, size - Number(b)), size]
+  return [Math.min(Number(a), size), b === '' ? size : Math.min(Number(b) + 1, size)]
+}
+
+const DROPPED = new Set(['content-length', 'content-encoding', 'transfer-encoding', 'connection'])
+
+function head(status, known, range, length) {
+  let text = `HTTP/1.1 ${status} \r\ncontent-length: ${length}\r\n`
+  for (const name in known) if (!DROPPED.has(name)) text += `${name}: ${known[name]}\r\n`
+  // CORS hides Content-Range unless the store exposes it.
+  if (status === 206 && !known['content-range'] && /^bytes=\d+-/.test(range ?? '')) {
+    const from = Number(range.slice(6, range.indexOf('-')))
+    text += `content-range: bytes ${from}-${from + length - 1}/*\r\n`
+  }
+  return encoder.encode(text + '\r\n')
+}
+
+export class Host {
+  /** `suspends` is whether the module's waits are wrapped with JSPI. */
+  constructor(suspends = canSuspend) {
+    this.suspends = suspends
+    this.connections = []
+    this.files = new Map()
+    this.woken = false
+    this.waiter = null
+    this.answer = { rows: [], error: null, stats: null }
+    this.memory = null
+    this.tags = 0
+  }
+
+  addFile(name, data) {
+    const tag = `"${++this.tags}"`
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null
+    this.files.set(name, { tag, bytes, blob: bytes ? null : data, size: bytes ? bytes.length : data.size })
+    return FILES + encodeURIComponent(name)
+  }
+
+  wake() {
+    this.woken = true
+    this.waiter?.()
+  }
+
+  wait(ms) {
+    if (this.woken) {
+      this.woken = false
+      return
+    }
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.waiter = null
+        this.woken = false
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      this.waiter = done
+    })
+  }
+
+  // The first connection with a request makes it now. With nothing to ask there is nothing to wait for but the time.
+  waitHere(ms) {
+    const next = this.connections.find((c) => c?.asked)
+    if (next) return next.ask()
+    const end = performance.now() + ms
+    while (performance.now() < end);
+  }
+
+  view(at, n) {
+    return new Uint8Array(this.memory.buffer, at >>> 0, n >>> 0)
+  }
+
+  imports() {
+    const of = (fd) => this.connections[fd]
+    const wait = this.suspends ? new WebAssembly.Suspending((ms) => this.wait(ms)) : (ms) => this.waitHere(ms)
+    return {
+      web_open: () => {
+        let fd = this.connections.findIndex((c) => !c)
+        if (fd < 0) fd = this.connections.length
+        this.connections[fd] = new Connection(this)
+        return fd
+      },
+      web_send: (fd, at, n) => of(fd).send(this.view(at, n).slice()),
+      web_recv: (fd, at, n) => of(fd).recv(this.view(at, n)),
+      web_ready: (fd) => (of(fd).queue.length > 0 || of(fd).failed ? 1 : 0),
+      web_close: (fd) => {
+        of(fd).close()
+        this.connections[fd] = null
+      },
+      web_wait: wait,
+      web_now: () => performance.now(),
+      web_wall: () => performance.timeOrigin + performance.now(),
+      web_random: (at, n) => {
+        const bytes = new Uint8Array(n >>> 0)
+        for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536))
+        this.view(at, n).set(bytes)
+      },
+      web_put: (what, at, n) => {
+        const bytes = this.view(at, n).slice()
+        if (what === 0) this.answer.rows.push(bytes)
+        else this.answer[what === 1 ? 'error' : 'stats'] = JSON.parse(new TextDecoder().decode(bytes))
+      },
+    }
+  }
+}
