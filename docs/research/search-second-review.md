@@ -70,7 +70,7 @@ A search reads the head, then the lists of 32 clusters, then the raw vectors of 
 
 | Layout | Requests | MB |
 |---|---:|---:|
-| Lists by cluster id (now) | 31.2 | 5.70 |
+| Lists by cluster id (at the time of the review) | 31.2 | 5.70 |
 | Lists along the path | 16.9 | 5.70 |
 | Lists along the path, gaps of 512 KB | 13.6 | 6.50 |
 | 100 raw vectors by row (now) | 99.9 | 0.31 |
@@ -78,7 +78,7 @@ A search reads the head, then the lists of 32 clusters, then the raw vectors of 
 | 100 raw vectors by cluster, along the path | 69.5 | 1.07 |
 | The same, gaps of 512 KB | 31.3 | 9.17 |
 
-- **Path order.** `Builder.finish` (`pkg/vector/part.blood`) writes lists by cluster id, and ids come from the order of the training sample. Neighbouring ids are unrelated clusters, so nothing coalesces. The path starts at any centroid and goes on to the nearest one not visited yet. The head stores only counts, in id order, so renumbering the centroids after k-means is enough: readers don't change. An existing index gets it when its clusters are trained again. Training takes O(k²) distances once, 4 million for 2,000 clusters.
+- **Path order.** `Builder.finish` (`pkg/vector/part.blood`) writes lists by cluster id, and ids come from the order of the training sample. Neighbouring ids are unrelated clusters, so nothing coalesces. The path starts at any centroid and goes on to the nearest one not visited yet. The head stores only counts, in id order, so renumbering the centroids after k-means is enough: readers don't change. An existing index gets it when its clusters are trained again. Training takes O(k²) distances once, 4 million for 2,000 clusters. *Built since:* 197 to 169 requests for a whole query in iceblood, see SV1.
 - **Source.** [RemoteANN](https://arxiv.org/abs/2610.25172) orders lists this way and merges ranges by dynamic programming under a byte budget. Its authors report 80 to 25.5 requests on SIFT from the order alone, and 18.5, 12.0 and 146.5 requests at 97% recall where Lance's RaBitQ index needs 97.1, 57.7 and 810.2. Their index is static, without filters or deletes. Lance [#12396](https://github.com/lance-format/lance/pull/12396) also places a partition's pages together.
 - **Raw vectors by cluster.** They are now at `row × stride`. By cluster, an entry must name the vector's place besides its row. That is 4 bytes more for an entry of 108 bytes, about 4%, which the table doesn't include.
 - **What it is worth.** The rounds stay the same, so latency falls only where requests queue for connections. Requests are what S3 charges and limits: at 5,500 GETs a second per prefix, the 195 requests of row N6 allow 28 searches a second, by arithmetic.
