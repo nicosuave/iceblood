@@ -33,6 +33,9 @@ priv struct Local {
     priv slots: u64,
     /// The scan whose job is running, for [[fetch]] to tag requests with.
     priv scan: u64 = 0,
+    /// Reads of adjacent units, held back by [[fetch]] while `gathering` to go out as one request.
+    priv gathering: bool = false,
+    priv gathered: Vec<Parked> = [],
     /// Whether this worker only decodes, and leaves requests to others as an [[Errand]]: see [[objstore.Crew]].
     priv helper: bool = false,
 }
@@ -51,10 +54,14 @@ priv enum Then {
     Footer { file: u64, had: Loaded, tail: u64 }
     /// A footer another scan will want.
     Keep { url: str, size: u64, tail: u64 }
+    /// Deletion vectors another scan will want.
+    Vectors { url: str }
     Index { file: u64, meta: parquet.FileMetaData, had: Loaded }
     /// Bloom filters that may rule out some of `units`.
     Blooms { file: u64, units: Vec<Unit> }
     Work { run: Run }
+    /// Reads of several units of a file that share their requests.
+    Batch { parts: Vec<Parked> }
     /// The footers and row indexes of an ORC file's stripes.
     Stripes { file: u64, orc: orc.File, had: Loaded }
     /// The start of an Avro file.
@@ -379,6 +386,7 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         let plan: view Plan = plans[out.len()]
         let total: ScanStats = w.stats
         total.add(plan.stats)
+        for f in plan.files { if !f.deleted.is_empty() { total.deleted_bytes += f.deleted.portable_size() } }
         total.files = plan.file_count()
         total.past_bar += ends[out.len()].barred
         out.push(ScanResult<S> { sink: move w.sink, tables: move w.tables, stats: total, urls: if plan.spec.place is .Some(_) { [f.url.clone() for f in plan.files] } else { [] }, whole: plan.whole.clone() })
@@ -425,6 +433,8 @@ priv fn work<C, S: Sink<C>>(
                 }
             }
         }
+        // Sleepers were woken for what is offered, and a worker with requests goes on receiving.
+        if !ran && !over.all(|x: bool| -> bool { x }) && !(io.is_busy() && pool.crew.has_sleepers()) { ran = help_ahead(pool) }
         if ran {
             if resting { pool.crew.get_up() }
             resting = false
@@ -539,7 +549,17 @@ priv fn step<C, S: Sink<C>>(
                     run_local(mut w, shared, from.at, plan, pool, move u)?
                     finish(lock, 0)
                 } else {
+                    let more: Vec<Unit> = []
+                    if !net.helper && start == std.u64.MAX && plan.spec.order is .None && u.avro is .None {
+                        let slots: u64 = std.num.clamp(io.stats.bulk_limit / pool.callers(), 1, net.slots)
+                        let free: u64 = (slots - std.num.min(net.asked, slots)) * pool.callers()
+                        let longest: u64 = request_length(io)
+                        more = lock.with(|mut s: State| -> Vec<Unit> { neighbours(mut s, u, free, longest) })
+                    }
+                    net.gathering = more.len() > 0
                     start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move u)?
+                    for x in move more { start_unit(mut w, shared, mut io, mut net, lock, from.at, plan, pool, move x)? }
+                    if net.gathering { send_gathered(mut io, mut net, lock, from.at)? }
                 }
             } catch { e => give_up(lock, e) }
         }
@@ -728,6 +748,10 @@ priv fn send_out(lock: std.sync.Mutex<State>, move e: Errand) {
 /// Starts `p`'s fetch and keeps it until the bytes land.
 priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, move p: Parked) needs { std.sys.Dns } fails { ScanError } {
     if net.helper { return send_out(lock, .Fetch { url: url.clone(), what: move p }) }
+    if net.gathering && p.then is .Work { .. } {
+        net.gathered.push(move p)
+        return
+    }
     let id: u64 = net.free.try_pop() ?? net.parked.len()
     if id == net.parked.len() { net.parked.push(.None) }
     io.submit(id, url, p.into.at) catch { e => fail .Store { error: e.clone() } }
@@ -737,6 +761,52 @@ priv fn fetch(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>
     q.scan = net.scan
     net.parked[id] = .Some(move q)
     lock.with(|mut s: State| { s.in_flight += 1 })
+}
+
+/// Takes further units of `u`'s file off the queue when more units are queued than the `free` connections could carry
+/// one by one: enough of them to spread the queue over those connections, up to `longest` bytes together.
+priv fn neighbours(mut s: State, u: Unit, free: u64, longest: u64) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let queued: u64 = s.ready.len() + 1
+    if queued <= free { return out }
+    let each: u64 = (queued - 1) / std.num.max(free, 1) + 1
+    let bytes: u64 = live_bytes(u, true) + live_bytes(u, false)
+    while out.len() + 1 < each && s.ready.len() > 0 {
+        let next: view Unit = s.ready[s.ready.len() - 1]
+        bytes += live_bytes(next, true) + live_bytes(next, false)
+        if next.file != u.file || bytes > longest { break }
+        if s.ready.try_pop() is .Some(x) { out.push(move x) }
+        s.begun += 1
+    }
+    out
+}
+
+/// Sends the gathered reads, as shared requests where that takes fewer of them.
+priv fn send_gathered(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str) needs { std.sys.Dns } fails { ScanError } {
+    net.gathering = false
+    let parts: Vec<Parked> = std.mem.take(mut net.gathered)
+    let wanted: Vec<objstore.Range> = []
+    for p in parts { for i in 0..p.into.at.offs.len() { wanted.push(objstore.Range { off: p.into.at.offs[i], len: p.into.at.lens[i] }) } }
+    let at: objstore.ReadPlan = objstore.plan_reads(wanted, REQUEST_COST, MAX_REQUEST)
+    if at.offs.len() < wanted.len() { return fetch(mut io, mut net, lock, url, Parked { into: load(at), then: .Batch { parts: move parts } })? }
+    for p in move parts { fetch(mut io, mut net, lock, url, move p)? }
+}
+
+/// Gives every part of a landed batch its bytes.
+priv fn take_apart(move parts: Vec<Parked>, l: Loaded, scan: u64) -> Vec<Parked> {
+    let out: Vec<Parked> = []
+    for given in move parts {
+        let p: Parked = move given
+        p.scan = scan
+        let bytes: Vec<u8> = objstore.zeroed(p.into.at.total)
+        for i in 0..p.into.at.offs.len() {
+            let n: u64 = p.into.at.lens[i]
+            if l.at.locate(p.into.at.offs[i], n) is .Some(from) { objstore.copy_into(mut bytes, p.into.at.ats[i], l.bytes[from..from + n]) }
+        }
+        p.into.bytes = move bytes
+        out.push(move p)
+    }
+    out
 }
 
 /// Waits up to `wait` ms for the network and shares whatever landed.
@@ -757,16 +827,24 @@ priv fn land(mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<St
         }
         q.into.bytes = move f.bytes
         let scan: u64 = q.scan
-        let slot: Option<Parked> = .Some(move q)
+        let Parked { into, then, fill, .. } = move q
+        let ready: Vec<Parked> = match move then {
+            .Batch { parts } => take_apart(move parts, into, scan),
+            t => [Parked { into: move into, then: move t, fill: move fill, scan: scan }],
+        }
         locks[scan].with(|mut s: State| {
             s.in_flight -= 1
-            if std.mem.replace(mut slot, .None) is .Some(x) { s.landed.push(move x) }
+            while ready.try_pop() is .Some(x) { s.landed.push(move x) }
         })
     }
 }
 
 /// Reads the end of `f` into the cache, unless it is there.
 priv fn fetch_ahead(mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, pool: objstore.Pool, f: Coming, opt: ScanOptions) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns } fails { ScanError } {
+    if f.parts.len() > 0 {
+        if pool.cache.missing(f.url, f.parts) == 0 { return done_ahead(lock) }
+        return fetch(mut io, mut net, lock, f.url, Parked { into: load(objstore.plan_reads(f.parts, objstore.BLOB_GAP, MAX_REQUEST)), then: .Vectors { url: f.url.clone() } })?
+    }
     let n: u64 = tail_length(io, f.size, f.beside, opt)
     if pool.cache.get(f.url) is .Some(b) {
         // The footer is there, but columns that a later scan starts with may not be.
@@ -926,6 +1004,10 @@ priv fn resume<C, S: Sink<C>>(
             if l.bytes.len() == size && size > KEEP_WHOLE { pool.data.keep(url, l.at, move l.bytes) }
             done_ahead(lock)
         }
+        .Vectors { url } => {
+            pool.cache.keep(url, l.at, move l.bytes)
+            done_ahead(lock)
+        }
         .Index { file, meta, had } => {
             if l.keep { cache.keep(url, l.at, l.bytes.clone()) }
             let all: Loaded = joined(l, had)
@@ -946,6 +1028,8 @@ priv fn resume<C, S: Sink<C>>(
             if l.keep { pool.data.keep(url, l.at, move l.bytes) }
         }
         .Head { file } => head_landed(mut io, mut net, lock, plan, file, l.bytes)?,
+        // Taken apart when it landed.
+        .Batch { .. } => {}
         .Work { run } => {
             let r: Run = move run
             if r.u.avro is .Some(_) { return avro_landed(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, move l)? }
@@ -1318,11 +1402,7 @@ priv fn start_unit<C, S: Sink<C>>(
             w.stats.early += 1
             w.stats.memory_bytes += l.total()
             let r: Unit = move u
-            let paged: u64 = pool.paged(url, plan.files[r.file].frozen)
-            let ran: Result<(), parquet.Error> = l.with<Result<(), parquet.Error>>(|b: [u8], at: objstore.ReadPlan| -> Result<(), parquet.Error> {
-                let src = parquet.Source { bytes: b, kept: pool.pages }
-                try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.file].tallies, mut r, paged, src, at, src, at, .Whole)
-            })
+            let ran: Result<(), parquet.Error> = try run_kept(mut w, shared, lock, url, plan, pool, mut r, l)
             l.free()
             if ran is .Err(e) {
                 if e != .DictionaryNotFetched { fail parquet_error(url, e) }
@@ -1373,6 +1453,17 @@ priv fn start_unit<C, S: Sink<C>>(
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move run, wanted)?
 }
 
+/// Runs a unit whose bytes are all in `l`, from the data cache.
+priv fn run_kept<C, S: Sink<C>>(mut w: Worker<S>, shared: C, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, mut u: Unit, l: objstore.Look) needs { std.sys.Fs } fails { parquet.Error } {
+    let paged: u64 = pool.paged(url, plan.files[u.file].frozen)
+    let ahead: Option<u64> = offer_ahead(lock, plan, pool, url, u, .Whole, paged)
+    defer withdraw_ahead(pool, ahead)
+    l.with<Result<(), parquet.Error>>(|b: [u8], at: objstore.ReadPlan| -> Result<(), parquet.Error> {
+        let src = parquet.Source { bytes: b, kept: pool.pages }
+        try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[u.file].tallies, mut u, paged, src, at, src, at, .Whole)
+    })?
+}
+
 /// Whether that changes anything.
 priv fn set_warm(lock: std.sync.Mutex<State>, now: bool) -> bool { lock.with(|mut s: State| -> bool { std.mem.replace(mut s.warm, now) != now }) }
 
@@ -1412,7 +1503,11 @@ priv fn read_run<C, S: Sink<C>>(
         w.stats.memory_bytes += std.u64.saturating_sub(f.at.total, coming)
     }
     r.held += n
-    lock.with(|mut s: State| { s.memory += n })
+    let all: u64 = lock.with(|mut s: State| -> u64 {
+        s.memory += n
+        s.memory
+    })
+    w.stats.fetched_most = std.num.max(w.stats.fetched_most, all)
     let p = Parked { into: move into, then: .Work { run: move r }, fill: move fill }
     // It is all in memory, or every column is missing from the file.
     if coming == 0 { return resume(mut w, shared, mut io, mut net, lock, plan, pool, move p)? }
@@ -1473,7 +1568,23 @@ priv fn run_landed<C, S: Sink<C>>(
     let frozen: bool = plan.files[r.u.file].frozen
     let before: u64 = if r.pass == .Deliver { 0 } else { live_bytes(r.u, false) }
     let whole: bool = r.pass == .Whole
+    if whole && frozen && r.early.keep && r.early.at.total <= pool.data.limit() / 8 && gains_ahead(lock, plan, r.u, .Whole) {
+        // Other workers can only help with what is in the cache.
+        let at: objstore.ReadPlan = r.early.at.clone()
+        let landed: Loaded = std.mem.replace(mut r.early, nothing())
+        pool.data.keep(url, landed.at, move landed.bytes)
+        let l: objstore.Look = pool.data.look(url, [objstore.Range { off: at.offs[i], len: at.lens[i] } for i in 0..at.offs.len()])
+        let here: bool = l.missing.len() == 0
+        let ran: Result<(), parquet.Error> = if here { try run_kept(mut w, shared, lock, url, plan, pool, mut r.u, l) } else { .Ok(()) }
+        l.free()
+        if ran is .Err(e) { fail parquet_error(url, e) }
+        if here { return close_run(lock, pool, url, frozen, move r) }
+        lock.with(|mut s: State| { s.memory -= r.held })
+        return start_unit(mut w, shared, mut io, mut net, lock, url, plan, pool, move r.u)?
+    }
     let paged: u64 = pool.paged(url, frozen)
+    let ahead: Option<u64> = offer_ahead(lock, plan, pool, url, r.u, r.pass, paged)
+    defer withdraw_ahead(pool, ahead)
     let early = parquet.Source { bytes: r.early.bytes, kept: pool.pages }
     let ran: Result<(), parquet.Error> = if whole {
         try run_unit(mut w, shared, plan.spec, plan.sets, plan.files[r.u.file].tallies, mut r.u, paged, early, r.early.at, early, r.early.at, r.pass)
