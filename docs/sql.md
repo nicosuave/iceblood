@@ -228,7 +228,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
-- Subqueries inside lambdas and map-producing aggregate functions
+- Subqueries inside lambdas
 
 ### Planner limits
 
