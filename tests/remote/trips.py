@@ -25,14 +25,14 @@ class Store(BaseHTTPRequestHandler):
             d=u.path.strip('/'); p=q['prefix'][0]; out=''
             for n in sorted(os.listdir(f'{R}{d}/{p}')) if os.path.isdir(f'{R}{d}/{p}') else []:
                 s=os.stat(f'{R}{d}/{p}{n}'); when=time.strftime('%Y-%m-%dT%H:%M:%S.000Z',time.gmtime(s.st_mtime))
-                out+=f'<Contents><Key>{escape(p+n)}</Key><LastModified>{when}</LastModified><ETag>"1"</ETag><Size>{s.st_size}</Size></Contents>'
+                out+=f'<Contents><Key>{escape(p+n)}</Key><LastModified>{when}</LastModified><ETag>"{s.st_mtime_ns}"</ETag><Size>{s.st_size}</Size></Contents>'
             return self.answer(200,f'<ListBucketResult>{out}</ListBucketResult>'.encode())
         f=R+urllib.parse.unquote(u.path).strip('/')
         if not os.path.isfile(f): return self.answer(404,b'')
-        b=open(f,'rb').read(); r=self.headers.get('Range')
-        if not r: return self.answer(200,b)
+        b=open(f,'rb').read(); r=self.headers.get('Range'); tag={'ETag':f'"{os.stat(f).st_mtime_ns}"'}
+        if not r: return self.answer(200,b,tag)
         a,z=r[6:].split('-'); a,z=(len(b)-int(z),len(b)-1) if a=='' else (int(a),min(int(z or len(b)),len(b)-1)); a=max(a,0)
-        self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}'})
+        self.answer(206,b[a:z+1],{'Content-Range':f'bytes {a}-{z}/{len(b)}',**tag})
 class Server(ThreadingHTTPServer): request_queue_size=256; handle_error=lambda *a: None
 srv=Server(('127.0.0.1',0),Store); srv.daemon_threads=True; threading.Thread(target=srv.serve_forever,daemon=True).start()
 ENV={'PATH':os.environ['PATH'],'HOME':ROOT,'AWS_ENDPOINT_URL':f'http://127.0.0.1:{srv.server_port}','AWS_ACCESS_KEY_ID':'x','AWS_SECRET_ACCESS_KEY':'y','AWS_REGION':'us-east-1'}
@@ -79,12 +79,12 @@ LOG.clear(); temp=(make+both).format('temp'); run_all(temp); made=len(waves())
 LOG.clear(); a=run_all(temp+ask_views); check('views: answer',a,total(4000)); check('views: waits',len(waves())-made,1)
 # The same kept in the folder: each depth is first looked for as tables, then as views in two waits, and the files come last.
 run_all((make+both).format(''),R+'wh'); LOG.clear(); a=run_all(ask_views); check('kept views: answer',a,total(4000)); check('kept views: waits',len(waves()),7)
-# A server that has opened a table before asks in one wait whether it changed and for its metadata file.
+# Speculative execution: with cached metadata, validation runs concurrently with the scan.
 def ask(port,sql):
     LOG.clear(); b=urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}/v1/query',data=sql.encode()).read()
     return [f'{x},{y}' for r in pa.ipc.open_stream(b).read_all().to_pylist() for x,y in [r.values()]],waves()
 s=socket.socket(); s.bind(('127.0.0.1',0)); port=s.getsockname()[1]; s.close()
-served=subprocess.Popen([BIN,'serve','--no-init','--listen',f'127.0.0.1:{port}','--folder','s3://wh','--queries','1'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+served=subprocess.Popen([BIN,'serve','--no-init','--listen',f'127.0.0.1:{port}','--folder','s3://wh','--queries','1','--allow-paths'],env=ENV,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 try:
     for _ in range(100):
         try: socket.create_connection(('127.0.0.1',port),.2).close(); break
@@ -100,6 +100,17 @@ try:
     for n in 'v1.metadata.json','v2.metadata.json','version-hint.text': os.remove(m+n)
     a,_=ask(port,q); check('no hint: answer',a,['1999002,2002']); a,w=ask(port,q); check('no hint, again: answer',a,['1999002,2002']); check('no hint, again: waits',len(w),1)
     t.append(more); a,_=ask(port,q); check('no hint, a new version: answer',a,['1999003,2003'])
+    # Cached metadata, uncached data: validation and the data read share one round trip.
+    LISTS=False; t=table('wide',1,600000); ask(port,'select count(*),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
+    # Parquet file overwritten in place.
+    f="read_parquet('s3://wh/plain/p0.parquet')"; q=f'select sum(a),count(*) from {f}'; a,_=ask(port,q); check('a file: answer',a,total(1000)); a,w=ask(port,q); check('a file, again: answer',a,total(1000)); check('a file, again: waits',len(w),1)
+    pq.write_table(pa.table({'a':pa.array([7]*1000,pa.int64())}),R+'wh/plain/p0.parquet'); a,_=ask(port,q); check('a file written over: answer',a,['7000,1000'])
+    # Read-after-write: every query must see the commit before it, including after failed speculation.
+    t=table('busy',1,10); old=[]
+    for k in range(30):
+        t.append(more); shutil.copy(R+t.metadata_location[5:],R+f'wh/busy/metadata/v{k+2}.metadata.json'); open(R+'wh/busy/metadata/version-hint.text','w').write(str(k+2))
+        for _ in range(1+k%3): old+=[a for a in ask(port,'select count(a),1 from busy')[0] if a!=f'{11+k},1']
+    check('thirty commits: old answers',old,[])
 finally: served.kill(); served.wait()
 # Files that aren't the table's are read early for nothing.
 d=R+'wh/few/data/'; one=[n for n in os.listdir(d) if n.endswith('.parquet')][0]
