@@ -1,0 +1,224 @@
+/// Aggregates over a table that is joined to a grouping of itself by the grouping's keys, as in TPC-H Q18: orders with a
+/// quantity over 300 are found by one grouping of lineitem, and then lineitem is read again to add up the quantity of these.
+/// For one key, all rows of the table meet the same rows of the other tables. So the sum over the join is the sum of the
+/// grouping's own sums over a join with it, whether or not the other tables are unique, and the second scan isn't needed.
+///
+/// This is the eager aggregation of Yan and Larson ("Eager Aggregation and Lazy Aggregation", VLDB 1995), made only where the
+/// grouping is there already. DuckDB 2.0.1 scans the table twice.
+namespace engine
+
+/// Applies it all over the statement.
+priv fn regroup_all(mut s: Statement) {
+    let columns: Vec<ColumnInfo> = std.mem.replace<Vec<ColumnInfo>>(mut s.columns, [])
+    s.plan = regrouped(s.plan, mut columns)
+    for p in mut s.shared { p = regrouped(p, mut columns) }
+    for q in mut s.params { q.plan = regrouped(q.plan, mut columns) }
+    s.columns = move columns
+}
+
+priv fn regrouped(p: Plan, mut columns: Vec<ColumnInfo>) -> Plan {
+    let q: Plan = p.over([regrouped(i, mut columns) for i in p.inputs()])
+    let .Aggregate { input, agg } = q else { return q }
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.aggs.len() == 0 { return q }
+    let mine: AggInfo = agg.clone()
+    let below: Plan = input.clone()
+    if input is .Project { input: i, items } {
+        let from: Vec<u64> = [id for (id, _) in items]
+        let to: Vec<exec.Ex> = [e.clone() for (_, e) in items]
+        mine.keys = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+        mine.aggs = [exec.Agg { arg: [e.replace(from, to) for e in a.arg], filter: [e.replace(from, to) for e in a.filter], ..a } for a in agg.aggs]
+        below = i.clone()
+    }
+    let .Region { inner: reg } = below else { return q }
+    for t in 0..reg.parts.len() {
+        if !(reg.parts[t] is .Scan { .. }) { continue }
+        for i in 0..reg.parts.len() + reg.hung.len() {
+            if i == t { continue }
+            if without_scan(reg, mine, t, i, mut columns) is .Some(out) { return out.clone() }
+        }
+    }
+    q
+}
+
+/// The aggregation `agg` over `reg` without its scan `t`, whose aggregates come from input `i`, counted through the parts and then
+/// the hung ones.
+priv fn without_scan(reg: Region, agg: AggInfo, t: u64, i: u64, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    let hung: bool = i >= reg.parts.len()
+    let grouped: Plan = if hung { reg.hung[i - reg.parts.len()].plan.clone() } else { reg.parts[i].clone() }
+    let (below, inner): (Plan, AggInfo) = grouping_of(grouped)?
+    let .Scan { table, ids, fields, filter, extra } = reg.parts[t] else { return .None }
+    let .Scan { table: table2, ids: ids2, fields: fields2, filter: filter2, extra: extra2 } = below else { return .None }
+    if table != table2 || inner.keys.len() == 0 || inner.sets.len() > 0 { return .None }
+    // The columns of the scan by those of the grouping's scan.
+    let from: Vec<u64> = []
+    let to: Vec<exec.Ex> = []
+    for (id, field) in scanned(ids, fields, extra) {
+        for (id2, field2) in scanned(ids2, fields2, extra2) {
+            if field != field2 || from.contains(id) || columns[id].tally != columns[id2].tally { continue }
+            from.push(id)
+            to.push(exec.Ex.col(id2, columns[id2].typ))
+        }
+    }
+    let asks: Vec<exec.Ex> = [e.replace(from, to) for e in filter]
+    if !asks.all(|e: exec.Ex| -> bool { filter2.contains(e) }) || !filter2.all(|e: exec.Ex| -> bool { asks.contains(e) }) { return .None }
+    // Conditions that hold in the join, with those of the semi join.
+    let all: Vec<exec.Ex> = reg.all.clone()
+    if hung {
+        let j: JoinInfo = reg.hung[i - reg.parts.len()].join.clone()
+        if j.kind != .Semi || j.nearest || !j.on.all(|e: exec.Ex| -> bool { column_pair(e) is .Some(_) }) { return .None }
+        // It joins the inner part now, which can't see what other hung joins add.
+        let seen: Vec<u64> = grouped.outputs()
+        for p in reg.parts { seen.append_move(p.outputs()) }
+        if !j.on.all(|e: exec.Ex| -> bool { e.within(seen) }) { return .None }
+        all.append_cloned(j.on)
+    }
+    let classes: Vec<Vec<u64>> = equal_columns(all)
+    let theirs: Vec<u64> = grouped.outputs()
+    // Each key equals the scan's column, and one of a third input: a null matches none.
+    let olds: Vec<u64> = []
+    let news: Vec<exec.Ex> = []
+    for (id, e) in inner.keys {
+        if e.op != .Col { return .None }
+        let k: u64 = shown_as(grouped, id)?
+        let own: Option<u64> = .None
+        for n in 0..from.len() { if to[n].v == e.v && ids.contains(from[n]) { own = .Some(from[n]) } }
+        let old: u64 = own?
+        if !classes.any(|c: Vec<u64>| -> bool { c.contains(k) && c.contains(old) && c.any(|x: u64| -> bool { !ids.contains(x) && !theirs.contains(x) }) }) { return .None }
+        olds.push(old)
+        news.push(exec.Ex.col(k, columns[k].typ))
+    }
+    // The rest of the join may only see the keys.
+    let others: Vec<u64> = [id for id in ids if !olds.contains(id)]
+    for e in all { if e.touches(others) { return .None } }
+    for h in reg.hung { for e in h.join.on { if e.touches(others) { return .None } } }
+    for (_, e) in agg.keys { if e.touches(others) { return .None } }
+
+    let more: Vec<exec.Agg> = []
+    let read: Vec<u64> = []
+    let last: Vec<exec.Agg> = []
+    let fresh: u64 = columns.len()
+    let made: Vec<ColumnInfo> = []
+    for a in agg.aggs {
+        if a.distinct || a.filter.len() > 0 { return .None }
+        if a.kind is .Min | .Max | .Any && !a.arg.any(|e: exec.Ex| -> bool { e.touches(ids) }) {
+            last.push(a.clone())
+            continue
+        }
+        let kind: exec.AggKind = match a.kind {
+            .Count => .Sum,
+            .Sum | .Min | .Max => a.kind,
+            _ => { return .None }
+        }
+        for e in a.arg {
+            // Columns that the grouping doesn't read would have to be read whole, and not just for the keys it leaves.
+            if !e.within(ids) || !e.within(from) || can_fail(e) { return .None }
+        }
+        let arg: Vec<exec.Ex> = [e.replace(from, to) for e in a.arg]
+        let id: u64 = fresh + made.len()
+        let there: Option<u64> = .None
+        for b in inner.aggs { if b.kind == a.kind && !b.distinct && b.filter.len() == 0 && b.arg == arg { there = .Some(b.id) } }
+        let typ: exec.Type = columns[a.id].typ
+        if there is .Some(b) {
+            if columns[b].typ != typ { return .None }
+            id = b
+        } else {
+            // This could overflow for a key that the join leaves out.
+            for e in arg { if a.kind == .Sum && e.typ is .Decimal { precision, .. } { if precision > 18 { return .None } } }
+            made.push(ColumnInfo { name: "", typ: typ })
+            more.push(exec.Agg { id: id, kind: a.kind, arg: move arg })
+        }
+        read.push(id)
+        last.push(exec.Agg { id: a.id, kind: kind, arg: [exec.Ex.col(id, typ)] })
+    }
+    columns.append_move(move made)
+
+    let out = Region { parts: [], hung: [], all: [], ids: [id for id in reg.ids if !ids.contains(id)] }
+    let source: Plan = with_aggregates(grouped, more, read, columns)
+    for n in 0..reg.parts.len() { if n != t { out.parts.push(if n == i { source.clone() } else { reg.parts[n].clone() }) } }
+    if hung { out.parts.push(move source) }
+    for n in 0..reg.hung.len() {
+        if n + reg.parts.len() == i { continue }
+        let h: Hung = reg.hung[n].clone()
+        h.join.on = [e.replace(olds, news) for e in h.join.on]
+        out.hung.push(move h)
+    }
+    for e in all {
+        let x: exec.Ex = e.replace(olds, news)
+        if column_pair(x) is .Some(two) {
+            let (l, r) = two
+            if l == r { continue }
+        }
+        if !out.all.contains(x) { out.all.push(move x) }
+    }
+    let keys: Vec<(u64, exec.Ex)> = [(id, e.replace(olds, news)) for (id, e) in agg.keys]
+    // The join delivers what the aggregation reads.
+    let wanted: Vec<exec.Ex> = [e.clone() for (_, e) in keys]
+    for a in last { wanted.append_cloned(a.arg) }
+    for id in asked_columns(wanted) { if !out.ids.contains(id) { out.ids.push(id) } }
+    .Some(.Aggregate { input: .Region { inner: move out }, agg: AggInfo { keys: move keys, aggs: move last } })
+}
+
+priv fn scanned(ids: Vec<u64>, fields: Vec<u64>, extra: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = [(ids[i], fields[i]) for i in 0..ids.len()]
+    for (id, field) in extra { out.push((id, field)) }
+    out
+}
+
+/// The grouping that `p` filters and renames, with its input.
+priv fn grouping_of(p: Plan) -> Option<(Plan, AggInfo)> {
+    match p {
+        .Filter { input, .. } | .Project { input, .. } => grouping_of(input),
+        .Aggregate { input, agg } => .Some((input.clone(), agg.clone())),
+        _ => .None,
+    }
+}
+
+/// What `p` calls column `id` of the grouping in it.
+priv fn shown_as(p: Plan, id: u64) -> Option<u64> {
+    match p {
+        .Filter { input, .. } => shown_as(input, id),
+        .Project { input, items } => {
+            let below: u64 = shown_as(input, id)?
+            for (out, e) in items { if e.op == .Col && e.v.to_u64() == below { return .Some(out) } }
+            .None
+        }
+        _ => .Some(id),
+    }
+}
+
+/// `p` whose grouping computes `more` too, and which delivers its columns `read`.
+priv fn with_aggregates(p: Plan, more: Vec<exec.Agg>, read: Vec<u64>, columns: Vec<ColumnInfo>) -> Plan {
+    match p {
+        .Filter { input, all } => Plan.Filter { input: with_aggregates(input, more, read, columns), all: all.clone() },
+        .Project { input, items } => {
+            let out: Vec<(u64, exec.Ex)> = items.clone()
+            for id in read { if !out.any(|x: (u64, exec.Ex)| -> bool { x.0 == id }) { out.push((id, exec.Ex.col(id, columns[id].typ))) } }
+            Plan.Project { input: with_aggregates(input, more, read, columns), items: move out }
+        }
+        .Aggregate { input, agg } => {
+            let a: AggInfo = agg.clone()
+            a.aggs.append_cloned(more)
+            let args: Vec<exec.Ex> = []
+            for m in more { args.append_cloned(m.arg) }
+            Plan.Aggregate { input: delivering(input, asked_columns(args)), agg: move a }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Scan `p` with those of columns `asked` that so far only its filter reads.
+priv fn delivering(p: Plan, asked: Vec<u64>) -> Plan {
+    let .Scan { table, ids, fields, filter, extra } = p else { return p.clone() }
+    let out: Vec<u64> = ids.clone()
+    let from: Vec<u64> = fields.clone()
+    let rest: Vec<(u64, u64)> = []
+    for (id, field) in extra {
+        if asked.contains(id) {
+            out.push(id)
+            from.push(field)
+        } else {
+            rest.push((id, field))
+        }
+    }
+    Plan.Scan { table: table, ids: move out, fields: move from, filter: filter.clone(), extra: move rest }
+}
