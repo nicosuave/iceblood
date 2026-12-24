@@ -36,12 +36,12 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--disk-cache-size MB` | `10000` | Maximum disk cache size |
 | `--temp DIR` | system temp dir | Spill directory for temporary files |
 | `--cert PATH`, `--key PATH` | off | PEM certificate chain and private key for HTTPS |
-| `--allow-paths` | off | Allow queries to reference arbitrary paths/URLs (such as standalone Parquet/JSON files) |
+| `--allow-paths` | off | Allow statements to name arbitrary paths/URLs (such as standalone Parquet/JSON files, or a table's `location`) |
 | `--allow-writes` | off | Allow DDL/DML write statements (`COPY ... TO` requires both `--allow-paths` and `--allow-writes`) |
 
 ### Security and isolation
 
-- **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
+- **Read-only by default**: Write statements require `--allow-writes`, and direct file paths/URLs require `--allow-paths`. Without it, places in statements (`location`, `write.data.path` and the like, `add_files`, `register_table`, `staging_location`) have to be inside `--folder`, or for a table in a catalog inside its own location, and no table is written elsewhere, even if its metadata says so. Clients cannot run `ATTACH` or `USE`—catalogs are fixed at server startup via `init.sql`, `--init`, or environment variables.
 - **Authentication & TLS**: Set `ICEBLOOD_TOKEN` to require `Authorization: Bearer <token>` on all requests (mandatory when binding beyond loopback). Pass `--cert` and `--key` for HTTPS:
 
 ```sh

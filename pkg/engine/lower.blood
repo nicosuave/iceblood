@@ -47,6 +47,10 @@ pub struct Runner {
     priv picked: Map<u64, Vec<scan.FileRows>> = Map.new(),
     /// The data files and deleted rows of tables that a text index was asked about, which each question needs again.
     priv wholes: Map<u64, Option<scan.WholeTable>>,
+    /// What [[estimate]] found for shared queries so far.
+    priv guesses: Map<u64, (f64, f64)> = Map.new(),
+    /// How many operators are being run for one another now.
+    priv deep: u64 = 0,
     /// The scans whose rows are kept as they are, for others that would read the same.
     priv kept: Vec<Kept>,
     /// Files whose footers the next scan fetches on the side. See [[footers_ahead]].
@@ -262,7 +266,7 @@ priv fn store(mut r: Runner, p: Pipe, ids: Vec<u64>, pool: objstore.Pool, outlet
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     let t: u64 = stored(mut r, p, ids, pool, outlet, sorted_by)?
-    r.ctx.write_nests(t)
+    r.ctx.write_nests(t)?
     t
 }
 
@@ -465,6 +469,18 @@ priv fn set_side(kind: exec.SetKind, p: Plan, ids: Vec<u64>) -> exec.Finish {
 priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
+    if pool.stopped() { fail .Scan { error: .Cancelled } }
+    r.deep += 1
+    if r.deep > MOST_LOWERED { fail too_large("its queries read one another too many levels deep") }
+    let made: Pipe = lower_apart(mut r, p, ks, pool)?
+    r.deep -= 1
+    made
+}
+
+/// The same without counting how deep it is.
+priv fn lower_apart(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
     let apart: bool = match p {
         .Join { join, .. } => join.keeps_right() && !join.nearest,
         .Set { .. } => true,
@@ -473,17 +489,26 @@ priv fn lower(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pip
     if !apart { return lower_one(mut r, p, ks, pool)? }
     // Nothing that one side finds spares the other.
     let had: u64 = r.sure.len()
-    if p is .Set { kind: .UnionAll, .. } { note_unspared(p, mut r.sure) } else { note_tables(p, r.shared, r.made, mut r.sure) }
+    if p is .Set { kind: .UnionAll, .. } { note_unspared(p, mut r.sure) } else {
+        let seen: Vec<u64> = []
+        note_tables(p, r.shared, r.made, mut seen, mut r.sure)
+    }
     let out: Pipe = lower_one(mut r, p, ks, pool)?
     r.sure.truncate(had)
     out
 }
 
-/// Adds the tables that `p` reads to `to`, but for those that shared queries `made` already hold.
-priv fn note_tables(p: Plan, shared: Vec<Plan>, made: Vec<Option<u64>>, mut to: Vec<u64>) {
+/// Adds the tables that `p` reads to `to`, but for those that shared queries `made` already hold. Those in `seen` were
+/// looked at, as each can read the one before twice.
+priv fn note_tables(p: Plan, shared: Vec<Plan>, made: Vec<Option<u64>>, mut seen: Vec<u64>, mut to: Vec<u64>) {
     if p is .Scan { table, .. } { if !to.contains(table) { to.push(table) } }
-    if p is .Shared { query, .. } { if made[query] is .None { note_tables(shared[query], shared, made, mut to) } }
-    for i in p.inputs() { note_tables(i, shared, made, mut to) }
+    if p is .Shared { query, .. } {
+        if made[query] is .None && !seen.contains(query) {
+            seen.push(query)
+            note_tables(shared[query], shared, made, mut seen, mut to)
+        }
+    }
+    for i in p.inputs() { note_tables(i, shared, made, mut seen, mut to) }
 }
 
 /// Adds the tables that the sides of the `UNION ALL` in `p` read whichever rows the joins in them find. A table that is
@@ -507,54 +532,27 @@ fn note_unspared(p: Plan, mut to: Vec<u64>) {
 priv fn lower_one(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
-    if (p is .Set { kind: .UnionAll, .. } || has_no_ties(p)) && ks.len() == 0 && r.opt.takes(.Together) {
-        let groups: Vec<Plan> = groupings_in(mut r, p)
-        if groups.len() > 1 { return lower(mut r, grouped_together(mut r, p, groups, pool)?, ks, pool)? }
+    if (p is .Set { kind: .UnionAll, .. } | .Region { .. }) && r.opt.takes(.Together) {
+        let free: bool = p is .Set { .. } || has_no_ties(p)
+        let q: Plan = tied_together(mut r, p, !free && ks.len() == 0, pool)?
+        let groups: Vec<Plan> = if free && ks.len() == 0 { groupings_in(mut r, q) } else { [] }
+        if groups.len() > 1 { return lower(mut r, grouped_together(mut r, q, groups, pool)?, ks, pool)? }
+        return lower_by_kind(mut r, q, ks, pool)?
     }
+    lower_by_kind(mut r, p, ks, pool)?
+}
+
+/// [[lower_one]] without the concurrent aggregates of [[tied_together]] and [[grouped_together]].
+priv fn lower_by_kind(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
     match p {
         .One => Pipe { source: .One, steps: [] },
         .Stored { table, .. } => table_pipe(table),
         .Rows { ids, rows } => table_pipe(literal_rows(mut r, ids, rows, pool)?),
-        .Held { table, ids, fields } => {
-            let from: view Sheet = r.tables[table].held[0]
-            let cols: Vec<exec.Col> = []
-            for i in 0..ids.len() {
-                let c: exec.Col = from.cols[fields[i]].clone()
-                c.typ = r.columns[ids[i]].typ
-                if from.words[fields[i]].len() > 0 { c.dict = r.ctx.add_dict(from.words[fields[i]].clone()) }
-                cols.push(move c)
-            }
-            table_pipe(r.ctx.add(exec.Rows.of(from.n, move cols), ids))
-        }
-        .Scan { table, ids, fields, filter, extra } => {
-            let rest: Vec<exec.Ex> = []
-            let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
-            for id in ids { if r.picked.lookup(id) is .Some(rows) { d.spec.only = .Some(rows.clone()) } }
-            if r.opt.takes(.Keys) {
-                for k in ks {
-                    // Rows picked by place are the ones a join by place wants, and metadata says nothing of places.
-                    if r.picked.lookup(k.id) is .Some(_) { continue }
-                    let _ = apply_keys(mut d, k)
-                    cut_by_ends(r, mut d, k)
-                }
-            }
-            // Metadata knows nothing of what the scan doesn't apply.
-            d.spec.whole = r.tables[table].whole && rest.len() == 0
-            let out = Pipe { source: .Scan(move d), steps: [] }
-            with_filter(mut out, rest)
-            out
-        }
-        .Filter { input, all } => {
-            if input is .Window { input: below, calls } && r.opt.takes(.Ranks) {
-                if leaders(mut r, below, calls, all, pool)? is .Some(few) { return lower(mut r, .Filter { input: move few, all: all.clone() }, ks, pool)? }
-                if most_wanted(calls, all) is .Some(n) { if ranked_late(mut r, below, calls, all, n, pool)? is .Some(few) { return lower(mut r, .Filter { input: move few, all: all.clone() }, ks, pool)? } }
-            }
-            let out: Pipe = if input is .Window { input: below, calls } { windowed(mut r, below, calls, most_wanted(calls, all), pool)? } else if input is .Aggregate { input: below, agg } && agg.sets.len() == 0 {
-                table_pipe(aggregate(mut r, below, keeping(agg, all), ks, .None, pool)?)
-            } else { lower(mut r, input, ks, pool)? }
-            with_filter(mut out, all)
-            out
-        }
+        .Held { .. } => lower_held(mut r, p),
+        .Scan { .. } => lower_scan(r, p, ks),
+        .Filter { .. } => lower_filter(mut r, p, ks, pool)?,
         .Project { input, items } => {
             let ids: Vec<u64> = []
             let to: Vec<exec.Ex> = []
@@ -572,94 +570,178 @@ priv fn lower_one(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) ->
         .Region { inner } => run_region(mut r, inner, ks, pool)?,
         .Aggregate { input, agg } => table_pipe(aggregate(mut r, input, agg, ks, .None, pool)?),
         .Recurse { base, step, ids, step_ids, cycle } => table_pipe(recurse(mut r, base, step, ids, step_ids, cycle, pool)?),
-        .Sort { input: whole, keys, limit, offset } => {
-            // Tools ask for no rows to learn a query's columns.
-            if limit == .Some(0) { return table_pipe(literal_rows(mut r, whole.outputs(), [], pool)?) }
-            let input: Plan = if limit is .Some(n) && keys.len() == 0 { stop_after(whole, std.u64.saturating_add(n, offset)) } else { whole.clone() }
-            if limit is .Some(n) && r.opt.takes(.TextIndex) { if ranked(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
-            let few: bool = limit is .Some(_) && keys.len() > 0 && few_to_order(mut r, input, keys[0].id)
-            if limit is .Some(n) && r.opt.takes(.Winners) { if winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
-            if limit is .Some(n) && r.opt.takes(.JoinedWinners) { if joined_winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
-            if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.Bar) { input = first_groups(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
-            let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
-            let ids: Vec<u64> = input.outputs()
-            if limit is .Some(n) && keys.len() == 0 && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, n, offset, pool)?) }
-            // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
-            if limit is .Some(n) && !few && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish(mut r, from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
-            let t: u64 = store(mut r, from, ids, pool)?
-            let begin: Since = begun(r, pool)
-            let sorted: u64 = exec.sort(mut r.ctx, t, keys, limit, offset)?
-            noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
-            table_pipe(sorted)
-        }
-        .Cut { input, keys, limit, offset, percent } => {
-            let from: Pipe = lower(mut r, input, [], pool)?
-            let t: u64 = store(mut r, from, input.outputs(), pool)?
-            let begin: Since = begun(r, pool)
-            let most: Option<u64> = if percent { .Some(percent_of(limit, r.ctx.rows(t))?) } else { known_count(limit, "LIMIT")? }
-            let sorted: u64 = exec.sort(mut r.ctx, t, keys, most, known_count(offset, "OFFSET")? ?? 0)?
-            noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
-            table_pipe(sorted)
-        }
+        .Sort { .. } => lower_sort(mut r, p, ks, pool)?,
+        .Cut { .. } => lower_cut(mut r, p, ks, pool)?,
         .Window { input, calls } => windowed(mut r, input, calls, .None, pool)?,
-        .Match { input, spec } => {
-            // Keys say which rows are wanted, and a match needs those around them too.
-            let from: Pipe = lower(mut r, input, [], pool)?
-            let t: u64 = store(mut r, from, input.outputs(), pool)?
-            let begin: Since = begun(r, pool)
-            let out: u64 = exec.match_rows(mut r.ctx, t, spec, exec.MatchBy { parts: r.opt.takes(.Parts), leaps: r.opt.takes(.Leaps) })?
-            noted(mut r, "match a row pattern", begin, r.ctx.rows(out), [], pool)
-            table_pipe(out)
-        }
+        .Match { .. } => lower_match(mut r, p, ks, pool)?,
         .Unnest { input, lists, ids, place, keep } => {
             let mine: Vec<u64> = input.outputs()
             let out: Pipe = lower(mut r, input, [k.clone() for k in ks if mine.contains(k.id)], pool)?
             out.steps.push(.Unnest { lists: lists.clone(), ids: ids.clone(), types: [r.columns[i].typ for i in ids], place: place, keep: keep })
             out
         }
-        .Set { kind, left, right, ids, left_ids, right_ids } => {
-            let kl: Vec<exec.Ex> = []
-            for id in left_ids { kl.push(exec.Ex.col(id, r.columns[id].typ)) }
-            let kr: Vec<exec.Ex> = []
-            for id in right_ids { kr.push(exec.Ex.col(id, r.columns[id].typ)) }
-            let l: Pipe = lower(mut r, left, keys_through(ks, ids, kl), pool)?
-            if kind == .UnionAll {
-                let rr: Pipe = lower(mut r, right, keys_through(ks, ids, kr), pool)?
-                let parts: Vec<Pipe> = []
-                add_part(mut parts, l, kl, ids)
-                add_part(mut parts, rr, kr, ids)
-                return Pipe { source: .Union { parts: move parts, ids: ids.clone() }, steps: [] }
-            }
-            // The columns pair up by position, so both sides are collected in order.
-            let rr: Pipe = lower(mut r, right, keys_through(ks, ids, kr), pool)?
-            let b: u64 = finish(mut r, rr, set_side(kind, right, right_ids), pool)?
-            if kind is .Intersect | .Except && !has_twice(left_ids) {
-                if exec.set_join(r.ctx, kind, kl, b, right_ids)? is .Some(join) {
-                    // Grouping first means looking each row up once, however often it is there.
-                    if !all_differ(left, left_ids) { l = table_pipe(finish(mut r, l, .Aggregate { keys: left_ids.clone(), aggs: [], sets: [], grouping: [] }, pool)?) }
-                    l.steps.push(.Join { join: move join })
-                    l.steps.push(.Compute { items: [(ids[i], kl[i].clone()) for i in 0..ids.len()] })
-                    return l
-                }
-            }
-            let a: u64 = finish(mut r, l, set_side(kind, left, left_ids), pool)?
-            let from: Since = begun(r, pool)
-            let t: u64 = exec.set_op(mut r.ctx, kind, a, b)?
-            noted(mut r, short("$kind"), from, r.ctx.rows(t), [], pool)
-            table_pipe(r.ctx.alias(t, left_ids, ids))
-        }
-        .Shared { query, ids, from } => {
-            let as_made: Vec<exec.Ex> = [exec.Ex.col(f, r.columns[f].typ) for f in from]
-            let mine: Vec<Keys> = keys_through(ks, ids, as_made)
-            let t: u64 = if private_copy(mut r, query, mine) {
-                let q: Plan = r.shared[query].clone()
-                r.trace.push("shared $query, only the rows that matter here")
-                let p: Pipe = lower(mut r, q, mine, pool)?
-                store(mut r, p, q.outputs(), pool)?
-            } else { shared_table(mut r, query, [], pool)? }
-            table_pipe(r.ctx.alias(t, from, ids))
+        .Set { .. } => lower_set(mut r, p, ks, pool)?,
+        .Shared { .. } => lower_shared(mut r, p, ks, pool)?,
+    }
+}
+
+// The larger of its cases are functions of their own: a chain of queries that each wait for the next has a frame of
+// it for each, which has room for all that is in it.
+
+@cold
+priv fn lower_held(mut r: Runner, p: Plan) -> Pipe {
+    let .Held { table, ids, fields } = p else { return Pipe { source: .One, steps: [] } }
+    let from: view Sheet = r.tables[table].held[0]
+    let cols: Vec<exec.Col> = []
+    for i in 0..ids.len() {
+        let c: exec.Col = from.cols[fields[i]].clone()
+        c.typ = r.columns[ids[i]].typ
+        if from.words[fields[i]].len() > 0 { c.dict = r.ctx.add_dict(from.words[fields[i]].clone()) }
+        cols.push(move c)
+    }
+    table_pipe(r.ctx.add(exec.Rows.of(from.n, move cols), ids))
+}
+
+@cold
+priv fn lower_scan(r: Runner, p: Plan, ks: Vec<Keys>) -> Pipe needs { std.tasks.Tasks } {
+    let .Scan { table, ids, fields, filter, extra } = p else { return Pipe { source: .One, steps: [] } }
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(r.tables[table].table, table, ids, fields, extra, filter, r.columns, mut rest)
+    for id in ids { if r.picked.lookup(id) is .Some(rows) { d.spec.only = .Some(rows.clone()) } }
+    if r.opt.takes(.Keys) {
+        for k in ks {
+            // Rows picked by place are the ones a join by place wants, and metadata says nothing of places.
+            if r.picked.lookup(k.id) is .Some(_) { continue }
+            let _ = apply_keys(mut d, k)
+            cut_by_ends(r, mut d, k)
         }
     }
+    // Metadata knows nothing of what the scan doesn't apply.
+    d.spec.whole = r.tables[table].whole && rest.len() == 0
+    let out = Pipe { source: .Scan(move d), steps: [] }
+    with_filter(mut out, rest)
+    out
+}
+
+@cold
+priv fn lower_filter(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Filter { input, all } = p else { return Pipe { source: .One, steps: [] } }
+    if input is .Window { input: below, calls } && r.opt.takes(.Ranks) {
+        if leaders(mut r, below, calls, all, pool)? is .Some(few) { return lower(mut r, .Filter { input: move few, all: all.clone() }, ks, pool)? }
+        if most_wanted(calls, all) is .Some(n) { if ranked_late(mut r, below, calls, all, n, pool)? is .Some(few) { return lower(mut r, .Filter { input: move few, all: all.clone() }, ks, pool)? } }
+    }
+    let out: Pipe = if input is .Window { input: below, calls } { windowed(mut r, below, calls, most_wanted(calls, all), pool)? } else if input is .Aggregate { input: below, agg } && agg.sets.len() == 0 {
+        table_pipe(aggregate(mut r, below, keeping(agg, all), ks, .None, pool)?)
+    } else { lower(mut r, input, ks, pool)? }
+    with_filter(mut out, all)
+    out
+}
+
+@cold
+priv fn lower_sort(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Sort { input: whole, keys, limit, offset } = p else { return Pipe { source: .One, steps: [] } }
+    // Tools ask for no rows to learn a query's columns.
+    if limit == .Some(0) { return table_pipe(literal_rows(mut r, whole.outputs(), [], pool)?) }
+    let input: Plan = if limit is .Some(n) && keys.len() == 0 { stop_after(whole, std.u64.saturating_add(n, offset)) } else { whole.clone() }
+    if limit is .Some(n) && r.opt.takes(.TextIndex) { if ranked(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
+    let few: bool = limit is .Some(_) && keys.len() > 0 && few_to_order(mut r, input, keys[0].id)
+    if limit is .Some(n) && r.opt.takes(.Winners) { if winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
+    if limit is .Some(n) && r.opt.takes(.JoinedWinners) { if joined_winners(mut r, input, keys, n, offset, pool)? is .Some(t) { return table_pipe(t) } }
+    if limit is .Some(n) && keys.len() > 0 && r.opt.takes(.Bar) { input = first_groups(mut r, input, keys[0], std.u64.saturating_add(n, offset), pool)? }
+    let from: Pipe = lower(mut r, input, if limit is .None && offset == 0 { ks.clone() } else { [] }, pool)?
+    let ids: Vec<u64> = input.outputs()
+    if limit is .Some(n) && keys.len() == 0 && from.source is .Scan(d) && r.stats[d.table].partly { return table_pipe(rows_by_turns(mut r, from, ids, n, offset, pool)?) }
+    // Any rows of a scan do for a plain limit. Those of a table may be in an order worth keeping.
+    if limit is .Some(n) && !few && (keys.len() > 0 || from.source is .Scan(_)) { return table_pipe(finish(mut r, from, .Top { ids: move ids, keys: keys.clone(), limit: n, offset: offset }, pool)?) }
+    let t: u64 = store(mut r, from, ids, pool)?
+    let begin: Since = begun(r, pool)
+    let sorted: u64 = exec.sort(mut r.ctx, t, keys, limit, offset)?
+    noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
+    table_pipe(sorted)
+}
+
+@cold
+priv fn lower_cut(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Cut { input, keys, limit, offset, percent } = p else { return Pipe { source: .One, steps: [] } }
+    let from: Pipe = lower(mut r, input, [], pool)?
+    let t: u64 = store(mut r, from, input.outputs(), pool)?
+    let begin: Since = begun(r, pool)
+    let most: Option<u64> = if percent { .Some(percent_of(limit, r.ctx.rows(t))?) } else { known_count(limit, "LIMIT")? }
+    let sorted: u64 = exec.sort(mut r.ctx, t, keys, most, known_count(offset, "OFFSET")? ?? 0)?
+    noted(mut r, "sort by ${std.text.join(["#${k.id}" for k in keys], ", ")}", begin, r.ctx.rows(sorted), [], pool)
+    table_pipe(sorted)
+}
+
+@cold
+priv fn lower_match(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Match { input, spec } = p else { return Pipe { source: .One, steps: [] } }
+    // Keys say which rows are wanted, and a match needs those around them too.
+    let from: Pipe = lower(mut r, input, [], pool)?
+    let t: u64 = store(mut r, from, input.outputs(), pool)?
+    let begin: Since = begun(r, pool)
+    let out: u64 = exec.match_rows(mut r.ctx, t, spec, exec.MatchBy { parts: r.opt.takes(.Parts), leaps: r.opt.takes(.Leaps) })?
+    noted(mut r, "match a row pattern", begin, r.ctx.rows(out), [], pool)
+    table_pipe(out)
+}
+
+@cold
+priv fn lower_set(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Set { kind, left, right, ids, left_ids, right_ids } = p else { return Pipe { source: .One, steps: [] } }
+    let kl: Vec<exec.Ex> = []
+    for id in left_ids { kl.push(exec.Ex.col(id, r.columns[id].typ)) }
+    let kr: Vec<exec.Ex> = []
+    for id in right_ids { kr.push(exec.Ex.col(id, r.columns[id].typ)) }
+    let l: Pipe = lower(mut r, left, keys_through(ks, ids, kl), pool)?
+    if kind == .UnionAll {
+        let rr: Pipe = lower(mut r, right, keys_through(ks, ids, kr), pool)?
+        let parts: Vec<Pipe> = []
+        add_part(mut parts, l, kl, ids)
+        add_part(mut parts, rr, kr, ids)
+        return Pipe { source: .Union { parts: move parts, ids: ids.clone() }, steps: [] }
+    }
+    // The columns pair up by position, so both sides are collected in order.
+    let rr: Pipe = lower(mut r, right, keys_through(ks, ids, kr), pool)?
+    let b: u64 = finish(mut r, rr, set_side(kind, right, right_ids), pool)?
+    if kind is .Intersect | .Except && !has_twice(left_ids) {
+        if exec.set_join(r.ctx, kind, kl, b, right_ids)? is .Some(join) {
+            // Grouping first means looking each row up once, however often it is there.
+            if !all_differ(left, left_ids) { l = table_pipe(finish(mut r, l, .Aggregate { keys: left_ids.clone(), aggs: [], sets: [], grouping: [] }, pool)?) }
+            l.steps.push(.Join { join: move join })
+            l.steps.push(.Compute { items: [(ids[i], kl[i].clone()) for i in 0..ids.len()] })
+            return l
+        }
+    }
+    let a: u64 = finish(mut r, l, set_side(kind, left, left_ids), pool)?
+    let from: Since = begun(r, pool)
+    let t: u64 = exec.set_op(mut r.ctx, kind, a, b)?
+    noted(mut r, short("$kind"), from, r.ctx.rows(t), [], pool)
+    table_pipe(r.ctx.alias(t, left_ids, ids))
+}
+
+@cold
+priv fn lower_shared(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let .Shared { query, ids, from } = p else { return Pipe { source: .One, steps: [] } }
+    let as_made: Vec<exec.Ex> = [exec.Ex.col(f, r.columns[f].typ) for f in from]
+    let mine: Vec<Keys> = keys_through(ks, ids, as_made)
+    let t: u64 = if private_copy(mut r, query, mine) {
+        let q: Plan = r.shared[query].clone()
+        r.trace.push("shared $query, only the rows that matter here")
+        let p: Pipe = lower(mut r, q, mine, pool)?
+        store(mut r, p, q.outputs(), pool)?
+    } else { shared_table(mut r, query, [], pool)? }
+    table_pipe(r.ctx.alias(t, from, ids))
 }
 
 /// Whether the keys `ks` leave so little of shared query `query` that computing that much beats

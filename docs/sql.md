@@ -215,6 +215,8 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
 - Subqueries inside lambdas and map-producing aggregate functions
 
+Queries that would grow too large to plan fail with an error that says what is too large: over 3 million expressions once views are filled in, 10,000 terms in a row of `AND` or `OR` (an `IN` list can be longer), 1,000 other operators in a row, about 80 to 120 `WITH` queries that each group, sort or join the one before, or values in more than 60 lists and structs. The same goes for what names stand for: aliases that use earlier ones, `COLUMNS` and macros can come to 500,000 expressions in one select list, and macros and variables to a million in a statement. Parentheses, subqueries and other expressions can be 200 deep in one another, fewer where each level takes two, such as `CASE`.
+
 ## `VARIANT`
 
 The `VARIANT` type stores arbitrary semi-structured values using the Parquet/Iceberg Variant binary encoding.

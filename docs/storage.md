@@ -61,9 +61,10 @@ Secrets for a catalog use `TYPE iceberg`; for `TYPE s3`, `r2`, `gcs`, and `azure
 | `STAGE_CREATE_TABLES` | `true` or `false` — whether to stage table creation |
 | `PURGE_REQUESTED` | `true` or `false` — whether `DROP TABLE` requests file purge |
 | `READ_ONLY` | Refuse every statement that would change the catalog |
+| `ALLOW_LOCAL_FILES` | `true` or `false` (default) — whether the catalog's tables may be files on this machine. Always allowed for a catalog on `localhost` |
 | `SECRET` | Name of a `CREATE SECRET` entry to inherit settings from. For Glue and S3 Tables this can be a `TYPE s3` secret, whose keys then sign the requests |
 
-With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. It is a client-side guard, not access control; enforce read-only access with credentials.
+With `READ_ONLY`, queries still work, as do maintenance procedures that only read and those called with `dry_run => true`. Any other statement that targets a table, view, or namespace of the catalog is refused before it reads or writes anything. Within a session, registering a table loaded from a `READ_ONLY` catalog in another catalog, or removing its files through one, is refused as well. `READ_ONLY` is a client-side guard, not access control; enforce read-only access with credentials.
 
 #### DuckDB Iceberg documentation compatibility
 
@@ -133,6 +134,8 @@ Name resolution rules:
 - **With an attached catalog**: `catalog.namespace.table`, `namespace.table` (in the active catalog), or `table` (in the active catalog and namespace).
 - **With `--folder`**: `orders` maps to `<folder>/orders`, and `sales.orders` maps to `<folder>/sales/orders`. Table versions are read from `metadata/version-hint.text`; if absent, iceblood lists the `metadata/` directory to find the latest metadata file. In an object store it also lists `metadata/` and `data/` to prefetch manifests and footers. `LIST` permission is optional and only improves latency.
 - **Quoted paths and URLs**: Double-quoted or single-quoted paths/URLs can reference a directory-backed Iceberg table directly, or standalone [Parquet](parquet.md) and [JSON](json.md) files.
+- **Replacing local files**: Local data files are mapped into memory while they are read. Replace one by writing a new file and renaming it over the old one. Cutting a file short or writing over it in place while a query reads it can end the process (`SIGBUS`), which also stops a server.
+- **Damaged or hostile files**: What a file says about itself is held against its size before memory is set aside, and a file that claims far more than its bytes can hold is refused as damaged or too large. Real files don't come near these limits: a manifest or an ORC footer may unpack to 16 MB plus 200 times its size (a manifest to 1 GB at most), a packed JSON or CSV file to 256 MB plus 200 times its size, and a row group may have 67,108,864 rows. A query can still ask for more memory than there is, so give a server that reads files from others a limit of its own (a container or `ulimit -v`).
 - **No catalog and no `--folder`**: Bare table names fail with `no catalog is attached`; standalone Parquet/JSON paths and catalog-less queries (such as `SELECT 1`) still work.
 
 ## Object stores

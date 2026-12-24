@@ -52,6 +52,57 @@ priv fn open_leveled_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, 
     LeveledPage { encoding: h.encoding, in_buf: in_buf, levels_in_buf: false, reps: (0, a), defs: (a, z), vals: if in_buf { (0, size - z) } else { (z, size) } }
 }
 
+/// A page with more entries than this has its levels read so many at a time. A few bytes can stand for millions, and
+/// each takes 16 once it is read.
+priv const MOST_AT_ONCE: u64 = 262_144
+priv const PIECE: u64 = 65_536
+
+/// The levels of a page of many entries, read bit by bit.
+priv struct LevelRuns {
+    priv src: Vec<u8>,
+    priv reps: RleState,
+    priv defs: RleState,
+    /// Where the bytes of `reps` end and those of `defs` start.
+    priv mid: u64,
+    /// Rows that start in the page, and whether it begins in the middle of one.
+    priv rows: u64,
+    priv inside: bool = false,
+}
+
+/// Decodes the next `n` levels of either kind into `reps` and `defs`.
+priv fn LevelRuns.next(mut r: LevelRuns, n: u64, mut reps: Vec<u32>, mut defs: Vec<u32>) fails { Error } {
+    ensure_u32_len(mut reps, n)?
+    ensure_u32_len(mut defs, n)?
+    rle_fill(r.src[0..r.mid], mut r.reps, n, mut reps.slice_mut(0, n))?
+    rle_fill(r.src[0..r.src.len()], mut r.defs, n, mut defs.slice_mut(0, n))?
+}
+
+/// The levels in `raw` of `n` entries, once all of them have been seen to be good. Finds which entries are there too.
+priv fn open_runs(raw: [u8], p: LeveledPage, n: u64, repeats: u32, levels: u32, mut bits: Vec<u64>) -> (LevelRuns, u64) fails { Error } {
+    let src: Vec<u8> = raw[p.reps.0..p.reps.1].to_vec()
+    let mid: u64 = src.len()
+    src.push_bytes(raw[p.defs.0..p.defs.1])
+    let r = LevelRuns { src: move src, reps: levels_from(0, level_width(repeats)), defs: levels_from(mid, level_width(levels)), mid: mid, rows: 0 }
+    let start: (RleState, RleState) = (r.reps, r.defs)
+    let (reps, defs): (Vec<u32>, Vec<u32>) = ([], [])
+    let (at, there, rows): (u64, u64, u64) = (0, 0, 0)
+    while at < n {
+        let k: u64 = std.num.min(n - at, BATCH)
+        r.next(k, mut reps, mut defs)?
+        there += mark_highest(defs, levels, at, mut bits)?
+        if at == 0 { r.inside = reps[0] != 0 }
+        for x in reps {
+            if x > repeats { fail .InvalidRle }
+            if x == 0 { rows += 1 }
+        }
+        at += k
+    }
+    r.reps = start.0
+    r.defs = start.1
+    r.rows = rows
+    (move r, there)
+}
+
 /// As [[prepare_data_page]], keeping both kinds of levels in `sc`.
 priv fn prepare_leveled_page(hdr: PageHeader, body: [u8], codec: CompressionCodec, repeats: u32, mut sc: QueryScratch) -> PreparedPage fails { Error } {
     let n: u64 = data_page_num_values(hdr)?
@@ -60,15 +111,21 @@ priv fn prepare_leveled_page(hdr: PageHeader, body: [u8], codec: CompressionCode
     let defs: Vec<u32> = std.mem.take(mut sc.level_codes)
     let p: LeveledPage = open_leveled_page(hdr, body, codec, repeats, mut sc)?
     let raw: [u8] = if p.levels_in_buf { sc.page_buf } else { body }
+    sc.runs = .None
+    if n > MOST_AT_ONCE {
+        let bits: Vec<u64> = std.mem.take(mut sc.def_bits)
+        bitset_reset(mut bits, n, false)?
+        let (runs, there) = open_runs(raw, p, n, repeats, sc.levels, mut bits)?
+        sc.def_bits = move bits
+        sc.runs = .Some(move runs)
+        sc.repeat_codes = move reps
+        sc.level_codes = move defs
+        return PreparedPage { num_values: n, non_null: there, all_valid: there == n, encoding: p.encoding, in_page_buf: p.in_buf, val_start: p.vals.0, val_len: p.vals.1 - p.vals.0 }
+    }
     if repeats > 0 { read_levels(raw[p.reps.0..p.reps.1], n, repeats, mut reps)? } else { zeros(mut reps, n) }
     if sc.levels > 0 { read_levels(raw[p.defs.0..p.defs.1], n, sc.levels, mut defs)? } else { zeros(mut defs, n) }
-    let there: u64 = 0
     bitset_reset(mut sc.def_bits, n, false)?
-    for i in 0..n {
-        if defs[i] != sc.levels { continue }
-        sc.def_bits[i >> 6] = sc.def_bits[i >> 6] | (1u64 << (i & 63))
-        there += 1
-    }
+    let there: u64 = mark_highest(defs, sc.levels, 0, mut sc.def_bits)?
     sc.repeat_codes = move reps
     sc.level_codes = move defs
     PreparedPage { num_values: n, non_null: there, all_valid: there == n, encoding: p.encoding, in_page_buf: p.in_buf, val_start: p.vals.0, val_len: p.vals.1 - p.vals.0 }
@@ -105,6 +162,8 @@ pub struct RowCursor {
     /// Where the rows that [[RowCursor.read]] gave start and end.
     pub at: u64 = 0,
     pub end: u64 = 0,
+    /// Entries of the current page that are still to be decoded.
+    priv more: u64 = 0,
     priv ids: Vec<u32>,
     priv valid: Vec<u64>,
 }
@@ -126,7 +185,7 @@ pub fn RowCursor.skip(mut c: RowCursor, file: Source, n: u64, mut names: StrTabl
     let left: u64 = n
     // The rows already decoded, then whole pages when their rows are known.
     left -= c.pass(left)
-    while left > 0 && c.at == c.reps.len() && c.cur.pages.len() > 0 {
+    while left > 0 && c.at == c.reps.len() && c.more == 0 && c.cur.pages.len() > 0 {
         let k: u64 = c.cur.page_at
         while k < c.cur.pages.len() && c.cur.pages[k].rows == 0 { k += 1 }
         if k == c.cur.pages.len() { fail .Truncated }
@@ -150,7 +209,7 @@ pub fn RowCursor.skip(mut c: RowCursor, file: Source, n: u64, mut names: StrTabl
 @overflow(wrap)
 priv fn RowCursor.pass(mut c: RowCursor, n: u64) -> u64 {
     // The last row may go on in the next page unless an index says that pages start with a row.
-    let whole: bool = c.cur.pages.len() > 0 || c.cur.rows_left == 0
+    let whole: bool = c.more == 0 && (c.cur.pages.len() > 0 || c.cur.rows_left == 0)
     let k: u64 = 0
     let i: u64 = c.at
     while k < n && i < c.reps.len() {
@@ -183,7 +242,7 @@ pub fn RowCursor.read(mut c: RowCursor, file: Source, n: u64, mut names: StrTabl
             }
             i += 1
         }
-        if i < c.reps.len() || (k == n && (c.cur.pages.len() > 0 || c.cur.rows_left == 0)) { break }
+        if i < c.reps.len() || (k == n && c.more == 0 && (c.cur.pages.len() > 0 || c.cur.rows_left == 0)) { break }
         let used: u64 = c.at
         c.next_page(file, mut names)?
         i -= used
@@ -192,7 +251,27 @@ pub fn RowCursor.read(mut c: RowCursor, file: Source, n: u64, mut names: StrTabl
     c.rows_left -= n
 }
 
-/// Decodes one more page, after dropping the entries that are used up.
+/// Goes to the next page and checks where its rows start.
+priv fn RowCursor.open_page(mut c: RowCursor, file: Source, first: bool) fails { Error } {
+    cursor_next_page(mut c.cur, file)?
+    cursor_materialize(mut c.cur, file)?
+    let n: u64 = c.cur.page_left
+    c.more = n
+    if c.cur.mode == .Absent || n == 0 { return }
+    let rows: u64 = 0
+    let inside: bool = false
+    if c.cur.sc.runs is .Some(r) {
+        rows = r.rows
+        inside = r.inside
+    } else {
+        inside = c.cur.sc.repeat_codes[0] != 0
+        if c.cur.pages.len() > 0 { for x in c.cur.sc.repeat_codes[0..n] { if x == 0 { rows += 1 } } }
+    }
+    if inside && (first || c.cur.pages.len() > 0) { fail .InvalidPage }
+    if c.cur.pages.len() > 0 && rows != c.cur.pages[c.cur.page_at - 1].rows { fail .InvalidPage }
+}
+
+/// Decodes one more page, or a piece of a large one, after dropping the entries that are used up.
 @overflow(wrap)
 priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable) fails { Error } {
     if c.at > 0 {
@@ -203,10 +282,13 @@ priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable)
         c.at = 0
         c.end = 0
     }
-    let first: bool = c.reps.len() == 0
-    cursor_next_page(mut c.cur, file)?
-    cursor_materialize(mut c.cur, file)?
-    let n: u64 = c.cur.page_left
+    if c.more == 0 {
+        let first: bool = c.reps.len() == 0
+        c.open_page(file, first)?
+    }
+    let pieces: bool = c.cur.sc.runs is .Some(_) || c.cur.mode == .Absent
+    let n: u64 = if pieces { std.num.min(c.more, PIECE) } else { c.more }
+    c.more -= n
     if c.cur.mode == .Absent {
         // Rows that nobody asks for, one entry each.
         for _ in 0..n {
@@ -215,14 +297,13 @@ priv fn RowCursor.next_page(mut c: RowCursor, file: Source, mut names: StrTable)
             c.words.push(0)
             if c.high.len() > 0 { c.high.push(0) }
         }
-        c.cur.page_left = 0
+        c.cur.page_left -= n
         return
     }
-    if n > 0 && c.cur.sc.repeat_codes[0] != 0 && (first || c.cur.pages.len() > 0) { fail .InvalidPage }
-    if c.cur.pages.len() > 0 {
-        let rows: u64 = 0
-        for i in 0..n { if c.cur.sc.repeat_codes[i] == 0 { rows += 1 } }
-        if rows != c.cur.pages[c.cur.page_at - 1].rows { fail .InvalidPage }
+    if std.mem.replace(mut c.cur.sc.runs, .None) is .Some(given) {
+        let r: LevelRuns = move given
+        r.next(n, mut c.cur.sc.repeat_codes, mut c.cur.sc.level_codes)?
+        c.cur.sc.runs = .Some(move r)
     }
     c.reps.reserve(n)
     c.defs.reserve(n)
