@@ -29,6 +29,7 @@ sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.bl
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
 sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/; s/^\(priv const LINED_BYTES: u64 = \).*/\164/; s/^\(priv const LINED_ENDS: u64 = \).*/\116/; s/^\(priv const STRETCH_OF_NEW: u64 = \).*/\15/' pkg/parquet/unite.blood
 sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/' pkg/parquet/strings.blood
+sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\12/' pkg/parquet/cursor.blood
 sed -i 's/^\(priv const MAX_LISTED: u64 = \).*/\116/; s/^\(priv const LOOKED: u64 = \).*/\1512/' pkg/exec/table.blood
 sed -i 's/^\(priv const SPARSE_WORDS: u64 = \).*/\164/' pkg/engine/region.blood
 sed -i 's/^\(priv const BIG_SCAN: f64 = \).*/\11000.0/; s/^\(priv const MOST_TEXTS: u64 = \).*/\150/' pkg/engine/region.blood
