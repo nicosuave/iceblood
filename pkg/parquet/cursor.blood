@@ -28,6 +28,8 @@ priv enum PageMode {
 pub struct Source {
     pub bytes: [u8],
     pub kept: [pages.Cache],
+    /// Counts what large pages take.
+    pub room: Option<[Room]> = .None,
 }
 
 /// What a cursor did, for `EXPLAIN ANALYZE`-style accounting.
@@ -65,8 +67,10 @@ pub struct PageRef {
 }
 
 /// What decoding a chunk needs to know from the footer.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub struct ChunkSpec {
+    /// For errors.
+    pub name: str = "",
     pub codec: CompressionCodec,
     pub phys_type: PhysicalType,
     pub optional: bool,
@@ -156,6 +160,8 @@ pub struct ColumnCursor {
     priv chunk_home: u64,
     priv dict_home: u64,
     priv sc: QueryScratch,
+    priv name: str,
+    priv held: Held = Held {},
     pub stats: CursorStats,
 }
 
@@ -166,6 +172,7 @@ pub fn chunk_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { Er
     if rep == .Repeated { fail .UnsupportedSchema { msg: "repeated columns are not supported" } }
     let .Some(cm) = meta.row_groups[rg].columns[col].meta_data else { fail .InvalidPage }
     ChunkSpec {
+        name: meta.leaves[col].name.clone(),
         codec: cm.codec,
         phys_type: meta.leaves[col].phys_type,
         optional: rep == .Optional,
@@ -183,6 +190,7 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { 
     let leaf: view LeafColumn = meta.leaves[col]
     if cm.num_values < 0 { fail .InvalidPage }
     ChunkSpec {
+        name: meta.leaves[col].name.clone(),
         codec: cm.codec,
         phys_type: leaf.phys_type,
         optional: leaf.levels > 0,
@@ -239,6 +247,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         chunk_home: spec.home,
         dict_home: spec.home,
         sc: QueryScratch.new(),
+        name: spec.name.clone(),
         stats: CursorStats {},
     }
     c.sc.levels = spec.levels
@@ -263,7 +272,7 @@ pub fn cursor_open_pages(bytes: [u8], spec: ChunkSpec, dict: (u64, u64), move pa
     let rows: u64 = 0
     for p in pages {
         if p.fetched && (p.at > bytes.len() || p.len > bytes.len() - p.at) { fail .Truncated }
-        if p.rows > MAX_RG_ROWS - rows { fail .SizeLimit }
+        if p.rows > MAX_RG_ROWS - rows { fail .SizeLimit { what: "rows in a row group", size: p.rows, most: MAX_RG_ROWS } }
         rows += p.rows
     }
     if rows != spec.rows { fail .InvalidPage }
@@ -334,6 +343,11 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
     let blen: u64 = dh.compressed_page_size.to_u64()
     let body: [u8] = file.bytes[c.dict_body..c.dict_body + blen]
     let size: u64 = if c.codec == .Uncompressed { 0 } else { dh.uncompressed_page_size.to_u64() }
+    if dh.dictionary is .Some(d) {
+        // It is unpacked, taken apart, and its values have 8 bytes each for a number or a place.
+        let most: u64 = dh.uncompressed_page_size.to_u64() * 2 + d.num_values.to_u64() * 8
+        c.held.dict = file.take(c.held.dict, most, c.name, c.dict_home)?
+    }
     let wanted: bool = ask_kept(file, c.codec, c.file, c.dict_home, size, true, mut c.sc, mut c.stats)
     if c.pt is .FixedLenByteArray | .Double | .Float | .Int96 {
         let .Some(d) = dh.dictionary else { fail .InvalidDictionary }
@@ -387,6 +401,12 @@ priv fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, si
     f == .Wanted
 }
 
+priv fn page_encoding(h: PageHeader) -> Option<Encoding> {
+    if h.data_v1 is .Some(d) { return .Some(d.encoding) }
+    if h.data_v2 is .Some(d) { return .Some(d.encoding) }
+    .None
+}
+
 /// Bytes that come out of decompressing a data page.
 priv fn unpacked_size(h: PageHeader) -> u64 {
     let n: u64 = h.uncompressed_page_size.to_u64()
@@ -419,6 +439,11 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     }
     let .Some(hdr) = c.hdr else { fail .InvalidPage }
     let body: [u8] = file.bytes[c.body..c.body + c.body_len]
+    // Encodings that are rewritten as plain values, and those that become numbers of 8 bytes, booleans by way of codes.
+    let twice: bool = page_encoding(hdr) is .Some(.DeltaByteArray | .DeltaLengthByteArray | .ByteStreamSplit)
+    let words: bool = c.rowed || page_encoding(hdr) is .Some(.Rle | .DeltaBinaryPacked | .DeltaByteArray | .DeltaLengthByteArray) || c.pt == .Boolean || c.change != .None
+    let need: u64 = (if c.codec == .Uncompressed { 0 } else { hdr.uncompressed_page_size.to_u64() }) + (if twice { hdr.uncompressed_page_size.to_u64() } else { 0 }) + (if words { data_page_num_values(hdr)? * 12 } else { 0 })
+    c.held.page = file.take(c.held.page, need, c.name, c.home)?
     let wanted: bool = ask_kept(file, c.codec, c.file, c.home, unpacked_size(hdr), false, mut c.sc, mut c.stats)
     let pp: PreparedPage = if c.rowed { prepare_rowed_page(hdr, body, c.codec, mut c.sc)? } else if c.leveled { prepare_leveled_page(hdr, body, c.codec, c.repeats, mut c.sc)? } else { prepare_data_page(hdr, body, c.codec, c.optional, mut c.sc)? }
     if wanted && pp.in_page_buf { file.kept[0].keep(c.file, c.home, c.sc.page_buf) }
@@ -444,14 +469,18 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         if pp.encoding == .ByteStreamSplit {
             plain_from_split(src, plain_width(c.pt, c.width)?, pp.non_null, mut plain)?
         } else if c.pt == .FixedLenByteArray && pp.encoding == .DeltaByteArray {
-            plain_from_delta_strings(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
+            let s: SharedStrings = shared_strings(src, pp.non_null, mut c.sc.delta_vals)?
+            c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
+            plain_from_delta_strings(src, s, c.sc.delta_vals, mut plain)
             drop_lengths(mut plain, plain_width(c.pt, c.width)?)?
         } else if c.pt != .ByteArray {
             fail .UnsupportedEncoding { code: encoding_code(pp.encoding) }
         } else if pp.encoding == .DeltaLengthByteArray {
             plain_from_delta_lengths(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
         } else {
-            plain_from_delta_strings(src, pp.non_null, mut c.sc.delta_vals, mut plain)?
+            let s: SharedStrings = shared_strings(src, pp.non_null, mut c.sc.delta_vals)?
+            c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
+            plain_from_delta_strings(src, s, c.sc.delta_vals, mut plain)
         }
         c.sc.dict_buf = std.mem.replace(mut c.sc.page_buf, move plain)
         c.mode = .Plain

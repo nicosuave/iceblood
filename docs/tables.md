@@ -167,6 +167,7 @@ Query historical snapshots, tags, or branches using Spark, Trino, or DuckDB synt
 SELECT * FROM orders VERSION AS OF 5781947118336215154;        -- snapshot ID, branch, or tag
 SELECT * FROM orders TIMESTAMP AS OF '2026-12-01 09:00:00';    -- snapshot current at timestamp (UTC)
 SELECT * FROM orders AT (TAG => 'audit');                      -- VERSION, TIMESTAMP, BRANCH, or TAG
+SELECT * FROM orders AS o AT (VERSION => 5781947118336215154); -- alias before AT, as in DuckDB, or after
 SELECT * FROM orders.branch_dev;                               -- also .tag_<name>, .snapshot_id_<id>, .at_timestamp_ms_<ms>
 ```
 

@@ -11,5 +11,6 @@ The scripts make their own small tables in the temporary directory.
 - `frames.py BIN SEED N [ROWS]`: random window calls with `GROUPS`, `EXCLUDE`, `IGNORE NULLS`, `DISTINCT` and an order of their own.
 - `collate.py BIN SEED N`: random filters, joins, groups, sorts and windows over text with `COLLATE` against DuckDB.
 - `catalog.py BIN`: differential test of `information_schema`, `duckdb_tables()` and similar functions, and `PRAGMA table_info`.
+- `coerce.py BIN [-v]`: implicit and explicit casts between all pairs of types, over constants and `VARCHAR` columns. `-v` lists what only iceblood accepts.
 - `rowid.py BIN SEED N`: randomized differential test of `rowid` in `SELECT`, `DELETE`, `UPDATE`, and `MERGE` over a multi-file table with file pruning.
 - `session.py BIN`: scripts with `SET`, variables, macros, types, sequences, prepared statements, temporary tables, and `DESCRIBE` or `query()` in `FROM` against DuckDB, and what has to be refused. `-v` shows the errors.
