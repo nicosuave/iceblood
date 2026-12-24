@@ -21,6 +21,7 @@ tables large enough for every core's paths would take too long to compare.
 
 `late_keys.sql`, over TPC-DS, is a grouping whose keys come back only after 510,000 other rows, so that a worker's
 table is always full before anything repeats. Pass this folder as `QUERIES` to time it.
+`sums_by_order.sql`, over TPC-H, groups by a column that the table is sorted by.
 
 `skewed_mk.py FROM TO` makes a TPC-H lake with a few very common customers and parts out of a plain one, such as
 that of `tests/sql-compare/tpch_sf10_mk.py`. TPC data has no such keys of its own.

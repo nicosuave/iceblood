@@ -1,0 +1,202 @@
+/// A region taken one scan at a time, so that others can run theirs along with it: see together.blood.
+namespace engine
+
+priv struct Steps {
+    priv w: Work,
+    /// Whether the small inputs have run.
+    priv settling: bool = false,
+    /// The order the inputs were to be joined in when it was last weighed.
+    priv old: Option<Tree> = .None,
+    /// Whether that order stays, since two inputs are left and one of them has been put in a table to be joined to.
+    priv fixed: bool = false,
+    /// The order for what is left, once nothing has to run before it, and the inputs it numbers.
+    priv order: Option<(Tree, Vec<u64>)> = .None,
+    priv ask: Option<Ask> = .None,
+}
+
+/// Something to run before the region can go on: the columns `ids` of `from` in a table.
+priv struct Ask {
+    priv from: Pipe,
+    priv ids: Vec<u64>,
+    priv what: Asked,
+}
+
+priv enum Asked {
+    /// An input, which these keys filtered.
+    Input { at: u64, keys: Vec<Keys> }
+    /// The inputs in the set `of`, joined.
+    Build { of: u64 }
+    /// An input that is joined on some other way than by an inner join, whose keys filter nothing.
+    Hung { at: u64 }
+}
+
+priv fn run_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let s: Steps = start_region(mut r, reg, ks, pool)?
+    loop {
+        next_step(mut r, mut s, pool)?
+        let .Some(a) = s.ask.clone() else { break }
+        let t: u64 = store(mut r, a.from, a.ids, pool)?
+        take_step(mut r, mut s, t, pool)?
+    }
+    end_region(mut r, move s, pool)?
+}
+
+priv fn start_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.Pool) -> Steps
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    // An equality with a column of a hung input holds only once that is joined on, as any other condition with one.
+    let late: Vec<u64> = []
+    for h in reg.hung { late.append_copy(h.plan.outputs()) }
+    let pairs: Vec<exec.Ex> = [e.clone() for e in reg.all if !e.touches(late)]
+    let w = Work { inputs: [], classes: equal_columns(pairs), others: [], keys: ks.clone(), ids: reg.ids.clone(), renamed: [], sizes: [] }
+    for p in reg.parts {
+        let (n, raw) = estimate(mut r, p)
+        w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: n, raw: raw, cuts: [1.0 for _ in w.classes], gone: false })
+    }
+    for h in reg.hung {
+        let (n, raw) = estimate(mut r, h.plan)
+        w.inputs.push(Input { plan: h.plan.clone(), ids: h.plan.outputs(), join: .Some(h.join.clone()), table: .None, rows: n, raw: raw, cuts: [1.0 for _ in w.classes], gone: false })
+    }
+    if w.inputs.len() > 60 { fail unsupported("joining more than 60 tables at once") }
+    // Keys from outside hold for every equal column.
+    for k in ks {
+        if class_of(w, k.id) is .Some(c) { for id in w.classes[c] { if id != k.id {
+            let x: Keys = k.clone()
+            x.id = id
+            w.keys.push(move x)
+        } } }
+    }
+    for e in reg.all {
+        if column_pair(e) is .Some(_) && !e.touches(late) { continue }
+        let mask: u64 = reads(e, w.inputs)
+        if std.u64.popcount(mask) < 2 { w.others.push((e.clone(), mask)) } else { for k in key_parts(e)? { w.others.push((k.clone(), reads(k, w.inputs))) } }
+    }
+    if r.opt.takes(.Share) { note_twins(mut r, reg.parts, w.classes) }
+    match_first(mut r, mut w, reg.all, pool)?
+    Steps { w: move w }
+}
+
+/// Finds what has to run next, which leaves [[Steps.ask]] empty when nothing has. As long as a build side has to be made
+/// first, it is, and then the order of the rest is weighed again, now that its size is known. What is made counts as one
+/// input.
+priv fn next_step(mut r: Runner, mut s: Steps, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if s.order is .Some(_) || s.ask is .Some(_) { return }
+    if !s.settling {
+        if next_early(mut r, s.w) is .Some(i) {
+            let (p, ks) = start_input(mut r, s.w, i, pool)?
+            s.ask = .Some(Ask { from: move p, ids: s.w.inputs[i].ids.clone(), what: .Input { at: i, keys: move ks } })
+            return
+        }
+        s.settling = true
+    }
+    let live: Vec<u64> = [i for i in 0..s.w.inputs.len() if !s.w.inputs[i].gone]
+    let edges: Vec<u64> = []
+    for (e, mask) in s.w.others {
+        if e.op != .Eq { continue }
+        let m: u64 = 0
+        for k in 0..live.len() { if (mask >> live[k]) & 1 == 1 { m = m | (1 << k) } }
+        edges.push(m)
+    }
+    let us: Vec<Unit> = units(r, s.w, live)
+    let t: Tree = if s.old is .Some(o) { if s.fixed { placed(o, live) } else { better_order(us, edges, placed(o, live)) } } else { order(us, edges) }
+    note_sizes(t, us, edges, live, mut s.w.sizes)
+    r.trace.push("join order ${tree_text(t, live)}")
+    let need: Option<Before> = if s.w.inputs.len() < 63 { first_before(t, mut s.w, live) } else { .None }
+    match need {
+        .None => { s.order = .Some((move t, move live)) }
+        .Some(.Match(i)) => {
+            s.old = .Some(by_input(t, live, 0, 0))
+            let (p, ks) = start_input(mut r, s.w, i, pool)?
+            s.ask = .Some(Ask { from: move p, ids: s.w.inputs[i].ids.clone(), what: .Input { at: i, keys: move ks } })
+        }
+        .Some(.Hung(i)) => {
+            s.old = .Some(by_input(t, live, 0, 0))
+            s.ask = .Some(Ask { from: input_pipe(mut r, s.w, i, pool)?, ids: s.w.inputs[i].ids.clone(), what: .Hung { at: i } })
+        }
+        .Some(.Build(b)) => {
+            let of: u64 = members_of(b, live)
+            s.fixed = live.len() == 2
+            // From here on by the numbers of the inputs, which stay the same.
+            s.old = .Some(by_input(t, live, of, s.w.inputs.len()))
+            let ids: Vec<u64> = wanted(s.w, of)
+            let p: Pipe = run_tree(mut r, mut s.w, b, live, pool)?
+            s.ask = .Some(Ask { from: move p, ids: move ids, what: .Build { of: of } })
+        }
+    }
+}
+
+/// What has to be in a table before the rest of a tree can run.
+priv enum Before {
+    /// The rows of this part.
+    Build(Tree)
+    /// An input that rows only have to match, whose keys may do all that joining it would.
+    Match(u64)
+    Hung(u64)
+}
+
+/// The first thing that running `t` would put in a table, if there is any.
+priv fn first_before(t: Tree, mut w: Work, live: Vec<u64>) -> Option<Before> {
+    match t {
+        .Leaf(_) => .None,
+        .Inner { probe, build } => {
+            if build is .Leaf(k) { if w.inputs[live[k]].table is .Some(_) { return first_before(probe, mut w, live) } }
+            if first_before(build, mut w, live) is .Some(n) { return .Some(n) }
+            .Some(.Build(build.clone()))
+        }
+        .Hang { left, unit } => {
+            let i: u64 = live[unit]
+            let .Some(j) = w.inputs[i].join else { return .None }
+            if left_first(w, i, j, members_of(left, live)) {
+                // This stays so: once the keys of the left side are known, what they leave of input `i` may look small enough
+                // to go into a table first, which costs more than having its rows look for theirs.
+                w.inputs[i].filtered = true
+                if left is .Leaf(k) { if w.inputs[live[k]].table is .Some(_) { return .None } }
+                return .Some(first_before(left, mut w, live) ?? Before.Build(left.clone()))
+            }
+            if w.inputs[i].table is .Some(_) { return first_before(left, mut w, live) }
+            if j.kind == .Semi { .Some(.Match(i)) } else { .Some(.Hung(i)) }
+        }
+    }
+}
+
+/// `t`, by the inputs' own numbers, without hung input `i`.
+priv fn without_hung(t: Tree, i: u64) -> Tree {
+    match t {
+        .Leaf(_) => t.clone(),
+        .Inner { probe, build } => .Inner { probe: without_hung(probe, i), build: without_hung(build, i) },
+        .Hang { left, unit } => if unit == i { without_hung(left, i) } else { .Hang { left: without_hung(left, i), unit: unit } },
+    }
+}
+
+/// Goes on with table `t`, which holds what was asked for.
+priv fn take_step(mut r: Runner, mut s: Steps, t: u64, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let .Some(a) = std.mem.replace<Option<Ask>>(mut s.ask, .None) else { return }
+    match a.what {
+        .Input { at, keys } => {
+            took_input(mut r, mut s.w, at, t, keys, pool)?
+            if s.w.inputs[at].gone { if s.old is .Some(o) { s.old = .Some(without_hung(o, at)) } }
+        }
+        .Hung { at } => {
+            s.w.inputs[at].table = .Some(t)
+            s.w.inputs[at].rows = r.ctx.rows(t).to_f64()
+        }
+        .Build { of } => {
+            learn_all(mut r, mut s.w, t, a.ids, of)?
+            merge_inputs(mut s.w, of, t, a.ids, r.ctx.rows(t).to_f64())
+        }
+    }
+}
+
+/// The region's rows, once nothing has to run before.
+priv fn end_region(mut r: Runner, move done: Steps, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let s: Steps = move done
+    let .Some((t, live)) = s.order.clone() else { fail wrong("a region was ended early") }
+    let out: Pipe = run_tree(mut r, mut s.w, t, live, pool)?
+    with_filter(mut out, [e.clone() for (e, mask) in s.w.others if mask == 0])
+    if s.w.renamed.len() > 0 { out.steps.push(.Compute { items: s.w.renamed.clone() }) }
+    out
+}

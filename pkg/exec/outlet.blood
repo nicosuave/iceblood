@@ -116,11 +116,20 @@ pub fn put_column(s: pqwrite.Schema, c: u64, x: Col, words: parquet.StrTable, or
 @inline
 pub fn row_at(order: Vec<u32>, i: u64) -> u64 { if order.len() == 0 { i } else { order[i].to_u64() } }
 
+@overflow(wrap)
+priv fn take_values(xs: [i64], rows: [u32], mut out: [i64]) requires rows.len() == out.len() { for i in 0..out.len() { out[i] = xs[rows[i].to_u64()] } }
+
 /// The values of `x` in the rows `at.0..at.1` of `order`.
 pub fn entries_of_rows(x: Col, order: Vec<u32>, at: (u64, u64)) -> pqwrite.Entries {
     let n: u64 = at.1 - at.0
     let e = pqwrite.Entries { rows: n }
     let nulls: bool = x.any_null()
+    // Most columns, in a loop so short that the processor fetches many values at once.
+    if !nulls && x.high.len() == 0 && order.len() > 0 {
+        e.vals = Vec.filled<i64>(n, 0)
+        take_values(x.vals, order[at.0..at.1], mut e.vals.slice_mut(0, n))
+        return e
+    }
     e.vals.reserve(n)
     for i in at.0..at.1 {
         let r: u64 = row_at(order, i)
@@ -137,34 +146,69 @@ pub fn entries_of_rows(x: Col, order: Vec<u32>, at: (u64, u64)) -> pqwrite.Entri
     e
 }
 
+/// Row groups that wait for the ones before them, and the number of the next one to go.
+priv struct Line {
+    priv waiting: Vec<(u64, Sent)>,
+    priv next: u64,
+}
+
+fn Line.send(mut l: Line, o: Outlet) {
+    let i: u64 = 0
+    while i < l.waiting.len() {
+        if l.waiting[i].0 != l.next {
+            i += 1
+            continue
+        }
+        if l.waiting.try_remove(i) is .Some(x) {
+            let (_, s) = move x
+            o.put(move s)
+        }
+        l.next += 1
+        i = 0
+    }
+}
+
 /// Sends a table's rows in order, with columns `ids`, as row groups that are encoded straight from where the rows
 /// are: [[sort]] would copy them all first. Says whether it did, which it doesn't for a table on disk.
 pub fn pour_sorted(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64>, o: Outlet) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
     if cx.on_disk(table) || keys.len() == 0 { return false }
     cx.settle([table])?
-    let r: view Rows = cx.stores[cx.tables[table].store]
     let at: Vec<u64> = places(cx, table, [k.id for k in keys])?
+    cx.cluster(table, keys, at)
+    let r: view Rows = cx.stores[cx.tables[table].store]
     let cols: Vec<u64> = places(cx, table, ids)?
     let order: Vec<u32> = sort_wide(r, keys, at, cx.dicts, dict_names(r, at), cx.workers)
-    let i: u64 = 0
-    while i < order.len() {
-        let wave: Vec<(u64, u64)> = []
-        while wave.len() < cx.workers * 8 && i < order.len() {
-            let to: u64 = std.num.min(i + o.opt.group_rows, order.len())
-            wave.push((i, to))
-            i = to
+    let groups: Vec<u64> = [k for k in 0..(order.len() + o.opt.group_rows - 1) / o.opt.group_rows]
+    // Each worker leaves what it made here, and whoever has the next row group sends all that can go. While the queue is
+    // full that one waits with the lock, and so do the others once they are done with theirs.
+    let line: std.sync.Mutex<Line> = std.sync.Mutex.new<Line>(Line { waiting: [], next: 0 })
+    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(groups, 1, |k: u64| -> bool { send_group(cx, r, cols, order, k, o, line) })
+    let _ = line.into_inner()
+    if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
+    true
+}
+
+/// Encodes row group `k` and leaves it in `line`. Says whether it could.
+priv fn send_group(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, k: u64, o: Outlet, line: view std.sync.Mutex<Line>) -> bool {
+    if o.shut.load(.Acquire) { return false }
+    let at: (u64, u64) = (k * o.opt.group_rows, std.num.min((k + 1) * o.opt.group_rows, order.len()))
+    let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try encode_sorted(cx, r, cols, order, at, o)
+    match move made {
+        .Ok(chunks) => {
+            let one: Vec<(u64, Sent)> = [(k, .Group { rows: at.1 - at.0, chunks: move chunks })]
+            line.with(|mut l: Line| -> () {
+                while one.try_pop() is .Some(x) { l.waiting.push(move x) }
+                l.send(o)
+            })
+            true
         }
-        let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map_dynamic<(u64, u64), Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, 1, |x: (u64, u64)| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> { try encode_sorted(cx, r, cols, order, x, o) })
-        if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
-        let k: u64 = 0
-        for x in move made {
-            let bad: bool = x is .Err(_)
-            o.put(match move x { .Ok(chunks) => .Group { rows: wave[k].1 - wave[k].0, chunks: move chunks }, .Err(e) => .Bad { error: e } })
-            if bad { fail .Disk { what: "the rows can't be written" } }
-            k += 1
+        // Its turn may never come, as the others stop.
+        .Err(e) => {
+            o.put(.Bad { error: e })
+            o.shut()
+            false
         }
     }
-    true
 }
 
 priv fn encode_sorted(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, at: (u64, u64), o: Outlet) -> Vec<pqwrite.Chunk> fails { pqwrite.WriteError } {
