@@ -22,7 +22,7 @@ Against `standin.py`, a small server that follows `docs/protocol.md`, answers wi
 | `check_binding.py` | Parameters of every type and shape as the driver sends them, and those that it refuses |
 | `check_leaks.py` | Memory and descriptors stay level |
 | `check_damaged.py` | Results with random bytes changed don't crash the process |
-| `check_lost_commit.py` | `08007` for a commit with a lost response and no recorded outcome. Starts its own server |
+| `check_lost_responses.py` | Lost responses: `08007` for a commit without a recorded outcome, no resend of statements that may write. Starts its own server |
 | `check_hostile.py` | Rejection of malformed Arrow dictionary batches. Starts its own server |
 | `check_old_server.py` | A server without parameters gets a clear error |
 | `check_tls.py` | TLS, untrusted certificates, tokens |
