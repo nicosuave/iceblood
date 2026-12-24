@@ -11,9 +11,32 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md), [aggregation, sorting and windows](research/aggregation-sorting-windows.md), [query optimizers](research/query-optimizer.md), [expressions, strings and JSON](research/expressions-strings-json.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research). One line each:
 
-Worker counts, idle workers and I/O apart from decoding: [CPU and I/O scheduling](research/cpu-io-scheduling.md).
+- [ClickHouse](research/clickhouse.md)
+- [StarRocks](research/starrocks.md)
+- [DuckDB](research/duckdb.md)
+- [DuckDB Iceberg](research/duckdb-iceberg.md)
+- [Full-text search](research/full-text-search.md)
+- [Vector search](research/vector-search.md)
+- [Table maintenance](research/table-maintenance.md)
+- [Row patterns](research/match-recognize.md)
+- [JIT and SQL functions](research/jit.md)
+- [Memory](research/memory.md)
+- [Object storage reads and caches](research/object-storage.md)
+- [Aggregation, sorting and windows](research/aggregation-sorting-windows.md)
+- [Query optimizers](research/query-optimizer.md)
+- [Expressions, strings and JSON](research/expressions-strings-json.md)
+- [Lakehouse engines](research/lakehouse-engines.md)
+- [Velox, Photon and DataFusion](research/velox-photon-datafusion.md)
+- [ClickHouse and StarRocks execution](research/clickhouse-starrocks-execution.md)
+- [CPU and I/O scheduling](research/cpu-io-scheduling.md)
+- [Iceberg metadata and writes](research/iceberg-metadata-writes.md)
+- [Academic papers](research/academic.md)
+
+The [design](design.md) came before them; rows that come from it say "design" and its section.
+New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too.
+Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -72,9 +95,9 @@ TPC-H SF10 `lineitem`, one file a month (84 files), cold, from SQL, on `s3sim` w
 | R20 | A second request for a read that is far later than usual | | Built, ours: not in the research. At most one in 20 requests, none within a second of a 503, and two answers share a buffer only when their ETags agree. Not before twice the time that everything on its way needs at the rate of late |
 | R21 | Memory admission by recent, large reads (SR 81513) | | Not needed: each unit's exact bytes are counted |
 | R22 | Manifest work of each query in its own lane, and cached metadata on its own CPU pool, so that a light query doesn't wait for heavy ones (SR 85402, 85611) | | Different by design: on a server each running query has an engine process of its own, with its own workers and connections. Not measured under load |
-| R23 | Reuse connections (D httpfs 343) | | Built |
+| R23 | Reuse connections (D httpfs 343) | | Built, within one worker's loop: OS2 |
 | R24 | Read ahead in one layer only (D httpfs 381), and size guesses apart from large reads (D 30498) | | Built: only the scan reads ahead, and it asks for exact ranges, so there are no blocks to size |
-| R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it can only be seen and measured on real S3, where we never ran. D's is an open pull request |
+| R25 | Pass over server addresses with small packets (D httpfs 555) | Off by default | **Set aside:** it matters only on networks with jumbo frames. D's is an open pull request |
 
 ## Worker and I/O scheduling
 
@@ -138,8 +161,8 @@ Ranked by expected gain. Sources, commits and measurements: [CPU and I/O schedul
 | I12 | Split offsets (CH 141711) | Check against the footer | **Missing** |
 | I13 | Column sizes from manifests, to know what a query needs before the footer | A hint only | Built, for files of one row group: the sizes also tell where each column should lie, so a small file's columns are asked for together with its footer (`iceberg.likely_ranges`). At most two round trips' worth of one connection's bytes a table (with four, queries whose join keys then rule out most pages lost up to 40% on a 100 MB/s link), or half as much again if the last column then fits: when not all columns fit, filtered ones come first, then numbers, which join keys may filter, then the rest. Never for a scan with a limit or an order. A wrong guess costs bytes only, because the footer decides what is used. No engine we read does this A column that is only filtered is left out if the file's bounds prove the filter, as an hour partition does for a filter on that hour |
 | I14 | The catalog plans the scan (DI 1204, 1375) | Must carry IN lists | **Dropped as a speedup after measuring:** planning a table of 50,000 files in 100 manifests takes 104 ms the first time, 35 of them one round trip, which asking the catalog costs too, and no request after that (I25, I26). It would be needed for tables whose rows or columns a catalog hides from some users, which **isn't supported** |
-| I15 | Changes between two snapshots (DI 1372) | | **Missing** |
-| I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing**, on purpose until the format settles |
+| I15 | Changes between two snapshots (DI 1372) | | Built, see U23 |
+| I16 | V4 tables (DI 1862, 1866, 1886, 1889) | File list apart from Avro, typed bounds, a vector within its entry | **Missing.** The text was merged into Iceberg's specification by December 2026 but isn't adopted yet. Reader first, see the [write-up](research/iceberg-metadata-writes.md#format-version-4) |
 | I17 | Start scans while manifests are still being read (SR 73851) | | **Partly:** where the scan has a limit that any rows meet, also behind a filter (`engine/turns.blood`): the files of the first manifests (two a worker) are scanned before the others are listed, then those of eight times as many, and so on. On purpose in turns instead of side by side, since a scan has to know its files. Not with deletes, which are matched to all files at once. Other queries read all manifests first: 50,000 files in 100 manifests take about 0.3 s of a cold 0.45 s query, of which three round trips would remain |
 | I18 | Never poll for planning's results (SR 81855) | | Built: planning waits for its reads. The scan's own scheduler still polls (H1) |
 | I19 | Estimate a scan by the rows left after pruning (D 28793) | | Built: from the files that the filter leaves (`stats.blood`) |
@@ -378,6 +401,26 @@ Read in source for [memory.md](research/memory.md), which has the commits and co
 | C15 | Unpack bits with shuffles (D 29515) | | Built, since Blood has no 64-bit integer lanes or gathers: `kernels.blood` |
 | C16 | Any filter runs before the other columns are read, not only ranges (CH `PREWHERE`; D pushes expressions into the scan as `ExpressionFilter`) | CH moves a condition only if its columns are small beside the rest, and weighs it by selectivity. A filter that can fail must not meet rows that earlier filters or deletes took away | Built: `Sink.screen`. Also covers filters on mark joins (`OR` of `EXISTS`, `IN`), which CH and D evaluate after the scan: the joins are probed on the key columns, and payload is decoded for the survivors, which repeat the probes. Skipped for a worker's later row groups once over 1/4 of 65,536 rows pass (`screen_pays`). Ranges, sets, order and deletes come first; the wait for a round trip has to pay by what earlier row groups saved, else all is fetched at once. Not for fields of structs, nor before equality deletes that are read last |
 
+## Object storage connections and caches
+
+From [object-storage.md](research/object-storage.md), which has the measurements and versions. Request planning is in [Requests and ranges](#requests-and-ranges), the caches as built are C1 to C3.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| OS1 | Open connections before a request needs them, to the regional endpoint while the catalog answers | Ours: count them towards the in-flight limit; S3 closes them after 23 s unused | **Missing:** `launch` dials when a request is due. Handshakes were 0.34 to 0.55 s of cold queries of 0.8 to 1.8 s at 100 ms RTT (`tests/remote/connections.py`) |
+| OS2 | One pool of idle connections per process (hyper-util `Pool`, keyed by scheme and authority) | Hand over only connections without a request | **Missing:** each worker's loop has its own, which cost a third handshake wave of 2 RTT |
+| OS3 | Queued request takes the first of a new and a freed connection (hyper-util `one_connection_for`) | A dial that loses completes and goes to the pool | **Missing:** a request stays with the connection it dials |
+| OS4 | One connection for all buckets of a region | Ours, after HTTP/2's coalescing rule (RFC 9113, 9.1.1): the certificate must be valid for the other host; redial on 421 | **Missing:** connections are keyed by bucket host. Works on S3 unsigned, not tested signed |
+| OS5 | DNS cache for the process, refreshed in the background, second lookup after 500 ms (Polars `CachingResolver`) | Serves stale addresses for at most 300 s | **Differs:** each loop looks up for itself and blocks on it, every 5 s at most (R18) |
+| OS6 | Hedge on another server address (S3's guidelines: new connection, new DNS lookup) | | **Partly:** R20 hedges, on any idle connection, which may lead to the same address |
+| OS7 | Hedge budget of 5% of requests, paid when a request leaves (aws-c-s3 736, open) | The budget may go negative, so a wave of hedges is paid back first | Built: `HEDGE_COST`, taken when the duplicate leaves, so no wave can overdraw it |
+| OS8 | HTTP/1.1 pipelining for small ranges | Ours: idempotent requests only, two or three deep, never behind a large body | **Missing.** On S3 8 small requests took 219 ms instead of 438. No engine or SDK read here does it |
+| OS9 | Disk cache judged by latency and size, not bandwidth ([cache replacement in cloud OLAP](https://arxiv.org/abs/2611.33977): 45 ms + 12 ms/MiB) | | **Differs:** `Disk.done_reading` compares bytes per second with the link, which undervalues small ranges |
+| OS10 | Eviction by latency saved per byte (GDSF-Latency, LARA in the same paper) | Only in scores that already correct for size: it made LFU-DA worse | **Missing**, see K9 |
+| OS11 | Result cache keyed by plan, snapshot ids and metadata file (Dremio, Databricks) | No volatile functions; per user; 20 MB a result (Dremio); 24 h (Databricks) | **Missing.** For `serve` |
+| OS12 | TLS session resumption | | **Not worth it:** S3 sends no tickets. STS and S3 Tables do, without early data, so no round trip is saved |
+| OS13 | HTTP/2 and HTTP/3 | | **Not worth it now:** S3 negotiates HTTP/1.1 only. Google Cloud Storage and Glue offer HTTP/2 |
+
 ## Data and delete files in Avro
 
 None of the write-ups covers these. The source is Iceberg Java 1.10 with Avro 1.12.
@@ -478,8 +521,6 @@ The whole write-up, with our own measurements on 1 million embeddings: [research
 
 ## Writing files
 
-Nothing on main writes data files yet. These hold for what will.
-
 | # | Technique and source | Safeguards in the source | Status |
 |---|---|---|---|
 | W1 | End a page at 20,000 rows as well as by size (CH 132180) | A sorted column otherwise makes one page a row group, and its page index skips nothing | Built: a page of `pkg/pqwrite` ends at 16,384 rows, or before that at 1 MB of text, and every file has page indexes with exact bounds |
@@ -487,7 +528,7 @@ Nothing on main writes data files yet. These hold for what will.
 | W3 | One delete file a data file, not one a partition (Iceberg's `write.delete.granularity`, DuckDB's Iceberg writer) | A scan then reads only the deletes of files that it reads; compaction has to join them | Built: `pkg/engine/erase.blood`, with whole paths as bounds. Files whose last row goes are removed instead |
 | W4 | A new deletion vector takes in all earlier position deletes of its file (Iceberg v3) | Readers skip a file's position deletes once it has a vector | Built: earlier vectors and position deletes are read through the scan's own planning and joined; the old vector is removed in the same snapshot |
 | W5 | Updated rows keep `_row_id` (Iceberg v3) | A row's id is its file's first id plus its position unless the file has the column | Built: `row_ids` in `pkg/engine/amend.blood` |
-| W6 | Row changes conflict with any commit in between (Iceberg's serializable isolation) | Iceberg fails and leaves the retry to the engine | **Differs:** the statement runs again from the new snapshot, up to 30 times |
+| W6 | Row changes conflict with any commit in between (Iceberg's serializable isolation) | Iceberg fails and leaves the retry to the engine | **Differs:** the statement runs again from the new snapshot, up to 30 times. Iceberg conflicts only with commits that touch the statement's filter or files, see MW3 |
 | W7 | A table made from a query comes to be with its first snapshot (Iceberg's staged create, `assert-create`) | Nobody sees it empty, and a failed query leaves nothing | Built: `pkg/engine/create.blood`, `new_named` in `pkg/ledger/schema.blood`. A directory's first metadata file already has the snapshot |
 | W8 | Replacing a table keeps its history and never reuses column ids (Iceberg's replace transaction) | An old snapshot read with new columns of the same ids would show wrong values | Built: `replacing` in `pkg/ledger/schema.blood`. **Differs:** Iceberg keeps the ids of columns whose names stay; all are new here |
 | W9 | Columns are changed by their ids, and only widened (Iceberg's schema evolution) | Data files stay as they are | Built: `pkg/ledger/evolve.blood`. A column that the partitions, the order or the row's identity depend on can't be dropped. `SET NOT NULL` checks the rows first, and holds only for the snapshot that it checked |
@@ -498,6 +539,29 @@ Nothing on main writes data files yet. These hold for what will.
 | W14 | A commit whose answer is lost isn't a failure (Iceberg `CommitStateUnknownException`, `checkCommitStatus`) | Files are removed only after a failure that is certain | Built: `settle` in `pkg/ledger/table.blood`. A commit is never sent twice unseen (`Request.once`): the catalog would refuse the second, and the files of the first would be removed. That happened until 2026-12-23. **Differs:** Iceberg only looks; here the same commit is sent again, which is safe since it needs the same snapshot, and once the branch has moved without it, it has failed for certain. Checked with `tests/polaris/storm.py`. **Missing:** the `Idempotency-Key` header of newer catalogs |
 | W15 | Changes to several tables in one request ([REST specification](https://github.com/apache/iceberg/blob/main/open-api/rest-catalog-open-api.yaml), `commitTransaction`) | All or none; each table with what it needs of its first version | Built: `pkg/ledger/held.blood`, `pkg/engine/turn.blood`. A statement makes its snapshot as always, on top of the one before, and only the metadata waits. A table that only got rows is redone on top of other writers, as a single insert is. Lost answers go through `settle` (W14). Without the endpoint a second table is refused, so that no transaction comes through in part. Checked with `tests/polaris/storm.py` and `tests/writes/dml_random.py --turns`. Over HTTP (`pkg/server/transactions.blood`) a transaction is pinned to one engine process, and commit outcomes are kept so that a repeated commit is idempotent. **Missing:** one moment for all tables that are read, which the REST interface has no request for |
 | W16 | Rows near each other before they are read in sorted order (radix partitioning: Manegold et al., [VLDB Journal 2000](https://doi.org/10.1007/s007780000031)) | D sorts whole rows, so that columns move with the keys | Built for sorted inserts: `exec/cluster.blood`. From a million rows on, each column is split by the highest bits of the sort key into pieces that fit the cache, and only then read in order. Not where the rows are nearly in order already. Texts of which nearly all differ are not compared across workers (`StrTable.line_up`) |
+
+## Commits and metadata layout
+
+The write-up, with measurements and all safeguards: [research/iceberg-metadata-writes.md](research/iceberg-metadata-writes.md). Numbers are PRs of apache/iceberg unless marked. Statuses are from `fee043c`, 24 December 2026.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| MW1 | Expiry keeps the schemas that live equality deletes need (19457, open) | Delete manifests are read only when a schema would go | **Missing**, a defect: after `DROP COLUMN` and `clean_expired_metadata` the table can't be read (`tests/nested/keydrop.py`) |
+| MW2 | A group chosen for file size alone is rewritten only into fewer files (19163, open) | Not for worn or oversized files, nor `rewrite-all` | **Missing**, a defect: two files of 60% of the target are rewritten on every run (`tests/writes/metadata_costs.py converge`) |
+| MW3 | A row change is validated against the snapshots since its base, and kept if none matches its filter or files (`CommitValidator`; PyIceberg, iceberg-go) | Base still an ancestor; `write.*.isolation-level`; concurrent equality deletes outside the filter of a copy-on-write (18846) | **Missing:** any commit restarts the statement (W6). An `UPDATE` of 0.8 s failed after 30 s, or took 3 to 23 s, beside appends to another partition every 0.5 s |
+| MW4 | A commit that removes files opens only their manifests (`ManifestFilterManager`) | A manifest that was merged away is looked for by partition | **Missing:** 41 manifests read for a one-row `DELETE`, one for the same `SELECT` |
+| MW5 | Manifests sorted by partition and cut by entries, outliers apart (Paimon `ManifestFileSorter`, Delta's 50,000 entries a leaf) | A limit on bytes rewritten in one commit | **Partly:** `rewrite_manifests` sorts (U12), but cuts at 8 MB only. 48,000 files, one partition asked for: 90 ms with one manifest, 17 ms with ten |
+| MW6 | Merging on commit in order, in parallel, with `commit.manifest.*` (`ManifestMergeManager`) | Only the bin with the new manifest waits for 100 | **Differs:** constants instead of the properties, all small manifests at once, so it undoes MW5 |
+| MW7 | Avro blocks of one manifest decoded by several workers, or skipped by a sidecar (Paimon `ManifestSidecar`) | Checksum; a block without coverage is read | **Missing** |
+| MW8 | Manifests kept across attempts through inherited ids (Iceberg, iceberg-rust) | Existing and deleted entries carry their own numbers; 19187 | **Missing:** every attempt writes all of them again |
+| MW9 | Added files split into manifests of 10,000, written in parallel (Iceberg) | | **Missing:** one manifest a commit and spec |
+| MW10 | Concurrent deletion vectors for one file joined (17754, open; issue 18020) | Only pure deletes, or disjoint positions; the merged Puffin file is made again on a retry | **Missing** |
+| MW11 | Sorted files merged k ways in compaction (16305, open) | Every input in exactly that order; a limit on open inputs | **Missing:** they are sorted again |
+| MW12 | Files of a finished cluster marked (Delta `ZCube`); only files at range boundaries reclustered ([WAIR](https://arxiv.org/abs/2602.23289)) | Other keys start over; a limit on debt | **Missing** (U7) |
+| MW13 | `max-file-group-input-files` (17544) | | **Missing** |
+| MW14 | `Idempotency-Key` on changing REST requests (REST specification, 18070) | No retry after the advertised lifetime | **Missing.** Lost answers are settled by looking (W14) |
+| MW15 | Bounds of a source column from a monotonic partition value (18604) | Only where the entry has none | **Missing** |
+| MW16 | Ranges on a `bucket` column expanded into values (Trino) | At most `max(4 × buckets, 1000)` values | Built |
 
 ## Bugs the sources fixed, as fixtures
 
@@ -528,6 +592,25 @@ Nothing on main writes data files yet. These hold for what will.
 | B23 | A local time within a clock change (SR 82628) | The earlier instant below, the later above | Doesn't arise: timestamps with a zone are UTC |
 
 "By reading" means no test covers it yet.
+
+## Lakehouse engines
+
+The whole write-up on Trino, Spark, Snowflake, BigQuery, Redshift, Athena and Dremio, with a ranking: [research/lakehouse-engines.md](research/lakehouse-engines.md). TR and SP stand for pull requests of Trino and Spark. Statuses are from fee043c. Techniques with rows elsewhere: I10 (partition statistics), I11 (NDVs), I17, J3, J5, K3 and P15 (predicate cache), K7 (history), K8 (fully matching row groups), K10 (aggregates per file).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| LH1 | Result cache keyed by plan and Iceberg snapshots (Dremio; Snowflake and BigQuery by query text) | Views expanded, user in the key, 20 MB at most, written after streaming completes, one writer among duplicates; no volatile functions | **Missing** |
+| LH2 | Materialized aggregates combined with the table's delta at query time (BigQuery), refreshed by snapshot (Redshift, Dremio) | Redshift: `MIN`, `MAX`, `AVG`, `DISTINCT`, outer joins and windows refresh in full | **Missing.** K10 and E3 (partial aggregates cached per data file) are the first step |
+| LH3 | Joins, grouping and windows partition by partition (Spark's storage-partitioned joins) | Same transform on both sides, one partition spec, skewed partitions split | **Missing.** One of 16 partitions needs 82 MB where the whole grouping needs over 1 GB, and 23 of 398 MB for a join |
+| LH4 | A Bloom filter for each partition of a build side too big for one (SP 59866, 60752, 61217) | Off by default; folded to the target false-positive rate; the build side must be deterministic | **Missing.** Build sides of over 4 million rows get no Bloom filter (J3) |
+| LH5 | NDVs from the nearest ancestor snapshot (Trino's `getLatestStatisticsFile`) | Parent chain only | **Missing**, see I11: one appended row brings estimates back to those without statistics |
+| LH6 | Blocks of one manifest decoded in parallel (ours) | Split at Avro's sync markers | **Missing:** 20,000 files in one manifest take 46 ms with 4 workers, in 40 manifests 21 ms |
+| LH7 | Any deterministic predicate tested on dictionaries before data pages are fetched (BigQuery) | Every page dictionary-encoded; not for predicates that can fail or are true for NULL | **Partly:** value lists are (C6, J7). `LIKE`, regular expressions and functions run once a distinct text, but after the pages are read |
+| LH8 | Wait for a runtime filter by its expected benefit (TR 32994, open) | No extra wait under 100 MB or when under half the rows go; 10 s and a quarter of the work saved at most | **Differs:** decided by table sizes, see J2 |
+| LH9 | Top-N bound as a scan filter through joins and aggregations (TR 32250, 32663, open) | Inclusive; every 50 ms at most; not for floating point | Straight over a scan built, see L2. Through joins and aggregations not compared with the source |
+| LH10 | Manifest sampling over a byte budget (TR 30942, open) | Partitioned tables only; straddling manifests first | **Not worth it here:** the scan reuses the entries that statistics decoded |
+| LH11 | Automatic indexes from the workload (Starburst Warp Speed, Snowflake Optima), closed source | Dropped when unused | **Missing**, see P15 and K3 |
+| LH12 | Millisecond timestamp bounds from Java's `add_files` (Iceberg 19319, open) | Metrics recomputed | **Loses rows** until `repair_table` is run with `repair_column_metrics => true`. Not detected |
 
 ## Optimizer and statistics
 
@@ -597,6 +680,22 @@ The whole write-up, ranked, with measurements against DuckDB 2.0.1: [research/ex
 | EX10 | `strftime` and `strptime` formats parsed once (D `StrfTimeFormat`), the date part made once for each distinct day (ours) |  | **Missing:** 1.4 to 1.9 times D's time |
 | EX11 | Choose shredded fields by what they cost too, and when compacting (ours) | The limits of C8c | **Missing.** D shreds all, which made the file a third larger than the JSON text |
 | EX12 | Narrow number types in a batch by its bounds (ROVEC) | Not between two columns | **Missing.** CPU only |
+## Velox, Photon and DataFusion
+
+The whole write-up, with the ranking and what was measured: [research/velox-photon-datafusion.md](research/velox-photon-datafusion.md). It also bears on J10, J11, L5, E2 and E3. Checks: `tests/engine-gaps`. Statuses come from runs and the code at fee043c.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| V1 | Bounds for a scan from a range condition on a computed build column, or in `EXISTS` (D dynamic filters) | Not where unmatched probe rows stay; an expression that fails gives no bound | **Missing** (J6 covers bare columns of inner joins). 40 MB read instead of 0.5. **Ours to add:** disjoint intervals passed as several ranges, as in E2 |
+| V2 | Range joins (D `PhysicalIEJoin`, `PhysicalPiecewiseMergeJoin`; DataFusion 23741, open; Databricks binning) | Nulls match nothing; NaN and signed zeros in one total order; no volatile conditions; bounded output batches | **Missing:** all pairs are formed. 1M points in 5,000 intervals take 12.8 s, D 0.14 s |
+| V3 | A semi or anti join with a residual condition stops at the first match that passes (DataFusion 28163, open) | Small rounds first: 20% slower where few candidates pass | **Missing:** time grows with the fan-out, 36 s at 10,000 matches a row against 44 ms for D, which joins distinct correlated values |
+| V4 | Footers decoded without the statistics and encodings of unneeded columns (arrow-rs `ParquetMetaDataOptions`) | Offsets of all chunks stay; a cached footer records which columns it covers | **Missing:** 1.9 µs a column chunk. 185 of 248 ms for one of 1,000 columns in 100 row groups |
+| V5 | ALP for `FLOAT` and `DOUBLE` (arrow-rs; preview in the format), and unknown encodings that fail only where they are read (ours) | Writers opt in | **Missing:** an unknown encoding in any column fails the file, in D too |
+| V6 | A partition value under `day`, `hour`, `month` or `year` proves a filter (Velox `6be32f4`) | Later runtime filters on the column stay on; a non-null value rules out nulls | **Missing:** identity partitions and column bounds only. Costs `count(*)` a footer per file where bounds are missing |
+| V7 | Page indexes requested only for row groups that survive (DataFusion 28502, open) | One request where ranges adjoin | **Missing** in `index_ranges`. Only matters where the index isn't read with the footer |
+| V8 | Input already in order isn't sorted (Velox `6e4aa83`) | 10 sampled rows first, then every neighbour | **Missing** in sorts and windows; grouping has it (L27). 366 ms against D's 218 for 10 million rows |
+| V9 | Group keys mapped to dense ids by a table of up to 100,000 values (Velox `VectorHasher`) | Rehash when it overflows | **Missing** for scattered numbers; ranges and texts pack (L17, L23) |
+| V10 | `sum`, `min` and `max` computed by the column reader (Velox `ValueHook`) | One plain column that nothing else reads | **Missing**, CPU only |
 
 ## Table maintenance
 
@@ -618,7 +717,7 @@ The whole write-up, with a list of every operation (O1 to O28) and who has it: [
 | U12 | Manifests rewritten by partition (Iceberg) | As many live files as before; numbers kept (G12) | Built, `CALL system.rewrite_manifests`. Entries keep their numbers and row ids, manifests aim at `commit.manifest.target-size-bytes`, and other writers' appends meanwhile are kept. Where Iceberg caches the entries on disk or in memory, they are held in memory |
 | U13 | Snapshots expired, then the files that only they reached (Iceberg) | G3 to G6, G10; DI 1745, 1764, 1965 | **Differs** on purpose, `CALL system.expire_snapshots`. Statistics entries with search indexes move to a snapshot that stays, on an empty one if none has room. Naming `snapshot_ids` expires only those, where Iceberg also takes old ones. One file under two names (`s3a://` and `s3://`, or through a link) counts as one. Files outside the table's own directories stay, as does everything in a table copied from elsewhere (G17). Metadata goes first, and if anything still needed can't be read, no file is removed |
 | U14 | Orphan files removed (Iceberg, CH 114324) | An age of 3 days, never under 24 hours; dry run; G7 to G10 | **Differs** on purpose, `CALL system.remove_orphan_files`. The directory is listed before the metadata is read, so what is committed in between counts as used. Under 24 hours only a dry run is allowed. Refused: another table inside the directory, a copied table (G17), and a file whose age the store doesn't tell stays |
-| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | Built: `CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `cherrypick_snapshot`, `publish_changes`, `fast_forward`, `ancestors_of`. Writing to a branch isn't there yet |
+| U15 | Rollback, cherry-pick, fast-forward, branches and tags (Iceberg) | A rollback only to an ancestor; a fast-forward only along one line | Built: `CREATE`, `REPLACE` and `DROP BRANCH` or `TAG`, `rollback_to_snapshot`, `rollback_to_timestamp`, `set_current_snapshot`, `cherrypick_snapshot`, `publish_changes`, `fast_forward`, `ancestors_of`. Writing to a branch: U24 |
 | U16 | Table and partition statistics written (Iceberg's `ComputeTableStatsSparkAction` and `PartitionStatsHandler`) | Entries of other blobs in the same snapshot are kept (G9) | Built: `CALL system.compute_table_stats` and `compute_partition_stats`, `pkg/engine/tally.blood`. Sketches are DataSketches' compact Theta ones (`pkg/puffin/theta.blood`) over the bytes that Iceberg hashes, checked hash by hash. **Differs**: columns named again replace only their own sketches. `total_record_count` stays empty, as in Iceberg, which would carry it over unchanged. Partition statistics are always made from all manifests, not from the last ones onwards |
 | U17 | Tables and partitions ranked by what a rewrite would save ([AutoComp](https://arxiv.org/abs/2504.04186), [Smart Compaction](https://arxiv.org/abs/2608.08639)) | Small gains aren't worth a rewrite; tables that were just made or are busy are passed over | Built, `CALL system.maintenance_report`, for one table: 0.7 times the files saved less 0.3 times the bytes to rewrite, each as a share of the largest. **Differs**: AutoComp counts all files under the target size and we what the rewrite would save; it scales from the smallest to the largest, which says nothing with one candidate. Only what the procedures would pick up by themselves is listed, which takes at least 5 small files and so matches Smart Compaction's rule of more than 4. **Missing**: ranking several tables, and running by itself |
 | U18 | Files added where they lie, tables registered (Iceberg's `AddFilesProcedure` and `RegisterTableProcedure`) | Files that the table has already are refused (`check_duplicate_files`); without field ids, a name mapping has to say which column is which | Built: `CALL system.add_files` and `register_table`, `pkg/engine/adopt.blood`. **Differs**: Parquet only, and only from a file or a directory, not from a Hive table |

@@ -28,6 +28,10 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `dictionaries.py ICEBLOOD BUCKETS [SEED [N]]`: random range queries on chunks whose writer gave the dictionary up part of the way, some with footers that misstate
   which pages use it, compared with DuckDB and with `--without dictionaries`, and LIMIT over such chunks in memory. Needs a running s3sim, `pyarrow` and `duckdb`.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
+- `connections.py ICEBLOOD [RTT_MS [WORKERS..]]`: connections and handshake waves of cold queries over a TLS store that limits connections as S3 does,
+  and the same queries with free handshakes. Needs `pyiceberg` and `openssl`.
+- `s3_probe.py [REGION BUCKET KEY OTHER_BUCKET]`: how real S3 treats connections: tickets, idle timeouts, requests a connection, pipelining,
+  other buckets on one connection, times by range size. Reads a public bucket without credentials.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
 - `tl.py BIN BUCKET FILE..`: cores in use and MB/s, every 50 ms.
