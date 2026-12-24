@@ -4,7 +4,15 @@
 python tests/memory/peak.py ./iceblood [--memory 700] [--slack 150] [--only 'wide join']
 ```
 
-`peak.py` runs scans, aggregations, `count(DISTINCT)`, a window, and joins over synthetic Parquet files served by HTTP, once without
+`peak.py` runs scans, aggregations, `count(DISTINCT)`, grouped `list()` and `string_agg`, a window, and joins over synthetic Parquet files served by HTTP, once without
 a limit and once with `--memory`. It samples `RssAnon` from `/proc` every 2 ms and fails if the peak is over the limit plus the
-slack, if the answers differ, or if a query that can't spill (`list()` over 16M strings) isn't refused with an out-of-memory
-error. Linux only. About a minute and a half, and 2 GB of memory.
+slack, if the answers differ, or if a query that can't spill (one `string_agg` over 16M strings) isn't refused with an out-of-memory
+error. Linux only. About two minutes, and 2 GB of memory.
+
+```sh
+python tests/memory/limits.py ./iceblood results.jsonl --tpch LAKE --tpcds LAKE --memory 1000 2000 [--only h1 ds23] [--report]
+```
+
+`limits.py` runs TPC-H and TPC-DS under each `--memory` in iceblood and in DuckDB with the same `memory_limit` and 4 threads, and
+appends time, peak `RssAnon` and answer to a file. `--report` lists the queries where iceblood fails, differs, goes over the limit by
+more than 10%, or is slower. iceblood maps local files, whose pages aren't in `RssAnon`, while DuckDB reads them into its buffers.

@@ -60,11 +60,11 @@ def query():
     tail = ' where ' + ' and '.join(where) if where else ''
     totals = rng.sample(['count(*)', f'count({q}.s)', f'sum({p}.v)', f'sum({q}.d)', f'min({q}.s)', f'max({p}.t)', f'max({q}.id)', f'avg({p}.v)',
                          f'count(distinct {q}.t)', f'count(distinct {q}.s)', f'sum({p}.v) filter ({q}.g > 3)', f'count(*) filter ({p}.v > 500)', f'min({p}.d)'], rng.randrange(1, 5))
-    end = rng.choice(['total', 'total', 'group', 'group', 'having', 'rows', 'top', 'again', 'rollup'])
+    end = rng.choice(['total', 'total', 'group', 'group', 'group', 'having', 'rows', 'top', 'again', 'rollup'])
     if end == 'total':
         return f'select {", ".join(totals)} from {source}{tail}'
     if end in ('group', 'having'):
-        key = rng.choice([f'{p}.g', f'{q}.s', f'{p}.k', f'{p}.g, {q}.t', f'{p}.v % 10'])
+        key = rng.choice([f'{p}.g', f'{q}.s', f'{p}.k', f'{q}.t', f'{q}.id', f'{p}.k, {p}.g', f'{q}.k, {p}.g', f'{p}.g, {q}.t', f'{p}.v % 10'])
         having = f' having count(*) > {rng.randrange(1, 9)}' if end == 'having' else ''
         inner = f'select {key}, {", ".join(totals)} from {source}{tail} group by {key}{having}'
         columns = [f'c{i}' for i in range(len(key.split(',')) + len(totals))]
