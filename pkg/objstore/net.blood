@@ -112,6 +112,8 @@ priv struct Meter {
 priv struct Group {
     /// When it was asked for.
     priv asked_ns: u64,
+    /// When the first of its parts had to wait for the pool's [[Gate]], or 0.
+    priv held_ns: u64 = 0,
     priv id: u64,
     priv host: u64,
     priv target: str,
@@ -175,6 +177,9 @@ priv struct Conn {
     priv dialed_ns: u64,
     priv found_ns: u64,
     priv joined_ns: u64,
+    /// When the current step of connecting began, by the loop's own clock, and whether another connection races this one. See race.blood.
+    priv step_at: u64,
+    priv raced: bool,
     priv sent_ns: u64,
     priv first_ns: u64,
     /// The next four are times by the loop's own clock, see [[own_time]]: when the request left or
@@ -224,6 +229,10 @@ pub struct Loop {
     /// Open requests allowed. Shrinks when the store throttles and creeps back.
     priv cap: u64,
     priv cap_max: u64,
+    /// The same with what this loop borrows from the others, and how many requests the pool counts for it, in all and past its share. See borrow.blood.
+    priv window: u64 = 0,
+    priv flying: u64 = 0,
+    priv lent: u64 = 0,
     priv queue: Vec<Part>,
     priv queue_at: u64,
     /// Long reads that wait for the pool's limit, in order, and the first that still does. See gate.blood.
@@ -569,6 +578,7 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
 pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
     // What stays on its way counts again once somebody drives the loop. Until then it may not keep others waiting.
     leave_gate(l)
+    settle_flying(mut l, 0)
     l.held = 0
     l.held_bytes = 0
     if may_drift(l) { return drop_others(mut l) }
@@ -597,6 +607,7 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
 
 pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
     leave_gate(l)
+    settle_flying(mut l, 0)
     let Loop { poller, conns, board, .. } = move l
     drop_board(move board)
     for c in move conns {
@@ -783,7 +794,7 @@ priv fn pass_others(mut l: Loop, c: u64, finished: bool) {
 priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     let at: u64 = own_time(l, now)
     let queue: u64 = queue_time(mut l, at)
-    let next: u64 = at + LOOK_NS
+    let next: u64 = race_dials(mut l, at, at + LOOK_NS)
     let (first, quiet): ((u64, u64), (u64, u64)) = Shared.with_mutex<Board, ((u64, u64), (u64, u64))>(l.board, |mut b: Board| -> ((u64, u64), (u64, u64)) { (usual_of(b.firsts), usual_of(b.quiets)) })
     l.firsts = first
     l.quiets = quiet
@@ -832,7 +843,7 @@ priv fn remote_signed(l: Loop, p: Part) -> bool { l.groups[p.group] is .Some(g) 
 /// has room. A request that is silent alone holds a place in the window without using the link, so its duplicate may go
 /// past the window, by an eighth.
 priv fn may_hedge(l: Loop, now: u64, alone: bool) -> bool {
-    l.credit >= HEDGE_COST && l.busy < l.cap + (if alone { std.num.max(l.cap / 8, 1) } else { 0 }) && !strained(l) && (l.throttled_ns == 0 || now - l.throttled_ns > CALM_NS)
+    l.credit >= HEDGE_COST && l.busy < std.num.max(l.cap, l.window) + (if alone { std.num.max(l.cap / 8, 1) } else { 0 }) && !strained(l) && (l.throttled_ns == 0 || now - l.throttled_ns > CALM_NS)
 }
 
 /// Whether `c`'s answer seems never to come. Such a request holds up its whole query, and there are few of them, so its
@@ -920,9 +931,12 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
     l.wall_ms = wall_ms()
     for k in 0..l.leases.len() { if l.leases[k].aws is .Some(_) { tend_aws(mut l, k, now)? } }
     tell_gate(mut l, now)
-    while l.later_at < l.later.len() && l.busy < l.cap {
+    borrow(mut l)
+    while l.later_at < l.later.len() && l.busy < l.window {
         let p: Part = l.later[l.later_at]
+        if l.busy >= l.cap && !is_brief(l, p) { break }
         if !admitted(mut l, p, now) { break }
+        if l.groups[p.group] is .Some(g) && g.held_ns > 0 { l.stats.limit_wait_ns = std.num.max(l.stats.limit_wait_ns, now - g.held_ns) }
         l.later_at += 1
         start_part(mut l, p, now)?
     }
@@ -933,10 +947,14 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
     // While requests wait for the pool's limit, more of them would only wait too.
     if l.later.len() == 0 { fan_out(mut l) }
     let i: u64 = l.queue_at
-    while i < l.queue.len() && l.busy < l.cap {
+    while i < l.queue.len() && l.busy < l.window {
         let p: Part = l.queue[i]
         if p.not_before > now {
             l.soonest_ns = std.num.min(l.soonest_ns, p.not_before)
+            i += 1
+            continue
+        }
+        if l.busy >= l.cap && !is_brief(l, p) {
             i += 1
             continue
         }
@@ -945,6 +963,11 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
         l.queue_at += 1
         i = std.num.max(i, l.queue_at)
         if weight(p) > 0 && (l.later.len() > 0 || !admitted(mut l, p, now)) {
+            if std.mem.replace(mut l.groups[p.group], .None) is .Some(old) {
+                let g: Group = move old
+                if g.held_ns == 0 { g.held_ns = now }
+                l.groups[p.group] = .Some(move g)
+            }
             l.later.push(p)
             continue
         }
@@ -954,6 +977,8 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
         l.queue.clear()
         l.queue_at = 0
     }
+    settle_flying(mut l, l.busy)
+    if l.queue.len() == 0 && l.later.len() == 0 { give_back(mut l) }
 }
 
 /// Sends `p`, or first gets the key or the signature that it needs.
@@ -1096,12 +1121,13 @@ priv fn free_slot(mut l: Loop, host: u64) -> u64 {
     if c == l.conns.len() {
         l.conns.push(Conn {
             link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
-            dialed_ns: 0, found_ns: 0, joined_ns: 0, sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, queue_ns: 0, first_n: 0, quiet_ns: 0, passed: false, over: 0, freed_turn: 0, served: 0, writing: false,
+            dialed_ns: 0, found_ns: 0, joined_ns: 0, step_at: 0, raced: false, sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, queue_ns: 0, first_n: 0, quiet_ns: 0, passed: false, over: 0, freed_turn: 0, served: 0, writing: false,
         })
     }
     l.conns[c].server = host
     l.conns[c].served = 0
     l.conns[c].dialed_ns = 0
+    l.conns[c].raced = false
     c
 }
 
@@ -1115,6 +1141,8 @@ priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
     l.servers[h].next_addr = (k + 1) % l.servers[h].addrs.len()
     let to: std.sys.SocketAddr = l.servers[h].addrs[k]
     start_clock(mut l, c, std.sys.Clock.now())
+    l.conns[c].step_at = l.conns[c].asked_at
+    l.conns[c].raced = false
     l.conns[c].rx.clear()
     l.conns[c].tx.clear()
     l.conns[c].tx_at = 0
@@ -1183,6 +1211,7 @@ priv fn connected(mut l: Loop, c: u64, move fd: std.os.Fd) needs { objstore.Host
     let h: u64 = l.conns[c].server
     l.servers[h].reached = true
     l.conns[c].joined_ns = std.sys.Clock.now()
+    end_step(mut l, c, false)
     if !l.servers[h].address.secure {
         note_connection(mut l, c, 0)
         put_link(mut l, c, Link.Plain { fd: move fd })
@@ -1258,6 +1287,7 @@ priv fn step_shake(mut l: Loop, c: u64) needs { objstore.Host } {
                         put_link(mut l, c, Link.Shaking { hs: move again })
                     }
                     .Open { stream } => {
+                        end_step(mut l, c, true)
                         note_connection(mut l, c, 0)
                         rewatch(mut l, c, stream.borrow_fd(), stream.wants_write())
                         put_link(mut l, c, Link.Tls { s: move stream })

@@ -49,6 +49,17 @@ def main():
         # The first 10,000 rows, and the number of all.
         t = e.run("select range as r from range(25000)")
         same((t["rows"], len(t["cells"]), t["cells"][-1]), (25000, 10000, "9999"))
+        # An export has all rows of a result, also those that the window didn't get, and says how many.
+        for kind, how in ("csv", "format csv, header"), ("tsv", "format csv, header, delimiter '\t'"), ("json", "format json, array"), ("parquet", "format parquet"):
+            path = os.path.join(folder, "it's out." + kind)
+            quoted = path.replace("'", "''")
+            same(e.run(f"copy (\nselect range as r from range(25000)\n) to '{quoted}' ({how})")["cells"], ["25000"])
+            if kind == "json":
+                with open(path) as f: same(len(json.load(f)), 25000)
+            elif kind == "parquet":
+                same(e.run(f"select count(*), max(r) from read_parquet('{quoted}')")["cells"], ["25000", "24999"])
+            else:
+                with open(path) as f: same(len(f.readlines()), 25001)
         e.say("Look", path=[])
         assert "t" in e.hear("Names")["tables"]
         e.say("Columns", path=["t"])

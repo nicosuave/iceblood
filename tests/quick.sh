@@ -38,6 +38,7 @@ sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/sorted_groups.py 1 150
+sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
 sql-compare/joins.py 1 400
@@ -77,6 +78,8 @@ match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
 writes/writers_race.py 20
+writes/writers_random.py 1
+writes/writers_random.py 2
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
