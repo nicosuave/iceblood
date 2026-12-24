@@ -1,6 +1,6 @@
 # bench
 
-Runs the same queries on iceblood, DuckDB and ClickHouse over the same Iceberg tables, and checks every answer.
+Runs TPC-H and TPC-DS on iceblood, DuckDB and ClickHouse over the same Iceberg tables and verifies every result set.
 
 ```sh
 blood build bench_app.main --release -o bench && blood build s3sim_app.main --release -o s3sim
@@ -11,35 +11,42 @@ blood build iceblood.main --release -o iceblood
 ./bench run --sf 1 --queries all --latency-us 50000 --conn-mbps 25 --total-mbps 100 plain
 ```
 
-`make` needs DuckDB 2.0 with its `iceberg`, `avro`, `httpfs` and `tpch` or `tpcds` extensions. DuckDB generates the rows and the Parquet files, and `pkg/lake` writes the Iceberg metadata over them.
+`make` requires DuckDB 2.0 with the `iceberg`, `avro`, `httpfs` and `tpch` or `tpcds` extensions. DuckDB generates the Parquet data files; `pkg/lake` writes the Iceberg metadata.
 
-## What is measured
+## Metrics
 
-Every engine gets the same SQL text. iceblood parses and plans it like any other query, and its time includes that.
+All engines execute identical SQL text. iceblood's latency includes parsing and planning.
 
-- **Cold**: the first run of the query in a new process. The files are in the operating system's memory on the store's side. DuckDB and ClickHouse need a statement for each table first, and it already fetches the table's metadata. That time is under **Opening**, not under Cold, which favours them: iceblood fetches all metadata during the query. Written into the query, the tables would cost DuckDB about 20 ms each.
-- **Warm**: the same query again in one process, after its first run.
-- **Process**: a whole cold process by the harness's own clock, so with starting up, loading extensions and printing.
-- **Requests and MB**: what the store counted, for each engine alike. The last command above simulates a slower link, where reading more than a query needs costs the most.
-- **Exit status**: 1 when iceblood fails a query, answers it differently, or reads over 10% more than the thriftier DuckDB when cold. `--read-limit` changes the 10%.
-- **Threads**: iceblood gets `--threads`, one for each core. DuckDB and ClickHouse get `--other-threads`, about four for each core, because theirs wait on reads and both are mostly faster that way.
-- **Engines ending in `-nocache`** keep file metadata between runs but not file contents. Compare them with each other when warm.
-- **Cache memory**: iceblood and ClickHouse each get `--cache-mb` for file contents. DuckDB can't limit its cache alone, so it keeps its default, which is more: up to 80% of the machine's memory, shared with its queries.
-- ClickHouse runs without its query condition cache, which remembers which row groups a filter matched. It runs with settings that make outer joins, rollups, `UNION` and casts of NULL mean what SQL says. It refuses TPC-DS Q47, Q49, Q57, Q66 and Q75. It still differs on TPC-H Q8, where its decimal division keeps four digits. Everything else is at its default, except that `clickhouse-local` gets room for the page cache that a server has by default.
-- **Reference answers** come from DuckDB's own tables, not from the Iceberg ones. Numbers may differ by rounding in the last printed digit or by one part in 10^9.
+| Metric | Definition |
+|---|---|
+| **Cold** | First execution in a new process, with data files in the store's OS page cache. Excludes **Opening** |
+| **Opening** | `CREATE VIEW`/`CREATE TABLE` per table in DuckDB and ClickHouse, which already fetches table metadata. Excluding it favors both; iceblood resolves all metadata during the query. Inlining the scans would cost DuckDB about 20 ms per table |
+| **Warm** | Re-execution in the same process |
+| **Process** | Wall time of a cold process, including startup, extension loading and output |
+| **Requests, MB** | Counted by the store, identically for each engine |
 
-Rounds visit the engines in a new random order each time. Pin the engines with `--cpus` and run `s3sim` on another core with `taskset`, or the store takes time from the engine being measured.
+- **Exit status**: 1 if iceblood fails a query, returns an incorrect result, or reads over 10% more bytes cold than DuckDB (`--read-limit`).
+- **Reference results** come from DuckDB native tables. Comparison tolerates rounding in the last printed digit and a relative error of 10^-9.
+- Engine order is randomized per round.
+
+## Engine configuration
+
+- **Threads**: `--threads` for iceblood (one per core) and `--other-threads` for DuckDB and ClickHouse (about four per core). Their threads block on I/O, and both are mostly faster oversubscribed.
+- **Data cache**: `--cache-mb` for iceblood and ClickHouse. DuckDB has no separate limit and keeps its default `memory_limit` (80% of RAM), shared with query execution.
+- **`-nocache` variants** cache file metadata between runs but not data. Compare them with each other when warm.
+- **ClickHouse** runs without the query condition cache and with settings for standard outer join, rollup, `UNION` and NULL cast semantics. `clickhouse-local` gets the server's default page cache size. All else is default. It rejects TPC-DS Q47, Q49, Q57, Q66 and Q75, and differs on TPC-H Q8, where decimal division is limited to scale 4.
+- **CPU isolation**: pin engines with `--cpus` and run `s3sim` on a separate core with `taskset`; otherwise the store competes with the engine for CPU.
 
 ## TLS
 
-Real stores are read over TLS, and decryption is a large part of a fast scan, so publish numbers measured with it. `s3sim` speaks plain HTTP. Run a TLS server such as nginx in front of it, on the same core, with `proxy_buffering off` and TLS 1.3 with AES-128-GCM as S3 has, and pass `--tls localhost:9443 --ca ca.pem`. All three engines then check its certificate.
+Publish numbers measured over TLS: object stores require it, and decryption is a significant share of scan CPU. `s3sim` serves plain HTTP, so terminate TLS in nginx on the store's core, with `proxy_buffering off` and TLS 1.3 with AES-128-GCM (as S3 negotiates), and pass `--tls localhost:9443 --ca ca.pem`. All three engines verify the certificate.
 
-## What this can't show
+## Limitations
 
-- Opening a connection costs no round trips here. On a real network it costs two or three with TLS, which hurts the engine that opens the most.
-- The simulated network is steady unless `--jitter-us` is set, and never drops a request.
-- iceblood is developed against this simulator. The other engines were not tuned for it.
-- iceblood refuses some queries. They are listed as failed, and a total over all queries must not leave them out silently.
+- Connection setup has no simulated latency. Over a real network it costs two to three round trips with TLS, which penalizes engines that open more connections.
+- TTFB is constant unless `--jitter-us` is set, and requests never fail.
+- iceblood is developed against this simulator; the other engines were not tuned for it.
+- Queries that iceblood rejects are reported as failures and must not be silently dropped from totals.
 
 ## Layouts
 

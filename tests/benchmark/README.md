@@ -1,18 +1,18 @@
-# Scripts around the benchmark
+# Benchmark scripts
 
-[apps/bench](../../apps/bench/README.md) runs the benchmark. These set the machine up for it and read what it prints.
+Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.md).
 
-| Script | What it does |
+| Script | Description |
 |---|---|
-| `tls.py DIR` | Starts nginx in front of `s3sim`, with a throwaway certificate, so the engines read over HTTPS |
-| `pin.py LAKE_DIR` | Keeps the lake's files in memory, so no engine waits for the store's disk |
-| `fallback.py DIR` | Rewrites Parquet files so that dictionaries overflow. `bench make --rewriter` calls it for the `fallback` layout |
-| `rank.py RESULT.md` | Ranks the queries of a `bench run` by ratio to each other engine |
-| `concurrent.py ENGINE STREAMS` | Runs TPC-H in several streams at once, checks the answers and counts what was read |
-| `conditions.py SUITE LAKE` | Runs iceblood and DuckDB on the Iceberg tables and on their plain Parquet files, with the tables' metadata at hand before the clock starts and without, at any network |
-| `memory.py` | Shows what `iceblood serve` holds in memory after each query |
+| `tls.py DIR` | Starts nginx as a TLS terminator in front of `s3sim`, with a self-signed CA |
+| `pin.py LAKE_DIR` | Pins the lake's files in the page cache, to exclude store disk I/O |
+| `fallback.py DIR` | Rewrites Parquet files to force dictionary fallback; used by `bench make --rewriter` for the `fallback` layout |
+| `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
+| `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
+| `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
+| `memory.py` | Resident memory of `iceblood serve` after each query |
 
-A full run at scale factor 10, on four cores with the store on the last one:
+Full SF10 run on four cores, with the store on the last core:
 
 ```sh
 taskset -c 3 ./s3sim --port 9100 s3root &
@@ -25,7 +25,7 @@ python3 tests/benchmark/pin.py s3root/lake/tpcds-sf10-plain &
 python3 tests/benchmark/rank.py tpcds.md
 ```
 
-Unset `HTTPS_PROXY` first, or requests to the store may go to the proxy. Pass DuckDB's real program with `--duckdb`:
-the `duckdb` command from PyPI is a Python wrapper, which adds its own start to every process. Don't build or
-test on the machine while it measures. Where extensions.duckdb.org can't be reached, the `duckdb-core-ext-*`
-packages on PyPI hold the same extensions.
+- Unset `HTTPS_PROXY`, or store requests may go through the proxy.
+- Pass a native DuckDB binary with `--duckdb`: PyPI's `duckdb` command is a Python wrapper that adds interpreter startup to every process.
+- Don't compile or run tests on the host during a measurement.
+- If extensions.duckdb.org is unreachable, install the extensions from the `duckdb-core-ext-*` packages on PyPI.
