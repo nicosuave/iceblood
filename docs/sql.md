@@ -31,6 +31,8 @@ Multiple semicolon-separated statements can be passed in a single CLI invocation
 - Column references by position in `FROM`: `SELECT #2, #1 FROM t`; in `ORDER BY`, `#1` is the first output column
 - `LIKE` and `ILIKE` with a pattern from a column or expression; list operators `@>`, `<@` (containment), and `&&` (overlap); PostgreSQL escape strings (`E'a\n'`)
 - Backtick-quoted identifiers, `FROM VALUES (1), (2) AS t(x)` without parentheses, `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses, `INTERVAL DAY TO SECOND` as a cast target, and `m.key` for `m['key']` on a `MAP`
+- `x OPERATOR(+) y`, also with a schema (`OPERATOR(pg_catalog.~)`), which binds looser than arithmetic regardless of the operator, and functions qualified by `main`, `pg_catalog`, or `system.main`
+- PostgreSQL catalog functions: `format_type`, `pg_get_expr`, `pg_size_pretty`, `current_schemas`, `pg_*_is_visible`, `has_*_privilege`, `obj_description`, and `inet_*_addr`. As in DuckDB, privileges and visibility are always `true`, and descriptions and addresses `NULL`
 - Implicit casts: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`)
 - Positional (`?`, `$1`) bound parameters via the [HTTP server and ADBC driver](server.md)
 
@@ -221,6 +223,7 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 
 - Collations of a language (`COLLATE de`), `COLLATE` in `CREATE TABLE`, and `SET default_collation`
 - `BIGNUM`
+- Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`

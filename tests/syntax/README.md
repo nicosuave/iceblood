@@ -13,6 +13,7 @@ The scripts make their own small tables in the temporary directory.
 - `catalog.py BIN`: differential test of `information_schema`, `duckdb_tables()` and similar functions, and `PRAGMA table_info`.
 - `coerce.py BIN [-v]`: implicit and explicit casts between all pairs of types, over constants and `VARCHAR` columns. `-v` lists what only iceblood accepts.
 - `keyed.py BIN SEED N`: randomized differential test of recursive CTEs, most with `USING KEY`, over random graphs. `keyed.py BIN speed` times shortest paths and connected components on a wide graph and on a chain of 1,000 iterations.
+- `expressions.py BIN`: PostgreSQL catalog functions, `OPERATOR()`, functions with a schema, casts to arrays of arrays, and between `UUID` and `BLOB`, over constants and a column.
 - `file_views.py BIN [-v]`: `read_text`, `read_blob` and the `parquet_*` metadata functions against DuckDB, over files of DuckDB and pyarrow. `-v` lists the columns that iceblood lacks.
 - `rowid.py BIN SEED N`: randomized differential test of `rowid` in `SELECT`, `DELETE`, `UPDATE`, and `MERGE` over a multi-file table with file pruning.
 - `session.py BIN`: scripts with `SET`, variables, macros, types, sequences, prepared statements, temporary tables, and `DESCRIBE` or `query()` in `FROM` against DuckDB, and what has to be refused. `-v` shows the errors.

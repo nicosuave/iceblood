@@ -37,6 +37,7 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 | `pkg/exec/moment_read.blood` | Casts from text to dates, times and timestamps: `date.cpp`, `time.cpp`, `timestamp.cpp` |
 | `pkg/json/change.blood` | JSON comparison, containment, merge patch: DuckDB's JSON extension |
 | `pkg/sql/function_rows.blood` | Names, descriptions, examples and signatures of DuckDB's functions, exported from `duckdb_functions()` |
+| `pkg/engine/pg_calls.blood` | PostgreSQL catalog functions and their constants: DuckDB's `default_functions.cpp` |
 
 ## {fmt}
 
