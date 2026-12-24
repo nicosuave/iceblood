@@ -84,6 +84,7 @@ sort 1 keys
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
 | `races`, `race_wins` | Second connections dialed beside one that was not answered, and how often another connection was ready first |
 | `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
+| `send_wait_ns`, `away_ns` | Longest time a request waited before it left, and longest time a worker stayed away from connections in use |
 
 ## Request concurrency
 

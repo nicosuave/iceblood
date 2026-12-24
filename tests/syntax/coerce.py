@@ -22,9 +22,9 @@ CASTS = ['select {x}::{t} as r', 'select [{x}]::{t}[] as r', "select {{'a': {x}}
 COLUMN = ['s = x', 'x = s', 'x < s', 's in (x)', 'x in (s)', 'x between s and s', 'coalesce(s, x)', 'case when true then x else s end', 'case when true then s else x end', '[s, x]', 'greatest(s, x)',
           's || x', 'nullif(x, s)', 'nullif(s, x)', 's is distinct from x', '(s, 1) = (x, 1)', 'if(true, x, s)', 's like x', 's + x', '- s', 'abs(s)', 'upper(x)', 'max(s) + 1', 'concat(s, x)',
           'x % 2', 'year(s)', 'round(s)', "replace(x, '1', '2')", 'left(x, 1)', 'case x when s then 1 end']
-# JSON compares as text here; a UUID has no BLOB form; DuckDB compares a DECIMAL in a row by its digits as text.
+# JSON compares as text here; a UUID doesn't compare with a BLOB; DuckDB compares a DECIMAL in a row by its digits as text.
 KNOWN = {"select true = '1'::json as r", "select true in ('1'::json) as r", "select '1'::json = true as r", "select '1'::json in (true) as r",
-         *(q.format(x=VALUES['UUID'], t='BLOB') for q in CASTS), f"select {VALUES['UUID']} = 'ab'::blob as r", f"select {VALUES['UUID']} in ('ab'::blob) as r",
+         f"select {VALUES['UUID']} = 'ab'::blob as r", f"select {VALUES['UUID']} in ('ab'::blob) as r",
          f"select 'ab'::blob = {VALUES['UUID']} as r", f"select 'ab'::blob in ({VALUES['UUID']}) as r"}
 
 queries = []
