@@ -33,6 +33,9 @@
 - `summarize.py ICEBLOOD [SEED [ROWS]]`: `SUMMARIZE` of a file of random columns and of queries over it, compared with
   DuckDB's. Estimates are held against the exact values.
 - `store_drop.py ICEBLOOD BUCKET`: drops tables and views in a store without a catalog, and looks at what is left.
+- `small.py ICEBLOOD --store S3SIM_URL [--writers N,N,..]`: times `INSERT`s of 1 to 10,000 rows and small `DELETE`s, `UPDATE`s and
+  `MERGE`s in a table of 2,000 files and 200 snapshots, in iceblood and in DuckDB, with requests and round trips. With `--writers`,
+  that many sessions change one table at once: commits a second, the slowest statement, failed statements and wrong rows.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
   rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
