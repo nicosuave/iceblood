@@ -2,7 +2,8 @@
 ///
 /// Each is a query over the table that gives, for every row to change, what to do with it, its place and its
 /// new values. Rows then go out of their files by place, and new versions into new files (merge on read, which
-/// DuckDB does too). If another writer changed the table meanwhile, all of it is done again from the new state.
+/// DuckDB does too). New versions are written while the query runs, or else from an answer that may be on disk, so
+/// what is in memory is a bitmap of the places and a few row groups. If another writer changed the table meanwhile, all of it is done again from the new state.
 namespace engine
 
 /// How often a statement starts over when other writers get in between.
@@ -42,13 +43,17 @@ pub struct Amending {
     priv items: Vec<sql.SelectItem>,
     priv branches: Vec<Branch>,
     priv f: Filling,
-    /// Whether a row may be changed only once. Otherwise one of several changes counts.
+    /// Whether a row may be changed only once. Otherwise the last of several changes counts.
     priv once: bool = false,
+    /// Whether the query joins the table, so that it can give a row several times.
+    priv joined: bool = false,
     /// What the statement returns of each row. It sees the row's new values, or the old ones of a deleted row.
     priv returned: Returned,
 }
 
-fn Amending.writes(m: Amending) -> bool { m.branches.any(|b: Branch| -> bool { b.act is .Update | .Insert }) }
+fn Amending.does(m: Amending, a: Act) -> bool { m.branches.any(|b: Branch| -> bool { b.act == a }) }
+
+fn Amending.writes(m: Amending) -> bool { m.does(.Update) || m.does(.Insert) }
 
 /// Whether the query has the table's columns.
 fn Amending.shows(m: Amending) -> bool { m.writes() || m.returned.items.len() > 0 }
@@ -103,22 +108,28 @@ priv fn amend(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> 
 priv fn amend_once(j: Job, s: sql.Statement, name: Vec<str>, mut d: Done, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let o: ledger.Open = open_rows(name, mut lake, pool)?
     if s is .Delete { using, filter, .. } { if using.len() + filter.len() + j.returning.len() == 0 { d.count = drop_rows(j, name, mut o, mut lake, pool)?; return } }
-    let rows: bool = tracks(o)
     let (p, m): (Prepared, Amending) = prepare_amend(j, s, name, o, mut lake, pool)?
-    let made: Option<u64> = place_id(p.statement.plan)
-    for q in p.statement.shared { if made is .None { made = place_id(q) } }
     if s is .Delete { .. } { if j.returning.len() == 0 && is_scan(p.statement.plan) { p.tables[p.tables.len() - 1].whole = true } }
-    let a: Answer = j.run(p, pool)?
-    let urls: Vec<str> = if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
-    let c: Changes = changes_in(a, m, urls)?
-    for (url, n) in a.runner.ctx.whole {
-        c.gone.push(Gone { url: url.clone(), rows: [], whole: true })
-        c.count += n
+    let moves: bool = tracks(o) && m.does(.Update)
+    let none: Vec<iceberg.Field> = []
+    let k: FileSink = FileSink.new(layout_of(o)?, if m.writes() { m.f.fields } else { none }, Picked { ids: if moves { .Some(exec.Col.new(.Int, 0)) } else { .None } })?
+    k.struck.acts = [b.act for b in m.branches]
+    let made: Result<Changes, Error> = try change_files(j, p, m, o, moves, mut k, pool)
+    match move made {
+        .Ok(c) => {
+            d.count = c.count
+            if c.count > 0 {
+                c.work.basis = basis_of(s, p, m, o, c.touched)
+                commit_files(mut o, c.work, mut lake, pool)?
+                if m.writes() { follow_open(j, o, .Enough, mut lake, pool) }
+            }
+            for a in move c.told { d.rows.push(move a) }
+        }
+        .Err(e) => {
+            k.undo(pool)
+            fail e
+        }
     }
-    if c.count > 0 { write_changes(j, a, m, c, urls, rows, mut o, mut lake, pool)? }
-    if c.count > 0 && m.writes() { follow_open(j, o, .Enough, mut lake, pool) }
-    d.count = c.count
-    if j.returning.len() > 0 { d.rows.push(a.from(m.end()).only(c.told)) }
 }
 
 /// Whether `o` keeps track of rows that move. Only the third version does.
@@ -153,25 +164,126 @@ priv fn prepare_amend(j: Job, s: sql.Statement, name: Vec<str>, o: ledger.Open, 
     (Prepared { statement: move b, tables: move tables }, move m)
 }
 
-/// Writes what `c` says of the rows of `a`, and commits it.
-priv fn write_changes(j: Job, a: Answer, m: Amending, c: Changes, urls: Vec<str>, rows: bool, mut o: ledger.Open, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
-    let w = ledger.Work { operation: if c.kept.len() == 0 { "delete" } else if c.gone.len() == 0 { "append" } else { "overwrite" }, spec_id: o.spec_id(), pinned: true }
-    let e: Erased = erase(o, c.gone, pool, j.limits)?
-    w.deletes = e.deletes.clone()
-    w.removed = e.removed.clone()
-    if c.kept.len() > 0 {
-        let p = Picked { base: LEAD, rows: c.kept.clone(), ids: if rows && c.gone.len() > 0 { .Some(row_ids(a, c, urls, o, pool)?) } else { .None } }
-        let added: Result<Vec<iceberg.FileRecord>, Error> = try write_rows(a, p, m.f.fields, o, pool, j.limits.scan.workers)
-        match added {
-            .Ok(fs) => { w.added = fs.clone() }
-            .Err(x) => {
-                pool.remove_all([f.url.clone() for (_, f) in w.deletes]) ?? ()
-                fail x.clone()
-            }
-        }
-    }
-    commit_files(mut o, w, mut lake, pool)?
+/// What `s` was worked out from, for commits of others meanwhile: see [[ledger.Basis]]. `.None` if any of them conflicts, as
+/// when the table is in a subquery too. The filters are those that the plan puts on the scan of the changed table, so for
+/// MERGE they come from its ON condition.
+priv fn basis_of(s: sql.Statement, p: Prepared, m: Amending, o: ledger.Open, touched: Vec<str>) -> Option<ledger.Basis> {
+    let own: u64 = p.tables.len() - 1
+    for i in 0..own { if p.tables[i].table.location == o.table.location { return .None } }
+    let out = ledger.Basis { files: touched.clone(), intact: m.does(.Insert) }
+    let kind: str = match s { .Delete { .. } => "delete", .Update { .. } => "update", _ => "merge" }
+    out.serial = std.text.lower(o.prop("write.$kind.isolation-level", "serializable")) != "snapshot"
+    let plans: Vec<Plan> = [p.statement.plan.clone()]
+    plans.append_cloned(p.statement.shared)
+    let found: Vec<Plan> = []
+    for q in plans { gather_scans(q, own, mut found) }
+    // What the optimizer left out can't be told.
+    if found.len() != 1 { return if out.serial { .None } else { .Some(move out) } }
+    let .Scan { table, ids, fields, filter, extra } = found[0] else { return .None }
+    let rest: Vec<exec.Ex> = []
+    out.preds = draft_scan(p.tables[own].table, table, ids, fields, extra, filter, p.statement.columns, mut rest).predicates()
+    .Some(move out)
 }
+
+/// The scans of table `table` in `p`.
+priv fn gather_scans(p: Plan, table: u64, mut out: Vec<Plan>) {
+    if p is .Scan { table: t, .. } { if t == table { out.push(p.clone()) } }
+    for q in p.inputs() { gather_scans(q, table, mut out) }
+}
+
+/// What a statement does to a table's files.
+priv struct Changes {
+    priv work: ledger.Work,
+    /// Rows that were changed, added or deleted.
+    priv count: u64,
+    /// What the statement returns of them, if it does.
+    priv told: Vec<Answer>,
+    /// The data files that lose rows.
+    priv touched: Vec<str>,
+}
+
+/// Runs `p`, puts new rows into `k` and takes old ones out. `moves` says that new versions of rows keep their ids. If it
+/// fails, `k` may have written files.
+priv fn change_files(j: Job, p: Prepared, m: Amending, o: ledger.Open, moves: bool, mut k: FileSink, pool: objstore.Pool) -> Changes needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    // Ids need the first row of a file, which isn't known before the scan is done.
+    let streams: bool = j.returning.len() == 0 && !moves && k.shaped && !m.does(.Error) && !is_parted(o)?
+    let ran: Result<(Answer, Vec<u32>), Error> = try take_changes(j, p, m, o, moves, streams, mut k, pool)
+    if streams && k.struck.twice && !m.once {
+        // Which of a row's changes is the last is clear only once all are there.
+        k.reset(pool)
+        ran = try take_changes(j, p, m, o, moves, false, mut k, pool)
+    }
+    let (a, told) = ran?
+    let c = Changes { work: ledger.Work { operation: "overwrite", spec_id: o.spec_id(), pinned: true }, count: k.struck.count, told: [], touched: [] }
+    c.work.added = k.finish(pool)?
+    let gone: Vec<Gone> = k.struck.gone(places_in(a, p))
+    for (url, n) in a.runner.ctx.whole {
+        gone.push(Gone { url: url.clone(), rows: bitmap.Roaring64.new(), whole: true })
+        c.count += n
+    }
+    if c.work.added.len() == 0 { c.work.operation = "delete" } else if gone.len() == 0 { c.work.operation = "append" }
+    c.touched = [g.url.clone() for g in gone]
+    let e: Erased = erase(o, gone, pool, j.limits)?
+    c.work.deletes = e.deletes.clone()
+    c.work.removed = e.removed.clone()
+    if j.returning.len() > 0 { c.told.push(a.from(m.end()).only(told)) }
+    c
+}
+
+/// Runs `p` and goes through its rows. Those that `streams` lets go into files at once are not in the answer. Returns the
+/// answer, and which of its rows stand for a change if the statement returns them.
+priv fn take_changes(j: Job, p: Prepared, m: Amending, o: ledger.Open, moves: bool, streams: bool, mut k: FileSink, pool: objstore.Pool) -> (Answer, Vec<u32>)
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    if j.returning.len() > 0 {
+        let a: Answer = j.run(p, pool)?
+        let told: Vec<u32> = take_answer(j, p, m, o, moves, streams, mut a, mut k, pool)?
+        return (move a, move told)
+    }
+    let a: Answer = if streams { run_pouring(j, p, mut k, pool)?.1 } else { p.run_keeping(pool, j.limits.scan, j.limits.memory, j.limits.dir, false)? }
+    let done: Result<Vec<u32>, Error> = try take_answer(j, p, m, o, moves, streams, mut a, mut k, pool)
+    a.close()
+    let _ = done?
+    (move a, [])
+}
+
+/// Goes through the rows of `a`, a piece at a time if they are on disk. Returns those of the last piece that stand for a
+/// change.
+priv fn take_answer(j: Job, p: Prepared, m: Amending, o: ledger.Open, moves: bool, streams: bool, mut a: Answer, mut k: FileSink, pool: objstore.Pool) -> Vec<u32>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let id: u64 = pool.trace.begin("write files")
+    defer pool.trace.end(id)
+    let from = Origins { urls: places_in(a, p) }
+    let told: Vec<u32> = []
+    let written: u64 = 0
+    // The last of a row's changes counts, and what an earlier piece had stays.
+    let at = Piece { rows: std.num.max(if a.on_disk() { a.rows_in(j.limits.memory / 4) } else { a.rows() }, 1), backward: m.joined && !m.once }
+    while a.open_piece(mut at)? {
+        if m.does(.Error) { check_errors(a, m)? }
+        let f: Taken = k.struck.take(a.column(0), a.column(1), a.rows())
+        if k.struck.twice && (m.once || streams) { fail matched_twice() }
+        written += f.kept.len()
+        if f.kept.len() > 0 {
+            let ids: Option<exec.Col> = if moves { .Some(from.row_ids(a, f.kept, o, pool)?) } else { .None }
+            let q = Picked { base: LEAD, rows: move f.kept, ids: move ids }
+            k.add(a, q, spread_rows(a, q, m.f.fields, o)?, pool, j.limits.scan.workers)?
+        }
+        told = move f.told
+    }
+    a.rewind(at)
+    if id > 0 { pool.trace.note(id, "iceblood.rows", trace.count(written)) }
+    told
+}
+
+/// The files that places in the answer to `p` name, by number.
+priv fn places_in(a: Answer, p: Prepared) -> Vec<str> {
+    let made: Option<u64> = place_id(p.statement.plan)
+    for q in p.statement.shared { if made is .None { made = place_id(q) } }
+    if made is .Some(id) { a.runner.ctx.files_of(id) } else { [] }
+}
+
+priv fn matched_twice() -> Error { said("several rows of the source match the same row of the table, so MERGE can't tell which one to update it from") }
 
 /// Whether `p` gives rows of one scan as they come.
 priv fn is_scan(p: Plan) -> bool { match p { .Scan { .. } => true, .Project { input, .. } => is_scan(input), _ => false } }
@@ -213,7 +325,7 @@ priv fn amending(s: sql.Statement, name: Vec<str>, o: ledger.Open, rows: bool, g
     let t: str = called(name, alias)
     let every: Vec<sql.TableRef> = [target_ref(t)]
     every.append_cloned(from)
-    let m = Amending { query: sql.select_from([], move every, move filter), items: leading(sql.Expr.Number { text: "1" }, t, rows && s is .Update { .. }), branches: [], f: move f, returned: Returned { items: returning.clone(), table: t.clone() } }
+    let m = Amending { query: sql.select_from([], move every, move filter), items: leading(sql.Expr.Number { text: "1" }, t, rows && s is .Update { .. }), branches: [], f: move f, joined: from.len() > 0, returned: Returned { items: returning.clone(), table: t.clone() } }
     if s is .Update { .. } {
         let cells: Vec<Option<u64>> = set_cells(mut m, sets, t, .None)?
         m.branches.push(Branch { act: .Update, cells: move cells })
@@ -439,60 +551,13 @@ priv fn bind_amending(q: sql.Query, tables: Vec<TableInfo>, values: Vec<exec.Ex>
     finished(mut b, move all, out)?
 }
 
-/// What a statement does to rows: which go out of their files, and which rows of the answer go into new ones.
-priv struct Changes {
-    priv gone: Vec<Gone> = [],
-    priv kept: Vec<u32> = [],
-    /// Rows of the answer that stand for a row that was changed, added or deleted.
-    priv told: Vec<u32> = [],
-    /// How many of those there are.
-    priv count: u64 = 0,
-}
-
-priv fn changes_in(a: Answer, m: Amending, urls: Vec<str>) -> Changes fails { Error } {
-    let c = Changes {}
-    let (acts, places): (view exec.Col, view exec.Col) = (a.column(0), a.column(1))
-    let old: Vec<u32> = []
-    let kept: Vec<u32> = []
+/// Fails if a row of `a` meets a branch that is an error.
+priv fn check_errors(a: Answer, m: Amending) fails { Error } {
+    let acts: view exec.Col = a.column(0)
     for i in 0..a.rows() {
         let k: u64 = acts.vals[i].to_u64()
-        if k == 0 { continue }
-        match m.branches[k - 1].act {
-            .Skip => {}
-            .Error => fail said(error_text(a, m, k - 1, i)),
-            .Insert => { kept.push(i.to_u32()) }
-            .Delete | .Update => { old.push(i.to_u32()) }
-        }
+        if k > 0 && m.branches[k - 1].act == .Error { fail said(error_text(a, m, k - 1, i)) }
     }
-    c.count = kept.len()
-    c.told = kept.clone()
-    old.sort_by { (x: u32, y: u32) -> Ordering => {
-        let by: Ordering = places.vals[x.to_u64()].cmp(places.vals[y.to_u64()])
-        if by == .Equal { x.cmp(y) } else { by }
-    } }
-    let last: Option<u64> = .None
-    for i in 0..old.len() {
-        let r: u64 = old[i].to_u64()
-        let v: i64 = places.vals[r]
-        let update: bool = m.branches[acts.vals[r].to_u64() - 1].act == .Update
-        if i + 1 < old.len() && places.vals[old[i + 1].to_u64()] == v {
-            // Several rows of the source go with this one, and the last of them counts.
-            if m.once && (update || m.branches[acts.vals[old[i + 1].to_u64()].to_u64() - 1].act == .Update) { fail said("several rows of the source match the same row of the table, so MERGE can't tell which one to update it from") }
-            continue
-        }
-        let (file, row) = scan.split_place(v)
-        if last != .Some(file) { c.gone.push(Gone { url: urls[file].clone(), rows: [] }) }
-        last = .Some(file)
-        let g: u64 = c.gone.len() - 1
-        c.gone[g].rows.push(row)
-        c.count += 1
-        c.told.push(old[i])
-        if update { kept.push(old[i]) }
-    }
-    kept.sort()
-    c.told.sort()
-    c.kept = move kept
-    c
 }
 
 priv fn error_text(a: Answer, m: Amending, k: u64, row: u64) -> str {
@@ -501,22 +566,44 @@ priv fn error_text(a: Answer, m: Amending, k: u64, row: u64) -> str {
     if m.branches[k].message is .Some(_) { "${m.branches[k].label}: ${a.show(row, at)}" } else { "a row met the error of ${m.branches[k].label}" }
 }
 
-/// The ids of rows that move to another file: what their file says, or else counted from its first row's. Rows
-/// that are new have none, and get theirs from the file they go to.
-priv fn row_ids(a: Answer, c: Changes, urls: Vec<str>, o: ledger.Open, pool: objstore.Pool) -> exec.Col needs { std.sys.Fs, objstore.Host } fails { Error } {
-    let first: Map<str, i64> = Map.new()
-    let known: Vec<(i32, iceberg.FileRecord)> = ledger.records_of(o, [g.url.clone() for g in c.gone], pool) catch { e => fail ledger_error(e) }
-    for (_, f) in known { if f.content == .Data && f.first_row is .Some(x) { first.insert(f.url.clone(), x) } }
-    let starts: Vec<Option<i64>> = [first.lookup(u) for u in urls]
+/// Where rows that move come from.
+priv struct Origins {
+    /// The files, by their number in places.
+    priv urls: Vec<str>,
+    /// The id of each one's first row. Files that no row has come from yet aren't in here.
+    priv first: Map<u64, Option<i64>> = Map.new(),
+}
+
+/// Looks up the files that the places of `rows` name and that are new here.
+priv fn Origins.look_up(mut g: Origins, places: exec.Col, rows: Vec<u32>, o: ledger.Open, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let more: Vec<u64> = []
+    for r in rows {
+        if !places.has(r.to_u64()) { continue }
+        let (file, _) = scan.split_place(places.vals[r.to_u64()])
+        if g.first.contains(file) { continue }
+        g.first.insert(file, .None)
+        more.push(file)
+    }
+    if more.len() == 0 { return }
+    let by_url: Map<str, u64> = Map.new()
+    for f in more { by_url.insert(g.urls[f].clone(), f) }
+    let known: Vec<(i32, iceberg.FileRecord)> = ledger.records_of(o, [g.urls[f].clone() for f in more], pool) catch { e => fail ledger_error(e) }
+    for (_, f) in known { if f.content == .Data && by_url.lookup(f.url) is .Some(i) { g.first.insert(i, f.first_row) } }
+}
+
+/// The ids of the rows `kept` of `a`, which move to another file: what their file says, or else counted from its first
+/// row's. Rows that are new have none, and get theirs from the file they go to.
+priv fn Origins.row_ids(mut g: Origins, a: Answer, kept: Vec<u32>, o: ledger.Open, pool: objstore.Pool) -> exec.Col needs { std.sys.Fs, objstore.Host } fails { Error } {
     let n: u64 = a.rows()
     let out = exec.Col { typ: .Int, vals: Vec.filled<i64>(n, 0), nulls: true, valid: Vec.filled<u64>((n + 63) / 64, 0) }
     let (places, ids): (view exec.Col, view exec.Col) = (a.column(1), a.column(2))
-    for r in c.kept {
+    g.look_up(places, kept, o, pool)?
+    for r in kept {
         let i: u64 = r.to_u64()
         if !places.has(i) { continue }
         let (file, row) = scan.split_place(places.vals[i])
         let v: i64 = 0
-        if ids.has(i) { v = ids.vals[i] } else if starts[file] is .Some(x) { v = x + row.to_i64() } else { continue }
+        if ids.has(i) { v = ids.vals[i] } else if (g.first.lookup(file) ?? .None) is .Some(x) { v = x + row.to_i64() } else { continue }
         out.vals[i] = v
         out.valid[i >> 6] = out.valid[i >> 6] | 1u64 << (i & 63)
     }

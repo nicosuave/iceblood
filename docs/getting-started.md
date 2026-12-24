@@ -125,6 +125,7 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 ## Next steps
 
 - [Interactive shell](shell.md) — line editing, dot commands, and output formats
+- [Notebook](notebook.md) — SQL and Markdown cells in a native window
 - [SQL reference](sql.md) — dialect details, types, and differences from DuckDB
 - [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
 - [Tables and maintenance](tables.md) — `UPDATE`, `DELETE`, `MERGE`, time travel, branches, and compaction

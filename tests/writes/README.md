@@ -18,6 +18,11 @@
   much and little memory, with every column compared with DuckDB. Inserts that fail in their last rows must leave no file.
 - `inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: inserts with `ORDER BY` by random keys. The data files, read from
   front to back, must have the keys as DuckDB sorts them, and the same rows.
+- `changes_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: random `UPDATE`, `MERGE` and `DELETE` of a million rows, with much and
+  little memory, on tables of both versions, compared with DuckDB. Refused statements must leave no file, and rows of
+  version 3 tables must keep their ids.
+- `changes_speed.py [--rows N] [--memory MB] [--rounds N] [--steps WORD] ICEBLOOD...`: time and peak RSS of statements that
+  change 1% to 100% of a table, for several builds side by side.
 - `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
   TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
   bytes and requests, and compares what both wrote as both read it. `speed_catalog.sh` starts the catalog and the store.
@@ -28,6 +33,9 @@
   DuckDB's. Estimates are held against the exact values.
 - `store_drop.py ICEBLOOD BUCKET`: drops tables and views in a store without a catalog, and looks at what is left.
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
+- `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
+  rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
+  `UPDATE`s of 3 million rows beside `INSERT`s into another partition, for comparing two builds.
 - `metadata_costs.py ICEBLOOD [starve] [manifests] [converge] [clustering]`: an `UPDATE` beside appends to another partition,
   manifests read by a one-row `DELETE`, compactions one after the other, and a query before and after `rewrite_manifests`.
   Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.
