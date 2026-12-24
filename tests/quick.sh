@@ -4,7 +4,7 @@ b=$(realpath "${1:-./iceblood}"); cd "$(dirname "$0")" || exit 2
 export ICEBLOOD_TESTS=$(mktemp -d "${TMPDIR:-/tmp}/iceblood-quick-XXXXXX") B=$b
 for m in mk text_mk late_mk deletes_mk; do python3 sql-compare/$m.py || exit 2; done
 one(){ s=$SECONDS; o=$ICEBLOOD_TESTS/$(basename $1).$3.out; if python3 $1 "$B" $2 > "$o" 2>&1; then r=ok; else r=FAILED; fi
-echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { tail -20 "$o" | cut -c1-600; false; }; }
+echo "$r $1 $2, $((SECONDS-s)) s: $(tail -1 "$o" | cut -c1-150)"; [ $r = ok ] || { grep -E '^(BAD|FAIL)' "$o" | head -10 | cut -c1-600; echo ...; tail -20 "$o" | cut -c1-600; false; }; }
 export -f one
 xargs -P3 -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" || { echo "some failed; their output is in $ICEBLOOD_TESTS"; exit 1; }
 sql-compare/fuzz.py 1 600
@@ -39,6 +39,7 @@ syntax/frames.py 2 60 3000
 sql-compare/words.py
 sql-compare/unions.py 1 200
 sql-compare/sides.py 1 100
+sql-compare/range_joins.py 1 100
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
