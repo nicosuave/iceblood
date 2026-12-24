@@ -29,13 +29,13 @@ def run(sql):
         out.seek(0)
         return code, out.read().decode('utf-8', 'replace'), memory
 
-def check(name, sql, want, size, answer=None):
+def check(name, sql, want, size, answer=None, most=MEGABYTES):
     """Runs `sql`, which must fail with `want` in its message, or give `answer`."""
     if only and name.split(':')[0] not in only: return
     start = time.time()
     code, text, memory = run(sql)
     if code is None: wrong = f'still ran after {SECONDS} s'
-    elif memory > MEGABYTES: wrong = f'took {memory} MB'
+    elif memory > most: wrong = f'took {memory} MB'
     elif answer is not None: wrong = '' if code == 0 and text.split('\n')[1].strip() == answer else f'gave {text[:300]!r}, not {answer!r}'
     else: wrong = '' if code == 1 and want in text else f'exit {code}: {text[:300]!r}, not {want!r}'
     print(f'{"FAILED" if wrong else "ok"} {name} ({size:,} bytes), {time.time() - start:.1f} s, {memory} MB {wrong}')
@@ -128,11 +128,24 @@ def deletes():
         body = bytes.fromhex('d1d33964') + struct.pack('<QI', 1, 0) + head + b''.join(struct.pack('<HHH', 1, a, b - a) for a, b in runs)
         return struct.pack('>I', len(body)) + body + struct.pack('>I', zlib.crc32(body))
     for name, runs, answer in [('dv', [(0, 65535)] * 5000, None), ('dvgood', [(10, 999)], '45')]:
-        v = vector(runs)
-        foot = json.dumps({'blobs': [{'type': 'deletion-vector-v1', 'fields': [], 'snapshot-id': -1, 'sequence-number': -1, 'offset': 4, 'length': len(v), 'properties': {'referenced-data-file': f'{D}/d.parquet', 'cardinality': '1'}}]}).encode()
-        q = put(f'{name}.puffin', b'PFA1' + v + b'PFA1' + foot + struct.pack('<II', len(foot), 0) + b'PFA1')
-        table(name, data=[entry(f'{D}/d.parquet', 'PARQUET', 1000)], deletes=[entry(q, 'PUFFIN', 1, 1, f'{D}/d.parquet', 4, len(v))])
-        check(f'{name}: runs of {sum(b - a + 1 for a, b in runs):,} deleted rows of 1,000', f'SELECT sum(i) FROM {name}', 'more positions than rows', os.path.getsize(q), answer)
+        n = vector_table(name, f'{D}/d.parquet', 1000, runs, vector)
+        check(f'{name}: runs of {sum(b - a + 1 for a, b in runs):,} deleted rows of 1,000', f'SELECT sum(i) FROM {name}', 'more positions than rows', n, answer)
+    # 78 million deleted rows in 24 KB.
+    k = 1200
+    p = f'{D}/ones.parquet'
+    ones = pa.table({'i': pa.repeat(pa.scalar(1, pa.int64()), 50 << 16)})
+    with pq.ParquetWriter(p, ones.schema) as w:
+        for _ in range(k // 50): w.write_table(ones)
+    n = vector_table('dvlarge', p, k << 16, [(0, 65534)] * k, vector)
+    for what in ['sum(i)', 'count(*)']: check(f'dvlarge: {what} without {k * 65535:,} deleted rows', f'SELECT {what} FROM dvlarge', None, n, str(k))
+
+def vector_table(name, path, rows, runs, vector):
+    """A table of the one file at `path`, whose vector deletes the stretch `runs[k]` of rows `k << 16` on. Returns the vector file's size."""
+    v = vector(runs)
+    foot = json.dumps({'blobs': [{'type': 'deletion-vector-v1', 'fields': [], 'snapshot-id': -1, 'sequence-number': -1, 'offset': 4, 'length': len(v), 'properties': {'referenced-data-file': path, 'cardinality': '1'}}]}).encode()
+    q = put(f'{name}.puffin', b'PFA1' + v + b'PFA1' + foot + struct.pack('<II', len(foot), 0) + b'PFA1')
+    table(name, data=[entry(path, 'PARQUET', rows)], deletes=[entry(q, 'PUFFIN', sum(b - a + 1 for a, b in runs), 1, path, 4, len(v))])
+    return os.path.getsize(q)
 
 def avro_files():
     def one(name, what, b, want, answer=None):
@@ -182,8 +195,8 @@ def plain(v):
     if isinstance(v, dict): return thrift(v)
     return (bytes([len(v) << 4 | kind(v[0])]) if len(v) < 15 else bytes([0xf0 | kind(v[0])]) + varint(len(v))) + b''.join(plain(x) for x in v)
 
-def chunk(typ, at, size, values, encoding=0, stats=None):
-    m = {1: I32(typ), 2: [I32(encoding)], 3: ['c'], 4: I32(0), 5: values, 6: size, 7: size, 9: at}
+def chunk(typ, at, size, values, encoding=0, stats=None, codec=0):
+    m = {1: I32(typ), 2: [I32(encoding)], 3: ['c'], 4: I32(codec), 5: values, 6: size, 7: size, 9: at}
     if stats: m[12] = stats
     return {2: 0, 3: m}
 
@@ -194,7 +207,22 @@ def parquet(name, schema, groups, rows, body=b'x' * 30):
 
 def group(n, name='root', repeats=None): return {4: name, 5: I32(n), **({3: I32(repeats)} if repeats is not None else {})}
 def leaf(name, typ=2, repeats=0): return {1: I32(typ), 3: I32(repeats), 4: name}
-def page(n, encoding, b): return thrift({1: I32(0), 2: I32(len(b)), 3: I32(len(b)), 5: {1: I32(n), 2: I32(encoding), 3: I32(3), 4: I32(3)}}) + b
+def page(n, encoding, b, unpacked=None): return thrift({1: I32(0), 2: I32(len(b) if unpacked is None else unpacked), 3: I32(len(b)), 5: {1: I32(n), 2: I32(encoding), 3: I32(3), 4: I32(3)}}) + b
+
+def zeros(mib):
+    """A Zstandard frame of blocks that each repeat a zero 131,072 times."""
+    return bytes.fromhex('28b52ffd0050') + b''.join(((k == mib * 8 - 1) | 1 << 1 | 131072 << 3).to_bytes(3, 'little') + b'\0' for k in range(mib * 8))
+
+def zstd():
+    # Pages may have up to 2 GiB, so what they claim must fit both what is there and the memory for large pages.
+    for name, what, columns, mib, claim, want, most in [('claim', '40 bytes that claim 1 GB', 1, 0, 1_000_000_000, 'InvalidPage', MEGABYTES),
+            ('zeros', 'a page of 1.5 GB', 1, 1536, None, 'PageMemory', MEGABYTES), ('wide', '16 pages of 200 MB', 16, 200, None, 'PageMemory', 1600),
+            ('zerosgood', 'a page of 200 MB', 1, 200, None, None, MEGABYTES)]:
+        rows = max(1, mib << 18)
+        b = page(rows, 0, zeros(mib) if mib else bytes(40), claim or mib << 20)
+        schema = [group(columns)] + [leaf(f'c{c}', 6) for c in range(columns)]
+        p, n = parquet(name + '.parquet', schema, [{1: [chunk(6, 4 + c * len(b), len(b), rows, codec=6) for c in range(columns)], 2: 10, 3: rows}], rows, b * columns)
+        check(f'{name}: {what}', 'SELECT ' + ', '.join(f"count(nullif(c{c}, 'a'))" for c in range(columns)) + f" FROM '{p}'", want, n, None if want else str(rows), most)
 
 def parquets():
     for rows, k in [(1 << 35, 1), ((1 << 63) - 1, 3)]:
@@ -202,8 +230,8 @@ def parquets():
         for what in ['count(*)', 'sum(i)']: check(f'rows{k}: {what} of {k} times {rows:,} rows', f"SELECT {what} FROM '{p}'", 'SizeLimit', n)
     p, n = parquet('nulls.parquet', [group(1), leaf('i', repeats=1)], [{1: [chunk(2, 4, 10, 1, stats={3: (1 << 63) - 1})], 2: 10, 3: 1}] * 3, 3)
     check('nulls: counts of nulls that overflow', f"SELECT count(i) FROM '{p}'", 'Error.', n)
-    # A string of 60,000 bytes and then 16,896 times the same.
-    count, long = 16_897, 60_000
+    # A string of 60,000 bytes and then 22,016 times the same.
+    count, long = 22_017, 60_000
     def deltas(first, second):
         step, rest = second - first, (count - 1) // 128 - 1
         low = min(0, step)
@@ -212,7 +240,8 @@ def parquets():
         return varint(128) + varint(4) + varint(count) + zigzag(first) + zigzag(low) + b'\x11' * 4 + bits + (b'\0' * 5) * rest
     b = page(count, 7, deltas(0, long) + deltas(long, 0) + b'A' * long)
     p, n = parquet('delta.parquet', [group(1), leaf('s', 6)], [{1: [chunk(6, 4, len(b), count, 7)], 2: len(b), 3: count}], count, b)
-    check('delta: strings that repeat the one before, 1 GB', f"SELECT max(s) FROM '{p}'", 'SizeLimit', n)
+    check('delta: strings that repeat the one before, 1.3 GB', f"SELECT max(s) FROM '{p}'", 'PageMemory', n)
+    zstd()
     deep = [group(1)]
     for _ in range(30_000): deep.append(group(1, 'a', 1))
     p, n = parquet('deep.parquet', deep + [leaf('i')], [{1: [chunk(2, 4, 10, 1)], 2: 10, 3: 1}], 1)
