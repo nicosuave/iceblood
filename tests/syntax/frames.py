@@ -2,12 +2,12 @@
 import csv,io,os,random,subprocess,sys,tempfile,duckdb
 from concurrent.futures import ThreadPoolExecutor
 B,SEED,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); ROWS=int(sys.argv[4]) if len(sys.argv)>4 else 60; r=random.Random(SEED); one=lambda *x: r.choice(x)
-D=os.path.join(tempfile.gettempdir(),'iceblood-frames'); os.makedirs(D,exist_ok=True); T=f't{ROWS}'
+D=os.path.join(tempfile.gettempdir(),'iceblood-frames'); os.makedirs(D,exist_ok=True); T=f't{ROWS}'; P=f'{D}/{T}-{SEED}.parquet'
 t=random.Random(1); con=duckdb.connect()
 def cell(k): return None if t.random()<.2 else t.randint(-k//3,k)
 rows=[(i,cell(3),cell(ROWS//6),cell(8),cell(1000000),None if t.random()<.2 else t.choice('abcdefgh')*t.randint(0,3),None if t.random()<.2 else t.randint(0,80)/8) for i in range(ROWS)]
 con.execute(f"create table {T}(id bigint, g bigint, k bigint, x bigint, y bigint, s varchar, d double)"); con.executemany(f"insert into {T} values (?,?,?,?,?,?,?)",rows)
-con.execute(f"copy {T} to '{D}/{T}.parquet'")
+con.execute(f"copy {T} to '{P}'")
 def order(unique): return one('k','x','k desc','s','g, x','d desc nulls last','y')+(one(', id',', id desc') if unique else '')
 def frame():
     u=one('rows','rows','groups','groups','range'); n=lambda: str(one(0,1,2,3,7,ROWS//3))
@@ -36,7 +36,7 @@ def call():
     return f"{one('count','sum','min','avg')}(distinct {one('x','k')}) over {w}" if r.random()<.8 else f"count(distinct s) over {w}"
 qs=[f"select id, {', '.join(call()+f' as c{i}' for i in range(r.randint(1,3)))} from {{t}} order by id" for _ in range(N)]
 def ours(q):
-    p=subprocess.run([B,'--folder',D,q.replace('{t}',f"'{D}/{T}.parquet'")],capture_output=True,text=True,timeout=120)
+    p=subprocess.run([B,'--folder',D,q.replace('{t}',f"'{P}'")],capture_output=True,text=True,timeout=120)
     return p.stderr.strip().split('\n')[0][:200] if p.returncode else list(csv.reader(io.StringIO(p.stdout)))[1:]
 def shown(v): return 'NULL' if v is None else str(v).lower() if isinstance(v,bool) else str(v)
 def same(a,b):
