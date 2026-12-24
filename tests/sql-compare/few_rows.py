@@ -20,7 +20,9 @@ os.mkdir(T + '/none')
 
 
 def small(n):
-    rows = [(i, R.choice([None, '', text(), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS)]), R.randrange(-5, 400), R.randrange(50)) for i in range(n)]
+    # Without the first two each row has a text to look for, so that all are looked for in one pass.
+    odd = R.choice([[None, ''], [None], []])
+    rows = [(i, R.choice([*odd, text() or 'b', R.choice(WORDS), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS)]), R.randrange(-5, 400), R.randrange(50)) for i in range(n)]
     values = '(values ' + ', '.join(f"({i}::bigint, {sql(s)}::varchar, {a}::bigint, {b}::bigint)" for i, s, a, b in rows or [(-1, None, 0, 0)]) + ') v(i, p, a, b)'
     if n and R.random() < .7: return values
     f = f'{T}/v{R.randrange(10**9)}.parquet'
@@ -30,6 +32,7 @@ def small(n):
 
 def condition():
     x = R.choice(['t.s', 't.s', 'lower(t.s)', "coalesce(t.s, 'ab')", 't.r', 't.s || t.r'])
+    if R.random() < .3: return R.choice(["{} like '%' || v.p || '%'", "contains({}, v.p)", "{} like v.p || '_%'"]).format(x)
     return R.choice([
         lambda: f"{x} like '%' || v.p || '%'",
         lambda: f"{x} like '%' || v.p || '%'",
@@ -74,13 +77,15 @@ def query():
 
 
 files = lambda q: q.replace('from t', f"from '{T}/t.parquet' t").replace('join u ', f"join '{T}/u.parquet' u ")
-bad, filtered = 0, 0
+bad, filtered, together = 0, 0, 0
 try:
     for i in range(N):
         q = files(query())
         try: want = C.execute(q).fetchall()
         except duckdb.Error as e: want = None
-        filtered += 'filtered by' in subprocess.run([BIN, '--folder', T + '/none', '--stats', q], capture_output=True, text=True, errors='replace', timeout=120).stderr
+        steps = subprocess.run([BIN, '--folder', T + '/none', '--stats', q], capture_output=True, text=True, errors='replace', timeout=120).stderr
+        filtered += 'filtered by' in steps
+        together += 'in one pass' in steps
         count = lambda rows: collections.Counter(rows)
         for more in [], ['--without', 'few-rows']:
             out = f'{T}/out.parquet'
@@ -92,5 +97,5 @@ try:
             if os.path.exists(out): os.remove(out)
 finally:
     shutil.rmtree(T)
-print(f'{N} queries, {filtered} with a filter from the small side, {bad} bad')
+print(f'{N} queries, {filtered} with a filter from the small side, {together} with one pass for all texts, {bad} bad')
 sys.exit(bad > 0)
