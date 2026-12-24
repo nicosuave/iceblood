@@ -41,6 +41,7 @@ PATH=$PWD/.venv/bin:$PATH tests/quick.sh ./iceblood
 | [lakekeeper](lakekeeper/README.md) | Reads and changes of tables through a real Lakekeeper, by hand |
 | [benchmark](benchmark/README.md) | Nothing by itself: sets the machine up for `apps/bench` and ranks its results |
 | [academic](academic/README.md) | What the ideas from papers would save, before building them |
+| [lakehouse](lakehouse/README.md) | Estimates, memory by partition and manifest decoding, for the research on lakehouse engines |
 | [remote](remote/README.md) | Times, requests and bytes over HTTPS with the delays of a remote store |
 | [security](security/README.md) | Small files made to take all time or memory, which must be refused at once, and odd ones that are right |
 | [shared-cache](shared-cache/README.md) | Queries side by side on a server whose engines share a cache, and pairs that could wait for each other |
