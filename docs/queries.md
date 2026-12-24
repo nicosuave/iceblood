@@ -248,7 +248,7 @@ ORDER BY id;
 - **An order of its own**: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)` ranks within the frame.
 - **Row patterns**: [`MATCH_RECOGNIZE`](sql.md#row-pattern-matching) finds sequences of rows that a window can't express.
 
-A window without `PARTITION BY` has to [fit in memory](performance.md#memory).
+Ranks, running totals, `lag` and `lead` also work over partitions larger than memory; other calls need [each partition in memory](performance.md#memory).
 
 ## Subqueries and CTEs
 

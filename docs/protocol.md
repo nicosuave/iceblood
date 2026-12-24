@@ -20,7 +20,7 @@ where they say something.
 | `GET /v1/query/ID/N` | Stream `N` of the result, from 1 |
 | `GET /v1/query/ID` | The query's state, as JSON |
 | `GET /v1/query/ID/profile` | Where the query's time went, as JSON, for a query sent with `Iceblood-Profile`. 404 for others, and once the query is forgotten |
-| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative and checked per batch; a sort or the final aggregation phase runs to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query |
+| `DELETE /v1/query/ID` | Cancels the query and frees its result. 204, also for an id that isn't known. Cancellation is cooperative: it is checked per batch, and reads from the catalog or the store are abandoned within about 20 ms; a sort, an upload, a commit that has been sent, and the final aggregation phase run to completion first. An engine that hasn't acknowledged the cancel within about 5 s is terminated, or within 60 s if it still buffers unread results of other queries, which are then lost as in a crash. Disconnecting before the response starts also cancels the query |
 | `POST /v1/schema`, SQL in the body | The result's schema, without running the query: an Arrow stream with no batches |
 | `GET /v1/namespaces[?parent=NAME]` | `{"namespaces":[["sales"],["sales","eu"]]}` |
 | `GET /v1/tables[?namespace=NAME]` | `{"tables":[["sales","orders"]]}` |

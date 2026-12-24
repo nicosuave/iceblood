@@ -26,6 +26,8 @@ with the peak memory of iceblood's process.
 
 `heavy_first_speed.py BIN...` times distinct aggregates of many small groups after a few heavy ones, in each build and in DuckDB.
 
+`fan_out_speed.py BIN...` times a join that turns each row of one row group into 200, as a branch of `UNION ALL`, in each build and in DuckDB.
+
 `distinct_merge_speed.py BIN [OTHER_BIN]` times count(distinct) over 20 values a group, one heavy group and ROLLUP, with 4
 and 32 workers.
 

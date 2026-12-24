@@ -17,6 +17,8 @@ pub struct Pool {
     priv loops: Vec<std.sync.Mutex<Loop>>,
     /// Event loop for concurrent metadata validation, separate so that it never blocks a scan: see [[Pool.validate]].
     priv validator: Vec<std.sync.Mutex<Loop>>,
+    /// What each loop has noted, the validator's last, to be read while a worker has the loop.
+    priv notes: Vec<Shared<Mutex<Noted>>>,
     /// The validator's counters when [[Pool.stats]] last found it free.
     priv validated: std.sync.Mutex<TransportStats>,
     /// The memory of the statement that uses the pool: see [[Pool.govern]].
@@ -25,6 +27,10 @@ pub struct Pool {
     priv halt: std.sync.Atomic<bool>,
     /// Set by [[Pool.stop]], to tell client cancellation from failed validation.
     priv cancelled: std.sync.Atomic<bool>,
+    /// See [[Pool.settle]].
+    priv settled: std.sync.Atomic<bool>,
+    /// The first two for the loops: see halt.blood.
+    priv told: Shared<Halt>,
     /// What the statement that uses the pool spends its time on, once somebody asks: see [[Pool.record]].
     pub trace: trace.Recorder,
     /// How far the statement's scans are.
@@ -121,12 +127,13 @@ priv fn listing_bytes(cache: u64) -> u64 { std.num.min(268_435_456, std.num.max(
 
 /// A pool for `workers` workers. Call [[Pool.close]] when done.
 pub fn Pool.open(cfg: StoreConfig, workers: u64) -> Pool needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { StoreError } requires workers > 0 {
-    let p = Pool { cfg: cfg.clone(), cache: Cache.under(CACHE_BYTES, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, Seen>>(Map.new()), files: std.sync.Mutex.new<Map<str, End>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()) }
+    let p = Pool { cfg: cfg.clone(), cache: Cache.under(CACHE_BYTES, disk_for(cfg, "ends"), cfg), data: Cache.under(if cfg.shared_dir.len() > 0 { 0 } else { cfg.cache_bytes }, disk_for(cfg, "data"), cfg), pages: Vec.new_linear<pages.Cache>(), footers: parquet.Footers.new(), keys: keyset.Shelf.new(cfg.cache_bytes / KEYS_PART), loops: [], validator: [], notes: Vec.new_linear<Shared<Mutex<Noted>>>(), validated: std.sync.Mutex.new<TransportStats>(TransportStats {}), gauge: Gauge.new(), halt: std.sync.Atomic.new(false), cancelled: std.sync.Atomic.new(false), settled: std.sync.Atomic.new(false), told: new_halt(), trace: trace.Recorder.new(), progress: Progress.new(), crew: Crew.new(), sequences: std.sync.Mutex.new<Vec<sequence.Sequence>>([]), seen: std.sync.Mutex.new<Map<str, Seen>>(Map.new()), files: std.sync.Mutex.new<Map<str, End>>(Map.new()), listings: iceberg.Listings.new(listing_bytes(cfg.cache_bytes)), key_columns: std.sync.Mutex.new<Map<str, Vec<i32>>>(Map.new()) }
     p.pages.push_linear(pages.Cache.new(cfg.cache_bytes))
     let board: Shared<Mutex<Board>> = Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(cfg.max_conns, std.num.min(workers, FIRST_CALLERS)), shelf: Vec.new_linear<Shelved>() })
     defer drop_board(move board)
     for k in 0..workers + 2 {
-        let made: Result<Loop, StoreError> = try open_loop(cfg, first_share(cfg.max_conns, workers, k), Shared.share<Mutex<Board>>(board))
+        p.notes.push_linear(Shared.new_mutex<Noted>(Noted {}))
+        let made: Result<Loop, StoreError> = try open_loop(cfg, first_share(cfg.max_conns, workers, k), Shared.share<Mutex<Board>>(board), Shared.share<Mutex<Noted>>(p.notes[k]), .Some(Shared.share<Halt>(p.told)), k > workers)
         match move made {
             .Ok(l) => if k <= workers { p.loops.push(std.sync.Mutex.new<Loop>(move l)) } else { p.validator.push(std.sync.Mutex.new<Loop>(move l)) }
             .Err(e) => {
@@ -148,9 +155,10 @@ priv fn disk_for(cfg: StoreConfig, kind: str) -> Vec<Disk> {
 }
 
 pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let Pool { loops, validator, validated, cache, data, pages, footers, keys, trace: log, cfg: _, gauge, halt: _, cancelled: _, crew: _, sequences, seen, files, listings, key_columns } = move p
+    let Pool { loops, validator, notes, validated, cache, data, pages, footers, keys, trace: log, cfg: _, gauge, halt: _, cancelled: _, settled: _, told, crew: _, sequences, seen, files, listings, key_columns } = move p
     let _ = key_columns.into_inner()
     listings.close()
+    Shared.release<Halt>(move told)
     let _ = sequences.into_inner()
     let _ = validated.into_inner()
     gauge.close()
@@ -164,6 +172,7 @@ pub fn Pool.close(move p: Pool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } 
     pages.drain_with(|move c: pages.Cache| { c.close() })
     for m in move loops { m.into_inner().close() }
     for m in move validator { m.into_inner().close() }
+    notes.drain_with(|move n: Shared<Mutex<Noted>>| { drop_notes(move n) })
 }
 
 /// The decoded footer of the local file at `url`, if it is kept. Its caller releases it.
@@ -201,22 +210,6 @@ fn Pool.divide(p: Pool) {
     let shared: bool = p.cfg.shared_dir.len() > 0
     p.pages[0].set_limit(if shared { most / 1000 * p.data.spare_ppm() / 1000 } else { std.u64.saturating_sub(most, p.data.held()) })
 }
-
-/// Makes the query that uses the pool fail soon, until [[Pool.resume]].
-pub fn Pool.stop(p: Pool) {
-    p.cancelled.store(true, .Release)
-    p.halt.store(true, .Release)
-}
-
-pub fn Pool.resume(p: Pool) {
-    p.cancelled.store(false, .Release)
-    p.halt.store(false, .Release)
-}
-
-pub fn Pool.stopped(p: Pool) -> bool { p.halt.load(.Acquire) }
-
-/// The flag that [[Pool.stop]] sets, for work that watches it closely.
-pub fn Pool.halted(p: Pool) -> view std.sync.Atomic<bool> from { p } { p.halt }
 
 pub fn Pool.workers(p: Pool) -> u64 { p.loops.len() - 1 }
 
