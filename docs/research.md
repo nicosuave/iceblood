@@ -11,7 +11,7 @@ Every technique from our research, with what the source engine really does, its 
 
 **Status:** *built*; *differs* (built, but not as the source does it; the row says whether that is on purpose); *missing*. Statuses come from reading the code at 84f7270 on 23 December 2026, and from runs where a number is given. Speedups named are the source authors' own.
 
-**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
+**Sources:** the write-ups, whole and with their limits, are in [research/](research): [ClickHouse](research/clickhouse.md), [StarRocks](research/starrocks.md), [DuckDB](research/duckdb.md), [DuckDB Iceberg](research/duckdb-iceberg.md), [full-text search](research/full-text-search.md), [vector search](research/vector-search.md), [table maintenance](research/table-maintenance.md), [row patterns](research/match-recognize.md), [JIT and SQL functions](research/jit.md), [memory](research/memory.md) [Velox, Photon and DataFusion](research/velox-photon-datafusion.md) and [academic papers](research/academic.md). The [design](design.md) came before them; rows that come from it say "design" and its section. New research goes into `research/` when it is written, and each technique in it gets a row here, *missing* ones too. Below, CH, SR, D and DI stand for pull requests of ClickHouse, StarRocks, DuckDB and DuckDB Iceberg.
 
 ## Bytes read against DuckDB 2.0.1
 
@@ -518,6 +518,23 @@ The whole write-up, with the ranking of every missing row that comes from these 
 | E6 | Substring filter inside the Parquet decoder (CH 115848, 124503) | No other reader may see the dropped values; an empty string must fail the pattern | **Missing:** values are stored, then searched (C9) |
 | E7 | Join keys below a window, on columns that every call partitions by (ours; CH 110114 did it for constant filters) | CH 125463 reverted that: up to 8 times slower when the filter removes every row and a join lies below | **Missing** for join keys; constant filters go below (K5) |
 | E8 | Null fractions in filter estimates (SR 74960, 78865), frequent values from identity partitions (SR 87301, 87365) | | **Missing:** null counts are ignored. Rows per identity partition are exact, since estimates go file by file |
+
+## Velox, Photon and DataFusion
+
+The whole write-up, with the ranking and what was measured: [research/velox-photon-datafusion.md](research/velox-photon-datafusion.md). It also bears on J10, J11, L5, E2 and E3. Checks: `tests/engine-gaps`. Statuses come from runs and the code at fee043c.
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| V1 | Bounds for a scan from a range condition on a computed build column, or in `EXISTS` (D dynamic filters) | Not where unmatched probe rows stay; an expression that fails gives no bound | **Missing** (J6 covers bare columns of inner joins). 40 MB read instead of 0.5. **Ours to add:** disjoint intervals passed as several ranges, as in E2 |
+| V2 | Range joins (D `PhysicalIEJoin`, `PhysicalPiecewiseMergeJoin`; DataFusion 23741, open; Databricks binning) | Nulls match nothing; NaN and signed zeros in one total order; no volatile conditions; bounded output batches | **Missing:** all pairs are formed. 1M points in 5,000 intervals take 12.8 s, D 0.14 s |
+| V3 | A semi or anti join with a residual condition stops at the first match that passes (DataFusion 28163, open) | Small rounds first: 20% slower where few candidates pass | **Missing:** time grows with the fan-out, 36 s at 10,000 matches a row against 44 ms for D, which joins distinct correlated values |
+| V4 | Footers decoded without the statistics and encodings of unneeded columns (arrow-rs `ParquetMetaDataOptions`) | Offsets of all chunks stay; a cached footer records which columns it covers | **Missing:** 1.9 µs a column chunk. 185 of 248 ms for one of 1,000 columns in 100 row groups |
+| V5 | ALP for `FLOAT` and `DOUBLE` (arrow-rs; preview in the format), and unknown encodings that fail only where they are read (ours) | Writers opt in | **Missing:** an unknown encoding in any column fails the file, in D too |
+| V6 | A partition value under `day`, `hour`, `month` or `year` proves a filter (Velox `6be32f4`) | Later runtime filters on the column stay on; a non-null value rules out nulls | **Missing:** identity partitions and column bounds only. Costs `count(*)` a footer per file where bounds are missing |
+| V7 | Page indexes requested only for row groups that survive (DataFusion 28502, open) | One request where ranges adjoin | **Missing** in `index_ranges`. Only matters where the index isn't read with the footer |
+| V8 | Input already in order isn't sorted (Velox `6e4aa83`) | 10 sampled rows first, then every neighbour | **Missing** in sorts and windows; grouping has it (L27). 366 ms against D's 218 for 10 million rows |
+| V9 | Group keys mapped to dense ids by a table of up to 100,000 values (Velox `VectorHasher`) | Rehash when it overflows | **Missing** for scattered numbers; ranges and texts pack (L17, L23) |
+| V10 | `sum`, `min` and `max` computed by the column reader (Velox `ValueHook`) | One plain column that nothing else reads | **Missing**, CPU only |
 
 ## Table maintenance
 
