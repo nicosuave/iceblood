@@ -4,6 +4,8 @@ namespace exec
 
 /// Rows a stretch holds at most.
 priv const CHUNK: u64 = 65_536
+/// And of text, so that a worker that reads one back holds little however long the strings are.
+priv const CHUNK_TEXT: u64 = 16_777_216
 
 /// How a column of a stretch is stored: `n` values of `width` bytes above `base`, then second words,
 /// validity, and the strings that values number.
@@ -57,6 +59,9 @@ pub fn Context.limit_memory(mut cx: Context, bytes: u64, dir: str) needs { std.s
     cx.disk.root = dir.clone()
     cx.disk.dir = "$dir/iceblood-$pid-$nonce"
 }
+
+/// Where its temporary files go.
+pub fn Context.temporary(cx: Context) -> str { cx.disk.dir.clone() }
 
 /// Removes the query's temporary files. Tables that were on disk are gone after this.
 pub fn Context.close(mut cx: Context) needs { std.sys.Fs } {
@@ -233,13 +238,27 @@ priv fn table_of(own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, name
     }
 }
 
+/// How many rows from `from` on make a stretch: at least one. A string that several rows have counts for each of them,
+/// though it is written once, but only where all strings together are more than a stretch may have.
+priv fn rows_at_once(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, from: u64) -> u64 {
+    let n: u64 = std.num.min(CHUNK, r.n - from)
+    let texts: Vec<u64> = [c for c in 0..r.cols.len() if table_of(own, shared, names[c]) is .Some(t) && t.size() > CHUNK_TEXT]
+    if texts.len() == 0 { return n }
+    let bytes: u64 = 0
+    for i in 0..n {
+        for c in texts { if table_of(own, shared, names[c]) is .Some(t) && r.cols[c].has(from + i) { bytes += t.at(r.cols[c].vals[from + i].to_u64()).len() } }
+        if bytes > CHUNK_TEXT && i > 0 { return i }
+    }
+    n
+}
+
 /// Adds rows to a file's bytes, as many stretches as they need. `place` is as [[encode]] wants it: it gets as long as the
 /// dictionaries, so it should serve many calls.
 priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>) -> Vec<Chunk> {
     let out: Vec<Chunk> = []
     let from: u64 = 0
     while from < r.n {
-        let n: u64 = std.num.min(CHUNK, r.n - from)
+        let n: u64 = rows_at_once(r, names, own, shared, from)
         let segs: Vec<Seg> = []
         for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes)) }
         out.push(Chunk { path: path.clone(), n: n, segs: move segs })
@@ -692,7 +711,7 @@ pub fn Worker.drop_strings(mut w: Worker, cx: Context) {
             for x in w.parts { mark_live(x.states[s].a, mut live) }
         }
         let old: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.new())
-        for i in 0..live.len() { if live[i] == 0 { live[i] = w.own[d].intern(old.at(i)).to_i64() } }
+        for i in 0..live.len() { if live[i] == 0 { live[i] = (if w.storing[d] == .Later { w.own[d].gather(old.at(i)) } else { w.own[d].intern(old.at(i)) }).to_i64() } }
         if p.sink is .Top { for k in 0..p.outs.len() { if p.meta[p.outs[k].to_u64()].names == .Own(d) { move_ids(mut w.cols[k].vals.slice_mut(0, w.cols[k].vals.len()), live) } } }
         for s in 0..p.states.len() {
             if p.states[s].names != .Own(d) { continue }
@@ -730,13 +749,13 @@ pub fn Context.budget(cx: Context, p: Prog) -> u64 { std.u64.saturating_mul(p.ro
 
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
-/// is still in memory too, so holding more than a worker's share gains nothing.
-fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog) -> bool {
+/// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
+fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool {
     let mine: u64 = w.gathered(p)
     let was: u64 = cx.gathered.fetch_add(mine, .Relaxed)
     let _ = cx.gathered.fetch_sub(w.counted, .Relaxed)
     if !cx.spilling.load(.Relaxed) {
-        if std.u64.saturating_sub(std.u64.saturating_add(was, mine), w.counted) <= cx.budget(p) {
+        if !tight && std.u64.saturating_sub(std.u64.saturating_add(was, mine), w.counted) <= cx.budget(p) {
             w.counted = mine
             return false
         }
@@ -744,11 +763,11 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog) -> bool {
     }
     w.counted = mine
     // Empty tables take some room too, and a write should be worth its while however little there is.
-    mine > std.num.max(p.room, w.floor * 2)
+    mine > std.num.max(if tight { p.room / 4 } else { p.room }, w.floor * 2)
 }
 
-/// Makes room between batches when the workers have gathered what they may.
-pub fn Worker.relieve(mut w: Worker, cx: Context) {
+/// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
+pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
     let p: view Prog = cx.progs[w.branch]
     if w.own.len() > 0 { w.drop_strings(cx) }
     if p.room == std.u64.MAX || w.error is .Some(_) { return }
@@ -758,7 +777,7 @@ pub fn Worker.relieve(mut w: Worker, cx: Context) {
         .Group => !w.states.any(|s: State| -> bool { s.spec.kind is .Distinct | .Sample }),
         _ => false,
     }
-    if able && w.over_budget(cx, p) { w.flush(cx) }
+    if able && w.over_budget(cx, p, tight) { w.flush(cx) }
 }
 
 // ---- Reading ----
