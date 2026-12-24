@@ -176,6 +176,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `25P01` | The transaction was already committed or rolled back |
 | 409 | `25P02`, `25P03` | The transaction was aborted: engine loss, idle timeout |
 | 409 | `55006` | Another statement of the transaction is running, or its commit or rollback |
+| 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
