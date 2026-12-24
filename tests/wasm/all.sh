@@ -9,10 +9,9 @@ out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 # The lock file names the compiler's own release, so the build has a copy of it that fits.
 (cd "$repo" && git ls-files -z --cached --others --exclude-standard | tar --null --ignore-failed-read -cf - -T -) | tar -xf - -C "$out"
 (
-    # The copy is compared with the repository's commit.
-    export GIT_DIR=$(cd "$repo" && git rev-parse --absolute-git-dir) GIT_WORK_TREE=$out
     cd "$out"; export BLOOD_TOOLCHAIN=0.0.22
-    pkg/version/stamp.sh sh -c 'blood pkg update && blood build web --emit cdylib --target wasm32-unknown-unknown -o "$1"' sh "$repo/apps/web/js/iceblood.wasm"
+    blood pkg update
+    blood build web --emit cdylib --target wasm32-unknown-unknown -o "$repo/apps/web/js/iceblood.wasm"
 )
 [ "${1:-}" = --no-check ] && exit
 

@@ -4,7 +4,7 @@
 
 ```text
 $ iceblood
-iceblood 0.1.0 (15bc42b0)
+iceblood 0.1.0
 Enter ".help" for the commands. Statements end with a semicolon.
 prod.shop> SELECT region, count(*) AS orders, sum(total) AS total
       ...> FROM orders GROUP BY region ORDER BY region;
@@ -20,7 +20,7 @@ Run Time: 0.057 s
 
 - **Prompt**: The current catalog and namespace, as set by `USE`. A `*` marks an open transaction.
 - **Session state**: `SET` options, variables, macros, prepared statements, temporary tables, attached catalogs, secrets, and open transactions last until the shell exits. The metadata and block caches stay warm between statements.
-- **Cancellation**: Ctrl-C cancels the running statement and keeps the session. Reads from the catalog or the store are abandoned at once. A `COPY` stops between two batches of row groups and removes the files it made. Sorts and the final merge of an aggregation finish first, and so do uploads and commits that have been sent: a statement that has committed reports its result, and the statements after it don't run. A third Ctrl-C terminates the process.
+- **Cancellation**: Ctrl-C cancels the running statement and keeps the session. Reads from the catalog or the store are abandoned at once. Sorts and the final merge of an aggregation finish first, and so do uploads and commits that have been sent: a statement that has committed reports its result, and the statements after it don't run. A third Ctrl-C terminates the process.
 - **Progress**: Statements that run longer than 2 s show the share of row groups scanned and the elapsed time. Row groups of files whose footer is not read yet are estimated, and a statement with several scans can fall back when the next one starts. `SET progress_bar_time = MS` changes the delay, `SET enable_progress_bar = false` disables it. Output that is not a terminal never has it.
 - **Exit**: `exit`, `quit`, `.quit`, or Ctrl-D on an empty line. An open transaction is rolled back.
 

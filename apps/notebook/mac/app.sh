@@ -7,8 +7,8 @@ set -eu
 [ $# -eq 1 ] || { echo "usage: $0 DIR" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 app="$1/Iceblood Notebook.app"
-version=$(sed -n 's/^pub const NUMBER: str = "\(.*\)"$/\1/p' "$here/../../../pkg/version/version.blood")
-[ -n "$version" ] || { echo "$0: no version in pkg/version/version.blood" >&2; exit 1; }
+version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' "$here/../../../pkg/server/answer.blood")
+[ -n "$version" ] || { echo "$0: no version in pkg/server/answer.blood" >&2; exit 1; }
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$1/iceblood" "$1/iceblood-notebook" "$app/Contents/MacOS/"

@@ -70,23 +70,23 @@ def stop(sql, by, *options, wait=.7, **env):
 
 
 for what, sql, in_flight in (("a join that computes", LONG, ""), ("a sort", SORT, ""), ("a read that waits for the store", READ, "HEAD GET"), ("a write that waits for the store", WRITE, "PUT POST GET HEAD")):
-    for by, code in ((signal.SIGINT, -2), (signal.SIGTERM, -15)):
+    for by, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
         got, took, said, err = stop(sql, by)
         ones = open_ones(said)
-        check(f"{what}, {by.name}: the signal itself ends the program after {took * 1000:.0f} ms", got == code and took < SOON, (got, took, err))
+        check(f"{what}, {by.name}: the program ends with {code} after {took * 1000:.0f} ms", got == code and took < SOON, (got, took, err))
         check("  with a profile, marked as incomplete, that has what was running", said.get("incomplete") is True and len(ones) > 1 and said["spans"][0]["elapsed_ns"] > 5e8 and "incomplete" in err, (said, err))
         check("  whose spans end at the stop", all(s["start_ns"] + s["elapsed_ns"] <= said["spans"][0]["start_ns"] + said["spans"][0]["elapsed_ns"] + 5e6 for s in spans(said)), said)
         if in_flight: check("  and the request that has no answer", any(s["name"] in in_flight.split() for s in ones) and "without an answer yet" in err, (ones, err))
 
 got, took, said, err = stop("select 1; " + LONG, signal.SIGTERM)
 lines = [json.loads(x) for x in open(PATH)]
-check("statements before it keep their lines", [x["incomplete"] for x in lines] == [False, True], lines) if got == -15 else check("two statements", False, err)
+check("statements before it keep their lines", [x["incomplete"] for x in lines] == [False, True], lines) if got == 143 else check("two statements", False, err)
 
 sink = Sink()
 got, took, said, err = stop(LONG, signal.SIGTERM, OTEL_EXPORTER_OTLP_ENDPOINT=sink.url)
-check(f"the trace leaves before the end, {took * 1000:.0f} ms", got == -15 and took < SOON and any(b"iceblood.incomplete" in b and b"57014" in b for _, _, b in sink.got), (got, took, len(sink.got)))
+check(f"the trace leaves before the end, {took * 1000:.0f} ms", got == 143 and took < SOON and any(b"iceblood.incomplete" in b and b"57014" in b for _, _, b in sink.got), (got, took, len(sink.got)))
 got, took, _, err = stop(LONG, signal.SIGINT, OTEL_EXPORTER_OTLP_ENDPOINT=mute.url)
-check(f"a collector that hangs holds it up for {took:.1f} s", got == -2 and took < 1.6, (got, took, err))
+check(f"a collector that hangs holds it up for {took:.1f} s", got == 130 and took < 1.6, (got, took, err))
 
 # ---- As before ----
 p = subprocess.run([binary, "--no-init", "--profile-output", PATH, "select error('no') from range(100000)"], capture_output=True, text=True, env=base)
@@ -96,7 +96,7 @@ p = subprocess.run([binary, "--no-init", "--profile-output", PATH, "select 1"], 
 check("one that ends isn't", p.returncode == 0 and not open_ones(json.load(open(PATH))) and not json.load(open(PATH))["incomplete"])
 p = subprocess.Popen([binary, "--no-init", "--profile"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base)
 time.sleep(.3); t = time.time(); p.send_signal(signal.SIGINT)
-check("without a statement a signal ends the program at once", p.wait(5) == -2 and time.time() - t < SOON)
+check("without a statement a signal ends the program at once", p.wait(5) == 130 and time.time() - t < SOON)
 p = subprocess.Popen(["sh", "-c", f'trap "" INT; exec "{binary}" --no-init --profile "select count(*) from range(1000000000)"'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=base)
 time.sleep(.2); p.send_signal(signal.SIGINT)
 check("who starts it with SIGINT ignored has it ignored", p.wait(60) == 0, p.returncode)
@@ -145,7 +145,7 @@ me, its = pty.openpty()
 p = subprocess.Popen([binary, "--no-init", "--profile-output", PATH], stdin=its, stdout=its, stderr=its, env={**base, "TERM": "dumb"}, start_new_session=True)
 time.sleep(.5); os.write(me, (LONG + ";\r").encode()); time.sleep(.7); t = time.time(); p.send_signal(signal.SIGTERM)
 until(lambda: p.poll() is not None, 5)
-check("SIGTERM ends the shell, with the profile of what runs", p.returncode == -15 and time.time() - t < SOON and len(open(PATH).readlines()) == 1, (p.returncode, seen[-500:]))
+check("SIGTERM ends the shell, with the profile of what runs", p.returncode == 143 and time.time() - t < SOON and len(open(PATH).readlines()) == 1, (p.returncode, seen[-500:]))
 if p.poll() is None: p.kill()
 
 # ---- The server ----

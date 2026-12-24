@@ -13,18 +13,10 @@ python3 file_size.py path/to/iceblood                # sizes of files written fr
 python3 write_nested.py path/to/iceblood SEED N     # COPY and CREATE TABLE AS of random lists, structs and maps
 python3 write_reals.py path/to/iceblood ..           # seconds to write reals, for several builds and DuckDB
 python3 write_lists.py path/to/iceblood ..           # the same for lists, maps and structs of strings
-python3 copies.py path/to/iceblood SEED N [MORE ..]  # COPY of N random joins and unions, against DuckDB and the rows on the console
-python3 copy_stopped.py path/to/iceblood             # COPY that a signal, Ctrl-C in the shell or a full disk ends halfway
 ```
 
 `write.py` reads what iceblood wrote with DuckDB and pyarrow, and compares the names of files, and which statements are
 refused, with DuckDB's own `COPY`.
-
-`copies.py` writes left joins, joins that multiply rows, `UNION ALL` with NULL columns, windows and repeated text keys and
-aggregates with 2, 16 and 64 workers and with too little memory. Give it a build of `tests/sql-compare/tiny.sh` as well.
-
-`copy_stopped.py` finds no file under the final name but the one that was there, and no temporary one. As root it mounts a
-disk of 20 MB; others name a small one as second argument, or it leaves those checks out.
 
 `remote.py` runs them over `apps/s3sim`, our simulated S3, and shows how many requests and bytes each engine needed.
 A few queries are known to differ there; it says why. A last argument picks the queries that contain it.

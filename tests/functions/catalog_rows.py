@@ -30,15 +30,13 @@ with ThreadPoolExecutor(4) as pool: kept = {n for n, ok in zip(names, pool.map(h
 print('left out:', ' '.join(n for n in names if n not in kept and not LEFT_OUT.match(n)))
 
 def item(x): return '' if x is None else str(x).replace('\n', ' ').replace('\t', ' ')
-# VERSION is the only one that says something else here than in DuckDB.
-OURS = {'version': 'Returns the version of iceblood and the commit that it was built from: iceblood 0.1.0 (15bc42b0)'}
 def many(xs): return '¦'.join(map(item, xs or []))
 lines = collections.OrderedDict()
 for r in sorted(rows, key=lambda r: (r[0], r[1])):
     if r[0] not in kept or 'BIGNUM' in str(r): continue
     side = '' if r[6] is None else str(r[6]).lower()
     # An alias has the text of what it stands for.
-    head = '\t'.join([*map(item, r[:4]), OURS.get(r[0], item(r[4])), item(r[5]), side, item(r[7]), many(r[8]), many(r[9])])
+    head = '\t'.join([*map(item, r[:6]), side, item(r[7]), many(r[8]), many(r[9])])
     lines.setdefault(head, []).append('§'.join([item(r[10]), many(r[11]), many(r[12]), item(r[13])]))
 text = '\n'.join(h + '\t' + '¶'.join(o) for h, o in lines.items())
 assert not re.search('[¶§¦]', ''.join(''.join(map(str, r)) for r in rows))

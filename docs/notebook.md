@@ -22,7 +22,7 @@ The window is a separate program written with Blood's UI package. Build it next 
 
 ```sh
 mkdir -p dist
-pkg/version/stamp.sh blood build iceblood.main --release -o dist/iceblood
+blood build iceblood.main --release -o dist/iceblood
 apps/notebook/build.sh dist/iceblood-notebook --release     # opened by `iceblood notebook`
 dist/iceblood notebook report.sql
 apps/notebook/mac/app.sh dist                               # dist/Iceblood Notebook.app
