@@ -51,14 +51,14 @@ def path(d=1):
       +[lambda:q(R.choice(['$[','$.','$[a]','a"b','$[1','$x','$..a','$[-0]','$."a','$[#+1]','$.*x','null']))]*(R.random()<.3)+[lambda:'['+','.join(q(R.choice(['a','$.b','$[0]','/a','$'])) for _ in range(R.randrange(1,4)))+']']*(d>0))()
 def idx(d=1): return R.choice(['n','0','1','-1','2','5'])
 def plain(d=1): return R.choice(['n','d','s','ok','null',"date '2020-01-02'","timestamp '2020-01-02 03:04:05.5'",'1.5','n::decimal(9,2)','d::float8','[n,1]','[s,null]',"{'a':n,'b':s}","[{'x':d}]",'map{coalesce(n,9):s}',"map{'k':[ok]}",'j::json','[json(k)]','true','2','\'x\'','[]',"time '10:20:30'","'a\\xFF'::blob","{'a b':{'c':null}}",'12345678901234567890.5::decimal(30,3)'])
-KIND=['BIGINT','BIGINT','DOUBLE','VARCHAR','BOOLEAN','DATE','TIMESTAMP','JSON','DECIMAL(9,2)','DECIMAL(25,3)']
+KIND=['BIGINT','BIGINT','INTEGER','TINYINT','USMALLINT','UINTEGER','DOUBLE','VARCHAR','BOOLEAN','DATE','TIMESTAMP','JSON','DECIMAL(9,2)','DECIMAL(25,3)']
 def shape(d=2):
     r=R.random()
     if d==0 or r<.55: return json.dumps(R.choice(KIND+['NULL']))
     if r<.75: return '['+shape(d-1)+']'
     if r<.95: ks=R.sample(['a','b','c','a b'],R.randrange(1,4)); return '{'+','.join(json.dumps(k)+':'+shape(d-1) for k in ks)+'}'
-    return '"MAP(VARCHAR,'+R.choice(KIND[:8])+')"'
-def typ(d=1): return R.choice(KIND+['BIGINT[]','VARCHAR[]','JSON[]','DOUBLE[][]','STRUCT(a BIGINT)','STRUCT(a VARCHAR, b JSON)','MAP(VARCHAR,JSON)','MAP(VARCHAR,BIGINT)','STRUCT(a BIGINT)[]'])
+    return '"MAP(VARCHAR,'+R.choice(KIND[:12])+')"'
+def typ(d=1): return R.choice(KIND+['BIGINT[]','VARCHAR[]','JSON[]','DOUBLE[][]','STRUCT(a BIGINT)','STRUCT(a VARCHAR, b JSON)','MAP(VARCHAR,JSON)','MAP(VARCHAR,BIGINT)','STRUCT(a BIGINT)[]','TINYINT[]','STRUCT(a INTEGER, b UTINYINT)','MAP(VARCHAR,SMALLINT)'])
 MAKES=['json_extract({j},{p})','{j}->{p}','json_merge_patch({j},{j})','json_set({j},{p},{j})','to_json({x})','json_array({x},{x})',"json_object('a',{x},'b',{x})",'json({j})']
 CALLS=MAKES+['json_extract_path({j},{p})','json_extract_string({j},{p})','{j}->>{p}','json_extract_path_text({j},{p})','json_value({j},{p})','json_extract({j},{i})','{j}->{i}','{j}->>{i}','json_extract_string({j},{i})','{j}->{p}->>{p}','{j}->{p}->{i}->>{p}',
  'json_exists({j},{p})','json_type({j})','json_type({j},{p})','json_array_length({j})','json_array_length({j},{p})','json_keys({j})','json_keys({j},{p})','json_valid(bad)','json_valid({j})','json_contains({j},{j})','json_contains(j,\'1\')','json_contains(j,json_extract(j,p))','json_structure({j})',

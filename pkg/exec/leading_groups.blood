@@ -1,0 +1,214 @@
+/// The best rows of each partition where partitions are too many to number: see [[leading_rows]].
+///
+/// Rows are split by the hash of their partition, so that the partitions of one piece fit in the cache. Each has a heap of the `n`
+/// first places by the first sort key, as in DuckDB's `arg_min(.., n)` (`TopNWindowElimination`), which looks partitions up in one
+/// table for all of them. A sample of the partitions says first how many rows would be left.
+namespace exec
+
+/// More rows of a partition than this are sorted sooner than looked after in a heap.
+priv const HEAP_ROWS: u64 = 64
+/// What a row takes meanwhile: 20 bytes in its piece, and 4 for the number that says it is kept.
+priv const ROW_BYTES: u64 = 24
+/// Rows in a piece, about, and the most pieces.
+priv const PIECE_ROWS: u64 = 32768
+priv const MOST_PIECES: u64 = 512
+/// How many rows the partitions that are counted beforehand have together, about, and how many they are at least for that to say anything.
+priv const COUNTED_ROWS: u64 = 32768
+priv const LEAST_COUNTED: u64 = 32
+
+/// How many pairs of a partition a sample should find if partitions are just large enough, and the most rows picked for that.
+priv const PAIRS_FOUND: u64 = 64
+priv const PICKED_ROWS: u64 = 65536
+
+/// Rows of a stretch by piece: the partition, the place and the number of each. Those of piece `k` are `starts[k]..starts[k + 1]`.
+priv struct Strewn {
+    priv codes: Vec<u64>,
+    priv at: Vec<i64>,
+    priv rows: Vec<u32>,
+    priv starts: Vec<u64>,
+}
+
+/// The rows of `r` that can be among the first `n` of their partition by key `k`, in the order that they have within it. `.None` if
+/// that wouldn't leave much fewer. `packing` puts the partition columns `by` in one word.
+@overflow(wrap)
+priv fn best_by_hash(cx: Context, r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, key: Col, k: SortKey, n: u64) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    if n > HEAP_ROWS || by.len() == 0 { return .None }
+    // Only types whose equal values have equal words.
+    for c in by { if r.cols[c].typ == .Double || r.cols[c].typ is .Nested(_) { return .None } }
+    // What is saved is only time, so nothing is spilled for it.
+    if cx.disk.memory != std.u64.MAX && r.n * ROW_BYTES > std.u64.saturating_sub(cx.disk.memory, cx.held()) / 2 { return .None }
+    if sit_alone(cx, r, by, packing, n) { return .None }
+    let pieces: u64 = 16
+    while pieces < MOST_PIECES && pieces * PIECE_ROWS < r.n { pieces *= 2 }
+    let one_in: u64 = 1
+    while one_in * COUNTED_ROWS < r.n { one_in *= 2 }
+    let step: u64 = r.n / cx.workers + 1
+    let spans: Vec<(u64, u64)> = [(std.num.min(w * step, r.n), std.num.min((w + 1) * step, r.n)) for w in 0..cx.workers]
+    // How many rows each piece gets of each stretch, and the partitions to count.
+    let looked: Vec<(Vec<u64>, Vec<u64>)> = std.tasks.par_map<(u64, u64), (Vec<u64>, Vec<u64>)>(spans, |s: (u64, u64)| -> (Vec<u64>, Vec<u64>) { look_over(r, by, packing, pieces, one_in, s) })
+    let sample: Vec<u64> = []
+    for (_, some) in looked { sample.append_copy(some) }
+    if !leaves_few(mut sample, one_in, r.n, n) { return .None }
+    let ranks: Vec<i64> = if key.typ.is_bytes() { text_ranks_wide(key, cx.dicts[key.dict], cx.workers) } else { [] }
+    let split: Vec<((u64, u64), Vec<u64>)> = [(spans[w], looked[w].0.clone()) for w in 0..spans.len()]
+    let strewn: Vec<Strewn> = std.tasks.par_map<((u64, u64), Vec<u64>), Strewn>(split, |s: ((u64, u64), Vec<u64>)| -> Strewn { strew(r, by, packing, key, ranks, k, s.1, s.0) })
+    let all: Vec<u64> = [p for p in 0..pieces]
+    let kept: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(all, 1, |p: u64| -> Vec<u32> { best_of_piece(strewn, p, n) })
+    let out: Vec<u32> = []
+    for x in kept { out.append_copy(x) }
+    .Some(move out)
+}
+
+/// Whether the first `n` rows of each partition are at most a third of all `rows`, going by a sample of the partitions, one in
+/// `one_in`, that has each once for each of its rows. With few in the sample there may be so many in all.
+priv fn leaves_few(mut sample: Vec<u64>, one_in: u64, rows: u64, n: u64) -> bool {
+    sample.sort()
+    let (groups, left, from): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..sample.len() {
+        if i + 1 < sample.len() && sample[i + 1] == sample[i] { continue }
+        groups += 1
+        left += std.num.min(i + 1 - from, n)
+        from = i + 1
+    }
+    if groups < LEAST_COUNTED { LEAST_COUNTED * one_in * n <= rows / 3 } else { left <= sample.len() / 3 }
+}
+
+/// Whether partitions are so small that more than a third of the rows must stay, going by a few rows picked at random.
+///
+/// Of `s` rows picked from `N`, `s * s * E / 2N` pairs share a partition, where `E` is the size of a row's partition averaged over the
+/// rows. A partition of `g` rows keeps `min(1, n / g)` of them. Whatever the sizes are, that is a third or more on average while `E` is
+/// at most `3n`: `min(1, n / g)` lies above its tangent at `3n`.
+@overflow(wrap)
+priv fn sit_alone(cx: Context, r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, n: u64) -> bool needs { std.tasks.Tasks } {
+    let picked: u64 = 64
+    while picked < PICKED_ROWS && picked * picked * 3 * n < 2 * r.n * PAIRS_FOUND { picked = picked / 4 * 5 }
+    if picked > r.n / 8 { return false }
+    let stride: u64 = r.n / picked
+    let share: u64 = picked / cx.workers + 1
+    let spans: Vec<(u64, u64)> = [(std.num.min(w * share, picked), std.num.min((w + 1) * share, picked)) for w in 0..cx.workers]
+    let parts: Vec<Vec<u64>> = std.tasks.par_map<(u64, u64), Vec<u64>>(spans, |s: (u64, u64)| -> Vec<u64> {
+        let some: Vec<u64> = Vec.filled<u64>(s.1 - s.0, 0)
+        // One of each stretch, at a place of its own, since neighbours may share a partition.
+        for i in s.0..s.1 { part_codes(r, by, packing, i * stride + scatter(i) % stride, mut some.slice_mut(i - s.0, i - s.0 + 1)) }
+        move some
+    })
+    let codes: Vec<u64> = []
+    for x in parts { codes.append_copy(x) }
+    codes.sort()
+    let (pairs, same): (u64, u64) = (0, 0)
+    for i in 1..picked {
+        same = if codes[i] == codes[i - 1] { same + 1 } else { 0 }
+        pairs += same
+    }
+    pairs * 2 * r.n < picked * picked * 3 * n
+}
+
+/// Which piece a partition with hash `h` is in.
+@inline
+@overflow(wrap)
+priv fn piece_of(h: u64, pieces: u64) -> u64 { (h >> 40) & (pieces - 1) }
+
+@overflow(wrap)
+priv fn look_over(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, pieces: u64, one_in: u64, span: (u64, u64)) -> (Vec<u64>, Vec<u64>) {
+    let counts: Vec<u64> = Vec.filled<u64>(pieces, 0)
+    let some: Vec<u64> = []
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let from: u64 = span.0
+    while from < span.1 {
+        let m: u64 = std.num.min(BATCH, span.1 - from)
+        part_codes(r, by, packing, from, mut codes.slice_mut(0, m))
+        for i in 0..m {
+            let h: u64 = scatter(codes[i])
+            let p: u64 = piece_of(h, pieces)
+            counts[p] = counts[p] + 1
+            if h & (one_in - 1) == 0 { some.push(h) }
+        }
+        from += m
+    }
+    (move counts, move some)
+}
+
+/// Splits the rows of `span`, of which piece `k` gets `counts[k]`.
+@overflow(wrap)
+priv fn strew(r: Rows, by: Vec<u64>, packing: Vec<(i64, u64)>, key: Col, ranks: Vec<i64>, k: SortKey, counts: Vec<u64>, span: (u64, u64)) -> Strewn {
+    let all: u64 = span.1 - span.0
+    let out = Strewn { codes: Vec.filled<u64>(all, 0), at: Vec.filled<i64>(all, 0), rows: Vec.filled<u32>(all, 0), starts: [0] }
+    for c in counts { out.starts.push(out.starts[out.starts.len() - 1] + c) }
+    let next: Vec<u64> = out.starts.clone()
+    let codes: Vec<u64> = Vec.filled<u64>(BATCH, 0)
+    let at: Vec<i64> = Vec.filled<i64>(BATCH, 0)
+    let from: u64 = span.0
+    while from < span.1 {
+        let m: u64 = std.num.min(BATCH, span.1 - from)
+        part_codes(r, by, packing, from, mut codes.slice_mut(0, m))
+        key_places(key, ranks, k, from, mut at.slice_mut(0, m))
+        for i in 0..m {
+            let p: u64 = piece_of(scatter(codes[i]), counts.len())
+            let to: u64 = next[p]
+            next[p] = to + 1
+            out.codes[to] = codes[i]
+            out.at[to] = at[i]
+            out.rows[to] = (from + i).to_u32()
+        }
+        from += m
+    }
+    out
+}
+
+/// Puts `x` in place of the greatest of the heap `h`.
+@overflow(wrap)
+priv fn replace_top(mut h: [i64], x: i64) {
+    let n: u64 = h.len()
+    let i: u64 = 0
+    loop {
+        let c: u64 = i * 2 + 1
+        if c >= n { break }
+        if c + 1 < n && h[c + 1] > h[c] { c += 1 }
+        if h[c] <= x { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = x
+}
+
+/// The rows of piece `p` that no `n` others of their partition come before.
+@overflow(wrap)
+priv fn best_of_piece(all: Vec<Strewn>, p: u64, n: u64) -> Vec<u32> {
+    let rows: u64 = 0
+    for s in all { rows += s.starts[p + 1] - s.starts[p] }
+    let size: u64 = 16
+    while size < rows * 2 { size *= 2 }
+    let mask: u64 = size - 1
+    // One above the number of a partition, or 0.
+    let slots: Vec<u32> = Vec.filled<u32>(size, 0)
+    let keys: Vec<u64> = []
+    // The heaps, each with its greatest first, which is the bar.
+    let heaps: Vec<i64> = []
+    let of: Vec<u32> = Vec.filled<u32>(rows, 0)
+    let t: u64 = 0
+    for s in all {
+        for i in s.starts[p]..s.starts[p + 1] {
+            let code: u64 = s.codes[i]
+            let at: u64 = scatter(code) & mask
+            while slots[at] != 0 && keys[(slots[at] - 1).to_u64()] != code { at = (at + 1) & mask }
+            if slots[at] == 0 {
+                keys.push(code)
+                slots[at] = keys.len().to_u32()
+                for _ in 0..n { heaps.push(std.i64.MAX) }
+            }
+            let g: u64 = (slots[at] - 1).to_u64()
+            of[t] = g.to_u32()
+            t += 1
+            if s.at[i] < heaps[g * n] { replace_top(mut heaps.slice_mut(g * n, g * n + n), s.at[i]) }
+        }
+    }
+    let out: Vec<u32> = []
+    t = 0
+    for s in all {
+        for i in s.starts[p]..s.starts[p + 1] {
+            if s.at[i] <= heaps[of[t].to_u64() * n] { out.push(s.rows[i]) }
+            t += 1
+        }
+    }
+    out
+}

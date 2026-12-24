@@ -227,12 +227,21 @@ priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> 
 priv fn store_failed(e: objstore.StoreError) -> Error { .Ledger { error: .Store { error: e.clone() } } }
 
 /// The schema of files for the answer of `s`, if it is known before there are any rows: not the columns of a variant, nor the directories of
-/// PARTITION_BY, nor how many rows each file gets with PER_THREAD_OUTPUT.
+/// PARTITION_BY. Nor for several files of rows in an order, which goes on from one file to the next.
 priv fn schema_ahead(s: Statement, p: CopyPlan, source: Map<u64, iceberg.Field>, width: u64) -> Vec<pqwrite.Schema> fails { Error } {
-    if p.text is .Some(_) || p.parts.len() > 0 || p.spread { return [] }
+    if p.text is .Some(_) || p.parts.len() > 0 || (p.spread && puts_in_order(s.plan)) { return [] }
     let fields: Vec<iceberg.Field> = copied_fields(s.names, s.types, s.shapes, s, source, width)
     if fields.any(|f: iceberg.Field| -> bool { f.typ == .Variant }) { return [] }
     [file_schema(fields, [.None for _ in fields], p)?]
+}
+
+/// Whether the rows of `p` have an order that its reader sees.
+priv fn puts_in_order(p: Plan) -> bool {
+    match p {
+        .Sort { .. } | .Cut { .. } => true,
+        .Project { input, .. } => input is .Sort { .. } | .Cut { .. },
+        _ => false,
+    }
 }
 
 priv fn file_schema(fields: Vec<iceberg.Field>, shapes: Vec<Option<pqwrite.Shape>>, p: CopyPlan) -> pqwrite.Schema fails { Error } {
@@ -271,6 +280,7 @@ priv const GATHERED_BYTES: u64 = 268_435_456
 priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Schema>, source: Map<u64, iceberg.Field>, width: u64, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
+    if w.plan.spread { return copy_spread(j, q, mut w, schema, source, width, pool)? }
     let opt: pqwrite.Options = pqwrite.Options { count_digits: true, ..w.plan.opt }
     let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true, w.memory / 8, GATHERED_BYTES)
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
@@ -283,6 +293,13 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     }
     o.close()
     if held.into_inner() is .Some(back) { w = move back }
+    copy_end(mut w, move wrote, move ran, q, schema, source, width, pool)?
+}
+
+/// Writes the rows that a query had left when it ended, behind those that `wrote` counts.
+priv fn copy_end(mut w: Copying, move wrote: Result<u64, Error>, move ran: Result<Answer, Error>, q: Prepared, schema: Vec<pqwrite.Schema>, source: Map<u64, iceberg.Field>, width: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
+{
     // The query's own failure says less, if the writer had one.
     let sent: u64 = match move wrote { .Ok(n) => n, .Err(e) => {
         if ran is .Ok(a) { a.close() }
@@ -299,6 +316,122 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     done?
     n
 }
+
+/// Files that PER_THREAD_OUTPUT writes at once at most. The kernel lets one buffered write at a time into a file, so that several files
+/// are what makes a fast disk busy.
+priv const SPREAD_FILES: u64 = 16
+
+/// Bytes of a file that are written at once at least.
+priv const WRITTEN_BYTES: u64 = 8_388_608
+
+/// [[copy_running]] with a file for each of several tasks, which take row groups as they are done with the ones before.
+priv fn copy_spread(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Schema>, source: Map<u64, iceberg.Field>, width: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
+{
+    let opt: pqwrite.Options = pqwrite.Options { count_digits: true, ..w.plan.opt }
+    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true, w.memory / 8, GATHERED_BYTES)
+    let ks: Vec<u64> = [k for k in 0..std.num.min(w.workers, SPREAD_FILES)]
+    let plan: CopyPlan = w.plan.clone()
+    let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
+    let names = SharedFiles { files: std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))), turn: std.sync.Semaphore.new(1) }
+    let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
+        let writers: std.tasks.Task<Vec<Result<u64, Error>>, std.tasks.NoError> = fork {
+            std.tasks.par_map_dynamic<u64, Result<u64, Error>>(ks, 1, |_: u64| -> Result<u64, Error> { names.follow(plan, o, schema, pool) })
+        }
+        let ran: Result<Answer, Error> = try run_out(j, q, o, pool)
+        for _ in ks { o.end() }
+        (writers.join_ok(), move ran)
+    }
+    o.close()
+    let SharedFiles { files, .. } = move names
+    if files.into_inner() is .Some(back) { w = move back }
+    let wrote: Result<u64, Error> = .Ok(0)
+    for r in each {
+        match r {
+            .Err(e) => { if wrote is .Ok(_) { wrote = .Err(e.clone()) } }
+            .Ok(n) => { if wrote is .Ok(m) { wrote = .Ok(m + n) } }
+        }
+    }
+    copy_end(mut w, move wrote, move ran, q, schema, source, width, pool)?
+}
+
+/// The files of a statement that several tasks write.
+priv struct SharedFiles {
+    priv files: std.sync.Mutex<Option<Copying>>,
+    /// Whoever has it may take the files.
+    priv turn: std.sync.Semaphore,
+}
+
+/// Has `act` change what the tasks share.
+priv fn SharedFiles.change(n: SharedFiles, act: |mut Copying| -> Result<str, Error> from {}) -> str fails { Error } {
+    n.turn.acquire(1)
+    let one: Vec<Copying> = []
+    if n.files.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) is .Some(w) { one.push(move w) }
+    let got: Result<str, Error> = if one.len() == 0 { .Err(said("another task gave up")) } else { act(mut one[0]) }
+    n.files.with(|mut x: Option<Copying>| -> () { x = one.try_pop() })
+    n.turn.release(1)
+    got?
+}
+
+/// Writes row groups into files of its own until the query ends, and says how many rows they had.
+priv fn SharedFiles.follow(names: SharedFiles, plan: CopyPlan, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+    let rows: u64 = 0
+    let bad: Option<Error> = .None
+    let open: Vec<(pqwrite.File, objstore.Upload)> = []
+    while o.next() is .Some(x) {
+        // What is still on its way has to be taken, or its sender waits forever.
+        if bad is .Some(_) { continue }
+        let done: Result<(), Error> = try {
+            match move x {
+                .Group { rows: n, chunks, .. } => {
+                    if n == 0 { continue }
+                    if open.len() == 0 {
+                        let url: str = names.change(|mut w: Copying| -> Result<str, Error> { try w.next_name("") })?
+                        open.push((pqwrite.File.new(s[0]), objstore.Upload.new(url) catch { e => fail store_failed(e) }))
+                    }
+                    open[0].0.append_group(s[0], n, move chunks)
+                    rows += n
+                    if plan.fills(open[0].0) { names.end(mut open, plan, s, pool)? } else if open[0].0.held() >= WRITTEN_BYTES {
+                        open[0].1.add_buffers(pool, open[0].0.take_buffers()) catch { e => fail store_failed(e) }
+                    }
+                }
+                // What the other tasks wrote doesn't count either, so all of it is done once more, from collected rows.
+                .Again => {
+                    let _ = names.change(|mut w: Copying| -> Result<str, Error> { w.outgrown = true; .Ok("") })?
+                    fail said("the rows have to be read again")
+                }
+                .Bad { error } => {
+                    if error is .Range { .. } { let _ = names.change(|mut w: Copying| -> Result<str, Error> { w.outgrown = true; .Ok("") })? }
+                    fail write_error(error)
+                }
+            }
+        }
+        if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
+    }
+    if bad is .None && open.len() > 0 {
+        let done: Result<(), Error> = try names.end(mut open, plan, s, pool)
+        if done is .Err(e) { bad = .Some(e.clone()) }
+    }
+    for (_, u) in open { u.drop(pool) }
+    if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
+}
+
+/// Ends the file of `open`, which is empty then unless this fails.
+priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstore.Upload)>, plan: CopyPlan, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    open[0].0.notes = plan.notes.clone()
+    open[0].0.finish(s[0], plan.opt)
+    let url: str = open[0].1.url.clone()
+    let _ = names.change(|mut w: Copying| -> Result<str, Error> { w.note_sent(url, pool); .Ok("") })?
+    let done: Result<(), objstore.StoreError> = try {
+        open[0].1.add_buffers(pool, open[0].0.take_buffers())?
+        open[0].1.finish(pool)?
+    }
+    if done is .Err(e) { fail store_failed(e) }
+    open.clear()
+}
+
+/// Whether `f` is as large as a file may be, by what the statement says.
+priv fn CopyPlan.fills(p: CopyPlan, f: pqwrite.File) -> bool { f.size() >= (p.file_bytes ?? std.u64.MAX) || f.splits.len() >= (p.file_groups ?? std.u64.MAX) }
 
 priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
     let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(0) }
@@ -689,6 +822,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
     let plan: Option<TextPlan> = w.plan.text.clone()
     let workers: u64 = w.workers
+    let rows: u64 = a.rows_in(w.memory / 16)
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let bad: Option<Error> = .None
     // A task can't be given what it takes apart, so it takes it from here.
@@ -702,7 +836,10 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
             break
         }
         // A few that are left over go along, rather than keep most workers waiting in a wave of their own.
-        let some: u64 = if batches.len() - i <= workers * 3 { batches.len() - i } else { workers * 2 }
+        let most: u64 = if batches.len() - i <= workers * 3 { batches.len() - i } else { workers * 2 }
+        // Two waves are in memory, encoded, beside the rows. Wide rows get smaller ones.
+        let some: u64 = std.num.min(most, 1)
+        while some < most && batches[i + some].to - batches[i].from <= rows { some += 1 }
         let wave: Vec<u64> = [k for k in i..i + some]
         i += some
         let (placed, made): (Result<(), Error>, Vec<Made>) = scope {

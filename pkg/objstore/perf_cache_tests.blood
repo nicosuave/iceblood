@@ -1,0 +1,189 @@
+/// Tests for shared pool TrustStore caching, SigV4 key caching, WaitFlag DNS wakeups, and out-of-lock latency percentiles.
+namespace objstore
+
+test "cached SigV4 signing matches sign_v4 across same-day requests, rollover, and rotation" {
+    let cfg = StoreConfig { key: "AKIAIOSFODNN7EXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY" }
+    let cache = SignV4Cache {}
+    let day1_start = std.time.Timestamp { ns: 1_369_353_600i64 * 1_000_000_000 }
+    let day1_end = std.time.Timestamp { ns: (1_369_353_600i64 + 86_399) * 1_000_000_000 }
+    let day2_start = std.time.Timestamp { ns: (1_369_353_600i64 + 86_400) * 1_000_000_000 }
+
+    // Same-day requests with varying paths, queries, ranges, and timestamps reuse one cached signing key.
+    let req1 = V4Req { method: "GET", host: "examplebucket.s3.amazonaws.com", path: "/test.txt", query: "", range: "bytes=0-9", payload: EMPTY_SHA }
+    let s1: str = sign_v4_cached(mut cache, cfg, "us-east-1", "s3", req1, day1_start)
+    let e1: str = sign_v4(cfg, "us-east-1", "s3", "GET", "examplebucket.s3.amazonaws.com", "/test.txt", "", "bytes=0-9", EMPTY_SHA, day1_start)
+    assert s1 == e1 && cache.entries.len() == 1
+
+    let req2 = V4Req { method: "GET", host: "examplebucket.s3.amazonaws.com", path: "/other.parquet", query: "part=1", range: "bytes=100-199", payload: EMPTY_SHA }
+    let s2: str = sign_v4_cached(mut cache, cfg, "us-east-1", "s3", req2, day1_end)
+    let e2: str = sign_v4(cfg, "us-east-1", "s3", "GET", "examplebucket.s3.amazonaws.com", "/other.parquet", "part=1", "bytes=100-199", EMPTY_SHA, day1_end)
+    assert s2 == e2 && cache.entries.len() == 1
+
+    // UTC midnight day rollover derives a new key and produces byte-identical output.
+    let s3: str = sign_v4_cached(mut cache, cfg, "us-east-1", "s3", req1, day2_start)
+    let e3: str = sign_v4(cfg, "us-east-1", "s3", "GET", "examplebucket.s3.amazonaws.com", "/test.txt", "", "bytes=0-9", EMPTY_SHA, day2_start)
+    assert s3 == e3 && s3 != s1 && cache.entries.len() == 2
+
+    // Different region, service, and rotated secret each derive distinct keys matching sign_v4.
+    let req_eu = V4Req { method: "GET", host: "h", path: "/", query: "", range: "", payload: EMPTY_SHA }
+    let s4: str = sign_v4_cached(mut cache, cfg, "eu-west-1", "s3", req_eu, day1_start)
+    assert s4 == sign_v4(cfg, "eu-west-1", "s3", "GET", "h", "/", "", "", EMPTY_SHA, day1_start)
+
+    let req_sts = V4Req { method: "POST", host: "sts.amazonaws.com", path: "/", query: "", range: "", payload: EMPTY_SHA }
+    let s5: str = sign_v4_cached(mut cache, cfg, "us-east-1", "sts", req_sts, day1_start)
+    assert s5 == sign_v4(cfg, "us-east-1", "sts", "POST", "sts.amazonaws.com", "/", "", "", EMPTY_SHA, day1_start)
+
+    let rotated = StoreConfig { key: "ASIAEXAMPLE", secret: "rotated-secret-value", token: "T1" }
+    let req_rot = V4Req { method: "GET", host: "h", path: "/a", query: "", range: "", payload: EMPTY_SHA }
+    let s6: str = sign_v4_cached(mut cache, rotated, "us-east-1", "s3", req_rot, day1_start)
+    assert s6 == sign_v4(rotated, "us-east-1", "s3", "GET", "h", "/a", "", "", EMPTY_SHA, day1_start)
+
+    // Exceeding SIGN_CACHE_MAX evicts cleanly while keeping signatures exact.
+    let req_ring = V4Req { method: "GET", host: "h", path: "/k", query: "", range: "", payload: EMPTY_SHA }
+    for i in 0..SIGN_CACHE_MAX + 4 {
+        let rg: str = "region-$i"
+        let got: str = sign_v4_cached(mut cache, cfg, rg, "s3", req_ring, day1_start)
+        let want: str = sign_v4(cfg, rg, "s3", "GET", "h", "/k", "", "", EMPTY_SHA, day1_start)
+        assert got == want
+    }
+    assert cache.entries.len() == SIGN_CACHE_MAX
+}
+
+priv fn test_root_pem() -> Vec<u8> fails { tls.CertWriteError } {
+    let k: [u8; 32] = [0; 32]
+    k[0] = 0x22
+    k[31] = 0x07
+    let ser: [u8; 16] = [0; 16]
+    ser[15] = 1u8
+    let ca: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority {
+        common_name: "Objstore Pool Test Root",
+        key: k,
+        serial: ser,
+        validity: tls.CertValidity {
+            not_before: std.time.Timestamp { ns: 1_700_000_000i64 * 1_000_000_000 },
+            not_after: std.time.Timestamp { ns: 1_900_000_000i64 * 1_000_000_000 },
+        },
+    })?
+    tls.cert_pem(ca.view_of())
+}
+
+priv layer CountingRoots(pem: Vec<u8>, calls: Shared<Mutex<u64>>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let _ = Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 {
+            n += 1
+            n
+        })
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(pem.view_of())
+        std.sys.RootSource.Pem { bytes: move b }
+    }
+}
+
+test "load_roots shares one parsed TrustStore across all loops of a pool" {
+    let pem: Vec<u8> = test_root_pem()?
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex<u64>(move calls)
+    provide { objstore.Host, std.sys.SystemFs } {
+        let p: Pool = Pool.open(StoreConfig {}, 4)?
+        defer p.close()
+        provide { CountingRoots(pem.clone(), calls) } {
+            let expected_fp: Option<[u8; 32]> = .None
+            for k in 0..4 {
+                for _ in 0..2 {
+                    let fp: Option<[u8; 32]> = p.loops[k].with(|mut l: Loop| -> Option<[u8; 32]> {
+                        let .Some(r) = load_roots(mut l) else { return .None }
+                        let got: (u64, [u8; 32]) = Shared.with<tls.TrustStore, (u64, [u8; 32])>(r, |ts: tls.TrustStore| -> (u64, [u8; 32]) { (ts.len(), ts.fingerprint()) })
+                        Shared.release<tls.TrustStore>(move r)
+                        if got.0 == 1 { .Some(got.1) } else { .None }
+                    })
+                    assert fp is .Some(_)
+                    match expected_fp {
+                        .None => { expected_fp = fp }
+                        .Some(want) => { assert fp == .Some(want) }
+                    }
+                }
+            }
+            let total: u64 = Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n })
+            assert total == 1
+        }
+    }
+}
+
+test "load_roots shares custom ca_pem across all loops without reading system roots" {
+    let pem_bytes: Vec<u8> = test_root_pem()?
+    let pem_str: str = std.bytes.to_str(pem_bytes)?
+    let calls: Shared<Mutex<u64>> = Shared.new_mutex<u64>(0)
+    defer Shared.release_mutex<u64>(move calls)
+    provide { objstore.Host, std.sys.SystemFs } {
+        let p: Pool = Pool.open(StoreConfig { ca_pem: pem_str }, 4)?
+        defer p.close()
+        provide { CountingRoots([], calls) } {
+            let expected_fp: Option<[u8; 32]> = .None
+            for k in 0..4 {
+                let fp: Option<[u8; 32]> = p.loops[k].with(|mut l: Loop| -> Option<[u8; 32]> {
+                    let .Some(r) = load_roots(mut l) else { return .None }
+                    let got: (u64, [u8; 32]) = Shared.with<tls.TrustStore, (u64, [u8; 32])>(r, |ts: tls.TrustStore| -> (u64, [u8; 32]) { (ts.len(), ts.fingerprint()) })
+                    Shared.release<tls.TrustStore>(move r)
+                    if got.0 == 1 { .Some(got.1) } else { .None }
+                })
+                assert fp is .Some(_)
+                match expected_fp {
+                    .None => { expected_fp = fp }
+                    .Some(want) => { assert fp == .Some(want) }
+                }
+            }
+            let total: u64 = Shared.with_mutex<u64, u64>(calls, |mut n: u64| -> u64 { n })
+            assert total == 0
+        }
+    }
+}
+
+priv layer BriefDelayDns(fail_lookup: bool): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.millis(60))
+        if fail_lookup { fail .NotFound { host: host.clone() } }
+        ["192.0.2.10"]
+    }
+}
+
+priv fn lookup_ok(p: Pool, k: u64, a: Address) -> bool needs { std.sys.Dns } {
+    p.loops[k].with(|mut l: Loop| -> bool { (try find_server(mut l, a, true)) is .Ok(_) })
+}
+
+test "waiting DNS lookups wake immediately when the in-flight lookup succeeds" {
+    provide { objstore.Host, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let p: Pool = Pool.open(StoreConfig {}, 8)?
+        defer p.close()
+        let a: Address = parse_address("https://fast-wake.example.com")?
+        provide { BriefDelayDns(false) } {
+            let from: u64 = std.perf.now_ns()
+            let ok: Vec<bool> = std.tasks.run_workers<bool>(8, |k: u64| -> bool { lookup_ok(p, k, a) })
+            let elapsed: u64 = std.perf.now_ns() - from
+            assert ok.all(|b: bool| -> bool { b })
+            assert p.stats().lookups == 1 && elapsed < AGAIN_NS
+        }
+    }
+}
+
+test "waiting DNS lookups wake immediately when the in-flight lookup fails" {
+    provide { objstore.Host, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let p: Pool = Pool.open(StoreConfig {}, 4)?
+        defer p.close()
+        let a: Address = parse_address("https://missing-wake.example.com")?
+        provide { BriefDelayDns(true) } {
+            let from: u64 = std.perf.now_ns()
+            let ok: Vec<bool> = std.tasks.run_workers<bool>(4, |k: u64| -> bool { lookup_ok(p, k, a) })
+            let elapsed: u64 = std.perf.now_ns() - from
+            assert ok.all(|b: bool| -> bool { !b })
+            assert p.stats().lookups == 1 && elapsed < AGAIN_NS
+        }
+    }
+}
+
+test "usual_from matches usual_of for latency percentiles" {
+    let u = Usual {}
+    for x in [90u64, 10, 50, 30, 70, 20, 80] { note_usual(mut u, x) }
+    assert usual_from(u.seen.clone()) == (0, 0) && usual_of(u) == (0, 0)
+    for x in [40u64, 60, 100, 15, 25] { note_usual(mut u, x) }
+    assert usual_from(u.seen.clone()) == usual_of(u)
+}
