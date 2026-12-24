@@ -1,0 +1,124 @@
+/// Whether a change of rows still holds after other writers committed, by the rules of Iceberg's `RowDelta` and
+/// `OverwriteFiles` (`MergingSnapshotProducer.validate*`): the snapshots since the one it was worked out from are checked
+/// for files that conflict with it. Without any, its files stay as they are, and only the manifests are written again.
+///
+/// Stricter than Iceberg, which can't work a statement out again: every new equality delete conflicts, and so does a
+/// change of the schema or the partition spec.
+namespace ledger
+
+/// What a change of rows was worked out from.
+pub struct Basis {
+    /// The data files that lose rows.
+    pub files: Vec<str>,
+    /// Filters that every row of the table passes which has a part in the change. Without any, all rows may have one.
+    pub preds: Vec<iceberg.Pred> = [],
+    /// Whether new rows that pass `preds` conflict: serializable isolation. Otherwise it is snapshot isolation.
+    pub serial: bool = true,
+    /// Whether rows that are gone from other files conflict too, as for MERGE, which inserts what it didn't find.
+    pub intact: bool = false,
+}
+
+/// A file that another writer added or removed.
+priv struct Foreign {
+    priv held: Held,
+    /// Whether its snapshot only rewrote rows that were there.
+    priv rewrite: bool,
+}
+
+/// The files of the snapshots after `from`, which `was` is at or began from, up to that of `now`, or `.None` if one doesn't lead to the other, or the
+/// table's columns or partitions changed.
+priv fn commits_between(was: Open, from: Option<i64>, now: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> Option<Vec<Foreign>> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    if now.table.version != was.table.version || now.spec_id() != was.spec_id() || now.doc.long("current-schema-id") != was.doc.long("current-schema-id") { return .None }
+    let line: Vec<Snap> = match snaps_since(now, from, snapshot_id(now))? {
+        .Some(ss) => ss.clone(),
+        .None => {
+            // The catalog may have left out the snapshots in between.
+            if now.whole || !(now.home is .Catalog) { return .None }
+            let all: Open = open_whole(now.name, mut cat[0], pool)?
+            snaps_since(all, from, snapshot_id(now))? ?? return .None
+        }
+    }
+    let rewrites: Map<i64, bool> = Map.new()
+    for s in line { rewrites.insert(s.id, s.summary.text("operation") == .Some("replace")) }
+    let ms: Vec<iceberg.ManifestRecord> = [m.clone() for m in all_manifests(now, line, pool)? if rewrites.contains(m.snapshot)]
+    let out: Vec<Foreign> = []
+    now.each_manifest(ms, pool, |m: iceberg.ManifestRecord, fs: Vec<iceberg.FileRecord>| -> () {
+        for f in fs {
+            if f.status == .Existing || (f.snapshot ?? m.snapshot) != m.snapshot { continue }
+            out.push(Foreign { held: Held { spec: m.spec_id, file: f.clone() }, rewrite: rewrites.lookup(m.snapshot) ?? false })
+        }
+    })?
+    .Some(move out)
+}
+
+/// The snapshots after `from` that led to `to`.
+priv fn snaps_since(o: Open, from: Option<i64>, to: Option<i64>) -> Option<Vec<Snap>> fails { LedgerError } {
+    let all: Map<i64, Snap> = Map.new()
+    for s in o.snaps()? { all.insert(s.id, s.clone()) }
+    let out: Vec<Snap> = []
+    let at: Option<i64> = to
+    while at != from {
+        let .Some(id) = at else { return .None }
+        let .Some(s) = all.lookup(id) else { return .None }
+        at = s.parent
+        out.push(s.clone())
+    }
+    .Some(move out)
+}
+
+/// Whether changes with `bases`, worked out from snapshot `from` of `was`, hold for `now` as well.
+fn hold_still(bases: Vec<Basis>, was: Open, from: Option<i64>, now: Open, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> bool needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let .Some(fs) = commits_between(was, from, now, mut cat, pool)? else { return false }
+    for b in bases {
+        let touched: Map<str, bool> = Map.new()
+        for u in b.files { touched.insert(u.clone(), true) }
+        let preds: Vec<iceberg.Pred> = b.preds.clone()
+        iceberg.prepare(now.table, mut preds)
+        if fs.any(|f: Foreign| -> bool { conflicts(b, touched, preds, f, now.table) }) { return false }
+    }
+    true
+}
+
+priv fn conflicts(b: Basis, touched: Map<str, bool>, preds: Vec<iceberg.Pred>, f: Foreign, t: iceberg.Table) -> bool {
+    let r: view iceberg.FileRecord = f.held.file
+    let strict: bool = b.serial && b.intact && !f.rewrite
+    if r.content == .Data {
+        if r.status == .Deleted { return strict || touched.contains(r.url) }
+        return b.serial && !f.rewrite && may_hold(t, f.held, preds)
+    }
+    // A delete file that is gone was replaced, or its data file is gone too, and the commit looks for those it replaces.
+    if r.status == .Deleted { return false }
+    if strict || r.content == .EqualityDeletes { return true }
+    if r.referenced is .Some(u) { return touched.contains(u) }
+    b.files.any(|u: str| -> bool { may_name(r, u) })
+}
+
+/// Whether data file `h` may have a row that passes `preds`.
+priv fn may_hold(t: iceberg.Table, h: Held, preds: Vec<iceberg.Pred>) -> bool {
+    let .Some(spec) = t.spec(h.spec) else { return true }
+    iceberg.entry_may_match(t, spec, bounded(h), preds)
+}
+
+/// `h` with the bounds of its columns, as a scan knows it.
+priv fn bounded(h: Held) -> iceberg.Entry {
+    let f: view iceberg.FileRecord = h.file
+    let ids: Vec<i32> = [id for (id, _) in f.values]
+    ids.append_cloned([id for (id, _) in f.nulls])
+    ids.append_cloned([id for (id, _) in f.nans])
+    ids.append_cloned([id for (id, _) in f.lows])
+    ids.append_cloned([id for (id, _) in f.highs])
+    ids.sort()
+    ids.dedup()
+    let bounds: Vec<iceberg.Bounds> = []
+    for id in ids { bounds.push(iceberg.Bounds { field_id: id, lo: told(f.lows, id), hi: told(f.highs, id), values: told(f.values, id) ?? -1, nulls: told(f.nulls, id) ?? -1, nans: told(f.nans, id) ?? -1 }) }
+    iceberg.Entry {
+        content: f.content, url: f.url.clone(), format: std.text.lower(f.format), spec_id: h.spec, partition: f.partition.clone(), rows: f.rows.to_u64(), size: f.size.to_u64(), seq: f.seq ?? 0,
+        bounds: move bounds, equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0,
+    }
+}
+
+/// What a file says of column `id`.
+priv fn told<T: Clone>(xs: Vec<(i32, T)>, id: i32) -> Option<T> {
+    for (k, x) in xs { if k == id { return .Some(x.clone()) } }
+    .None
+}
