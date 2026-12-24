@@ -81,7 +81,7 @@ sort 1 keys
 | `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
-| `retries`, `throttles`, `timeouts`, `hedges` | Transient storage errors and speculative hedged requests issued for slow responses |
+| `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
 
 ## Request concurrency
 
