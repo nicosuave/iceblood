@@ -30,14 +30,62 @@ pub struct Work {
     pub picked: Option<i64> = .None,
 }
 
-/// How often an append is tried again when other writers get there first.
+/// How often a change is tried again when other writers get there first, at least, and for how long unless
+/// `commit.retry.total-timeout-ms` says otherwise. Each time another writer got something done, so a count alone would have
+/// changes fail on a busy table that nothing is wrong with.
 priv const COMMIT_TRIES: u64 = 20
+priv const COMMIT_MS: i64 = 120_000
 
-/// A snapshot that is written but not yet committed.
-priv struct Draft {
-    priv updates: Vec<Update>,
-    /// The files written for it.
-    priv files: Vec<str>,
+/// The files of metadata that the tries to commit one change have in common, as in Iceberg's `SnapshotProducer`: the snapshot
+/// keeps its id, and new entries take their sequence numbers from the manifest list, so a manifest that only depends on the
+/// change, or on another manifest that is still there, holds for the next try. Then only the list is written again.
+priv struct Trial {
+    /// The id of the snapshot. An earlier try can't come through any more once there is another, see [[settle]].
+    priv id: i64,
+    /// Where its metadata goes, up to the end of the name.
+    priv base: str,
+    /// How many manifests it has made.
+    priv count: u64 = 0,
+    /// Files of the change itself, which go out beside the first metadata.
+    priv unsent: Vec<(str, Vec<u8>)>,
+    /// Manifests by what they were made from, as [[iceberg.write_manifest]] returned them but with their urls.
+    priv made: Map<str, Vec<iceberg.ManifestRecord>> = Map.new(),
+    /// The small manifests that were joined, by partition spec and content.
+    priv joined: Map<str, Vec<str>> = Map.new(),
+    /// Manifests that aren't sent yet.
+    priv waiting: Vec<(str, Vec<u8>)> = [],
+    /// All metadata that was sent, and what the last try used of it.
+    priv files: Vec<str> = [],
+    priv used: Vec<str> = [],
+}
+
+/// Names what manifests are made from: `what`, and what every manifest of `o` depends on.
+priv fn made_from(o: Open, what: str) -> str { "$what ${o.table.version} ${o.doc.long("current-schema-id") ?? 0}" }
+
+/// Takes up the manifests made from `key`, to be sent with the next list.
+priv fn Trial.add(mut t: Trial, key: str, move made: Vec<(iceberg.ManifestRecord, Vec<u8>)>) -> Vec<iceberg.ManifestRecord> {
+    let out: Vec<iceberg.ManifestRecord> = []
+    for (r, b) in move made {
+        let m: iceberg.ManifestRecord = move r
+        m.url = "${t.base}-m${t.count}.avro"
+        t.count += 1
+        t.waiting.push((m.url.clone(), move b))
+        out.push(move m)
+    }
+    t.made.insert(key.clone(), out.clone())
+    out
+}
+
+/// Sends what is waiting, side by side. This session's next statement finds the metadata in the cache.
+priv fn Trial.send(mut t: Trial, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    for (url, b) in t.waiting {
+        t.files.push(url.clone())
+        pool.cache.put(url, b)
+    }
+    let all: Vec<(str, Vec<u8>)> = std.mem.take(mut t.unsent)
+    let waiting: Vec<(str, Vec<u8>)> = std.mem.take(mut t.waiting)
+    for x in move waiting { all.push(move x) }
+    pool.put_all(move all) catch { e => fail store_error(e) }
 }
 
 /// A new name that no other file has.
@@ -55,9 +103,37 @@ priv fn fresh_id() -> i64 needs { std.sys.Random } fails { LedgerError } {
 /// Commits `w` on top of the newest version of `o`. A change that only adds files goes on top of whatever
 /// other writers did. One that removes rows was worked out from `o` as it is, so if the table's files have
 /// changed since in a way that its [[Basis]] doesn't allow, it fails with a conflict, and the caller works it out again.
-pub fn commit_work(mut o: Open, w: Work, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+pub fn commit_work(mut o: Open, w: Work, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError } { let _ = commit_sending(mut o, w, [], mut cat, pool)? }
+
+/// The same for a change whose files `unsent` aren't in the store yet. They go out beside its metadata, which nothing names before
+/// the commit. After a failure other than [[LedgerError.Unsure]] some may be there, for the caller to remove with the others of `w`.
+/// Returns how long the try took that made the commit, in nanoseconds.
+pub fn commit_sending(mut o: Open, w: Work, move unsent: Vec<(str, Vec<u8>)>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> u64 needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+    let t = Trial { id: fresh_id()?, base: "${o.new_metadata()?}/${fresh_name()?}", unsent: move unsent }
+    let done: Result<u64, LedgerError> = try commit_trial(mut o, w, mut t, mut cat, pool)
+    match done {
+        .Ok(took) => {
+            // Lists and joined manifests of tries that others got ahead of.
+            let left: Vec<str> = [u.clone() for u in t.files if !t.used.contains(u)]
+            if left.len() > 0 { pool.remove_all(left) ?? () }
+            took
+        }
+        // Its files may be part of the table now.
+        .Err(.Unsure { name }) => fail .Unsure { name: name.clone() },
+        .Err(e) => {
+            pool.remove_all(t.files) ?? ()
+            fail e.clone()
+        }
+    }
+}
+
+/// Tries until [[Trial.used]] is part of the table. It fails with anything but [[LedgerError.Unsure]] only if no try can come through.
+priv fn commit_trial(mut o: Open, w: Work, mut t: Trial, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) -> u64 needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     let adds: bool = !w.pinned && w.removed.len() == 0 && w.deletes.len() == 0 && !w.all
-    for k in 0..COMMIT_TRIES {
+    let since: u64 = std.sys.Clock.now()
+    let k: u64 = 0
+    loop {
+        let from: u64 = std.sys.Clock.now()
         if k > 0 {
             let now: Open = o.again(mut cat, pool)?
             if !adds && snapshot_id(now) != snapshot_id(o) {
@@ -67,26 +143,33 @@ pub fn commit_work(mut o: Open, w: Work, mut cat: Vec<catalog.Catalog>, pool: ob
             o = move now
         }
         if w.picked is .Some(p) { if find_snap(o.snaps()?, p) is .None { fail unknown_snapshot(p) } }
-        let d: Draft = write_snapshot(o, w, pool)?
-        let done: Result<(), LedgerError> = try commit(mut o, [o.stands()], d.updates, mut cat, pool)
+        let updates: Vec<Update> = write_snapshot(o, w, mut t, pool)?
+        let done: Result<(), LedgerError> = try commit(mut o, [o.stands()], updates, mut cat, pool)
         match done {
-            .Ok(_) => { o.wrote(w, d.files, adds || w.basis is .Some(_)); return }
-            // Its files may be part of the table now.
-            .Err(.Unsure { name }) => fail .Unsure { name: name.clone() },
-            .Err(e) => {
-                pool.remove_all(d.files) ?? ()
-                // What a table is made or replaced for was worked out with it.
-                if !(e is .Conflict { .. }) || o.first.len() > 0 { fail e }
-            }
+            .Ok(_) => { o.wrote(w, t.used, adds || w.basis is .Some(_)); return std.sys.Clock.now() - from }
+            // What a table is made or replaced for was worked out with it.
+            .Err(e) => if !(e is .Conflict { .. }) || o.first.len() > 0 || !o.may_try(k, since) { fail e.clone() },
         }
-        // Writers that got in each other's way shouldn't do so again in step.
-        wait_turn(k)?
+        wait_turn(std.sys.Clock.now() - from)?
+        k += 1
     }
-    fail .Conflict { name: o.name.clone() }
 }
 
-/// Waits a moment before try `k + 1`, longer each time.
-pub fn wait_turn(k: u64) needs { std.sys.Random, std.sys.Clock } fails { LedgerError } { std.sys.Clock.sleep(std.time.millis(fresh_id()? % 50 * (k + 1).to_i64())) }
+/// Whether to try again after try `k`, when the first began at `since`.
+fn Open.may_try(o: Open, k: u64, since: u64) -> bool needs { std.sys.Clock } { k + 1 < COMMIT_TRIES || in_time(since, o.number("commit.retry.total-timeout-ms", COMMIT_MS)) }
+
+/// Whether what began at `since` has taken less than `ms` milliseconds.
+pub fn in_time(since: u64, ms: i64 = COMMIT_MS) -> bool needs { std.sys.Clock } { (std.sys.Clock.now() - since).to_i64() / 1_000_000 < ms }
+
+/// The longest pause before another try, in milliseconds, unless the last one says more.
+priv const PAUSE_MS: i64 = 50
+
+/// Waits a moment before another try, at random, for up to half the time that the last one `took`, in nanoseconds. A shorter pause leaves
+/// writers in step, and then the one with the shortest way to a commit wins every time. The pause doesn't get longer with every
+/// try, since that would let writers that come back with a next statement go ahead of those that lost to them before.
+pub fn wait_turn(took: u64 = 0) needs { std.sys.Random, std.sys.Clock } fails { LedgerError } {
+    std.sys.Clock.sleep(std.time.millis(fresh_id()? % std.num.clamp(took.to_i64() / 2_000_000, PAUSE_MS, 1_000)))
+}
 
 pub fn snapshot_id(o: Open) -> Option<i64> { if o.table.snapshot is .Some(s) { .Some(s.id) } else { .None } }
 
@@ -223,27 +306,27 @@ priv fn manifests_of(o: Open, pool: objstore.Pool) -> Vec<iceberg.ManifestRecord
     ms
 }
 
-/// Writes all that a snapshot with `w` needs, up to the metadata itself.
-priv fn write_snapshot(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
+/// Writes all that a snapshot with `w` needs, up to the metadata itself, and returns how that changes.
+priv fn write_snapshot(o: Open, w: Work, mut t: Trial, pool: objstore.Pool) -> Vec<Update> needs { objstore.Host, std.sys.Fs } fails { LedgerError } {
     if o.table.version < 2 { fail .Unsupported { what: "changing the rows of a table of format version 1; ALTER TABLE .. SET ('format-version' = '2') makes that possible" } }
-    draft(o, w, pool) catch {
+    draft(o, w, mut t, pool) catch {
         std.json.Bad { .. } => fail bad_metadata(o.table.location)
         e => fail e.clone()
     }
 }
 
-priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
-    let id: i64 = fresh_id()?
+priv fn draft(o: Open, w: Work, mut t: Trial, pool: objstore.Pool) -> Vec<Update> needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+    let id: i64 = t.id
     let seq: i64 = (o.doc.long("last-sequence-number") ?? 0) + 1
-    let dir: str = o.new_metadata()?
-    let base: str = "$dir/${fresh_name()?}"
-    // Each new manifest with its bytes, before those that stay.
-    let made: Vec<(iceberg.ManifestRecord, Vec<u8>)> = []
+    // New manifests go before those that stay.
+    let made: Vec<iceberg.ManifestRecord> = []
     let kept: Vec<iceberg.ManifestRecord> = []
     let (plus, minus): (Tally, Tally) = (Tally {}, Tally {})
     if w.added.len() > 0 {
         for f in w.added { count_file(mut plus, f) }
-        for x in write_clustered(o, head_for(o, w.spec_id, false)?, stamped(w.added, id), .None, 0) { made.push(x.clone()) }
+        let key: str = made_from(o, "added ${w.spec_id}")
+        if t.made.lookup(key) is .None { let _ = t.add(key, write_clustered(o, head_for(o, w.spec_id, false)?, stamped(w.added, id), .None, 0)) }
+        made.append_cloned(t.made.lookup(key) ?? [])
     }
     let specs: Vec<i32> = [s for (s, _) in w.deletes]
     specs.sort()
@@ -251,14 +334,17 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
     for s in specs {
         let mine: Vec<iceberg.FileRecord> = [f.clone() for (k, f) in w.deletes if k == s]
         for f in mine { count_file(mut plus, f) }
-        for x in write_clustered(o, head_for(o, s, true)?, stamped(mine, id), .None, 0) { made.push(x.clone()) }
+        let key: str = made_from(o, "deletes $s")
+        if t.made.lookup(key) is .None { let _ = t.add(key, write_clustered(o, head_for(o, s, true)?, stamped(mine, id), .None, 0)) }
+        made.append_cloned(t.made.lookup(key) ?? [])
     }
     let old: Vec<iceberg.ManifestRecord> = [m.clone() for m in manifests_of(o, pool)? if m.added + m.existing > 0]
     if w.replaced.len() > 0 {
         let left: Vec<iceberg.ManifestRecord> = [m.clone() for m in old if !w.replaced.contains(m.url)]
         if old.len() - left.len() != w.replaced.len() { fail .Conflict { name: o.name.clone() } }
         old = move left
-        for (m, b) in w.manifests { made.push((m.clone(), b.clone())) }
+        if t.made.lookup("given") is .None { let _ = t.add("given", w.manifests.clone()) }
+        made.append_cloned(t.made.lookup("given") ?? [])
     }
     if w.all || w.removed.len() > 0 {
         let gone: Map<str, bool> = Map.new()
@@ -287,22 +373,25 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
                 }
                 if hits == 0 { kept.push(some[i].clone()); continue }
                 left = std.u64.saturating_sub(left, hits)
-                let (b, m) = iceberg.write_manifest(head_for(o, some[i].spec_id, some[i].deletes)?, out)
-                made.push((move m, move b))
+                // The same files are gone from it at every try.
+                let key: str = made_from(o, "without ${some[i].url}")
+                if t.made.lookup(key) is .None {
+                    let (b, m) = iceberg.write_manifest(head_for(o, some[i].spec_id, some[i].deletes)?, out)
+                    let _ = t.add(key, [(move m, move b)])
+                }
+                made.append_cloned(t.made.lookup(key) ?? [])
             }
         }
         if !w.all && left > 0 { fail .Conflict { name: o.name.clone() } }
     } else { kept = old.clone() }
-    join_small(o, mut kept, mut made, pool)?
-    let things: Vec<(str, Vec<u8>)> = []
+    join_small(o, mut kept, mut made, mut t, pool)?
     let list: Vec<iceberg.ManifestRecord> = []
-    for i in 0..made.len() {
-        let m: iceberg.ManifestRecord = made[i].0.clone()
-        m.url = "$base-m$i.avro"
+    t.used = [m.url.clone() for m in made]
+    for r in made {
+        let m: iceberg.ManifestRecord = r.clone()
         m.seq = seq
         m.min_seq = std.num.min(m.min_seq, seq)
         m.snapshot = id
-        things.push((m.url.clone(), std.mem.take(mut made[i].1)))
         list.push(move m)
     }
     for m in kept { list.push(m.clone()) }
@@ -316,13 +405,11 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
             next += list[i].added_rows + list[i].existing_rows
         }
     }
-    let url: str = "$dir/snap-$id-1-${base[base.len() - 36..base.len()]}.avro"
-    things.push((url.clone(), iceberg.write_list(o.table.version, id, snapshot_id(o), seq, list)))
-    let files: Vec<str> = [u.clone() for (u, _) in things]
-    pool.put_all(move things) catch { e => {
-        pool.remove_all(files) ?? ()
-        fail store_error(e)
-    } }
+    let at: u64 = t.base.rfind("/") ?? 0
+    let url: str = "${t.base[0..at]}/snap-$id-1-${fresh_name()?}.avro"
+    t.waiting.push((url.clone(), iceberg.write_list(o.table.version, id, snapshot_id(o), seq, list)))
+    t.used.push(url.clone())
+    t.send(pool)?
     let when: i64 = std.num.max(objstore.wall_ms().to_i64(), o.doc.long("last-updated-ms") ?? 0)
     let s = Doc {}
     s.set("sequence-number", "$seq")
@@ -338,7 +425,7 @@ priv fn draft(o: Open, w: Work, pool: objstore.Pool) -> Draft needs { objstore.H
     }
     let updates: Vec<Update> = [.AddSnapshot { snapshot: s.encode() }, o.moves(id)?]
     if w.picked is .Some(p) { updates.append_cloned(only_with(p, id)) }
-    Draft { updates: move updates, files: files }
+    updates
 }
 
 /// Updates that change nothing, but that a catalog refuses unless snapshot `p` exists. No requirement of the REST protocol says
@@ -364,7 +451,7 @@ priv fn stamped(fs: Vec<iceberg.FileRecord>, id: i64) -> Vec<iceberg.FileRecord>
 /// Joins small manifests once there are many, as Iceberg's MergeAppend does, so that a table with many small
 /// inserts doesn't get slower and slower to plan. The joined ones are clustered by partition, and those that are clustered
 /// already are left alone.
-priv fn join_small(o: Open, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec<(iceberg.ManifestRecord, Vec<u8>)>, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
+priv fn join_small(o: Open, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec<iceberg.ManifestRecord>, mut t: Trial, pool: objstore.Pool) needs { objstore.Host, std.sys.Fs } fails { LedgerError, std.json.Bad } {
     if std.text.lower(o.prop("commit.manifest-merge.enabled", "true")) == "false" { return }
     let many: u64 = std.num.max(o.number("commit.manifest.min-count-to-merge", MANY_MANIFESTS), 2).to_u64()
     let groups: Vec<(i32, bool)> = []
@@ -372,8 +459,21 @@ priv fn join_small(o: Open, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec
     for (spec, deletes) in groups {
         let (small, others): (Vec<iceberg.ManifestRecord>, Vec<iceberg.ManifestRecord>) = ([], [])
         for m in kept { if m.spec_id == spec && m.deletes == deletes && is_small(o, m) { small.push(m.clone()) } else { others.push(m.clone()) } }
+        // What an earlier try joined stays joined, as far as it is all still there, and what came since waits for another commit.
+        let key: str = made_from(o, "joined $spec $deletes")
+        if t.made.lookup(key) is .Some(ms) {
+            let had: Vec<str> = t.joined.lookup(key) ?? []
+            let left: Vec<iceberg.ManifestRecord> = [m.clone() for m in small if !had.contains(m.url)]
+            if small.len() - left.len() == had.len() {
+                kept = move others
+                kept.append_cloned(left)
+                made.append_cloned(ms)
+                continue
+            }
+        }
         if small.len() < many { continue }
         kept = move others
+        t.joined.insert(key.clone(), [m.url.clone() for m in small])
         let live: Vec<iceberg.FileRecord> = []
         let bytes: i64 = 0
         for m in small { bytes += m.size }
@@ -382,7 +482,7 @@ priv fn join_small(o: Open, mut kept: Vec<iceberg.ManifestRecord>, mut made: Vec
             g.status = .Existing
             live.push(move g)
         })?
-        if live.len() > 0 { for x in write_clustered(o, head_for(o, spec, deletes)?, move live, .Some([]), bytes) { made.push(x.clone()) } }
+        made.append_cloned(t.add(key, if live.len() > 0 { write_clustered(o, head_for(o, spec, deletes)?, move live, .Some([]), bytes) } else { [] }))
     }
 }
 
