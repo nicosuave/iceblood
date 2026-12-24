@@ -30,6 +30,14 @@ iceblood implements nearly all DuckDB 2.0.1 SQL functions—see the generated [f
 - **Formatting**: `format` and `printf` output exact decimal digits (fixing DuckDB's `{:f}` digit artifacts above `1e45` and duplicate decimal points with `#`). Non-numeric types format via their string representation.
 - **Other**: `switch` accepts column-valued maps. `equi_width_bins` accepts constant numeric bounds only (not dates or timestamps).
 
+## Version
+
+`version()` returns iceblood's own version and the commit that it was built from, `iceblood 0.1.0 (15bc42b0)`, where DuckDB returns `v2.0.1`. `iceblood --version`, the shell, and `PRAGMA version` (`library_version`; `source_id` has the commit alone) show the same. A client that parses DuckDB's `v2.x` form has to handle this one; the [ADBC driver](server.md#adbc-driver) reports the number, `0.1.0`, as `vendor_version`.
+
+The commit comes from [`pkg/version/stamp.sh`](../pkg/version/stamp.sh), which wraps the build command. If tracked files differ from the commit, the text ends in `(15bc42b0, modified)`. A plain `blood build` gives `(unknown commit)`.
+
+The SQL dialect and the functions follow DuckDB 2.0.1 whatever the version of iceblood is.
+
 ## Adding a function (contributors)
 
 - **Fixed-signature scalar functions**: Add an entry in [`pkg/engine/functions.blood`](../pkg/engine/functions.blood) specifying aliases, argument type codes, return type, and implementation.

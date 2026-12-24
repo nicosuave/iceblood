@@ -273,7 +273,7 @@ Granularity decides the value: a bit a page saves bytes only with a page index. 
 ## Not worth taking
 
 - Shuffle, exchange and distributed skew work: one process here.
-- Global dictionaries (SR low-cardinality rewrites): StarRocks itself has none for Iceberg scans ([source](https://github.com/StarRocks/starrocks/blob/eb49c8d252ae31e7a8767181b6713e3d2b749e36/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lazymaterialize/IcebergV3LazyMaterializationSupport.java)). Texts are ids here until output (C7).
+- Global dictionaries (SR low-cardinality rewrites): StarRocks 3.5 ([SR 55167](https://github.com/StarRocks/starrocks/pull/55167), Aug 2025) added automatic global dictionaries on external Iceberg/Parquet tables (reporting 2.6x average and 3.59x on `GROUP BY`, extended to Flat JSON V2 in 4.0); the Iceberg V3 lazy-materialization path checked earlier ([source](https://github.com/StarRocks/starrocks/blob/eb49c8d252ae31e7a8767181b6713e3d2b749e36/fe/fe-core/src/main/java/com/starrocks/sql/optimizer/rule/tree/lazymaterialize/IcebergV3LazyMaterializationSupport.java)) is separate. Texts are ids here until output (C7); cross-file dictionary propagation is tracked in FR16.
 - ClickHouse's order by primary key, projections and granule statistics, which need its own storage.
 - JIT for regular expressions ([CH 135809](https://github.com/ClickHouse/ClickHouse/pull/135809)): X4 explains why not now.
 
