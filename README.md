@@ -82,6 +82,8 @@ TPC-H and TPC-DS at SF10 over HTTPS against a **simulated** S3 store on a single
 
 - Faster on all 22 [TPC-H queries](docs/benchmarks/tpch-sf10.md) and 98 of 99 [TPC-DS queries](docs/benchmarks/tpcds-sf10.md) (ClickHouse is faster on Q51 warm; ClickHouse cannot run 5 of the 99 queries).
 - **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.57x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.92x: DuckDB is faster on 64 of 99 queries at SF1. With process startup excluded and warm metadata in both engines, SF1 is 1.53x. See [DuckDB scan configurations](docs/benchmarks/conditions.md).
+- **Event queries**: on [12 product analytics cases](docs/benchmarks/events.md) over synthetic Iceberg tables, cold speedup over DuckDB is 1.25x to 9.5x at 1-2 ms TTFB and 1.07x to 5.09x at 40 ms, except for correlated subqueries with three outer rows at 1-2 ms (0.95x).
+- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10, first-run speedup is 1.10x on TPC-H (slower on 6 of 22) and 2.96x on TPC-DS (slower on 1 of 94). The warm TPC-H lead comes from iceblood's data cache: without it, 1.01x.
 - Similar speedups hold on [harder file layouts](docs/benchmarks/tpch-sf10-layouts.md) and under [up to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md).
 - **Caveat**: iceblood was tuned against this simulator, and DuckDB and ClickHouse were not tuned for it beyond more threads. See the [benchmark harness](apps/bench/README.md) for methodology and limitations.
 
@@ -96,6 +98,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 
 - [Getting started](docs/getting-started.md) — build, catalog setup, first queries, and `--folder` mode
 - [Interactive shell](docs/shell.md) — line editing, dot commands, and output formats
+- [Notebook](docs/notebook.md) — SQL and Markdown cells in a native window
 - [SQL reference](docs/sql.md), [Functions](docs/functions.md), & [Function list](docs/functions-list.md) — syntax, types, `VARIANT`, geometry, and DuckDB differences
 - [Storage and catalogs](docs/storage.md) — `init.sql`, `ATTACH`, REST catalogs, AWS Glue/S3 Tables, S3/GCS/Azure auth
 - [Parquet](docs/parquet.md), [CSV](docs/csv.md) & [JSON files](docs/json.md) — `read_parquet`, `read_csv`, `read_json`, globs, Hive partitioning, and `COPY TO`

@@ -49,6 +49,7 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 | `pkg/results` | Query result to Arrow record-batch conversion |
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
 | `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
+| `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
