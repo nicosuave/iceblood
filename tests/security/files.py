@@ -128,11 +128,24 @@ def deletes():
         body = bytes.fromhex('d1d33964') + struct.pack('<QI', 1, 0) + head + b''.join(struct.pack('<HHH', 1, a, b - a) for a, b in runs)
         return struct.pack('>I', len(body)) + body + struct.pack('>I', zlib.crc32(body))
     for name, runs, answer in [('dv', [(0, 65535)] * 5000, None), ('dvgood', [(10, 999)], '45')]:
-        v = vector(runs)
-        foot = json.dumps({'blobs': [{'type': 'deletion-vector-v1', 'fields': [], 'snapshot-id': -1, 'sequence-number': -1, 'offset': 4, 'length': len(v), 'properties': {'referenced-data-file': f'{D}/d.parquet', 'cardinality': '1'}}]}).encode()
-        q = put(f'{name}.puffin', b'PFA1' + v + b'PFA1' + foot + struct.pack('<II', len(foot), 0) + b'PFA1')
-        table(name, data=[entry(f'{D}/d.parquet', 'PARQUET', 1000)], deletes=[entry(q, 'PUFFIN', 1, 1, f'{D}/d.parquet', 4, len(v))])
-        check(f'{name}: runs of {sum(b - a + 1 for a, b in runs):,} deleted rows of 1,000', f'SELECT sum(i) FROM {name}', 'more positions than rows', os.path.getsize(q), answer)
+        n = vector_table(name, f'{D}/d.parquet', 1000, runs, vector)
+        check(f'{name}: runs of {sum(b - a + 1 for a, b in runs):,} deleted rows of 1,000', f'SELECT sum(i) FROM {name}', 'more positions than rows', n, answer)
+    # 78 million deleted rows in 24 KB.
+    k = 1200
+    p = f'{D}/ones.parquet'
+    ones = pa.table({'i': pa.repeat(pa.scalar(1, pa.int64()), 50 << 16)})
+    with pq.ParquetWriter(p, ones.schema) as w:
+        for _ in range(k // 50): w.write_table(ones)
+    n = vector_table('dvlarge', p, k << 16, [(0, 65534)] * k, vector)
+    for what in ['sum(i)', 'count(*)']: check(f'dvlarge: {what} without {k * 65535:,} deleted rows', f'SELECT {what} FROM dvlarge', None, n, str(k))
+
+def vector_table(name, path, rows, runs, vector):
+    """A table of the one file at `path`, whose vector deletes the stretch `runs[k]` of rows `k << 16` on. Returns the vector file's size."""
+    v = vector(runs)
+    foot = json.dumps({'blobs': [{'type': 'deletion-vector-v1', 'fields': [], 'snapshot-id': -1, 'sequence-number': -1, 'offset': 4, 'length': len(v), 'properties': {'referenced-data-file': path, 'cardinality': '1'}}]}).encode()
+    q = put(f'{name}.puffin', b'PFA1' + v + b'PFA1' + foot + struct.pack('<II', len(foot), 0) + b'PFA1')
+    table(name, data=[entry(path, 'PARQUET', rows)], deletes=[entry(q, 'PUFFIN', sum(b - a + 1 for a, b in runs), 1, path, 4, len(v))])
+    return os.path.getsize(q)
 
 def avro_files():
     def one(name, what, b, want, answer=None):
