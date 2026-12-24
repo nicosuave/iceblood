@@ -1,0 +1,93 @@
+/// Limit pushdown into windows: `ORDER BY k LIMIT n` over a window partitioned by `k`.
+namespace engine
+
+/// Minimum input cardinality. Below it, evaluating the full window is cheaper than an extra filter pass.
+priv const MIN_ROWS: u64 = 262_144
+/// The first attempt covers the leading `1 / PREFIX` of the rows in key order.
+priv const PREFIX: u64 = 16
+/// Sample size for estimating the prefix's quantile of the key.
+priv const QUANTILE_SAMPLE: u64 = 4096
+
+/// Pushes a top-N on `key` below the window in `p`. Requires `key` in the `PARTITION BY` of every call, so that a
+/// range predicate on `key` selects whole partitions and all rows it excludes sort after those it selects. The
+/// window and the filters above it are evaluated over the leading `1 / PREFIX` of the materialized input, cut at a
+/// sampled quantile of `key`. If fewer than `want` rows survive, falls back to the full window over the same input.
+priv fn push_limit(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let low: exec.SortKey = key.clone()
+    let .Some(.Window { input, calls }) = window_below(p, mut low) else { return p.clone() }
+    if !calls.all(|c: exec.WindowCall| -> bool { c.partition.contains(low.id) }) || !has_order(r.columns[low.id].typ) { return p.clone() }
+    let ids: Vec<u64> = input.outputs()
+    let t: u64 = rows_to_rank(mut r, input, [], calls, .None, pool)?
+    let rest: Plan = with_window(p, .Window { input: .Stored { table: t, ids: ids.clone() }, calls: calls.clone() })
+    let n: u64 = r.ctx.rows(t)
+    if n < MIN_ROWS || want > n / PREFIX || r.ctx.on_disk(t) || r.ctx.stored(t, low.id).high.len() > 0 { return rest }
+    let .Some(last) = prefix_bound(r, t, low, n) else { return rest }
+    let begin: Since = begun(r, pool)
+    let typ: exec.Type = r.columns[low.id].typ
+    let own: exec.Ex = exec.Ex.col(low.id, typ)
+    let end = exec.Ex { op: .Const, typ: typ, v: last }
+    let early: exec.Ex = if low.descending { exec.Ex.call2(.LessEq, .Bool, end, own.clone()) } else { exec.Ex.call2(.LessEq, .Bool, own.clone(), end) }
+    let from: Pipe = table_pipe(t)
+    with_filter(mut from, [if low.nulls_first { either(early, is_null(own)) } else { early }])
+    let prefix: u64 = finish(mut r, from, .Collect { ids: ids.clone() }, pool)?
+    let out: u64 = exec.window_any(mut r.ctx, prefix, calls)?
+    noted(mut r, "window, ${calls.len()} calls, partition prefix", begin, r.ctx.rows(out), [], pool)
+    for c in calls { ids.push(c.id) }
+    let above: Pipe = lower(mut r, with_window(p, .Stored { table: out, ids: move ids }), [], pool)?
+    let found: u64 = store(mut r, above, p.outputs(), pool)?
+    if r.ctx.rows(found) < want { return rest }
+    .Stored { table: found, ids: p.outputs() }
+}
+
+/// The window below a chain of projections and filters that are deterministic and can't raise errors. Maps `key` to
+/// its column in the window's output.
+priv fn window_below(p: Plan, mut key: exec.SortKey) -> Option<Plan> {
+    match p {
+        .Project { input, items } => {
+            let below: Option<u64> = .None
+            for (id, e) in items {
+                if can_fail(e) || e.draws() { return .None }
+                if id == key.id && e.op == .Col { below = .Some(e.v.to_u64()) }
+            }
+            key.id = below?
+            window_below(input, mut key)
+        }
+        .Filter { input, all } => {
+            for e in all { if can_fail(e) || e.draws() { return .None } }
+            // `ROW_NUMBER() <= n` and `RANK() <= n` are handled by partitioned top-N.
+            if input is .Window { calls, .. } && most_wanted(calls, all) is .Some(_) { return .None }
+            window_below(input, mut key)
+        }
+        .Window { calls, .. } => if calls.len() > 0 { .Some(p.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `p` with its window replaced by `new`.
+priv fn with_window(p: Plan, new: Plan) -> Plan {
+    match p {
+        .Project { input, .. } | .Filter { input, .. } => p.over([with_window(input, new)]),
+        _ => new.clone(),
+    }
+}
+
+/// Whether the 64-bit encoding of `t` is order-preserving.
+priv fn has_order(t: exec.Type) -> bool { t.is_exact() || t.is_moment() || t.is_nanos() || t is .Date | .Time }
+
+/// The sampled `1 / PREFIX` quantile of `key` in sort order, or none if it equals the median (low cardinality or skew).
+priv fn prefix_bound(r: Runner, t: u64, key: exec.SortKey, n: u64) -> Option<i64> {
+    let seen: Vec<i64> = []
+    let step: u64 = std.num.max(n / QUANTILE_SAMPLE, 1)
+    let at: u64 = step / 2
+    while at < n {
+        if r.ctx.value(t, at, key.id) is .Some(v) { seen.push(v) }
+        at += step
+    }
+    if seen.len() < 2 * PREFIX { return .None }
+    seen.sort()
+    let last: i64 = seen[if key.descending { seen.len() - 1 - seen.len() / PREFIX } else { seen.len() / PREFIX }]
+    let far: i64 = seen[if key.descending { seen.len() / 2 } else { seen.len() - 1 - seen.len() / 2 }]
+    if last == far { .None } else { .Some(last) }
+}
