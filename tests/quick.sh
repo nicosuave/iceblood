@@ -40,6 +40,7 @@ sql-compare/text_extremes.py 1 100
 sql-compare/whole_quantiles.py 1 100
 sql-compare/rows_counted.py 1 100
 sql-compare/lists_apart.py 1 100
+sql-compare/linear_sums.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
