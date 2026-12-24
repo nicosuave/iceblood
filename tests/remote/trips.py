@@ -123,9 +123,10 @@ for n,folder in ('pos','s3://wh'),('vec','s3://w3'):
     a,_,_=run(f"select u.a,(select count(b) from {n}0 where a>=1000) m,(select count(t.b) from {n}2 t where t.a=u.a) n from {n}1 u where u.a>=1000 and u.a<1003",folder=folder); w=waves()
     at=[{t for x in ps for t in range(3) if f'/{n}{t}/data/' in x} for ps in w]
     check(f'a later scan of {n}: answer',sorted(a),['1000,2700,1','1001,2700,1','1002,2700,1']); check(f'a later scan of {n}: files of all three in the first wait for data',next(x for x in at if x),{0,1,2})
-# Two scans of one table read its deletes and footers once.
+# Two scans of one table read its deletes and data files once. Which worker asks first differs, so with 16 of them and three times.
 for n,folder in ('pos','s3://wh'),('vec','s3://w3'):
-    a,_,p=run(f"select (select count(b) from {n}0 where a>=1000) m,(select sum(a) from {n}0 where b>'x100') n,(select count(b) from {n}1 where a>=2000) k",folder=folder); again=[x for x in set(p) if '/data/' in x and p.count(x)>1]
+    again=[]
+    for _ in range(3): _,_,p=run(f"select (select count(b) from {n}0 where a>=1000) m,(select sum(a) from {n}0 where b>'x100') n,(select count(b) from {n}1 where a>=2000) k",'--workers','16',folder=folder); again+=[x for x in set(p) if '/data/' in x and p.count(x)>1]
     check(f'two scans of {n}: files read again',again,[])
 LISTS=True
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
