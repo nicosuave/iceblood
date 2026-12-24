@@ -19,7 +19,9 @@ for i in range(N):
     cols=[*part,key,*keep]; named=', '.join(f'{x} c{i}' for i,x in enumerate(cols)); outs=', '.join(f'c{i}' for i in range(len(cols)))
     where=C(['','','',' where k>3',' where s is not null',' where x is null or m%7<>2']); more=C(['']*5+[' and c0 is not null'])
     w=f"(partition by {', '.join(part)} order by {order})"
-    q=lambda f,o,cond: f"select {o} from (select {named}, {f}() over {w} r from {src} q{where}) z where {cond}{more}"
+    # Joined by the partition, all of its rows stay or none.
+    also=C(['']*2+[' join (select distinct k from t1 where k%3<>1) o on c0=o.k',' join (select distinct id from t4 where id<9) o on o.id=c0']) if part[0] in ('g','k','k%5','m%7') else ''
+    q=lambda f,o,cond: f"select {o} from (select {named}, {f}() over {w} r from {src} q{where}) z{also} where {cond}{more}"
     test=C(['r = 1','r <= 1','r < 2','1 = r'])
     try: every=[[norm(v) for v in x] for x in c.execute(q('rank',outs,'r = 1')).fetchall()]
     except duckdb.Error as e: err+=1; print(str(e)[:150]) if err<3 else 0; continue
