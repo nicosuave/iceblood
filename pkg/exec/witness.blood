@@ -1,0 +1,463 @@
+/// Semi, anti and mark joins with a residual, where one match of a row is enough.
+///
+/// With the build side being asked (`Semi`, `Anti`, `Mark`), candidates are tested in rounds of 1, 4, 16, .. for each
+/// probe row, and a row leaves at its first match. A row still without one after a few goes on with the key's shortlist:
+/// a build row for each distinct combination of the columns that the residual reads. `probe <> column` tests no pairs: any
+/// value differs from one of two distinct ones, so what a key's column has up to two of answers it. Each worker makes
+/// these when it first needs a key's.
+///
+/// With the sides exchanged (`BuildSemi`, `BuildAnti`, `BuildMark`), each worker leaves out build rows that it has
+/// marked, through pointers to the next unmarked one (union-find with path halving). For `probe <> column` two distinct
+/// probing values of a key mark all that can be marked, and later rows are dropped.
+///
+/// DuckDB's `PhysicalHashJoin` also stops at the first match (`ScanStructure::ScanKeyMatches`) and first makes the
+/// correlated columns distinct (`FlattenDependentJoin`), which helps only while the probing values repeat.
+namespace exec
+
+/// What a join knows of its residual.
+pub struct Residual {
+    /// The build side's columns that it reads. None if it isn't a function of them and the probing row.
+    priv cols: Option<Vec<u64>> = .None,
+    /// The build column, if all it says is that this differs from a probing value.
+    priv differs: Option<u64> = .None,
+    /// That value. Text is a number in the column's dictionary, or -1.
+    priv value: Option<u32> = .None,
+}
+
+/// The shortlists of a join's keys, as far as a worker has made them.
+pub struct Shortlists {
+    /// For each key 0, or one more than its place in `spans`.
+    priv of: Vec<u32> = [],
+    /// Where in `rows` each list is. [[WHOLE]] for a key whose rows are nearly all distinct.
+    priv spans: Vec<(u32, u32)> = [],
+    priv rows: Vec<u32> = [],
+    /// For `<>`: what each key has of the column, one of the four below, and the first value.
+    priv had: Vec<u8> = [],
+    priv first: Vec<i64> = [],
+}
+
+priv const UNSEEN: u8 = 0
+priv const NOTHING: u8 = 1
+priv const ONE: u8 = 2
+priv const TWO: u8 = 3
+
+priv const WHOLE: (u32, u32) = (1, 0)
+
+/// The probing rows that have no match yet, and where their next candidates are: in `Index.list`, or past its end in
+/// `Shortlists.rows`.
+pub struct Searching {
+    priv row: Vec<u32> = [],
+    priv next: Vec<u32> = [],
+    priv past: Vec<u32> = [],
+}
+
+/// What a worker has marked of the build side.
+pub struct Marked {
+    /// For each place in `Index.list` itself, or a later one before which all are marked.
+    priv free: Vec<u32> = [],
+    /// The place of each pair at hand.
+    priv spots: Vec<u32> = [],
+    /// For each key how many distinct probing values it has had, up to 2, and the first.
+    priv had: Vec<u8> = [],
+    priv first: Vec<i64> = [],
+}
+
+/// Candidates to test for a row before its key's shortlist: three rounds.
+priv const FEW: u64 = 21
+/// Distinct combinations that a shortlist may always have. More than that have to be under a quarter of the key's rows.
+priv const SHORT: u64 = 64
+
+// ---- Compiling ----
+
+/// The build column that `all` compare with a probing value by `<>`, if that is all they do, and the value.
+priv fn differing(cx: Context, j: Join, all: Vec<Ex>) -> Option<(u64, Ex)> {
+    if all.len() != 1 || all[0].op != .NotEq { return .None }
+    let ids: view Vec<u64> = cx.tables[j.build].ids
+    for k in 0..2 {
+        let mine: view Ex = all[0].args[k]
+        let other: Ex = all[0].args[1 - k].clone()
+        if mine.op != .Col || !ids.contains(mine.v.to_u64()) || other.touches(ids) || mine.typ != other.typ { continue }
+        let .Ok(at) = try cx.column(j.build, mine.v.to_u64()) else { continue }
+        let c: view Col = cx.stores[cx.tables[j.build].store].cols[at]
+        // Converted values may be equal where these differ.
+        let plain: bool = c.typ is .Int | .Decimal { .. } | .Double | .Date | .Timestamp | .TimestampTz | .Bool | .Text
+        if c.typ == mine.typ && plain && c.high.len() == 0 { return .Some((at, move other)) }
+    }
+    .None
+}
+
+/// Whether what `e` gives depends only on the columns it reads.
+priv fn is_steady(e: Ex) -> bool {
+    if e.op is .Call(.Draw(_)) { return false }
+    for a in e.args { if !is_steady(a) { return false } }
+    true
+}
+
+/// What to know of the residual `all` of join `k`. Comes before its `Pairs`, whose arguments are `args`.
+pub fn Compiler.residual(mut c: Compiler, cx: Context, j: Join, all: Vec<Ex>, mut args: Vec<u32>) -> Residual fails { Error } {
+    let out = Residual {}
+    if all.any(|e: Ex| -> bool { !is_steady(e) }) { return out }
+    let ids: view Vec<u64> = cx.tables[j.build].ids
+    let cols: Vec<u64> = []
+    for e in all { for id in e.column_list() { if ids.contains(id) { cols.push(cx.column(j.build, id)?) } } }
+    out.cols = .Some(move cols)
+    let .Some((at, value)) = differing(cx, j, all) else { return out }
+    let r: u32 = c.expr(value)?
+    let col: view Col = cx.stores[cx.tables[j.build].store].cols[at]
+    if c.typ(r) != col.typ { return out }
+    if col.typ == .Text { r = c.text_call(.Find(col.dict), [r], .Int, 0, 0, "")? }
+    args.push(r)
+    out.differs = .Some(at)
+    out.value = .Some(r)
+    out
+}
+
+// ---- Shortlists ----
+
+priv fn hash_row(rows: Rows, cols: Vec<u64>, r: u64) -> u64 {
+    let h: u64 = 0
+    for k in cols {
+        let c: view Col = rows.cols[k]
+        h = mix(h, if c.nulls && !bit(c.valid, r) { 0x5bd1_e995 } else { c.vals[r] })
+        if c.high.len() > 0 { h = mix(h, c.high[r]) }
+    }
+    h
+}
+
+/// Whether rows `a` and `b` have the same in all of `cols`.
+priv fn alike(rows: Rows, cols: Vec<u64>, a: u64, b: u64) -> bool {
+    for k in cols {
+        let c: view Col = rows.cols[k]
+        if c.nulls {
+            let (x, y): (bool, bool) = (bit(c.valid, a), bit(c.valid, b))
+            if x != y { return false }
+            if !x { continue }
+        }
+        if c.vals[a] != c.vals[b] || c.high.len() > 0 && c.high[a] != c.high[b] { return false }
+    }
+    true
+}
+
+/// A row of `list` for each distinct combination of `cols`, unless there are too many. Then `out` stays as it is.
+@overflow(wrap)
+priv fn distinct_of(rows: Rows, cols: Vec<u64>, list: [u32], mut out: Vec<u32>) -> bool {
+    let from: u64 = out.len()
+    let most: u64 = std.num.max(SHORT, list.len() / 4)
+    let bits: u64 = 8
+    let slots: Vec<u32> = Vec.filled<u32>(1u64 << bits, 0)
+    for r in list {
+        let mask: u64 = slots.len() - 1
+        let at: u64 = hash_row(rows, cols, r.to_u64()) & mask
+        let there: bool = false
+        while slots[at] != 0 {
+            if alike(rows, cols, out[from + slots[at].to_u64() - 1].to_u64(), r.to_u64()) {
+                there = true
+                break
+            }
+            at = (at + 1) & mask
+        }
+        if there { continue }
+        if out.len() - from == most {
+            out.truncate(from)
+            return false
+        }
+        out.push(r)
+        slots[at] = (out.len() - from).to_u32()
+        if (out.len() - from) * 2 < slots.len() { continue }
+        bits += 1
+        slots = Vec.filled<u32>(1u64 << bits, 0)
+        for i in from..out.len() {
+            let to: u64 = hash_row(rows, cols, out[i].to_u64()) & (slots.len() - 1)
+            while slots[to] != 0 { to = (to + 1) & (slots.len() - 1) }
+            slots[to] = (i - from + 1).to_u32()
+        }
+    }
+    true
+}
+
+/// The shortlist of key `g`, made now if need be.
+priv fn Shortlists.get(mut s: Shortlists, cx: Context, ix: Index, how: Residual, g: u64) -> (u32, u32) {
+    if s.of.len() == 0 { s.of = Vec.filled<u32>(ix.starts.len(), 0) }
+    if s.of[g] != 0 { return s.spans[s.of[g].to_u64() - 1] }
+    let list: [u32] = ix.list[ix.starts[g].to_u64()..ix.starts[g + 1].to_u64()]
+    let from: u32 = s.rows.len().to_u32()
+    let rows: view Rows = cx.stores[ix.store]
+    let good: bool = if how.cols is .Some(cols) { distinct_of(rows, cols, list, mut s.rows) } else { false }
+    let out: (u32, u32) = if good { (from, s.rows.len().to_u32()) } else { WHOLE }
+    s.spans.push(out)
+    s.of[g] = s.spans.len().to_u32()
+    out
+}
+
+/// Column `c`'s value at row `r` as one that is the same for equal values, whichever row they are from.
+priv fn plain_at(cx: Context, c: Col, r: u64) -> i64 {
+    if c.typ == .Double { return ordered(c.vals[r]) }
+    if c.typ != .Text { return c.vals[r] }
+    // Equal strings can have several numbers, of which a lookup gives one.
+    let words: view parquet.StrTable = cx.dicts[c.dict]
+    if words.find(words.at(c.vals[r].to_u64())) is .Some(id) { id.to_i64() } else { c.vals[r] }
+}
+
+/// What key `g` has of column `c`, found out now if need be.
+priv fn Shortlists.values_of(mut s: Shortlists, cx: Context, ix: Index, c: Col, g: u64) -> u8 {
+    if s.had[g] != UNSEEN { return s.had[g] }
+    let out: u8 = NOTHING
+    let raw: i64 = 0
+    for r in ix.list[ix.starts[g].to_u64()..ix.starts[g + 1].to_u64()] {
+        let at: u64 = r.to_u64()
+        if c.nulls && !bit(c.valid, at) { continue }
+        if out == NOTHING {
+            raw = c.vals[at]
+            s.first[g] = plain_at(cx, c, at)
+            out = ONE
+        } else if c.vals[at] != raw && plain_at(cx, c, at) != s.first[g] {
+            out = TWO
+            break
+        }
+    }
+    s.had[g] = out
+    out
+}
+
+// ---- Asking the build side ----
+
+/// Answers a residual of `<>` alone for `n` rows with keys `key`. False if it can't, for values past 64 bits or that failed.
+priv fn Worker.any_differs(mut w: Worker, cx: Context, run: JoinRun, j: u64, n: u64, key: [i64], mut hit: Vec<i64>) -> bool {
+    let .Some(r) = run.residual.value else { return false }
+    let .Some(k) = run.residual.differs else { return false }
+    let v: view Reg = w.regs[r.to_u64()]
+    if v.bad || v.is_wide(n) { return false }
+    let ix: view Index = cx.indexes[run.index]
+    let c: view Col = cx.stores[ix.store].cols[k]
+    let reals: bool = c.typ == .Double
+    let s: Shortlists = std.mem.replace<Shortlists>(mut w.shorts[j], Shortlists {})
+    if s.had.len() == 0 {
+        s.had = Vec.filled<u8>(ix.starts.len(), UNSEEN)
+        s.first = Vec.filled<i64>(ix.starts.len(), 0)
+    }
+    for i in 0..n {
+        if key[i] < 0 || v.nulls && !bit(v.valid, i) { continue }
+        let g: u64 = key[i].to_u64()
+        let has: u8 = s.values_of(cx, ix, c, g)
+        let mine: i64 = if reals { ordered(v.vals[i]) } else { v.vals[i] }
+        if has == TWO || has == ONE && s.first[g] != mine { hit[i] = 1 }
+    }
+    w.shorts[j] = move s
+    true
+}
+
+/// Sets `hit` for each of `n` rows, with keys `key`, for which some candidate meets the conditions.
+@overflow(wrap)
+pub fn Worker.find_any(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, key: [i64], mut hit: Vec<i64>) {
+    let run: view JoinRun = cx.progs[w.branch].joins[j]
+    if w.any_differs(cx, run, j, n, key, mut hit) { return }
+    let ix: view Index = cx.indexes[run.index]
+    let s: Searching = std.mem.replace<Searching>(mut w.searching, Searching {})
+    s.row.clear()
+    s.next.clear()
+    s.past.clear()
+    let spans: bool = run.spans is .Some(_)
+    for i in 0..n {
+        if key[i] < 0 { continue }
+        let g: u64 = key[i].to_u64()
+        let (from, past): (u32, u32) = if spans { (w.stretches.from[i], w.stretches.past[i]) } else { (ix.starts[g], ix.starts[g + 1]) }
+        if from >= past { continue }
+        s.row.push(i.to_u32())
+        s.next.push(from)
+        s.past.push(past)
+    }
+    let sought: bool = spans && w.stretches.want.len() > 0
+    // A stretch is already less than what the key has.
+    let lists: bool = !spans && run.residual.cols is .Some(_)
+    let tried: u64 = 0
+    let round: u64 = 1
+    let base: u64 = ix.list.len()
+    while s.row.len() > 0 && w.error is .None {
+        let k: u64 = 0
+        for a in 0..s.row.len() {
+            let i: u64 = s.row[a].to_u64()
+            let left: u64 = std.num.min(round, (s.past[a] - s.next[a]).to_u64())
+            while left > 0 {
+                if hit[i] != 0 || w.error is .Some(_) { break }
+                let at: u64 = s.next[a].to_u64()
+                if sought {
+                    at = ix.next_in(at, s.past[a].to_u64(), w.stretches.want[i])
+                    s.next[a] = std.num.min(at + 1, s.past[a].to_u64()).to_u32()
+                    if at >= s.past[a].to_u64() { break }
+                    w.regs[run.pair.to_u64()].vals[k] = i.to_i64()
+                    w.regs[run.row.to_u64()].vals[k] = ix.list[at].to_i64()
+                    k += 1
+                    left = std.num.min(left - 1, (s.past[a] - s.next[a]).to_u64())
+                } else {
+                    let m: u64 = std.num.min(left, BATCH - k)
+                    std.slice.fill<i64>(mut w.regs[run.pair.to_u64()].vals.slice_mut(k, k + m), i.to_i64())
+                    let from: [u32] = if at >= base { w.shorts[j].rows[at - base..at - base + m] } else { ix.list[at..at + m] }
+                    widen_rows(from, mut w.regs[run.row.to_u64()].vals.slice_mut(k, k + m))
+                    s.next[a] = (at + m).to_u32()
+                    k += m
+                    left -= m
+                }
+                if k == BATCH {
+                    w.test_pairs(cx, halt, b, names, x, pc, run, k, mut hit)
+                    k = 0
+                }
+            }
+        }
+        if k > 0 { w.test_pairs(cx, halt, b, names, x, pc, run, k, mut hit) }
+        tried += round
+        round = std.num.min(round * 4, BATCH)
+        let shorten: bool = lists && tried == FEW
+        let kept: u64 = 0
+        for a in 0..s.row.len() {
+            let i: u64 = s.row[a].to_u64()
+            if hit[i] != 0 || s.next[a] >= s.past[a] { continue }
+            let (next, past): (u32, u32) = (s.next[a], s.past[a])
+            // A few more are tested sooner than listed.
+            if shorten && (past - next).to_u64() > FEW {
+                let span: (u32, u32) = w.shorts[j].get(cx, ix, run.residual, key[i].to_u64())
+                if span != WHOLE {
+                    next = base.to_u32() + span.0
+                    past = base.to_u32() + span.1
+                    if next == past { continue }
+                }
+            }
+            s.row[kept] = s.row[a]
+            s.next[kept] = next
+            s.past[kept] = past
+            kept += 1
+        }
+        s.row.truncate(kept)
+        s.next.truncate(kept)
+        s.past.truncate(kept)
+    }
+    w.searching = move s
+}
+
+@inline
+priv fn widen_rows(from: [u32], mut to: [i64]) requires from.len() == to.len() { for i in 0..from.len() { to[i] = from[i].to_i64() } }
+
+/// Runs the conditions on `k` pairs. False if that failed.
+priv fn Worker.pairs_pass(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, run: JoinRun, k: u64) -> bool {
+    if halt.load(.Relaxed) { w.stop(.Scan { error: .Cancelled }) }
+    if w.error is .Some(_) { return false }
+    w.regs[run.pair.to_u64()].reset()
+    w.regs[run.row.to_u64()].reset()
+    let .Some(r) = x.cond else { return true }
+    if w.exec_only(cx, halt, b, names, pc, x.end, k) == 0 { return false }
+    w.check(r, k)
+    w.error is .None
+}
+
+priv fn Worker.test_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, run: JoinRun, k: u64, mut hit: Vec<i64>) {
+    if !w.pairs_pass(cx, halt, b, names, x, pc, run, k) { return }
+    let .Some(r) = x.cond else { return }
+    let ok: view Reg = w.regs[r.to_u64()]
+    let at: view Reg = w.regs[run.pair.to_u64()]
+    for t in 0..k { if ok.vals[t] != 0 { hit[at.vals[t].to_u64()] = 1 } }
+}
+
+// ---- Marking the build side ----
+
+/// The first place from `at` on that isn't marked.
+priv fn next_free(mut free: Vec<u32>, at: u64) -> u64 {
+    let i: u64 = at
+    while free[i].to_u64() != i {
+        let up: u32 = free[free[i].to_u64()]
+        free[i] = up
+        i = up.to_u64()
+    }
+    i
+}
+
+/// Drops rows that can't mark anything their key's earlier ones didn't: those with a null, a value that the key has had,
+/// or any value after two.
+priv fn Worker.drop_told(mut w: Worker, cx: Context, run: JoinRun, n: u64, mut key: [i64]) {
+    let .Some(r) = run.residual.value else { return }
+    let .Some(c) = run.residual.differs else { return }
+    let v: view Reg = w.regs[r.to_u64()]
+    if v.bad || v.is_wide(n) { return }
+    let ix: view Index = cx.indexes[run.index]
+    let reals: bool = cx.stores[ix.store].cols[c].typ == .Double
+    if w.marked.had.len() == 0 {
+        w.marked.had = Vec.filled<u8>(ix.starts.len(), 0)
+        w.marked.first = Vec.filled<i64>(ix.starts.len(), 0)
+    }
+    for i in 0..n {
+        if key[i] < 0 { continue }
+        let g: u64 = key[i].to_u64()
+        let one: i64 = if reals { ordered(v.vals[i]) } else { v.vals[i] }
+        if w.marked.had[g] == 2 || v.nulls && !bit(v.valid, i) || w.marked.had[g] == 1 && w.marked.first[g] == one {
+            key[i] = -1
+            continue
+        }
+        if w.marked.had[g] == 0 { w.marked.first[g] = one }
+        w.marked.had[g] = w.marked.had[g] + 1
+    }
+}
+
+/// Marks the build rows that `n` rows with keys `key` match. Returns how many pairs the batch has if it is to be put
+/// off and shared, 0 otherwise.
+@overflow(wrap)
+pub fn Worker.mark_all(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, j: u64, n: u64, mut key: [i64]) -> u64 {
+    let run: view JoinRun = cx.progs[w.branch].joins[j]
+    let ix: view Index = cx.indexes[run.index]
+    let told: bool = run.residual.value is .Some(_)
+    if told { w.drop_told(cx, run, n, mut key) }
+    let spans: bool = run.spans is .Some(_)
+    let sought: bool = spans && w.stretches.want.len() > 0
+    let m: Marked = std.mem.replace<Marked>(mut w.marked, Marked {})
+    if m.free.len() == 0 {
+        m.free = [i.to_u32() for i in 0..ix.list.len() + 1]
+        m.spots = Vec.filled<u32>(BATCH, 0)
+    }
+    let shared: bool = w.turn is .Some(_)
+    let (least, most): (u64, u64) = w.turn ?? (0, std.u64.MAX)
+    let (seen, tested, k): (u64, u64, u64) = (0, 0, 0)
+    let heavy: bool = false
+    for i in 0..n {
+        if key[i] < 0 || heavy || w.error is .Some(_) { continue }
+        let g: u64 = key[i].to_u64()
+        let (from, past): (u64, u64) = if spans { (w.stretches.from[i].to_u64(), w.stretches.past[i].to_u64()) } else { (ix.starts[g].to_u64(), ix.starts[g + 1].to_u64()) }
+        if from >= past { continue }
+        // The part of all pairs that this worker is to take.
+        let before: u64 = seen
+        seen += past - from
+        if seen <= least || before >= most { continue }
+        past -= std.u64.saturating_sub(seen, most)
+        let at: u64 = from + std.u64.saturating_sub(least, before)
+        loop {
+            at = next_free(mut m.free, at)
+            if sought && at < past {
+                let to: u64 = ix.next_in(at, past, w.stretches.want[i])
+                if to > at {
+                    at = to
+                    continue
+                }
+            }
+            if at >= past { break }
+            w.regs[run.pair.to_u64()].vals[k] = i.to_i64()
+            w.regs[run.row.to_u64()].vals[k] = ix.list[at].to_i64()
+            m.spots[k] = at.to_u32()
+            k += 1
+            at += 1
+            if k < BATCH { continue }
+            w.mark_pairs(cx, halt, b, names, x, pc, run, k, mut m)
+            tested += k
+            k = 0
+            heavy = shared && !told && most == std.u64.MAX && tested >= HEAVY_PAIRS
+            if heavy || w.error is .Some(_) { break }
+        }
+    }
+    if k > 0 && !heavy { w.mark_pairs(cx, halt, b, names, x, pc, run, k, mut m) }
+    w.marked = move m
+    if !heavy { 0 } else if spans { ix.count_in(w.stretches, n).0 } else { count_pairs(ix.starts, key[0..n]) }
+}
+
+priv fn Worker.mark_pairs(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, b: scan.Batch, names: [parquet.StrTable], x: Ins, pc: u64, run: JoinRun, k: u64, mut m: Marked) {
+    if !w.pairs_pass(cx, halt, b, names, x, pc, run, k) { return }
+    for t in 0..k {
+        if x.cond is .Some(r) && w.regs[r.to_u64()].vals[t] == 0 { continue }
+        w.touched[w.regs[run.row.to_u64()].vals[t].to_u64()] = 1
+        m.free[m.spots[t].to_u64()] = m.spots[t] + 1
+    }
+}
