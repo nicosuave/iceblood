@@ -22,7 +22,7 @@ for name in names:
     for _ in range(3):
         for binary in (a, b):
             before = cpu()
-            p = subprocess.run([binary, '--repeat', str(repeat), '--folder', lake, '--file', f'{queries}/{name}.sql'], capture_output=True, text=True)
+            p = subprocess.run([binary, '--workers', '4', '--repeat', str(repeat), '--folder', lake, '--file', f'{queries}/{name}.sql'], capture_output=True, text=True)
             if p.returncode: sys.exit(f'{binary} {name}: {p.stderr[:300]}')
             wall[binary] += [int(x) / 1000 for x in re.findall(r'time_us=(\d+)', p.stderr)]
             spent[binary].append((cpu() - before) / repeat)
