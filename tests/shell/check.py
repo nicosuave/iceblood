@@ -2,7 +2,7 @@
 
     python tests/shell/check.py ICEBLOOD [CHECK...]
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, re, subprocess, sys, tempfile, time
 
 from terminal import Terminal
 
@@ -132,6 +132,15 @@ def completion():
     tab("from 'po", "from 'points.csv")
     tab("from 'points.csv' select x_", "from 'points.csv' select x_one")
     tab("with near as (select 1) from ne", "with near as (select 1) from near")
+    for text, want in [("with a as (select region as area from orders), b as (select area as zone_no from a) select zone_| from b", "zone_no"),
+                       ("with near as (select 1 as nearest, 2 as b) select neares| from near", "nearest"),
+                       ("with b (first_x) as (select 1) select b.fir| from b", "first_x"),
+                       ("select s.dou| from (select order_id * 2 as doubled from orders) s", "doubled"),
+                       ("select tot| from (values (1, 2)) v(tot_a, y)", "tot_a"),
+                       ("select o.reg| from (orders o join order_items i on true)", "region")]:
+        t.send(text.replace("|", "") + "\x1b[D" * (len(text) - text.index("|") - 1) + "\t")
+        holds("".join(t.lines()).replace(" ", ""), text.replace(re.search(r"\w+\|", text)[0], want).replace(" ", ""))
+        t.send("\x03")
     tab(".mo", ".mode")
     tab(".mode mark", ".mode markdown")
     tab(".read po", ".read points.csv")
@@ -209,6 +218,37 @@ def ctrl_c():
     t.prompt()
     assert time.time() - began < 10
     holds(t.run("select 'after' as x;"), "after")
+
+
+@check
+def progress():
+    d = tempfile.mkdtemp()
+    t = Terminal(BIN, "--folder", d + "/lake", cols=60)
+    t.prompt()
+    t.run("create table big as select range as a, hash(range) as h from range(3000000);")
+    slow = "select count(distinct md5(h::varchar)) as n from big;"
+    t.run("set progress_bar_time = 0;")
+    before = len(t.raw)
+    holds(t.run(slow), "3000000")
+    drawn = t.raw[before:].decode()
+    done = [int(x) for x in re.findall(r"\r\x1b\[K +(\d+)% ▕", drawn)]
+    assert len(done) > 3 and done == sorted(done) and done[-1] > 50, done
+    assert "▕" not in t.text(), t.text()
+    for off in ["set enable_progress_bar = false;", "pragma enable_progress_bar; pragma disable_progress_bar;", "pragma enable_progress_bar; set progress_bar_time = 60000;"]:
+        t.run(off)
+        before = len(t.raw)
+        t.run(slow)
+        assert "▕" not in t.raw[before:].decode(), off
+    # A statement without a scan has only its time. Ctrl-C takes that away too.
+    t.run("set progress_bar_time = 0;")
+    t.send("select count(*) from range(100000000000) a, range(1000) b;\r", 0.5)
+    holds(t.raw.decode(), "\r\x1b[K0 s")
+    t.send("\x03")
+    t.until(lambda: "interrupted" in t.text(), "the query to stop")
+    t.prompt()
+    assert not any(re.fullmatch(r"\d+ s", line) for line in t.lines()), t.text()
+    code, out, err = pipe("set progress_bar_time = 0;\ncreate table t as select range as a from range(3000000);\nselect count(distinct md5(a::varchar)) as n from t;", "--folder", d + "/other")
+    assert "▕" not in out + err
 
 
 @check

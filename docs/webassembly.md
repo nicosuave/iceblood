@@ -4,16 +4,14 @@
 
 ## Build
 
-The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. `blood pkg update` changes `package.lock` for that version; don't commit the change.
+The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
 
 ```sh
-export BLOOD_TOOLCHAIN=0.0.22
-blood pkg update
-blood build web --emit cdylib --target wasm32-unknown-unknown -o apps/web/js/iceblood.wasm
-git checkout package.lock
+tests/wasm/all.sh --no-check   # writes apps/web/js/iceblood.wasm; without --no-check, also tests it in Chromium
+python3 -m http.server -d apps/web/js 8000   # then open http://localhost:8000 for the demo page
 ```
 
-Linking needs `wasm-ld` (tested with LLVM 18). Serve the four files in `apps/web/js/` (`iceblood.js`, `worker.js`, `host.js`, `iceblood.wasm`) from one directory. The module is 18 MB, 6.6 MB with gzip. Serve it as `application/wasm`, which lets the browser compile it while it downloads.
+Linking needs `wasm-ld` (tested with LLVM 18). Serve `iceblood.js`, `worker.js`, `host.js`, and `iceblood.wasm` from one directory. `index.html` beside them is a demo page that queries local files or a REST catalog. The module is 18 MB, 6.6 MB with gzip. Serve it as `application/wasm`, which lets the browser compile it while it downloads.
 
 ## Usage
 
@@ -27,6 +25,8 @@ await db.query('USE prod.shop')
 const { arrow, stats } = await db.query('SELECT status, count(*) FROM orders GROUP BY status')
 // arrow: Uint8Array with an Arrow IPC stream, e.g. for tableFromIPC() of apache-arrow
 // stats: { requests, bytes, rows }
+
+const { names, types, rows } = await db.show('SELECT * FROM orders', 100)   // first 100 rows as text, without an Arrow library
 
 const url = await db.addFile('events.parquet', file)   // a File, Blob, ArrayBuffer, or typed array
 await db.query(`SELECT count(*) FROM '${url}'`)
@@ -71,7 +71,7 @@ TPC-H and TPC-DS at SF1 in headless Chromium against DuckDB-Wasm 1.33.1-dev57.0 
 | TPC-DS cold | 51.6 s | 170.6 s | 3.2x | 1.94 GB / 12.38 GB |
 | TPC-DS warm | 10.2 s | 34.4 s | 3.0x | |
 
-iceblood is faster on all queries except TPC-DS Q41 and Q66 warm.
+iceblood is faster on all queries except TPC-DS Q41 and Q66 warm. A later build (#467) takes 89 ms for Q66, DuckDB-Wasm 187 ms; Q41 takes 28 ms and 22 ms.
 
 - **Cold**: a new session per query and 30 ms per request, without a bandwidth limit, which favors DuckDB-Wasm: by default it downloads whole files. Its range requests go out one after another, which takes TPC-H Q1 from about 2 s to 14.9 s. `LOAD parquet`, which it fetches over the network, is not counted.
 - **Warm**: best of two runs in one session.
@@ -82,7 +82,7 @@ See [tests/wasm](../tests/wasm/README.md) to reproduce.
 ## Current limitations
 
 - **Read-only**: Statements that write tables or files fail with SQLSTATE `25006`.
-- **Single-threaded**: One session uses one core. Open several clients for concurrent queries; they don't share a cache.
+- **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
 - **Results**: A result is returned whole rather than streamed.
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.
