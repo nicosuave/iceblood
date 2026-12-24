@@ -138,7 +138,7 @@ Independently of this, operators spill once what they count exceeds their budget
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
 - **In-memory exceptions**: Non-equi joins (joins without an equality predicate), window functions without `PARTITION BY`, and `list()` states currently have to fit in memory.
-- **Large pages (Linux)**: iceblood restarts itself once with `GLIBC_TUNABLES=glibc.malloc.hugetlb=1`, enabling 2 MB transparent huge pages when THP is in `madvise` mode (the common default). TPC-DS at SF10 takes 6% less CPU. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
+- **Large pages (Linux)**: when THP is in `madvise` mode (the common default), iceblood restarts itself once with `GLIBC_TUNABLES` that make 2 MB transparent huge pages effective: `glibc.malloc.hugetlb=1`, `top_pad` at 64 MB, so that the heaps of worker threads are mapped whole instead of growing by a few 4 KB pages, and `mmap_threshold` at 32 MB. Large aggregations and joins take fewer page faults and less system time, and the process exits faster. Peak memory grows by up to 2 MB for each worker and heap. Set `GLIBC_TUNABLES=glibc.malloc.hugetlb=0` to turn it off.
 
 ## Benchmarks
 
