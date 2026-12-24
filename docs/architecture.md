@@ -38,6 +38,8 @@ Writes follow the reverse path: `pkg/pqwrite` encodes Parquet files (with adapti
 | `pkg/vector` | Vector distance metrics, k-means clustering, 1-bit quantization, and IVF index structures (pure, no I/O) |
 | `pkg/regex` | RE2-compatible regular expression engine |
 | `pkg/reals` | Correctly rounded transcendental math lookup tables and kernels |
+| `pkg/sequence` | Counters behind `CREATE SEQUENCE` and `NEXTVAL` (pure, no I/O) |
+| `pkg/zone` | IANA time zone rules built into the binary, for `AT TIME ZONE` |
 | `pkg/time` | IANA time zone rules (from the Blood repository; used by ORC file time zones) |
 | `pkg/objstore` | Non-blocking HTTP/S3/GCS/Azure client, per-worker event loop, request coalescing, retries, hedging, caching, and signing |
 | `pkg/pages` | Decompressed Parquet page cache |

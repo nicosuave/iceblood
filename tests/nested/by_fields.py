@@ -30,7 +30,9 @@ def query():
     g=c(['max','max','min']); a=f"{g}({s}){c(['']*5+[' filter (k > 2)'])}"
     if r<.72: return f"select {a} a{c(['','','',', count(*)',f', {g}({s}).{f}'])} from {t}{w}"
     k=c(['k','g','s','b','d','x','id % 7','id % 300','k, b','s, g',struct(2)[0]])
-    return f"select {k}, {a} a{c(['','','',', count(*)',f', ({g}({s})).{f}'])} from {t}{w} group by {k}"
+    by=k if k.startswith('{') or R.random()<.8 else f'rollup({k})'
+    if by==k and R.random()<.25: return f"select {k}, {g}(z) a, ({g}(z)).{f} from (select *, {s} z from {t}{w}) group by {k}"
+    return f"select {k}, {a} a{c(['','','',', count(*)',f', ({g}({s})).{f}'])} from {t}{w} group by {by}"
 Q=[query() for _ in range(N)]
 def ask(s):
     try: r=subprocess.run([sys.argv[1],*sys.argv[4:],'--folder',f'{TESTS}/fuzz/lake',s],env={},capture_output=True,text=True,timeout=90)
