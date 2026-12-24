@@ -54,10 +54,9 @@ timestamps and nulls. Binding by name isn't supported.
 ## Limits
 
 `INSERT`, `UPDATE`, `DELETE` and other statements that change tables work when the server runs with
-`--allow-writes`, and answer with the number of rows.
+`--allow-writes`, and answer with the number of rows. With autocommit off, statements run in a [transaction](../../docs/server.md#transactions).
 
-Not there yet: partitioned results, statistics and bulk ingestion. There are no transactions: autocommit can't
-be turned off.
+Not there yet: partitioned results, statistics and bulk ingestion.
 
 ## Inside
 
