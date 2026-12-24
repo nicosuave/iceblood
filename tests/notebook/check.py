@@ -75,6 +75,16 @@ def main():
         same((c["names"], c["types"], c["what"]), (["n", "s"], ["INTEGER", "VARCHAR"], ""))
         e.say("Columns", path=["gone"])
         assert e.hear("Columns")["what"]
+        e.run("create table parts (\"a b\" int, day date) partitioned by (month(day)); create view seen as select n from t")
+        e.say("Define", path=["parts"])
+        d = e.hear("Defined")
+        same((d["text"], d["view"]), ('CREATE TABLE "parts" (\n    "a b" INTEGER,\n    "day" DATE\n)\nPARTITIONED BY (month("day"));', False))
+        e.say("Define", path=["seen"])
+        d = e.hear("Defined")
+        same((d["text"], d["view"]), ('CREATE VIEW "seen" AS\nselect n from t;', True))
+        e.say("Define", path=["gone"])
+        assert e.hear("Defined")["what"]
+        same(e.run("summarize (\nselect range as r from range(25000)\n)")["cells"][:4], ["r", "BIGINT", "0", "24999"])
         e.say("Suggest", id=7, text="select * from t where ", at=22)
         assert "s" in e.hear("Suggested")["names"]
         # A run ends when it is told to, and the next isn't touched by that.

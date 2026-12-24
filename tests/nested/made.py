@@ -42,6 +42,12 @@ def nested(kind, d):
     return f'coalesce(case when {cond()} then {nested(kind, d - 1)} end, {nested(kind, d - 1)})'
 
 
+def parts():
+    """A list or a struct, and what reads only parts of it."""
+    if R.random() < .4: return nested('L', 2), [f'x[{R.choice([1, 2, 3, -1, -2, 0, 9])}]' for _ in range(3)]
+    return nested('S', 3), R.sample(['x.t', 'x.n', 'x.l::varchar', 'x.l[1]', 'x.l[-1]', 'len(x.l)', "x.t || 'z'", 'x.l[2]'], 3)
+
+
 def value():
     return R.choice([lambda: text(3), lambda: nested('L', 2), lambda: nested('S', 2)])()
 
@@ -49,7 +55,13 @@ def value():
 def query():
     v, w = value(), value()
     t = text(2)
+    made, (a, b, c) = parts()
     return R.choice([
+        lambda: f"select i, {a}, {b} from (select i, {made} x from '{T}')",
+        lambda: f"select i, {a}, {b}, {c} from (select i, {made} x from '{T}') where {c} is not null",
+        lambda: f"with a as (select i, {made} x from '{T}'), b as (select x, i + 1 k from a where i % 2 = 0) select k, {a} p, {b} q from b order by k",
+        lambda: f"select {a} g, count(*), max({b}) from (select i, {made} x from '{T}') group by g",
+        lambda: f"select count(*), max({a}) from (select {made} x from '{T}') where {b} is distinct from {c}",
         lambda: f"select x::varchar, count(*) from (select {v} x from '{T}') group by x",
         lambda: f"select count(x), count(distinct x), max(x)::varchar, min(x)::varchar from (select {v} x from '{T}')",
         lambda: f"select distinct x::varchar, y from (select {v} x, {t} y from '{T}')",

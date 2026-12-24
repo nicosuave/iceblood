@@ -1,5 +1,5 @@
 # count(distinct) and other distinct aggregates over numbers and texts, in few and many groups, over UNION ALLs and joins, against DuckDB. BIN SEED N.
-# A fifth of the queries with keys use ROLLUP or CUBE. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
+# A third of the queries with keys use ROLLUP, CUBE or GROUPING SETS. tiny.sh lowers the sizes at which workers move values to the table that they share. A third of the queries run under a memory limit.
 from place import TESTS
 import sys,os,math,random,subprocess,duckdb,csv,io
 B,seed,N=sys.argv[1],int(sys.argv[2]),int(sys.argv[3]); R=random.Random(seed); c=duckdb.connect(); C=R.choice
@@ -31,7 +31,9 @@ def gen():
     ks=[f'k{i}' for i in range(len(keys))]; vs=[f'v{i}' for i in range(len(aggs))]
     cols=', '.join(f'{e} {n}' for e,n in zip(keys+aggs,ks+vs)); by=', '.join(map(str,range(1,len(ks)+1)))
     group='' if not ks else f' group by {by}'
-    if ks and R.random()<.2: group=' group by '+C(['rollup','cube'])+f'({by})'; cols+=', '+', '.join(f'grouping({k}) z{i}' for i,k in enumerate(keys)); ks+=[f'z{i}' for i in range(len(ks))]
+    if ks and R.random()<.35:
+        sets=lambda: ', '.join('('+', '.join(map(str,sorted(R.sample(range(1,len(ks)+1),R.randint(0,len(ks))))))+')' for _ in range(R.randint(1,4)))
+        group=f' group by {C(["rollup","cube"])}({by})' if R.random()<.7 else f' group by grouping sets({sets()}{C([""," ,("+by+")"])})'; cols+=', '+', '.join(f'grouping({k}) z{i}' for i,k in enumerate(keys)); ks+=[f'z{i}' for i in range(len(ks))]
     q=f"select {cols} from ({src}) q{group}{C(['','','',' having count(*)>5'])}"
     if ks and R.random()<.4: return f"select count(*), {', '.join(f'min({v}), max({v})' for v in vs)}, {', '.join(f'count({k}), max({k})' for k in ks)} from ({q}) z"
     return f"select {', '.join(ks+vs)} from ({q}) z"+(f" order by {', '.join(k+' nulls last' for k in ks)} limit 3000" if ks else '')
