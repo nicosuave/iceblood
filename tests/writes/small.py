@@ -11,7 +11,8 @@ and PUTs to the store, and how many round trips one after the other the time is 
 At the end all tables must have the same rows.
 
 --writers measures something else: that many writers at once, each in a session of its own, for --seconds. They insert a row, update
-a row of their own, or all update the same row. A statement that fails is sent again, as an application would. Printed
+a row of their own, all update the same row, or delete rows of their own from a file that all share. At last,
+one updates a few of 5 million rows, which takes a second to find them, while the others each delete a row of the same files every half second. A statement that fails is sent again, as an application would. Printed
 are commits a second, the median and the slowest statement with its repetitions, and how many had to be sent again. Then every row must be there once, and
 every row must have been updated as often as that was reported to have worked.
 """
@@ -123,6 +124,7 @@ class Duck:
 
 
 NEW = 10_000_000
+ROWS = 5_000_000
 ROW = "select {0} + i as id, {1} as p, i * 7 % 1000 as v, 'new ' || i as note from range({2}) r(i)"
 # {n} is another number each time.
 STEPS = [
@@ -167,9 +169,10 @@ def race(e, kind, writers):
     """What `writers` sessions of engine `e` get done together, and whether the table agrees."""
     t = f"c.small.race_{e.table}"
     latency(0)
-    one.run(f"create or replace table {t} (id bigint, p int, v bigint) partitioned by (p) with ('format-version' = '{a.format}')")
+    shared = kind in ("shared file", "long")
+    one.run(f"create or replace table {t} (id bigint, p int, v bigint) {'' if shared else 'partitioned by (p)'} with ('format-version' = '{a.format}')")
     # A file for each row, in a partition for each writer.
-    one.run(f"insert into {t} select i, i, 0 from range({writers}) r(i)")
+    one.run(f"insert into {t} select i, i, 0 from range({ROWS if kind == "long" else writers * 1000 if shared else writers}) r(i)")
     each, done, again, took, errors = [type(e)() for _ in range(writers)], [0] * writers, [0] * writers, [], {}
     for x in each: x.run(f"select count(*) from {t}")
     latency(a.ms); start = time.time()
@@ -177,7 +180,9 @@ def race(e, kind, writers):
     def work(w):
         while time.time() - start < a.seconds:
             sql = {"insert": f"insert into {t} values ({1000 + w * 1_000_000 + done[w]}, {w}, 0)",
-                   "own row": f"update {t} set v = v + 1 where id = {w}", "same row": f"update {t} set v = v + 1 where id = 0"}[kind]
+                   "own row": f"update {t} set v = v + 1 where id = {w}", "shared file": f"delete from {t} where id = {w + writers * (done[w] + 1)}",
+                   # The first writer looks at every row, and the others take out some that it leaves alone.
+                   "long": f"update {t} set v = v + 1 where md5(cast(id as varchar)) like '0000%'" if w == 0 else f"delete from {t} where id = {w + writers * (done[w] + 1)} and md5(cast(id as varchar)) not like '0000%'", "same row": f"update {t} set v = v + 1 where id = 0"}[kind]
             began = time.time()
             while True:
                 try: each[w].run(sql); break
@@ -186,6 +191,7 @@ def race(e, kind, writers):
                     again[w] += 1
                     if time.time() - start > a.seconds * 3: return
             took.append(time.time() - began); done[w] += 1
+            if kind == "long" and w > 0: time.sleep(.5)
 
     ts = [threading.Thread(target=work, args=(w,)) for w in range(writers)]
     for x in ts: x.start()
@@ -194,8 +200,12 @@ def race(e, kind, writers):
     for x in each: x.close()
     n = sum(done)
     if kind == "insert": good = [tuple(map(int, x)) for x in one.run(f"select count(*), count(distinct id) from {t}")] == [(n + writers,) * 2]
+    elif kind == "long":
+        good = [int(x) for x in one.run(f"select sum(v) from {t}")[0]] == [done[0] * int(one.run(f"select count(*) from range({ROWS}) r(i) where md5(cast(i as varchar)) like '0000%'")[0][0])]
+        print(f"{e.name}: {done[0]} long statements, {n - done[0]} short ones", end="; ")
+    elif shared: good = [tuple(map(int, x)) for x in one.run(f"select count(*), count(distinct id) from {t}")] == [(writers * 1000 - n,) * 2]
     else: good = [int(x[0]) for x in one.run(f"select v from {t} order by id")] == ([n] + [0] * (writers - 1) if kind == "same row" else done)
-    print(f"{kind:9} {writers:3} writers {e.name:9} {n / all_in:6.1f} commits/s  median {statistics.median(took):6.2f} s  slowest {max(took):6.2f} s  sent again {sum(again):4}  {'rows agree' if good else 'WRONG ROWS'}", flush=True)
+    print(f"{kind:11} {writers:3} writers {e.name:9} {n / all_in:6.1f} commits/s  median {statistics.median(took):6.2f} s  slowest {max(took):6.2f} s  sent again {sum(again):4}  {'rows agree' if good else 'WRONG ROWS'}", flush=True)
     if os.environ.get("SHOW"): print("   ", errors)
 
 
@@ -203,7 +213,7 @@ latency(0)
 one = Process()
 one.run("drop schema if exists c.small cascade"); one.run("create schema c.small")
 if a.writers:
-    for kind in ("insert", "own row", "same row"):
+    for kind in ("insert", "own row", "same row", "shared file", "long"):
         if a.steps not in kind: continue
         for w in map(int, a.writers.split(",")):
             for e in (Session, Duck):
