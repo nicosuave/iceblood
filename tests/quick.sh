@@ -10,6 +10,7 @@ xargs -P3 -I{} bash -c 'set -- {}; one $1 "$2 $3" $2' <<X && echo "all passed" |
 sql-compare/fuzz.py 1 600
 security/places.py
 security/files.py
+plain-parquet/large_pages.py
 sql-compare/sets.py 1 150
 sql-compare/roll.py 1 100
 sql-compare/leftg.py 2 100

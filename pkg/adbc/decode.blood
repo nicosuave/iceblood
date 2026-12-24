@@ -38,16 +38,22 @@ priv struct Walk {
     priv len: u64,
     priv codec: Codec,
     priv stream: u64,
+    /// How many bytes its buffers may still come to.
+    priv room: u64,
 }
 
 /// More than any batch holds, so that arithmetic on lengths can't overflow.
 priv const MAX_LENGTH: u64 = 0xff_ffff_ffff
 
+/// The most that a batch's buffers may come to once decompressed, 16 GiB: as many 8-byte items of lists as 32-bit offsets
+/// reach. A small message can ask for far more.
+priv const MAX_UNPACKED: u64 = 17_179_869_184
+
 priv fn corrupt(why: str) -> client.Error { client.Error { kind: .Internal, message: "the server sent a bad Arrow batch: $why", sqlstate: "08P01" } }
 
 priv fn unreadable(e: arrow.Error) -> client.Error { corrupt("$e") }
 
-priv const READ: arrow.IpcReadOptions = arrow.IpcReadOptions { max_message_bytes: 67_108_864, max_decompressed_bytes: 0xff_ffff_ffff };
+priv const READ: arrow.IpcReadOptions = arrow.IpcReadOptions { max_message_bytes: 67_108_864, max_decompressed_bytes: MAX_UNPACKED };
 
 /// Reads the schema message that starts a stream.
 pub fn Decoder.start(message: [u8]) -> Decoder fails { client.Error } {
@@ -128,7 +134,7 @@ priv fn Decoder.columns(mut d: Decoder, message: [u8], t: arrow.FbTable, body: u
     }
     let nodes: Vec<u8> = match t.get_struct_vec(6, 16)? { .Some((b, _)) => b.to_vec(), .None => [] }
     let buffers: Vec<u8> = match t.get_struct_vec(8, 16)? { .Some((b, _)) => b.to_vec(), .None => [] }
-    let w = Walk { nodes: nodes, node: 0, buffers: buffers, buffer: 0, body: body, len: len, codec: codec, stream: stream }
+    let w = Walk { nodes: nodes, node: 0, buffers: buffers, buffer: 0, body: body, len: len, codec: codec, stream: stream, room: MAX_UNPACKED }
     let kids: Vec<Column> = []
     for f in fields {
         let k: Column = d.column(message, mut w, f, 0)?
@@ -162,6 +168,9 @@ priv fn Decoder.column(mut d: Decoder, message: [u8], mut w: Walk, f: arrow.Fiel
             let offsets: Slab = d.offsets(message, mut w, length, large)?
             let data: Slab = d.slab(message, mut w)?
             check_offsets(slab_view(offsets, message), length, slab_len(data), large)?
+            if (f.data_type is .Utf8 || f.data_type is .LargeUtf8) && !is_text(slab_view(offsets, message), slab_view(data, message), slab_view(c.slabs[0], message), length, large) {
+                fail client.Error { kind: .Data, message: "column \"${f.name}\" has text that isn't UTF-8", sqlstate: "22021" }
+            }
             c.slabs.push(move offsets)
             c.slabs.push(move data)
         }
@@ -226,8 +235,9 @@ priv fn Decoder.slab(mut d: Decoder, message: [u8], mut w: Walk) -> Slab fails {
     let whole: i64 = std.bytes.load_i64_le(message, from)
     // The server leaves alone what doesn't get smaller.
     if whole == -1 { return Slab.Part { at: from + 8, len: len - 8 } }
-    if whole < 0 || whole.to_u64() > MAX_LENGTH { fail corrupt("a buffer's length is out of range") }
+    if whole < 0 || whole.to_u64() > w.room { fail corrupt("a buffer's length is out of range") }
     let n: u64 = whole.to_u64()
+    w.room -= n
     let packed: [u8] = message[from + 8..from + len]
     // No codec packs more than about 1:255 in LZ4 blocks; Zstd can, and grows as it goes.
     let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(n, packed.len() * 256 + 64))
@@ -257,6 +267,35 @@ priv fn Decoder.offsets(mut d: Decoder, message: [u8], mut w: Walk, length: u64,
 
 priv fn check_offsets(offsets: [u8], length: u64, limit: u64, large: bool) fails { arrow.Error } {
     if large { arrow.validate_offsets_i64(offsets, 0, length, limit)? } else { arrow.validate_offsets_i32(offsets, 0, length, limit)? }
+}
+
+/// Whether the texts between `offsets`, which were checked, are UTF-8. Clients take that for granted. What a missing value has
+/// for one doesn't matter; `valid` is empty if there is none.
+@overflow(wrap)
+priv fn is_text(offsets: [u8], data: [u8], valid: [u8], length: u64, large: bool) -> bool {
+    if length == 0 { return true }
+    let all: [u8] = data[offset_at(offsets, 0, large)..offset_at(offsets, length, large)]
+    if std.bytes.is_ascii(all) { return true }
+    let from: u64 = offset_at(offsets, 0, large)
+    let last: u64 = offset_at(offsets, length, large)
+    // If all of it is, a text can only be wrong where it was cut.
+    let whole: bool = std.bytes.is_valid_utf8(all)
+    let from_cut: bool = false
+    for i in 0..length {
+        let to: u64 = offset_at(offsets, i + 1, large)
+        let to_cut: bool = whole && to < last && data[to] & 0xc0 == 0x80
+        let fine: bool = from == to || (if whole { !from_cut && !to_cut } else { std.bytes.is_valid_utf8(data[from..to]) })
+        if !fine && (valid.len() == 0 || (valid[i / 8].to_u32() >> (i & 7).to_u32()) & 1 == 1) { return false }
+        from = to
+        from_cut = to_cut
+    }
+    true
+}
+
+@inline
+@overflow(wrap)
+priv fn offset_at(offsets: [u8], i: u64, large: bool) -> u64 {
+    if large { std.bytes.load_u64_le(offsets, i * 8) } else { std.bytes.load_u32_le(offsets, i * 4).to_u64() }
 }
 
 pub fn slab_len(s: Slab) -> u64 {

@@ -8,6 +8,7 @@ Linux, with `nginx`, `openssl`, `taskset` and `curl`.
 blood build s3sim_app.main --release -o s3sim && export S3SIM=$PWD/s3sim
 python lakemk.py tpch:1 wh 1000000                         # TPC-H, or a DuckDB file's tables, in the bucket wh
 ./up.sh                                                    # NET='latency-us=5000' for other delays; ./up.sh stop
+                                                           # NET='latency-us=40000&conn-mbps=22&total-mbps=88&crowd-conns=32': a client link that loses bandwidth over 32 connections
 python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql files
 ```
 
@@ -23,6 +24,8 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `delete_files.py NAME=BIN..`: `DELETE` of whole files of a table that it makes before each run, with the memory that takes.
 - `position_deletes.py ICEBLOOD..`: merge-on-read of position deletes (sorted, repeated, unsorted): time, peak memory, requests, answers. Needs `pyiceberg`.
 - `id_lookup.py ICEBLOOD..`: one row by its id with and without Bloom filters, and DuckDB on the same tables.
+- `dictionaries.py ICEBLOOD BUCKETS [SEED [N]]`: random range queries on chunks whose writer gave the dictionary up part of the way, some with footers that misstate
+  which pages use it, compared with DuckDB and with `--without dictionaries`, and LIMIT over such chunks in memory. Needs a running s3sim, `pyarrow` and `duckdb`.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.
 - `reqlog.py BIN BUCKET FILE`: when each request goes out. Needs `strace`.
