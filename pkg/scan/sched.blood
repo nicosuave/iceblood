@@ -334,8 +334,8 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
         let mine: Vec<Worker<S>> = []
         for i in 0..plans.len() { mine.push(new_worker<S>(plans[i].spec, sinks[i].fork())) }
         pool.with<()>(k, |mut io: objstore.Loop| {
-            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: k >= pool.callers() }
-            work(mut mine, shared, mut io, mut net, locks, plans, pool)
+            let net = Local { parked: [], free: [], coming: 0, asked: 0, slots: pool.cfg.max_conns / pool.callers(), helper: !pool.crew.calls_out(k) }
+            work(mut mine, shared, mut io, mut net, locks, plans, pool, k)
             pool.crew.wake_all()
             // After a failure there may be requests nobody waits for any more.
             io.reset()
@@ -380,16 +380,23 @@ pub fn run_plans<C: std.Shareable, S: Sink<C> + std.Portable + std.Shareable>(
 
 /// Works on `plans` until all are done or one has failed. Blocks on the network only when no scan has a runnable job.
 priv fn work<C, S: Sink<C>>(
-    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool,
+    mut ws: Vec<Worker<S>>, shared: C, mut io: objstore.Loop, mut net: Local, locks: Vec<std.sync.Mutex<State>>, plans: Vec<Plan>, pool: objstore.Pool, k: u64,
 ) needs { std.sys.Fs, objstore.Host } {
+    let watch = objstore.Watch.new()
+    let naps: u64 = 0
     let over: Vec<bool> = [false for _ in plans]
     let resting: bool = false
     defer if resting { pool.crew.get_up() }
     loop {
         if pool.stopped() { return give_up_all(locks, .Cancelled) }
         // What is read on the side may be what another worker waits for, so it is taken in between any two jobs.
+        if net.helper { net.helper = !pool.crew.calls_out(k) } else if pool.workers() > 1 { pool.crew.watch(mut watch, io, std.perf.now_ns()) }
+        if !net.helper {
+            net.slots = pool.cfg.max_conns / pool.callers()
+            io.share_connections(net.slots)
+        }
         // Where others can decode, a worker with requests also keeps its connections going.
-        if io.aside_bytes() > 0 || (io.is_busy() && pool.workers() > pool.callers()) { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
+        if io.aside_bytes() > 0 || (io.is_busy() && pool.crew.has_sleepers()) { try { land(mut io, mut net, locks, pool, 0)? } catch { e => return give_up_all(locks, .Store { error: e.clone() }) } }
         let ran: bool = false
         for i in 0..plans.len() {
             if over[i] { continue }
@@ -413,6 +420,7 @@ priv fn work<C, S: Sink<C>>(
         if ran {
             if resting { pool.crew.get_up() }
             resting = false
+            naps = 0
             continue
         }
         if over.all(|x: bool| -> bool { x }) { return }
@@ -426,7 +434,8 @@ priv fn work<C, S: Sink<C>>(
                 continue
             }
             let from: u64 = std.perf.now_ns()
-            if net.helper { pool.crew.sleep() } else { std.sys.Clock.sleep(std.time.nanos(50_000)) }
+            if net.helper { pool.crew.sleep() } else { std.sys.Clock.sleep(std.time.nanos(std.num.min(50_000u64 << std.num.min(naps, 5), 1_000_000))) }
+            naps += 1
             ws[0].stats.idle_ns += std.perf.now_ns() - from
         }
     }
@@ -459,8 +468,10 @@ priv fn step<C, S: Sink<C>>(
     // because the first bar is far from the last, and what promises most brings it down fastest.
     let start: u64 = if plan.spec.brief && (bar is .None || plan.spec.order is .Some(_)) { std.num.min(pool.workers(), BRIEF_UNITS) } else { std.u64.MAX }
     let share: bool = net.coming < plan.opt.memory / pool.callers()
+    // Whoever has requests in flight leaves decoding to workers that sleep, and goes on receiving.
+    let leave: bool = !net.helper && io.is_busy() && pool.crew.has_sleepers()
     let (job, more): (Job, bool) = lock.with(|mut s: State| -> (Job, bool) {
-        let j: Job = next_job(mut s, plan, memory, share, bar, w.bar_text, start, net.helper)
+        let j: Job = next_job(mut s, plan, memory, share, bar, w.bar_text, start, net.helper, leave)
         (move j, s.landed.len() > 0 || (s.warm && s.ready.len() > 0))
     })
     if more { pool.crew.wake() }
@@ -534,8 +545,9 @@ priv fn due(mut s: State, now: u64) -> Option<Waiting> {
 }
 
 /// `memory` is the scan's budget now, and `share` whether this worker may ask for more bytes. `sched_model_tests.blood`
-/// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request.
-priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], start: u64, helper: bool) -> Job {
+/// checks that workers that go by this never wait for each other forever. A `helper` starts only what needs no request,
+/// and with `leave` this worker leaves it what only has to be decoded.
+priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option<i64>, text: [u8], start: u64, helper: bool, leave: bool) -> Job {
     if bar is .Some(b) && plan.spec.order is .Some(o) {
         // Files go in order, so past the first one that is out, all are.
         while s.next_file < plan.files.len() && (plan.files[s.next_file].best > b || (plan.files[s.next_file].best == b && o.past(plan.files[s.next_file].best_text, text))) {
@@ -547,7 +559,7 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if s.open == 0 || s.enough { return .Done }
     if s.error is .Some(_) { return .Done }
     if !helper { if s.errands.try_pop() is .Some(e) { return .Errand(move e) } }
-    if s.landed.try_pop() is .Some(p) { return .Landed(move p) }
+    if take_landed(mut s.landed, leave) is .Some(p) { return .Landed(move p) }
     if helper && !s.warm { return .Wait }
     // Without a bar there is no telling yet whether what comes later is needed at all.
     let slow: bool = start != std.u64.MAX && bar is .None
@@ -585,6 +597,19 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         return .Ahead(s.next_ahead - 1)
     }
     .Wait
+}
+
+/// The last of `landed`, or with `leave` the last that may lead to more requests.
+priv fn take_landed(mut landed: Vec<Parked>, leave: bool) -> Option<Parked> {
+    if !leave { return landed.try_pop() }
+    let i: u64 = landed.len()
+    while i > 0 {
+        i -= 1
+        if landed[i].then is .Work { run } && run.u.avro is .None && (run.pass == .Whole || run.pass == .Deliver) { continue }
+        landed.swap(i, landed.len() - 1)
+        return landed.try_pop()
+    }
+    .None
 }
 
 /// More wanted rows than this aren't worth sorting under the lock.

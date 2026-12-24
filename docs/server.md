@@ -26,7 +26,7 @@ See the [HTTP protocol specification](protocol.md) for endpoints, parallel resul
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
 | `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
-| `--workers N` | `min(cores, 2 * cores / queries)` | Worker threads per query. `cores` respects CPU affinity and cgroup quotas |
+| `--workers N` | `min(cores, 2 * cores / queries)` | Worker threads per query. `cores` respects CPU affinity and cgroup quotas. Capped at one per GB of `--memory`, but at least 4 |
 | `--queries N` | `2` | Maximum concurrent queries |
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |

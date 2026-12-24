@@ -86,7 +86,7 @@ sort 1 keys
 
 | Flag | Default | Description |
 |---|---|---|
-| `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas. During a scan, 4 workers (a quarter of them above 16) issue object-store requests; the others decode and block while there is no backlog |
+| `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at one worker per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
 | `--cache-memory MB` | `25% RAM` | In-memory cache budget for fetched blocks and decompressed pages |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
