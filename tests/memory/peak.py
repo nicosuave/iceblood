@@ -3,7 +3,7 @@
 
 usage: peak.py ICEBLOOD.. [--memory MB] [--slack MB] [--only NAME..]
 
-Makes Parquet files of 16 million short rows and of 32,000 rows with JSON of 5 to 50 KB in pages over 64 MiB, and serves them over HTTP, so that
+Makes Parquet files of 16 million short rows, of 8 million different texts and of 32,000 rows with JSON of 5 to 50 KB in pages over 64 MiB, and serves them over HTTP, so that
 read buffers and the block cache are in play. Each query runs with --memory MB, where its peak may be MB + SLACK (three times MB for the wide
 texts, as each worker holds a page of 100 MB, read and decompressed), and once
 without a limit, which must give the same answer. The last one needs more than its limit whatever is spilled, and must say so
@@ -40,10 +40,16 @@ WORDS=[rng.bytes(200).hex() for _ in range(2000)]
 for i in range(4):
     n=8_000; WIDE.append(URL+f'w{i}.parquet'); text=[''.join(WORDS[y] for y in rng.integers(0,2000,int(rng.integers(12,125)))) for _ in range(n)]
     pq.write_table(pa.table({'id':np.arange(i*n,(i+1)*n),'j':['{"a":%d,"b":"%s"}'%(x,t) for x,t in enumerate(text)]}),f'{ROOT}/w{i}.parquet',row_group_size=n,data_page_size=1<<28,write_batch_size=4000,use_dictionary=False,compression='zstd')
+# Strings that never come back, all in the dictionaries of their row groups.
+DIFFERENT=[]
+for i in range(4):
+    n=2_000_000; DIFFERENT.append(URL+f'd{i}.parquet'); x=np.char.add('a text of sixty bytes that no other row has, whichever: ',np.arange(i*n,(i+1)*n).astype(str))
+    pq.write_table(pa.table({'d':pa.array(x)}),f'{ROOT}/d{i}.parquet',row_group_size=100_000,dictionary_pagesize_limit=1<<26,write_batch_size=100_000)
 lst=lambda xs: 'read_parquet(['+','.join(f"'{x}'" for x in xs)+'])'
-T,W=lst(SHORT),lst(WIDE)
+T,W,D=lst(SHORT),lst(WIDE),lst(DIFFERENT)
 ASK={
  'scan':f'select sum(k),sum(v),max(s) from {T}',
+ 'scan of texts':f"select count(*),max(length(d)) from {D} where d like '%7%'",
  'group by int':f'select count(*),sum(x) from (select k,sum(v) x from {T} group by k)',
  'group by text':f'select count(*),max(s),sum(x) from (select s,sum(v) x from {T} group by s)',
  'count(distinct)':f'select count(distinct s) from {T}',
