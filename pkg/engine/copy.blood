@@ -263,12 +263,16 @@ priv fn copy_rows(j: Job, q: Prepared, mut w: Copying, move schema: Vec<pqwrite.
     n
 }
 
+/// Bytes that a worker gathers for a row group at most, before they are encoded. 122,880 wide rows can take a gigabyte, for each worker.
+/// DuckDB 2.0.1 has such a limit only where ROW_GROUP_SIZE_BYTES is given.
+priv const GATHERED_BYTES: u64 = 268_435_456
+
 /// Runs `q`, with a task beside it that writes the row groups which leave it.
 priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Schema>, source: Map<u64, iceberg.Field>, width: u64, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let opt: pqwrite.Options = pqwrite.Options { count_digits: true, ..w.plan.opt }
-    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true)
+    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true, w.memory / 8, GATHERED_BYTES)
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
     let (wrote, ran): (Result<u64, Error>, Result<Answer, Error>) = scope {
@@ -355,7 +359,7 @@ priv fn copy_pieces(mut a: Answer, mut w: Copying, s: Statement, source: Map<u64
     // Rows of each directory make row groups of their own in every piece, so pieces are as large as memory allows.
     let most: u64 = std.num.max(if w.pieces { a.rows_in(w.memory / 4) } else { rows }, std.num.min(w.plan.opt.group_rows, 1_048_576))
     // A file's first bytes say nothing of its types, but they can't change any more once a row group is written.
-    if w.plan.text is .Some(t) { return copy_text(mut a, mut w, t, s, width, most, pool)? }
+    if w.plan.text.clone() is .Some(t) { return copy_text(mut a, mut w, t, s, width, most, pool)? }
     let types: Vec<exec.Type> = a.types.clone()
     let any: bool = !w.pieces
     for c in 0..width { any = any || grows(types[c], source.lookup(s.output[c])) || a.has_huge(c) }
@@ -681,33 +685,77 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
             at = end
         }
     }
+    // While one wave is encoded, the one before goes to its files.
+    let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
+    let plan: Option<TextPlan> = w.plan.text.clone()
+    let workers: u64 = w.workers
+    let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
+    let bad: Option<Error> = .None
+    // A task can't be given what it takes apart, so it takes it from here.
+    let before: std.sync.Mutex<Vec<Made>> = std.sync.Mutex.new<Vec<Made>>([])
+    let waiting: bool = false
     let i: u64 = 0
-    while i < batches.len() {
-        go_on(pool)?
-        // A few that are left over go along, rather than keep most workers waiting in a wave of their own.
-        let some: u64 = if batches.len() - i <= w.workers * 3 { batches.len() - i } else { w.workers * 2 }
-        let wave: Vec<Batch> = batches[i..i + some].to_vec()
-        let plan: Option<TextPlan> = w.plan.text.clone()
-        let coded: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = if plan is .Some(_) { [] } else { std.tasks.par_map_dynamic<Batch, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(wave, 1, |b: Batch| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> {
-            try encode_batch(a, Picked {}, s[0], spread.order, b, opt)
-        }) }
-        let texts: Vec<Vec<u8>> = if plan is .Some(t) { std.tasks.par_map_dynamic<Batch, Vec<u8>>(wave, 1, |b: Batch| -> Vec<u8> { t.batch(a, columns, spread.order, b) }) } else { [] }
-        for k in 0..wave.len() {
-            i += 1
-            let dir: str = if w.plan.hive && w.parts.len() > 0 { directory_of(a, w.parts, exec.row_at(spread.order, wave[k].from)) } else { "" }
-            let o: u64 = w.file_for(dir, s, pool)?
-            if plan is .Some(t) { t.join(mut w.open[o].f, texts[k]) } else { match coded[k] {
-                .Ok(chunks) => w.open[o].f.add_group(s[0], wave[k].to - wave[k].from, chunks, opt),
-                .Err(e) => {
-                    w.outgrown = w.plan.opt.count_digits && e is .Range { .. }
-                    fail write_error(e)
-                }
-            } }
-            let last: bool = !w.pieces && (i == batches.len() || batches[i].part != wave[k].part)
-            if w.is_full(o) || last { w.end_file(o, s, pool)? }
+    while bad is .None && (i < batches.len() || waiting) {
+        let going: Result<(), Error> = try go_on(pool)
+        if going is .Err(e) {
+            bad = .Some(e.clone())
+            break
         }
-        w.trim(s, pool)?
+        // A few that are left over go along, rather than keep most workers waiting in a wave of their own.
+        let some: u64 = if batches.len() - i <= workers * 3 { batches.len() - i } else { workers * 2 }
+        let wave: Vec<u64> = [k for k in i..i + some]
+        i += some
+        let (placed, made): (Result<(), Error>, Vec<Made>) = scope {
+            let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
+            let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
+                if plan is .Some(t) { return Made { batch: k, chunks: .Ok([]), text: t.batch(a, columns, spread.order, batches[k]) } }
+                Made { batch: k, chunks: try encode_batch(a, Picked {}, s[0], spread.order, batches[k], opt) }
+            })
+            (placing.join_ok(), move made)
+        }
+        if placed is .Err(e) { bad = .Some(e.clone()) }
+        waiting = made.len() > 0
+        let next: Vec<Vec<Made>> = [move made]
+        before.with(|mut x: Vec<Made>| -> () { x = next.try_pop() ?? [] })
     }
+    let _ = before.into_inner()
+    if held.into_inner() is .Some(back) { w = move back }
+    if bad is .Some(e) { fail e }
+}
+
+/// A batch of [[Copying.add]], as a row group or as text.
+priv struct Made {
+    batch: u64,
+    chunks: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>,
+    text: Vec<u8> = [],
+}
+
+priv fn place_made(held: view std.sync.Mutex<Option<Copying>>, before: view std.sync.Mutex<Vec<Made>>, a: Answer, batches: Vec<Batch>, order: Vec<u32>, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<(), Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+    let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(()) }
+    let r: Result<(), Error> = try w.place(before.with(|mut x: Vec<Made>| -> Vec<Made> { std.mem.take(mut x) }), a, batches, order, s, pool)
+    let back: Vec<Copying> = [move w]
+    held.with(|mut x: Option<Copying>| -> () { x = back.try_pop() })
+    r
+}
+
+/// Adds what was `made` of `batches` to the files of their directories.
+priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: Vec<Batch>, order: Vec<u32>, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    let plan: Option<TextPlan> = w.plan.text.clone()
+    for m in move made {
+        let b: Batch = batches[m.batch]
+        let last: bool = !w.pieces && (m.batch + 1 == batches.len() || batches[m.batch + 1].part != b.part)
+        let dir: str = if w.plan.hive && w.parts.len() > 0 { directory_of(a, w.parts, exec.row_at(order, b.from)) } else { "" }
+        let o: u64 = w.file_for(dir, s, pool)?
+        if plan is .Some(t) { t.join(mut w.open[o].f, m.text) } else { match move m.chunks {
+            .Ok(chunks) => w.open[o].f.append_group(s[0], b.to - b.from, move chunks),
+            .Err(e) => {
+                w.outgrown = w.plan.opt.count_digits && e is .Range { .. }
+                fail write_error(e)
+            }
+        } }
+        if w.is_full(o) || last { w.end_file(o, s, pool)? }
+    }
+    w.trim(s, pool)?
 }
 
 /// Whether no more goes into open file `k`.
