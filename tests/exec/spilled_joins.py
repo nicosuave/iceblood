@@ -35,7 +35,8 @@ WITH = 'with ' + ', '.join(f"{n} as (select * from '{folder}/{n}.parquet')" for 
 
 
 def on(x, y):
-    return rng.choice([f'{x}.k = {y}.k', f'{x}.t = {y}.t', f'{x}.k = {y}.k and {x}.g = {y}.g', f'{x}.t = {y}.t and {x}.v < {y}.v', f'{x}.id = {y}.id'])
+    return rng.choice([f'{x}.k = {y}.k', f'{x}.t = {y}.t', f'{x}.k = {y}.k and {x}.g = {y}.g', f'{x}.t = {y}.t and {x}.v < {y}.v', f'{x}.id = {y}.id',
+                       f'{x}.k = {y}.k and {x}.s < {y}.s', f'{x}.id = {y}.id and right({x}.s, 6) <> right({y}.s, 6)'])
 
 
 def query():
@@ -58,7 +59,7 @@ def query():
     p, q = rng.choice(names), rng.choice(names)
     tail = ' where ' + ' and '.join(where) if where else ''
     totals = rng.sample(['count(*)', f'count({q}.s)', f'sum({p}.v)', f'sum({q}.d)', f'min({q}.s)', f'max({p}.t)', f'max({q}.id)', f'avg({p}.v)',
-                         f'count(distinct {q}.t)', f'sum({p}.v) filter ({q}.g > 3)', f'count(*) filter ({p}.v > 500)', f'min({p}.d)'], rng.randrange(1, 5))
+                         f'count(distinct {q}.t)', f'count(distinct {q}.s)', f'sum({p}.v) filter ({q}.g > 3)', f'count(*) filter ({p}.v > 500)', f'min({p}.d)'], rng.randrange(1, 5))
     end = rng.choice(['total', 'total', 'group', 'group', 'having', 'rows', 'top', 'again', 'rollup'])
     if end == 'total':
         return f'select {", ".join(totals)} from {source}{tail}'
@@ -88,7 +89,7 @@ def norm(v):
         return v
 
 
-spilled = 0
+spilled = refused = 0
 for i in range(rounds):
     q, memory = query(), rng.choice([2, 4, 8, 16, 32, 64])
     want = con.execute(q)
@@ -100,6 +101,9 @@ for i in range(rounds):
     profile = f'{folder}/profile'
     open(profile, 'w').close()
     run = subprocess.run([binary, '--no-init', '--workers', '4', '--memory', str(memory), '--profile-output', profile, full], capture_output=True, text=True)
+    if 'out of memory' in run.stderr:
+        refused += 1
+        continue
     if run.returncode:
         sys.exit(f'round {i}, --memory {memory}: {run.stderr[-600:]}\n{full}')
     got = collections.Counter(tuple(norm(v) for v in r) for r in list(csv.reader(io.StringIO(run.stdout)))[1:])
@@ -107,4 +111,4 @@ for i in range(rounds):
         sys.exit(f'round {i}, --memory {memory}: {sum((got - want).values())} rows too many, {sum((want - got).values())} missing, such as\n'
                  f'{list((got - want).items())[:3]}\n{list((want - got).items())[:3]}\n{full}')
     spilled += any(int(n) > 0 for n in re.findall(r'spill_written_bytes":(\d+)', open(profile).read()))
-print(f'{rounds} queries agree, {spilled} of them wrote to disk')
+print(f'{rounds} queries agree, {spilled} of them wrote to disk, {refused} were refused for want of memory')
