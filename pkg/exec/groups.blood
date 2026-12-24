@@ -42,6 +42,9 @@ pub struct Groups {
     rising: bool = false,
     priv lead: u64 = 0,
     priv run_from: u64 = 0,
+    /// Whether every key so far, all in one column and none null, is one more than the one before, which needs no table
+    /// even where keys come again. The numbers that a worker gives new strings are like that.
+    priv serial: bool = false,
     /// How often a small table was given up because the next row group is sorted too, but begins lower.
     priv restarts: u64 = 0,
     /// The bits that keys which keep moving get at most. A new start has to clear them all.
@@ -57,6 +60,8 @@ pub struct Groups {
     priv frozen: u64 = 0,
     /// By some bits of the hash, its upper half above the group that such a key was last added as, or `FREE`.
     priv recent: Vec<u64> = [],
+    /// The keys of those, if they have one column and none is null.
+    priv recent_keys: Vec<i64> = [],
     /// The first row of each run of equal keys, those rows' keys, their numbers and each row's run.
     priv heads: Vec<Reg> = [],
     priv head_ids: Vec<u32> = [],
@@ -109,6 +114,7 @@ pub fn Groups.clear(mut g: Groups, room: u64) {
     g.asked = 0
     g.frozen = 0
     g.rising = g.slides && g.nk > 0
+    g.serial = g.slides && g.nk == 1
     for k in 0..g.nk { g.keys[k] = Vec.with_capacity<i64>(room) }
     g.marks = []
     if g.direct {
@@ -445,19 +451,35 @@ priv fn has_runs(regs: Vec<Reg>, ks: Vec<u32>, n: u64) -> bool {
 priv const RECENT_KEYS: u64 = 4_096
 
 /// Whether [[Groups.freeze]] may be asked for.
-pub fn Groups.can_freeze(g: Groups) -> bool { g.nk > 0 && !g.direct && !g.rising && g.n > 0 && g.slots.len() > 0 }
+pub fn Groups.can_freeze(g: Groups) -> bool { g.n > 0 && (g.serial || g.nk > 0 && !g.direct && !g.rising && g.slots.len() > 0) }
 
 /// Lets the hash table find only the groups that there are so far, until the next clear. Frequent keys are among them, and the table
 /// stays small enough for the cache. A key that it doesn't have is added at the end, once more each time it comes, unless it was one of the
 /// last to be added. ClickHouse's `AdaptiveAggregation` freezes its tables so, and Quixote has such a small table of recent keys.
 pub fn Groups.freeze(mut g: Groups) {
     g.frozen = g.n
+    if g.serial { g.rising = false }
     if g.recent.len() == 0 { g.recent = Vec.filled<u64>(RECENT_KEYS, FREE) } else { std.slice.fill<u64>(mut g.recent.slice_mut(0, RECENT_KEYS), FREE) }
+    g.recent_keys = []
 }
 
 /// [[Groups.assign_rows]] for a frozen table, once `out` has the groups that the first look found.
 @overflow(wrap)
 priv fn Groups.assign_frozen(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, any: bool, codes: Vec<u64>, marks: Vec<u64>, mut out: Vec<u32>) {
+    if g.nk == 1 && !any && g.marks.len() == 0 {
+        let recent: Vec<u64> = std.mem.replace<Vec<u64>>(mut g.recent, [])
+        let last: Vec<i64> = std.mem.replace<Vec<i64>>(mut g.recent_keys, [])
+        // Those that rows with nulls left have no key here.
+        if last.len() == 0 {
+            std.slice.fill<u64>(mut recent.slice_mut(0, RECENT_KEYS), FREE)
+            last = Vec.filled<i64>(RECENT_KEYS, 0)
+        }
+        let added: u64 = assign_one(g.slots, g.keys[0], regs[ks[0].to_u64()].vals[0..n], codes, g.n, mut recent.slice_mut(0, RECENT_KEYS), mut last.slice_mut(0, RECENT_KEYS), mut g.fresh.slice_mut(0, n), mut out.slice_mut(0, n))
+        g.recent = move recent
+        g.recent_keys = move last
+        return g.add_fresh(regs, ks, added, any, marks)
+    }
+    g.recent_keys = []
     let mask: u64 = g.slots.len() - 1
     let had: u64 = g.n
     let fresh: u64 = 0
@@ -498,12 +520,46 @@ priv fn Groups.assign_frozen(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64
     g.add_fresh(regs, ks, fresh, any, marks)
 }
 
+/// [[Groups.assign_frozen]] for keys `xs` of one column, none null. Puts the rows with new keys in `fresh` and returns how many those are.
+@overflow(wrap)
+priv fn assign_one(slots: [u64], keys: [i64], xs: [i64], hashes: [u64], had: u64, mut recent: [u64], mut last: [i64], mut fresh: [u32], mut out: [u32]) -> u64
+    requires slots.len() > 0 && xs.len() <= hashes.len() && xs.len() == out.len() && xs.len() <= fresh.len() && recent.len() == RECENT_KEYS && last.len() == RECENT_KEYS
+{
+    let mask: u64 = slots.len() - 1
+    let new: u64 = 0
+    for i in 0..xs.len() {
+        if out[i] != NONE { continue }
+        let (h, x): (u64, i64) = (hashes[i], xs[i])
+        let at: u64 = h & mask
+        let e: u64 = slots[at]
+        while e != FREE && ((e ^ h) >> 32 != 0 || keys[e & 0xffff_ffff] != x) {
+            at = (at + 1) & mask
+            e = slots[at]
+        }
+        if e != FREE {
+            out[i] = (e & 0xffff_ffff).to_u32()
+            continue
+        }
+        // Other bits than those that chose the slot.
+        let to: u64 = (h >> 40) & (RECENT_KEYS - 1)
+        if recent[to] == FREE || last[to] != x {
+            recent[to] = (h & 0xffff_ffff_0000_0000) | (had + new)
+            last[to] = x
+            fresh[new] = i.to_u32()
+            new += 1
+        }
+        out[i] = (recent[to] & 0xffff_ffff).to_u32()
+    }
+    new
+}
+
 /// The number of each row's key, adding those that are new. Returns false, having done nothing, when
 /// it `slides` and the keys have moved on: the caller should put the groups aside, clear and ask again.
 pub fn Groups.assign(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut out: Vec<u32>) -> bool {
     if g.rising {
         if g.nk > 1 { if g.append_led(regs, ks, n, mut out) { return true } } else if g.append_rising(regs[ks[0].to_u64()], n, mut out) { return true }
         g.rising = false
+        if g.serial && g.append_serial(regs[ks[0].to_u64()], n, mut out) { return true }
         if g.n >= MIN_SLIDE { return false }
         if g.nk > 1 && g.n > 0 && g.restarts < RESTARTS && !ks.any(|k: u32| -> bool { regs[k.to_u64()].nulls }) && find_lead(regs, ks, n) is .Some(_) {
             g.restarts += 1
@@ -515,6 +571,13 @@ pub fn Groups.assign(mut g: Groups, regs: Vec<Reg>, ks: Vec<u32>, n: u64, mut ou
             g.width = Vec.filled<u64>(g.nk, 1)
             g.refit(regs, ks, n)
         }
+        g.serial = false
+    } else if g.serial {
+        if g.append_serial(regs[ks[0].to_u64()], n, mut out) { return true }
+        g.serial = false
+        g.base = [0]
+        g.width = [1]
+        g.refit(regs, ks, n)
     }
     if g.nk == 0 || !has_runs(regs, ks, n) { return g.assign_rows(regs, ks, n, mut out) }
     // Clustered rows: look up each run once.
@@ -575,6 +638,43 @@ priv fn Groups.append_rising(mut g: Groups, r: Reg, n: u64, mut out: Vec<u32>) -
     g.starts = move starts
     g.n = base + past + 1
     true
+}
+
+/// Numbers the rows' keys `r` if each is there or one more than the greatest. Otherwise nothing changes.
+@overflow(wrap)
+priv fn Groups.append_serial(mut g: Groups, r: Reg, n: u64, mut out: Vec<u32>) -> bool {
+    if r.nulls || n == 0 { return n == 0 }
+    let xs: [i64] = r.vals
+    let first: i64 = if g.n > 0 { g.keys[0][0] } else { xs[0] }
+    // Rising keys may have left some out.
+    if g.n > 0 && (g.keys[0][g.n - 1] - first).to_u64() != g.n - 1 { return false }
+    let (n_groups, good): (u64, bool) = number_serial(xs, n, first, g.n, mut out.slice_mut(0, n))
+    if !good { return false }
+    let had: u64 = g.n
+    append_serials(mut g.keys[0], first + had.to_i64(), n_groups - had)
+    g.n = n_groups
+    g.asked += n
+    true
+}
+
+/// Numbers keys from `first` on, of which there are `had`. Returns how many there are then, and whether none was left out.
+@overflow(wrap)
+priv fn number_serial(xs: [i64], n: u64, first: i64, had: u64, mut out: [u32]) -> (u64, bool) requires n <= xs.len() && n <= out.len() {
+    let next: u64 = had
+    let good: bool = true
+    for i in 0..n {
+        let d: u64 = (xs[i] - first).to_u64()
+        good = good && d <= next
+        next += if d == next { 1u64 } else { 0u64 }
+        out[i] = (d & 0xffff_ffff).to_u32()
+    }
+    (next, good)
+}
+
+@overflow(wrap)
+priv fn append_serials(mut to: Vec<i64>, from: i64, n: u64) {
+    if to.len() + n > to.cap() { to.reserve(std.num.max(to.len() + n, to.cap() * 2) - to.len()) }
+    for i in 0..n { to.push(from + i.to_i64()) }
 }
 
 /// Numbers sorted keys from `base` on and puts each different one in `starts` from `new` on. Returns how many come after the first.
