@@ -11,6 +11,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
+| `local_parquet.py SUITE DATA_DIR REFERENCE_DB NAME=ENGINE:PATH..` | Latency of iceblood, Quixote and DuckDB over the same local Parquet files, with result verification |
 | `memory.py` | Resident memory of `iceblood serve` after each query |
 
 Full SF10 run on four cores, with the store on the last core:
