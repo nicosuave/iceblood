@@ -7,6 +7,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | Page | Description |
 |---|---|
 | [Getting started](getting-started.md) | Build instructions, catalog setup (`init.sql` and env vars), standalone Parquet, and `--folder` mode |
+| [Interactive shell](shell.md) | Line editing, dot commands, output formats, scripts from standard input, and history |
 | [SQL reference](sql.md) | Supported statements, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
 | [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
 | [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (568/569) |

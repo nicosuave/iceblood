@@ -1,0 +1,135 @@
+/// Addresses of stores and catalogs, which a pool's loops look up once for all of them.
+///
+/// `getaddrinfo` blocks the thread that calls it, and a resolver that loses a packet asks again only after 5 seconds. With a
+/// lookup by every loop, a query on 64 cores sent hundreds of packets at once, and stopped for that long now and then. So one
+/// loop looks a name up and the others wait for what it finds. If that takes longer than [[AGAIN_NS]], the next one tries
+/// too, and whoever is first serves all.
+namespace objstore
+
+/// The addresses of a server, as [[look_up]] gave them, or why there are none.
+priv struct Located {
+    priv address: Address,
+    priv addrs: Vec<std.sys.SocketAddr> = [],
+    priv why: Option<StoreError> = .None,
+    /// When they came, and when a loop last began to ask.
+    priv at_ns: u64 = 0,
+    priv asked_ns: u64,
+}
+
+/// How long addresses are used before a new connection has them looked up again. Object stores answer with a changing few
+/// of many. DuckDB's httpfs takes 5 seconds too.
+priv const ADDRS_NS: u64 = 5_000_000_000
+/// How much older they may get while the loop that would ask has other requests, which a lookup would hold up.
+priv const OLD_ADDRS_NS: u64 = 60_000_000_000
+/// How long the first lookup of a name may take before another loop tries as well.
+priv const AGAIN_NS: u64 = 300_000_000
+/// How often a loop that waits for another's lookup looks whether it is done.
+priv const LISTEN_NS: u64 = 100_000
+/// How long a name that wasn't found isn't asked for again.
+priv const UNKNOWN_NS: u64 = 1_000_000_000
+
+priv enum Lookup {
+    Known { addrs: Vec<std.sys.SocketAddr> }
+    Failed { why: StoreError }
+    Ask
+    Wait
+}
+
+priv fn same_server(a: Address, b: Address) -> bool { a.secure == b.secure && a.port == b.port && a.host == b.host && a.near == b.near }
+
+/// What a loop that needs server `a` at `now` does. After [[Lookup.Ask]] it has to call [[tell_place]]. `idle` says that the
+/// loop has nothing else to do.
+priv fn next_lookup(mut b: Board, a: Address, now: u64, idle: bool) -> Lookup {
+    for x in mut b.places {
+        if !same_server(x.address, a) { continue }
+        if x.addrs.len() > 0 {
+            let age: u64 = std.u64.saturating_sub(now, std.num.max(x.at_ns, x.asked_ns))
+            if age < (if idle { ADDRS_NS } else { OLD_ADDRS_NS }) { return .Known { addrs: x.addrs.clone() } }
+        } else {
+            let since: u64 = std.u64.saturating_sub(now, x.asked_ns)
+            if x.why is .Some(e) { if since < UNKNOWN_NS { return .Failed { why: e.clone() } } } else if since < AGAIN_NS { return .Wait }
+        }
+        x.asked_ns = now
+        x.why = .None
+        return .Ask
+    }
+    b.places.push(Located { address: a.clone(), asked_ns: now })
+    .Ask
+}
+
+/// Takes what a lookup of `a` gave. One that failed leaves the addresses that were there.
+priv fn tell_place(mut b: Board, a: Address, got: Result<Vec<std.sys.SocketAddr>, StoreError>, now: u64) -> Result<Vec<std.sys.SocketAddr>, StoreError> {
+    for x in mut b.places {
+        if !same_server(x.address, a) { continue }
+        match got {
+            .Ok(addrs) => {
+                x.addrs = addrs.clone()
+                x.at_ns = now
+            }
+            .Err(e) => { if x.addrs.len() == 0 { x.why = .Some(e.clone()) } }
+        }
+        if x.addrs.len() > 0 { return .Ok(x.addrs.clone()) }
+    }
+    got.clone()
+}
+
+/// Where to connect for server `a`.
+priv fn find_server(mut l: Loop, a: Address, idle: bool) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { StoreError } {
+    loop {
+        let from: u64 = std.perf.now_ns()
+        let next: Lookup = Shared.with_mutex<Board, Lookup>(l.board, |mut b: Board| -> Lookup { next_lookup(mut b, a, from, idle) })
+        match next {
+            .Known { addrs } => { return addrs.clone() }
+            .Failed { why } => fail why.clone(),
+            // Nobody releases it: this is a sleep.
+            .Wait => { let _ = std.sync.Semaphore.new(0).acquire_timeout(1, std.time.nanos(LISTEN_NS)) }
+            .Ask => {
+                let got: Result<Vec<std.sys.SocketAddr>, StoreError> = try look_up(l.cfg.proxy, a)
+                let now: u64 = std.perf.now_ns()
+                l.stats.lookups += 1
+                l.stats.lookup_ns = std.num.max(l.stats.lookup_ns, now - from)
+                note_lookup(mut l, a, from, now, got is .Err(_))
+                let all: Result<Vec<std.sys.SocketAddr>, StoreError> = Shared.with_mutex<Board, Result<Vec<std.sys.SocketAddr>, StoreError>>(l.board, |mut b: Board| -> Result<Vec<std.sys.SocketAddr>, StoreError> { tell_place(mut b, a, got, now) })
+                match all { .Ok(addrs) => { return addrs.clone() }, .Err(e) => fail e.clone() }
+            }
+        }
+    }
+}
+
+/// Finds where to connect for server `a`. A tunnel's far end is looked up by the proxy.
+priv fn look_up(proxy: str, a: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { StoreError } {
+    let tunnel: bool = a.secure && proxy.len() > 0
+    if tunnel && !a.near && is_reserved(a.host) { fail .Http { url: "https://${authority(a)}/", status: FAULT_RESERVED } }
+    let (host, port): (str, u16) = if tunnel {
+        let p: Address = parse_address(proxy)?
+        (p.host.clone(), p.port)
+    } else {
+        (a.host.clone(), a.port)
+    }
+    let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail .Http { url: "http://$host/", status: FAULT_DNS } }
+    // A name can lead there too, and to another address each time it is looked up.
+    let known: u64 = ips.len()
+    if !tunnel && !a.near { ips.retain(|ip: str| -> bool { !is_reserved(ip) }) }
+    if ips.len() < known && ips.len() == 0 { fail .Http { url: "${if a.secure { "https" } else { "http" }}://${authority(a)}/", status: FAULT_RESERVED } }
+    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, port) catch { _ => fail .BadUrl { url: host.clone() } }
+    if addrs.len() == 0 { fail .Http { url: "http://$host/", status: FAULT_DNS } }
+    addrs
+}
+
+/// Takes newer addresses for server `h` if those it has are old. They stay if there are none.
+priv fn refresh(mut l: Loop, h: u64, now: u64) needs { std.sys.Dns } {
+    let before: u64 = l.servers[h].asked_ns
+    if before > 0 && now < before + ADDRS_NS { return }
+    l.servers[h].asked_ns = now
+    if before == 0 { return }
+    let (a, idle): (Address, bool) = (l.servers[h].address.clone(), l.busy <= 1)
+    let addrs: Vec<std.sys.SocketAddr> = find_server(mut l, a, idle) catch { _ => return }
+    l.servers[h].next_addr = l.servers[h].next_addr % addrs.len()
+    l.servers[h].addrs = move addrs
+}
+
+/// Has glibc's resolver ask again after one second instead of five, and take a name with two dots or more for a full one
+/// before it tries the search domains. Kubernetes sets `ndots:5`, which makes ten questions of the two for a bucket's name.
+/// A name of a cluster's own is still found through its search domains, after one question more. What the user has set in
+/// `RES_OPTIONS` stays. Call this while the process has one thread.
+pub fn hasten_lookups() needs { Machine } { if std.os.target() is .Linux { let _: i32 = Machine.set_env(c"RES_OPTIONS", c"ndots:2 timeout:1 attempts:5", 0) } }

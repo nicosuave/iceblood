@@ -30,6 +30,8 @@ pub const FAULT_DNS: i64 = -6
 pub const FAULT_CHANGED: i64 = -7
 /// See [[is_reserved]].
 pub const FAULT_RESERVED: i64 = -8
+/// The process may open no more files. See files.blood.
+pub const FAULT_FILES: i64 = -9
 /// Less the HTTP status, 0 if none came, with which a catalog refused to sign a request.
 pub const FAULT_UNSIGNED: i64 = -1000
 /// The same for a cloud that refused a token for its store.
@@ -47,9 +49,10 @@ pub fn fault_text(status: i64) -> str {
         FAULT_IO => "the connection broke",
         FAULT_PROTOCOL => "the answer made no sense",
         FAULT_TIMEOUT => "no answer came",
-        FAULT_DNS => "the host isn't known",
+        FAULT_DNS => "the host isn't known, or no file descriptor was left to ask for it",
         FAULT_CHANGED => "it was changed while it was read",
         FAULT_RESERVED => "the address is link-local or a cloud's own for its machines, where no table or file is read. A store there has to be named in AWS_ENDPOINT_URL or a secret",
+        FAULT_FILES => "this process has as many files and connections open as it may. Raise the limit (ulimit -n) or use fewer --workers",
         _ => "status $status",
     }
 }
@@ -184,6 +187,8 @@ priv struct Conn {
     /// Whether a request that left well after this one last moved has overtaken it, see [[pass_others]]. On a busy link
     /// reads wait their turn, so one that is passed over is stuck.
     priv passed: bool,
+    /// How many requests of this loop that left no sooner had their first byte before this one.
+    priv over: u64,
     /// The turn in which another request's end freed this slot, whose event may still be pending.
     priv freed_turn: u64,
     priv served: u64,
@@ -257,6 +262,10 @@ pub struct Loop {
     priv rate_bytes: u64,
     /// Calls of [[Loop.next]].
     priv turn: u64,
+    /// The median and 90th percentile of the pool's times to a first byte. See [[usual_of]].
+    priv firsts: (u64, u64),
+    /// The same of the longest silence within a body.
+    priv quiets: (u64, u64),
     /// Time to the first byte, the longest silence within a body, and nanoseconds per MiB.
     priv ttfb: Meter,
     priv gap: Meter,
@@ -283,9 +292,6 @@ priv const TIMED_LEN: u64 = 524_288
 priv const MAX_TRIES: u32 = 10
 /// Tries while the store says it is overloaded, which passes.
 priv const THROTTLE_TRIES: u32 = 13
-/// How long a server's addresses are used before a new connection looks them up again. Object stores answer
-/// with a changing few of many. DuckDB's httpfs takes 5 seconds too.
-priv const ADDRS_NS: u64 = 5_000_000_000
 /// The longest pause before a retry.
 priv const MAX_PAUSE_NS: u64 = 5_000_000_000
 /// A pause before a retry is at most `FIRST_PAUSE_NS` and doubles from there.
@@ -301,10 +307,15 @@ priv const STALL_NS: u64 = 4_000_000_000
 priv const MAX_STALL_NS: u64 = 15_000_000_000
 /// One duplicate for this many requests, so about 5% more, with at most `MAX_CREDIT` saved up.
 priv const HEDGE_COST: u64 = 20
-priv const MAX_CREDIT: u64 = 160
+priv const MAX_CREDIT: u64 = 320
 /// No duplicate leaves sooner than this. With fewer than `WARM` measurements the least is
 /// `COOL_HEDGE_NS`, and with none it is `COLD_HEDGE_NS`.
 priv const HEDGE_NS: u64 = 50_000_000
+/// A first byte is late by this much at least, and requests that left within this time left together.
+priv const LEAST_LATE_NS: u64 = 10_000_000
+priv const BESIDE_NS: u64 = 5_000_000
+priv const HEDGE_QUIET_NS: u64 = 40_000_000
+priv const LAST_FEW: u64 = 4
 priv const COOL_HEDGE_NS: u64 = 250_000_000
 priv const COLD_HEDGE_NS: u64 = 1_000_000_000
 priv const WARM: u64 = 4
@@ -319,6 +330,8 @@ priv const FAIR_BYTES: u64 = 131_072
 priv const ROOM_NS: u64 = 2_000_000
 /// The longest time between two looks at the connections.
 priv const LOOK_NS: u64 = 20_000_000
+/// And at most this often.
+priv const SOON_NS: u64 = 5_000_000
 /// The least time to measure the rate over.
 priv const RATE_NS: u64 = 50_000_000
 /// A catalog may think for a while before it answers.
@@ -343,23 +356,23 @@ priv const MAX_ROOM: u64 = 268_435_456
 priv const TURN_BYTES: u64 = 2_097_152
 
 /// A loop of its own. Those of a [[Pool]] share the tokens they get.
-pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Poll } fails { StoreError } {
+pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1) }))?
 }
 
-priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>) -> Loop needs { std.sys.Poll } fails { StoreError } {
+priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let opened: Option<std.sys.Poller> = (try std.sys.Poll.open()).ok()
     let p: std.sys.Poller = match move opened {
         .Some(x) => move x,
         .None => {
             drop_board(move board)
-            fail .Http { url: "", status: FAULT_IO }
+            fail .Http { url: "", status: blame(FAULT_IO) }
         }
     }
     let cap: u64 = std.num.max(max_conns, 1)
     let out = Loop {
         cfg: cfg.clone(), grants: [own_grants(cfg)[0].clone()], leased: [.None], leases: [], board: move board, waiting: [], wall_ms: 0, regions: Map.new(), detours: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
-        queue_at: 0, groups: [], bufs: [], tags: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, rate: 0, rate_at: 0, rate_bytes: 0, turn: 0,
+        queue_at: 0, groups: [], bufs: [], tags: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, rate: 0, rate_at: 0, rate_bytes: 0, turn: 0, firsts: (0, 0), quiets: (0, 0),
         ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
         throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
     }
@@ -504,42 +517,11 @@ priv fn add_group(mut l: Loop, id: u64, url: str, parts: u64, total: u64, near: 
 priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fails { StoreError } {
     for i in 0..l.servers.len() {
         let b: view Address = l.servers[i].address
-        if b.secure == a.secure && b.port == a.port && b.host == a.host && b.near == a.near { return i }
+        if same_server(b, a) { return i }
     }
-    let addrs: Vec<std.sys.SocketAddr> = look_up(l.cfg.proxy, a)?
+    let addrs: Vec<std.sys.SocketAddr> = find_server(mut l, a, true)?
     l.servers.push(Server { address: move a, addrs: move addrs, next_addr: 0, asked_ns: 0, reached: false, roots: .None })
     l.servers.len() - 1
-}
-
-/// Finds where to connect for server `a`. A tunnel's far end is looked up by the proxy.
-priv fn look_up(proxy: str, a: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { StoreError } {
-    let tunnel: bool = a.secure && proxy.len() > 0
-    if tunnel && !a.near && is_reserved(a.host) { fail .Http { url: "https://${authority(a)}/", status: FAULT_RESERVED } }
-    let (host, port): (str, u16) = if tunnel {
-        let p: Address = parse_address(proxy)?
-        (p.host.clone(), p.port)
-    } else {
-        (a.host.clone(), a.port)
-    }
-    let ips: Vec<str> = std.sys.Dns.resolve(host) catch { _ => fail .Http { url: "http://$host/", status: FAULT_DNS } }
-    // A name can lead there too, and to another address each time it is looked up.
-    let known: u64 = ips.len()
-    if !tunnel && !a.near { ips.retain(|ip: str| -> bool { !is_reserved(ip) }) }
-    if ips.len() < known && ips.len() == 0 { fail .Http { url: "${if a.secure { "https" } else { "http" }}://${authority(a)}/", status: FAULT_RESERVED } }
-    let addrs: Vec<std.sys.SocketAddr> = std.sys.SocketAddr.from_dns(ips, port) catch { _ => fail .BadUrl { url: host.clone() } }
-    if addrs.len() == 0 { fail .Http { url: "http://$host/", status: FAULT_DNS } }
-    addrs
-}
-
-/// Looks the addresses of server `h` up again if they are old. Those it had stay if that fails.
-priv fn refresh(mut l: Loop, h: u64, now: u64) needs { std.sys.Dns } {
-    let before: u64 = l.servers[h].asked_ns
-    if before > 0 && now < before + ADDRS_NS { return }
-    l.servers[h].asked_ns = now
-    if before == 0 { return }
-    let addrs: Vec<std.sys.SocketAddr> = look_up(l.cfg.proxy, l.servers[h].address) catch { _ => return }
-    l.servers[h].next_addr = l.servers[h].next_addr % addrs.len()
-    l.servers[h].addrs = move addrs
 }
 
 /// Moves the network along for at most `timeout_ms` and returns one finished group, if any.
@@ -637,6 +619,43 @@ priv fn first_limit(l: Loop) -> u64 {
     std.num.max(high_mark(l.ttfb), if l.ttfb.n == 0 { COLD_HEDGE_NS } else if l.ttfb.n < WARM { COOL_HEDGE_NS } else { HEDGE_NS })
 }
 
+/// Tells the pool how long `c` waited for its first byte, and the loop's older requests that they were overtaken.
+priv fn see_first(mut l: Loop, c: u64) {
+    let (asked, took): (u64, u64) = (l.conns[c].asked_at, l.conns[c].first_at - l.conns[c].asked_at)
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { note_usual(mut b.firsts, took) })
+    for k in 0..l.conns.len() { if l.conns[k].job is .Some(_) && l.conns[k].first_ns == 0 && l.conns[k].asked_at <= asked + BESIDE_NS { l.conns[k].over += 1 } }
+}
+
+/// How long connection `c`, silent alone as [[left_behind]] has it, waits for its duplicate. For a first byte that is half as
+/// long again as the median, for a body a round trip and a half and at least `HEDGE_QUIET_NS`: TCP sends a lost segment again
+/// after 200 ms or more on Linux where no later one tells it of the loss, whatever the round trip. Where a busy link spreads
+/// the usual times, it is half as long again as nine of ten take.
+priv fn alone_limit(l: Loop, c: u64) -> u64 {
+    let first: bool = l.conns[c].first_ns == 0
+    let whole: u64 = if first { first_limit(l) } else { gap_limit(l) }
+    let (median, high): (u64, u64) = l.firsts
+    if median == 0 { return whole }
+    let least: u64 = if first { std.num.max(median * 3 / 2, median + LEAST_LATE_NS) } else { std.num.max(median * 3 / 2, HEDGE_QUIET_NS) }
+    std.num.min(whole, std.num.max(least, (if first { high } else { l.quiets.1 }) * 3 / 2))
+}
+
+/// Whether `c` is silent alone: at least three times as many requests have moved past it as are silent like it. For a first byte
+/// those are the requests that left with it or later and have theirs, for a body the ones that finished since its last byte.
+/// Then the store or the link isn't slow, only this answer, however many of the requests still open are late: at the end of
+/// a burst all of them are.
+///
+/// The last few requests have nobody to move past them, so for them it is enough that nothing at all has come for as long.
+priv fn left_behind(l: Loop, c: u64, at: u64) -> bool {
+    if l.busy <= LAST_FEW && at > l.flow_at + alone_limit(l, c) { return true }
+    if l.conns[c].over < 3 { return false }
+    let first: bool = l.conns[c].first_ns == 0
+    let still: u64 = 0
+    for k in l.conns {
+        if k.job is .Some(p) && !p.dup && (k.first_ns == 0) == first && (first || k.alive_at + alone_limit(l, c) / 2 < at) { still += 1 }
+    }
+    l.conns[c].over >= 3 * still
+}
+
 /// Notes that a request was given up `waited` after it left without a first byte. If the measurements
 /// never learnt of those, a store that got slower would look faster than it is for good. A stuck one
 /// says little about the rest, so one of them counts as twice the limit at most.
@@ -658,6 +677,13 @@ priv fn lags_at(l: Loop, c: u64) -> u64 {
     let silent: u64 = k.alive_at + limit
     let pace: u64 = if l.pace.n == 0 { COLD_PACE_NS } else { l.pace.mean }
     std.num.min(silent, k.first_at + limit + 8 * (k.got >> 10) * (pace >> 10))
+}
+
+/// When, by the loop's clock, a duplicate of `c`'s request should leave if `c` is silent alone.
+priv fn alone_at(l: Loop, c: u64) -> u64 {
+    let k: view Conn = l.conns[c]
+    let up: bool = k.link is .Plain { .. } || k.link is .Tls { .. }
+    (if k.first_ns == 0 { k.asked_at } else { k.alive_at }) + ((if up { 1 } else { 2 }) * alone_limit(l, c) << l.caution.to_u64())
 }
 
 /// How long a read may stay silent before it is given up and tried again. Unlike a duplicate, that adds
@@ -718,7 +744,8 @@ priv fn crowded(l: Loop, at: u64) -> bool {
         let .Some(p) = l.conns[c].job else { continue }
         if p.want == .Call || p.dup { continue }
         let since: u64 = if l.conns[c].first_ns == 0 { l.conns[c].asked_at } else { l.conns[c].alive_at }
-        if 2 * at >= since + lags_at(l, c) { late += 1 }
+        let limit: u64 = since + ((if l.conns[c].first_ns == 0 { first_limit(l) } else { gap_limit(l) }) << l.caution.to_u64())
+        if 2 * at >= since + limit { late += 1 }
     }
     let few: u64 = if at > l.flow_at + first_limit(l) { 4 } else { 1 }
     late > few && late * 4 > l.busy
@@ -745,6 +772,9 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     let at: u64 = own_time(l, now)
     let queue: u64 = queue_time(mut l, at)
     let next: u64 = at + LOOK_NS
+    let (first, quiet): ((u64, u64), (u64, u64)) = Shared.with_mutex<Board, ((u64, u64), (u64, u64))>(l.board, |mut b: Board| -> ((u64, u64), (u64, u64)) { (usual_of(b.firsts), usual_of(b.quiets)) })
+    l.firsts = first
+    l.quiets = quiet
     let busy: bool = crowded(l, at)
     // Without a byte from anywhere, one duplicate finds out whether anything still moves.
     let probe: bool = busy && at > l.flow_at + first_limit(l)
@@ -752,7 +782,8 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     for c in 0..l.conns.len() {
         let .Some(p) = l.conns[c].job else { continue }
         l.conns[c].queue_ns = std.num.max(l.conns[c].queue_ns, queue)
-        let waits: bool = busy && !l.conns[c].passed
+        let alone: bool = left_behind(l, c, at)
+        let waits: bool = busy && !l.conns[c].passed && !alone
         // A connection that a duplicate just took is younger than `at`.
         if at > l.conns[c].alive_at + patience(l, c, p, at, waits) {
             l.stats.timeouts += 1
@@ -761,10 +792,10 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
             continue
         }
         if p.want == .Call || remote_signed(l, p) { continue }
-        let due: u64 = std.num.max(std.num.max(lags_at(l, c), l.conns[c].spare_at), l.conns[c].alive_at + 2 * l.conns[c].queue_ns)
+        let due: u64 = std.num.max(std.num.max(if alone { std.num.min(lags_at(l, c), alone_at(l, c)) } else { lags_at(l, c) }, l.conns[c].spare_at), l.conns[c].alive_at + 2 * (if alone { queue } else { l.conns[c].queue_ns }))
         if twin_of(l, c) is .Some(k) {
             // If both lag, the one that got less far makes room for a third.
-            if k > c || due > at || lags_at(l, k) > at || waits || !may_hedge(l, now) { continue }
+            if k > c || due > at || lags_at(l, k) > at || waits || !may_hedge(l, now, alone) { continue }
             let worse: u64 = if reached(l, c) < reached(l, k) { c } else { k }
             let better: u64 = if worse == c { k } else { c }
             abandon(mut l, worse)
@@ -772,7 +803,9 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
             if l.conns[better].job is .Some(q) { hedge(mut l, better, q) }
             continue
         }
-        if due > at { next = std.num.min(next, due) } else if (!waits || probe) && may_hedge(l, now) {
+        // Others may move past `c` until its limit is up.
+        if !alone { next = std.num.min(next, std.num.max(alone_at(l, c), at + SOON_NS)) }
+        if due > at { next = std.num.min(next, due) } else if (!waits || probe) && (may_hedge(l, now, alone) || is_lost(l, c, at, alone)) {
             hedge(mut l, c, p)
             probe = false
         }
@@ -784,10 +817,15 @@ priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
 priv fn remote_signed(l: Loop, p: Part) -> bool { l.groups[p.group] is .Some(g) && g.grant is .Some(k) && l.grants[k].signer is .Some(_) }
 
 /// Whether the store can take a duplicate: it refused nothing lately, there is credit, and the window
-/// has room.
-priv fn may_hedge(l: Loop, now: u64) -> bool {
-    l.credit >= HEDGE_COST && l.busy < l.cap && !strained(l) && (l.throttled_ns == 0 || now - l.throttled_ns > CALM_NS)
+/// has room. A request that is silent alone holds a place in the window without using the link, so its duplicate may go
+/// past the window, by an eighth.
+priv fn may_hedge(l: Loop, now: u64, alone: bool) -> bool {
+    l.credit >= HEDGE_COST && l.busy < l.cap + (if alone { std.num.max(l.cap / 8, 1) } else { 0 }) && !strained(l) && (l.throttled_ns == 0 || now - l.throttled_ns > CALM_NS)
 }
+
+/// Whether `c`'s answer seems never to come. Such a request holds up its whole query, and there are few of them, so its
+/// duplicate needs neither credit nor room.
+priv fn is_lost(l: Loop, c: u64, at: u64, alone: bool) -> bool { alone && !strained(l) && at > l.conns[c].alive_at + 4 * alone_limit(l, c) }
 
 /// Sends `c`'s part once more on another connection. The first to finish wins. Both may write the
 /// part's place in the buffer, each counting its own progress, because [[claim]] sees to it that they
@@ -800,7 +838,7 @@ priv fn hedge(mut l: Loop, c: u64, p: Part) needs { objstore.Host } {
     l.conns[c].job = .Some(a)
     a.dup = true
     if p.want == .Range && l.conns[c].tagged && !p.fickle { a.skip += l.conns[c].got }
-    l.credit -= HEDGE_COST
+    l.credit = std.u64.saturating_sub(l.credit, HEDGE_COST)
     l.stats.hedges += 1
     launch(mut l, a, host)
 }
@@ -1020,7 +1058,7 @@ priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
     if c == l.conns.len() {
         l.conns.push(Conn {
             link: .Free, server: host, job: .None, tx: std.bytes.Bytes.new(), tx_at: 0, rx: std.bytes.Bytes.new(), head: .None, got: 0, tagged: false,
-            sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, queue_ns: 0, first_n: 0, quiet_ns: 0, passed: false, freed_turn: 0, served: 0, writing: false,
+            sent_ns: 0, first_ns: 0, asked_at: 0, first_at: 0, alive_at: 0, spare_at: 0, queue_ns: 0, first_n: 0, quiet_ns: 0, passed: false, over: 0, freed_turn: 0, served: 0, writing: false,
         })
     }
     l.conns[c].server = host
@@ -1045,7 +1083,11 @@ priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
     l.conns[c].tagged = false
     let started: Option<std.os.TcpConnectStart> = (try std.sys.Net.connect_start(to)).ok()
     match move started {
-        .None => broken(mut l, c, FAULT_CONNECT)
+        .None => {
+            let why: i64 = blame(FAULT_CONNECT)
+            if why == FAULT_FILES { save_files(mut l) }
+            broken(mut l, c, why)
+        }
         .Some(s) => match move s {
             .Connected { fd } => {
                 if watch(mut l, c, fd.borrow(), false) { connected(mut l, c, move fd) } else {
@@ -1075,6 +1117,7 @@ priv fn start_clock(mut l: Loop, c: u64, now: u64) {
     l.conns[c].first_n = 0
     l.conns[c].quiet_ns = 0
     l.conns[c].passed = false
+    l.conns[c].over = 0
 }
 
 priv fn interest(writing: bool) -> std.sys.Interest {
@@ -1137,7 +1180,12 @@ priv fn shake(mut l: Loop, c: u64, move fd: std.os.Fd) needs { objstore.Host } {
         }
     }
     match move hs {
-        .None => hopeless(mut l, c, FAULT_TLS)
+        .None => {
+            let why: i64 = blame(FAULT_TLS)
+            if why != FAULT_FILES { return hopeless(mut l, c, why) }
+            save_files(mut l)
+            broken(mut l, c, why)
+        }
         .Some(k) => {
             put_link(mut l, c, Link.Shaking { hs: move k })
             step_shake(mut l, c)
@@ -1390,9 +1438,11 @@ priv fn read_turn(mut l: Loop, c: u64) needs { objstore.Host, std.sys.Fs } fails
                 l.conns[c].first_ns = now
                 l.conns[c].first_at = at
                 l.conns[c].first_n = r.n
+                see_first(mut l, c)
                 pass_others(mut l, c, false)
             }
             l.conns[c].passed = false
+            l.conns[c].over = 0
             l.conns[c].alive_at = at
             l.conns[c].queue_ns = 0
             l.flow_at = at
@@ -1615,7 +1665,12 @@ priv fn measure(mut l: Loop, c: u64, now: u64) {
     let rest: u64 = if k.got > k.first_n { k.got - k.first_n } else { 0 }
     note(mut l.ttfb, first)
     pass_others(mut l, c, true)
-    if rest > 0 { note(mut l.gap, quiet) }
+    let at: u64 = l.conns[c].alive_at
+    for k in 0..l.conns.len() { if k != c && l.conns[k].job is .Some(_) && l.conns[k].first_ns > 0 && l.conns[k].alive_at + BESIDE_NS < at { l.conns[k].over += 1 } }
+    if rest > 0 {
+        note(mut l.gap, quiet)
+        Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { note_usual(mut b.quiets, quiet) })
+    }
     if rest >= 262_144 { note(mut l.pace, took * 1024 / (rest >> 10)) }
 }
 
@@ -1867,7 +1922,7 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
     // is it a failed try if a good share of the bytes came, and that can't go on forever.
     let gained: bool = kept > 0 && kept >= (p.len - p.skip) / 4
     let tries: u32 = if reused || gained { p.tries } else { p.tries + 1 }
-    let most: u32 = if p.want == .Call { if l.servers[l.conns[c].server].reached { tries_of(l, p) } else { std.num.min(tries_of(l, p), REACH_TRIES) } } else if why == 429 || why == 503 { THROTTLE_TRIES }
+    let most: u32 = if p.want == .Call { if l.servers[l.conns[c].server].reached { tries_of(l, p) } else { std.num.min(tries_of(l, p), REACH_TRIES) } } else if why == 429 || why == 503 || why == FAULT_FILES { THROTTLE_TRIES }
         else if l.servers[l.conns[c].server].reached { MAX_TRIES } else { REACH_TRIES }
     if tries >= most || (p.want == .Call && is_once(l, p)) { return finish_part(mut l, c, why) }
     note_request(mut l, c, why, false)
@@ -1880,7 +1935,7 @@ priv fn try_again(mut l: Loop, c: u64, why: i64, least: u64) needs { std.sys.Net
     if !reused { l.trouble = after_try(l.trouble, !gained) }
     // A connection that breaks says nothing about load the first time, so that retry needn't wait.
     let lost: bool = why == FAULT_IO || why == FAULT_PROTOCOL || why == FAULT_TIMEOUT
-    let pause: u64 = if gained || (lost && tries == 1) { 0 } else { pause_after(tries, p.want == .Call || why == FAULT_CONNECT || strained(l)) }
+    let pause: u64 = if gained || (lost && tries == 1) { 0 } else { pause_after(tries, p.want == .Call || why == FAULT_CONNECT || why == FAULT_FILES || strained(l)) }
     // Between half the pause and all of it, so requests that failed together don't return together.
     let spread: u64 = pause / 2 + (if pause > 1 { (now ^ (l.stats.retries << 17)) % (pause / 2) } else { 0 })
     // A pause the store asked for is kept in full, and spread out by a little.

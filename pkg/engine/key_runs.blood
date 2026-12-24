@@ -1,0 +1,114 @@
+/// Join keys as several intervals, so that a scan skips what lies between them: `d BETWEEN w.first AND w.last` over a few windows,
+/// or more keys than can be listed that sit at two ends of a table. See [[exec.Context.key_runs]].
+namespace engine
+
+/// One side of a comparison with something of another input: `far` is above `near`, or below it.
+priv struct End {
+    priv far: exec.Ex,
+    priv near: exec.Ex,
+    /// Whether it can't be equal.
+    priv open: bool,
+}
+
+/// What the conditions `on` leave columns of other inputs, for each expression that they bound on both sides by the columns
+/// `ids` of table `t`. Nothing for one row, whose bounds are one interval already.
+priv fn runs_from(mut r: Runner, t: u64, ids: Vec<u64>, on: Vec<exec.Ex>, pool: objstore.Pool) -> Vec<Keys> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let out: Vec<Keys> = []
+    if !r.opt.takes(.KeyRuns) || r.ctx.rows(t) < 2 { return out }
+    let (lows, highs): (Vec<End>, Vec<End>) = ([], [])
+    for e in on { note_ends(e, ids, mut lows, mut highs) }
+    let done: Vec<exec.Ex> = []
+    for a in lows {
+        if done.contains(a.far) { continue }
+        for z in highs {
+            if z.far != a.far || z.near.typ != a.near.typ { continue }
+            done.push(a.far.clone())
+            let runs: Vec<(i64, i64)> = near_runs(mut r, t, a, z, pool)?
+            if runs_through(runs, a.near.typ, a.far) is .Some(k) { out.push(move k) }
+            break
+        }
+    }
+    out
+}
+
+priv fn note_ends(e: exec.Ex, ids: Vec<u64>, mut lows: Vec<End>, mut highs: Vec<End>) {
+    // Equal columns are keys, which are passed on whole.
+    if !(e.op is .Eq | .Less | .LessEq) || (e.op == .Eq && column_pair(e) is .Some(_)) { return }
+    for side in 0..2u64 {
+        let (near, far): (exec.Ex, exec.Ex) = (e.args[side].clone(), e.args[1 - side].clone())
+        if !is_whole(near.typ) || near.column_list().len() == 0 || !near.within(ids) || far.touches(ids) { continue }
+        if !is_whole(far.typ) || far.typ.scale() != near.typ.scale() || far.column_list().len() != 1 { continue }
+        let x = End { far: move far, near: move near, open: e.op == .Less }
+        if e.op == .Eq || side == 0 { lows.push(x.clone()) }
+        if e.op == .Eq || side == 1 { highs.push(move x) }
+    }
+}
+
+/// The intervals that the rows of table `t` span from `a` to `z`.
+priv fn near_runs(mut r: Runner, t: u64, a: End, z: End, pool: objstore.Pool) -> Vec<(i64, i64)> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    if a.near.op == .Col && z.near.op == .Col { return r.ctx.key_runs(t, a.near.v.to_u64(), z.near.v.to_u64(), (a.open, z.open))? }
+    if r.ctx.rows(t) > MOST_BOUND_ROWS { return [] }
+    for x in [a.near.clone(), z.near.clone()] { if !x.column_list().all(|c: u64| -> bool { r.ctx.place(t, c) is .Some(_) }) { return [] } }
+    // Both in one table, as rows may come out in another order each time.
+    let (lo, hi): (u64, u64) = (new_id(mut r, a.near.typ), new_id(mut r, z.near.typ))
+    let p = Pipe { source: .Table(t), steps: [.Compute { items: [(lo, a.near.clone()), (hi, z.near.clone())] }] }
+    // An error is for the join to raise, if any row gets there.
+    let .Ok(made) = try finish(mut r, p, .Collect { ids: [lo, hi] }, pool) else { return [] }
+    r.ctx.key_runs(made, lo, hi, (a.open, z.open))?
+}
+
+/// The most intervals that are followed through a computation, which takes a hundred trials each.
+priv const MOST_TRIED: u64 = 16
+
+/// The keys that `runs` of the values of `e`, compared as type `t`, leave its one column.
+priv fn runs_through(runs: Vec<(i64, i64)>, t: exec.Type, e: exec.Ex) -> Option<Keys> {
+    if runs.len() < 2 { return .None }
+    if e.op == .Col { return .Some(keys_of(e.v.to_u64(), runs)) }
+    if runs.len() > MOST_TRIED { return .None }
+    let id: u64 = 0
+    let out: Vec<(i64, i64)> = []
+    for (lo, hi) in runs {
+        let s: Span = span_across(.Eq, t, lo, hi, e, false)?
+        id = s.id
+        if s.lo <= s.hi { out.push((s.lo, s.hi)) }
+    }
+    if out.len() < 2 { .None } else { .Some(keys_of(id, out)) }
+}
+
+/// Keys of column `id` of which only `runs` are known.
+priv fn keys_of(id: u64, runs: Vec<(i64, i64)>) -> Keys {
+    let (lo, hi): (i64, i64) = runs[0]
+    for (a, z) in runs {
+        lo = std.num.min(lo, a)
+        hi = std.num.max(hi, z)
+    }
+    Keys { id: id, lo: lo, hi: hi, bits: .None, count: 0.0, runs: runs.clone() }
+}
+
+/// The most listed keys that are made into intervals.
+priv const MOST_JOINED: f64 = 65_536.0
+
+/// The intervals of keys `k`, however they are kept.
+priv fn intervals_of(k: Keys) -> Vec<(i64, i64)> {
+    if k.runs.len() > 0 { return k.runs.clone() }
+    if k.count > MOST_JOINED { return [] }
+    let all: Vec<(i64, i64)> = [(v, v) for v in k.far]
+    if k.bits is .Some((base, words)) {
+        for w in 0..words.len() {
+            let left: u64 = words[w]
+            while left != 0 {
+                let v: i64 = base + (w * 64 + std.u64.trailing_zeros(left)).to_i64()
+                all.push((v, v))
+                left = left & (left - 1)
+            }
+        }
+    }
+    exec.merge_runs(all)
+}
+
+/// Has the scan skip what lies between the intervals of `k`. The join still checks every row.
+priv fn skip_between(mut d: ScanDraft, c: u64, k: Keys) {
+    if k.runs.len() < 2 { return }
+    d.spec.either.push([[scan.IntRange { col: c, lo: lo, hi: hi }] for (lo, hi) in k.runs])
+    d.cut = true
+}
