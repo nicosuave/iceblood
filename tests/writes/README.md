@@ -15,7 +15,7 @@
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
-  much and little memory, with every column compared with DuckDB. Inserts that fail in their last rows must leave no file.
+  much and little memory, with every column compared with DuckDB, many of them into tables with small files, several of which grow at once. Inserts that fail in their last rows must leave no file.
 - `inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: inserts with `ORDER BY` by random keys. The data files, read from
   front to back, must have the keys as DuckDB sorts them, and the same rows.
 - `changes_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: random `UPDATE`, `MERGE` and `DELETE` of a million rows, with much and
@@ -39,6 +39,7 @@
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
 - `sessions.py ICEBLOOD SEED ROUNDS`: long sessions of the server and the shell in which tables and Parquet files change between queries,
   also by other processes, and earlier snapshots are read again, compared with DuckDB. 300 rounds take three minutes.
+- `outside.py ICEBLOOD SEED ROUNDS`: one server queries partitioned tables of about 300 files while other processes insert, delete, update, add, drop, rename, widen and swap columns, or replace the table, against DuckDB. It checks what planning keeps between statements. 40 rounds, about 300 queries.
 - `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
   make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the

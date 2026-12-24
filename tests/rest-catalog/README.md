@@ -29,4 +29,7 @@ snapshots, tags and branches. It takes 5 seconds.
 `slow_load.py /path/to/iceblood` checks that a load of a table that takes much longer than usual is sent once more, and only once, and
 not at all to a catalog that is slow throughout. It takes 5 seconds.
 
+`overlap.py /path/to/iceblood` checks that a server's first query after a change opens connections to the store before the catalog's
+answer has arrived in full, and that a repeat without a change opens none. It takes 10 seconds.
+
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).
