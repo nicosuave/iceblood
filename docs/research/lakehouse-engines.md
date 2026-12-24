@@ -138,6 +138,8 @@ From Trino's source:
 | Bloom filter over the whole key tuple | Spark [60625](https://github.com/apache/spark/pull/60625), open | Beside those per key. We dropped this after measuring (J5) |
 | Empty build side ends the join | Trino [32394](https://github.com/trinodb/trino/pull/32394) | Works here: with an empty build side, no data file of the other table is opened |
 
+The joins research covers the first three in detail.
+
 Iceberg's Spark reader filters only on partition source columns that are projected, and only files already planned. Ours also prunes manifests, row groups and pages.
 
 ## Execution on encoded data
