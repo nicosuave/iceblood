@@ -44,6 +44,7 @@ and ends with an error when more differ than the known ones below.
 - `keydrop.py BIN`: an equality delete by a column that is dropped later, then an expiry with `clean_expired_metadata`. Fails until the expiry keeps the schema that the delete needs.
 - `keydel.py BIN SEED TABLES`: random tables whose data and equality deletes come in turns, against DuckDB over the rows that are left.
 - `key_deletes.py NAME=BIN..`: repeated queries of tables with keys deleted by equality, which it makes. Runs over the store that `tests/remote/up.sh` starts.
+- `many_files.py NAME=BIN..`: a table of 20,000 files and 2,000 equality delete files, with bounds of 300 columns, of which one day is read. The time goes to metadata and planning. Runs over the store that `tests/remote/up.sh` starts.
 - `upserts.py NAME=BIN..`: repeated queries of tables that an upserting writer fills, 10,000 data files and as many equality deletes, and of tables whose deletes hit nearly no row, and the first query after a commit. Makes them too, for the same store.
 - `few_groups.py NAME=BIN..`: repeated queries of tables with hardly more row groups than workers, which it makes, with the time that workers were idle. Same store; `CORES=0-3` for four cores.
 - `eqwide.py BIN SEED`: equality deletes on wide decimals, over the simulated store.

@@ -13,7 +13,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$1/iceblood" "$1/iceblood-notebook" "$app/Contents/MacOS/"
 chmod 755 "$app/Contents/MacOS/"*
-cp "$here/icon.icns" "$app/Contents/Resources/"
+cp "$here/../../../assets/icon.icns" "$app/Contents/Resources/"
 sed "s/VERSION/$version/" "$here/Info.plist" > "$app/Contents/Info.plist"
 codesign --force --sign - --identifier io.github.nicosuave.iceblood "$app/Contents/MacOS/iceblood"
 codesign --force --sign - "$app"
