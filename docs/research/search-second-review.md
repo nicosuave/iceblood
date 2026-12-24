@@ -9,7 +9,7 @@ As of 24 December 2026. A review of what `CREATE INDEX .. USING text` and `USING
 - **BM25 block bounds are too loose to skip anything.** For the word `the`, every block reaches the bar, and 0.05% would with the bound that Lucene stores.
 - **A ranking reads the length of every text in the table.** That is 4 MB at 4 million rows and grows linearly.
 - **Index maintenance re-reads source data** where Doris, ClickHouse and Lance merge postings by renumbering rows.
-- **Missing features:** hybrid ranking in one function, indexed `LIKE` and regular expressions, prefix and fuzzy terms, ranking over several columns.
+- **Missing features:** hybrid ranking in one function, indexed `LIKE` and regular expressions, prefix and fuzzy terms, ranking over several columns. *Built since,* except the last: see T13 and SV10 in [research.md](../research.md).
 
 **Contents**
 
