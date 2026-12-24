@@ -18,7 +18,7 @@ python writes.py ../../iceblood CUT=6                # every sixth write is done
 
 python keys_in_secrets.py ../../iceblood             # the keys in CREATE SECRET for every store, and that none is ever printed
 
-python hostile.py ../../iceblood                     # catalogs and servers after the user's keys, another catalog's data or all memory
+python hostile.py ../../iceblood                     # credential scoping, endpoint validation, response size limits
 
 python copies.py ../../iceblood                      # COPY with little memory, so that files are sent in parts
 python copies.py ../../iceblood FAIL=5               # the settings of writes.py work here too
