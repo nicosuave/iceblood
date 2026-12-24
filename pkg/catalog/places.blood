@@ -1,0 +1,122 @@
+/// Tables of Amazon S3 Tables that have changed, by the place of their metadata file.
+///
+/// Its loadTable takes longer the more snapshots a table has, however few are asked for, because the service goes through the whole
+/// metadata file and leaves the others out. `GetTableMetadataLocation`, a call of the service's own, only names that file, as fast as a
+/// 304 comes. So a table that was loaded before is asked for its place, and if that is another one, the file's two ends are read
+/// from the store, without most of the snapshots between them: see [[iceberg.joined_ends]]. The first load is the catalog's, for the settings that only it
+/// gives. The call needs one of the two permissions that loadTable needs, and the store wants the other. Once it is
+/// refused, or what it names can't be read, tables are loaded as from any other catalog for the rest of the session.
+/// https://docs.aws.amazon.com/AmazonS3/latest/API/API_s3Buckets_GetTableMetadataLocation.html
+namespace catalog
+
+/// The member of its answer that names the metadata file.
+priv const FILE: str = "metadataLocation"
+
+/// Both ends are read a little longer than the rest of the metadata was when the table was loaded.
+priv const ENDS_MORE: u64 = 65_536
+
+/// Where the service is asked for the place of table `n`, or empty for any other catalog.
+fn Link.place_url(c: Link, n: Vec<str>) -> str {
+    if c.no_places || c.cfg.aws_service != "s3tables" || n.len() != 2 || !c.given.warehouse.starts_with("arn:") || !c.cfg.uri.ends_with("/iceberg") { return "" }
+    "${c.cfg.uri[0..c.cfg.uri.len() - 8]}/tables/${objstore.encode_part(c.given.warehouse)}/${objstore.encode_part(n[0])}/${objstore.encode_part(n[1])}/metadata-location"
+}
+
+/// Whether `k`, as it was loaded, can be brought up to date by its place: its keys, if it came with any, don't run out.
+priv fn by_place(k: Kept) -> bool { k.place_url.len() > 0 && k.loaded.place.len() > 0 && k.loaded.keys_ms == std.u64.MAX }
+
+priv fn Link.asking_place(c: Link, url: str) -> objstore.Request {
+    let r: objstore.Request = c.request("GET", url)
+    r.second_ms = SECOND_MS
+    r
+}
+
+/// The assumption that `k` hasn't changed. An answer always has a body, so none is a reason to open connections: [[objstore.Pool.both_ends]] does.
+fn Link.unmoved(c: Link, k: Kept) -> Option<objstore.Assumption> {
+    if c.no_places || !by_place(k) { return .None }
+    .Some(.Unchanged { request: c.asking_place(k.place_url), same: [(FILE, std.bytes.of_str(std.json.encode<str>(k.loaded.place)))], place: "", conns: 0 })
+}
+
+/// From now on tables are loaded as from any catalog. Those without an ETag would be sent whole each time.
+fn Link.leave_places(mut c: Link) {
+    c.no_places = true
+    let left: Vec<Kept> = []
+    for k in move std.mem.take(mut c.kept) { if k.tag.len() > 0 { left.push(move k) } }
+    c.kept = move left
+}
+
+/// What loadTable would answer for tables that were loaded before, by `asked`, their URLs: 304 for one that hasn't changed. Nothing unless that is known of
+/// all of them.
+fn Link.from_places(mut c: Link, asked: Vec<str>, pool: objstore.Pool) -> Vec<objstore.Reply> needs { objstore.Host, std.sys.Fs } fails { CatalogError } {
+    if c.no_places || asked.len() == 0 { return [] }
+    let at: Vec<u64> = []
+    for u in asked {
+        let .Some(k) = c.find_kept(u) else { return [] }
+        if !by_place(c.kept[k]) { return [] }
+        at.push(k)
+    }
+    let urls: Vec<str> = [c.kept[k].place_url.clone() for k in at]
+    if c.told.any(|t: (str, objstore.Reply)| -> bool { refuses(t.1) && urls.contains(t.0) }) { c.leave_places(); return [] }
+    let said: Vec<objstore.Reply> = c.take_told(urls)
+    // An answer that a validation heard didn't match, so if it names the same file, it spells it in another way than we do.
+    let heard: bool = said.len() == urls.len()
+    if !heard { said = c.signed_in(pool, |x: Link| -> Vec<objstore.Request> { [x.asking_place(u) for u in urls] })? }
+    let out: Vec<objstore.Reply> = []
+    let (moved, files): (Vec<u64>, Vec<str>) = ([], [])
+    for i in 0..at.len() {
+        if refuses(said[i]) { c.leave_places() }
+        // The usual request tells what became of a table that is gone, and gets by a fault of this call.
+        if said[i].status != 200 { return [] }
+        let place: str = place_in_answer(said[i])
+        let old: view Loaded = c.kept[at[i]].loaded
+        let same: bool = place == old.place
+        if place.len() == 0 { c.leave_places(); return [] }
+        // The keys at hand are for the files of this table, not of a new one with its name. Half of a gzipped file can't be read.
+        if !same && (place.ends_with(".gz.metadata.json") || !place.starts_with("${trim_slash(old.table.location)}/")) { return [] }
+        if !same { moved.push(i); files.push(place.clone()) }
+        out.push(objstore.Reply { status: 304, body: [] })
+    }
+    if moved.len() == 0 {
+        if !heard { return out }
+        c.leave_places()
+        return []
+    }
+    let ends: Vec<u64> = [c.kept[at[i]].ends for i in moved]
+    let got: Result<Vec<objstore.BothEnds>, objstore.StoreError> = try pool.both_ends(files, ends, std.num.min(conns_for(files.len()), REPEAT_CONNS))
+    let .Ok(parts) = got else { c.leave_places(); return [] }
+    for j in 0..moved.len() {
+        let e: view objstore.BothEnds = parts[j]
+        let k: u64 = at[moved[j]]
+        let joined: Option<Vec<u8>> = if e.front.len() + e.back.len() < e.size { iceberg.joined_ends(e.front, e.back) } else { .None }
+        let text: Vec<u8> = []
+        if joined is .Some(b) { text = b.clone() } else {
+            let .Ok(b) = try pool.with_middle(files[j], e) else { c.leave_places(); return [] }
+            text = move b
+            // What stands before or behind the snapshots has become longer.
+            if e.front.len() + e.back.len() < e.size { c.kept[k].ends *= 2 }
+        }
+        out[moved[j]] = objstore.Reply { status: 200, body: as_loaded(files[j], text, c.kept[k].same) }
+    }
+    out
+}
+
+/// Whether `r` says that this call won't do later either: not that there is no such table, that there are too many requests, or a fault.
+priv fn refuses(r: objstore.Reply) -> bool { r.status >= 400 && r.status < 500 && r.status != 404 && r.status != 429 }
+
+/// The metadata file that `r` names, or empty if it names none.
+priv fn place_in_answer(r: objstore.Reply) -> str {
+    (try std.json.Cursor.new(r.body).str_or(FILE, "")).ok() ?? ""
+}
+
+/// The answer of loadTable for the metadata `text` at `place`, with the settings and keys that it had in `same`: see [[told_by]].
+priv fn as_loaded(place: str, text: Vec<u8>, same: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes("{\"$PLACE\":${std.json.encode<str>(place)},\"metadata\":")
+    out.push_bytes(text)
+    for (name, value) in same {
+        if name == PLACE || value.len() == 0 { continue }
+        out.push_bytes(",\"$name\":")
+        out.push_bytes(value)
+    }
+    out.push_bytes("}")
+    out
+}
