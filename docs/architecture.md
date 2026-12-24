@@ -236,7 +236,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 | Equality delete files | Hash set per column set and partition, with sequence numbers | After the filters, on the surviving rows |
 
 - **Positional deletes** clear bits of the row bitmap used for page pruning, so a page whose rows are all deleted is never fetched. Delete files and data-file footers are read in the same round trip.
-- **Equality deletes** of all files with the same columns merge into one set that keeps the newest sequence number per key, so a row costs one lookup regardless of the number of delete files. A bitmap or Bloom filter in front of the set rejects most rows, and row groups outside its key range skip the check. Sets are kept between queries ([keyset.blood](../pkg/keyset/keyset.blood), [keyed.blood](../pkg/scan/keyed.blood)).
+- **Equality deletes** of all files with the same columns merge into one set that keeps the newest sequence number per key, so a row costs one lookup regardless of the number of delete files. A bitmap or Bloom filter in front of the set rejects most rows, and row groups outside its key range skip the check. Sets are kept between queries, with which rows of each data file they were asked about and which of those are deleted, so that a repeated query reads no key columns ([marks.blood](../pkg/keyset/marks.blood), [keyset.blood](../pkg/keyset/keyset.blood), [keyed.blood](../pkg/scan/keyed.blood)).
 
 ### File formats
 
