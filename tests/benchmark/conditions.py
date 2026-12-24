@@ -156,6 +156,19 @@ def run(engine, sql):
     return took * 1000, s["gets"] + s["heads"] + s["lists"], s["bytes"] / 1e6, beside * 1000
 
 
+def check_paths():
+    """Fails if a manifest or data file path points outside the store: engines would read it from local disk, unmetered."""
+    c = duckdb.connect()
+    for q in setup:
+        c.execute(q)
+    for t in tables:
+        found = c.execute(f"SELECT DISTINCT unnest([manifest_path, file_path]) FROM iceberg_metadata('s3://{a.lake}/{t}')").fetchall()
+        outside = [p for (p,) in found if not p.startswith("s3://")]
+        if outside or not found:
+            sys.exit(f"{a.lake}/{t} has paths outside the store: {outside[:3]}")
+
+
+check_paths()
 ask(f"set?latency-us={a.latency_us}&jitter-us={a.jitter_us}&conn-mbps={a.conn_mbps}&total-mbps={a.total_mbps}&fail-every=0", True)
 OURS = ["iceblood, Iceberg", "iceblood, Parquet"]
 WARM = ["iceblood, Iceberg, warm metadata", "iceblood, Parquet, warm metadata"]
