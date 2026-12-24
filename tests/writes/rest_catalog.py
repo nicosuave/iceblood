@@ -1,7 +1,7 @@
 """A small Iceberg REST catalog for tests that write, over any S3. Its metadata comes from pyiceberg, so a commit
 that pyiceberg finds wrong is refused. rest_catalog.py PORT S3_ENDPOINT BUCKET ; needs keys test/test.
 FLAKY=N in the environment: every Nth commit is made but answered with 500.
-Tables have ETags. ETAG=weak makes them weak ones, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
+Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes around them, ETAG=none leaves them out. KEYS=N gives keys that last N seconds, and
 KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
 the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings."""
 import sys,json,os,threading,time,uuid
@@ -32,7 +32,7 @@ class H(BaseHTTPRequestHandler):
         s.end_headers(); s.wfile.write(b)
     def err(s,code,typ,msg): print('ERR',code,typ,msg,flush=True); s.out(code,{'error':{'message':msg,'type':typ,'code':code}})
     def table(s,k):
-        u,m=T[k]; tag='' if ETAG=='none' else ('W/' if ETAG=='weak' else '')+f'"{u}"'; c=dict(CFG)
+        u,m=T[k]; tag='' if ETAG=='none' else u if ETAG=='bare' else ('W/' if ETAG=='weak' else '')+f'"{u}"'; c=dict(CFG)
         if KEYS: c['s3.session-token']='t'
         if KEYS and KEYS!='silent': c['s3.session-token-expires-at-ms']=str(int((time.time()+float(KEYS))*1000))
         if s.command=='GET' and tag and s.headers.get('If-None-Match')==tag: SENT['unchanged']+=1; return s.out(304,tag=tag)
