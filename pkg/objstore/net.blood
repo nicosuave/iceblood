@@ -34,6 +34,8 @@ pub const FAULT_RESERVED: i64 = -8
 pub const FAULT_FILES: i64 = -9
 /// No request is left that could answer. See lost.blood.
 pub const FAULT_LOST: i64 = -10
+/// [[Pool.stop]] was called.
+pub const FAULT_STOPPED: i64 = -11
 /// Less the HTTP status, 0 if none came, with which a catalog refused to sign a request.
 pub const FAULT_UNSIGNED: i64 = -1000
 /// The same for a cloud that refused a token for its store.
@@ -53,6 +55,7 @@ pub fn fault_text(status: i64) -> str {
         FAULT_TIMEOUT => "no answer came",
         FAULT_DNS => "the host isn't known, or no file descriptor was left to ask for it",
         FAULT_CHANGED => "it was changed while it was read",
+        FAULT_STOPPED => "interrupted",
         FAULT_LOST => "the request was lost, which is a mistake in iceblood",
         FAULT_RESERVED => "the address is link-local or a cloud's own for its machines, where no table or file is read. A store there has to be named in AWS_ENDPOINT_URL or a secret",
         FAULT_FILES => "this process has as many files and connections open as it may. Raise the limit (ulimit -n) or use fewer --workers",
@@ -317,6 +320,9 @@ pub struct Loop {
     /// See [[note_request]].
     priv noting: bool = false,
     priv notes: Shared<Mutex<Noted>>,
+    /// What a pool's loop hears of a stop, and whether it validates, which only the client can stop. See halt.blood.
+    priv halt: Option<Shared<Halt>> = .None,
+    priv validates: bool = false,
 }
 
 /// Bodies shorter than this don't say how fast a connection is: most of their time is waiting. Manifests and footers
@@ -393,22 +399,23 @@ priv const TURN_BYTES: u64 = 2_097_152
 
 /// A loop of its own. Those of a [[Pool]] share the tokens they get.
 pub fn Loop.open(cfg: StoreConfig, max_conns: u64) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
-    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1), shelf: Vec.new_linear<Shelved>() }), Shared.new_mutex<Noted>(Noted {}))?
+    open_loop(cfg, max_conns, Shared.new_mutex<Board>(Board { posts: [], gate: new_gate(max_conns, 1), shelf: Vec.new_linear<Shelved>() }), Shared.new_mutex<Noted>(Noted {}), .None, false)?
 }
 
-priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>, move notes: Shared<Mutex<Noted>>) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
+priv fn open_loop(cfg: StoreConfig, max_conns: u64, move board: Shared<Mutex<Board>>, move notes: Shared<Mutex<Noted>>, move halt: Option<Shared<Halt>>, validates: bool) -> Loop needs { std.sys.Net, std.sys.Poll } fails { StoreError } {
     let opened: Option<std.sys.Poller> = (try std.sys.Poll.open()).ok()
     let p: std.sys.Poller = match move opened {
         .Some(x) => move x,
         .None => {
             drop_board(move board)
             drop_notes(move notes)
+            if move halt is .Some(h) { Shared.release<Halt>(move h) }
             fail .Http { url: "", status: blame(FAULT_IO) }
         }
     }
     let cap: u64 = std.num.max(max_conns, 1)
     let out = Loop {
-        cfg: cfg.clone(), grants: [own_grants(cfg)[0].clone()], leased: [.None], leases: [], notes: move notes, board: move board, waiting: [], wall_ms: 0, regions: Map.new(), detours: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
+        cfg: cfg.clone(), grants: [own_grants(cfg)[0].clone()], leased: [.None], leases: [], notes: move notes, halt: move halt, validates: validates, board: move board, waiting: [], wall_ms: 0, regions: Map.new(), detours: Map.new(), poller: move p, events: [], servers: [], conns: [], busy: 0, cap: cap, cap_max: cap, queue: [],
         queue_at: 0, groups: [], bufs: [], tags: [], asked: [], tickets: [], cipher: std.bytes.Bytes.new(), bounce: std.bytes.Bytes.new(), free: [], done: [], open: 0, check_ns: 0, away_ns: 0, left_ns: 0, flow_at: 0, rate: 0, rate_at: 0, rate_bytes: 0, turn: 0, firsts: (0, 0), quiets: (0, 0),
         ttfb: Meter { mean: 0, dev: 0, n: 0 }, gap: Meter { mean: 0, dev: 0, n: 0 }, pace: Meter { mean: 0, dev: 0, n: 0 }, credit: 2 * HEDGE_COST, caution: 0,
         throttled_ns: 0, trouble: 0, soonest_ns: std.u64.MAX, stats: TransportStats {},
@@ -588,6 +595,7 @@ priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fa
 pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
     if l.done.try_pop() is .Some(f) { return .Some(move f) }
     if l.open == 0 { return .None }
+    if is_told(l) { fail .Http { url: "", status: FAULT_STOPPED } }
     let now: u64 = std.sys.Clock.now()
     if l.left_ns > 0 {
         l.away_ns += now - l.left_ns
@@ -602,7 +610,7 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     // Another loop's read may end and make room.
     if l.later.len() > 0 { wait = std.num.min(wait, ROOM_NS) }
     let evs: Vec<std.sys.PollEvent> = std.mem.take(mut l.events)
-    let _: u64 = std.sys.Poll.wait(mut l.poller, mut evs, .Some(wait)) catch { _ => fail .Http { url: "", status: FAULT_IO } }
+    wait_events(mut l, mut evs, wait)?
     let woke: u64 = std.sys.Clock.now()
     for e in evs { drive(mut l, e.token.raw)? }
     l.events = move evs
@@ -652,7 +660,8 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
 pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
     leave_gate(l)
     settle_flying(mut l, 0)
-    let Loop { poller, conns, board, notes, .. } = move l
+    let Loop { poller, conns, board, notes, halt, .. } = move l
+    if move halt is .Some(h) { Shared.release<Halt>(move h) }
     drop_board(move board)
     drop_notes(move notes)
     for c in move conns {
