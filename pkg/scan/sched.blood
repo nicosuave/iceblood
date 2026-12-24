@@ -84,6 +84,8 @@ priv struct Run {
     priv late: Loaded,
     /// What it counts for in `State.memory`.
     priv held: u64,
+    /// How much of that is for a read that is yet to start, or will be, for a unit in [[State.in_line]].
+    priv due: u64 = 0,
 }
 
 /// Payload bytes of units whose filters ran first, and how many of them the survivors needed.
@@ -118,6 +120,10 @@ priv struct State {
     /// Units with rows that may be among the first in the scan's order, but whose other columns are
     /// better read once every unit has been looked at.
     priv put_off: Vec<Run>,
+    /// Units that need their other columns, and wait until there is room for those. See [[reserve]].
+    priv in_line: Vec<Run> = [],
+    /// Units that aren't done and were let past that line.
+    priv paying: u64 = 0,
     /// Units whose bytes another process is fetching, and when to look again.
     priv waiting: Vec<Waiting>,
     priv errands: Vec<Errand> = [],
@@ -158,6 +164,8 @@ priv enum Job {
     Unit(Unit)
     Landed(Parked)
     Again(Run)
+    /// The columns of a unit that its filters didn't need. There is room for them now.
+    Payload(Run)
     Errand(Errand)
     /// Nothing to start now, but fetches or other workers may bring more.
     Wait
@@ -545,6 +553,11 @@ priv fn step<C, S: Sink<C>>(
         .Again(r) => {
             try { read_rest(mut w, shared, mut io, mut net, lock, plan, pool, move r)? } catch { e => give_up(lock, e) }
         }
+        .Payload(r) => {
+            let url: str = plan.src[r.u.file].at.clone()
+            let wanted: Vec<objstore.Range> = payload_of(pool, url, r.u)
+            try { read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)? } catch { e => give_up(lock, e) }
+        }
         .Errand(e) => {
             try {
                 match move e {
@@ -634,6 +647,14 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
     if s.open == 0 || s.enough { return .Done }
     if s.error is .Some(_) { return .Done }
     if !helper { if s.errands.try_pop() is .Some(e) { return .Errand(move e) } }
+    if !helper && s.in_line.len() > 0 && has_room(s, plan) {
+        if s.in_line.try_pop() is .Some(r) {
+            s.memory += r.due
+            s.paying += 1
+            r.held += r.due
+            return .Payload(move r)
+        }
+    }
     // Only callers can request. While one decodes, a unit that could be on its way would wait, and nobody else takes it. How much lands
     // before it is decoded is up to the memory budget.
     let ask: bool = !helper && !s.warm && plan.spec.order is .None && start == std.u64.MAX && share && s.memory < memory && s.ready.len() > 0
@@ -680,6 +701,23 @@ priv fn next_job(mut s: State, plan: Plan, memory: u64, share: bool, bar: Option
         return .Ahead(s.next_ahead - 1)
     }
     .Wait
+}
+
+/// Whether another payload may be read. While none is, whatever the budget says: only a unit that has its payload is sure to make room.
+priv fn has_room(s: State, plan: Plan) -> bool { s.memory < plan.opt.payloads || s.paying == 0 }
+
+/// Counts the `r.due` bytes that a filtered unit is about to read, or has it wait where units hold too many already. Units start by
+/// what their filters read, which is often little, so nothing else keeps all of a scan's payloads from being in memory at once.
+priv fn reserve(mut s: State, move r: Run, plan: Plan) -> Option<Run> {
+    let run: Run = move r
+    if !has_room(s, plan) {
+        s.in_line.push(move run)
+        return .None
+    }
+    s.memory += run.due
+    s.paying += 1
+    run.held += run.due
+    .Some(move run)
 }
 
 /// The last of `landed`, or with `leave` the last that may lead to more requests.
@@ -755,9 +793,10 @@ priv fn give_up(lock: std.sync.Mutex<State>, e: ScanError) {
 
 priv fn give_up_all(locks: Vec<std.sync.Mutex<State>>, e: ScanError) { for k in 0..locks.len() { give_up(locks[k], e) } }
 
-/// Closes one unit and returns the memory it held.
-priv fn finish(lock: std.sync.Mutex<State>, bytes: u64) {
+/// Closes one unit and returns the memory it held. `paid` says that [[reserve]] let it read its payload.
+priv fn finish(lock: std.sync.Mutex<State>, bytes: u64, paid: bool) {
     lock.with(|mut s: State| {
+        if paid { s.paying -= 1 }
         s.memory -= bytes
         s.open -= 1
         s.past += 1
@@ -766,8 +805,8 @@ priv fn finish(lock: std.sync.Mutex<State>, bytes: u64) {
 }
 
 /// [[finish]], which progress bars see.
-priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, bytes: u64) {
-    finish(lock, bytes)
+priv fn close_unit(lock: std.sync.Mutex<State>, pool: objstore.Pool, bytes: u64, paid: bool = false) {
+    finish(lock, bytes, paid)
     pool.progress.finish()
 }
 
@@ -1601,9 +1640,11 @@ priv fn read_run<C, S: Sink<C>>(
         n += f.at.total
         w.stats.memory_bytes += std.u64.saturating_sub(f.at.total, coming)
     }
-    r.held += n
+    let due: u64 = r.due
+    r.held = r.held + n - due
+    r.due = 0
     let all: u64 = lock.with(|mut s: State| -> u64 {
-        s.memory += n
+        s.memory = s.memory + n - due
         s.memory
     })
     w.stats.fetched_most = std.num.max(w.stats.fetched_most, all)
@@ -1640,7 +1681,7 @@ priv fn close_run(lock: std.sync.Mutex<State>, pool: objstore.Pool, url: str, fr
     let r: Run = move run
     if frozen && r.early.keep { pool.data.keep(url, r.early.at, move r.early.bytes) }
     if frozen && r.late.keep { pool.data.keep(url, r.late.at, move r.late.bytes) }
-    close_unit(lock, pool, r.held)
+    close_unit(lock, pool, r.held, r.pass == .Deliver)
 }
 
 /// Runs a part of an Avro, JSON or CSV file, and asks for more of it where its last block or row goes on.
@@ -1756,12 +1797,19 @@ priv fn fetch_payload<C, S: Sink<C>>(
     mut w: Worker<S>, shared: C, mut io: objstore.Loop, mut net: Local, lock: std.sync.Mutex<State>, url: str, plan: Plan, pool: objstore.Pool, move run: Run,
 ) needs { std.sys.Fs, objstore.Host } fails { ScanError } {
     let r: Run = move run
-    let wanted: Vec<objstore.Range> = []
-    for c in 0..r.u.columns.len() {
-        if !r.u.columns[c].filter { want_again(pool, url, r.u, c, mut wanted) }
-    }
+    let wanted: Vec<objstore.Range> = payload_of(pool, url, r.u)
     r.pass = .Deliver
+    for x in wanted { r.due += x.len }
+    let slot: Option<Run> = .Some(move r)
+    let ready: Option<Run> = lock.with(|mut s: State| -> Option<Run> { if std.mem.replace(mut slot, .None) is .Some(x) { reserve(mut s, move x, plan) } else { .None } })
+    let .Some(r) = move ready else { return }
     read_run(mut w, shared, mut io, mut net, lock, url, plan, pool, move r, wanted)?
+}
+
+priv fn payload_of(pool: objstore.Pool, url: str, u: Unit) -> Vec<objstore.Range> needs { std.sys.Fs } {
+    let out: Vec<objstore.Range> = []
+    for c in 0..u.columns.len() { if !u.columns[c].filter { want_again(pool, url, u, c, mut out) } }
+    out
 }
 
 priv fn open_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { ScanError } {
