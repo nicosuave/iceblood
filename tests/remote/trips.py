@@ -57,8 +57,8 @@ def waves():
         if t-last>DELAY*.98: waits.append([]); last=t
         waits[-1].append(p)
     return waits
-def run(sql,*more):
-    LOG.clear(); r=subprocess.run([BIN,'--folder','s3://wh',*more,sql],capture_output=True,text=True,env=ENV)
+def run(sql,*more,folder='s3://wh'):
+    LOG.clear(); r=subprocess.run([BIN,'--folder',folder,*more,sql],capture_output=True,text=True,env=ENV)
     if r.returncode: raise SystemExit(f'FAILED {sql}\n{r.stderr}')
     waits=waves()
     before=next(i for i,w in enumerate(waits) if any('/data/' in p for p in w))
@@ -92,6 +92,13 @@ want=[]
 for i in range(3):
     t=mk(f'side{i}',pa.table({'a':pa.array([0],pa.int64()),'b':pa.array([0],pa.int64())}).slice(0,0)); x=np.random.default_rng(i).integers(0,1<<40,(2,3000000)); t.append(pa.table({'a':x[0],'b':x[1]})); pin(t); want.append(f'{x[0][x[1]%7!=i].sum()},{(x[1]%7!=i).sum()}')
 TOGETHER=Together([f'side{i}' for i in range(3)]); a,w,_=run(' union all '.join(f'(select sum(a),count(b) from side{i} where b%7<>{i})' for i in range(3))); check('three scans: answer',sorted(a),sorted(want)); check('three scans: columns requested together',len(TOGETHER.came)==3 and not TOGETHER.late,True); TOGETHER=None
+# Deletion vectors come with the footers of their files, and both during the scan before, also where the filter leaves out manifests.
+make="create table s (d date); insert into s values (date '2026-01-05'), (date '2026-01-06'); create table v (d date, a bigint, b varchar) partitioned by (d) with ('format-version'='3');"
+make+=''.join(f"insert into v select date '2026-01-0{k}', i, 'x' || i from range(1000) r(i);" for k in range(1,8))+"delete from v where a % 10 = 3;"
+run_all(make,R+'made'); subprocess.run([sys.executable,os.path.join(os.path.dirname(os.path.abspath(__file__)),'to_store.py'),R+'made',R+'wv','s3://wv'],check=True)
+left=[i for i in range(1000) if i%10!=3]
+LISTS=False; a,_,_=run("select sum(a),count(b) from v where d >= date '2026-01-03'",folder='s3://wv'); w=waves(); check('deletion vectors: answer',a,[f'{sum(left)*5},{len(left)*5}']); check('deletion vectors: waits from the first of them on',len(w)-next(i for i,x in enumerate(w) if any('.puffin' in p for p in x)),1)
+a,w,_=run("select sum(a),count(b) from v join s on v.d = s.d where v.d >= date '2026-01-03'",folder='s3://wv'); check('deletion vectors of a second scan: answer',a,[f'{sum(left)*2},{len(left)*2}']); check('deletion vectors of a second scan: waits for data',len(waves())-w,1); LISTS=True
 # Views of plain files, and a view of those, whose files are looked for together. Making each takes a wait too.
 os.makedirs(R+'wh/plain')
 for i in range(4): pq.write_table(pa.table({'a':pa.array(range(i*1000,(i+1)*1000),pa.int64())}),R+f'wh/plain/p{i}.parquet')
@@ -123,7 +130,7 @@ try:
     a,_=ask(port,q); check('no hint: answer',a,['1999002,2002']); a,w=ask(port,q); check('no hint, again: answer',a,['1999002,2002']); check('no hint, again: waits',len(w),1)
     t.append(more); a,_=ask(port,q); check('no hint, a new version: answer',a,['1999003,2003'])
     # Cached metadata, uncached data: validation and the data read share one round trip.
-    LISTS=False; t=table('wide',1,600000); ask(port,'select count(*),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
+    LISTS=False; t=table('wide',1,600000); ask(port,'select count(b),1 from wide'); a,w=ask(port,'select sum(length(b)),1 from wide'); check('opened, not read: answer',a,[f'{sum(len(f"x{i}") for i in range(600000))},1']); check('opened, not read: waits',len(w),1); LISTS=True
     # Parquet file overwritten in place.
     f="read_parquet('s3://wh/plain/p0.parquet')"; q=f'select sum(a),count(*) from {f}'; a,_=ask(port,q); check('a file: answer',a,total(1000)); a,w=ask(port,q); check('a file, again: answer',a,total(1000)); check('a file, again: waits',len(w),1)
     pq.write_table(pa.table({'a':pa.array([7]*1000,pa.int64())}),R+'wh/plain/p0.parquet'); a,_=ask(port,q); check('a file written over: answer',a,['7000,1000'])
@@ -145,4 +152,8 @@ os.utime(d+'snap-1-0-00000000-0000-4000-8000-000000000000.avro',(time.time()+60,
 a,w,_=run(Q.format('few')); check('a wrong newest list: answer',a,total(5000)); check('a wrong newest list: waits before data',w,1)
 LISTS=False
 for n,rows,waits in ('one',1000,3),('few',5000,4): a,w,_=run(Q.format(n)); check(f'{n} without listing: answer',a,total(rows)); check(f'{n} without listing: waits before data',w,waits)
+# Metadata has these counts: the footers of the files aren't read, and for a whole table no manifest either.
+for q,n in ('count(*) from few',0),('count(*) from few where a>=0',5),('count(a) from few',5):
+    LOG.clear(); a=run_all('select '+q); check(f'{q}: answer',a,['5000']); paths=[p.split('?')[0] for w in waves() for p in w]
+    check(f'{q}: data files read',sum('/data/' in p for p in paths),0); check(f'{q}: manifests read',sum(p.endswith('.avro') and 'snap-' not in p for p in paths),n)
 shutil.rmtree(ROOT); sys.exit(bad>0)

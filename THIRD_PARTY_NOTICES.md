@@ -31,7 +31,8 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 | `pkg/exec/odds.blood` | Hash functions, byte-size parsing, path functions: `hash.cpp`, `string_util.cpp`, `path.cpp` |
 | `pkg/exec/points.blood` | LTTB and window `FILL`: `lttb.cpp`, `window_value_function.cpp` |
 | `pkg/exec/spread.blood` | Update, merge and finalize formulas of the statistical aggregates |
-| `pkg/exec/time_text.blood` | `STRFTIME` and `STRPTIME`: `strftime_format.cpp` |
+| `pkg/exec/time_text.blood`, `pkg/exec/moment_forms.blood` | `STRFTIME` and `STRPTIME`: `strftime_format.cpp` |
+| `pkg/exec/moment_read.blood` | Casts from text to dates, times and timestamps: `date.cpp`, `time.cpp`, `timestamp.cpp` |
 | `pkg/json/change.blood` | JSON comparison, containment, merge patch: DuckDB's JSON extension |
 
 ## {fmt}

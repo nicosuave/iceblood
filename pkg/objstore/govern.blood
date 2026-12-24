@@ -1,0 +1,174 @@
+/// Keeps a process near a query's memory limit, going by what the system says that it holds.
+///
+/// Operators spill by what they count themselves: tables, hash tables and strings. Read buffers, bitmaps of deleted rows,
+/// decoded pages, buffers that double, and what the allocator keeps after `free` come on top. So a task beside the query
+/// samples the process's private memory, and takes in this order, until it is below the limit again: freed blocks from the
+/// allocator, bytes from the block cache, and what workers gathered, which they then spill early. What still grows after
+/// that can't spill, and the query fails.
+namespace objstore
+
+/// What the governor and the query tell each other.
+pub struct Gauge {
+    /// The bytes that the statement may hold with the block cache, or `u64.MAX` for no limit.
+    priv limit: std.sync.Atomic<u64>,
+    /// The most it was seen to hold since then, and of that the block cache.
+    priv peak: std.sync.Atomic<u64>,
+    priv cached: std.sync.Atomic<u64>,
+    /// Set while workers should spill what they have.
+    priv tight: std.sync.Atomic<bool>,
+    /// What it held when it was given up, or 0.
+    priv spent: std.sync.Atomic<u64>,
+    /// Directories of the statement's temporary files.
+    priv dirs: std.sync.Mutex<Vec<str>>,
+    /// Has a permit once the governor's task should end.
+    priv over: std.sync.Semaphore,
+}
+
+fn Gauge.new() -> Gauge {
+    Gauge {
+        limit: std.sync.Atomic.new(std.u64.MAX), peak: std.sync.Atomic.new(0u64), cached: std.sync.Atomic.new(0u64),
+        tight: std.sync.Atomic.new(false), spent: std.sync.Atomic.new(0u64), dirs: std.sync.Mutex.new<Vec<str>>([]), over: std.sync.Semaphore.new(0),
+    }
+}
+
+fn Gauge.close(move g: Gauge) {
+    let Gauge { dirs, limit: _, peak: _, cached: _, tight: _, spent: _, over: _ } = move g
+    let _ = dirs.into_inner()
+}
+
+/// What a statement may hold beyond its limit where nothing more can be spilled or dropped, besides a quarter of it: the
+/// buffers of the workers and connections, however little there is to gather.
+priv const GRACE: u64 = 536_870_912
+
+/// Between two samples, and between two times that the allocator gives back what it kept, which takes it a while.
+priv const GOVERN_NS: u64 = 10_000_000
+priv const TRIM_EVERY: u64 = 20
+/// The same past the limit and its grace, where time matters more.
+priv const TRIM_LOST: u64 = 3
+
+/// So many samples past the limit and its grace, each after a trim, end the statement.
+priv const STRIKES: u64 = 3
+
+/// What to do about a sample.
+@derive(Copy, Eq, Show)
+priv struct Verdict {
+    /// The most that the block cache may hold.
+    priv cache: u64,
+    /// Whether the allocator should give back freed blocks.
+    priv trim: bool,
+    priv tight: bool,
+    /// Whether it is so much that the statement should fail, if this goes on.
+    priv lost: bool,
+}
+
+/// `held` is what the process holds, `cached` the block cache's part of it, and `most` the cache's configured size.
+priv fn judge(held: u64, cached: u64, limit: u64, most: u64) -> Verdict {
+    if limit == std.u64.MAX { return Verdict { cache: most, trim: false, tight: false, lost: false } }
+    let rest: u64 = std.u64.saturating_sub(held, cached)
+    // The cache gets what the statement leaves of nine tenths, so that it gives way before anything has to be spilled.
+    let cache: u64 = std.num.min(most, std.u64.saturating_sub(limit / 10 * 9, rest))
+    let high: bool = held > limit / 10 * 9
+    Verdict { cache: cache, trim: high, tight: high && rest > limit / 10 * 8, lost: rest > std.u64.saturating_add(limit / 4 * 5, GRACE) }
+}
+
+/// Sets the limit of the statement that starts now, for all that the process holds, the block cache included. Returns
+/// what operators may gather of it: all but the cache's size, and three quarters at least, since the cache gives way.
+pub fn Pool.limit_memory(p: Pool, bytes: u64) -> u64 {
+    p.gauge.spent.store(0, .Relaxed)
+    p.gauge.tight.store(false, .Relaxed)
+    p.gauge.peak.store(0, .Relaxed)
+    p.gauge.cached.store(0, .Relaxed)
+    p.gauge.dirs.with(|mut d: Vec<str>| { d.clear() })
+    p.gauge.limit.store(bytes, .Release)
+    if bytes == std.u64.MAX { bytes } else { std.num.max(bytes / 4 * 3, std.u64.saturating_sub(bytes, p.cfg.cache_bytes)) }
+}
+
+/// Whether workers should spill what they have, however little of their share it is.
+pub fn Pool.tight(p: Pool) -> view std.sync.Atomic<bool> from { p } { p.gauge.tight }
+
+/// Why the statement was stopped, if that was for its memory.
+pub fn Pool.out_of_memory(p: Pool) -> Option<str> {
+    let held: u64 = p.gauge.spent.load(.Acquire)
+    if held == 0 { return .None }
+    let limit: u64 = p.gauge.limit.load(.Relaxed)
+    .Some("out of memory: ${held / 1_000_000} MB in use that can't be spilled, with a limit of ${limit / 1_000_000} MB. More of --memory allows more")
+}
+
+/// The most that the process was seen to hold since [[Pool.limit_memory]], and how much of that was the block cache.
+/// Zeros without a governor, or where the system doesn't say.
+pub fn Pool.peak_memory(p: Pool) -> (u64, u64) { (p.gauge.peak.load(.Relaxed), p.gauge.cached.load(.Relaxed)) }
+
+/// Notes a directory of temporary files, to be removed if the process has to end.
+pub fn Pool.spills_to(p: Pool, dir: str) { p.gauge.dirs.with(|mut d: Vec<str>| { d.push(dir.clone()) }) }
+
+/// What data files left in memory: ranges as they were read, and decompressed pages.
+priv fn Pool.cached(p: Pool) -> u64 { p.data.held() + p.pages[0].held() }
+
+/// Runs `body`, a statement on the pool, and holds it to its limit meanwhile.
+pub fn Pool.governed<R>(p: Pool, body: || -> R from {}) -> R needs { std.sys.Fs, std.tasks.Tasks, Memory } {
+    scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { p.govern() }
+        let out: R = body()
+        p.gauge.over.release(1)
+        beside.join_ok()
+        move out
+    }
+}
+
+priv fn Pool.govern(p: Pool) needs { std.sys.Fs, Memory } {
+    let (since, strikes): (u64, u64) = (TRIM_EVERY, 0)
+    loop {
+        let held: u64 = Memory.held()
+        if held > 0 {
+            let limit: u64 = p.gauge.limit.load(.Acquire)
+            let cached: u64 = std.num.min(p.cached(), held)
+            let v: Verdict = judge(held, cached, limit, p.cfg.cache_bytes)
+            p.squeeze(v.cache)
+            since += 1
+            if v.trim && since >= (if v.lost { TRIM_LOST } else { TRIM_EVERY }) {
+                Memory.give_back(0)
+                since = 0
+                held = Memory.held()
+                cached = std.num.min(p.cached(), held)
+                v = judge(held, cached, limit, p.cfg.cache_bytes)
+                strikes = if v.lost { strikes + 1 } else { 0 }
+                if strikes >= STRIKES && !p.stopped() {
+                    p.gauge.spent.store(held, .Release)
+                    p.halt.store(true, .Release)
+                }
+            }
+            p.gauge.tight.store(v.tight, .Relaxed)
+            let spent: u64 = p.gauge.spent.load(.Relaxed)
+            // Told to stop, it went on. Merging and sorting don't look at the flag, and may take all the memory there is.
+            if spent > 0 && held > spent + std.num.max(limit / 4, GRACE / 2) {
+                for d in p.gauge.dirs.with(|mut d: Vec<str>| -> Vec<str> { d.clone() }) { std.sys.Fs.remove_tree(d) ?? () }
+                Memory.give_up(p.out_of_memory() ?? "")
+            }
+            if held > p.gauge.peak.load(.Relaxed) {
+                p.gauge.peak.store(held, .Relaxed)
+                p.gauge.cached.store(cached, .Relaxed)
+            }
+        }
+        if p.gauge.over.acquire_timeout(1, std.time.nanos(GOVERN_NS)) { return }
+    }
+}
+
+/// Lets the caches of data files hold `most` bytes between them.
+priv fn Pool.squeeze(p: Pool, most: u64) {
+    if p.data.set_limit(most) { p.pages[0].set_limit(std.u64.saturating_sub(most, p.data.held())) }
+}
+
+test "the cache gives way before anything has to be spilled, and the query fails last" {
+    let gb: u64 = 1_000_000_000
+    // Room for both.
+    assert judge(3 * gb, 2 * gb, 10 * gb, 4 * gb) == Verdict { cache: 4 * gb, trim: false, tight: false, lost: false }
+    // The query needs more: the cache gets what it leaves.
+    assert judge(9 * gb, 3 * gb, 10 * gb, 4 * gb) == Verdict { cache: 3 * gb, trim: false, tight: false, lost: false }
+    assert judge(10 * gb, 3 * gb, 10 * gb, 4 * gb) == Verdict { cache: 2 * gb, trim: true, tight: false, lost: false }
+    // Nothing of the cache is left to give.
+    assert judge(10 * gb, 0, 10 * gb, 4 * gb) == Verdict { cache: 0, trim: true, tight: true, lost: false }
+    assert judge(14 * gb, 0, 10 * gb, 4 * gb).lost
+    // Little limits leave room to work in.
+    assert !judge(500_000_000, 0, 1_000_000, 4 * gb).lost
+    assert judge(20 * gb, 4 * gb, std.u64.MAX, 4 * gb) == Verdict { cache: 4 * gb, trim: false, tight: false, lost: false }
+}
