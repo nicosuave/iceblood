@@ -3,6 +3,10 @@
 iceblood, [Quixote](https://quixote.sh) 0.5.1 and DuckDB 2.0.1 executing identical SQL over the same local Parquet files, 2026-12-24. Quixote reads neither object
 stores nor Iceberg tables, so this comparison excludes both.
 
+> [!WARNING]
+> The first-run columns on this page overstate iceblood's speedup. The harness let Quixote and DuckDB import `pyarrow` inside the first timed run, and iceblood has no
+> such cost. They will be replaced by a rerun. The warm columns are not affected.
+
 ## Results
 
 Geometric mean speedup of iceblood, and the number of queries on which it is slower, over the queries that both engines answer:
