@@ -81,8 +81,9 @@ sort 1 keys
 | `counted`, `answered` | Rows satisfied from metadata or search indexes without reading data pages |
 | `requests`, `bytes` | Object-store requests issued and bytes transferred |
 | `max_inflight`, `bulk_limit` | Peak requests in flight, summed over workers, and the current limit on concurrent bulk requests, in connections |
-| `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 | `retries`, `throttles`, `timeouts`, `hedges`, `hedge_wins` | Transient storage errors, speculative hedged requests issued for slow responses, and how many of those finished first |
+| `races`, `race_wins` | Second connections dialed beside one that was not answered, and how often another connection was ready first |
+| `lookups`, `lookup_ns` | DNS lookups, and the duration of the longest |
 | `send_wait_ns`, `limit_wait_ns`, `away_ns` | Longest time a request waited before it left, the longest wait for the limit on bulk requests within that, and longest time a worker stayed away from connections in use |
 
 ## Request concurrency
@@ -107,7 +108,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on measured store throughput), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`) |
+| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`) |
 
 ## Caching
 
@@ -132,7 +133,7 @@ Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
 
-Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least three quarters of the limit. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows.
+Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows.
 
 - **Out of memory**: A query fails with `out of memory` once it holds 125% of the limit plus 512 MB beside the cache. If it goes on growing, in a merge that can't be interrupted, the process removes its temporary files and exits.
 - **Overshoot**: Each worker holds at least one decompressed page and the row group it reads. With pages of 100 MB, plan for about 500 MB per worker.
