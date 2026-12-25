@@ -30,11 +30,13 @@ SELECT * FROM glob('data/*');
 | `union_by_name` | Merges files with differing schemas: missing columns produce `NULL`, and differing types widen to a common supertype, also inside lists, maps and structs, whose fields are matched by name. Reads footers from all matching files upfront |
 | `schema` | Names, types and defaults of the columns, found by field id or by name ([below](#given-schemas)) |
 | `hive_partitioning` | Explicitly enable/disable Hive partition columns (default: enabled automatically if all files share the same partition keys) |
-| `hive_types`, `hive_types_autocast` | Specify explicit Hive partition column types (e.g. `{'year': INTEGER}`) and control automatic type inference for unspecified partition columns |
+| `hive_types`, `hive_types_autocast` | Specify explicit Hive partition column types (e.g. `{'year': INTEGER}`): whole numbers of up to 64 bits, `VARCHAR`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `BOOLEAN` and control automatic type inference for unspecified partition columns |
 | `binary_as_string` | Treat untyped Parquet `BYTE_ARRAY` columns as `VARCHAR` instead of `BLOB` |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
 Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
+
+As in DuckDB, a column whose name an earlier one has in any case gets a number: `a`, `A`, `a` are read as `a`, `A_1`, `a_2`. `"a.b"` is the column of that name, and `a.b` the field `b` of the struct `a`.
 
 ### Given schemas
 
@@ -103,7 +105,7 @@ COPY sales.orders FROM 'orders.parquet';
 - **Integer columns of different widths**: Without `union_by_name`, every file is read with the types of the first one, and a later file with a value outside that range raises an error.
 - **Older timestamps**: `INT64` columns that have only the converted type `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`, which doesn't say what they are relative to, are read as `TIMESTAMP`, as in DuckDB.
 - **Types that don't fit their storage**: A column whose annotation the format doesn't allow for its physical type, such as `TIMESTAMP_MICROS` on `INT32`, can't be read. The other columns of the file can.
-- **Times of day**: `TIME` columns adjusted to UTC are read as `TIMETZ` at `+00` and those in nanoseconds as `TIME_NS`. A value before 00:00:00 or after 24:00:00 fails the query.
+- **Times of day**: `TIME` columns adjusted to UTC are read as `TIMETZ` at `+00` and those in nanoseconds as `TIME_NS`. A value before 00:00:00 or after 24:00:00 fails the query. `COPY` writes both back as such columns; Parquet has no place for the zone, so a `TIMETZ` is written as the time that it is in UTC.
 - **Decimals**: Those with more than 38 digits are read as `DOUBLE`. A column whose scale is negative or above its precision can't be read.
 - **Unsupported Parquet types**: `INTERVAL` columns cannot be read.
 - **Streaming**: Row groups are encoded and written while the query runs, so a scan, filter, join or `UNION ALL` of these holds at most one row group per thread in memory, of up to 256 MB before encoding. Encoded row groups waiting for the disk or the store take up to an eighth of `--memory`; workers pause beyond that. With `partition_by`, rows wait per partition until they fill a row group, in up to a quarter of `--memory`, and up to 8 tasks write files, each for partitions of its own. `partition_by` on a nested, `BLOB`, `BIT`, `ENUM`, `INTERVAL` or `TIMETZ` column or together with `ORDER BY`, `per_thread_output` with `ORDER BY`, `variant` columns, and `overwrite` or `overwrite_or_ignore` into a non-empty directory collect the result first. So does a result with a number that outgrows its column's 64 bits or decimal precision: the query then runs a second time to find the wider type.

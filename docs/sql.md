@@ -88,10 +88,10 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | Type | In queries | Iceberg column (`CREATE TABLE`, CTAS) | Parquet column (`COPY`) |
 |---|---|---|---|
 | `BOOLEAN`, `BIGINT`, `DOUBLE`, `FLOAT` | Yes | Same type | Same type |
-| `TINYINT`, `SMALLINT`, `INTEGER` | Yes | `INTEGER` | `INTEGER` |
-| `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | `INTEGER` |
-| `UINTEGER` | Yes | `BIGINT` | `BIGINT` |
-| `UBIGINT` | Yes | `DECIMAL(20, 0)` | `DECIMAL(20, 0)` |
+| `INTEGER` | Yes | Same type | Same type |
+| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | Same type |
+| `UINTEGER` | Yes | `BIGINT` | Same type |
+| `UBIGINT` | Yes | `DECIMAL(20, 0)` | Same type |
 | `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
 | `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
@@ -101,7 +101,8 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
 | `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
-| `TIME_NS`, `TIMETZ` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `TIME_NS` | Yes | `VARCHAR`, declared | Same type |
+| `TIMETZ` | Yes | `VARCHAR`, declared | Same type, at `+00` |
 | `INTERVAL` | Yes | `VARCHAR`, declared | Error |
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
 | `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |

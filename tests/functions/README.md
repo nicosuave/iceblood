@@ -33,6 +33,8 @@ under `iceblood-functions` in the temporary directory.
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
+| `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
+| `repeated_names.py BINARY [--seed N] [--files N]` | Parquet files in which columns share a name, or are called like another's field: names, rows, filters and pairs of files. Needs `pyarrow`. |
 | `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |
