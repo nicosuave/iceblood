@@ -1,6 +1,6 @@
 # SQL reference
 
-iceblood implements a DuckDB-compatible SQL dialect. This page covers statements, session state, data types, row pattern matching, `VARIANT` and spatial types, differences from DuckDB, and unsupported features. See [Queries](queries.md) for the clauses of `SELECT`, the [function list](functions-list.md) for all built-in functions and [Functions](functions.md) for behavioral differences.
+iceblood implements a DuckDB-compatible SQL dialect. This page covers statements, session state, data types, row pattern matching, `VARIANT` and spatial types, differences from DuckDB, and unsupported features. See [Queries](queries.md) for the clauses of `SELECT`, the [function index](functions-list.md) for all built-in functions and [Differences from DuckDB](functions.md) for behavioral differences.
 
 Multiple semicolon-separated statements can be passed in a single CLI invocation or `--file` script.
 

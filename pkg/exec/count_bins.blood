@@ -29,6 +29,8 @@ pub enum Shares {
     Rows
     Counts(u64)
     Sums(u64)
+    /// Pairs of a group and a distinct value, which other workers may have too.
+    Pairs(u64)
 }
 
 @inline
@@ -37,6 +39,7 @@ pub fn Part.shares(x: Part, from: Shares) -> [i64] from { x } {
         .Rows => x.rows[0..x.rows.len()],
         .Counts(s) => if x.states[s].counted { x.states[s].count[0..x.states[s].count.len()] } else { x.rows[0..x.rows.len()] },
         .Sums(s) => x.states[s].a[0..x.states[s].a.len()],
+        .Pairs(_) => x.pairs[0..x.pairs.len()],
     }
 }
 
@@ -44,7 +47,7 @@ pub fn Part.shares(x: Part, from: Shares) -> [i64] from { x } {
 priv fn Prog.shares_of(p: Prog, i: u64) -> Option<Shares> {
     let a: view AggOut = p.aggs[i]
     let .Some(s) = a.state else { return if a.kind == .Count { .Some(.Rows) } else { .None } }
-    if a.kind == .Count { return .Some(.Counts(s)) }
+    if a.kind == .Count { return .Some(if p.states[s].distinct { .Pairs(s) } else { .Counts(s) }) }
     if a.kind == .Sum && p.states[s].kind == .SumInt { .Some(.Sums(s)) } else { .None }
 }
 
@@ -55,7 +58,7 @@ pub fn Prog.decider(p: Prog) -> Option<(Shares, Option<i64>)> {
         if lo > 0 { if p.shares_of(i) is .Some(s) { return .Some((s, .Some(lo))) } }
     }
     // The first groups before a filter needn't be those after it.
-    if p.aggs.any(|a: AggOut| -> bool { a.keep is .Some(_) }) { return .None }
+    if p.aggs.any(|a: AggOut| -> bool { a.picks() }) { return .None }
     let .Some(b) = p.best else { return .None }
     let .Some(i) = p.best_at() else { return .None }
     let .Some(s) = p.shares_of(i) else { return .None }
@@ -97,6 +100,52 @@ priv fn Worker.weigh(w: Worker, from: Shares, want: u64) -> Weighed {
             if near.len() == room { out.floor = nth_most(mut near, want) }
         }
         if near.len() >= want { out.floor = nth_most(mut near, want) }
+    }
+    out
+}
+
+/// Counts the pairs of state `s` that each group has.
+@overflow(wrap)
+priv fn Part.count_pairs(mut x: Part, s: u64) {
+    x.pairs = Vec.filled<i64>(x.n, 0)
+    for g in x.states[s].seen[0].keys[0] { x.pairs[g.to_u64()] += 1 }
+}
+
+/// So many values of the groups with the most pairs are looked at.
+priv const SETTLED_VALUES: u64 = 1_048_576
+
+/// [[Worker.weigh]] for the pairs of state `s`. Workers may have the same values of a group, so only those of one table are sure to differ, and
+/// where nobody looked for equal pairs, those of the groups with the most are compared here. A few values too little only lower the floor.
+@overflow(wrap)
+priv fn Worker.weigh_pairs(w: Worker, s: u64, want: u64) -> Weighed {
+    let out = Weighed { floor: 0, total: 0, negative: false }
+    for x in w.parts {
+        out.total += x.states[s].seen[0].n
+        let sure: u64 = if x.loose { x.alone } else { x.n }
+        // The same string may have several numbers.
+        if want == 0 || sure < want || x.states[s].spec.names != .None { continue }
+        let first: Vec<u32> = best_places(x.pairs, sure, -1, want, true)
+        let least: i64 = std.i64.MAX
+        for g in first { least = std.num.min(least, x.pairs[g.to_u64()]) }
+        if first.len() < want || least <= out.floor { continue }
+        if x.states[s].unique {
+            let at: Vec<u32> = Vec.filled<u32>(x.n, NONE)
+            for i in 0..first.len() { at[first[i].to_u64()] = i.to_u32() }
+            let most: u64 = std.num.max(SETTLED_VALUES / want, 256)
+            let values: Vec<Vec<(i64, i64)>> = [[] for _ in first]
+            let seen: view Groups = x.states[s].seen[0]
+            for i in 0..seen.n {
+                let k: u32 = at[seen.keys[0][i].to_u64()]
+                if k != NONE && values[k.to_u64()].len() < most { values[k.to_u64()].push((seen.keys[1][i], if seen.keys.len() > 2 { seen.keys[2][i] } else { 0 })) }
+            }
+            for v in mut values {
+                v.sort()
+                let some: i64 = 0
+                for i in 0..v.len() { some += if i == 0 || v[i] != v[i - 1] { 1i64 } else { 0i64 } }
+                least = std.num.min(least, some)
+            }
+        }
+        out.floor = std.num.max(out.floor, least)
     }
     out
 }
@@ -226,7 +275,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         for x in w.parts {
             groups += x.n
             // An error of a group that is dropped would go missing.
-            if !x.states.all(|s: State| -> bool { s.sure(p.aggs) && !s.wide }) { return }
+            if !x.states.all(|s: State| -> bool { if s.spec.distinct { s.spec.kind == .Count && !s.marks } else { s.sure(p.aggs) && !s.wide } }) { return }
         }
     }
     if parts < 2 || groups < SPLIT_GROUPS { return }
@@ -237,7 +286,10 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         if bound > MAX_BOUND { return }
     }
     let want: u64 = if least is .Some(_) { 0 } else if p.best is .Some(b) { b.want } else { 0 }
-    let found: Vec<Weighed> = std.tasks.par_map<Worker, Weighed>(ws, |w: Worker| -> Weighed { w.weigh(from, want) })
+    if from is .Pairs(s) {
+        std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |_k: u64, mut some: [Worker]| { for q in 0..some[0].parts.len() { some[0].parts[q].count_pairs(s) } })
+    }
+    let found: Vec<Weighed> = std.tasks.par_map<Worker, Weighed>(ws, |w: Worker| -> Weighed { if from is .Pairs(s) { w.weigh_pairs(s, want) } else { w.weigh(from, want) } })
     let floor: i64 = least ?? 0
     let (total, likely): (u64, i64) = (0, 0)
     for f in found {
@@ -246,7 +298,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         total = std.u64.saturating_add(total, f.total)
         likely = std.i64.saturating_add(likely, f.floor)
     }
-    let looks: bool = least is .None && want * 2 * ws.len() <= MOST_LEADERS
+    let looks: bool = least is .None && !(from is .Pairs(_)) && want * 2 * ws.len() <= MOST_LEADERS
     if !looks { likely = floor }
     let bits: u64 = COUNT_BITS + if likely.to_u64() / 4 < total >> COUNT_BITS { MORE_BITS } else { 0 }
     // Most bins reach what the average one holds.
@@ -285,6 +337,9 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
         for sums in shares { add_bins(sums[at..at + bound.len()], mut bound.slice_mut(0, bound.len())) }
         for i in 0..bound.len() { if bound[i] >= enough { to[i >> 6] = to[i >> 6] | (1u64 << (i & 63)) } }
     })
+    // Distinct strings go by the numbers that they have.
+    let anew: Vec<bool> = used.clone()
+    for s in p.states { if s.distinct && s.names is .Own(d) { anew[d] = false } }
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |k: u64, mut some: [Worker]| {
         for q in 0..some[0].parts.len() {
             let at: Vec<u32> = reaching(bins[k][q], live)
@@ -296,7 +351,7 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
             some[0].parts[q] = move x
         }
         some[0].drop_empty()
-        for d in 0..used.len() { if used[d] { some[0].keep_strings(p, d) } }
+        for d in 0..used.len() { if anew[d] { some[0].keep_strings(p, d) } }
     })
 }
 

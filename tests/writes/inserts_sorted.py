@@ -3,7 +3,7 @@
     inserts_sorted.py ICEBLOOD [SEED [ROUNDS [ROWS]]]
 
 Each round makes a Parquet file of columns of all kinds, some with nulls, and inserts its rows sorted by random keys.
-The files are then read from front to back: the keys must come as DuckDB sorts them, and the rows must be the same.
+The files are then read in the order of their names: the keys must come as DuckDB sorts them, and the rows must be the same.
 From about a million rows on, rows are brought near their neighbours before they are written (exec/cluster.blood).
 """
 import glob, random, shutil, subprocess, sys, tempfile
@@ -33,10 +33,13 @@ for round in range(rounds):
     db.execute(f"copy (select {', '.join(f'({e})::{t} as {c}' for c, (t, e) in COLUMNS.items())} from (select i, {n} as n, ({h})::bigint as h from range({n}) r(i))) to '{dir}/in.parquet' (format parquet)")
     keys = rnd.sample([c for c in COLUMNS if c != "id"], rnd.choice([1, 1, 2, 3]))
     by = [f"{k} {rnd.choice(['asc', 'desc'])} nulls {rnd.choice(['first', 'last'])}" for k in keys]
-    memory = rnd.choice([4000, 4000, 300, 120])
-    sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}); insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
+    # With small files several of them grow at once, if there is memory for them.
+    memory = rnd.choice([12000, 4000, 300, 120])
+    size = rnd.choice([0, 100_000, 3_000_000, 20_000_000])
+    small = f" with ('write.target-file-size-bytes' = '{size}')" if size else ""
+    sql = f"create table t ({', '.join(f'{c} {t}' for c, (t, _) in COLUMNS.items())}){small}; insert into t select * from '{dir}/in.parquet' order by {', '.join(by)}"
     p = subprocess.run([ice, "--no-init", "--folder", dir, "--memory", str(memory), sql], capture_output=True, text=True)
-    what = f"{n} rows, {memory} MB, order by {', '.join(by)}"
+    what = f"{n} rows, {memory} MB, files of {size} bytes, order by {', '.join(by)}"
     if p.returncode:
         sys.exit(f"{what}\n{p.stderr}")
     files = sorted(glob.glob(f"{dir}/t/data/**/*.parquet", recursive=True))

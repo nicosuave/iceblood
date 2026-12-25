@@ -13,6 +13,8 @@ def gen():
     if R.random()<.2: same.append(R.choice(['a.k>4','a.g=2','a.m<50']))
     if R.random()<.15: inner.append(R.choice(['b.k>4','b.g=2','b.m<50']))
     dim=R.choice([f'd.id<{R.randrange(1,12)}',f"d.s='a' and d.id<40",f'd.id in (3,5,8,{R.randrange(20)})',f'd.g=1 and d.id<30'])
+    # More keys than are compared one by one, and still few of those in t5.
+    if t=='t5' and R.random()<.4: d='t3'; dim=f'd.id%{R.choice([2,5,20])}=0'
     if R.random()<.4: d=f'(select distinct {dk}, min(g) g from {d} d where {dim} group by {dk})'; dim='true'
     agg=R.choice(['avg(b.m)','avg(b.x)','min(b.id)','max(b.m)*0.5','count(*)/2','sum(b.m)/3','count(b.s)','avg(b.id)']); lhs=R.choice(['a.m','a.x','a.id','a.g'])
     pick=R.choice(['count(*), sum(a.m), min(a.s)','a.id, a.m, a.s, a.d','count(*), max(a.x), sum(a.id)','a.id, a.k, d.g','sum(a.m)/7.0, count(a.ts)'])

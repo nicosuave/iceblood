@@ -1,0 +1,88 @@
+/// `GROUP BY k ORDER BY k LIMIT n`: the `n`-th distinct key so far bounds the scan of the key's table, alone or below joins.
+/// DuckDB's `TOP_KEY_FILTER` (#28809) does it above the scan.
+///
+/// Safeguards: no `HAVING` (`.Filter` stops recursion), no `GROUPING SETS`, `ORDER BY` prefix must match a `GROUP BY`
+/// key (not an aggregate), total ordering only (excludes unsorted `NaN` floats), and for joins the bound is tightened
+/// strictly from post-join surviving rows in `pkg/exec/top_key.blood`.
+namespace engine
+
+/// How many times as many values as are wanted a key must have for it to be worth looking for the first ones.
+priv const MORE_VALUES: f64 = 4.0
+
+/// Maximum `limit + offset` for `first_groups` distinct-key pruning.
+priv const MAX_LEADING_WANT: u64 = 65_536
+
+/// `p`, whose first `want` rows by `key` and maybe more are asked for, with the groups it is made of in a
+/// table, if they come from a scan (alone or through eligible inner/left joins) and `key` is a grouping key.
+priv fn first_groups(mut r: Runner, p: Plan, key: exec.SortKey, want: u64, pool: objstore.Pool) -> Plan
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if want == 0 || want > MAX_LEADING_WANT { return p.clone() }
+    match p {
+        .Project { input, items } => {
+            let below: exec.SortKey = key.clone()
+            for (id, e) in items {
+                if id != key.id { continue }
+                if e.op != .Col { return p.clone() }
+                below.id = e.v.to_u64()
+            }
+            p.over([first_groups(mut r, input, below, want, pool)?])
+        }
+        .Aggregate { input, agg } => {
+            if agg.sets.len() > 0 || agg.grouping.len() > 0 { return p.clone() }
+            let mine: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in agg.keys if id == key.id]
+            if mine.len() == 0 { return p.clone() }
+            // Require total ordering (exclude unsorted NaN floats, nested, interval, null).
+            let t: exec.Type = mine[0].1.typ
+            if !(is_whole(t) || t == .Text) { return p.clone() }
+            // The first keys of a small table, found alone, also filter the scans of the others.
+            if lone_scan(input) is .None {
+                let first: Plan = first_joined(mut r, p, key, want, pool)?
+                if first is .Stored { .. } { return first }
+            }
+            if !can_lead_input(input, mine[0].1) { return p.clone() }
+            if quiet_guess(mut r, .Aggregate { input: input.clone(), agg: AggInfo { keys: move mine, aggs: [] } }) < MORE_VALUES * want.to_f64() { return p.clone() }
+            if lone_scan(input) is .None { r.trace.push("groups with a running bound for the first $want keys") }
+            .Stored { table: aggregate(mut r, input, agg, [], .Some(exec.Leading { key: key.clone(), want: want }), pool)?, ids: p.outputs() }
+        }
+        _ => p.clone(),
+    }
+}
+
+/// Whether `input` under an aggregate can benefit from a `Leading` top-K distinct-key bound on `key_expr`:
+/// a lone scan, or an inner/left/semi/anti join whose preserved side supplies the scan (no RIGHT/FULL join,
+/// and for LEFT joins `key_expr` comes from the preserved/left side).
+priv fn can_lead_input(p: Plan, key_expr: exec.Ex) -> bool {
+    if lone_scan(p) is .Some(_) { return true }
+    match p {
+        .Filter { input, .. } => can_lead_input(input, key_expr),
+        .Project { input, items } => {
+            let mapped: exec.Ex = inline_project_expr(key_expr, items)
+            can_lead_input(input, mapped)
+        }
+        .Region { inner } => {
+            if inner.hung.any(|h: Hung| -> bool { h.join.keeps_right() }) { return false }
+            if !inner.parts.any(|q: Plan| -> bool { lone_scan(q) is .Some(_) }) { return false }
+            let has_left: bool = inner.hung.any(|h: Hung| -> bool { h.join.kind == .Left })
+            if has_left {
+                let preserved: Vec<u64> = []
+                for q in inner.parts { preserved.append_copy(q.outputs()) }
+                if !key_expr.within(preserved) { return false }
+            }
+            true
+        }
+        .Join { left, right, join } => {
+            if join.keeps_right() || join.lone { return false }
+            if join.kind == .Left && !key_expr.within(left.outputs()) { return false }
+            lone_scan(left) is .Some(_) || (join.kind == .Inner && lone_scan(right) is .Some(_))
+        }
+        _ => false,
+    }
+}
+
+/// Replaces column references in `e` defined by `items` with their underlying expressions.
+priv fn inline_project_expr(e: exec.Ex, items: Vec<(u64, exec.Ex)>) -> exec.Ex {
+    let from: Vec<u64> = [id for (id, _) in items]
+    let to: Vec<exec.Ex> = [x.clone() for (_, x) in items]
+    e.replace(from, to)
+}

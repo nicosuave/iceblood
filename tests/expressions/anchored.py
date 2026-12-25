@@ -5,8 +5,8 @@ import duckdb
 
 BIN, SEED, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 rnd = random.Random(SEED)
-PARTS = ['https?://', r'(?:www\.)?', '([^/]+)', '/', '.*', '(.*)', '$', '[^/]*', '(www|m)', r'\.', '[a-z]+', '([a-z0-9-]*)', '(:[0-9]{2,4})?', r'(\?.*)?', '[^?]*', '(?:a|b|é)', '([é-ü]+)?', '.+?', r'\d{2}', '(x)?', r'\w+', r'\s*', '(?i:HTTP)', '((a)|b)+']
-PIECES = ['http://', 'https://', 'www.', 'm.', 'example.com', 'é.ru', '/', '/a/b', '?q=1', ':80', '\n', 'x', 'ab', 'ü', 'HTTP', '', '12', ' ', '日本']
+PARTS = ['https?://', r'(?:www\.)?', '([^/]+)', '/', '.*', '(.*)', '$', '[^/]*', '(www|m)', r'\.', '[a-z]+', '([a-z0-9-]*)', '(:[0-9]{2,4})?', r'(\?.*)?', '[^?]*', '(?:a|b|é)', '([é-ü]+)?', '.+?', r'\d{2}', '(x)?', r'\w+', r'\s*', '(?i:HTTP)', '((a)|b)+', '(a|xb?)*?', '(www|/)', 'a.*1', 'x+']
+PIECES = ['http://', 'https://', 'www.', 'm.', 'example.com', 'é.ru', '/', '/a/b', '?q=1', ':80', '\n', 'x', 'ab', 'ü', 'HTTP', '', '12', ' ', '日本', 'x' * 40, 'a' * 20 + 'é' + 'b' * 20]
 con = duckdb.connect()
 place = os.path.join(tempfile.mkdtemp(), 't.parquet')
 texts = sorted({''.join(rnd.choice(PIECES) for _ in range(rnd.randint(0, 7))) for _ in range(3000)})
@@ -16,7 +16,7 @@ con.execute(f"copy t to '{place}' (format parquet)")
 wrong = refused = matched = 0
 for _ in range(N):
     p = rnd.choice(['^', '^', '']) + ''.join(rnd.choice(PARTS) for _ in range(rnd.randint(1, 6)))
-    if rnd.random() < .4: p += '.*$'
+    p += rnd.choice(['', '', '.*$', '.*$', '.*', '(?s).*', '(?s).*$'])
     p = p.replace("'", "''")
     q = f"select i, regexp_replace(s, '{p}', '<\\0>'), regexp_matches(s, '{p}'), COLUMNS from '{place}' order by i"
     groups = p.count('(') - p.count('(?')
