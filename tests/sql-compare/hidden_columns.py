@@ -1,5 +1,5 @@
 """hidden_columns.py BINARY SEED N: random queries with filename, file_row_number, _row_id and _last_updated_sequence_number of Iceberg tables. After random
-inserts, updates, deletes and compactions, each table is copied into DuckDB with these as ordinary columns, and both get the same queries: filters, groupings,
+inserts, updates and deletes, each table is copied into DuckDB with these as ordinary columns, and both get the same queries: filters, groupings,
 joins by them and by the visible columns, windows, top-N, subqueries and unions. A star and NATURAL JOIN have to leave them out."""
 import csv, io, random, subprocess, sys, tempfile, duckdb
 B, SEED, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]); R = random.Random(SEED); C = R.choice
