@@ -53,8 +53,8 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Names are unique, in the whole history for Spark's sake | 1 2 3 | `spec:partition.unique-names`, `pkg/engine/alter_tests.blood` | does not apply |
 | Evolution: old files keep their spec | 1 2 3 | writes | foreign, duckdb |
 | Dropped source columns of old specs | 1 2 3 | writes | duckdb, metadata |
-| Sort orders: direction, null order, order 0 is unsorted | 1 2 3 | `spec:sort.fields`, `spec:sort.order-zero-unsorted`, `spec:file.sort-order-id` | not used by scans |
-| Rows of a file are in the order it claims | 1 2 3 | **None** here; `../writes` checks sorted inserts | does not apply |
+| Sort orders: direction, null order, order 0 is unsorted | 1 2 3 | `spec:sort.fields`, `spec:sort.order-zero-unsorted`, `spec:file.sort-order-id` | writes, foreign: `ORDER BY` |
+| Rows of a file are in the order it claims | 1 2 3 | `spec:file.rows-in-order`, `../writes` | trusted by `ORDER BY`: writes and foreign compare 68 orders a state |
 
 ## Manifests and manifest lists
 
