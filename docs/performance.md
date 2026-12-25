@@ -328,7 +328,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
-| `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other |
+| `together` | The groupings that the sides of a union end in run side by side, and so do the small inputs of a join that can't filter each other. A small input of a left or anti join is read along with the build side before it |
 | `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
 | `unique-keys` | A grouping by a column with another value in every row is left out, where one pass over a sorted column shows that |
 | `unread-keys` | Text keys that nothing above a grouping reads are only compared, not put in one table |
