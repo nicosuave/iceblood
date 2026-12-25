@@ -116,6 +116,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
+| Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
 
 Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
 
@@ -316,7 +317,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 - **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
 - **Approximate aggregates**: HyperLogLog with 4,096 registers and KLL quantile sketches ([sketch.blood](../pkg/exec/sketch.blood)).
 - **Sort**: On normalized key words. Small limits use a heap per worker; large ones derive a cutoff from a histogram of the keys and discard rows beyond it ([sort.blood](../pkg/exec/sort.blood), [cutoff.blood](../pkg/exec/cutoff.blood)).
-- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). A partition larger than memory is split into ranges of its first sort key, evaluated one after the other with counts, sums and the last few values carried over ([window_ranges.blood](../pkg/exec/window_ranges.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
+- **Windows**: Partitions are evaluated in parallel, and sliding frames incrementally ([window.blood](../pkg/exec/window.blood), [sliding.blood](../pkg/exec/sliding.blood)). A partition larger than memory is split into ranges of its first sort key, evaluated one after the other with counts, sums and the last few values carried over ([window_ranges.blood](../pkg/exec/window_ranges.blood)). Over wide rows, a chain of windows runs on a narrow view, so spilled rows are written once and neither partitioned nor rewritten ([narrow.blood](../pkg/exec/narrow.blood)). `MATCH_RECOGNIZE` is an operator of its own ([match.blood](../pkg/exec/match.blood)).
 
 ## Memory and spilling
 
