@@ -294,6 +294,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `kept-sides` | A limit over left joins also limits their left side |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `late-joins` | The first rows of an order are found before the joins that only add columns to them |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |

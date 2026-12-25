@@ -28,19 +28,19 @@ priv struct Waiting {
     priv last: u64,
 }
 
-priv fn Late.id(l: Late) -> u64 { l.path[l.path.len() - 1] }
+priv fn scan_id(l: Late) -> u64 { l.path[l.path.len() - 1] }
 
 /// `late` one operator further down, where `items` make the columns: those that are plain columns
 /// which nothing else reads.
 priv fn through(late: Vec<Late>, items: Vec<(u64, exec.Ex)>, others: Vec<exec.Ex>) -> Vec<Late> {
-    let ids: Vec<u64> = [l.id() for l in late]
+    let ids: Vec<u64> = [scan_id(l) for l in late]
     let read: Vec<u64> = []
     for e in others { want(mut read, e) }
     for (id, e) in items { if !ids.contains(id) || e.op != .Col { want(mut read, e) } }
     let out: Vec<Late> = []
     for l in late {
         for (id, e) in items {
-            if id != l.id() || e.op != .Col || read.contains(e.v.to_u64()) { continue }
+            if id != scan_id(l) || e.op != .Col || read.contains(e.v.to_u64()) { continue }
             let next: Late = l.clone()
             next.path.push(e.v.to_u64())
             out.push(move next)
@@ -53,10 +53,10 @@ priv fn through(late: Vec<Late>, items: Vec<(u64, exec.Ex)>, others: Vec<exec.Ex
 priv fn unread(late: Vec<Late>, all: Vec<exec.Ex>) -> Vec<Late> {
     let read: Vec<u64> = []
     for e in all { want(mut read, e) }
-    [l.clone() for l in late if !read.contains(l.id())]
+    [l.clone() for l in late if !read.contains(scan_id(l))]
 }
 
-/// The region under `p` with at most one aggregate between, and what of `late` can wait above it.
+/// The region under `p` with at most one aggregate between, and what of `late` nothing above it reads. Its joins may.
 priv fn find_late(p: Plan, late: Vec<Late>, grouped: bool) -> Option<(Region, Option<AggInfo>, Vec<Late>)> {
     if late.len() == 0 { return .None }
     match p {
@@ -72,11 +72,7 @@ priv fn find_late(p: Plan, late: Vec<Late>, grouped: bool) -> Option<(Region, Op
             let .Some((reg, _, found)) = find_late(input, through(late, agg.keys, others), true) else { return .None }
             .Some((move reg, .Some(agg.clone()), move found))
         }
-        .Region { inner } => {
-            let on: Vec<exec.Ex> = inner.all.clone()
-            for h in inner.hung { on.append_cloned(h.join.on) }
-            .Some((inner.clone(), .None, unread(late, on)))
-        }
+        .Region { inner } => .Some((inner.clone(), .None, late.clone())),
         _ => .None,
     }
 }
@@ -96,18 +92,38 @@ priv fn seems_settled(r: Runner, reg: Region, agg: AggInfo, ids: Vec<u64>, rows:
     false
 }
 
-/// The scans of `reg` that are big enough for some of `late` to wait, texts among them.
-priv fn pick_waiting(mut r: Runner, reg: Region, agg: Option<AggInfo>, late: Vec<Late>) -> Vec<Waiting> {
+/// Bytes that a worker decodes and looks up in a nanosecond, and what a second scan costs beside waiting for the first bytes.
+priv const DECODED: f64 = 1.0
+priv const RESCAN: f64 = 1_000_000.0
+/// Bytes of keys a row that are worth the two places that a group keeps for them.
+priv const PLACES_WORTH: f64 = 2.5
+
+/// Whether reading the numbers `ids` of `rows` rows costs more than another round of requests.
+priv fn worth_waiting(r: Runner, ids: Vec<u64>, rows: f64, grouped: bool, pool: objstore.Pool) -> bool {
+    let bytes: f64 = 0.0
+    for id in ids {
+        let bits: f64 = if r.known.lookup(id) is .Some(c) { std.f64.log2(std.num.max(c.distinct, 1.0)) } else { 0.0 }
+        bytes += std.num.min(bits / 8.0, 8.0)
+    }
+    if grouped && bytes < PLACES_WORTH { return false }
+    let net: objstore.TransportStats = pool.stats()
+    let arrive: f64 = if net.link_bps > 0 { rows * bytes / net.link_bps.to_f64() * 1e9 } else { 0.0 }
+    rows * bytes / DECODED / r.ctx.workers.to_f64() + arrive > (net.ttfb_ns.to_f64() + RESCAN) * 2.0
+}
+
+/// The scans of `reg` that are big enough for some of `late` to wait: texts, or enough numbers.
+priv fn pick_waiting(mut r: Runner, reg: Region, agg: Option<AggInfo>, late: Vec<Late>, pool: objstore.Pool) -> Vec<Waiting> {
     let out: Vec<Waiting> = []
     for i in 0..reg.parts.len() {
         let .Scan { table, ids, fields, filter, .. } = reg.parts[i] else { continue }
-        let mine: Vec<u64> = [l.id() for l in unread(late, filter)]
+        let mine: Vec<u64> = [scan_id(l) for l in unread(late, filter)]
         let wait: Vec<u64> = [k for k in 0..ids.len() if mine.contains(ids[k])]
         let texts: u64 = 0
         for k in wait { if r.columns[ids[k]].typ.is_bytes() { texts += 1 } }
-        if texts == 0 { continue }
+        if wait.len() == 0 { continue }
         let (rows, raw) = estimate(mut r, reg.parts[i])
         if rows < SMALL { continue }
+        if texts == 0 { if !worth_waiting(r, [ids[k] for k in wait], rows, agg is .Some(_), pool) { continue } }
         if agg is .Some(a) { if !seems_settled(r, reg, a, ids, raw) { continue } }
         let place: u64 = new_id(mut r, .Int)
         let (first, last): (u64, u64) = if agg is .Some(_) { (new_id(mut r, .Int), new_id(mut r, .Int)) } else { (place, place) }
@@ -193,23 +209,46 @@ priv fn broken(mut r: Runner, t: u64, ws: Vec<Waiting>, pool: objstore.Pool) -> 
     false
 }
 
+/// How many of the first of `keys` have to be known to find the first rows. Those after them wait too, if few rows tie in the
+/// first one.
+priv fn leading_keys(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, reg: Region, agg: Option<AggInfo>, late: Vec<Late>, pool: objstore.Pool) -> u64 {
+    if !keys.any(|k: exec.SortKey| -> bool { late.any(|l: Late| -> bool { l.out == k.id }) }) { return keys.len() }
+    let ws: Vec<Waiting> = pick_waiting(mut r, reg, agg, late, pool)
+    let n: u64 = keys.len()
+    while n > 1 && late.any(|l: Late| -> bool { l.out == keys[n - 1].id && ws.any(|w: Waiting| -> bool { w.ids.contains(scan_id(l)) }) }) { n -= 1 }
+    let (rows, _) = estimate(mut r, input)
+    let few: bool = if r.known.lookup(keys[0].id) is .Some(c) { c.bounded && c.distinct * TIED >= rows } else { false }
+    if few && keys[0..n].all(|k: exec.SortKey| -> bool { plain_order(r.columns[k.id].typ) }) { n } else { keys.len() }
+}
+
+/// How many rows with the same value of the first key are few enough, on average.
+priv const TIED: f64 = 4.0
+
+/// Whether rows `i` and `j` of table `t` have the same value in all of `keys`.
+priv fn ties(cx: exec.Context, t: u64, keys: Vec<exec.SortKey>, i: u64, j: u64) -> bool { keys.all(|k: exec.SortKey| -> bool { cx.value(t, i, k.id) == cx.value(t, j, k.id) }) }
+
 /// The table with rows `offset..offset + limit` of `input` in the order of `keys`, or `.None` when no
-/// column is worth reading last.
-priv fn joined_winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, pool: objstore.Pool) -> Option<u64>
+/// column is worth reading last. With `strict`, no key is.
+priv fn joined_winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: u64, offset: u64, strict: bool, pool: objstore.Pool) -> Option<u64>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
 {
     if keys.len() == 0 || limit > MOST_WINNERS { return .None }
-    let sorted: Vec<u64> = [k.id for k in keys]
-    let .Some((reg, agg, late)) = find_late(input, [Late { out: o, path: [o] } for o in input.outputs() if !sorted.contains(o)], false) else { return .None }
-    let ws: Vec<Waiting> = pick_waiting(mut r, reg, agg, late)
+    let .Some((reg, agg, found)) = find_late(input, [Late { out: o, path: [o] } for o in input.outputs() if o != keys[0].id], false) else { return .None }
+    let on: Vec<exec.Ex> = reg.all.clone()
+    for h in reg.hung { on.append_cloned(h.join.on) }
+    let late: Vec<Late> = unread(found, on)
+    let known: u64 = if strict { keys.len() } else { leading_keys(mut r, input, keys, reg, agg, late, pool) }
+    let sorted: Vec<exec.SortKey> = keys[0..known].to_vec()
+    late = [l.clone() for l in late if !sorted.any(|k: exec.SortKey| -> bool { k.id == l.out })]
+    let ws: Vec<Waiting> = pick_waiting(mut r, reg, agg, late, pool)
     if ws.len() == 0 { return .None }
     // What each result column that waits is in its scan.
     let from: Vec<(u64, u64)> = []
     let gone: Vec<u64> = []
     for l in late {
         for w in ws {
-            if !w.ids.contains(l.id()) { continue }
-            from.push((l.out, l.id()))
+            if !w.ids.contains(scan_id(l)) { continue }
+            from.push((l.out, scan_id(l)))
             want_ids(mut gone, l.path)
         }
     }
@@ -217,8 +256,18 @@ priv fn joined_winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limi
     let .Some(thin) = run_groups(mut r, with_places(input, gone, ws), ws, pool)? else { return .None }
     let kept: Vec<u64> = thin.outputs()
     let p: Pipe = lower(mut r, thin, [], pool)?
-    let t: u64 = finish(mut r, p, .Top { ids: kept.clone(), keys: keys.clone(), limit: limit, offset: offset }, pool)?
+    let enough: u64 = std.u64.saturating_add(limit, offset)
+    let (most, skip): (u64, u64) = if known < keys.len() { (with_spare(enough), 0) } else { (limit, offset) }
+    let t: u64 = finish(mut r, p, .Top { ids: kept.clone(), keys: sorted.clone(), limit: most, offset: skip }, pool)?
     r.ctx.load(t)?
+    // Rows that were cut off may come before some of these by the other keys if they tie with one that is wanted.
+    if known < keys.len() && r.ctx.rows(t) == most {
+        t = exec.sort(mut r.ctx, t, sorted, .None, 0)?
+        if ties(r.ctx, t, sorted, enough - 1, most - 1) {
+            r.trace.push("too many rows tie in the keys that were known")
+            return joined_winners(mut r, input, keys, limit, offset, true, pool)?
+        }
+    }
 
     let whole = Region { parts: [Plan.Stored { table: t, ids: kept.clone() }], hung: [], all: [], ids: [o for o in input.outputs() if kept.contains(o)] }
     for w in ws {
@@ -235,5 +284,5 @@ priv fn joined_winners(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limi
     }
     let all: Pipe = lower(mut r, .Project { input: .Region { inner: move whole }, items: move items }, [], pool)?
     let v: u64 = finish(mut r, all, .Collect { ids: input.outputs() }, pool)?
-    .Some(exec.sort(mut r.ctx, v, keys, .None, 0)?)
+    .Some(if known < keys.len() { exec.sort(mut r.ctx, v, keys, .Some(limit), offset)? } else { exec.sort(mut r.ctx, v, keys, .None, 0)? })
 }
