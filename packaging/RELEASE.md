@@ -2,7 +2,7 @@
 
 The [release workflow](../.github/workflows/release.yml) is started by hand. It builds `iceblood` for Linux (x86-64, ARM64), macOS (Apple Silicon) and Windows (x86-64), installs the Linux packages on Debian, Ubuntu, Rocky Linux and Fedora, opens the notebook window on macOS and Windows, and publishes the archives, `.deb` and `.rpm` files with their SHA-256 sums.
 
-1. Set the version in `pkg/version/version.blood` and merge that. A published version is never replaced.
+1. Set the version in `pkg/version/version.blood`, on main or on a branch for the release. A published version is never replaced. Afterwards main gets the next one with `-dev0` after it, such as `0.2.0-dev0`, which can't be published.
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
 3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit, of main or of a branch with fixes for a release, rather than the newest of main. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
 4. Sign, notarize and publish the notebook's Mac app of that run, see below.

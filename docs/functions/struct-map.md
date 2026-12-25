@@ -122,6 +122,17 @@ Position of the value in a struct with unnamed fields, from 1, or `NULL`.
 SELECT struct_position(row(10, 20, 30), 20);  -- 2
 ```
 
+### remap_struct
+
+`remap_struct(value ANY, target ANY, mapping STRUCT, defaults STRUCT) → ANY`
+
+The value as the type of `target`, whose own value doesn't matter. `mapping` gives each field of the target the name of the field that it is made from. For a nested field that is a row of the name and a mapping of its fields, in which the item of a list is called `list` and those of a map `key` and `value`. `defaults` has constants of the target's types for the fields without a source. Every field of the target needs one of the two; both `mapping` and `defaults` can be `NULL`.
+
+```sql
+SELECT remap_struct({'a': 1, 'b': 2}, NULL::STRUCT(x BIGINT, y VARCHAR), {'x': 'b'}, {'y': 'new'});  -- {'x': 2, 'y': new}
+SELECT remap_struct([{'a': 1}], NULL::STRUCT(x INTEGER)[], {'list': row('list', {'x': 'a'})}, NULL);  -- [{'x': 1}]
+```
+
 ## Maps
 
 ### map
