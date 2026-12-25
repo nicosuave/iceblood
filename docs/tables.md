@@ -204,6 +204,25 @@ TRUNCATE sales.regions;
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
 
+### Upserts with `ON CONFLICT`
+
+On a table with a [`PRIMARY KEY` or `UNIQUE` constraint](#constraints), `INSERT` can update the rows whose keys exist, or skip the new ones:
+
+```sql
+INSERT INTO sales.customers (id, email) VALUES (1, 'a@example.com')
+ON CONFLICT (id) DO UPDATE SET email = excluded.email WHERE customers.email IS NULL;
+
+INSERT INTO sales.customers SELECT * FROM sales.new_customers ON CONFLICT DO NOTHING;
+INSERT OR IGNORE INTO sales.customers (id) VALUES (1);
+INSERT OR REPLACE INTO sales.regions (region, n) VALUES ('eu', 5);
+```
+
+- **`excluded`** is the row that was to be inserted, with defaults filled in. Names without a table mean the existing row.
+- **`INSERT OR REPLACE`** sets the columns that the statement gives, and leaves the others.
+- **Conflict target**: `DO UPDATE` and `OR REPLACE` need one if the table has several keys. A violation of another key is still an error. `DO NOTHING` without a target skips conflicts with any key.
+- **Repeated keys in one statement**: The first row counts and the others are ignored, as in DuckDB.
+- **Execution**: `DO NOTHING` runs as an `INSERT` with an anti join against the key columns, `DO UPDATE` as a `MERGE`. Without a constraint, use `MERGE`.
+
 ### Upserts with `MERGE`
 
 `MERGE` compares a source with the table by key and applies the first `WHEN` branch that fits each row. This one applies a change feed in which a key can occur several times and `op = 'D'` marks deletions:
