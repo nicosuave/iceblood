@@ -321,7 +321,7 @@ The build side is an index from key to rows. Its structure depends on the keys:
 
 ### Aggregation, sorting, and windows
 
-- **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
+- **Aggregation**: Each worker aggregates into its own table. From 32,768 groups, the merge is partitioned and runs in parallel ([merge.blood](../pkg/exec/merge.blood)). A grouping that alone reads the groups of another one takes them from those partitions ([pieces.blood](../pkg/exec/pieces.blood)). `count(DISTINCT)` deduplicates in one partitioned table shared by all workers. For `ROLLUP` and `CUBE`, coarser grouping sets are computed from finer ones ([distinct.blood](../pkg/exec/distinct.blood), [levels.blood](../pkg/exec/levels.blood)).
 - **Quantiles by group**, `max(x, n)` and `min(x, n)`: Tables keep (group, value) pairs beside the other states. The merge scatters them by group and selects ranks in place ([kept_values.blood](../pkg/exec/kept_values.blood)). Over half the memory limit, rows are sorted by group instead.
 - **Approximate aggregates**: HyperLogLog with 4,096 registers and KLL quantile sketches ([sketch.blood](../pkg/exec/sketch.blood)).
 - **Sort**: On normalized key words. Small limits use a heap per worker; large ones derive a cutoff from a histogram of the keys and discard rows beyond it ([sort.blood](../pkg/exec/sort.blood), [cutoff.blood](../pkg/exec/cutoff.blood)).
