@@ -128,8 +128,8 @@ def listed(parts, codec='null'):
     return avro(LISTED, rows, codec, format_version='2')
 
 def metadata(version=3, **more):
-    snap = {'sequence-number': 2, 'snapshot-id': 1, 'timestamp-ms': 1700000000000, 'summary': {'operation': 'append', 'total-records': '20'}, 'manifest-list': '/w/t/metadata/snap.avro', 'schema-id': 0, 'first-row-id': 0, 'added-rows': 20}
-    return json.dumps({'format-version': version, 'table-uuid': '7ce3b1db-13b8-49b8-85b7-6ae607c09d87', 'location': '/w/t', 'last-sequence-number': 2, 'last-updated-ms': 1700000000000, 'last-column-id': 10, 'current-schema-id': 0,
+    snap = {'sequence-number': 2, 'snapshot-id': 1, 'timestamp-ms': 1700000000000, 'summary': {'operation': 'append', 'total-records': '20'}, 'manifest-list': f'{PLACE}/metadata/snap.avro', 'schema-id': 0, 'first-row-id': 0, 'added-rows': 20}
+    return json.dumps({'format-version': version, 'table-uuid': '7ce3b1db-13b8-49b8-85b7-6ae607c09d87', 'location': PLACE, 'last-sequence-number': 2, 'last-updated-ms': 1700000000000, 'last-column-id': 10, 'current-schema-id': 0,
         'schemas': [SCHEMA], 'default-spec-id': 0, 'partition-specs': [{'spec-id': 0, 'fields': SPEC}], 'last-partition-id': 1000, 'default-sort-order-id': 0, 'sort-orders': [{'order-id': 0, 'fields': []}],
         'properties': {'schema.name-mapping.default': json.dumps([{'field-id': i, 'names': [c]} for c, i in IDS.items()])}, 'current-snapshot-id': 1, 'next-row-id': 20, 'snapshots': [snap],
         'snapshot-log': [{'timestamp-ms': 1700000000000, 'snapshot-id': 1}], 'metadata-log': [], 'refs': {'main': {'snapshot-id': 1, 'type': 'branch'}}, **more}).encode()
@@ -168,16 +168,16 @@ def runs(spans):
     if len(spans) >= 4: head += b''.join(struct.pack('<I', len(head) + 4 * len(spans) + 6 * k) for k in range(len(spans)))
     return struct.pack('<QI', 1, 0) + head + b''.join(struct.pack('<HHH', 1, a, b - a) for a, b in spans)
 
-DATA, DELETES = '/w/t/data/f', '/w/t/data/d'
+PLACE, DATA, DELETES = '/w/t', '/w/t/data/f', '/w/t/data/d'
 
 def table(put, lay, slot, files, seeds, form='PARQUET', deletes=()):
     """Lays out a table whose file `slot` is the input. `files` has the other files of data; sizes of the input are SIZE."""
-    given = {'/w/t/metadata/v1.metadata.json': metadata(), '/w/t/metadata/version-hint.text': b'1', **files}
+    given = {f'{PLACE}/metadata/v1.metadata.json': metadata(), f'{PLACE}/metadata/version-hint.text': b'1', **files}
     def size(p): return SIZE if p == slot else len(given[p])
-    parts = [('/w/t/metadata/m0.avro', 0, [entry(f'{DATA}.{form.lower()}', form, 20, size(f'{DATA}.{form.lower()}'))])]
-    if deletes: parts.append(('/w/t/metadata/m1.avro', 1, [entry(*d[:3], size(d[0]), *d[3:4], **{k: size(d[0]) if v == 'size' else v for k, v in d[4].items()}) for d in deletes]))
+    parts = [(f'{PLACE}/metadata/m0.avro', 0, [entry(f'{DATA}.{form.lower()}', form, 20, size(f'{DATA}.{form.lower()}'))])]
+    if deletes: parts.append((f'{PLACE}/metadata/m1.avro', 1, [entry(*d[:3], size(d[0]), *d[3:4], **{k: size(d[0]) if v == 'size' else v for k, v in d[4].items()}) for d in deletes]))
     for p, content, es in parts: given.setdefault(p, manifest(es, content='deletes' if content else 'data'))
-    given.setdefault('/w/t/metadata/snap.avro', listed([(p, size(p), c) for p, c, _ in parts]))
+    given.setdefault(f'{PLACE}/metadata/snap.avro', listed([(p, size(p), c) for p, c, _ in parts]))
     given.pop(slot, None)
     lay([(slot, b'')] + sorted(given.items()))
     for name, b in seeds.items(): put(name, b)
@@ -249,6 +249,34 @@ def sql_run(put, lay):
         text = b.decode()
         if len(text) < 300: put(name, re.sub(r'\b(from|join) \$?\w+', r'\1 t', re.sub(r'\b(' + '|'.join(names) + r')\b', lambda m: names[m[1]], text)).encode())
     sql_text(fit)
+
+def answers(put, lay):
+    global PLACE, DATA, DELETES
+    PLACE, DATA, DELETES = 's3://b/w/t', 's3://b/w/t/data/f', 's3://b/w/t/data/d'
+    f = as_parquet(data(300), data_page_size=256, write_batch_size=32, write_page_index=True, row_group_size=100)
+    dels = as_parquet(pa.table({'file_path': [f'{DATA}.parquet'] * 3, 'pos': pa.array([1, 4, 7], pa.int64())}, schema=pa.schema([
+        pa.field('file_path', pa.string(), False, {'PARQUET:field_id': '2147483546'}), pa.field('pos', pa.int64(), False, {'PARQUET:field_id': '2147483545'})])))
+    made = table(put, lambda parts: None, '', {f'{DATA}.parquet': f, f'{DELETES}.parquet': dels}, {}, deletes=[(f'{DELETES}.parquet', 'PARQUET', 3, 1, {})])
+    # The first is how a request names a file of the store.
+    files = {p.replace('s3://', '/'): b for p, b in made.items()}
+    keys = {'s3.endpoint': 'http://store:9000', 's3.access-key-id': 'a', 's3.secret-access-key': 'b', 's3.session-token': 'c', 'client.region': 'us-east-1', 's3.path-style-access': 'true'}
+    loaded = json.dumps({'metadata-location': f'{PLACE}/metadata/v1.metadata.json', 'metadata': json.loads(made[f'{PLACE}/metadata/v1.metadata.json']), 'config': keys,
+                         'storage-credentials': [{'prefix': 's3://b/w', 'config': keys}]}).encode()
+    config = json.dumps({'defaults': {'prefix': ''}, 'overrides': {}, 'endpoints': ['GET /v1/{prefix}/namespaces', 'GET /v1/{prefix}/namespaces/{namespace}/tables/{table}']}).encode()
+    keys_of = ''.join(f'<Contents><Key>{p[3:]}</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;v1&quot;</ETag><Size>{len(b)}</Size></Contents>' for p, b in files.items() if '/data/f' in p)
+    listed = f'<?xml version="1.0"?><ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>{keys_of}</ListBucketResult>'.encode()
+    spaces, tables = b'{"namespaces":[["default"]],"next-page-token":null}', b'{"identifiers":[{"namespace":["default"],"name":"t"}]}'
+    lay(sorted({**files, '/v1/config': config, '/v1/namespaces/default/tables/t': loaded, '/b/?list': listed, '/v1/namespaces': spaces, '/v1/namespaces/default/tables': tables, '/v1/namespaces/default/views': b'{"identifiers":[]}'}.items()))
+    def deed(nth, kind, at=0, by=0): return struct.pack('<BBHB', nth, kind, at, by)
+    put('none', b'\0')
+    # The first dozens of requests, each with every kind of deed.
+    for nth in range(24):
+        for kind in range(14):
+            for at, by in [(0, 0), (5, 129), (100, 126), (3000, 3)]: put(f'd{nth}-{kind}-{at}', b'\1' + deed(nth, kind, at, by))
+    for kind in range(14): put(f'all-{kind}', b'\1' + deed(128, kind, 9, 2))
+    for nth, body in enumerate([config, loaded, spaces, tables, listed]):
+        for k in range(24): put(f'b{nth}-{k}', b'\1' + deed(k, 15) + body)
+    put('raw', b'\1' + deed(1, 15, 0, 1) + b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: x\r\nContent-Length: 10\r\n\r\n0123456789')
 
 def csv(put):
     for k, b in enumerate(['a,l,s\n1,2,x\n3,,"y ""z"""\n', 'a;b\n1.5;2024-01-01\n2;2024-02-30\n', 'a|b|c\r\n1|t|2024-01-01 10:00:00\r\n', '1\t2\n3\t4\n', "'a','b'\n'1','x''y'\n", '\ufeffa,b\n1,é\n', '# note\na,b\n1,2,3\n4\n', 'a\n"open\n', 'a,b\n1e5,-0x1\n\\N,NULL\n', '"a\nb",c\n1,2\n' * 3]):

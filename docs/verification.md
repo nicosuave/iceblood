@@ -92,7 +92,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 
 ## Fuzzing
 
-`apps/fuzz` mutates files, table metadata, SQL and requests with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
+`apps/fuzz` mutates files, table metadata, SQL, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
 
 | Targets | Input |
 |---|---|
@@ -101,6 +101,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
 | `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
 
 ## Proofs

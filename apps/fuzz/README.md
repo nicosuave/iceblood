@@ -28,6 +28,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `csv`, `json` | Text files, with types detected and as text |
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
+| `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
 | `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
 
 ## How it works
@@ -38,6 +39,9 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
 - **Tables:** one file of the table is the input. Where the manifest states its size, the target writes the input's, or every
   input of another length would be refused before it is decoded.
+- **Answers:** `answers.blood` is a catalog and a store in memory. The input says which requests get an answer that is cut, late,
+  redirected, in chunks, of a wrong length or range, or has another body. If only the way was bad and not the bytes, rows must be
+  those of a run without any fault, or the statement must fail. Time is simulated, so timeouts of minutes take milliseconds.
 - **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine. They run 10,000 inputs a second and more,
   and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
