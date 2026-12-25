@@ -9,10 +9,23 @@ priv const FEW_TEXTS: u64 = 12
 /// After so many words the rest is compared directly, too, which bounds the recursion.
 priv const MOST_STEPS: u64 = 32
 
+/// Minimum rows or distinct strings before parallelizing [[texts_of_wide]] and [[places_in_wide]].
+priv const PAR_TEXT_ROWS: u64 = 65_536
+
 /// The strings that a column has.
+@overflow(wrap)
 priv fn texts_of(c: Col, d: parquet.StrTable) -> Vec<u32> {
     let out: Vec<u32> = []
     let met: Vec<u64> = Vec.filled<u64>(d.len() / 64 + 1, 0)
+    if !c.nulls {
+        for v in c.vals {
+            let id: u64 = v.to_u64()
+            if (met[id >> 6] >> (id & 63)) & 1 != 0 { continue }
+            met[id >> 6] = met[id >> 6] | (1u64 << (id & 63))
+            out.push(id.to_u32())
+        }
+        return out
+    }
     for i in 0..c.vals.len() {
         let id: u64 = c.vals[i].to_u64()
         if !c.has(i) || (met[id >> 6] >> (id & 63)) & 1 != 0 { continue }
@@ -22,7 +35,65 @@ priv fn texts_of(c: Col, d: parquet.StrTable) -> Vec<u32> {
     out
 }
 
+/// Parallel [[texts_of]]: each worker sets bits in a private bitset (no atomics or contention),
+/// then workers OR bitsets in parallel slices and extract set string IDs.
+@overflow(wrap)
+priv fn texts_of_wide(c: Col, d: parquet.StrTable, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let n: u64 = c.vals.len()
+    let m: u64 = d.len()
+    if workers <= 1 || n < PAR_TEXT_ROWS || m == 0 { return texts_of(c, d) }
+    let words: u64 = m / 64 + 1
+    let chunks: u64 = std.num.min(workers, (n + PAR_TEXT_ROWS - 1) / PAR_TEXT_ROWS)
+    // Cap total per-worker bitset memory at 64 MiB.
+    if chunks <= 1 || words * 8 * chunks > 67_108_864 { return texts_of(c, d) }
+    let step: u64 = (n + chunks - 1) / chunks
+    let jobs: Vec<u64> = [k for k in 0..chunks]
+    let bits: Vec<Vec<u64>> = std.tasks.par_map_dynamic<u64, Vec<u64>>(jobs, 1, |k: u64| -> Vec<u64> {
+        let from: u64 = k * step
+        let to: u64 = std.num.min(from + step, n)
+        let met: Vec<u64> = Vec.filled<u64>(words, 0)
+        if !c.nulls {
+            for i in from..to {
+                let id: u64 = c.vals[i].to_u64()
+                met[id >> 6] = met[id >> 6] | (1u64 << (id & 63))
+            }
+        } else {
+            for i in from..to {
+                if !c.has(i) { continue }
+                let id: u64 = c.vals[i].to_u64()
+                met[id >> 6] = met[id >> 6] | (1u64 << (id & 63))
+            }
+        }
+        met
+    })
+    let w_chunks: u64 = std.num.min(workers * 2, std.num.max((words + 1023) / 1024, 1))
+    let w_step: u64 = (words + w_chunks - 1) / w_chunks
+    let w_jobs: Vec<u64> = [k for k in 0..w_chunks]
+    let parts: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(w_jobs, 1, |k: u64| -> Vec<u32> {
+        let w_from: u64 = k * w_step
+        let w_to: u64 = std.num.min(w_from + w_step, words)
+        let mine: Vec<u32> = []
+        for w in w_from..w_to {
+            let acc: u64 = 0
+            for b in bits { acc = acc | b[w] }
+            let base: u64 = w << 6
+            while acc != 0 {
+                let tz: u64 = std.u64.trailing_zeros(acc)
+                mine.push((base + tz).to_u32())
+                acc = acc & (acc - 1)
+            }
+        }
+        mine
+    })
+    let total: u64 = 0
+    for p in parts { total += p.len() }
+    let out: Vec<u32> = Vec.with_capacity<u32>(total)
+    for p in parts { out.append_copy(p) }
+    out
+}
+
 /// Each row's place among the strings `order`, all that the column has. 0 for null. Equal strings under several numbers share a place.
+@overflow(wrap)
 priv fn places_in(c: Col, d: parquet.StrTable, order: Vec<u32>) -> Vec<i64> {
     let rank: Vec<u32> = Vec.filled<u32>(d.len(), 0)
     let place: u32 = 0
@@ -31,7 +102,64 @@ priv fn places_in(c: Col, d: parquet.StrTable, order: Vec<u32>) -> Vec<i64> {
         rank[order[i].to_u64()] = place
     }
     let out: Vec<i64> = Vec.with_capacity<i64>(c.vals.len())
+    if !c.nulls {
+        for v in c.vals { out.push(rank[v.to_u64()].to_i64()) }
+        return out
+    }
     for i in 0..c.vals.len() { out.push(if c.has(i) { rank[c.vals[i].to_u64()].to_i64() } else { 0 }) }
+    out
+}
+
+/// Minimum distinct strings before parallelizing the `rank[order[i]]` scatter pass via ID-range buckets.
+priv const PAR_SCATTER_ROWS: u64 = 262_144
+
+/// Parallel [[places_in]]: builds `rank` (bucketed in parallel for large dictionaries), then gathers row ranks in parallel chunks.
+@overflow(wrap)
+priv fn places_in_wide(c: Col, d: parquet.StrTable, order: Vec<u32>, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
+    let n: u64 = c.vals.len()
+    let m: u64 = order.len()
+    let dlen: u64 = d.len()
+    if workers <= 1 || (n < PAR_TEXT_ROWS && m < PAR_SCATTER_ROWS) || dlen == 0 { return places_in(c, d, order) }
+    let rank: Vec<u32> = Vec.filled<u32>(dlen, 0)
+    if m >= PAR_SCATTER_ROWS && workers > 1 && !d.repeats {
+        let buckets: u64 = std.num.min(workers * 4, 32)
+        let span: u64 = (dlen + buckets - 1) / buckets
+        let s_chunks: u64 = std.num.min(workers * 2, (m + PAR_TEXT_ROWS - 1) / PAR_TEXT_ROWS)
+        let s_step: u64 = (m + s_chunks - 1) / s_chunks
+        let s_jobs: Vec<u64> = [k for k in 0..s_chunks]
+        let routed: Vec<Vec<Vec<(u32, u32)>>> = std.tasks.par_map_dynamic<u64, Vec<Vec<(u32, u32)>>>(s_jobs, 1, |k: u64| -> Vec<Vec<(u32, u32)>> {
+            let from: u64 = k * s_step
+            let to: u64 = std.num.min(from + s_step, m)
+            let local: Vec<Vec<(u32, u32)>> = [Vec.with_capacity<(u32, u32)>((to - from) / buckets + 16) for _ in 0..buckets]
+            for i in from..to {
+                let id: u32 = order[i]
+                local[id.to_u64() / span].push((id, i.to_u32()))
+            }
+            local
+        })
+        std.tasks.par_for_chunks_mut<u32>(mut rank.slice_mut(0, dlen), span, |b: u64, mut dst: [u32]| {
+            let base: u64 = b * span
+            for r in routed {
+                for (id, place) in r[b] { dst[id.to_u64() - base] = place }
+            }
+        })
+    } else {
+        let place: u32 = 0
+        for i in 0..m {
+            if i > 0 && !(d.repeats && d.at(order[i].to_u64()) == d.at(order[i - 1].to_u64())) { place += 1 }
+            rank[order[i].to_u64()] = place
+        }
+    }
+    let out: Vec<i64> = Vec.filled<i64>(n, 0)
+    let g_step: u64 = std.num.max(n / (workers * 4), PAR_TEXT_ROWS)
+    std.tasks.par_for_chunks_mut<i64>(mut out.slice_mut(0, n), g_step, |k: u64, mut dst: [i64]| {
+        let from: u64 = k * g_step
+        if !c.nulls {
+            for i in 0..dst.len() { dst[i] = rank[c.vals[from + i].to_u64()].to_i64() }
+        } else {
+            for i in 0..dst.len() { if c.has(from + i) { dst[i] = rank[c.vals[from + i].to_u64()].to_i64() } }
+        }
+    })
     out
 }
 
@@ -45,11 +173,11 @@ priv fn text_ranks(c: Col, d: parquet.StrTable) -> Vec<i64> {
 
 /// [[text_ranks]] with every worker: a sample splits the strings into ranges, which are sorted on their own.
 priv fn text_ranks_wide(c: Col, d: parquet.StrTable, workers: u64) -> Vec<i64> needs { std.tasks.Tasks } {
-    let ids: Vec<u32> = texts_of(c, d)
+    let ids: Vec<u32> = texts_of_wide(c, d, workers)
     let n: u64 = ids.len()
     if n < SPLIT_ROWS || workers <= 1 {
         sort_texts(d, mut ids.slice_mut(0, n), 0, 0)
-        return places_in(c, d, ids)
+        return places_in_wide(c, d, ids, workers)
     }
     let ranges: u64 = std.num.min(workers * 4, 64)
     let sample: Vec<u32> = [ids[k * (n / (ranges * 64))] for k in 0..ranges * 64]
@@ -69,7 +197,7 @@ priv fn text_ranks_wide(c: Col, d: parquet.StrTable, workers: u64) -> Vec<i64> n
     })
     let order: Vec<u32> = Vec.with_capacity<u32>(n)
     for x in done { order.append_copy(x) }
-    places_in(c, d, order)
+    places_in_wide(c, d, order, workers)
 }
 
 /// The strings `ids` by the range they are in.

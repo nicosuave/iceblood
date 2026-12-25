@@ -421,12 +421,14 @@ SELECT signbit(-1.5);  -- true
 
 ### nextafter
 
-`nextafter(x DOUBLE, y DOUBLE) → DOUBLE`
+`nextafter(x DOUBLE, y DOUBLE) → DOUBLE`<br>
+`nextafter(x FLOAT, y FLOAT) → FLOAT`
 
 The next representable number after `x` in the direction of `y`.
 
 ```sql
-SELECT nextafter(1, 2);  -- 1.0000000000000002
+SELECT nextafter(1, 2);                -- 1.0000000000000002
+SELECT nextafter(1::FLOAT, 2::FLOAT);  -- 1.0000001
 ```
 
 ## Random numbers
