@@ -180,7 +180,7 @@ ORDER BY r.region, t.total DESC;
 
 ## Aggregation
 
-`GROUP BY ALL` groups by every select item that has no aggregate. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
+`GROUP BY ALL` groups by every select item that has no aggregate, and by columns that only `HAVING` uses. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
 
 ```sql
 SELECT region,
@@ -200,7 +200,7 @@ FROM orders GROUP BY ALL ORDER BY region;
 └─────────┴───────┴───────────────┴───────────────────┘
 ```
 
-`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. This returns the months of one region, the subtotals of both, and the total:
+`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. Without arguments, `grouping()` takes all keys. Parentheses make one key of several, as in `ROLLUP ((region, country), month)`, `()` is the grand total, and `GROUPING SETS` can contain `ROLLUP`, `CUBE`, and further `GROUPING SETS`. This returns the months of one region, the subtotals of both, and the total:
 
 ```sql
 SELECT region, date_trunc('month', day) AS month, sum(total) AS total
