@@ -1,0 +1,94 @@
+/// Tests for multi-stream `serve` scaling: shared `pages.Cache` across slots and `H4` cooperative `CpuSlots`.
+namespace server
+
+test "serve slots share one full-capacity pages cache without duplicate decompression" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, objstore.Host } {
+        let full_cap: u64 = 16_000_000
+        let shared: pages.Cache = pages.Cache.new(full_cap)
+        defer shared.close()
+        shared.pin_limit(full_cap)
+
+        // Two pools with per-slot cfg.cache_bytes = full_cap / 8 (simulating 8 concurrent slots).
+        let cfg = objstore.StoreConfig { cache_bytes: full_cap / 8 }
+        let p0: objstore.Pool = objstore.Pool.open(cfg, 2)?
+        defer p0.close()
+        let p1: objstore.Pool = objstore.Pool.open(cfg, 2)?
+        defer p1.close()
+        attach_shared_pages(mut p0, shared)
+        attach_shared_pages(mut p1, shared)
+
+        // Calling Pool.paged triggers Pool.divide() with per-slot cache_bytes (1/8th),
+        // which must NOT shrink the pinned shared pages.Cache capacity.
+        let url: str = "s3://lake/table/part-0.parquet"
+        let f0: u64 = p0.paged(url, true)
+        let f1: u64 = p1.paged(url, true)
+        assert f0 > 0 && f0 == f1
+        assert p0.pages[0].limit() == full_cap && p1.pages[0].limit() == full_cap
+
+        // Slot 0 warms a page (seen twice per TinyLFU admission), then slot 1 gets an immediate .Here hit.
+        let payload: Vec<u8> = [((i * 11) % 251).to_u8() for i in 0..4096u64]
+        let out: Vec<u8> = []
+        assert p0.pages[0].find(f0, 128, payload.len(), mut out) == .Unknown
+        assert p0.pages[0].find(f0, 128, payload.len(), mut out) == .Wanted
+        p0.pages[0].keep(f0, 128, payload)
+
+        let got: Vec<u8> = []
+        let hit: pages.Found = p1.pages[0].find(f1, 128, payload.len(), mut got)
+        assert hit == .Here
+        assert got == payload
+    }
+}
+
+test "cpu slots give a lone query full cores and bound concurrent streams to host budget" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let slots: CpuSlots = CpuSlots.new(4)
+        defer slots.close()
+
+        // A lone query gets all 4 slots immediately.
+        let lone: Option<u64> = slots.acquire(4, 1_000_000_000)
+        assert lone == .Some(4)
+        assert slots.stats().used == 4 && slots.stats().active == 1
+        slots.release(4)
+        assert slots.stats().used == 0 && slots.stats().active == 0
+
+        // 8 concurrent streams each wanting 4 workers share a 4-core host (`budget = 2 * cores = 8`)
+        // instead of oversubscribing 8 * 4 = 32 threads.
+        let granted: Vec<u64> = std.tasks.run_workers<u64>(8, |_: u64| -> u64 {
+            let g: u64 = slots.acquire(4, 5_000_000_000) ?? 0
+            if g > 0 {
+                std.sys.Clock.sleep(std.time.millis(15))
+                slots.release(g)
+            }
+            g
+        })
+        let st: CpuStats = slots.stats()
+        assert granted.len() == 8
+        for g in granted { assert g >= 1 && g <= 4 }
+        assert st.peak_used <= 8
+        assert st.used == 0 && st.active == 0 && st.waiting == 0
+        assert st.total_grants == 9
+
+        // Strict budget (`with_budget(4, 4)`) hard-caps concurrent slots at 4.
+        let strict: CpuSlots = CpuSlots.with_budget(4, 4)
+        defer strict.close()
+        let strict_grants: Vec<u64> = std.tasks.run_workers<u64>(8, |_: u64| -> u64 {
+            let g: u64 = strict.acquire(4, 5_000_000_000) ?? 0
+            if g > 0 {
+                std.sys.Clock.sleep(std.time.millis(10))
+                strict.release(g)
+            }
+            g
+        })
+        assert strict_grants.len() == 8
+        assert strict.stats().peak_used <= 4 && strict.stats().used == 0 && strict.stats().active == 0
+    }
+}
+
+test "internal workers header and simd head_end parse boundaries cleanly" {
+    let req: Request = parse_request(std.bytes.of_str("POST /v1/query HTTP/1.1\r\nContent-Length: 8\r\nIceblood-Workers: 3\r\n\r\nselect 1"))? ?? { assert false; fail bad("") }
+    assert req.workers == 3
+    assert head_end(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\nbody")) == 19
+    assert head_end(std.bytes.of_str("HTTP/1.1 200 OK\r\nA: 1\r\n\r\n")) == 25
+    assert head_end(std.bytes.of_str("HTTP/1.1 200 OK\r\nA: 1\r\n")) == 0
+    assert head_end(std.bytes.of_str("")) == 0
+}

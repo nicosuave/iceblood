@@ -7,25 +7,46 @@
 /// file's name says all about it. So nothing is loaded at the start, and processes need no index in common.
 ///
 /// Many disks are slower than an object store read over many connections, and then this only slows queries
-/// down. So its speed is measured, and it is left alone while the store is faster, as with StarRocks'
-/// `skip_read_factor`. That is found out again from time to time.
+/// down. So its speed is measured against the store's latency and transfer model (`α + β·s`, OS9/LARA),
+/// leaving large streaming reads to the store while small ranges still beat remote TTFB.
 ///
-/// The directory can also be in a file system that is memory. Then it is what the processes of a server share, and
-/// reads don't copy: they map the file, which stays readable when it is removed meanwhile. Checksums and
-/// speed don't matter there, and the directory is gone with the server.
+/// The directory can also be in a file system that is memory (`/dev/shm`). Then it is what the processes
+/// of a server share. Hot reads hit a sharded in-process buffer ring (zero syscalls, zero copies), and
+/// misses read via `Fs.read` without per-range `mmap`/`munmap` TLB shootdowns or per-hit `utimensat`
+/// inode lock contention. Checksums and speed don't matter there, and the directory is gone with the server.
 ///
-/// There a process also says what it is fetching, by an empty file `OFFSET-LENGTH-w`. Others that want the same
-/// do something else first and look again later, as with the downloader of a file segment in ClickHouse. After
-/// [[PATIENCE_NS]] they no longer wait, since the process may be stuck or gone. A claim lasts only while its bytes are
-/// in flight: a process that held one while it waited for another's could deadlock with it. `disk_model_tests.blood`
-/// checks this protocol.
+/// There a process also says what it is fetching, by an empty file `OFFSET-LENGTH-w`. Others that want the
+/// same do something else first and look again later, as with the downloader of a file segment in ClickHouse.
+/// After [[PATIENCE_NS]] they no longer wait, since the process may be stuck or gone. A claim lasts only
+/// while its bytes are in flight: a process that held one while it waited for another's could deadlock with it.
+/// `disk_model_tests.blood` checks this protocol.
 ///
 /// Failures to read, list or remove a file are dropped on purpose: the range then comes from the store. Only
 /// writes that fail count, since they mean that the disk is full or broken.
 ///
 /// The file is `DIR/ab/abcd.../OFFSET-LENGTH`, with `-r` at the end once it was read again. The directory's
-/// name is a hash of the store and the object. The file's time is when it was last used.
+/// name is a hash of the store and the object. The file's time is refreshed coarsely for cross-process sweep.
 namespace objstore
+
+/// Ranges up to this size (footers, page indexes, dictionaries, small column chunks) have high
+/// latency-saved-per-byte under LARA (`α + β·s`) and are prioritized over large streaming chunks.
+pub const SMALL_RANGE_BYTES: u64 = 262_144
+
+/// LARA object-store miss cost model (`arXiv:2611.33977`): ~45 ms TTFB + ~12 ms/MiB (~12 ns/byte).
+priv const LARA_ALPHA_NS: u64 = 45_000_000
+priv const LARA_ALPHA_US: u64 = 45_000
+priv const LARA_BETA_NS_PER_BYTE: u64 = 12
+
+/// Latency saved per byte (ns/byte, scaled by hit count) under LARA (`α + β·s`).
+pub fn lara_score(size: u64, hits: u64) -> u64 {
+    let per_byte: u64 = LARA_ALPHA_NS / std.num.max(size, 1) + LARA_BETA_NS_PER_BYTE
+    std.u64.saturating_mul(std.num.max(hits, 1), per_byte)
+}
+
+/// Eviction protection tier from range size: footers/tiny (2) > small (1) > large streaming (0).
+priv fn size_tier(size: u64) -> u64 {
+    if size <= 32_768 { 2 } else if size <= SMALL_RANGE_BYTES { 1 } else { 0 }
+}
 
 /// One range on disk.
 @derive(Copy)
@@ -35,27 +56,146 @@ priv struct Stored {
     priv again: bool,
 }
 
-priv struct Known {
+@derive(Eq, Hash)
+priv struct RangeKey {
+    priv url: str,
+    priv off: u64,
+    priv len: u64,
+}
+
+priv linear struct HotEntry {
+    priv key: RangeKey,
+    priv bytes: Option<std.sync.Shared<Vec<u8>>>,
+    priv size: u64,
+    priv tick: u64,
+    priv hits: u64,
+}
+
+priv struct HotRing {
+    priv index: Map<RangeKey, u64>,
+    priv entries: Vec<HotEntry>,
+    priv free: Vec<u64>,
+    priv bytes: u64,
+    priv tick: u64,
+    priv hand: u64,
+}
+
+priv fn HotRing.new() -> HotRing {
+    HotRing { index: Map.new(), entries: Vec.new_linear<HotEntry>(), free: [], bytes: 0, tick: 0, hand: 0 }
+}
+
+priv fn HotRing.close(move h: HotRing) {
+    let HotRing { entries, .. } = move h
+    entries.drain_with(|move e: HotEntry| {
+        let HotEntry { bytes, .. } = move e
+        if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+    })
+}
+
+priv fn HotRing.get(mut h: HotRing, key: RangeKey) -> Option<std.sync.Shared<Vec<u8>>> {
+    let .Some(i) = h.index.lookup(key) else { return .None }
+    h.tick += 1
+    h.entries[i].tick = h.tick
+    h.entries[i].hits = std.num.min(h.entries[i].hits + 1, 64)
+    if h.entries[i].bytes is .Some(b) { .Some(b.share()) } else { .None }
+}
+
+/// Inserts a buffer into the hot ring, evicting lowest-LARA-value entries if needed.
+/// Returns buffers to release outside the shard mutex.
+priv fn HotRing.put(mut h: HotRing, key: RangeKey, move buf: std.sync.Shared<Vec<u8>>, cap: u64) -> Vec<std.sync.Shared<Vec<u8>>> {
+    let dropped: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    if cap == 0 || key.len == 0 || key.len > cap / 2 || h.index.lookup(key) is .Some(_) {
+        dropped.push_linear(move buf)
+        return dropped
+    }
+    while h.bytes + key.len > cap {
+        let .Some(old) = evict_hot(mut h) else {
+            dropped.push_linear(move buf)
+            return dropped
+        }
+        dropped.push_linear(move old)
+    }
+    let i: u64 = h.free.try_pop() ?? h.entries.len()
+    h.tick += 1
+    if i == h.entries.len() { h.entries.push_linear(HotEntry { key: RangeKey { url: "", off: 0, len: 0 }, bytes: .None, size: 0, tick: 0, hits: 0 }) }
+    h.entries[i].key = key.clone()
+    h.entries[i].size = key.len
+    h.entries[i].tick = h.tick
+    h.entries[i].hits = 1
+    if std.mem.replace(mut h.entries[i].bytes, .Some(move buf)) is .Some(old) { dropped.push_linear(move old) }
+    h.index.insert(key.clone(), i)
+    h.bytes += key.len
+    dropped
+}
+
+/// Scans up to `HOT_SAMPLE` live entries from the clock hand and evicts the one with the lowest LARA score
+/// (breaking ties by oldest tick).
+priv const HOT_SAMPLE: u64 = 16
+
+priv fn evict_hot(mut h: HotRing) -> Option<std.sync.Shared<Vec<u8>>> {
+    let n: u64 = h.entries.len()
+    if n == 0 || h.bytes == 0 { return .None }
+    let best: Option<(u64, u64, u64)> = .None
+    let seen: u64 = 0
+    let scanned: u64 = 0
+    while scanned < n && seen < HOT_SAMPLE {
+        if h.hand >= n { h.hand = 0 }
+        let i: u64 = h.hand
+        h.hand += 1
+        scanned += 1
+        let sz: u64 = h.entries[i].size
+        if sz == 0 { continue }
+        seen += 1
+        let score: u64 = lara_score(sz, h.entries[i].hits)
+        let tick: u64 = h.entries[i].tick
+        let worse: bool = match best {
+            .None => true,
+            .Some((_, bs, bt)) => score < bs || (score == bs && tick < bt),
+        }
+        if worse { best = .Some((i, score, tick)) }
+    }
+    let .Some((victim, _, _)) = best else { return .None }
+    let sz: u64 = h.entries[victim].size
+    h.bytes -= sz
+    h.entries[victim].size = 0
+    h.entries[victim].tick = 0
+    h.entries[victim].hits = 0
+    let key: RangeKey = std.mem.replace(mut h.entries[victim].key, RangeKey { url: "", off: 0, len: 0 })
+    let _ = h.index.remove(key)
+    h.free.push(victim)
+    std.mem.replace(mut h.entries[victim].bytes, .None)
+}
+
+priv fn release_bufs(move xs: Vec<std.sync.Shared<Vec<u8>>>) {
+    xs.drain_with(|move b: std.sync.Shared<Vec<u8>>| { std.sync.Shared.release<Vec<u8>>(move b) })
+}
+
+priv struct Shard {
+    /// Cached `url -> dir` path so SHA-256 runs at most once per URL.
+    priv places: Map<str, str>,
     /// What was found in the directories of objects. Other processes may have changed it since.
     priv objects: Map<str, Vec<Stored>>,
+    /// Monotonic ns when each range's mtime was last refreshed on disk (or first written/listed).
+    priv touches: Map<RangeKey, u64>,
+}
+
+priv fn Shard.new() -> Shard {
+    Shard { places: Map.new(), objects: Map.new(), touches: Map.new() }
+}
+
+@derive(Copy)
+priv struct DiskMeter {
     /// Bytes written that the directory's count doesn't have yet.
     priv unsaid: u64,
-    /// The disk is left alone until that many more bytes were passed over.
-    priv pass: u64,
     /// Bytes written since that speed was last judged, and the time it took.
     priv timed: u64,
     priv timed_ns: u64,
     /// The same for reading: time in which any thread was reading.
     priv back: u64,
     priv back_ns: u64,
+    priv back_small: u64,
     priv reading: u64,
     priv since: u64,
-    /// Nothing is written until that many more bytes were passed over, because writing failed.
-    priv full: u64,
-    /// The files that say what this process is fetching.
-    priv claims: Map<str, bool>,
-    priv read: u64,
-    priv wrote: u64,
 }
 
 pub struct Disk {
@@ -67,9 +207,22 @@ pub struct Disk {
     priv limit: u64,
     /// Goes into the name of every object: which store it is on, and which kind of cache it is for.
     priv salt: str,
-    priv shelf: std.sync.Mutex<Known>,
     /// Bytes a second that the store sends.
     priv rival: std.sync.Atomic<u64>,
+    /// The disk is left alone for large ranges until that many more bytes were passed over.
+    priv pass: std.sync.Atomic<u64>,
+    /// Nothing is written until that many more bytes were passed over, because writing failed.
+    priv full: std.sync.Atomic<u64>,
+    priv read_bytes: std.sync.Atomic<u64>,
+    priv wrote_bytes: std.sync.Atomic<u64>,
+    /// Per-shard byte limit for the in-process hot buffer ring (nonzero only for `shared`).
+    priv hot_shard_cap: u64,
+    priv shards: Vec<std.sync.Mutex<Shard>>,
+    /// `(url, off)`-sharded hot buffer rings so ranges of a single Parquet file spread across all shards.
+    priv hots: Vec<std.sync.Mutex<HotRing>>,
+    priv meter: std.sync.Mutex<DiskMeter>,
+    /// The files that say what this process is fetching.
+    priv claims: std.sync.Mutex<Map<str, bool>>,
 }
 
 /// Bytes at the end of a file that hold the checksum of the rest.
@@ -93,21 +246,70 @@ priv const PATIENCE_NS: i64 = 3_000_000_000
 /// A slow disk is tried again after this many times what was judged.
 priv const REST: u64 = 16
 
+/// Minimum interval between `utimensat` mtime refreshes for a range on disk (30 s).
+priv const TOUCH_INTERVAL_NS: u64 = 30_000_000_000
+
+priv const SHARDS: u64 = 16
+priv const MAX_PLACES_PER_SHARD: u64 = 2048
+priv const MAX_TOUCHES_PER_SHARD: u64 = 4096
+priv const MAX_HOT_BYTES: u64 = 134_217_728
+
 pub fn Disk.open(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, false) }
 
 /// Memory that every process shares which is given the same `dir`, which has to be there.
 pub fn Disk.shared_memory(dir: str, limit: u64, salt: str) -> Disk { new_disk(dir, limit, salt, true) }
 
 priv fn new_disk(dir: str, limit: u64, salt: str, shared: bool) -> Disk {
-    Disk { shared: shared, held: std.sync.Atomic.new<u64>(0), rival: std.sync.Atomic.new<u64>(USUAL_LINK), dir: dir.clone(), limit: limit, salt: salt.clone(), shelf: std.sync.Mutex.new<Known>(Known { objects: Map.new(), unsaid: 0, pass: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, reading: 0, since: 0, full: 0, claims: Map.new(), read: 0, wrote: 0 }) }
+    let shards: Vec<std.sync.Mutex<Shard>> = Vec.new_linear<std.sync.Mutex<Shard>>()
+    let hots: Vec<std.sync.Mutex<HotRing>> = Vec.new_linear<std.sync.Mutex<HotRing>>()
+    for _ in 0..SHARDS {
+        shards.push_linear(std.sync.Mutex.new<Shard>(Shard.new()))
+        hots.push_linear(std.sync.Mutex.new<HotRing>(HotRing.new()))
+    }
+    let hot_total: u64 = if shared { std.num.min(limit / 4, MAX_HOT_BYTES) } else { 0 }
+    Disk {
+        shared: shared,
+        held: std.sync.Atomic.new<u64>(0),
+        rival: std.sync.Atomic.new<u64>(USUAL_LINK),
+        pass: std.sync.Atomic.new<u64>(0),
+        full: std.sync.Atomic.new<u64>(0),
+        read_bytes: std.sync.Atomic.new<u64>(0),
+        wrote_bytes: std.sync.Atomic.new<u64>(0),
+        dir: dir.clone(),
+        limit: limit,
+        salt: salt.clone(),
+        hot_shard_cap: hot_total / SHARDS,
+        shards: move shards,
+        hots: move hots,
+        meter: std.sync.Mutex.new<DiskMeter>(DiskMeter { unsaid: 0, timed: 0, timed_ns: 0, back: 0, back_ns: 0, back_small: 0, reading: 0, since: 0 }),
+        claims: std.sync.Mutex.new<Map<str, bool>>(Map.new()),
+    }
 }
 
 /// Bytes read from it and written to it by this process.
-pub fn Disk.traffic(d: Disk) -> (u64, u64) { d.shelf.with(|mut s: Known| -> (u64, u64) { (s.read, s.wrote) }) }
+pub fn Disk.traffic(d: Disk) -> (u64, u64) { (d.read_bytes.load(.Acquire), d.wrote_bytes.load(.Acquire)) }
 
-priv fn Disk.place(d: Disk, url: str) -> str {
-    let h: str = hex(std.crypto.sha256(std.bytes.of_str("${d.salt}\n$url"))[0..16])
-    "${d.dir}/${h[0..2]}/$h"
+priv fn shard_of(url: str) -> u64 { std.hash.xxh64(std.bytes.of_str(url), 0) % SHARDS }
+
+priv fn hot_shard_of(url: str, off: u64) -> u64 { std.hash.xxh64(std.bytes.of_str(url), off) % SHARDS }
+
+priv fn compute_place(base: str, salt: str, url: str) -> str {
+    let h: str = hex(std.crypto.sha256(std.bytes.of_str("$salt\n$url"))[0..16])
+    "$base/${h[0..2]}/$h"
+}
+
+priv fn place_in_shard(mut sh: Shard, base: str, salt: str, url: str) -> str {
+    if sh.places.lookup(url) is .Some(dir) { return dir }
+    let dir: str = compute_place(base, salt, url)
+    if sh.places.len() >= MAX_PLACES_PER_SHARD { sh.places.clear() }
+    sh.places.insert(url.clone(), dir.clone())
+    dir
+}
+
+priv fn Disk.place_cached(d: Disk, idx: u64, url: str) -> str {
+    let base: str = d.dir.clone()
+    let salt: str = d.salt.clone()
+    d.shards[idx].with(|mut sh: Shard| -> str { place_in_shard(mut sh, base, salt, url) })
 }
 
 priv fn file_name(s: Stored) -> str { if s.again { "${s.off}-${s.len}-r" } else { "${s.off}-${s.len}" } }
@@ -122,20 +324,29 @@ priv fn stored(name: str) -> Option<Stored> {
     .Some(Stored { off: off, len: len, again: parts.len() == 3 })
 }
 
-/// Looks at what is on disk of an object.
-priv fn Disk.list(d: Disk, url: str) -> Vec<Stored> needs { std.sys.Fs } {
+/// Looks at what is on disk of an object and updates its shard cache.
+priv fn Disk.list_with_dir(d: Disk, idx: u64, url: str, dir: str, now: u64) -> Vec<Stored> needs { std.sys.Fs } {
     let out: Vec<Stored> = []
-    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(d.place(url)) catch { _ => [] }
+    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { _ => [] }
     for e in found { if stored(e.name) is .Some(s) { out.push(s) } }
     out.sort_by { a, b => a.off.cmp(b.off) }
-    d.shelf.with(|mut s: Known| { s.objects.insert(url.clone(), out.clone()) })
+    d.shards[idx].with(|mut sh: Shard| {
+        if sh.touches.len() >= MAX_TOUCHES_PER_SHARD { sh.touches.clear() }
+        if now > 0 {
+            for s in out {
+                let k = RangeKey { url: url.clone(), off: s.off, len: s.len }
+                if sh.touches.lookup(k) is .None { sh.touches.insert(k, now) }
+            }
+        }
+        sh.objects.insert(url.clone(), out.clone())
+    })
     out
 }
 
 /// What was on disk of an object when it was last looked at.
-priv fn Disk.known(d: Disk, url: str) -> Vec<Stored> needs { std.sys.Fs } {
-    let had: Option<Vec<Stored>> = d.shelf.with(|mut s: Known| -> Option<Vec<Stored>> { s.objects.lookup(url) })
-    if had is .Some(xs) { xs.clone() } else { d.list(url) }
+priv fn Disk.known(d: Disk, idx: u64, url: str, dir: str) -> Vec<Stored> needs { std.sys.Fs } {
+    let had: Option<Vec<Stored>> = d.shards[idx].with(|mut sh: Shard| -> Option<Vec<Stored>> { sh.objects.lookup(url) })
+    if had is .Some(xs) { xs } else { d.list_with_dir(idx, url, dir, 0) }
 }
 
 /// The fewest of `have`, which are sorted, that cover what they can of `r`.
@@ -165,10 +376,48 @@ priv fn covering(have: Vec<Stored>, r: Range, mut out: Vec<Stored>) {
     }
 }
 
+/// Whether `have` (sorted by `off`) covers every byte of every range in `wanted`.
+priv fn covers_all(have: Vec<Stored>, wanted: Vec<Range>) -> bool {
+    if have.len() == 0 { return false }
+    for r in wanted {
+        if r.len == 0 { continue }
+        let from: u64 = r.off
+        let end: u64 = if r.len > std.u64.MAX - r.off { std.u64.MAX } else { r.off + r.len }
+        let i: u64 = 0
+        while from < end {
+            let reach: u64 = from
+            while i < have.len() && have[i].off <= from {
+                let s: Stored = have[i]
+                if s.off + s.len > reach { reach = s.off + s.len }
+                i += 1
+            }
+            if reach <= from { return false }
+            from = reach
+        }
+    }
+    true
+}
+
+priv fn dedup_stored(xs: Vec<Stored>) -> Vec<Stored> {
+    let out: Vec<Stored> = []
+    for i in 0..xs.len() {
+        let s: Stored = xs[i]
+        if i > 0 && xs[i - 1].off == s.off && xs[i - 1].len == s.len { continue }
+        out.push(s)
+    }
+    out
+}
+
+priv fn all_small(wanted: Vec<Range>) -> bool {
+    wanted.len() > 0 && wanted.all(|r: Range| -> bool { r.len <= SMALL_RANGE_BYTES })
+}
+
 /// How many bytes of `wanted`, which don't overlap, are on disk.
 pub fn Disk.covers(d: Disk, url: str, wanted: Vec<Range>) -> u64 needs { std.sys.Fs } {
-    if d.shelf.with(|mut s: Known| -> bool { s.pass > 0 }) { return 0 }
-    let have: Vec<Stored> = d.known(url)
+    if d.pass.load(.Acquire) > 0 && !(all_small(wanted) && d.full.load(.Acquire) == 0) { return 0 }
+    let idx: u64 = shard_of(url)
+    let dir: str = d.place_cached(idx, url)
+    let have: Vec<Stored> = d.known(idx, url, dir)
     if have.len() == 0 { return 0 }
     let n: u64 = 0
     for r in wanted {
@@ -191,64 +440,141 @@ pub linear struct FromDisk {
     priv bodies: Vec<Pin>,
 }
 
+priv struct DirPlan {
+    priv dir: str,
+    priv covered: bool,
+    priv some: Vec<Stored>,
+}
+
 /// Reads what there is of `wanted`. Whatever has a part of it is read whole.
 pub fn Disk.fetch(d: Disk, url: str, wanted: Vec<Range>) -> FromDisk needs { std.sys.Fs, std.sys.Clock } {
     let out = FromDisk { ranges: [], bodies: Vec.new_linear<Pin>() }
-    if d.shelf.with(|mut s: Known| -> bool { s.pass > 0 }) { return out }
-    // Another process may have stored more since the last look, and asking the store takes far longer.
-    let have: Vec<Stored> = d.list(url)
-    let some: Vec<Stored> = []
-    for r in wanted { covering(have, r, mut some) }
-    for i in 0..some.len() {
-        let s: Stored = some[i]
-        if i > 0 && some[i - 1].off == s.off && some[i - 1].len == s.len { continue }
-        if d.shared {
-            match d.map(url, s) {
-                .Some(m) => {
-                    out.ranges.push(Range { off: s.off, len: s.len })
-                    out.bodies.push_linear(.Mapped(move m))
-                }
-                .None => {}
-            }
-            continue
+    if wanted.len() == 0 { return out }
+    if d.pass.load(.Acquire) > 0 && !(all_small(wanted) && d.full.load(.Acquire) == 0) { return out }
+    let idx: u64 = shard_of(url)
+    let base: str = d.dir.clone()
+    let salt: str = d.salt.clone()
+    let plan: DirPlan = d.shards[idx].with(|mut sh: Shard| -> DirPlan {
+        let dir: str = place_in_shard(mut sh, base, salt, url)
+        if sh.objects.get_view(url) is .Some(have) && covers_all(have, wanted) {
+            let raw: Vec<Stored> = []
+            for r in wanted { covering(have, r, mut raw) }
+            return DirPlan { dir: dir, covered: true, some: dedup_stored(raw) }
         }
-        d.start_reading()
-        let got: Option<Vec<u8>> = d.read(url, s)
-        d.done_reading(s.len)
+        DirPlan { dir: dir, covered: false, some: [] }
+    })
+    let dir: str = plan.dir
+    let covered: bool = plan.covered
+    let candidates: Vec<Stored> = if covered { plan.some } else {
+        let now0: u64 = std.sys.Clock.now()
+        let have: Vec<Stored> = d.list_with_dir(idx, url, dir, now0)
+        let raw: Vec<Stored> = []
+        for r in wanted { covering(have, r, mut raw) }
+        dedup_stored(raw)
+    }
+
+    let to_read: Vec<Stored> = []
+    let hit_bytes: u64 = 0
+    for s in candidates {
+        if d.shared && d.hot_shard_cap > 0 {
+            let key = RangeKey { url: url.clone(), off: s.off, len: s.len }
+            let hidx: u64 = hot_shard_of(url, s.off)
+            let hit: Option<std.sync.Shared<Vec<u8>>> = d.hots[hidx].with(|mut h: HotRing| -> Option<std.sync.Shared<Vec<u8>>> { h.get(key) })
+            if move hit is .Some(b) {
+                out.ranges.push(Range { off: s.off, len: s.len })
+                out.bodies.push_linear(.Buffer(move b))
+                hit_bytes += s.len
+                continue
+            }
+        }
+        to_read.push(s)
+    }
+    if hit_bytes > 0 { let _ = d.read_bytes.fetch_add(hit_bytes, .Relaxed) }
+    if to_read.len() == 0 { return out }
+
+    let now: u64 = std.sys.Clock.now()
+    let any_failed: bool = false
+    for s in to_read {
+        if !d.shared { d.start_reading() }
+        let got: Option<Vec<u8>> = d.read_with_dir(idx, dir, url, s, now)
+        if !d.shared { d.done_reading(s.len) }
         match move got {
             .Some(b) => {
+                let buf: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move b)
+                if d.shared && d.hot_shard_cap > 0 { d.cache_hot(RangeKey { url: url.clone(), off: s.off, len: s.len }, buf.share()) }
                 out.ranges.push(Range { off: s.off, len: s.len })
-                out.bodies.push_linear(.Buffer(std.sync.Shared.new<Vec<u8>>(move b)))
+                out.bodies.push_linear(.Buffer(move buf))
             }
-            .None => {}
+            .None => { any_failed = true }
+        }
+    }
+
+    // If a cached directory index had a stale entry (evicted or replaced by another process), re-list once.
+    if covered && any_failed {
+        let have: Vec<Stored> = d.list_with_dir(idx, url, dir, now)
+        let raw: Vec<Stored> = []
+        for r in wanted { covering(have, r, mut raw) }
+        for s in dedup_stored(raw) {
+            if out.ranges.any(|r: Range| -> bool { r.off == s.off && r.len == s.len }) { continue }
+            if !d.shared { d.start_reading() }
+            let got: Option<Vec<u8>> = d.read_with_dir(idx, dir, url, s, now)
+            if !d.shared { d.done_reading(s.len) }
+            if move got is .Some(b) {
+                let buf: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move b)
+                if d.shared && d.hot_shard_cap > 0 { d.cache_hot(RangeKey { url: url.clone(), off: s.off, len: s.len }, buf.share()) }
+                out.ranges.push(Range { off: s.off, len: s.len })
+                out.bodies.push_linear(.Buffer(move buf))
+            }
         }
     }
     out
 }
 
-/// Maps one file and marks it as used.
-priv fn Disk.map(d: Disk, url: str, s: Stored) -> Option<std.ReadMap> needs { std.sys.Fs } {
-    let path: str = "${d.place(url)}/${file_name(s)}"
-    let m: std.ReadMap = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
-        // Another process that reads it as well has renamed it meanwhile.
-        _ => return if s.again { .None } else { d.map(url, Stored { off: s.off, len: s.len, again: true }) }
-    }
-    if m.len() != s.len + SUM_BYTES {
-        let odd: Pin = .Mapped(move m)
-        odd.free()
-        return .None
-    }
-    d.used(url, s)
-    .Some(move m)
+priv fn Disk.cache_hot(d: Disk, key: RangeKey, move buf: std.sync.Shared<Vec<u8>>) {
+    let cap: u64 = d.hot_shard_cap
+    let hidx: u64 = hot_shard_of(key.url, key.off)
+    let slot: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
+    slot.push_linear(move buf)
+    let dropped: Vec<std.sync.Shared<Vec<u8>>> = d.hots[hidx].with(|mut h: HotRing| -> Vec<std.sync.Shared<Vec<u8>>> {
+        if slot.try_pop() is .Some(b) { h.put(key.clone(), move b, cap) } else { Vec.new_linear<std.sync.Shared<Vec<u8>>>() }
+    })
+    release_bufs(move slot)
+    release_bufs(move dropped)
 }
 
-/// Marks a file as used.
-priv fn Disk.used(d: Disk, url: str, s: Stored) needs { std.sys.Fs } {
-    let dir: str = d.place(url)
-    let path: str = "$dir/${file_name(s)}"
-    std.sys.Fs.set_times(path, .Omit, .Now) ?? ()
-    if !s.again { std.sys.Fs.rename(path, "$dir/${file_name(Stored { off: s.off, len: s.len, again: true })}") ?? () }
-    d.shelf.with(|mut x: Known| { x.read += s.len })
+/// Marks a file as used: updates read stats atomically, promotes `!again -> again` once, and refreshes
+/// filesystem mtime only after [[TOUCH_INTERVAL_NS]] to avoid `utimensat` inode lock storms.
+priv fn Disk.used_with_dir(d: Disk, idx: u64, url: str, dir: str, s: Stored, now: u64) needs { std.sys.Fs } {
+    let _ = d.read_bytes.fetch_add(s.len, .Relaxed)
+    let promoted: Stored = Stored { off: s.off, len: s.len, again: true }
+    if !s.again {
+        let from: str = "$dir/${file_name(s)}"
+        let to: str = "$dir/${file_name(promoted)}"
+        std.sys.Fs.rename(from, to) ?? ()
+    }
+    let key = RangeKey { url: url.clone(), off: s.off, len: s.len }
+    let need_touch: bool = d.shards[idx].with(|mut sh: Shard| -> bool {
+        if !s.again {
+            if sh.objects.remove(url) is .Some(xs) {
+                let updated: Vec<Stored> = [if x.off == s.off && x.len == s.len { promoted } else { x } for x in xs]
+                sh.objects.insert(url.clone(), move updated)
+            }
+        }
+        if now == 0 { return false }
+        if sh.touches.lookup(key) is .Some(last) {
+            if now < last + TOUCH_INTERVAL_NS { return false }
+        } else {
+            if sh.touches.len() >= MAX_TOUCHES_PER_SHARD { sh.touches.clear() }
+            sh.touches.insert(key.clone(), now)
+            return false
+        }
+        sh.touches.insert(key.clone(), now)
+        true
+    })
+    if need_touch {
+        let path: str = "$dir/${file_name(promoted)}"
+        std.sys.Fs.set_times(path, .Omit, .Now) ?? ()
+    }
 }
 
 /// Bytes that are there, of any process, as of the last look.
@@ -259,52 +585,66 @@ pub fn Disk.race(d: Disk, bps: u64) { d.rival.store(bps, .Release) }
 
 priv fn Disk.start_reading(d: Disk) needs { std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
-    d.shelf.with(|mut s: Known| {
-        if s.reading == 0 { s.since = now }
-        s.reading += 1
+    d.meter.with(|mut m: DiskMeter| {
+        if m.reading == 0 { m.since = now }
+        m.reading += 1
     })
 }
 
 priv fn Disk.done_reading(d: Disk, n: u64) needs { std.sys.Clock } {
     let now: u64 = std.sys.Clock.now()
     let link: u64 = d.rival.load(.Acquire)
-    d.shelf.with(|mut s: Known| {
-        s.reading -= 1
-        s.back += n
-        s.back_ns += std.u64.saturating_sub(now, s.since)
-        s.since = std.num.max(s.since, now)
-        if s.back < TELLING_BACK { return }
-        // The store's bytes have to be decrypted too, so it has to be clearly faster.
-        if s.back * 1_000_000 / std.num.max(s.back_ns / 1000, 1) < link / 4 * 3 { s.pass = s.back * REST }
-        s.back = 0
-        s.back_ns = 0
+    let set_pass: u64 = d.meter.with(|mut m: DiskMeter| -> u64 {
+        m.reading -= 1
+        m.back += n
+        if n <= SMALL_RANGE_BYTES { m.back_small += 1 }
+        m.back_ns += std.u64.saturating_sub(now, m.since)
+        m.since = std.num.max(m.since, now)
+        if m.back < TELLING_BACK { return 0 }
+        // OS9: weigh small reads against remote TTFB + transfer, large reads against link bandwidth.
+        let disk_us: u64 = std.num.max(m.back_ns / 1000, 1)
+        let xfer_us: u64 = if link > 0 { m.back * 1_000_000 / link } else { std.u64.MAX }
+        let store_us: u64 = std.u64.saturating_add(std.u64.saturating_mul(m.back_small, LARA_ALPHA_US), xfer_us)
+        let bypass: u64 = if m.back_small == 0 {
+            // The store's bytes have to be decrypted too, so it has to be clearly faster.
+            if m.back * 1_000_000 / disk_us < link / 4 * 3 { m.back * REST } else { 0 }
+        } else {
+            if disk_us > store_us / 3 * 4 { m.back * REST } else { 0 }
+        }
+        m.back = 0
+        m.back_ns = 0
+        m.back_small = 0
+        bypass
     })
+    if set_pass > 0 { d.pass.store(set_pass, .Release) }
 }
 
 /// The longest range of an object, for objects stored as one value.
 pub fn Disk.longest(d: Disk, url: str) -> Option<(Range, Vec<u8>)> needs { std.sys.Fs } {
+    let idx: u64 = shard_of(url)
+    let dir: str = d.place_cached(idx, url)
     let best: Option<Stored> = .None
     let most: u64 = 0
-    for s in d.list(url) {
+    for s in d.list_with_dir(idx, url, dir, 0) {
         if s.len > most {
             most = s.len
             best = .Some(s)
         }
     }
     let .Some(s) = best else { return .None }
-    let .Some(b) = d.read(url, s) else { return .None }
+    let .Some(b) = d.read_with_dir(idx, dir, url, s, 0) else { return .None }
     .Some((Range { off: s.off, len: s.len }, move b))
 }
 
 /// Reads one range, also when another process marks it as read again meanwhile, which renames its file.
-priv fn Disk.read(d: Disk, url: str, s: Stored) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let got: Option<Vec<u8>> = d.read_file(url, s)
-    if got is .None && !s.again { d.read_file(url, Stored { off: s.off, len: s.len, again: true }) } else { got }
+priv fn Disk.read_with_dir(d: Disk, idx: u64, dir: str, url: str, s: Stored, now: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = d.read_file(idx, dir, url, s, now)
+    if got is .Some(_) { return got }
+    d.read_file(idx, dir, url, Stored { off: s.off, len: s.len, again: !s.again }, now)
 }
 
 /// Reads one file and marks it as used. A damaged one is removed.
-priv fn Disk.read_file(d: Disk, url: str, s: Stored) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let dir: str = d.place(url)
+priv fn Disk.read_file(d: Disk, idx: u64, dir: str, url: str, s: Stored, now: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let path: str = "$dir/${file_name(s)}"
     let b: Vec<u8> = std.sys.Fs.read(path) catch { _ => return .None }
     if b.len() != s.len + SUM_BYTES || (!d.shared && std.hash.xxh64(b[0..s.len], s.off) != std.bytes.load_u64_le(b, s.len)) {
@@ -312,55 +652,81 @@ priv fn Disk.read_file(d: Disk, url: str, s: Stored) -> Option<Vec<u8>> needs { 
         return .None
     }
     std.buf.truncate<u8>(mut b.items, s.len)
-    d.used(url, s)
+    d.used_with_dir(idx, url, dir, s, now)
     .Some(move b)
+}
+
+priv fn atomic_sub_sat(a: std.sync.Atomic<u64>, n: u64) -> u64 {
+    let cur: u64 = a.load(.Acquire)
+    loop {
+        if cur == 0 { return 0 }
+        let next: u64 = std.u64.saturating_sub(cur, n)
+        let (seen, ok) = a.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return cur }
+        cur = seen
+    }
 }
 
 /// Stores `bytes`, read as `at` says, except for ranges that are there.
 pub fn Disk.store(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
-    d.write(url, at, bytes)
-    if d.shared { for i in 0..at.offs.len() { d.unclaim("${d.place(url)}/${at.offs[i]}-${at.lens[i]}-w") } }
+    d.store_with(url, at, bytes, true)
 }
 
-priv fn Disk.write(d: Disk, url: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+/// Like [[Disk.store]], but when `admit` is false skips writing to disk/shm (for Phase-2 sparse bypass)
+/// while still releasing any shared-memory fetch claims.
+pub fn Disk.store_with(d: Disk, url: str, at: ReadPlan, bytes: [u8], admit: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let idx: u64 = shard_of(url)
+    let dir: str = d.place_cached(idx, url)
+    if admit { d.write_with_dir(idx, url, dir, at, bytes) }
+    if d.shared { for i in 0..at.offs.len() { d.unclaim("$dir/${at.offs[i]}-${at.lens[i]}-w") } }
+}
+
+priv fn Disk.write_with_dir(d: Disk, idx: u64, url: str, dir: str, at: ReadPlan, bytes: [u8]) needs { std.sys.Fs, std.sys.Clock } {
     if bytes.len() > d.limit / 16 { return }
-    let have: Vec<Stored> = d.known(url)
-    let dir: str = d.place(url)
+    let have: Vec<Stored> = d.known(idx, url, dir)
     for i in 0..at.offs.len() {
         let s = Stored { off: at.offs[i], len: at.lens[i], again: false }
-        let go: bool = d.shelf.with(|mut x: Known| -> bool {
-            let go: bool = x.full == 0 && x.pass == 0
-            x.full = std.u64.saturating_sub(x.full, s.len)
-            x.pass = std.u64.saturating_sub(x.pass, s.len)
-            go
-        })
+        let was_full: u64 = atomic_sub_sat(d.full, s.len)
+        let was_pass: u64 = atomic_sub_sat(d.pass, s.len)
+        let go: bool = was_full == 0 && (was_pass == 0 || s.len <= SMALL_RANGE_BYTES)
         if !go || s.len == 0 || have.any(|h: Stored| -> bool { h.off <= s.off && h.off + h.len >= s.off + s.len }) { continue }
         let from: u64 = at.ats[i]
+        let slice: [u8] = bytes[from..from + s.len]
         let t0: u64 = std.sys.Clock.now()
-        let wrote: Result<(), std.sys.IoError> = try write_new(d, dir, s, bytes[from..from + s.len])
-        let ns: u64 = std.sys.Clock.now() - t0
-        let bad: bool = wrote is .Err(_)
-        let count: u64 = d.shelf.with(|mut x: Known| -> u64 {
-            if bad {
-                x.full = TELLING * REST
-                return 0
-            }
-            x.timed += s.len
-            x.timed_ns += ns
-            if x.timed >= TELLING {
-                if !d.shared && x.timed_ns / 1000 > x.timed * 1_000_000 / SLOW_DISK { x.pass = x.timed * REST }
-                x.timed = 0
-                x.timed_ns = 0
-            }
-            x.wrote += s.len
-            x.unsaid += s.len + SUM_BYTES
-            let now: Vec<Stored> = x.objects.remove(url) ?? []
-            now.push(s)
-            now.sort_by { a, b => a.off.cmp(b.off) }
-            x.objects.insert(url.clone(), move now)
-            if x.unsaid < d.limit / 256 { return 0 }
-            std.mem.replace(mut x.unsaid, 0)
+        let wrote: Result<(), std.sys.IoError> = try write_new(d, dir, s, slice)
+        let t1: u64 = std.sys.Clock.now()
+        let ns: u64 = std.u64.saturating_sub(t1, t0)
+        if wrote is .Err(_) {
+            d.full.store(TELLING * REST, .Release)
+            continue
+        }
+        let _ = d.wrote_bytes.fetch_add(s.len, .Relaxed)
+        let key = RangeKey { url: url.clone(), off: s.off, len: s.len }
+        d.shards[idx].with(|mut sh: Shard| {
+            let now_list: Vec<Stored> = sh.objects.remove(url) ?? []
+            now_list.push(s)
+            now_list.sort_by { a, b => a.off.cmp(b.off) }
+            sh.objects.insert(url.clone(), move now_list)
+            if sh.touches.len() >= MAX_TOUCHES_PER_SHARD { sh.touches.clear() }
+            sh.touches.insert(key.clone(), t1)
         })
+        if d.shared && d.hot_shard_cap > 0 && s.len <= d.hot_shard_cap / 2 {
+            d.cache_hot(key, std.sync.Shared.new<Vec<u8>>(copy_of(slice)))
+        }
+        let (count, set_pass): (u64, u64) = d.meter.with(|mut m: DiskMeter| -> (u64, u64) {
+            m.timed += s.len
+            m.timed_ns += ns
+            let bypass: u64 = 0
+            if m.timed >= TELLING {
+                if !d.shared && m.timed_ns / 1000 > m.timed * 1_000_000 / SLOW_DISK { bypass = m.timed * REST }
+                m.timed = 0
+                m.timed_ns = 0
+            }
+            m.unsaid += s.len + SUM_BYTES
+            if m.unsaid < d.limit / 256 { return (0, bypass) }
+            (std.mem.replace(mut m.unsaid, 0), bypass)
+        })
+        if set_pass > 0 { d.pass.store(set_pass, .Release) }
         if count > 0 { d.say(count) }
     }
 }
@@ -405,7 +771,7 @@ priv fn Disk.say(d: Disk, n: u64) needs { std.sys.Fs } {
     defer std.sys.Fs.close_quiet(move fd)
     let locked: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
     if locked is .Err(_) {
-        d.shelf.with(|mut s: Known| { s.unsaid += n })
+        d.meter.with(|mut m: DiskMeter| { m.unsaid += n })
         return
     }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -432,13 +798,14 @@ priv fn Disk.say(d: Disk, n: u64) needs { std.sys.Fs } {
 /// Whether another process is fetching any of `wanted` for the shared memory now.
 pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !d.shared { return false }
-    let dir: str = d.place(url)
+    let idx: u64 = shard_of(url)
+    let dir: str = d.place_cached(idx, url)
     for e in listed(dir) {
         if !e.name.ends_with("-w") { continue }
         let .Some(s) = stored(e.name[0..e.name.len() - 2]) else { continue }
         if !wanted.any(|r: Range| -> bool { r.off < s.off + s.len && s.off < r.off + r.len }) { continue }
         let path: str = "$dir/${e.name}"
-        if d.shelf.with(|mut k: Known| -> bool { k.claims.lookup(path) is .Some(_) }) { continue }
+        if d.claims.with(|mut c: Map<str, bool>| -> bool { c.lookup(path) is .Some(_) }) { continue }
         let st: std.sys.Stat = std.sys.Fs.stat(path) catch { _ => continue }
         if std.sys.Clock.wall().ns - st.modified.ns < PATIENCE_NS { return true }
         std.sys.Fs.remove(path) ?? ()
@@ -449,7 +816,8 @@ pub fn Disk.is_coming(d: Disk, url: str, wanted: Vec<Range>) -> bool needs { std
 /// Says that this process fetches `at` now, until it stores that. False if another said so for a part first.
 pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } {
     if !d.shared { return true }
-    let dir: str = d.place(url)
+    let idx: u64 = shard_of(url)
+    let dir: str = d.place_cached(idx, url)
     std.sys.Fs.make_dir_all(dir) ?? ()
     let mine: Vec<str> = []
     for i in 0..at.offs.len() {
@@ -457,11 +825,11 @@ pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } 
         match (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)) {
             .Ok(fd) => {
                 std.sys.Fs.close_quiet(move fd)
-                d.shelf.with(|mut k: Known| { k.claims.insert(path.clone(), true) })
+                d.claims.with(|mut c: Map<str, bool>| { c.insert(path.clone(), true) })
                 mine.push(path)
             }
             .Err(e) => {
-                if !(e.kind is .Exists) || d.shelf.with(|mut k: Known| -> bool { k.claims.lookup(path) is .Some(_) }) { continue }
+                if !(e.kind is .Exists) || d.claims.with(|mut c: Map<str, bool>| -> bool { c.lookup(path) is .Some(_) }) { continue }
                 for p in mine { d.unclaim(p) }
                 return false
             }
@@ -471,12 +839,12 @@ pub fn Disk.claim(d: Disk, url: str, at: ReadPlan) -> bool needs { std.sys.Fs } 
 }
 
 priv fn Disk.unclaim(d: Disk, path: str) needs { std.sys.Fs } {
-    if d.shelf.with(|mut k: Known| -> bool { k.claims.remove(path) is .Some(_) }) { std.sys.Fs.remove(path) ?? () }
+    if d.claims.with(|mut c: Map<str, bool>| -> bool { c.remove(path) is .Some(_) }) { std.sys.Fs.remove(path) ?? () }
 }
 
 /// Takes back what this process said it would fetch and didn't store, such as when a query failed.
 pub fn Disk.unclaim_all(d: Disk) needs { std.sys.Fs } {
-    let all: Map<str, bool> = d.shelf.with(|mut k: Known| -> Map<str, bool> { std.mem.replace(mut k.claims, Map.new()) })
+    let all: Map<str, bool> = d.claims.with(|mut c: Map<str, bool>| -> Map<str, bool> { std.mem.replace(mut c, Map.new()) })
     for p in all.keys_view() { std.sys.Fs.remove(p) ?? () }
 }
 
@@ -489,10 +857,13 @@ pub fn Disk.catch_up(d: Disk) needs { std.sys.Fs } {
 
 pub fn Disk.close(move d: Disk) needs { std.sys.Fs } {
     d.unclaim_all()
-    let n: u64 = d.shelf.with(|mut s: Known| -> u64 { std.mem.replace(mut s.unsaid, 0) })
+    let n: u64 = d.meter.with(|mut m: DiskMeter| -> u64 { std.mem.replace(mut m.unsaid, 0) })
     if n > 0 { d.say(n) }
-    let Disk { shelf, .. } = move d
-    let _ = shelf.into_inner()
+    let Disk { shards, hots, meter, claims, .. } = move d
+    let _ = meter.into_inner()
+    let _ = claims.into_inner()
+    shards.drain_with(|move m: std.sync.Mutex<Shard>| { let _ = m.into_inner() })
+    hots.drain_with(|move m: std.sync.Mutex<HotRing>| { m.into_inner().close() })
 }
 
 priv struct Old {
@@ -500,11 +871,13 @@ priv struct Old {
     priv size: u64,
     priv used: i64,
     priv again: bool,
+    priv tier: u64,
 }
 
 /// Removes files until the rest takes seven eighths of `limit`: first those read only once, then those that
-/// were read again, each time the ones used least recently. Those read again are safe only up to three
-/// fifths of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left.
+/// were read again. Within each group, large streaming chunks are evicted before small ranges/footers
+/// (LARA `α + β·s`), breaking ties by least recent use. Those read again are safe only up to three fifths
+/// of the limit, as in ClickHouse. Nothing else in the directory is touched. Returns the bytes that are left.
 priv fn sweep(dir: str, limit: u64) -> u64 needs { std.sys.Fs } {
     let files: Vec<Old> = []
     let total: u64 = 0
@@ -522,9 +895,9 @@ priv fn sweep(dir: str, limit: u64) -> u64 needs { std.sys.Fs } {
                 let st: std.sys.Stat = std.sys.Fs.stat(path) catch { _ => continue }
                 newest = std.num.max(newest, st.modified.ns)
                 if stored(f.name) is .Some(s) {
-                    files.push(Old { path: path, size: st.len, used: st.modified.ns, again: s.again })
+                    files.push(Old { path: path, size: st.len, used: st.modified.ns, again: s.again, tier: size_tier(s.len) })
                     total += st.len
-                } else if f.name.starts_with(".") || f.name.ends_with("-w") { parts.push(Old { path: path, size: st.len, used: st.modified.ns, again: false }) }
+                } else if f.name.starts_with(".") || f.name.ends_with("-w") { parts.push(Old { path: path, size: st.len, used: st.modified.ns, again: false, tier: 0 }) }
             }
         }
     }
@@ -532,7 +905,10 @@ priv fn sweep(dir: str, limit: u64) -> u64 needs { std.sys.Fs } {
     for p in parts { if p.used < newest - 3_600_000_000_000 { std.sys.Fs.remove(p.path) ?? () } }
     let most: u64 = limit - limit / 8
     if total <= most { return total }
-    files.sort_by { a, b => b.used.cmp(a.used) }
+    files.sort_by { a, b =>
+        let tc: std.Ordering = b.tier.cmp(a.tier)
+        if tc is .Equal { b.used.cmp(a.used) } else { tc }
+    }
     let safe: u64 = 0
     for i in 0..files.len() {
         if !files[i].again { continue }

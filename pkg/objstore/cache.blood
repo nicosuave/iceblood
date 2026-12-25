@@ -27,6 +27,8 @@ priv linear struct Entry {
     priv tick: u64,
     /// Whether it was read again since it came in.
     priv again: bool,
+    /// Saturated read count for LARA latency-saved-per-byte eviction.
+    priv hits: u64,
 }
 
 /// Entries in the order they were used. Places that are out of date are skipped.
@@ -39,6 +41,9 @@ priv struct Kept {
     priv objects: Map<str, Vec<Piece>>,
     priv entries: Vec<Entry>,
     priv free: Vec<u64>,
+    /// Large streaming ranges (`> SMALL_RANGE_BYTES`) read once: evicted first under LARA.
+    priv once_large: Line,
+    /// Small ranges (`<= SMALL_RANGE_BYTES`) read once.
     priv once: Line,
     priv often: Line,
     priv bytes: u64,
@@ -64,7 +69,8 @@ pub fn Cache.over(cap: u64, move disk: Vec<Disk>) -> Cache { Cache.under(cap, mo
 /// The same for objects that are read with the credentials in `own`.
 fn Cache.under(cap: u64, move disk: Vec<Disk>, own: StoreConfig) -> Cache {
     let k = Kept {
-        objects: Map.new(), entries: Vec.new_linear<Entry>(), free: [], once: Line { ids: [], head: 0 }, often: Line { ids: [], head: 0 },
+        objects: Map.new(), entries: Vec.new_linear<Entry>(), free: [],
+        once_large: Line { ids: [], head: 0 }, once: Line { ids: [], head: 0 }, often: Line { ids: [], head: 0 },
         bytes: 0, often_bytes: 0, tick: 0,
     }
     Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), disk: move disk, claims: std.sync.Mutex.new<Claims>(Claims.of(own)) }
@@ -395,13 +401,20 @@ pub fn Cache.stretches(c: Cache, name: str, r: Range) -> u64 {
 
 /// Keeps `bytes`, read as `at` says. What the cache already has of them is left as it is.
 pub fn Cache.keep(c: Cache, name: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
-    c.keep_as(c.key(name), at, move bytes)
+    c.keep_as(c.key(name), at, move bytes, true)
+}
+
+/// Like [[Cache.keep]], but bypasses writing sparse late-materialization Phase-2 point fetches to the disk
+/// cache (Doris #66414) while still releasing any shared-memory claims. Large sparse ranges also skip RAM.
+pub fn Cache.keep_bypass_disk(c: Cache, name: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    c.keep_as(c.key(name), at, move bytes, false)
 }
 
 /// The same for what [[key_in]] calls `url`.
-fn Cache.keep_as(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+fn Cache.keep_as(c: Cache, url: str, at: ReadPlan, move bytes: Vec<u8>, admit_disk: bool = true) needs { std.sys.Fs, std.sys.Clock } {
     if at.total != bytes.len() { return }
-    if !is_local(url) { for k in 0..c.disk.len() { c.disk[k].store(url, at, bytes) } }
+    if !is_local(url) { for k in 0..c.disk.len() { c.disk[k].store_with(url, at, bytes, admit_disk) } }
+    if !admit_disk && at.total > SMALL_RANGE_BYTES { return }
     c.keep_shared(url, at, std.sync.Shared.new<Vec<u8>>(move bytes))
 }
 
@@ -426,13 +439,14 @@ priv fn Cache.keep_shared(c: Cache, url: str, at: ReadPlan, move whole: std.sync
             return dropped
         }
         k.tick += 1
-        if id == k.entries.len() { k.entries.push_linear(Entry { url: "", bytes: .None, size: 0, tick: 0, again: false }) }
+        if id == k.entries.len() { k.entries.push_linear(Entry { url: "", bytes: .None, size: 0, tick: 0, again: false, hits: 0 }) }
         k.entries[id].url = url.clone()
         k.entries[id].size = n
         k.entries[id].tick = k.tick
+        k.entries[id].hits = 1
         put_bytes(mut k.entries[id], whole.share())
         k.bytes += n
-        k.once.ids.push((id, k.tick))
+        if n > SMALL_RANGE_BYTES { k.once_large.ids.push((id, k.tick)) } else { k.once.ids.push((id, k.tick)) }
         while k.bytes > c.most() {
             let .Some(b) = drop_one(mut k) else { break }
             dropped.push_linear(move b)
@@ -535,6 +549,7 @@ priv fn add_gaps(had: Vec<Piece>, p: Piece, mut out: Vec<Piece>) {
 /// Moves an entry to the end of the line of those read more than once, which may hold half the cache.
 priv fn use_again(mut k: Kept, id: u64, cap: u64) {
     k.tick += 1
+    k.entries[id].hits = std.num.min(k.entries[id].hits + 1, 64)
     if !k.entries[id].again {
         k.entries[id].again = true
         k.often_bytes += k.entries[id].size
@@ -542,29 +557,99 @@ priv fn use_again(mut k: Kept, id: u64, cap: u64) {
     k.entries[id].tick = k.tick
     k.often.ids.push((id, k.tick))
     while k.often_bytes > cap / 2 {
-        let .Some(old) = next_in(mut k, true) else { break }
+        let .Some(old) = next_lara(mut k, .Often) else { break }
         k.tick += 1
         k.entries[old].again = false
+        k.entries[old].hits = 1
         k.entries[old].tick = k.tick
         k.often_bytes -= k.entries[old].size
-        k.once.ids.push((old, k.tick))
+        if k.entries[old].size > SMALL_RANGE_BYTES { k.once_large.ids.push((old, k.tick)) } else { k.once.ids.push((old, k.tick)) }
     }
     tidy(mut k)
 }
 
+@derive(Copy, Eq)
+priv enum LineKind {
+    OnceLarge
+    OnceSmall
+    Often
+}
+
+/// Number of oldest live candidates inspected when picking a LARA victim.
+priv const LARA_WINDOW: u64 = 4
+
+/// Scans up to [[LARA_WINDOW]] oldest live entries in-place and removes the one with the lowest LARA score
+/// (breaking ties by oldest position), leaving spared entries in place to preserve LRU order.
+priv fn next_lara(mut k: Kept, which: LineKind) -> Option<u64> {
+    let best_pos: Option<u64> = .None
+    let best_id: u64 = 0
+    let best_score: u64 = std.u64.MAX
+    let seen: u64 = 0
+    let pos: u64 = line_head(k, which)
+    let len: u64 = line_len(k, which)
+    while pos < len && seen < LARA_WINDOW {
+        let (id, tick) = line_at(k, which, pos)
+        if tick == 0 || k.entries[id].tick != tick {
+            if seen == 0 { set_line_head(mut k, which, pos + 1) }
+            pos += 1
+            continue
+        }
+        seen += 1
+        let score: u64 = lara_score(k.entries[id].size, k.entries[id].hits)
+        if best_pos is .None || score < best_score {
+            best_pos = .Some(pos)
+            best_id = id
+            best_score = score
+        }
+        pos += 1
+    }
+    let .Some(victim_pos) = best_pos else { return .None }
+    clear_line_at(mut k, which, victim_pos)
+    if victim_pos == line_head(k, which) { set_line_head(mut k, which, victim_pos + 1) }
+    .Some(best_id)
+}
+
+priv fn line_head(k: Kept, which: LineKind) -> u64 {
+    match which { .OnceLarge => k.once_large.head, .OnceSmall => k.once.head, .Often => k.often.head }
+}
+
+priv fn line_len(k: Kept, which: LineKind) -> u64 {
+    match which { .OnceLarge => k.once_large.ids.len(), .OnceSmall => k.once.ids.len(), .Often => k.often.ids.len() }
+}
+
+priv fn line_at(k: Kept, which: LineKind, pos: u64) -> (u64, u64) {
+    match which { .OnceLarge => k.once_large.ids[pos], .OnceSmall => k.once.ids[pos], .Often => k.often.ids[pos] }
+}
+
+priv fn set_line_head(mut k: Kept, which: LineKind, head: u64) {
+    match which {
+        .OnceLarge => { k.once_large.head = head }
+        .OnceSmall => { k.once.head = head }
+        .Often => { k.often.head = head }
+    }
+}
+
+priv fn clear_line_at(mut k: Kept, which: LineKind, pos: u64) {
+    match which {
+        .OnceLarge => { k.once_large.ids[pos] = (0, 0) }
+        .OnceSmall => { k.once.ids[pos] = (0, 0) }
+        .Often => { k.often.ids[pos] = (0, 0) }
+    }
+}
+
 /// Takes the entry used least recently out of a line.
-priv fn next_in(mut k: Kept, often: bool) -> Option<u64> {
+priv fn pop_live(mut k: Kept, which: LineKind) -> Option<u64> {
     loop {
-        let (n, head) = if often { (k.often.ids.len(), k.often.head) } else { (k.once.ids.len(), k.once.head) }
-        if head >= n { return .None }
-        let (id, tick) = if often { k.often.ids[head] } else { k.once.ids[head] }
-        if often { k.often.head += 1 } else { k.once.head += 1 }
-        if k.entries[id].tick == tick { return .Some(id) }
+        let head: u64 = line_head(k, which)
+        if head >= line_len(k, which) { return .None }
+        let (id, tick) = line_at(k, which, head)
+        set_line_head(mut k, which, head + 1)
+        if tick != 0 && k.entries[id].tick == tick { return .Some(id) }
     }
 }
 
 priv fn drop_one(mut k: Kept) -> Option<std.sync.Shared<Vec<u8>>> {
-    let id: u64 = next_in(mut k, false) ?? (next_in(mut k, true) ?? std.u64.MAX)
+    let id: u64 = pop_live(mut k, .OnceLarge) ?? (next_lara(mut k, .OnceSmall) ?? (next_lara(mut k, .Often) ?? std.u64.MAX))
     if id == std.u64.MAX { return .None }
     let size: u64 = k.entries[id].size
     k.bytes -= size
@@ -572,6 +657,7 @@ priv fn drop_one(mut k: Kept) -> Option<std.sync.Shared<Vec<u8>>> {
     k.entries[id].tick = 0
     k.entries[id].again = false
     k.entries[id].size = 0
+    k.entries[id].hits = 0
     let url: str = std.mem.take(mut k.entries[id].url)
     let ps: Vec<Piece> = [p for p in k.objects.lookup(url) ?? [] if p.id != id]
     if ps.len() == 0 { let _ = k.objects.remove(url) } else { k.objects.insert(url, move ps) }
@@ -582,6 +668,7 @@ priv fn drop_one(mut k: Kept) -> Option<std.sync.Shared<Vec<u8>>> {
 /// Rewrites a line that is mostly out of date.
 priv fn tidy(mut k: Kept) {
     let most: u64 = k.entries.len() * 2 + 64
+    if k.once_large.ids.len() > most { k.once_large = tidied(k.once_large, k.entries) }
     if k.once.ids.len() > most { k.once = tidied(k.once, k.entries) }
     if k.often.ids.len() > most { k.often = tidied(k.often, k.entries) }
 }

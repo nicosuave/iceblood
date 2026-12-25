@@ -1,0 +1,128 @@
+/// Cross-query CPU slot sharing (`H4`, after ClickHouse `ConcurrencyControl` and Trino `FairScheduler`).
+///
+/// Concurrent queries cooperatively share the host's CPU core budget instead of each spawning `workers`
+/// threads independently and oversubscribing `streams * cores` threads. Following ClickHouse's
+/// `ConcurrencyControl`, the total slot budget is `2 * cores` (so queries waiting on I/O or metadata
+/// revalidation don't head-of-line-block incoming queries), while each query's dynamic worker grant uses
+/// max-min fairness (`clamp(cores / active_demand, 1, want)`):
+/// - 1 query alone gets up to `cores` workers;
+/// - N concurrent queries split `cores` fairly (always >= 1 slot) and return slots as soon as execution
+///   completes (before slow-client result streaming).
+namespace server
+
+@derive(Copy)
+priv struct CpuState {
+    priv used: u64,
+    priv active: u64,
+    priv waiting: u64,
+    priv peak_used: u64,
+    priv total_grants: u64,
+}
+
+pub struct CpuSlots {
+    /// Physical core target for per-query max-min worker sharing (`cores / demand`).
+    priv cores: u64,
+    /// Hard upper bound on concurrently held CPU slots (`2 * cores`, after ClickHouse `ConcurrencyControl`).
+    priv budget: u64,
+    priv state: std.sync.Mutex<CpuState>,
+    priv wake: std.sync.WaitFlag,
+}
+
+/// Snapshot of CPU slot utilization for diagnostics and tests.
+@derive(Copy, Eq, Show)
+pub struct CpuStats {
+    pub cores: u64,
+    pub budget: u64,
+    pub used: u64,
+    pub active: u64,
+    pub waiting: u64,
+    pub peak_used: u64,
+    pub total_grants: u64,
+}
+
+/// Polling cap for `WaitFlag.wait_timeout` so a missed edge between lock release and wait is bounded.
+priv const CPU_WAKE_SLICE_NS: u64 = 2_000_000
+
+/// Creates a cooperative CPU slot pool for a host with `cores` logical cores (`2 * cores` max slots).
+pub fn CpuSlots.new(cores: u64) -> CpuSlots {
+    let c: u64 = std.num.max(cores, 1)
+    CpuSlots.with_budget(c, std.u64.saturating_mul(c, 2))
+}
+
+/// Creates a CPU slot pool with explicit `cores` fair-share target and hard `budget` slot cap.
+pub fn CpuSlots.with_budget(cores: u64, budget: u64) -> CpuSlots {
+    let c: u64 = std.num.max(cores, 1)
+    let cap: u64 = std.num.max(budget, c)
+    CpuSlots {
+        cores: c,
+        budget: cap,
+        state: std.sync.Mutex.new<CpuState>(CpuState { used: 0, active: 0, waiting: 0, peak_used: 0, total_grants: 0 }),
+        wake: std.sync.WaitFlag.new(),
+    }
+}
+
+pub fn CpuSlots.close(move c: CpuSlots) {
+    let CpuSlots { state, wake, cores: _, budget: _ } = move c
+    let _ = state.into_inner()
+    wake.close()
+}
+
+pub fn CpuSlots.stats(c: CpuSlots) -> CpuStats {
+    c.state.with(|mut st: CpuState| -> CpuStats {
+        CpuStats { cores: c.cores, budget: c.budget, used: st.used, active: st.active, waiting: st.waiting, peak_used: st.peak_used, total_grants: st.total_grants }
+    })
+}
+
+/// Acquires between `1` and `want` CPU slots within `timeout_ns`, splitting `cores` fairly across
+/// concurrent queries without exceeding `budget`. Returns `.None` only if `timeout_ns` expires with all slots busy.
+pub fn CpuSlots.acquire(c: CpuSlots, want: u64, timeout_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let cap: u64 = c.budget
+    let ask: u64 = std.num.clamp(want, 1, c.cores)
+    let first: Option<u64> = c.state.with(|mut st: CpuState| -> Option<u64> {
+        if st.used < cap {
+            let demand: u64 = st.active + st.waiting + 1
+            let fair: u64 = std.num.clamp(c.cores / std.num.max(demand, 1), 1, ask)
+            let grant: u64 = std.num.clamp(cap - st.used, 1, fair)
+            st.used += grant
+            st.active += 1
+            st.total_grants += 1
+            if st.used > st.peak_used { st.peak_used = st.used }
+            return .Some(grant)
+        }
+        st.waiting += 1
+        .None
+    })
+    if first is .Some(g) { return .Some(g) }
+    let deadline: u64 = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
+    loop {
+        let now: u64 = std.sys.Clock.now()
+        let left: u64 = std.u64.saturating_sub(deadline, now)
+        if left == 0 {
+            c.state.with(|mut st: CpuState| { st.waiting = std.u64.saturating_sub(st.waiting, 1) })
+            return .None
+        }
+        let _ = c.wake.wait_timeout(std.num.min(left, CPU_WAKE_SLICE_NS))
+        let got: Option<u64> = c.state.with(|mut st: CpuState| -> Option<u64> {
+            if st.used >= cap { return .None }
+            let demand: u64 = std.num.max(st.active + st.waiting, 1)
+            let fair: u64 = std.num.clamp(c.cores / demand, 1, ask)
+            let grant: u64 = std.num.clamp(cap - st.used, 1, fair)
+            st.waiting = std.u64.saturating_sub(st.waiting, 1)
+            st.used += grant
+            st.active += 1
+            st.total_grants += 1
+            if st.used > st.peak_used { st.peak_used = st.used }
+            .Some(grant)
+        })
+        if got is .Some(g) { return .Some(g) }
+    }
+}
+
+/// Returns `grant` CPU slots acquired via [[CpuSlots.acquire]] and wakes waiting queries.
+pub fn CpuSlots.release(c: CpuSlots, grant: u64) {
+    c.state.with(|mut st: CpuState| {
+        st.used = std.u64.saturating_sub(st.used, grant)
+        st.active = std.u64.saturating_sub(st.active, 1)
+    })
+    c.wake.notify_all()
+}

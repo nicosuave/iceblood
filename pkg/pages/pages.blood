@@ -46,13 +46,35 @@ priv struct Kept {
 }
 
 pub struct Cache {
-    priv state: std.sync.Mutex<Kept>,
-    priv cap: std.sync.Atomic<u64>,
+    priv state: std.sync.Shared<std.sync.Mutex<Kept>>,
+    priv cap: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// Minimum limit pinned when this cache is shared across server slots so per-slot `Pool.divide` doesn't shrink it.
+    priv floor: std.sync.Shared<std.sync.Atomic<u64>>,
     /// The most that large pages being decoded may take together, and what they have taken. No page is kept in it: it is
     /// here because all who decode share this.
-    priv most: std.sync.Atomic<u64>,
-    priv taken: std.sync.Atomic<u64>,
+    priv most: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv taken: std.sync.Shared<std.sync.Atomic<u64>>,
     priv ahead: Ahead,
+}
+
+priv fn atomic_load(a: std.sync.Shared<std.sync.Atomic<u64>>, ord: std.sync.Ordering) -> u64 {
+    a.with(|x: std.sync.Atomic<u64>| -> u64 { x.load(ord) })
+}
+
+priv fn atomic_store(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64, ord: std.sync.Ordering) {
+    a.with(|x: std.sync.Atomic<u64>| { x.store(v, ord) })
+}
+
+priv fn atomic_swap(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64, ord: std.sync.Ordering) -> u64 {
+    a.with(|x: std.sync.Atomic<u64>| -> u64 { x.swap(v, ord) })
+}
+
+priv fn atomic_fetch_sub(a: std.sync.Shared<std.sync.Atomic<u64>>, v: u64, ord: std.sync.Ordering) -> u64 {
+    a.with(|x: std.sync.Atomic<u64>| -> u64 { x.fetch_sub(v, ord) })
+}
+
+priv fn atomic_cas(a: std.sync.Shared<std.sync.Atomic<u64>>, cur: u64, next: u64) -> (u64, bool) {
+    a.with(|x: std.sync.Atomic<u64>| -> (u64, bool) { x.compare_exchange(cur, next, .AcqRel, .Acquire) })
 }
 
 /// A cache of at most `cap` bytes.
@@ -61,25 +83,59 @@ pub fn Cache.new(cap: u64) -> Cache {
         files: Map.new(), places: Map.new(), pages: Vec.new_linear<Page>(), free: [], bytes: 0, hand: 0,
         counts: Vec<u64> { items: std.buf.filled<u64>(SLOTS, 0) }, asked: 0,
     }
-    Cache { state: std.sync.Mutex.new<Kept>(move k), cap: std.sync.Atomic.new(cap), most: std.sync.Atomic.new(std.u64.MAX), taken: std.sync.Atomic.new(0u64), ahead: Ahead.new() }
+    Cache {
+        state: std.sync.Shared.new_mutex<Kept>(move k),
+        cap: std.sync.Shared.new_atomic<u64>(cap),
+        floor: std.sync.Shared.new_atomic<u64>(0u64),
+        most: std.sync.Shared.new_atomic<u64>(std.u64.MAX),
+        taken: std.sync.Shared.new_atomic<u64>(0u64),
+        ahead: Ahead.new(),
+    }
 }
 
+/// Another handle to the same underlying page cache, so concurrent server slots share decompressed pages.
+pub fn Cache.share(c: Cache) -> Cache {
+    Cache {
+        state: c.state.share(),
+        cap: c.cap.share(),
+        floor: c.floor.share(),
+        most: c.most.share(),
+        taken: c.taken.share(),
+        ahead: c.ahead.share(),
+    }
+}
+
+/// Pins the capacity floor to `cap` when shared across slots so individual slot divisions cannot shrink it.
+pub fn Cache.pin_limit(c: Cache, cap: u64) {
+    atomic_store(c.floor, cap, .Release)
+    atomic_store(c.cap, cap, .Release)
+}
+
+/// Current capacity limit in bytes.
+pub fn Cache.limit(c: Cache) -> u64 { atomic_load(c.cap, .Acquire) }
+
 pub fn Cache.close(move c: Cache) {
-    let Cache { state, ahead, .. } = move c
+    let Cache { state, cap, floor, most, taken, ahead } = move c
     ahead.close()
-    let Kept { pages, .. } = state.into_inner()
-    pages.drain_with(|move p: Page| {
-        let Page { bytes, .. } = move p
-        if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+    std.sync.Shared.release_atomic<u64>(move cap)
+    std.sync.Shared.release_atomic<u64>(move floor)
+    std.sync.Shared.release_atomic<u64>(move most)
+    std.sync.Shared.release_atomic<u64>(move taken)
+    std.sync.Shared.release_mutex_with<Kept>(move state, |move k: Kept| {
+        let Kept { pages, .. } = move k
+        pages.drain_with(|move p: Page| {
+            let Page { bytes, .. } = move p
+            if move bytes is .Some(b) { std.sync.Shared.release<Vec<u8>>(move b) }
+        })
     })
 }
 
 /// Bytes held.
-pub fn Cache.held(c: Cache) -> u64 { c.state.with(|mut k: Kept| -> u64 { k.bytes }) }
+pub fn Cache.held(c: Cache) -> u64 { c.state.with_mutex(|mut k: Kept| -> u64 { k.bytes }) }
 
 /// The number of the file at `url`, whose bytes never change.
 pub fn Cache.file(c: Cache, url: str) -> u64 {
-    c.state.with(|mut k: Kept| -> u64 {
+    c.state.with_mutex(|mut k: Kept| -> u64 {
         if k.files.lookup(url) is .Some(n) { return n }
         let n: u64 = k.files.len() + 1
         k.files.insert(url.clone(), n)
@@ -88,36 +144,39 @@ pub fn Cache.file(c: Cache, url: str) -> u64 {
 }
 
 /// Changes how much it may hold, and drops pages down to that.
-pub fn Cache.set_limit(c: Cache, cap: u64) { if c.cap.swap(cap, .AcqRel) > cap { c.trim() } }
+pub fn Cache.set_limit(c: Cache, cap: u64) {
+    let effective: u64 = std.num.max(cap, atomic_load(c.floor, .Acquire))
+    if atomic_swap(c.cap, effective, .AcqRel) > effective { c.trim() }
+}
 
 /// Drops pages down to the limit. A page that [[Cache.admit]] let in before looks at the limit again in [[Cache.land]].
 fn Cache.trim(c: Cache) {
-    let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
+    let out: Vec<std.sync.Shared<Vec<u8>>> = c.state.with_mutex(|mut k: Kept| -> Vec<std.sync.Shared<Vec<u8>>> {
         let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-        let _: bool = make_room(mut k, c.cap.load(.Acquire), std.u64.MAX, std.u64.MAX, mut out)
+        let _: bool = make_room(mut k, atomic_load(c.cap, .Acquire), std.u64.MAX, std.u64.MAX, mut out)
         out
     })
     let_go(move out)
 }
 
 /// Sets how many bytes [[Cache.take]] hands out.
-pub fn Cache.set_room(c: Cache, most: u64) { c.most.store(most, .Release) }
+pub fn Cache.set_room(c: Cache, most: u64) { atomic_store(c.most, most, .Release) }
 
-pub fn Cache.room(c: Cache) -> u64 { c.most.load(.Acquire) }
+pub fn Cache.room(c: Cache) -> u64 { atomic_load(c.most, .Acquire) }
 
 /// Takes `n` bytes for decoding, or returns how many others have taken if that leaves too few.
 pub fn Cache.take(c: Cache, n: u64) -> Result<(), u64> {
-    let had: u64 = c.taken.load(.Acquire)
+    let had: u64 = atomic_load(c.taken, .Acquire)
     loop {
         // Nothing is added before it is known to fit: another worker would count what is refused here as taken.
         if n > c.room() || had > c.room() - n { return .Err(had) }
-        let (found, stored) = c.taken.compare_exchange(had, had + n, .AcqRel, .Acquire)
+        let (found, stored) = atomic_cas(c.taken, had, had + n)
         if stored { return .Ok(()) }
         had = found
     }
 }
 
-pub fn Cache.give(c: Cache, n: u64) { let _ = c.taken.fetch_sub(n, .AcqRel) }
+pub fn Cache.give(c: Cache, n: u64) { let _ = atomic_fetch_sub(c.taken, n, .AcqRel) }
 
 /// What [[Cache.find]] says of a page.
 @derive(Copy, Eq, Show)
@@ -132,10 +191,10 @@ pub enum Found {
 /// Puts the page of `file` at `at` in `out`, if it is here and has `size` bytes.
 pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> Found {
     let key = Key { file: file, at: at }
-    let cap: u64 = c.cap.load(.Relaxed)
+    let cap: u64 = atomic_load(c.cap, .Relaxed)
     if size == 0 || size > cap / 16 { return .Unknown }
     let hit: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    let seen: u64 = c.state.with(|mut k: Kept| -> u64 {
+    let seen: u64 = c.state.with_mutex(|mut k: Kept| -> u64 {
         k.asked += size
         if k.asked / AGED_AFTER > cap { age(mut k) }
         if k.places.lookup(key) is .Some(i) {
@@ -162,7 +221,7 @@ pub fn Cache.find(c: Cache, file: u64, at: u64, size: u64, mut out: Vec<u8>) -> 
 pub fn Cache.pin(c: Cache, file: u64, places: Vec<u64>, most: u64) -> (Vec<u64>, Vec<std.sync.Shared<Vec<u8>>>) {
     let pins: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
     let at: Vec<u64> = []
-    c.state.with(|mut k: Kept| {
+    c.state.with_mutex(|mut k: Kept| {
         for p in places {
             if pins.len() == most { return }
             let .Some(i) = k.places.lookup(Key { file: file, at: p }) else { continue }
@@ -193,9 +252,9 @@ pub fn Cache.keep(c: Cache, file: u64, at: u64, bytes: [u8]) {
 fn Cache.admit(c: Cache, file: u64, at: u64, n: u64) -> bool {
     let key = Key { file: file, at: at }
     let out: Vec<std.sync.Shared<Vec<u8>>> = Vec.new_linear<std.sync.Shared<Vec<u8>>>()
-    let room: bool = c.state.with(|mut k: Kept| -> bool {
+    let room: bool = c.state.with_mutex(|mut k: Kept| -> bool {
         // Under the lock, so that a limit that was lowered and trimmed to isn't passed again.
-        let cap: u64 = c.cap.load(.Acquire)
+        let cap: u64 = atomic_load(c.cap, .Acquire)
         if n == 0 || n > cap / 16 || k.places.lookup(key) is .Some(_) { return false }
         let asked: u64 = counted(k, key)
         let ok: bool = make_room(mut k, cap - n, asked, 32, mut out)
@@ -211,9 +270,9 @@ fn Cache.land(c: Cache, file: u64, at: u64, move own: Vec<u8>) {
     let key = Key { file: file, at: at }
     let n: u64 = own.len()
     let b: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move own)
-    c.state.with(|mut k: Kept| {
+    c.state.with_mutex(|mut k: Kept| {
         // Another worker can have been faster, and the limit lower since, which [[Cache.trim]] couldn't apply to this page.
-        if k.places.lookup(key) is .Some(_) || k.bytes > c.cap.load(.Acquire) {
+        if k.places.lookup(key) is .Some(_) || k.bytes > atomic_load(c.cap, .Acquire) {
             k.bytes -= n
             return
         }

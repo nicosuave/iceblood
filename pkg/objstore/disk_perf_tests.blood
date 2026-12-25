@@ -1,0 +1,266 @@
+/// Tests for sharded `/dev/shm` Disk hot-path acceleration, LARA (`α + β·s`) admission/eviction,
+/// OS9 latency-aware disk bypass, and Doris #66414 Phase-2 sparse cache bypass.
+namespace objstore
+
+@derive(Copy, Eq, Show)
+priv struct FsCounts {
+    priv lists: u64 = 0,
+    priv reads: u64 = 0,
+    priv mmaps: u64 = 0,
+    priv renames: u64 = 0,
+    priv set_times: u64 = 0,
+}
+
+priv fn drop_counts(move c: std.sync.Shared<std.sync.Mutex<FsCounts>>) {
+    std.sync.Shared.release_mutex<FsCounts>(move c)
+}
+
+priv fn bump_count(c: std.sync.Shared<std.sync.Mutex<FsCounts>>, kind: u64) {
+    c.with_mutex(|mut x: FsCounts| {
+        match kind {
+            0 => { x.lists += 1 }
+            1 => { x.reads += 1 }
+            2 => { x.mmaps += 1 }
+            3 => { x.renames += 1 }
+            _ => { x.set_times += 1 }
+        }
+    })
+}
+
+priv layer CountingFs(move counts: std.sync.Shared<std.sync.Mutex<FsCounts>>): std.sys.Fs needs { std.sys.Fs } {
+    let c: std.sync.Shared<std.sync.Mutex<FsCounts>> = move counts
+    defer drop_counts(move c)
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        bump_count(c, 0)
+        std.sys.Fs.list(path)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        bump_count(c, 1)
+        std.sys.Fs.read(path)?
+    }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        bump_count(c, 2)
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        bump_count(c, 3)
+        std.sys.Fs.rename(from, to)?
+    }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        bump_count(c, 4)
+        std.sys.Fs.set_times(path, atime, mtime)?
+    }
+    ..
+}
+
+priv fn make_pattern(off: u64, len: u64) -> Vec<u8> {
+    [((off + i * 7) % 251).to_u8() for i in 0..len]
+}
+
+test "warm shared disk hits execute zero utimensat, opendir, rename, and mmap syscalls" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        let url: str = "s3://b/warm-rg.parquet"
+        // Populate two ranges via a separate writer handle (simulating another engine process).
+        // Range 0 (4 KiB) fits the per-shard hot buffer ring; Range 1 (128 KiB) exceeds the tiny shard hot cap so it reads tmpfs directly.
+        let writer: Disk = Disk.shared_memory(dir, 1 << 20, "s")
+        let small = Range { off: 0, len: 4096 }
+        let big = Range { off: 4096, len: 65_536 }
+        writer.store(url, plan_reads([small], 0, std.u64.MAX), make_pattern(0, 4096))
+        writer.store(url, plan_reads([big], 0, std.u64.MAX), make_pattern(4096, 65_536))
+        writer.close()
+
+        let d: Vec<Disk> = Vec.new_linear<Disk>()
+        // With limit = 256 KiB, hot_total = 64 KiB, hot_shard_cap = 4 KiB:
+        // small (1 KiB <= 2 KiB) hits hot ring with 0 syscalls; big (64 KiB > 2 KiB) misses hot ring and reads via Fs.read.
+        d.push_linear(Disk.shared_memory(dir, 262_144, "s"))
+        let c: Cache = Cache.over(0, move d)
+
+        // Warm one small (1 KiB) range directly too.
+        let tiny = Range { off: 100_000, len: 1024 }
+        c.keep(url, plan_reads([tiny], 0, std.u64.MAX), make_pattern(100_000, 1024))
+
+        // First read discovers the directory and promotes big to `-r`.
+        let first: Look = c.look(url, [big])
+        assert first.missing.len() == 0
+        first.free()
+
+        let counts: std.sync.Shared<std.sync.Mutex<FsCounts>> = std.sync.Shared.new_mutex<FsCounts>(FsCounts {})
+        provide { CountingFs(counts.share()) } {
+            // 100 warm hits on tiny (in hot ring): 0 syscalls of any kind.
+            for _ in 0..100 {
+                let l: Look = c.look(url, [tiny])
+                let ok: bool = l.missing.len() == 0 && l.with<bool>(|b: [u8], at: ReadPlan| -> bool {
+                    let from: u64 = at.locate(tiny.off, tiny.len) ?? std.u64.MAX
+                    from != std.u64.MAX && b[from] == make_pattern(100_000, 1)[0]
+                })
+                l.free()
+                assert ok
+            }
+            let after_hot: FsCounts = counts.with_mutex(|mut x: FsCounts| -> FsCounts { x })
+            assert after_hot.lists == 0 && after_hot.reads == 0 && after_hot.mmaps == 0 && after_hot.renames == 0 && after_hot.set_times == 0
+
+            // 40 warm hits on big (beyond hot ring, reads directly from tmpfs file):
+            // 0 opendir/readdir, 0 utimensat, 0 rename, 0 mmap/munmap TLB shootdowns!
+            for _ in 0..40 {
+                let l: Look = c.look(url, [big])
+                let ok: bool = l.missing.len() == 0 && l.with<bool>(|b: [u8], at: ReadPlan| -> bool {
+                    let from: u64 = at.locate(big.off, big.len) ?? std.u64.MAX
+                    from != std.u64.MAX && b[from] == make_pattern(4096, 1)[0] && b[from + 65_535] == make_pattern(4096, 65_536)[65_535]
+                })
+                l.free()
+                assert ok
+            }
+            let after_big: FsCounts = counts.with_mutex(|mut x: FsCounts| -> FsCounts { x })
+            assert after_big.lists == 0
+            assert after_big.mmaps == 0
+            assert after_big.renames == 0
+            assert after_big.set_times == 0
+            assert after_big.reads == 40
+        }
+        std.sync.Shared.release_mutex<FsCounts>(move counts)
+        c.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "multi-threaded reads and writes on shared disk return exact data under contention" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir: str = new_dir()
+        std.sys.Fs.make_dir_all(dir)?
+        let d: Vec<Disk> = Vec.new_linear<Disk>()
+        d.push_linear(Disk.shared_memory(dir, 16 << 20, "mt"))
+        let shared: Cache = Cache.over(0, move d)
+
+        let errs: Vec<u64> = std.tasks.run_workers<u64>(8, |tid: u64| -> u64 {
+            let bad: u64 = 0
+            for round in 0..40u64 {
+                let obj: str = "s3://b/part-${(tid + round) % 12}.parquet"
+                let off: u64 = (round % 8) * 2048
+                let len: u64 = 1024 + (round % 4) * 256
+                let want: Vec<u8> = make_pattern(off, len)
+                let at: ReadPlan = plan_reads([Range { off: off, len: len }], 0, std.u64.MAX)
+                if (tid + round) % 3 == 0 {
+                    shared.keep(obj, at, want.clone())
+                } else {
+                    let l: Look = shared.look(obj, [Range { off: off, len: len }])
+                    if l.missing.len() == 0 {
+                        let ok: bool = l.with<bool>(|b: [u8], p: ReadPlan| -> bool {
+                            let from: u64 = p.locate(off, len) ?? std.u64.MAX
+                            from != std.u64.MAX && b[from..from + len].to_vec() == want
+                        })
+                        if !ok { bad += 1 }
+                    } else {
+                        shared.keep(obj, at, want.clone())
+                    }
+                    l.free()
+                }
+            }
+            bad
+        })
+        shared.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+        assert errs == [0, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
+
+test "lara cache eviction protects small ranges and footers over large streaming chunks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        // LARA score strictly favors smaller ranges per byte at equal hit counts.
+        assert lara_score(16_384, 1) > lara_score(262_144, 1)
+        assert lara_score(262_144, 1) > lara_score(4_194_304, 1)
+
+        // In-memory Cache: 4 MiB capacity. Admit 4 small footers (16 KiB each = 64 KiB) read once,
+        // then stream 12 large chunks (512 KiB each = 6 MiB > 4 MiB cap). Small footers must survive.
+        let c: Cache = Cache.new(4 << 20)
+        for i in 0..4u64 {
+            c.keep("s3://b/footer-$i", ReadPlan.identity(16_384), zeroed(16_384))
+        }
+        for i in 0..12u64 {
+            c.keep("s3://b/stream-$i", ReadPlan.identity(524_288), zeroed(524_288))
+        }
+        let footers_kept: u64 = 0
+        for i in 0..4u64 {
+            if c.missing("s3://b/footer-$i", [Range { off: 0, len: 16_384 }]) == 0 { footers_kept += 1 }
+        }
+        let early_stream_gone: bool = c.missing("s3://b/stream-0", [Range { off: 0, len: 524_288 }]) == 524_288
+        c.close()
+        assert footers_kept == 4
+        assert early_stream_gone
+
+        // On-disk sweep: 8 MiB limit. Store 4 small footers (16 KiB) + enough large 300 KiB chunks to trigger sweep.
+        let dir: str = new_dir()
+        let dc: Cache = disk_cache(dir, 0, 8 << 20, "lara")
+        for i in 0..4u64 {
+            dc.keep("s3://b/df-$i", ReadPlan.identity(16_384), zeroed(16_384))
+        }
+        for i in 0..36u64 {
+            dc.keep("s3://b/dl-$i", ReadPlan.identity(300_000), zeroed(300_000))
+        }
+        let disk_footers_kept: u64 = 0
+        for i in 0..4u64 {
+            if dc.missing("s3://b/df-$i", [Range { off: 0, len: 16_384 }]) == 0 { disk_footers_kept += 1 }
+        }
+        dc.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+        assert disk_footers_kept == 4
+    }
+}
+
+test "phase-2 bypass skips disk writes while still serving existing hits and releasing claims" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let (shared, disk): (str, str) = (new_dir(), new_dir())
+        std.sys.Fs.make_dir_all(shared)?
+        let c: Cache = shared_cache(shared, disk)
+        let other: Cache = shared_cache(shared, disk)
+
+        // Warm range stays hit-able.
+        let warm = Range { off: 0, len: 1024 }
+        c.keep(URL, plan_reads([warm], 0, std.u64.MAX), make_pattern(0, 1024))
+
+        // Claim a sparse Phase-2 payload range, then bypass disk/shm on keep_bypass_disk.
+        let sparse = Range { off: 8192, len: 4096 }
+        let at: ReadPlan = plan_reads([sparse], 0, std.u64.MAX)
+        assert c.claim(URL, at)
+        assert other.is_coming(URL, [sparse])
+        c.keep_bypass_disk(URL, at, make_pattern(8192, 4096))
+
+        // Claim is released, range was NOT written to disk or shared memory, and warm range still hits.
+        let still_coming: bool = other.is_coming(URL, [sparse])
+        let sparse_missing: u64 = other.missing(URL, [sparse])
+        let warm_missing: u64 = other.missing(URL, [warm])
+        let traffic: (u64, u64) = c.disk_traffic()
+        c.close()
+        other.close()
+        std.sys.Fs.remove_tree(shared) ?? ()
+        std.sys.Fs.remove_tree(disk) ?? ()
+        assert !still_coming
+        assert sparse_missing == 4096
+        assert warm_missing == 0
+        assert traffic.1 == 1024
+    }
+}
+
+test "os9 keeps serving small ranges from disk even when large reads bypass a slow disk" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+        let dir: str = new_dir()
+        let part: u64 = 1 << 20
+        let c: Cache = disk_cache(dir, 0, 1 << 30, "os9")
+        c.keep("s3://b/footer", ReadPlan.identity(16_384), make_pattern(0, 16_384))
+        for i in 0..17u64 { c.keep("s3://b/big-$i", ReadPlan.identity(part), zeroed(part)) }
+        // Trigger slow-disk bypass using large 1 MiB reads against an infinitely fast rival store.
+        c.rival(1 << 60)
+        for i in 0..17u64 { c.look("s3://b/big-$i", [Range { off: 0, len: part }]).free() }
+        let big_bypassed: u64 = c.missing("s3://b/big-0", [Range { off: 0, len: part }])
+        let small_served: u64 = c.missing("s3://b/footer", [Range { off: 0, len: 16_384 }])
+        let l: Look = c.look("s3://b/footer", [Range { off: 0, len: 16_384 }])
+        let got_small: bool = l.missing.len() == 0
+        l.free()
+        c.close()
+        std.sys.Fs.remove_tree(dir) ?? ()
+        assert big_bypassed == part
+        assert small_served == 0
+        assert got_small
+    }
+}
