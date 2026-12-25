@@ -19,6 +19,7 @@ def make(kind):
     layout, v, maker = kind.split('_'); t = Table(kind, layout, int(v[1:])); part = LAYOUTS[layout][0]
     if maker == 'ice': L.ice(f"create table d.{kind} ({', '.join(f'{c} {y}' for c, y in t.cols)}) {f'partitioned by ({part})' if part else ''} with ('format-version'='{t.v}')")
     else: tables.make_by_spark(t, {})
+    if maker == 'ice' and t.order: L.ice(f'alter table d.{kind} write ordered by {t.order}')
     return t
 
 

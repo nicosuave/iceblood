@@ -23,7 +23,8 @@ for i, n in enumerate(COMMON):
     for j, v in enumerate((2, 3)):
         KINDS[f'spark_{n}_v{v}_{("parquet", "parquet", "avro", "orc")[(i + j) % 4]}_{("mor", "cow")[(i // 2 + j) % 3 == 2]}'] = ODD[(i + 3 * j + 1) % 7]
     KINDS[f'py_{n}_v{1 + i % 2}'] = ODD[(i + 3) % 5]
-for i, n in enumerate(LAYOUTS): KINDS[f'trino_{n}_v{2 + i % 2}_{("parquet", "orc", "parquet", "avro")[i % 4]}'] = {}
+# Trino 484 writes infinity as 0 into a partition of it, and fails on one of NaN.
+for i, n in enumerate(n for n in LAYOUTS if n != 'real'): KINDS[f'trino_{n}_v{2 + i % 2}_{("parquet", "orc", "parquet", "avro")[i % 4]}'] = {}
 for n in ('plain', 'g', 'text'):
     for v in (2, 3): KINDS[f'flink_{n}_v{v}_{("parquet", "avro", "orc")[len(n) % 3] if v == 2 else "parquet"}'] = {}
 
@@ -32,7 +33,9 @@ def both(t, what, run, *duck):
     """Lets `run` change the table and DuckDB change its twin by the same statements, then reads both."""
     t.what = what
     try: run()
-    except Exception as e: raise RuntimeError(f'{type(e).__name__} {e}') from None
+    except Exception as e:
+        # The writer's own limit. The table stays as it was.
+        w = 'write by ' + t.name.split('_')[0]; tables.TALLY[w, "can't"] += 1; tables.CANT[w, f'{t.name}, {what}: ' + re.sub(r'\s+', ' ', f'{type(e).__name__} {e}')[:160]] += 1; return
     for q in duck: D.execute(q.replace('{t}', t.name))
     t.check()
 
@@ -43,7 +46,8 @@ def made(t, a, b):
     # ORC keeps a moment as seconds cut towards 1970 and a fraction, so readers can't tell those before 1970 with a fraction below 1 ms, or within its last second.
     if '_orc' in t.name: q = q.replace('22:00:00.000001', '22:00:00.500001').replace('20:59:59.999999', '20:59:58.999999')
     # Trino 484 cuts an upper bound of only U+10FFFF to an empty text and then fails.
-    return q.replace('chr(1114111)', 'chr(1114110)') if t.name.startswith('trino') else q
+    # It also refuses to truncate the least int.
+    return q.replace('chr(1114111)', 'chr(1114110)').replace('(-2147483648)::int', '(-2147483600)::int') if t.name.startswith('trino') else q
 
 
 def source(t, a, b):
@@ -65,13 +69,15 @@ def merge(t, run, q):
 def by_sql(t, run, who, fmt, props):
     """Spark and Trino."""
     n = 'd.' + t.name; T_ = who == 'trino'; src, _ = source(t, 0, 200); more, _ = source(t, 150, 260); cols = ', '.join(t.now)
+    # PyIceberg has UUIDs from DuckDB as texts.
+    of = lambda c: f'cast({c} as uuid)' if c.split('.')[-1] == 'u' else c
     D.execute(f"create or replace table src as select {cols} from ({made(t, 0, 200)})")
-    both(t, 'insert', lambda: run(f'insert into {n} ({cols}) select {cols} from {src}'), INTO); both(t, 'insert of nulls', lambda: run(f'insert into {n} (k) values (201), (202)'), 'insert into {t} (k) values (201), (202)')
+    both(t, 'insert', lambda: run(f"insert into {n} ({cols}) select {', '.join(map(of, t.now))} from {src}"), INTO); both(t, 'insert of nulls', lambda: run(f'insert into {n} (k) values (201), (202)'), 'insert into {t} (k) values (201), (202)')
     for what, q in (('delete of some rows', 'delete from {t} where k % 10 = 3'), ('second delete in the same files', 'delete from {t} where k % 10 = 4'), ('delete of whole files', 'delete from {t} where g = 1'),
                     ('update', "update {t} set s = 'new', n = k where k % 10 = 5"), ('update of the partition', "update {t} set g = 3, i = -7, ts = timestamp '2024-02-29 23:00:00' where k between 50 and 60")):
         both(t, what, lambda: run(q.replace('{t}', n).replace("timestamp '", "timestamp_ntz '" if not T_ else "timestamp '")), q)
     D.execute(f"create or replace table src as select {cols} from ({made(t, 150, 260)})")
-    merge(t, run, f"merge into {n} o using {more} c on o.k = c.k when matched and c.k % 4 = 0 then delete when matched then update set s = 'merged', d9 = -1.5 when not matched then insert ({cols}) values ({', '.join('c.' + c for c in t.now)})")
+    merge(t, run, f"merge into {n} o using {more} c on o.k = c.k when matched and c.k % 4 = 0 then delete when matched then update set s = 'merged', d9 = -1.5 when not matched then insert ({cols}) values ({', '.join(of('c.' + c) for c in t.now)})")
     both(t, 'add a column', lambda: run(f'alter table {n} add column extra {"varchar" if T_ else "string"}'), 'alter table {t} add column extra varchar'); both(t, 'rename', lambda: run(f'alter table {n} rename column s to words'), 'alter table {t} rename column s to words')
     wide = (('i', 'bigint'), ('r', 'double'), ('d9', 'decimal(12,2)'))
     both(t, 'widen', lambda: [run(f'alter table {n} alter column {c} {"set data type" if T_ else "type"} {y}') for c, y in wide], *[f'alter table {{t}} alter column {c} type {y}' for c, y in wide])
@@ -121,7 +127,8 @@ def life(kind, props):
         mode = {'mor': 'merge-on-read', 'cow': 'copy-on-write'}[how[1]]; tables.make_by_spark(t, {'write.format.default': how[0], **{f'write.{k}.mode': mode for k in ('delete', 'update', 'merge')}, **props}); by_sql(t, L.spark, who, how[0], props)
     elif who == 'trino':
         part = re.sub(r'(bucket|truncate)\((\d+), (\w+)\)', r'\1(\3; \2)', t.part); part = ', '.join(f"'{p.replace(';', ',')}'" for p in part.split(', ')) if part else ''
-        T.run(f"create table d.{kind} ({', '.join(f'{c} {TRINO_TYPES.get(y, y)}' for c, y in t.cols)}) with (format = '{how[0]}', format_version = {t.v}{f', partitioning = array[{part}]' if part else ''})"); by_sql(t, T.run, who, how[0], props)
+        by = ', '.join(f"'{x}'" for x in (t.order or '').upper().split(', '))
+        T.run(f"create table d.{kind} ({', '.join(f'{c} {TRINO_TYPES.get(y, y)}' for c, y in t.cols)}) with (format = '{how[0]}', format_version = {t.v}{f', partitioning = array[{part}]' if part else ''}{f', sorted_by = array[{by}]' if t.order else ''})"); by_sql(t, T.run, who, how[0], props)
     elif who == 'py': tables.make_by_spark(t, props); by_py(t, props)
     else:
         t.key = {'plain': ['k'], 'g': ['k', 'g'], 'text': ['k', 's']}[layout]; types = {c: y.replace('cast(null as ', '')[:-1] for c, y in NULLS.items()}
