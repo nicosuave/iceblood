@@ -21,6 +21,7 @@ and ends with an error when more differ than the known ones below.
 - `speed.py BIN LAKE LINEITEM.parquet`: times of queries that build lists, over TPC-H.
 - `lits.py BIN [options]`: list, struct and map literals, slices, and their order. Two lines differ, both from how DuckDB prints.
 - `made.py BIN SEED N`: random expressions that make texts, lists and structs over several batches, for reading parts of them, groups, joins, DISTINCT, set operations, windows and COPY. Needs no tables.
+- `short_lists.py BIN SEED N`: counts, lambdas and list functions over up to 250,000 lists, most of them short, empty or null, some long, also inside structs, against DuckDB. Needs no tables.
 - `apart.py BIN SEED N`: random lists and structs put together from columns and each other, then taken apart: fields, elements, UNNEST of up to three lists, lambdas that give or filter structs, groups, joins and text. Needs no tables.
 - `ordered.py BIN SEED N`: `list_sort`, `list_distinct`, `list_min`, `list_max`, `list_sum` and comparisons of elements, and `max`, `min` and ORDER BY of lists and structs, on random lists of twelve types, read from files or made in the query. Needs no tables.
 - `struct_keys.py BIN SEED N`: GROUP BY, DISTINCT, `max` and `min` of struct columns whose rows and fields can be null, read from files. Needs no tables. `SHOW=1` prints the queries that both refuse.

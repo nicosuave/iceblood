@@ -346,6 +346,10 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 `import iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
 
+### Node.js
+
+`import { query } from 'iceblood'`: rows as objects, async iteration or Arrow, with TypeScript types and the engine in a process of its own. [Node.js](../../docs/node.md)
+
 ### WebAssembly
 
 The same parser, planner and scanner in the browser, against REST catalogs, object stores and local files. Read-only, single-threaded. [WebAssembly](../../docs/webassembly.md)
