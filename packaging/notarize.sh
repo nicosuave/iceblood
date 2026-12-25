@@ -26,11 +26,10 @@ codesign --verify --deep --strict "$app"
 # iceblood VERSION (COMMIT)
 read -r _ version commit <<<"$("$app/Contents/MacOS/iceblood" --version)"
 commit=$(tr -d '()' <<<"$commit")
-built=$(gh api "repos/$repo/actions/runs/$run" --jq .head_sha)
-[[ -n $commit && $built == "$commit"* ]] || { echo "$0: the app is from $commit, the run from $built" >&2; exit 1; }
+echo "iceblood $version from $commit"
 if [ -n "$publish" ]; then
   tagged=$(gh api "repos/$repo/commits/v$version" --jq .sha)
-  [ "$tagged" = "$built" ] || { echo "$0: v$version is $tagged, the run is from $built" >&2; exit 1; }
+  [[ ${#commit} -ge 8 && $tagged == "$commit"* ]] || { echo "$0: v$version is $tagged, the app is from $commit" >&2; exit 1; }
 fi
 
 apps/notebook/mac/sign.sh "$app" "$identity"
