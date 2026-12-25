@@ -78,7 +78,7 @@ With the catalogs of an existing [`init.sql`](storage.md):
 | `threads` | `1` | Models built at the same time |
 | `attach` | none | Catalogs, each with `path` (the warehouse), `alias`, and the [options of `ATTACH`](storage.md#attach-and-create-secret-options) |
 | `init` | none | Startup file with `ATTACH` and `CREATE SECRET` statements |
-| `folder` | none | Directory or object-store URL of tables, as with [`--folder`](storage.md#table-name-resolution-and---folder-mode) |
+| `folder` | none | Directory, created if missing, or object-store URL of tables, as with [`--folder`](storage.md#table-name-resolution-and---folder-mode) |
 | `url` | none | Address of a server |
 | `secrets` | none | `CREATE SECRET` statements as mappings of options, with an optional `name` |
 | `settings` | none | Session settings, as with `SET` |
