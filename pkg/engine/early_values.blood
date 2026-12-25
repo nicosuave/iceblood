@@ -1,0 +1,131 @@
+/// Arithmetic over the columns of a join that only what is above it reads. It is computed before a result of the join that has all
+/// its columns goes into a table, which then holds the value in place of them. DuckDB's `projection_placement` does this for texts
+/// and lists that shrink, here it is for several numbers that become one.
+namespace engine
+
+/// The most digits a decimal has. Arithmetic fails past 128 bits, which are more.
+priv const MOST_DIGITS: u32 = 38
+
+/// The digits before and after the point that no value of decimal `e` needs more of, going by the types of its columns.
+/// `.None` if an operation in it could leave the range of its type for some of them.
+priv fn digits_needed(e: exec.Ex) -> Option<(u32, u32)> {
+    let .Decimal { precision, scale } = e.typ else { return .None }
+    if e.op == .Const {
+        // Its type says 18 digits whatever it is.
+        let n: u32 = 0
+        if e.s.len() > 0 { return .None }
+        let left: i64 = e.v
+        while left != 0 {
+            left = left / 10
+            n += 1
+        }
+        return .Some((if n > scale { n - scale } else { 0 }, scale))
+    }
+    let (whole, after): (u32, u32) = match e.op {
+        .Col => { return .Some((precision - scale, scale)) }
+        .Neg => digits_needed(e.args[0])?,
+        .Add | .Sub => {
+            let (a, x): (u32, u32) = digits_needed(e.args[0])?
+            let (b, y): (u32, u32) = digits_needed(e.args[1])?
+            (std.num.max(a, b) + 1, std.num.max(x, y))
+        }
+        .Mul => {
+            let (a, x): (u32, u32) = digits_needed(e.args[0])?
+            let (b, y): (u32, u32) = digits_needed(e.args[1])?
+            (a + b, x + y)
+        }
+        _ => { return .None }
+    }
+    if after != scale || whole + after > MOST_DIGITS { .None } else { .Some((whole, after)) }
+}
+
+priv fn is_arithmetic(e: exec.Ex) -> bool { e.op is .Add | .Sub | .Mul | .Neg }
+
+/// Whether `e` is arithmetic on several of the columns `ids` alone that never fails, so that rows which a later join drops
+/// can't end the query with an error.
+priv fn is_early(e: exec.Ex, ids: Vec<u64>) -> bool {
+    if !is_arithmetic(e) || !e.within(ids) { return false }
+    let some: Vec<u64> = e.column_list()
+    some.any(|id: u64| -> bool { id != some[0] }) && (e.typ == .Double && !can_fail(e) || digits_needed(e) is .Some(_))
+}
+
+/// Adds the largest parts of `e` that are [[is_early]] to `out`.
+priv fn note_early(e: exec.Ex, ids: Vec<u64>, mut out: Vec<exec.Ex>) {
+    if is_early(e, ids) {
+        if !out.contains(e) { out.push(e.clone()) }
+        return
+    }
+    for a in e.args { note_early(a, ids, mut out) }
+}
+
+/// `e` with columns in place of the expressions in `made`.
+priv fn reading_made(e: exec.Ex, made: Vec<(u64, exec.Ex)>) -> exec.Ex {
+    for (id, x) in made { if x == e { return exec.Ex.col(id, e.typ) } }
+    let out: exec.Ex = e.clone()
+    for i in 0..out.args.len() { out.args[i] = reading_made(e.args[i], made) }
+    out
+}
+
+/// `reg` with the arithmetic in `above`, all that reads its columns, among what it delivers, and `above` over that. `.None` if that
+/// doesn't leave it fewer columns to carry.
+priv fn values_early(mut r: Runner, reg: Region, above: Vec<exec.Ex>) -> Option<(Region, Vec<exec.Ex>)> {
+    // With a single join no result goes into a table before the end. A join whose build sides have run is found by its columns.
+    if !r.opt.takes(.EarlyValues) || reg.parts.len() < 2 || r.started.any(|s: Steps| -> bool { s.w.ids == reg.ids }) { return .None }
+    // The columns of an outer join's other side can still become null.
+    let ids: Vec<u64> = []
+    for p in reg.parts { ids.append_copy(p.outputs()) }
+    let found: Vec<exec.Ex> = []
+    for e in above { note_early(e, ids, mut found) }
+    if found.len() == 0 { return .None }
+    let made: Vec<(u64, exec.Ex)> = [(new_id(mut r, e.typ), e.clone()) for e in found]
+    let rest: Vec<exec.Ex> = [reading_made(e, made) for e in above]
+    let used: Vec<u64> = []
+    for e in rest { e.columns(mut used) }
+    let spared: u64 = [id for id in reg.ids if !used.contains(id) && found.any(|e: exec.Ex| -> bool { e.touches([id]) })].len()
+    if spared <= made.len() { return .None }
+    let out: Region = reg.clone()
+    out.ids = [id for id in reg.ids if used.contains(id)]
+    for (id, _) in made { out.ids.push(id) }
+    r.trace.push("${made.len()} values of $spared columns may be computed between joins")
+    out.made = move made
+    .Some((move out, move rest))
+}
+
+/// `agg` over `input` with [[values_early]] for what its aggregates read.
+priv fn sums_early(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo)> {
+    let .Region { inner } = input else { return .None }
+    let above: Vec<exec.Ex> = own_expressions(.Aggregate { input: .One, agg: agg.clone() })
+    let (reg, now) = values_early(mut r, inner, above)?
+    let out: AggInfo = agg.clone()
+    let n: u64 = 0
+    // In the order of `own_expressions`.
+    for k in mut out.keys {
+        k.1 = now[n].clone()
+        n += 1
+    }
+    for a in mut out.aggs {
+        for e in mut a.arg {
+            e = now[n].clone()
+            n += 1
+        }
+        for e in mut a.filter {
+            e = now[n].clone()
+            n += 1
+        }
+    }
+    .Some((.Region { inner: move reg }, move out))
+}
+
+/// Computes what is left of [[Work.made]] and has all its columns in the inputs `of`, at the end of `p`, which joins them. Returns the
+/// columns that whoever reads its rows then needs.
+priv fn make_early(mut w: Work, of: u64, mut p: Pipe) -> Vec<u64> {
+    let have: Vec<u64> = []
+    for i in 0..w.inputs.len() { if (of >> i) & 1 == 1 { have.append_copy(w.inputs[i].ids) } }
+    let now: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in w.made if e.within(have)]
+    if now.len() == 0 { return wanted(w, of) }
+    w.made = [(id, e.clone()) for (id, e) in w.made if !e.within(have)]
+    let ids: Vec<u64> = wanted(w, of)
+    for (id, _) in now { ids.push(id) }
+    p.steps.push(.Compute { items: move now })
+    ids
+}

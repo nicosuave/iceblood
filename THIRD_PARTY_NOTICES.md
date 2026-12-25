@@ -1,5 +1,6 @@
 # Third-party notices
 
+iceblood is released under the [MIT License](LICENSE), copyright (c) 2026 Nico Ritschel.
 The files listed here are vendored or closely adapted from other projects, whose copyright and license notices follow.
 "Adapted" means that the code was written with the upstream source open and keeps its algorithm, tables or control flow.
 

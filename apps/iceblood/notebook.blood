@@ -4,12 +4,6 @@
 /// yet outlives a query that ends the engine.
 namespace iceblood
 
-/// The most rows, and about the most bytes, of a result that the window gets.
-priv const MOST_ROWS: u64 = 10_000
-priv const MOST_BYTES: u64 = 8_388_608
-/// The most of one value.
-priv const MOST_OF_ONE: u64 = 65_536
-
 /// Runs the window's program, which is beside this one.
 priv fn open_window(a: Args, given: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs } fails { BadArg, std.sys.IoError } {
     if a.words.len() > 2 { fail BadArg { msg: "notebook takes one file" } }
@@ -34,57 +28,102 @@ priv fn answer_window(a: Args, out: Option<view otlp.Exporter>) -> u8
     let pool: objstore.Pool = open_pool(a, lake.grants())?
     defer pool.close()
     let names = Suggester.new(false)
-    tell(.Ready { version: version.text(), place: std.text.join(lake.whereabouts(), "."), loud: engine.words().loud.clone() })?
+    // Only one of the two that answer may write at a time.
+    let line: std.sync.Mutex<()> = std.sync.Mutex.new<()>(())
+    defer { let _ = line.into_inner() }
+    say(line, .Ready { version: version.text(), place: std.text.join(lake.whereabouts(), "."), loud: engine.words().loud.clone() })?
     let watch: Watch = watcher(a)
     watch.shown.timer = false
     let asks: std.sync.Channel<notebook.Ask> = std.sync.Channel.unbounded<notebook.Ask>()
     defer asks.release()
+    let blocks: std.sync.Channel<notebook.Ask> = std.sync.Channel.unbounded<notebook.Ask>()
+    defer blocks.release()
+    let results: std.sync.Mutex<desk.Desk> = std.sync.Mutex.new<desk.Desk>(desk.Desk.new())
+    defer {
+        let last: desk.Desk = results.into_inner()
+        last.close()
+    }
     let stop: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
     scope {
-        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, stop) }
+        let ear: std.tasks.Task<(), std.tasks.NoError> = fork { listen(asks, blocks, stop) }
         defer ear.join_ok()
+        let hand: std.tasks.Task<(), std.tasks.NoError> = fork { send_blocks(blocks, asks, results, line) }
+        defer hand.join_ok()
         while (try asks.recv()).ok() is .Some(ask) {
             match ask {
                 .Run { id, text } => {
-                    let (reply, forget): (notebook.Reply, bool) = run_cell(a, id, text, stop, mut lake, mut pool, out, mut watch)
+                    let forget: bool = run_cell(a, id, text, stop, results, line, mut lake, mut pool, out, mut watch)?
                     if forget { names.forget() }
-                    tell(reply)?
                 }
                 .Stop { .. } => {}
-                .Look { path } => tell(look(path, mut lake, pool))?,
-                .Columns { path } => tell(columns(a, path, mut lake, pool))?,
-                .Define { path } => tell(define(a, path, mut lake, pool))?,
-                .Suggest { id, text, at } => tell(suggest(a, id, text, at, mut names, mut lake, pool))?,
+                .Look { path } => say(line, look(path, mut lake, pool))?,
+                .Columns { path } => say(line, columns(a, path, mut lake, pool))?,
+                .Define { path } => say(line, define(a, path, mut lake, pool))?,
+                .Suggest { id, text, at } => say(line, suggest(a, id, text, at, mut names, mut lake, pool))?,
+                .Forget { results: ids } => results.with(|mut d: desk.Desk| { d.forget(ids) }),
+                _ => about_result(a, ask, stop, results, line, mut lake, pool)?,
             }
         }
     }
     0
 }
 
-priv fn tell(r: notebook.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? }
+priv fn say(line: view std.sync.Mutex<()>, r: notebook.Reply) needs { std.sys.Stdio } fails { std.sys.IoError } { say_with(line, r, std.bytes.Bytes.new())? }
+
+/// Writes a message with the rows that belong to it.
+priv fn say_with(line: view std.sync.Mutex<()>, r: notebook.Reply, rows: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    notebook.write_message(mut out, r, rows.view_of())
+    let wrote: Result<(), std.sys.IoError> = line.with(|mut _: ()| -> Result<(), std.sys.IoError> { try std.sys.Stdio.write_out(out.view_of()) })
+    wrote?
+}
+
+/// Sends the blocks that the window wants, also while a query runs. What only a query can open is left to who runs those.
+priv fn send_blocks(blocks: std.sync.Channel<notebook.Ask>, asks: std.sync.Channel<notebook.Ask>, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>) needs { std.sys.Fs, std.sys.Stdio } {
+    let into: std.sync.Sink<notebook.Ask> = asks.sink()
+    defer into.release()
+    while (try blocks.recv()).ok() is .Some(first) {
+        let next: notebook.Ask = first
+        loop {
+            // Only the latest wishes count.
+            while blocks.try_recv() is .Ok(later) { next = later }
+            let .Rows { spans } = next else { break }
+            if spans.len() == 0 { break }
+            let s: notebook.Span = spans[0]
+            match results.with(|mut d: desk.Desk| -> desk.Got { d.block(s) }) {
+                .Rows { bytes } => { if (try say_with(line, .Rows { span: s, what: "" }, bytes)).is_err() { return } }
+                .Later => { let _ = into.send(notebook.Ask.Rows { spans: [s] }) }
+                .Failed { error } => { if (try say(line, .Rows { span: s, what: reason(error) })).is_err() { return } }
+            }
+            next = .Rows { spans: spans[1..spans.len()].to_vec() }
+        }
+    }
+}
 
 /// Passes on what comes through standard input until that ends.
-priv fn listen(asks: std.sync.Channel<notebook.Ask>, stop: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
+priv fn listen(asks: std.sync.Channel<notebook.Ask>, blocks: std.sync.Channel<notebook.Ask>, stop: std.sync.Atomic<u64>) needs { std.sys.Stdio } {
     let heard = std.bytes.Bytes.new()
     let into: std.sync.Sink<notebook.Ask> = asks.sink()
     defer into.release()
+    let aside: std.sync.Sink<notebook.Ask> = blocks.sink()
+    defer aside.release()
     while ((try std.sys.Stdio.read_in(mut heard)).ok() ?? 0) > 0 {
         for line in notebook.lines(mut heard) {
             // Only another version of the window says something else.
             let .Ok(ask) = try std.json.decode<notebook.Ask>(line) else { continue }
-            if ask is .Stop { id } { stop.store(id, .Release) } else { let _ = into.send(ask) }
+            if ask is .Stop { id } { stop.store(id, .Release) } else if ask is .Rows { .. } { let _ = aside.send(ask) } else { let _ = into.send(ask) }
         }
     }
     stop.store(std.u64.MAX, .Release)
     asks.close()
+    blocks.close()
 }
 
 /// How many times [[LOOK_NS]] is between two reports of a run's progress.
 priv const REPORT_EVERY: u64 = 10
 
-/// Stops `pool` when the window says so, or is gone, before `done`. Until then it reports how far the run is. Nothing else is
-/// written meanwhile.
-priv fn attend(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, pool: objstore.Pool) needs { std.sys.Stdio } {
+/// Stops `pool` when the window says so, or is gone, before `done`. Until then it reports how far the run is, if anyone asked.
+priv fn attend(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, pool: objstore.Pool, line: Option<view std.sync.Mutex<()>>) needs { std.sys.Stdio } {
     let (looks, told): (u64, u64) = (0, 0)
     while !done.wait_timeout(LOOK_NS) {
         if stop.load(.Acquire) is std.u64.MAX || stop.load(.Acquire) == id {
@@ -94,23 +133,26 @@ priv fn attend(id: u64, stop: std.sync.Atomic<u64>, done: std.sync.WaitFlag, poo
         looks += 1
         if looks % REPORT_EVERY != 0 { continue }
         let ppm: u64 = pool.progress.ppm() ?? 0
-        if ppm != told { told = ppm; tell(.Going { id: id, ppm: ppm }) ?? () }
+        if line is .Some(l) && ppm != told { told = ppm; say(l, .Going { id: id, ppm: ppm }) ?? () }
     }
 }
 
-/// Runs the statements of a cell, whose result is that of the last one with any. Also says whether names may have changed.
-priv fn run_cell(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> (notebook.Reply, bool)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
+/// Runs the statements of a cell, whose result is that of the last one with any. Returns whether names may have changed.
+priv fn run_cell(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, results: view std.sync.Mutex<desk.Desk>, tell: view std.sync.Mutex<()>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory } fails { std.sys.IoError }
 {
     let t0: u64 = std.sys.Clock.now()
-    let table = notebook.Table {}
+    let last = desk.Sent { table: notebook.Table {}, rows: std.bytes.Bytes.new() }
     let at: u64 = sql.script_start(text, 0)
     let wrong: Option<(u64, u64, str)> = try {
         while at < text.len() {
             let end: u64 = sql.statement_end(text, at)
             let one: str = text[at..end].clone()
             if pool.was_cancelled() { fail engine.Error.Scan { error: .Cancelled } }
-            if one != ";" && run_piece(a, id, one, stop, mut lake, mut pool, out, mut watch)? is .Some(t) { table = t }
+            if one != ";" && run_piece(a, id, one, stop, results, tell, mut lake, mut pool, out, mut watch)? is .Some(t) {
+                if last.table.result > 0 { results.with(|mut d: desk.Desk| { d.forget([last.table.result]) }) }
+                last = move t
+            }
             at = sql.script_start(text, end)
         }
         .None
@@ -122,13 +164,94 @@ priv fn run_cell(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut la
     pool.resume()
     let us: u64 = (std.sys.Clock.now() - t0) / 1000
     let forget: bool = !shell.only_reads(text)
-    if wrong is .Some((line, column, what)) { return (.Failed { id: id, line: line, column: column, what: what, us: us }, forget) }
-    table.us = us
-    (.Done { id: id, table: table, place: std.text.join(lake.whereabouts(), ".") }, forget)
+    if wrong is .Some((row, column, what)) {
+        if last.table.result > 0 { results.with(|mut d: desk.Desk| { d.forget([last.table.result]) }) }
+        say(tell, .Failed { id: id, line: row, column: column, what: what, us: us })?
+        return forget
+    }
+    last.table.us = us
+    say_with(tell, .Done { id: id, table: last.table.clone(), place: std.text.join(lake.whereabouts(), ".") }, last.rows)?
+    // Queries to come need the room more than what is no longer looked at much.
+    results.with(|mut d: desk.Desk| { d.settle(memory_of_cells(a) / 4) })
+    forget
+}
+
+/// All that a query may hold.
+priv fn memory_of_cells(a: Args) -> u64 needs { std.sys.Fs, objstore.Machine } { a.memory ?? objstore.total_memory(a.cache ?? objstore.spare_memory()) }
+
+/// Answers what concerns a result, which nobody else reads meanwhile.
+priv fn about_result(a: Args, ask: notebook.Ask, stop: std.sync.Atomic<u64>, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>, mut lake: engine.Lake, pool: objstore.Pool)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, objstore.Host, objstore.Machine } fails { std.sys.IoError }
+{
+    let of: u64 = match ask { .Arrange { result, .. } | .Query { result, .. } | .Value { result, .. } | .Text { result, .. } => result, .Rows { spans } if spans.len() > 0 => spans[0].result, _ => return }
+    let id: u64 = match ask { .Query { id, .. } | .Value { id, .. } | .Text { id, .. } => id, _ => std.u64.MAX }
+    let gone: str = reason(desk.gone())
+    let .Some(got) = results.with(|mut d: desk.Desk| -> Option<engine.Retained> { d.lend(of) }) else {
+        match ask {
+            .Arrange { result, view_id, .. } => say(line, .Arranged { result: result, view_id: view_id, rows: 0, what: gone })?,
+            .Query { id, .. } => say(line, .Queried { id: id, table: notebook.Table {}, what: gone })?,
+            .Value { id, .. } => say(line, .Value { id: id, value: .None })?,
+            .Text { id, .. } => say(line, .Text { id: id, what: gone })?,
+            .Rows { spans } => say(line, .Rows { span: spans[0], what: gone })?,
+            _ => {}
+        }
+        return
+    }
+    let r: engine.Retained = move got
+    let memory: u64 = pool.limit_memory(memory_of_cells(a))
+    pool.limit_pages(memory_of_cells(a))
+    let limits = engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }
+    let done = std.sync.WaitFlag.new()
+    let (reply, rows): (notebook.Reply, std.bytes.Bytes) = scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, stop, done, pool, .None) }
+        defer beside.join_ok()
+        defer done.notify_all()
+        answer_about(ask, mut r, mut lake, pool, limits)
+    }
+    pool.resume()
+    let back: Vec<engine.Retained> = [move r]
+    results.with(|mut d: desk.Desk| { if back.try_pop() is .Some(x) { d.give_back(of, move x) } })
+    say_with(line, reply, rows)?
+}
+
+priv fn answer_about(ask: notebook.Ask, mut r: engine.Retained, mut lake: engine.Lake, pool: objstore.Pool, limits: engine.Limits) -> (notebook.Reply, std.bytes.Bytes) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let none = std.bytes.Bytes.new()
+    match ask {
+        .Arrange { result, view_id, instead, filter, order } => {
+            let n: Result<u64, engine.Error> = if view_id == 0 { .Ok(r.rows()) } else { try r.arrange(view_id, filter, order, mut lake, pool, limits) }
+            // The window goes on with the one that it has if this one can't be had.
+            if n is .Ok(_) { r.forget_view(instead) }
+            (.Arranged { result: result, view_id: view_id, rows: if n is .Ok(x) { x } else { 0 }, what: if n is .Err(e) { reason(e) } else { "" } }, move none)
+        }
+        .Text { id, view_id, row, rows, columns, names, .. } => {
+            let got: Result<std.bytes.Bytes, engine.Error> = try desk.text(mut r, view_id, row, rows, columns, names, mut lake, pool, limits)
+            match move got {
+                .Ok(t) => (.Text { id: id, what: "" }, move t),
+                .Err(e) => (.Text { id: id, what: reason(e) }, move none),
+            }
+        }
+        .Query { id, text, .. } => {
+            let got: Result<desk.Sent, engine.Error> = try desk.query(mut r, text, mut lake, pool, limits)
+            match move got {
+                .Ok(s) => {
+                    let x: desk.Sent = move s
+                    (.Queried { id: id, table: x.table.clone(), what: "" }, move x.rows)
+                }
+                .Err(e) => (.Queried { id: id, table: notebook.Table {}, what: reason(e) }, move none),
+            }
+        }
+        .Value { id, view_id, row, column, .. } => (.Value { id: id, value: (try desk.value(mut r, view_id, row, column, mut lake, pool, limits)).ok() ?? .None }, move none),
+        .Rows { spans } => match desk.block(mut r, spans[0], mut lake, pool, limits) {
+            .Rows { bytes } => (.Rows { span: spans[0], what: "" }, move bytes),
+            .Failed { error } => (.Rows { span: spans[0], what: reason(error) }, move none),
+            .Later => (.Rows { span: spans[0], what: "" }, move none),
+        },
+        _ => (.Value { id: 0, value: .None }, move none),
+    }
 }
 
 /// Runs one statement. `.None` if it has nothing to show.
-priv fn run_piece(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<notebook.Table>
+priv fn run_piece(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, results: view std.sync.Mutex<desk.Desk>, line: view std.sync.Mutex<()>, mut lake: engine.Lake, mut pool: objstore.Pool, out: Option<view otlp.Exporter>, mut watch: Watch) -> Option<desk.Sent>
     needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, objstore.Host, objstore.Machine, objstore.Memory }
     fails { engine.Error, std.sys.IoError }
 {
@@ -137,42 +260,26 @@ priv fn run_piece(a: Args, id: u64, text: str, stop: std.sync.Atomic<u64>, mut l
         if lake.grants() != keys { renew_pool(a, mut lake, mut pool) catch { e => fail store_error(e) } }
         return .None
     }
-    let memory: u64 = a.memory ?? objstore.total_memory(a.cache ?? objstore.spare_memory())
+    let memory: u64 = memory_of_cells(a)
     pool.limit_pages(memory)
     let done = std.sync.WaitFlag.new()
     let tell: Telling = Telling.new(watch, out, true)
     defer { let _ = tell.line.into_inner() }
     pool.progress.reset()
     let r: engine.Answer = scope {
-        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, stop, done, pool) }
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork { attend(id, stop, done, pool, .Some(line)) }
         defer beside.join_ok()
         defer done.notify_all()
         run_watched(a, text, engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }, mut lake, pool, out, mut watch, tell, false)?
     }
-    defer r.close()
-    if r.silent { return .None }
-    .Some(first_rows(mut r)?)
+    if r.silent { r.close(); return .None }
+    let limits = engine.Limits { scan: a.opt, memory: memory, dir: a.temp.clone(), whole: false }
+    let one: Vec<engine.Answer> = [move r]
+    let sent: Result<desk.Sent, engine.Error> = results.with(|mut d: desk.Desk| -> Result<desk.Sent, engine.Error> {
+        match one.try_pop() { .Some(x) => try d.keep(move x, mut lake, pool, limits), .None => .Err(desk.gone()) }
+    })
+    .Some(sent?)
 }
-
-/// The rows of `r` that the window gets.
-priv fn first_rows(mut r: engine.Answer) -> notebook.Table needs { std.sys.Fs, std.tasks.Tasks } fails { engine.Error } {
-    let t = notebook.Table { names: r.names.clone(), types: r.said.clone(), rows: r.rows() }
-    let bytes: u64 = 0
-    let at = engine.Piece.of(MOST_ROWS)
-    while t.held() < MOST_ROWS && bytes < MOST_BYTES && r.open_piece(mut at)? {
-        for i in 0..std.num.min(r.rows(), MOST_ROWS - t.held()) {
-            for c in 0..r.names.len() {
-                let v: Option<str> = if r.is_null(i, c) { .None } else { .Some(shortened(r.show(i, c))) }
-                bytes += (v ?? "").len() + 8
-                t.cells.push(v)
-            }
-            if bytes >= MOST_BYTES { break }
-        }
-    }
-    t
-}
-
-priv fn shortened(s: str) -> str { if s.len() <= MOST_OF_ONE { s.clone() } else { "${s[0..s.floor_char_boundary(MOST_OF_ONE)]}…" } }
 
 /// The tables, views and namespaces in `path`. The empty path has the catalogs, or the current namespace's tables without one.
 priv fn look(path: Vec<str>, mut lake: engine.Lake, pool: objstore.Pool) -> notebook.Reply needs { std.sys.Fs, objstore.Host } {
