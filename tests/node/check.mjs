@@ -302,6 +302,24 @@ const checks = {
       assert.ok(performance.now() - t < 4000)
     }),
 
+  /** Cancels at any moment of a statement, on more engines than there are cores: none gets lost. */
+  load: () =>
+    Promise.all(
+      Array.from({ length: 12 }, () =>
+        connected(async (c) => {
+          for (const wait of [0, 1, 5, 20, 50, 100, 0, 2]) {
+            const rows = wait % 2 === 0 ? c.query.bind(c, 'SELECT i FROM range(300000000) r(i)') : c.query.bind(c, LONG)
+            const stop = new AbortController()
+            const answer = assert.rejects(async () => (await rows([], { signal: stop.signal })).rows(), { name: 'AbortError' })
+            await sleep(wait)
+            stop.abort()
+            const late = new AbortController()
+            await Promise.race([answer.finally(() => late.abort()), sleep(20000, undefined, late).then(() => assert.fail(`no answer to a cancel after ${wait} ms`), () => {})])
+          }
+        }),
+      ),
+    ),
+
   shared: async () => {
     assert.deepEqual(await (await query('SELECT ? AS n', [1])).rows(), [{ n: 1n }])
     const [a, b] = await Promise.all([defaultConnection(), defaultConnection()])
