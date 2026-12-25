@@ -9,7 +9,8 @@ This guide walks through installing iceblood, connecting to an Iceberg REST cata
 
 | System | Command |
 |---|---|
-| macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-macos-arm64.tar.gz \| tar -xz iceblood` |
+| macOS 15+ (Apple Silicon), Linux | `brew install nicosuave/tap/iceblood` |
+| macOS, without Homebrew | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-macos-arm64.tar.gz \| tar -xz iceblood` |
 | Debian 12+, Ubuntu 22.04+ | `sudo apt install ./iceblood_*.deb` |
 | Fedora, RHEL 9+ | `sudo dnf install ./iceblood-*.rpm` |
 | Windows (x86-64) | unpack `iceblood-*-windows-x86_64.zip` |
@@ -21,7 +22,7 @@ curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblo
 ./iceblood "SELECT version()"
 ```
 
-The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; `curl` downloads run.
+The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; Homebrew and `curl` downloads run.
 
 The examples below run `./iceblood` from the current directory. With an installed package, drop the `./`.
 
