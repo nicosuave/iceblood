@@ -495,7 +495,7 @@ Like the aggregates, these ignore `NULL` elements.
 
 `array_to_string(list T[], separator VARCHAR) → VARCHAR`
 
-Joins the elements into a string and skips `NULL`.
+Joins the elements into a string and skips `NULL`. The separator can't depend on columns.
 
 ```sql
 SELECT array_to_string([1, NULL, 3], '-');  -- '1-3'

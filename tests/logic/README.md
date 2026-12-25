@@ -32,6 +32,7 @@ Only `passed` counts as passed. An expected error that is refused for one of the
 - **Doubles**: equal to 12 digits. Where the file gives fewer, within 1% as in DuckDB's runner; the report counts those.
 - **SQLite's dialect**: columns are compared as its runner prints them, `%d` for `I` and `%.3f` for `R`. `/` between integers becomes `//`; a wrong result of a query with `/` is asked again with
   `//` throughout. `CREATE INDEX` is `unsupported`, and keys are left out of `CREATE TABLE`.
+- **Connections** of a test are processes of their own here, so `SET immediate_transaction_mode` and `SET default_null_order`, which count for the whole database in DuckDB, are repeated in each.
 - **Concurrent loops** run one round after the other.
 - **`selftest.py`** gives the runner records with wrong values, rows, orders, hashes, labels and errors, and checks the class of each.
 - **`passing.txt`** lists the files that passed whole, on DuckDB as well. The class `order` doesn't fail this run, as the order of a query without `ORDER BY` can
