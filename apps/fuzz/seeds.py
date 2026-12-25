@@ -342,6 +342,36 @@ def arrow(put):
     for k in ['lz4', 'zstd']: write(k, pa.table({c: rows(1)[c] for c in 'ls'}), compression=k)
     write('dict', pa.table({'s': pa.array(['x']).dictionary_encode()}))
 
+NEXT = b'\n~~next~~\n'
+
+def adbc(put):
+    """What a server says to the driver: about itself, a result, its catalog, two schemas and a transaction. Bodies alone, or whole answers."""
+    def stream(t, size=None, **how):
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, t.schema, options=pa.ipc.IpcWriteOptions(**how)) as w: w.write_table(t, max_chunksize=size)
+        return out.getvalue().to_pybytes()
+    about = json.dumps({'name': 'iceblood', 'version': '1', 'protocol': 1, 'max_streams': 4, 'parameters': True, 'transactions': True}).encode()
+    small = stream(pa.table({'a': [1]}))
+    rest = [b'{"namespaces":[["a"]]}', b'{"namespaces":[["a","b"]]}', b'{"namespaces":[]}', b'{"tables":[["t"]]}', b'{"tables":[["a","t"]]}', small, small, b'{"id":"x1"}', b'{}']
+    def whole(name, *results, streams=1, step=0, how=1):
+        def head(b, extra=b''):
+            if not step: return b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n%s\r\n' % (len(b), extra) + b
+            return b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n%s\r\n' % extra + b''.join(b'%x\r\n%s\r\n' % (len(b[i:i + step]), b[i:i + step]) for i in range(0, len(b), step)) + b'0\r\n\r\n'
+        kind = b'Content-Type: application/vnd.apache.arrow.stream\r\nIceblood-Streams: %d\r\nIceblood-Rows: 5\r\n' % streams
+        put(name, bytes([how]) + NEXT.join([head(about)] + [head(r, kind) for r in results] + [head(r) for r in rest]))
+    def bodies(name, result): put(name, b'\x80' + NEXT.join([about, result] + rest))
+    wide = {k: v for k, v in rows(5).items() if k != 'h'}
+    key = pa.array(['x', None, 'yy', 'x', 'z']).dictionary_encode()
+    more = {**wide, **nested(5), 'bigs': wide['s'].cast(pa.large_string()), 'bigl': nested(5)['a'].cast(pa.large_list(pa.int64())), 'fixed': pa.array([[1, 2], None, [3, 4], [5, None], [6, 7]], pa.list_(pa.int64(), 2)),
+            'key': key, 'keys': pa.ListArray.from_arrays([0, 2, 2, 3, 4, 5], key), 'keyed': pa.StructArray.from_arrays([key, wide['i']], ['a', 'b']), 'none': pa.nulls(5)}
+    for c, a in more.items():
+        for codec in [None, 'lz4', 'zstd']: bodies(f'{c}-{codec}', stream(pa.table({c: a}), compression=codec))
+    all = pa.table({k: more[k] for k in ['l', 's', 'key', 'a']})
+    whole('two-batches', stream(all, 2))
+    whole('chunks', stream(all, 2), step=100, how=50)
+    whole('three-streams', *[stream(all.slice(k, 2), 1) for k in range(3)], streams=3, step=1000)
+    put('refused', b'\1' + NEXT.join([b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n' % len(about) + about, b'HTTP/1.1 400 X\r\nConnection: close\r\n\r\n{"error":{"message":"no","sqlstate":"42000"}}']))
+
 def plains():
     """Bytes as columns have them, long enough for the fast paths of decompressors."""
     for n in [5, 60, 300, 2000]:
@@ -391,4 +421,6 @@ if __name__ == '__main__':
     make(*[put, lay][:make.__code__.co_argcount])
     if target.startswith('sql_'):
         with open(into + '.dict', 'w') as f: f.write(words())
+    if target == 'adbc':
+        with open(into + '.dict', 'w') as f: f.write('"\\x0a~~next~~\\x0a"\n"HTTP/1.1 200 OK\\x0d\\x0a"\n"Transfer-Encoding: chunked"\n"Iceblood-Streams: 2"\n"\\xff\\xff\\xff\\xff"\n')
     print(f'{target}: {len(os.listdir(into))} seeds')

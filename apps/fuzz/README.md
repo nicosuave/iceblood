@@ -28,6 +28,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `csv`, `json` | Text files, with types detected and as text |
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
+| `adbc` | What a server answers to the ADBC driver: heads, chunks, JSON and Arrow streams. The exported arrays are read as a C client would |
 | `answers` | What happens to the answers of a REST catalog and a store while a table, a folder of files and a listing are read |
 | `commits` | What a REST catalog and a store do while tables are written: lost, late, repeated and damaged answers, a failure or the end of the process at any request, and other writers in between |
 | `copies` | A Parquet, JSON or CSV file that is copied to Parquet and to an Iceberg table, inserted from and deleted from; the copies must have the rows of the source |

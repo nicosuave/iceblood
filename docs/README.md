@@ -20,6 +20,7 @@ Start with [Getting started](getting-started.md) to install iceblood and run you
 | [dbt](dbt.md) | The `dbt-iceblood` adapter: profiles, table settings, incremental strategies, and limitations |
 | [Node.js](node.md) | The `iceblood` npm package: rows as objects, Arrow, streaming, parameters, transactions, and TypeScript types |
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
+| [MCP server](mcp.md) | `iceblood mcp`: tables and notebooks as tools for AI models, tasks, skills, and security |
 | [WebAssembly](webassembly.md) | The `iceblood-wasm` npm package: the engine in web pages, bundlers, CORS, browser support, and benchmarks against DuckDB-Wasm |
 
 ## SQL

@@ -19,7 +19,7 @@ sed -i 's/^\(priv const WIDE_BUILD: u64 = \).*/\1100/; s/^\(priv const HASHED: u
 sed -i 's/^\(priv const RANK_WORDS: u64 = \).*/\12/' pkg/exec/ranks.blood
 sed -i 's/^\(priv const STEADY_ROWS: i64 = \).*/\164/' pkg/exec/steady.blood
 sed -i 's/^\(priv const FEW_KEYS: u64 = \).*/\18/; s/^\(priv const SKETCHED_KEYS: u32 = \).*/\11/' pkg/exec/texts.blood
-sed -i 's/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const BLOCK_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_SHARE: u64 = \).*/\14/' pkg/exec/spill.blood
+sed -i 's/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const BLOCK_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_SHARE: u64 = \).*/\14/; s/^\(priv const FLUSH_ROWS: u64 = \).*/\1256/' pkg/exec/spill.blood
 sed -i 's/^\(priv const PACK: u64 = \).*/\1512/; s/^\(priv const PACK_LEAST: u64 = \).*/\164/' pkg/exec/packed_texts.blood
 sed -i 's/^\(priv const SPLIT_ROWS: u64 = \).*/\1128/' pkg/exec/sort.blood
 sed -i 's/^\(priv const WIDE_SAMPLED: u64 = \).*/\12/' pkg/exec/wide_order.blood

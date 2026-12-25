@@ -271,7 +271,7 @@ Every worker that issues requests owns a non-blocking event loop with its own so
 | Hedged requests | No first byte well after the usual latency; limited to about 5% of requests | [net.blood](../pkg/objstore/net.blood) |
 | Late binding | A request uses whichever connection is ready first, not the one dialed for it | [late.blood](../pkg/objstore/late.blood) |
 | Connection racing | TCP or TLS setup takes much longer than usual | [race.blood](../pkg/objstore/race.blood) |
-| Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB | [fanout.blood](../pkg/objstore/fanout.blood) |
+| Range fan-out | A long range is split over idle connections, in pieces of at least 512 KiB, unless the link is full or enough bytes are on their way | [fanout.blood](../pkg/objstore/fanout.blood) |
 | Connection lending | One loop has a backlog of small reads while others are idle | [borrow.blood](../pkg/objstore/borrow.blood) |
 
 ### Caches
@@ -341,7 +341,7 @@ Two mechanisms enforce `--memory`:
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 
-Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Text that goes to a file is compressed with LZ4 where it shrinks ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Once a pipeline that partitions its rows spills, each worker flushes every 262,144 rows and reuses the buffers. Text that goes to a file is compressed with LZ4 where that saves at least a third ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
 
 ## Writes and commits
 
