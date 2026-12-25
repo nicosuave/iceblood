@@ -279,6 +279,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
