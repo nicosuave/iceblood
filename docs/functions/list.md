@@ -268,7 +268,7 @@ SELECT list_contains([1, 2, NULL], 3);  -- false
 
 ### list_position
 
-`list_position(list T[], value T) → BIGINT`
+`list_position(list T[], value T) → INTEGER`
 
 **Aliases**: `list_indexof`, `array_position`, `array_indexof`
 
@@ -330,7 +330,7 @@ SELECT list_distinct([2, 1, 2, NULL]);  -- [2, 1]
 
 ### list_unique
 
-`list_unique(list T[]) → BIGINT`
+`list_unique(list T[]) → UBIGINT`
 
 **Aliases**: `array_unique`
 
@@ -545,9 +545,9 @@ Distances and similarities of two vectors of numbers, computed and returned as `
 
 | Function | Returns | Description | Example |
 |---|---|---|---|
-| `array_distance(a, b)`, `list_distance(a, b)` | DOUBLE | Euclidean distance | `array_distance([1, 2]::FLOAT[2], [4, 6]::FLOAT[2])` → `5.0` |
-| `array_cosine_distance(a, b)`, `list_cosine_distance(a, b)` | DOUBLE | 1 - cosine similarity | `array_cosine_distance([1, 0]::FLOAT[2], [0, 1]::FLOAT[2])` → `1.0` |
-| `array_cosine_similarity(a, b)`, `list_cosine_similarity(a, b)` | DOUBLE | Cosine of the angle | `array_cosine_similarity([1, 0]::FLOAT[2], [2, 0]::FLOAT[2])` → `1.0` |
+| `array_distance(a, b)`, `list_distance(a, b)` | FLOAT of two `FLOAT[]`, else DOUBLE | Euclidean distance | `array_distance([1, 2]::FLOAT[2], [4, 6]::FLOAT[2])` → `5.0` |
+| `array_cosine_distance(a, b)`, `list_cosine_distance(a, b)` | FLOAT of two `FLOAT[]`, else DOUBLE | 1 - cosine similarity | `array_cosine_distance([1, 0]::FLOAT[2], [0, 1]::FLOAT[2])` → `1.0` |
+| `array_cosine_similarity(a, b)`, `list_cosine_similarity(a, b)` | FLOAT of two `FLOAT[]`, else DOUBLE | Cosine of the angle | `array_cosine_similarity([1, 0]::FLOAT[2], [2, 0]::FLOAT[2])` → `1.0` |
 | `array_inner_product(a, b)`, `array_dot_product(a, b)`, `list_inner_product(a, b)`, `list_dot_product(a, b)` | DOUBLE | Inner product | `list_inner_product([1, 2], [3, 4])` → `11.0` |
 | `array_negative_inner_product(a, b)`, `array_negative_dot_product(a, b)`, `list_negative_inner_product(a, b)`, `list_negative_dot_product(a, b)` | DOUBLE | Inner product times -1, for sorting in ascending order | `list_negative_inner_product([1, 2], [3, 4])` → `-11.0` |
 | `array_cross_product(a, b)` | DOUBLE[] | Cross product of three-dimensional vectors | `array_cross_product([1, 0, 0]::FLOAT[3], [0, 1, 0]::FLOAT[3])` → `[0.0, 0.0, 1.0]` |
