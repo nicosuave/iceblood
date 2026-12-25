@@ -31,7 +31,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | A required column may become optional; the reverse is not evolution | 1 2 3 | `change:required-only-relaxed`. `SET NOT NULL` is allowed after a scan that finds no null: `pkg/engine/alter_tests.blood` | read as optional |
 | Types of version 3 only in version 3 | 2 | forbidden, `spec:schema.v3-types` | duckdb |
 | Default of a struct's field where the struct is there | 3 | `pkg/scan` "a field added since has its default" | duckdb |
-| Promotions: int to long, float to double, wider decimal | 1 2 3 | writes, `change:promotion`; all others: forbidden | foreign, duckdb |
+| Promotions: int to long, float to double, wider decimal | 1 2 3 | writes, `change:promotion`; all others are refused or make a new column: forbidden | foreign, duckdb |
 | Promotion of `date` to `timestamp` and `timestamp_ns` | 3 | `pkg/tabular` "bounds from before a column of dates" | the same |
 | No promotion that changes a partition value | 1 2 3 | crafted, `pkg/engine/alter_tests.blood` | crafted: read all the same |
 | Columns are found by id after rename, reorder, drop, add of the same name | 1 2 3 | writes | foreign, duckdb |
