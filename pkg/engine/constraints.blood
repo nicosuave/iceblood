@@ -1,0 +1,412 @@
+/// Constraints on iceblood's own writes: `CHECK`, `UNIQUE` and `PRIMARY KEY`. Iceberg knows none that has to hold, so they are
+/// properties of the table, which other writers don't see. Nothing is concluded from them, only new rows are held to them.
+///
+/// The condition of a CHECK is worked out with each new row. Keys are looked for in the table with the new files in it, in a
+/// transaction that then either commits or doesn't. A commit of another writer in between is a conflict, and the statement runs again.
+namespace engine
+
+/// A CHECK as an INSERT, UPDATE or MERGE works it out.
+priv struct Condition {
+    priv expr: sql.Expr,
+    /// The names that it uses, and the places of their columns.
+    priv columns: Vec<(str, u64)>,
+    /// What is said if it doesn't hold.
+    priv broken: str,
+}
+
+/// What constraints are called that got no name, as in DuckDB.
+priv fn rule_name(given: str, table: str, kind: tabular.RuleKind, columns: Vec<str>, taken: Vec<tabular.Rule>) -> str fails { Error } {
+    if given.len() > 0 {
+        for r in taken { if std.text.eq_ignore_ascii_case(r.name, given) { fail said("there is a constraint $given already") } }
+        return given.clone()
+    }
+    let parts: Vec<str> = [table.clone()]
+    parts.append_cloned(columns)
+    parts.push(match kind { .Primary => "pkey", .Unique => "key", _ => "check" })
+    let base: str = std.text.join(parts, "_")
+    let name: str = base.clone()
+    let n: u64 = 1
+    while taken.any(|r: tabular.Rule| -> bool { std.text.eq_ignore_ascii_case(r.name, name) }) { name = "$base$n"; n += 1 }
+    name
+}
+
+/// What table `name` is called by itself. Outside of a catalog the name may be a place.
+priv fn plain_name(name: Vec<str>) -> str {
+    let last: str = name[name.len() - 1].clone()
+    let parts: Vec<str> = [p.clone() for p in last.split("/") if p.len() > 0]
+    if parts.len() > 0 { parts[parts.len() - 1].clone() } else { last }
+}
+
+/// The constraint `c` of table `table`, whose columns are `columns`.
+priv fn rule_of(j: Job, c: sql.Constraint, table: str, columns: Vec<tabular.Field>, taken: Vec<tabular.Rule>) -> tabular.Rule fails { Error } {
+    let r = tabular.Rule { name: "", kind: match c.kind { .Primary => .Primary, .Unique => .Unique, .Check => .Check } }
+    if c.kind == .Primary && taken.any(|x: tabular.Rule| -> bool { x.kind == .Primary }) { fail located(j.text, at_error(c.at, "the table has a primary key already")) }
+    let named: Vec<str> = c.columns.clone()
+    for e in c.check {
+        named = sql.read_by(e, [f.name.clone() for f in columns], table)
+        r.sql = sql.with_columns_named(c.written, [(n.clone(), n.clone()) for n in named], table) catch { sql.SyntaxError { what, .. } => fail located(j.text, at_error(c.at, what)) }
+    }
+    for n in named {
+        let .Some(i) = place_named(columns, n) else { fail located(j.text, at_error(c.at, "there is no column $n")) }
+        let f: view tabular.Field = columns[i]
+        if c.kind != .Check && (f.nested.len() > 0 || f.typ is .Variant | .Geometry | .Geography) { fail located(j.text, at_error(c.at, "${f.name} can't be part of a key, as its type is ${field_type_text(f)}")) }
+        r.columns.push((f.id, f.name.clone()))
+    }
+    r.name = rule_name(c.name, table, r.kind, [n.clone() for (_, n) in r.columns], taken)?
+    r
+}
+
+/// Whether Iceberg lets a column of type `t` identify rows.
+priv fn may_identify(t: tabular.Type) -> bool { !(t is .Float | .Double) }
+
+/// The columns of the new table `t`, with their places for ids.
+priv fn fields_to_be(t: ledger.NewTable) -> Vec<tabular.Field> fails { Error } {
+    let out: Vec<tabular.Field> = []
+    for i in 0..t.columns.len() {
+        let f: tabular.Field = ledger.field_of(t.columns[i].typ) catch { e => fail ledger_error(e) }
+        f.id = i.to_i32()
+        f.name = t.columns[i].name.clone()
+        f.declared = t.columns[i].declared.clone()
+        out.push(move f)
+    }
+    out
+}
+
+/// Gives the new table `t` the constraints `cs`.
+priv fn constrain(j: Job, cs: Vec<sql.Constraint>, mut t: ledger.NewTable) fails { Error } {
+    if cs.len() == 0 { return }
+    let fields: Vec<tabular.Field> = fields_to_be(t)?
+    for c in cs {
+        let r: tabular.Rule = rule_of(j, c, plain_name(t.name), fields, t.rules)?
+        if r.kind == .Primary {
+            let known: bool = !r.columns.any(|x: (i32, str)| -> bool { !may_identify(fields[x.0.to_u64()].typ) })
+            for (i, _) in r.columns { t.columns[i.to_u64()].required = true; t.columns[i.to_u64()].identifies = known }
+        }
+        if r.kind == .Check { try_check(j, r, fields)? }
+        t.rules.push(move r)
+    }
+}
+
+/// Fails if the condition of `r` can't be worked out from a row of `fields`.
+priv fn try_check(j: Job, r: tabular.Rule, fields: Vec<tabular.Field>) fails { Error } {
+    let t = tabular.Table { location: "", version: 3, fields: fields.clone(), past: [], specs: [], snapshot: .None, aliases: [], rules: [r.clone()] }
+    let b: Binder = new_binder([], [])
+    b.zone = j.zone.clone()
+    let out: Vec<Output> = []
+    for f in fields {
+        let x: exec.Ex = as_field(mut b, exec.Ex.null(.Null), f, .None) catch { e => fail located(j.text, e) }
+        out.push(Output { id: new_column(mut b, f.name, x.typ), name: f.name.clone() })
+    }
+    let own: Condition = condition_of(r, t.fields, sql.parse_condition(r.sql) catch { x => fail said(x.what) })?
+    let _ = hold_to(mut b, [own], fields, out) catch { e => fail said("CHECK (${r.sql}): ${reason(located("", e))}") }
+}
+
+/// The CHECK `r` of a table with the columns `fields`. Its condition is `e`.
+priv fn condition_of(r: tabular.Rule, fields: Vec<tabular.Field>, e: sql.Expr) -> Condition fails { Error } {
+    let c = Condition { expr: e.clone(), columns: [], broken: "CHECK constraint failed: ${r.name}, CHECK (${r.sql})" }
+    for (id, name) in r.columns {
+        let at: Option<u64> = .None
+        for i in 0..fields.len() { if fields[i].id == id { at = .Some(i) } }
+        let .Some(i) = at else { fail said("the constraint ${r.name} is about the column $name, which is gone: ALTER TABLE .. DROP CONSTRAINT takes it off") }
+        c.columns.push((name.clone(), i))
+    }
+    c
+}
+
+/// `e`, an expression by itself, with the sequences and macros of the session in it.
+priv fn filled_expr(e: sql.Expr, text: str, lake: Lake) -> sql.Expr fails { Error } {
+    let q: sql.Statement = .Query { query: sql.select_from([sql.SelectItem { expr: e.clone(), alias: "", text: "" }], [], []) }
+    let filled: sql.Statement = lake.fill_in(q, text, [], Limits {})?
+    if filled is .Query { query } { if query.body is .Select { select } { return select.items[0].expr.clone() } }
+    fail said("it can't be read")
+}
+
+/// The conditions that new rows of `t` have to meet, whose columns are `fields`.
+priv fn conditions_on(t: tabular.Table, fields: Vec<tabular.Field>, lake: Lake) -> Vec<Condition> fails { Error } {
+    for r in t.rules { if r.kind == .Unknown { fail said("the constraint ${r.name} is of a kind that this version of iceblood doesn't know, so it can't write to the table: ALTER TABLE .. DROP CONSTRAINT takes it off") } }
+    let out: Vec<Condition> = []
+    for r in t.rules {
+        if r.kind != .Check { continue }
+        let e: sql.Expr = sql.parse_condition(r.sql) catch { x => fail said("the constraint ${r.name}, CHECK (${r.sql}), can't be read: ${x.what}") }
+        out.push(condition_of(r, fields, filled_expr(e, r.sql, lake)?)?)
+    }
+    out
+}
+
+/// A text for each row that breaks one of `cs`, and null for the others. The table's columns `fields` are `mine`.
+priv fn hold_to(mut b: Binder, cs: Vec<Condition>, fields: Vec<tabular.Field>, mine: Vec<Output>) -> exec.Ex fails { exec.Error } {
+    // An INTEGER is a BIGINT until its file is written, which checks it, but one here as in a query of the table.
+    let short: Vec<u64> = [mine[i].id for i in 0..mine.len() if fields[i].nested.len() == 0 && logical_type(fields[i].typ) == .Some(.Whole(.I32)) && b.columns[mine[i].id].typ == .Int]
+    for id in short { b.columns[id].typ = .Whole(.I32) }
+    let args: Vec<exec.Ex> = []
+    let (waiting, asked, shared): (u64, u64, u64) = (b.pending.len(), b.params.len(), b.shared.len())
+    for c in cs {
+        b.scopes.push(empty_scope())
+        add_columns(mut b, "", [Output { id: mine[i].id, name: name.clone() } for (name, i) in c.columns], [])?
+        b.calls.push(new_calls("CHECK"))
+        let e: exec.Ex = bind_expr(mut b, c.expr)?
+        args.push(exec.Ex.not(coalesce([truth(mut b, e)?, exec.Ex.truth(true)])?))
+        args.push(exec.Ex.text(c.broken))
+        b.calls.truncate(b.calls.len() - 1)
+        b.scopes.truncate(b.scopes.len() - 1)
+    }
+    if (b.pending.len(), b.params.len(), b.shared.len()) != (waiting, asked, shared) { fail wrong("CHECK can't have a subquery") }
+    for id in short { b.columns[id].typ = .Int }
+    args.push(exec.Ex.null(.Text))
+    choose(move args)?
+}
+
+/// `p`, which gives the rows for `fields` as `mine`, so that a row that breaks one of `cs` fails. Only those count of which
+/// `written` is true, if there is that. The first of `mine` gets another id in `out`.
+priv fn held_to(mut b: Binder, p: Plan, cs: Vec<Condition>, fields: Vec<tabular.Field>, mut out: Vec<Output>, first: u64, written: Option<exec.Ex>) -> Plan fails { exec.Error } {
+    if cs.len() == 0 { return p.clone() }
+    let mine: Vec<Output> = out[first..first + fields.len()].to_vec()
+    let why: exec.Ex = hold_to(mut b, cs, fields, mine)?
+    if written is .Some(w) { why = choose([w.clone(), move why, exec.Ex.null(.Text)])? }
+    // The error is a value of the first column, which every row of the statement has.
+    let own: exec.Ex = col(b, mine[0].id)
+    let broken: exec.Ex = call_of(.Word(.Raise), .Text, [why.clone()])
+    let id: u64 = new_column(mut b, fields[0].name, own.typ)
+    // No text becomes a list or a struct, so there the error is that of a condition.
+    let first_value: exec.Ex = if own.typ is .Nested(_) { choose_any(mut b, [is_null(why), own.clone(), compare(.Eq, broken, exec.Ex.text(""))?, own.clone(), exec.Ex.null(own.typ)])? } else { choose_any(mut b, [is_null(why), own, cast_any(mut b, broken, own.typ)?])? }
+    let items: Vec<(u64, exec.Ex)> = [(id, first_value)]
+    for o in p.outputs() { if o != mine[0].id { items.push((o, col(b, o))) } }
+    for o in mut out { if o.id == mine[0].id { o.id = id } }
+    compute_over(p, items, b.columns)
+}
+
+// ---- Keys ----
+
+priv fn is_key(r: tabular.Rule) -> bool { r.kind == .Primary || r.kind == .Unique }
+
+/// Whether statement `s` may give a row of `t` another key. An UPDATE of other columns can't.
+priv fn changes_keys(s: sql.Statement, t: tabular.Table) -> bool {
+    if !t.rules.any(is_key) { return false }
+    let set: Vec<str> = []
+    match s {
+        .Insert { .. } => return true,
+        .Update { sets, .. } => { for x in sets { set.push(x.column.clone()) } }
+        .Merge { merge } => {
+            for w in merge.whens {
+                match w.act {
+                    .Update { sets } if sets.len() > 0 => { for x in sets { set.push(x.column.clone()) } }
+                    .Nothing | .Delete | .Error { .. } => {}
+                    _ => return true,
+                }
+            }
+        }
+        _ => return false,
+    }
+    t.fields.any(|f: tabular.Field| -> bool { set.any(|n: str| -> bool { same_name(n, f.name) }) && t.rules.any(|r: tabular.Rule| -> bool { is_key(r) && r.columns.any(|c: (i32, str)| -> bool { c.0 == f.id }) }) })
+}
+
+/// Fails if two rows of `o` have the same key, where one of them is in the files `new`, or any two if there are none.
+priv fn keys_differ(j: Job, o: ledger.Open, new: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let id: u64 = pool.trace.begin("check keys")
+    defer pool.trace.end(id)
+    for r in o.table.rules { if is_key(r) { key_differs(j, o, r, new, mut lake, pool)? } }
+}
+
+priv fn key_differs(j: Job, o: ledger.Open, r: tabular.Rule, new: Vec<str>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let names: Vec<str> = []
+    for (id, name) in r.columns {
+        let at: Option<tabular.Field> = .None
+        for f in o.table.fields { if f.id == id && !f.inside { at = .Some(f.clone()) } }
+        let .Some(f) = at else { fail said("the constraint ${r.name} is about the column $name, which is gone: ALTER TABLE .. DROP CONSTRAINT takes it off") }
+        names.push(f.name.clone())
+    }
+    // A key's texts are the same only if their bytes are, whatever the column's collation.
+    let t: tabular.Table = o.table.clone()
+    t.collations = []
+    add_virtual(mut t, [FILE_NAME])
+    let keys: str = std.text.join([quoted_name(n) for n in names], ", ")
+    let some: str = std.text.join(["${quoted_name(n)} IS NOT NULL" for n in names], " AND ")
+    let among: str = if new.len() == 0 { "" } else {
+        let files: str = std.text.join([text_cell(u) for u in new], ", ")
+        " AND ($keys) IN (SELECT $keys FROM kept WHERE $FILE_NAME IN ($files))"
+    }
+    let text: str = "SELECT $keys FROM kept WHERE $some$among GROUP BY $keys HAVING count(*) > 1 LIMIT 1"
+    let q: sql.Query = sql.parse(text) catch { sql.SyntaxError { what, .. } => fail said("the constraint ${r.name} can't be checked: $what") }
+    let ts: Vec<TableInfo> = [TableInfo { path: ["kept"], table: move t }]
+    let s: Statement = optimize(bind(q, ts, []) catch { e => fail said("the constraint ${r.name} can't be checked: ${reason(located("", e))}") })
+    lake.list_sources(s, ts, pool) catch { e => fail located(text, e) }
+    let own = Job { text: text, known: [], limits: j.limits.clone() }
+    let a: Answer = own.run(Prepared { statement: move s, tables: move ts }, pool)?
+    defer a.close()
+    if a.rows() == 0 { return }
+    let shown: str = std.text.join(["${names[i]}: ${a.show(0, i)}" for i in 0..names.len()], ", ")
+    fail said("Duplicate key \"$shown\" violates ${if r.kind == .Primary { "primary key" } else { "unique" }} constraint ${r.name}")
+}
+
+/// What a statement that writes keys was worked out from: any row that another writer adds may have the same one.
+priv fn keys_basis(files: Vec<str>) -> ledger.Basis { ledger.Basis { files: files.clone(), serial: true } }
+
+/// `b` for a statement that writes keys. If there is none, every other change is a conflict already.
+priv fn keyed_basis(b: Option<ledger.Basis>) -> Option<ledger.Basis> { if b is .Some(x) { .Some(ledger.Basis { preds: [], serial: true, ..x.clone() }) } else { .None } }
+
+/// How often a statement runs again because of other writers.
+priv const KEY_TRIES: u64 = 10
+
+/// Runs `s`, which writes keys of table `o`, in a transaction of its own, so that nothing is in the table before the keys are checked.
+priv fn change_keyed(j: Job, s: sql.Statement, o: ledger.Open, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let since: u64 = std.sys.Clock.now()
+    let k: u64 = 0
+    while k < KEY_TRIES || ledger.in_time(since) {
+        if k > 0 { ledger.wait_turn() catch { e => fail ledger_error(e) } }
+        k += 1
+        lake.begin(false)?
+        let done: Result<Answer, Error> = try change_rows(j, s, mut lake, pool)
+        match move done {
+            .Ok(a) => {
+                let ended: Result<(), Error> = try lake.end(true, pool)
+                match ended {
+                    .Ok(_) => {
+                        follow_open(j, o, .Enough, mut lake, pool)
+                        return a
+                    }
+                    .Err(e) => {
+                        a.close()
+                        if !(e is .Ledger { error: .Conflict { .. } }) { fail e.clone() }
+                        lake.note_loss(o.name)
+                    }
+                }
+            }
+            .Err(e) => {
+                lake.end(false, pool)?
+                fail e
+            }
+        }
+    }
+    fail .Ledger { error: .Conflict { name: o.name.clone() } }
+}
+
+// ---- ALTER TABLE ----
+
+/// Runs `ALTER TABLE .. ADD CONSTRAINT`. The rows that are there have to meet it.
+priv fn add_constraint(j: Job, name: Vec<str>, c: sql.Constraint, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let inside: bool = lake.in_turn()
+    if !inside { lake.begin(false)? }
+    let done: Result<(), Error> = try {
+        let o: ledger.Open = open_target(name, mut lake, pool)?
+        let fields: Vec<tabular.Field> = columns_in(o)
+        let r: tabular.Rule = rule_of(j, c, plain_name(o.name), fields, o.table.rules)?
+        if r.kind == .Primary {
+            for (_, n) in r.columns {
+                all_have(j, name, n, "", o, mut lake, pool)?
+                evolved(o, .Require { name: n.clone(), required: true }, true, mut lake, pool)?
+                o = open_target(name, mut lake, pool)?
+            }
+            let ids: Vec<i32> = [id for (id, _) in r.columns]
+            if !fields.any(|f: tabular.Field| -> bool { ids.contains(f.id) && !may_identify(f.typ) }) {
+                evolved(o, .Identify { ids: ids }, true, mut lake, pool)?
+                o = open_target(name, mut lake, pool)?
+            }
+        }
+        if r.kind == .Check {
+            try_check(j, r, fields)?
+            all_meet(j, o, r, mut lake, pool)?
+        } else { key_differs(j, o, r, [], mut lake, pool)? }
+        evolved(o, .SetProps { items: [ledger.rule_prop(r)] }, true, mut lake, pool)?
+    }
+    if done is .Err(e) {
+        if !inside { lake.end(false, pool)? }
+        fail e.clone()
+    }
+    if !inside { lake.end(true, pool)? }
+}
+
+/// Fails if a row of `o` breaks the CHECK `r`.
+priv fn all_meet(j: Job, o: ledger.Open, r: tabular.Rule, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let e: sql.Expr = filled_expr(sql.parse_condition(r.sql) catch { x => fail said("CHECK (${r.sql}): ${x.what}") }, r.sql, lake)?
+    let q: sql.Query = sql.select_from([sql.SelectItem { expr: .Number { text: "1" }, alias: "", text: "1" }], [sql.TableRef.Table { path: ["kept"], alias: "", columns: [], at: 0 }], [.Not(.Cast { arg: move e, to: sql.TypeName { name: "boolean", params: [] } })])
+    q.limit = [sql.Expr.Number { text: "1" }]
+    let ts: Vec<TableInfo> = [TableInfo { path: ["kept"], table: o.table.clone() }]
+    let s: Statement = optimize(bind(q, ts, []) catch { x => fail said("CHECK (${r.sql}): ${reason(located("", x))}") })
+    lake.list_sources(s, ts, pool) catch { x => fail located(j.text, x) }
+    let a: Answer = j.run(Prepared { statement: move s, tables: move ts }, pool)?
+    defer a.close()
+    if a.rows() > 0 { fail said("a row of the table breaks CHECK (${r.sql})") }
+}
+
+/// Runs `ALTER TABLE .. DROP CONSTRAINT`.
+priv fn drop_constraint(o: ledger.Open, name: str, absent: bool, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, objstore.Host } fails { Error } {
+    let own: Vec<tabular.Rule> = [r.clone() for r in o.table.rules if std.text.eq_ignore_ascii_case(r.name, name)]
+    if own.len() == 0 {
+        if absent { return }
+        fail said("there is no constraint $name")
+    }
+    let t: ledger.Open = o.clone()
+    if own[0].kind == .Primary {
+        evolved(t, .Identify { ids: [] }, false, mut lake, pool)?
+        t = open_target(o.name, mut lake, pool)?
+    }
+    evolved(t, .RemoveProps { keys: ["${iceberg.RULE_KEY}${own[0].name}"] }, false, mut lake, pool)?
+}
+
+/// The CHECKs that are about column `f` alone and go with it. Fails if another constraint needs it.
+priv fn rules_with(o: ledger.Open, f: tabular.Field) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    for r in o.table.rules {
+        if !r.columns.any(|c: (i32, str)| -> bool { c.0 == f.id }) { continue }
+        if r.kind != .Check || r.columns.len() > 1 { fail kept_by(f, r) }
+        out.push(r.name.clone())
+    }
+    out
+}
+
+/// Fails if a constraint of `o` is about column `f`, or a key if `keys` is set.
+priv fn unruled(o: ledger.Open, f: tabular.Field, keys: bool) fails { Error } { for r in o.table.rules { if (!keys || r.kind == .Primary) && r.columns.any(|c: (i32, str)| -> bool { c.0 == f.id }) { fail kept_by(f, r) } } }
+
+/// The same for the column that `path`, a field of a struct, is inside.
+priv fn rules_of_struct(o: ledger.Open, path: str) fails { Error } {
+    for f in o.table.fields { if !f.inside && std.text.lower(path).starts_with(std.text.lower("${f.name}.")) { unruled(o, f, false)? } }
+}
+
+priv fn kept_by(f: tabular.Field, r: tabular.Rule) -> Error { said("the constraint ${r.name} needs ${f.name} as it is: ALTER TABLE .. DROP CONSTRAINT takes it off") }
+
+/// What the columns of `r` are called now.
+priv fn names_now(r: tabular.Rule, fields: Vec<tabular.Field>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (id, was) in r.columns {
+        let now: str = was.clone()
+        for f in fields { if f.id == id { now = f.name.clone() } }
+        out.push(now)
+    }
+    out
+}
+
+/// How `r` is written in SQL, with the names that its columns have now, as DuckDB shows it.
+priv fn rule_text(r: tabular.Rule, fields: Vec<tabular.Field>) -> str {
+    let now: Vec<str> = names_now(r, fields)
+    match r.kind {
+        .Check => "CHECK((${rule_condition(r, fields)}))",
+        .Primary => "PRIMARY KEY(${std.text.join([exec.shown_name(n) for n in now], ", ")})",
+        .Unique => "UNIQUE(${std.text.join([exec.shown_name(n) for n in now], ", ")})",
+        .Unknown => "",
+    }
+}
+
+/// The condition of the CHECK `r`, with the names that its columns have now.
+priv fn rule_condition(r: tabular.Rule, fields: Vec<tabular.Field>) -> str {
+    let now: Vec<str> = names_now(r, fields)
+    let pairs: Vec<(str, str)> = [(r.columns[i].1.clone(), now[i].clone()) for i in 0..now.len()]
+    sql.with_columns_named(r.sql, pairs, "") catch { sql.SyntaxError { .. } => r.sql.clone() }
+}
+
+/// What `DESCRIBE` says about column `f`: `PRI` or `UNI`, or nothing.
+priv fn key_mark(f: tabular.Field, rs: Vec<tabular.Rule>) -> sql.Expr {
+    let out: sql.Expr = sql.Expr.Null
+    for r in rs { if is_key(r) && r.columns.any(|c: (i32, str)| -> bool { c.0 == f.id }) { if r.kind == .Primary { return word("PRI") }; out = word("UNI") } }
+    out
+}
+
+/// What `CREATE TABLE` says about each of `rs`, in front its name if that isn't the usual one.
+priv fn rules_made(rs: Vec<tabular.Rule>, table: str, fields: Vec<tabular.Field>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rs {
+        if r.kind == .Unknown { continue }
+        let usual: Result<str, Error> = try rule_name("", table, r.kind, names_now(r, fields), [])
+        out.push("${if usual.ok() == .Some(r.name.clone()) { "" } else { "CONSTRAINT ${exec.shown_name(r.name)} " }}${rule_text(r, fields)}")
+    }
+    out
+}
