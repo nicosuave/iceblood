@@ -8,7 +8,7 @@ function(arguments [ORDER BY ..] [IGNORE NULLS]) [FILTER (WHERE condition)]
         [ROWS | RANGE | GROUPS frame [EXCLUDE ..]])
 ```
 
-Ranking functions, `lag`, `lead` and `fill` look at the whole partition; `first_value`, `last_value` and `nth_value` at the frame, which by default ends at the current row and its peers. `QUALIFY` filters by window results. See [queries](../queries.md) for frames and named windows.
+Ranking functions, `lag`, `lead` and `fill` look at the whole partition; `first_value`, `last_value` and `nth_value` at the frame, which by default ends at the current row and its peers. An `ORDER BY` inside the call orders rows for that call alone; rows it leaves equal follow the window's order. Offsets and counts, such as those of `lag`, `nth_value`, `ntile` and `max(x, n)`, can be expressions of the row. `QUALIFY` filters by window results. See [queries](../queries.md) for frames and named windows.
 
 The examples use this table:
 

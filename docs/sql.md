@@ -59,6 +59,7 @@ EXECUTE recent(region := 'eu');
 | `threads` | `--workers` | Threads for each query |
 | `memory_limit` | `--memory` | Memory for each query before it spills to disk, such as `'4GB'` |
 | `temp_directory` | `--temp` | Directory for spilled data and temporary tables |
+| `default_order` | `ASC` | `ASC` or `DESC`, for `ORDER BY` keys that name no direction |
 | `default_null_order` | `NULLS_LAST` | `NULLS_FIRST`, `NULLS_LAST`, `NULLS_FIRST_ON_ASC_LAST_ON_DESC`, or `NULLS_LAST_ON_ASC_FIRST_ON_DESC` |
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
