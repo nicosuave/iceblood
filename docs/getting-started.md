@@ -7,6 +7,13 @@ This guide walks through installing iceblood, connecting to an Iceberg REST cata
 
 ## Install
 
+```sh
+pip install iceblood    # Python package and the iceblood command
+npm install iceblood    # Node.js package; npx iceblood runs the command
+```
+
+Both packages contain the engine; [Python](python.md#installation) and [Node.js](node.md#installation) list what they require. The binary alone, without Python or Node.js:
+
 | System | Command |
 |---|---|
 | macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-macos-arm64.tar.gz \| tar -xz iceblood` |

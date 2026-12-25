@@ -1,6 +1,6 @@
 # iceblood
 
-iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and plain Parquet, CSV and JSON files beside them. SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, the Iceberg implementation, the HTTP client and TLS are written in Blood and link into one binary, without C, C++ or Rust dependencies. The SQL dialect is DuckDB's.
+iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and plain Parquet, CSV and JSON files beside them. SQL parser, optimizer, vectorized execution, Parquet, ORC and Avro readers, the Iceberg implementation, the HTTP client and TLS are written in Blood and link into one binary, without C, C++ or Rust dependencies. The SQL dialect is DuckDB's. The packages contain the engine for Linux, macOS and Windows. It also comes as a [single binary, .deb and .rpm](../../docs/getting-started.md#install).
 
 ## Benchmarks
 
@@ -242,7 +242,7 @@ sequenceDiagram
 
 ## SQL
 
-DuckDB's dialect and 568 of its 571 [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
+DuckDB's dialect and all 571 of its [functions](../../docs/functions-list.md), on Iceberg tables. [Queries](../../docs/queries.md) goes through `SELECT` by example, the [SQL reference](../../docs/sql.md) lists the differences.
 
 ### Attach a catalog
 
@@ -344,11 +344,11 @@ A native driver for Python, Go, Rust, R and C, with parameters, transactions, ca
 
 ### Python
 
-`import iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
+`pip install iceblood`: results as Arrow, pandas, Polars or tuples, with the engine in a process of its own. [Python](../../docs/python.md)
 
 ### Node.js
 
-`import { query } from 'iceblood'`: rows as objects, async iteration or Arrow, with TypeScript types and the engine in a process of its own. [Node.js](../../docs/node.md)
+`npm install iceblood`: rows as objects, async iteration or Arrow, with TypeScript types and the engine in a process of its own. [Node.js](../../docs/node.md)
 
 ### WebAssembly
 
@@ -356,7 +356,7 @@ The same parser, planner and scanner in the browser, against REST catalogs, obje
 
 ### Notebook
 
-SQL and Markdown cells, charts and pivot tables in a native macOS window, saved as a `.sql` file. [Notebook](../../docs/notebook.md)
+SQL and Markdown cells, charts and pivot tables in the browser or a native macOS window, saved as a `.sql` file. [Notebook](../../docs/notebook.md)
 
 ### Profiles and traces
 
