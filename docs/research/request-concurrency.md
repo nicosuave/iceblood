@@ -32,10 +32,10 @@ Polars doubles its budget while bandwidth grows by at least 1.25x a round (three
 `pkg/objstore/gate.blood`, one controller for all network loops of a pool. Differences from Polars, with reasons:
 
 - **Connections, not bytes.** The loss comes with the number of flows. Reads under 1 MiB count by length, so that small columns may use more connections, as they need to over a long round trip.
-- **Starts at 32 connections.** Queries last seconds, so a ramp from a few requests would cost fast links more than starting near the knee costs slow ones.
+- **Starts at 32 connections.** Queries last seconds, so a ramp from a few requests would cost fast links more than starting near the knee costs slow ones. Over a round trip of more than 40 ms it starts with as many more, up to 96, but no more than carry 128 MiB: connections wait longer for their answers there, and a query has fewer round trips in which to find out.
 - **Steps of 1.5x** when searching upwards, accepted at 1.2x the bandwidth. If a step lowers bandwidth by a tenth, the search goes down by halves.
 - **A raise is refused only by whole rates**, taken over as many bytes as are in flight, or 1 s. Requests that start together end together, so a 100 ms sample of requests that take 200 ms sees the rush or the lull between them. If the rate to beat came from such a sample, it is taken again before the two are compared. A raise is still accepted after 100 ms. Before, the limit stayed at 32 for 3 s on some links that 256 connections didn't fill.
-- **Doubles within one round trip** while half of what is in flight arrives in a round trip, which is BBR's window of two bandwidth-delay products. Only before the knee is found.
+- **Doubles within one round trip** while half of what is in flight arrives in a round trip, which is BBR's window of two bandwidth-delay products. Until the first measurement ends, a quarter suffices. Only before the knee is found: a later probe that gains goes on in steps of 1.5x, as doubling leapt from 120 over a knee of 100 to 256 and forgot the better limit.
 - **Probes back off** from 3 to 60 s while they find nothing.
 - **No loop waits for another**: a loop with no bulk request in flight may always start one.
 
