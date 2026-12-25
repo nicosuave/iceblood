@@ -258,6 +258,7 @@ finally:
 q = serve(port=PORT + 1)
 r = serve('--allow-writes', port=PORT + 2, ICEBLOOD_TOKEN='sesame')
 short = serve('--allow-writes', '--transaction-timeout', '3', port=PORT + 3)
+one = serve('--allow-writes', '--transactions', '1', '--transaction-timeout', '1', port=PORT + 4)
 try:
     assert json.loads(ask('GET', '/v1/server', port=PORT + 1)[1])['transactions'] is False
     assert state(ask('POST', '/v1/transaction', port=PORT + 1)) == (403, '25006')
@@ -280,7 +281,13 @@ try:
     assert ask('POST', '/v1/transaction/rollback', b'', ids[0], port=PORT + 3)[0] == 200
     assert ask('POST', '/v1/query', b'select 1 from t where k = 9 limit 1', port=PORT + 3)[0] == 200
     say('one that lasts too long, although it is busy')
+
+    # Nobody asks about the first any more, so the server has to end it by itself.
+    for _ in range(2):
+        assert ask('POST', '/v1/transaction', port=PORT + 4)[0] == 200
+        time.sleep(4)
+    say('one that is over makes room')
 finally:
-    for s in (q, r, short): s.kill()
-    for s in (q, r, short): s.wait()
+    for s in (q, r, short, one): s.kill()
+    for s in (q, r, short, one): s.wait()
 print('all passed')
