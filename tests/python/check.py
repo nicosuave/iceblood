@@ -5,9 +5,11 @@ With `--installed` it checks the installed package and the engine in it instead.
 
 import datetime
 import decimal
+import faulthandler
 import multiprocessing
 import os
 import pathlib
+import platform
 import signal
 import subprocess
 import sys
@@ -29,6 +31,7 @@ import pyarrow as pa
 import iceblood
 
 UNIX = os.name != "nt"
+LIMIT = 120  # seconds for one check
 LONG = "SELECT count(*) FROM range(3000000) a(i), range(3000000) b(j) WHERE (i * j) % 7 = 3"
 
 
@@ -255,6 +258,12 @@ def check_interrupt():
             assert c.sql("SELECT 1").fetchall() == [(1,)]
     if not UNIX:
         return
+    # A signal that doesn't interrupt the main thread's system call, as one that comes just before it. Here another thread gets it.
+    with connect() as c:
+        threading.Timer(0.3, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGINT)).start()
+        t = time.time()
+        raises(KeyboardInterrupt, lambda: c.sql("SELECT count(*) FROM range(300000) a(i), range(300000) b(j) WHERE (i * j) % 7 = 3").fetchall())
+        assert time.time() - t < 10
     code = f"""
 import os, sys, time
 sys.path[:0] = {sys.path!r}
@@ -269,12 +278,15 @@ for q in ({LONG!r}, "SELECT i FROM range(50000000) r(i)"):
         print(c.sql("SELECT 'still ' || 'here'").fetchone()[0], flush=True)
 """
     p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    late = threading.Timer(LIMIT / 2, p.kill)
+    late.start()
     for _ in range(2):
         assert p.stdout.readline() == "ready\n"
         time.sleep(0.4)
         os.killpg(p.pid, signal.SIGINT)
         assert p.stdout.readline() == "still here\n"
     assert p.wait(10) == 0
+    late.cancel()
 
 
 def check_crash():
@@ -285,6 +297,11 @@ def check_crash():
     raises(iceblood.OperationalError, lambda: c.sql("SELECT 1"), "the engine ended", "08006")
     assert c.closed
     raises(iceblood.InterfaceError, lambda: c.sql("SELECT 1"), "closed")
+    if UNIX and platform.machine() == "x86_64":
+        # What a CPU without AVX2 raises.
+        c = connect()
+        os.kill(c._engine._process.pid, signal.SIGILL)
+        raises(iceblood.OperationalError, lambda: c.sql("SELECT 1"), "needs a CPU with AVX2", "08006")
     # The shared connection starts again.
     assert iceblood.sql("SELECT 1").fetchone() == (1,)
     iceblood.default_connection().close()
@@ -367,6 +384,7 @@ def main():
     failed = 0
     for name, check in [(n, f) for n, f in globals().items() if n.startswith("check_")]:
         t = time.time()
+        faulthandler.dump_traceback_later(LIMIT, exit=True)
         try:
             check()
             print(f"ok {name[6:]}, {time.time() - t:.1f} s", flush=True)
@@ -374,6 +392,7 @@ def main():
             failed += 1
             print(f"FAILED {name[6:]}", flush=True)
             traceback.print_exc()
+    faulthandler.cancel_dump_traceback_later()
     folder.cleanup()
     print(f"{failed} failed" if failed else "all passed")
     sys.exit(1 if failed else 0)
