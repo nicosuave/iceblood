@@ -14,6 +14,8 @@ import sys
 
 import duckdb
 
+import versions as labels
+
 RUN = """
 import duckdb, glob, hashlib, json, os, sys, time
 x = json.loads(sys.stdin.read())
@@ -61,6 +63,7 @@ for k in range(a.rounds):
         for n, ms, answer in map(json.loads, r.stdout.splitlines()):
             got[v].setdefault(n, []).append((ms if ms is not None else math.inf, answer))
 names = list(versions)
+print(labels.line({v: labels.package(versions[v], "duckdb") for v in names}) + "\n")
 print("| Query | " + " | ".join(f"{v}, ms" for v in names) + f" | {names[0]} / {names[-1]} |\n|---|" + "---:|" * (len(names) + 1))
 ratios = []
 for n, _ in queries:
