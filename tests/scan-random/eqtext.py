@@ -25,7 +25,7 @@ for table,sets in TABLES.items():
     w.finish(); con.execute(f'create table {table} as select * from t0 where '+' and '.join(gone))
 def some(P): return ', '.join(repr(x) for x in rnd.sample(P,rnd.choice([1,1,2,5])))
 def atom(): return rnd.choice([lambda:f's in ({some(S)})',lambda:f's in ({some(S)})',lambda:f't in ({some(T)})',lambda:f't in ({some(T)})',lambda:f'k in ({some(K)})',lambda:"s <> ''",lambda:"s <> ''",lambda:f'k < {rnd.choice(K)}',lambda:f'id % 9 < {rnd.randrange(1,9)}'])()
-def query(): return 'select '+rnd.choice(['count(*), sum(id)','count(*), min(s), max(s)','count(*), min(t), sum(k)','count(*), sum(k)','count(*)'])+f' from {rnd.choice(list(TABLES))} where '+' and '.join(atom() for _ in range(rnd.choice([1,1,2,3])))
+def query(): return 'select '+rnd.choice(['count(*), sum(id)','count(*), min(s), max(s)','count(*), min(t), sum(k)','count(*), sum(k)','count(*), sum(length(s))','count(*), sum(length(t)), count(s)','count(*)'])+f' from {rnd.choice(list(TABLES))} where '+' and '.join(atom() for _ in range(rnd.choice([1,1,2,3])))
 qs=[query() for _ in range(N)]; S3=store()
 def ours(q): return subprocess.run([sys.argv[1],'--folder','s3://wh',q],env=S3,capture_output=True,text=True,timeout=60)
 bad=0
