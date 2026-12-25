@@ -133,5 +133,6 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 - [Tables](tables.md) — loading, `UPDATE`, `DELETE`, `MERGE`, time travel, and branches
 - [Table maintenance](maintenance.md) — compaction and snapshot expiration
 - [Python](python.md) — `import iceblood`, with Arrow, pandas, and Polars results
+- [Node.js](node.md) — `import { query } from 'iceblood'`, with objects, streams, and Arrow
 - [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
 - [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
