@@ -33,14 +33,14 @@ for (const code of all('.code')) {
 }
 
 // The heading last scrolled past is marked in the outline.
-const outline = new Map(all('.toc a').map(a => [decodeURIComponent(a.hash.slice(1)), a]))
+const outline = new Map(all('.toc a, .jumps a').map(a => [decodeURIComponent(a.hash.slice(1)), a]))
 if (outline.size) {
-  const heads = all('article h2, article h3')
+  const heads = all('article h2, article h3, .band')
   let waiting = false
   const mark = () => {
     waiting = false
     let now = heads[0]
-    for (const h of heads) if (h.getBoundingClientRect().top < 110) now = h
+    for (const h of heads) if (h.getBoundingClientRect().top < 130) now = h
     for (const [id, a] of outline) a.classList.toggle('now', id === now?.id)
   }
   addEventListener('scroll', () => { if (!waiting) { waiting = true; requestAnimationFrame(mark) } }, { passive: true })
@@ -191,4 +191,29 @@ const chart = box => {
 }
 addEventListener('scroll', () => { tip.hidden = true }, { passive: true })
 all('.queries').forEach(chart)
+
+// The front page's charts by query share one place.
+const every = $('#every-query .parts')
+if (every) {
+  const parts = all('.part', every)
+  const show = i => {
+    parts.forEach((p, k) => { p.hidden = k !== i })
+    tabs.forEach((t, k) => { t.setAttribute('aria-selected', k === i); t.tabIndex = k === i ? 0 : -1 })
+  }
+  const tabs = parts.map((p, i) => {
+    const h = $('h3', p)
+    const tab = make('button', { type: 'button', role: 'tab', id: `tab-${i}` }, h.textContent)
+    p.setAttribute('role', 'tabpanel')
+    p.setAttribute('aria-labelledby', tab.id)
+    tab.addEventListener('click', () => show(i))
+    tab.addEventListener('keydown', e => {
+      const to = { ArrowRight: i + 1, ArrowLeft: i - 1 }[e.key]
+      if (to !== undefined) { const n = (to + parts.length) % parts.length; show(n); tabs[n].focus() }
+    })
+    return tab
+  })
+  every.classList.add('tabbed')
+  every.before(make('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Benchmark' }, ...tabs))
+  show(0)
+}
 }

@@ -30,5 +30,6 @@ Add the page to this directory and a row to the table above. The [site](../../ap
 | `chart: bars of Cold, Warm by Layout` | The same, a panel for each value of `Layout` as well |
 | `chart: queries of Cold ms, Warm ms` | The engines' ratio for each query. The first column is the query, the engine is in a column `Engine` |
 | `chart: queries` | The same for tables with a column for each engine, each optionally followed by a column `warm` |
+| `chart: timeline of Time` | A bar for each row, starting where the last one ended |
 
 A comment is written as `<!-- chart: queries -->`. A chart that names a missing column fails the build.
