@@ -39,22 +39,42 @@ priv fn sort_elim(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: Op
     let .Some(.Scan { table, .. }) = lone_scan(input) else { return .None }
     if r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
     let ids: Vec<u64> = input.outputs()
+    if ids.any(|id: u64| -> bool { r.columns[id].typ is .Nested(_) }) { return .None }
+    let p: Pipe = lower(mut r, input, [], pool)?
+    in_file_order(mut r, p, ids, keys, limit, offset, pool)?
+}
+
+/// Rows of `p` ordered by `asked` as its scan delivers them, or `.None` if the files don't prove that order. Hash joins keep the order
+/// of their probe side.
+priv fn in_file_order(mut r: Runner, p: Pipe, ids: Vec<u64>, asked: Vec<exec.SortKey>, limit: Option<u64>, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.SortElim) || asked.len() == 0 { return .None }
+    let .Scan(d) = p.source else { return .None }
+    let table: u64 = d.table
+    if d.spec.only is .Some(_) || r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
     // Keep nested output columns on the standard path (avoids `Prog.keeps` interaction).
     for id in ids { if r.columns[id].typ is .Nested(_) { return .None } }
-    let p: Pipe = lower(mut r, input, [], pool)?
-    let .Scan(d) = p.source else { return .None }
-    if d.spec.only is .Some(_) { return .None }
     for s in p.steps {
-        if !(s is .Filter { .. } | .Compute { .. }) { return .None }
+        match s {
+            .Filter { .. } | .Compute { .. } => {}
+            .Join { join } if join.kind is .Inner | .Left | .Semi | .Anti | .Mark && join.notes is .None && !r.ctx.on_disk(join.build) => {}
+            _ => { return .None }
+        }
     }
     let t: view tabular.Table = r.tables[table].table
-    // Resolve every sort key through optional Compute aliases back to a plain scan column.
+    // The order of the stored columns behind the keys: `ORDER BY -k DESC NULLS FIRST` needs `k ASC NULLS FIRST`.
+    let keys: Vec<exec.SortKey> = asked.clone()
+    // Resolve every sort key to a plain scan column.
     let key_cols: Vec<u64> = []
     let key_fields: Vec<tabular.Field> = []
     let key_specs: Vec<scan.Column> = []
-    for k in keys {
-        let .Some(src_id) = trace_col_in_pipe(p, k.id) else { return .None }
-        let .Some(ci) = scan_col_for(d, src_id) else { return .None }
+    for i in 0..asked.len() {
+        let .Some(behind) = stored_behind(r, p, asked[i].id) else { return .None }
+        // Rows with different stored values may tie in the key, and then the keys after it decide.
+        if !behind.injective && i + 1 < asked.len() { return .None }
+        if behind.falls { keys[i].descending = !keys[i].descending }
+        let .Some(ci) = scan_col_for(d, behind.col) else { return .None }
         let sc: scan.Column = d.spec.columns[ci].clone()
         if sc.wide || d.spec.is_made(ci) || sc.nested.len() > 0 { return .None }
         let .Some(fi) = field_index_by_id(t, sc.field_id) else { return .None }
@@ -137,10 +157,10 @@ priv fn sort_elim(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: Op
     let seen_count: u64 = r.stats[table].files.len()
     // Ensure output columns needed by runtime verification are included on the scan side when needed.
     if limit is .None {
-        return run_ordered_full(mut r, p, d, table, t, ordered_files, seen_count, ids, keys, reverse, offset, pool)?
+        return run_ordered_full(mut r, p, d, table, t, ordered_files, seen_count, ids, asked, reverse, offset, pool)?
     }
     let lim: u64 = limit ?? 0
-    run_ordered_limit(mut r, p, d, table, t, ordered_files, ordered_infos, key_cols[0], key_fields, key_specs, seen_count, ids, keys, reverse, lim, offset, is_bytes, is_float, pool)?
+    run_ordered_limit(mut r, p, d, table, t, ordered_files, ordered_infos, key_cols[0], key_fields, key_specs, seen_count, ids, asked, keys[0].descending, reverse, lim, offset, is_bytes, is_float, pool)?
 }
 
 /// Path A: full `ORDER BY` (no LIMIT) — single parallel scan over all ordered files with bounded prefetch,
@@ -185,10 +205,11 @@ priv fn only_ranged(p: Pipe, d: ScanDraft, key: u64) -> bool {
 
 /// Path B: `ORDER BY ... LIMIT n [OFFSET m]` — streams ordered files (and individual RGs within multi-RG files)
 /// with bounded footer prefetch ahead, stopping immediately once `offset + limit` post-delete/post-filter rows arrive.
+/// `falling`: whether the stored column behind the first key is wanted in descending order.
 priv fn run_ordered_limit(
     mut r: Runner, p: Pipe, d: ScanDraft, table: u64, t: tabular.Table, ordered_files: Vec<tabular.Entry>,
     ordered_infos: Vec<scan.FileSortInfo>, key0_col: u64, key_fields: Vec<tabular.Field>, key_specs: Vec<scan.Column>,
-    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, lim: u64, offset: u64,
+    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, falling: bool, reverse: bool, lim: u64, offset: u64,
     is_bytes: bool, is_float: bool, pool: objstore.Pool,
 ) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     let from: Since = begun(r, "ordered limit scan ${r.table_name(d)}", pool)
@@ -236,7 +257,7 @@ priv fn run_ordered_limit(
                 }
             }
             if info is .Some(inf) && inf.groups.len() > 1 {
-                rg_order = verified_rg_order(inf, keys[0].descending, keys[0].nulls_first, reverse, is_bytes, is_float, strict)
+                rg_order = verified_rg_order(inf, falling, keys[0].nulls_first, reverse, is_bytes, is_float, strict)
                 if rg_order is .Some(all) { rg_order = .Some([g for g in all if may_pass(inf.groups[g], d.spec.ranges)]) }
             }
         }
@@ -246,7 +267,7 @@ priv fn run_ordered_limit(
                 let g: u64 = rgs[gi]
                 let step_ahead: Vec<scan.Coming> = if gi == 0 { ahead.clone() } else { [] }
                 let trim: Option<scan.EmitTrim> = if can_trim {
-                    .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+                    .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: falling, nulls_first: keys[0].nulls_first, strict: strict })
                 } else { .None }
                 let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .Some((g, g + 1)), trim, step_ahead, pool)?
                 total_stats.add(ran.stats)
@@ -263,7 +284,7 @@ priv fn run_ordered_limit(
             }
         } else {
             let trim: Option<scan.EmitTrim> = if can_trim {
-                .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+                .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: falling, nulls_first: keys[0].nulls_first, strict: strict })
             } else { .None }
             let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .None, trim, ahead, pool)?
             total_stats.add(ran.stats)
@@ -323,21 +344,65 @@ priv fn run_ordered_chunk(
 
 // ---- Verification Helpers ----
 
-/// Walks `Pipe.steps` backwards to find the scan column ID for `col_id`, rejecting any computed expression.
-priv fn trace_col_in_pipe(p: Pipe, col_id: u64) -> Option<u64> {
-    let cur: u64 = col_id
+/// The stored column that decides the order of a computed one.
+@derive(Copy)
+priv struct Behind {
+    priv col: u64,
+    /// Whether the computed value falls as the stored one rises.
+    priv falls: bool = false,
+    /// Whether different stored values give different computed ones.
+    priv injective: bool = true,
+}
+
+/// The scan column of `p` that column `id` is a monotonic function of. Nulls stay nulls.
+priv fn stored_behind(r: Runner, p: Pipe, id: u64) -> Option<Behind> {
+    let out = Behind { col: id }
     let i: u64 = p.steps.len()
     while i > 0 {
         i -= 1
         let .Compute { items } = p.steps[i] else { continue }
-        for (to, e) in items {
-            if to != cur { continue }
-            if e.op != .Col { return .None }
-            cur = e.v.to_u64()
+        for (to, whole) in items {
+            if to != out.col { continue }
+            let e: exec.Ex = without_checks(whole)
+            let from: Vec<u64> = []
+            e.columns(mut from)
+            if from.len() != 1 { return .None }
+            let typ: exec.Type = r.columns[from[0]].typ
+            if e.op != .Col {
+                // Infinity plus infinity is NaN, and the year of an infinite date is null.
+                if typ == .Double || !(typ.is_number() && e.typ.is_number() || is_moment(typ) && is_moment(e.typ)) || cyclic(e) { return .None }
+                let way: i64 = direction(e, from[0], typ, 0, 0)?
+                if way == 0 { return .None }
+                if way < 0 { out.falls = !out.falls }
+                if !injective(e) { out.injective = false }
+            }
+            out.col = from[0]
             break
         }
     }
-    .Some(cur)
+    .Some(out)
+}
+
+priv fn is_moment(t: exec.Type) -> bool { t is .Date | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs }
+
+/// `e` without the checks that a number fits its type, which fail or change nothing.
+priv fn without_checks(e: exec.Ex) -> exec.Ex {
+    if e.op == .Call(.Maths(.Within)) { return without_checks(e.args[0]) }
+    let out: exec.Ex = e.clone()
+    out.args = [without_checks(a) for a in e.args]
+    out
+}
+
+/// Whether [[direction]] would need the range of the column.
+priv fn cyclic(e: exec.Ex) -> bool { e.op is .Call(.Month | .Quarter | .Day | .Hour) || e.args.any(|a: exec.Ex| -> bool { cyclic(a) }) }
+
+/// Whether the monotonic `e` of one column is a sum or difference with constants. A cast may round.
+priv fn injective(e: exec.Ex) -> bool {
+    match e.op {
+        .Col => true,
+        .Neg | .Add | .Sub => e.typ is .Int | .Whole(_) && e.args.all(|a: exec.Ex| -> bool { a.op == .Const || injective(a) }),
+        _ => false,
+    }
 }
 
 priv fn scan_col_for(d: ScanDraft, id: u64) -> Option<u64> {

@@ -154,6 +154,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `any_texts.py BIN SEED N`: `any_value` and `first` of strings, with nulls, filters, other aggregates on the same column and results grouped or joined again, against DuckDB where the row taken doesn't matter, else that the group has the value
 - `far_keys.py BIN SEED N`: quantiles and lists by keys that are few and far apart (days as timestamps, ids, both ends of `BIGINT`, nulls), or one more than are numbered, against DuckDB
 - `linear_sums.py BIN SEED N`: sums of `x + 1`, `3 - 2 * x` and the like in one grouping, near the limits of their types, against DuckDB. Errors are compared with `--without linear-sums`.
+- `determined.py BIN SEED N`: GROUP BY, window and ORDER BY keys that are constant, equal to or determined by others, through filters, joins, set operations and windows, over sorted files, in order where the query has one.
 - `fewer_keys.py BIN SEED N`: group keys computed from other keys, constants and repeats, against DuckDB and `--without fewer-keys`, errors included.
 - `made_texts.py BIN SEED N`: `GROUP BY` of texts made from one to five columns, beside other keys, with counts, sums, averages and extremes, below `HAVING`, `LIMIT`, joins and unions, against DuckDB. Says for how many the columns were grouped first.
 - `many_texts.py BIN`: groupings, distinct counts and joins of 3M rows by over a million texts, with and without little memory, against DuckDB.

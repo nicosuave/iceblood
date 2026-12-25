@@ -289,7 +289,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
-| `fewer-keys` | Group keys computed from other keys are computed after grouping, and texts made from columns with few values after a grouping by these |
+| `fewer-keys` | Group keys computed from other keys, or fixed by a filter, are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |
@@ -321,7 +321,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `share` | Scans that read the same rows run once, also where join keys would filter a second scan of a small table, as do groupings and `IN` or `EXISTS` subqueries that are written out twice. Groupings of the same rows by other keys take them from one scan |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
-| `sort-elim` | Files that declare the order of an `ORDER BY`, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
+| `sort-elim` | Files that declare the order of an `ORDER BY`, also by monotonic functions of the sorted columns and behind joins, and whose bounds don't overlap, are read in that order or backwards instead of sorted. The order of the rows is checked |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
