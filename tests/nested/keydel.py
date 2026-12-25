@@ -1,10 +1,11 @@
 """keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
-together or far apart, dates and texts, with nulls, in several encodings. Compares random queries, filters on the keys among them, with DuckDB over the rows
+together or far apart, dates and texts, with nulls, in several encodings. Some data files are ORC. Compares random queries, filters on the keys among them, with DuckDB over the rows
 that are left. The answers of a second run in the same process must be the same.
 Then one process queries random snapshots in turn, so that keys kept from one are used, added to or left alone by the next.
-At the end rows are deleted by random filters, of whole files among them, and the rest is compared."""
+At the end rows are deleted by random filters, of whole files among them, and the rows before and after are compared, all in one process. In tables of
+format 3 those become deletion vectors."""
 from fx import *
-import datetime,duckdb
+import datetime,duckdb,glob,pyarrow.orc as po
 from pyiceberg.schema import Schema
 from pyiceberg.types import *
 BIN,SEED,TABLES=os.path.abspath(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3])
@@ -14,7 +15,7 @@ TYPES={'near':(LongType(),pa.int64(),lambda n:rnd.randrange(n)),'far':(LongType(
 def lit(c,v): return 'NULL' if v is None else f"DATE '{v}'" if c=='day' else f"'{v}'" if c=='word' else str(v)
 def how(): return rnd.choice([{},{'use_dictionary':False},{'use_dictionary':False,'column_encoding':{'word':'DELTA_LENGTH_BYTE_ARRAY'}},{'use_dictionary':False,'column_encoding':{'word':'DELTA_BYTE_ARRAY'}}])
 def text(v): return 'NULL' if v is None else str(v)
-wrong=asked=0
+wrong=asked=vectors=0
 for k in range(TABLES):
     name=f'kd{SEED}_{k}'; n=rnd.choice([5,60,3000,40000]); cols=list(TYPES); part=rnd.random()<.3
     schema=pa.schema([('id',pa.int64()),('p',pa.int64())]+[(c,TYPES[c][1]) for c in cols])
@@ -31,9 +32,12 @@ for k in range(TABLES):
     for j in range(rnd.randrange(2,9)):
         p=rnd.randrange(2)
         if rnd.random()<.45:
-            t=rows(rnd.randrange(1,3000),p); q,sz=w.put(f'd{j}.parquet',t.cast(pa.schema([pa.field(f.name,f.type,metadata={'PARQUET:field_id':str(i+1)}) for i,f in enumerate(schema)])),**how())
+            t=rows(rnd.randrange(1,3000),p); orc=rnd.random()<.3
+            if orc:
+                q=w.path(f'data/d{j}.orc'); po.write_table(t.cast(pa.schema([pa.field(f.name,f.type,metadata={'iceberg.id':str(i+1)}) for i,f in enumerate(schema)])),R+q[5:],stripe_size=rnd.choice([20000,1<<26])); sz=os.path.getsize(R+q[5:])
+            else: q,sz=w.put(f'd{j}.parquet',t.cast(pa.schema([pa.field(f.name,f.type,metadata={'PARQUET:field_id':str(i+1)}) for i,f in enumerate(schema)])),**how())
             w.parent=w.sid; w.sid=random.getrandbits(62); w.seq+=1; w.ts+=1000
-            f=DataFile.from_args(2,content=DataFileContent.DATA,file_path=q,file_format=FileFormat.PARQUET,partition=Record(p) if part else Record(),record_count=t.num_rows,file_size_in_bytes=sz)
+            f=DataFile.from_args(2,content=DataFileContent.DATA,file_path=q,file_format=FileFormat.ORC if orc else FileFormat.PARQUET,partition=Record(p) if part else Record(),record_count=t.num_rows,file_size_in_bytes=sz)
             with ManifestWriterV2(w.t.spec(),w.t.schema(),w.t.io.new_output(w.path(f'metadata/data-{w.sid}.avro')),w.sid,'gzip') as mw: mw.add_entry(ManifestEntry.from_args(2,status=ManifestEntryStatus.ADDED,snapshot_id=w.sid,data_file=f))
             w.man.append(mw.to_manifest_file()); w.write_list(); left=left+[(p,t)]; states.append((w.sid,left)); continue
         keys=rnd.sample(cols,rnd.choice([1,1,1,2])); m=rnd.randrange(1,max(2,n//2)) if rnd.random()<.8 else 1
@@ -42,7 +46,7 @@ for k in range(TABLES):
         d=pa.table([pa.array([g[i] for g in gone],TYPES[c][1]) for i,c in enumerate(keys)],schema=pa.schema([pa.field(c,TYPES[c][1],metadata={'PARQUET:field_id':str(3+cols.index(c))}) for c in keys]))
         q,sz=w.put(f'e{j}.parquet',d); w.commit([w.dele(DataFileContent.EQUALITY_DELETES,q,sz,len(gone),Record(p) if part else Record(),equality_ids=[3+cols.index(c) for c in keys])])
         gone=set(gone); left=[(o,t.filter(pa.array([tuple(r) not in gone for r in zip(*[t[c].to_pylist() for c in keys])],pa.bool_())) if t.num_rows and (o==p or not part) else t) for o,t in left]; states.append((w.sid,left))
-    w.finish(); con.register('T',pa.concat_tables([t for _,t in left]))
+    w.v=rnd.choice([2,3]); w.finish(); con.register('T',pa.concat_tables([t for _,t in left]))
     for _ in range(8):
         tests=[]
         for c in rnd.sample(cols,rnd.randrange(3)):
@@ -65,8 +69,9 @@ for k in range(TABLES):
     con.execute('CREATE OR REPLACE TABLE U AS FROM T')
     for _ in range(3):
         c=rnd.choice(cols); a=lit(c,TYPES[c][2](n)); test=rnd.choice([f'{c} < {a}',f'{c} >= {a}',f'id < {rnd.randrange(made+1)}',f'id >= {rnd.randrange(made+1)}','p = 1','p = 0 AND id > 50',f'{c} IS NOT NULL'])
-        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',f'DELETE FROM {name} WHERE {test}; SELECT id FROM {name}'],env=S3,capture_output=True,text=True)
-        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; want=[str(con.execute(f'DELETE FROM U WHERE {test}').fetchone()[0])]+sorted(str(x[0]) for x in con.execute('SELECT id FROM U').fetchall()); asked+=1
-        if r.returncode or got[1:2]+sorted(got[3:])!=want: wrong+=1; print(name,'DELETE',test,r.stderr[:300],got[1:2],want[:1],len(got)-3,len(want)-1); break
-    con.unregister('T'); shutil.rmtree(R+'wh/'+name)
-print(asked,'questions,',wrong,'wrong'); sys.exit(wrong>0)
+        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',f'SELECT count(*), sum(id) FROM {name}; DELETE FROM {name} WHERE {test}; SELECT id FROM {name}'],env=S3,capture_output=True,text=True)
+        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; before=text(con.execute('SELECT count(*) FROM U').fetchone()[0])+','+text(con.execute('SELECT sum(id) FROM U').fetchone()[0]); want=[str(con.execute(f'DELETE FROM U WHERE {test}').fetchone()[0])]+sorted(str(x[0]) for x in con.execute('SELECT id FROM U').fetchall()); asked+=1
+        ok=got[1:2]==[before]; got=got[2:]
+        if r.returncode or not ok or got[1:2]+sorted(got[3:])!=want: wrong+=1; print(name,'DELETE',test,r.stderr[:300],got[1:2],want[:1],len(got)-3,len(want)-1); break
+    con.unregister('T'); vectors+=len(glob.glob(R+'wh/'+name+'/**/*.puffin',recursive=True)); shutil.rmtree(R+'wh/'+name)
+print(asked,'questions,',vectors,'files of deletion vectors,',wrong,'wrong'); sys.exit(wrong>0)
