@@ -19,6 +19,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - `left_out.py BIN SEED N`: `<>` on whole numbers, dates and decimals, which the scan applies itself, beside ranges, sets and join keys. Makes its own file.
+- `twin_texts.py BIN SEED N`: `regexp_replace`, `MIN` and `MAX` over texts that often repeat one of the rows before or its host, some of them long, broken over lines or past ASCII. Makes its own file.
 - `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, equality, `IN`, prefixes and ranges with texts of the table, counts of a column, and `length`, `strlen`, `=` and `<>` of texts without a dictionary. Makes its own file.
 - `computed_prefixes.py BIN SEED N`: prefixes of computed texts and the place of a constant in them, in filters, groups and results; `speed` for `SEED` times five of them on `N` million rows.
 - `late_joins.py BIN SEED N`: top-N queries over joins that only add columns, with and without groupings, whose keys are unique, repeat, are null or lack a match, and whose sort keys tie often or never, against DuckDB. On a build of tiny.sh, or on a normal one with `SCALE=60`.
