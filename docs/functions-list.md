@@ -171,7 +171,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`nextafter`](functions/numeric.md#nextafter) | The next representable number after `x` in the direction of `y` |
 | [`random`](functions/numeric.md#random) | A pseudorandom number from 0 (inclusive) to 1 (exclusive), drawn for each row |
 | [`setseed`](functions/numeric.md#setseed) | Seeds `random` and `uuid`, with a number from -1 to 1 |
-| [`equi_width_bins`](functions/numeric.md#equi_width_bins) | Upper bounds of `bin_count` bins of equal width between two numeric constants |
+| [`equi_width_bins`](functions/numeric.md#equi_width_bins) | Upper bounds of `bin_count` bins of equal width between two numbers, dates or timestamps |
 | [`to_base`](functions/numeric.md#to_base) | Writes a non-negative integer in a base from 2 to 36, padded with zeros to `min_length` (at most 64) |
 
 ## Date and time functions
