@@ -52,7 +52,7 @@ for k in range(TABLES):
         for c in rnd.sample(cols,rnd.randrange(3)):
             a,b=lit(c,TYPES[c][2](n)),lit(c,TYPES[c][2](n))
             tests.append(rnd.choice([f'{c} = {a}',f'{c} < {a}',f'{c} BETWEEN {a} AND {b}',f'{c} IN ({a}, {b})',f'{c} IS NULL',f'({c} > {a} OR id < 100)',f'{c} IS NOT NULL',"word <> ''"]))
-        s=rnd.choice(['SELECT count(*), sum(id) FROM T','SELECT id FROM T','SELECT count(near), min(far), max(word) FROM T','SELECT p, count(*), sum(far) FROM T{} GROUP BY p','SELECT count(*) FROM T',"SELECT count(*), max(word) FROM T{} GROUP BY word <> 'w1' HAVING max(word) <> ''",'SELECT word FROM T{} ORDER BY word DESC NULLS LAST LIMIT 5','SELECT word FROM T{} ORDER BY word NULLS LAST LIMIT 5'])
+        s=rnd.choice(['SELECT count(*), sum(id) FROM T','SELECT count(near) FROM T','SELECT count(far), count(day), count(word) FROM T','SELECT id FROM T','SELECT count(near), min(far), max(word) FROM T','SELECT p, count(*), sum(far) FROM T{} GROUP BY p','SELECT count(*) FROM T',"SELECT count(*), max(word) FROM T{} GROUP BY word <> 'w1' HAVING max(word) <> ''",'SELECT word FROM T{} ORDER BY word DESC NULLS LAST LIMIT 5','SELECT word FROM T{} ORDER BY word NULLS LAST LIMIT 5'])
         where=' WHERE '+' AND '.join(tests) if tests else ''; s=s.format(where) if '{}' in s else s+where
         r=subprocess.run([BIN,'--no-init','--folder','s3://wh',';'.join(q.replace('FROM T',f'FROM {name}') for q in [s,s,EVERY])],env=S3,capture_output=True,text=True)
         got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; got,after=got[:-2],got[-1:]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:]),after]

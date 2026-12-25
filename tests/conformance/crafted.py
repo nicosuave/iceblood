@@ -139,7 +139,22 @@ def projected():
     same('order', 'column projection', 't', ['true', 'p = 5', 'p = 99', 'm = 11', 'm = 8', 'd = 8', 'n is null', 'n = 77'], "k, p, m, d, coalesce(n, -1)")
 
 
-for f in (promoted, unknown, with_rows, projected):
+def sorted_otherwise():
+    """Trino puts NaN before other numbers where the specification has it last, and engines differ on -0.0 and 0.0. Such files claim the same order."""
+    make('sorted', 'create table t (k int, g int, f double)', 'alter table t write ordered by g asc nulls first, f asc nulls first, k asc nulls first', "insert into t select i, i % 3, case i % 5 when 0 then 'nan'::double when 1 then 0 when 2 then -1.5 when 3 then null else i end from range(60) r(i)", "call system.rewrite_data_files(table => 't', strategy => 'sort', options => map('rewrite-all', 'true'))")
+    p = max(glob.glob(f'{W}/sorted/t/data/**/*.parquet', recursive=True), key=os.path.getmtime); assert run('sorted', 'select sort_order_id from t.files') == [['1']]; a = pq.read_table(p); kind = lambda f: (0, 0, 0) if f is None else (1, 0, 0) if f != f else (2, f, 0)
+    rows = a.to_pylist(); i = sorted(range(len(rows)), key=lambda i: (rows[i]['g'], kind(rows[i]['f']), rows[i]['f'] == 0 and rows[i]['k'] % 2, rows[i]['k'])); b = a.take(i)
+    b = b.set_column(2, b.schema.field(2), pa.chunked_array([[-0.0 if x == 0 and k % 2 == 0 else x for x, k in zip(b['f'].to_pylist(), b['k'].to_pylist())]], pa.float64())); pq.write_table(b, p)
+    manifests('sorted', lambda x: x['data_file'].update(file_size_in_bytes=os.path.getsize(p), split_offsets=None)); D.execute('create or replace table t as select k, g, f + 0.0 f from read_parquet(?)', [p])
+    for by in ('g, f', 'g, f, k', 'g desc nulls last, f desc nulls last', 'g desc nulls last, f desc nulls last, k desc', 'g'):
+        by = ', '.join(x if ' ' in x else x + ' asc nulls first' for x in by.split(', '))
+        for end in ('', ' limit 9'):
+            q = f"select g || ' ' || coalesce((f + 0.0)::varchar, 'null') {'' if 'k' not in by else "|| ' ' || k"} v from t order by {by}{end}" if by.count(',') else f'select g::varchar v from t order by {by}{end}'
+            got = [r[0] for r in run('sorted', q)]; want = [r[0] for r in D.execute(q).fetchall()]; total['right' if got == want else 'WRONG'] += 1
+            if got != want: print('WRONG order by', by, end, '\n    expected', want[:12], '\n    got     ', got[:12])
+
+
+for f in (promoted, unknown, with_rows, projected, sorted_otherwise):
     try: f()
     except (ValueError, Crash) as e: total['WRONG'] += 1; print('WRONG', f.__name__, 'stopped:', str(e)[:500])
 print(', '.join(f'{n} {k}' for k, n in total.items()))

@@ -6,11 +6,8 @@ In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 
 ## Installation
 
-There is no release on npm yet. Pack the `iceblood-wasm` package from a [build of the module](#build-from-source):
-
 ```sh
-node wasm/build.mjs                       # writes dist/iceblood-wasm-0.1.1.tgz
-npm install dist/iceblood-wasm-*.tgz
+npm install iceblood-wasm
 ```
 
 The package has the module (22 MB, 8 MB with gzip), its worker, and TypeScript types. It depends on [`apache-arrow`](https://www.npmjs.com/package/apache-arrow).
@@ -80,6 +77,13 @@ python3 -m http.server -d apps/web/js 8000   # then open http://localhost:8000 f
 ```
 
 Linking needs `wasm-ld` (tested with LLVM 18). `index.html` is a demo page that queries local files or a REST catalog.
+
+To pack the npm package from that module:
+
+```sh
+node wasm/build.mjs
+npm install dist/iceblood-wasm-*.tgz
+```
 
 ### Without npm and Arrow
 

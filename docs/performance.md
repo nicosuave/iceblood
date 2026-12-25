@@ -281,7 +281,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
 | `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
 | `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
-| `counts` | Counts and columns of one value come from metadata |
+| `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |
 | `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
@@ -289,7 +289,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
 | `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
-| `fewer-keys` | Group keys computed from other keys are computed after grouping |
+| `fewer-keys` | Group keys computed from other keys are computed after grouping, and texts made from columns with few values after a grouping by these |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them or count different ones |
 | `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits, and texts of up to 7 bytes and decimal integers in the keys of a join are numbers of 64 bits |

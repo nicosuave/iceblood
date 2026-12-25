@@ -64,6 +64,7 @@ nested/short_lists.py 1 150
 nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
+sql-compare/made_texts.py 1 200
 sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
@@ -145,6 +146,7 @@ writes/writers_random.py 2
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
+scan-random/proven_texts.py 1 150
 scan-random/plainly.py 1 150
 scan-random/text_lists.py 1 150
 history/past.py
