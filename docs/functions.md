@@ -1,6 +1,6 @@
 # Differences from DuckDB
 
-iceblood implements 568 of DuckDB 2.0.1's 571 functions. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
+iceblood implements all 571 functions of DuckDB 2.0.1. The [function index](functions-list.md) links to the signature and examples of each. This page lists what behaves differently. Return values, `NULL` propagation, and error behavior are verified against DuckDB using randomized differential tests in [tests/functions](../tests/functions).
 
 ## Intentional differences from DuckDB
 
@@ -28,8 +28,8 @@ iceblood implements 568 of DuckDB 2.0.1's 571 functions. The [function index](fu
 - **Hashing**: `hash` uses DuckDB's hash algorithm. Lists, structs, maps, and intervals are not hashable. `xxhash64(value)` gives the XXH64 of a `BLOB` or text as 8 bytes, the highest first, and `from_big_endian_64(blob)` reads such bytes as a `BIGINT`, both as in Trino; DuckDB has neither. `from_big_endian_64(xxhash64(x))` hashes straight to a number. A macro of the same name takes precedence.
 - **PRNG and UUIDs**: `random`, `uuid`, and `uuidv7` use the same PRNG as DuckDB with per-worker streams. `setseed` applies to subsequent calls within the same statement (e.g. `SELECT setseed(0.5), random()`). With `--workers 1`, output matches single-threaded DuckDB; with multiple workers, row assignment depends on scheduling. Without `setseed`, seeds come from OS entropy. `uuidv7` embeds the query start timestamp.
 - **Formatting**: `format` and `printf` output exact decimal digits (fixing DuckDB's `{:f}` digit artifacts above `1e45` and duplicate decimal points with `#`). Non-numeric types format via their string representation.
-- **Missing functions**: `variant_group_array`, `variant_group_object` and `variant_to_parquet_variant`. `variant_extract_string` and `variant_exists` take a field name, not a path. `make_timestamptz` and `time_bucket` have no form with a time zone name, and `make_date` none with a struct.
-- **Infinite dates**: `DATE` and `TIMESTAMP` have no `infinity`, and `isinf` and `isfinite` take only floating-point numbers.
+- **Out-of-range parts**: `make_timestamptz` with a time zone rejects parts out of range, such as minute -5, which DuckDB carries over. `time_bucket` with a time zone accepts any width but one of both days and hours.
+- **Infinite dates**: `DATE` and `TIMESTAMP` have no `infinity`, so that `isfinite` is true for all of them.
 - **Other**: `switch` accepts column-valued maps. `equi_width_bins` accepts constant numeric bounds only (not dates or timestamps).
 
 ## Version

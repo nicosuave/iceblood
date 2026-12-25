@@ -174,12 +174,68 @@ Value of a setting.
 SELECT current_setting('TimeZone');  -- 'UTC'
 ```
 
-| Function | Returns | Description |
-|---|---|---|
-| `current_database()` | VARCHAR | Current catalog |
-| `current_schema()` | VARCHAR | Current schema |
-| `nextval(sequence)` | BIGINT | Advances a sequence and returns its next value |
-| `currval(sequence)` | BIGINT | The value that `nextval` returned last |
+### current_database
+
+`current_database() → VARCHAR`
+
+Name of the current catalog.
+
+```sql
+SELECT current_database();  -- 'iceberg'
+```
+
+### current_schema
+
+`current_schema() → VARCHAR`
+
+Name of the current schema, as set by `USE`, empty if none is set.
+
+```sql
+SELECT current_schema();  -- ''
+```
+
+### nextval
+
+`nextval(sequence VARCHAR) → BIGINT`
+
+Advances a sequence and returns its next value.
+
+```sql
+CREATE SEQUENCE steps START 100 INCREMENT 10;
+SELECT nextval('steps') AS id, name
+FROM (VALUES ('a'), ('b')) names(name) ORDER BY name;
+```
+
+```text
+┌───────┬─────────┐
+│  id   │  name   │
+│ int64 │ varchar │
+├───────┼─────────┤
+│   100 │ a       │
+│   110 │ b       │
+└───────┴─────────┘
+```
+
+### currval
+
+`currval(sequence VARCHAR) → BIGINT`
+
+The value that `nextval` returned last. Fails before the first call of `nextval` in the session.
+
+```sql
+CREATE SEQUENCE ids START 10;
+SELECT nextval('ids');
+SELECT nextval('ids') AS next, currval('ids') AS current;
+```
+
+```text
+┌───────┬─────────┐
+│ next  │ current │
+│ int64 │  int64  │
+├───────┼─────────┤
+│    11 │      11 │
+└───────┴─────────┘
+```
 
 ### version
 
@@ -195,13 +251,38 @@ SELECT version();
 
 Described with their indexes on the page about [full-text search](../search.md#full-text-search). The query text must be constant, and an optional last argument names a stemmer.
 
+| Function | Returns | Description | Example |
+|---|---|---|---|
+| `hasToken(column, token)` | BOOLEAN | Whether the text has the token | `hasToken('red green apple', 'green')` → `true` |
+| `hasAllTokens(column, query)` | BOOLEAN | Whether it has all tokens of the query | `hasAllTokens('red green apple', 'apple red')` → `true` |
+| `hasAnyTokens(column, query)` | BOOLEAN | Whether it has any token of the query | `hasAnyTokens('red green apple', 'blue red')` → `true` |
+| `hasPhrase(column, query)` | BOOLEAN | Whether it has the tokens in that order, side by side | `hasPhrase('red green apple', 'green apple')` → `true` |
+| `hasTokenPrefix(column, prefix)` | BOOLEAN | Whether a token starts with the prefix | `hasTokenPrefix('red green apple', 'gre')` → `true` |
+| `hasTokenFuzzy(column, token [, distance])` | BOOLEAN | Whether a token is within an edit distance | `hasTokenFuzzy('red green apple', 'aple')` → `true` |
+
+`bm25` and `bm25f` score the rows of a table, so that their results depend on all its rows:
+
 | Function | Returns | Description |
 |---|---|---|
-| `hasToken(column, token)` | BOOLEAN | Whether the text has the token |
-| `hasAllTokens(column, query)` | BOOLEAN | Whether it has all tokens of the query |
-| `hasAnyTokens(column, query)` | BOOLEAN | Whether it has any token of the query |
-| `hasPhrase(column, query)` | BOOLEAN | Whether it has the tokens in that order, side by side |
-| `hasTokenPrefix(column, prefix)` | BOOLEAN | Whether a token starts with the prefix |
-| `hasTokenFuzzy(column, token [, distance])` | BOOLEAN | Whether a token is within an edit distance |
 | `bm25(column, query)` | DOUBLE | BM25 score of the row |
 | `bm25f(columns, query [, weights])` | DOUBLE | BM25F score over several columns |
+
+```sql
+CREATE TABLE notes (id INTEGER, title VARCHAR, body VARCHAR);
+INSERT INTO notes VALUES
+  (1, 'Apples', 'red green apple'), (2, 'Pears', 'green pear'), (3, 'Plums', 'blue plum');
+SELECT id, round(bm25(body, 'green apple'), 3) AS score,
+  round(bm25f([title, body], 'green pears'), 3) AS fielded
+FROM notes ORDER BY score DESC;
+```
+
+```text
+┌───────┬────────┬─────────┐
+│  id   │ score  │ fielded │
+│ int32 │ double │ double  │
+├───────┼────────┼─────────┤
+│     1 │   0.59 │   0.197 │
+│     2 │  0.227 │   0.688 │
+│     3 │    0.0 │     0.0 │
+└───────┴────────┴─────────┘
+```
