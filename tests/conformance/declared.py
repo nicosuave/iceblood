@@ -1,4 +1,4 @@
-"""Tables of iceblood with columns of types that Iceberg lacks (INTERVAL, UHUGEINT, HUGEINT, TIMETZ, TIME_NS, BIT, JSON, ENUM, UNION), changed by Spark, Trino, PyIceberg and Flink.
+"""Tables of iceblood with columns of types that Iceberg lacks (INTERVAL, UHUGEINT, HUGEINT, TIMETZ, TIME_NS, BIT, JSON, ENUM, UNION, whole numbers narrower than INTEGER or without a sign), changed by Spark, Trino, PyIceberg and Flink.
 
     python3 declared.py ICEBLOOD [part of a test's name ..]
 
@@ -16,10 +16,12 @@ D.execute("set timezone='UTC'")
 
 ENUM = "enum('x', 'b', 'a', '', 'long name')"
 COLS = {'iv': 'interval', 'uh': 'uhugeint', 'hu': 'hugeint', 'tz': 'timetz', 'tn': 'time_ns', 'bi': 'bit', 'js': 'json', 'en': ENUM, 'un': 'union(n int, t varchar)', 'li': 'interval[]', 'st': f'struct(j json, e {ENUM}, h hugeint)',
-        'ma': 'map(varchar, uhugeint)', 'lu': 'union(n int, t varchar)[]'}
+        'ma': 'map(varchar, uhugeint)', 'lu': 'union(n int, t varchar)[]', 'ti': 'tinyint', 'sm': 'smallint', 'ut': 'utinyint', 'us': 'usmallint', 'ui': 'uinteger', 'ub': 'ubigint'}
+WHOLE = {'tinyint': 'int', 'smallint': 'int', 'utinyint': 'int', 'usmallint': 'int', 'uinteger': 'bigint', 'ubigint': 'decimal(20, 0)', 'hugeint': 'decimal(38, 0)'}
 VALUES = {'iv': ['1 day', '24 hours', '1 month', '-3 days', '00:00:00.5', '1 year 2 months 3 days 04:05:06.789', '0 days'], 'uh': ['0', '7', '18446744073709551616', '340282366920938463463374607431768211455'],
           'hu': ['0', '-1', '9223372036854775808', '-99999999999999999999999999999999999999'], 'tz': ['10:00:00+00', '12:00:00+02', '10:00:00.5-05:30', '23:59:59.999999-15'], 'tn': ['00:00:00', '10:00:00.123456789', '23:59:59.999999999'],
-          'bi': ['0', '1', '0101', '111111111', '000000001'], 'js': ['1', '"a"', '{"a": 1}', '{"a": [1, 2], "b": null}', 'null', '"é"'], 'en': ['x', 'b', 'a', '', 'long name']}
+          'bi': ['0', '1', '0101', '111111111', '000000001'], 'js': ['1', '"a"', '{"a": 1}', '{"a": [1, 2], "b": null}', 'null', '"é"'], 'en': ['x', 'b', 'a', '', 'long name'],
+          'ti': ['-128', '0', '127'], 'sm': ['-32768', '5', '32767'], 'ut': ['0', '200', '255'], 'us': ['0', '40000', '65535'], 'ui': ['0', '3000000000', '4294967295'], 'ub': ['0', '9223372036854775807', '9223372036854775808', '18446744073709551615']}
 
 
 def pick(c, k):
@@ -34,7 +36,7 @@ def row(k):
     x = {c: pick(c, k) for c in VALUES}; x['un'] = one_of(k)
     x['li'] = ['null', '[]'][k % 2] + '::interval[]' if k % 5 == 0 else f"[{pick('iv', k + 1)}, {pick('iv', k + 2)}]"; x['st'] = f"null::{COLS['st']}" if k % 7 == 0 else f"{{'j': {pick('js', k + 1)}, 'e': {pick('en', k + 1)}, 'h': {pick('hu', k + 1)}}}::{COLS['st']}"
     x['ma'] = f"null::{COLS['ma']}" if k % 6 == 0 else f"map {{'k': {pick('uh', k + 1)}, 'l': {pick('uh', k + 3)}}}::{COLS['ma']}"; x['lu'] = f"null::{COLS['lu']}" if k % 8 == 0 else f"[{one_of(k + 1)}, {one_of(k + 2)}]"
-    return f"select {k}::bigint k, {', '.join(f'{v} {c}' for c, v in x.items())}"
+    return f"select {k}::bigint k, {', '.join(f'{x[c]} {c}' for c in COLS)}"
 
 
 def stored(c, y):
@@ -44,7 +46,7 @@ def stored(c, y):
     if y == 'interval[]': return f'{c}::varchar[]'
     if y.startswith('struct'): return f"case when {c} is null then null else {{'j': {c}.j::varchar, 'e': {c}.e::varchar, 'h': {c}.h::decimal(38, 0)}} end"
     if y.startswith('map'): return f'{c}::map(varchar, varchar)'
-    return f'{c}::decimal(38, 0)' if y == 'hugeint' else c if y in ('bigint', 'int', 'varchar', 'varchar[]') else f'{c}::varchar'
+    return f'{c}::{WHOLE[y]}' if y in WHOLE else c if y in ('bigint', 'int', 'varchar', 'varchar[]') else f'{c}::varchar'
 
 
 def shown(c):
@@ -161,9 +163,10 @@ def turns(name, version, part, fmt):
 BAD = {'iv': ['later', '', '1 fortnight', '1'], 'uh': ['-1', '1.5', '340282366920938463463374607431768211456', '', 'x', '1e3', ' 7', '07', '+7'], 'tz': ['25:00:00+00', '', 'noon', '10:00:00+99', '10:00:00'], 'tn': ['24:00:01', '', '10:00:99', '10', '10:00'],
        'bi': ['012', '', 'x', ' 1'], 'js': ['{bad', '', 'nul', '{"a": 1} x', "{'a': 1}", 'NaN', '01'], 'en': ['zz', 'X', 'x ', 'long'],
        'un': [(7, None, None), (-1, None, None), (None, 1, None), (None, None, None), (0, 1, 'both'), (1, 1, None), (0, None, 'a'), (2, None, None)]}
+BAD |= {'ti': [128, -129, 100000], 'sm': [32768, -32769], 'ut': [256, -1], 'us': [65536, -1], 'ui': [4294967296, -1], 'ub': [18446744073709551616, -1]}
 BAD |= {'li': [[x] for x in BAD['iv'][:2]] + [['1 day', 'later']], 'st': [{'j': '{bad', 'e': 'x', 'h': 1}], 'ma': [{'k': '-1'}, {'k': '1.5', 'l': '3'}], 'lu': [[x] for x in BAD['un'][:6]]}
 
-GOOD = {'iv': "'1 month'", 'uh': "'7'", 'tz': "'10:00:00+00'", 'tn': "'10:00:00.123456789'", 'bi': "'0101'", 'js': "'[1]'", 'en': "'b'", 'un': "union_value(t := 'fine')", 'li': "['1 day'::interval]", 'st': "{'j': '[1]', 'e': 'b', 'h': 1}", 'ma': "map {'k': 7}", 'lu': "[union_value(n := 1)]"}
+GOOD = {'iv': "'1 month'", 'uh': "'7'", 'tz': "'10:00:00+00'", 'tn': "'10:00:00.123456789'", 'bi': "'0101'", 'js': "'[1]'", 'en': "'b'", 'un': "union_value(t := 'fine')", 'li': "['1 day'::interval]", 'st': "{'j': '[1]', 'e': 'b', 'h': 1}", 'ma': "map {'k': 7}", 'lu': "[union_value(n := 1)]", 'ti': '1', 'sm': '1', 'ut': '1', 'us': '1', 'ui': '1', 'ub': '1'}
 
 
 def literal(c, v):
@@ -173,7 +176,7 @@ def literal(c, v):
     if c == 'lu': return f"[{', '.join(literal('un', x) for x in v)}]"
     if c == 'st': return f"{{'j': {q(v['j'])}, 'e': {q(v['e'])}, 'h': {v['h']}::decimal(38, 0)}}"
     if c == 'ma': return f"map {{{', '.join(f'{q(a)}: {q(b)}' for a, b in v.items())}}}::map(varchar, varchar)"
-    return q(v)
+    return f'{v}::{WHOLE[COLS[c]]}' if c in COLS and COLS[c] in WHOLE else q(v)
 
 
 def strange():

@@ -62,6 +62,15 @@ RECORDS = [
     ("skipped", "onlyif sqlite\nquery I\nSELECT 1\n----\n2"),
     ("unsupported", "statement ok\nEXPLAIN SELECT nothing FROM t"),
     ("unsupported", "statement error\nCREATE INDEX x ON t (i, nothing)\n----"),
+    # The table is there, without the constraint.
+    ("unsupported", "statement ok\nCREATE TABLE keyed(i INTEGER PRIMARY KEY, j INTEGER CHECK (j > 0), UNIQUE (j))"),
+    ("passed", "statement ok\nINSERT INTO keyed VALUES (1, 2), (2, 3)"),
+    ("wrong", "query II\nSELECT * FROM keyed ORDER BY i\n----\n1\t2\n2\t4"),
+    ("passed", "query II\nSELECT * FROM keyed ORDER BY i\n----\n1\t2\n2\t3"),
+    ("accepted", "statement error\nSELECT i FROM keyed\n----\nBinder Error"),
+    ("unsupported", "statement error\nINSERT INTO keyed VALUES (1, 9)\n----\nConstraint Error: Duplicate key"),
+    ("blocked", "query I\nSELECT count(*) FROM keyed\n----\n2"),
+    ("wrong", "query I\nSELECT count(*) FROM t\n----\n2"),
     # A failure in one round of a loop counts, whichever it is.
     ("wrong", "loop k 0 3\n\nquery I\nSELECT ${k} % 2\n----\n0\n\nendloop"),
     ("passed", "foreach k 4 5\n\nquery I\nSELECT ${k} > 3\n----\n1\n\nendloop"),

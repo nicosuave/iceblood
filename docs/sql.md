@@ -92,9 +92,9 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 |---|---|---|---|
 | `BOOLEAN`, `BIGINT`, `DOUBLE`, `FLOAT` | Yes | Same type | Same type |
 | `INTEGER` | Yes | Same type | Same type |
-| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | Same type |
-| `UINTEGER` | Yes | `BIGINT` | Same type |
-| `UBIGINT` | Yes | `DECIMAL(20, 0)` | Same type |
+| `TINYINT`, `SMALLINT`, `UTINYINT`, `USMALLINT` | Yes | `INTEGER`, declared | Same type |
+| `UINTEGER` | Yes | `BIGINT`, declared | Same type |
+| `UBIGINT` | Yes | `DECIMAL(20, 0)`, declared | Same type |
 | `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
 | `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
