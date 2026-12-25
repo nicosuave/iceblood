@@ -40,6 +40,8 @@ ORDER BY id;
 └───────┴──────────────┴──────────────┘
 ```
 
+Without an alias, a column is named after its expression as DuckDB writes it: `max(a)` for `MAX(a)`, `(a + 1)` for `a+1`, `count_star()` for `count(*)`, `CAST(a AS INTEGER)` for `a::int`. In double quotes these names work in outer queries: `SELECT "max(a)" FROM (SELECT max(a) FROM t)`. An expression with a subquery inside keeps the text of the query.
+
 `*` takes modifiers, and `COLUMNS` applies an expression to several columns:
 
 | Syntax | Result |
