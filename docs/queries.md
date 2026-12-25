@@ -273,7 +273,7 @@ ORDER BY id;
 - **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
-- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames follow the order of an ordered subquery that is alone in `FROM`.
+- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames go through the rows of a table in the order in which they were inserted (that of [`rowid`](#queries-over-other-sources)), through files in the order of their lines or rows, and through an ordered subquery that is alone in `FROM` in its order. After joins and groupings the order is undefined. `row_number() OVER ()` over a whole table or one Parquet file needs no sort.
 - **An order of its own**: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)` ranks within the frame.
 - **Row patterns**: [`MATCH_RECOGNIZE`](sql.md#row-pattern-matching) finds sequences of rows that a window can't express.
 
@@ -416,7 +416,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
+Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it, or [by that of the table or file](#window-functions).
 
 ## Text, time zones, and collations
 
