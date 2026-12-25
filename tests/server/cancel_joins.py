@@ -4,12 +4,13 @@ def m(me,p,b=None,**h):
 S=['select count(*) from s.lineitem a, s.lineitem b where a.price < b.price and a.q > b.q',
  'select count(*) from s.lineitem a left join s.lineitem b on a.price < b.price and a.q > b.q',
  'select count(*) from s.lineitem a where exists (select 1 from s.lineitem b where a.q = b.q and a.price + b.price < 0)',
+ 'select count(*) from s.lineitem a join s.lineitem b on a.q = b.q and a.price < b.price and a.price * 1.1 > b.price',
  'select a.mode, sum(b.price) from s.lineitem a join s.lineitem b on a.q = b.q group by 1']
 def engines(): return set(subprocess.run(['pgrep','-f','--',f"^{os.environ['ICEBLOOD']} serve --as-engine"],capture_output=True,text=True).stdout.split())
 for s in S: m('POST','/v1/query',s.replace('s.lineitem a','(select * from s.lineitem limit 10) a').encode())
 before=engines()
-for i,s in enumerate(S*3):   # more than slots. Sorting the build side, before that, takes up to 0.8 s and can not be interrupted
-    wait=(1.5,2,2.5)[i//len(S)]
+for i,s in enumerate(S*3):   # more than slots; the first ones while the build side is read and sorted
+    wait=(.2,.4,1.5)[i//len(S)]
     o={}
     def go():
         try: o['r']=m('POST','/v1/query',s.encode(),**{'Iceblood-Query-Id':f'j{i}'})

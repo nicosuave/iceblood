@@ -48,7 +48,7 @@ with the peak memory of iceblood's process.
 and 32 workers.
 
 `range_speed.py BIN [RANGES..]` measures inequality joins against DuckDB by build side size: point in range with and
-without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
+without an equality key, overlap with and without one, ASOF, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
 
 `text_extremes_speed.py BIN..` measures `MIN` and `MAX` of strings on one thread against DuckDB, for each build given.
 
