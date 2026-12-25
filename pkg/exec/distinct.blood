@@ -580,12 +580,16 @@ priv const NEW_LEAST: u64 = 8
 priv const KEPT_BYTES: u64 = 1_073_741_824
 priv const KEPT_SHARE: u64 = 4
 
+/// The strings of a lot stay where they are if at least one in this many is new. A copy costs a read anywhere in memory for each string,
+/// and saves one for each that is compared, which only those are that came before.
+priv const STAY_LEAST: u64 = 2
+
 pub fn Lot.size(l: Lot) -> u64 { l.names.size() + l.words.cap() * 8 + (l.ids.cap() + l.tags.cap() + l.gids.cap() + l.starts.cap()) * 4 }
 
 /// Whether partition `k` of those from `base` on still has to get pairs from it.
 pub fn Lot.owes(l: Lot, k: u64) -> bool { !(l.shown && k % SHOWN == 0) && l.starts[k * VALUE_CLASSES] < l.starts[(k + 1) * VALUE_CLASSES] }
 
-priv fn Lot.blank() -> Lot { Lot { base: 0, list: [], hashes: [], words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: false, two: false, gids: [], sole: 0, starts: [], shown: true } }
+fn Lot.blank() -> Lot { Lot { base: 0, list: [], hashes: [], words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: false, two: false, gids: [], sole: 0, starts: [], shown: true } }
 
 /// The lot of a worker's values `vals`, which stay where they are.
 @overflow(wrap)
@@ -599,19 +603,6 @@ priv fn Lot.of(base: u64, seen: Groups, names: Option<view parquet.StrTable>, tw
     let shift: u64 = 64 - PARTITION_BITS - std.u64.trailing_zeros(VALUE_CLASSES)
     let (list, starts) = by_piece([(h >> shift).to_u32() for h in hashes], LOT_PARTS)
     Lot { base: base, list: move list, hashes: move hashes, words: [], ids: [], tags: [], names: parquet.StrTable.gone(), text: names is .Some(_), two: two, gids: [], sole: 0, starts: [x.to_u32() for x in starts], shown: false }
-}
-
-/// The strings `vals` of `names` in the lot's order. A partition later takes its part of every lot, so those should lie together.
-priv fn Lot.copied(l: Lot, vals: [i64], names: parquet.StrTable) -> parquet.StrTable {
-    let size: u64 = 0
-    for v in vals { size += names.at(v.to_u64()).len() }
-    let bytes: Vec<u8> = Vec.with_capacity<u8>(size)
-    let ends: Vec<u64> = Vec.with_capacity<u64>(vals.len())
-    for i in l.list {
-        bytes.push_bytes(names.at(vals[i.to_u64()].to_u64()))
-        ends.push(bytes.len())
-    }
-    parquet.StrTable.of(move bytes, move ends)
 }
 
 /// The number of string `i` in `names`.
@@ -653,33 +644,84 @@ pub fn Partition.pour(mut p: Partition, l: Lot, from: u64, to: u64) {
     }
 }
 
+/// How many strings [[count_part]] compares at a time.
+priv const COMPARED: u64 = 64
+
+/// A string that has the hash of an earlier one: the places of both, and the slot that says so.
+@derive(Copy)
+priv struct Doubt {
+    old: u64,
+    new: u64,
+    at: u64,
+}
+
+/// The string at `place`, a lot and an id there.
+@inline
+@overflow(wrap)
+priv fn lot_string(lots: Vec<Lot>, place: u64) -> [u8] from { lots } { lots[place >> 32].names.at(place & 0xffff_ffff) }
+
 /// How many different strings part `part` of lots `mine` has. Only two whose hashes have equal upper halves are compared.
+///
+/// Lots may leave their strings in the order they came, so both strings of a comparison lie anywhere. They are nearly always equal, so
+/// they are taken to be, and compared later with [[COMPARED]] others: the core then waits for all their bytes at once. A string that
+/// turns out to be another one goes on looking from there.
 @overflow(wrap)
 priv fn count_part(lots: Vec<Lot>, mine: Vec<u64>, part: u64, most: u64) -> u64 {
     let slots: Vec<u64> = Vec.filled<u64>(slots_of(most), FREE)
     let mask: u64 = slots.len() - 1
     // The lot of each string that is new, and its id there.
     let places: Vec<u64> = Vec.with_capacity<u64>(most)
+    let doubts: Vec<Doubt> = Vec.filled<Doubt>(COMPARED, Doubt { old: 0, new: 0, at: 0 })
+    let waiting: u64 = 0
     for q in mine {
         let l: view Lot = lots[q]
         for i in l.starts[part].to_u64()..l.starts[part + 1].to_u64() {
             let tag: u64 = l.tags[i].to_u64()
             let at: u64 = tag & mask
-            let new: bool = loop {
-                let e: u64 = slots[at]
-                if e == FREE { break true }
-                if e >> 32 == tag {
-                    let x: u64 = places[e & 0xffff_ffff]
-                    if std.slice.eq<u8>(lots[x >> 32].names.at(x & 0xffff_ffff), l.names.at(l.id(i))) { break false }
-                }
-                at = (at + 1) & mask
+            while slots[at] != FREE && slots[at] >> 32 != tag { at = (at + 1) & mask }
+            let e: u64 = slots[at]
+            if e == FREE {
+                slots[at] = (tag << 32) | places.len()
+                places.push((q << 32) | l.id(i))
+                continue
             }
-            if !new { continue }
-            slots[at] = (tag << 32) | places.len()
-            places.push((q << 32) | l.id(i))
+            doubts[waiting] = Doubt { old: places[e & 0xffff_ffff], new: (q << 32) | l.id(i), at: at }
+            waiting += 1
+            if waiting == COMPARED {
+                settle_doubts(lots, doubts, mut slots, mut places)
+                waiting = 0
+            }
         }
     }
+    settle_doubts(lots, doubts[0..waiting], mut slots, mut places)
     places.len()
+}
+
+/// Compares the strings of `doubts`, and adds those that differ from all before them.
+@overflow(wrap)
+priv fn settle_doubts(lots: Vec<Lot>, doubts: [Doubt], mut slots: Vec<u64>, mut places: Vec<u64>) requires doubts.len() <= 64 {
+    let alike: [bool; 64] = [false; 64]
+    for j in 0..doubts.len() {
+        let (x, y): ([u8], [u8]) = (lot_string(lots, doubts[j].old), lot_string(lots, doubts[j].new))
+        alike[j] = x.len() == y.len() && (x.len() == 0 || x[0] == y[0])
+    }
+    let mask: u64 = slots.len() - 1
+    for j in 0..doubts.len() {
+        let d: Doubt = doubts[j]
+        let s: [u8] = lot_string(lots, d.new)
+        if alike[j] && parquet.same_bytes(lot_string(lots, d.old), s) { continue }
+        let tag: u64 = slots[d.at] >> 32
+        let at: u64 = (d.at + 1) & mask
+        let new: bool = loop {
+            let e: u64 = slots[at]
+            if e == FREE { break true }
+            if e >> 32 == tag && parquet.same_bytes(lot_string(lots, places[e & 0xffff_ffff]), s) { break false }
+            at = (at + 1) & mask
+        }
+        if !new { continue }
+        slots[at] = (tag << 32) | places.len()
+        places.push(d.new)
+    }
 }
 
 /// Numbers that groups have in all workers.
@@ -945,19 +987,20 @@ priv fn DistinctSets.add(d: DistinctSets, cx: Context, r: u64, s: u64, seen: Gro
     let full: bool = d.kept() > most
     // Values that come back often take less room in the partitions, where that decides how much goes to disk.
     let tight: bool = d.held.load(.Relaxed) > d.room / 2
-    let (keeps, unique): (bool, bool) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool) {
+    let (keeps, stay): (bool, bool) = d.paces.with(|mut all: Vec<Pace>| -> (bool, bool) {
         all[at].came += came
         all[at].new += values
         // Neither comes back once too many repeat.
         all[at].unique = all[at].unique && all[at].new * 4 >= all[at].came * 3
         all[at].keeps = all[at].keeps && (all[at].unique || all[at].new * NEW_LEAST >= all[at].came && !full && !tight)
-        (all[at].keeps, all[at].unique)
+        (all[at].keeps, all[at].new * STAY_LEAST >= all[at].came)
     })
     let fresh: Option<u64> = .None
     if keeps {
-        // Unique strings of one group are hardly read again, see [[count_part]], so they can stay in the order they came.
-        if own is .Own(k) && takes && numbers.len() == 1 && unique { l.gather(seen, numbers, mine[k].take_all(), false) } else {
-            let copy: parquet.StrTable = if names is .Some(t) { l.copied(seen.keys[1], t) } else { parquet.StrTable.gone() }
+        // Strings of one group are only counted, see [[count_part]], so they can stay in the order they came. Otherwise a partition takes
+        // its part of every lot, so the strings are copied to lie together.
+        if own is .Own(k) && takes && numbers.len() == 1 && stay { l.gather(seen, numbers, mine[k].take_all(), false) } else {
+            let copy: parquet.StrTable = if names is .Some(t) { t.picked(seen.keys[1], l.list) } else { parquet.StrTable.gone() }
             l.gather(seen, numbers, move copy, true)
         }
         let _ = d.hold(l.size())

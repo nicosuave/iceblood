@@ -121,4 +121,4 @@ IMPORT DATABASE 'backup';
 ## Performance notes
 
 - Uncompressed files are split into chunks and parsed in parallel, including files with quoted line breaks. Compressed files are read on a single worker.
-- Only projected columns are converted. With 4 threads on local files of 100 to 550 MB, most queries take 0.4x to 1.4x DuckDB's time, `gzip` files 1.4x to 1.6x, and `ignore_errors` 2.2x. Writing takes 0.8x to 1.4x, and 1.9x for long text. Benchmarks: [`csv_files_speed.py`](../tests/functions/csv_files_speed.py), [`copy_text_speed.py`](../tests/functions/copy_text_speed.py).
+- Only projected columns are converted. With 4 threads on local files of 100 to 550 MB, most queries take 0.4x to 1.4x DuckDB's time, `gzip` files 1.4x to 1.6x, and `ignore_errors` 2.2x. `COPY` writes rows while the query runs and takes 0.6x to 1.0x, dates and timestamps to CSV 1.4x. A third of TPC-H SF10 `lineitem` (20 million rows, 4 x86 cores) takes 4.4 s to CSV and 7.9 s to JSON, 5.5 s and 8.3 s in DuckDB 2.0.1, with a peak RSS of 1.0 to 1.2 GB. Benchmarks: [`csv_files_speed.py`](../tests/functions/csv_files_speed.py), [`copy_text_speed.py`](../tests/functions/copy_text_speed.py).

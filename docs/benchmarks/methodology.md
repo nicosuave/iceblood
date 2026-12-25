@@ -15,8 +15,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 
 | Engine | Version | Reports |
 |---|---|---|
-| iceblood | c9bea8d4 | TPC-H SF100 |
-| | 1ffc6b3f | ClickBench |
+| iceblood | c9bea8d4 | TPC-H SF100, ClickBench |
 | | 9163e068 | TPC-H SF10, TPC-DS SF10 |
 | | ed2da3db | File layouts, concurrent streams |
 | | 0a1d2951 (SF10), baaf653e (SF1) | DuckDB scan configurations |
@@ -32,7 +31,7 @@ How the published numbers were measured, by setup. Each report names its build, 
 | Quixote | main at aed2abd9, reports 0.5.1 | TPC-H SF100, ClickBench |
 | | 0.5.1 from PyPI; for the laptop's first runs 0.5.1 (1c91c980) and main (aed2abd9), both from source | Quixote on local Parquet |
 | Polars | 2.2.0 | TPC-H SF100 |
-| blood_sql | 0.1.0 at [522be255](https://github.com/pauldix/blood_sql) | TPC-H SF100 |
+| blood_sql | 0.1.0 at [522be255](https://github.com/pauldix/blood_sql) | TPC-H SF100, ClickBench |
 
 iceblood's versions are commits of this repository.
 
@@ -42,7 +41,7 @@ iceblood's versions are commits of this repository.
 - **Same data**: all engines of a table read the same files, unless the report is about different sources.
 - **Speedup** is the geometric mean over the queries of the other engine's time divided by iceblood's. Below 1x iceblood is slower.
 - **Cold, first run**: a new process. Files are in the operating system's page cache, or in the store's.
-- **Warm**: the query is repeated in the same process, except for ClickHouse in the ClickBench report.
+- **Warm**: the query is repeated in the same process, except for `clickhouse-local` and blood_sql in the laptop reports.
 - **Queries that an engine can't run** are listed. A geometric mean covers the queries that all engines of its table run.
 
 ## What favors iceblood
@@ -51,7 +50,7 @@ iceblood's versions are commits of this repository.
 - **Tuning**: iceblood was developed against the S3 simulator and these query sets. The other engines run with their defaults and the settings listed below.
 - **Iceberg metadata**: on SF1 tables, reading metadata is a large part of a query. DuckDB is faster on many TPC-DS queries at SF1 when it reads the Parquet files directly with its metadata caches filled: see [DuckDB scan configurations](conditions.md).
 - **Output**: on local files, iceblood prints CSV from a native process, while Quixote, Polars and DuckDB build Arrow tables in Python.
-- **ClickHouse on ClickBench**: `clickhouse-local` starts a new process for each query, the others run all queries in one.
+- **A process per query**: in the laptop reports, `clickhouse-local` and blood_sql start a new process for each query, the others run all queries in one.
 - **Warm only**: the laptop reports have no first runs. In an earlier build iceblood was slower than Quixote on them: see [Quixote on local Parquet](quixote.md).
 
 ## What favors the other engines
@@ -75,7 +74,7 @@ iceblood's versions are commits of this repository.
 | Processes | One per engine and round for all queries. **`clickhouse-local` and blood_sql get a new process for each query**, which also makes the untimed run |
 | Rounds | 3. The engine order of round 1 is reversed in round 2 and rotated by three places in round 3 |
 | Cooldown | Before every engine: at least 60 seconds without load, then until the GPU sensor reads 45 °C or less. In an earlier series, engines that started on a warm laptop were about 20% slower |
-| Caches | Warm runs only. TPC-H SF100: before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. ClickBench (an earlier series): any part of the files that wasn't in memory was read before each engine, without a reload. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the TPC-H series before, without the reload, the other engines' totals were within 1.5% of these |
+| Caches | Warm runs only. Before every engine in every round, a script drops the Parquet files from memory (`msync` with `MS_INVALIDATE`), reads them again in order, and waits 15 seconds. Where macOS keeps the pages of a file changes scan times: in the worst state seen, single iceblood queries were up to 24% slower. In the series before, without the reload, the other engines' totals on TPC-H were within 1.5% of these. The reload changes totals on ClickBench by 2% or less |
 | Time | iceblood: planning, execution and writing CSV to `/dev/null`, as it reports them itself. blood_sql: up to the complete result, by its own `--timing`, without printing it. Python packages: the call, up to a finished Arrow table, timed by the suite |
 | Results | Every query of every engine is checked in every round against DuckDB 2.0.1 on the same files. All were correct |
 | Peak memory | The highest physical footprint of the engine's process over the session |

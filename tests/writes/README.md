@@ -35,7 +35,10 @@
 - `speed.py ICEBLOOD DIR [--store S3SIM_URL] [--steps WORD] [--large] [--format N]`: times `CREATE TABLE AS`, `INSERT`, `DELETE`, `UPDATE` and `MERGE` on
   TPC-H's `lineitem` and `orders`, from Parquet files in DIR, in iceblood and in DuckDB on the same REST catalog, with
   bytes and requests, and compares what both wrote as both read it. `--large` writes `lineitem` as a plain, a partitioned
-  and a sorted table, changes 1% and 30% of the rows, and times both engines' queries on both engines' tables. `speed_catalog.sh` starts the catalog and the store.
+  and a sorted table, changes 1% and 30% of the rows, and times both engines' queries on both engines' tables. `--shapes` has nested and wide rows,
+  long texts, joins, windows, thousands of partitions and changes of most rows, on 20 million rows. `--copies OUT` times `COPY` to
+  files instead: Parquet with several codecs, orders and partitions, CSV and JSON. `--files DIR` counts the new files and their bytes.
+  `speed_catalog.sh` starts the catalog and the store; for tables on a local disk use `rest_catalog.py` with a folder, and `--open`.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.
@@ -63,7 +66,7 @@
   Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.
 - `large_table.py ICEBLOOD`: the same kinds of statements on 3 million rows, timed, with the results compared with
   DuckDB's.
-- `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
+- `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. A folder in place of the endpoint puts tables on the local disk. PyIceberg applies them,
   so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
   with an error, as when the answer is lost. It takes format v3 and commits of several tables at once.
 - `turns_random.py ICEBLOOD SEED [STEPS [--catalog]]`: transactions of three sessions that interleave at random on one table. A model of
