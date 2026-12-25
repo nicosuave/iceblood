@@ -190,8 +190,11 @@ class Slices:
     """ORDER BY .. LIMIT gives a stretch of what ORDER BY alone gives."""
     @staticmethod
     def make(m):
-        q = m.query(m.r.choice([0, 1]))
-        q.order = [(i, f"{m.r.choice(['', ' desc'])} nulls {m.r.choice(['first', 'last'])}") for i in m.r.sample(range(len(q.items)), len(q.items))]
+        # Groups in the order of a key: their number is known before their rows are.
+        q, by_key = (m.first_groups() if m.chance(.7) else m.keyed(), True) if m.chance(.4) else (m.query(m.r.choice([0, 1])), False)
+        places = m.r.sample(range(len(q.items)), len(q.items))
+        if by_key: places.sort(key=bool)
+        q.order = [(i, f"{m.r.choice(['', ' desc'])} nulls {m.r.choice(['first', 'last'])}") for i in places]
         q.limit, q.offset = m.r.choice([1, 2, 5, 20, 1000]), m.r.choice([0, 0, 1, 4, 50])
         return [q]
 
@@ -295,7 +298,8 @@ class Repeats:
     """DISTINCT and GROUP BY give what Python makes of the rows below them."""
     @staticmethod
     def make(m):
-        inner, a = m.query(m.r.choice([0, 0, 1]), below=True), m.name()
+        # Of the keys of a grouping some repeat, and all of them together don't.
+        inner, a = m.keyed() if m.chance(.5) else m.query(m.r.choice([0, 0, 1]), below=True), m.name()
         cols = [Col(a, f'c{i}', x.kind) for i, x in enumerate(inner.items)]
         q = Q(Rel(inner, a, cols, inner.rows))
         q.items = m.r.sample(cols, m.r.randrange(1, len(cols) + 1))

@@ -42,6 +42,54 @@ Each implementation is compared with a reference written from the format specifi
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
 
+## Wrong results without a reference
+
+[`tests/oracles`](https://github.com/nicosuave/iceblood/tree/main/tests/oracles) applies the oracles of [SQLancer](https://github.com/sqlancer/sqlancer) to random databases and queries: ternary logic partitioning (TLP), NoREC, pivoted query synthesis (PQS) with an evaluator in Python, and differential plans over the planner's switches, a memory limit of 1 MB and a build with tiny limits. Six more compare `LIMIT` with the whole order, outer joins with the inner and the anti join, groups under `HAVING`, filters above and below windows, rewritten expressions, and `DISTINCT` and `GROUP BY` with what Python makes of their input. Tables have several files, position and equality deletes, deletion vectors, partitions and changed columns.
+
+| Found | Effect |
+|---|---|
+| `concat` and `concat_ws` counted as null for a null argument | Outer joins became inner joins and lost rows |
+| `UNION ALL` branches over joins that deliver only constants | A branch returned the rows of another |
+| One column under two names among the keys | Groups of `GROUP BY` and `DISTINCT` got mixed up |
+| Constants of type REAL compared by their bits | `'-2.25'::real <= '-inf'::real` was true |
+| `sum(strlen(s))` beside `sum(length(s))` in one scan | Both counted bytes, or both characters |
+| A join condition that folds to an equality within one table, `CASE WHEN true THEN b.x = b.y ELSE a.z > 2 END` | The condition didn't filter |
+| Filters on a TIME column cast to VARCHAR | Overflow trap |
+| Correlated subqueries over DECIMAL, `NOT IN` over a query with a correlated subquery, `ORDER BY .. LIMIT` over a join with a repeated column | Internal error |
+
+### Wrong rewrites
+
+`tests/oracles/mutants.py` measures the oracles: it builds the engine with one wrong rewrite or operator at a time and runs three rounds of 20 databases with 100 queries each. The unchanged engine passes the same rounds first.
+
+| Kind of wrong rewrite | Built | Found in 3 rounds |
+|---|---|---|
+| Null semantics of functions, `OR`, `NOT IN`, join keys and null counts | 6 | 6 |
+| Outer, anti and full joins | 6 | 6 |
+| Filters moved below `LIMIT`, windows and grouping sets, or drawn from an `OR` | 6 | 5 |
+| `EXISTS`, `DISTINCT` and `CASE` removed or folded | 4 | 4 |
+| Skipped pages and row groups, bounds of `IN` lists | 3 | 3 |
+| Ties at a top-N limit, repeated keys, joins below a `UNION ALL` | 3 | 1 |
+| **Total** | **28** | **25** |
+
+21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one is never found: joins below a `UNION ALL` that are taken for each other, a former bug that a unit test covers. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
+
+### SQLite's sqllogictest corpus
+
+`tests/logic/sqlite.sh` runs the 622 files of SQLite's [sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki), with DuckDB's records where a file distinguishes systems.
+
+| Class | Records |
+|---|---|
+| Passed | 5,921,395 |
+| Wrong result | 0 |
+| Refused with an error | 971 |
+| Unsupported: `CREATE INDEX` and other index statements | 17,314 |
+| Blocked by an earlier refusal | 33 |
+| No answer in 20 s | 1 |
+| Not run by the runner | 1 |
+| Skipped: records for other systems | 1,480,999 |
+
+Of the errors, 874 are columns that are neither grouped nor aggregated, which DuckDB refuses as well, and 48 are joins of more than 60 tables, which iceblood doesn't support. The rest are integer overflows and SQLite syntax such as `IN ()` and `INSERT OR REPLACE`. The record without an answer drops a table with 13 GB of metadata after thousands of single-row deletes.
+
 ## Proofs
 
 [`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties for all inputs rather than for samples, with the SMT solver [Z3](https://github.com/Z3Prover/z3). *Proved* means for every value within the types' limits. *Bounded* means for every value, but only up to the given size. Everything else rests on the tests above and below.
