@@ -57,6 +57,8 @@
 - `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
   so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
   with an error, as when the answer is lost. It takes format v3 and commits of several tables at once.
+- `turns_random.py ICEBLOOD SEED [STEPS [--catalog]]`: transactions of three sessions that interleave at random on one table. A model of
+  snapshot isolation in Python says what each query must see and what the table has after each `COMMIT`.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would

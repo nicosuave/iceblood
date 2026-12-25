@@ -58,6 +58,8 @@ MADE = re.compile(
     r"truncate(?:\s+table)?|prepare|copy|set\s+variable|attach\b.*?\bas)\s+(?:if\s+(?:not\s+)?exists\s+)?" + NAME,
     re.I | re.S,
 )
+# Options that count for all connections.
+SHARED = re.compile(r"\s*set\s+(?:global\s+)?(immediate_transaction_mode|default_null_order)\b", re.I)
 WHOLE = re.compile(r"\s*(?:create|drop)\b", re.I)
 FILES = re.compile(r"'([^']*[/.][^']*)'")
 
@@ -93,6 +95,7 @@ class FileRun:
         }  # fmt: skip
         self.found = {}
         self.sessions = {}
+        self.shared = {}
         self.database = "0"
         self.databases = {"": "0"}
         self.labels = {}
@@ -114,6 +117,8 @@ class FileRun:
                 self.sessions[name] = first.another() if first else engines.DuckDB(folder, o.timeout)
             else:
                 self.sessions[name] = engines.Iceblood(o.binary, folder, o.memory, o.engine_workers, o.timeout)
+                for sql in self.shared.values():
+                    self.sessions[name].run(sql)
         return self.sessions[name]
 
     def close(self):
@@ -210,7 +215,13 @@ class FileRun:
     def ask(self, record, sql, connection):
         """What the session answers, or None after noting why there is no answer."""
         try:
-            return self.session(connection).run(sql), None
+            answer = self.session(connection).run(sql)
+            if self.options.engine == "iceblood" and (shared := SHARED.match(sql)):
+                self.shared[shared[1].lower()] = sql
+                for name in self.sessions:
+                    if name != connection:
+                        self.sessions[name].run(sql)
+            return answer, None
         except engines.Failed as e:
             return None, e
         except (engines.Crashed, engines.Hung) as e:

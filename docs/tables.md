@@ -233,8 +233,8 @@ COMMIT;
 
 `COMMIT` makes all changes in one step, and `ROLLBACK` removes the files that were written for them. A CLI invocation that ends without `COMMIT`, or fails, rolls back. Over HTTP and ADBC, transactions are [separate requests](protocol.md#transactions) and [`commit()` / `rollback()`](server.md#transactions).
 
-- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
-- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again.
+- **Isolation**: Snapshot isolation per table. Each table keeps the snapshot that the transaction first read, plus the transaction's own changes. With `SET immediate_transaction_mode = true`, `BEGIN` reads the metadata of all tables in the current schema, so that they keep the snapshots of that moment. Other sessions see nothing before `COMMIT`. `SHOW TABLES`, `information_schema`, and `duckdb_tables()` include tables that the transaction created.
+- **Conflicts**: New rows, and row changes that don't conflict by the rules [above](#concurrent-writers), are committed on top of what other writers did. After a conflict, or if another writer changed a table that the transaction altered, `COMMIT` fails, nothing is changed, and the transaction has to be run again. Changing a table that the transaction has read fails at once if another writer has changed its columns or partitioning since.
 - **History**: Each statement adds a snapshot, as it does outside a transaction.
 - **Errors**: After a failed statement, only `ROLLBACK` is possible.
 
