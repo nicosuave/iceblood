@@ -1,0 +1,264 @@
+/// Shared `FILTER (WHERE ...)` selection vectors and sparse aggregate state updates.
+/// Multiple aggregates sharing the same filter register build `(sel, sub_gid)` once per batch
+/// and update only matching rows, skipping `Mask` materialization and untouched groups.
+namespace exec
+
+/// Whether `s` uses the shared-filter direct update path rather than a per-aggregate `Mask`.
+@inline
+priv fn is_direct_filtered(s: StateSpec) -> bool { s.only is .Some(_) && !s.kind.is_by() }
+
+/// Whether any state in `states` uses the shared-filter direct update path.
+priv fn has_direct_filtered(states: Vec<StateSpec>) -> bool {
+    for s in states { if is_direct_filtered(s) { return true } }
+    false
+}
+
+/// Builds selection indices `sel[0..m]` and matching group IDs `out_gid[0..m]` in one branchless pass.
+@overflow(wrap)
+priv fn pick_filtered(xs: [i64], gid: [u32], n: u64, mut sel: [u32], mut out_gid: [u32]) -> u64
+    requires n <= xs.len() && n <= gid.len() && n <= sel.len() && n <= out_gid.len()
+{
+    let k: u64 = 0
+    for i in 0..n {
+        sel[k] = i.to_u32()
+        out_gid[k] = gid[i]
+        k += if xs[i] != 0 { 1u64 } else { 0u64 }
+    }
+    k
+}
+
+/// OR of magnitudes over selected rows `sel[0..m]`.
+@overflow(wrap)
+priv fn magnitude_sel(xs: [i64], sel: [u32], m: u64) -> u64 requires m <= sel.len() {
+    let mag: u64 = 0
+    for k in 0..m {
+        let x: i64 = xs[sel[k].to_u64()]
+        mag |= (x ^ (x >> 63)).to_u64()
+    }
+    mag
+}
+
+@overflow(wrap)
+priv fn add_ints_sel(xs: [i64], sel: [u32], gid: [u32], m: u64, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    if a.len() == 1 {
+        let sum: i64 = 0
+        for k in 0..m { sum += xs[sel[k].to_u64()] }
+        a[0] = a[0] + sum
+        count[0] = count[0] + m.to_i64()
+        return
+    }
+    for k in 0..m {
+        let g: u64 = gid[k].to_u64()
+        a[g] = a[g] + xs[sel[k].to_u64()]
+        count[g] = count[g] + 1
+    }
+}
+
+@overflow(wrap)
+priv fn add_ints_sel_nulls(xs: [i64], valid: [u64], sel: [u32], gid: [u32], m: u64, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    for k in 0..m {
+        let i: u64 = sel[k].to_u64()
+        if !bit(valid, i) { continue }
+        let g: u64 = gid[k].to_u64()
+        a[g] = a[g] + xs[i]
+        count[g] = count[g] + 1
+    }
+}
+
+priv fn add_reals_sel(xs: [i64], sel: [u32], gid: [u32], m: u64, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    if a.len() == 1 {
+        let sum: f64 = real(a[0])
+        for k in 0..m { sum = sum + real(xs[sel[k].to_u64()]) }
+        a[0] = std.f64.to_bits(sum).to_i64()
+        count[0] = count[0] + m.to_i64()
+        return
+    }
+    for k in 0..m {
+        let g: u64 = gid[k].to_u64()
+        a[g] = std.f64.to_bits(real(a[g]) + real(xs[sel[k].to_u64()])).to_i64()
+        count[g] = count[g] + 1
+    }
+}
+
+priv fn add_reals_sel_nulls(xs: [i64], valid: [u64], sel: [u32], gid: [u32], m: u64, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    for k in 0..m {
+        let i: u64 = sel[k].to_u64()
+        if !bit(valid, i) { continue }
+        let g: u64 = gid[k].to_u64()
+        a[g] = std.f64.to_bits(real(a[g]) + real(xs[i])).to_i64()
+        count[g] = count[g] + 1
+    }
+}
+
+@overflow(wrap)
+priv fn keep_least_sel(xs: [i64], sel: [u32], gid: [u32], m: u64, most: bool, reals: bool, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    if a.len() == 1 {
+        let best: i64 = a[0]
+        for k in 0..m {
+            let v: i64 = if reals { order_bits(xs[sel[k].to_u64()]) } else { xs[sel[k].to_u64()] }
+            best = if most { if v > best { v } else { best } } else { if v < best { v } else { best } }
+        }
+        a[0] = best
+        count[0] = count[0] + m.to_i64()
+        return
+    }
+    for k in 0..m {
+        let v: i64 = if reals { order_bits(xs[sel[k].to_u64()]) } else { xs[sel[k].to_u64()] }
+        let g: u64 = gid[k].to_u64()
+        let old: i64 = a[g]
+        a[g] = if most { if v > old { v } else { old } } else { if v < old { v } else { old } }
+        count[g] = count[g] + 1
+    }
+}
+
+@overflow(wrap)
+priv fn keep_least_sel_nulls(xs: [i64], valid: [u64], sel: [u32], gid: [u32], m: u64, most: bool, reals: bool, mut a: [i64], mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    for k in 0..m {
+        let i: u64 = sel[k].to_u64()
+        if !bit(valid, i) { continue }
+        let v: i64 = if reals { order_bits(xs[i]) } else { xs[i] }
+        let g: u64 = gid[k].to_u64()
+        let old: i64 = a[g]
+        a[g] = if most { if v > old { v } else { old } } else { if v < old { v } else { old } }
+        count[g] = count[g] + 1
+    }
+}
+
+@overflow(wrap)
+priv fn count_sel_nulls(valid: [u64], sel: [u32], gid: [u32], m: u64, mut count: [i64])
+    requires m <= sel.len() && m <= gid.len()
+{
+    for k in 0..m {
+        let i: u64 = sel[k].to_u64()
+        count[gid[k].to_u64()] += ((valid[i >> 6] >> (i & 63)) & 1).to_i64()
+    }
+}
+
+/// Updates a directly-filtered state over selected rows `sel[0..m]` with group IDs `gid[0..m]`.
+@overflow(wrap)
+priv fn update_state_filtered(mut s: State, r: Reg, sel: [u32], gid: [u32], m: u64, n: u64, groups: u64, rows: Vec<i64>) {
+    let kind: StateKind = s.spec.kind
+    if kind == .Distinct {
+        s.grow(groups)
+        s.draw_sel(r, sel, gid, m, n)
+        return
+    }
+    let big: bool = r.is_wide(n)
+    if big && !s.wide && kind is .MinInt | .MaxInt { s.widen(rows) }
+    s.grow(groups)
+    match kind {
+        .Count => {
+            if r.nulls { count_sel_nulls(r.valid, sel, gid, m, mut s.count.slice_mut(0, groups)) } else { count_rows(gid, m, groups, mut s.count.slice_mut(0, groups)) }
+        }
+        .SumInt => {
+            if big {
+                s.spill()
+                for k in 0..m {
+                    let i: u64 = sel[k].to_u64()
+                    if r.nulls && !bit(r.valid, i) { continue }
+                    let g: u64 = gid[k].to_u64()
+                    s.add_wide(g, r.at(i))
+                    s.count[g] = s.count[g] + 1
+                }
+                return
+            }
+            let bits: u64 = 64 - std.u64.leading_zeros(magnitude_sel(r.vals, sel, m))
+            if bits > 48 {
+                if !s.wide || s.bound > 0 { s.spill() }
+                let hi: [i64] = s.hi.slice_mut(0, groups)
+                let lo: [i64] = s.lo.slice_mut(0, groups)
+                let cnt: [i64] = s.count.slice_mut(0, groups)
+                for k in 0..m {
+                    let i: u64 = sel[k].to_u64()
+                    if r.nulls && !bit(r.valid, i) { continue }
+                    let g: u64 = gid[k].to_u64()
+                    let v: i64 = r.vals[i]
+                    add_words(mut hi, mut lo, g, v >> 63, v)
+                    cnt[g] = cnt[g] + 1
+                }
+                return
+            }
+            let more: u64 = m << bits
+            if s.bound + more > MAX_BOUND { s.spill() }
+            s.bound += more
+            if r.nulls { add_ints_sel_nulls(r.vals, r.valid, sel, gid, m, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+            else { add_ints_sel(r.vals, sel, gid, m, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+        }
+        .SumReal => {
+            if r.nulls { add_reals_sel_nulls(r.vals, r.valid, sel, gid, m, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+            else { add_reals_sel(r.vals, sel, gid, m, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+        }
+        .MinInt | .MaxInt | .MinReal | .MaxReal => {
+            let most: bool = kind is .MaxInt | .MaxReal
+            let reals: bool = kind is .MinReal | .MaxReal
+            if s.wide {
+                for k in 0..m {
+                    let i: u64 = sel[k].to_u64()
+                    if r.nulls && !bit(r.valid, i) { continue }
+                    let g: u64 = gid[k].to_u64()
+                    s.offer_wide(g, r.at(i))
+                    s.count[g] = s.count[g] + 1
+                }
+                return
+            }
+            if r.nulls { keep_least_sel_nulls(r.vals, r.valid, sel, gid, m, most, reals, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+            else { keep_least_sel(r.vals, sel, gid, m, most, reals, mut s.a.slice_mut(0, groups), mut s.count.slice_mut(0, groups)) }
+        }
+        _ => {}
+    }
+}
+
+/// Updates all aggregate states of `w`, computing one selection vector per distinct shared `FILTER` register.
+priv fn update_group_states(mut w: Worker, p: Prog, n: u64, groups: u64, names: [parquet.StrTable], dicts: Vec<parquet.StrTable>) {
+    let total: u64 = w.states.len()
+    let done: Vec<bool> = Vec.filled<bool>(total, false)
+    if w.filt_gid.len() < BATCH { w.filt_gid = Vec.filled<u32>(BATCH, 0) }
+    for s in 0..total {
+        if done[s] { continue }
+        if !is_direct_filtered(p.states[s]) {
+            let st: State = std.mem.replace<State>(mut w.states[s], State.blank())
+            st.update(w.regs, w.gid, n, groups, w.rows, w.own, dicts)
+            if p.states[s].lead is .Some(l) { st.follow(w.regs[p.states[s].arg.to_u64()], w.states[l.to_u64()].won, w.gid, n, groups) }
+            if p.states[s].tie is .Some(t) { st.see_tied(w.regs, t, w.gid, n, groups, names, w.own, dicts) }
+            if p.states[s].rest.len() > 0 { st.see_fields(w.regs, w.states, w.gid, n, groups, names, w.own, dicts) }
+            if p.states[s].late is .Some(_) {
+                let some: bool = if p.states[s].kind is .MinText | .MaxText { st.lead_texts(w.regs[p.states[s].arg.to_u64()], w.gid, n, groups, names, w.own, dicts) } else { true }
+                if some && p.states[s].names is .Own(d) {
+                    let into: parquet.StrTable = std.mem.replace<parquet.StrTable>(mut w.own[d], parquet.StrTable.gone())
+                    st.copy_leaders(w.gid, n, names, w.own, dicts, w.storing[d] == .Later, mut into)
+                    w.own[d] = move into
+                }
+            }
+            w.states[s] = move st
+            done[s] = true
+            continue
+        }
+        let .Some(f) = p.states[s].only else { continue }
+        let m: u64 = pick_filtered(w.regs[f.to_u64()].vals, w.gid, n, mut w.idx.slice_mut(0, n), mut w.filt_gid.slice_mut(0, n))
+        for t in s..total {
+            if done[t] || !is_direct_filtered(p.states[t]) || p.states[t].only != .Some(f) { continue }
+            let st: State = std.mem.replace<State>(mut w.states[t], State.blank())
+            if m == 0 {
+                st.grow(groups)
+            } else if m == n {
+                st.update(w.regs, w.gid, n, groups, w.rows, w.own, dicts)
+            } else {
+                update_state_filtered(mut st, w.regs[p.states[t].arg.to_u64()], w.idx, w.filt_gid, m, n, groups, w.rows)
+            }
+            w.states[t] = move st
+            done[t] = true
+        }
+    }
+}
