@@ -5,8 +5,9 @@ Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes aroun
 KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
 the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings.
 S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
-too: see H.place. SNAPSHOTS are in the metadata file as well then, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent."""
-import sys,json,os,threading,time,uuid
+too: see H.place. SNAPSHOTS are in the metadata file as well then, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
+ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
+import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import quote,unquote,urlsplit
 import boto3
@@ -19,13 +20,31 @@ from pyiceberg.table import CommitTableRequest
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
-S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
+S3T=os.environ.get('S3TABLES',''); ARN='arn:aws:s3tables:us-east-1:123456789012:bucket/lake'; PLACES=[0,0]; ODD=random.Random(os.environ['ODD']) if 'ODD' in os.environ else None; GZ=ODD and ODD.random()<.5; LOAD_MS=float(os.environ.get('LOAD_MS','0'))
 L=threading.Lock(); SPACES={('default',):{}}; T={}; V={}; STAGED={}; N=[0]
 def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
+    if ODD:
+        u,b=odd(u,more(m)); p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=b); return u
     p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=(json.dumps(more(m)).replace(' ','') if S3T and MORE else m.model_dump_json()).encode()); return u
 def more(m):
     d=json.loads(m.model_dump_json()); d['snapshots']=[x|{'snapshot-id':x['snapshot-id']-i} for x in d.get('snapshots') or [] for i in range(MORE,-1,-1)]; return d
+def odd(u,d):
+    """Members in any order, blanks, compressed under either name, and strings and other lists that look like snapshots.
+    Only every other seed has compressed ones, as a reader may give up on places for good after one."""
+    def mixed(x): k=list(x); ODD.shuffle(k); return {i:x[i] for i in k}
+    how=ODD.choice(['','','','','blanks','members','snapshots','first','some','strings','strings','statistics','gz' if GZ else '','old gz' if GZ else '','silent gz' if GZ else ''])
+    if how=='strings':
+        d['properties']=(d.get('properties') or {})|{'odd':'},{"snapshot-id":7,"manifest-list":"x"},{"','snapshots':'"snapshots":[{'}
+        for x in d['snapshots']: x['summary']=(x.get('summary') or {})|{'odd':'"},{"sequence-number":1,"manifest-list":"no"}],"snapshots":[{'+'\\'*ODD.randrange(4)}
+    if how=='statistics': d['statistics']=[{'snapshot-id':x['snapshot-id'],'statistics-path':'s3://no/'+'x'*200,'file-size-in-bytes':1,'file-footer-size-in-bytes':1,'blob-metadata':[]} for x in d['snapshots']]
+    if how=='members': d=mixed(d)
+    if how=='snapshots': d['snapshots']=[mixed(x) for x in d['snapshots']]
+    if how=='some': d['snapshots']=[mixed(x) if ODD.random()<.01 else x for x in d['snapshots']]
+    if how=='first': d['snapshots'].reverse()
+    b=json.dumps(d,indent=2 if how=='blanks' else None,separators=None if how=='blanks' else (',',':')).encode()
+    if 'gz' in how: b=gzip.compress(b,1)
+    return (u.replace('.metadata.json','.gz.metadata.json') if how=='gz' else u+'.gz' if how=='old gz' else u),b
 CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
 class H(BaseHTTPRequestHandler):
     protocol_version='HTTP/1.1'; wbufsize=-1
@@ -61,6 +80,8 @@ class H(BaseHTTPRequestHandler):
         k=tuple(p[1:3]); assert s.command=='GET' and p[0]==ARN and p[3:]==['metadata-location'] and '/s3tables/aws4_request' in s.headers['Authorization'],p
         if S3T=='refused' or S3T.isdigit() and PLACES[0]>=int(S3T): PLACES[1]+=1; return s.out(403,{'message':'not authorized to perform: s3tables:GetTableMetadataLocation'})
         PLACES[0]+=1
+        if ODD and ODD.random()<.04: return s.out(ODD.choice([404,429,500,503]),{'message':'not now'})
+        if ODD and ODD.random()<.002: PLACES[1]+=1; return s.out(403,{'message':'not any more'})
         if k not in T: return s.out(404,{'message':'The specified table does not exist.'})
         s.out(200,{'metadataLocation':T[k][0],'versionToken':'v','warehouseLocation':T[k][1].location})
     do_GET=do_POST=do_DELETE=do_HEAD=do
@@ -121,6 +142,10 @@ class H(BaseHTTPRequestHandler):
                 md=update_table_metadata(SqlCatalog._empty_table_metadata(),r.updates)
                 T[k]=(store(md,None),md); return s.table(k)
             if k not in T: return s.err(404,'NoSuchTableException','no table')
+            # Those that only SNAPSHOTS made up are gone from the next file anyway.
+            if MORE and k in T:
+                for x in b['updates']:
+                    if x['action']=='remove-snapshots': x['snapshot-ids']=[i for i in x['snapshot-ids'] if any(i==y.snapshot_id for y in T[k][1].snapshots)]
             r=CommitTableRequest.model_validate({'identifier':{'namespace':list(ns),'name':p[3]},**b})
             u,md=T[k]
             for q in r.requirements:
