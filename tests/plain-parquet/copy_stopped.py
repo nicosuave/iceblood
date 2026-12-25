@@ -81,7 +81,7 @@ for name, (q, options, more) in SHAPES.items():
             if what in seen: return True
         return False
 
-    until(b".help", 5)
+    until(b"iceblood> ", 5)  # what is typed before the prompt is there is lost
     os.write(me, f"copy ({q}) to '{out}/x' {options};\r".encode())
     busy(out, temp, p, .2); seen = b""
     p.send_signal(signal.SIGINT); t = time.time()
