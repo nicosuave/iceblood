@@ -26,7 +26,7 @@ VALUES = {
     'h': "timestamp '2020-01-01' + to_microseconds((hash(i, 9) % 100000000000)::bigint)",
     'm': "time '00:00:00' + to_seconds((hash(i, 10) % 86400)::int)",
 }
-KEYS = ['k', 'l', 'm2', 't', 'k, l', 't, k', 'k % 3', 'i // 3', 'l, t']
+KEYS = ['k', 'l', 'm2', 't', 'k::hugeint * 100000000000000000000', 'k, l', 't, k', 'k % 3', 'i // 3', 'l, t']
 
 
 def shown(v):

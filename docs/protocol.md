@@ -183,13 +183,13 @@ A failed request answers with a status of 400 or more and JSON:
 | 409 | `40001` | A write conflict that retries did not resolve |
 | 409 | `42710` | The query id is in use |
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
-| 499 | `57014` | The query was cancelled |
-| 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory`. Queries on other engines are unaffected |
+| 499 | `57014` | The statement was cancelled. If it may have made its change before that, the message says so |
+| 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory` during a query. Queries on other engines are unaffected |
 | 500 | `53200` | The query exceeded its memory with state that can't be spilled |
 | 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
-| 502 | `08007` | Commit outcome unknown |
+| 502 | `08007` | Outcome unknown: the catalog's answer was lost, or the engine process during a commit or a statement that changes tables. Check the tables before running it again |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
 | 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 

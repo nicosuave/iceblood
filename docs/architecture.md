@@ -341,7 +341,7 @@ Two mechanisms enforce `--memory`:
 | Sort | Runs are clustered by the first sort key and merged by key range | [sort_runs.blood](../pkg/exec/sort_runs.blood) |
 | Scan | Fewer units are admitted | [sched.blood](../pkg/scan/sched.blood) |
 
-Spilled rows are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Text that goes to a file is compressed with LZ4 where it shrinks ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
+Spilled rows, partial groups and merged groups are encoded in chunks of up to 65,536 rows and stay in memory in that form while there is room, so partitioning doesn't imply disk I/O ([held.blood](../pkg/exec/held.blood)). Text that goes to a file is compressed with LZ4 where it shrinks ([packed_texts.blood](../pkg/exec/packed_texts.blood)). [Memory](performance.md#memory) lists the thresholds and the operators that can't spill.
 
 ## Writes and commits
 
@@ -369,7 +369,7 @@ sequenceDiagram
 - **Row-level changes**: `UPDATE`, `DELETE`, and `MERGE` are merge-on-read. The statement runs as a query that yields row positions and new values. Positions are written as position delete files in v2 tables and deletion vectors in v3; files without remaining rows are dropped. iceblood reads equality deletes but doesn't write them ([amend.blood](../pkg/engine/amend.blood), [erase.blood](../pkg/engine/erase.blood)).
 - **Optimistic concurrency**: Appends are rebased onto the new snapshot. Row-level changes are validated by the rules of Iceberg's `RowDelta`, under snapshot or serializable isolation. Without a conflict only manifests are rewritten; otherwise the statement runs again ([concurrent.blood](../pkg/ledger/concurrent.blood)).
 - **Concurrent deletes in one file**: If two writers deleted different rows of the same file, their deletes are merged instead of running the statement again ([joined.blood](../pkg/engine/joined.blood)).
-- **Lost responses**: If the outcome of a commit is unknown, it is determined from the table's metadata. Files are removed only if the commit certainly failed. A model test covers the orderings of requests, other writers, and expiry ([settle.blood](../pkg/ledger/settle.blood), [commit_model_tests.blood](../pkg/ledger/commit_model_tests.blood)).
+- **Lost responses**: If the outcome of a commit is unknown, it is determined from the table's metadata. Files are removed only if the commit certainly failed, and a 409 alone doesn't prove that: the request may have been delivered twice. If the snapshot that took the sequence number has expired, the older files of the `metadata-log` tell whose it was. A model test covers the orderings of requests, other writers, and expiry ([settle.blood](../pkg/ledger/settle.blood), [commit_model_tests.blood](../pkg/ledger/commit_model_tests.blood)).
 - **Transactions**: Statements stack their snapshots locally and `COMMIT` sends one request, for several tables if the catalog supports it ([turn.blood](../pkg/engine/turn.blood), [held.blood](../pkg/ledger/held.blood)). See [Transactions](tables.md#transactions).
 - **Maintenance**: Compaction (binpack, sort, and space-filling curves), manifest rewriting, snapshot expiry, and orphan removal run through the same engine and commit path ([recast.blood](../pkg/engine/recast.blood), [expire.blood](../pkg/ledger/expire.blood), [orphans.blood](../pkg/ledger/orphans.blood)).
 

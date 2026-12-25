@@ -44,7 +44,7 @@ def stored(c, y):
     if y == 'interval[]': return f'{c}::varchar[]'
     if y.startswith('struct'): return f"case when {c} is null then null else {{'j': {c}.j::varchar, 'e': {c}.e::varchar, 'h': {c}.h::decimal(38, 0)}} end"
     if y.startswith('map'): return f'{c}::map(varchar, varchar)'
-    return f'{c}::decimal(38, 0)' if y == 'hugeint' else c if y in ('bigint', 'int', 'varchar') else f'{c}::varchar'
+    return f'{c}::decimal(38, 0)' if y == 'hugeint' else c if y in ('bigint', 'int', 'varchar', 'varchar[]') else f'{c}::varchar'
 
 
 def shown(c):
@@ -266,6 +266,27 @@ def evolved():
     same('evolved', 'the old snapshot', ice(f'select k, i, typeof(i) from d.{n} version as of {s}'), [['1', '1 day', 'INTERVAL']])
 
 
+def altered():
+    """ALTER COLUMN TYPE to and from the types by iceblood, between changes by the others."""
+    for version in (2, 3):
+        n = f'alt{version}'; first = {'k': 'bigint', **COLS}; cols = dict(first); c = ', '.join(cols)
+        L.ice(f"create table d.{n} ({', '.join(f'{a} {b}' for a, b in cols.items())}) with ('format-version' = '{version}')"); D.execute(f"create table {n} ({', '.join(f'{a} {b}' for a, b in cols.items())})")
+        put('spark', n, cols, 'pool', 'k < 100'); D.execute(f'insert into {n} select {c} from pool where k < 100'); L.spark(f'delete from d.{n} where k % 10 = 3'); D.execute(f'delete from {n} where k % 10 = 3')
+        snapshot, before = P.load_table('d.' + n).current_snapshot().snapshot_id, look(n, cols)
+        for i, (a, to, by) in enumerate((('iv', 'varchar', ''), ('uh', 'varchar', ''), ('iv', 'interval', ''), ('uh', 'uhugeint', ''), ('en', 'varchar', ''), ('en', ENUM, ''), ('js', 'varchar', ''), ('js', 'json', ''), ('hu', 'varchar', ''), ('hu', 'hugeint', ''), ('tn', 'varchar', ''), ('tn', 'time_ns', ''), ('tz', 'varchar', ''), ('tz', 'timetz', ''), ('bi', 'varchar', ''), ('bi', 'bit', ''),
+                                         ('un', 'varchar', 'un.t'), ('un', 'union(n int, t varchar)', 'union_value(t := un)'), ('li', 'varchar[]', ''), ('li', 'interval[]', ''), ('st', 'interval', 'interval 2 day'), ('k', 'hugeint', ''), ('k', 'bigint', ''))):
+            q = f'alter table {{}} alter column {a} type {to}' + (f' using {by}' if by else ''); where = f'{n}: {a} to {to}'; got = ice(q.format('d.' + n))
+            if isinstance(got, str): bad('REFUSED', 'altered', where, got); continue
+            D.execute(q.format(n)); cols[a] = to; readers(n, where, cols); types(n, where, cols)
+            # The others write into what came of it.
+            who = ('spark', 'trino', 'flink')[i % 3]; w = f'k >= {100 + 5 * i} and k < {105 + 5 * i}'; same_types = {z: y for z, y in cols.items() if y.lower() == first[z].lower()}; z = ', '.join(same_types)
+            if attempt('write by ' + who, 'insert', lambda: put(who, n, same_types, 'pool', w))[1]: D.execute(f'insert into {n} ({z}) select {z} from pool where {w}')
+            readers(n, f'{where}, then rows by {who}', cols)
+        got = ice(f"select {', '.join(map(shown, first))} from d.{n} version as of {snapshot} order by k")
+        if isinstance(got, str): bad('REFUSED', 'altered', f'{n}: the snapshot from before', got)
+        else: same('altered', f'{n}: the snapshot from before', [tuple(None if x == 'NULL' else x for x in r) for r in got], [tuple(None if x == 'NULL' else x for x in r) for r in before])
+
+
 pools = {}; KINDS = {'turns_v2': (2, '', 'parquet'), 'turns_v3': (3, '', 'parquet'), 'turns_part_v2': (2, 'en', 'parquet'), 'turns_cut_v3': (3, 'bucket(4, uh), truncate(1, iv)', 'orc'), 'turns_avro_v2': (2, 'truncate(1, en)', 'avro')}
 L.ice(f"create table d.typed (k bigint, {', '.join(f'{a} {b}' for a, b in COLS.items())})")
 for a in range(0, 200, 40): L.ice('insert into d.typed ' + ' union all '.join(row(k) for k in range(a, a + 40)))
@@ -275,7 +296,7 @@ for n, (v, part, fmt) in KINDS.items():
     if ONLY and not any(o in n for o in ONLY): continue
     try: turns(n, v, part, fmt)
     except Exception as e: bad('WRONG', 'stopped early', n, __import__('traceback').format_exc()[-1500:])
-for f in (strange, evolved):
+for f in (strange, evolved, altered):
     if ONLY and not any(o in f.__name__ for o in ONLY): continue
     try: f()
     except Exception as e: bad('WRONG', 'stopped early', f.__name__, __import__('traceback').format_exc()[-1500:])

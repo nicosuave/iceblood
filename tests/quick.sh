@@ -62,6 +62,7 @@ sql-compare/kept_values.py 1 60
 sql-compare/computed_prefixes.py 1 60
 sql-compare/whole_quantiles.py 1 100
 sql-compare/counted_quantiles.py 1 60
+sql-compare/sorted_builds.py 6 40
 sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
@@ -149,6 +150,7 @@ sql-compare/relisted.py 1 100
 oracles/check.py 1 12
 reals/check.py 1 60
 functions/column_parts.py 1 12
+functions/type_pairs.py 10
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350

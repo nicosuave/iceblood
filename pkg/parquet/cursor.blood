@@ -151,6 +151,9 @@ pub struct ColumnCursor {
     priv raw: bool,
     /// Whether these are decimals of varying length, which pages and dictionaries are rewritten from to `pt`, 16 bytes each.
     priv loose: bool = false,
+    /// Of decimals that are read as doubles, pages of which [[reals_of_decimals]] makes: how long each is, 0 for strings, and its digits
+    /// after the point. They are `loose` as well.
+    priv real_from: Option<(u64, u32)> = .None,
     priv leveled: bool,
     priv repeats: u32,
     /// Whether its levels are read only for where rows start, as [[VectorCursor]] has them.
@@ -267,13 +270,16 @@ pub fn leveled_spec(meta: FileMetaData, rg: u64, col: u64) -> ChunkSpec fails { 
 }
 
 priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
-    let loose: bool = spec.phys_type == .ByteArray && spec.unit is .Digits(_) && spec.want is .Digits(_)
+    let real_from: Option<(u64, u32)> = .None
+    if spec.unit is .Digits(n) && spec.want == .Real { if spec.phys_type == .ByteArray { real_from = .Some((0, n)) } else if spec.phys_type == .FixedLenByteArray && spec.type_length > 0 { real_from = .Some((spec.type_length, n)) } }
+    let loose: bool = real_from is .Some(_) || spec.phys_type == .ByteArray && spec.unit is .Digits(_) && spec.want is .Digits(_)
     let c = ColumnCursor {
         codec: spec.codec,
-        pt: if loose { .FixedLenByteArray } else { spec.phys_type },
+        pt: if real_from is .Some(_) { .Double } else if loose { .FixedLenByteArray } else { spec.phys_type },
         loose: loose,
+        real_from: real_from,
         optional: spec.optional,
-        width: match spec.phys_type { .ByteArray if loose => 16, .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, .Int96 => 12, _ => spec.type_length },
+        width: match spec.phys_type { _ if real_from is .Some(_) => 8, .ByteArray if loose => 16, .Int32 | .Float => 4, .Int64 | .Double => 8, .Boolean => 1, .Int96 => 12, _ => spec.type_length },
         raw: spec.raw && spec.phys_type == .FixedLenByteArray,
         leveled: spec.leveled,
         repeats: spec.repeats,
@@ -315,7 +321,7 @@ priv fn cursor_new(spec: ChunkSpec) -> ColumnCursor {
         stats: CursorStats {},
     }
     c.sc.levels = spec.levels
-    if !c.raw { c.change = change_of(spec.phys_type, spec.unit, spec.want) }
+    if !c.raw && real_from is .None { c.change = change_of(spec.phys_type, spec.unit, spec.want) }
     c
 }
 
@@ -443,10 +449,10 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
         let raw: u64 = dh.uncompressed_page_size.to_u64()
         let n: u64 = d.num_values.to_u64()
         let w: u64 = plain_width(c.pt, c.width)?
-        if n > raw / (if c.loose { 4 } else { w }) { fail .InvalidDictionary }
+        if n > raw / (if c.real_from is .Some((long, _)) && long > 0 { long } else if c.loose { 4 } else { w }) { fail .InvalidDictionary }
         if pin == NO_PIN { unpack(c.codec, body, raw, true, mut c.sc)? }
         let even: Vec<u8> = []
-        if c.loose { even_decimals(page_bytes(pin == NO_PIN, c.sc.dict_buf, file, pin), n, mut even)? }
+        if c.loose { evened(c, page_bytes(pin == NO_PIN, c.sc.dict_buf, file, pin), n, mut even)? }
         let plain: [u8] = if c.loose { even } else { page_bytes(pin == NO_PIN, c.sc.dict_buf, file, pin) }
         if c.raw {
             c.sc.dict_str_data.clear()
@@ -590,17 +596,19 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
         c.mode = .Delta
         c.val_at = 0
         c.val_end = c.sc.delta_vals.len()
-    } else if c.loose && pp.encoding is .Plain | .DeltaLengthByteArray | .DeltaByteArray {
+    } else if c.loose && !(pp.encoding is .RleDictionary | .PlainDictionary) {
+        let long: u64 = if c.real_from is .Some((w, _)) { w } else { 0 }
         let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
         let even: Vec<u8> = []
-        if pp.encoding == .Plain { even_decimals(src, pp.non_null, mut even)? } else {
+        if pp.encoding == .Plain { evened(c, src, pp.non_null, mut even)? } else {
             let listed: Vec<u8> = []
-            if pp.encoding == .DeltaLengthByteArray { plain_from_delta_lengths(src, pp.non_null, mut c.sc.delta_vals, mut listed)? } else {
+            if pp.encoding == .ByteStreamSplit && long > 0 { plain_from_split(src, long, pp.non_null, mut listed)? } else if pp.encoding == .DeltaLengthByteArray && long == 0 { plain_from_delta_lengths(src, pp.non_null, mut c.sc.delta_vals, mut listed)? } else if pp.encoding != .DeltaByteArray { fail .UnsupportedEncoding { code: encoding_code(pp.encoding) } } else {
                 let s: SharedStrings = shared_strings(src, pp.non_null, mut c.sc.delta_vals)?
                 c.held.page = file.take(c.held.page, need + s.size, c.name, c.home)?
                 plain_from_delta_strings(src, s, c.sc.delta_vals, mut listed)
+                if long > 0 { drop_lengths(mut listed, long)? }
             }
-            even_decimals(listed, pp.non_null, mut even)?
+            evened(c, listed, pp.non_null, mut even)?
         }
         c.sc.page_buf = move even
         c.mode = .Plain
@@ -739,6 +747,11 @@ priv fn cursor_drop_values(mut c: ColumnCursor, file: Source, rows: u64) fails {
             }
         }
     }
+}
+
+/// The `n` plain values of `src`, of a column that is `loose`, as `c.width` bytes each.
+priv fn evened(c: ColumnCursor, src: [u8], n: u64, mut out: Vec<u8>) fails { Error } {
+    if c.real_from is .Some((w, digits)) { reals_of_decimals(src, w, n, digits, mut out)? } else { even_decimals(src, n, mut out)? }
 }
 
 @inline
@@ -1286,20 +1299,24 @@ priv fn number_strings(
                 number_plain(mut c, file, nn, mut names, among, what, filled, edge, if some { words[0..64] } else { words[0..0] }, mut out[at..at + nn])?
             }
         }
-        if !c.all_valid {
-            let k: u64 = nn
-            for j in 0..rows {
-                let i: u64 = rows - 1 - j
-                if bitset_test(c.sc.def_bits, c.page_row + i) {
-                    k -= 1
-                    out[at + i] = out[at + k]
-                } else {
-                    out[at + i] = NULL_ID
-                }
-            }
-        }
+        if !c.all_valid { spread_ids(c, nn, rows, mut out[at..at + rows]) }
         cursor_advance(mut c, rows)
         at += rows
+    }
+}
+
+/// Moves the first `nn` of `out`, the numbers of values, to the rows of the next `rows` that aren't null.
+@overflow(wrap)
+priv fn spread_ids(c: ColumnCursor, nn: u64, rows: u64, mut out: [u32]) {
+    let k: u64 = nn
+    for j in 0..rows {
+        let i: u64 = rows - 1 - j
+        if bitset_test(c.sc.def_bits, c.page_row + i) {
+            k -= 1
+            out[i] = out[k]
+        } else {
+            out[i] = NULL_ID
+        }
     }
 }
 

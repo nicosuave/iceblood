@@ -72,7 +72,36 @@ def words():
             'over (order by l rows between 1 preceding and 1 following)', ' || ', ' + ', ' - ', ' * ', ' / ', ' // ', ' % ', ' ** ', ' << ', ' >> ', ' & ', ' | ', '~', ' = ', ' < ', ' >= ', ' and ', ' or ', 'not ', ' is distinct from ', '(select l from t limit 1)', 'i', 'l', 's', 'd', 'b', 'e', 't', 'm', 'x', 'f'}
     return '\n'.join('"' + ''.join(f'\\x{b:02x}' if b in b'"\\' or b > 126 else chr(b) for b in w.encode()) + '"' for w in sorted(out))
 
+# What repeats in a deep or long statement: what stands before the core, after it, and the core.
+NESTS = {
+    'parens': ('(', ')', '1'), 'not': ('NOT ', '', 'true'), 'minus': ('- ', '', 'l'), 'tilde': ('~', '', 'l'), 'casts': ('', '::int', '1'), 'list': ('[', ']', 'l'), 'struct': ('{a: ', '}', 'l'), 'field': ('', '.a', 's'), 'item': ('', '[1]', 's'),
+    'case': ('CASE WHEN b THEN ', ' ELSE 0 END', 'l'), 'else': ('CASE WHEN l = 3 THEN 1 ELSE ', ' END', '0'), 'call': ('abs(', ')', 'l'), 'coalesce': ('coalesce(NULL, ', ')', 'l'), 'scalar': ('(SELECT ', ')', '1'), 'exists': ('EXISTS (SELECT 1 FROM t WHERE ', ')', 'b'),
+    'in': ('l IN (SELECT l FROM t WHERE ', ')', 'b'), 'lambda': ('list_transform([1], x -> ', ')[1]', '1'), 'json': ("'", "'::json", '1'), 'right': ('1 + (', ')', 'l'), 'cast': ('CAST(', ' AS VARCHAR)', 'l'), 'between': ('l BETWEEN 0 AND (', ')::int', '1'),
+    'plus': ('', ' + l', 'l'), 'and': ('', ' AND l > 0', 'b'), 'or': ('', ' OR l = 7', 'b'), 'concat': ('', " || 'a'", 's'), 'power': ('', ' ** 1', 'l'), 'like': ('', " LIKE 'a%'", 's'), 'is': ('', ' IS NULL', 'l'), 'mixed': ('(NOT (', ') OR b)', 'b'),
+}
+
+def nested_sql(put, texts):
+    """Statements that nest deeper or are longer than people write them."""
+    for n in texts:
+        for name, (a, z, core) in NESTS.items():
+            put(f'deep-{name}-{n}', f'SELECT {a * n}{core}{z * n} FROM t'.encode())
+            put(f'where-{name}-{n}', f'SELECT l FROM t WHERE ({a * n}{core}{z * n}) IS NOT NULL'.encode())
+        for name, text in {
+            'from': 'SELECT * FROM ' + '(SELECT * FROM ' * n + 't' + ')' * n, 'union': 'SELECT 1' + ' UNION ALL SELECT 1' * n, 'except': 'SELECT l FROM t' + ' EXCEPT SELECT 1' * n, 'inside': '(' * n + 'SELECT 1' + ')' * n,
+            'with': 'WITH ' + ', '.join(['c0 AS (SELECT l FROM t)'] + [f'c{k} AS (SELECT l FROM c{k - 1})' for k in range(1, n)]) + f' SELECT * FROM c{n - 1}', 'within': 'WITH a AS (' * n + 'SELECT 1' + ') SELECT * FROM a' * n,
+            'join': 'SELECT count(*) FROM t' + ' NATURAL JOIN t' * min(n, 40), 'comma': 'SELECT 1 FROM ' + ', '.join(f'(SELECT 1) x{k}' for k in range(n)), 'lateral': 'SELECT * FROM (SELECT 1 a)' + ''.join(f', LATERAL (SELECT a + 1 b{k})' for k in range(n)),
+            'columns': 'SELECT ' + ', '.join(f'l + {k} c{k}' for k in range(n)) + ' FROM t', 'items': f'SELECT l IN ({", ".join(map(str, range(n)))}) FROM t', 'values': 'VALUES ' + ', '.join(f'({k})' for k in range(n)), 'aggregates': 'SELECT ' + ', '.join(f'sum(l + {k})' for k in range(n)) + ' FROM t',
+            'type': 'SELECT NULL::INT' + '[]' * n, 'structs': 'SELECT NULL::' + 'STRUCT(a ' * n + 'INT' + ')' * n, 'json': "SELECT '" + '[' * n + ']' * n + "'::JSON", 'objects': "SELECT '" + '{"a":' * n + '1' + '}' * n + "'::JSON->'$.a.a'", 'text': "SELECT '" + '[' * n + ']' * n + "'::INT[][]",
+            'when': 'SELECT CASE ' + ' '.join(f'WHEN l = {k} THEN {k}' for k in range(n)) + ' END FROM t', 'groups': 'SELECT count(*) FROM t GROUP BY ' + ', '.join(f'l + {k}' for k in range(n)), 'order': 'SELECT l FROM t ORDER BY ' + ', '.join(f'l + {k}' for k in range(n)),
+            'comment': '/*' * n + '*/' * n + ' SELECT 1', 'windows': 'SELECT ' + ', '.join(f'sum(l) OVER (ORDER BY i + {k})' for k in range(min(n, 60))) + ' FROM t', 'regex': "SELECT regexp_matches(s, '" + '(' * n + 'a' + ')*' * n + "') FROM t", 'name': 'SELECT 1 AS "' + 'a' * n + '"',
+            'explain': 'EXPLAIN SELECT ' + '(' * n + '1' + ')' * n, 'path': 'SELECT ' + 'a.' * n + 'a FROM t', 'pivot': 'PIVOT t ON i IN (' + ', '.join(map(str, range(n))) + ') USING sum(l)'}.items(): put(f'long-{name}-{n}', text.encode())
+
 def sql_text(put):
+    nested_sql(put, [30, 300, 3000])
+    asked(put)
+
+def asked(put):
+    """The statements in the tests of the parser and the engine."""
     seen = 0
     for base, _, files in sorted(os.walk(os.path.join(ROOT, 'pkg'))):
         for f in sorted(files):
@@ -248,7 +277,8 @@ def sql_run(put, lay):
     def fit(name, b):
         text = b.decode()
         if len(text) < 300: put(name, re.sub(r'\b(from|join) \$?\w+', r'\1 t', re.sub(r'\b(' + '|'.join(names) + r')\b', lambda m: names[m[1]], text)).encode())
-    sql_text(fit)
+    asked(fit)
+    nested_sql(put, [30, 300])
 
 def answers(put, lay):
     global PLACE, DATA, DELETES
@@ -277,6 +307,19 @@ def answers(put, lay):
     for nth, body in enumerate([config, loaded, spaces, tables, listed]):
         for k in range(24): put(f'b{nth}-{k}', b'\1' + deed(k, 15) + body)
     put('raw', b'\1' + deed(1, 15, 0, 1) + b'HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: x\r\nContent-Length: 10\r\n\r\n0123456789')
+
+def commits(put):
+    def ask(ops, *deeds, folder=0): return bytes([len(deeds), len(ops) + folder * 133]) + bytes(ops) + b''.join(struct.pack('<BBHB', *d) for d in deeds)
+    # Two sessions, one after the other, on the first table.
+    for folder in [0, 1]:
+        for op in range(8):
+            ops, name = [op, op | 16, 0], f'{"fc"[1 - folder]}{op}'
+            put(name, ask(ops, folder=folder))
+            for nth in range(18):
+                for kind, at, by in [(0, 0, 0), (2, 0, 1), (2, 6, 1), (6, 0, 0), (7, 0, 0), (14, 0, 0), (14, 6, 0), (14, 7, 0), (15, 0, 0), (16, 1, 0), (16, 900, 0), (16, 60000, 0), (17, 0, 0), (18, 0, 0), (19, 0, 0), (20, 0, 0)]:
+                    put(f'{name}-{nth}-{kind}-{at}', ask(ops, (nth, kind, at, by), folder=folder))
+        put(f'all{folder}', ask([0, 1, 2, 3, 7, 24], folder=folder))
+        for kind in [0, 2, 14, 15, 16, 17, 18, 20]: put(f'all{folder}-{kind}', ask([0, 17, 2, 19, 6], (128, kind, 0, 1), folder=folder))
 
 def csv(put):
     for k, b in enumerate(['a,l,s\n1,2,x\n3,,"y ""z"""\n', 'a;b\n1.5;2024-01-01\n2;2024-02-30\n', 'a|b|c\r\n1|t|2024-01-01 10:00:00\r\n', '1\t2\n3\t4\n', "'a','b'\n'1','x''y'\n", '\ufeffa,b\n1,é\n', '# note\na,b\n1,2,3\n4\n', 'a\n"open\n', 'a,b\n1e5,-0x1\n\\N,NULL\n', '"a\nb",c\n1,2\n' * 3]):
