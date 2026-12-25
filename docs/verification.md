@@ -183,8 +183,14 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | Frozen tables find earlier groups, and never mix different keys | Bounded | 1 earlier group, 3 rows, 2 of the 4,096 places for recent keys |
 | A join's probe finds the key that equals its own, and no other | Bounded | 2 keys of 1 and 2 columns with any nulls, `=` and `IS NOT DISTINCT FROM`. Hash table, array, packed hashes and bitmap; the last three with 1 column |
 | Building a join's hash table by ranges | Bounded | 3 rows, 2 ranges of 4 places, any hashes. The two steps that fill the table, not the function that runs them on several threads |
-| Aggregates that share a scan get all that each reads of a column | Checked | All combinations for up to 4 pipelines of what `serve_too` reconciles for a column. That two pipelines may share a scan at all isn't proved |
-| Growing hash tables past their first size, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
+| Aggregates that share a scan get all that each reads of a column | Checked | All combinations for up to 4 pipelines of what `serve_too` reconciles for a column |
+| Groupings share a scan only if neither drops rows, stops early or reads a common column another way | Checked | All pairs of 27 ways to read a column and of 18 things asked of the rows (ranges, sets, row groups, deleted rows, nested types, ..). Sieves, text search and vector search aren't among them |
+| A hash table that grows keeps all keys apart | Bounded | 2 keys and 2 more rows of any values and any hashes, 4 places growing to 8. Checked: all patterns of 8 keys in all divisions into batches, tables from 8 places on |
+| Joins: inner, left, semi, anti, `IN`, `NOT IN` and build rows without a match | Checked | The whole operator, compiled with small limits, against a nested loop. All tables of up to 3 by 4 rows with NULL or one of 3 keys, near and far apart, as array and as hash table. With `<`, `<>`, a second key or a condition on one side: up to 2 by 2 rows, any of which has NULLs |
+| Joins and groupings that spill, groups merged from two workers | Checked | The same for joins with 2,000 bytes of memory. Groupings of up to 6 values by two columns with `count`, `sum` and `min` |
+| `AVG` and sums of doubles, distinct aggregates | Not proved | Unit, property and random tests |
+
+*Checked* means that the compiled code ran on every case of the domain. As joins and groupings ask of keys only whether they are equal, three keys and NULL stand for all in tables this small.
 
 The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right.
 
@@ -204,7 +210,24 @@ Translation validation: `plans.py` proves the planner's output right for each of
 | Integer and decimal `+ - * // %`, unary minus and `abs` in comparisons, overflow | Proved for each shape | Constants on one side, sums of two columns |
 | Casts between dates and timestamps, to wider integers and decimals | Proved for each shape | |
 | Other `LIKE` patterns, collations, casts to and from doubles and texts, arithmetic of doubles, functions of dates and texts | Not proved | Random queries compared with DuckDB |
-| Rewrites of joins, subqueries, aggregates, windows, sorts and limits | Not proved | Random queries compared with DuckDB |
+| Bounds that `HAVING` hands to a grouping (`keeping`) | Proved | A theorem of `prove.py`: two comparisons with any 64-bit constants never drop a group that passes both |
+| A count of distinct texts made in two halves passes no such bound on to a half (`in_halves`) | Checked | Counts up to 3, bounds up to 6. Whole queries over small tables don't reach the code that such a bound misled |
+| Equalities that folding brings up beside a join, also `x = x` (`push_equal`) | Checked | Three tables of two columns, two equalities (three where the first is within a table), all values out of NULL and two others |
+| Rewrites of joins, subqueries and aggregates | Checked for each query | See below |
+| Rewrites of windows, sorts and limits | Not proved | Random queries compared with DuckDB |
+
+### Whole queries over all small tables
+
+`small.py` runs the engine from the SQL text to the rows, over Parquet files, on every table within a bound, and compares each bag of rows with SQLite's. For a given query that is exhaustive: no table of that size has a wrong answer. It doesn't cover larger tables or other queries. A second build has the limits of `tests/sql-compare/tiny.sh`, by which small tables take the ways of large ones.
+
+| Queries | Number | Tables |
+|---|---|---|
+| Joins of all kinds with 9 conditions and 12 filters over them, aggregates over joins, `[NOT] EXISTS`, `[NOT] IN`, correlated scalar subqueries | 638 | All pairs of tables of up to 2 rows, values NULL, 0 and 1 |
+| `CASE` in a join condition, `WHERE` or `EXISTS`, whose condition is a constant, a subquery or a column | 1,152 | Up to 1 and 2 rows |
+| `HAVING` and filters over 16 aggregates, alone, against each other, and joined by the aggregate | 972 | Up to 3 rows; texts of 0, 2, 3 and more than 8 bytes |
+| Pairs of aggregates that may share a scan, under `UNION ALL`, joins and scalar subqueries, with equal and different filters | 3,234 | Up to 2 rows, the same texts |
+
+That makes 5,996 queries and 3.16 million answers for each build.
 
 ### Commits
 
@@ -222,7 +245,7 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 26 in joins and aggregation, 11 in the planner and 6 in commits. All 98 are detected.
+`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 38 in joins and aggregation, 25 in the planner and 6 in commits. All 124 are detected.
 
 The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3).
 

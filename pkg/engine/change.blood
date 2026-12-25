@@ -10,6 +10,11 @@ pub struct Limits {
     /// Whether a query's answer comes back in memory. Otherwise it may stay on disk, for [[Answer.open_piece]], and
     /// [[Answer.close]] has to follow.
     pub whole: bool = true,
+    /// The most milliseconds that a statement may take, or 0.
+    pub time: u64 = 0,
+    /// When the statement reached the server, by [[std.perf.now_ns]], if validations of other engines may count for it: see
+    /// [[objstore.Pool.begin_speculation]].
+    pub since: u64 = std.u64.MAX,
 }
 
 /// Everything that carrying out a statement needs besides the lake.
@@ -39,19 +44,54 @@ priv struct Done {
 pub fn execute(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, limits: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let most: Limits = lake.limits(limits)
     most.memory = pool.limit_memory(most.memory)
-    let got: Result<Answer, Error> = try execute_within(text, values, mut lake, pool, most)
+    let got: Result<Answer, Error> = if most.time == 0 { try execute_within(text, values, mut lake, pool, most) } else { try execute_in_time(text, values, mut lake, pool, most) }
     match move got {
         .Ok(a) => move a,
         .Err(e) => { fail if pool.out_of_memory() is .Some(what) { Error.Memory { what: what.clone() } } else { e } }
     }
 }
 
+/// A thousand years in milliseconds. A longer limit is none.
+priv const LONGEST_MS: u64 = 31_557_600_000_000
+
+/// [[execute_within]], stopped after `most.time` milliseconds.
+priv fn execute_in_time(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if most.time > LONGEST_MS { return execute_within(text, values, mut lake, pool, most)? }
+    let done = std.sync.WaitFlag.new()
+    let late: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let got: Result<Answer, Error> = scope {
+        let beside: std.tasks.Task<(), std.tasks.NoError> = fork {
+            // Whoever stopped it before then is told that it was stopped.
+            if !done.wait_timeout(most.time * 1_000_000) && !pool.was_cancelled() {
+                late.store(true, .Release)
+                pool.stop()
+            }
+        }
+        defer beside.join_ok()
+        defer done.notify_all()
+        try execute_within(text, values, mut lake, pool, most)
+    }
+    if !late.load(.Acquire) { return got? }
+    // The next statement has its own time.
+    pool.resume()
+    match move got {
+        .Ok(a) => move a,
+        .Err(e) => { fail if e is .Scan { error: .Cancelled } { said("Query exceeded maximum execution time of ${most.time} ms") } else { e } }
+    }
+}
+
 priv fn execute_within(text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     lake.sources.next_statement()
+    lake.forget_names()
     let reading: u64 = pool.trace.begin("parse")
     defer pool.trace.end(reading)
     let (s, wanted) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
     pool.trace.end(reading)
+    run_filled(s, wanted, text, values, mut lake, pool, most)?
+}
+
+/// Runs statement `s` of `text`, which needs `wanted` values, with what the session keeps filled in.
+priv fn run_filled(s: sql.Statement, wanted: u64, text: str, values: Vec<Value>, mut lake: Lake, pool: objstore.Pool, most: Limits) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let filled: sql.Statement = lake.fill_in(s, text, [], most)?
     let known: Vec<exec.Ex> = constants_of(values, wanted)?
     if lake.kept.sequences.len() == 0 { return shown_there(run_parsed(filled, text, known, mut lake, pool, most)?, lake) }
@@ -81,10 +121,31 @@ priv fn run_parsed(s: sql.Statement, text: str, known: Vec<exec.Ex>, mut lake: L
         return nothing(j, pool)?
     }
     lake.rejects.now.clear()
-    if lake.turn is .None { return run_keeping_rejects(j, s, mut lake, pool)? }
+    if lake.turn is .None { return run_spelled(j, s, mut lake, pool)? }
     lake.check_turn(s, pool)?
     // What a failed statement leaves half done is taken back with everything else.
-    run_keeping_rejects(j, s, mut lake, pool) catch { e => { lake.break_turn(); fail e } }
+    run_spelled(j, s, mut lake, pool) catch { e => { lake.break_turn(); fail e } }
+}
+
+/// Carries out `s`, and once more if the table that it changes is there under a name in another case. It has changed
+/// nothing before it finds that table.
+priv fn run_spelled(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    if name_changed(s) is .Some(name) {
+        run_keeping_rejects(j, s, mut lake, pool) catch { e => {
+            if !says_missing(e) || !lake.look_up([name.clone()], pool) { fail e }
+            run_keeping_rejects(j, s, mut lake, pool)?
+        } }
+    } else { run_keeping_rejects(j, s, mut lake, pool)? }
+}
+
+/// The table that `s` looks for to change or show it.
+priv fn name_changed(s: sql.Statement) -> Option<Vec<str>> {
+    match s {
+        .Change { of, .. } => name_changed(of),
+        .Merge { merge } => .Some(merge.name.clone()),
+        .Insert { name, .. } | .Delete { name, .. } | .Update { name, .. } | .Truncate { name } | .Alter { name, .. } => .Some(name.clone()),
+        _ => .None,
+    }
 }
 
 /// Carries out a statement, and then writes down what was wrong with rows of the files that it read, if it is to.
@@ -123,19 +184,20 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
     lake.guard(s)?
     match s {
         .CreateTable { make } => {
-            let n: Option<u64> = create_table(j, make, mut lake, pool)?
+            let n: Option<u64> = create_table(j, sql.CreateTable { name: lake.short_name(make.name), ..make.clone() }, mut lake, pool)?
             if n is .Some(k) { counted(j, k, pool)? } else { nothing(j, pool)? }
         }
         .Alter { name, absent, change } => {
-            alter(j, name, absent, change, mut lake, pool)?
+            let viewed: bool = if change is .Describe { name: column, text } { comment_view(name, .Some(column.clone()), text, mut lake, pool)? } else { false }
+            if !viewed { alter(j, name, absent, change, mut lake, pool)? }
             nothing(j, pool)?
         }
         .Drop { kind, name, absent, cascade } => {
-            drop_item(kind, name, absent, cascade, mut lake, pool)?
+            drop_item(kind, if kind == .Schema { lake.short_name(name) } else { name.clone() }, absent, cascade, mut lake, pool)?
             nothing(j, pool)?
         }
         .CreateView { name, replace, absent, columns, query, text: written, .. } => {
-            create_view(j, ViewText { name: name.clone(), replace: replace, absent: absent, columns: columns.clone(), text: written.clone() }, sql.Query { arrows: j.arrows, ..query.clone() }, mut lake, pool)?
+            create_view(j, ViewText { name: lake.short_name(name), replace: replace, absent: absent, columns: columns.clone(), text: written.clone() }, sql.Query { arrows: j.arrows, ..query.clone() }, mut lake, pool)?
             nothing(j, pool)?
         }
         .RenameView { name, absent, to } => {
@@ -143,11 +205,11 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
             nothing(j, pool)?
         }
         .CommentView { name, text } => {
-            comment_view(name, text, mut lake, pool)?
+            if !comment_view(name, .None, text, mut lake, pool)? { fail said("there is no view ${std.text.join(name, ".")}") }
             nothing(j, pool)?
         }
         .CreateSchema { name, absent } => {
-            create_space(name, absent, mut lake, pool)?
+            create_space(lake.short_name(name), absent, mut lake, pool)?
             nothing(j, pool)?
         }
         .Insert { .. } | .Delete { .. } | .Update { .. } | .Merge { .. } => change_rows(j, s, mut lake, pool)?,
@@ -173,6 +235,14 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
             nothing(j, pool)?
         }
         .Copy { copy } => copy_out(j, copy, mut lake, pool)?,
+        .Export { of, to, options } => {
+            export_database(j, of, to, options, mut lake, pool)?
+            nothing(j, pool)?
+        }
+        .Import { from } => {
+            import_database(j, from, mut lake, pool)?
+            nothing(j, pool)?
+        }
         _ => fail .Unsupported { what: "this statement" },
     }
 }
@@ -295,10 +365,10 @@ priv fn space_in_catalog(space: Vec<str>, lake: Lake) -> bool { lake.rest.len() 
 
 /// `name` with its namespace.
 priv fn full_name(name: Vec<str>, lake: Lake) -> Vec<str> {
-    if name.len() > 1 || !in_catalog(name, lake) { return name.clone() }
-    let f: Vec<str> = lake.space.clone()
+    if !in_catalog(name, lake) { return name.clone() }
+    let f: Vec<str> = if name.len() == 1 { lake.space.clone() } else { [] }
     f.append_cloned(name)
-    f
+    lake.really(f)
 }
 
 /// The directory that `name` stands for.
@@ -309,7 +379,7 @@ priv fn folder_of(name: Vec<str>, lake: Lake) -> str fails { Error } {
         return if name[0].ends_with("/") { name[0][0..name[0].len() - 1].clone() } else { name[0].clone() }
     }
     if !stays_inside(name) { fail said("${std.text.join(name, ".")} can't be a table's name") }
-    "${lake.top()?}/${std.text.join(name, "/")}"
+    "${lake.top()?}/${std.text.join(lake.really(name), "/")}"
 }
 
 /// Opens table `name` to change it.
@@ -359,7 +429,7 @@ priv fn columns_in(o: ledger.Open) -> Vec<tabular.Field> { [f.clone() for f in o
 /// How the statement's columns go with those of `o`.
 priv fn filling(o: ledger.Open, columns: Vec<str>, by_name: bool) -> Filling {
     let f = Filling { fields: columns_in(o), others: [], lengths: [], named: columns.clone(), by_name: by_name }
-    let defaults: Vec<(i64, str)> = o.write_defaults()
+    let defaults: Vec<(i64, str, str)> = o.write_defaults()
     for x in f.fields {
         f.others.push(default_of(defaults, x))
         f.lengths.push(o.list_length(x.id))

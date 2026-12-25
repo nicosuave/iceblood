@@ -46,13 +46,14 @@ Without an alias, a column is named after its expression as DuckDB writes it: `m
 
 | Syntax | Result |
 |---|---|
-| `* EXCLUDE (day)` | All columns but `day` |
+| `* EXCLUDE (day)` | All columns but `day`. With `USING (day)`, `EXCLUDE (a.day)` drops only the column of `a`, and that of the other table is shown |
 | `* REPLACE (upper(region) AS region)` | All columns, with `region` computed |
 | `* RENAME (total AS amount)` | All columns, with `total` renamed |
 | `* LIKE 'c%'` | Columns whose name matches |
 | `max(COLUMNS(*))` | One `max` per column |
 | `COLUMNS('^(day\|total)$')` | Columns whose name matches a regular expression. `AS '\1_x'` names them by its groups |
 | `COLUMNS(lambda c: c LIKE 't%')` | Columns for whose name the lambda is true |
+| `COLUMNS([c FOR c IN * IF c <> 'day'])` | The same as a list comprehension |
 | `coalesce(*COLUMNS(...))` | All matching columns as arguments of one call |
 
 ```sql
@@ -280,7 +281,7 @@ Ranks, running totals, `lag` and `lead` also work over partitions larger than me
 
 ## Subqueries and CTEs
 
-Subqueries can be scalar, or used with `EXISTS`, `IN`, `ANY`, and `ALL`, and can refer to the outer query. `ARRAY(SELECT ...)` collects one into a list. A `WITH` clause names subqueries:
+Subqueries can be scalar, or used with `EXISTS`, `IN`, `ANY`, and `ALL`, and can refer to the outer query. `ARRAY(SELECT ...)` collects one into a list. A `WITH` clause names subqueries. One that is never read is parsed but not bound, so its tables needn't exist:
 
 ```sql
 WITH totals AS (SELECT customer, sum(total) AS total FROM orders GROUP BY customer)
@@ -321,7 +322,7 @@ SELECT list(node ORDER BY node) AS nodes FROM reachable;
 └──────────────┘
 ```
 
-A `LIMIT` above the CTE ends a recursion without an end once enough rows are found, also where only a filter stands between them.
+A query that stops at `LIMIT` stops the recursion too, also through filters, so a recursion without an end of its own can be read in part. An iteration that `LIMIT` does not need is not run.
 
 With `USING KEY`, the CTE keeps one row per key and updates it, instead of adding rows. This computes shortest paths without enumerating all of them:
 
@@ -347,7 +348,7 @@ FROM paths ORDER BY node;
 └───────┴───────┘
 ```
 
-Columns outside the key are aggregated, by default with `last`. In the recursive part, `paths` holds the rows changed by the last iteration and `recurring.paths` the whole table.
+Columns outside the key are aggregated, by default with `last`. In the recursive part, `paths` holds the rows changed by the last iteration and `recurring.paths` the whole table. Without `USING KEY`, `recurring.paths` holds all rows found so far. The recursive part can contain further recursive CTEs, which run once per iteration.
 
 ## Set operations
 
@@ -387,7 +388,7 @@ PIVOT orders ON monthname(day) IN ('January', 'February', 'March') USING sum(tot
 └─────────┴───────────────┴───────────────┴───────────────┘
 ```
 
-Without the `IN` list, `PIVOT` runs a query first to find the values. Both also work after a table in `FROM`, in the syntax of the SQL standard: `FROM orders PIVOT (sum(total) FOR region IN ('eu', 'us'))`.
+`SET pivot_limit` changes how many columns a `PIVOT` may make, below 100,000 by default. Without the `IN` list, `PIVOT` runs a query first to find the values. Both also work after a table in `FROM`, in the syntax of the SQL standard: `FROM orders PIVOT (sum(total) FOR region IN ('eu', 'us'))`.
 
 ```sql
 UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day, region INTO NAME field VALUE value;
@@ -413,7 +414,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `SELECT DISTINCT ON (customer) ... ORDER BY customer, day DESC` | The first row for each customer |
 | `FROM orders TABLESAMPLE 10%` | Each row of one table with a probability of 10% (`BERNOULLI`). `reservoir(10%)` is exact |
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
-| `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
+| `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
 Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
@@ -528,6 +529,7 @@ The last two are `NULL` in a snapshot from before the upgrade to version 3. Filt
 
 ## Other syntax
 
+- **Names**: matched ignoring case, quoted or not. If no table, view, or namespace is stored under the name as written, the only one that differs in case is used, so `FROM orders` finds `"Orders"`. This lookup lists the namespace, and only happens when the exact name isn't found. A folder can't hold two tables whose names differ only in case; in a catalog that allows it, the exact name wins.
 - **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).
