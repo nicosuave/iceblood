@@ -47,7 +47,7 @@ def query(t):
     f, r = f"'{t}'", R.random(); a = moment()[0]; e = other() if R.random() < .7 else a
     if r < .35: return f'select i, {e} as v from {f} order by i'
     if r < .45: return f"select i, {e} as v from (select unnest(range(2)) as i, {', '.join(const(k) + ' as ' + k for k in KINDS)}, 1 as k, {C(TIMES)}::varchar as w) order by i"
-    if r < .65: return f'select i from {f} where {C(["", "not "])}({C([f"{a} {C(['=', '<', '<=', '>', '>=', '<>'])} {const(C('dtz'))}", f"year({a}) {C(['=', '<', '>='])} {C([2024, 1970, 2000])}", f"({e}) is null", f"date_trunc('{C(UNITS)}', {a}) {C(['=', '<', '>='])} {const('t')}"])}) order by i'
+    if r < .65: return f'select i from {f} where {C(["", "not "])}({C([f"{a} {C(['=', '<', '<=', '>', '>=', '<>'])} {const(C('dtz'))}", f"year({a}) {C(['=', '<', '>='])} {C([2024, 1970, 2000])}", f"({e}) is null", f"date_trunc('{C(LONG)}', {a}) {C(['=', '<', '>='])} {const('t')}"])}) order by i'
     if r < .75: return f'select {e} as v, count(*), min({a}), max({a}), count(distinct {a}) from {f} group by 1 order by 1 nulls first'
     if r < .85: return f"select k, {C(['avg', 'median', 'min', 'max', 'mad', 'count'])}({C('dtz' if r < .8 else 'dt')} {C(['', '', 'order by i'])}), {C(['quantile_disc', 'quantile_cont'])}(t, {C([.1, .5, .75])}), arg_max(i, (t, i)), avg(n) from {f} {C(['', 'where i < 60', 'where isfinite(t)'])} group by k order by k nulls first"
     if r < .93: o = C('dt'); return f"select i, sum(i) over (order by {o} {C(['', 'desc'])} range between {C(['unbounded preceding', C(STEPS[::2]) + ' preceding'])} and {C(['current row', C(STEPS[::2]) + ' following'])}), avg({o}) over (partition by k) from {f} order by i"
@@ -55,8 +55,8 @@ def query(t):
 def value(v): return 'NULL' if v is None else v
 def close(a, b):
     try: return a == b or abs(float(a) - float(b)) <= 1e-9 * max(1, abs(float(a)))
-    # Halfway to infinity doubles have no single microseconds.
-    except ValueError: return re.sub(r'(\.\d{5})\d', r'\1', a) == re.sub(r'(\.\d{5})\d', r'\1', b)
+    # On the way to infinity doubles have no single microseconds.
+    except ValueError: return re.sub(r'(\d{5}-.*\.\d\d)\d{4}', r'\1', a) == re.sub(r'(\d{5}-.*\.\d\d)\d{4}', r'\1', b)
 bad = refused = apart = 0
 for n in range(N):
     if n % 25 == 0: t = f'{D}/{n}.parquet'; table(t, n % 50 == 0)
