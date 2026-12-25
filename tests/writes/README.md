@@ -42,6 +42,7 @@
 - `change_requests.py LINEITEM_PARQUET NAME=ICEBLOOD..`: requests, bytes and time of `UPDATE`, `MERGE` and `DELETE` of several builds and
   DuckDB on tables that both wrote, over a fast and a slow link. `--sizes` counts the GETs by length, from the simulator's log (`GET /_sim/log`).
   Start `speed_catalog.sh` first.
+- `row_order.py ICEBLOOD [N]`: whether `UPDATE` and `MERGE` of small tables with several files write new versions of rows in one order, whichever worker is first.
 - `encodings.py ICEBLOOD [SEED [ROUNDS]]`: random columns in every encoding that iceblood writes, read back by PyArrow,
   DuckDB and iceblood. `encodings_speed.py ICEBLOOD PARQUET_DIR [RUNS]` times the TPC-H or TPC-DS queries on tables
   written with the encodings chosen, with zstd throughout and without a codec.

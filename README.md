@@ -88,7 +88,7 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 - **MCP server**: Tables and notebooks as tools for AI models, with tasks for long queries and skills (`iceblood mcp`, or `/mcp` of `iceblood serve`, see [MCP server](docs/mcp.md)).
 - **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
 - **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
-- **dbt adapter**: Tables, views, incremental models, snapshots, and seeds in Iceberg catalogs, with partitioning and sort orders as model configs. Built from source for now, see [dbt](docs/dbt.md).
+- **dbt adapter**: Tables, views, incremental models, snapshots, and seeds in Iceberg catalogs, with partitioning and sort orders as model configs. Installs with `pip install dbt-iceblood`, see [dbt](docs/dbt.md).
 - **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (`npm install iceblood`, see [Node.js](docs/node.md)).
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server, as the `iceblood-wasm` npm package with the API of the Node.js one (see [WebAssembly](docs/webassembly.md)).
 - **Tested against DuckDB**: Every code change runs a fixed set of thousands of random queries on both engines and compares the results. All answers to TPC-H and TPC-DS at SF10 are the same. Spark, Trino, and PyIceberg read the Iceberg tables that iceblood writes, and iceblood reads theirs and Flink's (see [tests](tests/README.md)).

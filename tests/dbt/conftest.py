@@ -23,6 +23,7 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     os.environ["ICEBLOOD_BINARY"] = os.path.abspath(config.getoption("--engine"))
+    os.environ["DBT_TESTS_ON"] = "" if config.getoption("--target") else config.getoption("--on")
 
 
 def pytest_collection_modifyitems(config, items):

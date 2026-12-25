@@ -1,5 +1,6 @@
 """Engines that belong to this dbt process, one for each thread that needs one."""
 
+import os
 import re
 import threading
 from typing import List
@@ -50,6 +51,9 @@ class Pool:
 
     def _start(self) -> iceblood.Connection:
         c = self._credentials
+        if c.folder and "://" not in c.folder:
+            # The engine lists only a folder that is there.
+            os.makedirs(c.folder, exist_ok=True)
         engine = iceblood.connect(
             c.folder,
             init=c.init or False,
