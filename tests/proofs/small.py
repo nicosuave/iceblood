@@ -94,12 +94,12 @@ def bounded():
 def together():
     """Aggregates of one table that may take their rows from one scan."""
     wants = ['count(s)', 'count(*)', 'sum(length(s))', 'sum(bytes(s))', 'max(s)', 'count(distinct s)', 'min(length(s))', 'count(k)', 'sum(k)', "count(*) filter (where s = 'ab')", "sum(case when s = '' then 1 else 0 end)"]
-    where = ['', ' where k = 0', " where s <> ''", ' where k is null', ' where length(s) = 2']
+    where = ['', ' where k = 0', ' where k >= 0', " where s <> ''", ' where k is null', ' where length(s) = 2']
     for c, d in itertools.product(wants, wants):
         yield 'texts2', None, f'select 1, cast({c} as varchar) v from A union all select 2, cast({d} as varchar) from A'
         yield 'texts2', None, f'select v, w from (select k, {c} v from A group by k) p join (select k kk, {d} w from A group by k) q on k is not distinct from kk'
         yield 'texts2', None, f'select v, w from (select {c} v from A) p, (select s, {d} w from A group by s) q'
-        for u, w in itertools.product(where[:3], where):
+        for u, w in itertools.product(where[:4], where):
             if (c, u) != (d, w) and (u or w):
                 yield 'texts2', None, f'select 1, cast({c} as varchar) v from A{u} union all select 2, cast({d} as varchar) from A{w}'
         yield 'texts2', None, f'select (select {c} from A), (select {d} from A where k = 0), {c}, {d} from A'

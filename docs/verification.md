@@ -211,6 +211,7 @@ Translation validation: `plans.py` proves the planner's output right for each of
 | Casts between dates and timestamps, to wider integers and decimals | Proved for each shape | |
 | Other `LIKE` patterns, collations, casts to and from doubles and texts, arithmetic of doubles, functions of dates and texts | Not proved | Random queries compared with DuckDB |
 | Bounds that `HAVING` hands to a grouping (`keeping`) | Proved | A theorem of `prove.py`: two comparisons with any 64-bit constants never drop a group that passes both |
+| A count of distinct texts made in two halves passes no such bound on to a half (`in_halves`) | Checked | Counts up to 3, bounds up to 6. Whole queries over small tables don't reach the code that such a bound misled |
 | Equalities that folding brings up beside a join, also `x = x` (`push_equal`) | Checked | Three tables of two columns, two equalities (three where the first is within a table), all values out of NULL and two others |
 | Rewrites of joins, subqueries and aggregates | Checked for each query | See below |
 | Rewrites of windows, sorts and limits | Not proved | Random queries compared with DuckDB |
@@ -221,12 +222,12 @@ Translation validation: `plans.py` proves the planner's output right for each of
 
 | Queries | Number | Tables |
 |---|---|---|
-| Joins of all kinds with 9 conditions and 12 filters over them, aggregates over joins, `[NOT] EXISTS`, `[NOT] IN`, correlated scalar subqueries | 620 | All pairs of tables of up to 2 rows, values NULL, 0 and 1 |
+| Joins of all kinds with 9 conditions and 12 filters over them, aggregates over joins, `[NOT] EXISTS`, `[NOT] IN`, correlated scalar subqueries | 638 | All pairs of tables of up to 2 rows, values NULL, 0 and 1 |
 | `CASE` in a join condition, `WHERE` or `EXISTS`, whose condition is a constant, a subquery or a column | 1,152 | Up to 1 and 2 rows |
 | `HAVING` and filters over 16 aggregates, alone, against each other, and joined by the aggregate | 972 | Up to 3 rows; texts of 0, 2, 3 and more than 8 bytes |
-| Pairs of aggregates that may share a scan, under `UNION ALL`, joins and scalar subqueries, with equal and different filters | 2,156 | Up to 2 rows, the same texts |
+| Pairs of aggregates that may share a scan, under `UNION ALL`, joins and scalar subqueries, with equal and different filters | 3,234 | Up to 2 rows, the same texts |
 
-That makes 3.03 million answers for each build.
+That makes 5,996 queries and 3.16 million answers for each build.
 
 ### Commits
 
