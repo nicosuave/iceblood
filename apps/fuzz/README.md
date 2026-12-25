@@ -1,0 +1,49 @@
+# Fuzzers
+
+Coverage-guided fuzzing of everything that reads bytes from outside: file formats, table metadata, SQL and requests. The package
+exports `LLVMFuzzerTestOneInput`, and `run.py` links it with [libFuzzer](https://llvm.org/docs/LibFuzzer.html). Nothing that ships
+depends on it.
+
+```sh
+pip install -r tests/requirements.txt                    # pyarrow and fastavro write the seeds
+python3 apps/fuzz/run.py all --seconds 600               # every target for 10 minutes, one process per core
+python3 apps/fuzz/run.py parquet sql_run --asan          # with AddressSanitizer
+python3 apps/fuzz/run.py snappy lz4 zstd --asan          # after a change to a decompressor: builds in a minute
+python3 apps/fuzz/run.py parquet FILE                    # one input again, with the outcome of each statement
+```
+
+It needs Clang with its runtime libraries (`libclang-rt-18-dev` on Ubuntu). A failure is a trap, a crash, an input that takes over
+10 s, or memory over 2.5 GB. An error is not: a damaged file is to be refused. Each kind of failure is listed once with its smallest
+input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so the next run goes on from what the last one found.
+
+| Target | Input |
+|---|---|
+| `parquet` | A Parquet file by path: whole, by statistics, and with filters on numbers and strings |
+| `table_parquet`, `table_orc`, `table_avro` | The data file of an Iceberg table |
+| `position_deletes`, `equality_deletes` | A delete file |
+| `vector` | The bitmap of a deletion vector, in a blob whose length and checksum are right |
+| `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata, read by queries and by the metadata tables |
+| `sql_text` | Lexer and parser |
+| `sql_run` | Statements over a table: binder, planner and operators |
+| `csv`, `json` | Text files, with types detected and as text |
+| `arrow` | Arrow IPC streams and the parameters of a request |
+| `http` | Heads of HTTP requests |
+| `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
+
+## How it works
+
+- **Isolation:** files are in memory (`std.sys.MemFs`), the network is simulated, and there are no processes or environment
+  variables. An input such as `COPY t TO '/etc/x'` changes nothing.
+- **Seeds:** `seeds.py` generates a small valid file for each type, encoding, codec and page version. SQL starts from the statements
+  of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
+- **Tables:** one file of the table is the input. Where the manifest states its size, the target writes the input's, or every
+  input of another length would be refused before it is decoded.
+- **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine. They run 10,000 inputs a second and more,
+  and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
+- **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
+  finds magic numbers and lengths; the planner and operators only count edges, which makes runs 2 to 3 times faster.
+- **Limits:** one worker, 256 MiB of memory. Races between workers are not covered.
+- **Traps in a worker task** show as an input that never ends, since the statement waits for the task. The same statement in the CLI
+  prints the trap.
+
+A fix comes with a unit test of the package it is in. Crashes are not described in issues or pull requests before their fix is merged.

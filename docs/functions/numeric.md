@@ -29,6 +29,17 @@ SELECT round_even(2.5, 0);  -- 2
 SELECT round_even(3.5, 0);  -- 4
 ```
 
+### decimal_division
+
+`decimal_division(x DECIMAL, y DECIMAL [, scale INTEGER]) → DECIMAL`
+
+The quotient as an exact decimal instead of a `DOUBLE`, with halves to the nearest even digit. `scale` is the number of decimal places, by default at least 6 and enough for the digits of `y`. An error if the result can need more than 38 digits, or for a division by zero.
+
+```sql
+SELECT decimal_division(2.00, 3.00);      -- 0.666667
+SELECT decimal_division(1.00, 3.00, 20);  -- 0.33333333333333333333
+```
+
 ### trunc
 
 `trunc(x NUMERIC [, digits INTEGER]) → type of x`
