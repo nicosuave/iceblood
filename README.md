@@ -6,28 +6,7 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ## Benchmarks
 
-### Local Parquet: TPC-H SF100 and ClickBench
-
-Total time of all queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (iceblood 1ffc6b3f, 2026-12-24; lower is better):
-
-| Engine | TPC-H SF100 (600M rows, 23 GB) | Peak memory, TPC-H | ClickBench (100M rows) |
-|---|---:|---:|---:|
-| **iceblood** | **11.2 s** | 26.8 GB | **5.3 s** |
-| **iceblood, no data cache** | **17.2 s** | 7.8 GB | **7.3 s** |
-| Quixote, hand-written plans | 18.9 s | 2.1-3.0 GB | |
-| Quixote, SQL | 22.4 s | 2.1-3.0 GB | 9.4 s |
-| Polars, hand-written plans | 28.8 s | 14.1 GB | |
-| DuckDB 2.0.1 | 31.4 s | 7.5-7.9 GB | 11.4 s |
-| ClickHouse 26.12.2 | | | 6.0 s |
-
-- **One round so far**: each query time is the median of three warm runs. [Per-query times](docs/benchmarks/local-parquet.md).
-- **Data cache**: iceblood keeps decompressed data in memory between queries by default; the other engines read the files again from the OS page cache. Compare them with the row without the data cache.
-- **Where iceblood is slower**: ClickHouse has the lower ClickBench total when iceblood's data cache is off. Quixote is faster on TPC-H Q13 and Q18, even with the cache on.
-- **Hand-written plans** skip SQL parsing and optimization. iceblood plans every query from SQL text.
-
-### Iceberg on object storage: TPC-H and TPC-DS SF10
-
-Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
+Geometric mean time per query on TPC-H and TPC-DS at SF10 over Iceberg tables, on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
 
 | Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|
@@ -111,7 +90,7 @@ See [Getting started](docs/getting-started.md) for a walkthrough covering catalo
 
 - **Direct Parquet scans**: with DuckDB on `read_parquet` (no Iceberg metadata resolution) and iceblood on Iceberg, cold speedup is 1.22x on TPC-H SF10, 1.58x on TPC-DS SF10 and 1.62x on TPC-DS SF1. With DuckDB's metadata caches populated before the query, it is 1.14x, 1.31x and 0.98x: DuckDB is faster on 54 of 99 queries at SF1. With both engines on the Parquet files, SF1 is 1.15x (slower on 29). With process startup excluded and warm metadata in both engines, iceblood on Iceberg is at 1.65x (slower on 4). See [DuckDB scan configurations](docs/benchmarks/conditions.md).
 - **Event queries**: on [12 product analytics cases](docs/benchmarks/events.md) over synthetic Iceberg tables, cold speedup over DuckDB is 1.25x to 9.5x at 1-2 ms TTFB and 1.07x to 5.09x at 40 ms, except for correlated subqueries with three outer rows at 1-2 ms (0.95x).
-- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. On an Apple M5 Pro laptop, iceblood 2bb1fd09 was slower than Quixote on the first run of TPC-H SF10 (0.85x); the [SF100 results](docs/benchmarks/local-parquet.md) on a newer build cover warm runs only.
+- **Local Parquet**: against [Quixote 0.5.1](docs/benchmarks/quixote.md) at SF10 on 4 x86 cores, first-run speedup is 1.14x on TPC-H (slower on 6 of 22) and 2.92x on TPC-DS (slower on 3 of 94). Warm, it is 2.43x and 4.58x; most of the TPC-H lead comes from iceblood's data cache: without it, 1.13x. In Quixote's own suite on an Apple M5 Pro (18 threads), iceblood is slower on the first run of TPC-H SF10 (0.85x) and warm without its data cache (0.92x), and faster warm with it (1.47x).
 - **File layouts and concurrency**: on [Snappy, dictionary-fallback and skewed layouts](docs/benchmarks/tpch-sf10-layouts.md) of TPC-H SF10 no query is slower: 1.6x to 1.8x cold and 2.3x to 4.7x warm vs. DuckDB. With [1 to 8 concurrent streams](docs/benchmarks/tpch-sf10-streams.md), throughput is 1.4x to 2.3x DuckDB's.
 - **Methodology**: see the [benchmark harness](apps/bench/README.md) for metrics, engine configuration, and limitations of the simulator.
 
