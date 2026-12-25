@@ -146,27 +146,46 @@ priv const COPIED: u64 = 131_072
 /// So many columns keep every worker busy when each copies whole ones.
 priv const MANY_COLUMNS: u64 = 4
 
-/// Columns end to end.
+/// Columns end to end. What was copied is given back at once: a worker's rows can be most of what the process holds, and the new
+/// columns only take memory as they are written, so that no more than a piece of each column is there twice.
 priv fn concat(move all: Vec<Vec<Col>>, width: u64) -> Vec<Col> needs { std.tasks.Tasks } {
     let parts: Vec<Vec<Col>> = move all
     if parts.len() == 0 { return [] }
     if parts.len() == 1 { return std.mem.replace<Vec<Col>>(mut parts[0], []) }
-    let cols: Vec<u64> = [c for c in 0..width]
-    if width >= MANY_COLUMNS { return std.tasks.par_map_dynamic<u64, Col>(cols, 1, |c: u64| -> Col { column_of(parts, c, false) }) }
-    [column_of(parts, c, true) for c in cols]
+    // The pieces of each column, which its copy takes the place of.
+    let cols: Vec<Vec<Col>> = []
+    for c in 0..width {
+        let pieces: Vec<Col> = []
+        for p in mut parts { pieces.push(std.mem.replace<Col>(mut p[c], Col.new(p[c].typ, 0))) }
+        cols.push(move pieces)
+    }
+    if width >= MANY_COLUMNS {
+        std.tasks.par_for_chunks_mut<Vec<Col>>(mut cols.slice_mut(0, width), 1, |_c: u64, mut some: [Vec<Col>]| {
+            let whole: Col = column_of(mut some[0], false)
+            some[0] = [move whole]
+        })
+    } else {
+        for c in mut cols {
+            let whole: Col = column_of(mut c, true)
+            c = [move whole]
+        }
+    }
+    let out: Vec<Col> = []
+    for c in mut cols { if c.try_pop() is .Some(x) { out.push(move x) } }
+    out
 }
 
-/// Column `c` of all the parts. Its values are copied by every worker if `shared`. That needs a column to write into, and
-/// one worker has to zero that first, so many columns are better copied side by side.
+/// The `parts` of a column as one, which leaves them empty. Its values are copied by every worker if `shared`. That needs a column to
+/// write into, and one worker has to zero that first, so many columns are better copied side by side.
 @overflow(wrap)
-priv fn column_of(parts: Vec<Vec<Col>>, c: u64, shared: bool) -> Col needs { std.tasks.Tasks } {
+priv fn column_of(mut parts: Vec<Col>, shared: bool) -> Col needs { std.tasks.Tasks } {
     let starts: Vec<u64> = [0]
-    let col = Col { typ: parts[0][c].typ, vals: [], dict: parts[0][c].dict }
+    let col = Col { typ: parts[0].typ, vals: [], dict: parts[0].dict }
     let high: bool = false
     for p in parts {
-        starts.push(starts[starts.len() - 1] + p[c].vals.len())
-        col.nulls = col.nulls || p[c].nulls
-        high = high || p[c].high.len() > 0
+        starts.push(starts[starts.len() - 1] + p.vals.len())
+        col.nulls = col.nulls || p.nulls
+        high = high || p.high.len() > 0
     }
     let n: u64 = starts[parts.len()]
     if shared {
@@ -179,24 +198,29 @@ priv fn column_of(parts: Vec<Vec<Col>>, c: u64, shared: bool) -> Col needs { std
                 while starts[q + 1] <= from + at { q += 1 }
                 let m: u64 = std.num.min(starts[q + 1] - from, to.len()) - at
                 let skip: u64 = from + at - starts[q]
-                copy_at(mut to, at, parts[q][c].vals[skip..skip + m])
+                copy_at(mut to, at, parts[q].vals[skip..skip + m])
                 at += m
             }
         })
+        for p in mut parts { p.vals = [] }
     } else {
         col.vals = Vec.with_capacity<i64>(n)
-        for p in parts { col.vals.append_copy(p[c].vals) }
+        for p in mut parts {
+            col.vals.append_copy(p.vals)
+            p.vals = []
+        }
     }
     // Few columns have these.
     if high {
         col.widen()
-        for q in 0..parts.len() { if parts[q][c].high.len() > 0 { let _ = std.slice.copy_from<i64>(mut col.high.slice_mut(starts[q], starts[q + 1]), parts[q][c].high) } }
+        for q in 0..parts.len() { if parts[q].high.len() > 0 { let _ = std.slice.copy_from<i64>(mut col.high.slice_mut(starts[q], starts[q + 1]), parts[q].high) } }
     }
     if col.nulls {
         col.valid = Vec.filled<u64>((n + 63) / 64, 0)
         for q in 0..parts.len() {
-            let p: view Col = parts[q][c]
-            if p.nulls { copy_bits(mut col.valid, starts[q], p.valid, p.vals.len()) } else { set_bits(mut col.valid, starts[q], p.vals.len()) }
+            let p: view Col = parts[q]
+            let len: u64 = starts[q + 1] - starts[q]
+            if p.nulls { copy_bits(mut col.valid, starts[q], p.valid, len) } else { set_bits(mut col.valid, starts[q], len) }
         }
     }
     col
@@ -633,10 +657,70 @@ priv fn merge_groups(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, 
     (Part { n: g.n, keys: move g.keys, marks: move g.marks, rows: move rows, states: move states }, move maps)
 }
 
-/// [[merge_groups]] with the distinct values. With `pairs` they stay as they are, for a later merge to count. Of several `passes`, each
-/// takes another share of them, and `add_pass` puts them together. `dense` tables of them take less memory.
+/// A part, and for each state where the pairs of each piece start among those that it has seen.
+priv struct SplitPairs {
+    priv part: Part,
+    priv starts: Vec<Vec<u64>>,
+}
+
+/// Puts the pairs of each distinct state next to each other by piece, so that merging one doesn't read those of all.
 @overflow(wrap)
-priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64, dense: bool = false, ranges: Option<Ranges> = .None) -> Part {
+priv fn SplitPairs.split(mut x: SplitPairs, specs: Vec<StateSpec>, pieces: u64) {
+    let piece_of: Vec<u8> = Vec.filled<u8>(x.part.n, pieces.to_u8())
+    for k in 0..pieces { for g in x.part.starts[k]..x.part.starts[k + 1] { piece_of[g] = k.to_u8() } }
+    for s in 0..specs.len() {
+        let starts: Vec<u64> = Vec.filled<u64>(pieces + 1, 0)
+        if !specs[s].distinct || x.part.states[s].seen[0].n == 0 {
+            x.starts.push(move starts)
+            continue
+        }
+        let n: u64 = x.part.states[s].seen[0].n
+        let to: Vec<u32> = Vec.filled<u32>(n, NONE)
+        let groups: [i64] = x.part.states[s].seen[0].keys[0]
+        for e in 0..n {
+            let k: u64 = piece_of[groups[e].to_u64()].to_u64()
+            if k < pieces { starts[k + 1] = starts[k + 1] + 1 }
+        }
+        for k in 0..pieces { starts[k + 1] = starts[k + 1] + starts[k] }
+        let next: Vec<u64> = starts.clone()
+        for e in 0..n {
+            let k: u64 = piece_of[groups[e].to_u64()].to_u64()
+            if k >= pieces { continue }
+            to[e] = next[k].to_u32()
+            next[k] = next[k] + 1
+        }
+        // A column at a time, so that only one is there twice.
+        for c in 0..x.part.states[s].seen[0].keys.len() {
+            let old: Vec<i64> = std.mem.replace<Vec<i64>>(mut x.part.states[s].seen[0].keys[c], [])
+            let new: Vec<i64> = Vec.filled<i64>(starts[pieces], 0)
+            for e in 0..n { if to[e] != NONE { new[to[e].to_u64()] = old[e] } }
+            x.part.states[s].seen[0].keys[c] = move new
+        }
+        x.part.states[s].seen[0].n = starts[pieces]
+        x.starts.push(move starts)
+    }
+}
+
+/// [[SplitPairs.split]] for every part. Nothing if the memory limit leaves no room for the copies.
+priv fn split_pairs(cx: Context, mut parts: Vec<Part>, specs: Vec<StateSpec>, pieces: u64) -> Vec<Vec<Vec<u64>>> needs { std.tasks.Tasks } {
+    let bytes: u64 = 0
+    for x in parts { for s in 0..specs.len() { if specs[s].distinct { bytes += x.states[s].seen[0].n * 8 * x.states[s].seen[0].keys.len() } } }
+    if cx.disk.memory != std.u64.MAX && cx.held() + bytes * 2 > cx.disk.memory / 2 { return [] }
+    let all: Vec<SplitPairs> = [SplitPairs { part: std.mem.replace<Part>(mut parts[q], no_groups()), starts: [] } for q in 0..parts.len()]
+    std.tasks.par_for_chunks_mut<SplitPairs>(mut all.slice_mut(0, all.len()), 1, |_k: u64, mut some: [SplitPairs]| { some[0].split(specs, pieces) })
+    let out: Vec<Vec<Vec<u64>>> = []
+    for q in 0..all.len() {
+        parts[q] = std.mem.replace<Part>(mut all[q].part, no_groups())
+        out.push(std.mem.replace<Vec<Vec<u64>>>(mut all[q].starts, []))
+    }
+    out
+}
+
+/// [[merge_groups]] with the distinct values. With `pairs` they stay as they are, for a later merge to count. Of several `passes`, each
+/// takes another share of them, and `add_pass` puts them together. `dense` tables of them take less memory. `pair_starts` says where
+/// the pairs of each piece start, by part and state, if [[split_pairs]] put them together.
+@overflow(wrap)
+priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, mask: i64, set: Option<view Vec<u64>>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, pairs: bool, pass: u64, passes: u64, dense: bool = false, ranges: Option<Ranges> = .None, pair_starts: Option<view Vec<Vec<Vec<u64>>>> = .None) -> Part {
     let any_distinct: bool = false
     for s in specs { any_distinct = any_distinct || s.distinct }
     let (x, maps) = merge_groups(parts, piece, specs, nk, mask, set, own, shared, any_distinct, pass, ranges)
@@ -652,10 +736,10 @@ priv fn merge_parts(parts: [Part], piece: u64, specs: Vec<StateSpec>, nk: u64, m
         for s in 0..specs.len() {
             if !specs[s].distinct { continue }
             let from: view Groups = parts[q].states[s].seen[0]
-            let e: u64 = 0
-            while e < from.n {
+            let (e, end): (u64, u64) = if pair_starts is .Some(ps) { (ps[q][s][piece], ps[q][s][piece + 1]) } else { (0, from.n) }
+            while e < end {
                 let n: u64 = 0
-                while n < BATCH && e < from.n {
+                while n < BATCH && e < end {
                     let at: u64 = from.keys[0][e].to_u64() - first
                     let t: u32 = if at < maps[q].len() { maps[q][at] } else { NONE }
                     if t != NONE && (passes == 1 || pass_of(from.keys[1][e], passes) == pass) {
@@ -883,8 +967,11 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
                 shares.push(c.share(p, mut made[k * passes], set, place))
             }
         } else {
+            let pair_starts: Vec<Vec<Vec<u64>>> = if distinct && pieces > 1 { split_pairs(cx, mut parts, specs, pieces) } else { [] }
             let jobs: Vec<u64> = [k for k in 0..merges]
             if zones is .Some(_) { for q in 0..parts.len() + alone.len() { jobs.push(merges + q) } }
+            // The least count of the first groups of the pieces that are merged so far.
+            let bar: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
             shares = std.tasks.par_map_dynamic<u64, Share>(jobs, 1, |k: u64| -> Share {
                 if k >= merges {
                     let q: u64 = k - merges
@@ -898,8 +985,9 @@ pub fn Context.finish_groups(mut cx: Context, move all: Vec<Worker>) -> u64 need
                     return c.share(p, mut x, .None, place)
                 }
                 let set: Option<view Vec<u64>> = if sets.len() > 0 { .Some(sets[k]) } else { .None }
-                let x: Part = if late.len() > 0 { merge_best(parts, k, p, specs, width, c.dicts, ranges, late) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } } } else {
-                    merge_parts(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, false, 0, 1, false, ranges)
+                let ps: Option<view Vec<Vec<Vec<u64>>>> = if pair_starts.len() > 0 { .Some(pair_starts) } else { .None }
+                let x: Part = if late.len() > 0 { merge_best(parts, k, p, specs, width, c.dicts, ranges, late, bar) catch { e => { return Share { n: 0, cols: [], error: .Some(e.clone()) } } } } else {
+                    merge_parts(parts, if sets.len() > 0 { 0 } else { k }, specs, width, -1, set, [], c.dicts, false, 0, 1, false, ranges, ps)
                 }
                 if packing is .Some(g) { g.unpack_keys(mut x) }
                 // Without keys there is a row even when there was none to read.

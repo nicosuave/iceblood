@@ -115,7 +115,7 @@ These read every file:
 
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
-- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files.
+- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files `min(x)` and `max(x)` of numbers, dates and timestamps, or of functions that keep their order such as `year(x)`.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline
@@ -124,7 +124,7 @@ Before fetching data pages, each scan eliminates work in stages. The names in pa
 
 1. **Manifest & file pruning** (`manifests_pruned`, `files_pruned`): Drops manifests and data files using Iceberg partition values and column min/max bounds.
 2. **Row-group & page skipping** (`groups_pruned`, `pages_pruned`, `dict_pruned`, `bloom_pruned`): Skips Parquet row groups and pages using row-group statistics, Parquet page indexes, dictionary pages, and Bloom filters. Filters on functions of a column become ranges of the column: `date_trunc`, `time_bucket`, `epoch_ms`, date casts and arithmetic, all of these on `ts AT TIME ZONE 'America/New_York'`, and `lower(s) = 'x'`, `ILIKE 'x%'` and `LIKE 'x_y%'`.
-3. **Column projection & late materialization** (`early`, `late`): Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`.
+3. **Column projection & late materialization** (`early`, `late`): Reads only referenced columns; unfiltered payload columns can be fetched only for rows that pass predicates, including predicates on `EXISTS` and `IN` subqueries combined with `OR`. The literal of `LIKE '%abc%'` or `contains(s, 'abc')` is searched for in the decompressed pages, before strings are copied and other columns are decoded.
 4. **Metadata-only execution** (`counted`): Satisfies `count(*)` and eligible aggregates directly from Iceberg/Parquet metadata without scanning row data.
 5. **Runtime join filter pushdown**: Adaptive execution runs smaller/selective inputs first and pushes discovered join keys into downstream scans. Inequality joins push the range of the build side's bounds, so `s.day >= t.today - 16` prunes files, row groups and pages like a literal. Computed keys (`b.name = a.id::varchar`) are evaluated on the finished side first. When the scan's side is computed too (`b.text::bigint = a.id`) and grouped, up to 1,024 keys filter the rows below the grouping, and the scan reads its other columns only for pages with matches. If a finished input has no rows, the remaining scans of the join are skipped.
 
@@ -266,7 +266,57 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `latest`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`, `few-rows`) |
+| `--without NAMES` | none | Comma-separated list of [optimizations](#optimizations-for---without) to disable for differential testing |
+
+### Optimizations for `--without`
+
+| Name | Optimization |
+|---|---|
+| `ahead` | Footers of later scans are fetched beside the first |
+| `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
+| `bar` | The scan stops looking at rows that can't be among the first of an order |
+| `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `counts` | Counts and columns of one value come from metadata |
+| `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
+| `early-groups` | The right side of a left join is grouped before it is joined |
+| `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
+| `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
+| `extracts` | Values are extracted from JSON columns below joins, not above them |
+| `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
+| `fewer-keys` | Group keys computed from other keys are computed after grouping |
+| `fuse` | Totals over the same tables are computed in one reading |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
+| `id-texts` | Counts distinct UUIDs that are stored as text by their 128 bits |
+| `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
+| `kept-sides` | A limit over left joins also limits their left side |
+| `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
+| `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
+| `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
+| `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
+| `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
+| `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place |
+| `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
+| `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
+| `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
+| `plainly` | Filters said more plainly, so that they compare columns with constants |
+| `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
+| `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them |
+| `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
+| `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
+| `semi` | Joins that only check for a match become semi joins |
+| `share` | Scans that read the same rows run once |
+| `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
+| `some-groups` | Only as many groups as an unordered limit asks for are made |
+| `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
+| `text-index` | Text indexes say which rows can have the words that a filter wants |
+| `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
+| `together` | The groupings that the sides of a union end in run side by side |
+| `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
+| `whole-windows` | Windows over whole partitions become groupings where repeated rows don't count |
+| `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
+| `winners` | The first rows of an order are found before their other columns are read, over one table |
 
 ## Caching
 
@@ -304,4 +354,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100 and ClickBench on local Parquet](benchmarks/local-parquet.md), [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.

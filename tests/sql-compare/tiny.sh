@@ -6,7 +6,7 @@ trap 'git worktree remove --force "$tree"' EXIT
 git worktree add -q --detach "$tree" HEAD
 for f in $(git diff --name-only HEAD; git ls-files -o --exclude-standard pkg); do mkdir -p "$tree/$(dirname $f)"; cp $f "$tree/$f"; done
 cd "$tree"
-sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
+sed -i 's/^\(priv const LOCAL_GROUPS: u64 = \).*/\164/; s/^\(priv const LOCAL_TEXTS: u64 = \).*/\132/; s/^\(priv const LOOSE_ROWS: u64 = \).*/\13000/' pkg/exec/worker.blood
 sed -i 's/^\(priv const RECENT_KEYS: u64 = \).*/\132/' pkg/exec/groups.blood
 sed -i 's/^\(priv const SPLIT_GROUPS: u64 = \).*/\164/; s/^\(priv const PIECE_GROUPS: u64 = \).*/\164/; s/^\(priv const COPIED: u64 = \).*/\1128/' pkg/exec/merge.blood
 sed -i 's/^\(priv const SPLIT_PAIRS: u64 = \).*/\164/' pkg/exec/merge.blood
@@ -35,7 +35,7 @@ sed -i 's/^\(priv const KEPT_ELEMENTS: u64 = \).*/\1300/' pkg/exec/unnest_seen.b
 sed -i 's/^\(priv const WORTH_MATCHING: f64 = \).*/\10.0/' pkg/engine/matched.blood
 sed -i 's/, 16), 28) }/, 4), 8) }/' pkg/exec/index.blood
 sed -i 's/^\(priv const UNITE_ALONE: u64 = \).*/\12/; s/^\(priv const SHARE: u64 = \).*/\18/; s/^\(priv const LINED_BYTES: u64 = \).*/\164/; s/^\(priv const LINED_ENDS: u64 = \).*/\116/; s/^\(priv const STRETCH_OF_NEW: u64 = \).*/\15/' pkg/parquet/unite.blood
-sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/' pkg/parquet/strings.blood
+sed -i 's/^\(priv const SURE: u64 = \).*/\14/; s/^\(priv const KNOWN_PART: u64 = \).*/\12/; s/^\(priv const RECENT_TEXTS: u64 = \).*/\116/' pkg/parquet/strings.blood
 sed -i 's/^\(priv const LONG_DICT: u64 = \).*/\12/' pkg/parquet/cursor.blood
 sed -i 's/^\(priv const MAX_LISTED: u64 = \).*/\116/; s/^\(priv const LOOKED: u64 = \).*/\1512/' pkg/exec/table.blood
 sed -i 's/^\(priv const SPARSE_WORDS: u64 = \).*/\164/' pkg/engine/region.blood
@@ -48,10 +48,11 @@ sed -i 's/^\(priv const LEAST_RUN_NS: u64 = \).*/\10/' pkg/scan/relay.blood
 sed -i 's/^\(priv const SETUP_PARTS: u64 = \).*/\10/' pkg/scan/relay.blood
 sed -i 's/^\(priv const SMALL: f64 = \).*/\1100.0/' pkg/engine/lower.blood
 sed -i 's/^\(priv const LEADER_ROWS: f64 = \).*/\11.5/; s/^\(priv const SAMPLED_ROWS: u64 = \).*/\164/; s/^\(priv const WORTH_SAMPLING: f64 = \).*/\10.0/; s/^\(priv const LIGHT_[A-Z]*: f64 = \).*/\10.0/' pkg/engine/leaders.blood
-sed -i 's/^\(priv const LAZY_PART: u64 = \).*/\11/; s/^\(priv const LEAST_NEAR: u64 = \).*/\14/' pkg/exec/best_groups.blood
+sed -i 's/^\(priv const LAZY_PART: u64 = \).*/\11/; s/^\(priv const LEAST_NEAR: u64 = \).*/\14/; s/^\(priv const LEAST_THINNED: u64 = \).*/\18/' pkg/exec/best_groups.blood
 sed -i 's/^\(priv const COUNT_BITS: u64 = \).*/\16/; s/^\(priv const STRINGS_LEFT: u64 = \).*/\11/' pkg/exec/count_bins.blood
 sed -i 's/^\(priv const TRIED_ROWS: u64 = \).*/\1256/' pkg/exec/bars.blood
-sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/' pkg/exec/leading.blood
+sed -i 's/^\(priv const THIN_ROWS: u64 = \).*/\164/; s/^\(priv const PART_BITS: u64 = \).*/\12/' pkg/exec/leading.blood
+sed -i 's/^\(priv const PIECE_ROWS: u64 = \).*/\18/; s/^\(priv const COUNTED_ROWS: u64 = \).*/\164/; s/^\(priv const LEAST_COUNTED: u64 = \).*/\12/' pkg/exec/leading_groups.blood
 sed -i 's/^\(priv const MIN_ROWS: u64 = \).*/\164/; s/^\(priv const PREFIX: u64 = \).*/\14/' pkg/engine/window_limit.blood
 sed -i 's/^\(priv const FEW: u64 = \).*/\11/; s/^\(priv const SHORT: u64 = \).*/\14/' pkg/exec/witness.blood
 sed -i 's/^\(priv const MANY_WANTED: u64 = \).*/\12/; s/^\(priv const CUTOFF_BLOCK: u64 = \).*/\13/; s/^\(priv const CUTOFF_BUCKET: u64 = \).*/\11/' pkg/exec/cutoff.blood
@@ -80,6 +81,7 @@ sed -i 's/^\(priv const TRIED: u64 = \).*/\164/' pkg/exec/program.blood
 sed -i 's/^\(priv const RUN_LEAST: u64 = \).*/\164/' pkg/exec/sort_runs.blood
 sed -i 's/^\(priv const MAX_WANT: u64 = \).*/\150/; s/^\(priv const FEW_ROWS: u64 = \).*/\164/; s/^\(priv const MORSEL: u64 = \).*/\14096/' pkg/exec/run.blood
 sed -i 's/^\(priv const EVICTED_ROWS: u64 = \).*/\14096/; s/^\(priv const STRING_ROOM: u64 = \).*/\14096/; s/^\(priv const CHUNK: u64 = \).*/\14096/; s/^\(priv const FILE_BYTES: u64 = \).*/\165536/; s/^\(priv const LONG_TEXT: u64 = \).*/\130/' pkg/exec/spill.blood
+sed -i 's/^\(priv const MOST_FEW: u64 = \).*/\112/; s/^\(priv const FEW_SAMPLED: u64 = \).*/\18/' pkg/exec/few_values.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
 git diff --shortstat

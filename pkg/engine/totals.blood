@@ -1,0 +1,84 @@
+/// A total over all rows that a query groups anyway, from the groups: `SELECT k, sum(x) FROM t GROUP BY k HAVING sum(x) > (SELECT
+/// sum(x) * 0.01 FROM t)` reads `t` once. The grouping becomes a shared query, and the subquery adds up its sums.
+///
+/// The reuse of a finer grouping for a coarser one is that of "Computation Reuse via Fusion in Amazon Athena" (Bruno et al., ICDE
+/// 2022) and of materialized views with rollup. DuckDB 2.0.1 runs both. Only for a grouping whose rows nothing else filters: one that is
+/// joined may read few rows of its table once it has the other side's keys.
+namespace engine
+
+priv fn total_all(mut s: Statement) {
+    let .Some(g) = open_grouping(s.plan) else { return }
+    let .Aggregate { input, agg } = g else { return }
+    if agg.keys.len() == 0 || agg.sets.len() > 0 || depends(g, [], [i for i in 0..s.params.len()]) { return }
+    let q: u64 = s.shared.len()
+    let any: bool = false
+    for i in 0..s.params.len() {
+        if s.params[i].inner { continue }
+        let .Some(p) = from_groups(s.params[i].plan, input, agg, q, mut s.columns) else { continue }
+        s.params[i].plan = p
+        any = true
+    }
+    if !any { return }
+    let ids: Vec<u64> = g.outputs()
+    s.plan = with_open_grouping(s.plan, .Shared { query: q, ids: ids.clone(), from: ids })
+    s.shared.push(move g)
+}
+
+/// The grouping of `p` that only filters, projections and sorting follow.
+priv fn open_grouping(p: Plan) -> Option<Plan> {
+    match p {
+        .Aggregate { .. } => .Some(p.clone()),
+        .Filter { input, .. } | .Project { input, .. } | .Sort { input, limit: .None, .. } => open_grouping(input),
+        // The first groups may be found without making all of them, unless they have to pass a filter.
+        .Sort { input, .. } | .Cut { input, .. } if filters_first(input) => open_grouping(input),
+        _ => .None,
+    }
+}
+
+priv fn filters_first(p: Plan) -> bool { if p is .Project { input, .. } { filters_first(input) } else { p is .Filter { .. } } }
+
+priv fn with_open_grouping(p: Plan, to: Plan) -> Plan { if p is .Aggregate { .. } { to.clone() } else { p.over([with_open_grouping(p.inputs()[0], to)]) } }
+
+/// `p`, whose aggregates over all rows of a query follow from the groups of `agg` over `input`, made from shared query `q` with those.
+priv fn from_groups(p: Plan, input: Plan, agg: AggInfo, q: u64, mut columns: Vec<ColumnInfo>) -> Option<Plan> {
+    if p is .Project { .. } | .Filter { .. } {
+        let .Some(below) = from_groups(p.inputs()[0], input, agg, q, mut columns) else { return .None }
+        return .Some(p.over([below]))
+    }
+    let .Aggregate { input: rows, agg: mine } = p else { return .None }
+    if mine.keys.len() + mine.sets.len() > 0 { return .None }
+    let a = Alias {}
+    if !has_same_rows(input, rows, columns, mut a) { return .None }
+    let (ids, from): (Vec<u64>, Vec<u64>) = ([], [])
+    let whole = AggInfo { keys: [], aggs: [] }
+    let items: Vec<(u64, exec.Ex)> = []
+    for x in mine.aggs {
+        let kind: exec.AggKind = match x.kind {
+            .Count => .Sum,
+            .Sum | .Min | .Max => x.kind,
+            _ => return .None,
+        }
+        // Each value counts once in its group, but may be in several.
+        if x.distinct && !(x.kind is .Min | .Max) { return .None }
+        let at: Option<u64> = for i in 0..agg.aggs.len() { if is_same_agg(a, agg.aggs[i], x) { break .Some(i) } } else { .None }
+        let .Some(k) = at else { return .None }
+        let g: exec.Agg = agg.aggs[k].clone()
+        let t: exec.Type = columns[g.id].typ
+        if t != columns[x.id].typ { return .None }
+        ids.push(added_column(mut columns, t))
+        from.push(g.id)
+        let part: exec.Ex = exec.Ex.col(ids[ids.len() - 1], t)
+        if x.kind == .Count {
+            // Without groups there are no rows.
+            let id: u64 = added_column(mut columns, t)
+            whole.aggs.push(exec.Agg { id: id, kind: kind, arg: [part] })
+            items.push((x.id, exec.Ex { op: .Coalesce, typ: t, args: [exec.Ex.col(id, t), exec.Ex.int(0)] }))
+        } else {
+            whole.aggs.push(exec.Agg { id: x.id, kind: kind, arg: [part] })
+            items.push((x.id, exec.Ex.col(x.id, t)))
+        }
+    }
+    if whole.aggs.len() == 0 { return .None }
+    let out: Plan = Plan.Aggregate { input: .Shared { query: q, ids: move ids, from: move from }, agg: move whole }
+    .Some(if mine.aggs.any(|x: exec.Agg| -> bool { x.kind == .Count }) { Plan.Project { input: out, items: move items } } else { out })
+}

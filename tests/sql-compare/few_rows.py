@@ -20,7 +20,18 @@ os.mkdir(T + '/none')
 
 
 def small(n):
-    rows = [(i, R.choice([None, '', text(), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS)]), R.randrange(-5, 400), R.randrange(50)) for i in range(n)]
+    """The few rows, or a query over them."""
+    v = rows_of(n)
+    if R.random() < .6: return v
+    return R.choice(['(select distinct * from {})', '(select min(i) i, p, max(a) a, max(b) b from {} group by p)', '(select * from {} where b < 25)', '(select * from {} where i in (select id from t where k < 30))',
+        '(select i, p, a, b from {} union all select i + 100, upper(p), a, b from {} where i < 3)', '(select * from {} order by i limit 7)', "(select v.i, v.p || coalesce(u.n, '') p, v.a, v.b from {} left join u on v.b = u.k + 20)",
+        '(select i, lag(p) over (order by i) p, a, b from {})', '(select i, unnest([p, lower(p), null]) p, a, b from {})']).replace('{}', v) + ' v'
+
+
+def rows_of(n):
+    # Without the first two each row has a text to look for, so that all are looked for in one pass.
+    odd = R.choice([[None, ''], [None], []])
+    rows = [(i, R.choice([*odd, text() or 'b', R.choice(WORDS), R.choice(WORDS), R.choice(WORDS), R.choice(WORDS)]), R.randrange(-5, 400), R.randrange(50)) for i in range(n)]
     values = '(values ' + ', '.join(f"({i}::bigint, {sql(s)}::varchar, {a}::bigint, {b}::bigint)" for i, s, a, b in rows or [(-1, None, 0, 0)]) + ') v(i, p, a, b)'
     if n and R.random() < .7: return values
     f = f'{T}/v{R.randrange(10**9)}.parquet'
@@ -30,6 +41,7 @@ def small(n):
 
 def condition():
     x = R.choice(['t.s', 't.s', 'lower(t.s)', "coalesce(t.s, 'ab')", 't.r', 't.s || t.r'])
+    if R.random() < .3: return R.choice(["{} like '%' || v.p || '%'", "contains({}, v.p)", "{} like v.p || '_%'"]).format(x)
     return R.choice([
         lambda: f"{x} like '%' || v.p || '%'",
         lambda: f"{x} like '%' || v.p || '%'",
@@ -74,13 +86,17 @@ def query():
 
 
 files = lambda q: q.replace('from t', f"from '{T}/t.parquet' t").replace('join u ', f"join '{T}/u.parquet' u ")
-bad, filtered = 0, 0
+bad, filtered, together = 0, 0, 0
 try:
     for i in range(N):
         q = files(query())
         try: want = C.execute(q).fetchall()
+        # DuckDB 2.0.1 fails to bind some filters on `x is null` beside a LIKE.
+        except duckdb.InternalException: continue
         except duckdb.Error as e: want = None
-        filtered += 'filtered by' in subprocess.run([BIN, '--folder', T + '/none', '--stats', q], capture_output=True, text=True, errors='replace', timeout=120).stderr
+        steps = subprocess.run([BIN, '--folder', T + '/none', '--stats', q], capture_output=True, text=True, errors='replace', timeout=120).stderr
+        filtered += 'filtered by' in steps
+        together += 'in one pass' in steps
         count = lambda rows: collections.Counter(rows)
         for more in [], ['--without', 'few-rows']:
             out = f'{T}/out.parquet'
@@ -92,5 +108,5 @@ try:
             if os.path.exists(out): os.remove(out)
 finally:
     shutil.rmtree(T)
-print(f'{N} queries, {filtered} with a filter from the small side, {bad} bad')
+print(f'{N} queries, {filtered} with a filter from the small side, {together} with one pass for all texts, {bad} bad')
 sys.exit(bad > 0)

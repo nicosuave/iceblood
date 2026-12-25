@@ -39,6 +39,7 @@
 - `writers_race.py ICEBLOOD WRITERS`: many processes add one to the same row at once. None may be lost.
 - `sessions.py ICEBLOOD SEED ROUNDS`: long sessions of the server and the shell in which tables and Parquet files change between queries,
   also by other processes, and earlier snapshots are read again, compared with DuckDB. 300 rounds take three minutes.
+- `many_files.py ICEBLOOD SEED ROUNDS`: `COPY` with `PER_THREAD_OUTPUT`, `INSERT` and `INSERT` from the table itself into tables with small target files, so that several grow side by side, with failing rows, signals, results that outgrow `BIGINT` and two writers at once, against DuckDB. The files on disk must be those that the table names. 20 rounds take 1 to 2 minutes.
 - `outside.py ICEBLOOD SEED ROUNDS`: one server queries partitioned tables of about 300 files while other processes insert, delete, update, add, drop, rename, widen and swap columns, or replace the table, against DuckDB. It checks what planning keeps between statements. 40 rounds, about 300 queries.
 - `stopping.py ICEBLOOD S3SIM [WORD]`: Ctrl-C at each request that a `SELECT`, `INSERT`, `DELETE`, `UPDATE`, `MERGE` and `CREATE TABLE AS`
   make to a catalog and a store. Reads must end at once, and what the statement says must be true of the table. It takes two minutes.
