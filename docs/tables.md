@@ -78,6 +78,7 @@ CREATE OR REPLACE TABLE sales.regions PARTITIONED BY (region) AS
 - **Location**: `WITH ('location' = '...')` sets a catalog table's storage root. All other `WITH` entries become [table properties](#table-properties).
 - **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
+- **Collations**: `name VARCHAR COLLATE NOCASE` in `CREATE TABLE`, `ADD COLUMN`, or `ALTER COLUMN ... TYPE` applies a [collation](queries.md#text-time-zones-and-collations) wherever the column is compared. `CREATE TABLE AS` keeps those of its query, also inside lists, maps, and structs. They are stored in the table property `iceblood.collation.<field_id>`, which other engines ignore; the values are stored as written.
 
 ### Partition transforms
 
