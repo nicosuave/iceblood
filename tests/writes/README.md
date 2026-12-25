@@ -19,6 +19,7 @@
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `comments.py ICEBLOOD BUCKET`: `COMMENT ON` in the REST catalog below, which it starts, read back by PyIceberg.
+- `name_case.py ICEBLOOD BUCKET`: tables, views and namespaces of that catalog whose names have capitals, read and changed by names in another case.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
   much and little memory, with every column compared with DuckDB, many of them into tables with small files, several of which grow at once. Inserts that fail in their last rows must leave no file.
