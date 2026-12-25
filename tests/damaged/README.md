@@ -3,7 +3,7 @@
 `damaged.py` changes a few bytes of real files and reads them: Parquet, CSV and JSON by path, ORC and Avro as the data file of an Iceberg
 table, and whole Iceberg tables with one of their files changed, metadata and manifests included. A damaged file has to be an error, or
 to give the rows of the sound one. Where it gives others, DuckDB and Arrow (fastavro for Avro) read it too, as many changes make another
-sound file: a digit in a CSV file, or a value in a page without a checksum.
+sound file: a digit in a CSV file, or a value in a page without a checksum. iceblood runs with `--verify-checksums`.
 
 ```sh
 python3 tests/damaged/damaged.py ./iceblood parquet parquet-testing/data/*.parquet --rounds 20 --seed 1
