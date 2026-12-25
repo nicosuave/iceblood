@@ -9,7 +9,7 @@ In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
 There is no release on npm yet. Pack the `iceblood-wasm` package from a [build of the module](#build-from-source):
 
 ```sh
-node wasm/build.mjs                       # writes dist/iceblood-wasm-0.1.0.tgz
+node wasm/build.mjs                       # writes dist/iceblood-wasm-0.1.1.tgz
 npm install dist/iceblood-wasm-*.tgz
 ```
 
