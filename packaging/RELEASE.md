@@ -4,7 +4,7 @@ The [release workflow](../.github/workflows/release.yml) is started by hand. It 
 
 1. Set the version in `pkg/version/version.blood` and merge that. A published version is never replaced.
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
-3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit of main rather than the newest. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
+3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit, of main or of a branch with fixes for a release, rather than the newest of main. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
 4. Sign, notarize and publish the notebook's Mac app of that run, see below.
 5. PyPI and npm take their packages from the same run: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
 
