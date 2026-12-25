@@ -117,9 +117,15 @@ COPY sales.orders FROM 'orders.parquet';
 - **Large writes & multipart uploads**: Collected rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
 - **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options).
 
-### Page checksums
+### Verifying files
 
-`SET verify_parquet_checksums = true` or `--verify-checksums` compares each page with the CRC-32 in its header, if the writer left one (parquet-java does by default). A page that differs fails the query. It is off by default, as in DuckDB and Arrow: on warm TPC-H and ClickBench queries it adds 3% CPU time over Snappy files on average, up to 17% for some, and 0.4% over Zstandard. Pages of Iceberg data files from the data cache or a store are verified once, then their place is remembered.
+`SET verify_files = true` or `--verify-files` fails a query that reads a damaged value which would otherwise pass:
+
+- **Checksums**: each page is compared with the CRC-32 in its header, if the writer left one (parquet-java does by default). Pages of Iceberg data files from the data cache or a store are compared once, then their place is remembered.
+- **Text**: `VARCHAR` columns have to be UTF-8, in ORC and Avro files too.
+- **Decimals**: values of Parquet files have to fit the precision of their column, if that is at most 18 digits. In dictionaries they always have to.
+
+It is off by default. On warm TPC-H and ClickBench queries checksums add 3% CPU time over Snappy files on average, up to 17% for some, and 0.4% over Zstandard. The check for UTF-8 adds 7 to 30% to scans of text, that of decimals up to 20% to scans of uncompressed pages without a dictionary. DuckDB and Arrow don't verify checksums by default either, but DuckDB always refuses text that isn't UTF-8.
 
 ### Reader limits
 
