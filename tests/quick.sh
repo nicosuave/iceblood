@@ -30,6 +30,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
+sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200

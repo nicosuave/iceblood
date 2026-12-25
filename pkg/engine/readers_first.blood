@@ -1,0 +1,200 @@
+/// Semi-join reduction of a materialized grouping by joins in several regions: a CTE that every branch of a UNION ALL joins to
+/// facts of its own, as `best_ss_customer` in TPC-DS Q23. Each branch's other inputs are joined first and materialized, and the
+/// grouping then runs once for the union of their keys. This is the supplementary magic set of Mumick et al. (SIGMOD 1990), with
+/// the choice left to estimates as in Seshadri et al. (SIGMOD 1996). [[readers_keys]] does the same for readers in one region.
+namespace engine
+
+/// The readers' joins may give this share of the rows that the grouping reads, all together. Materializing them costs little then,
+/// even if their keys turn out to be too many.
+priv const FEW_FIRST: f64 = 0.05
+
+/// The join of a reader's region that can go before the shared grouping.
+priv struct FirstPart {
+    /// The region's output columns, which identify it.
+    priv whose: Vec<u64>,
+    /// Its parts without the readers.
+    priv first: Region,
+    /// The region over the result of `first`, whose place among its parts is the last.
+    priv rest: Region,
+}
+
+/// A grouping's reader: one of its columns, the column of [[FirstPart.first]] that it must equal, and the reader's region.
+priv struct KeyRead {
+    priv whose: Vec<u64>,
+    priv of: u64,
+    priv from: u64,
+}
+
+/// `p` with the joins that restrict shared groupings run, and these groupings run for the keys found.
+priv fn readers_first(mut r: Runner, p: Plan, pool: objstore.Pool) -> Plan needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let regions: Vec<Region> = []
+    let parts: Vec<FirstPart> = []
+    let wanted: Vec<(u64, Vec<KeyRead>)> = []
+    for q in 0..r.shared.len() {
+        if r.made[q] is .Some(_) || !r.once[q] || r.uses[q] < 2 || !is_grouped(r.shared[q]) { continue }
+        if regions.len() == 0 { regions_in(p, mut regions) }
+        let .Some((some, keys)) = keys_first(mut r, regions, q) else { continue }
+        for x in some { if !parts.any(|y: FirstPart| -> bool { y.whose == x.whose }) { parts.push(x.clone()) } }
+        wanted.push((q, move keys))
+    }
+    if wanted.len() == 0 { return p.clone() }
+    let sides: Vec<UnionSide> = []
+    let found: Vec<(Region, Vec<Keys>)> = [(x.first.clone(), []) for x in parts]
+    let _ = branch_sides(mut r, found, mut sides, pool)?
+    while sides.any(|x: UnionSide| -> bool { x.done is .None }) { next_round(mut r, mut sides, pool)? }
+    let jobs: Vec<(Pipe, exec.Finish)> = []
+    for x in parts { jobs.push((run_region(mut r, x.first, [], pool)?, .Collect { ids: x.first.ids.clone() })) }
+    let made: Vec<u64> = finish_all(mut r, jobs, pool)?
+    for (q, keys) in wanted {
+        let plan: Plan = r.shared[q].clone()
+        let ks: Vec<Keys> = []
+        let done: Vec<u64> = []
+        for k in keys {
+            if done.contains(k.of) { continue }
+            done.push(k.of)
+            let from: Vec<(u64, u64)> = []
+            for x in keys { if x.of == k.of { for i in 0..parts.len() { if parts[i].whose == x.whose && !from.contains((made[i], x.from)) { from.push((made[i], x.from)) } } } }
+            let some: Vec<Keys> = union_of(mut r, plan, k.of, from, pool)?
+            let all: Option<tabular.ColumnStats> = r.known.lookup(key_column(plan, k.of))
+            for x in some { if all is .None || all is .Some(s) && x.count <= s.distinct * FEW_KEYS { ks.push(x.clone()) } }
+        }
+        r.trace.push("shared $q after the joins that its ${r.uses[q]} readers restrict it by")
+        let _ = shared_table(mut r, q, ks, pool)?
+    }
+    with_parts_first(p, parts, made)
+}
+
+/// The column that grouping `p` has in output column `f`, before HAVING drops some of its values.
+priv fn key_column(p: Plan, f: u64) -> u64 {
+    match p {
+        .Filter { input, .. } => key_column(input, f),
+        .Project { input, items } => {
+            for (id, e) in items { if id == f { return if e.op == .Col { key_column(input, e.v.to_u64()) } else { f } } }
+            f
+        }
+        .Aggregate { agg, .. } => {
+            for (id, e) in agg.keys { if id == f && e.op == .Col { return e.v.to_u64() } }
+            f
+        }
+        _ => f,
+    }
+}
+
+/// `p` with the results `made` of `parts` in their regions.
+priv fn with_parts_first(p: Plan, parts: Vec<FirstPart>, made: Vec<u64>) -> Plan {
+    let q: Plan = p.over([with_parts_first(x, parts, made) for x in p.inputs()])
+    let .Region { inner: reg } = q else { return q }
+    for i in 0..parts.len() {
+        if parts[i].whose != reg.ids { continue }
+        let rest: Region = parts[i].rest.clone()
+        rest.parts.push(.Stored { table: made[i], ids: parts[i].first.ids.clone() })
+        return .Region { inner: rest }
+    }
+    q
+}
+
+priv fn regions_in(p: Plan, mut out: Vec<Region>) {
+    if p is .Recurse { .. } { return }
+    if p is .Region { inner } { out.push(inner.clone()) }
+    for x in p.inputs() { regions_in(x, mut out) }
+}
+
+/// The joins to run before shared grouping `q`, and for each of its columns that all readers restrict, what it must equal. `.None`
+/// unless every reader is an input of one of `regions`, more than one, and these joins are expected to be small.
+priv fn keys_first(mut r: Runner, regions: Vec<Region>, q: u64) -> Option<(Vec<FirstPart>, Vec<KeyRead>)> {
+    let parts: Vec<FirstPart> = []
+    // By reader: the columns that it must equal.
+    let sides: Vec<Vec<KeyRead>> = []
+    for reg in regions {
+        let some: Vec<Plan> = reg.parts.clone()
+        for h in reg.hung { some.push(h.plan.clone()) }
+        if !some.any(|x: Plan| -> bool { read_by(x) is .Some((k, _)) && k == q }) { continue }
+        let x: FirstPart = first_part(r, reg)?
+        for i in 0..some.len() {
+            let .Some((k, columns)) = read_by(some[i]) else { continue }
+            if k != q { continue }
+            let pairs: Vec<exec.Ex> = part_pairs(reg)
+            if i >= reg.parts.len() {
+                let j: JoinInfo = reg.hung[i - reg.parts.len()].join.clone()
+                if j.null_aware || j.keeps_right() { return .None }
+                pairs.append_cloned(j.on)
+            }
+            let classes: Vec<Vec<u64>> = equal_columns(pairs)
+            let mine: Vec<KeyRead> = []
+            for (id, f) in columns {
+                for c in classes {
+                    if !c.contains(id) { continue }
+                    for a in c { if x.first.ids.contains(a) && r.columns[a].typ == r.columns[f].typ {
+                        mine.push(KeyRead { whose: reg.ids.clone(), of: f, from: a })
+                        break
+                    } }
+                }
+            }
+            sides.push(move mine)
+        }
+        parts.push(move x)
+    }
+    if parts.len() < 2 || sides.len() != r.uses[q] { return .None }
+    let was: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let few: bool = gives_few(mut r, q, parts)
+    r.known = move was
+    if !few { return .None }
+    // Every reader has to restrict a column for the keys to be complete.
+    let out: Vec<KeyRead> = []
+    for f in r.shared[q].outputs() {
+        let some: Vec<KeyRead> = []
+        for side in sides { for k in side { if k.of == f {
+            some.push(k.clone())
+            break
+        } } }
+        if some.len() == sides.len() { out.append_cloned(some) }
+    }
+    if out.len() == 0 { .None } else { .Some((move parts, move out)) }
+}
+
+/// Whether the joins of `parts` are expected to give few rows beside those that shared query `q` reads.
+priv fn gives_few(mut r: Runner, q: u64, parts: Vec<FirstPart>) -> bool {
+    let plan: Plan = r.shared[q].clone()
+    let read: f64 = reading(mut r, plan)
+    let rows: f64 = 0.0
+    for x in parts { rows += rows_grouped(mut r, .Region { inner: x.first.clone() }) }
+    rows <= read * FEW_FIRST
+}
+
+/// The equalities among the parts of `reg`. Those with a column of a hung input hold only once that is joined.
+priv fn part_pairs(reg: Region) -> Vec<exec.Ex> {
+    let late: Vec<u64> = []
+    for h in reg.hung { late.append_copy(h.plan.outputs()) }
+    [e.clone() for e in reg.all if !e.touches(late)]
+}
+
+/// The join of the parts of `reg` that read only base tables, if equalities connect them all, and the region over its result.
+priv fn first_part(r: Runner, reg: Region) -> Option<FirstPart> {
+    let known: Map<u64, bool> = Map.new()
+    let first: Vec<Plan> = []
+    let rest: Vec<Plan> = []
+    for x in reg.parts { if reads_only_tables(r, x, mut known) { first.push(x.clone()) } else { rest.push(x.clone()) } }
+    // A single scan is pruned by what the others find, so it isn't worth materializing without a filter.
+    if first.len() < 2 && !first.any(|x: Plan| -> bool { x is .Scan { filter, .. } && filter.len() > 0 }) { return .None }
+    let mine: Vec<u64> = []
+    for x in first { mine.append_copy(x.outputs()) }
+    let all: Vec<exec.Ex> = [e.clone() for e in reg.all if e.within(mine)]
+    let classes: Vec<Vec<u64>> = equal_columns(all)
+    let met: Vec<u64> = first[0].outputs()
+    let left: Vec<Plan> = first[1..].to_vec()
+    while left.len() > 0 {
+        let next: Vec<Plan> = []
+        for x in left {
+            let ids: Vec<u64> = x.outputs()
+            if classes.any(|c: Vec<u64>| -> bool { c.any(|a: u64| -> bool { met.contains(a) }) && c.any(|a: u64| -> bool { ids.contains(a) }) }) { met.append_copy(ids) } else { next.push(x.clone()) }
+        }
+        if next.len() == left.len() { return .None }
+        left = move next
+    }
+    let later: Vec<exec.Ex> = [e.clone() for e in reg.all if !e.within(mine)]
+    let needed: Vec<u64> = reg.ids.clone()
+    for e in later { needed.append_copy(e.column_list()) }
+    for h in reg.hung { for e in h.join.on { needed.append_copy(e.column_list()) } }
+    let ids: Vec<u64> = [id for id in mine if needed.contains(id)]
+    .Some(FirstPart { whose: reg.ids.clone(), first: Region { parts: move first, hung: [], all: move all, ids: move ids }, rest: Region { parts: move rest, hung: reg.hung.clone(), all: move later, ids: reg.ids.clone() } })
+}

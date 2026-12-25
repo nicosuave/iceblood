@@ -53,6 +53,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `sliding.py BIN SEED N`: window calls over frames that move along with the row, short and long, in one and in many partitions, against DuckDB. Run it on a build of tiny.sh too.
 - `toprank.py BIN SEED N`: windows of which only low ranks are kept, against DuckDB. `leaders.py BIN SEED N`: the first row of each partition, where any of those that tie will do. Its tables are small, so run it with a build of tiny.sh.
 - `windows.py BIN SEED N`: window calls of all kinds, against DuckDB. For the parallel sort, build with a small SPLIT_ROWS in pkg/exec/sort.blood.
+- `branches.py BIN SEED N`: `CASE`, `COALESCE`, `AND`, `OR` and `IN` lists nested in each other, with constant arms and texts of several columns, as results, filters, group keys and inputs of aggregates by few groups, and `DISTINCT` aggregates and extrema over frames with `EXCLUDE`, against DuckDB.
 - `frames.py BIN SEED N`: quantiles, `mode`, `DISTINCT` lists and other aggregates over random `ROWS`, `RANGE` and `GROUPS` frames, with constant offsets, offsets from columns, `EXCLUDE` and `FILTER`, against DuckDB. `mode` is checked against the frame's list, as DuckDB doesn't settle ties. Run it on a build of tiny.sh too.
 - `stacked_windows.py BIN SEED N`: chains of windows over wide rows that read few of the columns, with memory limits and `COPY`, against DuckDB and `--without narrow-windows`. Run it on a build of tiny.sh too. `stacked_windows_speed.py BIN [MEMORY_MB [ROWS]]` times three of them where the rows spill.
 - `window_keys.py BIN SEED N`: windows joined to a few keys of their partitions, by joins, `IN` and `IS NOT DISTINCT FROM`, against DuckDB and `--without keys`. Run it on a build of tiny.sh too.
@@ -85,6 +86,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `days_mk.py OUT`: 6M rows over 98 days in three layouts, for timing scans that a small relation of dates bounds.
 - `scattered.py BIN SEED N`: joins on keys far apart, such as random numbers, times and texts. A build of `tiny.sh` filters by them with a Bloom filter from 17 keys on.
 - `apart.py BIN SEED N`: WITH queries that are nearly a table, each read in several places, with and without `--without apart`.
+- `readers_first.py BIN SEED N`: queries below `UNION ALL`, `FULL JOIN` or a limit that each join one CTE's grouping to filtered facts of their own, against DuckDB, with and without `--without split-unions`.
 - `matches_first.py BIN SEED N`: a large grouping left joined to two others of which a filter needs a match in one or either, with anti joins, `HAVING`, null and text keys, against DuckDB, and how many looked up matches among ungrouped rows
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.

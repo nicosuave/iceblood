@@ -25,7 +25,7 @@ def duck(q):
     except Exception as e: return ("ERR",str(e).split("\n")[0])
 def both(q): return ice(q),duck(q)
 T=[]
-for v in (2,2) if "--v2" in sys.argv else (2,3): # rest_catalog.py takes no version 3
+for v in (2,2) if "--v2" in sys.argv else (2,3): # --v2: for catalogs without version 3
     for part in ("","partitioned by (g)","partitioned by (bucket(4, id), truncate(1, s))"):
         n=f"t{v}{len(T)}"; T.append(n)
         r=ice(f"create table {n} (id bigint, g int, x bigint, s varchar, d decimal(10,2), l int[]) {part} with ('format-version'='{v}')"); assert r[0]=="OK",r
