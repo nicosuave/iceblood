@@ -479,12 +479,13 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
 | `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
 
-### Benchmarks
+### Benchmarks and fuzzing
 
 | Package | Responsibility |
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
+| `apps/fuzz` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests (see [Verification](verification.md#fuzzing)) |
 
 <!-- the site ends here -->
 
