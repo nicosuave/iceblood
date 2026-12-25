@@ -6,11 +6,13 @@ iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg ta
 
 Geometric mean time per query (lower is better), and the number of queries on which iceblood is faster:
 
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood** | **961 ms** | **232 ms** |
-| DuckDB | 1,626 ms (iceblood 1.7x faster, on 22 of 22) | 1,099 ms (iceblood 4.7x faster, on 22 of 22) |
-| ClickHouse | 2,920 ms (iceblood 3.0x faster, on 22 of 22) | 1,139 ms (iceblood 4.9x faster, on 22 of 22) |
+| **iceblood 9163e068** | **961 ms** | **232 ms** |
+| DuckDB 2.0.1 | 1,626 ms (iceblood 1.7x faster, on 22 of 22) | 1,099 ms (iceblood 4.7x faster, on 22 of 22) |
+| ClickHouse 26.12.4.14 | 2,920 ms (iceblood 3.0x faster, on 22 of 22) | 1,139 ms (iceblood 4.9x faster, on 22 of 22) |
 
 - **Regressions**: none.
 - **Smallest margins vs. DuckDB**: cold Q15 (1.22x), Q4 (1.24x), Q6 (1.27x); warm Q1 (1.96x), Q12 (2.86x), Q4 (3.34x). Vs. ClickHouse: cold Q13 (2.04x), Q9 (2.11x), Q8 (2.54x); warm Q9 (2.31x), Q13 (2.46x), Q1 (3.16x).
@@ -24,7 +26,7 @@ Geometric mean time per query (lower is better), and the number of queries on wh
 |---|---|
 | Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
 | Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
-| Versions | iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Versions | iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 |
 | Threads | iceblood 3, DuckDB and ClickHouse 12 |
 | Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
 | Runs per query | 2 cold processes, 3 warm runs; median reported (lower of two) |
@@ -35,6 +37,8 @@ Geometric mean time per query (lower is better), and the number of queries on wh
 - Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
 
 ## Per-query results
+
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

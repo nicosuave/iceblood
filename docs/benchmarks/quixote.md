@@ -7,6 +7,8 @@ stores nor Iceberg tables, so this comparison excludes both.
 
 How many times faster iceblood is than each engine (geometric mean of the engine's time divided by iceblood's; below 1x iceblood is slower), and the number of queries on which iceblood is slower, over the queries that both engines answer:
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Suite | vs. Quixote, first run | vs. Quixote, warm | vs. Quixote, warm, iceblood's data cache off | vs. DuckDB, first run | vs. DuckDB, warm |
 |---|---:|---:|---:|---:|---:|
 | TPC-H SF1 | 1.14x (6 of 22) | 2.02x (0 of 22) | 1.11x (8 of 22) | 1.75x (0 of 22) | 2.98x (0 of 22) |
@@ -15,8 +17,9 @@ How many times faster iceblood is than each engine (geometric mean of the engine
 | TPC-DS SF10 | 2.92x (3 of 94) | 4.58x (0 of 94) | 3.00x (4 of 94) | 1.94x (1 of 99) | 2.89x (0 of 99) |
 
 - **Hardware**: these results hold for 4 x86 cores and this harness. In Quixote's own benchmark suite on an Apple M5 Pro laptop (18 threads, TPC-H SF10, iceblood
-  2bb1fd09), first-run speedup is 0.85x vs. Quixote 0.5.1 (slower on 19 of 22) and 0.77x vs. its main branch (20 of 22); warm, iceblood is faster
-  with its data cache and slower without it.
+  2bb1fd09), first-run speedup with opened scans is 0.82x vs. Quixote 0.5.1 and 0.77x vs. its main branch at aed2abd9 (slower on 20 of 22).
+  Without opened scans it is 0.85x vs. 0.5.1 (slower on 19 of 22). Warm, iceblood is faster with its data cache and slower without it. Both Quixote builds are
+  from source; the tables here use the PyPI package. See [Methodology](methodology.md#local-parquet-laptop).
 - **Data cache**: iceblood keeps data file contents in memory between runs of a process; Quixote and DuckDB reread local files from the OS page cache. Most of
   the warm lead over Quixote on TPC-H is due to this cache.
 - **Slower than Quixote, TPC-H SF10 first run**: Q1 (0.89x), Q12 (0.91x), Q13 (0.93x), Q16 (0.94x), Q2 (0.96x), Q5 (0.99x).
@@ -49,6 +52,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF1
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 74 | 47 | 63 | 57 | 74 | 54 | 94 | 80 |
@@ -76,6 +81,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF10
 
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 578 | 383 | 531 | 534 | 516 | 468 | 822 | 739 |
@@ -102,6 +109,8 @@ Milliseconds, first run and warm.
 | Q22 | 134 | 64 | 129 | 118 | 164 | 147 | 269 | 234 |
 
 ### TPC-DS SF1
+
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -206,6 +215,8 @@ Milliseconds, first run and warm.
 | Q99 | 16 | 12 | 15 | 16 | 45 | 41 | 29 | 27 |
 
 ### TPC-DS SF10
+
+Versions: iceblood d0fc1b74, Quixote 0.5.1, DuckDB 2.0.1 · [Methodology](methodology.md#local-parquet-x86)
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
