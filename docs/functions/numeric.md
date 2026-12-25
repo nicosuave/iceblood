@@ -391,9 +391,9 @@ SELECT isnan('NaN'::DOUBLE);  -- true
 
 ### isinf
 
-`isinf(x DOUBLE) → BOOLEAN`
+`isinf(x DOUBLE | DATE | TIMESTAMP) → BOOLEAN`
 
-Whether `x` is positive or negative infinity. False for every date and timestamp, since these have no infinities here, unlike in DuckDB.
+Whether `x` is positive or negative infinity. Dates and timestamps can be [infinite](datetime.md#infinite-dates-and-timestamps) too.
 
 ```sql
 SELECT isinf('-Infinity'::DOUBLE);  -- true
@@ -401,9 +401,9 @@ SELECT isinf('-Infinity'::DOUBLE);  -- true
 
 ### isfinite
 
-`isfinite(x DOUBLE) → BOOLEAN`
+`isfinite(x DOUBLE | DATE | TIMESTAMP) → BOOLEAN`
 
-Whether `x` is neither infinite nor `NaN`. True for every date and timestamp.
+Whether `x` is neither infinite nor `NaN`.
 
 ```sql
 SELECT isfinite(5.5);  -- true
