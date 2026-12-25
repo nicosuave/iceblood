@@ -59,6 +59,8 @@ CHANGES=[
  ('merge half',f'merge into t using (select l_orderkey+(case when l_orderkey%4=0 then 1000000000 else 0 end) as k2, l_linenumber as n2, l_partkey as p2, l_comment as c2, l_shipdate as d2 from {L} where l_orderkey%2=0) x on k=k2 and n=n2 when matched and p2%5=0 then delete when matched then update set note=\'merged \'||c2, p=p2+1 when not matched then insert (k, n, p, d, note) values (k2, n2, p2, d2, c2)',True,[]),
  ('merge all',f'merge into t using (select l_orderkey as k2, l_linenumber as n2, l_suppkey as s2 from {L}) x on k=k2 and n=n2 when matched then update set s=s2+1',True,[]),
 ]
+# Which of a group's rows has the lowest rowid depends on how each engine laid the table out: only the group's columns are compared.
+KEPT={'delete duplicates':['k','mode']}
 CHILD='''
 import sys,time,duckdb,os
 lake,limit,tmp,sql,db=sys.argv[1:]; c=duckdb.connect(db or ':memory:'); c.execute("set threads=4; set enable_progress_bar=false")
@@ -152,7 +154,7 @@ try:
                         drop('b.db*')
                         if full: shutil.copy(f'{home}/kept.db',f'{home}/b.db')
                         duck(theirs,10000,f'{home}/b.db')
-                    right=mark('t',db=f'{home}/b.db')
+                    right=mark(f"(select {', '.join(KEPT.get(name,['*']))} from t)",db=f'{home}/b.db')
                 z=ours(f"copy t to '{home}/a.parquet' (format parquet)",0); assert not z['error'],z
                 note=compare(mark(reader(f'{home}/a.parquet'),right[0]),right); bad=unsorted(f'{home}/t/data',by) if by else []
                 if bad: note+=f' NOT SORTED: {bad[:3]}'
