@@ -27,7 +27,7 @@ As of 25 December 2026. How the protocol works, what of it is final, who support
 | 2025-03-26 | Final, superseded | `initialize`; batches of messages | A client gets 2025-11-25 offered |
 | 2024-11-05 | Final, superseded | `initialize`; HTTP with a separate SSE endpoint | The same |
 
-The draft after 2026-07-28 changes client identification for OAuth and restores some `_meta` fields; nothing in it concerns this server.
+The draft after 2026-07-28 changes client identification for OAuth and restores some `_meta` fields; the first concerns [clients and providers](#authorization), not this server.
 
 A server may serve both generations on one endpoint. A request whose `_meta` has a protocol version is of the current one, and `initialize` begins an earlier one.
 
@@ -84,7 +84,20 @@ A skill is a directory with a `SKILL.md`: a name, a description that says when t
 
 ## Authorization
 
-OAuth 2.1 is a SHOULD for HTTP and doesn't apply to stdio, where credentials come from the environment. A server may use a scheme of its own. iceblood keeps the static bearer token of its other interfaces, `ICEBLOOD_TOKEN`: it is no authorization server, and one in front of it can translate. Clients that only do OAuth, such as the connectors of claude.ai, need such a proxy.
+OAuth 2.1 is a SHOULD for HTTP and doesn't apply to stdio, where credentials come from the environment. A server may use a scheme of its own, and the static `ICEBLOOD_TOKEN` is one. Connectors of claude.ai [sign in with OAuth](https://claude.com/docs/connectors/building/authentication), so `iceblood serve` can be a resource server too. It isn't an authorization server.
+
+| Requirement | iceblood |
+|---|---|
+| Protected resource metadata (RFC 9728), a MUST | At `/.well-known/oauth-protected-resource` and with `/mcp` behind it. claude.ai uses the first authorization server, and `resource` has to be the URL that the user entered |
+| 401 with `WWW-Authenticate: Bearer resource_metadata=…` | Yes, with `scope` |
+| Audience validation (RFC 8707), a MUST | `aud` has to contain the public address of `/mcp` or an `--oauth-audience` |
+| Insufficient scope: 403 with `error`, `scope`, `resource_metadata` | Yes. `scope` lists all that are needed, as clients replace their token |
+| Token types | JWTs (RFC 9068), also those that Keycloak and Entra ID type as `JWT`. No introspection (RFC 7662), which would need a secret and a request for each token |
+| Authorization server metadata | RFC 8414, then OpenID Connect discovery, only for `jwks_uri`. `issuer` has to match |
+
+- **Scopes in the 401**: the specification suggests the fewest scopes at first and more with a 403. iceblood names both if the server allows changes: a client that registers itself with Keycloak is limited to the scopes it named then, and its later request for `iceblood.write` fails with `invalid_scope`.
+- **Missing `sub`**: RFC 9068 requires it, but Keycloak 26 leaves it out of tokens requested without `openid` by clients that name their scopes. The session (`sid`) then owns the tasks, or the token itself.
+- **Registration** is between the client and the provider. claude.ai uses a client ID metadata document if the provider announces them, then dynamic registration, then an ID entered by hand.
 
 ## Other parts
 

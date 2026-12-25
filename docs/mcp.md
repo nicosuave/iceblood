@@ -25,6 +25,8 @@ ICEBLOOD_TOKEN=secret iceblood serve --notebooks /srv/notebooks
 claude mcp add --transport http iceblood http://127.0.0.1:8123/mcp --header "Authorization: Bearer secret"
 ```
 
+Connectors on claude.ai sign in with [OAuth](#oauth) instead.
+
 ## Tools
 
 | Tool | Offered | Description |
@@ -66,16 +68,37 @@ A call that takes longer than 5 s becomes a [task](https://github.com/modelconte
 
 Cancelling a call or task, or closing its connection, cancels the query.
 
+## OAuth
+
+`iceblood serve` accepts access tokens of an OAuth 2.1 or OpenID Connect provider at `/mcp`, such as Keycloak, Auth0, Okta, or Entra ID. It publishes where to get them, so a client needs only the address:
+
+```sh
+iceblood serve --listen 127.0.0.1:8123 --allow-writes \
+  --oauth-issuer https://auth.example.com/realms/data --public-url https://sql.example.com
+```
+
+Here a reverse proxy serves `https://sql.example.com` and forwards to port 8123; `--cert` and `--key` do without one. The connector's URL on claude.ai is `https://sql.example.com/mcp`, exactly as in `--public-url`.
+
+Set up at the provider:
+
+- **Client**: let clients register themselves (dynamic registration or client ID metadata documents), or register one and enter its ID in the connector's advanced settings. The redirect URI of claude.ai is `https://claude.ai/api/mcp/auth_callback`.
+- **Audience**: tokens need `https://sql.example.com/mcp` in `aud`. Keycloak adds it with an audience mapper in the client scope. If the provider has names of its own, pass them with `--oauth-audience`.
+- **Scopes**: `iceblood.read` for all requests, and `iceblood.write` for `execute`, for notebook edits, and for notebook runs that change tables. The provider decides who gets which. `iceblood.write` includes the other and allows nothing that `--allow-writes` or `--notebooks` doesn't.
+
+Tokens have to be JWTs signed with RSA or with ECDSA on P-256 or P-384; opaque tokens are refused. The signature, `iss`, `aud`, `exp`, and `nbf` are checked with the provider's public keys, which are fetched every 10 minutes and count for an hour if it can't be reached. A revoked token therefore works until it expires, so give tokens short lives. `HTTPS_PROXY` and `AWS_CA_BUNDLE` apply to these requests.
+
+All users read with the credentials of the server's catalogs: scopes separate reading from writing, not tables. Users can't see each other's [tasks](#long-queries). `ICEBLOOD_TOKEN` still works at `/mcp` if set, and is the only token for the [other interfaces](protocol.md).
+
 ## Security
 
 - **Rights** are those of [`iceblood serve`](server.md#security): without `--allow-writes` nothing changes tables, and without `--allow-paths` statements can only name tables. The model can read all that the credentials of the attached catalogs can. Give it a read-only role where that is too much.
 - **Notebooks**: `--notebooks` allows writing notebook files, also without `--allow-writes`. Paths outside the directory, hidden files, and symbolic links are refused.
 - **Content of tables is untrusted**: a value can contain text that tries to instruct the model. Don't combine `--allow-writes` with data that others can write unless the client asks before each `execute`.
-- **HTTP**: a token is required beyond the loopback interface. `/mcp` refuses requests of web pages from other origins, with a token as well. There is no OAuth: clients that support nothing else, such as connectors on claude.ai, need a proxy that adds it.
+- **HTTP**: a token is required beyond the loopback interface. `/mcp` refuses requests of web pages from other origins, with a token as well. For users of their own, see [OAuth](#oauth).
 
 ## Options
 
-`iceblood mcp` takes the [options of `iceblood serve`](server.md#server-options) except `--listen`, `--cert`, and `--key`. It runs 4 queries at once by default (`--queries`), in processes of their own: a query that crashes or runs out of memory fails without ending the server. Messages go to standard error.
+`iceblood mcp` takes the [options of `iceblood serve`](server.md#server-options) except `--listen`, `--cert`, `--key`, and those for OAuth. It runs 4 queries at once by default (`--queries`), in processes of their own: a query that crashes or runs out of memory fails without ending the server. Messages go to standard error.
 
 ## Protocol versions
 

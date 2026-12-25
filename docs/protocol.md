@@ -170,7 +170,7 @@ A failed request answers with a status of 400 or more and JSON:
 | 400 | `22003` | A number doesn't fit. Results hold up to 38 digits |
 | 400 | `22000` | A value isn't what a function or a cast takes, or something is divided by zero |
 | 400 | `25001` | `POST /v1/transaction` with an `Iceblood-Transaction` header |
-| 401 | `28000` | The token is missing or wrong |
+| 401 | `28000` | The token is missing or wrong. Tokens of an [identity provider](mcp.md#oauth) count only at `/mcp` |
 | 403 | `28000` | No token is configured, and the request has a non-loopback `Host`, a foreign `Origin`, or a cross-site `Sec-Fetch-Site`. At `/mcp`, a foreign `Origin` with a token too |
 | 403 | `25006` | The statement changes a table or begins a transaction, and the server was started without `--allow-writes` |
 | 400 | `42P02` | The query has a parameter without a value |

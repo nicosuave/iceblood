@@ -67,6 +67,23 @@ def fits(v, s):
     return kind is not list or "items" not in s or all(fits(x, s["items"]) for x in v)
 
 
+def together(folder, books):
+    """Several servers with one directory of notebooks, as each client starts its own."""
+    all = [Stdio("--folder", folder, "--notebooks", books) for _ in range(3)]
+    at, won, made = os.path.join(books, "shared.sql"), [], []
+    open(at, "w").write("SELECT 0;\n")
+
+    def ask(name, args): return [r["result"] for r in [c.wait(n) for c, n in [(c, c.begin("tools/call", described({"name": name, "arguments": args(i)}))) for i, c in enumerate(all)]]]
+    for k in range(20):
+        v = data(all[0].tool("read_notebook", notebook="shared.sql"))["version"]
+        r = ask("edit_notebook", lambda i: {"notebook": "shared.sql", "version": v, "edits": [{"op": "insert", "kind": "sql", "text": f"SELECT {k * 10 + i}"}]})
+        won.append(sum(not x.get("isError") for x in r))
+        made.append(sum(not x.get("isError") for x in ask("create_notebook", lambda i: {"notebook": f"new{k}.sql", "cells": [{"kind": "sql", "text": f"SELECT {i}"}]})))
+    check("of several servers one edits a version", won == [1] * 20 and open(at).read().count("SELECT") == 21, (won, open(at).read()))
+    check("and one makes a notebook", made == [1] * 20, made)
+    for c in all: c.close()
+
+
 def stdio(folder, books):
     c = Stdio("--folder", folder, "--allow-writes", "--notebooks", books)
     r = c.call("server/discover")["result"]
@@ -84,6 +101,9 @@ def stdio(folder, books):
     use("execute", sql="CREATE TABLE orders AS SELECT a AS id, a % 3 AS region, a * 1.5 AS total FROM range(50) t(a)")
     r = data(use("query", sql="SELECT id, total, DATE '2026-01-31' AS d, NULL AS n, 'a\"b' AS s, 12345678901234567 AS big FROM orders ORDER BY id DESC", max_rows=2))
     check("values", r["rows"] == [[49, "73.5", "2026-01-31", None, 'a"b', "12345678901234567"], [48, "72.0", "2026-01-31", None, 'a"b', "12345678901234567"]] and r["truncated"], r)
+    odd = 'x\n{"jsonrpc":"2.0","id":99,"result":{}}\r\n\u2028\u202e</script>\x1b[31m'
+    r = data(use("query", sql="SELECT '" + odd + "' AS \"" + odd.replace('"', '""') + '"'))
+    check("texts and names stay data", r["rows"] == [[odd]] and r["columns"][0]["name"] == odd and not [m for m in c.other if m.get("id") == 99], r)
     r = data(use("query", sql="SELECT id FROM orders LIMIT 100")); check("100 rows by default", r["row_count"] == 50 and not r["truncated"], r)
     r = data(use("query", sql="SELECT repeat('x', 3000) AS s FROM orders")); check("long texts and results are cut", r["truncated"] and len(json.dumps(r)) < 80_000 and len(r["rows"][0][0]) < 2100, r)
     r = data(use("list_tables")); check("tables", r["tables"] == ["orders"], r)
@@ -206,9 +226,31 @@ def http_part(folder):
         p.kill(); p.wait()
 
 
+def without_token(folder):
+    """Web pages can reach a server on their user's machine, by other names for it too, and mustn't get anything from it."""
+    with socket.socket() as x: x.bind(("127.0.0.1", 0)); port = x.getsockname()[1]
+    p = subprocess.Popen([BIN, "serve", "--no-init", "--folder", folder, "--listen", f"127.0.0.1:{port}"], env={**os.environ, "ICEBLOOD_TOKEN": ""})
+
+    def status(**h):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        c.request("POST", "/mcp", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}), {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-11-25", **{k.replace("_", "-"): v for k, v in h.items()}})
+        try: return c.getresponse().status
+        finally: c.close()
+
+    try:
+        for _ in range(100):
+            try: socket.create_connection(("127.0.0.1", port)).close(); break
+            except OSError: time.sleep(.05)
+        for what, want, h in [("without a token", 200, {}), ("another name for this machine", 403, dict(Host=f"evil.example:{port}")), ("a page of another site", 403, dict(Origin="https://evil.example")), ("a page without an origin", 403, dict(Origin="null")),
+                              ("a page of another port", 403, dict(Origin=f"http://127.0.0.1:{port + 1}")), ("a cross-site request", 403, dict(Sec_Fetch_Site="cross-site")), ("localhost", 200, dict(Host=f"localhost:{port}"))]:
+            st = status(**h); check(f"{what}: {want}", st == want, st)
+    finally:
+        p.kill(); p.wait()
+
+
 with tempfile.TemporaryDirectory() as d:
     folder, books = os.path.join(d, "tables"), os.path.join(d, "books")
     os.mkdir(folder); os.mkdir(books)
-    stdio(folder, books); http_part(folder)
+    stdio(folder, books); together(folder, books); http_part(folder); without_token(folder)
 print(f"{failed} wrong" if failed else "all right")
 sys.exit(1 if failed else 0)

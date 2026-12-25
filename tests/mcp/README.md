@@ -5,6 +5,11 @@ current revision of the protocol and in 2025-11-25: tools and their schemas, err
 digests, tasks, progress, cancelling, notebooks and the ways out of their directory, HTTP headers, origins, and clients that
 leave. It needs nothing but Python and takes under a minute. `tests/quick.sh` runs it.
 
+`oauth.py ICEBLOOD` has an identity provider of its own and asks `/mcp` with its access tokens: signatures, issuers, audiences,
+times, scopes, tasks of others, and providers that are down, lie, or change their keys (`--slow`, half a minute). It needs
+`openssl`, takes 6 s, and is in `quick.sh` too. Signing in was tried by hand against Keycloak 26.4.7 with the client of the
+TypeScript SDK.
+
 The protocol's own tests run against a server too:
 
 ```sh

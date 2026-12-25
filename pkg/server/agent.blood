@@ -14,6 +14,8 @@ pub struct Agent {
     priv crew: std.sync.Mutex<Hands>,
     /// The queries that calls run at the moment: the call's id and the query's.
     priv under: std.sync.Mutex<Vec<(str, str)>>,
+    /// The keys of those who sign tokens.
+    priv ring: Ring,
     /// Held while a notebook is read and written back.
     priv pen: std.sync.Mutex<()>,
 }
@@ -30,6 +32,8 @@ priv struct Job {
     priv given: str,
     /// Whether the result is to be the JSON alone, for a resource.
     priv plain: bool,
+    /// Whether whoever asks may change something.
+    priv writes: bool,
     priv parent: Option<trace.Remote>,
 }
 
@@ -77,17 +81,18 @@ priv fn hands(cfg: Config) -> u64 { if cfg.program.len() == 0 { 0 } else { std.n
 fn Agent.new(config: Config) -> Agent {
     Agent {
         offer: offer(config.max_transactions > 0, config.books.len() > 0), tasks: std.sync.Mutex.new<mcp.Tasks>(mcp.Tasks.new()), jobs: std.sync.Channel.unbounded<Job>(), hires: std.sync.Channel.unbounded<u64>(),
-        crew: std.sync.Mutex.new<Hands>(Hands { started: 0, busy: 0, most: hands(config) }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), pen: std.sync.Mutex.new<()>(()),
+        crew: std.sync.Mutex.new<Hands>(Hands { started: 0, busy: 0, most: hands(config) }), under: std.sync.Mutex.new<Vec<(str, str)>>([]), ring: Ring.new(), pen: std.sync.Mutex.new<()>(()),
     }
 }
 
 fn Agent.close(move a: Agent) {
-    let Agent { tasks, jobs, hires, crew, under, pen, offer: _ } = move a
+    let Agent { tasks, jobs, hires, crew, under, ring, pen, offer: _ } = move a
     let _ = tasks.into_inner()
     jobs.release()
     hires.release()
     let _ = crew.into_inner()
     let _ = under.into_inner()
+    ring.close()
     let _ = pen.into_inner()
 }
 
@@ -96,7 +101,7 @@ priv fn wall_ms() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wal
 // ---- Requests ----
 
 /// Begins what `m` asks for. `greeted` as for [[mcp.Server.take]].
-fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, parent: Option<trace.Remote>) -> Begun
+fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, who: Caller, parent: Option<trace.Remote>) -> Begun
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { mcp.Failure }
 {
     let now: u64 = std.sys.Clock.now()
@@ -106,7 +111,8 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, parent: 
         .Answer(text) => .Now(text),
         .Nothing => .Nothing,
         .Cancel { id } => .Dropped(id),
-        .Call { tool, arguments } => .Later(Talk { m: m.clone(), want: .Call, call: s.submit(tool, arguments, false, from)?, since: now, said: now }),
+        .Call { tool, .. } if !who.writes && changes(tool) => fail mcp.Failure { status: 403, ..mcp.failure(mcp.INVALID_REQUEST, too_narrow().why) },
+        .Call { tool, arguments } => .Later(Talk { m: m.clone(), want: .Call, call: s.submit(tool, arguments, false, who, from)?, since: now, said: now }),
         .List => .Now(s.agent.offer.resources(m, [mcp.Resource { uri: book_uri(b), name: b.clone(), description: "A notebook of SQL and Markdown cells", mime: "application/sql" } for b in books_in(s.cfg.books)])),
         .Read { uri } => {
             if uri.starts_with(BOOK_URI) {
@@ -117,15 +123,15 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, parent: 
             if !uri.starts_with(TABLE_URI) || uri.len() == TABLE_URI.len() { fail mcp.no_resource(uri) }
             let coded: str = uri[TABLE_URI.len()..uri.len()].clone()
             let name: str = decode(coded) catch { BadRequest { .. } => fail mcp.no_resource(uri) }
-            .Later(Talk { m: m.clone(), want: .Table { uri: uri }, call: s.submit("describe_table", "{\"table\":${mcp.quoted(name)}}", true, from)?, since: now, said: now })
+            .Later(Talk { m: m.clone(), want: .Table { uri: uri }, call: s.submit("describe_table", "{\"table\":${mcp.quoted(name)}}", true, who, from)?, since: now, said: now })
         }
         .Listen { tasks } => {
             // Only of tasks that there are, so that a client learns which it will hear of.
-            let there: Vec<str> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { [x.clone() for x in tasks if (try t.known(x)).is_ok()] })
+            let there: Vec<str> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Vec<str> { [x.clone() for x in tasks if (try t.known(x, who.owner)).is_ok()] })
             .Later(Talk { m: m.clone(), want: .Listen { tasks: [(x.clone(), .None) for x in there] }, call: "", since: now, said: 0 })
         }
         .Task { how, id } => {
-            let got: Result<mcp.Task, mcp.Failure> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Result<mcp.Task, mcp.Failure> { try t.known(id) })
+            let got: Result<mcp.Task, mcp.Failure> = s.agent.tasks.with(|mut t: mcp.Tasks| -> Result<mcp.Task, mcp.Failure> { try t.known(id, who.owner) })
             let t: mcp.Task = got?
             if how == .Cancel { s.call_off(mut d, id) }
             .Now(if how == .Get { s.agent.offer.task(m, t) } else { s.agent.offer.complete(m, "") })
@@ -134,10 +140,10 @@ fn Site.begin_talk(s: Site, mut d: Desk, m: mcp.Message, greeted: bool, parent: 
 }
 
 /// Hands a call to a thread. Returns its id.
-fn Site.submit(s: Site, tool: str, given: str, plain: bool, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
+fn Site.submit(s: Site, tool: str, given: str, plain: bool, who: Caller, parent: Option<trace.Remote>) -> str needs { std.sys.Clock, std.sys.Random } fails { mcp.Failure } {
     let id: str = new_id() catch { Fault { message, .. } => fail mcp.failure(mcp.INTERNAL_ERROR, message) }
     let now: u64 = wall_ms()
-    if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now) }) { fail mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once") }
+    if !s.agent.tasks.with(|mut t: mcp.Tasks| -> bool { t.add(id, tool, now, who.owner) }) { fail mcp.failure(mcp.INTERNAL_ERROR, "too many calls at once") }
     let next: Option<u64> = s.agent.crew.with(|mut h: Hands| -> Option<u64> {
         h.busy += 1
         if h.busy <= h.started || h.started == h.most { return .None }
@@ -145,7 +151,7 @@ fn Site.submit(s: Site, tool: str, given: str, plain: bool, parent: Option<trace
         .Some(h.started)
     })
     if next is .Some(k) { let _ = s.agent.hires.try_send(k) }
-    let _ = s.agent.jobs.try_send(Job { id: id.clone(), tool: tool.clone(), given: given.clone(), plain: plain, parent: parent.clone() })
+    let _ = s.agent.jobs.try_send(Job { id: id.clone(), tool: tool.clone(), given: given.clone(), plain: plain, writes: who.writes, parent: parent.clone() })
     id
 }
 
