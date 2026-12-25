@@ -265,21 +265,30 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def list(self, store, query):
-        """Three names a page, so that every listing has several."""
+        """Three names a page, or fewer if asked, so that every listing has several. With a delimiter, what is in a directory
+        is one name that ends in a slash."""
         top = f"{ROOT}/{store}/lake/"
         names = sorted(f[len(top):] for f in glob.glob(f"{top}**", recursive=True) if os.path.isfile(f))
         after = query.get("marker") or query.get("continuation-token") or ""
-        names = [n for n in names if n.startswith(query.get("prefix", "")) and n > after]
-        page, more = names[:3], len(names) > 3
+        start = len(query.get("prefix", ""))
+        names = [n for n in names if n.startswith(query.get("prefix", ""))]
+        if "delimiter" in query:
+            assert query["delimiter"] == "/"
+            names = sorted({n[:start] + n[start:].split("/")[0] + "/" * ("/" in n[start:]) for n in names})
+        names = [n for n in names if n > after]
+        most = min(3, int(query.get("maxresults" if store == "az" else "max-keys", 3)))
+        page, more = names[:most], len(names) > most
+        dirs, page_end = [n for n in page if n.endswith("/")], page[-1] if page else ""
+        page = [n for n in page if not n.endswith("/")]
         count("list")
         text = lambda n: n.replace("&", "&amp;")
         if store == "az":
             assert query["restype"] == "container"
-            blobs = "".join(f"<Blob><Name>{text(n)}</Name><Properties><Content-Length>{os.path.getsize(top + n)}</Content-Length></Properties></Blob>" for n in page)
-            end = f"<NextMarker>{page[-1]}</NextMarker>" if more else "<NextMarker />"
+            blobs = "".join(f"<Blob><Name>{text(n)}</Name><Properties><Content-Length>{os.path.getsize(top + n)}</Content-Length></Properties></Blob>" for n in page) + "".join(f"<BlobPrefix><Name>{text(n)}</Name></BlobPrefix>" for n in dirs)
+            end = f"<NextMarker>{text(page_end)}</NextMarker>" if more else "<NextMarker />"
             return self.answer(200, f'<?xml version="1.0"?><EnumerationResults><Blobs>{blobs}</Blobs>{end}</EnumerationResults>'.encode())
-        keys = "".join(f"<Contents><Key>{text(n)}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in page)
-        end = f"<IsTruncated>true</IsTruncated><NextContinuationToken>{page[-1]}</NextContinuationToken>" if more else "<IsTruncated>false</IsTruncated>"
+        keys = "".join(f"<Contents><Key>{text(n)}</Key><Size>{os.path.getsize(top + n)}</Size></Contents>" for n in page) + "".join(f"<CommonPrefixes><Prefix>{text(n)}</Prefix></CommonPrefixes>" for n in dirs)
+        end = f"<IsTruncated>true</IsTruncated><NextContinuationToken>{text(page_end)}</NextContinuationToken>" if more else "<IsTruncated>false</IsTruncated>"
         self.answer(200, f"<ListBucketResult>{end}{keys}</ListBucketResult>".encode())
 
     def write(self, store, path, query):

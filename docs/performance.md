@@ -115,7 +115,8 @@ These read every file:
 
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
-- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files.
+- **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files `min(x)` and `max(x)` of numbers, dates and timestamps, or of functions that keep their order such as `year(x)`.
+- **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline
@@ -257,7 +258,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | Flag | Default | Description |
 |---|---|---|
 | `--workers N` | available cores | Worker threads for decoding and execution. The default respects CPU affinity and Linux cgroup v1/v2 CPU quotas, and is capped at four workers per GB of `--memory` (but at least 4). During a scan, 4 workers issue object-store requests, up to 16 when the network never makes them wait; the others decode and block while there is no backlog |
-| `--cache-memory MB` | `25% RAM` | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
+| `--cache-memory MB` | 25% of RAM or of `--memory`, whichever is less | Maximum in-memory cache of fetched blocks and decompressed pages, within `--memory` |
 | `--disk-cache DIR` | off | Enable persistent cross-process local disk cache in `DIR` |
 | `--disk-cache-size MB` | `10000` | Maximum size of the disk cache |
 | `--memory MB` | `80% RAM` | Memory limit of the process, cache included |
@@ -266,13 +267,66 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `--payload MODE` | `auto` | Materialization mode for unfiltered columns: `auto` (chooses based on store throughput: measured, or 80 MB/s per connection until a 512 KiB body was timed), `early`, or `late` |
 | `--no-page-index` | off | Disable Parquet page index pruning |
 | `--repeat N`, `--cold` | `1`, warm | Run the query `N` times for benchmarking; `--cold` drops connections and in-memory caches between runs |
-| `--without NAMES` | none | Comma-separated list of optimizations to disable for differential testing (`skip`, `counts`, `ahead`, `keys`, `bar`, `winners`, `joined-winners`, `early-groups`, `pairs-first`, `fuse`, `semi`, `share`, `plainly`, `ranks`, `text-index`, `screen`, `whole-windows`, `parts`, `leaps`, `gather`, `together`, `window-limit`, `dictionaries`, `range-joins`, `latest`, `kept-sides`, `either`, `empty`, `extracts`, `key-runs`, `pivot`, `picks`, `some-groups`, `turned`, `lists-apart`, `linear-sums`, `fewer-keys`, `best-groups`, `id-texts`, `reads`, `few-rows`, `text-search`) |
+| `--without NAMES` | none | Comma-separated list of [optimizations](#optimizations-for---without) to disable for differential testing |
+
+### Optimizations for `--without`
+
+| Name | Optimization |
+|---|---|
+| `ahead` | Footers of later scans are fetched beside the first |
+| `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
+| `bar` | The scan stops looking at rows that can't be among the first of an order |
+| `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
+| `counts` | Counts and columns of one value come from metadata |
+| `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
+| `early-groups` | The right side of a left join is grouped before it is joined |
+| `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
+| `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
+| `extracts` | Values are extracted from JSON columns below joins, not above them |
+| `few-rows` | The rows of a small join side, put into the join's condition, filter the scan of the other side |
+| `fewer-keys` | Group keys computed from other keys are computed after grouping |
+| `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
+| `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
+| `id-keys` | UUIDs in the keys of a `GROUP BY` are numbers of 128 bits |
+| `id-texts` | Counts distinct UUIDs that are stored as text by their 128 bits |
+| `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
+| `kept-sides` | A limit over left joins also limits their left side |
+| `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
+| `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
+| `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
+| `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
+| `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
+| `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place |
+| `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
+| `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
+| `picks` | Of lists and structs made from JSON only the elements that are read are extracted |
+| `pivot` | Conditional aggregates that compare one column with constants are computed as a grouping by it and a pivot |
+| `plainly` | Filters said more plainly, so that they compare columns with constants |
+| `range-joins` | Inequality join predicates probe a build side sorted per key instead of filtering all pairs |
+| `ranks` | Rows whose rank can't be low enough are dropped before a window sorts them |
+| `reads` | Chunks of local files that are used nearly whole are read into a buffer. Without it all of them are mapped |
+| `screen` | Filters that aren't ranges or sets are asked before other columns are fetched or decoded |
+| `semi` | Joins that only check for a match become semi joins |
+| `share` | Scans that read the same rows run once |
+| `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
+| `some-groups` | Only as many groups as an unordered limit asks for are made |
+| `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
+| `text-index` | Text indexes say which rows can have the words that a filter wants |
+| `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
+| `together` | The groupings that the sides of a union end in run side by side |
+| `turned` | A left join whose left side is the smaller one builds it and probes with the right side |
+| `whole-windows` | Windows over whole partitions become groupings where repeated rows don't count |
+| `window-limit` | A top-N on a partition key is pushed below the window, with a fallback to the full window |
+| `winners` | The first rows of an order are found before their other columns are read, over one table |
 
 ## Caching
 
 ### In-memory cache
 
-Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: 25% of system RAM), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+Fetched data-file byte ranges stay in memory up to `--cache-memory` (default: a quarter of system RAM or of `--memory`, whichever is less), accelerating `--repeat` runs and subsequent queries on `iceblood serve`. Remaining budget within the same pool caches decompressed Parquet pages for frequently re-read columns. Use `--cold` in CLI benchmarks to clear caches and connections between runs.
+
+A statement that reads more than four times what the cache holds fills at most an eighth of it. Each range would be evicted before the next run gets to it, so keeping them all costs memory and copies without a single hit.
 
 Decoded footers of local Parquet files are kept as well, up to about 128 MB, so later queries neither read nor parse them again. This is separate from the data cache and also on with `--cache-memory 0`. An entry holds for one version of a file, told by size, modification and change time, device and inode.
 
@@ -292,6 +346,8 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 1. The block and page cache shrinks to what the query leaves of 90% of the limit, down to nothing.
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
+
+The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS as soon as the system compresses memory. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
 
 Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
 
