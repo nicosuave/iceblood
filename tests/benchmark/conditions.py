@@ -32,6 +32,8 @@ import tempfile
 import time
 import urllib.request
 
+import versions
+
 import duckdb
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -191,6 +193,10 @@ times = {e: {} for e in engines}
 beside = {e: {} for e in engines}
 WORD = {**{e: "startup" for e in OURS}, **{e: "bind" for e in WARM}, **{e: "CREATE VIEW" for e in VIEWS}}
 print(f"{a.lake}, {a.latency_us / 1000:g} to {(a.latency_us + a.jitter_us) / 1000:g} ms, {a.conn_mbps} MB/s a connection, {a.total_mbps} in all\n")
+used = {"iceblood": versions.program(a.iceblood), "DuckDB": versions.package(sys.executable, "duckdb")}
+if a.other_duckdb:
+    used[a.other_duckdb.split("=")[0]] = versions.package(a.other_duckdb.split("=")[1], "duckdb")
+print(versions.line(used) + "\n")
 print("| Query | " + " | ".join(f"{e} ms | requests | MB | {WORD[e]} ms" for e in engines) + " |\n|---|" + "---:|" * (4 * len(engines)))
 for n in chosen:
     got = {e: [] for e in engines}
