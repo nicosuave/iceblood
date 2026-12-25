@@ -31,7 +31,7 @@ perl -pi -e 's/name: "listing"/name: "mine"/' pkg/mine/package.blood
 | `enum Source` | `Mine(mine.Mine)` |
 | `enum SourceKind` | `Mine` |
 | `source_called` | `"read_mine" => .Some(.Mine),` |
-| `open_kind` | `.Mine => [(t.clone(), .Mine(m.clone())) for (t, m) in mine.open(calls, pool)?],` |
+| `open_kind` | The line of `.Listing`, with `listing.Listing` replaced by `mine.Mine` and `.Listing` by `.Mine` |
 | `Source.list` | `.Mine(m) => m.list(t, want, pool)?,` |
 | `locate_in` | `.Mine => mine.locate(at, paths),` |
 | `browse_in` | `.Mine => mine.browse(at, schemas, pool)?,` |
@@ -85,7 +85,7 @@ The run with all shortcuts off answers from the data alone. If the two runs diff
 | Part | Location | Content |
 |---|---|---|
 | Format | `pkg/NAME`, depends on `tabular`, `objstore`, and `scan`, never on `engine` | Parsing the format's metadata, `open`, and `list` |
-| Contract | [pkg/scan/source.blood](../pkg/scan/source.blood) | `SourceCall`, `Demand`, and constructors for tables, files, and deletion vectors |
+| Contract | [pkg/scan/source.blood](../pkg/scan/source.blood) | `SourceCall`, `OpenTable`, `Demand`, and constructors for tables, files, and deletion vectors |
 | Registration | [pkg/engine/sources.blood](../pkg/engine/sources.blood) | A member of `Source` and of `SourceKind`, and one line each in `source_called`, `open_kind`, `Source.list`, `locate_in`, and `browse_in` |
 
 Blood has neither trait objects nor stored closures with I/O, so sources are dispatched by a `match` over an enum. It runs once per table and phase, never per file, batch, or row.
@@ -93,7 +93,7 @@ Blood has neither trait objects nor stored closures with I/O, so sources are dis
 ## Contract
 
 ```blood
-pub fn open(calls: Vec<scan.SourceCall>, pool: objstore.Pool) -> Vec<(tabular.Table, MyTable)>
+pub fn open(move calls: Vec<(scan.SourceCall, Option<scan.OpenTable<MyTable>>)>, pool: objstore.Pool) -> Vec<scan.OpenTable<MyTable>>
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { scan.ScanError }
 
 pub fn MyTable.list(m: MyTable, t: tabular.Table, want: scan.Demand, pool: objstore.Pool) -> Vec<tabular.Entry>
@@ -102,13 +102,35 @@ pub fn MyTable.list(m: MyTable, t: tabular.Table, want: scan.Demand, pool: objst
 
 | Phase | Called | Returns |
 |---|---|---|
-| `open` | Before binding, with all calls of the format that the engine knows at that point, so that their requests share round trips. Tables inside views and those read with `AT` are separate calls | The schema and partitioning of one pinned snapshot, and the source's own state |
-| `list` | After optimization, once per table, with the predicates and columns of all its scans | Every live data file, and the deletion vectors |
+| `open` | Before binding, with all calls of the format that the engine knows at that point, so that their requests share round trips. Tables inside views and those read with `AT` are separate calls | For each call an `OpenTable`: the schema and partitioning of one pinned snapshot, the source's own state, and its version |
+| `list` | After optimization, once per table, with the predicates and columns of all its scans. Not called if the files are kept from an earlier statement | Every live data file, and the deletion vectors |
 
-- **Services**: Declare only the services in `needs` that the source uses, as Blood's linter reports unused ones. An `open` that scans Parquet needs `std.tasks.Tasks`: add it to `open_kind` and `open_sources` too.
+- **Services**: Declare only the services in `needs` that the source uses, as Blood's linter reports unused ones. `scan.read_rows` and `pool.read_and_list` need `std.tasks.Tasks`.
 - **Options**: `read_x('url', version => 3)` arrives as `("version", "3")` in `SourceCall.options`. A source has to refuse options that it doesn't know.
-- **State**: `MyTable` is copied with the table's description. Put anything large behind `std.sync.Shared`.
+- **State**: `MyTable` is moved, never copied, so it can hold the parsed metadata of a large table.
 - **Early requests**: `list` runs before any footer is read. If `open` already needs part of the file metadata, keep the parsed result in the state instead of reading it again.
+
+### State between statements
+
+A session keeps what `open` returned. The next statement with the same URL and options gets it back beside the call:
+
+| The table | `open` returns |
+|---|---|
+| Is unchanged | The `OpenTable` it was given |
+| Has changed | A new one with another `version`, built on the old state where possible: for a log, only the entries after the last one read |
+| Is opened for the first time, or was dropped from memory | A new one, from the start |
+
+| Field | Content |
+|---|---|
+| `table` | The schema and partitioning |
+| `state` | The source's own state |
+| `version` | Names the content of the table: a log version, a snapshot ID, or a checksum of the metadata. Two results for one call with the same `version` have the same schema, files, and deletes. If a table can be dropped and created again at its URL, its ID has to be part of it (see [Recreated tables](#recreated-tables)). Empty if the format has no such name; the session then keeps nothing |
+| `bytes` | Approximate memory of `state` |
+
+- **Freshness**: `open` runs for every statement and has to find the newest snapshot, unless an option names an older one. The check should take one request, such as a listing after the last known log entry, and none for an immutable snapshot.
+- **File lists**: While `version` stays the same, a statement with the same filters and columns reuses the list, row estimates, and other planning results of an earlier one. Lists under 256 files are requested from `list` again, so it should answer from the state.
+- **Transactions**: Between `BEGIN` and `COMMIT`, a table that was opened once isn't opened again, so all statements see one snapshot.
+- **Memory**: States and file lists are each limited to a part of the cache size. The least recently used are dropped.
 
 ### Names a source may use
 
@@ -118,7 +140,7 @@ The table model that all formats share is [pkg/tabular](../pkg/tabular/table.blo
 |---|---|
 | Types | `tabular.Table`, `Entry`, `Field`, `Type`, `Datum`, `Bounds` |
 | Values and schemas | `tabular.encode_value`, `parse_fields`, `parse_names`, `parse_default`, `parse_text`, `framed_vector`, `deletion_vector_of`, `PLAIN_ID` |
-| Contract | `scan.SourceCall`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `Cell`, `ScanError` |
+| Contract | `scan.SourceCall`, `OpenTable`, `Contents`, `Demand`, `ROOT_SCHEMA`, `locate_in_folder`, `browse_folders`, `folder_in`, `is_hidden`, `source_table`, `source_file`, `stored_vector`, `inline_vector`, `check_named`, `read_rows`, `no_table`, `Cell`, `ScanError` |
 
 `pkg/iceberg`, which reads Iceberg's own metadata, isn't needed for another format.
 
@@ -198,6 +220,22 @@ Options of `ATTACH` other than `TYPE`, `READ_ONLY`, `READ_WRITE`, `DEFAULT_SCHEM
 | Matching by name only | With IDs from `tabular.PLAIN_ID` (-1001) down, columns are matched by name and `aliases` even if files have field IDs, and by name in any case if that finds none. Use them if the format doesn't define what field IDs in its files mean |
 | Partition columns | Field IDs in `partitioned_by`. Data files don't have to contain them |
 | Columns added later | Read as `NULL` from files that lack them, or as `Field.initial` |
+| Columns whose type was widened | `Field.typ` is the current type. Files with an older one are converted, see below |
+
+### Type widening
+
+Values, filters, and join keys of an older file are converted to the type in the schema. Its footer statistics and Bloom filters are not used where the stored representation differs. The bounds that a source passes have to be encoded in the current type.
+
+| Stored | Read as |
+|---|---|
+| 8-, 16-, and 32-bit integers | `int`, `long`, `double`, `decimal` |
+| 64-bit integers | `long`, `decimal` |
+| `float` | `double` |
+| `decimal(p, s)` | `decimal(p2, s2)` with `s2 >= s` and `p2 - s2 >= p - s` |
+| `date` | `timestamp` without a time zone |
+| Timestamps in milliseconds, microseconds, or nanoseconds, and `INT96` | Any timestamp |
+
+A decimal's scale can grow by up to 18 digits. Smaller scales, 64-bit integers as `double`, and integers as strings fail with a `ScanError` that names the column.
 
 ## Files
 
@@ -248,11 +286,20 @@ The bytes are those of Iceberg's `deletion-vector-v1` blob: length (4 bytes, big
 | A range of each file | `pool.read_frozen_ranges(urls, ranges)` |
 | A directory | `pool.list(url)` for names, `pool.list_files(url)` for sizes too, `pool.list_tree(url)` with the directories inside it |
 | The end of a log | `pool.list(url, after)` or `pool.list_files(url, after)` for the names that sort after `after` |
+| The ends of several logs | `pool.list_files_each([(url, after), ..])`, one round trip for up to 1,000 new names in each |
 | The directories and files right in each of several directories | `pool.folders(dirs)`, paged; `pool.occupied(dirs)` tells only whether there is anything in them |
 | Files and directories of several tables at once | `pool.read_and_list(urls, dirs)`. A directory gives `.None` if it is local or takes more than one page of 1,000 names: list it with `pool.list` then |
 | Parquet metadata | `scan.read_rows(files, fields, pool)`, see below |
 
-Pass every URL of a round trip in one call. Requests in one call run concurrently, calls run one after the other.
+Pass every URL of a round trip in one call. Requests in one call run concurrently, calls run one after the other. Listings are complete, however many pages they take.
+
+### Recreated tables
+
+The files of a log are immutable only as long as the table exists. One that is dropped and created again reuses the names, so:
+
+- Read log entries with `pool.read_all`, not with `pool.read_frozen`, which would return the old table's from the cache. The state keeps them between statements anyway.
+- List from just before the last entry that the state has, and compare its `Found.tag` (the store's ETag) with the one seen before. If it differs or the entry is gone, start over. This takes no extra request.
+- `Found.version_url()` pins the listed version of a file, such as a checkpoint, for `scan.read_rows`: if it has been replaced, the read fails instead of returning other content. `pool.read_all` doesn't accept these URLs.
 
 ### Parquet metadata
 
@@ -275,11 +322,12 @@ For a format that keeps checkpoints and a log of commits in a directory such as 
 | Step | Phase | With |
 |---|---|---|
 | Find the last checkpoint and the commits after it | `open` | `pool.read_and_list` for the pointer to the checkpoint and the log directory of all calls in one round trip, `pool.list(dir, after)` for a long log |
+| Look for new commits in a table that is still in the state | `open` | `pool.list_files_each` with the last commit of each call: one round trip, and no reads if nothing has changed |
 | Resolve `version` or `timestamp` | `open` | The names in the log directory, and commit times. Pin the version in the state |
 | No commits and no checkpoint | `open` | `scan.no_table(call.url)` |
 | Protocol and table features | `open` | A `ScanError.Table` with `tabular.Error.Unsupported` for each feature that changes how data is read and that the source doesn't implement |
 | Schema | `open` | [Iceberg's JSON](https://iceberg.apache.org/spec/#appendix-c-json-serialization) for `tabular.parse_fields`. Physical column names go into `aliases` |
-| Commits after the checkpoint | `open`, as they may change the schema | `pool.read_frozen`, all in one call. Keep the parsed actions in the state for `list` |
+| Commits after the checkpoint | `open`, as they may change the schema | `pool.read_all`, all in one call (see [Recreated tables](#recreated-tables)). Keep the parsed actions in the state for `list` and for later statements |
 | Checkpoints in Parquet, with all their parts | `list` | `scan.read_rows` with a schema of only the fields needed |
 | Replay | `list` | The last action wins for each pair of data file and deletion vector. Emit one entry per live file |
 | Partition values as text | `list` | `tabular.parse_text`, with `Null` for a missing or null value |
@@ -290,7 +338,7 @@ For a format that keeps checkpoints and a log of commits in a directory such as 
 
 | The engine | The source |
 |---|---|
-| Calls `open` for one or more tables at a time, and `list` at most once per table and statement, after `open` | Pins one snapshot in `open`. `list` describes the same one |
+| Calls `open` at most once per table and statement, for one or more tables at a time, and `list` at most once per table and statement, after `open` | Pins one snapshot in `open`. `list` describes the same one |
 | Returns every row of the listed files that no deletion vector has, exactly once | Lists each live file once, by the same URL that its deletion vectors name |
 | Treats data files, deletion vectors, and files read with `read_frozen` as immutable, and may cache them by URL | Never lists a URL whose content can change |
 | Applies all predicates to the rows again, however the source pruned | May list more than needed, but marks a file `unwanted` only if `Demand.allows` is false |
@@ -314,9 +362,9 @@ Iceberg tables implement the same two phases without the `Demand` and `Vec<Entry
 
 - Sources are read-only.
 - `locate` can't send requests, so a [catalog service](#catalog-services) has to be asked in `open`. Sources have no secrets of their own; storage secrets apply by `SCOPE`.
-- Opening isn't speculative: `open` runs again for each statement, although unchanged files can come from the cache.
+- Opening isn't speculative: planning waits for the check of `open`.
 - Sources of one statement list their files one table after the other, before the Iceberg manifests are read.
-- Equality deletes and `_row_id` need Iceberg's sequence numbers and format version 3, which `source_table` doesn't set.
+- Equality deletes and `_row_id`, and so row tracking in other formats, need Iceberg's sequence numbers and format version 3, which `source_table` doesn't set.
 
 ## The `read_listing` format
 
@@ -344,7 +392,7 @@ The path of a JSON document. Schema, name mapping, and values are written as in 
 | `schema` | Yes | Iceberg schema |
 | `names` | No | Iceberg name mapping, for files without field IDs |
 | `partitioned_by` | No | Names of partition columns |
-| `files` | Yes | The files, or the path of a second document with the array |
+| `files` | Yes | The files, or the path of a second document with the array. The second document is immutable: a new list needs a new path |
 | `files[].path` | Yes | Absolute, or relative to the document's directory |
 | `files[].size` | Yes | Bytes |
 | `files[].rows` | No | Physical rows |
