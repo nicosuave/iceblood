@@ -36,6 +36,7 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
+sql-compare/laid_windows.py 1 40
 sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
@@ -101,6 +102,7 @@ sql-compare/shared_groups.py 1 12
 sql-compare/wide_order.py 1 40
 sql-compare/ordered_texts.py 1 25
 sql-compare/left_out.py 1 150
+sql-compare/totals.py 5 200
 sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
@@ -136,6 +138,7 @@ sql-compare/asof.py 1 200
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
+sql-compare/carried_texts.py 1 1
 sql-compare/near_unique.py 1 30
 sql-compare/seen.py 1 100
 sql-compare/unnests.py 1 100
@@ -157,6 +160,7 @@ functions/column_parts.py 1 12
 functions/type_pairs.py 10
 functions/nested_calls.py 1 1000
 functions/remap_struct.py 1 300
+functions/nested_text.py 1 300
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350

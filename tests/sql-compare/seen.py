@@ -21,7 +21,8 @@ NUMBERS = 'iknxmbdh'
 def text(depth=0):
     a = lambda: text(depth + 1) if depth < 2 and R.random() < 0.3 else R.choice('sstwy') if R.random() < 0.7 else f'{R.choice(NUMBERS)}::varchar'
     small = lambda: R.choice(['k', 'n', 'k', '2'])
-    return R.choice([f"({a()} || '-' || {a()})", f"({a()} || {a()})", f"concat_ws('/', {a()}, {a()}, {R.choice([a(), repr('x')])})", f'concat({a()}, {a()})', f'left({a()}, {small()})', f'right({a()}, {small()})',
+    return R.choice([f"({a()} || '-' || {a()})", f"({a()} || {a()})", f"concat_ws('/', {a()}, {a()}, {R.choice([a(), repr('x')])})", f'concat({a()}, {a()})', f"concat({R.choice(NUMBERS)}, {a()}, {R.choice(NUMBERS)}, 'x')", f"concat_ws({a()}, {R.choice(NUMBERS)}, {R.choice(NUMBERS)}, {a()})",
+        f'left({a()}, {small()})', f'right({a()}, {small()})',
         f"replace({a()}, {R.choice(['s', 'k::varchar', repr('v')])}, {a()})", f"lpad({a()}, {small()}, '0')", f'repeat({a()}, {small()})', f'substring({a()}, {small()}, {small()})', f"split_part({a()}, '-', {R.choice(['k + 1', '1'])})",
         f"(({R.choice(NUMBERS)})::varchar)", f'chr((65 + k)::int)', f'reverse({a()})', f"translate({a()}, w, 'xy')", f'greatest({a()}, {a()})'])
 

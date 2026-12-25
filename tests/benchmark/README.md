@@ -24,6 +24,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `more_suites.py job\|group\|join DATA BIN` | Latency, first run, warm and cold, of the Join Order Benchmark and the H2O.ai db-benchmark over local Parquet against DuckDB, with result verification |
 | `more_suites_make.py imdb\|group\|join ..` | Writes the Parquet files for `more_suites.py` |
 | `make_local.py SUITE SF DIR EXTENSION` | Writes the Parquet files and reference database for `local_parquet.py` |
+| `estimates.py BIN QUERIES --folder TABLES\|--views PARQUET` | How far the planner's row counts of joins are off, from `EXPLAIN ANALYZE`, for one build or two |
 | `stages.py BINARY QUERY.sql [WORKERS]` | CPU time per package and function, and idle cores during serial parts, from `perf` samples |
 | `memory.py` | Resident memory of `iceblood serve` after each query |
 
