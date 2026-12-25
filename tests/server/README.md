@@ -18,16 +18,16 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `intervals.py` | Intervals alone and in lists, structs and maps |
 | `params.py` | Query parameters of every type, wrong ones, and 300 requests with one bit flipped |
 | `many_queries.py` | 9,800 small queries in a row and side by side, none refused |
-| `cancel_joins.py` | Cancelling in the middle of large joins, within a second |
+| `cancel_joins.py` | Cancelling in the middle of large joins, within a second and without killing the engine |
 | `crash.py` | Engines killed while they send, and a client that leaves. With a crash build (below), crashes beside other queries |
 | `descriptor_table.py` | The command, the server, its engines and the ADBC driver (second argument) grow the kernel's descriptor table once, before they have threads. Shows first how long opens stall without that. Linux only, starts its own server |
 | `stuck.py` | An engine that ignores a cancel, or whose client left, is ended and replaced. Starts its own server |
-| `waiting.py` | With 100 requests waiting for one query, `GET /v1/server` answers within a second and those past the limit get 503. Starts its own server |
+| `waiting.py` | With 1,500 queries waiting for one, `GET /v1/server` answers within a second and none is refused; they start in the order of arrival, and those cancelled or left end at once. `--max-waiting`, `--wait-timeout`, and the limits on other waits. Starts its own servers |
 | `stalled.py` | With 200 clients that stop reading their results, others are answered within a second, 128 of the 200 are kept, and a slow reader from another address gets everything. Starts its own server |
 | `hard.py` | Malformed requests, cancelling, 48 clients at once, HTTPS and tokens |
 | `greedy.py` | Connections that are silent, never finish what they send or never read keep nobody out, and a slow reader gets everything. Starts its own servers |
 | `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |
-| `spill.py` | `--memory`: the same answer, and no files left after an engine or the server is killed. Starts its own servers |
+| `spill.py` | `--memory` with a small cache: the same answer from spilled rows, and no files left after an engine or the server is killed. Starts its own servers |
 | `transactions.py` | Transactions over HTTP: isolation, ownership, conflicts, idle timeout, slots, engine crashes before and after commit, repeated commits and their limits, outcome retention, maximum duration, ten concurrent clients. Starts its own servers |
 | `perf.py` | Prints transfer speed for each codec and number of streams. Checks nothing |
 

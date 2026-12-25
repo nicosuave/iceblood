@@ -9,6 +9,7 @@ python3 tests/conformance/variants.py ./iceblood
 python3 tests/conformance/duckdb_iceberg.py ./iceblood
 python3 tests/conformance/metadata_files.py ./iceblood
 python3 tests/conformance/vectors.py ./iceblood
+python3 tests/conformance/crafted.py ./iceblood
 python3 tests/conformance/writes.py ./iceblood
 python3 tests/conformance/foreign.py ./iceblood
 ```
@@ -20,13 +21,14 @@ python3 tests/conformance/foreign.py ./iceblood
 | `duckdb_iceberg.py` | The queries of duckdb-iceberg's own tests over the tables it ships, with the answers written there. Tests that damage a table on purpose are prepared by DuckDB, and the tables are then read by iceblood |
 | `metadata_files.py` | The table metadata that Iceberg's Java, Rust and Go test their readers with, valid and damaged, and valid files without each of their members |
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
+| `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim, false counts, sizes, formats, offsets and summaries, ids that name nothing, equality deletes on reals, truncation at the least number, bounds of geometries |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
-| `foreign.py` | 60 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
+| `foreign.py` | 67 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 
-`writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in four processes, need about 14 GB of memory and take up to an hour;
-names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro pyspark`.
-`spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement.
-What a reader can't do (`can't`) is counted apart from what it gets right. `data.py` has the columns, rows and filters, `tables.py` a table and its twin, `trino.py` and `flink.py` start those.
+`writes.py` and `foreign.py` use Iceberg's REST catalog (`../spark/lab.py`), and DuckDB holds the expected rows. Without more arguments they run in up to four processes with 5 GB of memory each and take an hour or more;
+names or parts of them pick tables (`foreign.py ./iceblood flink_plain`). They fetch Spark, Trino and Flink once and need `pip install duckdb pyarrow pyiceberg fastavro backports.zstd pyspark`.
+`spec.py` checks metadata, manifest lists, manifests, Avro and Parquet field ids, bounds, counts, partition values, deletion vectors and row ids of a table, each under the name of the requirement. [SPEC.md](SPEC.md) lists the requirements of the specification, the test of each, and those without one.
+What a reader can't do (`can't`) is counted apart from what it gets right. `data.py` has the columns, rows, filters and orders, `tables.py` a table and its twin, `trino.py` and `flink.py` start those.
 
 Each ends with totals and exits with 1 if anything is wrong. `duckdb_iceberg.py` still does: what remains is listed by name, some of it metadata that DuckDB refuses and Iceberg Java or iceblood
 reads (`ANSWERED, should be refused`).

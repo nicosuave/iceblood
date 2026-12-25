@@ -33,13 +33,20 @@ def same(x, y):
     if x == y: return True
     try: return x.lower() == y.lower() or abs(float(x) - float(y)) <= 1e-9 * max(abs(float(x)), abs(float(y)))
     except ValueError: return False
+def order(r):
+    # Two engines round a stddev differently, which must not change which rows are compared.
+    out = []
+    for v in r:
+        try: out.append(f'{float(v):.6g}')
+        except ValueError: out.append(v)
+    return out
 bad = refused = 0
 for _ in range(N):
     q = query()
-    try: want = sorted(['NULL' if v is None else v for v in r] for r in db.execute(f'SELECT COLUMNS(*)::VARCHAR FROM ({q}) z').fetchall())
+    try: want = sorted((['NULL' if v is None else v for v in r] for r in db.execute(f'SELECT COLUMNS(*)::VARCHAR FROM ({q}) z').fetchall()), key=order)
     except duckdb.Error: refused += 1; continue
     p = subprocess.run([BIN, q], capture_output=True, text=True, timeout=120)
-    got = sorted(g or [''] for g in list(csv.reader(io.StringIO(p.stdout)))[1:] if not (g and g[0].startswith('time_us=')))
+    got = sorted((g or [''] for g in list(csv.reader(io.StringIO(p.stdout)))[1:] if not (g and g[0].startswith('time_us='))), key=order)
     if p.returncode or len(got) != len(want) or not all(len(g) == len(w) and all(map(same, g, w)) for g, w in zip(got, want)):
         bad += 1; print('BAD', q, p.stderr[:300], [x for g, w in zip(got, want) for x in zip(g, w) if not same(*x)][:3], len(got), len(want))
 print(f'{seed}: {N} queries, {bad} bad, {refused} refused by DuckDB')

@@ -146,18 +146,23 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 
 - **`--init`** (Docker's) adds an init process. As process 1, iceblood ignores `SIGTERM`, and stopping the container would take until the kill timeout.
 - **`--shm-size`** has to hold `--cache-memory`, which the engine processes [share](#caching) in `/dev/shm`. Docker's default is 64 MB.
-- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's.
+- **Limits**: The defaults of `--workers` respect the container's CPU quota. Set `--total-memory` and `--cache-memory` explicitly if the container's memory limit is below the machine's.
 - **Health check**: `GET /v1/server`, with the token. It answers while all query slots are busy.
 
 ### Sizing
 
-`--queries` sets how many queries run at once (default 2); others wait. The machine's memory is divided as `--cache-memory` + `--queries` x `--memory`, which the defaults keep at 80% of RAM. On a machine with 16 cores and 64 GB:
+`--queries` sets how many queries run at once. By default that is one per core, but at least 8 and at most 32, and fewer where each would have less than 250 MB. Others wait and start in the order in which they arrived. A query that waits holds a connection but no thread, and is refused only if `--max-waiting` or `--wait-timeout` says so.
 
-| Workload | Options | Per query, with all of them running |
+Running queries divide `--total-memory` and the cores. A query that starts gets half of the memory that isn't in use by others, plus a quarter of an equal share, which is reserved for each. It keeps that until it ends, so the sum never exceeds `--total-memory`. With `--memory`, every query gets that fixed amount instead. The defaults keep `--cache-memory` + `--total-memory` at 80% of RAM. On a machine with 16 cores and 64 GB:
+
+| Queries running | Threads per query | Memory before it spills |
 |---|---|---|
-| Few large queries | `--queries 2` (default) | 16 threads, about 17 GB before it spills |
-| Dashboards with many small queries | `--queries 8` | 4 threads, about 4 GB |
-| Repeated reads of a hot set | `--queries 4 --cache-memory 32000` | 8 threads, about 5 GB |
+| 1 | 16 | 13.7 GB |
+| 2 | 16 | About 9 GB |
+| 4 | 8 | About 6 GB |
+| 16 | 2 | About 2 GB |
+
+A smaller `--queries` suits large queries: with 32 clients on 3 cores that repeat TPC-H at SF10, 4 at once give 20% more throughput than 8. Short queries over remote tables wait for storage most of the time and need more: 4 at once give 30% less than 8.
 
 ## Server options
 
@@ -168,11 +173,14 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 | `--no-init` | off | Skip loading `init.sql` |
 | `--namespace NAME` | from `USE` | Override default namespace for unqualified table names |
 | `--folder PLACE` | none | Serve directory-backed tables from a local path or object-store URL without a catalog |
-| `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of `--memory`, but at least 4 |
-| `--queries N` | `2` | Maximum concurrent queries |
+| `--workers N` | `min(cores, 2 * cores / running queries)` | Worker threads per query, set when it starts. `cores` respects CPU affinity and cgroup quotas. Capped at four per GB of the query's memory, but at least 4 |
+| `--queries N` | cores, 8 to 32 | Maximum concurrent queries, at most 32. See [sizing](#sizing) |
+| `--max-waiting N` | connection limit | Queries that may wait for their turn. More are refused with 503 `53300`. `0` refuses all that can't start at once |
+| `--wait-timeout SECONDS` | none | How long a query may wait for its turn, within 2 seconds, before it is refused with 503 `53300` |
 | `--transactions N` | `4` | Maximum open transactions (up to 64), each pinned to an engine process. Requires `--allow-writes` |
 | `--transaction-timeout SECONDS` | `3600` | Maximum duration of a transaction, at most 86400 |
-| `--memory MB` | `(80% RAM - cache) / queries` | Memory per query, beside its engine's share of the cache |
+| `--total-memory MB` | `80% RAM - cache` | Memory that running queries divide, beside the cache |
+| `--memory MB` | off | Fixed memory for each query instead |
 | `--engine-memory MB` | Physical memory | Private memory of each engine process, enforced with `RLIMIT_DATA` (Linux only), which counts reserved address space, not resident memory: set it well above `--memory`. Minimum 1000; `0` disables the limit |
 | `--cache-memory MB` | `25% RAM` | Total object-store block cache budget across all engine processes |
 | `--disk-cache DIR` | off | Persistent local disk cache directory shared across engines and restarts |
@@ -192,7 +200,7 @@ docker run --init --shm-size 4g -p 8123:8123 -e ICEBLOOD_TOKEN=secret -v ./init.
 ## Execution
 
 - **Process isolation**: Queries execute in managed engine subprocesses (up to `2 * --queries + 2`, plus `--transactions` with `--allow-writes`). If a query crashes an engine process, only unread results on that worker are lost; the server stays up and spawns a replacement. An engine that doesn't acknowledge a cancel within about 5 s (60 s if it buffers unread results of other queries) is terminated and respawned. Spill files are written to a new directory with mode `0700` (`iceblood-serve-*` in `--temp`) and are cleaned up on query completion, worker crash, or server exit. Results remain buffered in memory until consumed by the client.
-- **Memory limit**: Each engine holds its query to `--memory` plus its share of `--cache-memory`, measured as private memory of the process: it evicts cached blocks, then spills, and fails a query that can do neither with SQLSTATE `53200` (see [memory and spilling](performance.md#memory)). An engine whose query keeps growing after that exits. On Linux, `--engine-memory` is a hard limit per engine process: exceeding it terminates the engine and fails its queries, and engines are preferred OOM-killer victims. Raise it if a legitimate query fails with "crashed". macOS and Windows have no equivalent; run the server in a container or VM if clients are untrusted.
+- **Memory limit**: Each engine holds its query to its part of `--total-memory` (or `--memory`) plus its share of `--cache-memory`, measured as private memory of the process: it evicts cached blocks, then spills, and fails a query that can do neither with SQLSTATE `53200` (see [memory and spilling](performance.md#memory)). An engine whose query keeps growing after that exits. On Linux, `--engine-memory` is a hard limit per engine process: exceeding it terminates the engine and fails its queries, and engines are preferred OOM-killer victims. Raise it if a legitimate query fails with "crashed". macOS and Windows have no equivalent; run the server in a container or VM if clients are untrusted.
 - **Connection limits**: At most 4,096 concurrent connections, or less if the hard `RLIMIT_NOFILE` is lower (the server raises the soft limit itself). At the limit, the oldest connection without an accepted request is evicted. See [timeouts](protocol.md#timeouts-and-connection-limits).
 
 ### Caching
