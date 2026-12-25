@@ -44,7 +44,7 @@ Detection follows DuckDB's sniffer on a sample from the start of the file:
 | `max_line_size` | Maximum bytes per row (default: 2,000,000) |
 | `compression`, `encoding` | `'auto'`, `'none'`, `'gzip'`, or `'zstd'`, and `'utf-8'` (default), `'utf-16'`, or `'latin-1'` |
 | `parallel` | Set `false` to read each file on one worker |
-| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty` | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
+| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty`, [`schema`](parquet.md#given-schemas) | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
 
 ## Rejected rows
 
