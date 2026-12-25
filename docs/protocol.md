@@ -185,13 +185,13 @@ A failed request answers with a status of 400 or more and JSON:
 | 411, 413, 431 | `08P01` | The query has no `Content-Length`, or it or the request's head is too long |
 | 499 | `57014` | The query was cancelled |
 | 500 | `XX000` | Internal error, or the engine process crashed or exceeded `--engine-memory`. Queries on other engines are unaffected |
-| 500 | `53200` | The query exceeded `--memory` with state that can't be spilled |
+| 500 | `53200` | The query exceeded its memory with state that can't be spilled |
 | 500 | `53100` | No space left on the server's disk for a file that `COPY` or a local table writes |
 | 501 | `0A000` | Not supported |
 | 502 | `58030` | Storage or the catalog failed |
 | 502 | `08007` | Commit outcome unknown |
 | 503 | `55006` | A repeated commit or rollback waited 30 seconds for the first one, or too many others wait |
-| 503 | `53300` | Too many queries or open transactions at once. `Retry-After` says when to try again |
+| 503 | `53300` | More queries wait than `--max-waiting`, the query waited longer than `--wait-timeout`, or too many transactions are open. `Retry-After` says when to try again |
 
 Connections are kept alive after an error, except after a malformed request, a 401, or a 403 for a rejected origin. Those
 responses carry `Connection: close`.
@@ -206,7 +206,8 @@ responses carry `Connection: close`.
 | Keep-alive idle | 2 min |
 | Response throughput | At least 17 KB/s, averaged over 1 min |
 | Responses blocked on a slow client | 128. Beyond that, responses blocked for over 2 s per MB are cut off, first those of the client address with the most, longest blocked first. All IPv6 clients count as one address |
-| `GET /v1/query/ID/N` on a running query | 30 s, then 503 |
+| Waiting for a turn to run | None, unless `--wait-timeout` sets one. A client that disconnects or cancels leaves the line. The state is `running` meanwhile |
+| `GET /v1/query/ID/N` on a running query | 30 s, then 503. At most 64 at once |
 | Concurrent connections | 4,096, or less if `RLIMIT_NOFILE` is lower. At the limit, the oldest connection without an accepted request is evicted |
 
 **After a stream has started,** a failure can't change the status. The server then closes the
