@@ -18,11 +18,11 @@ pub struct Outlet {
     priv last: Option<u64>,
     /// Whether whoever gets the rows that are left takes lists and structs by their parts, as nests.
     priv parts: bool,
-    priv queue: std.sync.Mutex<Vec<(u64, Sent)>>,
-    /// How many are in it, and how many more it takes.
-    priv full: std.sync.Semaphore,
+    /// Each has the row groups of partitions of its own.
+    priv lanes: Vec<Strand>,
+    /// How many more row groups they take together.
     priv free: std.sync.Semaphore,
-    /// How many more [[QUEUE_UNIT]]s of row groups may be in it, and how many there are in all.
+    /// How many more [[QUEUE_UNIT]]s of row groups may be in them, and how many there are in all.
     priv space: std.sync.Semaphore,
     priv units: u64,
     /// A worker sends its rows once they take so many bytes, though they don't fill a row group.
@@ -34,6 +34,13 @@ pub struct Outlet {
     priv room: u64,
     /// Set when nobody wants more.
     priv shut: std.sync.Atomic<bool>,
+}
+
+/// Row groups that one consumer takes, in the order they were sent, or several consumers that don't mind which they get.
+priv struct Strand {
+    priv queue: std.sync.Mutex<Vec<(u64, Sent)>>,
+    /// How many are in it.
+    priv full: std.sync.Semaphore,
 }
 
 pub enum Sent {
@@ -48,19 +55,21 @@ pub enum Sent {
 priv const QUEUE_UNIT: u64 = 1_048_576
 
 /// Room for `waiting` row groups that nobody has taken yet, of `held` bytes together, or a single larger one. A worker gathers up to
-/// `most` bytes for one, or its share of the memory if that is less.
-pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false, held: u64 = std.u64.MAX, most: u64 = std.u64.MAX) -> Outlet requires last is .None || lead > (last ?? 0) {
+/// `most` bytes for one, or its share of the memory if that is less. Partitions are divided among `lanes` lanes, all of which have to be read.
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false, held: u64 = std.u64.MAX, most: u64 = std.u64.MAX, lanes: u64 = 1) -> Outlet requires (last is .None || lead > (last ?? 0)) && lanes > 0 {
     let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
-    Outlet { units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0), free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+    let each: Vec<Strand> = Vec.new_linear<Strand>()
+    for _ in 0..lanes { each.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
+    Outlet { lanes: move each, units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
 }
 
 /// Whether rows may come with lists and structs by their parts.
 pub fn Outlet.takes_parts(o: Outlet) -> bool { o.parts && o.lead == 0 && o.splits.len() == 0 }
 
-/// The next thing sent. None after [[Outlet.end]].
-pub fn Outlet.next(o: Outlet) -> Option<Sent> {
-    o.full.acquire(1)
-    let first: Option<(u64, Sent)> = o.queue.with(|mut q: Vec<(u64, Sent)>| -> Option<(u64, Sent)> { q.try_remove(0) })
+/// The next thing sent in lane `at`. None after [[Outlet.end]].
+pub fn Outlet.next(o: Outlet, at: u64 = 0) -> Option<Sent> requires at < o.lanes.len() {
+    o.lanes[at].full.acquire(1)
+    let first: Option<(u64, Sent)> = o.lanes[at].queue.with(|mut q: Vec<(u64, Sent)>| -> Option<(u64, Sent)> { q.try_remove(0) })
     o.free.release(1)
     let .Some(x) = move first else { return .None }
     let (units, s) = move x
@@ -68,15 +77,18 @@ pub fn Outlet.next(o: Outlet) -> Option<Sent> {
     .Some(move s)
 }
 
-/// Says that nothing more will be sent.
-pub fn Outlet.end(o: Outlet) { o.full.release(1) }
+/// Says that nothing more will be sent in lane `at`.
+pub fn Outlet.end(o: Outlet, at: u64 = 0) requires at < o.lanes.len() { o.lanes[at].full.release(1) }
 
 /// Makes the query stop.
 pub fn Outlet.shut(o: Outlet) { o.shut.store(true, .Release) }
 
 pub fn Outlet.close(move o: Outlet) {
-    let Outlet { queue, piles, .. } = move o
-    let _ = queue.into_inner()
+    let Outlet { lanes, piles, .. } = move o
+    for l in move lanes {
+        let Strand { queue, .. } = move l
+        let _ = queue.into_inner()
+    }
     let _ = piles.into_inner()
 }
 
@@ -96,14 +108,23 @@ priv fn Sent.bytes(s: Sent) -> u64 {
     out
 }
 
-/// Waits while too many are there.
+/// The lane for partition `part`. Rows that belong to none go to the first.
+priv fn Outlet.lane_of(o: Outlet, part: Vec<iceberg.Datum>) -> u64 { if o.lanes.len() == 1 || part.len() == 0 { 0 } else { std.hash.crc32c(std.bytes.of_str("$part")).to_u64() % o.lanes.len() } }
+
+/// Waits while too many are there. All lanes hear that the query starts over, and the first of a failure.
 fn Outlet.put(o: Outlet, move s: Sent) {
+    if s is .Again { for i in 1..o.lanes.len() { o.put_at(i, .Again) } }
+    let at: u64 = if s is .Group { part, .. } { o.lane_of(part) } else { 0 }
+    o.put_at(at, move s)
+}
+
+priv fn Outlet.put_at(o: Outlet, at: u64, move s: Sent) {
     let units: u64 = std.num.clamp((s.bytes() + QUEUE_UNIT - 1) / QUEUE_UNIT, 1, o.units)
     o.free.acquire(1)
     o.space.acquire(units)
     let one: Vec<(u64, Sent)> = [(units, move s)]
-    o.queue.with(|mut q: Vec<(u64, Sent)>| -> () { while one.try_pop() is .Some(x) { q.push(move x) } })
-    o.full.release(1)
+    o.lanes[at].queue.with(|mut q: Vec<(u64, Sent)>| -> () { while one.try_pop() is .Some(x) { q.push(move x) } })
+    o.lanes[at].full.release(1)
 }
 
 /// Says that the query starts over.

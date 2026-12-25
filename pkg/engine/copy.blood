@@ -204,7 +204,7 @@ priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> 
     let w = Copying { plan: p, to: move to, parts: move parts, workers: std.num.max(j.limits.scan.workers, 1), pieces: false, memory: j.limits.memory, there: there.clone() }
     let n: u64 = 0
     // Files that the query may be reading are only replaced once it is done.
-    let schema: Vec<pqwrite.Schema> = if there.len() == 0 { schema_ahead(q.statement, w.plan, source, width)? } else { [] }
+    let schema: Vec<pqwrite.Schema> = if there.len() == 0 { schema_ahead(q.statement, w.plan, w.parts, source, width)? } else { [] }
     let done: Result<(), Error> = try { n = copy_rows(j, q, mut w, move schema, source, width, pool)? }
     if done is .Err(e) {
         for o in w.open { if o.begun is .Some(u) { u.drop(pool) } }
@@ -226,10 +226,10 @@ priv fn copy_out(j: Job, c: sql.CopyTo, mut lake: Lake, pool: objstore.Pool) -> 
 
 priv fn store_failed(e: objstore.StoreError) -> Error { .Ledger { error: .Store { error: e.clone() } } }
 
-/// The schema of files for the answer of `s`, if it is known before there are any rows: not the columns of a variant, nor the directories of
-/// PARTITION_BY. Nor for several files of rows in an order, which goes on from one file to the next.
-priv fn schema_ahead(s: Statement, p: CopyPlan, source: Map<u64, iceberg.Field>, width: u64) -> Vec<pqwrite.Schema> fails { Error } {
-    if p.text is .Some(_) || p.parts.len() > 0 || (p.spread && puts_in_order(s.plan)) { return [] }
+/// The schema of files for the answer of `s`, if it is known before there are any rows: not the columns of a variant, nor where a value of
+/// `parts`, the columns of PARTITION_BY, has no name without the whole answer. Nor for several files of rows in an order, which goes on from one file to the next.
+priv fn schema_ahead(s: Statement, p: CopyPlan, parts: Vec<u64>, source: Map<u64, iceberg.Field>, width: u64) -> Vec<pqwrite.Schema> fails { Error } {
+    if p.text is .Some(_) || parts.any(|c: u64| -> bool { !names_directory(s.types[c]) }) || (p.spread && puts_in_order(s.plan)) { return [] }
     let fields: Vec<iceberg.Field> = copied_fields(s.names, s.types, s.shapes, s, source, width)
     if fields.any(|f: iceberg.Field| -> bool { f.typ == .Variant }) { return [] }
     [file_schema(fields, [.None for _ in fields], p)?]
@@ -276,24 +276,74 @@ priv fn copy_rows(j: Job, q: Prepared, mut w: Copying, move schema: Vec<pqwrite.
 /// DuckDB 2.0.1 has such a limit only where ROW_GROUP_SIZE_BYTES is given.
 priv const GATHERED_BYTES: u64 = 268_435_456
 
-/// Runs `q`, with a task beside it that writes the row groups which leave it.
+/// Runs `q`, with a task beside it that writes the row groups which leave it. With PARTITION_BY there are several, each for directories of
+/// its own.
 priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Schema>, source: Map<u64, iceberg.Field>, width: u64, pool: objstore.Pool) -> u64
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     if w.plan.spread { return copy_spread(j, q, mut w, schema, source, width, pool)? }
     let opt: pqwrite.Options = pqwrite.Options { count_digits: true, ..w.plan.opt }
-    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], [], 0, .None, true, w.memory / 8, GATHERED_BYTES)
+    let splits: Vec<exec.Split> = [exec.Split { column: c, typ: telling_type(q.statement.types[c]), transform: .Identity } for c in w.parts]
+    let lanes: u64 = if splits.len() > 0 && w.plan.hive { sinks_for(j) } else { 1 }
+    w.labels = [(q.statement.names[c].clone(), q.statement.types[c]) for c in w.parts]
+    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], splits, piles_room(j), .None, true, w.memory / 8, GATHERED_BYTES, lanes)
+    let memory: u64 = w.memory
+    let given: Vec<std.sync.Mutex<Option<Copying>>> = []
+    for _ in 1..lanes { given.push(std.sync.Mutex.new<Option<Copying>>(.Some(Copying { plan: w.plan.clone(), to: w.to.clone(), parts: w.parts.clone(), labels: w.labels.clone(), workers: w.workers, pieces: false, memory: memory / lanes, there: w.there.clone() }))) }
+    w.memory = memory / lanes
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
-    let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
-    let (wrote, ran): (Result<u64, Error>, Result<Answer, Error>) = scope {
-        let writer: std.tasks.Task<Result<u64, Error>, std.tasks.NoError> = fork { copy_along(held, o, schema, pool) }
+    given.push(std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))))
+    let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
+        let writers: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
+        for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i) }) }
         let ran: Result<Answer, Error> = try run_out(j, q, o, pool)
-        o.end()
-        (writer.join_ok(), move ran)
+        for i in 0..lanes { o.end(i) }
+        let each: Vec<Result<u64, Error>> = []
+        for t in move writers { each.push(t.join_ok()) }
+        (move each, move ran)
     }
     o.close()
-    if held.into_inner() is .Some(back) { w = move back }
+    if given.try_pop() is .Some(last) { if last.into_inner() is .Some(back) { w = move back } }
+    let met: bool = false
+    for g in move given { if g.into_inner() is .Some(x) { met = w.take_over(move x) || met } }
+    w.memory = memory
+    let wrote: Result<u64, Error> = all_rows(move each)
+    if met && wrote is .Ok(_) {
+        w.outgrown = true
+        wrote = .Err(said("two tasks wrote one file"))
+    }
     copy_end(mut w, move wrote, move ran, q, schema, source, width, pool)?
+}
+
+/// The rows of all tasks, or the first failure.
+priv fn all_rows(move each: Vec<Result<u64, Error>>) -> Result<u64, Error> {
+    let rows: u64 = 0
+    for r in move each {
+        match move r {
+            .Ok(n) => { rows += n }
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok(rows)
+}
+
+/// Makes the files of `x` its own. Says whether both have one of the same name: two values that a directory's name doesn't tell apart, such as
+/// texts that aren't UTF-8, may have gone to different tasks.
+priv fn Copying.take_over(mut w: Copying, move x: Copying) -> bool {
+    let Copying { open, made, sent, ready, outgrown, .. } = move x
+    let met: bool = false
+    for (dir, n) in made.entries() {
+        met = met || w.made.contains(dir)
+        w.made.insert(dir.clone(), n + (w.made.lookup(dir) ?? 0))
+    }
+    for f in move open {
+        met = met || w.open.any(|o: OpenFile| -> bool { o.dir == f.dir })
+        w.open.push(move f)
+    }
+    for r in move ready { w.ready.push(move r) }
+    for u in move sent { w.sent.push(move u) }
+    w.outgrown = w.outgrown || outgrown
+    met
 }
 
 /// Writes the rows that a query had left when it ended, behind those that `wrote` counts.
@@ -345,13 +395,7 @@ priv fn copy_spread(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sch
     o.close()
     let SharedFiles { files, .. } = move names
     if files.into_inner() is .Some(back) { w = move back }
-    let wrote: Result<u64, Error> = .Ok(0)
-    for r in each {
-        match r {
-            .Err(e) => { if wrote is .Ok(_) { wrote = .Err(e.clone()) } }
-            .Ok(n) => { if wrote is .Ok(m) { wrote = .Ok(m + n) } }
-        }
-    }
+    let wrote: Result<u64, Error> = all_rows(move each)
     copy_end(mut w, move wrote, move ran, q, schema, source, width, pool)?
 }
 
@@ -433,26 +477,26 @@ priv fn SharedFiles.end(names: SharedFiles, mut open: Vec<(pqwrite.File, objstor
 /// Whether `f` is as large as a file may be, by what the statement says.
 priv fn CopyPlan.fills(p: CopyPlan, f: pqwrite.File) -> bool { f.size() >= (p.file_bytes ?? std.u64.MAX) || f.splits.len() >= (p.file_groups ?? std.u64.MAX) }
 
-priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+priv fn copy_along(held: view std.sync.Mutex<Option<Copying>>, o: view exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
     let .Some(w) = held.with(|mut x: Option<Copying>| -> Option<Copying> { std.mem.take(mut x) }) else { return .Ok(0) }
-    let r: Result<u64, Error> = w.follow(o, s, pool)
+    let r: Result<u64, Error> = w.follow(o, s, pool, lane)
     let back: Vec<Copying> = [move w]
     held.with(|mut x: Option<Copying>| -> () { x = back.try_pop() })
     r
 }
 
-/// Takes the row groups that a query sends until it ends. If one can't be written, the query is told to stop.
-priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
+/// Takes the row groups that a query sends in lane `lane` until it ends. If one can't be written, the query is told to stop.
+priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, pool: objstore.Pool, lane: u64) -> Result<u64, Error> needs { std.sys.Fs, std.sys.Random, objstore.Host } {
     let rows: u64 = 0
     let bad: Option<Error> = .None
-    while o.next() is .Some(x) {
+    while o.next(lane) is .Some(x) {
         // What is still on its way has to be taken, or its sender waits forever.
         if bad is .Some(_) { continue }
         let done: Result<(), Error> = try {
             match move x {
-                .Group { rows: n, chunks, .. } => {
+                .Group { rows: n, chunks, part, .. } => {
                     if n == 0 { continue }
-                    let k: u64 = w.file_for("", s, pool)?
+                    let k: u64 = w.file_for(if w.plan.hive { directory_named(w.labels, part) } else { "" }, s, pool)?
                     w.open[k].f.append_group(s[0], n, move chunks)
                     rows += n
                     if w.is_full(k) { w.end_file(k, s, pool)? }
@@ -743,14 +787,46 @@ priv fn telling_type(t: exec.Type) -> iceberg.Type {
     }
 }
 
+/// Whether [[directory_named]] can name the directory of a value of type `t`. Of the others a value says too little by itself.
+priv fn names_directory(t: exec.Type) -> bool { t is .Bool | .Int | .Whole(_) | .Decimal { .. } | .Double | .Single | .Date | .Time | .Timestamp | .TimestampTz | .TimestampS | .TimestampMs | .TimestampNs | .TimestampTzNs | .Text | .Json | .Uuid }
+
+/// The directory of partition `part` of columns `labels`, as [[directory_of]] names it by a row.
+fn directory_named(labels: Vec<(str, exec.Type)>, part: Vec<iceberg.Datum>) -> str {
+    let out: str = ""
+    for i in 0..part.len() {
+        let (name, t): (str, exec.Type) = labels[i]
+        let v: Option<str> = match part[i] {
+            .Null => .None,
+            .Int(x) => .Some(exec.show_kind(t, exec.Wide.of(x))),
+            .Text(b) => .Some(exec.show_bytes(.Text, b)),
+            .Raw(b) if t is .Double | .Single => {
+                // Reals have their lowest byte first.
+                let bits: Vec<u8> = b.clone()
+                bits.reverse()
+                .Some(exec.show_kind(t, exec.Wide.of_bytes(bits)))
+            }
+            .Raw(b) if t == .Uuid => .Some(exec.show_bytes(t, b)),
+            .Raw(b) => .Some(exec.show_kind(t, exec.Wide.of_bytes(b))),
+        }
+        out = "$out/${objstore.encode_part(name)}=${directory_value(v)}"
+    }
+    out
+}
+
+/// How a directory's name says value `v`.
+priv fn directory_value(v: Option<str>) -> str {
+    match v {
+        .None => NO_VALUE,
+        // A value that is the name for nulls has to look different.
+        .Some(x) => if x == NO_VALUE { "%5F${x[1..x.len()]}" } else { objstore.encode_part(x) },
+    }
+}
+
 /// The directory of row `r`'s values, under the target's name.
 priv fn directory_of(a: Answer, parts: Vec<u64>, r: u64) -> str {
     let out: str = ""
     for c in parts {
-        let v: str = if a.column(c).has(r) { a.show(r, c) } else { "" }
-        // A value that is the name for nulls has to look different.
-        let said: str = if !a.column(c).has(r) { NO_VALUE } else if v == NO_VALUE { "%5F${v[1..v.len()]}" } else { objstore.encode_part(v) }
-        out = "$out/${objstore.encode_part(a.names[c])}=$said"
+        out = "$out/${objstore.encode_part(a.names[c])}=${directory_value(if a.column(c).has(r) { .Some(a.show(r, c)) } else { .None })}"
     }
     out
 }
@@ -769,6 +845,8 @@ priv struct Copying {
     priv to: str,
     /// Columns with a directory for each of their values.
     priv parts: Vec<u64>,
+    /// What they are called, and their types.
+    priv labels: Vec<(str, exec.Type)> = [],
     priv workers: u64,
     /// Whether rows of any directory may still come after a piece, so that its file stays open.
     priv pieces: bool,
@@ -795,8 +873,8 @@ priv struct Copying {
     priv scans: Vec<(str, scan.ScanStats)> = [],
 }
 
-/// Files open at once. DuckDB has 100, but on disk ours are closed between two writes.
-priv const OPEN_FILES: u64 = 1_000
+/// Files open at once for each task. DuckDB has 100, but on disk ours are closed between two writes.
+priv const OPEN_FILES: u64 = 10_000
 
 priv fn Copying.new_file(w: Copying, s: Vec<pqwrite.Schema>, dir: str) -> OpenFile {
     if s.len() > 0 { return OpenFile { f: pqwrite.File.new(s[0]), dir: dir.clone() } }
