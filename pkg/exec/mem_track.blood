@@ -1,0 +1,380 @@
+/// Lock-free per-consumer memory tracking, top-K OOM diagnostics, RSS-vs-reserved drift detection,
+/// and atomic workspace phase transfer (`transfer(from, to, bytes)`).
+///
+/// Unlike static equal-division pools (`pool / num_registered`), consumers share the query's
+/// dynamic budget without penalizing idle operators, while `transfer` moves reserved workspace
+/// from a spillable build/sort/group phase into its merge phase without dropping `total` and
+/// exposing headroom to concurrent siblings.
+namespace exec
+
+/// RSS-above-reserved drift threshold that flags untracked allocation growth (64 MiB).
+pub const DRIFT_THRESHOLD: u64 = 67_108_864
+
+/// Number of named memory consumers tracked by [[MemTracker]].
+pub const CONSUMER_COUNT: u64 = 8
+
+/// Operator and buffer categories tracked on [[Context]].
+@derive(Copy, Eq, Show)
+pub enum MemConsumer {
+    Stores
+    Groups
+    Joins
+    Sort
+    Windows
+    Dicts
+    SpillHeld
+    Merge
+}
+
+pub fn MemConsumer.index(c: MemConsumer) -> u64 {
+    match c {
+        .Stores => 0,
+        .Groups => 1,
+        .Joins => 2,
+        .Sort => 3,
+        .Windows => 4,
+        .Dicts => 5,
+        .SpillHeld => 6,
+        .Merge => 7,
+    }
+}
+
+pub fn MemConsumer.name(c: MemConsumer) -> str {
+    match c {
+        .Stores => "stores",
+        .Groups => "groups",
+        .Joins => "joins",
+        .Sort => "sort",
+        .Windows => "windows",
+        .Dicts => "dicts",
+        .SpillHeld => "spill_held",
+        .Merge => "merge",
+    }
+}
+
+pub fn consumer_at(i: u64) -> MemConsumer {
+    match i {
+        0 => .Stores,
+        1 => .Groups,
+        2 => .Joins,
+        3 => .Sort,
+        4 => .Windows,
+        5 => .Dicts,
+        6 => .SpillHeld,
+        _ => .Merge,
+    }
+}
+
+/// Error returned when a checked reservation exceeds the tracker's configured limit.
+@derive(Eq, Show)
+pub struct MemLimitError {
+    pub what: str,
+}
+
+/// Point-in-time snapshot of reserved vs OS private RSS drift.
+@derive(Copy, Eq, Show)
+pub struct DriftSnapshot {
+    pub peak_reserved: u64,
+    pub peak_rss: u64,
+    pub peak_drift: u64,
+    pub last_rss: u64,
+    pub last_reserved: u64,
+    pub drift_events: u64,
+    pub threshold: u64,
+}
+
+/// Records OS private RSS against tracked reservations and flags drift past [[DRIFT_THRESHOLD]].
+pub struct MemoryDriftTracker {
+    priv threshold: u64,
+    priv peak_rss: std.sync.Atomic<u64>,
+    priv peak_drift: std.sync.Atomic<u64>,
+    priv last_rss: std.sync.Atomic<u64>,
+    priv last_reserved: std.sync.Atomic<u64>,
+    priv drift_events: std.sync.Atomic<u64>,
+}
+
+pub fn MemoryDriftTracker.new(threshold: u64 = DRIFT_THRESHOLD) -> MemoryDriftTracker {
+    MemoryDriftTracker {
+        threshold: threshold,
+        peak_rss: std.sync.Atomic.new(0u64),
+        peak_drift: std.sync.Atomic.new(0u64),
+        last_rss: std.sync.Atomic.new(0u64),
+        last_reserved: std.sync.Atomic.new(0u64),
+        drift_events: std.sync.Atomic.new(0u64),
+    }
+}
+
+/// Records a single `(rss, reserved)` observation. Returns true when untracked drift (`rss - reserved`)
+/// reaches `t.threshold`.
+pub fn MemoryDriftTracker.record(t: MemoryDriftTracker, rss: u64, reserved: u64) -> bool {
+    t.last_rss.store(rss, .Relaxed)
+    t.last_reserved.store(reserved, .Relaxed)
+    atomic_max(t.peak_rss, rss)
+    let drift: u64 = std.u64.saturating_sub(rss, reserved)
+    atomic_max(t.peak_drift, drift)
+    if drift >= t.threshold && t.threshold > 0 {
+        let _ = t.drift_events.fetch_add(1u64, .Relaxed)
+        return true
+    }
+    false
+}
+
+pub fn MemoryDriftTracker.snapshot(t: MemoryDriftTracker, peak_reserved: u64) -> DriftSnapshot {
+    DriftSnapshot {
+        peak_reserved: peak_reserved,
+        peak_rss: t.peak_rss.load(.Relaxed),
+        peak_drift: t.peak_drift.load(.Relaxed),
+        last_rss: t.last_rss.load(.Relaxed),
+        last_reserved: t.last_reserved.load(.Relaxed),
+        drift_events: t.drift_events.load(.Relaxed),
+        threshold: t.threshold,
+    }
+}
+
+/// Thread-safe per-consumer memory tracker on [[Context]].
+pub struct MemTracker {
+    priv limit: std.sync.Atomic<u64>,
+    priv total: std.sync.Atomic<u64>,
+    priv peak: std.sync.Atomic<u64>,
+    priv cur: Vec<std.sync.Atomic<u64>>,
+    priv slot_peak: Vec<std.sync.Atomic<u64>>,
+    priv drift: MemoryDriftTracker,
+}
+
+pub fn MemTracker.new(limit: u64 = std.u64.MAX, drift_threshold: u64 = DRIFT_THRESHOLD) -> MemTracker {
+    MemTracker {
+        limit: std.sync.Atomic.new(limit),
+        total: std.sync.Atomic.new(0u64),
+        peak: std.sync.Atomic.new(0u64),
+        cur: [std.sync.Atomic.new(0u64) for _ in 0..CONSUMER_COUNT],
+        slot_peak: [std.sync.Atomic.new(0u64) for _ in 0..CONSUMER_COUNT],
+        drift: MemoryDriftTracker.new(drift_threshold),
+    }
+}
+
+priv fn atomic_load(a: std.sync.Atomic<u64>) -> u64 { a.load(.Acquire) }
+
+priv fn atomic_load_relaxed(a: std.sync.Atomic<u64>) -> u64 { a.load(.Relaxed) }
+
+priv fn atomic_add(a: std.sync.Atomic<u64>, bytes: u64) -> u64 { a.fetch_add(bytes, .AcqRel) + bytes }
+
+priv fn atomic_swap(a: std.sync.Atomic<u64>, bytes: u64) -> u64 { a.swap(bytes, .AcqRel) }
+
+priv fn atomic_max(a: std.sync.Atomic<u64>, v: u64) {
+    let cur: u64 = a.load(.Relaxed)
+    while v > cur {
+        let (found, ok) = a.compare_exchange(cur, v, .Relaxed, .Relaxed)
+        if ok { break }
+        cur = found
+    }
+}
+
+priv fn atomic_sub_sat(a: std.sync.Atomic<u64>, bytes: u64) -> u64 {
+    let cur: u64 = a.load(.Acquire)
+    loop {
+        let moved: u64 = std.num.min(cur, bytes)
+        let next: u64 = cur - moved
+        let (found, ok) = a.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok { return moved }
+        cur = found
+    }
+}
+
+pub fn MemTracker.set_limit(m: MemTracker, limit: u64) { m.limit.store(limit, .Release) }
+
+pub fn MemTracker.limit(m: MemTracker) -> u64 { m.limit.load(.Acquire) }
+
+pub fn MemTracker.reserved(m: MemTracker) -> u64 { m.total.load(.Acquire) }
+
+pub fn MemTracker.peak_reserved(m: MemTracker) -> u64 { m.peak.load(.Relaxed) }
+
+pub fn MemTracker.consumer_bytes(m: MemTracker, c: MemConsumer) -> u64 { atomic_load(m.cur[c.index()]) }
+
+pub fn MemTracker.consumer_peak(m: MemTracker, c: MemConsumer) -> u64 { atomic_load_relaxed(m.slot_peak[c.index()]) }
+
+/// Records `bytes` allocated by `c` without enforcing a hard cap (for accounting existing pools).
+pub fn MemTracker.add(m: MemTracker, c: MemConsumer, bytes: u64) {
+    if bytes == 0 { return }
+    let i: u64 = c.index()
+    let cur: u64 = atomic_add(m.cur[i], bytes)
+    atomic_max(m.slot_peak[i], cur)
+    let all: u64 = m.total.fetch_add(bytes, .AcqRel) + bytes
+    atomic_max(m.peak, all)
+}
+
+/// Releases up to `bytes` from `c`, saturating at zero.
+pub fn MemTracker.release(m: MemTracker, c: MemConsumer, bytes: u64) {
+    if bytes == 0 { return }
+    let moved: u64 = atomic_sub_sat(m.cur[c.index()], bytes)
+    if moved > 0 { let _ = atomic_sub_sat(m.total, moved) }
+}
+
+/// Updates `c` to hold exactly `bytes`, adjusting `total` by the signed delta.
+pub fn MemTracker.set_consumer(m: MemTracker, c: MemConsumer, bytes: u64) {
+    let i: u64 = c.index()
+    let prev: u64 = atomic_swap(m.cur[i], bytes)
+    if bytes > prev {
+        let delta: u64 = bytes - prev
+        atomic_max(m.slot_peak[i], bytes)
+        let all: u64 = m.total.fetch_add(delta, .AcqRel) + delta
+        atomic_max(m.peak, all)
+    } else if prev > bytes {
+        let _ = atomic_sub_sat(m.total, prev - bytes)
+    }
+}
+
+/// Reserves `bytes` for `c` if `total + bytes <= limit`, or fails with top-5 consumer diagnostics.
+pub fn MemTracker.try_reserve(m: MemTracker, c: MemConsumer, bytes: u64) fails { MemLimitError } {
+    if bytes == 0 { return }
+    let limit: u64 = m.limit.load(.Acquire)
+    let cur: u64 = m.total.load(.Acquire)
+    loop {
+        if limit != std.u64.MAX && (bytes > limit || cur > limit - bytes) {
+            fail MemLimitError { what: m.format_oom(c, bytes) }
+        }
+        let next: u64 = cur + bytes
+        let (found, ok) = m.total.compare_exchange(cur, next, .AcqRel, .Acquire)
+        if ok {
+            atomic_max(m.peak, next)
+            let i: u64 = c.index()
+            let mine: u64 = atomic_add(m.cur[i], bytes)
+            atomic_max(m.slot_peak[i], mine)
+            return
+        }
+        cur = found
+    }
+}
+
+/// Atomically transfers up to `bytes` from `from` to `to` without releasing from `total`.
+/// Because `total` is never decremented, concurrent `try_reserve` callers cannot steal the
+/// merge headroom between spillable build and merge phases. Returns the bytes transferred.
+pub fn MemTracker.transfer(m: MemTracker, from: MemConsumer, to: MemConsumer, bytes: u64) -> u64 {
+    if bytes == 0 || from == to { return 0 }
+    let moved: u64 = atomic_sub_sat(m.cur[from.index()], bytes)
+    if moved == 0 { return 0 }
+    let dst: u64 = to.index()
+    let cur: u64 = atomic_add(m.cur[dst], moved)
+    atomic_max(m.slot_peak[dst], cur)
+    moved
+}
+
+/// Top-`k` non-zero consumers ordered by descending reserved bytes, then name.
+pub fn MemTracker.top_consumers(m: MemTracker, k: u64 = 5) -> Vec<(str, u64)> {
+    let all: Vec<(str, u64)> = []
+    for i in 0..CONSUMER_COUNT {
+        let c: MemConsumer = consumer_at(i)
+        let bytes: u64 = m.consumer_bytes(c)
+        if bytes > 0 { all.push((c.name(), bytes)) }
+    }
+    all.sort_by(|a: (str, u64), b: (str, u64)| -> std.Ordering {
+        let by_bytes: std.Ordering = b.1.cmp(a.1)
+        if by_bytes != .Equal { by_bytes } else { a.0.cmp(b.0) }
+    })
+    if all.len() > k { all.truncate(k) }
+    all
+}
+
+/// Formats an OOM error message enriched with the top-5 memory holders and their byte counts.
+pub fn MemTracker.format_oom(m: MemTracker, requester: MemConsumer, requested: u64) -> str {
+    let reserved: u64 = m.reserved()
+    let limit: u64 = m.limit()
+    let top: Vec<(str, u64)> = m.top_consumers(5)
+    let holders: str = if top.len() == 0 { "none" } else { std.text.join(["$name=${format_mem_bytes(n)}" for (name, n) in top], ", ") }
+    "memory limit exceeded: ${requester.name()} requested ${format_mem_bytes(requested)} with ${format_mem_bytes(reserved)}/${format_mem_bytes(limit)} reserved; top holders: [$holders]"
+}
+
+/// Formats a compact top-5 holder summary for appending to external governor OOM errors.
+pub fn MemTracker.top_holders_summary(m: MemTracker, k: u64 = 5) -> str {
+    let top: Vec<(str, u64)> = m.top_consumers(k)
+    if top.len() == 0 { return "" }
+    "top holders: [${std.text.join(["$name=${format_mem_bytes(n)}" for (name, n) in top], ", ")}]"
+}
+
+/// Records an OS private RSS sample against the current reserved total. Returns true if drift >= threshold.
+pub fn MemTracker.record_rss(m: MemTracker, rss: u64) -> bool { m.drift.record(rss, m.reserved()) }
+
+/// Reads the process's private anonymous RSS from `/proc/self/status` (`RssAnon:`) on Linux and
+/// records it in the drift tracker. Returns 0 where the OS does not expose `/proc/self/status`.
+pub fn MemTracker.sample_rss(m: MemTracker) -> u64 needs { std.sys.Fs } {
+    let rss: u64 = read_private_rss()
+    if rss > 0 { let _ = m.record_rss(rss) }
+    rss
+}
+
+pub fn MemTracker.drift_snapshot(m: MemTracker) -> DriftSnapshot { m.drift.snapshot(m.peak_reserved()) }
+
+/// Concise diagnostic line for profiles and traces.
+pub fn MemTracker.diagnostics_line(m: MemTracker) -> str {
+    let d: DriftSnapshot = m.drift_snapshot()
+    let top: str = m.top_holders_summary(5)
+    let out: str = "reserved peak ${format_mem_bytes(d.peak_reserved)}"
+    if d.peak_rss > 0 { out.push(", rss peak ${format_mem_bytes(d.peak_rss)}, drift peak ${format_mem_bytes(d.peak_drift)}") }
+    if d.drift_events > 0 { out.push(" (${d.drift_events} drift >= ${format_mem_bytes(d.threshold)})") }
+    if top.len() > 0 { out.push("; $top") }
+    out
+}
+
+priv fn read_private_rss() -> u64 needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return 0 }
+    // Missing /proc on non-standard sandboxes is safe: drift reporting degrades to 0.
+    let text: str = std.sys.Fs.read_text("/proc/self/status") catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    for l in text.lines() {
+        if l.starts_with("RssAnon:") { return std.u64.saturating_mul(parse_first_u64(l), 1024) }
+    }
+    0
+}
+
+priv fn parse_first_u64(s: str) -> u64 {
+    let n: u64 = 0
+    let any: bool = false
+    for c in std.bytes.of_str(s) {
+        if c >= '0' && c <= '9' {
+            n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (c - '0').to_u64())
+            any = true
+        } else if any { return n }
+    }
+    n
+}
+
+priv fn format_mem_bytes(b: u64) -> str {
+    if b >= 1_073_741_824 { "${b / 1_073_741_824}.${(b % 1_073_741_824) * 10 / 1_073_741_824} GiB ($b B)" }
+    else if b >= 1_048_576 { "${b / 1_048_576}.${(b % 1_048_576) * 10 / 1_048_576} MiB ($b B)" }
+    else if b >= 1024 { "${b / 1024} KiB ($b B)" }
+    else { "$b B" }
+}
+
+/// Synchronizes resident table stores, dictionaries, join indexes, and in-memory spill stretches
+/// into [[Context.mem]] so top-K OOM and drift diagnostics reflect current allocations.
+pub fn Context.sync_memory(cx: Context) {
+    let stores: u64 = 0
+    for r in cx.stores { for c in r.cols { stores += c.bytes() } }
+    let dicts: u64 = 0
+    for d in cx.dicts { dicts += d.size() }
+    for x in cx.nests { dicts += x.size() }
+    let joins: u64 = 0
+    for x in cx.indexes { joins += x.size() }
+    cx.mem.set_consumer(.Stores, stores)
+    cx.mem.set_consumer(.Dicts, dicts)
+    cx.mem.set_consumer(.Joins, joins)
+    cx.mem.set_consumer(.SpillHeld, cx.disk.held.size())
+}
+
+/// Synchronizes memory accounting and formats top-5 consumer diagnostics for OOM errors.
+pub fn Context.oom_diagnostics(cx: Context) -> str {
+    cx.sync_memory()
+    cx.mem.top_holders_summary(5)
+}
+
+/// Records an OS private RSS observation on [[Context.mem]] after synchronizing consumer counts.
+pub fn Context.record_rss(cx: Context, rss: u64) -> bool {
+    cx.sync_memory()
+    cx.mem.record_rss(rss)
+}
+
+/// Records peak query private RSS against peak tracked reservations (`max(mem.peak_reserved, cx.peak)`).
+pub fn Context.record_peak_rss(cx: Context, peak_rss: u64) -> bool {
+    cx.sync_memory()
+    cx.mem.drift.record(peak_rss, std.num.max(cx.mem.peak_reserved(), cx.peak))
+}
+
+pub fn Context.drift_snapshot(cx: Context) -> DriftSnapshot { cx.mem.drift_snapshot() }

@@ -1,0 +1,178 @@
+/// Algebraic aggregate sharing and AVG decomposition (#21613).
+///
+/// Single-stage `SUM(x)` + `AVG(x)` + `COUNT(x)` already share one `SumInt`/`SumReal` state inside
+/// `pkg/exec/program.blood` (in any SELECT order, including `DISTINCT` and `FILTER`), keeping exact
+/// decimal `mean_of` scaling without an extra projection stage.
+///
+/// This module covers the two remaining plan-level cases without touching `rewrite.blood`:
+/// 1. Linear `AVG(scale * x + shift)` sharing with sibling `SUM(x)`/`AVG(x)`/`COUNT(x)` over one
+///    `SUM(x)` + `COUNT(x)` state (exact 128-bit numerator before the single `Double` division, plus
+///    min/max overflow guards matching `linear_sums.blood`).
+/// 2. `AVG(x) -> SUM(x) / COUNT(x)` decomposition for `Int`/`Double` so `grouped_early` (left-join
+///    right-side partial aggregate pushdown) and `pairs_first` (two-stage distinct expansion) can
+///    push aggregates that include `AVG(x)` instead of bailing out.
+namespace engine
+
+/// Composes `inner` (computed over the aggregate output) followed by `outer` into a single `Sums`,
+/// when their computed columns do not overlap, or falls back to merging items in order.
+priv fn with_sums(mut r: Runner, res: Grouping, outer: Sums, pool: objstore.Pool) -> Grouping
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    match res {
+        .Done(t) => .Done(summed(mut r, .Some(outer.clone()), t, pool)?),
+        .Go { input, agg, changed, sums } => {
+            let merged: Sums = if sums is .Some(inner) {
+                let items: Vec<(u64, exec.Ex)> = inner.items.clone()
+                items.append_cloned(outer.items)
+                Sums { items: move items, ids: outer.ids.clone() }
+            } else {
+                outer.clone()
+            }
+            .Go { input: input.clone(), agg: agg.clone(), changed: changed, sums: .Some(move merged) }
+        }
+    }
+}
+
+/// Output column ids of `agg`, in the order `Aggregate` produces them.
+priv fn agg_output_ids(agg: AggInfo) -> Vec<u64> {
+    let ids: Vec<u64> = [id for (id, _) in agg.keys]
+    for a in agg.aggs { ids.push(a.id) }
+    for (id, _) in agg.grouping { ids.push(id) }
+    ids
+}
+
+/// Finds an existing aggregate matching `(kind, x, filter)` in `there` or `added`, or appends a new
+/// one to `added` and returns its column expression.
+priv fn reuse_or_add_agg(
+    mut r: Runner,
+    kind: exec.AggKind,
+    x: exec.Ex,
+    filter: Vec<exec.Ex>,
+    typ: exec.Type,
+    there: Vec<exec.Agg>,
+    mut added: Vec<exec.Agg>,
+) -> exec.Ex {
+    for a in there {
+        if a.kind == kind && !a.distinct && a.arg == [x.clone()] && a.filter == filter && r.columns[a.id].typ == typ {
+            return exec.Ex.col(a.id, typ)
+        }
+    }
+    for a in added {
+        if a.kind == kind && !a.distinct && a.arg == [x.clone()] && a.filter == filter && r.columns[a.id].typ == typ {
+            return exec.Ex.col(a.id, typ)
+        }
+    }
+    let id: u64 = new_id(mut r, typ)
+    added.push(exec.Agg { id: id, kind: kind, arg: [x.clone()], filter: filter.clone() })
+    exec.Ex.col(id, typ)
+}
+
+/// Decomposes eligible non-distinct `AVG(x)` over `Int` or `Double` into shared `SUM(x)` + `COUNT(x)`
+/// plus a post-aggregate `SUM(x) / COUNT(x)` division in `Sums`.
+///
+/// Only `Int` and `Double` are decomposed so floating-point division is bit-for-bit identical to
+/// `State.finish(.Avg, ...)` (`mean_of` on `Wide` with unit 1.0, or `f64 / count`). `Decimal`
+/// keeps its native `SumInt` -> `mean_of(..., unit_of(scale))` path.
+priv fn decompose_avgs(mut r: Runner, agg: AggInfo) -> Option<(AggInfo, Sums)> {
+    if agg.sets.len() > 0 || !agg.aggs.any(|a: exec.Agg| -> bool { a.kind == .Avg }) { return .None }
+    let out_aggs: Vec<exec.Agg> = []
+    let added: Vec<exec.Agg> = []
+    let items: Vec<(u64, exec.Ex)> = []
+    for a in agg.aggs {
+        let can: bool = a.kind == .Avg && !a.distinct && a.arg.len() == 1 && a.filter.len() == 0
+            && a.keep is .None && a.rival is .None && a.among is .None
+            && (a.arg[0].typ == .Int || a.arg[0].typ == .Double)
+            && r.columns[a.id].typ == .Double
+        if !can {
+            out_aggs.push(a.clone())
+            continue
+        }
+        let x: exec.Ex = a.arg[0].clone()
+        let sum_typ: exec.Type = if x.typ == .Double { .Double } else { exec.Type.Whole(.I128).kept() }
+        // Check both original `agg.aggs` (excluding AVG) and `added` so an existing SUM(x) or COUNT(x)
+        // is reused without introducing a duplicate aggregate.
+        let sum_ex: exec.Ex = reuse_or_add_agg(mut r, .Sum, x, [], sum_typ, agg.aggs, mut added)
+        let cnt_ex: exec.Ex = reuse_or_add_agg(mut r, .Count, x, [], .Int, agg.aggs, mut added)
+        // When count == 0 (empty or all-NULL group), SUM(x) is NULL, so SQL NULL propagation
+        // produces NULL without dividing by zero.
+        items.push((a.id, exec.Ex.call2(.Div, .Double, move sum_ex, move cnt_ex)))
+    }
+    if items.len() == 0 { return .None }
+    out_aggs.append_cloned(added)
+    .Some((AggInfo { aggs: move out_aggs, ..agg.clone() }, Sums { items: move items, ids: agg_output_ids(agg) }))
+}
+
+/// Tries `grouped_early` after decomposing `AVG(x)` into shared `SUM(x)` + `COUNT(x)`.
+/// Returns `.None` if `grouped_early` does not fire, avoiding unnecessary post-projection.
+priv fn grouped_early_with_avg(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo, Sums)> {
+    if !agg.aggs.any(|a: exec.Agg| -> bool { a.kind == .Avg && !a.distinct && a.filter.len() == 0 }) { return .None }
+    let (rewritten, sums) = decompose_avgs(mut r, agg)?
+    let (below, rest) = grouped_early(mut r, input, rewritten)?
+    .Some((move below, move rest, move sums))
+}
+
+/// Tries `pairs_first` after decomposing `AVG(x)` into shared `SUM(x)` + `COUNT(x)`.
+/// Returns `.None` if `pairs_first` does not fire, avoiding unnecessary post-projection.
+priv fn pairs_first_with_avg(mut r: Runner, input: Plan, agg: AggInfo) -> Option<(Plan, AggInfo, Sums)> {
+    if !agg.aggs.any(|a: exec.Agg| -> bool { a.kind == .Avg }) || !agg.aggs.any(|a: exec.Agg| -> bool { a.distinct }) { return .None }
+    let (rewritten, sums) = decompose_avgs(mut r, agg)?
+    let (below, rest) = pairs_first(mut r, input, rewritten)?
+    .Some((move below, move rest, move sums))
+}
+
+/// Linear form of `a` if it is a non-distinct `AVG(scale * x + shift)` over an `Int` expression
+/// producing `Double`, with no pushed HAVING bounds.
+priv fn linear_avg(a: exec.Agg, columns: Vec<ColumnInfo>) -> Option<Linear> {
+    if a.kind != .Avg || a.distinct || a.arg.len() != 1 || a.keep is .Some(_) || a.rival is .Some(_) || a.among is .Some(_) { return .None }
+    if columns[a.id].typ != .Double || a.arg[0].draws() || a.filter.any(|e: exec.Ex| -> bool { e.draws() }) { return .None }
+    let x: Linear = linear(a.arg[0])?
+    if x.root.is_const() { .None } else { .Some(x) }
+}
+
+/// Rewrites `AVG(scale * x + shift)` aggregates over `Int` to share one `SUM(x)` + `COUNT(x)` state
+/// whenever doing so reduces the number of aggregate states (matching `linear_sums.blood`'s cost
+/// model and min/max overflow guards).
+priv fn shared_linear_avgs(mut r: Runner, agg: AggInfo) -> Option<(AggInfo, Sums)> {
+    if agg.sets.len() > 0 || !agg.aggs.any(|a: exec.Agg| -> bool { a.kind == .Avg }) { return .None }
+    let all: Vec<Option<Linear>> = [linear_avg(a, r.columns) for a in agg.aggs]
+    let out: AggInfo = agg.clone()
+    let items: Vec<(u64, exec.Ex)> = []
+    let sum_typ: exec.Type = exec.Type.Whole(.I128).kept()
+    for i in 0..all.len() {
+        let .Some(first) = all[i] else { continue }
+        let filter: Vec<exec.Ex> = agg.aggs[i].filter.clone()
+        let alike: Vec<u64> = [k for k in 0..all.len() if all[k] is .Some(x) && x.root == first.root && agg.aggs[k].filter == filter]
+        if alike[0] != i { continue }
+        let shifted: Vec<u64> = []
+        for k in alike {
+            let .Some(x) = all[k] else { continue }
+            if x.scale == 1 && x.shift == 0 && agg.aggs[k].arg[0] == x.root { continue }
+            shifted.push(k)
+        }
+        if shifted.len() == 0 { continue }
+        let added: Vec<exec.Agg> = []
+        let sum: exec.Ex = reuse_or_add_agg(mut r, .Sum, first.root, filter, sum_typ, out.aggs, mut added)
+        let cnt: exec.Ex = reuse_or_add_agg(mut r, .Count, first.root, filter, .Int, out.aggs, mut added)
+        let low: exec.Ex = reuse_or_add_agg(mut r, .Min, first.root, filter, .Int, out.aggs, mut added)
+        let high: exec.Ex = reuse_or_add_agg(mut r, .Max, first.root, filter, .Int, out.aggs, mut added)
+        // Sum and Count of the same (root, filter) share one execution state.
+        let added_states: u64 = [a.id for a in added if a.kind != .Count].len()
+        if shifted.len() < added_states || (agg.keys.len() > 0 && shifted.len() == added_states) { continue }
+        for k in shifted {
+            let .Some(x) = all[k] else { continue }
+            let num: exec.Ex = if x.scale == 1 { sum.clone() } else { exec.Ex.call2(.Mul, sum_typ, sum.clone(), exec.Ex.int(x.scale)) }
+            if x.shift != 0 { num = exec.Ex.call2(.Add, sum_typ, move num, exec.Ex.call2(.Mul, sum_typ, cnt.clone(), exec.Ex.int(x.shift))) }
+            let arg: view exec.Ex = agg.aggs[k].arg[0]
+            for (end, up) in [(low.clone(), false), (high.clone(), true)] {
+                if shifted.any(|o: u64| -> bool { goes_further(agg.aggs[o].arg[0], arg, up) }) { continue }
+                num = exec.Ex.call2(.Add, sum_typ, move num, exec.Ex.call2(.Mul, .Int, regroup(arg, [x.root.clone()], [end.v.to_u64()]), exec.Ex.int(0)))
+            }
+            items.push((agg.aggs[k].id, exec.Ex.call2(.Div, .Double, move num, cnt.clone())))
+        }
+        let gone: Vec<u64> = [agg.aggs[k].id for k in shifted]
+        out.aggs = [a.clone() for a in out.aggs if !gone.contains(a.id)]
+        out.aggs.append_cloned(added)
+    }
+    if items.len() == 0 { return .None }
+    .Some((move out, Sums { items: move items, ids: agg_output_ids(agg) }))
+}

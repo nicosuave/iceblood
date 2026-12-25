@@ -228,6 +228,50 @@ pub struct Worker {
     priv spans: Vec<RowSpan> = [],
     /// Dynamic top-K distinct-key state for `GROUP BY k ORDER BY k LIMIT n` over joins.
     priv top_keys: Option<TopKeys> = .None,
+    /// A/B cost-based pre-aggregation bypass probe (DataFusion #22518).
+    priv skip: SkipProbe = SkipProbe {},
+}
+
+/// Phase of the A/B cost-based pre-aggregation bypass probe.
+@derive(Copy, Eq, Show)
+pub enum SkipPhase {
+    /// Inactive; zero timing overhead on low-cardinality, `rising`, and `direct` fast paths.
+    Idle
+    /// Measuring partial hash aggregation cost over a sample window.
+    MeasurePartial
+    /// Measuring passthrough (`add_all`) cost over a sample window.
+    MeasurePassthrough
+    /// Bypassing pre-aggregation after A/B measurement; re-probes after `LOOSE_ROWS`.
+    Bypass
+    /// Retaining pre-aggregation after A/B measurement; re-probes after `LOOSE_ROWS`.
+    KeepPartial
+}
+
+/// Measured A/B cost probe for pre-aggregation bypass (`skip <=> ratio > passthrough_ns / partial_ns`).
+pub struct SkipProbe {
+    pub phase: SkipPhase = .Idle,
+    pub partial_ns: u64 = 0,
+    pub partial_rows: u64 = 0,
+    pub partial_groups: u64 = 0,
+    pub pass_ns: u64 = 0,
+    pub pass_rows: u64 = 0,
+    pub keep_budget: u64 = 0,
+    pub probes: u64 = 0,
+    pub bypasses: u64 = 0,
+}
+
+/// Rows sampled per arm of the A/B pre-aggregation probe.
+priv const PROBE_WINDOW: u64 = 16_384
+
+/// Evaluates the A/B pre-aggregation bypass criterion: `ratio > passthrough_ns_per_row / partial_ns_per_row`.
+/// Never bypasses when `ratio <= 0.25` (low-cardinality reduction) or measurements are degenerate.
+pub fn should_skip_preagg(partial_rows: u64, partial_groups: u64, partial_ns: u64, pass_rows: u64, pass_ns: u64) -> bool {
+    if partial_rows == 0 || pass_rows == 0 || partial_ns == 0 { return false }
+    if partial_groups * 4 <= partial_rows { return false }
+    let ratio: f64 = partial_groups.to_f64() / partial_rows.to_f64()
+    let partial_per_row: f64 = partial_ns.to_f64() / partial_rows.to_f64()
+    let pass_per_row: f64 = pass_ns.to_f64() / pass_rows.to_f64()
+    ratio > pass_per_row / partial_per_row
 }
 
 /// More groups than this no longer fit the cache.
@@ -2025,6 +2069,8 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
         }
         .Group => {
             w.groups.only_counts = w.states.len() == 0 && w.passing == 0
+            let measuring: bool = w.skip.phase is .MeasurePartial | .MeasurePassthrough
+            let t0: u64 = if measuring { std.perf.now_ns() } else { 0 }
             if w.loose > 0 { w.groups.add_all(w.regs, by, n, mut w.gid) } else if !w.groups.assign(w.regs, by, n, mut w.gid) {
                 w.finish_part(cx)
                 let _ = w.groups.assign(w.regs, by, n, mut w.gid)
@@ -2044,7 +2090,13 @@ pub fn Worker.take(mut w: Worker, cx: Context, b: scan.Batch, names: [parquet.St
                 groups -= 1
                 w.rows.truncate(groups)
             }
-            w.fed += if w.passing > 0 { w.passing } else { n }
+            let added: u64 = if w.passing > 0 { w.passing } else { n }
+            w.fed += added
+            if measuring {
+                if w.step_skip_probe(cx, added, std.u64.saturating_sub(std.perf.now_ns(), t0)) { return }
+            } else if w.skip.phase == .KeepPartial {
+                w.skip.keep_budget = std.u64.saturating_sub(w.skip.keep_budget, added)
+            }
             if groups > w.limit { w.set_aside(cx) }
         }
     }
@@ -2079,7 +2131,7 @@ fn Worker.update_state(mut w: Worker, cx: Context, p: Prog, s: u64, n: u64, grou
 
 /// How many rows pass if nearly all of batch `b` do and it can be computed whole, and otherwise 0.
 priv fn Worker.nearly(w: Worker, cx: Context, b: scan.Batch) -> u64 {
-    if !cx.progs[w.branch].near || b.screened || w.loose > 0 || w.bar is .Some(_) || w.text_bar is .Some(_) { return 0 }
+    if !cx.progs[w.branch].near || b.screened || w.loose > 0 || w.skip.phase is .MeasurePartial | .MeasurePassthrough || w.bar is .Some(_) || w.text_bar is .Some(_) { return 0 }
     let k: u64 = picks_count(b.sel, b.n)
     if k > 0 && (b.n - k) * MOST_LEFT <= b.n { k } else { 0 }
 }
@@ -2143,9 +2195,50 @@ priv fn send_left(sel: [u64], n: u64, g: u32, mut gid: [u32]) requires n <= gid.
     }
 }
 
-/// Starts a new table when this one has outgrown the cache, unless it is what keeps rows few. When it
-/// kept hardly any away, the next rows go in without a look for equal keys, which the merge has to find
-/// anyway. That is DuckDB's `RadixHTAdaptivity`, with its 5%.
+/// Advances the A/B pre-aggregation bypass probe after one `.Group` batch. Returns true if a phase
+/// transition flushed the table and handled reset, so `set_aside` should be skipped for this batch.
+priv fn Worker.step_skip_probe(mut w: Worker, cx: Context, rows: u64, dt_ns: u64) -> bool {
+    match w.skip.phase {
+        .MeasurePartial => {
+            w.skip.partial_ns += dt_ns
+            w.skip.partial_rows += rows
+            if w.skip.partial_rows < PROBE_WINDOW && w.groups.n <= w.limit { return false }
+            w.skip.partial_groups = w.groups.n
+            w.finish_part(cx, true)
+            w.groups.reset_probe(std.num.min(PROBE_WINDOW, w.limit) + BATCH, false)
+            w.skip.phase = .MeasurePassthrough
+            w.skip.pass_ns = 0
+            w.skip.pass_rows = 0
+            w.loose = PROBE_WINDOW + BATCH
+            true
+        }
+        .MeasurePassthrough => {
+            w.skip.pass_ns += dt_ns
+            w.skip.pass_rows += rows
+            if w.skip.pass_rows < PROBE_WINDOW && w.groups.n <= w.limit { return false }
+            w.skip.probes += 1
+            let bypass: bool = should_skip_preagg(w.skip.partial_rows, w.skip.partial_groups, w.skip.partial_ns, w.skip.pass_rows, w.skip.pass_ns)
+            w.finish_part(cx, true)
+            if bypass {
+                w.skip.bypasses += 1
+                w.skip.phase = .Bypass
+                w.loose = LOOSE_ROWS
+                w.groups.reset_probe(std.num.min(w.limit, EMIT_BLOCK_GROUPS) + BATCH, false)
+            } else {
+                w.skip.phase = .KeepPartial
+                w.skip.keep_budget = LOOSE_ROWS
+                w.loose = 0
+                w.groups.reset_probe(w.limit + BATCH, false)
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Starts a new table when this one has outgrown the cache, unless it is what keeps rows few.
+/// Uses an A/B cost probe (DataFusion #22518: `skip <=> ratio > passthrough_ns / partial_ns`) on
+/// medium-cardinality hash tables while preserving low-cardinality, `rising`, `direct`, and `frozen` fast paths.
 pub fn Worker.set_aside(mut w: Worker, cx: Context) {
     let n: u64 = w.groups.n
     // The end of the row group may drop nearly all.
@@ -2155,6 +2248,27 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
         // Rows in a run of equal keys are one look, and a table of any size would do for them.
         if (if w.groups.asked < n { w.fed } else { w.groups.asked }) > n * 4 {
             w.limit *= 2
+            return
+        }
+        let can_probe: bool = w.loose == 0 && w.groups.nk > 0 && !distinct && !w.groups.rising && !w.groups.direct && !w.groups.serial && !w.whole
+        if can_probe && (w.fed - n) * 20 >= w.fed && (w.skip.phase == .Idle || (w.skip.phase == .KeepPartial && w.skip.keep_budget == 0)) {
+            if w.own.len() == 0 { w.sketch_keys() }
+            w.finish_part(cx, true)
+            w.forgets = w.own.len() > 0
+            let more: u64 = w.better_limit(cx, cx.progs[w.branch])
+            if more > 0 {
+                w.limit = more
+                w.loose = 0
+                w.skip.phase = .KeepPartial
+                w.skip.keep_budget = LOOSE_ROWS
+                w.groups.widen(bits_for(more) + 2)
+                return
+            }
+            w.groups.reset_probe(std.num.min(PROBE_WINDOW, w.limit) + BATCH, true)
+            w.skip.phase = .MeasurePartial
+            w.skip.partial_ns = 0
+            w.skip.partial_rows = 0
+            w.skip.partial_groups = 0
             return
         }
         // Keys that come back mostly are among the first ones, as frequent keys are.
@@ -2178,7 +2292,19 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
         w.groups.widen(bits_for(more) + 2)
         return
     }
-    if was > 0 { w.loose = std.u64.saturating_sub(was, n) } else if few && w.groups.nk > 0 && !distinct { w.loose = LOOSE_ROWS }
+    if was > 0 {
+        w.loose = std.u64.saturating_sub(was, n)
+        if w.loose == 0 && w.skip.phase == .Bypass && w.groups.nk > 0 && !distinct {
+            w.groups.reset_probe(std.num.min(PROBE_WINDOW, w.limit) + BATCH, true)
+            w.skip.phase = .MeasurePartial
+            w.skip.partial_ns = 0
+            w.skip.partial_rows = 0
+            w.skip.partial_groups = 0
+        }
+    } else if few && w.groups.nk > 0 && !distinct {
+        w.loose = LOOSE_ROWS
+        w.skip.phase = .Bypass
+    }
 }
 
 /// How many groups the next table should have room for so that keys that come back find theirs, or 0
@@ -2243,10 +2369,77 @@ priv fn sketched(most: Vec<u8>, kept: u64) -> u64 {
     high.to_u64()
 }
 
-pub fn Worker.finish_part(mut w: Worker, cx: Context) {
+/// Releases excess `Vec` capacity across a finished part's keys, marks, row counts, and aggregate states.
+pub fn Part.shrink_excess(mut part: Part, tight: bool) {
+    for k in mut part.keys { shrink_vec_i64(mut k, tight) }
+    shrink_vec_u64(mut part.marks, tight)
+    shrink_vec_i64(mut part.rows, tight)
+    for s in mut part.states { s.shrink_excess(tight) }
+}
+
+/// Emits a large `Part` in bounded blocks of at most `max_groups` groups, draining from the tail to
+/// bound peak temporary memory and releasing excess capacity as blocks are emitted.
+pub fn Part.drain_blocks(move given: Part, max_groups: u64, tight: bool, mut out: Vec<Part>) {
+    let part: Part = move given
+    if max_groups == 0 || part.n <= max_groups || part.states.any(|s: State| -> bool { s.spec.distinct }) {
+        part.shrink_excess(tight)
+        out.push(move part)
+        return
+    }
+    let tail: Vec<Part> = []
+    while part.n > max_groups {
+        let to: u64 = part.n
+        let raw_from: u64 = to - max_groups
+        let from: u64 = if part.alone > 0 && part.alone < to && raw_from < part.alone { part.alone } else { raw_from }
+        if from == 0 { break }
+        let keys: Vec<Vec<i64>> = []
+        for col in mut part.keys {
+            keys.push(col[from..to].to_vec())
+            col.truncate(from)
+            if tight { shrink_vec_i64(mut col, false) }
+        }
+        let marks: Vec<u64> = if part.marks.len() > 0 {
+            let m: Vec<u64> = part.marks[from..to].to_vec()
+            part.marks.truncate(from)
+            if tight { shrink_vec_u64(mut part.marks, false) }
+            move m
+        } else { [] }
+        let rows: Vec<i64> = if part.rows.len() > 0 {
+            let r: Vec<i64> = part.rows[from..to].to_vec()
+            part.rows.truncate(from)
+            if tight { shrink_vec_i64(mut part.rows, false) }
+            move r
+        } else { [] }
+        let states: Vec<State> = []
+        for st in mut part.states { states.push(st.pop_block(from, to, false)) }
+        let blk_alone: u64 = if from >= part.alone { 0 } else { part.alone - from }
+        tail.push(Part { n: to - from, keys: move keys, marks: move marks, rows: move rows, states: move states, loose: part.loose, alone: blk_alone, sorted: part.sorted })
+        part.n = from
+        if part.alone > from { part.alone = from }
+    }
+    part.shrink_excess(tight)
+    out.push(move part)
+    while tail.try_pop() is .Some(blk) { out.push(move blk) }
+}
+
+priv fn part_capacity_bytes(part: Part) -> u64 {
+    let out: u64 = (part.marks.cap() + part.rows.cap()) * 8
+    for k in part.keys { out += k.cap() * 8 }
+    for s in part.states { out += s.size() }
+    out
+}
+
+pub fn Worker.finish_part(mut w: Worker, cx: Context, drain: bool = false) {
     let n: u64 = w.groups.n
     w.fed = 0
-    if n == 0 { return }
+    if n == 0 {
+        if drain {
+            w.groups.release()
+            w.rows = []
+            for st in mut w.states { st = State.new(st.spec) }
+        }
+        return
+    }
     w.whole = false
     // [[losing_dicts]] needs all tables: also the last one, and those that end where rising keys start over.
     if w.own.len() > 0 { w.sketch_keys() }
@@ -2258,20 +2451,28 @@ pub fn Worker.finish_part(mut w: Worker, cx: Context) {
     part.marks = std.mem.replace<Vec<u64>>(mut w.groups.marks, [])
     part.rows = std.mem.replace<Vec<i64>>(mut w.rows, [])
     part.states = std.mem.replace<Vec<State>>(mut w.states, [])
-    for k in 0..part.states.len() { part.states[k].end() }
+    for st in mut part.states { st.end() }
     part.unfold(cx.progs[w.branch], cx)
-    // The next table is as big but for the rows of its last batch, which mustn't make it grow for them.
-    let room: u64 = n + BATCH
-    for k in 0..part.states.len() { w.states.push(part.states[k].like(room)) }
-    if part.rows.len() > 0 { w.rows = Vec.with_capacity<i64>(room) }
-    w.groups.clear(room)
-    w.parted += (part.marks.cap() + part.rows.cap()) * 8
-    for k in part.keys { w.parted += k.cap() * 8 }
-    for s in part.states { w.parted += s.size() }
+    if drain {
+        // End-of-pipeline or spill flush: release hash slots and avoid preallocating another `n + BATCH` table.
+        for k in 0..part.states.len() { w.states.push(State.new(part.states[k].spec)) }
+        w.rows = []
+        w.groups.release()
+    } else {
+        // The next table is as big but for the rows of its last batch, which mustn't make it grow for them.
+        let room: u64 = std.num.min(n, EMIT_BLOCK_GROUPS) + BATCH
+        for k in 0..part.states.len() { w.states.push(part.states[k].like(room)) }
+        if part.rows.len() > 0 { w.rows = Vec.with_capacity<i64>(room) }
+        w.groups.clear(room)
+    }
     w.numbers = []
     w.paired_groups += n
     let p: view Prog = cx.progs[w.branch]
     for k in 0..p.states.len() { if p.shares(k) { w.paired += part.states[k].seen[0].n } }
+    let tight: bool = w.pressed || cx.disk.memory != std.u64.MAX
+    // Compact over-allocated Vec capacity in place without duplicating the Part into multiple heap copies.
+    part.shrink_excess(tight)
+    w.parted += part_capacity_bytes(part)
     w.parts.push(move part)
 }
 

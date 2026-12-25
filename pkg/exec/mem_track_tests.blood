@@ -1,0 +1,273 @@
+/// Unit tests for MemTracker (top-K OOM diagnostics, atomic phase transfer, RSS drift),
+/// A/B cost-based SkipProbe, blocked shrink-on-emit group drain, per-column mixed nested keys,
+/// and order-independent Count/Sum/Avg state sharing.
+namespace exec
+
+test "memory tracker ranks top five holders and formats OOM diagnostics" {
+    let m: MemTracker = MemTracker.new(10_000_000, DRIFT_THRESHOLD)
+    m.try_reserve(.Stores, 2_000_000) catch { _ => { assert false } }
+    m.try_reserve(.Groups, 3_500_000) catch { _ => { assert false } }
+    m.try_reserve(.Joins, 1_500_000) catch { _ => { assert false } }
+    m.try_reserve(.Sort, 900_000) catch { _ => { assert false } }
+    m.try_reserve(.Windows, 900_000) catch { _ => { assert false } }
+    m.try_reserve(.Dicts, 400_000) catch { _ => { assert false } }
+    m.try_reserve(.SpillHeld, 200_000) catch { _ => { assert false } }
+
+    assert m.reserved() == 9_400_000
+    assert m.peak_reserved() == 9_400_000
+    assert m.consumer_bytes(.Groups) == 3_500_000
+    assert m.consumer_peak(.Groups) == 3_500_000
+
+    let top: Vec<(str, u64)> = m.top_consumers(5)
+    assert top.len() == 5
+    assert top[0] == ("groups", 3_500_000)
+    assert top[1] == ("stores", 2_000_000)
+    assert top[2] == ("joins", 1_500_000)
+    // Ties break alphabetically: "sort" before "windows".
+    assert top[3] == ("sort", 900_000)
+    assert top[4] == ("windows", 900_000)
+
+    let failed: Result<(), MemLimitError> = try m.try_reserve(.Merge, 1_000_000)
+    match move failed {
+        .Ok(()) => { assert false }
+        .Err(MemLimitError { what }) => {
+            assert what.contains("merge requested")
+            assert what.contains("groups=")
+            assert what.contains("stores=")
+            assert what.contains("joins=")
+            assert what.contains("sort=")
+            assert what.contains("windows=")
+            assert !what.contains("dicts=")
+            assert !what.contains("spill_held=")
+        }
+    }
+
+    m.release(.Groups, 2_000_000)
+    assert m.consumer_bytes(.Groups) == 1_500_000
+    assert m.consumer_peak(.Groups) == 3_500_000
+    assert m.reserved() == 7_400_000
+    assert m.peak_reserved() == 9_400_000
+}
+
+test "atomic phase transfer keeps merge headroom locked under concurrent reserve pressure" {
+    provide { std.tasks.PoolTasks } {
+        let limit: u64 = 1_048_576
+        let held: u64 = 800_000
+        let m: MemTracker = MemTracker.new(limit, DRIFT_THRESHOLD)
+        m.try_reserve(.Groups, held) catch { _ => { assert false } }
+
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let steals: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        scope {
+            let contender: std.tasks.Task<(), std.tasks.NoError> = fork {
+                while !stop.load(.Acquire) {
+                    if (try m.try_reserve(.Joins, 300_000)) is .Ok(()) {
+                        let _ = steals.fetch_add(1, .AcqRel)
+                        m.release(.Joins, 300_000)
+                    }
+                }
+            }
+            for _ in 0..2000u64 {
+                let moved: u64 = m.transfer(.Groups, .Merge, held)
+                assert moved == held
+                assert m.reserved() == held
+                assert m.consumer_bytes(.Groups) == 0
+                assert m.consumer_bytes(.Merge) == held
+                let back: u64 = m.transfer(.Merge, .Groups, held)
+                assert back == held
+                assert m.reserved() == held
+            }
+            stop.store(true, .Release)
+            contender.join_ok()
+        }
+        assert steals.load(.Acquire) == 0
+        assert m.reserved() == held
+        assert m.consumer_bytes(.Groups) == held
+        assert m.consumer_bytes(.Merge) == 0
+    }
+}
+
+test "memory drift tracker flags 64 MiB RSS drift and samples Linux RssAnon" {
+    provide { std.sys.SystemFs } {
+        let m: MemTracker = MemTracker.new(std.u64.MAX, DRIFT_THRESHOLD)
+        m.add(.Groups, 20_000_000)
+        // Below 64 MiB threshold: 30 MiB drift should not trigger an event.
+        assert !m.record_rss(50_000_000)
+        let s1: DriftSnapshot = m.drift_snapshot()
+        assert s1.drift_events == 0
+        assert s1.peak_drift == 30_000_000
+        assert s1.peak_rss == 50_000_000
+        assert s1.peak_reserved == 20_000_000
+
+        // Above 64 MiB threshold: 90 MiB drift triggers an event.
+        assert m.record_rss(110_000_000)
+        let s2: DriftSnapshot = m.drift_snapshot()
+        assert s2.drift_events == 1
+        assert s2.peak_drift == 90_000_000
+        assert s2.peak_rss == 110_000_000
+
+        let diag: str = m.diagnostics_line()
+        assert diag.contains("reserved peak")
+        assert diag.contains("drift peak")
+        assert diag.contains("groups=")
+
+        if std.os.target() is .Linux {
+            let rss: u64 = m.sample_rss()
+            assert rss > 0
+        }
+    }
+}
+
+test "cost-based pre-aggregation probe skips high-ratio groups and keeps low-cardinality groups" {
+    // Low cardinality (ratio <= 0.25): never bypasses pre-aggregation even when passthrough is fast.
+    assert !should_skip_preagg(16_384, 4_000, 1_000_000, 16_384, 100_000)
+    // Medium cardinality (ratio = 0.60, ClickBench Q18 wide-key shape): partial 5x slower than passthrough -> bypass.
+    assert should_skip_preagg(16_384, 9_830, 1_000_000, 16_384, 200_000)
+    // High cardinality (ratio = 0.85) when passthrough is as slow as partial -> keep pre-aggregating.
+    assert !should_skip_preagg(16_384, 13_926, 1_000_000, 16_384, 1_000_000)
+    // Zero partial cost or zero rows -> never bypass.
+    assert !should_skip_preagg(0, 10_000, 1_000_000, 16_384, 100_000)
+    assert !should_skip_preagg(16_384, 10_000, 0, 16_384, 100_000)
+}
+
+test "blocked group emission drains parts in bounded blocks and shrinks excess capacity" {
+    let g: Groups = Groups.new(2, 16)
+    g.keys[0].reserve(200_000)
+    g.keys[1].reserve(200_000)
+    for i in 0..1000i64 {
+        g.keys[0].push(i)
+        g.keys[1].push(i * 3)
+    }
+    g.n = 1000
+    g.shrink_excess(true)
+    assert g.keys[0].cap() <= 2000
+    assert g.keys[1].cap() <= 2000
+
+    let total_groups: u64 = EMIT_BLOCK_GROUPS * 2 + 1234
+    let sum_spec = StateSpec { kind: .SumInt, arg: 0, distinct: false, names: .None }
+    let cnt_spec = StateSpec { kind: .Count, arg: 0, distinct: false, names: .None }
+    let s_sum: State = State.new(sum_spec)
+    let s_cnt: State = State.new(cnt_spec)
+    s_sum.counted = true
+    s_cnt.counted = true
+    let k0: Vec<i64> = []
+    let k1: Vec<i64> = []
+    let rows: Vec<i64> = []
+    k0.reserve(total_groups)
+    k1.reserve(total_groups)
+    rows.reserve(total_groups)
+    let expect_sum: i64 = 0
+    let expect_rows: i64 = 0
+    for i in 0..total_groups {
+        let v: i64 = i.to_i64()
+        k0.push(v)
+        k1.push(v * 2)
+        rows.push(1 + (v % 3))
+        s_sum.a.push(v * 10)
+        s_sum.count.push(1)
+        s_cnt.count.push(1)
+        expect_sum += v * 10
+        expect_rows += 1 + (v % 3)
+    }
+    let part = Part { n: total_groups, keys: [move k0, move k1], marks: [], rows: move rows, states: [move s_sum, move s_cnt] }
+    let blocks: Vec<Part> = []
+    (move part).drain_blocks(EMIT_BLOCK_GROUPS, true, mut blocks)
+    assert blocks.len() == 3
+    let got_groups: u64 = 0
+    let got_sum: i64 = 0
+    let got_rows: i64 = 0
+    for b in blocks {
+        assert b.n <= EMIT_BLOCK_GROUPS
+        got_groups += b.n
+        for i in 0..b.n {
+            assert b.keys[1][i] == b.keys[0][i] * 2
+            got_sum += b.states[0].a[i]
+            got_rows += b.rows[i]
+        }
+    }
+    assert got_groups == total_groups
+    assert got_sum == expect_sum
+    assert got_rows == expect_rows
+}
+
+test "mixed primitive string and nested group keys keep sibling columns native" {
+    // Column 0: native Int, Column 1: string dict ID, Column 2: packed Nested dict ID.
+    let g: Groups = Groups.new(3, 16)
+    let (r0, r1, r2): (Reg, Reg, Reg) = (Reg.new(), Reg.new(), Reg.new())
+    // 6 rows forming 5 distinct groups, including NULLs in each column independently.
+    let vals0: [i64; 6] = [10, 10, 20, 0, 10, 10]
+    let vals1: [i64; 6] = [1, 1, 2, 1, 0, 1]
+    let vals2: [i64; 6] = [100, 100, 101, 100, 100, 0]
+    for i in 0..6u64 {
+        r0.vals[i] = vals0[i]
+        r1.vals[i] = vals1[i]
+        r2.vals[i] = vals2[i]
+    }
+    r0.set_null(3)
+    r1.set_null(4)
+    r2.set_null(5)
+    let regs: Vec<Reg> = [move r0, move r1, move r2]
+    let gid: Vec<u32> = Vec.filled<u32>(6, 0)
+    let _ = g.assign(regs, [0u32, 1u32, 2u32], 6, mut gid)
+    assert g.n == 5
+    // Row 0 and row 1 collapse into the same group; NULL rows stay distinct.
+    assert gid[0] == gid[1]
+    assert gid[0] != gid[2]
+    assert gid[0] != gid[3]
+    assert gid[0] != gid[4]
+    assert gid[0] != gid[5]
+    // Sibling primitive column 0 stays native i64 in g.keys[0].
+    assert g.keys[0][gid[0].to_u64()] == 10
+    assert g.keys[0][gid[2].to_u64()] == 20
+    assert g.keys[1][gid[0].to_u64()] == 1
+    assert g.keys[2][gid[0].to_u64()] == 100
+}
+
+test "count sum and avg compile to one shared state in any column order" {
+    let cx: Context = Context.new(1)
+    let rows = Rows { n: 4, cols: [Col.new(.Int, 0), Col.new(.Int, 0), Col.new(.Int, 0)] }
+    for i in 0..4i64 {
+        rows.cols[0].vals.push(i % 2)
+        rows.cols[1].vals.push(i * 10)
+        rows.cols[2].vals.push(i % 2)
+    }
+    let t: u64 = cx.add(move rows, [0, 1, 2])
+    let col_x: Ex = Ex.col(1, .Int)
+    let pred: Ex = Ex.call2(.Eq, .Bool, Ex.col(2, .Int), Ex.int(1))
+
+    // Order 1: COUNT(x), SUM(x), AVG(x)
+    let a1: Vec<Agg> = [
+        Agg { id: 10, kind: .Count, arg: [col_x.clone()] },
+        Agg { id: 11, kind: .Sum, arg: [col_x.clone()] },
+        Agg { id: 12, kind: .Avg, arg: [col_x.clone()] },
+    ]
+    let p1: Prog = compile_as(mut cx, Pipeline { source: .Table(t), steps: [], finish: .Aggregate { keys: [0], aggs: move a1, sets: [], grouping: [] } }, 0, 0, true, false) catch { _ => { assert false; Prog.empty() } }
+    assert p1.states.len() == 1
+
+    // Order 2: AVG(x), COUNT(x), SUM(x)
+    let a2: Vec<Agg> = [
+        Agg { id: 20, kind: .Avg, arg: [col_x.clone()] },
+        Agg { id: 21, kind: .Count, arg: [col_x.clone()] },
+        Agg { id: 22, kind: .Sum, arg: [col_x.clone()] },
+    ]
+    let p2: Prog = compile_as(mut cx, Pipeline { source: .Table(t), steps: [], finish: .Aggregate { keys: [0], aggs: move a2, sets: [], grouping: [] } }, 0, 0, true, false) catch { _ => { assert false; Prog.empty() } }
+    assert p2.states.len() == 1
+
+    // Order 3: DISTINCT COUNT(x), SUM(x), AVG(x)
+    let a3: Vec<Agg> = [
+        Agg { id: 30, kind: .Count, arg: [col_x.clone()], distinct: true },
+        Agg { id: 31, kind: .Sum, arg: [col_x.clone()], distinct: true },
+        Agg { id: 32, kind: .Avg, arg: [col_x.clone()], distinct: true },
+    ]
+    let p3: Prog = compile_as(mut cx, Pipeline { source: .Table(t), steps: [], finish: .Aggregate { keys: [0], aggs: move a3, sets: [], grouping: [] } }, 0, 0, true, false) catch { _ => { assert false; Prog.empty() } }
+    assert p3.states.len() == 1
+
+    // Order 4: FILTERED COUNT(x), SUM(x), AVG(x)
+    let a4: Vec<Agg> = [
+        Agg { id: 40, kind: .Count, arg: [col_x.clone()], filter: [pred.clone()] },
+        Agg { id: 41, kind: .Sum, arg: [col_x.clone()], filter: [pred.clone()] },
+        Agg { id: 42, kind: .Avg, arg: [col_x.clone()], filter: [pred.clone()] },
+    ]
+    let p4: Prog = compile_as(mut cx, Pipeline { source: .Table(t), steps: [], finish: .Aggregate { keys: [0], aggs: move a4, sets: [], grouping: [] } }, 0, 0, true, false) catch { _ => { assert false; Prog.empty() } }
+    assert p4.states.len() == 1
+}
