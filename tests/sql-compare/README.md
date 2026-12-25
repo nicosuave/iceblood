@@ -10,6 +10,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 
 ## Random queries and suites
 
+- `lookups.py BIN SEED N`: `list_contains`, `list_position`, `list_has_any`, `IN`, `= ANY`, map subscripts and `map_contains` with values of another type than the elements or keys: fractions among whole numbers, DOUBLE among FLOATs, numbers past the elements' range, times among dates. Needs no tables.
 - `mk.py` makes the lake, `fuzz.py BIN SEED N` compares random queries (`OPTS="--memory 1 --temp DIR"` adds options; without a memory limit huge cross joins can use all RAM). The queries that differ go to fuzz/out<SEED>.txt.
 - `q.py BIN` compares queries from stdin, `red.py` shrinks a query that fails, `redd.py` one with a wrong answer.
 - `text_mk.py`, `text_cmp.py BIN SEED N`: text filters over sorted and partitioned tables. `parts_cmp.py`: joins, unions and limits over a table with one manifest a partition.
