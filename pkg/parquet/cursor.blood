@@ -158,6 +158,12 @@ pub struct ColumnCursor {
     priv len_at: u64 = 0,
     /// Where the search for a [[Needle]] in the page has got to. See [[holds_next]].
     priv next_match: u64 = 0,
+    /// Where an in-decoder [[TextFilter.Contains]] search has got to in the current page.
+    priv tf_next_match: u64 = 0,
+    /// Optional in-decoder string filter evaluated on raw page bytes before `StrTable` interning.
+    priv text_filter: Option<TextFilter> = .None,
+    /// Reusable bitset of distinct dictionary codes seen by [[cursor_agg]] / [[cursor_agg_all]].
+    priv seen_dict: Vec<u64> = [],
     /// Whether a string may read as [[NO_ID]] where an earlier one of the same read is equal.
     pub once: bool = false,
     priv rle: RleState,
@@ -519,6 +525,7 @@ priv fn cursor_materialize(mut c: ColumnCursor, file: Source) fails { Error } {
     c.val_at = if pp.in_page_buf || c.pin != NO_PIN { pp.val_start } else { c.body + pp.val_start }
     c.val_end = c.val_at + pp.val_len
     c.next_match = 0
+    c.tf_next_match = 0
     if c.pt == .Boolean && (pp.encoding == .Plain || pp.encoding == .Rle) {
         let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
         ints_from_bools(src, pp.encoding == .Plain, pp.non_null, mut c.sc.codes, mut c.sc.delta_vals)?
@@ -782,12 +789,186 @@ priv fn cursor_codes(mut c: ColumnCursor, file: Source, nn: u64) fails { Error }
     if nn > 0 && codes_max(dst).to_u64() >= c.dict_len { fail .InvalidDictionary }
 }
 
+/// Validates that the next `n` codes in `st` are all 0 (for singleton 1-entry dictionaries with `bw > 0`)
+/// and advances `st` past them without unpacking codes or scattering.
+@overflow(wrap)
+priv fn rle_verify_zero(src: [u8], mut st: RleState, n: u64) fails { Error } {
+    if st.bw == 0 || n == 0 { return }
+    let w: u64 = st.bw
+    let zero = std.simd.u8x32.splat(0u8)
+    let left: u64 = n
+    while left > 0 {
+        if st.run_left > 0 {
+            if st.run_val != 0 { fail .InvalidDictionary }
+            let take: u64 = if left < st.run_left { left } else { st.run_left }
+            st.run_left -= take
+            left -= take
+        } else if st.lit_left > 0 {
+            let take: u64 = if left < st.lit_left { left } else { st.lit_left }
+            let base: u64 = st.pos
+            let idx: u64 = st.lit_idx
+            let k: u64 = 0
+            while k < take && ((idx + k) & 7) != 0 {
+                if unpack1(src, base, (idx + k) * w, w) != 0 { fail .InvalidDictionary }
+                k += 1
+            }
+            let groups: u64 = (take - k) / 8
+            if groups > 0 {
+                let p: u64 = base + ((idx + k) >> 3) * w
+                let nbytes: u64 = groups * w
+                let ss: [u8] = src[p..p + nbytes]
+                let j: u64 = 0
+                while ss.len() - j >= 32 {
+                    if (std.simd.u8x32.load(ss, j) != zero).bitmask() != 0u32 { fail .InvalidDictionary }
+                    j += 32
+                }
+                while j < ss.len() {
+                    if ss[j] != 0 { fail .InvalidDictionary }
+                    j += 1
+                }
+                k += groups * 8
+            }
+            while k < take {
+                if unpack1(src, base, (idx + k) * w, w) != 0 { fail .InvalidDictionary }
+                k += 1
+            }
+            rle_use_literals(mut st, take)
+            left -= take
+        } else {
+            rle_next_run(src, mut st)?
+        }
+    }
+}
+
+/// If the next `nn > 0` values of a `.Dict` page all have the same validated dictionary code
+/// (`bw == 0`, singleton `dict_len == 1`, or a single RLE run covering `nn`), consumes them in O(1)
+/// (or SIMD zero-check) and returns that code. Otherwise returns `.None`.
+@overflow(wrap)
+priv fn cursor_const_code(mut c: ColumnCursor, file: Source, nn: u64) -> Option<u32> fails { Error } {
+    if nn == 0 { return .None }
+    if c.rle.bw == 0 {
+        if c.dict_len == 0 { fail .InvalidDictionary }
+        return .Some(0)
+    }
+    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+    if c.rle.run_left == 0 && c.rle.lit_left == 0 { rle_next_run(src, mut c.rle)? }
+    if c.rle.run_left >= nn {
+        if c.rle.run_val.to_u64() >= c.dict_len { fail .InvalidDictionary }
+        c.rle.run_left -= nn
+        return .Some(c.rle.run_val)
+    }
+    if c.dict_len == 1 {
+        rle_verify_zero(src, mut c.rle, nn)?
+        return .Some(0)
+    }
+    .None
+}
+
+@inline
+priv fn fill_i64(mut out: [i64], v: i64) { for x in mut out { x = v } }
+
+/// Fills `out[at..at + rows]` with `v` where `there` is 1 and `0` where null, clearing null bits in `valid`.
+@overflow(wrap)
+priv fn fill_valid_i64(v: i64, there: [u64], first: u64, rows: u64, at: u64, mut out: [i64], mut valid: [u64]) requires at + rows <= out.len() {
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        let bits: u64 = bits_at(there, first + i, take)
+        if bits == full {
+            fill_i64(mut out[at + i..at + i + take], v)
+        } else if bits == 0 {
+            fill_zero(mut out[at + i..at + i + take])
+            clear_bits(mut valid, at + i, full)
+        } else {
+            fill_zero(mut out[at + i..at + i + take])
+            let b: u64 = bits
+            while b != 0 {
+                out[at + i + std.u64.trailing_zeros(b)] = v
+                b &= b - 1
+            }
+            clear_bits(mut valid, at + i, full ^ bits)
+        }
+        i += take
+    }
+}
+
+/// Fills `out[at..at + rows]` with `v` where `there` is 1 (leaving null rows at 0).
+@overflow(wrap)
+priv fn fill_valid_ints_only(v: i64, there: [u64], first: u64, rows: u64, at: u64, mut out: [i64]) requires at + rows <= out.len() {
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        let bits: u64 = bits_at(there, first + i, take)
+        if bits == full {
+            fill_i64(mut out[at + i..at + i + take], v)
+        } else {
+            let b: u64 = bits
+            while b != 0 {
+                out[at + i + std.u64.trailing_zeros(b)] = v
+                b &= b - 1
+            }
+        }
+        i += take
+    }
+}
+
+/// Fills `out[at..at + rows]` with `v` where `there` is 1 and `NULL_ID` where 0.
+@overflow(wrap)
+priv fn fill_valid_u32(v: u32, there: [u64], first: u64, rows: u64, at: u64, mut out: [u32]) requires at + rows <= out.len() {
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        let bits: u64 = bits_at(there, first + i, take)
+        if bits == full {
+            fill_u32(mut out[at + i..at + i + take], v)
+        } else if bits == 0 {
+            fill_u32(mut out[at + i..at + i + take], NULL_ID)
+        } else {
+            fill_u32(mut out[at + i..at + i + take], NULL_ID)
+            let b: u64 = bits
+            while b != 0 {
+                out[at + i + std.u64.trailing_zeros(b)] = v
+                b &= b - 1
+            }
+        }
+        i += take
+    }
+}
+
+/// Clears bits of `bits[at..at + rows]` where `there[first..first + rows]` is 0.
+@overflow(wrap)
+priv fn and_def_bits(there: [u64], first: u64, rows: u64, at: u64, mut bits: [u64]) {
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = if rows - i < 64 { rows - i } else { 64 }
+        let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+        let holes: u64 = full ^ bits_at(there, first + i, take)
+        if holes != 0 { clear_bits(mut bits, at + i, holes) }
+        i += take
+    }
+}
+
 /// Decodes `nn` consecutive integers into `out`, sign-extending `INT32`.
 @overflow(wrap)
 priv fn cursor_ints(mut c: ColumnCursor, file: Source, nn: u64, mut out: [i64]) fails { Error } {
     c.over = false
     match c.mode {
         .Dict => {
+            if nn == 0 { return }
+            if cursor_const_code(mut c, file, nn)? is .Some(code) {
+                let idx: u64 = code.to_u64()
+                let v: i64 = cursor_dictionary_int(c, idx)
+                fill_i64(mut out[0..nn], v)
+                if dict_in_words(c) && c.dict_high.len() > 0 {
+                    c.over = true
+                    if c.high.len() == 0 { c.high = Vec<i64> { items: std.buf.filled<i64>(BATCH, 0) } }
+                    fill_i64(mut c.high.slice_mut(0, nn), c.dict_high[idx])
+                }
+                return
+            }
             cursor_codes(mut c, file, nn)?
             if dict_in_words(c) {
                 gather_i64(c.codes[0..nn], c.sc.dict_i64, mut out)
@@ -866,6 +1047,35 @@ pub fn cursor_read_some_i64(mut c: ColumnCursor, file: Source, n: u64, mut out: 
             for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
             nulls = true
         }
+        // Singleton / constant-code dictionary fast path (DuckDB #30361): bypass RLE unpack & gather.
+        if c.mode == .Dict && (c.dict_len == 1 || c.rle.bw == 0 || c.rle.run_left >= rows) {
+            if c.all_valid {
+                if cursor_const_code(mut c, file, rows)? is .Some(code) {
+                    c.over = false
+                    fill_i64(mut out[at..at + rows], cursor_dictionary_int(c, code.to_u64()))
+                    cursor_advance(mut c, rows)
+                    at += rows
+                    continue
+                }
+            } else {
+                let nn: u64 = cursor_non_null(c, rows)
+                if nn == 0 {
+                    c.over = false
+                    fill_zero(mut out[at..at + rows])
+                    clear_run(mut valid, at, rows)
+                    cursor_advance(mut c, rows)
+                    at += rows
+                    continue
+                }
+                if cursor_const_code(mut c, file, nn)? is .Some(code) {
+                    c.over = false
+                    fill_valid_i64(cursor_dictionary_int(c, code.to_u64()), c.sc.def_bits, c.page_row, rows, at, mut out, mut valid)
+                    cursor_advance(mut c, rows)
+                    at += rows
+                    continue
+                }
+            }
+        }
         if cursor_pick(mut c, file, rows, sel, at, mut valid)? is .Some(m) {
             c.over = false
             // Null rows read as 0, and those not asked for as anything.
@@ -939,6 +1149,7 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: Source, n: u64, lo: i64, hi: 
     requires n <= BATCH && sel.len() >= BATCH_WORDS && lo <= hi
 {
     let _ = plain_width(c.pt, c.width)?
+    let used_hit: bool = false
     let at: u64 = 0
     while at < n {
         let rows: u64 = cursor_segment(mut c, file, n - at)?
@@ -956,11 +1167,41 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: Source, n: u64, lo: i64, hi: 
                 c.lut_hi = hi
                 c.lut_ready = true
             }
+            if nn == 0 {
+                clear_run(mut sel, at, rows)
+                if used_hit { for i in 0..rows { c.hit[at + i] = 1 } }
+                cursor_advance(mut c, rows)
+                at += rows
+                continue
+            }
+            if cursor_const_code(mut c, file, nn)? is .Some(code) {
+                if c.lut[code.to_u64()] == 0 {
+                    clear_run(mut sel, at, rows)
+                } else if !c.all_valid {
+                    and_def_bits(c.sc.def_bits, c.page_row, rows, at, mut sel)
+                }
+                if used_hit { for i in 0..rows { c.hit[at + i] = 1 } }
+                cursor_advance(mut c, rows)
+                at += rows
+                continue
+            }
+            if !used_hit {
+                for i in 0..at { c.hit[i] = 1 }
+                used_hit = true
+            }
             cursor_codes(mut c, file, nn)?
             gather_u8(c.codes[0..nn], c.lut, mut c.hit.slice_mut(at, at + nn))
         } else if c.mode == .Absent {
-            for i in 0..nn { c.hit[at + i] = 0 }
+            clear_run(mut sel, at, rows)
+            if used_hit { for i in 0..rows { c.hit[at + i] = 1 } }
+            cursor_advance(mut c, rows)
+            at += rows
+            continue
         } else {
+            if !used_hit {
+                for i in 0..at { c.hit[i] = 1 }
+                used_hit = true
+            }
             let tmp: Vec<i64> = std.mem.take(mut c.dense)
             cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
             range_hits(tmp[0..nn], lo, hi, mut c.hit.slice_mut(at, at + nn))
@@ -983,7 +1224,7 @@ pub fn cursor_and_range(mut c: ColumnCursor, file: Source, n: u64, lo: i64, hi: 
         cursor_advance(mut c, rows)
         at += rows
     }
-    and_hits(c.hit, n, mut sel)
+    if used_hit { and_hits(c.hit, n, mut sel) }
 }
 
 /// Looking up fewer strings than this among those of other chunks takes no time to speak of.
@@ -1019,6 +1260,16 @@ pub fn cursor_find_ids(mut c: ColumnCursor, file: Source, n: u64, names: StrTabl
     number_strings(mut c, file, n, .Some(names), mut none, mut out, sel, among, .None, false, .None)?
 }
 
+/// Attaches an in-decoder string filter evaluated directly against raw page bytes before `StrTable` interning.
+pub fn cursor_set_text_filter(mut c: ColumnCursor, move f: TextFilter) {
+    c.text_filter = .Some(move f)
+    c.remap_ready = false
+    c.remap.clear()
+}
+
+/// Whether an in-decoder string filter is attached to `c`.
+pub fn cursor_has_text_filter(c: ColumnCursor) -> bool { c.text_filter is .Some(_) }
+
 /// In [[ColumnCursor]]'s `remap`, a string of the dictionary that nothing has asked for yet.
 priv const UNASKED: u32 = 0xffff_fffd
 
@@ -1028,6 +1279,21 @@ priv fn number_dictionary(mut c: ColumnCursor, given: Option<view StrTable>, mut
     // Those that were asked for alone may get a second number. A table that isn't loose finds the first again.
     c.remap.clear()
     c.remap_ready = true
+    if c.text_filter is .Some(tf) {
+        let src: [u8] = c.sc.dict_str_data[0..c.sc.dict_str_off[c.dict_len]]
+        let next: u64 = 0
+        for i in 0..c.dict_len {
+            let (from, to): (u64, u64) = (c.sc.dict_str_off[i], c.sc.dict_str_off[i + 1])
+            let x: [u8] = src[from..to]
+            let drop: bool = (filled && from == to)
+                || !tf.matches(x)
+                || (if what is .Some(w) { !holds_next(w, src, from, to, mut next) } else { false })
+                || (if edge is .Some(e) { e.is_passed_by(x) } else { false })
+                || !bloom_has_text(among, x)
+            c.remap.push(if drop { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) })
+        }
+        return
+    }
     if what is .Some(_) || edge is .Some(_) || names.measured {
         number_wanted(mut c, given, mut names, among, what, filled, edge)
         return
@@ -1045,7 +1311,12 @@ priv fn number_picked(mut c: ColumnCursor, m: u64, given: Option<view StrTable>,
         let code: u64 = c.codes[k].to_u64()
         if c.remap[code] != UNASKED { continue }
         let x: [u8] = c.sc.dict_str_data[c.sc.dict_str_off[code]..c.sc.dict_str_off[code + 1]]
-        c.remap[code] = if (filled && x.len() == 0) || !bloom_has_text(among, x) || (if what is .Some(w) { !w.is_in(x) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
+        let drop: bool = (filled && x.len() == 0)
+            || !bloom_has_text(among, x)
+            || (if c.text_filter is .Some(tf) { !tf.matches(x) } else { false })
+            || (if what is .Some(w) { !w.is_in(x) } else { false })
+            || (if edge is .Some(e) { e.is_passed_by(x) } else { false })
+        c.remap[code] = if drop { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
     }
 }
 
@@ -1092,6 +1363,24 @@ priv fn number_strings(
     while at < n {
         let rows: u64 = cursor_segment(mut c, file, n - at)?
         if c.mode == .Dict {
+            // Singleton / constant-code dictionary fast path (DuckDB #30361).
+            if c.dict_len == 1 || c.rle.bw == 0 || c.rle.run_left >= rows {
+                let nn: u64 = cursor_non_null(c, rows)
+                if nn == 0 {
+                    fill_u32(mut out[at..at + rows], NULL_ID)
+                    cursor_advance(mut c, rows)
+                    at += rows
+                    continue
+                }
+                if cursor_const_code(mut c, file, nn)? is .Some(code) {
+                    if !c.remap_ready { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
+                    let id: u32 = c.remap[code.to_u64()]
+                    if c.all_valid { fill_u32(mut out[at..at + rows], id) } else { fill_valid_u32(id, c.sc.def_bits, c.page_row, rows, at, mut out) }
+                    cursor_advance(mut c, rows)
+                    at += rows
+                    continue
+                }
+            }
             // Few rows of a long dictionary need few of its strings.
             let long: bool = !c.remap_ready && c.dict_len > LONG_DICT
             if !long { number_dictionary(mut c, given, mut names, among, what, filled, edge) }
@@ -1116,7 +1405,12 @@ priv fn number_strings(
         } else {
             let words: [u64; 64] = [0u64; 64]
             let some: bool = wanted_values(c, sel, at, rows, mut words)
-            if c.mode == .Lengths && names.loose && !names.measured && among.len() == 0 && what is .None && edge is .None && !some {
+            if c.text_filter is .Some(_) {
+                let .Some(tf) = std.mem.replace<Option<TextFilter>>(mut c.text_filter, .None) else { fail .InvalidPage }
+                let res: Result<(), Error> = try number_plain_with_filter(mut c, file, nn, mut names, among, what, filled, edge, if some { words[0..64] } else { words[0..0] }, tf, mut out[at..at + nn])
+                c.text_filter = .Some(move tf)
+                res?
+            } else if c.mode == .Lengths && names.loose && !names.measured && among.len() == 0 && what is .None && edge is .None && !some {
                 let from: u64 = c.len_at
                 let p: u64 = c.val_at
                 let end: u64 = use_lengths(mut c, nn)?
@@ -1142,6 +1436,369 @@ priv fn number_strings(
         cursor_advance(mut c, rows)
         at += rows
     }
+}
+
+/// Reads only the null/non-null validity bitmap for the next `n` rows (`COUNT(col)` fast path),
+/// skipping all value decoding and skipping decompression of whole pending non-optional pages.
+/// Returns whether any row in `0..n` is null; if so, `valid` has bit `i = 1` for non-null rows.
+@overflow(wrap)
+pub fn cursor_read_valid(mut c: ColumnCursor, file: Source, n: u64, mut valid: [u64]) -> bool fails { Error }
+    requires n <= BATCH && valid.len() >= BATCH_WORDS
+{
+    let nulls: bool = false
+    let at: u64 = 0
+    while at < n {
+        if c.page_left == 0 { cursor_next_page(mut c, file)? }
+        let rows: u64 = if n - at < c.page_left { n - at } else { c.page_left }
+        if !c.optional && c.pending && c.page_row == 0 && rows == c.page_left {
+            // Non-optional full page: every row is valid; skip decompression altogether.
+            c.stats.pages_skipped += 1
+            c.stats.bytes_skipped += c.body_len
+            c.pending = false
+            cursor_advance(mut c, rows)
+            at += rows
+            continue
+        }
+        cursor_materialize(mut c, file)?
+        if !c.all_valid {
+            if !nulls {
+                for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
+                nulls = true
+            }
+            and_def_bits(c.sc.def_bits, c.page_row, rows, at, mut valid)
+        }
+        if rows == c.page_left {
+            // Consuming the remainder of this page: no need to skip its value stream.
+            cursor_advance(mut c, rows)
+        } else {
+            cursor_drop_values(mut c, file, rows)?
+            cursor_advance(mut c, rows)
+        }
+        at += rows
+    }
+    nulls
+}
+
+/// Direct-page / dictionary-level aggregation (`V10` ValueHook) over the next `n` rows of `c`
+/// without materializing values into an output batch. Pass empty `sel` for unfiltered rows, or a
+/// `BATCH_WORDS` selection bitset for filtered rows.
+@overflow(wrap)
+pub fn cursor_agg(mut c: ColumnCursor, file: Source, n: u64, op: AggOp, sel: [u64], mut acc: CursorAgg) fails { Error }
+    requires n <= BATCH
+{
+    let is_float: bool = c.pt is .Float | .Double
+    if op != .Count { let _ = plain_width(c.pt, c.width)? }
+    let has_sel: bool = sel.len() >= BATCH_WORDS
+    let at: u64 = 0
+    while at < n {
+        if c.page_left == 0 { cursor_next_page(mut c, file)? }
+        let rows: u64 = if n - at < c.page_left { n - at } else { c.page_left }
+        if has_sel && !bitset_any_in_range(sel, at, rows) {
+            if c.pending && c.page_row == 0 && rows == c.page_left {
+                c.stats.pages_skipped += 1
+                c.stats.bytes_skipped += c.body_len
+                c.pending = false
+            } else if !c.pending {
+                cursor_drop_values(mut c, file, rows)?
+            }
+            cursor_advance(mut c, rows)
+            at += rows
+            continue
+        }
+        if op == .Count && !c.optional && c.pending && c.page_row == 0 && rows == c.page_left {
+            let kept: u64 = if has_sel { bitset_count_range(sel, at, rows) } else { rows }
+            acc.count += kept
+            c.stats.pages_skipped += 1
+            c.stats.bytes_skipped += c.body_len
+            c.pending = false
+            cursor_advance(mut c, rows)
+            at += rows
+            continue
+        }
+        cursor_materialize(mut c, file)?
+        cursor_agg_segment(mut c, file, rows, op, is_float, has_sel, sel, at, mut acc)?
+        cursor_advance(mut c, rows)
+        at += rows
+    }
+}
+
+/// Direct-page / dictionary-level aggregation (`V10` ValueHook) over all remaining rows of `c`,
+/// processing entire pages at once via `dict_agg.blood` (`sum_rle_dict_all`, `mark_rle_dict_seen`)
+/// and direct raw-byte `PLAIN` kernels without batch materialization.
+@overflow(wrap)
+pub fn cursor_agg_all(mut c: ColumnCursor, file: Source, op: AggOp, mut acc: CursorAgg) fails { Error } {
+    let is_float: bool = c.pt is .Float | .Double
+    if op != .Count { let _ = plain_width(c.pt, c.width)? }
+    let empty_sel: [u64; 0] = []
+    let dict_seen_dirty: bool = false
+    while c.rows_left > 0 {
+        if c.page_left == 0 { cursor_next_page(mut c, file)? }
+        let rows: u64 = c.page_left
+        if op == .Count && !c.optional && c.pending && c.page_row == 0 {
+            acc.count += rows
+            c.stats.pages_skipped += 1
+            c.stats.bytes_skipped += c.body_len
+            c.pending = false
+            cursor_advance(mut c, rows)
+            continue
+        }
+        cursor_materialize(mut c, file)?
+        // Whole-page dictionary fast path: fuse all pages into one `seen_dict` fold at the end.
+        if c.mode == .Dict && c.page_row == 0 && c.change == .None && !is_wide(c) && (c.pt is .Int32 | .Int64 | .Float | .Double) {
+            let nn: u64 = cursor_non_null(c, rows)
+            acc.count += nn
+            acc.nulls += rows - nn
+            if nn > 0 && op != .Count {
+                let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+                if !is_float && agg_wants_sum(op) {
+                    sum_rle_dict_all(pay, nn, dict_in_words(c), c.sc.dict_i64, c.sc.dict_i32, c.dict_len, mut acc.sum)?
+                } else if is_float && agg_wants_sum(op) {
+                    let done: u64 = 0
+                    while done < nn {
+                        let take: u64 = std.num.min(BATCH, nn - done)
+                        let tmp: Vec<i64> = std.mem.take(mut c.dense)
+                        cursor_ints(mut c, file, take, mut tmp.slice_mut(0, take))?
+                        agg_slice_i64(tmp[0..take], op, true, mut acc)
+                        c.dense = move tmp
+                        done += take
+                    }
+                    cursor_advance(mut c, rows)
+                    continue
+                }
+                if agg_wants_minmax(op) {
+                    if !dict_seen_dirty {
+                        bitset_reset(mut c.seen_dict, c.dict_len, false)?
+                        dict_seen_dirty = true
+                    }
+                    let seen_m: [u64] = c.seen_dict.view_of_mut()
+                    mark_rle_dict_seen(pay, nn, c.dict_len, mut seen_m)?
+                }
+            }
+            cursor_advance(mut c, rows)
+            continue
+        }
+        cursor_agg_segment(mut c, file, rows, op, is_float, false, empty_sel[0..0], 0, mut acc)?
+        cursor_advance(mut c, rows)
+    }
+    if dict_seen_dirty {
+        if is_float {
+            fold_seen_dict_float(c.seen_dict.view_of(), c.dict_len, c.sc.dict_i64, mut acc)
+        } else {
+            fold_seen_dict_int(c.seen_dict.view_of(), c.dict_len, dict_in_words(c), c.sc.dict_i64, c.sc.dict_i32, mut acc)
+        }
+    }
+}
+
+/// Aggregates `rows` rows of the current materialized page into `acc` without materializing a batch.
+@overflow(wrap)
+priv fn cursor_agg_segment(
+    mut c: ColumnCursor,
+    file: Source,
+    rows: u64,
+    op: AggOp,
+    is_float: bool,
+    has_sel: bool,
+    sel: [u64],
+    at: u64,
+    mut acc: CursorAgg,
+) fails { Error } {
+    let full_page: bool = c.page_row == 0 && rows == c.page_left
+    let want_sum: bool = agg_wants_sum(op)
+    let want_mm: bool = agg_wants_minmax(op)
+    if op == .Count {
+        if !has_sel {
+            let nn: u64 = cursor_non_null(c, rows)
+            acc.count += nn
+            acc.nulls += rows - nn
+        } else if c.all_valid {
+            acc.count += bitset_count_range(sel, at, rows)
+        } else {
+            let i: u64 = 0
+            while i < rows {
+                let take: u64 = std.num.min(64, rows - i)
+                let sw: u64 = bits_at(sel, at + i, take)
+                if sw != 0 {
+                    let dw: u64 = bits_at(c.sc.def_bits, c.page_row + i, take)
+                    let nn: u64 = popcount64(sw & dw)
+                    acc.count += nn
+                    acc.nulls += popcount64(sw) - nn
+                }
+                i += take
+            }
+        }
+        if !full_page { cursor_drop_values(mut c, file, rows)? }
+        return
+    }
+    if c.mode == .Absent {
+        if !has_sel { acc.count += rows } else { acc.count += bitset_count_range(sel, at, rows) }
+        if !is_float && want_mm && rows > 0 { agg_offer_int(mut acc, 0) }
+        if is_float && want_mm && rows > 0 { agg_offer_float(mut acc, 0.0) }
+        return
+    }
+    // Unfiltered whole/partial page direct paths (no `change` or wide decimal).
+    if !has_sel && c.change == .None && !is_wide(c) {
+        let nn: u64 = cursor_non_null(c, rows)
+        acc.count += nn
+        acc.nulls += rows - nn
+        if nn == 0 { return }
+        if c.mode == .Dict && (c.pt is .Int32 | .Int64 | .Float | .Double) {
+            let words: bool = dict_in_words(c)
+            if full_page && !is_float {
+                let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+                if want_sum { sum_rle_dict_all(pay, nn, words, c.sc.dict_i64, c.sc.dict_i32, c.dict_len, mut acc.sum)? }
+                if want_mm {
+                    bitset_reset(mut c.seen_dict, c.dict_len, false)?
+                    let seen_m: [u64] = c.seen_dict.view_of_mut()
+                    mark_rle_dict_seen(pay, nn, c.dict_len, mut seen_m)?
+                    fold_seen_dict_int(c.seen_dict.view_of(), c.dict_len, words, c.sc.dict_i64, c.sc.dict_i32, mut acc)
+                }
+                return
+            }
+            if !is_float && want_sum && !want_mm {
+                let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+                rle_sum_dict(src, mut c.rle, nn, words, c.sc.dict_i64, c.sc.dict_i32, c.dict_len, mut acc.sum)?
+                return
+            }
+            if want_mm && !want_sum {
+                bitset_reset(mut c.seen_dict, c.dict_len, false)?
+                let seen_m: [u64] = c.seen_dict.view_of_mut()
+                if full_page {
+                    let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+                    mark_rle_dict_seen(pay, nn, c.dict_len, mut seen_m)?
+                } else {
+                    let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+                    rle_mark_dict_seen(src, mut c.rle, nn, c.dict_len, mut seen_m)?
+                }
+                if is_float { fold_seen_dict_float(c.seen_dict.view_of(), c.dict_len, c.sc.dict_i64, mut acc) }
+                else { fold_seen_dict_int(c.seen_dict.view_of(), c.dict_len, words, c.sc.dict_i64, c.sc.dict_i32, mut acc) }
+                return
+            }
+        } else if c.mode == .Plain && (c.pt is .Int32 | .Int64 | .Float | .Double) {
+            let w: u64 = plain_width(c.pt, c.width)?
+            if nn > (c.val_end - c.val_at) / w { fail .Truncated }
+            let end: u64 = c.val_at + nn * w
+            let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..end]
+            if is_float {
+                agg_plain_float(pay, nn, c.pt == .Double, op, mut acc)?
+            } else if c.pt == .Int64 {
+                if want_sum { sum_plain_i64(pay, nn, mut acc.sum)? }
+                if want_mm { minmax_plain_i64(pay, nn, mut acc)? }
+            } else {
+                if want_sum { sum_plain_i32(pay, nn, mut acc.sum)? }
+                if want_mm { minmax_plain_i32(pay, nn, mut acc)? }
+            }
+            c.val_at = end
+            return
+        } else if c.mode == .Delta {
+            if nn > c.val_end - c.val_at { fail .Truncated }
+            agg_slice_i64(c.sc.delta_vals[c.val_at..c.val_at + nn], op, is_float, mut acc)
+            c.val_at += nn
+            return
+        }
+    }
+    // Filtered all-valid dictionary fast path: calls `sum_selected_rle_dict_dense` / `rle_agg_dict_selected`.
+    if has_sel && c.all_valid && c.mode == .Dict && c.change == .None && !is_wide(c) && !is_float && (c.pt is .Int32 | .Int64) {
+        let words: bool = dict_in_words(c)
+        if full_page && want_sum && !want_mm {
+            let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..c.val_end]
+            if pay.len() == 0 { fail .Truncated }
+            let _ = sum_selected_rle_dict_dense(pay[1..pay.len()], pay[0].to_u64(), rows, words, c.sc.dict_i64, c.sc.dict_i32, c.dict_len, at, sel, mut acc.sum)?
+            acc.count += bitset_count_range(sel, at, rows)
+            return
+        }
+        let src: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[0..c.val_end]
+        if want_mm { bitset_reset(mut c.seen_dict, c.dict_len, false)? }
+        let seen_m: [u64] = c.seen_dict.view_of_mut()
+        let kept: u64 = rle_agg_dict_selected(src, mut c.rle, rows, words, c.sc.dict_i64, c.sc.dict_i32, c.dict_len, sel, at, want_sum, want_mm, mut acc.sum, mut seen_m)?
+        acc.count += kept
+        if want_mm { fold_seen_dict_int(c.seen_dict.view_of(), c.dict_len, words, c.sc.dict_i64, c.sc.dict_i32, mut acc) }
+        return
+    }
+    // Filtered all-valid PLAIN INT32/INT64 direct raw-byte path.
+    if has_sel && c.all_valid && c.mode == .Plain && c.change == .None && !is_wide(c) && !is_float && (c.pt is .Int32 | .Int64) {
+        let w: u64 = plain_width(c.pt, c.width)?
+        if rows > (c.val_end - c.val_at) / w { fail .Truncated }
+        let end: u64 = c.val_at + rows * w
+        let pay: [u8] = page_bytes(c.in_buf, c.sc.page_buf, file, c.pin)[c.val_at..end]
+        let is64: bool = c.pt == .Int64
+        let i: u64 = 0
+        while i < rows {
+            let take: u64 = std.num.min(64, rows - i)
+            let sw: u64 = bits_at(sel, at + i, take)
+            if sw == std.u64.MAX && take == 64 {
+                acc.count += 64
+                let slice: [u8] = pay[i * w..(i + 64) * w]
+                if is64 {
+                    if want_sum { sum_plain_i64(slice, 64, mut acc.sum)? }
+                    if want_mm { minmax_plain_i64(slice, 64, mut acc)? }
+                } else {
+                    if want_sum { sum_plain_i32(slice, 64, mut acc.sum)? }
+                    if want_mm { minmax_plain_i32(slice, 64, mut acc)? }
+                }
+            } else {
+                while sw != 0 {
+                    let j: u64 = std.u64.trailing_zeros(sw)
+                    sw &= sw - 1
+                    let v: i64 = if is64 { std.bytes.load_i64_le(pay, (i + j) * 8) } else { std.bytes.load_i32_le(pay, (i + j) * 4).to_i64() }
+                    acc.count += 1
+                    if want_sum { acc.sum.add_i64(v) }
+                    if want_mm { agg_offer_int(mut acc, v) }
+                }
+            }
+            i += take
+        }
+        c.val_at = end
+        return
+    }
+    // General fallback (unit conversions, wide decimals, filtered nullable, or float dict sum):
+    // decode in BATCH-sized slices using `c.dense` without allocating.
+    let nn: u64 = cursor_non_null(c, rows)
+    if !has_sel {
+        acc.count += nn
+        acc.nulls += rows - nn
+        let done: u64 = 0
+        while done < nn {
+            let take: u64 = std.num.min(BATCH, nn - done)
+            let tmp: Vec<i64> = std.mem.take(mut c.dense)
+            cursor_ints(mut c, file, take, mut tmp.slice_mut(0, take))?
+            agg_slice_i64(tmp[0..take], op, is_float, mut acc)
+            c.dense = move tmp
+            done += take
+        }
+        return
+    }
+    let tmp: Vec<i64> = std.mem.take(mut c.dense)
+    cursor_ints(mut c, file, nn, mut tmp.slice_mut(0, nn))?
+    let vi: u64 = 0
+    let i: u64 = 0
+    while i < rows {
+        let take: u64 = std.num.min(64, rows - i)
+        let sw: u64 = bits_at(sel, at + i, take)
+        let dw: u64 = if c.all_valid { if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 } } else { bits_at(c.sc.def_bits, c.page_row + i, take) }
+        if sw != 0 {
+            let both: u64 = sw & dw
+            let n_both: u64 = popcount64(both)
+            acc.count += n_both
+            acc.nulls += popcount64(sw) - n_both
+            while both != 0 {
+                let j: u64 = std.u64.trailing_zeros(both)
+                both &= both - 1
+                let rank: u64 = if c.all_valid { j } else { popcount64(dw & ((1u64 << j) - 1)) }
+                let raw: i64 = tmp[vi + rank]
+                if is_float {
+                    let fv: f64 = std.f64.from_bits(raw.to_u64())
+                    if want_sum { acc.sum_float += fv }
+                    if want_mm { agg_offer_float(mut acc, fv) }
+                } else {
+                    if want_sum { acc.sum.add_i64(raw) }
+                    if want_mm { agg_offer_int(mut acc, raw) }
+                }
+            }
+        }
+        vi += popcount64(dw)
+        i += take
+    }
+    c.dense = move tmp
 }
 
 /// The `(start, len)` of a column chunk in its file.

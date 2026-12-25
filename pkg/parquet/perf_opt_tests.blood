@@ -1,0 +1,512 @@
+/// Unit tests for SIMD `DELTA_BINARY_PACKED`, singleton dictionary `CONSTANT` fast path,
+/// wired `dict_agg` / `ValueHook` (`cursor_agg` / `cursor_agg_all` / `cursor_read_valid`),
+/// and in-decoder `PLAIN` / `DELTA_LENGTH_BYTE_ARRAY` string filtering (`TextFilter`).
+namespace parquet
+
+/// Minimal Parquet `DELTA_BINARY_PACKED` encoder for tests (128-value blocks, 32-value miniblocks).
+@overflow(wrap)
+priv fn encode_delta_test(vals: [i64], is_i32: bool, forced_bw: Option<u64> = .None) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let n: u64 = vals.len()
+    put_uvarint(mut out, 128)
+    put_uvarint(mut out, 4)
+    put_uvarint(mut out, n)
+    let first: i64 = if n > 0 { vals[0] } else { 0 }
+    put_uvarint(mut out, ((first << 1) ^ (first >> 63)).to_u64())
+    let ds: Vec<i64> = Vec.filled<i64>(128, 0)
+    let at: u64 = 1
+    while at < n {
+        let m: u64 = std.num.min(128, n - at)
+        let least: i64 = std.i64.MAX
+        for k in 0..m {
+            let d: i64 = vals[at + k] - vals[at + k - 1]
+            if is_i32 { d = d.to_i32().to_i64() }
+            ds[k] = d
+            if d < least { least = d }
+        }
+        put_uvarint(mut out, ((least << 1) ^ (least >> 63)).to_u64())
+        for k in m..128 { ds[k] = least }
+        let widths: [u64; 4] = [0; 4]
+        for mi in 0..4u64 {
+            let all: u64 = 0
+            for k in mi * 32..(mi + 1) * 32 {
+                let x: u64 = (ds[k] - least).to_u64()
+                all |= if is_i32 { x & 0xffff_ffff } else { x }
+            }
+            let bw: u64 = if all == 0 { 0 } else { 64 - std.u64.leading_zeros(all) }
+            if mi * 32 < m {
+                if forced_bw is .Some(fb) && fb > bw { bw = fb }
+            }
+            widths[mi] = bw
+            out.push(bw.to_u8())
+        }
+        for mi in 0..4u64 {
+            let bw: u64 = widths[mi]
+            if bw == 0 { continue }
+            let nbytes: u64 = 4 * bw
+            let base: u64 = out.len()
+            for _ in 0..nbytes { out.push(0) }
+            let bit: u64 = 0
+            for k in mi * 32..(mi + 1) * 32 {
+                let x: u64 = (ds[k] - least).to_u64()
+                if is_i32 { x &= 0xffff_ffff }
+                for b in 0..bw {
+                    if ((x >> b) & 1) != 0 {
+                        let bi: u64 = bit + b
+                        out[base + (bi >> 3)] |= (1u8 << (bi & 7).to_u8())
+                    }
+                }
+                bit += bw
+            }
+        }
+        at += m
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn push_thrift_i32(mut out: Vec<u8>, delta: u8, v: i64) {
+    out.push((delta << 4) | CT_I32)
+    put_uvarint(mut out, ((v << 1) ^ (v >> 63)).to_u64())
+}
+
+/// Appends a single uncompressed V2 data page with arbitrary encoding code and payload bytes.
+priv fn push_v2_data_page(
+    mut out: Vec<u8>,
+    num_values: u64,
+    num_nulls: u64,
+    encoding_code: i64,
+    defs: [u8],
+    payload: [u8],
+) {
+    let body_len: u64 = defs.len() + payload.len()
+    push_thrift_i32(mut out, 1, 3)
+    push_thrift_i32(mut out, 1, body_len.to_i64())
+    push_thrift_i32(mut out, 1, body_len.to_i64())
+    out.push((5u8 << 4) | CT_STRUCT)
+    push_thrift_i32(mut out, 1, num_values.to_i64())
+    push_thrift_i32(mut out, 1, num_nulls.to_i64())
+    push_thrift_i32(mut out, 1, num_values.to_i64())
+    push_thrift_i32(mut out, 1, encoding_code)
+    push_thrift_i32(mut out, 1, defs.len().to_i64())
+    push_thrift_i32(mut out, 1, 0)
+    out.push((1u8 << 4) | CT_BOOL_FALSE)
+    out.push(CT_STOP)
+    out.push(CT_STOP)
+    out.push_bytes(defs)
+    out.push_bytes(payload)
+}
+
+/// Encodes `is_valid` bits (`len = n`) as Parquet RLE/bit-packed `max_def = 1` levels (without V1 4-byte len prefix).
+priv fn encode_def_bits_v2(valid: [bool]) -> Vec<u8> {
+    let xs: Vec<u32> = [if v { 1u32 } else { 0u32 } for v in valid]
+    let out: Vec<u8> = []
+    push_levels(xs, 1, mut out)
+    out
+}
+
+/// Encodes `n` dictionary codes using a single RLE run of `val` with given `bw`.
+priv fn encode_rle_const_payload(bw: u64, n: u64, val: u32) -> Vec<u8> {
+    let out: Vec<u8> = [bw.to_u8()]
+    if bw == 0 || n == 0 { return out }
+    put_uvarint(mut out, n << 1)
+    let bytes: u64 = (bw + 7) / 8
+    for k in 0..bytes { out.push(((val >> (k * 8).to_u32()) & 255).to_u8()) }
+    out
+}
+
+/// Encodes dictionary codes `codes` as bit-packed groups of 8 with given `bw` (`1 <= bw <= 16`).
+@overflow(wrap)
+priv fn encode_rle_bitpacked_payload(bw: u64, codes: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [bw.to_u8()]
+    if bw == 0 || codes.len() == 0 { return out }
+    let groups: u64 = (codes.len() + 7) / 8
+    put_uvarint(mut out, (groups << 1) | 1)
+    let base: u64 = out.len()
+    for _ in 0..groups * bw { out.push(0) }
+    for i in 0..codes.len() {
+        let v: u64 = codes[i].to_u64()
+        let bit: u64 = i * bw
+        for b in 0..bw {
+            if ((v >> b) & 1) != 0 {
+                let bi: u64 = bit + b
+                out[base + (bi >> 3)] |= (1u8 << (bi & 7).to_u8())
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn check_delta_all_widths() fails { Error } {
+    let rng = std.rand.seeded(0x51a7_d317)
+    // 1. Every bit width 0..=32 for INT32 and 0..=64 for INT64 with negative min_delta and partial trailing miniblocks.
+    for is_i32 in [true, false] {
+        let max_w: u64 = if is_i32 { 32 } else { 64 }
+        for bw in 0..=max_w {
+            for n in [1u64, 7, 8, 9, 31, 32, 33, 65, 129, 263] {
+                let vals: Vec<i64> = Vec.with_capacity<i64>(n)
+                let cur: i64 = if is_i32 { (rng.next().to_i32()).to_i64() } else { rng.next().to_i64() }
+                let min_d: i64 = if is_i32 { -17i64 } else { -10_000i64 }
+                vals.push(cur)
+                let mask: u64 = if bw == 0 { 0 } else if bw == 64 { std.u64.MAX } else { (1u64 << bw) - 1 }
+                for _ in 1..n {
+                    let delta: u64 = rng.next() & mask
+                    cur = cur + min_d + delta.to_i64()
+                    if is_i32 { cur = cur.to_i32().to_i64() }
+                    vals.push(cur)
+                }
+                let encoded: Vec<u8> = encode_delta_test(vals, is_i32, .Some(bw))
+                let got: Vec<i64> = []
+                let consumed: u64 = decode_delta_prefix_i64(encoded, n, is_i32, mut got)?
+                assert consumed == encoded.len()
+                assert got.len() == n
+                for i in 0..n { assert got[i] == vals[i] }
+            }
+        }
+    }
+
+    // 2. Explicit 32-bit and 64-bit wrapping overflow edges.
+    let wrap32: Vec<i64> = [std.i32.MAX.to_i64() - 10]
+    for i in 1..200u64 {
+        let next: i32 = wrap32[i - 1].to_i32() + (if i % 3 == 0 { -500i32 } else { 7i32 })
+        wrap32.push(next.to_i64())
+    }
+    let e32: Vec<u8> = encode_delta_test(wrap32, true)
+    let g32: Vec<i64> = []
+    decode_delta_binary_packed_i64(e32, wrap32.len(), true, mut g32)?
+    assert g32 == wrap32
+
+    let wrap64: Vec<i64> = [std.i64.MAX - 5]
+    for i in 1..200u64 {
+        let next: i64 = wrap64[i - 1] + (if i % 5 == 0 { -1_000_000_000_000i64 } else { 3i64 })
+        wrap64.push(next)
+    }
+    let e64: Vec<u8> = encode_delta_test(wrap64, false)
+    let g64: Vec<i64> = []
+    decode_delta_binary_packed_i64(e64, wrap64.len(), false, mut g64)?
+    assert g64 == wrap64
+}
+
+test "SIMD DELTA_BINARY_PACKED matches reference across bit widths 0..=64, signed deltas, wrapping, and partial miniblocks" {
+    check_delta_all_widths()?
+}
+
+test "singleton 1-entry dictionary CONSTANT fast path handles bw0, RLE, bitpacked, nulls, filters, strings, and OOB rejection" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // Build INT64 singleton dict chunks across (bw=0, bw=1 RLE, bw=1 bit-packed, bw=8 bit-packed), with & without nulls.
+    let n: u64 = 500
+    let val0: i64 = -42_123_456_789
+    let dict_plain: Vec<u8> = []
+    for k in 0..8u64 { dict_plain.push(((val0.to_u64() >> (k * 8)) & 255).to_u8()) }
+    for has_nulls in [false, true] {
+        let valid_flags: Vec<bool> = [if has_nulls { (i % 7) != 0 } else { true } for i in 0..n]
+        let nn: u64 = 0
+        for v in valid_flags { if v { nn += 1 } }
+        let defs: Vec<u8> = if has_nulls { encode_def_bits_v2(valid_flags) } else { [] }
+        let zero_codes: Vec<u32> = Vec.filled<u32>(nn, 0)
+        let payloads: Vec<Vec<u8>> = [
+            encode_rle_const_payload(0, nn, 0),
+            encode_rle_const_payload(1, nn, 0),
+            encode_rle_bitpacked_payload(1, zero_codes),
+            encode_rle_bitpacked_payload(8, zero_codes),
+        ]
+        for pay in payloads {
+            let chunk: Vec<u8> = []
+            push_dictionary(1, dict_plain, mut chunk)?
+            push_v2_data_page(mut chunk, n, n - nn, 8, defs, pay)
+            let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: has_nulls, rows: n }
+            let src = Source { bytes: chunk, kept: none }
+
+            // Full read via cursor_read_i64.
+            let c1 = cursor_open(chunk, spec, 0, chunk.len())?
+            let out: Vec<i64> = Vec.filled<i64>(n, 999)
+            let vbits: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+            let got_nulls: bool = cursor_read_i64(mut c1, src, n, mut out, mut vbits)?
+            assert got_nulls == has_nulls
+            for i in 0..n {
+                if valid_flags[i] {
+                    assert out[i] == val0
+                    if has_nulls { assert bitset_test(vbits, i) }
+                } else {
+                    assert out[i] == 0 && !bitset_test(vbits, i)
+                }
+            }
+
+            // Range filter passing and failing via cursor_and_range.
+            for pass in [true, false] {
+                let c2 = cursor_open(chunk, spec, 0, chunk.len())?
+                let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+                sel_all(n, mut sel)
+                let (lo, hi): (i64, i64) = if pass { (val0 - 10, val0 + 10) } else { (val0 + 1, val0 + 100) }
+                cursor_and_range(mut c2, src, n, lo, hi, mut sel)?
+                for i in 0..n { assert bitset_test(sel, i) == (pass && valid_flags[i]) }
+            }
+
+            // Dictionary code filter via cursor_keep_passing (want = true and want = false).
+            for pass in [true, false] {
+                for want in [true, false] {
+                    let c3 = cursor_open(chunk, spec, 0, chunk.len())?
+                    assert cursor_dictionary(mut c3, src)? == .Some(1)
+                    cursor_set_passing(mut c3, [if pass { 1u8 } else { 0u8 }])
+                    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+                    sel_all(n, mut sel)
+                    let spare: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+                    let gout: Vec<i64> = Vec.filled<i64>(n, 777)
+                    cursor_keep_passing(mut c3, src, n, want, mut gout, mut spare, mut sel)?
+                    cursor_kept_ints(mut c3, sel, mut gout)
+                    for i in 0..n {
+                        let expect: bool = pass && valid_flags[i]
+                        assert bitset_test(sel, i) == expect
+                        if expect && want { assert gout[i] == val0 }
+                    }
+                }
+            }
+        }
+    }
+
+    // Singleton string dictionary with nulls: cursor_read_ids & cursor_keep_texts.
+    let sdict: Vec<u8> = [5, 0, 0, 0]
+    sdict.push_bytes(std.bytes.of_str("alpha"))
+    let svalid: Vec<bool> = [(i % 5) != 0 for i in 0..200u64]
+    let snn: u64 = 0
+    for v in svalid { if v { snn += 1 } }
+    let schunk: Vec<u8> = []
+    push_dictionary(1, sdict, mut schunk)?
+    push_v2_data_page(mut schunk, 200, 200 - snn, 8, encode_def_bits_v2(svalid), encode_rle_const_payload(0, snn, 0))
+    let sspec = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: 200 }
+    let ssrc = Source { bytes: schunk, kept: none }
+    let cs1 = cursor_open(schunk, sspec, 0, schunk.len())?
+    let st = StrTable.new()
+    let ids: Vec<u32> = Vec.filled<u32>(200, NO_ID)
+    cursor_read_ids(mut cs1, ssrc, 200, mut st, mut ids)?
+    assert st.len() == 1 && std.slice.eq<u8>(st.at(0), std.bytes.of_str("alpha"))
+    for i in 0..200u64 { assert ids[i] == (if svalid[i] { 0u32 } else { NULL_ID }) }
+
+    // Failing singleton string filter does not even intern into StrTable.
+    let cs2 = cursor_open(schunk, sspec, 0, schunk.len())?
+    assert cursor_dictionary(mut cs2, ssrc)? == .Some(1)
+    cursor_set_passing(mut cs2, [0u8])
+    let st2 = StrTable.new()
+    let sel2: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    sel_all(200, mut sel2)
+    let spare2: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let ids2: Vec<u32> = Vec.filled<u32>(200, NO_ID)
+    cursor_keep_texts(mut cs2, ssrc, 200, true, mut st2, mut ids2, mut spare2, mut sel2)?
+    assert !sel_any(sel2) && st2.len() == 0
+
+    // Hostile singleton dictionary with bw=8 bit-packed OOB code = 1 near the end must fail InvalidDictionary.
+    let bad_codes: Vec<u32> = Vec.filled<u32>(64, 0)
+    bad_codes[63] = 1
+    let bad_chunk: Vec<u8> = []
+    push_dictionary(1, dict_plain, mut bad_chunk)?
+    push_v2_data_page(mut bad_chunk, 64, 0, 8, [], encode_rle_bitpacked_payload(8, bad_codes))
+    let bad_spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: false, rows: 64 }
+    let bad_c = cursor_open(bad_chunk, bad_spec, 0, bad_chunk.len())?
+    let bad_out: Vec<i64> = Vec.filled<i64>(64, 0)
+    let bad_v: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    let res: Result<bool, Error> = try cursor_read_i64(mut bad_c, Source { bytes: bad_chunk, kept: none }, 64, mut bad_out, mut bad_v)
+    assert res == .Err(.InvalidDictionary)
+}
+
+test "ValueHook cursor_agg and cursor_agg_all match materialized decode across dict, plain, delta, floats with NaN, overflow, nulls, and filters" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // 1. Multi-page RLE_DICTIONARY INT64 with 128-bit overflow values, RLE runs + bitpacked, and nulls.
+    let dict_vals: Vec<i64> = [std.i64.MAX - 10, std.i64.MAX - 20, -100, 0, 42, std.i64.MIN + 5]
+    let dplain: Vec<u8> = []
+    for v in dict_vals { for k in 0..8u64 { dplain.push(((v.to_u64() >> (k * 8)) & 255).to_u8()) } }
+    let chunk: Vec<u8> = []
+    push_dictionary(dict_vals.len(), dplain, mut chunk)?
+    let ref_vals: Vec<Option<i64>> = []
+    let rng = std.rand.seeded(99)
+    // Two pages: 300 rows (with nulls) + 250 rows (no nulls).
+    for p_idx in 0..2u64 {
+        let pn: u64 = if p_idx == 0 { 300 } else { 250 }
+        let vflags: Vec<bool> = [if p_idx == 0 { (i % 5) != 0 } else { true } for i in 0..pn]
+        let codes: Vec<u32> = []
+        for i in 0..pn {
+            if vflags[i] {
+                let code: u64 = rng.below(dict_vals.len())
+                codes.push(code.to_u32())
+                ref_vals.push(.Some(dict_vals[code]))
+            } else {
+                ref_vals.push(.None)
+            }
+        }
+        let defs: Vec<u8> = encode_def_bits_v2(vflags)
+        let pay: Vec<u8> = encode_rle_bitpacked_payload(8, codes)
+        push_v2_data_page(mut chunk, pn, pn - codes.len(), 8, defs, pay)
+    }
+    let total_rows: u64 = ref_vals.len()
+    let spec = ChunkSpec { codec: .Uncompressed, phys_type: .Int64, optional: true, rows: total_rows }
+    let src = Source { bytes: chunk, kept: none }
+
+    let exp_sum = I128.zero()
+    let exp_cnt: u64 = 0
+    let exp_nulls: u64 = 0
+    let exp_min: i64 = std.i64.MAX
+    let exp_max: i64 = std.i64.MIN
+    for rv in ref_vals {
+        if rv is .Some(v) {
+            exp_cnt += 1
+            exp_sum.add_i64(v)
+            if v < exp_min { exp_min = v }
+            if v > exp_max { exp_max = v }
+        } else { exp_nulls += 1 }
+    }
+
+    for op in [AggOp.Count, .Sum, .Min, .Max, .SumMinMax] {
+        let c = cursor_open(chunk, spec, 0, chunk.len())?
+        let acc = CursorAgg.new()
+        cursor_agg_all(mut c, src, op, mut acc)?
+        assert acc.count == exp_cnt && acc.nulls == exp_nulls
+        if agg_wants_sum(op) { assert acc.sum == exp_sum }
+        if agg_wants_minmax(op) { assert acc.has_int && acc.min_int == exp_min && acc.max_int == exp_max }
+    }
+
+    // Partial-batch filtered cursor_agg (both dense page and nullable page).
+    let sel: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    for i in 0..total_rows { if (i % 3) == 0 { bitset_set(mut sel, i) } }
+    let f_sum = I128.zero()
+    let f_cnt: u64 = 0
+    let f_nulls: u64 = 0
+    let f_min: i64 = std.i64.MAX
+    let f_max: i64 = std.i64.MIN
+    for i in 0..total_rows {
+        if (i % 3) != 0 { continue }
+        if ref_vals[i] is .Some(v) {
+            f_cnt += 1; f_sum.add_i64(v)
+            if v < f_min { f_min = v }
+            if v > f_max { f_max = v }
+        } else { f_nulls += 1 }
+    }
+    let cf = cursor_open(chunk, spec, 0, chunk.len())?
+    let facc = CursorAgg.new()
+    cursor_agg(mut cf, src, total_rows, .SumMinMax, sel, mut facc)?
+    assert facc.count == f_cnt && facc.nulls == f_nulls && facc.sum == f_sum && facc.min_int == f_min && facc.max_int == f_max
+
+    // 2. PLAIN DOUBLE with NaN, -Inf, +Inf, and finite values: NaN does not poison min/max, sets has_nan.
+    let fvals: Vec<f64> = [1.5, -3.25, 0.0 / 0.0, 100.0, -0.5]
+    let fpay: Vec<u8> = []
+    for fv in fvals {
+        let bits: u64 = std.f64.to_bits(fv)
+        for k in 0..8u64 { fpay.push(((bits >> (k * 8)) & 255).to_u8()) }
+    }
+    let fchunk: Vec<u8> = []
+    push_v2_data_page(mut fchunk, fvals.len(), 0, 0, [], fpay)
+    let fspec = ChunkSpec { codec: .Uncompressed, phys_type: .Double, optional: false, rows: fvals.len() }
+    let fc = cursor_open(fchunk, fspec, 0, fchunk.len())?
+    let f_agg = CursorAgg.new()
+    cursor_agg_all(mut fc, Source { bytes: fchunk, kept: none }, .SumMinMax, mut f_agg)?
+    assert f_agg.count == 5 && f_agg.has_float && f_agg.has_nan && f_agg.min_float == -3.25 && f_agg.max_float == 100.0 && f_agg.sum_float != f_agg.sum_float
+
+    // 3. Required column cursor_read_valid skips decompressing full pending pages.
+    let pchunk: Vec<u8> = []
+    let ppay: Vec<u8> = Vec.filled<u8>(64 * 4, 0)
+    push_v2_data_page(mut pchunk, 64, 0, 0, [], ppay)
+    let pspec = ChunkSpec { codec: .Uncompressed, phys_type: .Int32, optional: false, rows: 64 }
+    let pc = cursor_open(pchunk, pspec, 0, pchunk.len())?
+    let pv: Vec<u64> = Vec.filled<u64>(BATCH_WORDS, 0)
+    assert !cursor_read_valid(mut pc, Source { bytes: pchunk, kept: none }, 64, mut pv)?
+    assert pc.stats.pages_skipped == 1 && pc.stats.bytes_decoded == 0
+}
+
+test "in-decoder TextFilter rejects non-matching PLAIN and DELTA_LENGTH_BYTE_ARRAY strings without copying into StrTable" {
+    let none: Vec<pages.Cache> = Vec.new_linear<pages.Cache>()
+    defer { none.drain_with(|move c: pages.Cache| { c.close() }) }
+
+    // Construct 300 strings across 2 pages (150 + 150) with nulls.
+    let rows_data: Vec<Option<str>> = []
+    for i in 0..300u64 {
+        if i % 11 == 0 {
+            rows_data.push(.None)
+        } else if i % 25 == 1 {
+            rows_data.push(.Some("PROMO BURNISHED COPPER"))
+        } else if i % 25 == 2 {
+            rows_data.push(.Some("PROMO ANODIZED TIN"))
+        } else if i % 25 == 3 {
+            rows_data.push(.Some("STANDARD ZEBRA STEEL"))
+        } else {
+            rows_data.push(.Some("ECONOMY BRUSHED NICKEL"))
+        }
+    }
+
+    // Build both a PLAIN multi-page chunk and a DELTA_LENGTH_BYTE_ARRAY multi-page chunk.
+    let plain_chunk: Vec<u8> = []
+    let delta_chunk: Vec<u8> = []
+    for page_i in 0..2u64 {
+        let start: u64 = page_i * 150
+        let vflags: Vec<bool> = [rows_data[start + k] is .Some(_) for k in 0..150u64]
+        let defs: Vec<u8> = encode_def_bits_v2(vflags)
+        let p_pay: Vec<u8> = []
+        let lens: Vec<i64> = []
+        let raw_bytes: Vec<u8> = []
+        let nn: u64 = 0
+        for k in 0..150u64 {
+            if rows_data[start + k] is .Some(s) {
+                let sb: [u8] = std.bytes.of_str(s)
+                let sl: u64 = sb.len()
+                for b in 0..4u64 { p_pay.push(((sl >> (b * 8)) & 255).to_u8()) }
+                p_pay.push_bytes(sb)
+                lens.push(sl.to_i64())
+                raw_bytes.push_bytes(sb)
+                nn += 1
+            }
+        }
+        let d_pay: Vec<u8> = encode_delta_test(lens, true)
+        d_pay.push_bytes(raw_bytes)
+        push_v2_data_page(mut plain_chunk, 150, 150 - nn, 0, defs, p_pay)
+        push_v2_data_page(mut delta_chunk, 150, 150 - nn, 6, defs, d_pay)
+    }
+
+    // Test Eq, Prefix (via from_ranges!), 1-byte Contains, multi-byte Contains, and OneOf on BOTH encodings.
+    let filters: Vec<(TextFilter, u64)> = [
+        (TextFilter.eq(std.bytes.of_str("PROMO ANODIZED TIN")), 1),
+        (TextFilter.from_ranges([ByteSpan { lo: std.bytes.of_str("PROMO"), end: .Some(std.bytes.of_str("PROMP")) }]), 2),
+        (TextFilter.contains(std.bytes.of_str("Z")), 2),
+        (TextFilter.contains(std.bytes.of_str("ZEBRA")), 1),
+        (TextFilter.one_of([std.bytes.of_str("PROMO ANODIZED TIN"), std.bytes.of_str("STANDARD ZEBRA STEEL")]), 2),
+    ]
+    assert filters[1].0 == TextFilter.prefix(std.bytes.of_str("PROMO"))
+
+    for enc_i in 0..2u64 {
+        let bytes: [u8] = if enc_i == 0 { plain_chunk } else { delta_chunk }
+        let spec = ChunkSpec { codec: .Uncompressed, phys_type: .ByteArray, optional: true, rows: 300 }
+        let src = Source { bytes: bytes, kept: none }
+        for fi in 0..filters.len() {
+            let tf: TextFilter = match filters[fi].0 {
+                .Eq(t) => TextFilter.eq(t.clone()),
+                .Prefix(p) => TextFilter.prefix(p.clone()),
+                .Contains { needle, .. } => TextFilter.contains(needle.clone()),
+                .OneOf { items, .. } => TextFilter.one_of(items.clone()),
+                .Ranges(rs) => TextFilter.from_ranges(rs.clone()),
+            }
+            let max_distinct: u64 = filters[fi].1
+            let c = cursor_open(bytes, spec, 0, bytes.len())?
+            cursor_set_text_filter(mut c, move tf)
+            let names = StrTable.new()
+            let ids: Vec<u32> = Vec.filled<u32>(300, 0)
+            cursor_read_ids(mut c, src, 300, mut names, mut ids)?
+            // Non-matching strings ("ECONOMY BRUSHED NICKEL") must NEVER be interned into `names`!
+            assert names.len() <= max_distinct
+            assert names.find(std.bytes.of_str("ECONOMY BRUSHED NICKEL")) is .None
+            for i in 0..300u64 {
+                match rows_data[i] {
+                    .None => { assert ids[i] == NULL_ID }
+                    .Some(s) => {
+                        let sb: [u8] = std.bytes.of_str(s)
+                        if filters[fi].0.matches(sb) {
+                            assert ids[i] < NULL_ID && std.slice.eq<u8>(names.at(ids[i].to_u64()), sb)
+                        } else {
+                            assert ids[i] == NO_ID
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

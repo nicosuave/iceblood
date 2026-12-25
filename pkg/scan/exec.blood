@@ -315,7 +315,14 @@ priv fn run_unit<C, S: Sink<C>>(
             // Not where few rows are left by the time that the column would be read.
             if spec.columns[c].second_look || spec.order is .Some(o) && o.col != c || least_share(w.rates, tested) < 250 { continue }
             tested[c] = keep_within(mut cur[slot[c]], if u.columns[c].filter { early } else { late }, spec, c, u.rows, text_edge(w, spec, c))
+            if !tested[c] && attach_text_filter(mut cur[slot[c]], spec.columns[c]) { tested[c] = true }
         }
+    }
+    // Attach in-decoder raw-bytes string filters (E6) to any remaining non-dictionary string cursors
+    // with equality/prefix/range filters so rejected strings are never copied or interned into StrTable.
+    for c in 0..nc {
+        if slot[c] == NO_CURSOR || (c < tallies.len() && tallies[c].of.len() > 0) { continue }
+        if !parquet.cursor_has_text_filter(cur[slot[c]]) { let _ = attach_text_filter(mut cur[slot[c]], spec.columns[c]) }
     }
     let order: Vec<u64> = [c for c in 0..nc if tested[c]]
     let prices: Vec<u64> = [if spec.columns[c].holds is .Some(_) && slot[c] != NO_CURSOR && !parquet.cursor_has_passing(cur[slot[c]]) { SEARCH_PRICE } else { row_price(if slot[c] == NO_CURSOR { 0 } else { parquet.cursor_lookup_size(cur[slot[c]]) }) } for c in 0..nc]
@@ -713,18 +720,37 @@ priv fn text_edge<S>(w: Worker<S>, spec: ScanSpec, c: u64) -> Option<parquet.Edg
     if spec.order is .Some(o) && o.col == c && spec.columns[c].kind == .Str && w.bar is .Some(_) { .Some(parquet.Edge { text: w.bar_text.clone(), shut: w.shut, descending: o.descending }) } else { .None }
 }
 
+/// Attaches an in-decoder raw-bytes `TextFilter` (`E6`) to `cur` when sound: only for top-level
+/// non-nullable string `one_of` (small sets) or `within` ranges (no `OR` across columns, no nested/variant paths).
+priv fn attach_text_filter(mut cur: parquet.ColumnCursor, col: Column) -> bool {
+    if col.kind != .Str || parquet.cursor_has_passing(cur) || col.known is .Some(_) || col.nested.len() > 0 || col.paths.len() > 0 {
+        return false
+    }
+    if col.one_of.len() > 0 && col.one_of.len() <= 8 {
+        parquet.cursor_set_text_filter(mut cur, parquet.TextFilter.one_of(col.one_of.clone()))
+        return true
+    }
+    if col.within.len() > 0 && col.within.len() <= 8 && !col.within_or_null {
+        let spans: Vec<parquet.ByteSpan> = [parquet.ByteSpan { lo: r.lo.clone(), end: r.end.clone() } for r in col.within]
+        parquet.cursor_set_text_filter(mut cur, parquet.TextFilter.from_ranges(move spans))
+        return true
+    }
+    false
+}
+
 /// [[read_column]], after which no row is live where [[Column.filled]] says no, or whose string the scan's order puts past the bar.
 priv fn read_filled<S>(
     mut w: Worker<S>, spec: ScanSpec, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64,
 ) fails { parquet.Error } {
     if k == NO_CURSOR || !(spec.columns[c].filled || is_ordering(spec, c)) || spec.columns[c].kind != .Str {
-        read_column(mut w, spec.columns[c].kind, c, absent, mut cur, k, bytes, mut lag, n)?
+        let counted_only: bool = spec.columns[c].counted && !spec.columns[c].screened && !is_ordering(spec, c) && spec.columns[c].one_of.len() == 0 && spec.columns[c].known is .None
+        read_column(mut w, spec.columns[c].kind, counted_only, c, absent, mut cur, k, bytes, mut lag, n)?
         return
     }
     catch_up(mut cur[k], bytes, mut lag, n)?
     let edge: Option<parquet.Edge> = text_edge(w, spec, c)
     parquet.cursor_read_holding(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [], .None, spec.columns[c].filled, if edge is .Some(e) { .Some(e) } else { .None })?
-    if spec.columns[c].filled { and_ids(w.batch.ids[c], n, mut w.batch.sel) } else { drop_none(w.batch.ids[c], n, mut w.batch.sel) }
+    if spec.columns[c].filled || parquet.cursor_has_text_filter(cur[k]) { and_ids(w.batch.ids[c], n, mut w.batch.sel) } else { drop_none(w.batch.ids[c], n, mut w.batch.sel) }
 }
 
 /// Clears the rows whose string was left out, and keeps nulls.
@@ -742,7 +768,7 @@ priv fn drop_none(ids: [u32], n: u64, mut sel: Vec<u64>) requires n <= ids.len()
 
 @overflow(wrap)
 priv fn read_column<S>(
-    mut w: Worker<S>, kind: ColKind, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64,
+    mut w: Worker<S>, kind: ColKind, counted_only: bool, c: u64, absent: Const, mut cur: Vec<parquet.ColumnCursor>, k: u64, bytes: parquet.Source, mut lag: u64, n: u64,
 ) fails { parquet.Error } {
     if k == NO_CURSOR {
         // A column added to the table after this file was written, or kept only in the partition.
@@ -750,12 +776,30 @@ priv fn read_column<S>(
         return
     }
     catch_up(mut cur[k], bytes, mut lag, n)?
+    if counted_only && !cur[k].once && !parquet.cursor_has_text_filter(cur[k]) {
+        if kind == .Str {
+            let valid: [u64; 64] = [0u64; 64]
+            let nulls: bool = parquet.cursor_read_valid(mut cur[k], bytes, n, mut valid[0..64])?
+            let id0: u32 = if w.tables[c].loose { w.tables[c].add([]) } else { w.tables[c].intern([]) }
+            if !nulls {
+                std.slice.fill(mut w.batch.ids[c].slice_mut(0, n), id0)
+            } else {
+                for i in 0..n {
+                    w.batch.ids[c][i] = if ((valid[i >> 6] >> (i & 63)) & 1) != 0 { id0 } else { parquet.NULL_ID }
+                }
+            }
+        } else {
+            w.batch.has_nulls[c] = parquet.cursor_read_valid(mut cur[k], bytes, n, mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS))?
+            w.batch.high[c].clear()
+        }
+        return
+    }
     if kind == .Str {
         parquet.cursor_read_some_ids(mut cur[k], bytes, n, mut w.tables[c], mut w.batch.ids[c].slice_mut(0, n), w.batch.sel, [])?
-        if cur[k].once { and_ids(w.batch.ids[c], n, mut w.batch.sel) }
+        if cur[k].once || parquet.cursor_has_text_filter(cur[k]) { and_ids(w.batch.ids[c], n, mut w.batch.sel) }
     } else {
         w.batch.has_nulls[c] = parquet.cursor_read_some_i64(mut cur[k], bytes, n, mut w.batch.ints[c].slice_mut(0, n), mut w.batch.valid[c].slice_mut(0, parquet.BATCH_WORDS), w.batch.sel)?
-          take_high(mut w.batch, c, parquet.cursor_high(cur[k]), n)
+        take_high(mut w.batch, c, parquet.cursor_high(cur[k]), n)
     }
 }
 
