@@ -1,0 +1,126 @@
+/// Rows of groups that a filter on their aggregates is going to drop, left out before they are grouped. Where only groups with
+/// `MIN(x) = MAX(x)` are wanted, and of those only the ones whose value a later join has, a single row with another value settles that
+/// its group isn't. Of the rows next to it with the same key, it alone has to stay: whatever others the group has, elsewhere too, it
+/// fails the filter. So the rows needn't be in the order of the key, but only then are there many to leave out.
+///
+/// In TPC-H Q21 these are the orders with a late line of a supplier from another nation: 24 in 25 of the late lines are.
+namespace exec
+
+/// So many batches tell whether enough rows can be left out.
+priv const DOOM_TRIED: u64 = 16
+
+/// The aggregate whose [[AggOut.among]] tells such rows by, if there is one.
+fn Prog.doomed_by(p: Prog) -> Option<u64> {
+    if !(p.sink is .Group) || p.grouped_by().len() != 1 || p.sets_of.len() > 0 { return .None }
+    // The error of a sum too large for its type has to come up whatever becomes of its group.
+    if !p.states.all(|s: StateSpec| -> bool { !s.distinct && s.kind is .Count | .MinInt | .MaxInt }) { return .None }
+    for i in 0..p.aggs.len() {
+        if p.aggs[i].among is .None { continue }
+        for k in 0..p.aggs.len() { if p.aggs[k].rival == .Some((i, true)) && are_ends(p, i, k) || p.aggs[i].rival == .Some((k, true)) && are_ends(p, i, k) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Whether the two are the least and the greatest of the same values.
+priv fn are_ends(p: Prog, i: u64, k: u64) -> bool {
+    let (.Some(s), .Some(t)) = (p.aggs[i].state, p.aggs[k].state) else { return false }
+    let (a, b): (AggKind, AggKind) = (p.aggs[i].kind, p.aggs[k].kind)
+    (a == .Min && b == .Max || a == .Max && b == .Min) && p.states[s].kind is .MinInt | .MaxInt && p.states[t].kind is .MinInt | .MaxInt && p.states[s].arg == p.states[t].arg && p.states[s].only == p.states[t].only
+}
+
+/// Leaves out of rows `0..n` those of [[Prog.doomed_by]], and says how many are left.
+@overflow(wrap)
+fn Worker.leave_doomed(mut w: Worker, p: Prog, n: u64) -> u64 {
+    if w.doom_batches >= DOOM_TRIED && w.doom_left * 4 > w.doom_rows * 3 { return n }
+    let .Some(a) = p.doomed_by() else { return n }
+    let .Some((base, bits)) = p.aggs[a].among else { return n }
+    let spec: view StateSpec = p.states[p.aggs[a].state ?? 0]
+    // An error in a row counts whatever its group is.
+    if w.regs[p.grouped_by()[0].to_u64()].bad { return n }
+    for s in p.states { if w.regs[s.arg.to_u64()].bad || w.regs[(s.only ?? s.arg).to_u64()].bad { return n } }
+    let left: u64 = 0
+    {
+        let keys: view Reg = w.regs[p.grouped_by()[0].to_u64()]
+        let xs: view Reg = w.regs[spec.arg.to_u64()]
+        if keys.nulls || keys.wide || xs.wide { return n }
+        for j in 0..(n + 63) / 64 {
+            let size: u64 = std.num.min(64, n - j * 64)
+            let wrong: u64 = not_among(xs.vals[j * 64..j * 64 + 64], base, bits)
+            if xs.nulls { wrong &= xs.valid[j] }
+            if spec.only is .Some(o) {
+                let f: view Reg = w.regs[o.to_u64()]
+                wrong &= truths(f.vals[j * 64..j * 64 + 64])
+                if f.nulls { wrong &= f.valid[j] }
+            }
+            if size < 64 { wrong &= (1u64 << size) - 1 }
+            let stay: u64 = one_a_run(wrong, as_before(keys.vals[j * 64..j * 64 + 64]))
+            if size < 64 { stay &= (1u64 << size) - 1 }
+            while stay != 0 {
+                w.idx[left] = (j * 64 + std.u64.trailing_zeros(stay)).to_u32()
+                left += 1
+                stay &= stay - 1
+            }
+        }
+    }
+    w.doom_batches += 1
+    w.doom_rows += n
+    w.doom_left += left
+    if left < n { compact_group_regs(mut w, p, left) }
+    left
+}
+
+/// Which of 64 values aren't in the set.
+@inline
+@overflow(wrap)
+priv fn not_among(xs: [i64], base: i64, bits: [u64]) -> u64 requires xs.len() == 64 {
+    let most: u64 = bits.len() * 64
+    let out: u64 = 0
+    for i in 0..64u64 {
+        let v: u64 = (xs[i] - base).to_u64()
+        let there: u64 = if v < most { bits[v >> 6] >> (v & 63) & 1 } else { 0 }
+        out |= (there ^ 1) << i
+    }
+    out
+}
+
+@inline
+priv fn truths(xs: [i64]) -> u64 requires xs.len() == 64 {
+    let out: u64 = 0
+    for i in 0..64u64 { out |= (if xs[i] != 0 { 1u64 } else { 0u64 }) << i }
+    out
+}
+
+/// Which of 64 keys are the same as the one before. The first counts as another.
+@inline
+priv fn as_before(xs: [i64]) -> u64 requires xs.len() == 64 {
+    let out: u64 = 0
+    for i in 1..64u64 { out |= (if xs[i] == xs[i - 1] { 1u64 } else { 0u64 }) << i }
+    out
+}
+
+/// The rows of every run without one of `wrong`, and of the others the first of those. A row is in the run of the one before it where
+/// `same` has its bit. Fills runs in both directions with parallel prefixes, as chess programs fill lines (Kogge and Stone).
+@overflow(wrap)
+priv fn one_a_run(wrong: u64, same: u64) -> u64 {
+    let (up, down): (u64, u64) = (wrong, wrong)
+    let (p, q): (u64, u64) = (same, same >> 1)
+    let by: u64 = 1
+    while by < 64 {
+        up |= p & (up << by)
+        down |= q & (down >> by)
+        p &= p << by
+        q &= q >> by
+        by *= 2
+    }
+    let later: u64 = (up << 1) & same
+    ~(up | down) | (wrong & ~later)
+}
+
+test "of a run with a wrong value, one row is left" {
+    // Runs of 1, 3, 2 and 58 rows.
+    let same: u64 = 0xffff_ffff_ffff_ffff & ~(1u64 | 1 << 1 | 1 << 4 | 1 << 6)
+    assert one_a_run(0, same) == 0xffff_ffff_ffff_ffff
+    assert one_a_run(1 << 2 | 1 << 3, same) == 0xffff_ffff_ffff_ffff & ~(1u64 << 1 | 1 << 3)
+    assert one_a_run(1 << 63, same) == 0x3f | 1 << 63
+    assert one_a_run(1 | 1 << 5 | 1 << 6 | 1 << 40, same) == 1 | 0xe | 1 << 5 | 1 << 6
+}

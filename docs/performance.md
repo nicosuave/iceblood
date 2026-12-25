@@ -282,7 +282,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
 | `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
-| `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
+| `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them. Rows that settle that their group fails `MIN(x) = MAX(x)` stand for the whole group before it is grouped |
 | `counts` | Counts and columns of one value come from metadata, and filters that metadata proves for every row are dropped |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |
@@ -309,7 +309,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
-| `one-scan` | A scan joined to a grouping of the same rows is read off the groups |
+| `one-scan` | A scan joined to a grouping of the same rows is read off the groups, if these fit in memory or the table is stored in the order of their key |
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
 | `picks` | Of lists and structs made from JSON only the elements that are read are extracted |

@@ -15,10 +15,17 @@ if not os.path.exists(D):
     c.execute(f"copy (select * from ({rows}) order by hash(k * 7 + a + b)) to '{D}/mixed.parquet' (row_group_size 4096)")
     c.execute(f"copy (select i ok, chr(65 + (hash(i) % 3)::int) st, i % 2 oj from range(9500) t(i)) to '{D}/o.parquet'")
     c.execute(f"copy (select i sk, date '2020-01-01' + i::int sd, i::decimal(9, 2) sm, i::double sx, 'n' || i % 4 n, i % 3 g from range(9) t(i)) to '{D}/s.parquet'")
+if not os.path.exists(f'{D}/many.parquet'):
+    # Keys with 1 to 200 rows, most of them with values of `s` that the small table lacks.
+    c.execute(f"""copy (select nullif(k, 40) k, (hash(k, n) % 2)::bigint j, nullif(case when hash(k) % 3 = 0 then hash(k, n / 8) % 9 else hash(k, n + 7) % 40 end, 8)::bigint s,
+        (hash(k, n + 1) % 5)::bigint a, nullif(hash(k, n + 2) % 6, 5)::bigint b, date '2020-01-01' + (hash(k, n + 3) % 30)::int d, (hash(k, n + 4) % 30)::decimal(9, 2) m, (hash(k, n + 5) % 30)::double x
+        from (select k::bigint k, unnest(range((case when hash(k + 5) % 50 = 0 then 1 + hash(k) % 200 else 1 + hash(k) % 7 end)::bigint)) n from range(9000) t(k)) order by k, n) to '{D}/runs.parquet' (row_group_size 4096)""")
+    c.execute(f"""copy (select i // 3 k, (hash(i) % 40)::bigint s, (hash(i + 1) % 5)::bigint a, (hash(i + 2) % 6)::bigint b from range(300000) t(i)) to '{D}/many.parquet' (row_group_size 4096)""")
+    c.execute(f"copy (select * from '{D}/many.parquet' order by hash(k * 7 + a + b)) to '{D}/many-mixed.parquet' (row_group_size 4096)")
 
 
 def query():
-    t = f"'{D}/{C(['sorted', 'mixed'])}.parquet'"
+    t = f"'{D}/{C(['sorted', 'mixed', 'runs', 'runs'])}.parquet'"
     x, y = C([('s', 'sk')] * 5 + [('d', 'sd'), ('m', 'sm'), ('x', 'sx')])
     keys = C([['k'], ['k'], ['k'], ['k', 'j']])
     link = lambda q: [f'{q}.{k} = l1.{k}' for k in keys] + [f'{q}.{x} <> l1.{x}']
@@ -57,5 +64,14 @@ for _ in range(N):
     saved += scans < more; back += scans < more and again == more; some += len(want) > 0
     if got == want == other == warm: ok += 1
     else: bad += 1; print('BAD', q, '\n  ', str(got)[:300], '\n  ', str(want)[:300], '\n  ', str(other)[:300], '\n  ', str(warm)[:300], flush=True)
+# The groups of all keys don't fit in this memory. In the order of the key they needn't, so only then is a scan saved.
+for t, less in ('many', True), ('many-mixed', False):
+    t = f"'{D}/{t}.parquet'"
+    q = f"""select sk, count(*) from {t} l1, '{D}/s.parquet' where l1.s = sk and g = 0 and n = 'n3' and l1.a > l1.b and exists (select * from {t} l2 where l2.k = l1.k and l2.s <> l1.s)
+        and not exists (select * from {t} l3 where l3.k = l1.k and l3.s <> l1.s and l3.a > l3.b) group by sk"""
+    want = sorted([str(v) for v in x] for x in c.execute(q).fetchall())
+    (got, scans), (other, more) = ours(q, '--memory', '8', '--workers', '2'), ours(q, '--memory', '8', '--workers', '2', '--without', 'one-scan')
+    if got == want == other and (scans < more) == less: ok += 1
+    else: bad += 1; print('BAD', q, scans, more, str(got)[:300], str(want)[:300], str(other)[:300], flush=True)
 print(seed, 'ok', ok, 'bad', bad, 'with a scan less', saved, 'and with it again', back, 'with rows', some)
 sys.exit(bool(bad))
