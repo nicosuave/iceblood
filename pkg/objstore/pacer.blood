@@ -1,273 +1,110 @@
-/// Adaptive token-bucket request pacer for S3/object-store 503 and 429 throttling (Polars #30102).
+/// Sends requests at the rate a store lets through, once it limits them.
 ///
-/// Replaces coarse concurrency halving with rate pacing: on throttle, cuts the dispatch rate to
-/// 70% (anchored to observed goodput when overshooting, bounded below by a non-zero floor so the
-/// loop never stalls) and ramps smoothly back up as clean responses arrive. Per-request retry jitter
-/// and `Retry-After` remain separate on `Part.not_before`.
+/// A limit in requests a second is not met by fewer connections: a refusal takes only a round trip, so even a few of them ask far
+/// more often than the limit allows, and each refusal lengthens a pause. So when a good share of requests is refused, the pool
+/// counts what is answered and sends that much, from one bucket of tokens for all its loops. While only some are refused, as a busy
+/// store does without a limit, nothing is paced: a query then loses more by waiting than by asking again.
+///
+/// The idea is Polars' (PR 30102), which paces from the first refusal on.
 namespace objstore
 
-/// Fixed-point token unit: 1,000 milli-tokens = 1 request, 1,000 milli-req/s = 1 req/s.
-priv const TOKEN_UNIT: u64 = 1_000
-priv const NS_PER_SEC: u64 = 1_000_000_000
-/// Non-zero dispatch floor (4 req/s) so sustained 503s never stall a scan to zero.
-priv const MIN_RATE_MRPS: u64 = 4_000
-/// Upper bound (100,000 req/s) keeping `dt_ns * rate_mrps <= 10^18` overflow-free in `u64`.
-priv const MAX_RATE_MRPS: u64 = 100_000_000
-/// Longest refill interval integrated in one step (10 s).
-priv const MAX_REFILL_NS: u64 = 10_000_000_000
-/// Multiplicative decrease factor on throttle (~70%).
-priv const CUT_NUM: u64 = 7
-priv const CUT_DEN: u64 = 10
-/// Throttle events within one round trip (clamped to 10..=200 ms) count as a single cut.
-priv const MIN_COOLDOWN_NS: u64 = 10_000_000
-priv const MAX_COOLDOWN_NS: u64 = 200_000_000
-/// Calm window without throttles before pacing deactivates once rate has recovered.
-priv const RELAX_NS: u64 = 5_000_000_000
-/// Maximum burst tokens held by the bucket so refills never release large spikes.
-priv const MAX_BURST_TOKENS: u64 = 8
-/// Window for measuring dispatch and goodput rates (100 ms).
-priv const RATE_WINDOW_NS: u64 = 100_000_000
+/// One request, in the tokens of [[Pacer]].
+priv const TOKEN: u64 = 1_000
+/// Answers are counted for this long before they say something about the rate.
+priv const PACE_NS: u64 = 100_000_000
+/// A count that went on for longer than this had pauses in it and says nothing.
+priv const STALE_NS: u64 = 400_000_000
+/// Refusals within `PACE_NS` that can mean a limit, if they are also at least one in `LIMIT_SHARE` answers.
+priv const LIMIT_REFUSALS: u64 = 8
+priv const LIMIT_SHARE: u64 = 5
+/// The least rate, 10 requests a second, so that a store which refuses everything is still asked.
+priv const LEAST_RATE: u64 = 10 * TOKEN
 
-/// Shared adaptive token-bucket state stored on [[Board]].
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 priv struct Pacer {
-    priv active: bool = false,
-    /// Current dispatch rate in milli-requests per second.
-    priv rate_mrps: u64 = 0,
-    /// Rate right before the latest throttle cut; guides the two-slope ramp-up.
-    priv ceiling_mrps: u64 = 0,
-    /// Estimated rate before throttling started, used to decide when pacing can deactivate.
-    priv peak_mrps: u64 = 0,
-    /// Available milli-tokens (`TOKEN_UNIT` = 1 request).
-    priv tokens_m: u64 = 0,
-    priv last_refill_ns: u64 = 0,
-    priv last_cut_ns: u64 = 0,
-    priv last_throttle_ns: u64 = 0,
-    priv last_ramp_ns: u64 = 0,
-    priv clean_since_cut: u64 = 0,
-    /// Shared pool goodput estimator while pacing is active.
-    priv ok_win_ns: u64 = 0,
-    priv ok_win_n: u64 = 0,
-    priv ok_mrps: u64 = 0,
+    /// Tokens a second, or 0 while nothing is paced.
+    priv rate: u64 = 0,
+    /// The rate at the last cut. Twice as much without refusals means that the limit is gone.
+    priv limit: u64 = 0,
+    priv tokens: u64 = 0,
+    priv filled_ns: u64 = 0,
+    /// When counting began, or 0, and the answers since.
+    priv since_ns: u64 = 0,
+    priv answered: u64 = 0,
+    priv refused: u64 = 0,
 }
 
-priv fn pacer_cooldown(ttfb_ns: u64) -> u64 {
-    std.num.clamp(if ttfb_ns > 0 { ttfb_ns } else { 50_000_000 }, MIN_COOLDOWN_NS, MAX_COOLDOWN_NS)
+/// Counts answers. They cost nothing until the first refusal, since only then does a count begin.
+priv fn pace_tally(mut p: Pacer, now: u64, answered: u64, refused: u64) {
+    if p.rate == 0 && p.since_ns == 0 && refused == 0 { return }
+    if p.since_ns == 0 { p.since_ns = now }
+    p.answered += answered
+    p.refused += refused
+    let took: u64 = std.u64.saturating_sub(now, p.since_ns)
+    if took < PACE_NS { return }
+    if took < STALE_NS || p.rate > 0 { pace_judge(mut p, now, took) }
+    p.since_ns = if p.rate > 0 { now } else { 0 }
+    p.answered = 0
+    p.refused = 0
 }
 
-/// Burst capacity in milli-tokens: ~100 ms of the current rate, clamped to 1..=8 tokens.
-priv fn pacer_burst_m(rate_mrps: u64) -> u64 {
-    std.num.clamp(rate_mrps / 10_000, 1, MAX_BURST_TOKENS) * TOKEN_UNIT
-}
-
-/// Refills tokens elapsed up to `now` without sub-token rounding drift.
-priv fn pacer_refill(mut p: Pacer, now: u64) {
-    if !p.active || p.rate_mrps == 0 || now <= p.last_refill_ns { return }
-    let burst_m: u64 = pacer_burst_m(p.rate_mrps)
-    if p.tokens_m >= burst_m {
-        p.last_refill_ns = now
-        return
-    }
-    let dt: u64 = std.num.min(now - p.last_refill_ns, MAX_REFILL_NS)
-    let added_m: u64 = dt * p.rate_mrps / NS_PER_SEC
-    if added_m == 0 { return }
-    if p.tokens_m + added_m >= burst_m {
-        p.tokens_m = burst_m
-        p.last_refill_ns = now
-        return
-    }
-    p.tokens_m += added_m
-    let used_ns: u64 = added_m * NS_PER_SEC / p.rate_mrps
-    p.last_refill_ns = std.num.min(p.last_refill_ns + used_ns, now)
-}
-
-/// Recent goodput estimate from `p`'s shared completion window, or 0 if not yet measured.
-priv fn pacer_goodput(p: Pacer, now: u64) -> u64 {
-    if p.ok_win_ns > 0 && now >= p.ok_win_ns + 50_000_000 && p.ok_win_n > 0 {
-        let dt_us: u64 = std.num.max((now - p.ok_win_ns) / 1_000, 1)
-        let cur: u64 = std.num.min(p.ok_win_n, 10_000_000) * 1_000_000_000 / dt_us
-        return if p.ok_mrps == 0 { cur } else { (p.ok_mrps + cur) / 2 }
-    }
-    if p.ok_mrps > 0 && p.ok_win_ns > 0 && now <= p.ok_win_ns + 500_000_000 { p.ok_mrps } else { 0 }
-}
-
-/// Records an HTTP 429 or 503 response. Cuts the dispatch rate to 70% (anchored to observed
-/// goodput when overshooting, clamped at [[MIN_RATE_MRPS]]) at most once per round-trip cooldown.
-priv fn pacer_on_throttle(mut p: Pacer, now: u64, observed_mrps: u64, ttfb_ns: u64) {
-    pacer_refill(mut p, now)
-    let cooldown: u64 = pacer_cooldown(ttfb_ns)
-    p.last_throttle_ns = now
-    if !p.active {
-        let base: u64 = std.num.clamp(observed_mrps, MIN_RATE_MRPS, MAX_RATE_MRPS)
-        p.peak_mrps = base
-        p.ceiling_mrps = base
-        p.rate_mrps = std.num.max(base * CUT_NUM / CUT_DEN, MIN_RATE_MRPS)
-        p.active = true
-        p.tokens_m = TOKEN_UNIT
-        p.last_refill_ns = now
-        p.last_cut_ns = now
-        p.last_ramp_ns = now
-        p.clean_since_cut = 0
-        p.ok_win_ns = now
-        p.ok_win_n = 0
-        return
-    }
-    if now >= p.last_cut_ns + cooldown {
-        let good: u64 = pacer_goodput(p, now)
-        let anchor: u64 = if good >= MIN_RATE_MRPS && good < p.rate_mrps { good } else { p.rate_mrps }
-        p.ceiling_mrps = anchor
-        p.rate_mrps = std.num.max(anchor * CUT_NUM / CUT_DEN, MIN_RATE_MRPS)
-        p.tokens_m = std.num.min(p.tokens_m, TOKEN_UNIT)
-        p.last_refill_ns = now
-        p.last_cut_ns = now
-        p.last_ramp_ns = now
-        p.clean_since_cut = 0
+priv fn pace_judge(mut p: Pacer, now: u64, took: u64) {
+    let through: u64 = p.answered * TOKEN * 1_000_000 / (took / 1_000)
+    let all: u64 = p.answered + p.refused
+    if p.rate == 0 {
+        if p.refused < LIMIT_REFUSALS || p.refused * LIMIT_SHARE < all { return }
+        p.rate = std.num.max(through, LEAST_RATE)
+        p.limit = p.rate
+        p.tokens = 0
+        p.filled_ns = now
+    } else if p.refused * 10 > all {
+        // What got through is the limit, unless the queries asked for less.
+        p.rate = std.num.max(std.num.min(std.num.max(through, p.rate * 7 / 10), p.rate * 19 / 20), LEAST_RATE)
+        p.limit = p.rate
+    } else if p.refused == 0 {
+        p.rate += p.rate / 10
+        if p.rate > p.limit * 2 { p.rate = 0 }
     }
 }
 
-/// Smoothly ramps the dispatch rate up as clean responses arrive after the cooldown window.
-priv fn pacer_on_success(mut p: Pacer, now: u64, ttfb_ns: u64) {
-    if !p.active { return }
-    pacer_refill(mut p, now)
-    // Track shared pool goodput while pacing.
-    if p.ok_win_ns == 0 || now < p.ok_win_ns {
-        p.ok_win_ns = now
-        p.ok_win_n = 1
-    } else {
-        p.ok_win_n += 1
-        let wdt: u64 = now - p.ok_win_ns
-        if wdt >= RATE_WINDOW_NS {
-            let dt_us: u64 = std.num.max(wdt / 1_000, 1)
-            let sample: u64 = std.num.min(p.ok_win_n, 10_000_000) * 1_000_000_000 / dt_us
-            p.ok_mrps = if p.ok_mrps == 0 { sample } else { (p.ok_mrps * 3 + sample) / 4 }
-            p.ok_win_ns = now
-            p.ok_win_n = 0
-        }
+/// Takes a token for each of up to `want` requests. Returns how many there were.
+priv fn pace_take(mut p: Pacer, now: u64, want: u64) -> u64 {
+    if p.rate == 0 { return want }
+    // At most a twentieth of a second's worth is saved up.
+    let most: u64 = std.num.max(p.rate / 20, TOKEN)
+    let passed: u64 = std.num.min(std.u64.saturating_sub(now, p.filled_ns), 1_000_000_000)
+    let more: u64 = passed * p.rate / 1_000_000_000
+    if more > 0 {
+        p.tokens = std.num.min(p.tokens + more, most)
+        p.filled_ns = now
     }
-    let cooldown: u64 = pacer_cooldown(ttfb_ns)
-    if now < p.last_cut_ns + cooldown { return }
-    p.clean_since_cut += 1
-    let dt: u64 = if now > p.last_ramp_ns { std.num.min(now - p.last_ramp_ns, MAX_REFILL_NS) } else { 0 }
-    if dt > 0 {
-        // Climb briskly while below 85% of the last throttled ceiling, probe gently near it,
-        // and accelerate again once clean responses clear 120% of the ceiling.
-        let slope_per_s: u64 = if p.rate_mrps * 100 < p.ceiling_mrps * 85 { 400 }
-            else if p.rate_mrps * 100 < p.ceiling_mrps * 120 { 180 }
-            else { 500 }
-        let time_add: u64 = std.num.max(p.rate_mrps / 1_000, 1) * slope_per_s * (dt / 1_000) / 1_000_000
-        let per_resp_cap: u64 = std.num.max(p.rate_mrps / 20, 500)
-        let add: u64 = std.num.min(time_add, per_resp_cap)
-        if add > 0 {
-            p.rate_mrps = std.num.min(p.rate_mrps + add, MAX_RATE_MRPS)
-            p.last_ramp_ns = now
-        }
-    }
-    if now >= p.last_throttle_ns + RELAX_NS && p.clean_since_cut >= 32 && p.rate_mrps >= std.num.max(p.peak_mrps, p.ceiling_mrps) {
-        p.active = false
-    }
+    let n: u64 = std.num.min(p.tokens / TOKEN, want)
+    p.tokens -= n * TOKEN
+    n
 }
 
-/// Takes up to `want` tokens at `now`. Returns `(granted, next_at_ns)`, where `next_at_ns` is the
-/// timestamp when the next token becomes available (`std.u64.MAX` if all `want` were granted or inactive).
-priv fn pacer_take(mut p: Pacer, now: u64, want: u64) -> (u64, u64) {
-    if !p.active || want == 0 { return (want, std.u64.MAX) }
-    pacer_refill(mut p, now)
-    let avail: u64 = p.tokens_m / TOKEN_UNIT
-    let take: u64 = std.num.min(avail, want)
-    p.tokens_m -= take * TOKEN_UNIT
-    if take == want { return (take, std.u64.MAX) }
-    let need_m: u64 = TOKEN_UNIT - p.tokens_m
-    let wait_ns: u64 = (need_m * NS_PER_SEC + p.rate_mrps - 1) / p.rate_mrps
-    let next_at: u64 = std.num.max(p.last_refill_ns + wait_ns, now + 1)
-    (take, next_at)
-}
-
-/// Returns tokens that were reserved but not dispatched (e.g. deferred to `later` or `waiting`).
-priv fn pacer_refund(mut p: Pacer, unused: u64) {
-    if !p.active || unused == 0 { return }
-    let burst_m: u64 = pacer_burst_m(p.rate_mrps)
-    p.tokens_m = std.num.min(p.tokens_m + unused * TOKEN_UNIT, burst_m)
-}
-
-/// Updates a 100 ms sliding-window rate estimator without locking.
-priv fn note_window(mut win_ns: u64, mut win_n: u64, mut mrps: u64, now: u64) {
-    if win_ns == 0 || now < win_ns {
-        win_ns = now
-        win_n = 1
-        return
-    }
-    win_n += 1
-    let dt: u64 = now - win_ns
-    if dt >= RATE_WINDOW_NS {
-        let dt_us: u64 = std.num.max(dt / 1_000, 1)
-        let sample: u64 = std.num.min(win_n, 10_000_000) * 1_000_000_000 / dt_us
-        mrps = if mrps == 0 { sample } else { (mrps * 3 + sample) / 4 }
-        win_ns = now
-        win_n = 0
-    }
-}
-
-/// Records one outgoing request on `l` without locking, updating its 100 ms dispatch-rate estimate.
-priv fn pace_note_send(mut l: Loop, now: u64) {
-    note_window(mut l.sent_win_ns, mut l.sent_win_n, mut l.sent_mrps, now)
-}
-
-/// Estimates the store's sustainable request rate when the first throttle arrives, preferring
-/// observed clean goodput over an unthrottled startup burst.
-priv fn estimate_mrps(l: Loop, now: u64, pool_flying: u64) -> u64 {
-    if l.ok_mrps > 0 { return l.ok_mrps }
-    if l.ok_win_ns > 0 && now >= l.ok_win_ns + 10_000_000 && l.ok_win_n > 0 {
-        let dt_us: u64 = std.num.max((now - l.ok_win_ns) / 1_000, 1)
-        return std.num.min(l.ok_win_n, 10_000_000) * 1_000_000_000 / dt_us
-    }
-    let sent: u64 = l.sent_mrps
-    if l.sent_win_ns > 0 && now >= l.sent_win_ns + 10_000_000 && l.sent_win_n > 0 {
-        let dt_us: u64 = std.num.max((now - l.sent_win_ns) / 1_000, 1)
-        sent = std.num.max(sent, std.num.min(l.sent_win_n, 10_000_000) * 1_000_000_000 / dt_us)
-    }
-    if sent > 0 && l.ok_win_n > 0 && l.sent_win_n > l.ok_win_n {
-        return std.num.max(sent * l.ok_win_n / l.sent_win_n, MIN_RATE_MRPS)
-    }
-    let ttfb_us: u64 = if l.stats.ttfb_ns > 0 { std.num.clamp(l.stats.ttfb_ns / 1_000, 1_000, 1_000_000) } else { 20_000 }
-    let inflight: u64 = std.num.max(std.num.max(pool_flying, l.busy), 1)
-    let little: u64 = inflight * 1_000_000_000 / ttfb_us
-    if sent > 0 { std.num.min(sent, little) } else { little }
-}
-
-/// Applies an HTTP 429 or 503 throttle signal to the pool's shared [[Pacer]].
-priv fn pace_throttle(mut l: Loop, now: u64) {
-    let ttfb: u64 = l.stats.ttfb_ns
-    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| {
-        let obs: u64 = estimate_mrps(l, now, b.flying)
-        pacer_on_throttle(mut b.pacer, now, obs, ttfb)
-    })
-    l.pacing = true
-}
-
-/// Records a clean response. Updates local goodput lock-free; touches [[Board]] only when pacing.
-priv fn pace_success(mut l: Loop, now: u64) {
-    note_window(mut l.ok_win_ns, mut l.ok_win_n, mut l.ok_mrps, now)
-    if !l.pacing { return }
-    let ttfb: u64 = l.stats.ttfb_ns
-    l.pacing = Shared.with_mutex<Board, bool>(l.board, |mut b: Board| -> bool {
-        pacer_on_success(mut b.pacer, now, ttfb)
-        b.pacer.active
+/// How many requests `l` may send now, and how long until there is a token for another, or 0 if nothing is paced.
+priv fn tokens_for(l: Loop, now: u64) -> (u64, u64) {
+    let want: u64 = std.num.min(std.u64.saturating_sub(l.window, l.busy), l.queue.len() - l.queue_at + l.later.len() - l.later_at)
+    if !l.paced || want == 0 { return (std.u64.MAX, 0) }
+    Shared.with_mutex<Board, (u64, u64)>(l.board, |mut b: Board| -> (u64, u64) {
+        let n: u64 = pace_take(mut b.pacer, now, want)
+        if b.pacer.rate == 0 { (std.u64.MAX, 0) } else { (n, (TOKEN - b.pacer.tokens % TOKEN) * 1_000_000_000 / b.pacer.rate) }
     })
 }
 
-/// Reserves up to `want` dispatch tokens for `start_parts`. Zero-cost when unthrottled.
-priv fn pace_take(mut l: Loop, now: u64, want: u64) -> (u64, u64) {
-    if !l.pacing || want == 0 { return (want, std.u64.MAX) }
-    let (granted, next_at, active): (u64, u64, bool) = Shared.with_mutex<Board, (u64, u64, bool)>(l.board, |mut b: Board| -> (u64, u64, bool) {
-        let (g, at): (u64, u64) = pacer_take(mut b.pacer, now, want)
-        (g, at, b.pacer.active)
-    })
-    l.pacing = active
-    (granted, next_at)
+/// Gives back the tokens that no request used.
+priv fn return_tokens(l: Loop, n: u64) {
+    if n == 0 { return }
+    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { b.pacer.tokens += n * TOKEN })
 }
 
-/// Refunds tokens reserved by [[pace_take]] that were not actually dispatched.
-priv fn pace_refund(mut l: Loop, unused: u64) {
-    if unused == 0 || !l.pacing { return }
-    Shared.with_mutex<Board, ()>(l.board, |mut b: Board| { pacer_refund(mut b.pacer, unused) })
+/// Tells the pool that a read was refused.
+priv fn note_refusal(mut l: Loop, now: u64) {
+    let answered: u64 = l.answered
+    l.answered = 0
+    l.paced = Shared.with_mutex<Board, bool>(l.board, |mut b: Board| -> bool {
+        pace_tally(mut b.pacer, now, answered, 1)
+        b.pacer.rate > 0
+    })
 }

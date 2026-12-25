@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""A long series of `bench run`, one query at a time, that can be stopped and resumed. Runs on macOS and Linux.
+"""A long series of `bench run`, one engine and query at a time, that can be stopped and resumed. Runs on macOS and Linux.
 
 Usage: series.py plan|make|link|run|report [options]
 
   plan    what will run, with which settings, and whether the disk has room
   make    builds the lakes and the DuckDB databases with the reference answers, unless they exist
   link    measures what the store can send at most: it must exceed --total-mbps by 30%
-  run     the series: every query in every round that results.csv doesn't have yet
+  run     the series: every query of every engine in every round that results.csv doesn't have yet
   report  tables of what results.csv has, medians over the rounds
 
 DIR/bin has bench, s3sim and iceblood. DIR gets the lakes (s3root), databases (db), certificates (tls), results.csv,
@@ -31,6 +31,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+import versions
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 QUERIES = {"tpch": 22, "tpcds": 99}
@@ -69,9 +71,11 @@ ap.add_argument("--duckdb", default="duckdb")
 ap.add_argument("--clickhouse", default="clickhouse")
 ap.add_argument("--extensions", default="", help="DuckDB's extension directory")
 ap.add_argument("--pause", type=int, default=300, help="seconds without load after each round")
-ap.add_argument("--hook", default="", help="a command to run before every engine of each query and after each round's pause; it may wait, for "
+ap.add_argument("--hook", default="", help="a command to run before every block and after each round's pause; it may wait, for "
                 "the machine to cool down, say; any status but 0 ends the series. SERIES_AT is engine or round, SERIES_SET, SERIES_ROUND, "
                 "SERIES_QUERY and SERIES_ENGINE say where")
+ap.add_argument("--block", choices=["engine", "query"], default="engine", help="what follows one hook: all queries of an engine, the "
+                "engines' order rotated from round to round, or one query of an engine, in random order")
 ap.add_argument("--read-limit", type=int, default=110, help="report cold iceblood runs that read more than this percentage of DuckDB's bytes")
 ap.add_argument("--retry-failed", action="store_true", help="ask engines again that failed a query in an earlier round")
 a = ap.parse_args()
@@ -278,7 +282,7 @@ def settings():
         "clickhouse": output(a.clickhouse, "--version"), "nginx": subprocess.getoutput("nginx -v"),
         "engines": a.engines, "threads": a.threads, "other_threads": a.other_threads, "memory_mb": a.memory_mb, "cache_mb": a.cache_mb,
         "latency_us": a.latency_us, "conn_mbps": a.conn_mbps, "total_mbps": a.total_mbps, "nginx_workers": a.nginx_workers,
-        "again": a.again, "cpus": a.cpus, "store_cpus": a.store_cpus,
+        "again": a.again, "block": a.block, "cpus": a.cpus, "store_cpus": a.store_cpus,
         "somaxconn": output("sysctl", "-n", "kern.ipc.somaxconn" if mac else "net.core.somaxconn"),
     }
 
@@ -348,13 +352,15 @@ def measure(suite, sf, round_, query, engine):
             say(complaints.strip())
         got = []
         for r in csv.reader(open(out)):
+            if r[1] == "version":
+                continue  # results.json has them for the series.
             _, _, _, _, kind, us, requests, size, process, opening = r
             got.append([suite, sf, round_, query, engine, kind, us, requests, size, process, opening, answers[engine]])
         return got
 
 
 def append(got):
-    """All rows of a query in one write, so that a series never resumes in the middle of one."""
+    """All rows of a query and engine in one write, so that a series never resumes in the middle of one."""
     new = not os.path.exists(results)
     text = tempfile.SpooledTemporaryFile(mode="w+", newline="")
     w = csv.writer(text, lineterminator="\n")
@@ -369,14 +375,30 @@ def append(got):
 
 
 def reads(got):
-    """What `bench` complains about when it runs iceblood beside DuckDB: too many bytes, or so few that a read bypassed the store."""
-    size = {r[4]: int(r[8]) for r in got if r[5] == "cold"}
+    """For the rows of a query in a round: what `bench` complains about when it runs iceblood beside DuckDB: too many bytes, or so few that a read bypassed the store."""
+    size = {r["engine"]: int(r["bytes"]) for r in got if r["kind"] == "cold"}
     ours, theirs = size.get("iceblood"), size.get("duckdb")
     if not ours or not theirs:
         return ""
     if ours > theirs * a.read_limit / 100 + 1e6 or ours * 3 + 10e6 < theirs:
-        return f", iceblood read {ours / 1e6:.0f} MB, DuckDB {theirs / 1e6:.0f} MB"
+        return f"iceblood read {ours / 1e6:.0f} MB, DuckDB {theirs / 1e6:.0f} MB"
     return ""
+
+
+def blocks(round_, queries, done, failed):
+    """What to run in a round: (engine, its queries) in order. Nothing of a later block depends on what ran before a stop."""
+    left = {e: [q for q in queries if (q, e) not in done and e not in failed[q]] for e in engines}
+    if a.block == "query":
+        for q in queries:
+            for e in random.sample(engines, len(engines)):
+                if q in left[e]:
+                    yield e, [q]
+        return
+    # Over as many rounds as there are engines, each is once in every place.
+    k = (round_ - 1) % len(engines)
+    for e in engines[k:] + engines[:k]:
+        if left[e]:
+            yield e, left[e]
 
 
 def run():
@@ -390,14 +412,14 @@ def run():
         queries = [q for q in range(1, QUERIES[suite] + 1) if not a.queries or str(q) in a.queries.split(",")]
         for round_ in range(1, a.rounds + 1):
             before = rows()
-            done = {int(r["query"]) for r in before if (r["suite"], r["sf"], int(r["round"])) == (suite, sf, round_)}
-            left = [q for q in queries if q not in done]
-            if not left:
-                continue
+            done = {(int(r["query"]), r["engine"]) for r in before if (r["suite"], r["sf"], int(r["round"])) == (suite, sf, round_)}
             failed = collections.defaultdict(set)
             for r in before:
                 if (r["suite"], r["sf"], r["kind"]) == (suite, sf, "failed") and not a.retry_failed:
                     failed[int(r["query"])].add(r["engine"])
+            todo = list(blocks(round_, queries, done, failed))
+            if not todo:
+                continue
             # The store reads from memory where the lake fits beside the engine, else from the SSD.
             for d, _, names in os.walk(lake(suite, sf)):
                 for n in names:
@@ -405,27 +427,27 @@ def run():
                         while f.read(8 << 20):
                             pass
             cpu, dropped, begin = store_cpu(), overflows(), time.monotonic()
-            say(f"{where} round {round_}: {len(left)} queries")
-            for q in left:
-                # A new order each time, so that no engine always follows the same one. Each has a process of its own, and
-                # the reference query that `bench` runs first is the same work before every engine.
-                asked = [e for e in engines if e not in failed[q]]
-                random.shuffle(asked)
-                got = []
-                for e in asked:
-                    hook("engine", where, round_, q, e)
-                    rows_of = measure(suite, sf, round_, q, e)
-                    if rows_of is None:
+            say(f"{where} round {round_}: {sum(len(qs) for _, qs in todo)} engine runs in {len(todo)} blocks")
+            for e, qs in todo:
+                waiting = time.monotonic()
+                hook("engine", where, round_, qs[0], e)
+                if a.hook:
+                    say(f"{where} round {round_} {e}: the hook took {time.monotonic() - waiting:.0f} s")
+                for q in qs:
+                    got = measure(suite, sf, round_, q, e)
+                    if got is None:
                         sys.exit(STOPPED)
-                    got += rows_of
-                if not got:
-                    continue
-                append(got)
-                cold = {r[4]: f"{int(r[6]) / 1e3:.0f}" for r in got if r[5] == "cold"}
-                warm = {e: f"{statistics.median(int(r[6]) for r in got if r[4] == e and r[5] == 'warm') / 1e3:.0f}"
-                        for e in asked if any(r[4] == e and r[5] == "warm" for r in got)}
-                wrong = "".join(f", {r[4]} {r[11]}" for r in {r[4]: r for r in got}.values() if r[11] != "matches")
-                say(f"{where} round {round_} Q{q}: cold/warm ms " + ", ".join(f"{e} {cold.get(e, '-')}/{warm.get(e, '-')}" for e in asked) + wrong + reads(got))
+                    append(got)
+                    ms = {k: [int(r[6]) / 1e3 for r in got if r[5] == k] for k in ("cold", "warm")}
+                    text = "/".join(f"{statistics.median(v):.0f}" if v else "-" for v in ms.values())
+                    say(f"{where} round {round_} Q{q} {e}: cold/warm {text} ms" + ("" if got[0][11] == "matches" else f", {got[0][11]}"))
+            by_query = collections.defaultdict(list)
+            for r in rows():
+                if (r["suite"], r["sf"], int(r["round"])) == (suite, sf, round_):
+                    by_query[int(r["query"])].append(r)
+            for q, got in sorted(by_query.items()):
+                if reads(got):
+                    say(f"{where} round {round_} Q{q}: {reads(got)}")
             took = time.monotonic() - begin
             say(f"{where} round {round_} done in {took / 60:.1f} min; s3sim and nginx used {(store_cpu() - cpu) / took:.2f} cores on average; "
                 f"{overflows() - dropped} dropped connections")
@@ -440,6 +462,9 @@ def geomean(xs):
 
 def report():
     got = rows()
+    if os.path.exists(f"{root}/{a.name}.json"):
+        setup = json.load(open(f"{root}/{a.name}.json"))
+        print(versions.line({NAMES.get(e, e): setup[e] for e in engines if setup.get(e)}))
     for suite, sf in sets:
         times, rounds_of = collections.defaultdict(list), collections.defaultdict(list)
         answers, sizes, rounds = {}, collections.defaultdict(list), set()

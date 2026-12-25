@@ -1,5 +1,5 @@
 # fields.py BIN SEED N: random bm25f rankings over two or three columns of a table made from that of mk.py, against the formula written again here,
-# without indexes, with one on some of the columns, with one on each, and with rows added and deleted since. Prints how many an index served.
+# without indexes, with one on some of the columns, with one on each, and with rows added and deleted since. Prints for how many an index chose the rows.
 import csv,io,json,math,os,random,shutil,subprocess,sys,tempfile
 from collections import Counter
 sys.path.insert(0,os.path.dirname(os.path.abspath(__file__))); import ref
@@ -26,7 +26,7 @@ def score(d,q,cols,ws,by):
         tf=sum(w*d[c][t] for c,w in zip(cols,ws) if d[c] is not None)
         if tf: df=max(DF[by,c][t] for c in cols); x=math.log(1+(n-df+.5)/(df+.5)); s+=x-x/(1+tf/(1.2*(.25+.75*size/avg)))
     return s
-load(); bad=0; served=0
+load(); bad=0; chose=0
 STEPS=[[],['create index on two using text (title)'],['create index on two using text (body)','create index on two using text (tag)',"create index on two using text (title) with (stemmer = 'english')","create index on two using text (body) with (stemmer = 'english')"],
     ["alter table two set tblproperties ('iceblood.index.follow' = 'false')",f'insert into two {rows} where id % 10 = 8','delete from two where id % 13 = 4'],['reindex two']]
 for k,step in enumerate(STEPS):
@@ -44,6 +44,6 @@ for k,step in enumerate(STEPS):
         ok=len(got)==len(want) and len({g[0] for g in got})==len(got)
         for (i,s),w in zip(got,want):
             t=score(docs[by][i],q,cols,ws,by); ok=ok and (s is None)==w[0]==(t is None) and (s is None or abs(s-t)<1e-9 and abs(s+w[1])<1e-9)
-        out=r.stdout+r.stderr; served+='knows how many texts' in out
+        out=r.stdout+r.stderr; chose+='the text index chose' in out
         if not ok: bad+=1; print('BAD',k,sql,got[:3],want[:3])
-os.unlink(lake+'/docs'); shutil.rmtree(lake); print(f'seed {S}: {N} rankings {bad} bad, {served} served by an index'); sys.exit(bad>0 or served==0)
+os.unlink(lake+'/docs'); shutil.rmtree(lake); print(f'seed {S}: {N} rankings {bad} bad, {chose} with rows that an index chose'); sys.exit(bad>0 or chose==0)

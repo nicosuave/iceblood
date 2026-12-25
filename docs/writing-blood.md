@@ -63,7 +63,7 @@ Checked against Blood v0.0.19.
 
 Many pull requests are open at once, and one that conflicts with main gets no checks. So keep new work in files of its own: an
 enum, its cases and its tests together, with one line where the rest of the engine meets it. Never put a generated page, such as
-the [list of functions](functions-list.md), in the same pull request as code. A list that everyone adds to has one entry a line.
+the [function index](functions-list.md), in the same pull request as code. A list that everyone adds to has one entry a line.
 
 ## Before a pull request
 

@@ -219,8 +219,6 @@ priv struct Conn {
     /// Whether its request found it open, rather than being what it was opened for.
     priv waited: bool,
     priv writing: bool,
-    /// Remote address this connection dialed, for hedging onto a different front end (OS6).
-    priv peer: Option<std.sys.SocketAddr> = .None,
 }
 
 pub struct Loop {
@@ -257,6 +255,8 @@ pub struct Loop {
     /// Long reads that wait for the pool's limit, in order, and the first that still does. See gate.blood.
     priv later: Vec<Part> = [],
     priv later_at: u64 = 0,
+    /// Connections to have before the requests in flight are answered. See [[Loop.dial_ahead]].
+    priv ahead: u64 = 0,
     /// This loop's share of the pool's [[Gate]], and how many of its bytes that has counted.
     priv held: u64 = 0,
     priv held_bytes: u64 = 0,
@@ -314,16 +314,9 @@ pub struct Loop {
     /// each that won. When a whole link is busy all its connections lag, and duplicates only add to it.
     priv caution: u32,
     priv throttled_ns: u64,
-    /// Cached hint whether the pool's adaptive [[Pacer]] is active, and local send/goodput rate estimators.
-    priv pacing: bool = false,
-    priv sent_win_ns: u64 = 0,
-    priv sent_win_n: u64 = 0,
-    priv sent_mrps: u64 = 0,
-    priv ok_win_ns: u64 = 0,
-    priv ok_win_n: u64 = 0,
-    priv ok_mrps: u64 = 0,
-    /// Body bytes received straight into group buffers without copying through `bounce`.
-    priv direct_bytes: u64 = 0,
+    /// Whether the pool sends requests at a store's limit, as last heard, and the reads answered since. See [[Pacer]].
+    priv paced: bool = false,
+    priv answered: u64 = 0,
     /// The share of recent tries that failed, in 1024ths. See [[strained]].
     priv trouble: u64,
     /// When the first request that waits for a retry may go.
@@ -354,6 +347,8 @@ priv const MAX_PAUSE_NS: u64 = 5_000_000_000
 priv const FIRST_PAUSE_NS: u64 = 20_000_000
 /// From this try on, pauses double each time however the store treats other requests.
 priv const PATIENT_TRIES: u32 = 7
+/// Overload answers this close together are one event and slow the loop once.
+priv const THROTTLE_NS: u64 = 200_000_000
 /// The least and the most a read may stay silent before its first retry. See [[patience]].
 priv const MIN_STALL_NS: u64 = 500_000_000
 priv const STALL_NS: u64 = 4_000_000_000
@@ -403,11 +398,9 @@ priv const READ_CHUNK: u64 = 262_144
 /// Bytes asked for when they land where they stay.
 priv const PLAIN_CHUNK: u64 = 1_048_576
 /// A group at least this long gets `RECORD_ROOM` spare bytes, so that TLS can decrypt into it: a
-/// record's padding, type and tag spill past its data. Shorter TLS groups still decrypt directly
-/// while more than `ONE_RECORD_ROOM` remains in the buffer.
+/// record's padding, type and tag spill past its data.
 priv const DIRECT_BYTES: u64 = 262_144
 priv const RECORD_ROOM: u64 = 33_792
-priv const ONE_RECORD_ROOM: u64 = 16_896
 /// The most memory set aside for an object because its server says that it is so long. Beyond that there has to be something to put there.
 priv const MAX_ROOM: u64 = 268_435_456
 /// Bytes one connection may deliver before others get a turn.
@@ -610,7 +603,10 @@ priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fa
 }
 
 /// Moves the network along for at most `timeout_ms` and returns one finished group, if any.
-pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
+pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objstore.Host, std.sys.Fs } fails { StoreError } { l.next_within(timeout_ms * 1_000_000)? }
+
+/// [[Loop.next]] with its limit in ns.
+pub fn Loop.next_within(mut l: Loop, most_ns: u64) -> Option<Fetched> needs { objstore.Host, std.sys.Fs } fails { StoreError } {
     if l.done.try_pop() is .Some(f) { return .Some(move f) }
     if l.open == 0 { return .None }
     if is_told(l) { fail .Http { url: "", status: FAULT_STOPPED } }
@@ -622,7 +618,7 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     l.left_ns = 0
     l.turn += 1
     start_parts(mut l, now)?
-    let wait: u64 = if l.done.len() > 0 { 0 } else { timeout_ms * 1_000_000 }
+    let wait: u64 = if l.done.len() > 0 { 0 } else { most_ns }
     if l.soonest_ns != std.u64.MAX { wait = std.num.min(wait, std.num.max(l.soonest_ns, now) - now + 500_000) }
     if l.busy > 0 { wait = std.num.min(wait, std.num.max(l.check_ns, now) - now) }
     // Another loop's read may end and make room.
@@ -632,7 +628,10 @@ pub fn Loop.next(mut l: Loop, timeout_ms: u64) -> Option<Fetched> needs { objsto
     let woke: u64 = std.sys.Clock.now()
     for e in evs { drive(mut l, e.token.raw)? }
     l.events = move evs
-    if l.busy > 0 { bind_late(mut l) }
+    if l.busy > 0 {
+        bind_late(mut l)
+        if l.ahead > 0 { keep_ready(mut l) }
+    }
     let later: u64 = std.sys.Clock.now()
     l.stats.wait_ns += woke - now
     l.stats.receive_ns += later - woke
@@ -659,6 +658,7 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
         }
     }
     l.busy = 0
+    l.ahead = 0
     l.open = 0
     l.queue.clear()
     l.queue_at = 0
@@ -968,10 +968,9 @@ priv fn hedge(mut l: Loop, c: u64, p: Part) needs { objstore.Host } {
     l.conns[c].job = .Some(a)
     a.dup = true
     if p.want == .Range && l.conns[c].tagged && !p.fickle { a.skip += l.conns[c].got }
-    let avoid: Option<std.sys.SocketAddr> = l.conns[c].peer
     l.credit = std.u64.saturating_sub(l.credit, HEDGE_COST)
     l.stats.hedges += 1
-    launch_avoiding(mut l, a, host, avoid)
+    launch(mut l, a, host)
 }
 
 /// The connection with the other request for `c`'s part.
@@ -1040,13 +1039,8 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
     for k in 0..l.leases.len() { if l.leases[k].aws is .Some(_) { tend_aws(mut l, k, now)? } }
     tell_gate(mut l, now)
     borrow(mut l)
-    // While requests wait for the pool's limit or throttle pacer, splitting ranges adds pressure.
-    if l.later.len() == 0 && !l.pacing { fan_out(mut l) }
-    let queued: u64 = (l.later.len() - l.later_at) + (l.queue.len() - l.queue_at)
-    let want: u64 = std.num.min(std.u64.saturating_sub(l.window, l.busy), queued)
-    let (tokens, pace_at): (u64, u64) = pace_take(mut l, now, want)
-    l.soonest_ns = std.num.min(l.soonest_ns, pace_at)
-    while tokens > 0 && l.later_at < l.later.len() && l.busy < l.window {
+    let (tokens, token_ns): (u64, u64) = tokens_for(l, now)
+    while l.later_at < l.later.len() && l.busy < l.window && tokens > 0 {
         let p: Part = l.later[l.later_at]
         if l.busy >= l.cap && !is_brief(l, p) { break }
         if !admitted(mut l, p, now) { break }
@@ -1059,8 +1053,10 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
         l.later.clear()
         l.later_at = 0
     }
+    // While requests wait for the pool's limit or the store's, more of them would only wait too.
+    if l.later.len() == 0 && !l.paced { fan_out(mut l) }
     let i: u64 = l.queue_at
-    while tokens > 0 && i < l.queue.len() && l.busy < l.window {
+    while i < l.queue.len() && l.busy < l.window && tokens > 0 {
         let p: Part = l.queue[i]
         if p.not_before > now {
             l.soonest_ns = std.num.min(l.soonest_ns, p.not_before)
@@ -1087,7 +1083,8 @@ priv fn start_parts(mut l: Loop, now: u64) needs { objstore.Host, std.sys.Fs } f
         tokens -= 1
         start_part(mut l, p, now)?
     }
-    pace_refund(mut l, tokens)
+    if tokens == 0 { l.soonest_ns = std.num.min(l.soonest_ns, now + token_ns) }
+    if token_ns > 0 { return_tokens(l, tokens) }
     if l.queue_at == l.queue.len() {
         l.queue.clear()
         l.queue_at = 0
@@ -1191,28 +1188,21 @@ priv fn range_of(p: Part) -> str {
 }
 
 /// Sends `p` on an idle connection to its server, or on a new one.
-priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } { launch_avoiding(mut l, p, host, .None) }
-
-/// [[launch]], preferring an idle connection or new dial to a different peer address than `avoid` (OS6).
-priv fn launch_avoiding(mut l: Loop, p: Part, host: u64, avoid: Option<std.sys.SocketAddr>) needs { objstore.Host } {
-    let multi: bool = avoid is .Some(_) && l.servers[host].addrs.len() > 1
+priv fn launch(mut l: Loop, p: Part, host: u64) needs { objstore.Host } {
     let idle: Option<u64> = .None
     if !p.anew {
         for c in 0..l.conns.len() {
-            if l.conns[c].link is .Free || l.conns[c].job is .Some(_) || l.conns[c].server != host { continue }
-            if multi && avoid is .Some(bad) && l.conns[c].peer is .Some(peer) && peer == bad { continue }
-            if !stands(mut l, c) { continue }
+            if l.conns[c].link is .Free || l.conns[c].job is .Some(_) || l.conns[c].server != host || !stands(mut l, c) { continue }
             idle = .Some(c)
             if is_up(l, c) { break }
         }
     }
-    let shelf_avoid: Option<std.sys.SocketAddr> = if multi { avoid } else { .None }
     l.busy += 1
     l.stats.max_inflight = std.num.max(l.stats.max_inflight, l.busy)
     if idle is .Some(c) && !is_up(l, c) {
         let k: u64 = free_slot(mut l, host)
         // One that is on its way sends the request once it is there. Another loop may have one that is open.
-        let up: bool = unshelve_avoiding(mut l, k, host, shelf_avoid)
+        let up: bool = unshelve(mut l, k, host)
         l.conns[if up { k } else { c }].job = .Some(p)
         if !up { return start_clock(mut l, c, std.sys.Clock.now()) }
         l.conns[k].waited = true
@@ -1228,10 +1218,10 @@ priv fn launch_avoiding(mut l: Loop, p: Part, host: u64, avoid: Option<std.sys.S
         return
     }
     let c: u64 = free_slot(mut l, host)
-    let ready: bool = !p.anew && unshelve_avoiding(mut l, c, host, shelf_avoid)
+    let ready: bool = !p.anew && unshelve(mut l, c, host)
     l.conns[c].job = .Some(p)
     l.conns[c].waited = ready
-    if !ready { return dial_avoiding(mut l, c, shelf_avoid) }
+    if !ready { return dial(mut l, c) }
     send_request(mut l, c)
     flush_plain(mut l, c)
 }
@@ -1253,25 +1243,19 @@ priv fn free_slot(mut l: Loop, host: u64) -> u64 {
     l.conns[c].waited = false
     l.conns[c].dialed_ns = 0
     l.conns[c].raced = false
-    l.conns[c].peer = .None
     c
 }
 
-priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } { dial_avoiding(mut l, c, .None) }
-
-priv fn dial_avoiding(mut l: Loop, c: u64, avoid: Option<std.sys.SocketAddr>) needs { objstore.Host } {
+priv fn dial(mut l: Loop, c: u64) needs { objstore.Host } {
     let h: u64 = l.conns[c].server
     l.conns[c].dialed_ns = std.sys.Clock.now()
     note_dial(mut l, c)
     refresh(mut l, h, l.conns[c].dialed_ns)
     l.conns[c].found_ns = std.sys.Clock.now()
     l.conns[c].joined_ns = 0
-    let n_addrs: u64 = l.servers[h].addrs.len()
     let k: u64 = l.servers[h].next_addr
-    if avoid is .Some(bad) && n_addrs > 1 && l.servers[h].addrs[k] == bad { k = (k + 1) % n_addrs }
-    l.servers[h].next_addr = (k + 1) % n_addrs
+    l.servers[h].next_addr = (k + 1) % l.servers[h].addrs.len()
     let to: std.sys.SocketAddr = l.servers[h].addrs[k]
-    l.conns[c].peer = .Some(to)
     start_clock(mut l, c, std.sys.Clock.now())
     l.conns[c].step_at = l.conns[c].asked_at
     l.conns[c].raced = false
@@ -1497,7 +1481,6 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
     let path: str = g.target[0..q].clone()
     let query: str = if q < g.target.len() { g.target[q + 1..g.target.len()].clone() } else { "" }
     let text: str = ""
-    let body: Vec<u8> = []
     let mine: Plain = Plain { verb: "", host: host.clone(), path: path.clone(), query: query.clone(), heads: [], payload: EMPTY_SHA, length: 0 }
     if g.call is .Some(r) && r.act != .Call {
         mine.verb = r.act.verb(r.url)
@@ -1508,7 +1491,6 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         text = "${mine.verb} $to HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nContent-Length: ${r.body.len()}\r\n"
         for (name, value) in mine.heads { text = "$text$name: $value\r\n" }
         text = "$text$proof"
-        body = r.body.clone()
     } else if g.call is .Some(r) {
         mine.verb = r.method.clone()
         mine.heads = r.headers.clone()
@@ -1528,7 +1510,6 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
             let v4_req = V4Req { method: r.method.clone(), host: host.clone(), path: path.clone(), query: query.clone(), range: "", payload: hex(std.crypto.sha256(r.body)) }
             text = "$text${sign_v4_cached(mut l.sign_cache, by, rg, r.service, v4_req, std.sys.Clock.wall())}"
         }
-        body = r.body.clone()
     } else {
         let verb: str = verb_of(p)
         let range: str = range_of(p)
@@ -1545,17 +1526,19 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         text = "${text[0..verb]}${base_of(l, g)}${text[verb..text.len()]}"
     }
     let now: u64 = std.sys.Clock.now()
-    l.conns[c].tx.clear()
+    let tx: std.bytes.Bytes = std.mem.replace(mut l.conns[c].tx, std.bytes.Bytes.new())
+    tx.clear()
+    tx.push_bytes("$text\r\n")
+    // A part of an upload has megabytes, so this is the only copy that is made of a body to send it.
+    if g.call is .Some(r) { tx.push_bytes(r.body) }
+    l.conns[c].tx = move tx
     l.conns[c].tx_at = 0
-    l.conns[c].tx.push_bytes("$text\r\n")
-    l.conns[c].tx.push_bytes(body)
     l.conns[c].rx.clear()
     l.conns[c].head = .None
     l.conns[c].got = 0
     l.conns[c].tagged = false
     start_clock(mut l, c, now)
     l.stats.requests += 1
-    pace_note_send(mut l, now)
     if p.tries == 0 && !p.dup { l.stats.send_wait_ns = std.num.max(l.stats.send_wait_ns, std.perf.now_ns() - g.asked_ns) }
     l.credit = std.num.min(l.credit + 1, MAX_CREDIT)
     if l.stats.first_submit_ns == 0 { l.stats.first_submit_ns = now }
@@ -1739,22 +1722,15 @@ priv struct Received {
 }
 
 /// Where a body can be read straight to: the group whose buffer ends where the next byte belongs,
-/// and the maximum bytes safe to read directly into it without reallocating.
+/// and how many bytes are still to come.
 priv fn landing(l: Loop, c: u64) -> Option<(u64, u64)> {
     let .Some(p) = l.conns[c].job else { return .None }
     let .Some(h) = l.conns[c].head else { return .None }
-    if p.want == .Call || p.want == .Length || l.conns[c].rx.len() > 0 { return .None }
+    if (p.want != .Range && p.want != .Whole) || l.conns[c].rx.len() > 0 { return .None }
     let b: view std.bytes.Bytes = l.bufs[p.group]
     let left: u64 = h.length - l.conns[c].got
-    if left == 0 || b.len() != p.at + p.skip + l.conns[c].got { return .None }
-    let avail: u64 = b.cap() - b.len()
-    match l.conns[c].link {
-        .Plain { .. } => if avail >= left { .Some((p.group, std.num.min(left, PLAIN_CHUNK))) } else { .None }
-        .Tls { .. } => if avail >= left + RECORD_ROOM { .Some((p.group, READ_CHUNK)) }
-            else if avail > ONE_RECORD_ROOM { .Some((p.group, std.num.min(READ_CHUNK, avail - ONE_RECORD_ROOM))) }
-            else { .None }
-        _ => .None
-    }
+    if left == 0 || b.len() != p.at + p.skip + l.conns[c].got || b.cap() < b.len() + left + RECORD_ROOM { return .None }
+    .Some((p.group, left))
 }
 
 priv fn receive(mut l: Loop, c: u64) -> Received needs { objstore.Host } {
@@ -1762,7 +1738,7 @@ priv fn receive(mut l: Loop, c: u64) -> Received needs { objstore.Host } {
     let k: Link = take_link(mut l, c)
     match move k {
         .Tls { s } => {
-            let b: tls.io.Bulk = if to is .Some((g, max_read)) { s.read_bulk(mut l.cipher, mut l.bufs[g], max_read) }
+            let b: tls.io.Bulk = if to is .Some((g, _)) { s.read_bulk(mut l.cipher, mut l.bufs[g], READ_CHUNK) }
                 else { s.read_bulk(mut l.cipher, mut l.conns[c].rx, READ_CHUNK) }
             rewatch(mut l, c, s.borrow_fd(), s.wants_write() || l.conns[c].tx.len() > 0)
             put_link(mut l, c, Link.Tls { s: move s })
@@ -1773,8 +1749,8 @@ priv fn receive(mut l: Loop, c: u64) -> Received needs { objstore.Host } {
             }
         }
         .Plain { fd } => {
-            let r: Received = if to is .Some((g, max_read)) {
-                let x: Received = recv_plain(fd, mut l.bufs[g], max_read)
+            let r: Received = if to is .Some((g, left)) {
+                let x: Received = recv_plain(fd, mut l.bufs[g], std.num.min(left, PLAIN_CHUNK))
                 x.direct = x.n
                 x
             } else { recv_plain(fd, mut l.conns[c].rx, READ_CHUNK) }
@@ -1831,12 +1807,7 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
         if p.want == .Call {
             let object: bool = writes(l, p)
             if object && follow(mut l, c, head) { return false }
-            if head.status == 429 || head.status == 503 {
-                let now: u64 = std.sys.Clock.now()
-                l.throttled_ns = now
-                l.stats.throttles += 1
-                pace_throttle(mut l, now)
-            }
+            if head.status == 429 || head.status == 503 { l.throttled_ns = std.sys.Clock.now() }
             // The first of two answers counts, but the second request must not make things worse.
             if p.dup && head.status >= 400 {
                 let _: bool = leave_to_twin(mut l, c)
@@ -1921,13 +1892,11 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
     let want: u64 = if p.want == .Length { 0 } else { head.length }
     let n: u64 = direct + (l.conns[c].rx.len() - from)
     if n > want - l.conns[c].got {
-        if direct > 0 { l.bufs[p.group].truncate(p.at + p.skip + l.conns[c].got) }
         broken(mut l, c, FAULT_PROTOCOL)
         return false
     }
     if n > 0 {
         if direct < n { put_at(mut l.bufs[p.group], p.at + p.skip + l.conns[c].got + direct, l.conns[c].rx.view_of()[from..l.conns[c].rx.len()]) }
-        l.direct_bytes += direct
         l.conns[c].got += n
         l.stats.bytes += n
     }
@@ -1939,9 +1908,9 @@ priv fn digest(mut l: Loop, c: u64, direct: u64) -> bool needs { objstore.Host, 
     if want >= TIMED_LEN { l.stats.conn_bps = blend_rate(l.stats.conn_bps, want, now - l.conns[c].sent_ns, l.stats.ttfb_ns) }
     measure(mut l, c, now)
     l.stats.last_done_ns = now
+    l.answered += 1
     l.trouble = after_try(l.trouble, false)
     if l.cap < l.cap_max { l.cap += 1 }
-    pace_success(mut l, now)
     finish_part(mut l, c, 0)
     if head.close {
         hang_up(mut l, c)
@@ -2014,7 +1983,6 @@ priv fn answer_call(mut l: Loop, c: u64, head: Head, move body: Vec<u8>) needs {
     l.stats.bytes += wire
     l.conns[c].rx.clear()
     l.trouble = after_try(l.trouble, false)
-    pace_success(mut l, std.sys.Clock.now())
     finish_part(mut l, c, head.status.to_i64())
     if head.close || head.length == NO_LENGTH && !head.chunked { hang_up(mut l, c) }
 }
@@ -2132,8 +2100,14 @@ priv fn refused(mut l: Loop, c: u64, status: u32, pause: u64) needs { objstore.H
     if status == 429 || status == 503 {
         l.stats.throttles += 1
         let now: u64 = std.sys.Clock.now()
-        l.throttled_ns = now
-        pace_throttle(mut l, now)
+        note_refusal(mut l, now)
+        if l.paced {
+            l.throttled_ns = now
+        } else if now - l.throttled_ns > THROTTLE_NS {
+            l.throttled_ns = now
+            let less: u64 = if strained(l) { l.cap / 2 } else { l.cap - l.cap / 8 }
+            l.cap = std.num.min(l.cap, std.num.max(less, 4))
+        }
     }
     // Keys that ran out are refused with 400, others with 403.
     if (status == 400 || status == 401 || status == 403) && with_new_key(mut l, c, status) { return }
@@ -2303,7 +2277,6 @@ priv fn settle(mut l: Loop, p: Part, status: i64) {
 /// Closes a connection's socket, leaving its slot free.
 priv fn hang_up(mut l: Loop, c: u64) needs { std.sys.Net, std.sys.Poll } {
     with_notes(l, |mut n: Noted| { end_open(mut n, c, true) })
-    l.conns[c].peer = .None
     let k: Link = take_link(mut l, c)
     drop_link(mut l.poller, move k)
 }

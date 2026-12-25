@@ -10,6 +10,7 @@ python3 remote.py path/to/iceblood path/to/s3sim path/to/httpfs.duckdb_extension
 python3 changed_files.py path/to/iceblood path/to/s3sim [SEED [ROUNDS]]   # files added, replaced and deleted between and during queries
 python3 write.py path/to/iceblood [path/to/s3sim]    # COPY .. TO
 python3 write_running.py path/to/iceblood            # COPY of 2 million rows, which are written while the query runs
+python3 write_parts.py path/to/iceblood SEED N       # random COPYs with PARTITION_BY, against DuckDB's directories and files
 python3 write_wide.py [--spread] path/to/iceblood .. # seconds, memory and row groups of a COPY of rows of 6 KB, against DuckDB
 python3 write_window.py [--memory MB] path/to/iceblood .. # seconds and memory of a COPY of 2M rows of 600 bytes with a window function, against DuckDB
 python3 file_size.py path/to/iceblood                # sizes of files written from joins and window functions

@@ -72,19 +72,22 @@ SELECT region, sum(total) AS total FROM orders GROUP BY region;
 
 ## Results
 
-The window receives the first 10,000 rows of a result, up to 8 MiB, with values cut at 64 KiB. The row count above a result shows how many of its rows the table, chart, or pivot table covers, for example *10k of 2.3M rows*; the exact numbers appear on hover.
+Tables scroll through all rows of a result. The engine keeps results of more than 10,000 rows or 8 MiB until the cell runs again or is deleted, and the window fetches blocks of 512 rows and 32 columns as Arrow record batches when they come on screen, also while another query runs. Kept results that together exceed a quarter of the memory limit move to temporary files. Values are cut at 512 bytes in a table; a double click shows the whole value.
+
+Charts and pivot tables are computed from the first 10,000 rows, up to 8 MiB. The row count above them says so, for example *10k of 2.3M rows*; the exact numbers appear on hover.
 
 - **Sorting**: Click a column header for ascending, descending, and original order; Shift-click adds a column to the sort.
 - **Column menu**: Opened by the arrow in a header or a right click. Sorts, filters, freezes, hides, or inspects the column.
-- **Frozen columns**: *Freeze column* keeps a column at the left while the others scroll. Tables wider than the window have a scroll bar below the rows.
+- **Frozen columns**: *Freeze column* keeps a column at the left while the others scroll. Tables wider than the window have a scroll bar below the rows, and those with more rows than fit one beside them.
 - **Scrolling**: vertical scrolling moves the page until a cell of the table is clicked; the clicked table then scrolls its rows and returns to the page at its first or last row with the next gesture. Horizontal scrolling (or Shift and the wheel) always goes to the table under the pointer. A gesture stays with the target it started on, momentum included.
 - **Column filters**: Shown beside *Table*, *Pivot*, and *Chart* together with the sort order, where they can be changed or removed. What doesn't fit there is listed under *+2*. All filters must hold.
 - **Columns**: Lists the columns, to show and hide them.
 - **Search**: Filters the rows by the text in any visible column, ignoring case.
 - **Selection**: Drag over cells, or Shift-click to extend; click a row number for the whole row. Count, sum, average, minimum, and maximum are shown below the table, and Ctrl-C copies the cells without a header.
 - **Full values**: Double-click a cell.
+- **Keys**: With a cell selected, the arrow keys, Page Up, Page Down, Home, and End move the selection, with Shift they extend it, and Ctrl-Up and Ctrl-Down go to the first and last row. Escape clears the selection.
 - **Height**: Drag the bar below a table or chart, up to 1,000 points. Not saved in the file.
-- **Copy**: Copies the visible rows and columns with a header as tab-separated text.
+- **Copy**: Copies all rows of the table, as filtered and sorted, and its visible columns with a header as tab-separated text, up to 64 MiB. Export larger results.
 - **Progress**: A running cell shows its elapsed time and the share of row groups scanned, estimated as in the [shell](shell.md).
 - **Export**: *Export chart* in the cell menu writes the chart as SVG, in light colors. *Export result* writes all rows as CSV, TSV, JSON, or Parquet. It runs the last statement again through [`COPY`](parquet.md#writing-parquet-files-copy), without the search and sorting of the table. Replacing a local file asks first; objects in an object store are replaced without asking.
 - **Number format**: Thousands separators; `FLOAT` and `DOUBLE` of 1 or more are rounded to two decimals. Copies keep the full value.
@@ -96,7 +99,7 @@ The window receives the first 10,000 rows of a result, up to 8 MiB, with values 
 | Temporal | is, before, on or before, after, on or after, is empty, is not empty |
 | Boolean | is true, is false, is empty, is not empty |
 
-Sorting, filters, search, and hidden and frozen columns apply to the received rows of the table and are not saved in the file. Use `ORDER BY` and `WHERE` to cover all rows.
+Sorting, filters, and search cover all rows; for results that the engine keeps they run there. They are not saved in the file, nor are hidden and frozen columns. Kept results sort text by its bytes, as `ORDER BY` does, and number their rows by position in the sorted table.
 
 ### Inspector
 

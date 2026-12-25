@@ -1,0 +1,128 @@
+# Geometry functions
+
+Functions over `GEOMETRY` and `GEOGRAPHY`, which are stored as Well-Known Binary (WKB). See [the types](../sql.md) for how Iceberg tables store them and how bounding boxes prune files. For the functions of DuckDB's spatial extension that aren't listed here, convert with `ST_AsWKB`.
+
+## Construction
+
+### st_geomfromwkb
+
+`st_geomfromwkb(wkb BLOB) → GEOMETRY`
+
+Reads WKB.
+
+```sql
+SELECT st_geomfromwkb('\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xF0\x3F\x00\x00\x00\x00\x00\x00\x00\x40'::BLOB);
+-- POINT (1 2)
+```
+
+### st_geomfromtext
+
+`st_geomfromtext(wkt VARCHAR) → GEOMETRY`
+
+Reads Well-Known Text. The cast `'POINT (1 2)'::GEOMETRY` is the same.
+
+```sql
+SELECT st_geomfromtext('LINESTRING (0 0, 3 4)');  -- LINESTRING (0 0, 3 4)
+```
+
+### st_geomfromgeojson
+
+`st_geomfromgeojson(geojson JSON) → GEOMETRY`
+
+Reads a GeoJSON geometry object.
+
+```sql
+SELECT st_geomfromgeojson('{"type": "Point", "coordinates": [1, 2]}');
+-- POINT (1 2)
+```
+
+### st_point
+
+`st_point(x DOUBLE, y DOUBLE) → GEOMETRY`
+
+A point.
+
+```sql
+SELECT st_point(1, 2);  -- POINT (1 2)
+```
+
+## Conversion
+
+### st_astext
+
+`st_astext(geom GEOMETRY) → VARCHAR`
+
+**Aliases**: `st_aswkt`
+
+Writes Well-Known Text.
+
+```sql
+SELECT st_astext('POINT (1 2)'::GEOMETRY);  -- 'POINT (1 2)'
+```
+
+### st_aswkb
+
+`st_aswkb(geom GEOMETRY) → BLOB`
+
+**Aliases**: `st_asbinary`
+
+Writes WKB.
+
+```sql
+SELECT st_aswkb('POINT (1 2)'::GEOMETRY);
+-- \x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xF0?\x00\x00\x00\x00\x00\x00\x00@
+```
+
+### st_asgeojson
+
+`st_asgeojson(geom GEOMETRY) → VARCHAR`
+
+Writes a GeoJSON geometry object.
+
+```sql
+SELECT st_asgeojson('POINT (1 2)'::GEOMETRY);
+-- '{"type":"Point","coordinates":[1.0,2.0]}'
+```
+
+## Properties and predicates
+
+### st_geometrytype
+
+`st_geometrytype(geom GEOMETRY) → VARCHAR`
+
+Kind of geometry.
+
+```sql
+SELECT st_geometrytype('POINT (1 2)'::GEOMETRY);  -- 'POINT'
+```
+
+### st_intersects_extent
+
+`st_intersects_extent(a GEOMETRY, b GEOMETRY) → BOOLEAN`
+
+Whether the bounding boxes intersect. The operator form is `a && b`. With a constant geometry, it prunes files and row groups by their bounds.
+
+```sql
+SELECT st_intersects_extent('LINESTRING (0 0, 2 2)'::GEOMETRY, 'POINT (1 0)'::GEOMETRY);
+-- true
+```
+
+### st_crs
+
+`st_crs(geom GEOMETRY) → VARCHAR`
+
+Coordinate reference system of the type, or `NULL`.
+
+```sql
+SELECT st_crs('POINT (1 2)'::GEOMETRY('OGC:CRS84'));  -- 'OGC:CRS84'
+```
+
+### st_setcrs
+
+`st_setcrs(geom GEOMETRY, crs VARCHAR) → GEOMETRY`
+
+Sets the coordinate reference system without transforming coordinates.
+
+```sql
+SELECT st_crs(st_setcrs('POINT (1 2)'::GEOMETRY, 'EPSG:4326'));  -- 'EPSG:4326'
+```

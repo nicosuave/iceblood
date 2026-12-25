@@ -50,6 +50,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
   round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Six tables
   with 72 manifests, and one with 110, must request all of them at once. Needs `pyiceberg`.
+- `throttled.py S3SIM ROOT BUCKET QUERIES NAME=BIN..`: cold queries in a store that allows only so many reads a second, or refuses each nth with 503. Prints times, reads and refusals.
 - `stalls.py S3SIM ICEBLOOD [OTHER]`: reads 400 ranges at once from a store of its own, some of whose bodies stop for 200 ms or whose first bytes come late. Prints times and hedges.
 - `large_deletes.py ICEBLOOD..`: `count(*)` over 300 MB of position delete files, on a wide and on a slow link, with 4, 16 and 64 workers, from a store and a catalog of its own (`$S3SIM`).
 - `S3SIM=.. merge_deletes.py ICEBLOOD..`: a sum over a table that lost 154M rows to position deletes, from a store without delays: decoding delete files and building the bitmaps. Needs `pyiceberg` and 700 MB of disk.
@@ -62,6 +63,7 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
 - `receive_buffers.py ICEBLOOD FOLDER [SIM]`: whether sockets left alone during decoding cost time, by the size of TCP receive buffers. Needs root.
 - `connections.py ICEBLOOD [RTT_MS [WORKERS..]]`: connections and handshake waves of cold queries over a TLS store that limits connections as S3 does,
   and the same queries with free handshakes. Needs `pyiceberg` and `openssl`.
+- `trust.py S3SIM ICEBLOOD ..`: which servers are trusted by 21 bundles of right, expired and forged certificates, over real TLS. Needs `cryptography` and `pyarrow`.
 - `s3_probe.py [REGION BUCKET KEY OTHER_BUCKET]`: how real S3 treats connections: tickets, idle timeouts, requests a connection, pipelining,
   other buckets on one connection, times by range size. Reads a public bucket without credentials.
 - `plain.py QUERIES BUCKETS BUCKET OUT`: the same queries over the tables' data files as plain Parquet, for `remote.py`.

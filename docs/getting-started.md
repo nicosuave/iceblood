@@ -7,7 +7,7 @@ This guide walks through building iceblood, connecting to an Iceberg REST catalo
 
 ## Build from source
 
-Supported platforms: Linux (x86-64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://github.com/anomalyco/blood) 0.0.19.
+Supported platforms: Linux (x86-64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.19.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
@@ -132,5 +132,6 @@ In `--folder` mode, `demo.orders` maps to `<folder>/demo/orders` (for example, `
 - [Storage and catalogs](storage.md) — multi-catalog `init.sql`, Glue/S3 Tables, and S3/GCS/Azure auth
 - [Tables](tables.md) — loading, `UPDATE`, `DELETE`, `MERGE`, time travel, and branches
 - [Table maintenance](maintenance.md) — compaction and snapshot expiration
+- [Python](python.md) — `import iceblood`, with Arrow, pandas, and Polars results
 - [Server and ADBC](server.md) — HTTP Arrow server and Python/Go/Rust clients
 - [Performance and tuning](performance.md) — `EXPLAIN ANALYZE`, pruning, caching, and memory limits
