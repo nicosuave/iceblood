@@ -126,7 +126,7 @@ Inner joins aren't ordered here. They are collected into a `Region`: a set of in
 
 ### Statistics
 
-Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. Estimates choose which input runs first; from there on, actual row counts replace them.
+Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. `LIKE` is taken to keep 10% of the rows, and half as many for each literal character past the fifth, down to 1%. Estimates choose which input runs first; from there on, actual row counts replace them.
 
 ### Adaptive join ordering
 
