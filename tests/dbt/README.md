@@ -29,4 +29,4 @@ With dbt-core 1.12.8 and dbt-tests-adapter 1.21.0; 20 of the passed tests are th
 | `SET` in a `sql_header`, on a server | A server has no `SET` |
 
 `test_adapter.py` collects the classes, so that tests of a newer version run without a change here, and lists what is skipped. [overrides.py](overrides.py) has the expectations that name Postgres types, messages or generated SQL, restated
-for iceblood, and the fixtures with SQL that DuckDB's dialect lacks.
+for iceblood, and the fixtures with SQL that DuckDB's dialect lacks. For a folder it also takes the database out of the table names in the fixtures' SQL, as the adapter does.

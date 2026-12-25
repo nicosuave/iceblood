@@ -2,11 +2,12 @@
 SKIPPED. overrides.py has what differs from Postgres."""
 
 import importlib
+import os
 import pathlib
 
 import dbt.tests.adapter
 import pytest
-from overrides import CHANGED
+from overrides import CHANGED, name_without_database
 
 GRANTS = "the catalog has the permissions, GRANT isn't SQL that iceblood has"
 PYTHON = "Python models aren't supported"
@@ -65,3 +66,5 @@ for path, name, c, tests in found():
     globals()[made.__name__] = made
 del c, made
 assert not unused, f"dbt has no such tests any more: {unused}"
+if os.environ["DBT_TESTS_ON"] == "folder":
+    name_without_database()
