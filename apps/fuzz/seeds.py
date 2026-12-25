@@ -286,6 +286,9 @@ def json_(put):
     for k, b in enumerate(['{"a": 1, "l": 2, "s": "x"}\n{"a": null, "l": [1, {"b": 2.5}], "s": "\\u00e9\\ud83d\\ude00"}\n', '[{"a": 1}, {"a": "2024-01-01"}]', '{"a": {"b": {"c": [[], [null, true]]}}}', '1\n"x"\nnull\n[1, 2, 3]', '{"a": 1e308, "a": 18446744073709551615, "": -0.0}',
                           '{"t": "2024-01-01 10:00:00", "d": "2024-01-01", "u": "7ce3b1db-13b8-49b8-85b7-6ae607c09d87"}', '{"a": ' * 20 + '1' + '}' * 20]): put(f'j{k}', b.encode())
 
+def copies(put):
+    for make in [parquet, csv, json_]: make(put)
+
 def arrow(put):
     def write(name, t, **how):
         out = pa.BufferOutputStream()
