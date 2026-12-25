@@ -1,6 +1,6 @@
 """keydel.py BIN SEED TABLES: random tables whose files and equality deletes come in turns, by one or two columns of numbers close
 together or far apart, dates and texts, with nulls, in several encodings. Some data files are ORC. Compares random queries, filters on the keys among them, with DuckDB over the rows
-that are left. The answers of a second run in the same process must be the same.
+that are left. The answers of a second run in the same process must be the same, and a query of all rows after it right.
 Then one process queries random snapshots in turn, so that keys kept from one are used, added to or left alone by the next.
 At the end rows are deleted by random filters, of whole files among them, and the rows before and after are compared, all in one process. In tables of
 format 3 those become deletion vectors."""
@@ -15,7 +15,7 @@ TYPES={'near':(LongType(),pa.int64(),lambda n:rnd.randrange(n)),'far':(LongType(
 def lit(c,v): return 'NULL' if v is None else f"DATE '{v}'" if c=='day' else f"'{v}'" if c=='word' else str(v)
 def how(): return rnd.choice([{},{'use_dictionary':False},{'use_dictionary':False,'column_encoding':{'word':'DELTA_LENGTH_BYTE_ARRAY'}},{'use_dictionary':False,'column_encoding':{'word':'DELTA_BYTE_ARRAY'}}])
 def text(v): return 'NULL' if v is None else str(v)
-wrong=asked=vectors=0
+wrong=asked=vectors=0; EVERY='SELECT count(*), sum(id) FROM T'
 for k in range(TABLES):
     name=f'kd{SEED}_{k}'; n=rnd.choice([5,60,3000,40000]); cols=list(TYPES); part=rnd.random()<.3
     schema=pa.schema([('id',pa.int64()),('p',pa.int64())]+[(c,TYPES[c][1]) for c in cols])
@@ -51,13 +51,14 @@ for k in range(TABLES):
         tests=[]
         for c in rnd.sample(cols,rnd.randrange(3)):
             a,b=lit(c,TYPES[c][2](n)),lit(c,TYPES[c][2](n))
-            tests.append(rnd.choice([f'{c} = {a}',f'{c} < {a}',f'{c} BETWEEN {a} AND {b}',f'{c} IN ({a}, {b})',f'{c} IS NULL',f'({c} > {a} OR id < 100)',f'{c} IS NOT NULL']))
-        s=rnd.choice(['SELECT count(*), sum(id) FROM T','SELECT id FROM T','SELECT count(near), min(far), max(word) FROM T','SELECT p, count(*), sum(far) FROM T{} GROUP BY p','SELECT count(*) FROM T'])
+            tests.append(rnd.choice([f'{c} = {a}',f'{c} < {a}',f'{c} BETWEEN {a} AND {b}',f'{c} IN ({a}, {b})',f'{c} IS NULL',f'({c} > {a} OR id < 100)',f'{c} IS NOT NULL',"word <> ''"]))
+        s=rnd.choice(['SELECT count(*), sum(id) FROM T','SELECT id FROM T','SELECT count(near), min(far), max(word) FROM T','SELECT p, count(*), sum(far) FROM T{} GROUP BY p','SELECT count(*) FROM T',"SELECT count(*), max(word) FROM T{} GROUP BY word <> 'w1' HAVING max(word) <> ''",'SELECT word FROM T{} ORDER BY word DESC NULLS LAST LIMIT 5','SELECT word FROM T{} ORDER BY word NULLS LAST LIMIT 5'])
         where=' WHERE '+' AND '.join(tests) if tests else ''; s=s.format(where) if '{}' in s else s+where
-        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',';'.join([s.replace('FROM T',f'FROM {name}')]*2)],env=S3,capture_output=True,text=True)
-        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:])]
-        want=sorted(','.join(map(text,x)) for x in con.execute(s).fetchall()); asked+=1
-        if r.returncode or got!=[want,want]: wrong+=1; print(name,s,r.stderr[:300],[sorted(set(g)^set(want))[:4] for g in got])
+        r=subprocess.run([BIN,'--no-init','--folder','s3://wh',';'.join(q.replace('FROM T',f'FROM {name}') for q in [s,s,EVERY])],env=S3,capture_output=True,text=True)
+        got=[l for l in r.stdout.split('\n') if l and not l.startswith('time_us')]; got,after=got[:-2],got[-1:]; h=len(got)//2; got=[sorted(got[1:h]),sorted(got[h+1:]),after]
+        # What the scan skipped for this query, the next one may want.
+        want,every=[sorted(','.join(map(text,x)) for x in con.execute(q).fetchall()) for q in (s,EVERY)]; asked+=1
+        if r.returncode or got!=[want,want,every]: wrong+=1; print(name,s,r.stderr[:300],[sorted(set(g)^set(x))[:4] for g,x in zip(got,(want,want,every))])
     asks=[]
     for _ in range(12):
         sid,then=rnd.choice(states); c=rnd.choice(cols); some=rnd.choice(['','',' WHERE p = 0',' WHERE p = 1',f' WHERE {c} >= {lit(c,TYPES[c][2](n))}'])

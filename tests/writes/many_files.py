@@ -56,6 +56,8 @@ def copying(n):
     more = limits()
     code, _, err = run(f"copy ({q}) to '{out}' ({', '.join(opts)})", *more, stop=stop)
     new = {f for f in files(out) if not f.endswith('old.parquet')}
+    # The time is printed once the copy is done: that signal came too late.
+    if 'time_us=' in err: code = 0
     kind = 'stopped' if stop and code else 'failed' if fails else 'copied'
     seen[kind] = seen.get(kind, 0) + 1
     if kind == 'copied':

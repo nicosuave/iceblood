@@ -44,6 +44,9 @@ python remote.py QUERIES wh old=./old new=./new duck=duck  # a folder of .sql fi
   which pages use it, compared with DuckDB and with `--without dictionaries`, and LIMIT over such chunks in memory. Needs a running s3sim, `pyarrow` and `duckdb`.
 - `screen_bytes.py BUCKET_DIR ICEBLOOD..`: bytes and time of an aggregate over text keys cast to BIGINT, of which a join wants three, over a fast and a slow link.
 - `trips.py ICEBLOOD`: how often a query waits for the store before it has data, over a small store of its own. Needs `pyiceberg`; `quick.sh` runs it.
+- `tpch_files.py SF OUT`: TPC-H as plain Parquet files of 250,000 rows a row group, written by PyArrow. Needs `duckdb` and `pyarrow`.
+- `slow_link.py QUERIES BUCKET NAME=BIN.. [duck]`: cold queries of such files over a home connection to a distant store (80 ms, 100 MB/s, slow start), views
+  included: time, requests, bytes. `NET` sets another link.
 - `rest_trips.py ICEBLOOD [OLD]`: the same through a REST catalog, for `max` and `count` over a time range of one table and of three: sequential
   round trips, bytes fetched twice, connections to the catalog. Also as S3 Tables, with the prefix that AWS documents and with another. Six tables
   with 72 manifests, and one with 110, must request all of them at once. Needs `pyiceberg`.

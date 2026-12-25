@@ -1,0 +1,362 @@
+/// One scan for groupings of the same tables by the same keys that differ in their filters and are joined on those keys:
+/// `FROM users u LEFT JOIN (SELECT user, count(*) FROM events WHERE kind = 'a' GROUP BY user) a ON .. LEFT JOIN (SELECT user, max(ts)
+/// FROM events GROUP BY user) b ON ..`, or two correlated subqueries over one table. The scan reads the rows that any of them wants,
+/// and what only one filters by becomes a `FILTER` of its aggregates.
+///
+/// After the fusion of `GROUP BY` in "Computation Reuse via Fusion in Amazon Athena" (Bruno et al., ICDE 2022), which counts the rows
+/// of each side to tell a group that it lacks. [[fuse_all]] does the same for totals without keys. DuckDB 2.0.1 scans the table for
+/// each. Fusion can cost more than it saves: a column that one side reads for few rows is read for all, and the groups of a selective
+/// side no longer prune the scan of another. So it is decided once statistics are known, see [[reading_cost]].
+namespace engine
+
+/// A grouping of joined rows, with what is computed and filtered above it.
+priv struct JoinedGroups {
+    priv plan: Plan,
+    priv rows: Totals,
+    /// The aggregate's key columns, and what they are computed from.
+    priv keys: Vec<(u64, exec.Ex)>,
+    /// The output columns, over those of the aggregate.
+    priv shown: Vec<(u64, exec.Ex)>,
+    priv having: Vec<exec.Ex> = [],
+    /// What each key is joined to.
+    priv on: Vec<exec.Ex> = [],
+    /// Its place in the region: among the parts, or else among the hung joins.
+    priv part: bool = false,
+    priv at: u64 = 0,
+}
+
+/// What putting a row into its group costs, in numbers read, and what filtering by a value or asking a `FILTER` does.
+priv const GROUPED_ROW: f64 = 2.0
+priv const FILTERED_VALUE: f64 = 0.3
+/// The same for reading a text.
+priv const TEXT_READ: f64 = 2.0
+/// Unless one side wants all the rows, one scan has to cost at most this share of what several do.
+priv const WORTH_FUSING: f64 = 0.9
+
+/// `p`, and the shared queries still to run, with groupings fused.
+priv fn groups_fused(mut r: Runner, p: Plan) -> Plan {
+    for q in 0..r.shared.len() { if r.made[q] is .None {
+        let plan: Plan = r.shared[q].clone()
+        r.shared[q] = groups_fused_in(mut r, plan)
+    } }
+    groups_fused_in(mut r, p)
+}
+
+priv fn groups_fused_in(mut r: Runner, p: Plan) -> Plan {
+    if p is .Recurse { .. } { return p.clone() }
+    let below: Vec<Plan> = []
+    for i in p.inputs() { below.push(groups_fused_in(mut r, i)) }
+    let q: Plan = p.over(below)
+    while true {
+        let .Region { inner } = q else { break }
+        let .Some(next) = fused_once(mut r, inner) else { break }
+        q = next.clone()
+    }
+    q
+}
+
+/// `reg` with several of its groupings made one, if that is expected to pay.
+priv fn fused_once(mut r: Runner, reg: Region) -> Option<Plan> {
+    if reg.parts.len() + reg.hung.len() < 2 { return .None }
+    let all: Vec<JoinedGroups> = joined_groups(r, reg)
+    for i in 0..all.len() {
+        let group: Vec<JoinedGroups> = [all[i].clone()]
+        for k in i + 1..all.len() {
+            let .Some(x) = like_first(group[0], all[k], r.columns) else { continue }
+            let both: Vec<JoinedGroups> = group.clone()
+            both.push(x.clone())
+            let apart: f64 = reading_cost(mut r, group, [x.clone()]) + reading_cost(mut r, [x.clone()], group)
+            let one: f64 = reading_cost(mut r, both, [])
+            let least: u64 = common_filters(both).len()
+            let share: f64 = if both.any(|g: JoinedGroups| -> bool { g.rows.all.len() == least }) { 1.0 } else { WORTH_FUSING }
+            if one <= apart * share { group = move both }
+        }
+        if group.len() > 1 { return .Some(with_one(mut r, reg, group)) }
+    }
+    .None
+}
+
+/// The groupings of `reg` that others are joined to by all of their keys.
+priv fn joined_groups(r: Runner, reg: Region) -> Vec<JoinedGroups> {
+    let classes: Vec<Vec<u64>> = equal_columns(reg.all)
+    let out: Vec<JoinedGroups> = []
+    for i in 0..reg.parts.len() {
+        let .Some(g) = groups_of(r, reg.parts[i]) else { continue }
+        g.part = true
+        g.at = i
+        for (k, e) in g.keys {
+            let names: Vec<u64> = g.names_of(k)
+            if names.len() > 0 { g.on.push(same_for_all(classes, exec.Ex.col(names[0], e.typ))) }
+        }
+        if g.on.len() == g.keys.len() { out.push(g.clone()) }
+    }
+    for i in 0..reg.hung.len() {
+        let j: JoinInfo = reg.hung[i].join.clone()
+        if j.kind != .Left || j.null_aware || j.nearest || j.lone || j.latest is .Some(_) { continue }
+        let .Some(g) = groups_of(r, reg.hung[i].plan) else { continue }
+        if j.on.len() != g.keys.len() { continue }
+        let mine: Vec<u64> = reg.hung[i].plan.outputs()
+        for (k, _) in g.keys {
+            let names: Vec<u64> = g.names_of(k)
+            let far: Option<exec.Ex> = .None
+            for e in j.on { if e.op == .Eq { for c in 0..2u64 {
+                let (near, other): (exec.Ex, exec.Ex) = (e.args[c].clone(), e.args[1 - c].clone())
+                if near.op == .Col && names.contains(near.v.to_u64()) && !other.touches(mine) && !can_fail(other) { far = .Some(move other) }
+            } } }
+            if far is .Some(e) { g.on.push(same_for_all(classes, e)) }
+        }
+        g.at = i
+        if g.on.len() == g.keys.len() { out.push(g.clone()) }
+    }
+    out
+}
+
+/// The output columns that are the aggregate's key `k`.
+priv fn JoinedGroups.names_of(g: JoinedGroups, k: u64) -> Vec<u64> { [id for (id, e) in g.shown if e.op == .Col && e.v.to_u64() == k] }
+
+/// `e`, or for a column the first of those that `classes` make equal to it.
+priv fn same_for_all(classes: Vec<Vec<u64>>, e: exec.Ex) -> exec.Ex {
+    if e.op != .Col { return e.clone() }
+    let least: u64 = e.v.to_u64()
+    for c in classes { if c.contains(e.v.to_u64()) { for x in c { least = std.num.min(least, x) } } }
+    exec.Ex.col(least, e.typ)
+}
+
+/// `p` as a grouping, if its filters can be asked of any row.
+priv fn groups_of(r: Runner, p: Plan) -> Option<JoinedGroups> {
+    match p {
+        .Project { input, items } => {
+            let .Some(g) = groups_of(r, input) else { return .None }
+            if any_draw([e.clone() for (_, e) in items]) { return .None }
+            let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in g.shown], [e.clone() for (_, e) in g.shown])
+            g.shown = [(id, e.replace(from, to)) for (id, e) in items]
+            g.plan = p.clone()
+            .Some(move g)
+        }
+        .Filter { input, all } => {
+            let .Some(g) = groups_of(r, input) else { return .None }
+            if any_draw(all) || all.any(can_fail) { return .None }
+            let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in g.shown], [e.clone() for (_, e) in g.shown])
+            for e in all { g.having.push(e.replace(from, to)) }
+            g.plan = p.clone()
+            .Some(move g)
+        }
+        .Aggregate { input, agg } => {
+            if agg.keys.len() == 0 || agg.sets.len() > 0 || agg.grouping.len() > 0 || agg.aggs.any(|a: exec.Agg| -> bool { !takes_filter(a.kind) }) { return .None }
+            let t = Totals { tables: [], cols: [], all: [], aggs: agg.aggs.clone() }
+            let .Some((from, to)) = rows_below(input, mut t) else { return .None }
+            let keys: Vec<(u64, exec.Ex)> = [(id, e.replace(from, to)) for (id, e) in agg.keys]
+            t.aggs = [exec.Agg { arg: [e.replace(from, to) for e in a.arg], filter: [e.replace(from, to) for e in a.filter], ..a.clone() } for a in agg.aggs]
+            if t.all.any(can_fail) || any_draw(t.all) || any_draw([e.clone() for (_, e) in keys]) { return .None }
+            if t.aggs.any(|a: exec.Agg| -> bool { a.filter.any(can_fail) || any_draw(a.filter) || any_draw(a.arg) }) { return .None }
+            // Rows that were chosen before, places in files and parts of variants belong to one scan.
+            for (_, field, id) in t.cols { if field == PLACE || r.picked.contains(id) || r.columns[id].paths.len() > 0 { return .None } }
+            let shown: Vec<(u64, exec.Ex)> = [(id, exec.Ex.col(id, e.typ)) for (id, e) in keys]
+            for a in t.aggs { shown.push((a.id, exec.Ex.col(a.id, r.columns[a.id].typ))) }
+            .Some(JoinedGroups { plan: p.clone(), rows: move t, keys: move keys, shown: move shown })
+        }
+        _ => .None,
+    }
+}
+
+priv fn takes_filter(k: exec.AggKind) -> bool { k is .Count | .Sum | .Min | .Max | .Avg | .StddevSamp | .StddevPop | .VarSamp | .VarPop | .AboutDistinct | .LeastBy | .MostBy }
+
+/// Whether an aggregate over no rows gives null, as a left join does that finds no group.
+priv fn is_null_over_none(k: exec.AggKind) -> bool { !(k is .Count | .AboutDistinct) }
+
+/// Adds the scans and filters of `p` to `t`. Returns the columns that projections make, and what of.
+priv fn rows_below(p: Plan, mut t: Totals) -> Option<(Vec<u64>, Vec<exec.Ex>)> {
+    match p {
+        .Project { input, items } => {
+            let .Some((from, to)) = rows_below(input, mut t) else { return .None }
+            .Some(([id for (id, _) in items], [e.replace(from, to) for (_, e) in items]))
+        }
+        .Filter { input, all } => {
+            let .Some((from, to)) = rows_below(input, mut t) else { return .None }
+            for e in all { t.all.push(e.replace(from, to)) }
+            .Some((move from, move to))
+        }
+        _ => if gather_parts(p, mut t) { .Some(([], [])) } else { .None },
+    }
+}
+
+/// `x` with the columns and the order of keys that `a` has, if both group the same joined rows by the same keys, joined to the same,
+/// and differ only in filters on single tables.
+priv fn like_first(a: JoinedGroups, x: JoinedGroups, columns: Vec<ColumnInfo>) -> Option<JoinedGroups> {
+    if a.rows.tables != x.rows.tables || a.keys.len() != x.keys.len() { return .None }
+    let cols: Vec<(u64, u64, u64)> = a.rows.cols.clone()
+    let n: u64 = x.rows.all.len()
+    let t: Totals = Totals { tables: x.rows.tables.clone(), cols: x.rows.cols.clone(), all: all_and(x.rows.all, [e.clone() for (_, e) in x.keys]), aggs: x.rows.aggs.clone() }.renumbered(mut cols, columns)
+    let over: Vec<exec.Ex> = t.all[n..].to_vec()
+    t.all = t.all[0..n].to_vec()
+    let mine: Vec<exec.Ex> = [e.clone() for e in a.rows.all if a.rows.crosses(e)]
+    let theirs: Vec<exec.Ex> = [e.clone() for e in t.all if t.crosses(e)]
+    if mine.any(|e: exec.Ex| -> bool { !theirs.contains(e) }) || theirs.any(|e: exec.Ex| -> bool { !mine.contains(e) }) { return .None }
+    let out: JoinedGroups = x.clone()
+    out.keys = []
+    out.on = []
+    for i in 0..a.keys.len() {
+        let at: Option<u64> = for k in 0..over.len() { if over[k] == a.keys[i].1 && x.on[k] == a.on[i] && !out.keys.any(|y: (u64, exec.Ex)| -> bool { y.0 == x.keys[k].0 }) { break .Some(k) } } else { .None }
+        let .Some(k) = at else { return .None }
+        out.keys.push((x.keys[k].0, over[k].clone()))
+        out.on.push(x.on[k].clone())
+    }
+    out.rows = move t
+    .Some(move out)
+}
+
+/// The filters that all of `group` have.
+priv fn common_filters(group: Vec<JoinedGroups>) -> Vec<exec.Ex> { [e.clone() for e in group[0].rows.all if group.all(|g: JoinedGroups| -> bool { g.rows.all.contains(e) })] }
+
+/// What reading and grouping the rows of `group` in one scan costs, in values of its greatest table, while the groupings `beside` run
+/// on their own. A part's groups prune the scans of the others, but only once the keys are read.
+priv fn reading_cost(mut r: Runner, group: Vec<JoinedGroups>, beside: Vec<JoinedGroups>) -> f64 {
+    let first: Totals = group[0].rows.clone()
+    let big: u64 = 0
+    for i in 0..first.tables.len() { if r.stats[first.tables[i]].rows > r.stats[first.tables[big]].rows { big = i } }
+    let cols: Vec<(u64, u64, u64)> = []
+    for g in group { for c in g.rows.cols { if !cols.contains(c) { cols.push(c) } } }
+    let mine: Vec<u64> = [id for (at, _, id) in cols if at == big]
+    let common: Vec<exec.Ex> = common_filters(group)
+    // The rows that are read to filter them, and those that are left.
+    let (read, left): (f64, f64) = (0.0, 0.0)
+    let asked: Vec<u64> = []
+    let used: Vec<u64> = []
+    for g in group {
+        read += rows_filtered(mut r, first.tables[big], [c for c in cols if c.0 == big], [e.clone() for e in g.rows.all if e.within(mine)])
+        left += quiet_guess(mut r, filter_over(all_scans(first.tables, cols), g.rows.all))
+        want_ids(mut asked, asked_columns(g.rows.all))
+        for a in g.rows.aggs {
+            want_ids(mut used, asked_columns(a.arg))
+            want_ids(mut used, asked_columns(a.filter))
+        }
+    }
+    if group.len() > 1 {
+        read = std.num.min(read, rows_filtered(mut r, first.tables[big], [c for c in cols if c.0 == big], [e.clone() for e in common if e.within(mine)]))
+        left = std.num.min(left, quiet_guess(mut r, filter_over(all_scans(first.tables, cols), common)))
+        // Each filters by columns of its own, so none can skip what another reads.
+        let own: Vec<Vec<u64>> = [asked_columns([e.clone() for e in g.rows.all if !common.contains(e)]) for g in group]
+        if own.any(|c: Vec<u64>| -> bool { c != own[0] }) { read = rows_filtered(mut r, first.tables[big], [c for c in cols if c.0 == big], [e.clone() for e in common if e.within(mine)]) }
+    }
+    // What not all ask is asked again of each row, for the aggregates.
+    let again: u64 = [g.at for g in group if g.rows.all.len() > common.len()].len()
+    let share: f64 = 1.0
+    if beside.any(|g: JoinedGroups| -> bool { g.part }) {
+        let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+        let (all, _) = estimate(mut r, all_scans(first.tables, cols))
+        let values: f64 = 1.0
+        for (_, e) in group[0].keys { values = values * (if e.op == .Col { if r.known.lookup(e.v.to_u64()) is .Some(s) { std.num.max(s.distinct, 1.0) } else { all } } else { all }) }
+        r.known = move known
+        for g in beside { if g.part { share = std.num.min(share, quiet_guess(mut r, g.plan) / std.num.max(std.num.min(values, all), 1.0)) } }
+    }
+    let keys: Vec<u64> = [id for id in asked_columns([e.clone() for (_, e) in group[0].keys]) if !asked.contains(id)]
+    let rest: Vec<u64> = [id for id in used if !asked.contains(id) && !keys.contains(id)]
+    read * asked.len().to_f64() * FILTERED_VALUE + left * (again.to_f64() * FILTERED_VALUE + widths(r, keys) + share * (GROUPED_ROW + widths(r, rest)))
+}
+
+priv fn widths(r: Runner, ids: Vec<u64>) -> f64 {
+    let out: f64 = 0.0
+    for id in ids { out += if r.columns[id].typ == .Text { TEXT_READ } else { 1.0 } }
+    out
+}
+
+/// About how many rows of table `t` a scan decodes to filter them by `all`: those of the files whose bounds allow a match, and of
+/// these the ones in the span of times asked for, as rows mostly lie in about the order that they came in.
+priv fn rows_filtered(mut r: Runner, t: u64, cols: Vec<(u64, u64, u64)>, all: Vec<exec.Ex>) -> f64 {
+    let whole: f64 = r.stats[t].rows
+    if all.len() == 0 { return whole }
+    let (ids, fields): (Vec<u64>, Vec<u64>) = ([id for (_, _, id) in cols], [f for (_, f, _) in cols])
+    let timed: Vec<exec.Ex> = [e.clone() for e in all if e.column_list().len() > 0 && e.column_list().all(|id: u64| -> bool { r.columns[id].typ == .Date || r.columns[id].typ.is_moment() })]
+    let out: f64 = quiet_guess(mut r, Plan.Scan { table: t, ids: ids.clone(), fields: fields.clone(), filter: move timed, extra: [] })
+    if r.stats[t].unread.len() > 0 { return out }
+    let rest: Vec<exec.Ex> = []
+    let d: ScanDraft = draft_scan(r.tables[t].table, t, ids, fields, [], all, r.columns, mut rest)
+    let n: f64 = 0.0
+    for e in scan.files_for(r.tables[t].table, d.spec, r.stats[t].files, r.stats[t].scans) { if e.content == .Data { n += e.rows.to_f64() } }
+    // Files that don't say how many rows they have count none.
+    if n > 0.0 { std.num.min(out, n) } else { out }
+}
+
+/// `reg` with the groupings `group` made one, whose first is [[like_first]] for the others. It takes the place of a part if one of
+/// them is a part, and otherwise that of the first hung join.
+priv fn with_one(mut r: Runner, reg: Region, group: Vec<JoinedGroups>) -> Plan {
+    let first: JoinedGroups = group[0].clone()
+    let common: Vec<exec.Ex> = common_filters(group)
+    let cols: Vec<(u64, u64, u64)> = []
+    for g in group { for c in g.rows.cols { if !cols.contains(c) { cols.push(c) } } }
+    let any: Vec<exec.Ex> = []
+    let aggs: Vec<exec.Agg> = []
+    // The count of each side's rows, by what it asks beyond the others.
+    let counts: Vec<(Vec<exec.Ex>, u64)> = []
+    let there: Vec<exec.Ex> = []
+    let items: Vec<(u64, exec.Ex)> = []
+    // Parts were joined by equality, which no null meets.
+    if [g.at for g in group if g.part].len() > 1 { for (id, e) in first.keys { there.push(exec.Ex.not(is_null(exec.Ex.col(id, e.typ)))) } }
+    let read: Vec<u64> = reg.ids.clone()
+    for e in reg.all { want(mut read, e) }
+    let gone: Vec<u64> = [g.at for g in group if !g.part && (first.part || g.at != first.at)]
+    for i in 0..reg.hung.len() { if !gone.contains(i) { for e in reg.hung[i].join.on { want(mut read, e) } } }
+    for g in group {
+        let own: Vec<exec.Ex> = [e.clone() for e in g.rows.all if !common.contains(e)]
+        let mine: exec.Ex = exec.Ex.all(own.clone())
+        if !any.contains(mine) { any.push(move mine) }
+        for a in g.rows.aggs {
+            let b: exec.Agg = a.clone()
+            b.filter.append_cloned(own)
+            b.keep = .None
+            aggs.push(move b)
+        }
+        let (from, to): (Vec<u64>, Vec<exec.Ex>) = ([id for (id, _) in g.keys], [exec.Ex.col(id, e.typ) for (id, e) in first.keys])
+        let asks: Vec<exec.Ex> = [e.replace(from, to) for e in g.having]
+        if own.len() > 0 {
+            let known: Option<u64> = .None
+            for (by, id) in counts { if by == own { known = .Some(id) } }
+            for a in g.rows.aggs { if known is .None && a.kind == .Count && a.arg.len() == 0 && a.filter.len() == 0 { known = .Some(a.id) } }
+            let id: u64 = known ?? new_id(mut r, .Int)
+            if known is .None {
+                counts.push((own.clone(), id))
+                aggs.push(exec.Agg { id: id, kind: .Count, arg: [], filter: own.clone() })
+            }
+            asks.push(exec.Ex.call2(.Less, .Bool, exec.Ex.int(0), exec.Ex.col(id, .Int)))
+        }
+        if g.part { there.append_cloned(asks) } else if first.part {
+            // A join finds no group for a null, but the part has one.
+            for (id, e) in first.keys { asks.push(exec.Ex.not(is_null(exec.Ex.col(id, e.typ)))) }
+        }
+        let plain: Vec<u64> = if g.having.len() == 0 { [a.id for a in g.rows.aggs if is_null_over_none(a.kind)] } else { [] }
+        for (id, e) in g.shown {
+            if !read.contains(id) { continue }
+            let x: exec.Ex = e.replace(from, to)
+            let as_is: bool = e.op == .Col && plain.contains(e.v.to_u64()) && !first.part
+            items.push((id, if g.part || asks.len() == 0 || as_is { move x } else { exec.Ex { op: .Case, typ: x.typ, args: [exec.Ex.all(asks.clone()), x.clone(), exec.Ex.null(x.typ)] } }))
+        }
+    }
+    // The join finds groups that its own side lacks, so it needs the keys as they are.
+    let (names, bare): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    if !first.part { for (k, e) in first.keys {
+        let id: u64 = new_id(mut r, e.typ)
+        items.push((id, exec.Ex.col(k, e.typ)))
+        for name in first.names_of(k) {
+            names.push(name)
+            bare.push(exec.Ex.col(id, e.typ))
+        }
+    } }
+    if !any.any(|e: exec.Ex| -> bool { e.is_true() }) { common.push(tidy(exec.Ex { op: .Or, typ: .Bool, args: move any })) }
+    let made = Plan.Aggregate { input: filter_over(all_scans(first.rows.tables, cols), common), agg: AggInfo { keys: first.keys.clone(), aggs: move aggs } }
+    let whole = Plan.Project { input: filter_over(made, there), items: items.clone() }
+    let shared: Vec<Vec<u64>> = []
+    let one: Plan = prune(rewrite(whole, [], r.columns), [id for (id, _) in items], mut shared)
+    for t in first.rows.tables { r.scanned[t] -= group.len() - 1 }
+    r.trace.push("one scan for ${group.len()} groupings of ${std.text.join([std.text.join(r.tables[t].path, ".") for t in first.rows.tables], ", ")}")
+    let out: Region = reg.clone()
+    if first.part {
+        out.parts[first.at] = move one
+        out.parts = [out.parts[i].clone() for i in 0..out.parts.len() if i == first.at || !group.any(|g: JoinedGroups| -> bool { g.part && g.at == i })]
+    } else {
+        out.hung[first.at].plan = move one
+        out.hung[first.at].join.on = [e.replace(names, bare) for e in reg.hung[first.at].join.on]
+    }
+    out.hung = [out.hung[i].clone() for i in 0..out.hung.len() if !gone.contains(i)]
+    if out.parts.len() == 1 && out.hung.len() == 0 { return filter_over(out.parts[0], out.all) }
+    Plan.Region { inner: move out }
+}
