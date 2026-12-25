@@ -32,6 +32,10 @@ pub struct Outlet {
     priv piles: std.sync.Mutex<Piles>,
     /// Bytes that piles may take together.
     priv room: u64,
+    /// Encoded bytes of the stretches that [[pour_sorted]] cuts rows into, if it uses more than one lane.
+    priv each: u64,
+    /// The number of the last stretch.
+    priv cuts: std.sync.Atomic<u64>,
     /// Set when nobody wants more.
     priv shut: std.sync.Atomic<bool>,
 }
@@ -50,17 +54,20 @@ pub enum Sent {
     Bad { error: pqwrite.WriteError }
     /// The scan starts over: what came so far doesn't count.
     Again
+    /// Stretch `at` of sorted rows begins here. It comes after those with lower numbers, some of which are in other lanes.
+    Cut { at: u64 }
 }
 
 priv const QUEUE_UNIT: u64 = 1_048_576
 
 /// Room for `waiting` row groups that nobody has taken yet, of `held` bytes together, or a single larger one. A worker gathers up to
-/// `most` bytes for one, or its share of the memory if that is less. Partitions are divided among `lanes` lanes, all of which have to be read.
-pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false, held: u64 = std.u64.MAX, most: u64 = std.u64.MAX, lanes: u64 = 1) -> Outlet requires (last is .None || lead > (last ?? 0)) && lanes > 0 {
+/// `most` bytes for one, or its share of the memory if that is less. Partitions are divided among `lanes` lanes, all of which have to be read. So
+/// are sorted rows, in stretches of about `each` bytes, if that isn't 0.
+pub fn Outlet.new(schema: pqwrite.Schema, opt: pqwrite.Options, waiting: u64, lead: u64 = 0, writes: Vec<bool> = [], splits: Vec<Split> = [], room: u64 = 0, last: Option<u64> = .None, parts: bool = false, held: u64 = std.u64.MAX, most: u64 = std.u64.MAX, lanes: u64 = 1, each: u64 = 0) -> Outlet requires (last is .None || lead > (last ?? 0)) && lanes > 0 {
     let units: u64 = std.num.max(held / QUEUE_UNIT, 1)
-    let each: Vec<Strand> = Vec.new_linear<Strand>()
-    for _ in 0..lanes { each.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
-    Outlet { lanes: move each, units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
+    let made: Vec<Strand> = Vec.new_linear<Strand>()
+    for _ in 0..lanes { made.push_linear(Strand { queue: std.sync.Mutex.new<Vec<(u64, Sent)>>([]), full: std.sync.Semaphore.new(0) }) }
+    Outlet { lanes: move made, each: each, cuts: std.sync.Atomic.new(0u64), units: units, space: std.sync.Semaphore.new(units), most: most, last: last, parts: parts, schema: schema.clone(), opt: opt, lead: lead, writes: writes.clone(), splits: splits.clone(), piles: std.sync.Mutex.new<Piles>(Piles {}), room: room, free: std.sync.Semaphore.new(waiting), shut: std.sync.Atomic.new(false) }
 }
 
 /// Whether rows may come with lists and structs by their parts.
@@ -279,11 +286,39 @@ pub fn entries_of_rows(x: Col, order: Vec<u32>, at: (u64, u64)) -> pqwrite.Entri
 
 /// Row groups that wait for the ones before them, and the number of the next one to go.
 priv struct Line {
-    priv waiting: Vec<(u64, Sent)>,
+    /// The number of the row group, and that of the stretch that begins with it.
+    priv waiting: Vec<(u64, Sent, Option<u64>)>,
     priv next: u64,
 }
 
-fn Line.send(mut l: Line, o: Outlet) {
+/// How sorted row groups go to lanes: `per` of them that follow on each other make a stretch, and the stretches go around.
+@derive(Copy)
+struct Rounds {
+    priv lanes: u64,
+    priv per: u64,
+    priv groups: u64,
+    /// The number of the first stretch.
+    priv first: u64 = 0,
+}
+
+/// The lane of row group `k`, its place there, and the stretch that begins with it.
+fn Rounds.place(s: Rounds, k: u64) -> (u64, u64, Option<u64>) {
+    if s.lanes == 1 { return (0, k, .None) }
+    let at: u64 = k / s.per
+    (at % s.lanes, at / s.lanes * s.per + k % s.per, if k % s.per == 0 { .Some(s.first + at) } else { .None })
+}
+
+/// The row groups from `from` on in the order they are encoded in: as many stretches as there are lanes grow at once.
+fn Rounds.order(s: Rounds, from: u64) -> Vec<u64> {
+    let all: Vec<u64> = [k for k in from..s.groups]
+    if s.lanes == 1 { return all }
+    let round: u64 = s.lanes * s.per
+    all.sort_by_key(|k: u64| -> (u64, u64, u64) { (k / round, k % s.per, k) })
+    all
+}
+
+/// Sends to lane `at` all that can go.
+fn Line.send(mut l: Line, o: Outlet, at: u64) {
     let i: u64 = 0
     while i < l.waiting.len() {
         if l.waiting[i].0 != l.next {
@@ -291,8 +326,9 @@ fn Line.send(mut l: Line, o: Outlet) {
             continue
         }
         if l.waiting.try_remove(i) is .Some(x) {
-            let (_, s) = move x
-            o.put(move s)
+            let (_, s, begins) = move x
+            if begins is .Some(n) { o.put_at(at, .Cut { at: n }) }
+            o.put_at(at, move s)
         }
         l.next += 1
         i = 0
@@ -362,25 +398,46 @@ priv fn pour_table(mut cx: Context, table: u64, keys: Vec<SortKey>, ids: Vec<u64
     let n: u64 = (r.n + o.opt.group_rows - 1) / o.opt.group_rows
     let size: u64 = if some && n > 0 { (r.n + n - 1) / n } else { o.opt.group_rows }
     let groups: Vec<(u64, u64)> = [(k * size, std.num.min((k + 1) * size, r.n)) for k in 0..n]
-    let ks: Vec<u64> = [k for k in 0..n]
-    // Each worker leaves what it made here, and whoever has the next row group sends all that can go. While the queue is
+    // How many bytes a stretch takes is known once some are encoded.
+    let first: Vec<u64> = if o.each > 0 && o.lanes.len() > 1 { [k for k in 0..std.num.min(n, cx.workers)] } else { [] }
+    let made: Vec<Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>> = std.tasks.par_map_dynamic<u64, Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>>(first, 1, |k: u64| -> Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> { try encode_sorted(cx, r, cols, order, groups[k], o) })
+    let bytes: u64 = 0
+    for m in made { if m is .Ok(chunks) { for c in chunks { bytes += c.bytes.len() } } }
+    let s: Rounds = if made.len() == 0 { Rounds { lanes: 1, per: 1, groups: n } } else { o.rounds(n, bytes / made.len()) }
+    // Each worker leaves what it made here, and whoever has the next row group of a lane sends all that can go. While the queue is
     // full that one waits with the lock, and so do the others once they are done with theirs.
-    let line: std.sync.Mutex<Line> = std.sync.Mutex.new<Line>(Line { waiting: [], next: 0 })
-    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |k: u64| -> bool { send_group(cx, r, cols, order, k, groups[k], o, line) })
-    let _ = line.into_inner()
+    let lines: Vec<std.sync.Mutex<Line>> = []
+    for _ in 0..s.lanes { lines.push(std.sync.Mutex.new<Line>(Line { waiting: [], next: 0 })) }
+    let k: u64 = 0
+    for m in move made {
+        let _ = send_group(k, groups[k], move m, o, s, lines)
+        k += 1
+    }
+    let ks: Vec<u64> = s.order(k)
+    let _: Vec<bool> = std.tasks.par_map_dynamic<u64, bool>(ks, 1, |k: u64| -> bool { !o.shut.load(.Acquire) && send_group(k, groups[k], try encode_sorted(cx, r, cols, order, groups[k], o), o, s, lines) })
+    for l in move lines { let _ = l.into_inner() }
     if o.shut.load(.Acquire) { fail .Disk { what: "the rows can't be written" } }
+    // Rows that follow come after all stretches.
+    if s.lanes > 1 { o.put(.Cut { at: o.cuts.fetch_add(1, .AcqRel) + 1 }) }
 }
 
-/// Encodes row group `k`, rows `at` of `order`, and leaves it in `line`. Says whether it could.
-priv fn send_group(cx: Context, r: Rows, cols: Vec<u64>, order: Vec<u32>, k: u64, at: (u64, u64), o: Outlet, line: view std.sync.Mutex<Line>) -> bool {
-    if o.shut.load(.Acquire) { return false }
-    let made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError> = try encode_sorted(cx, r, cols, order, at, o)
+/// How `n` row groups of about `bytes` bytes go to lanes. Rows for less than two stretches stay in the first one.
+fn Outlet.rounds(o: Outlet, n: u64, bytes: u64) -> Rounds {
+    // A tenth less, so that a file that is written from a stretch seldom has to end before it.
+    let most: u64 = std.num.max(o.each / 10 * 9 / std.num.max(bytes, 1), 1)
+    let count: u64 = (n + most - 1) / most
+    if count < 2 { Rounds { lanes: 1, per: 1, groups: n } } else { Rounds { lanes: std.num.min(count, o.lanes.len()), per: (n + count - 1) / count, groups: n, first: o.cuts.fetch_add(count, .AcqRel) + 1 } }
+}
+
+/// Leaves row group `k` of rows `at`, or why there is none, in the line of its lane. Says whether there is one.
+priv fn send_group(k: u64, at: (u64, u64), move made: Result<Vec<pqwrite.Chunk>, pqwrite.WriteError>, o: Outlet, s: Rounds, lines: Vec<std.sync.Mutex<Line>>) -> bool {
     match move made {
         .Ok(chunks) => {
-            let one: Vec<(u64, Sent)> = [(k, .Group { rows: at.1 - at.0, chunks: move chunks, lead: [], part: [] })]
-            line.with(|mut l: Line| -> () {
+            let (lane, place, begins): (u64, u64, Option<u64>) = s.place(k)
+            let one: Vec<(u64, Sent, Option<u64>)> = [(place, .Group { rows: at.1 - at.0, chunks: move chunks, lead: [], part: [] }, begins)]
+            lines[lane].with(|mut l: Line| -> () {
                 while one.try_pop() is .Some(x) { l.waiting.push(move x) }
-                l.send(o)
+                l.send(o, lane)
             })
             true
         }
