@@ -72,10 +72,15 @@ def plain(col, t):
     return col.to_pylist()
 
 
+def metadata(path):
+    """The metadata file at `path`, compressed or not."""
+    b = open(path, 'rb').read(); return json.loads(gzip.decompress(b) if b[:2] == b'\x1f\x8b' else b)
+
+
 class Check:
     def __init__(s, path):
         s.path = path; s.made = Counter(); s.bad = []
-        b = open(path, 'rb').read(); s.m = json.loads(gzip.decompress(b) if b[:2] == b'\x1f\x8b' else b); s.v = s.m['format-version']; s.tables = {}
+        s.m = metadata(path); s.v = s.m['format-version']; s.tables = {}
 
     def ok(s, name, good, what=''):
         s.made[name] += 1

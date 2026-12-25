@@ -1,0 +1,320 @@
+"""seeds.py TARGET DIR: writes small valid inputs for a fuzz target into DIR, always the same ones.
+
+Tables also get DIR.fixture, the other files, and SQL gets DIR.dict, words for libFuzzer to insert."""
+import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys
+import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
+
+def rows(n):
+    """A table with a column of each type, with nulls."""
+    def col(f, typ, step=7): return pa.array([None if i % step == 3 else f(i) for i in range(n)], typ)
+    day = datetime.datetime(2024, 1, 1)
+    return {
+        'i': col(lambda i: i * 3 - 5, pa.int32()), 'l': col(lambda i: i * i * 1000003, pa.int64()), 'k': pa.array([i % 5 for i in range(n)], pa.int64()),
+        'y': col(lambda i: i % 100, pa.int8()), 'u': col(lambda i: i * 9, pa.uint32()), 'b': col(lambda i: i % 3 == 0, pa.bool_()),
+        'f': col(lambda i: i / 4, pa.float32()), 'd': col(lambda i: i / 7, pa.float64()), 'h': pa.array([float(i) for i in range(n)], pa.float32()).cast(pa.float16()),
+        's': col(lambda i: 'ab' * (i % 4) + str(i % 6), pa.string()), 'x': col(lambda i: bytes([i % 256] * (i % 9)), pa.binary()), 'w': col(lambda i: bytes([i % 256] * 16), pa.binary(16)),
+        'm': col(lambda i: decimal.Decimal(i) / 100, pa.decimal128(9, 2)), 'n': col(lambda i: decimal.Decimal(i) * 10**20, pa.decimal128(38, 4)),
+        'e': col(lambda i: day.date() + datetime.timedelta(i), pa.date32()), 't': col(lambda i: day + datetime.timedelta(seconds=i), pa.timestamp('us')),
+        'z': col(lambda i: day + datetime.timedelta(seconds=i), pa.timestamp('ms', 'UTC')), 'q': col(lambda i: i * 1000, pa.time64('us')),
+    }
+
+def nested(n):
+    return {
+        'a': pa.array([None if i % 5 == 2 else [i, None, i + 1][:i % 4] for i in range(n)], pa.list_(pa.int64())),
+        'v': pa.array([[i / 2, i / 3, 1.0] for i in range(n)], pa.list_(pa.float32())),
+        'g': pa.array([[['p', None], [], None][: i % 4] for i in range(n)], pa.list_(pa.list_(pa.string()))),
+        'r': pa.array([None if i % 6 == 1 else {'c': i, 'o': {'s': str(i), 'l': [i] * (i % 3)}} for i in range(n)],
+                      pa.struct([('c', pa.int32()), ('o', pa.struct([('s', pa.string()), ('l', pa.list_(pa.int32()))]))])),
+        'j': pa.array([[(str(k), k) for k in range(i % 3)] for i in range(n)], pa.map_(pa.string(), pa.int64())),
+    }
+
+def parquet(put):
+    def write(name, cols, **how):
+        sink = pa.BufferOutputStream()
+        pq.write_table(pa.table(cols), sink, **{'compression': 'none', 'use_dictionary': False, **how})
+        put(name, sink.getvalue().to_pybytes())
+    all = rows(20)
+    for c in all:
+        write(f'plain-{c}', {c: all[c]})
+        write(f'dict-{c}', {c: all[c]}, use_dictionary=c not in 'bh')
+        write(f'v2-{c}', {c: all[c]}, data_page_version='2.0', write_page_index=True)
+    for c, encodings in [('i', 'DELTA_BINARY_PACKED BYTE_STREAM_SPLIT'), ('l', 'DELTA_BINARY_PACKED BYTE_STREAM_SPLIT'), ('f', 'BYTE_STREAM_SPLIT'), ('d', 'BYTE_STREAM_SPLIT'), ('b', 'RLE'),
+                         ('s', 'DELTA_LENGTH_BYTE_ARRAY DELTA_BYTE_ARRAY'), ('x', 'DELTA_LENGTH_BYTE_ARRAY DELTA_BYTE_ARRAY'), ('w', 'BYTE_STREAM_SPLIT DELTA_BYTE_ARRAY'), ('n', 'BYTE_STREAM_SPLIT')]:
+        for e in encodings.split(): write(f'{e.lower()}-{c}', {c: all[c]}, column_encoding={c: e}, data_page_version='2.0' if e == 'RLE' else '1.0')
+    for codec, v in itertools.product(['snappy', 'gzip', 'zstd', 'lz4'], ['1.0', '2.0']):
+        write(f'{codec}-{v[0]}', {c: all[c] for c in 'ls'}, compression=codec, data_page_version=v)
+        write(f'{codec}-dict-{v[0]}', {'s': all['s']}, compression=codec, data_page_version=v, use_dictionary=True)
+    for c, a in nested(12).items():
+        for v in ['1.0', '2.0']: write(f'nested-{c}-{v[0]}', {c: a}, data_page_version=v, use_dictionary=v == '2.0')
+    many = rows(300)
+    write('pages', {c: many[c] for c in 'lks'}, data_page_size=64, write_batch_size=16, write_page_index=True, row_group_size=150, use_dictionary=['s'])
+    write('bloom-free-groups', {c: many[c] for c in 'ks'}, row_group_size=50, store_schema=False)
+    write('empty', {c: pa.array([], a.type) for c, a in rows(1).items()})
+    write('checksums', {'l': all['l']}, write_page_checksum=True)
+
+DOCS = os.path.join(ROOT, 'docs')
+
+def documented():
+    """The statements in the documentation's examples of functions."""
+    for name in sorted(os.listdir(os.path.join(DOCS, 'functions'))):
+        for block in re.findall(r'```sql\n(.*?)```', open(os.path.join(DOCS, 'functions', name), encoding='utf-8').read(), re.S):
+            for part in re.sub(r' *--.*', '', block).split(';'):
+                if 7 < len(part.strip()) < 400: yield part.strip()
+
+def words():
+    """Names and signs for libFuzzer to put into statements."""
+    out = set(re.findall(r'\[`(\w+)`\]', open(os.path.join(DOCS, 'functions-list.md'), encoding='utf-8').read()))
+    for name in ['lexer', 'parser']: out |= set(re.findall(r'"([a-z_]{2,20})"', open(os.path.join(ROOT, f'pkg/sql/{name}.blood'), encoding='utf-8').read()))
+    out |= {'::int', '::varchar', '::double', '::decimal(38, 9)', '::timestamp', '::timestamptz', '::date', '::time', '::interval', '::uuid', '::blob', '::hugeint', '::utinyint', '::bit', '::json', '::float', '::int[]', '::smallint',
+            'null', '-1', '0', '9223372036854775807', '-9223372036854775808', "'nan'::double", "'inf'::float", "''", "'é'", "'{\"a\":[1]}'", '[]', '[1, null]', 'é', '😀', '{a: 1}', 'map {1: 2}', "date '2024-02-29'", "interval '1 month'", '1e308', '0.1', 'x -> x + 1', 'over ()',
+            'over (order by l rows between 1 preceding and 1 following)', ' || ', ' + ', ' - ', ' * ', ' / ', ' // ', ' % ', ' ** ', ' << ', ' >> ', ' & ', ' | ', '~', ' = ', ' < ', ' >= ', ' and ', ' or ', 'not ', ' is distinct from ', '(select l from t limit 1)', 'i', 'l', 's', 'd', 'b', 'e', 't', 'm', 'x', 'f'}
+    return '\n'.join('"' + ''.join(f'\\x{b:02x}' if b in b'"\\' or b > 126 else chr(b) for b in w.encode()) + '"' for w in sorted(out))
+
+def sql_text(put):
+    seen = 0
+    for base, _, files in sorted(os.walk(os.path.join(ROOT, 'pkg'))):
+        for f in sorted(files):
+            if f.endswith('_tests.blood') and ('/sql' in base or '/engine' in base):
+                for part in open(os.path.join(base, f), encoding='utf-8').read().split('"')[1::2]:
+                    if 20 < len(part) < 400 and part.lower().startswith(('select', 'with', 'create', 'insert', 'merge', 'update', 'from', 'alter', 'call', 'copy', 'pivot')):
+                        put(f'q{seen}', part.replace('\\n', '\n').encode())
+                        seen += 1
+
+# ---- Iceberg tables: an input is one file of a table, and the other files are the target's fixture ----
+
+# As SIZE_MARK in fuzz.blood, read as Avro does.
+SIZE = sum((b & 127) << (7 * k) for k, b in enumerate([0xda, 0xdb, 0xdc, 0xdd, 0x05])) >> 1
+KINDS = {'i': 'int', 'l': 'long', 's': 'string', 'd': 'double', 'b': 'boolean', 'e': 'date', 't': 'timestamp', 'm': 'decimal(9,2)', 'x': 'binary', 'f': 'float'}
+IDS = {c: k + 1 for k, c in enumerate(KINDS)}
+
+def opt(typ): return ['null', typ]
+def field(name, typ, id): return {'name': name, 'type': typ, 'field-id': id}
+def pairs(id, value): return opt({'type': 'array', 'logicalType': 'map', 'items': {'type': 'record', 'name': f'p{id}', 'fields': [field('key', 'int', id + 1), field('value', value, id + 2)]}})
+
+ENTRY = {'type': 'record', 'name': 'manifest_entry', 'fields': [
+    field('status', 'int', 0), field('snapshot_id', opt('long'), 1), field('sequence_number', opt('long'), 3), field('file_sequence_number', opt('long'), 4),
+    field('data_file', {'type': 'record', 'name': 'r2', 'fields': [
+        field('content', 'int', 134), field('file_path', 'string', 100), field('file_format', 'string', 101), field('partition', {'type': 'record', 'name': 'r102', 'fields': [field('i_bucket', opt('int'), 1000)]}, 102),
+        field('record_count', 'long', 103), field('file_size_in_bytes', 'long', 104), field('column_sizes', pairs(117, 'long'), 108), field('value_counts', pairs(119, 'long'), 109),
+        field('null_value_counts', pairs(121, 'long'), 110), field('lower_bounds', pairs(126, 'bytes'), 125), field('upper_bounds', pairs(129, 'bytes'), 128),
+        field('split_offsets', opt({'type': 'array', 'items': 'long', 'element-id': 133}), 132), field('equality_ids', opt({'type': 'array', 'items': 'int', 'element-id': 136}), 135), field('sort_order_id', opt('int'), 140),
+        field('first_row_id', opt('long'), 142), field('referenced_data_file', opt('string'), 143), field('content_offset', opt('long'), 144), field('content_size_in_bytes', opt('long'), 145)]}, 2)]}
+LISTED = {'type': 'record', 'name': 'manifest_file', 'fields': [
+    field('manifest_path', 'string', 500), field('manifest_length', 'long', 501), field('partition_spec_id', 'int', 502), field('content', 'int', 517), field('sequence_number', 'long', 515), field('min_sequence_number', 'long', 516),
+    field('added_snapshot_id', 'long', 503), field('added_files_count', 'int', 504), field('existing_files_count', 'int', 505), field('deleted_files_count', 'int', 506), field('added_rows_count', 'long', 512),
+    field('existing_rows_count', 'long', 513), field('deleted_rows_count', 'long', 514),
+    field('partitions', opt({'type': 'array', 'element-id': 508, 'items': {'type': 'record', 'name': 'r508', 'fields': [field('contains_null', 'boolean', 509), field('contains_nan', opt('boolean'), 518), field('lower_bound', opt('bytes'), 510), field('upper_bound', opt('bytes'), 511)]}}), 507)]}
+
+def avro(typ, rows, codec='null', /, **meta):
+    out = io.BytesIO()
+    fastavro.writer(out, fastavro.parse_schema(typ), rows, codec=codec, sync_marker=b'S' * 16, metadata={k.replace('_', '-'): v for k, v in meta.items()})
+    return out.getvalue()
+
+SCHEMA = {'type': 'struct', 'schema-id': 0, 'fields': [{'id': IDS[c], 'name': c, 'required': False, 'type': t} for c, t in KINDS.items()]}
+SPEC = [{'name': 'i_bucket', 'transform': 'bucket[4]', 'source-id': 1, 'field-id': 1000}]
+
+def entry(path, form, rows, size, content=0, **more):
+    f = {'content': content, 'file_path': path, 'file_format': form, 'partition': {'i_bucket': None}, 'record_count': rows, 'file_size_in_bytes': size, **more}
+    return {'status': 1, 'snapshot_id': 1, 'sequence_number': 2 if content else 1, 'file_sequence_number': 2 if content else 1, 'data_file': f}
+
+def manifest(entries, codec='null', content='data'): return avro(ENTRY, entries, codec, schema=json.dumps(SCHEMA), partition_spec=json.dumps(SPEC), partition_spec_id='0', format_version='2', content=content)
+
+def listed(parts, codec='null'):
+    rows = [{'manifest_path': p, 'manifest_length': n, 'partition_spec_id': 0, 'content': c, 'sequence_number': 1 + c, 'min_sequence_number': 1, 'added_snapshot_id': 1, 'added_files_count': 1, 'existing_files_count': 0,
+             'deleted_files_count': 0, 'added_rows_count': 20, 'existing_rows_count': 0, 'deleted_rows_count': 0,
+             'partitions': [{'contains_null': True, 'contains_nan': False, 'lower_bound': None, 'upper_bound': None}]} for p, n, c in parts]
+    return avro(LISTED, rows, codec, format_version='2')
+
+def metadata(version=3, **more):
+    snap = {'sequence-number': 2, 'snapshot-id': 1, 'timestamp-ms': 1700000000000, 'summary': {'operation': 'append', 'total-records': '20'}, 'manifest-list': '/w/t/metadata/snap.avro', 'schema-id': 0, 'first-row-id': 0, 'added-rows': 20}
+    return json.dumps({'format-version': version, 'table-uuid': '7ce3b1db-13b8-49b8-85b7-6ae607c09d87', 'location': '/w/t', 'last-sequence-number': 2, 'last-updated-ms': 1700000000000, 'last-column-id': 10, 'current-schema-id': 0,
+        'schemas': [SCHEMA], 'default-spec-id': 0, 'partition-specs': [{'spec-id': 0, 'fields': SPEC}], 'last-partition-id': 1000, 'default-sort-order-id': 0, 'sort-orders': [{'order-id': 0, 'fields': []}],
+        'properties': {'schema.name-mapping.default': json.dumps([{'field-id': i, 'names': [c]} for c, i in IDS.items()])}, 'current-snapshot-id': 1, 'next-row-id': 20, 'snapshots': [snap],
+        'snapshot-log': [{'timestamp-ms': 1700000000000, 'snapshot-id': 1}], 'metadata-log': [], 'refs': {'main': {'snapshot-id': 1, 'type': 'branch'}}, **more}).encode()
+
+def data(n=20):
+    t = pa.table({c: a for c, a in rows(n).items() if c in KINDS}).select(list(KINDS))
+    return t.cast(pa.schema([pa.field(c, t.schema.field(c).type, metadata={'PARQUET:field_id': str(IDS[c])}) for c in KINDS]))
+
+def as_parquet(t, **how):
+    out = pa.BufferOutputStream()
+    pq.write_table(t, out, **{'compression': 'none', **how})
+    return out.getvalue().to_pybytes()
+
+def as_orc(t, **how):
+    out = pa.BufferOutputStream()
+    orc.write_table(t, out, **how)
+    return out.getvalue().to_pybytes()
+
+def as_avro(t, codec='null'):
+    typ = {'date': {'type': 'int', 'logicalType': 'date'}, 'timestamp': {'type': 'long', 'logicalType': 'timestamp-micros', 'adjust-to-utc': False}, 'decimal(9,2)': {'type': 'bytes', 'logicalType': 'decimal', 'precision': 9, 'scale': 2}, 'binary': 'bytes'}
+    return avro({'type': 'record', 'name': 'table', 'fields': [field(c, opt(typ.get(k, k)), IDS[c]) for c, k in KINDS.items()]}, t.to_pylist(), codec)
+
+def roaring(positions):
+    """A 64-bit bitmap of one bucket, in arrays."""
+    keys = sorted({p >> 16 for p in positions})
+    sets = [[p & 65535 for p in sorted(positions) if p >> 16 == k] for k in keys]
+    head = struct.pack('<II', 12346, len(keys)) + b''.join(struct.pack('<HH', k, len(s) - 1) for k, s in zip(keys, sets))
+    at = len(head) + 4 * len(keys)
+    for s in sets:
+        head += struct.pack('<I', at)
+        at += 2 * len(s)
+    return struct.pack('<QI', 1, 0) + head + b''.join(struct.pack(f'<{len(s)}H', *s) for s in sets)
+
+def runs(spans):
+    head = struct.pack('<I', 12347 | (len(spans) - 1) << 16) + b'\xff' * ((len(spans) + 7) // 8) + b''.join(struct.pack('<HH', k, b - a) for k, (a, b) in enumerate(spans))
+    if len(spans) >= 4: head += b''.join(struct.pack('<I', len(head) + 4 * len(spans) + 6 * k) for k in range(len(spans)))
+    return struct.pack('<QI', 1, 0) + head + b''.join(struct.pack('<HHH', 1, a, b - a) for a, b in spans)
+
+DATA, DELETES = '/w/t/data/f', '/w/t/data/d'
+
+def table(put, lay, slot, files, seeds, form='PARQUET', deletes=()):
+    """Lays out a table whose file `slot` is the input. `files` has the other files of data; sizes of the input are SIZE."""
+    given = {'/w/t/metadata/v1.metadata.json': metadata(), '/w/t/metadata/version-hint.text': b'1', **files}
+    def size(p): return SIZE if p == slot else len(given[p])
+    parts = [('/w/t/metadata/m0.avro', 0, [entry(f'{DATA}.{form.lower()}', form, 20, size(f'{DATA}.{form.lower()}'))])]
+    if deletes: parts.append(('/w/t/metadata/m1.avro', 1, [entry(*d[:3], size(d[0]), *d[3:4], **{k: size(d[0]) if v == 'size' else v for k, v in d[4].items()}) for d in deletes]))
+    for p, content, es in parts: given.setdefault(p, manifest(es, content='deletes' if content else 'data'))
+    given.setdefault('/w/t/metadata/snap.avro', listed([(p, size(p), c) for p, c, _ in parts]))
+    given.pop(slot, None)
+    lay([(slot, b'')] + sorted(given.items()))
+    for name, b in seeds.items(): put(name, b)
+    return given
+
+def table_parquet(put, lay):
+    t = data()
+    table(put, lay, f'{DATA}.parquet', {}, {'plain': as_parquet(t, use_dictionary=False), 'dict': as_parquet(t), 'v2': as_parquet(t, data_page_version='2.0', write_page_index=True), 'zstd': as_parquet(t, compression='zstd'),
+          'few': as_parquet(t.select(['l', 's'])), 'pages': as_parquet(data(300), data_page_size=64, write_batch_size=16, write_page_index=True, row_group_size=100)})
+
+def table_orc(put, lay):
+    t = data()
+    table(put, lay, f'{DATA}.orc', {}, {**{f'{k}-{len(cs)}': as_orc(t.select(cs), compression=k) for k in ['uncompressed', 'zlib', 'snappy', 'lz4', 'zstd'] for cs in [list(KINDS), ['l'], ['s'], ['l', 's']]},
+          **{c: as_orc(t.select([c])) for c in KINDS}, 'dict': as_orc(data(300), dictionary_key_size_threshold=1.0), 'old': as_orc(t, file_version='0.11')}, 'ORC')
+
+def table_avro(put, lay):
+    t = data()
+    table(put, lay, f'{DATA}.avro', {}, {k: as_avro(t, k) for k in ['null', 'deflate']} | {'more': as_avro(data(100))}, 'AVRO')
+
+def deletes(put, lay, name, form, content, seeds, **more):
+    path = f'{DELETES}.{name}'
+    return table(put, lay, path, {f'{DATA}.parquet': as_parquet(data())}, seeds, deletes=[(path, form, 3, content, more)])
+
+def position_deletes(put, lay):
+    def of(ps): return pa.table({'file_path': pa.array([f'{DATA}.parquet'] * len(ps)), 'pos': pa.array(ps, pa.int64())}, schema=pa.schema([
+        pa.field('file_path', pa.string(), False, {'PARQUET:field_id': '2147483546'}), pa.field('pos', pa.int64(), False, {'PARQUET:field_id': '2147483545'})]))
+    deletes(put, lay, 'parquet', 'PARQUET', 1, {'plain': as_parquet(of([1, 4, 7]), use_dictionary=False), 'dict': as_parquet(of([0, 19])), 'v2': as_parquet(of(list(range(15))), data_page_version='2.0', write_page_index=True)})
+
+def equality_deletes(put, lay):
+    t = data()
+    deletes(put, lay, 'parquet', 'PARQUET', 2, {'one': as_parquet(t.select(['l'])[2:6]), 'two': as_parquet(t.select(['l', 's'])[3:9], use_dictionary=False), 'null': as_parquet(t.select(['l'])[3:4])}, equality_ids=[2])
+
+def vector(put, lay):
+    # The blob alone is the file, since readers find it by its offset.
+    seeds = {'few': roaring([1, 5, 7]), 'far': roaring([1, 6, 70000]), 'none': struct.pack('<Q', 0), 'runs': runs([(0, 2)]), 'many': runs([(k, k + 2) for k in range(5)]), 'all': roaring(range(20))}
+    deletes(put, lay, 'puffin', 'PUFFIN', 1, seeds, content_offset=0, content_size_in_bytes='size', referenced_data_file=f'{DATA}.parquet')
+
+def list_of_manifests(put, lay):
+    made = table(lambda n, b: None, lambda parts: None, '', {f'{DATA}.parquet': as_parquet(data())}, {})
+    b = made.pop('/w/t/metadata/snap.avro')
+    table(put, lay, '/w/t/metadata/snap.avro', made, {'null': b, 'deflate': listed([('/w/t/metadata/m0.avro', len(made['/w/t/metadata/m0.avro']), 0)], 'deflate')})
+
+def of_manifest(codec='null', **more):
+    f = as_parquet(data())
+    def pairs(v): return [{'key': i, 'value': v} for i in [1, 2, 3]]
+    bounds = {'lower_bounds': [{'key': 1, 'value': struct.pack('<i', -5)}, {'key': 2, 'value': struct.pack('<q', 0)}, {'key': 3, 'value': b'0'}], 'upper_bounds': [{'key': 1, 'value': struct.pack('<i', 99)}, {'key': 2, 'value': struct.pack('<q', 1 << 40)}, {'key': 3, 'value': b'b'}]}
+    return f, manifest([entry(f'{DATA}.parquet', 'PARQUET', 20, len(f), column_sizes=pairs(90), value_counts=pairs(20), null_value_counts=pairs(3), split_offsets=[4], sort_order_id=0, **bounds, **more)], codec)
+
+def one_manifest(put, lay):
+    f, b = of_manifest()
+    table(put, lay, '/w/t/metadata/m0.avro', {f'{DATA}.parquet': f}, {'null': b, 'deflate': of_manifest('deflate')[1], 'numbered': of_manifest(first_row_id=100)[1]})
+
+def table_metadata(put, lay):
+    f, b = of_manifest()
+    more = {'statistics': [{'snapshot-id': 1, 'statistics-path': '/w/t/metadata/s.puffin', 'file-size-in-bytes': 9, 'file-footer-size-in-bytes': 9, 'blob-metadata': [{'type': 'apache-datasketches-theta-v1', 'snapshot-id': 1, 'sequence-number': 1, 'fields': [1], 'properties': {'ndv': '5'}}]}],
+            'refs': {'main': {'snapshot-id': 1, 'type': 'branch'}, 'old': {'snapshot-id': 1, 'type': 'tag', 'max-ref-age-ms': 5}},
+            'sort-orders': [{'order-id': 1, 'fields': [{'transform': 'truncate[4]', 'source-id': 3, 'direction': 'desc', 'null-order': 'nulls-last'}]}], 'default-sort-order-id': 1}
+    nested = {'last-column-id': 20, 'schemas': [{**SCHEMA, 'fields': SCHEMA['fields'] + [{'id': 11, 'name': 'r', 'required': False, 'initial-default': None, 'type': {'type': 'struct', 'fields': [
+        {'id': 12, 'name': 'a', 'required': True, 'type': {'type': 'list', 'element-id': 13, 'element': 'long', 'element-required': False}},
+        {'id': 14, 'name': 'm', 'required': False, 'type': {'type': 'map', 'key-id': 15, 'key': 'string', 'value-id': 16, 'value': 'uuid', 'value-required': True}}]}}, {'id': 17, 'name': 'n', 'required': False, 'type': 'int', 'initial-default': 7, 'write-default': 8}]}]}
+    table(put, lay, '/w/t/metadata/v1.metadata.json', {f'{DATA}.parquet': f, '/w/t/metadata/m0.avro': b}, {'v3': metadata(), 'v2': metadata(2), 'v1': metadata(1), 'more': metadata(**more), 'nested': metadata(**nested)})
+
+def sql_run(put, lay):
+    f = as_parquet(data())
+    table(lambda n, b: None, lay, '/w/none', {f'{DATA}.parquet': f}, {})
+    names = {'id': 'i', 'k': 'l', 'v': 'l', 'a': 'i', 'x': 'l', 'g': 'b', 'name': 's', 'n': 'l', 'ts': 't', 'day': 'e'}
+    for k, text in enumerate(documented()): put(f'd{k}', text.encode())
+    def fit(name, b):
+        text = b.decode()
+        if len(text) < 300: put(name, re.sub(r'\b(from|join) \$?\w+', r'\1 t', re.sub(r'\b(' + '|'.join(names) + r')\b', lambda m: names[m[1]], text)).encode())
+    sql_text(fit)
+
+def csv(put):
+    for k, b in enumerate(['a,l,s\n1,2,x\n3,,"y ""z"""\n', 'a;b\n1.5;2024-01-01\n2;2024-02-30\n', 'a|b|c\r\n1|t|2024-01-01 10:00:00\r\n', '1\t2\n3\t4\n', "'a','b'\n'1','x''y'\n", '\ufeffa,b\n1,é\n', '# note\na,b\n1,2,3\n4\n', 'a\n"open\n', 'a,b\n1e5,-0x1\n\\N,NULL\n', '"a\nb",c\n1,2\n' * 3]):
+        put(f'c{k}', b.encode())
+
+def json_(put):
+    for k, b in enumerate(['{"a": 1, "l": 2, "s": "x"}\n{"a": null, "l": [1, {"b": 2.5}], "s": "\\u00e9\\ud83d\\ude00"}\n', '[{"a": 1}, {"a": "2024-01-01"}]', '{"a": {"b": {"c": [[], [null, true]]}}}', '1\n"x"\nnull\n[1, 2, 3]', '{"a": 1e308, "a": 18446744073709551615, "": -0.0}',
+                          '{"t": "2024-01-01 10:00:00", "d": "2024-01-01", "u": "7ce3b1db-13b8-49b8-85b7-6ae607c09d87"}', '{"a": ' * 20 + '1' + '}' * 20]): put(f'j{k}', b.encode())
+
+def arrow(put):
+    def write(name, t, **how):
+        out = pa.BufferOutputStream()
+        with pa.ipc.new_stream(out, t.schema, options=pa.ipc.IpcWriteOptions(**how)) as w: w.write_table(t)
+        put(name, out.getvalue().to_pybytes())
+    all = {**rows(1), **nested(1)}
+    for c, a in all.items(): write(c, pa.table({c: a}))
+    for k in ['lz4', 'zstd']: write(k, pa.table({c: rows(1)[c] for c in 'ls'}), compression=k)
+    write('dict', pa.table({'s': pa.array(['x']).dictionary_encode()}))
+
+def plains():
+    """Bytes as columns have them, long enough for the fast paths of decompressors."""
+    for n in [5, 60, 300, 2000]:
+        yield b''.join(struct.pack('<q', k * k) for k in range(n // 8 + 1))
+        yield b''.join(struct.pack('<i', k // 5) for k in range(n // 4))
+        yield b''.join(b'%d-%x,' % (k % 7, k * 7919 % 256) for k in range(n // 5))
+        yield b''.join(hashlib.sha256(bytes([k])).digest() for k in range(n // 32 + 1))
+        yield b'x' * n
+        for period in [2, 3, 7, 15, 16, 17, 31, 33, 63]: yield (bytes(range(period)) * n)[:n]
+
+def snappy(put):
+    codec = pa.Codec('snappy')
+    for k, b in enumerate(plains()):
+        packed = codec.compress(b, asbytes=True)
+        put(f's{k}', b'\0\0' + packed[next(i for i, x in enumerate(packed) if x < 128) + 1:])
+    # Elements that no compressor writes: every offset from 1 to 70 with every kind of copy, and literals with 1 to 4 bytes of length.
+    for k in range(1, 71):
+        body = bytes([59 << 2]) + bytes(range(60)) + bytes([9 << 2]) + bytes(10) + struct.pack('<BBBHBI', 1 | (k % 8) << 2, k, 2 | (k % 64) << 2, k, 3 | 63 << 2, k)
+        put(f'e{k}', b'\0\0' + body * 3 + bytes([20 << 2]) + bytes(21))
+    for n in [1, 2, 3, 4]: put(f'l{n}', b'\0\0' + bytes([59 + n << 2]) + (99).to_bytes(n, 'little') + bytes(100) + b'\xfe\x01\x00' * 40)
+
+def lz4(put):
+    codec = pa.Codec('lz4_raw')
+    for k, b in enumerate(plains()): put(f's{k}', b'\0\0' + codec.compress(b, asbytes=True))
+
+def zstd(put):
+    for k, b in enumerate(plains()):
+        for level in [1, 3, 19]: put(f's{k}-{level}', b'\0\0' + pa.Codec('zstd', level).compress(b, asbytes=True))
+
+def http(put):
+    head = 'Host: localhost\r\nUser-Agent: x\r\n'
+    for k, b in enumerate([f'POST /v1/query?streams=4 HTTP/1.1\r\n{head}Content-Length: 8\r\nAccept-Encoding: zstd, lz4;q=0.5\r\nAuthorization: Bearer abc\r\n\r\nSELECT 1', f'GET /v1/health HTTP/1.1\r\n{head}\r\n', f'DELETE /v1/query/%61bc HTTP/1.0\r\n{head}Connection: close\r\n\r\n',
+                          f'POST /v1/query HTTP/1.1\r\n{head}Expect: 100-continue\r\nTransfer-Encoding: chunked\r\ntraceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\nOrigin: http://a.b\r\n\r\n']): put(f'h{k}', b.encode())
+
+if __name__ == '__main__':
+    target, into = sys.argv[1:3]
+    os.makedirs(into, exist_ok=True)
+    def put(name, b):
+        with open(os.path.join(into, name), 'wb') as f: f.write(b)
+    def lay(parts):
+        """Writes the target's fixture beside the seeds: the files by number, and `parts` with their paths."""
+        os.makedirs(into + '.fixture', exist_ok=True)
+        for k, (_, b) in enumerate(parts):
+            with open(f'{into}.fixture/{k}', 'wb') as f: f.write(b)
+        with open(f'{into}.fixture/parts', 'w') as f: f.write('\n'.join(p for p, _ in parts))
+    make = globals()[{'json': 'json_'}.get(target, target)]
+    make(*[put, lay][:make.__code__.co_argcount])
+    if target.startswith('sql_'):
+        with open(into + '.dict', 'w') as f: f.write(words())
+    print(f'{target}: {len(os.listdir(into))} seeds')

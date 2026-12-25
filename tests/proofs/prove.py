@@ -43,14 +43,16 @@ GROWING = {
 ORDERED = {
     ('tabular', 'time_part'): ('prove_part_order', ('prove_time_parts', 'prove_time_far'), -10**12, 10**12),
 }
-# ANY: any function of 32 bits, the same wherever it is called.
+# ANY: any function of numbers of so many bits, the same wherever it is called.
 ANY = {
-    ('tabular', 'mix'): 'prove_mix',
-    ('tabular', 'finish'): 'prove_finish',
+    ('tabular', 'mix'): ('prove_mix', 32),
+    ('tabular', 'finish'): ('prove_finish', 32),
 }
+# UNDONE: the same, but for a first argument of 0 the second one can be told from the result.
+UNDONE = {('exec', 'mix'): ('prove_mix_undone', 64)}
 # EITHER: only decides how something is done, so that what follows must hold whatever it answers.
 EITHER = {('exec', 'tells_apart')}
-OPAQUE = [*GROWING, *ORDERED, *ANY, *EITHER]
+OPAQUE = [*GROWING, *ORDERED, *ANY, *UNDONE, *EITHER]
 
 
 CASES = re.compile(r'^/// Cases: (.*)\n(?:@overflow.*\n)?pub fn (prove_\w+)', re.M)
@@ -146,9 +148,14 @@ def growing(least, most, low, high):
     return call
 
 
-def anything(name):
-    f = z3.Function(name, z3.BitVecSort(32), z3.BitVecSort(32))
-    return lambda ex, s, v: f(symbolic.bv(v[0], 32))
+def anything(name, bits, undone=False):
+    def call(ex, s, v):
+        sort = z3.BitVecSort(bits)
+        r = z3.Function(name, *[sort] * (len(v) + 1))(*[symbolic.bv(x, bits) for x in v])
+        if undone and symbolic.is_const(v[0]) and v[0] == 0:
+            ex.solver.add(z3.Function(name + ' undone', sort, sort)(r) == symbolic.bv(v[1], bits))
+        return r
+    return call
 
 
 def either(ex, s, v):
@@ -206,7 +213,8 @@ def prove(path, name, params, timeout, case):
     start = time.time()
     models = symbolic.RUNTIME | {f'blood${p}_{p}.{f}$': growing(*x[1:]) for (p, f), x in GROWING.items()}
     models |= {f'blood${p}_{p}.{f}$': growing(-(1 << 63), (1 << 63) - 1, *x[2:]) for (p, f), x in ORDERED.items() if name in x[1]}
-    models |= {f'blood${p}_{p}.{f}$': anything(f) for (p, f), x in ANY.items() if x != name}
+    models |= {f'blood${p}_{p}.{f}$': anything(f, x[1]) for (p, f), x in ANY.items() if x[0] != name}
+    models |= {f'blood${p}_{p}.{f}$': anything(f, x[1], True) for (p, f), x in UNDONE.items() if x[0] != name}
     models |= {f'blood${p}_{p}.{f}$': either for p, f in EITHER}
     ex = symbolic.Executor(module, models, timeout_ms=timeout * 1000)
     ex.opaque = []
