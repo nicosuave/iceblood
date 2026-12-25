@@ -96,7 +96,8 @@ def replaced(q, table):
 
 def meaning(first, changes):
     """What SQLite is asked: tables `r0`, `r1` .. for what the table holds before and after each of `changes`, where `first` gives
-    r0, and `e1`, `e2` .. that have rows if a statement must fail."""
+    r0, and `e1`, `e2` .. that have rows if a statement must fail. A statement's whole answer is told by a tuple: this text, how many
+    of the statements are in one transaction, how many there are, what is asked of the `r`, and the tuple for if the transaction fails."""
     out = [f'r0 as ({first})']
     for n, c in enumerate(changes, 1):
         p, was = c.parts(n), f'r{n - 1}'
@@ -169,7 +170,8 @@ def rolled_back(changes, shape, returning=False):
         # A row that is deleted by several source rows is told of once.
         looks.insert(0, ('', f"select {columns} from (select * from d{n} group by id union all select * from i{n}) q"))
     said = ' ;; '.join(['begin'] + texts + [looks[-1][0], 'rollback', look(t, v)])
-    return said, (meaning(FIRST, changes), len(changes), [w for _, w in looks], [held(0, v)])
+    n, before = len(changes), held(0, v)
+    return said, (meaning(FIRST, changes), n, n, [w for _, w in looks] + [before], (meaning(FIRST, []), 0, 0, [before], None))
 
 
 def committed(changes, own, rest, turn):
@@ -179,8 +181,10 @@ def committed(changes, own, rest, turn):
     both = [*changes, *rest]
     said = [made, *['begin'] * turn, *[replaced(c.text(), t) for c in changes], *['commit'] * turn, look(t, v, True), "call system.rewrite_data_files(table => 'w{u}', options => map('rewrite-all', 'true'))", look(t, v, True)]
     said += [replaced(c.text(), t) for c in rest] + [look(t, v, True), 'drop table w{u}']
-    n = len(changes)
-    return ' ;; '.join(said), (meaning(first, both), len(both), [held(n, v, True), held(n, v, True), held(len(both), v, True)], [])
+    n, m = len(changes), len(rest)
+    # If a statement fails, all of its transaction is undone, and the rest still comes. Outside of one the answers end there.
+    instead = (meaning(first, rest), 0, m, [held(0, v, True), held(0, v, True), held(m, v, True)], None)
+    return ' ;; '.join(said), (meaning(first, both), n * turn, n + m, [held(n, v, True), held(n, v, True), held(n + m, v, True)], instead)
 
 
 # ---- statements

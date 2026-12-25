@@ -321,11 +321,13 @@ def told(db, want, t, u):
     """What several statements answer, or that one of them fails, from the queries that changes.py makes of them."""
     if isinstance(want, str):
         return expected(db, named(want).replace('{0}', str(t)).replace('{1}', str(u)), False)
-    start, n, looks, after = want
+    start, inside, n, looks, instead = want
     ask = lambda q: expected(db, named(f'{start} {q}').replace('{0}', str(t)).replace('{1}', str(u)), False)
-    if ask(' union all '.join(f'select why from e{i}' for i in range(1, n + 1))):
-        looks = ['error', *after]
-    return ' / '.join(q if q == 'error' else ask(q) for q in looks + after * (looks[0] != 'error'))
+    fails = lambda ks: ks and ask(' union all '.join(f'select why from e{k}' for k in ks))
+    if fails(range(1, inside + 1)):
+        rest = told(db, instead, t, u)
+        return rest if rest == 'error' else f'error / {rest}'
+    return 'error' if fails(range(inside + 1, n + 1)) else ' / '.join(map(ask, looks))
 
 
 def in_numbers(said):
