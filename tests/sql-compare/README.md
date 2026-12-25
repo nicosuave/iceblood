@@ -67,6 +67,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `quantile_digits.py BIN SEED N`: `quantile_cont`, `median` and `mad` over many equal values, by groups, over all rows and over windows, which must equal DuckDB's to the last bit.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
+- `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 
 ## Large-data paths on small tables
 
@@ -131,6 +132,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rows_counted.py BIN SEED N`: aggregates over all rows that nearly all have a `FILTER` or a `CASE`, against DuckDB.
 - `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
 - `latest.py BIN SEED N`: `max(b.t)`, `arg_max(b.v, (b.t, b.v))` and the like of a join on keys and `b.t <= a.t`, with ties, nulls, filters and aggregates that need all pairs, against DuckDB and `--without latest`. It prints how many ran as a latest join.
+- `approx_counts.py BIN SEED N`: `approx_count_distinct` by group with nulls, filters, `ROLLUP`, `HAVING` and small memory, against DuckDB's exact count: equal up to 512 values, within 10% above
 - `hashes.py BIN SEED N`: `hash` of one to three columns of 12 types with and without nulls, its remainder and quotient, filtered, grouped, and with MIN and MAX, against DuckDB
 - `any_texts.py BIN SEED N`: `any_value` and `first` of strings, with nulls, filters, other aggregates on the same column and results grouped or joined again, against DuckDB where the row taken doesn't matter, else that the group has the value
 - `far_keys.py BIN SEED N`: quantiles and lists by keys that are few and far apart (days as timestamps, ids, both ends of `BIGINT`, nulls), or one more than are numbered, against DuckDB
