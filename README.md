@@ -71,7 +71,7 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 
 ## Features
 
-- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and 568 of the 571 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
+- **DuckDB-compatible SQL**: Joins (including `ASOF`), correlated subqueries, recursive CTEs, window functions, `GROUPING SETS`, `PIVOT`, `MATCH_RECOGNIZE`, `SUMMARIZE`, lambdas, macros, `VARIANT`, geometry/geography types, and all 571 [DuckDB 2.0.1 functions](docs/functions-list.md). Runs all TPC-H and TPC-DS queries.
 - **Object-storage-first execution**: Manifest pruning, Parquet statistics/page-index/dictionary/Bloom-filter skipping, adaptive join ordering, runtime filter pushdown, late materialization, and multi-tier caching (in-memory, shared memory, and optional disk cache).
 - **Iceberg v2 and v3 native**: Position and equality deletes, deletion vectors, schema and partition evolution, time travel, branches/tags, metadata tables, changelogs, and REST catalogs with vended credentials or remote signing.
 - **Multi-catalog sessions**: DuckDB-style `ATTACH`, `CREATE SECRET`, and `USE` statements via `~/.iceblood/init.sql`, or environment variables for REST catalogs, AWS Glue, and S3 Tables.
@@ -83,7 +83,8 @@ Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology
 - **Single binary + server + ADBC**: Run queries in an [interactive shell](docs/shell.md) or from the command line (`iceblood`), serve Arrow IPC streams over HTTP (`iceblood serve`), or connect from Python, Go, Rust, and R via the [ADBC driver](pkg/adbc/README.md).
 - **Notebook**: SQL and Markdown cells, charts, pivot tables, and inputs in a native window, saved as a plain `.sql` file (`iceblood notebook`, see [Notebook](docs/notebook.md)).
 - **Profiling and tracing**: `EXPLAIN ANALYZE`, per-statement profiles (`--profile`), and [OpenTelemetry traces](docs/tracing.md) over OTLP.
-- **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (see [Python](docs/python.md)).
+- **Python package**: `iceblood.sql(...)` with Arrow, pandas, and Polars results, the engine included (`pip install iceblood`, see [Python](docs/python.md)).
+- **Node.js package**: `await query(...)` with objects, async iteration, and Arrow results, TypeScript types and the engine included (see [Node.js](docs/node.md)).
 - **WebAssembly**: The same engine in the browser, reading Iceberg REST catalogs, object stores, and local files without a server (see [WebAssembly](docs/webassembly.md)).
 
 ## Quick start
@@ -196,6 +197,7 @@ Browse the [full index](docs/README.md) or jump directly to a topic:
 - [Table maintenance](docs/maintenance.md) — compaction, snapshot expiration, orphan files, and rollback
 - [Full-text and vector search](docs/search.md) — token/phrase search, BM25, vector distances, and Puffin indexes
 - [Python](docs/python.md) — `import iceblood`: Arrow, pandas, and Polars results
+- [Node.js](docs/node.md) — `import { query } from 'iceblood'`: objects, streams, and Arrow
 - [Server and ADBC](docs/server.md) — `iceblood serve`, Python and JavaScript clients, ADBC, deployment, and sizing
 - [WebAssembly](docs/webassembly.md) — running the engine in a browser, CORS, and limits
 - [Performance and tuning](docs/performance.md) — pruning, `EXPLAIN ANALYZE`, CLI flags, caching, and memory limits

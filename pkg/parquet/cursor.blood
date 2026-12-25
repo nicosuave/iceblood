@@ -32,14 +32,26 @@ pub struct Source {
     /// Counts what large pages take.
     pub room: Option<[Room]> = .None,
     /// Pages of the cache that are lent for as long as the cursors live.
-    pub pinned: Option<[Pinned]> = .None,
+    pub pinned: Option<Lent> = .None,
 }
 
-/// A page's bytes, decompressed, and where the page is in the file.
+/// Memory with decompressed pages.
 @derive(Copy)
-pub struct Pinned {
-    pub bytes: [u8],
+pub struct Pinned { pub bytes: [u8] }
+
+/// The page at `home` in the file: `size` bytes from `at` on in the memory numbered `pin`.
+@derive(Copy, Eq, Show)
+pub struct Home {
     pub home: u64,
+    pub pin: u64,
+    pub at: u64,
+    pub size: u64,
+}
+
+@derive(Copy)
+pub struct Lent {
+    pub pins: [Pinned],
+    pub homes: [Home],
 }
 
 priv const NO_PIN: u64 = 0xffff_ffff_ffff_ffff
@@ -48,14 +60,20 @@ priv const NO_PIN: u64 = 0xffff_ffff_ffff_ffff
 priv fn pin_of(file: Source, codec: CompressionCodec, home: u64, size: u64) -> u64 {
     let .Some(p) = file.pinned else { return NO_PIN }
     if codec == .Uncompressed || size == 0 { return NO_PIN }
-    for i in 0..p.len() { if p[i].home == home && p[i].bytes.len() == size { return i } }
+    for i in 0..p.homes.len() { if p.homes[i].home == home && p.homes[i].size == size { return i } }
     NO_PIN
 }
 
 /// What a cursor's `val_at` counts from: the page it unpacked itself, one that is pinned, or the file.
 @inline(always)
+@overflow(wrap)
 priv fn page_bytes(own: bool, buf: [u8], file: Source, pin: u64) -> [u8] from { buf, file } {
-    if own { buf } else if pin != NO_PIN && file.pinned is .Some(p) { p[pin].bytes } else { file.bytes }
+    if own { return buf }
+    if pin != NO_PIN && file.pinned is .Some(p) {
+        let h: Home = p.homes[pin]
+        return p.pins[h.pin].bytes[h.at..h.at + h.size]
+    }
+    file.bytes
 }
 
 /// What a cursor did, for `EXPLAIN ANALYZE`-style accounting.
@@ -158,6 +176,8 @@ pub struct ColumnCursor {
     priv len_at: u64 = 0,
     /// Where the search for a [[Needle]] in the page has got to. See [[holds_next]].
     priv next_match: u64 = 0,
+    /// Strings that don't pass read as [[NO_ID]].
+    priv wants: Option<TextTest> = .None,
     /// Whether a string may read as [[NO_ID]] where an earlier one that was wanted is equal.
     pub once: bool = false,
     priv rle: RleState,
@@ -436,10 +456,25 @@ priv fn cursor_load_dict(mut c: ColumnCursor, file: Source) fails { Error } {
 
 /// Looks for a page of `size` bytes among those kept decompressed. If it is there, the next [[unpack]]
 /// into the same buffer has nothing to do. Returns whether the page should be kept once it is unpacked.
-priv fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, packed: u64, size: u64, dict: bool, mut sc: QueryScratch, mut stats: CursorStats) -> bool {
+fn ask_kept(from: Source, codec: CompressionCodec, file: u64, home: u64, packed: u64, size: u64, dict: bool, mut sc: QueryScratch, mut stats: CursorStats) -> bool {
     sc.unpacked = false
     if from.kept.len() == 0 || file == 0 || codec == .Uncompressed {
         stats.bytes_used += packed
+        return false
+    }
+    // Not all pages can be read where they are lent.
+    let pin: u64 = pin_of(from, codec, home, size)
+    if pin != NO_PIN {
+        let b: [u8] = page_bytes(false, [], from, pin)
+        if dict {
+            sc.dict_buf.clear()
+            sc.dict_buf.push_bytes(b)
+        } else {
+            sc.page_buf.clear()
+            sc.page_buf.push_bytes(b)
+        }
+        sc.unpacked = true
+        stats.bytes_kept += size
         return false
     }
     let f: pages.Found = if is_stored(codec, packed, size) { .Unknown } else if dict { from.kept[0].find(file, home, size, mut sc.dict_buf) } else { from.kept[0].find(file, home, size, mut sc.page_buf) }
@@ -1019,6 +1054,45 @@ pub fn cursor_find_ids(mut c: ColumnCursor, file: Source, n: u64, names: StrTabl
     number_strings(mut c, file, n, .Some(names), mut none, mut out, sel, among, .None, false, .None)?
 }
 
+/// Has all strings that `t` doesn't want read as [[NO_ID]]. Not for a cursor that has read any.
+pub fn cursor_set_test(mut c: ColumnCursor, move t: TextTest) { c.wants = .Some(move t) }
+
+pub fn cursor_has_test(c: ColumnCursor) -> bool { c.wants is .Some(_) }
+
+/// Tells which of the next `n` rows have a value, for a cursor whose values nobody reads: `valid` has them as bits if some row has none, which is
+/// what this returns. Pages of a required column aren't even decompressed.
+@overflow(wrap)
+pub fn cursor_read_valid(mut c: ColumnCursor, file: Source, n: u64, mut valid: [u64]) -> bool fails { Error }
+    requires n <= BATCH && valid.len() >= BATCH_WORDS
+{
+    let nulls: bool = false
+    let at: u64 = 0
+    while at < n {
+        if c.page_left == 0 { cursor_next_page(mut c, file)? }
+        let rows: u64 = std.num.min(n - at, c.page_left)
+        if c.optional {
+            cursor_materialize(mut c, file)?
+            if !c.all_valid {
+                if !nulls {
+                    for i in 0..BATCH_WORDS { valid[i] = std.u64.MAX }
+                    nulls = true
+                }
+                let i: u64 = 0
+                while i < rows {
+                    let take: u64 = std.num.min(64, rows - i)
+                    let full: u64 = if take == 64 { std.u64.MAX } else { (1u64 << take) - 1 }
+                    clear_bits(mut valid, at + i, full ^ bits_at(c.sc.def_bits, c.page_row + i, take))
+                    i += take
+                }
+            }
+        }
+        // The place among the values stays behind, which is harmless as nobody reads them.
+        if c.pending { cursor_skip(mut c, file, rows)? } else { cursor_advance(mut c, rows) }
+        at += rows
+    }
+    nulls
+}
+
 /// In [[ColumnCursor]]'s `remap`, a string of the dictionary that nothing has asked for yet.
 priv const UNASKED: u32 = 0xffff_fffd
 
@@ -1028,7 +1102,7 @@ priv fn number_dictionary(mut c: ColumnCursor, given: Option<view StrTable>, mut
     // Those that were asked for alone may get a second number. A table that isn't loose finds the first again.
     c.remap.clear()
     c.remap_ready = true
-    if what is .Some(_) || edge is .Some(_) || names.measured || names.dull_without is .Some(_) {
+    if what is .Some(_) || edge is .Some(_) || c.wants is .Some(_) || names.measured || names.dull_without is .Some(_) {
         number_wanted(mut c, given, mut names, among, what, filled, edge)
         return
     }
@@ -1045,7 +1119,7 @@ priv fn number_picked(mut c: ColumnCursor, m: u64, given: Option<view StrTable>,
         let code: u64 = c.codes[k].to_u64()
         if c.remap[code] != UNASKED { continue }
         let x: [u8] = c.sc.dict_str_data[c.sc.dict_str_off[code]..c.sc.dict_str_off[code + 1]]
-        c.remap[code] = if (filled && x.len() == 0) || !bloom_has_text(among, x) || (if what is .Some(w) { !w.is_in(x) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
+        c.remap[code] = if (filled && x.len() == 0) || (if c.wants is .Some(t) { !t.wants(x) } else { false }) || !bloom_has_text(among, x) || (if what is .Some(w) { !w.is_in(x) } else { false }) || (if edge is .Some(e) { e.is_passed_by(x) } else { false }) { NO_ID } else if given is .Some(t) { t.find(x) ?? NO_ID } else { names.number(x) }
     }
 }
 
@@ -1153,7 +1227,7 @@ priv fn number_strings(
         } else {
             let words: [u64; 64] = [0u64; 64]
             let some: bool = wanted_values(c, sel, at, rows, mut words)
-            if c.mode == .Lengths && names.loose && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && edge is .None && !some {
+            if c.mode == .Lengths && names.loose && !names.measured && names.dull_without is .None && among.len() == 0 && what is .None && edge is .None && c.wants is .None && !some {
                 let from: u64 = c.len_at
                 let p: u64 = c.val_at
                 let end: u64 = use_lengths(mut c, nn)?

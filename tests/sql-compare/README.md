@@ -19,7 +19,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - `left_out.py BIN SEED N`: `<>` on whole numbers, dates and decimals, which the scan applies itself, beside ranges, sets and join keys. Makes its own file.
-- `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, and `length`, `=` and `<>` of texts without a dictionary. Makes its own file.
+- `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, equality, `IN`, prefixes and ranges with texts of the table, counts of a column, and `length`, `strlen`, `=` and `<>` of texts without a dictionary. Makes its own file.
 - `late_joins.py BIN SEED N`: top-N queries over joins that only add columns, with and without groupings, whose keys are unique, repeat, are null or lack a match, and whose sort keys tie often or never, against DuckDB. On a build of tiny.sh, or on a normal one with `SCALE=60`.
 - late_mk.py, late_cmp.py (`BIN SEED N`): top-N queries over joins and groups whose text is read last, with keys that are almost unique.
 - leftg.py (`BIN SEED N`): grouped left joins, over the tables of mk.py. Seed 1 has the known difference below.
@@ -67,6 +67,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `quantile_digits.py BIN SEED N`: `quantile_cont`, `median` and `mad` over many equal values, by groups, over all rows and over windows, which must equal DuckDB's to the last bit.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
+- `joined_totals.py BIN SEED N`: rows with totals over their whole partitions, below filters, joins, unions and more windows, against DuckDB. Says for how many the totals were joined to a second scan.
 
 ## Large-data paths on small tables
 
@@ -128,6 +129,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `rows_counted.py BIN SEED N`: aggregates over all rows that nearly all have a `FILTER` or a `CASE`, against DuckDB.
 - `lists_apart.py BIN SEED N`: lists and quantiles with a `FILTER` beside other aggregates, by up to two keys, against DuckDB. Counts the queries with a scan of their own for the lists.
 - `latest.py BIN SEED N`: `max(b.t)`, `arg_max(b.v, (b.t, b.v))` and the like of a join on keys and `b.t <= a.t`, with ties, nulls, filters and aggregates that need all pairs, against DuckDB and `--without latest`. It prints how many ran as a latest join.
+- `approx_counts.py BIN SEED N`: `approx_count_distinct` by group with nulls, filters, `ROLLUP`, `HAVING` and small memory, against DuckDB's exact count: equal up to 512 values, within 10% above
 - `hashes.py BIN SEED N`: `hash` of one to three columns of 12 types with and without nulls, its remainder and quotient, filtered, grouped, and with MIN and MAX, against DuckDB
 - `any_texts.py BIN SEED N`: `any_value` and `first` of strings, with nulls, filters, other aggregates on the same column and results grouped or joined again, against DuckDB where the row taken doesn't matter, else that the group has the value
 - `far_keys.py BIN SEED N`: quantiles and lists by keys that are few and far apart (days as timestamps, ids, both ends of `BIGINT`, nulls), or one more than are numbered, against DuckDB

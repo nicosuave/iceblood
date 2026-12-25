@@ -12,11 +12,6 @@ PAGES = ["text", "regex", "blob", "numeric", "datetime", "aggregate", "window", 
 iceblood = str(pathlib.Path(sys.argv[1]).resolve())
 write = "--write" in sys.argv
 
-# DuckDB's functions that tests/functions/list.py counts as built, but no form of which works.
-NOT_BUILT = {"variant_group_array", "variant_group_object", "variant_to_parquet_variant"}
-# Built functions that list.py leaves out, since collations have the same names.
-UNLISTED = {"chr", "ln"}
-
 BLOCK = re.compile(r"^```sql\n(.*?)^```\n(?:\n```text\n(┌.*?)^```\n)?", re.S | re.M)
 EXAMPLE = re.compile(r"^(SELECT .*;)  +-- (.*)$")
 SHOWN = re.compile(r"^`(.*)` → (.*)$")
@@ -106,7 +101,7 @@ index = """# Function index
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has COUNT functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all COUNT functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 """
@@ -125,11 +120,10 @@ for page in PAGES:
     print(f"{page}: {sum(len(x[0]) for x in of_page)} names, {ran} examples")
 
 names = (ROOT / "pkg" / "engine" / "function_names.blood").read_text()
-built = set(re.search(r'= "(.*)"', names)[1].split()) | UNLISTED
-wrong += [f"{n} is in no page" for n in sorted(built - NOT_BUILT - set(found))]
-wrong += [f"{n} is in {found[n]}.md, but not built" for n in sorted(NOT_BUILT & set(found))]
+built = set(re.search(r'= "(.*)"', names)[1].split())
+wrong += [f"{n} is in no page" for n in sorted(built - set(found))]
 not_duckdb = {"xxhash64", "from_big_endian_64"}
-index = index.replace("COUNT", f"{len(built - NOT_BUILT - not_duckdb)} of the {len(built - not_duckdb)}")
+index = index.replace("COUNT", str(len(built - not_duckdb)))
 listing = DOCS / "functions-list.md"
 if write:
     listing.write_text(index)

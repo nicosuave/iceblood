@@ -2,7 +2,7 @@
 
 A REST catalog with a token and vended keys, a page's own files, errors and the session after them, refused writes, spilling,
 statements sent together, refused requests, a server without CORS, closing a session during a query, and the demo page."""
-import base64,os,shutil,sys,time; import serve
+import base64,os,re,shutil,sys,time; import serve
 import duckdb,pyarrow as pa
 from playwright.sync_api import sync_playwright
 serve.wasm,name=sys.argv[1:3]; here=serve.start(); plain=f'{serve.root}/plain/{name}'; bad=0; native=duckdb.connect()
@@ -49,6 +49,20 @@ with sync_playwright() as pw:
         serve.refusals[:]=[503,503]; check('a server that is busy at first',ask(f"select count(*) from '{here}/plain/{name}/region.parquet'"),[(5,)]); serve.refusals.clear()
         check('a file that is not there',ask(f"select * from '{here}/plain/{name}/none.parquet'"),lambda r: 'error' in r)
         check('a server without CORS',ask(f"select * from '{here.replace('localhost','127.0.0.1')}/plain/closed/nation.parquet'"),lambda r: 'error' in r)
+        # A public bucket of Google's without CORS rules: only the JSON API answers.
+        asked={'plain':0,'api':0}; body=open(f'{plain}/nation.parquet','rb').read()
+        def google(route):
+            q=route.request; api='/storage/v1/b/open/o/a%20b%2Fnation.parquet?alt=media' in q.url; asked['api' if api else 'plain']+=1
+            if not api: return route.abort()
+            cors={'access-control-allow-origin':'*','access-control-allow-headers':'range, if-match','access-control-expose-headers':'ETag, Content-Range, Content-Length','etag':'CAE='}
+            if q.method=='OPTIONS': return route.fulfill(status=200,headers=cors)
+            m=re.match(r'bytes=(\d*)-(\d*)$',q.headers.get('range','')); n=len(body); lo,hi=0,n
+            if m: lo,hi=(max(0,n-int(m[2])),n) if m[1]=='' else (int(m[1]),min(int(m[2])+1,n) if m[2] else n); cors['content-range']=f'bytes {lo}-{hi-1}/{n}'
+            route.fulfill(status=206 if m else 200,headers={**cors,'content-length':str(hi-lo)},body=b'' if q.method=='HEAD' else body[lo:hi])
+        page.context.route('https://storage.googleapis.com/**',google)
+        refused=[] # requests that were under way together may each be refused, later ones go to the API at once
+        for _ in range(2): check("a Google bucket without CORS rules",ask("select count(*), max(n_name) from 'gs://open/a b/nation.parquet'"),[(25,'VIETNAM')]); refused.append(asked['plain'])
+        check('refusals are remembered',(refused[0]>0,refused[0]==refused[1],asked['api']>0),(True,True,True)); page.context.unroute('https://storage.googleapis.com/**')
         check('the session after them',ask('select count(*) from region'),[(5,)])
         page.evaluate('() => db.close()'); opened(memory=300,cache=50)
         ask(f"ATTACH '' AS c (TYPE iceberg, URI '{here}/catalog', TOKEN 'letmein')"); ask(f'USE c.{name}')

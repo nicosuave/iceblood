@@ -1,6 +1,6 @@
 # Pipe protocol
 
-`iceblood pipe` is a session over standard input and output, for language bindings that run the engine as a subprocess. The [Python package](python.md) uses it. To query from other machines, or from several clients, use the [HTTP server](server.md).
+`iceblood pipe` is a session over standard input and output, for language bindings that run the engine as a subprocess. The [Python](python.md) and [Node.js](node.md) packages use it. To query from other machines, or from several clients, use the [HTTP server](server.md).
 
 It takes the [catalog and execution options](cli.md#catalog-and-output-options) of the CLI. The session keeps attached catalogs, secrets, `USE`, settings, temporary tables, and an open transaction. It ends when standard input is closed: a running statement is cancelled and an open transaction is rolled back.
 

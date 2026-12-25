@@ -2,6 +2,8 @@
 
 `apps/web` compiles the engine to a WebAssembly module that queries Iceberg tables and Parquet, CSV, and JSON files from a browser, without a server. It is the same parser, planner, scanner, and execution engine as the native binary. JavaScript supplies only HTTP (`fetch`), a clock, and random bytes.
 
+In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
+
 ## Build
 
 The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
@@ -51,6 +53,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 - **Methods and headers**: Allow `GET`, `HEAD`, and `POST` (OAuth2 and remote signing), and the request headers `authorization`, `range`, `if-match`, `if-none-match`, and S3's `x-amz-*` (`*` in an S3 CORS rule).
 - **Exposed headers**: Expose `ETag`, `Content-Range`, and `Accept-Ranges`. Without `ETag`, files that change between requests are not detected.
+- **Google Cloud Storage**: Buckets without CORS rules, which most public ones are, need no setup. After a refused request the page reads that bucket through the JSON API, which allows every origin.
 - **Failures**: Browsers don't say why a request was blocked. A CORS refusal shows up as a failed connection; the reason is in the browser's console.
 
 > [!WARNING]

@@ -23,7 +23,9 @@ def query():
     where = lambda s, a: ' and '.join(f'{a}.{e}' for e in s)
     key = R.choice(['b.k = a.k', 'b.k::varchar = a.k::varchar'])
     picks = f"select a.id, count(*) n, max(b.t) m, arg_max(b.x, {{'p': b.t, 'q': b.x}}) x from a join b on {key} and b.t <= a.t where {where(mine, 'a')} group by a.id"
-    if R.random() < .3: picks += f' having count(*) > {R.randrange(1, 200)}'
+    # Without a count, only the latest pairs are made.
+    if R.random() < .4: picks = picks.replace('count(*) n', 'max(b.t) n')
+    if R.random() < .3 and 'count(*)' in picks: picks += f' having count(*) > {R.randrange(1, 200)}'
     on = 'p.id = a.id' + R.choice(['', '', ' and p.n > 30', ' and a.k < 2000'])
     more = R.choice(['', '', ' left join (select k, count(*) c from b group by k) z on z.k = a.k', ' join (select distinct k from b where k < 1500) z on z.k = a.k'])
     return f"with p as ({picks}) select a.id, a.k, a.t, a.w, p.n, p.m, p.x, (a.j ->> '$.a')::bigint ja, a.j ->> '$.b' jb from a left join p on {on}{more} where {where(theirs, 'a')}"
