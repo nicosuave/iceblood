@@ -312,6 +312,22 @@ SELECT histogram(units, [5, 10, 15]) FROM sales;
 -- {5=2, 10=1, 15=0, 9223372036854775807=1}
 ```
 
+In `FROM`, `histogram_values(table, value, bin_count := 10, technique := 'auto')` makes the bins and returns a row for each, and `histogram(...)` with the same arguments adds a bar. `technique` is `'equi-width'`, `'equi-width-nice'` (round bounds), `'equi-height'` (quantiles), or `'sample'` (the most frequent values). `'auto'` is `'equi-width-nice'` for numbers, dates, and timestamps, and `'sample'` for other types.
+
+```sql
+SELECT * FROM histogram_values(sales, units, bin_count := 2);
+```
+
+```text
+┌───────┬────────┐
+│  bin  │ count  │
+│ int64 │ uint64 │
+├───────┼────────┤
+│    10 │      3 │
+│    20 │      1 │
+└───────┴────────┘
+```
+
 ### histogram_exact
 
 `histogram_exact(value T, bounds T[]) → MAP(T, UBIGINT)`

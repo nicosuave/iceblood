@@ -458,9 +458,9 @@ SELECT setseed(0.5), random();
 
 ### equi_width_bins
 
-`equi_width_bins(min, max, bin_count BIGINT, nice BOOLEAN) → BIGINT[] or DOUBLE[]`
+`equi_width_bins(min, max, bin_count BIGINT, nice BOOLEAN) → BIGINT[], DOUBLE[], or the type of max[]`
 
-Upper bounds of `bin_count` bins of equal width between two numeric constants. With `nice`, bounds are rounded to readable numbers, and there can be more or fewer bins. For use with [`histogram`](aggregate.md#histogram).
+Upper bounds of `bin_count` bins of equal width between two numbers, dates or timestamps. With `nice`, bounds are rounded to readable numbers, and there can be more or fewer bins. For use with [`histogram`](aggregate.md#histogram).
 
 ```sql
 SELECT equi_width_bins(0, 10, 5, false);     -- [2, 4, 6, 8, 10]
