@@ -156,6 +156,7 @@ reals/check.py 1 60
 functions/column_parts.py 1 12
 functions/type_pairs.py 10
 functions/nested_calls.py 1 1000
+functions/remap_struct.py 1 300
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
