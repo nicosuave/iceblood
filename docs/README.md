@@ -19,7 +19,7 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Python](python.md) | The `iceblood` package: Arrow, pandas, and Polars results, parameters, transactions, and DB-API |
 | [Node.js](node.md) | The `iceblood` npm package: rows as objects, Arrow, streaming, parameters, transactions, and TypeScript types |
 | [Server and ADBC](server.md) | `iceblood serve`: Python and JavaScript clients, the ADBC driver, systemd and container deployment, sizing, and security |
-| [WebAssembly](webassembly.md) | Building and embedding the engine in web pages, CORS, browser support, and benchmarks against DuckDB-Wasm |
+| [WebAssembly](webassembly.md) | The `iceblood-wasm` npm package: the engine in web pages, bundlers, CORS, browser support, and benchmarks against DuckDB-Wasm |
 
 ## SQL
 

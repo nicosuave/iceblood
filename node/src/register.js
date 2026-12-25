@@ -1,7 +1,4 @@
 // Rows of JavaScript as a file that the engine reads: a JSON object in each line, and SQL types for its columns.
-import { createWriteStream } from 'node:fs'
-import { pipeline } from 'node:stream/promises'
-
 const HUGE = 10n ** 38n
 const LINES_BYTES = 1 << 16
 
@@ -80,16 +77,23 @@ function json(value) {
   return `{${Object.entries(value).map(([k, v]) => `${JSON.stringify(k)}:${json(v)}`).join()}}`
 }
 
-export async function writeRows(path, rows) {
-  await pipeline(function* () {
-    let text = ''
-    for (const row of rows) {
-      text += `${json(row)}\n`
-      if (text.length > LINES_BYTES) {
-        yield text
-        text = ''
-      }
+/** The lines of the file, several in each string. */
+export function* linesOf(rows) {
+  let text = ''
+  for (const row of rows) {
+    text += `${json(row)}\n`
+    if (text.length > LINES_BYTES) {
+      yield text
+      text = ''
     }
-    yield text
-  }, createWriteStream(path, { mode: 0o600 }))
+  }
+  yield text
+}
+
+export const quoted = (text, mark) => mark + text.replaceAll(mark, mark + mark) + mark
+
+/** The statement that makes the file at `path` the view `name`. `columns` are those of `columnsOf`. */
+export function viewOf(name, path, columns) {
+  const types = Array.from(columns, ([c, type]) => `${quoted(c, "'")}: ${quoted(type, "'")}`).join(', ')
+  return `CREATE OR REPLACE TEMP VIEW ${quoted(name, '"')} AS SELECT * FROM read_json(${quoted(path, "'")}, format = 'newline_delimited', columns = {${types}})`
 }

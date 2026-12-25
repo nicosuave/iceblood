@@ -9,7 +9,7 @@ const result = await query('SELECT region, sum(total) AS total FROM shop.orders 
 console.table(await result.rows())
 ```
 
-To run the engine in a web page instead, use the [WebAssembly module](webassembly.md). It has no local file system, writes no tables, and runs on one core; this package has none of these limits.
+To run the engine in a web page instead, use the [`iceblood-wasm` package](webassembly.md), which has the same API. It has no local file system, writes no tables, and runs on one core; this package has none of these limits.
 
 ## Installation
 
