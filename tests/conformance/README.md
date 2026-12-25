@@ -21,7 +21,7 @@ python3 tests/conformance/foreign.py ./iceblood
 | `duckdb_iceberg.py` | The queries of duckdb-iceberg's own tests over the tables it ships, with the answers written there. Tests that damage a table on purpose are prepared by DuckDB, and the tables are then read by iceblood |
 | `metadata_files.py` | The table metadata that Iceberg's Java, Rust and Go test their readers with, valid and damaged, and valid files without each of their members |
 | `vectors.py` | Their deletion vectors, put in the place of the one of a table, whole and damaged |
-| `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns |
+| `crafted.py` | Tables that the specification allows and no writer at hand makes: partition columns promoted, unknown transforms, position deletes with rows, projection of missing columns, files in another order than they claim |
 | `writes.py` | 29 tables that iceblood writes: types, partition transforms, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, compaction, evolution, tags, branches and upgrades. After each statement Spark, Trino, PyIceberg, DuckDB and iceblood read the table, and `spec.py` checks its files |
 | `foreign.py` | 60 tables that Spark, Trino, PyIceberg and Flink write, in Parquet, ORC and Avro, read by iceblood, then changed by it and read by all |
 

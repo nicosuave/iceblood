@@ -34,7 +34,7 @@ def call(over='',lists=False):
     return g,(f'list_{g}({x})' if lists else f'{g}({d}{x}){t}')
 def mixed():
     # One list for several, with aggregates of other kinds beside it, after which they are filtered.
-    x=R.choice([y for y in ANY if y[0]!='{']); all=[f'entropy({x})',f'histogram({x})',f'list_count(list({x}))','count(*)','count(d)','sum(n)','min(s)','max(ts)','count(*) filter (where n>1)','bool_or(ok)','sum(e)','avg(n)','count(distinct m)','bit_xor(n)','sum(distinct n)']
+    x=R.choice([y for y in ANY if y[0]!='{']); all=[f'entropy({x})',f'histogram({x})',f'list_count(list({x}))','count(*)','count(d)','sum(n)','min(s)','max(ts)','count(*) filter (where n>1)','bool_or(ok)','sum(e)','avg(n)','avg(w)','avg(cast(n as decimal(12,3)))','avg(m) filter (where n>1)','count(distinct m)','bit_xor(n)','sum(distinct n)']
     k=R.choice(['','m','n','m,n','ok','id%50']); w=R.choice(['','','where n>1','where id<0']); some=R.sample(all[:2],R.choice([1,2]))+R.sample(all[2:],R.randrange(5)); R.shuffle(some)
     h=R.choice(['','','having count(*)>2',f'having entropy({x})>0.5'])
     return ['mixed'],k,'['+','.join(f'({y})::varchar' for y in some)+']',f"from f {w}{f' group by {k} {h} order by '+','.join(str(i+1) for i in range(k.count(',')+1)) if k else ''}"
