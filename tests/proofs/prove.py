@@ -12,7 +12,7 @@ one at a time, and fails if the theorems named there still hold.
 """
 import argparse
 import itertools
-import multiprocessing
+import multiprocessing.pool
 import pathlib
 import re
 import shutil
@@ -258,11 +258,13 @@ def attempt(pkg, into, wanted, timeout):
     compile_ir(pkg, into)
     program = into / 'program'
     run(['blood', 'build', f'{pkg}.main', '--release', '-o', program], into)
-    for t in checks(pkg):
-        if wanted(t):
-            start = time.time()
-            r = subprocess.run([program, t], capture_output=True, text=True)
-            yield t, r.returncode == 0, f'every value run, {time.time() - start:.1f} s' if r.returncode == 0 else 'false ' + r.stderr.strip()[:200]
+    def run_check(t):
+        start = time.time()
+        r = subprocess.run([program, t], capture_output=True, text=True)
+        return t, r.returncode == 0, f'every value run, {time.time() - start:.1f} s' if r.returncode == 0 else 'false ' + r.stderr.strip()[:200]
+    # Threads do, as each only waits for a program.
+    with multiprocessing.pool.ThreadPool() as pool:
+        yield from pool.imap_unordered(run_check, filter(wanted, checks(pkg)))
     todo = {t: p for t, p in theorems(pkg).items() if wanted(t)}
     left, spent, paths = {t: len(cases(pkg)[t]) for t in todo}, dict.fromkeys(todo, 0.0), dict.fromkeys(todo, 0)
     jobs = [(str(into / 'module.ll'), t, p, timeout, c) for t, p in todo.items() for c in cases(pkg)[t]]
@@ -292,8 +294,8 @@ def breaks():
         lines = [x for x in part.splitlines() if x and not x.startswith('#')]
         if lines:
             place, *names = lines[0].split()
-            old, new = '\n'.join(lines[1:]).split('\n=>\n')
-            yield place, names, old, new
+            old, _, new = '\n'.join(lines[1:]).partition('\n=>')
+            yield place, names, old, new.removeprefix('\n')
 
 
 def seeded(tmp, only, timeout):

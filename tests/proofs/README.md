@@ -8,6 +8,7 @@ apt-get install llvm-18        # llvm-link and opt, on the PATH; only for prove.
 pip install -r tests/requirements.txt
 tests/proofs/prove.py          # functions: pruning, deletes, sort keys, sums, hash tables, joins
 tests/proofs/plans.py --random 16000 # the planner's rewrites of filters
+tests/proofs/small.py          # whole queries over all small tables, compared with SQLite
 tests/proofs/commits.py        # the commit protocol
 ```
 
@@ -41,6 +42,10 @@ Signed and unsigned overflow wraps, `nsw` and `nuw` flags are ignored.
 Z3 fails on some properties of 128-bit numbers as a whole. They are split into steps with a theorem for each, whose comments say which
 part of the argument they are.
 
+Whole joins and groupings have too many paths for that. Their `check_*` run the compiled operator over all tables of a few rows and compare with a
+nested loop. `SMALLER` in `prove.py` has the constants that are made small in the copy, so that such tables grow, are built and probed by
+two workers, and spill.
+
 ## Filters: `plans.py`
 
 This is translation validation: it proves the results of the planner right, not the planner. The script writes conditions over eleven columns,
@@ -52,6 +57,14 @@ no error, no row that they keep is skipped, and a condition stays the same when 
 Rows are unbounded integers within the limits of their types, doubles by their place in SQL's order, texts by their place in any order that
 has the constants of the condition. A false claim comes with a row, which `--iceblood BINARY` runs as a query. Expressions that the script
 has no semantics for are counted as unsupported, never as proved.
+
+## Whole queries: `small.py`
+
+Exhaustive rather than symbolic: `small/driver.blood` answers each query of `small.py` over every table of up to 1, 2 or 3 rows of NULL and two
+or three values, and SQLite answers the same. The engine is built twice, with its own limits and with those of
+[`tiny.sh`](../sql-compare/tiny.sh). `--part joins|cases|bounds|shared` and `-k TEXT` select queries. A wrong answer is printed with its tables. All of it takes
+about 25 minutes on 4 cores, `--breaks` about 40. A new rewrite of joins or aggregates needs queries here that it applies to, and a bug in
+`small/breaks.txt` that they find.
 
 ## Commits: `commits.py`
 
