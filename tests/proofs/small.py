@@ -116,7 +116,7 @@ def joined():
         for q in ('select count(*), count(a.k), sum(b.x) from', 'select a.k, count(*), count(b.x), sum(a.x) from', 'select b.k, max(a.x), count(distinct b.x) from', 'select distinct a.x, b.x from'):
             g = f' group by {q[7:10]}' if q[8] == '.' else ''
             yield 'numbers2', 'numbers2', f'{q} A a {j} B b on {o}{g}'
-    inner = ['b.k = a.k', 'b.k = a.k and b.x = a.x', 'b.k = a.k and b.x > a.x', 'b.k is not distinct from a.k', 'b.x = 1', 'b.k = a.k and b.x is null']
+    inner = ['b.k = a.k', 'b.k = a.k and b.x = a.x', 'b.k = a.k and b.x > a.x', 'b.k is not distinct from a.k', 'b.x = 1', 'b.k = 1', 'b.k = a.k and b.x is null']
     for n, i in itertools.product(('', 'not '), inner):
         yield 'numbers2', 'numbers2', f'select a.k, a.x from A a where {n}exists (select 1 from B b where {i})'
         yield 'numbers2', 'numbers2', f'select a.k, a.x from A a where a.x = 1 or {n}exists (select 1 from B b where {i})'
@@ -228,14 +228,14 @@ def build(into, tiny):
         f.write_text(re.sub(r'(?m)^(priv const LEAST_IDS: f64 = ).*', r'\g<1>0.0', f.read_text()))
 
 
-def seeded(tmp):
+def seeded(tmp, only):
     """Puts each bug of small/breaks.txt into a copy of the engine. Fails if all answers stay right."""
     rows, places = tables()
     made, missed, total = {}, 0, 0
     import plans
     for part in (HERE / 'small' / 'breaks.txt').read_text().split('\n\n'):
         lines = [x for x in part.splitlines() if x and not x.startswith('#')]
-        if not lines:
+        if not lines or only not in lines[0]:
             continue
         place, limits, which, text = lines[0].split(' ', 3)
         old, _, new = '\n'.join(lines[1:]).partition('\n=>')
@@ -259,7 +259,7 @@ def seeded(tmp):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('-k', default='', help='only queries with this text')
+    ap.add_argument('-k', default='', help='only queries with this text, or seeded bugs with it in their first line')
     ap.add_argument('--part', default='', help=f'only one part: {", ".join(KINDS)}')
     ap.add_argument('--limits', choices=['normal', 'tiny'], help='only one of the two builds')
     ap.add_argument('--driver', help='a driver that is already built')
@@ -268,7 +268,7 @@ def main():
     a = ap.parse_args()
     if a.breaks:
         with tempfile.TemporaryDirectory() as tmp:
-            return seeded(pathlib.Path(tmp))
+            return seeded(pathlib.Path(tmp), a.k)
     rows, places = tables()
     asked = queries(a.part, a.k)
     bad = 0

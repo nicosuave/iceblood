@@ -59,6 +59,7 @@ SMALLER = {
         ('index.blood', 'bits_for(rows * 8) }, 16), 28)', 'bits_for(rows * 8) }, 3), 28)'),
         ('run.blood', 'const FEW_ROWS: u64 = 16_384', 'const FEW_ROWS: u64 = 128'),
         ('build.blood', 'const WIDE_BUILD: u64 = 65_536', 'const WIDE_BUILD: u64 = 4'),
+        ('merge.blood', 'const SPLIT_GROUPS: u64 = 32_768', 'const SPLIT_GROUPS: u64 = 2'),
         ('vector.blood', 'const BATCH: u64 = 4096', 'const BATCH: u64 = 64'),
         ('vector.blood', 'const WORDS: u64 = 64', 'const WORDS: u64 = 1'),
     ],
