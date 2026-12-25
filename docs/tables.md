@@ -97,6 +97,7 @@ CREATE TABLE sales.customers (
 - **Concurrent writers**: A commit that loses to another one checks its keys again against the new snapshot, so two iceblood sessions can't both insert a key.
 - **Other engines don't enforce them**: Iceberg has no constraints. They are kept in the table properties `iceblood.constraint.<name>`, and a `PRIMARY KEY` also as the schema's `identifier-field-ids`, which Flink uses for upserts. Spark or Trino can write rows that violate them. iceblood never relies on them to plan a query, so results stay correct then. A later iceblood write only fails if its own rows are part of a violation. `add_files` is refused on tables with constraints.
 - **Cost**: A `CHECK` is evaluated with the rows. For a key, the statement looks up its new keys in the key columns of the table, so `INSERT` of a few rows into a large table reads those columns, pruned by the file and page statistics. `UPDATE` and `MERGE` that don't set a key column skip this.
+- **Unique indexes**: `CREATE UNIQUE INDEX [IF NOT EXISTS] name ON t (id, region)` adds a `UNIQUE` constraint of that name, and `DROP INDEX name [ON t]` removes it. Without `ON`, every table of the schema is opened to find it. Other B-tree indexes are refused.
 - **Limits**: Keys can't have nested, `VARIANT`, or spatial columns. A `CHECK` can't contain subqueries or aggregates. `ADD COLUMN` can't declare one; add it with `ADD CONSTRAINT` afterwards. `FOREIGN KEY` and `REFERENCES` are refused.
 
 ### Generated columns
