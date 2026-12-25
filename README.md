@@ -32,24 +32,26 @@ Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckD
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop (iceblood 1ffc6b3f, 2026-12-24, an earlier series than TPC-H, without a reload of the files before each engine; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood c9bea8d4, 2026-12-25; lower is better):
 
-Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 1ffc6b3f** | **5.23 s** | | |
-| ClickHouse 26.12.2.9 | 5.43 s | 1.23x | 0.96x |
-| **iceblood 1ffc6b3f, no data cache** | **6.95 s** | | |
-| Quixote 0.5.1 (aed2abd9), SQL | 7.01 s | 1.15x | 0.89x |
-| DuckDB 2.0.1, metadata cache | 10.69 s | 1.66x | 1.28x |
-| DuckDB 2.0.1 | 10.86 s | 1.86x | 1.44x |
+| **iceblood c9bea8d4** | **3.50 s** | | |
+| **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
+| ClickHouse 26.12.2.9 | 5.37 s | 1.93x | 1.41x |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x | 1.33x |
+| DuckDB 2.0.1, metadata cache | 10.67 s | 2.64x | 1.92x |
+| DuckDB 2.0.1 | 10.76 s | 2.94x | 2.14x |
+| blood_sql 0.1.0 (522be255) | 11.10 s | 3.30x | 2.41x |
 
-- **Without the data cache, iceblood is behind ClickHouse and Quixote** on the geometric mean, although its total is just under Quixote's.
-- **With the data cache**, it is slower than ClickHouse on 15 of 43 queries, mostly aggregations, and slower than Quixote on 16.
-- **Method**: as above, except that ClickHouse runs each query in a process of its own, as in Quixote's suite; totals differ by at most 1.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
+- **Without the data cache**, iceblood is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups, and slower than Quixote on 13, seven of them by 2 ms or less.
+- **With the data cache**, it is slower than ClickHouse on 5 queries and slower than Quixote on 6.
+- **Short queries** raise the speedup over ClickHouse, which takes about 20 ms for the shortest ones: on the 28 queries for which it takes at least 30 ms, the speedup is 1.63x, and 1.08x without the data cache.
+- **Method**: as above, except that ClickHouse runs each query in a process of its own, as in Quixote's suite. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 1.7% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
 
 ### Iceberg on object storage: TPC-H and TPC-DS SF10
 

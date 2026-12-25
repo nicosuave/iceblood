@@ -4,8 +4,8 @@ import csv, statistics, sys
 from collections import defaultdict
 
 NAMES = {
-    'iceblood': 'iceblood', 'iceblood-no-data-cache': 'iceblood, no data cache', 'quixote': 'Quixote, hand-written plans',
-    'quixote-sql-open': 'Quixote, SQL', 'blood-sql': 'blood_sql', 'polars': 'Polars, hand-written plans', 'clickhouse-local': 'ClickHouse',
+    'iceblood': 'iceblood', 'iceblood-no-data-cache': 'iceblood, no data cache', 'clickhouse-local': 'ClickHouse', 'quixote': 'Quixote, hand-written plans',
+    'quixote-sql-open': 'Quixote, SQL', 'blood-sql': 'blood_sql', 'polars': 'Polars, hand-written plans',
     'duckdb-metadata-cache': 'DuckDB, metadata cache', 'duckdb': 'DuckDB'}
 OURS, PLAIN = 'iceblood', 'iceblood-no-data-cache'
 
@@ -56,6 +56,13 @@ for e in engines:
         gaps.append((max(each) / min(each) - 1, NAMES[e], q))
 print('\nLargest gaps between rounds: ' + ', '.join(f'{e} {q} {100 * g:.0f}%' for g, e, q in sorted(gaps, reverse=True)[:5]))
 
+fine = min(time.values()) < 10  # three digits where whole milliseconds are too coarse
+
+
+def ms(t):
+    return f'{t:,.0f}' if t >= 100 or not fine else f'{t:.1f}'
+
+
 print('\n| Query | ' + ' | '.join(NAMES[e] for e in engines) + ' |\n|---|' + '---:|' * len(engines))
 for q in queries:
-    print(f'| Q{int(q[1:])} | ' + ' | '.join(f'{time[e, q]:,.0f}' for e in engines) + ' |')
+    print(f'| Q{int(q[1:])} | ' + ' | '.join(ms(time[e, q]) for e in engines) + ' |')
