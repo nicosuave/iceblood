@@ -301,7 +301,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
-| `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place |
+| `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place. Rows that don't fit in memory are split once by the keys that stacked windows share |
 | `one-scan` | A scan joined to a grouping of the same rows is read off the groups |
 | `pairs-first` | Rows are grouped by the keys and the argument of the distinct aggregates before these are worked out |
 | `parts` | Partitions without a row that a match needs are dropped before `MATCH_RECOGNIZE` sorts them |
@@ -352,7 +352,7 @@ Decoded footers of local Parquet files are kept as well, up to about 128 MB, so 
 2. The allocator returns free memory to the system (glibc's `malloc_trim`).
 3. Workers spill aggregations, join inputs, and sort runs to `--temp` at a quarter of their usual share.
 
-The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS as soon as the system compresses memory. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
+The cache also gives way when the machine runs short of memory, whichever process took it: on Linux once less than a tenth of the machine's memory, or of the limit of a cgroup that the process is in, is available, on macOS once the system compresses 32 MB within half a second. It shrinks step by step to no less than a sixteenth of its size, and grows again 2 seconds after the shortage ends.
 
 Independently of this, operators spill once what they count exceeds their budget: the limit less `--cache-memory`, and at least nine tenths of the limit, as the cache shrinks to make room for them. A grouping with `ORDER BY aggregate LIMIT n` may gather up to three quarters of the limit, less 256 MB per worker, as merging it needs little more; others half. Bytes fetched ahead by a scan are limited to an eighth of that budget, at least 64 MB where the limit allows. Row groups whose filters are done wait before they fetch their remaining columns once the scan holds a quarter of the budget. Spilled rows are encoded, and stay in memory in that form while they and the tables take less than half of the limit, so a stage may split its input without writing to `--temp`.
 
