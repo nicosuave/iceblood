@@ -35,7 +35,7 @@ with tempfile.TemporaryDirectory(prefix="iceblood-beside-") as d:
             net = R.choice(["latency-us=20000&conn-mbps=90&total-mbps=0", "latency-us=3000&conn-mbps=20&total-mbps=30"])
             http.open(urllib.request.Request(f"http://127.0.0.1:{port}/_sim/set?{net}", data=b"", method="POST")).read()
             for _ in range(4):
-                where = R.choice([f"{key} * 2 % 7 = 3", f"{key} % 10 in (1, 4)", f"{key} % 500 < 2", f"{key} * 3 = {3 * R.randrange(1000)}", f"abs({key} - 5) < 20", f"{key} % 3 = 1 and {R.choice(names)} is not null"])
+                where = R.choice([f"{key} % 7 = 2 or {key} % 5 = 3", f"{key} + 1 = {R.randrange(1000)}", f"{key} * 2 % 7 = 3", f"{key} % 10 in (1, 4)", f"{key} % 500 < 2", f"{key} * 3 = {3 * R.randrange(1000)}", f"abs({key} - 5) < 20", f"{key} % 3 = 1 and {R.choice(names)} is not null"])
                 sql = "select count(*), " + ", ".join(f"max({c}), min({c}), count({c})" for c in names) + f" from '{{}}/{i}.parquet' where {where}"
                 p = subprocess.run([ice, "--workers", str(R.choice([1, 4, 16])), sql.format("s3://b")], env=env, capture_output=True, text=True)
                 want = ["NULL" if x is None else str(x) for x in duckdb.execute(sql.format(f"{d}/b")).fetchone()]
