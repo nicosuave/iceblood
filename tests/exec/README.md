@@ -26,6 +26,8 @@ with the peak memory of iceblood's process.
 
 `repeated_values_speed.py BIN...` times `count(DISTINCT)` over integers and texts that repeat 5 to 8 times, far apart, without and with 200 groups, with peak RSS, in each build and in DuckDB.
 
+`distinct_texts_speed.py BIN...` times count(DISTINCT text) without GROUP BY, over mostly empty, repeated and unique texts, in each build and in DuckDB.
+
 `heavy_first_speed.py BIN...` times distinct aggregates of many small groups after a few heavy ones, in each build and in DuckDB.
 
 `stored_results_speed.py BIN...` times `CREATE TEMP TABLE AS` and `COPY` of millions of rows, in each build and in DuckDB, and compares what was stored.
