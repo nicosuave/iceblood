@@ -50,8 +50,9 @@ priv fn collation_named(name: str) -> exec.Type fails { exec.Error } {
         bits = bits | match part {
             "nocase" => exec.NO_CASE,
             "noaccent" => exec.NO_ACCENTS,
+            "nfc" => exec.COMPOSED,
             "c" | "posix" | "binary" => 0,
-            _ => fail unsupported("the collation $part: there are nocase and noaccent"),
+            _ => fail unsupported("the collation $part: there are nocase, noaccent and nfc"),
         }
     }
     .Collated(bits)
@@ -88,6 +89,7 @@ priv fn collated_key(e: exec.Ex) -> exec.Ex {
     let out: exec.Ex = uncollated(e)
     if out.op == .Null { return out }
     if bits & exec.NO_ACCENTS != 0 { out = made(call_of(.Word(.StripAccents), .Text, [move out])) }
+    if bits & exec.NO_ACCENTS == 0 && bits & exec.COMPOSED != 0 { out = made(call_of(.Word(.Compose), .Text, [move out])) }
     if bits & exec.NO_CASE != 0 {
         out = call_of(.Lower, .Text, [move out])
         out = exec.fold_text(out) ?? out
@@ -181,18 +183,47 @@ priv fn like_escaped(mut b: Binder, c: sql.Call, escape: exec.Ex) -> exec.Ex fai
     if escape.typ != .Text { fail at_error(c.at, "ESCAPE takes a text, not a ${type_text(b, escape.typ)}") }
     let (x, p) = like_sides(mut b, c.args[0], c.args[1])?
     for e in [x.clone(), p.clone()] { if !(e.typ is .Text | .Null) { fail at_error(c.at, "LIKE needs text, not a ${type_text(b, e.typ)}") } }
-    // 0 is for none, so that character can't be one.
-    let code: exec.Ex = in_sql(mut b, ["e"], [escape.clone()], "case when e = '' then 0 when strlen(e) = 1 and e <> chr(0) then ascii(e) when e is not null then error('ESCAPE takes one character')::integer end")?
+    let code: exec.Ex = in_sql(mut b, ["e"], [escape.clone()], "case when e = '' then 0 when e = chr(0) then ${exec.NUL_ESCAPE} when strlen(e) = 1 then ascii(e) when e is not null then error('ESCAPE takes one character')::integer end")?
     let made: exec.Ex = call_of(.Word(.Like), .Bool, [cast(move x, .Text)?, cast(move p, .Text)?, cast(move code, .Int)?, exec.Ex.int(if c.name.contains("ilike") { 1 } else { 0 })])
     if c.name.starts_with("not_") { negate(move made) } else { made }
+}
+
+/// Whether the pattern `p` ends with an escape character that has nothing to escape.
+priv fn is_cut(p: str, esc: u8) -> bool {
+    let from: [u8] = p
+    let i: u64 = 0
+    while i < from.len() { i += if from[i] == esc { 2 } else { 1 } }
+    i > from.len()
+}
+
+/// `x LIKE p` where the constant `p` ends with an escape character that has nothing to escape. As in DuckDB that is an error once all before it matched.
+priv fn like_cut(mut b: Binder, x: exec.Ex, p: str, esc: u8, fold: bool) -> exec.Ex fails { exec.Error } {
+    // What comes before it and then any text, written with another escape character, as this one can be `%`.
+    let from: [u8] = p
+    let front: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < from.len() {
+        let acts: bool = from[i] == esc
+        if acts || from[i] == 0 { front.push(0) }
+        if acts { i += 1 }
+        front.push(from[i])
+        i += 1
+    }
+    front.push('%')
+    let hit: exec.Ex = call_of(.Word(.Like), .Bool, [cast(x.clone(), .Text)?, exec.Ex.text(std.text.from_utf8_lossy(front)), exec.Ex.int(exec.NUL_ESCAPE), exec.Ex.int(if fold { 1 } else { 0 })])
+    in_sql(mut b, ["hit"], [move hit], "case when hit then error('the pattern of LIKE ends with its escape character')::boolean else hit end")?
 }
 
 /// `x GLOB pattern`, with the collation that either has.
 priv fn glob(mut b: Binder, c: sql.Call) -> exec.Ex fails { exec.Error } {
     let (x, p) = like_sides(mut b, c.args[0], c.args[1])?
     if p.op == .Null { return exec.Ex.null(.Bool) }
-    if p.op != .Const || p.typ != .Text { fail unsupported("GLOB with a pattern that isn't a constant text") }
-    let .Some(pattern) = glob_pattern(p.s) else { return exec.Ex.truth(false) }
+    for e in [x.clone(), p.clone()] { if !(e.typ is .Text | .Null | .Enum(_)) { fail at_error(c.at, "GLOB needs text, not a ${type_text(b, e.typ)}") } }
+    let known: Option<str> = if p.op == .Const && p.typ == .Text { glob_pattern(p.s) } else { .None }
+    let .Some(pattern) = known else {
+        let out: exec.Ex = call_of(.Word(.Glob), .Bool, [cast(enum_text(b, x), .Text)?, cast(enum_text(b, p), .Text)?])
+        return exec.fold_word(out) ?? out
+    }
     bind_called(mut b, sql.Call { name: "regexp_full_match", args: [c.args[0].clone(), .Text { value: pattern.clone() }, .Text { value: "s" }], at: c.at }, [move x, exec.Ex.text(pattern), exec.Ex.text("s")])?
 }
 
@@ -208,10 +239,29 @@ priv fn end_of(c: sql.Call) -> sql.Expr fails { exec.Error } {
     mixed(one, Mix { takes: ["x"], body: if c.name == "min" { "arg_min(x, x)" } else { "arg_max(x, x)" } })?
 }
 
-/// The rows of `l` that `r` has, or with `out` those that it doesn't have, each once.
-priv fn rows_by_key(mut b: Binder, l: Plan, lo: Vec<Output>, r: Plan, ro: Vec<Output>, out: bool) -> (Plan, Vec<Output>) fails { exec.Error } {
+/// The rows of `l` that `r` has, or with `out` those that it doesn't have. Each comes once, or with `all` as often as
+/// `INTERSECT ALL` and `EXCEPT ALL` give it: equal rows are numbered on both sides, and those with the same number meet.
+priv fn rows_by_key(mut b: Binder, l: Plan, lo: Vec<Output>, r: Plan, ro: Vec<Output>, out: bool, all: bool) -> (Plan, Vec<Output>) fails { exec.Error } {
     let on: Vec<exec.Ex> = [compare_any(mut b, .Same, col(b, lo[i].id), col(b, ro[i].id))? for i in 0..lo.len()]
-    distinct(mut b, Plan.Join { left: l.clone(), right: r.clone(), join: JoinInfo { kind: if out { .Anti } else { .Semi }, on: move on } }, lo)
+    let (left, right): (Plan, Plan) = (l.clone(), r.clone())
+    if all {
+        let (a, n) = equals_numbered(mut b, l, lo)?
+        let (c, m) = equals_numbered(mut b, r, ro)?
+        on.push(compare(.Eq, col(b, n), col(b, m))?)
+        left = move a
+        right = move c
+    }
+    let met: Plan = .Join { left: move left, right: move right, join: JoinInfo { kind: if out { .Anti } else { .Semi }, on: move on } }
+    if all { (move met, lo.clone()) } else { distinct(mut b, met, lo) }
+}
+
+/// `p` and the column that numbers the rows which are equal in `cols`.
+priv fn equals_numbered(mut b: Binder, p: Plan, cols: Vec<Output>) -> (Plan, u64) fails { exec.Error } {
+    let items: Vec<(u64, exec.Ex)> = []
+    for o in cols { if !items.any(|i: (u64, exec.Ex)| -> bool { i.0 == o.id }) { items.push((o.id, col(b, o.id))) } }
+    let call: exec.WindowCall = first_of_each(mut b, mut items, [], [col(b, o.id) for o in cols])?
+    let n: u64 = call.id
+    (Plan.Window { input: Plan.Project { input: p.clone(), items: move items }, calls: [move call] }, n)
 }
 
 // ---- Columns of tables ----
@@ -221,6 +271,7 @@ priv fn collation_name(bits: u32) -> str {
     let names: Vec<str> = []
     if bits & exec.NO_ACCENTS != 0 { names.push("noaccent") }
     if bits & exec.NO_CASE != 0 { names.push("nocase") }
+    if bits & exec.COMPOSED != 0 { names.push("nfc") }
     std.text.join(names, ".")
 }
 
