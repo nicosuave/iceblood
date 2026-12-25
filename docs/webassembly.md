@@ -2,6 +2,8 @@
 
 `apps/web` compiles the engine to a WebAssembly module that queries Iceberg tables and Parquet, CSV, and JSON files from a browser, without a server. It is the same parser, planner, scanner, and execution engine as the native binary. JavaScript supplies only HTTP (`fetch`), a clock, and random bytes.
 
+In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
+
 ## Build
 
 The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.
@@ -51,6 +53,7 @@ Requests go directly from the page to the catalog and the object store, so both 
 
 - **Methods and headers**: Allow `GET`, `HEAD`, and `POST` (OAuth2 and remote signing), and the request headers `authorization`, `range`, `if-match`, `if-none-match`, and S3's `x-amz-*` (`*` in an S3 CORS rule).
 - **Exposed headers**: Expose `ETag`, `Content-Range`, and `Accept-Ranges`. Without `ETag`, files that change between requests are not detected.
+- **Google Cloud Storage**: Buckets without CORS rules, which most public ones are, need no setup. After a refused request the page reads that bucket through the JSON API, which allows every origin.
 - **Failures**: Browsers don't say why a request was blocked. A CORS refusal shows up as a failed connection; the reason is in the browser's console.
 
 > [!WARNING]
@@ -59,6 +62,22 @@ Requests go directly from the page to the catalog and the object store, so both 
 ## Browser support
 
 The engine waits for the network synchronously. With [JavaScript Promise Integration](https://github.com/WebAssembly/js-promise-integration) (JSPI) the browser suspends the module meanwhile and requests run concurrently. Without JSPI, requests are synchronous `XMLHttpRequest`s in the worker, one at a time: same answers, about three times slower on cold queries. WebAssembly SIMD is required.
+
+## Notebook
+
+[The notebook](notebook.md) runs in the browser as two modules: the window, drawn on a canvas, and the engine in a worker. `apps/notebook/web/build.sh` writes it as static files, for any web server and any path, with a sample notebook over a public Iceberg table of 1.29 billion taxi rides:
+
+```sh
+apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
+```
+
+- **Response headers**: None are required beyond the usual content types; the modules have one thread each, so the page needs no cross-origin isolation.
+- **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads.
+- **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
+- **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
+- **Own files**: *Open file* in the sidebar, or a drop on the page, makes a temporary view of a Parquet, CSV, or JSON file, named after it. The engine reads ranges of the file in the browser; nothing is uploaded.
+- **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
+- **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
 
 ## Performance
 
@@ -85,4 +104,5 @@ See [tests/wasm](../tests/wasm/README.md) to reproduce.
 - **Single-threaded**: One session uses one core; [Blood can't build threaded modules yet](research/wasm-threads.md). Open several clients for concurrent queries; they don't share a cache.
 - **Memory**: A module can address 4 GB, which has to hold query state, the cache, and spilled data: spill files are kept in memory. Queries whose state exceeds that fail.
 - **Results**: A result is returned whole rather than streamed.
+- **Profiles**: `EXPLAIN ANALYZE` shows rows, bytes, requests, and network waits, but 0 ms for steps: Blood's `std.perf.now_ns()` returns 0 in WebAssembly.
 - **Environment**: There is no local file system, environment variables, or `init.sql`. The session time zone is UTC.
