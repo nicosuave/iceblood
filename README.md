@@ -8,47 +8,50 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 1ffc6b3f, 2026-12-24; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood c9bea8d4, 2026-12-25; lower is better):
 
-Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 1ffc6b3f** | **11.7 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.9 s | 1.36x | 0.93x |
-| **iceblood 1ffc6b3f, no data cache** | **17.0 s** | | |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.3 s | 1.56x | 1.08x |
-| Polars 2.2.0, hand-written plans | 23.1 s | 1.85x | 1.27x |
-| DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x |
-| DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x |
+| **iceblood c9bea8d4** | **9.7 s** | | |
+| **iceblood c9bea8d4, no data cache** | **14.3 s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.8 s | 1.63x | 1.13x |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.5 s | 1.90x | 1.32x |
+| Polars 2.2.0, hand-written plans | 23.2 s | 2.25x | 1.56x |
+| DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x |
+| DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x |
+| blood_sql 0.1.0 (522be255) | 28.9 s | 2.84x | 1.97x |
 
-- **Slower without the data cache**: Quixote's hand-written plans are faster on 13 of 22 queries, by the most on Q21 and Q18. With the cache on, they are faster on Q18 (0.50 s vs. 0.88 s), and Quixote's SQL on Q4 and Q18.
+- **Without the data cache**, iceblood is slower than Quixote's hand-written plans on Q21, Q13 and Q16, by the most on Q21 (1,636 ms vs. 1,455 ms), and faster than every other engine on all 22 queries. With the cache on, it is the fastest on all 22.
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop before every engine, and a different engine order in each round; totals differ by at most 2.6% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB, blood_sql and Quixote's SQL row start from SQL text.
+- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.0% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Local Parquet: ClickBench
 
-Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood 1ffc6b3f, 2026-12-24; lower is better):
+Total time of the 43 queries over 100M rows, warm, on the same laptop and build (iceblood c9bea8d4, 2026-12-25; lower is better):
 
-Versions: iceblood 1ffc6b3f, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9), DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 1ffc6b3f** | **5.23 s** | | |
-| ClickHouse 26.12.2.9 | 5.43 s | 1.23x | 0.96x |
-| **iceblood 1ffc6b3f, no data cache** | **6.95 s** | | |
-| Quixote 0.5.1 (aed2abd9), SQL | 7.01 s | 1.15x | 0.89x |
-| DuckDB 2.0.1, metadata cache | 10.69 s | 1.66x | 1.28x |
-| DuckDB 2.0.1 | 10.86 s | 1.86x | 1.44x |
+| **iceblood c9bea8d4** | **3.50 s** | | |
+| **iceblood c9bea8d4, no data cache** | **4.99 s** | | |
+| ClickHouse 26.12.2.9 | 5.37 s | 1.93x | 1.41x |
+| Quixote 0.5.1 (aed2abd9), SQL | 6.95 s | 1.83x | 1.33x |
+| DuckDB 2.0.1, metadata cache | 10.67 s | 2.64x | 1.92x |
+| DuckDB 2.0.1 | 10.76 s | 2.94x | 2.14x |
+| blood_sql 0.1.0 (522be255) | 11.10 s | 3.30x | 2.41x |
 
-- **Without the data cache, iceblood is behind ClickHouse and Quixote** on the geometric mean, although its total is just under Quixote's.
-- **With the data cache**, it is slower than ClickHouse on 15 of 43 queries, mostly aggregations, and slower than Quixote on 16.
-- **Method**: as above, except that ClickHouse runs each query in a process of its own, as in Quixote's suite; totals differ by at most 1.5% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
+- **Without the data cache**, iceblood is slower than ClickHouse on 16 of 43 queries, mostly aggregations with many groups, and slower than Quixote on 13, seven of them by 2 ms or less.
+- **With the data cache**, it is slower than ClickHouse on 5 queries and slower than Quixote on 6.
+- **Short queries** raise the speedup over ClickHouse, which takes about 20 ms for the shortest ones: on the 28 queries for which it takes at least 30 ms, the speedup is 1.63x, and 1.08x without the data cache.
+- **Method**: as above, except that ClickHouse runs each query in a process of its own, as in Quixote's suite. The files are the suite's Zstandard version, not ClickHouse's originals; totals differ by at most 1.7% between rounds. Quixote has no hand-written plans for ClickBench. See [per-query times and setup](docs/benchmarks/clickbench.md).
 
 ### Iceberg on object storage: TPC-H and TPC-DS SF10
 
