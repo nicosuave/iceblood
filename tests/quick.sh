@@ -27,6 +27,7 @@ sql-compare/sliding.py 1 80
 sql-compare/plain_keys.py 1 100
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
+sql-compare/frames.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
 sql-compare/wholes.py 1 150
