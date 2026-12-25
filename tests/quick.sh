@@ -47,6 +47,7 @@ sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/whole_quantiles.py 1 100
+sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
