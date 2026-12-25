@@ -44,6 +44,9 @@ without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million
 
 `text_extremes_speed.py BIN..` measures `MIN` and `MAX` of strings on one thread against DuckDB, for each build given.
 
+`probe_speed.py BIN DIR [OTHER_BIN]` times `LEFT JOIN`, `ASOF JOIN`, `EXISTS` with `OR`, a semi join with many rows a key and `length`
+of texts with nulls, for one or two builds and DuckDB.
+
 `exists_speed.py BIN DIR [CASE..]` measures `EXISTS`, `NOT EXISTS`, `IN`, `ANY` and `LEFT JOIN .. IS NULL` with residual conditions
 against DuckDB, at 10, 1,000 and 10,000 matches per row and with either side as the build side.
 
