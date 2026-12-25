@@ -37,7 +37,7 @@ Connectors on claude.ai sign in with [OAuth](#oauth) instead.
 | `explain` | Always | The plan; with `analyze`, the plan of a run with times and row counts |
 | `execute` | `--allow-writes` | Runs one statement that changes tables. Each commits by itself |
 | `list_notebooks`, `read_notebook` | `--notebooks` | Notebooks of the directory, and the cells of one |
-| `create_notebook`, `edit_notebook` | `--notebooks` | Writes a notebook, or inserts, replaces, deletes, and moves cells |
+| `create_notebook`, `edit_notebook` | `--notebooks` | Writes a notebook, or inserts, replaces, deletes, and moves cells, at most 1,000 in a call |
 | `run_notebook` | `--notebooks` | Runs cells and returns the first rows of each |
 
 - **Results** are JSON with column names, types, and rows. A query without a `LIMIT` gets one, so it can stop early. Results, plans, and definitions end at 64 KB and values at 2,000 bytes, with their full length behind them. `truncated` says that rows are missing. A row that is too wide has values of 20 bytes in its last columns. Decimals, dates, nested values, and integers of 16 digits or more are strings.

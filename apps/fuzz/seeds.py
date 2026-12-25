@@ -406,6 +406,43 @@ def http(put):
     for k, b in enumerate([f'POST /v1/query?streams=4 HTTP/1.1\r\n{head}Content-Length: 8\r\nAccept-Encoding: zstd, lz4;q=0.5\r\nAuthorization: Bearer abc\r\n\r\nSELECT 1', f'GET /v1/health HTTP/1.1\r\n{head}\r\n', f'DELETE /v1/query/%61bc HTTP/1.0\r\n{head}Connection: close\r\n\r\n',
                           f'POST /v1/query HTTP/1.1\r\n{head}Expect: 100-continue\r\nTransfer-Encoding: chunked\r\ntraceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\r\nOrigin: http://a.b\r\n\r\n']): put(f'h{k}', b.encode())
 
+def quoted_in(path):
+    """The string literals of a file in Blood."""
+    with open(os.path.join(ROOT, path)) as f: return [json.loads(x, strict=False) for x in re.findall(r'"(?:[^"\\\n]|\\.)*"', re.sub(r'\\[$0]', '', f.read()))]
+
+def mcp(put):
+    version = {'io.modelcontextprotocol/protocolVersion': '2026-07-28'}
+    meta = {'_meta': {**version, 'io.modelcontextprotocol/clientCapabilities': {'extensions': {'io.modelcontextprotocol/tasks': {}}}, 'progressToken': 7, 'traceparent': '00-1'}}
+    def ask(method, more={}, id=1, meta=meta): return json.dumps({'jsonrpc': '2.0', 'id': id, 'method': method, 'params': {**meta, **more}}).encode()
+    call = {'name': 'query', 'arguments': {'sql': 'x', 'n': 9, 'on': True, 'cells': [1, 'a'], 'edits': [{'op': 'move', 'edits': []}], 'free': {'any': [None]}}}
+    begin = ask('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'a'}}, meta={})
+    all = {m: ask(m) for m in ['tools/list', 'resources/list', 'resources/templates/list', 'skills/list', 'server/discover', 'ping', 'nope']}
+    all |= {'call': ask('tools/call', call, 'a"b'), 'read': ask('resources/read', {'uri': 'skill://shop-sql/SKILL.md'}), 'table': ask('resources/read', {'uri': 'iceblood://table/a%20b'}), 'skill': ask('skills/get', {'uri': 'skill://shop-sql/SKILL.md'}),
+            'listen': ask('subscriptions/listen', {'notifications': {'taskIds': ['t2', 't2', 't3']}}), 'cursor': ask('tools/list', {'cursor': 'x'}), 'batch': b'[' + begin + b']', 'answer': b'{"jsonrpc":"2.0","id":1,"result":{}}'}
+    for k, b in all.items(): put(k.replace('/', '-'), b)
+    put('session', b'\n'.join([begin, b'{"jsonrpc":"2.0","method":"notifications/initialized"}', ask('tools/list', meta={}), ask('tools/call', call, meta={}), b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}']))
+    put('tasks', b'\n'.join([all['call'], all['listen'], *[ask(f'tasks/{x}', {'taskId': 't2'}) for x in ['get', 'update', 'get', 'cancel']]]))
+    put('headers', b'\n'.join([b'#2026-07-28 tools/call query', all['call'], b'#2026-07-28 tools/call =?base64?cXVlcnk=?=', all['call'], b'#2025-06-18', begin, b'#', all['ping']]))
+
+def edits(put):
+    book = '-- @by_month [By month]\n-- bar { x: "month", y: "total" }\nselect month, sum(price) total from sales group by month;\n\n/* md\n# Notes\n*/\n;\n\n/* input\nname: region\ntype: text\ndefault: "EU"\n*/\n;\n\nselect * from by_month;\n'
+    def edit(op, cell=0, after=255, kind=0, name='', title='', settings='', text=''): return b'\1' + bytes([op, cell, after, kind]) + b''.join(b'\2' + x.encode() for x in (name, title, settings, text))
+    one = {'insert': edit(0, text='select 1'), 'replace': edit(1, 1, text="select 'a;b' -- c", title='A [b]'), 'delete': edit(2, 2), 'move': edit(3, 1, 3), 'markdown': edit(0, after=0, kind=2, text='# a */ b'), 'settings': edit(1, 4, name='All of it', settings='line { x: "a" }\ndataset: by_month'),
+           'input': edit(0, after=1, kind=3, text='/* input\nname: day\ntype: date\n*/')}
+    for k, b in one.items(): put(k, book.encode() + b)
+    put('all', b'-- About this\n\n' + book.encode() + b''.join(one.values()))
+    for k, b in enumerate(x for f in ['book', 'agent'] for x in quoted_in(f'pkg/notebook/{f}_tests.blood') if '\n' in x): put(f'b{k}', b.encode() + one['insert'])
+
+def tokens(put, lay):
+    all = quoted_in('pkg/oauth/oauth_tests.blood')
+    keys = next(x for x in all if x.startswith('{"keys": [{'))
+    given = [x for x in all if x.count('.') == 2 and x.startswith('ey')]
+    # The tests have some with a wrong signature, whose first two parts nobody has to accept either.
+    lay([('keys', keys.encode()), ('signed', '\n'.join(x for x in given if len(x.split('.')[2]) > 60).encode())])
+    for k, x in enumerate(given): put(f't{k}', x.encode())
+    put('keys', (given[0] + '\n' + keys).encode())
+    for k, x in enumerate(json.loads(keys)['keys']): put(f'k{k}', (given[k] + '\n' + json.dumps({'keys': [x]})).encode())
+
 if __name__ == '__main__':
     target, into = sys.argv[1:3]
     os.makedirs(into, exist_ok=True)
