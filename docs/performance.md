@@ -288,12 +288,13 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `fewer-keys` | Group keys computed from other keys are computed after grouping |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
-| `id-keys` | UUIDs in the keys of a `GROUP BY` are numbers of 128 bits |
+| `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `late-joins` | The first rows of an order are found before the joins that only add columns to them |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
@@ -362,4 +363,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands, and the [benchmark harness](../apps/bench/README.md) for metrics and the simulator.
