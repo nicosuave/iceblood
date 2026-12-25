@@ -13,6 +13,8 @@ Vendored from Blood v0.0.19 (<https://github.com/anomalyco/blood>) and modified:
 `pkg/parquet`, `pkg/time`, `pkg/tls`, and `pkg/zstd` from its `std.compress.zstd`. Copyright (c) 2026
 Anomaly. [MIT License](#mit-license); each directory has its `LICENSE`.
 
+The notebook window is also linked with `pkg/ui`, `pkg/md`, `pkg/ansi` and `pkg/abi` of the same version, which are fetched, not vendored.
+
 ## DuckDB
 
 <https://github.com/duckdb/duckdb>. Copyright 2018-2026 Stichting DuckDB Foundation. [MIT License](#mit-license).
