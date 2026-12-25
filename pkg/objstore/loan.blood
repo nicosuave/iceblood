@@ -1,0 +1,169 @@
+/// Lends the memory that the engines of a server share what running queries leave of theirs.
+///
+/// A server divides its memory in two: `--cache-memory` for what engines share, `--total-memory` for queries. Queries plan with a part
+/// of the latter that few of them fill, and meanwhile pages are decompressed again that the former has no room for. So the server
+/// measures what its engines hold and moves the limit of the [[Disk]] accordingly. Both together stay within the sum. A query's part
+/// doesn't change: when it takes what was lent, the limit goes down at once and pages leave, while it goes up only after it could have
+/// been higher for [[STEADY_NS]].
+///
+/// DuckDB's buffer manager has queries and cached pages share one pool, too, within one process, where whoever allocates evicts. Here
+/// processes allocate on their own, so somebody has to look, and [[Loan]] keeps a reserve for what they take between two looks.
+namespace objstore
+
+/// The file in the shared memory's directory that says how many bytes are lent.
+priv const MORE: str = "more"
+
+/// What is lent goes up once it could have been that much for so long.
+priv const STEADY_NS: u64 = 3_000_000_000
+
+/// Nothing is lent once no query has run for so long, so a server that rests holds no more than its cache.
+priv const RESTING_NS: u64 = 60_000_000_000
+
+/// The part of the queries' memory that isn't lent. TPC-H at scale factor 10 with 8 and 32 clients took at most 2% in 0.1 s.
+priv const RESERVE: u64 = 16
+
+/// Steps in which the limit moves, as parts of the queries' memory.
+priv const STEPS: u64 = 32
+
+/// What a server lends, and what it found lately.
+@derive(Copy)
+pub struct Loan {
+    /// The queries' memory, and the most of it to lend.
+    priv all: u64,
+    priv most: u64,
+    priv lent: u64 = 0,
+    /// The least that could have been lent since `from`.
+    priv least: u64 = std.u64.MAX,
+    priv from: u64 = 0,
+    /// When a query last ran, and whether that is too long ago.
+    priv ran: u64 = 0,
+    priv resting: bool = true,
+}
+
+pub fn Loan.new(all: u64, most: u64) -> Loan { Loan { all: all, most: most } }
+
+/// Takes a look at `now`: whether a query runs, what engines hold of their own, and how many bytes the machine has left before it is short.
+/// Returns what to lend from now on, if that changes.
+priv fn Loan.look(mut l: Loan, now: u64, busy: bool, held: u64, left: u64) -> Option<u64> {
+    if busy {
+        if l.resting {
+            l.least = std.u64.MAX
+            l.from = now
+        }
+        l.ran = now
+    }
+    l.resting = now >= l.ran + RESTING_NS
+    let free: u64 = std.u64.saturating_sub(l.all - l.all / RESERVE, held)
+    let step: u64 = std.num.max(l.all / STEPS, 1)
+    let can: u64 = if l.resting { 0 } else { std.num.min(std.num.min(free, l.most), left) / step * step }
+    if can < l.lent {
+        l.lent = can
+        l.least = std.u64.MAX
+        l.from = now
+        return .Some(can)
+    }
+    l.least = std.num.min(l.least, can)
+    if now < l.from + STEADY_NS { return .None }
+    let to: u64 = l.least
+    l.least = std.u64.MAX
+    l.from = now
+    if to == l.lent { return .None }
+    l.lent = to
+    .Some(to)
+}
+
+/// Whether nothing is lent, and nothing will be before a query runs.
+pub fn Loan.rests(l: Loan) -> bool { l.lent == 0 && l.resting }
+
+/// How much more of the machine's memory `s` lets the shared memory hold than its limit, when it holds `over` more now.
+priv fn left_of(s: Strain, over: u64) -> u64 {
+    match s {
+        .Left { bytes, all } => std.u64.saturating_sub(std.u64.saturating_add(bytes, over), all / KEPT_FREE),
+        .Swapped { .. } | .Unknown => std.u64.MAX,
+    }
+}
+
+/// Looks at the engines `pids` and moves the limit of `d`, the memory they share, if that is due.
+pub fn Loan.tend(mut l: Loan, d: Disk, now: u64, busy: bool, pids: Vec<u32>, group: Option<MemoryGroup>) needs { std.sys.Fs, Memory } {
+    d.hear()
+    let held: u64 = 0
+    for p in pids { held += own_memory(p) }
+    if l.look(now, busy, held, left_of(Memory.strain(group), std.u64.saturating_sub(d.held_bytes(), d.limit))) is .Some(n) { d.lend(n) }
+    // Those who add to it make room themselves, but nobody may be adding.
+    if d.held_bytes() > d.most() { d.say(0) }
+}
+
+/// Bytes of private memory that process `pid` holds, without files and shared memory that it maps. 0 if it is gone.
+priv fn own_memory(pid: u32) -> u64 needs { std.sys.Fs } { own_pages(std.sys.Fs.read_text("/proc/$pid/statm") ?? "") * PAGE }
+
+/// The size of a page of memory that `/proc` counts in, on x86-64 and on nearly every ARM64 server.
+priv const PAGE: u64 = 4096
+
+/// Of the text of `/proc/PID/statm`: resident pages less shared ones.
+priv fn own_pages(statm: str) -> u64 {
+    let words: Vec<str> = statm.split(" ")
+    if words.len() < 3 { return 0 }
+    std.u64.saturating_sub(first_number(words[1]), first_number(words[2]))
+}
+
+/// The most bytes that may be there now: the limit and what is lent.
+fn Disk.most(d: Disk) -> u64 { d.limit + d.more.load(.Acquire) }
+
+/// Lends `n` bytes, and tells the other processes.
+fn Disk.lend(d: Disk, n: u64) needs { std.sys.Fs } {
+    let b: Vec<u8> = []
+    push_u64(mut b, n)
+    write_new(d, d.dir, MORE, b, []) catch {
+        // The others go by what they heard last, so this one does too.
+        std.sys.IoError { .. } => return
+    }
+    d.more.store(n, .Release)
+}
+
+/// Hears how much is there and how much is lent.
+fn Disk.hear(d: Disk) needs { std.sys.Fs } {
+    if !d.shared { return }
+    if d.number("count", 16) is .Some(n) { d.held.store(n, .Release) }
+    if d.number(MORE, 8) is .Some(n) { d.more.store(n, .Release) }
+}
+
+/// The first number in the file `name`, if that has `size` bytes.
+priv fn Disk.number(d: Disk, name: str, size: u64) -> Option<u64> needs { std.sys.Fs } {
+    let b: Vec<u8> = std.sys.Fs.read("${d.dir}/$name") catch { std.sys.IoError { .. } => return .None }
+    if b.len() == size { .Some(std.bytes.load_u64_le(b, 0)) } else { .None }
+}
+
+test "what queries leave is lent after a while, and taken back at once" {
+    let s: u64 = 1_000_000_000
+    let l: Loan = Loan.new(3200, 2000)
+    assert l.rests()
+    // 3,000 can be lent less what is held, in steps of 100.
+    assert l.look(1 * s, true, 1950, std.u64.MAX) == .None
+    assert l.look(3 * s, true, 2150, std.u64.MAX) == .None
+    // The least since the last change counts.
+    assert l.look(5 * s, true, 1000, std.u64.MAX) == .Some(800)
+    assert l.look(6 * s, true, 2199, std.u64.MAX) == .None
+    assert l.look(6 * s + 1, true, 2201, std.u64.MAX) == .Some(700)
+    assert l.look(7 * s, true, 5000, std.u64.MAX) == .Some(0)
+    assert l.look(8 * s, true, 0, std.u64.MAX) == .None
+    assert l.look(10 * s, true, 0, std.u64.MAX) == .Some(2000)
+    // Other programs need memory.
+    assert l.look(11 * s, true, 0, 250) == .Some(200)
+    assert l.look(20 * s, false, 0, 250) == .None
+    // Nobody has asked anything for a minute.
+    assert l.look(71 * s, false, 0, std.u64.MAX) == .Some(0)
+    assert l.look(99 * s, false, 0, std.u64.MAX) == .None && l.rests()
+    // The next query doesn't find what would have been free before it.
+    assert l.look(100 * s, true, 0, std.u64.MAX) == .None && !l.rests()
+}
+
+test "a machine that is nearly full takes back what was lent" {
+    assert left_of(.Left { bytes: 300, all: 1000 }, 50) == 250
+    assert left_of(.Left { bytes: 40, all: 1000 }, 50) == 0
+    assert left_of(.Unknown, 0) == std.u64.MAX
+}
+
+test "a process's own memory is what it holds without what it maps" {
+    assert own_pages("4925 1200 300 50 0 900 0\n") == 900
+    assert own_pages("") == 0
+}

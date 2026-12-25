@@ -37,6 +37,8 @@ python3 tests/benchmark/pin.py s3root/lake/tpcds-sf10-plain &
 python3 tests/benchmark/rank.py tpcds.md
 ```
 
+- `s3sim` answers `If-None-Match` with 304, as S3 does, so a static catalog on it sends unchanged tables once. Builds before December 25, 2026
+  sent them each time.
 - Unset `HTTPS_PROXY`, or store requests may go through the proxy.
 - Pass a native DuckDB binary with `--duckdb`: PyPI's `duckdb` command is a Python wrapper that adds interpreter startup to every process.
 - Don't compile or run tests on the host during a measurement.
