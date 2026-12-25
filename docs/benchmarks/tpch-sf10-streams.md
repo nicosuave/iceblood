@@ -7,6 +7,8 @@ Throughput of `iceblood serve`, a ClickHouse server and in-process DuckDB at 1, 
 
 Queries per hour (higher is better). Pass 1 starts with empty caches, pass 2 with populated caches:
 
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#concurrent-streams)
+
 | Streams | Pass | iceblood | DuckDB | ClickHouse |
 |---:|---:|---:|---:|---:|
 | 1 | 1 | **4,365** | 2,245 (iceblood 1.9x higher) | 1,990 (iceblood 2.2x higher) |
@@ -15,6 +17,8 @@ Queries per hour (higher is better). Pass 1 starts with empty caches, pass 2 wit
 | 4 | 2 | **5,254** | 3,282 (iceblood 1.6x higher) | 2,875 (iceblood 1.8x higher) |
 | 8 | 1 | **4,178** | 2,875 (iceblood 1.5x higher) | 2,540 (iceblood 1.6x higher) |
 | 8 | 2 | **4,317** | 2,621 (iceblood 1.6x higher) | 2,623 (iceblood 1.6x higher) |
+
+Versions: iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#concurrent-streams)
 
 | Engine | Streams | Pass | Seconds | Queries/h | p50 s | p95 s | GB read | Incorrect or failed |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -47,7 +51,7 @@ Queries per hour (higher is better). Pass 1 starts with empty caches, pass 2 wit
 
 | Parameter | Value |
 |---|---|
-| Versions | iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Versions | iceblood ed2da3db, DuckDB 2.0.1, ClickHouse 26.12.4.14 |
 | Host | 4 cores; engine pinned to 3, store on the fourth |
 | Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
 | Memory limit | 10 GB per engine, including a 4 GB data cache for iceblood and ClickHouse |

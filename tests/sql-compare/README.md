@@ -40,6 +40,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `one_scan.py BIN SEED N`: tables joined to a grouping of themselves that leaves one value of a column per key (TPC-H Q21), with repeated and null keys, other filters and other joins, against DuckDB, and how many plans had a scan less than `--without one-scan`.
 - `two_exists.py BIN SEED N`: pairs of `EXISTS` and `NOT EXISTS` over one table that differ in their filters (TPC-H Q21), with repeated and null keys, against DuckDB and `--without fuse`.
 - `grouping_levels.py BIN SEED N`: a `WITH` query that two to five groupings read, by keys that include each other, are the same or unrelated, against DuckDB, with and without `--without fuse`.
+- `early_values.py BIN SEED N`: joins with sums, filters and groups that compute from columns of several tables, against DuckDB, with and without `--without early-values`, and with 4 MB of memory.
 - `group_totals.py BIN SEED N`: groupings compared with a subquery's total over the same rows, or nearly the same, against DuckDB, with and without `--without fuse`.
 - `groups_fused.py BIN SEED N`: groupings of a table by the same keys with different filters, joined on the keys or as correlated subqueries, with empty sides, null keys and HAVING, against DuckDB, with and without `--without fuse`.
 - `level_types.py BIN SEED N [BIN2..]`: the same over keys and aggregates of many types, with unions, windows and `DISTINCT` as the shared query, readers in scalar subqueries, `IN` and `EXISTS`, and some runs with little memory.
@@ -99,6 +100,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
+- `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.
 - `large_limits.py BIN SEED N`: `ORDER BY` one to three keys with limits of 65,000 to 700,000 rows, ties and nulls, over joins and unions.
 - `group_lists.py BIN SEED N`: lists, medians and quantiles by group under memory limits that the rows take a good part of.
 - `positional.py BIN SEED N`: POSITIONAL joins of tables, ordered queries, WITH queries and lists.

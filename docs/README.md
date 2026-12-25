@@ -26,9 +26,26 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 |---|---|
 | [Queries](queries.md) | The clauses of `SELECT` by example: joins, aggregation, windows, CTEs, `PIVOT`, sampling, and time zones |
 | [SQL reference](sql.md) | Supported statements, session state, data types, nested types, `VARIANT`, geometry/geography, and DuckDB differences |
-| [Functions](functions.md) | Intentional differences from DuckDB and guide to adding functions |
-| [Function list](functions-list.md) | Generated catalog of supported DuckDB 2.0.1 functions (569/569) |
 | [Full-text and vector search](search.md) | Token/phrase search, BM25 ranking, vector similarity, and Puffin inverted/IVF indexes |
+
+## Functions
+
+| Page | Description |
+|---|---|
+| [Function index](functions-list.md) | Every function and alias, with a link to its signature and examples |
+| [Text](functions/text.md) | Concatenation, case, slicing, search, similarity, and formatting |
+| [Regular expressions](functions/regex.md) | RE2 matching, extraction, replacement, and splitting; `LIKE` with an escape character |
+| [Blobs, encodings and hashes](functions/blob.md) | Base64, hexadecimal and URL encodings, MD5, SHA, XXH64, and `BIT` strings |
+| [Numeric](functions/numeric.md) | Rounding, arithmetic, logarithms, trigonometry, floating-point tests, and random numbers |
+| [Dates and times](functions/datetime.md) | Truncation, differences, extraction, construction, intervals, formatting, and parsing |
+| [Aggregates](functions/aggregate.md) | Counts, sums, extremes, quantiles, sketches, statistics, and regression |
+| [Window functions](functions/window.md) | Ranking, neighboring rows, and interpolation |
+| [Lists](functions/list.md) | Construction, slicing, search, sorting, lambdas, aggregation over elements, and vector distances |
+| [Structs, maps, unions and enums](functions/struct-map.md) | Construction, access, and conversion |
+| [JSON and VARIANT](functions/json.md) | Extraction, inspection, construction, and modification |
+| [Geometry](functions/geometry.md) | WKB, WKT, bounding boxes, and coordinate systems |
+| [Conditional and utility](functions/utility.md) | `NULL` handling, errors, types, UUIDs, and session state |
+| [Differences from DuckDB](functions.md) | Functions that intentionally behave differently, missing functions, and `version()` |
 
 ## Tables and files
 
@@ -47,16 +64,24 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Performance and tuning](performance.md) | Diagnosing slow queries, table layout, predicates that prune, `EXPLAIN ANALYZE`, caching, and memory |
 | [Tracing](tracing.md) | OpenTelemetry traces over OTLP: spans, trace context, privacy, and configuration |
 
-## Internals
+## Reference
 
 | Page | Description |
 |---|---|
 | [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
-| [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
-| [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
-| [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
 | [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
 | [Pipe protocol](pipe.md) | `iceblood pipe`: sessions over standard input and output, for language bindings |
-| [Benchmarks](benchmarks/tpch-sf10.md) | TPC-H, TPC-DS, layout, and concurrent stream benchmark reports |
+| [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
+| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
+| [Benchmark methodology](benchmarks/methodology.md) | Engine versions, machines, settings and commands of every benchmark, and what favors iceblood |
+
+<!-- the site ends here -->
+
+## Development
+
+| Page | Description |
+|---|---|
+| [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
+| [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
 | [Research](research.md) | Engine optimization tracker and technique notes |
 | [Original design](design.md) | Initial design document written before implementation |

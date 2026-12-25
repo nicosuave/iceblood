@@ -6,18 +6,26 @@ iceblood, DuckDB and ClickHouse executing identical SQL over the same Iceberg ta
 
 Geometric mean time per query (lower is better), and the number of queries on which iceblood is faster. All 99 queries:
 
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: bars of Cold, Warm -->
+
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood** | **454 ms** | **138 ms** |
-| DuckDB | 1,333 ms (iceblood 2.9x faster, on 99 of 99) | 840 ms (iceblood 6.1x faster, on 99 of 99) |
+| **iceblood 9163e068** | **454 ms** | **138 ms** |
+| DuckDB 2.0.1 | 1,333 ms (iceblood 2.9x faster, on 99 of 99) | 840 ms (iceblood 6.1x faster, on 99 of 99) |
 
 The 93 queries that ClickHouse runs too:
 
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: bars of Cold, Warm -->
+
 | Engine | Cold | Warm |
 |---|---:|---:|
-| **iceblood** | **446 ms** | **134 ms** |
-| DuckDB | 1,317 ms (iceblood 3.0x faster, on 93 of 93) | 825 ms (iceblood 6.2x faster, on 93 of 93) |
-| ClickHouse | 2,070 ms (iceblood 4.6x faster, on 93 of 93) | 803 ms (iceblood 6.0x faster, on 93 of 93) |
+| **iceblood 9163e068** | **446 ms** | **134 ms** |
+| DuckDB 2.0.1 | 1,317 ms (iceblood 3.0x faster, on 93 of 93) | 825 ms (iceblood 6.2x faster, on 93 of 93) |
+| ClickHouse 26.12.4.14 | 2,070 ms (iceblood 4.6x faster, on 93 of 93) | 803 ms (iceblood 6.0x faster, on 93 of 93) |
 
 - **Regressions**: none.
 - **Smallest margins vs. DuckDB**: cold Q78 (1.57x), Q65 (1.81x), Q13 (1.81x); warm Q78 (1.59x), Q97 (1.85x), Q59 (2.15x). Vs. ClickHouse: cold Q41 (1.75x), Q65 (2.52x), Q5 (2.61x); warm Q78 (1.94x), Q65 (2.30x), Q97 (2.53x).
@@ -32,7 +40,7 @@ The 93 queries that ClickHouse runs too:
 |---|---|
 | Host | 4 cores, 16 GB; engine pinned to 3 cores, `s3sim` and nginx (TLS 1.3) on the fourth |
 | Object store | Simulated S3 over HTTPS: 20 ms TTFB, 100 MB/s per connection, 600 MB/s aggregate |
-| Versions | iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4 |
+| Versions | iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 |
 | Threads | iceblood 3, DuckDB and ClickHouse 12 |
 | Data cache | iceblood and ClickHouse 4,000 MB; DuckDB default `memory_limit` (80% of RAM). No query's working set exceeds these |
 | Runs per query | 2 cold processes, 2 warm runs; median reported (lower of two) |
@@ -43,6 +51,10 @@ The 93 queries that ClickHouse runs too:
 - Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
 
 ## Per-query results
+
+Versions: iceblood 9163e068, DuckDB 2.0.1, ClickHouse 26.12.4.14 · [Methodology](methodology.md#iceberg-on-simulated-s3)
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

@@ -7,7 +7,7 @@ This guide walks through building iceblood, connecting to an Iceberg REST catalo
 
 ## Build from source
 
-Supported platforms: Linux (x86-64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://github.com/anomalyco/blood) 0.0.19.
+Supported platforms: Linux (x86-64, Clang 16+ required), macOS (Apple Silicon), and Windows (x86-64). Requires [Blood](https://blood-lang.org) 0.0.19.
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh

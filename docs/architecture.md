@@ -1,6 +1,6 @@
 # Architecture
 
-iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://github.com/anomalyco/blood): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
+iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://blood-lang.org): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
 
 This page describes the design as implemented and links each mechanism to its source. For flags, counters, and tuning, see [Performance and tuning](performance.md); for the origin of each technique and the differences from other engines, see [Research](research.md).
 
@@ -114,6 +114,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
 | Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
+| Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
@@ -468,6 +469,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
 | `pkg/results` | Query result to Arrow record-batch conversion |
+| `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
@@ -480,6 +482,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
+
+<!-- the site ends here -->
 
 ## Contributing and testing
 

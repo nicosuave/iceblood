@@ -281,6 +281,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |
+| `early-values` | Arithmetic on several columns that only what is above a join reads is computed before a result of the join is stored |
 | `either` | A join on an OR of equalities gets a hash key, and the rows of a side once for each branch |
 | `empty` | Relations that can't have rows, such as `LIMIT 0`, are taken out of the plan with what needs their rows |
 | `extracts` | Values are extracted from JSON columns below joins, not above them |
@@ -363,4 +364,4 @@ Independently of this, operators spill once what they count exceeds their budget
 
 ## Benchmarks
 
-See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, and the [benchmark harness](../apps/bench/README.md) for methodology and reproduction instructions.
+See [TPC-H SF10](benchmarks/tpch-sf10.md), [TPC-DS SF10](benchmarks/tpcds-sf10.md), [DuckDB scan configurations](benchmarks/conditions.md), [event query shapes](benchmarks/events.md), [DuckDB 2.1 alpha](benchmarks/duckdb-2.1.md), [TPC-H SF100](benchmarks/local-parquet.md) and [ClickBench](benchmarks/clickbench.md) on local Parquet, [Quixote on local Parquet](benchmarks/quixote.md), [harder file layouts](benchmarks/tpch-sf10-layouts.md), and [concurrent streams](benchmarks/tpch-sf10-streams.md) for comparisons against DuckDB, ClickHouse and Quixote, [Benchmark methodology](benchmarks/methodology.md) for versions, machines, settings and commands, and the [benchmark harness](../apps/bench/README.md) for metrics and the simulator.
