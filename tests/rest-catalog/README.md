@@ -44,4 +44,5 @@ snapshot), position deletes, updates, compactions, rollbacks and column changes,
 snapshots and during a commit. It checks the kept index of deleted keys and planning on metadata that is still being validated. Needs
 `pip install moto[server] pyiceberg duckdb`. 100 rounds are about 600 queries and take a minute. With `PLACES=1` in the environment the catalog is
 one of S3 Tables: metadata files are found by their place and read by their ends, some are written as other writers might (blanks, other orders of
-members, compressed, strings that look like snapshots), calls for a place fail at times, and snapshots are tagged and expire.
+members, compressed, strings that look like snapshots), calls for a place fail at times, and snapshots are tagged and expire. With `V3=1` the tables are
+of format v3, with row lineage and deletion vectors.
