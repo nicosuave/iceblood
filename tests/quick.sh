@@ -36,6 +36,7 @@ sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
+sql-compare/groups_fused.py 1 60
 sql-compare/mark_screen.py 1 80
 sql-compare/spilled_groups.py 1 60
 sql-compare/inequality_joins.py 1 100
