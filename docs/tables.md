@@ -267,7 +267,7 @@ DROP TABLE IF EXISTS sales.top;
 DROP SCHEMA archive CASCADE;
 ```
 
-`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
+`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. A column of a view can have one too. `COMMENT ON SEQUENCE`, `TYPE`, `MACRO`, and `MACRO TABLE` last as long as what they describe, the session. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
 
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
 - **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. These change metadata alone.
@@ -309,6 +309,8 @@ SELECT table_schema, table_name FROM information_schema.tables;       -- names o
 SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'orders';
 SELECT table_name, estimated_size, column_count FROM duckdb_tables();
 ```
+
+`pg_catalog.pg_class`, `pg_attribute`, `pg_namespace`, `pg_type`, and the other views that DuckDB has there, `sqlite_master`, and `duckdb_tables` without parentheses read the same catalog. A table of that name comes first.
 
 `iceberg_scan('t')` and `iceberg_snapshots('t')` take a table name or location as in DuckDB's Iceberg extension. `iceberg_scan` accepts `snapshot_from_id` and `snapshot_from_timestamp`; `allow_moved_paths` has no effect.
 
