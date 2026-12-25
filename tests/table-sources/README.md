@@ -8,3 +8,11 @@ requests than expected: reading an attached table lists nothing.
 blood build iceblood.main --release -o iceblood && blood build s3sim_app.main --release -o s3sim
 python3 attach.py ./iceblood ./s3sim
 ```
+
+`widening.py ICEBLOOD` reads files that are older than their table's schema: integers, floating-point numbers, dates, and decimals that
+were widened since, in every encoding and with and without nulls. Values, filters, groups, joins, and top-n are compared with DuckDB
+(PyPI: `duckdb`, `pyarrow`). It takes about 15 seconds.
+
+```sh
+python3 widening.py ./iceblood
+```

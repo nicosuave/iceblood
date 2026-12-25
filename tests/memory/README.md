@@ -23,3 +23,10 @@ python tests/memory/order_by.py ./iceblood [SEED [ROUNDS [ROWS]]]
 
 `order_by.py` sorts random rows by random keys under limits from 120 MB, with and without `LIMIT` and `OFFSET`, to CSV and through
 `COPY` to Parquet, and compares the rows and their order with DuckDB. It prints how many of the queries spilled. 30 queries take 90 s.
+
+```sh
+sudo python tests/memory/pressure.py ./iceblood SEED SECONDS [CACHE_MB LIMIT_MB]
+```
+
+`pressure.py` runs a server in a memory cgroup, 1,500 MB by default, beside a process that keeps taking and freeing most of what is left, and
+compares the answers of random queries with DuckDB's. It fails if an answer differs, or if a query fails because the system killed an engine.
