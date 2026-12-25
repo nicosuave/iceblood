@@ -63,15 +63,23 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Performance and tuning](performance.md) | Diagnosing slow queries, table layout, predicates that prune, `EXPLAIN ANALYZE`, caching, and memory |
 | [Tracing](tracing.md) | OpenTelemetry traces over OTLP: spans, trace context, privacy, and configuration |
 
-## Internals
+## Reference
 
 | Page | Description |
 |---|---|
 | [Architecture](architecture.md) | Engine design with source links: metadata, adaptive planning, scan scheduling, execution, memory, commits, the server, and the package map |
+| [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
 | [Writing a table source](table-sources.md) | Adding a table format: the contract for `ATTACH`, schema, file lists, statistics, and deletion vectors, with a reference implementation |
+| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
+| [Benchmark methodology](benchmarks/methodology.md) | Engine versions, machines, settings and commands of every benchmark, and what favors iceblood |
+
+<!-- the site ends here -->
+
+## Development
+
+| Page | Description |
+|---|---|
 | [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
 | [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
-| [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
-| [Benchmarks](benchmarks/tpch-sf10.md) | TPC-H, TPC-DS, layout, and concurrent stream benchmark reports |
 | [Research](research.md) | Engine optimization tracker and technique notes |
 | [Original design](design.md) | Initial design document written before implementation |
