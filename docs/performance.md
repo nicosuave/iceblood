@@ -301,6 +301,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `kept-values` | Medians, other quantiles, `max(x, n)` and `min(x, n)` by group take their values from the hash aggregation, which keeps them in memory, instead of from the sorted rows |
 | `key-runs` | Keys of a join are several intervals to the scans still to come, not one from the least to the greatest |
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
+| `late-extremes` | The text that `arg_min`, `arg_max` or an ordered `first` and `last` give is read once a grouping has found the rows |
 | `late-joins` | The first rows of an order are found before the joins that only add columns to them |
 | `late-texts` | Texts that a join is on beside a unique number are compared once that has found the row |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
