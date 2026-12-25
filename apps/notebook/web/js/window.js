@@ -1,6 +1,7 @@
 // The notebook's page: draws what the window presents on a canvas, passes it events, and carries messages between it and the
 // engine in engine.js.
 import { Canvas } from './canvas.js'
+import { FILES } from './host.js'
 
 const canvas = document.querySelector('canvas')
 const encoder = new TextEncoder()
@@ -30,6 +31,7 @@ function lend(bytes, body) {
 // The engine. One that is to stop, or that stopped by itself, is replaced by a new one, as a query can't be interrupted.
 const engine = {
   setup: [],
+  files: [],
   worker: null,
   waiting: [],
   ready: false,
@@ -42,6 +44,7 @@ const engine = {
     w.onmessage = ({ data }) => {
       if (w !== this.worker) return
       if (data.said) {
+        if (!this.ready) for (const file of this.files.slice(this.sent)) w.postMessage({ op: 'add', file })
         this.ready = true
         for (const json of this.waiting.splice(0)) w.postMessage({ op: 'ask', json })
         lend(data.said, (at, n) => api.notebook_hear(page, at, n, now()))
@@ -52,7 +55,8 @@ const engine = {
       else this.replace()
     }
     w.onerror = (e) => this.wrong(e.message ?? 'the worker could not start')
-    w.postMessage({ op: 'open', setup: this.setup })
+    this.sent = this.files.length
+    w.postMessage({ op: 'open', setup: this.setup, files: this.files })
   },
 
   // Answers for the engine, as one that is stopped can't.
@@ -76,6 +80,15 @@ const engine = {
     console.error(what)
     lend(encoder.encode(`The engine can't start: ${what}`), (at, n) => api.notebook_wrong(page, at, n))
     draw.soon()
+  },
+
+  // Makes a file readable for the engine, and returns the URL that it reads it at.
+  add(blob) {
+    let name = blob.name
+    for (let i = 2; this.files.some(([n]) => n === name); i++) name = blob.name.replace(/(\.|$)/, `_${i}$1`)
+    this.files.push([name, blob])
+    if (this.ready) this.worker.postMessage({ op: 'add', file: [name, blob] })
+    return FILES + encodeURIComponent(name)
   },
 
   ask(json) {
@@ -217,23 +230,50 @@ function listen() {
     draw.soon()
   })
   addEventListener('resize', () => fit())
+  addEventListener('dragover', (e) => e.preventDefault())
+  addEventListener('drop', (e) => {
+    e.preventDefault()
+    show(e.dataTransfer.files)
+  })
+  // Another link in the same tab.
+  addEventListener('hashchange', () => linked() !== null && location.reload())
 }
+
+function show(files) {
+  for (const file of files) lend(encoder.encode(engine.add(file)), (p, n) => api.notebook_dropped(page, p, n))
+  draw.soon()
+}
+
+const chooser = Object.assign(document.createElement('input'), { type: 'file', multiple: true, accept: '.parquet,.csv,.tsv,.txt,.json,.jsonl,.ndjson,.gz,.zst' })
+chooser.onchange = () => {
+  show(chooser.files)
+  chooser.value = ''
+}
+
+// The notebook in the page's address: `#sql=`, which servers don't see, or `?sql=`.
+const linked = () => new URLSearchParams(location.hash.slice(1)).get('sql') ?? new URLSearchParams(location.search).get('sql')
+const linkTo = (text) => `${location.origin}${location.pathname}#sql=${encodeURIComponent(text)}`
+const copy = (text) => navigator.clipboard?.writeText(text).catch(console.error)
 
 async function open() {
   // The text has to be measured with the fonts that it is drawn in.
   await document.fonts.ready
   const [{ notebook, setup }, module] = await Promise.all([load('./sample.json', 'json'), WebAssembly.compileStreaming(fetch(new URL('./window.wasm', import.meta.url)))])
-  const text = load(notebook, 'text')
+  const given = linked()
+  const text = given ?? load(notebook, 'text')
   const env = {
     ...surface.imports(),
     notebook_ask: (p, n) => engine.ask(decoder.decode(bytesAt(p, n))),
-    notebook_copy: (p, n) => navigator.clipboard?.writeText(decoder.decode(bytesAt(p, n))).catch(console.error),
+    notebook_copy: (p, n) => copy(decoder.decode(bytesAt(p, n))),
+    notebook_link: (p, n) => copy(linkTo(decoder.decode(bytesAt(p, n)))),
+    notebook_keep: (p, n) => engine.setup.push(decoder.decode(bytesAt(p, n))),
+    notebook_pick: () => chooser.click(),
   }
   api = (await WebAssembly.instantiate(module, { env })).exports
   api.__wasm_call_ctors?.()
   surface.fit(1)
   const dark = matchMedia('(prefers-color-scheme: dark)').matches
-  const [name, body] = [encoder.encode(notebook), encoder.encode(await text)]
+  const [name, body] = [encoder.encode(given === null ? notebook : 'query.sql'), encoder.encode(await text)]
   page = lend(name, (a, n) => lend(body, (b, m) => api.notebook_open(surface.width, surface.height, dark, a, n, b, m)))
   listen()
   send(13, 0, 0, 0)

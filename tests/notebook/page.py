@@ -1,7 +1,8 @@
 """page.py DIR: opens what apps/notebook/web/build.sh wrote to DIR in Chromium, with JSPI and without it, and checks that a
-notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, and that the
-sidebar lies over the page of a narrow window. Needs playwright. CHROMIUM names another browser than playwright's own."""
+notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, that
+the sidebar lies over the page of a narrow window, and that a file and a link open. Needs playwright. CHROMIUM names another browser than playwright's own."""
 import functools,http.server,json,os,sys,threading
+from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self,*a): pass
@@ -53,6 +54,12 @@ with sync_playwright() as pw:
             page.mouse.click(24,20); page.mouse.move(200,790); page.wait_for_timeout(500); check('the sidebar opens in a narrow window',page.screenshot(clip=body)!=closed)
             page.keyboard.press('Escape') if how=='Escape' else page.mouse.click(375,500)
             page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot(clip=body)==closed)
+        # A file of the user's own, by the button's chooser, and a link to a cell.
+        page.set_viewport_size({'width':1360,'height':900}); page.wait_for_timeout(500); done=len(said('Done'))
+        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.wait_for_timeout(300); page.mouse.click(272,96); until('Done',done+2)
+        own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
+        page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
+        check('a link opens its cells',len(said('Done'))==2 and not errors)
         page.close()
     b.close()
 print(bad,'bad'); sys.exit(bad>0)

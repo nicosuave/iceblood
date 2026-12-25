@@ -4,12 +4,14 @@ import { Session, compile } from './iceblood.js'
 let session
 
 const work = {
-  // `setup` are statements that make the tables of the notebook. Those that fail don't keep the others from working.
-  async open({ setup }) {
+  // `files` are pairs of a name and a File. `setup` are statements that make the tables of the notebook. Those that fail don't keep the others from working.
+  async open({ setup, files }) {
     session = await Session.open(await compile(), { memory: 1500, cache: 200 })
+    for (const file of files) session.addFile(...file)
     for (const sql of setup) await session.query(sql).catch((e) => console.error(e))
     session.attend((bytes) => postMessage({ said: bytes }, [bytes.buffer]))
   },
+  add: ({ file }) => session.addFile(...file),
   ask: ({ json }) => session.ask(json),
 }
 

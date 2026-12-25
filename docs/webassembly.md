@@ -73,7 +73,9 @@ apps/notebook/web/build.sh dist/demo   # needs Blood 0.0.22 too, as above
 - **Sample**: `sample.json` names the notebook that opens and the statements that run before it, such as `ATTACH` or `CREATE TEMP VIEW`. Its cells run when they first scroll into view, so opening the page doesn't download what the whole notebook reads.
 - **Results**: As on the desktop, the window fetches blocks of a result as Arrow record batches from the worker, which keeps the whole result.
 - **Stop**: Ends the worker and starts another one, without the session's variables and temporary tables. Results that were only partly in the window keep their first 10,000 rows.
-- **Not available**: Notebook files, version history, export, import, and changes to a catalog. Edits are lost when the page closes.
+- **Own files**: *Open file* in the sidebar, or a drop on the page, makes a temporary view of a Parquet, CSV, or JSON file, named after it. The engine reads ranges of the file in the browser; nothing is uploaded.
+- **Links**: *Copy link* in a cell's menu copies an address with the cell and what it reads, as `#sql=` and percent-encoded text, which servers don't see. `?sql=` works too. The page then opens with these cells instead of the sample notebook, after the statements of `sample.json`, and runs them.
+- **Not available**: Notebook files, version history, export, and changes to a catalog. Edits are lost when the page closes.
 
 ## Performance
 
