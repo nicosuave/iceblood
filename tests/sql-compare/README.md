@@ -19,6 +19,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `many_files_mk.py`: 20,000 files (one is real) to time planning.
 - `suite_cmp.py BIN QUERIES LAKE PARQUET`, `suite_ab.py QUERIES LAKE BIN_A BIN_B`: TPC-H and TPC-DS answers and times.
 - `left_out.py BIN SEED N`: `<>` on whole numbers, dates and decimals, which the scan applies itself, beside ranges, sets and join keys. Makes its own file.
+- `passed_bounds.py BIN SEED N`: filters and join keys on columns equal to a window's partition key, `MIN` and `MAX` over joins and unions, and the first groups of a `UNION ALL`, against DuckDB. Makes its own files.
 - `sorted_keys.py BIN SEED N`: joins with few and many keys far apart, and sums, extremes and filtered counts by key with nulls that start late, on tables in and out of the key's order. Makes its own files.
 - `twin_texts.py BIN SEED N`: `regexp_replace`, `MIN` and `MAX` over texts that often repeat one of the rows before or its host, some of them long, broken over lines or past ASCII. Makes its own file.
 - `text_looks.py BIN SEED N`: conditions over several text columns of which one drops nearly all rows, equality, `IN`, prefixes and ranges with texts of the table, counts of a column, and `length`, `strlen`, `=` and `<>` of texts without a dictionary. Makes its own file.
@@ -52,7 +53,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `few_rows.py BIN SEED N`: joins with a table of up to 90 rows, or a query over one, on `LIKE`, `contains`, ranges, `OR` and computed conditions, and filters of many `LIKE`s, against DuckDB, with and without `--without few-rows`.
 - `streamed_left.py BIN SEED N`: `COPY` of a table left joined to a grouping of itself, whose filters are the same, wider or narrower, against DuckDB, with `--without turned` and under a memory limit that the left side exceeds.
 - `repeated.py BIN SEED N`: random queries that write the same grouping out twice, or almost, against DuckDB. Needs the tables of mk.py.
-- `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py.
+- `twins.py BIN SEED N`: random queries that compare rows with an aggregate over like rows, against DuckDB. Needs the tables of mk.py. A build of `tiny.sh` looks kept rows up in sets of more than two keys.
 
 - `fulltop.py BIN SEED N`: random full joins and top-N lists by text, against DuckDB.
 - `tpcds_sf10_mk.py`: TPC-DS at SF10, in lake/ds10.
