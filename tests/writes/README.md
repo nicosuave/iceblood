@@ -12,6 +12,9 @@
   the end. With `--catalog` the catalog needs a namespace `default`.
 - `whole_files.py ICEBLOOD SEED TABLES`: random `DELETE`s that take out whole files, compared with DuckDB. Each is tried
   with the data files moved away first, as metadata alone decides on most such files.
+- `listed_twice.py ICEBLOOD SEED ROUNDS`: tables whose snapshots list a data file more than once, and files that another
+  writer's position deletes leave empty, through `DELETE`, `UPDATE` and compaction in sessions that read them before. Compared
+  with a model. Statements on entries that lost different rows may be refused.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
 - `inserts_large.py ICEBLOOD [SEED [ROUNDS [ROWS]]]`: rows of random queries, more than a row group holds, inserted with
