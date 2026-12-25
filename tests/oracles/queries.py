@@ -72,6 +72,13 @@ class KnownSub(SubE):
         return self.fold(got, *(a.eval(row) for a in self.args))
 
 
+def narrowed(q, more):
+    """`q` with one more condition."""
+    n = copy.copy(q)
+    n.where = E('bool', '({0} and {1})', [q.where, more], both) if q.where else more
+    return n
+
+
 class KnownSubs:
     """Makes subqueries for a Gen whose expressions Python has to evaluate."""
     def __init__(self, m): self.m, self.r = m, m.r
@@ -103,8 +110,13 @@ class KnownSubs:
         r, q, k = self.r, self.inner(scope), self.r.randrange(6)
         if not q: return Gen(r).simple(scope)
         if k == 0:
-            q.items, no = [Lit('int', 1)], r.random() < .5
-            return KnownSub('bool', '(not exists ({q}))' if no else 'exists ({q})', q, [], lambda got: bool(got) != no)
+            q.items = [Lit('int', 1)]
+            def exists(q, no): return KnownSub('bool', '(not exists ({q}))' if no else 'exists ({q})', q, [], lambda got: bool(got) != no)
+            one = exists(q, r.random() < .5)
+            if r.random() < .5: return one
+            # Two over the same rows, where one asks for more.
+            two = [one, exists(narrowed(q, Gen(r).simple(q.scope())), r.random() < .5)]
+            return E('bool', '({0} and {1})', r.sample(two, 2), both)
         if k == 1:
             q.items, o = [Agg('int', 'count(*)')], r.choice(['=', '>', '<'])
             return KnownSub('bool', f'(({{q}}) {o} {{0}})', q, [Lit('int', r.choice([0, 1, 2]))], lambda got, n: compare(o)(len(got), n))
@@ -187,6 +199,15 @@ class Maker:
     def filter(self, q, depth):
         s = self.about(q)
         if self.chance(.1): return E('bool', f"({{0}} is {self.r.choice(['', '', 'not '])}null)", [self.r.choice(s)])
+        plain = [c for c in s if c.kind in ('int', 'dec', 'date', 'ts', 'str')]
+        if plain and self.chance(.12):
+            # What statistics of files, row groups and pages answer: a column, or something that rises with it, among values or in a range.
+            c, r = self.r.choice(plain), self.r
+            f = r.choice(['{0}'] + {'int': ['({0} + 1)', '(2 - {0})'], 'dec': ['({0} + 1)'], 'date': ["date_trunc('month', {0})::date"], 'ts': ["date_trunc('day', {0})::timestamp"], 'str': ['substr({0}, 1, 2)']}[c.kind])
+            n = r.choice([2, 3, 5])
+            # The values go through the same function, so that some rows have them.
+            text = ', '.join(f.replace('{0}', f'{{{i + 1}}}') for i in range(n))
+            return E('bool', f'({f} in ({text}))' if self.chance(.6) else f"({f} between {f.replace('{0}', '{1}')} and {f.replace('{0}', '{2}')})", [c] + [self.gen.constant(c.kind) for _ in range(n)])
         if self.chance(.12):
             # What makes something of a NULL, and a condition that holds for that.
             c, r = self.r.choice(s), self.r
@@ -315,7 +336,10 @@ class Maker:
         k = r.randrange(4)
         if k == 0:
             q.items = [Lit('int', 1)]
-            return SubE('bool', r.choice(['exists ({q})', '(not exists ({q}))']), q)
+            def exists(q): return SubE('bool', r.choice(['exists ({q})', '(not exists ({q}))']), q)
+            if self.chance(.5): return exists(q)
+            # Two over the same rows, where one asks for more.
+            return E('bool', '({0} and {1})', r.sample([exists(q), exists(narrowed(q, plain.simple(q.scope())))], 2))
         if k == 3:
             q.items = [Agg('int', 'count(*)')]
             return SubE('bool', f"(({{q}}) {r.choice(['=', '>', '<'])} {{0}})", q, [Lit('int', r.choice([0, 1, 2]))])
