@@ -10,10 +10,12 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 | `fallback.py DIR` | Rewrites Parquet files to force dictionary fallback; used by `bench make --rewriter` for the `fallback` layout |
 | `rank.py RESULT.md` | Ranks the queries of a `bench run` by latency ratio per baseline |
 | `summary.py [RESULT.md..]` | Geometric mean times per engine from a page's per-query results: the tables of the README and `docs/benchmarks` |
+| `laptop.py RUNS.csv [PEAKS.csv]` | Totals, speedups, spread between rounds and per-query times of the laptop reports, from every timed run |
 | `concurrent.py ENGINE STREAMS` | TPC-H throughput with concurrent query streams, with result verification and bytes read |
 | `clients.py ENGINE MIX CLIENTS..` | Throughput, latency percentiles, CPU use and memory with many clients that repeat short queries or TPC-H, on `iceblood serve` or one DuckDB process, with result verification |
 | `group_phases.py BIN CLICKHOUSE FILES` | Core-ms by phase (decode, probe, stage, merge) of ClickBench groupings in iceblood and ClickHouse, from `perf` call stacks |
 | `conditions.py SUITE LAKE` | Cold latency vs. DuckDB across table sources (Iceberg, Parquet) and metadata cache states |
+| `warm.py SUITE LAKE` | Repeated queries in one process vs. DuckDB with its metadata and data caches |
 | `cold_builds.py ROUNDS QUERIES NAME=BINARY... [duck]` | Cold-process TPC-DS latency, CPU time, requests and bytes of several builds, interleaved, and of DuckDB with warm metadata |
 | `hangs.py ICEBLOOD LAKE..` | Runs all TPC queries repeatedly with a time limit; reports runs that don't end, fail or change their result |
 | `duckdb_versions.py SUITE LAKE_DIR NAME=PYTHON..` | Latency of several DuckDB versions over local Parquet files, without httpfs |
@@ -36,6 +38,8 @@ python3 tests/benchmark/pin.py s3root/lake/tpcds-sf10-plain &
 python3 tests/benchmark/rank.py tpcds.md
 ```
 
+- `s3sim` answers `If-None-Match` with 304, as S3 does, so a static catalog on it sends unchanged tables once. Builds before December 25, 2026
+  sent them each time.
 - Unset `HTTPS_PROXY`, or store requests may go through the proxy.
 - Pass a native DuckDB binary with `--duckdb`: PyPI's `duckdb` command is a Python wrapper that adds interpreter startup to every process.
 - Don't compile or run tests on the host during a measurement.

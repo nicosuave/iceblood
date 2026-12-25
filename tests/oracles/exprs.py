@@ -6,7 +6,7 @@ import math
 import re
 import struct
 
-from values import D, KINDS, NESTED, UTC, literal, maybe, of_type
+from values import D, KINDS, NESTED, UTC, Span, literal, maybe, of_type
 
 BY_KIND = {}
 for _t, _k in KINDS.items(): BY_KIND.setdefault(_k, []).append(_t)
@@ -77,6 +77,7 @@ def key(x):
     if isinstance(x, str): return x.encode()
     if isinstance(x, (list, tuple)): return [(1,) if y is None else (0, key(y)) for y in x]
     if isinstance(x, dict): return [(1,) if y is None else (0, key(y)) for y in x.values()]
+    if isinstance(x, Span): return (0, x.length())
     if isinstance(x, (int, D)): return (0, x)
     return x
 
@@ -133,6 +134,13 @@ def arithmetic(op):
     def f(a, b):
         if isinstance(a, float) or isinstance(b, float): a, b = float(a), float(b)
         return {'+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b}[op]()
+    return strict(f)
+
+
+def later(sign):
+    def f(a, b):
+        if b.months: raise CantEvaluate('months later')
+        return a + sign * dt.timedelta(days=b.days, microseconds=b.micros)
     return strict(f)
 
 
@@ -236,10 +244,17 @@ class Gen:
         if kind == 'dbl':
             return r.choice([
                 lambda: Sum(kind, '({0} ' + (o := r.choice('+-*')) + ' {1})', [go('dbl'), go(r.choice(['dbl', 'int']))], arithmetic(o)),
+                lambda: E(kind, '{0}[1]', [go('dlist')], strict(lambda a: a[0] if a else None)),
                 lambda: E(kind, '(-{0})', [go('dbl')], strict(lambda a: -a)), lambda: E(kind, 'abs({0})', [go('dbl')], strict(abs)),
                 lambda: E(kind, '{0}::double', [go(r.choice(['int', 'dec']))], strict(float)), lambda: E(kind, '({0} / {1})', [go('int'), go('int')]),
                 lambda: E(kind, 'list_sum(list_transform([1::double, 2], lambda y: y * {0} + {1}))', [go('dbl'), go('dbl')], strict(lambda a, b: (a + b) + (2 * a + b))),
                 lambda: E(kind, 'floor({0})', [go('dbl')], strict(lambda a: a if math.isinf(a) or a != a else float(math.floor(a))))])()
+        if kind == 'span':
+            return r.choice([lambda: E(kind, '({0} - {1})', [go('ts'), go('ts')], strict(lambda a, b: Span(0, 0, (a - b) // dt.timedelta(microseconds=1)))),
+                             lambda: E(kind, '({0} + {1})', [go('span'), go('span')], strict(lambda a, b: Span(a.months + b.months, a.days + b.days, a.micros + b.micros))),
+                             lambda: E(kind, '({0} * {1})', [go('span'), Lit('int', r.choice([-1, 0, 2, 3]))], strict(lambda a, b: Span(a.months * b, a.days * b, a.micros * b))),
+                             lambda: E(kind, '(-{0})', [go('span')], strict(lambda a: Span(-a.months, -a.days, -a.micros))),
+                             lambda: E(kind, '(to_' + (u := r.choice(['hours', 'days', 'minutes'])) + '({0} % 50))', [go('int')], strict(lambda a: Span(0, 0, dt.timedelta(**{u: remainder(a, 50)}) // dt.timedelta(microseconds=1))))])()
         if kind == 'dec':
             return r.choice([lambda: E(kind, '({0} ' + (o := r.choice('+-')) + ' {1})', [go('dec'), go(r.choice(['dec', 'int']))], arithmetic(o)),
                              lambda: E(kind, '(-{0})', [go('dec')], strict(lambda a: -a)), lambda: E(kind, 'abs({0})', [go('dec')], strict(abs))])()
@@ -261,9 +276,11 @@ class Gen:
                              lambda: E(kind, '{0}::date', [go('ts')], strict(lambda a: a.date())), lambda: E(kind, '{0}::date', [go('tz')], strict(lambda a: local(a).date())),
                              lambda: E(kind, "date_trunc('month', {0})::date", [go('date')], strict(lambda a: a.replace(day=1)))])()
         if kind == 'ts':
-            return r.choice([lambda: E(kind, '{0}::timestamp', [go('tz')], strict(local)), lambda: E(kind, '{0}::timestamp', [go('date')], strict(lambda a: dt.datetime.combine(a, dt.time(0)))),
+            return r.choice([lambda: E(kind, '({0} ' + (o := r.choice('+-')) + ' {1})', [go('ts'), go('span')], later(1 if o == '+' else -1)),
+                             lambda: E(kind, '{0}::timestamp', [go('tz')], strict(local)), lambda: E(kind, '{0}::timestamp', [go('date')], strict(lambda a: dt.datetime.combine(a, dt.time(0)))),
                              lambda: E(kind, "date_trunc('day', {0})::timestamp", [go('ts')], strict(lambda a: a.replace(hour=0, minute=0, second=0, microsecond=0))),
                              lambda: E(kind, '({0} + interval ' + str(n := r.randrange(1, 50)) + ' hours)', [go('ts')], strict(lambda a: a + dt.timedelta(hours=n)))])()
+        if kind == 'dlist': return r.choice([lambda: E(kind, '[{0}, {1}]', [go('dbl'), go('dbl')], lambda a, b: [a, b]), lambda: E(kind, 'list_reverse({0})', [go('dlist')], strict(lambda a: a[::-1]))])()
         if kind == 'tz':
             return r.choice([lambda: E(kind, '{0}::timestamptz', [go(r.choice(['ts', 'date']))], strict(lambda a: instant(a if isinstance(a, dt.datetime) else dt.datetime.combine(a, dt.time(0))))),
                              lambda: E(kind, "date_trunc('day', {0})", [go('tz')], strict(lambda a: instant(local(a).replace(hour=0, minute=0, second=0, microsecond=0)))),
@@ -303,7 +320,7 @@ class Gen:
     def simple(self, scope, d=0):
         """One condition on values."""
         r = self.r
-        x = self.any(scope, d, ['int', 'int', 'dbl', 'dec', 'str', 'str', 'date', 'ts', 'uuid', 'time', 'blob', 'ilist', 'slist', 'struct', 'tz', 'tz', 'lists', 'structs'])
+        x = self.any(scope, d, ['int', 'int', 'dbl', 'dec', 'str', 'str', 'date', 'ts', 'uuid', 'time', 'blob', 'ilist', 'slist', 'struct', 'tz', 'tz', 'lists', 'structs', 'dlist', 'span'])
         kind = x.kind
         # A number may be compared with one of another type.
         other = lambda: self.of(scope, r.choice(['int', 'dbl', 'dec']) if kind in ('int', 'dbl', 'dec') and self.chance(.2) else kind, d if self.chance(.5) else 0)
@@ -325,4 +342,5 @@ class Gen:
             f = {'contains': lambda a, b: b in a, 'starts_with': str.startswith, 'ends_with': str.endswith}
             return E('bool', (o := r.choice(list(f))) + '({0}, {1})', [x, self.of(scope, 'str', 0)], strict(f[o]))
         if kind == 'ilist': return E('bool', 'list_contains({0}, {1})', [x, self.of(scope, 'int', 0)], lambda a, b: None if a is None else False if not a else None if b is None else any(y == b for y in a))
+        if kind == 'dlist' and self.chance(.5): return E('bool', 'list_contains({0}, {1})', [x, self.of(scope, 'dbl', 0)], lambda a, b: None if a is None else False if not a else None if b is None else any(y is not None and key(y) == key(b) for y in a))
         return E('bool', '({0} ' + (o := r.choice(['=', '<', '>='])) + ' {1})', [x, other()], compare(o))

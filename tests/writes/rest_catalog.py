@@ -11,6 +11,7 @@ import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
 from urllib.parse import quote,unquote,urlsplit
 import boto3
+import pyiceberg.table.update as updates
 from pyiceberg.schema import Schema
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.sorting import SortOrder
@@ -18,6 +19,7 @@ from pyiceberg.table.metadata import TableMetadataV3,new_table_metadata
 from pyiceberg.table.update import update_table_metadata
 from pyiceberg.table import CommitTableRequest
 # PyIceberg knows version 3 but refuses to write it, for want of row ids, which numbered() keeps.
+updates.SUPPORTED_TABLE_FORMAT_VERSION=3
 if 'model_dump_json' in vars(TableMetadataV3): del TableMetadataV3.model_dump_json
 def numbered(m): return m if m.format_version<3 else m.model_copy(update={'next_row_id':max([0,m.next_row_id or 0]+[(x.first_row_id or 0)+(x.added_rows or 0) for x in m.snapshots])})
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
@@ -50,7 +52,7 @@ def odd(u,d):
     return (u.replace('.metadata.json','.gz.metadata.json') if how=='gz' else u+'.gz' if how=='old gz' else u),b
 CFG={'s3.endpoint':S3,'s3.access-key-id':'test','s3.secret-access-key':'test','s3.path-style-access':'true','client.region':'us-east-1'}
 class H(BaseHTTPRequestHandler):
-    protocol_version='HTTP/1.1'; wbufsize=-1
+    protocol_version='HTTP/1.1'; wbufsize=-1; disable_nagle_algorithm=True
     def log_message(s,*a): pass
     def out(s,code,obj=None,tag=''):
         b=b'' if obj is None else (obj if isinstance(obj,bytes) else json.dumps(obj).encode())

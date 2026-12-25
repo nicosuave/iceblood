@@ -60,6 +60,7 @@ sql-compare/window_carries.py 1 8
 sql-compare/month_frames.py 1 80
 sql-compare/computed_prefixes.py 1 60
 sql-compare/whole_quantiles.py 1 100
+sql-compare/counted_quantiles.py 1 60
 sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
@@ -84,6 +85,7 @@ sql-compare/witness.py 1 100
 sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/dimensions.py 1 150
+sql-compare/planning.py 1
 sql-compare/turned.py 1 100
 sql-compare/best_groups.py 1 100
 sql-compare/complete_groups.py 1 100

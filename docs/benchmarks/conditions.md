@@ -39,6 +39,25 @@ Versions: iceblood 0a1d2951 (SF10) and baaf653e (SF1), DuckDB 2.0.1 · [Methodol
 - **830febf8 (#1053) at SF1**, the same comparison, 2026-12-25, three rounds: 0.99x (47) / 1.21x (26), excluding startup 1.06x (39) / 1.31x (12), incl. `CREATE VIEW` 2.43x (0) /
   2.97x (0). Alternating runs credit about 1.02x on Iceberg and on Parquet to #1033 (connections sized by the number of tables) and #1053 (small join inputs read together).
   Many queries are within 5%, so the number of slower ones changes by several between runs.
+- **e5623265 (#1108) at SF10**, against DuckDB 2.0.1 on Parquet with both metadata caches, 2026-12-25, 3 cores for each engine, three rounds of TPC-H and two of TPC-DS:
+
+  | iceblood on | TPC-H, Iceberg | TPC-H, Parquet | TPC-DS, Iceberg | TPC-DS, Parquet |
+  |---|---:|---:|---:|---:|
+  | Cold | 1.42x (0) | 1.41x (0) | 1.48x (6) | 1.54x (2) |
+  | Cold, excluding startup | 1.45x (0) | 1.44x (0) | 1.53x (3) | 1.59x (2) |
+  | Cold, incl. `CREATE VIEW` | 1.62x (0) | 1.61x (0) | 2.10x (0) | 2.18x (0) |
+
+  Slower on Iceberg: Q41 (0.67x), Q62 (0.94x), Q42 (0.96x), Q83 (0.98x), Q21 and Q33 (0.99x), which are short and wait for metadata. Before #1100, TPC-DS Q25 (0.74x) read its
+  fact tables twice, and before #1108, TPC-H Q20 (0.97x) left the link idle while it scanned the small tables.
+- **The same build at SF10, warm**: each query four times in one process, iceblood on Iceberg and DuckDB 2.0.1 on Parquet with both metadata caches, default data caches in both
+  (a quarter of 15 GiB; DuckDB's external file cache, which validates its entries), 3 cores for each engine, one round:
+
+  | | TPC-H | TPC-DS |
+  |---|---:|---:|
+  | Second run | 2.10x (0), 10.4 s against 21.4 | 2.17x (0), 21.5 s against 50.5 |
+  | Best of the third and fourth | 5.11x (0), 4.0 s against 19.8 | 3.28x (0), 14.7 s against 49.1 |
+
+  From the third run on, iceblood has decompressed pages in memory. Reproduction: `warm.py` in [tests/benchmark](../../tests/benchmark/README.md).
 - **e34372db at SF1, cold and with metadata read beforehand**, against DuckDB 2.0.1 on Parquet with both metadata caches, three rounds:
 
   | iceblood on | Iceberg | Parquet |

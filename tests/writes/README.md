@@ -18,6 +18,8 @@
 - `collated_columns.py ICEBLOOD SEED TABLES`: tables whose text columns have a collation, with changes, partitions and sort orders
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
+- `sizes.py ICEBLOOD SEED TABLES`: tables with random limits for row groups, pages and dictionaries, filled, changed and compacted. Every page
+  header is read and held against the limits, and PyArrow, DuckDB and PyIceberg read the rows. Ten tables take a minute.
 - `comments.py ICEBLOOD BUCKET`: `COMMENT ON` in the REST catalog below, which it starts, read back by PyIceberg.
 - `name_case.py ICEBLOOD BUCKET`: tables, views and namespaces of that catalog whose names have capitals, read and changed by names in another case.
 - `returning.py ICEBLOOD`: changes with `RETURNING` and with queries named before them, compared with DuckDB.
@@ -54,6 +56,8 @@
 - `writers_random.py ICEBLOOD SEED`: random statements of six writers at once on one table. Every snapshot must have the
   rows that DuckDB gets from the same statements in the order of the snapshots. `writers_random.py ICEBLOOD appends`:
   `UPDATE`s of 3 million rows beside `INSERT`s into another partition, for comparing two builds.
+- `many_commits.py ICEBLOOD [COMMITS [KIND.. [--catalog]]]`: how the time of one-row `DELETE`, `UPDATE`, `MERGE` and `INSERT` grows with the
+  commits before them, in versions 2 and 3, with the rows compared with a model. 720 commits of each take about a minute.
 - `metadata_costs.py ICEBLOOD [starve] [manifests] [converge] [clustering]`: an `UPDATE` beside appends to another partition,
   manifests read by a one-row `DELETE`, compactions one after the other, and a query before and after `rewrite_manifests`.
   Prints what it measured. `manifests` and `clustering` need `strace`; `starve` takes up to three minutes, the rest seconds.

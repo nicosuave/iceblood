@@ -93,13 +93,17 @@ See [Table layout](performance.md#table-layout) for how to choose a partitioning
 
 ### Table properties
 
-Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Properties that iceblood does not use are stored for other engines.
+Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Properties that iceblood does not use are stored for other engines. That includes `write.parquet.compression-level` (Zstd has one level here) and `write.parquet.page-version` (pages are v1). Sizes must be positive integers, at most 2147483647 except for file sizes, as Iceberg's Java library requires.
 
 | Property | Default | Effect |
 |---|---|---|
 | `format-version` | `2` | Iceberg format version. Can only be raised |
 | `write.target-file-size-bytes` | `536870912` | Target size of data files |
+| `write.parquet.row-group-size-bytes` | none | Maximum encoded size of a row group. Row groups also end at 262,144 rows, and none is cut below 100 rows. With `write.parquet.row-group-size-track-uncompressed`, the size before compression counts |
+| `write.parquet.page-size-bytes`, `write.parquet.page-row-limit` | `1048576`, `16384` | Maximum size of a data page before compression, and its maximum rows |
+| `write.parquet.dict-size-bytes` | `1048576` | Maximum size of a dictionary. Dictionaries also have at most 65,536 values |
 | `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `lz4` is Parquet's `LZ4_RAW`, which Trino 484 can't read. `brotli` falls back to `zstd` |
+| `write.delete.parquet.*` | those of data files | The codec and the sizes above for position delete files |
 | `write.parquet.bloom-filter-enabled.column.<name>` | `false` | [Bloom filter](performance.md#bloom-filters) for a column. Also `write.parquet.bloom-filter-fpp.column.<name>` (`0.01`) and `write.parquet.bloom-filter-max-bytes` (1 MiB per row group and column) |
 | `write.parquet.shred-variants` | `true` for tables created with a `VARIANT` column | [Shredding](sql.md#storage-shredding-and-arrow) |
 | `iceblood.parquet.delta-encodings` | `true` | `false` for Spark's vectorized reader before Iceberg 1.10 (integers) or 1.11 (strings) |
@@ -157,7 +161,7 @@ TRUNCATE sales.regions;
 ```
 
 - **Several columns at once**: `SET (region, total) = ('uk', 0)` pairs columns with values, and `SET (a, b) = 0` gives one value to all of them.
-- **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
+- **Merge-on-read deletes**: Existing data files are not rewritten; deleted rows are recorded as position delete files (v2) or deletion vectors (v3). A new deletion vector replaces the earlier deletes of its data file. A new position delete file does so while they have at most 65,536 rows, and otherwise once there are 16 of them, so that the cost of a scan doesn't grow with the number of `DELETE`s. Updated rows are written to new data files (preserving v3 row IDs). Files with all rows deleted are dropped entirely, without reading them where partitions or column bounds show that the filter holds for every row.
 - **Memory**: Deleted positions are kept as Roaring bitmaps, and new row versions are encoded into row groups while the query runs. `MERGE` with an `ERROR` branch collects the new versions first, spilling past `--memory`. With `RETURNING` the changed rows must fit in memory.
 - **CTEs and `RETURNING`**: `INSERT`, `UPDATE`, `DELETE`, and `MERGE` support leading `WITH` CTEs and `RETURNING` clauses (returning post-change rows, or pre-delete rows for deletions; `MERGE` exposes `merge_action`).
 
