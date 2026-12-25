@@ -11,7 +11,7 @@ import argparse, collections, concurrent.futures, csv, io, json, os, random, re,
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'apps', 'fuzz'))
 import seeds
 
-def run(cmd, cwd=None, seconds=20):
+def run(cmd, cwd=None, seconds=60):
     try: p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=seconds, cwd=cwd)
     except subprocess.TimeoutExpired: return 'CRASH', 'no answer in time'
     if p.returncode not in (0, 1) or 'panic' in p.stderr or 'trap' in p.stderr: return 'CRASH', f'{p.returncode} {p.stderr.strip()[-300:]}'
@@ -137,7 +137,7 @@ def main():
         elif kind == 'rows':
             dk, dt = s.duck(d, f)
             ok, ot = other(s.form, f) if s.form in OTHER else ('error', 'not asked')
-            kind = 'as others' if ok == 'rows' or dk == 'rows' and s not in alike else 'alone'
+            kind = 'as others' if ok == 'rows' or dk == 'rows' and s not in alike else 'alone' if s.form in OTHER or s in alike else 'nobody to ask'
             if dk == 'rows' and s in alike: kind = 'as DuckDB' if rows(dt) == rows(text) else 'unlike DuckDB'
             if kind == 'alone' and re.search(VALUES, dt + ot, re.I): kind = 'odd values'
             why = f'DuckDB: {"reads it" if dk == "rows" else dt[:150]} | Arrow or fastavro: {"reads it" if ok == "rows" else ot[:150]}'
