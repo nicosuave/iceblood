@@ -1,10 +1,12 @@
 """upserted.py ICEBLOOD SEED ROUNDS: one server over a REST catalog while other processes commit upserts (data and equality deletes in one
 snapshot, by one or two columns, within partitions or not), rows, position deletes, updates, compactions, rollbacks and changes of columns, or put
-another table in the place of one. Queries read current and earlier snapshots, also while a commit is being made, and are compared with DuckDB. Checks
-what the server keeps: deleted keys to which later ones are added, and metadata on which it plans while it asks the catalog. Needs moto_server."""
+another table in the place of one, or tag and expire snapshots. Queries read current and earlier snapshots, also while a commit is being made, and
+are compared with DuckDB. Checks what the server keeps: deleted keys to which later ones are added, and metadata on which it plans while it asks the
+catalog. Needs moto_server.
+With PLACES=1 the catalog is one of S3 Tables, whose metadata files are read by their ends, and are odd: see odd() in ../writes/rest_catalog.py."""
 import os, random, sys, threading, time, urllib.error, urllib.request, uuid
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
-import unchanged as u
+import s3_tables, unchanged as u
 from pyiceberg.catalog.rest import RestCatalog
 from pyiceberg.manifest import (DataFile, DataFileContent, FileFormat, ManifestContent, ManifestEntry, ManifestEntryStatus, ManifestListWriterV2, ManifestWriterV2)
 from pyiceberg.table.refs import SnapshotRefType
@@ -31,7 +33,7 @@ class Table:
 
     def new(t):
         global made
-        t.part, t.n, t.old, t.key = R.random() < .4, t.n + 1, [], R.choice(["a::bigint", "a::bigint * 70000000000 - 900000000000000", "a::int"])
+        t.part, t.n, t.old, t.tags, t.key = R.random() < .4, t.n + 1, [], [], R.choice(["a::bigint", "a::bigint * 70000000000 - 900000000000000", "a::int"])
         t.cols, t.span, t.id = ["k", "w", "p", "v"], R.choice([3000, 60000, 300000]), 0
         made += 1
         w.run(f"drop table if exists {t.name}; create table {t.name} (k {'int' if 'int' in t.key.split('::')[1] and 'big' not in t.key else 'bigint'}, w varchar, p int, v bigint){' partitioned by (p)' if t.part else ''}")
@@ -109,7 +111,7 @@ class Table:
 
 
 def change(t):
-    kind = R.choice(["upsert"] * 9 + ["insert", "insert", "large", "delete", "delete", "update", "compact", "compact", "rename", "add", "replace", "back"])
+    kind = R.choice(["upsert"] * 9 + ["insert", "insert", "large", "delete", "delete", "update", "compact", "compact", "rename", "add", "replace", "back", "back", "tag", "tag", "expire"])
     run = lambda q: (w.run(q.replace("T ", t.name + " ")), db.execute(q.replace("T ", t.name + " ")))
     if kind == "upsert": t.upsert()
     elif kind == "insert": t.insert(R.choice([1, 30]))
@@ -130,6 +132,14 @@ def change(t):
         s, name, _ = R.choice(same)
         w.run(f"call system.set_current_snapshot('default.{t.name}', {s})")
         db.execute(f"create or replace table {t.name} as from {name}")
+    elif kind == "tag" and t.old:
+        x = R.choice(t.old)
+        w.run(f"alter table {t.name} create tag g{made} as of version {x[0]}"); t.tags.append((f"g{made}", x))
+    elif kind == "expire":
+        w.run(f"call system.expire_snapshots(table => 'default.{t.name}', older_than => timestamp '2099-01-01', retain_last => {R.choice([1, 2, 5])})")
+        left = {s.snapshot_id for s in lake.load_table(("default", t.name)).metadata.snapshots}
+        gone.extend((t.name, x) for x in t.old if x[0] not in left)
+        t.old = [x for x in t.old if x[0] in left]
     return kind
 
 
@@ -141,6 +151,7 @@ def question(ts):
         s, name, cols = R.choice(t.old)
         # An earlier snapshot is read by the names it had then.
         a, b, text = f"{t.name} at (version => {s})", name, cols[1]
+        if t.tags and R.random() < .5: tag, (s, name, cols) = R.choice(t.tags); a, b, text = f"{t.name} at (tag => '{tag}')", name, cols[1]
     x, i = o[0], R.randrange(t.span)
     some = R.choice(["", "", f" where p = {i % 3}", f" where v % 7 = {i % 7}", f" where {text} = 'w{i}'", f" where {text} < 'w4'", " where k is null", f" where k > {R.choice([0, i])}"])
     q = R.choice([f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select p, count(*), count(distinct k), count(distinct {text}) from T{some} group by p",
@@ -167,9 +178,10 @@ def compare(q, mine, *more):
 
 
 with u.store() as at:
-    w = u.World(at, os.path.abspath(sys.argv[1]), **R.choice([{}, {}, {"ETAG": "weak"}, {"ETAG": "none"}, {"KEYS": "3600"}]))
-    lake = RestCatalog("c", uri=f"http://127.0.0.1:{w.cat}")
-    kinds = []
+    if os.environ.get("PLACES"): w = s3_tables.Tables(at, os.path.abspath(sys.argv[1]), S3TABLES="yes", SNAPSHOTS=R.choice(["0", "150", "400"]), ODD=str(SEED))
+    else: w = u.World(at, os.path.abspath(sys.argv[1]), **R.choice([{}, {}, {"ETAG": "weak"}, {"ETAG": "none"}, {"KEYS": "3600"}]))
+    lake = RestCatalog("c", uri=f"http://127.0.0.1:{w.cat}{getattr(w, 'uri', '')}")
+    kinds, gone = [], []
     try:
         ts = [Table("t"), Table("s")]
         for t in ts: t.noted()
@@ -199,6 +211,11 @@ with u.store() as at:
                 try: want = truth(mine)
                 except duckdb.Error: continue
                 compare(q, want)
+            if gone and R.random() < .3:
+                name, x = R.choice(gone)
+                got = answer(f"select count(*), sum(v) from {name} at (version => {x[0]})")
+                if not str(got).startswith("error") and got != truth(f"select count(*), sum(v) from {x[1]}"): wrong += 1; print("BAD expired", x, got)
+        if hasattr(w, "uri"): print("loads, unchanged, places, refused:", w.counts())
     finally: w.close()
 print(f"seed {SEED}: {asked} queries, {raced} during a commit, {made} changes, {wrong} wrong")
 sys.exit(wrong > 0)

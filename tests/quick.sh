@@ -28,6 +28,7 @@ sql-compare/plain_keys.py 1 100
 sql-compare/window_limit.py 1 80
 sql-compare/windows.py 1 100
 sql-compare/window_keys.py 1 100
+sql-compare/stacked_windows.py 1 40
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
@@ -49,6 +50,7 @@ sql-compare/lists_apart.py 1 100
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
+sql-compare/far_keys.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
@@ -59,6 +61,7 @@ sql-compare/turned.py 1 100
 sql-compare/best_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
+sql-compare/wide_order.py 1 40
 sql-compare/pivoted.py 1 80
 scan-random/extremes.py 1 60
 sql-compare/unused_joins.py 1 200
@@ -84,6 +87,7 @@ sql-compare/range_joins.py 1 100
 sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
 sql-compare/some_groups.py 1 60
+sql-compare/first_joined.py 1 100
 expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
