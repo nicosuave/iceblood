@@ -24,6 +24,7 @@ that a few thousand rows take the code paths of large tables.
 | `joins` | An outer join is the inner join and the anti join padded with nulls; semi and anti join make up the left side |
 | `rewritten` | Wrapping expressions in equivalent ones that no rule removes changes nothing |
 | `windows` | A filter on the partition key gives the same above and below a window |
+| `repeats` | `DISTINCT` and `GROUP BY` with `count(*)` equal what Python makes of the rows below them |
 
 ## Generators
 
@@ -35,7 +36,8 @@ that a few thousand rows take the code paths of large tables.
   ASCII, dates, timestamps, times, UUIDs, blobs, lists and structs; few distinct ones, so that keys meet; nulls.
 - **Expressions** (`exprs.py`): SQL and Python for each, by the semantics of DuckDB. What Python can't tell, such as
   the case of letters outside ASCII, counts as "Python has no answer". Lambdas, `COLLATE NOCASE`, correlated subqueries.
-- **Queries** (`queries.py`): all joins, nested queries, CTEs, grouping sets, `FILTER`, windows, set operations. Sums of
+- **Queries** (`queries.py`): all joins, nested queries, CTEs, grouping sets, `FILTER`, windows, set operations,
+  pairs of `EXISTS` of which one implies the other, several groupings of one table under a `UNION ALL`. Sums of
   doubles are left out unless exact, and orders of windows name all columns, since both would depend on the order of rows.
 
 ## Reading the totals

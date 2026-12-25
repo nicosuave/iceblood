@@ -15,11 +15,11 @@ for n,(rows,few) in enumerate([(60000,7),(60000,300),(20000,2),(900,3),(0,3),(60
 K=["concat(a,'-',s)","a||'-'||b","s||u","'c'||a","a::varchar","concat(u,b)","concat(u,s,b)","strftime(d,'%Y-%m')","strftime(d,'%d')||u","o||'/'||a","concat(e,u)","concat(f,u)","upper(s)||b","lpad(b::varchar,3,'0')",
    "case when b>3 then concat(b,u) else u end","coalesce(a||s,'none')","concat(d,o)","left(s||u,2)","concat(a%3,u)","a||b||u||d||o"]
 P=['a','b','s','u','b%3','d','o','f','upper(u)']
-A=['count(*)','count(m)','sum(m)','min(m)','max(w)','avg(m)','avg(x)','sum(x)','min(s)','max(d)','sum(e)','avg(e)','count(*) filter (where m>0)','avg(m) filter (where m>90)','sum(x) filter (where b=1)','max(m) filter (where false)','count(distinct b)','bit_xor(id)','min(f)','avg(b)']
+A=['count(*)','count(m)','sum(m)','min(m)','max(w)','avg(m)','avg(x)','sum(x)','min(s)','max(d)','sum(e)','avg(e)','avg(e*m)','count(*) filter (where m>0)','avg(m) filter (where m>90)','sum(x) filter (where b=1)','max(m) filter (where false)','count(distinct b)','bit_xor(id)','min(f)','avg(b)']
 W=['m>0','a is not null',"s<>'t1'",'b<3','o','id%7=0','id<0',"d>'2024-01-05'"]
 def gen():
     k=[R.choice(K)]+[R.choice(K+P*2) for _ in range(R.choice([0,0,0,1,1,2]))]; R.shuffle(k)
-    a=R.sample(A[:16] if R.random()<.85 else A,R.choice([0,1,1,2,3])); f=R.choice(F[:3]*3+F)
+    a=R.sample(A[:17] if R.random()<.85 else A,R.choice([0,1,1,2,3])); f=R.choice(F[:3]*3+F)
     w=' where '+' and '.join(R.sample(W,R.choice([1,1,2]))) if R.random()<.4 else ''
     src=f"'{f}'{w}"
     z=R.randrange(12)

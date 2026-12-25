@@ -63,7 +63,29 @@ Pruning is sound if a file, manifest or partition that holds a row matching the 
 | Text bounds, ranges and equality | Bounded | Texts up to 3 bytes for equality and 2 bytes for ranges |
 | Text order keys (first 8 bytes) | Bounded | All pairs of texts up to 4 bytes, and texts that share a prefix of 8 bytes |
 | `truncate(w)` of text, `OR` across columns, decimals over 64 bits, UUID and binary bounds | Not proved | Unit and random tests |
-| Row group, page and dictionary pruning (`pkg/scan`, `pkg/parquet`) | Not proved | Property tests above and random tests |
+
+A row group or page that holds a matching row is never skipped, and one whose filter is left out because statistics prove it holds has no other rows. The statistics are assumed to be true, except for what some writers are known to get wrong.
+
+| Rule (`pkg/scan`, `pkg/parquet`) | Status | Domain |
+|---|---|---|
+| Row group statistics and column indexes of integers against ranges with or without `OR .. IS NULL` | Proved | All values and bounds, signed and unsigned (also in files that ordered them as signed), missing statistics, null counts of writers that undercount |
+| Row group statistics of doubles, NaN included | Proved | All bit patterns, files that count NaN and files that don't |
+| Statistics proving that all rows match, constant columns | Proved | All values and bounds, ranges with one value left out |
+| Row group statistics against sets of integers, such as the keys of a join | Bounded | Any values: bitmaps of 128 bits, lists of 3 |
+| Bounds of decimals in fixed-length byte arrays | Proved | All values of 1 to 16 bytes |
+| Text bounds against `IN` lists | Bounded | Lists of 2 texts up to 2 bytes, bounds of 1 and 2 bytes |
+| Clearing and testing the rows of a page | Bounded | Any page within 192 rows |
+| Bloom filters have what was added | Bounded | All hashes. In files: filters of up to 2^22 blocks, 2 values in a block. Of join keys: 2 keys in 8 blocks |
+| Page bounds of doubles, dictionaries, reading several pages together, columns in lists, statistics of converted timestamps and decimals | Not proved | Property tests above and random tests |
+
+Deletes drop a row exactly if the format says so.
+
+| Rule (`pkg/keyset`, `pkg/bitmap`) | Status | Domain |
+|---|---|---|
+| Equality deletes: a row is dropped if and only if a delete with its key, nulls equal to nulls, has a greater sequence number | Bounded | Any sequence numbers. 2 keys of one column up to 7 apart in arrays (15 apart where all deletes are newer, or where a key is added to a kept set), 2 keys of two columns in hash tables with any hashes |
+| Row groups spared the look have no deleted key | Bounded | Any values and nulls, 2 keys |
+| Positions and deletion vectors clear the bits of the deleted rows and no others | Bounded | Batches of up to 128 rows across the edges of a container, one container in each of 2 places, lists of 3 positions, 2 runs of any length. Bitset containers aren't proved |
+| Which delete files apply to a data file (partition, path, sequence number), Bloom filters over many deleted keys, tables filled by several workers | Not proved | Property tests and [`tests/writes`](https://github.com/nicosuave/iceblood/tree/main/tests/writes) |
 
 Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare words that stand for keys. A row is lost or misplaced if the words order differently.
 
@@ -78,7 +100,16 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | Stretches that a range reads or takes whole | Proved | All bounds and words |
 | Shared bar of `ORDER BY .. LIMIT` | Bounded | At least `LIMIT` rows are at or below it and it never rises: 3 histogram buckets told in 2 steps |
 | Addition, subtraction, negation, narrowing and overflow of 128-bit numbers | Proved | All values |
-| 128-bit multiplication and division, radix sort, ranks of texts, joins, aggregation, windows, exchange between workers | Not proved | Unit, property and random tests |
+| 128-bit multiplication and division, radix sort, ranks of texts, windows, exchange between workers | Not proved | Unit, property and random tests |
+
+| Rule for joins and aggregation (`pkg/exec`) | Status | Domain |
+|---|---|---|
+| `SUM` of 64-bit integers is exact in 128 bits | Proved by induction over batches | Any number of batches of 2 rows, all values and nulls, 1 and 2 groups. Overflow of 128 bits isn't covered |
+| `MIN` and `MAX` of integers and doubles by group, with nulls | Bounded | 3 rows of any values, the loops for one, few and more than 64 groups |
+| The loops that add 64-bit integers by group | Bounded | 6 rows of any values, the loops for one, up to 64 and more groups |
+| A join's build side lists each key's rows once and in order | Bounded | 4 rows, 3 keys |
+| `ASOF` joins find the nearest row, below or above, equal or not | Bounded | Up to 4 rows of a key, any values |
+| Hash tables of joins and groups, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
 
 The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right.
 
@@ -116,9 +147,9 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 10 in pruning, 18 in sorting and spilling, 11 in the planner and 6 in commits. All 45 are detected.
+`--breaks` puts bugs into the production code, one at a time: 25 in pruning, 8 in deletes, 18 in sorting and spilling, 5 in joins and aggregation, 11 in the planner and 6 in commits. All 73 are detected.
 
-The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two.
+The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3).
 
 ## Commits and maintenance
 
