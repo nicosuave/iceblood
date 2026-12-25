@@ -95,6 +95,30 @@ pub fn Context.close(mut cx: Context) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(cx.disk.dir) catch { _ => {} }
 }
 
+/// Files that make it worth removing them side by side, and the tasks that do.
+priv const MANY_FILES: u64 = 32
+priv const REMOVERS: u64 = 8
+
+/// [[Context.close]] with several tasks where there are many files. File systems free a file's blocks when it is removed, which takes
+/// about a millisecond for a few megabytes where they also tell the disk.
+pub fn Context.close_quickly(mut cx: Context) needs { std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = cx.disk.next.load(.Relaxed)
+    if cx.disk.made && n >= MANY_FILES {
+        let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        let dir: str = cx.disk.dir.clone()
+        // Those that are gone already don't matter.
+        let _ = std.tasks.run_workers<u64>(REMOVERS, |_: u64| -> u64 {
+            let i: u64 = next.fetch_add(1u64, .Relaxed)
+            while i < n {
+                std.sys.Fs.remove("$dir/$i") ?? ()
+                i = next.fetch_add(1u64, .Relaxed)
+            }
+            i
+        })
+    }
+    cx.close()
+}
+
 pub fn Context.make_dir(mut cx: Context) needs { std.sys.Fs } fails { Error } {
     if cx.disk.made || cx.disk.memory == std.u64.MAX { return }
     try {
@@ -1825,19 +1849,48 @@ pub fn Context.drop_indexes(mut cx: Context, store: u64) {
     for x in move all { if x.store != store { cx.indexes.push(move x) } }
 }
 
-/// Lets go of all but one table, once a query is done.
+/// Lets go of all but one table and those that are held on to, once a query is done.
 pub fn Context.keep_only(mut cx: Context, table: u64) {
-    let store: u64 = cx.tables[table].store
+    let stores: Vec<u64> = cx.held_on.clone()
+    stores.push(cx.tables[table].store)
     cx.indexes.clear()
     // Lists held by their parts stay so, with the texts in them.
-    for i in 0..cx.nests.len() { if !cx.stores[store].cols.any(|c: Col| -> bool { cx.nest_of(c) == .Some(i) }) { cx.drop_nest(cx.nests[i].dict) } }
+    for i in 0..cx.nests.len() { if !stores.any(|s: u64| -> bool { cx.stores[s].cols.any(|c: Col| -> bool { cx.nest_of(c) == .Some(i) }) }) { cx.drop_nest(cx.nests[i].dict) } }
     let used: Vec<bool> = Vec.filled<bool>(cx.dicts.len(), false)
     for x in cx.nests { for m in x.names { if m is .Shared(d) { used[d] = true } } }
     // The texts of a table on disk are with its rows, and there may be no dictionary at all.
-    for c in cx.stores[store].cols { if c.typ.is_bytes() && c.dict < used.len() { used[c.dict] = true } }
+    for s in stores { for c in cx.stores[s].cols { if c.typ.is_bytes() && c.dict < used.len() { used[c.dict] = true } } }
     for d in 0..used.len() { if !used[d] { cx.dicts[d] = parquet.StrTable.new() } }
-    for s in 0..cx.stores.len() { if s != store { cx.stores[s] = Rows { n: 0, cols: [] } } }
+    for s in 0..cx.stores.len() { if !stores.contains(s) { cx.stores[s] = Rows { n: 0, cols: [] } } }
+    cx.highs = [h for h in cx.highs if stores.contains(h.0)]
     cx.let_go()
+}
+
+/// Holds on to the rows of `table`: queries that read them neither empty nor drop them, and [[Context.keep_only]] keeps them.
+/// Two tables can have the same rows, which stay until both are let go.
+pub fn Context.hold(mut cx: Context, table: u64) { cx.held_on.push(cx.tables[table].store) }
+
+/// Drops the rows of a table that was held on to, unless another one that is has them too.
+pub fn Context.let_drop(mut cx: Context, table: u64) needs { std.sys.Fs } {
+    let store: u64 = cx.tables[table].store
+    for i in 0..cx.held_on.len() { if cx.held_on[i] == store { let _ = (try cx.held_on.remove(i)).ok(); break } }
+    if cx.held_on.contains(store) { return }
+    if cx.is_alone(table) { cx.discard(table) } else { cx.empty(table) }
+}
+
+/// Numbers the rows of a table in memory from 0 on, in a column `id` more.
+pub fn Context.number_rows(mut cx: Context, table: u64, id: u64) {
+    let store: u64 = cx.tables[table].store
+    let n: u64 = cx.stores[store].n
+    while cx.tables[table].ids.len() < cx.stores[store].cols.len() { cx.tables[table].ids.push(NO_NAME) }
+    cx.stores[store].cols.push(Col { typ: .Int, vals: [i.to_i64() for i in 0..n] })
+    cx.tables[table].ids.push(id)
+}
+
+/// Moves a table to disk with its rows in their order, which partitions for a sort wouldn't keep.
+pub fn Context.put_away(mut cx: Context, table: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    cx.stores[cx.tables[table].store].lead = .None
+    cx.evict(table)?
 }
 
 priv fn index_in(xs: Vec<u64>, x: u64) -> Option<u64> {
@@ -1904,6 +1957,7 @@ pub fn Context.leave(mut cx: Context, table: u64, move chunks: Vec<Chunk>) {
 /// Drops a table's rows from memory.
 pub fn Context.empty(mut cx: Context, table: u64) {
     let store: u64 = cx.tables[table].store
+    if cx.held_on.contains(store) { return }
     let cols: Vec<Col> = []
     for c in cx.stores[store].cols { cols.push(Col.new(c.typ, 0)) }
     let old: Rows = std.mem.replace<Rows>(mut cx.stores[store], Rows { n: 0, cols: move cols })
@@ -1940,6 +1994,7 @@ pub fn Context.is_alone(cx: Context, table: u64) -> bool {
 /// Forgets a table that nothing else reads, with its files.
 pub fn Context.discard(mut cx: Context, table: u64) needs { std.sys.Fs } {
     let store: u64 = cx.tables[table].store
+    if cx.held_on.contains(store) { return }
     let cols: Vec<Col> = []
     for c in cx.stores[store].cols { cols.push(Col.new(c.typ, 0)) }
     let old: Rows = std.mem.replace<Rows>(mut cx.stores[store], Rows { n: 0, cols: move cols })
