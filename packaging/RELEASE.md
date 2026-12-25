@@ -6,7 +6,24 @@ The [release workflow](../.github/workflows/release.yml) is started by hand. It 
 2. Try it without publishing: `gh workflow run release.yml -R nicosuave/iceblood`, or **Run workflow** on the Actions page. The files are in the run's `release-*` artifacts.
 3. Publish: `gh workflow run release.yml -R nicosuave/iceblood -f publish=true`. Add `-f commit=SHA` in both to release that commit, of main or of a branch with fixes for a release, rather than the newest of main. This tags the commit as `vVERSION` and creates the release with [these notes](notes.md).
 4. Sign, notarize and publish the notebook's Mac app of that run, see below.
-5. PyPI and npm take their packages from the same run: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
+5. PyPI and npm take their packages from the same run. With their [trusted publishers](#pypi-and-npm-without-tokens) set up, add `-f packages=true` in step 3. By hand: see [python/RELEASE.md](../python/RELEASE.md) and [node/RELEASE.md](../node/RELEASE.md).
+
+## PyPI and npm without tokens
+
+With `packages=true` the workflow uploads the wheels and npm packages itself. PyPI and npm accept them because they come from `release.yml` in the environment `release`, so no token is stored anywhere. Set that up once, shortly before a release: npm drops a new trusted publisher that hasn't published within two days.
+
+1. GitHub, [Settings, Environments](https://github.com/nicosuave/iceblood/settings/environments): **New environment**, name `release`. Tick **Required reviewers** and add yourself. Under **Deployment branches and tags** choose **Selected branches and tags** and add `main`. Without this, anyone who can push a branch could publish. **Save protection rules**.
+2. PyPI, [the project's publishing settings](https://pypi.org/manage/project/iceblood/settings/publishing/), GitHub tab: owner `nicosuave`, repository `iceblood`, workflow `release.yml`, environment `release`. **Add**.
+3. npm, in a terminal. The first command asks for two-factor authentication in the browser; choose there to skip it for the next five minutes.
+
+   ```sh
+   npx npm@12 login
+   for name in iceblood-linux-x64 iceblood-linux-arm64 iceblood-darwin-arm64 iceblood-windows-x64 iceblood iceblood-wasm; do
+     npx npm@12 trust github "$name" --file release.yml --repo nicosuave/iceblood --env release --allow-publish --yes; sleep 2
+   done
+   ```
+
+Each release then waits on its page under Actions until the reviewer presses **Review deployments** and approves it.
 
 ## The notebook's Mac app
 
