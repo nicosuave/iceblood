@@ -377,6 +377,8 @@ def check_dbapi():
 
 
 def main():
+    # A shell lets the programs that it starts with `&` ignore Ctrl-C.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     # The shared connection reads the user's startup file otherwise.
     folder = tempfile.TemporaryDirectory()
     os.environ["ICEBLOOD_INIT"] = os.path.join(folder.name, "init.sql")
