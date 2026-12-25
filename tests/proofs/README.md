@@ -6,7 +6,7 @@ what is bounded and what isn't covered.
 ```sh
 apt-get install llvm-18        # llvm-link and opt, on the PATH; only for prove.py
 pip install -r tests/requirements.txt
-tests/proofs/prove.py          # functions: pruning, sort keys, ranges on disk
+tests/proofs/prove.py          # functions: pruning, deletes, sort keys, sums, joins
 tests/proofs/plans.py --random 16000 # the planner's rewrites of filters
 tests/proofs/commits.py        # the commit protocol
 ```

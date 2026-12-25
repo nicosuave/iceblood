@@ -78,6 +78,7 @@ CREATE OR REPLACE TABLE sales.regions PARTITIONED BY (region) AS
 - **Location**: `WITH ('location' = '...')` sets a catalog table's storage root. All other `WITH` entries become [table properties](#table-properties).
 - **CTAS (`CREATE TABLE AS`)**: Pass-through columns from a table or file preserve their original types (including list element types). Computed columns are stored as listed in [Data types](sql.md#data-types); types without an Iceberg equivalent (`UHUGEINT`, `TIME_NS`, `TIMETZ`, `BIT`, `INTERVAL`) raise an error. `VARIANT` and `GEOMETRY`/`GEOGRAPHY` columns retain their types and CRS metadata. `CREATE OR REPLACE TABLE` preserves prior snapshots for time travel while replacing the schema with new field IDs.
 - **Fixed-length vector columns**: `FLOAT[N]` enforces length `N` on writes via the table property `iceblood.list-length.<field_id>` (other engines read it as a regular `LIST<FLOAT>`).
+- **Collations**: `name VARCHAR COLLATE NOCASE` in `CREATE TABLE`, `ADD COLUMN`, or `ALTER COLUMN ... TYPE` applies a [collation](queries.md#text-time-zones-and-collations) wherever the column is compared. `CREATE TABLE AS` keeps those of its query, also inside lists, maps, and structs. They are stored in the table property `iceblood.collation.<field_id>`, which other engines ignore; the values are stored as written.
 
 ### Partition transforms
 
@@ -98,7 +99,7 @@ Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Pro
 |---|---|---|
 | `format-version` | `2` | Iceberg format version. Can only be raised |
 | `write.target-file-size-bytes` | `536870912` | Target size of data files |
-| `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `brotli` falls back to `zstd` |
+| `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `lz4` is Parquet's `LZ4_RAW`, which Trino 484 can't read. `brotli` falls back to `zstd` |
 | `write.parquet.bloom-filter-enabled.column.<name>` | `false` | [Bloom filter](performance.md#bloom-filters) for a column. Also `write.parquet.bloom-filter-fpp.column.<name>` (`0.01`) and `write.parquet.bloom-filter-max-bytes` (1 MiB per row group and column) |
 | `write.parquet.shred-variants` | `true` for tables created with a `VARIANT` column | [Shredding](sql.md#storage-shredding-and-arrow) |
 | `iceblood.parquet.delta-encodings` | `true` | `false` for Spark's vectorized reader before Iceberg 1.10 (integers) or 1.11 (strings) |
@@ -265,8 +266,10 @@ DROP TABLE IF EXISTS sales.top;
 DROP SCHEMA archive CASCADE;
 ```
 
+`COMMENT ON TABLE sales.orders IS 'text'`, `COMMENT ON COLUMN sales.orders.total IS 'text'`, and `COMMENT ON VIEW v IS 'text'` store descriptions where Spark and Trino do: the property `comment` of a table or view, and a column's `doc` in the schema. `NULL` removes one. `duckdb_tables()`, `duckdb_columns()`, and `duckdb_views()` show them; `information_schema.tables` loads no metadata, so its `TABLE_COMMENT` is always `NULL`.
+
 - **Columns are identified by id, not name**: Renaming or reordering columns needs no rewrite, and a column that is added under the name of a dropped one starts out empty.
-- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`. For any other change, add a column, `UPDATE` it, and drop the old one.
+- **Type widening**: `INT -> BIGINT`, `FLOAT -> DOUBLE`, increasing `DECIMAL` precision, and (v3) `DATE -> TIMESTAMP`, unless a partition spec, current or old, has the date itself or a bucket of it. For any other change, add a column, `UPDATE` it, and drop the old one.
 - **Defaults**: Adding a column with a `DEFAULT` (backfilled on read for existing rows) requires Iceberg v3.
 - **Partitioning**: A new spec applies to new files. Existing files keep theirs, and queries prune both. `rewrite_data_files` moves old files to the current spec.
 - **`CREATE OR REPLACE TABLE`** keeps the old snapshots for time travel, unlike `DROP TABLE` followed by `CREATE TABLE`.

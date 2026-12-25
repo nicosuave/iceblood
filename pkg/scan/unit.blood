@@ -95,6 +95,14 @@ priv struct Unit {
     priv seq_rank: u64 = 0,
 }
 
+/// Whether a scan of `df` reads column `c` for nothing but its own filter, so that a row group whose statistics prove the filter needs
+/// neither the column nor its page indexes (DataFusion 21637).
+priv fn is_only_filtered(spec: ScanSpec, df: DataFile, c: u64) -> bool {
+    let col: view Column = spec.columns[c]
+    let trims: bool = if spec.emit_trim is .Some(t) { t.col == c } else { false }
+    is_filtered(spec, c) && !col.output && !col.screened && !col.only_null && col.within.len() == 0 && df.keyed.len() == 0 && !trims && !is_ordering(spec, c) && !is_in_either(spec, c)
+}
+
 /// The page indexes that a scan of `df` reads. [[plan_units]] looks at none of a row group that the footer rules out.
 priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<u64>>, nests: Vec<Nest>, spec: ScanSpec, opt: ScanOptions = ScanOptions {}) -> Vec<objstore.Range> {
     let out: Vec<objstore.Range> = []
@@ -115,7 +123,7 @@ priv fn index_ranges(meta: parquet.FileMetaData, df: DataFile, cols: Vec<Option<
         if inside is .Some(x) { if group_pass_ppm(meta, g, x.cols, df, x.in_group(meta, g)) is .None { continue } }
         for c in 0..cols.len() {
             let .Some(k) = cols[c] else { continue }
-            if k >= rg.columns.len() { continue }
+            if k >= rg.columns.len() || is_only_filtered(spec, df, c) && !spec.blind && group_proves_col(meta, g, k, df, spec, c) { continue }
             let cc: view parquet.ColumnChunk = rg.columns[k]
             if cc.offset_index_length > 0 && cc.offset_index_offset > 0 {
                 out.push(objstore.Range { off: cc.offset_index_offset.to_u64(), len: cc.offset_index_length.to_u64() })
@@ -268,10 +276,7 @@ priv fn leaf_names(meta: parquet.FileMetaData) -> Vec<str> {
 
 /// The footer in `tail`, the end of a file, as far as a scan of `spec` needs it. See [[parquet.read_metadata_tail]].
 priv fn footer_for(tail: [u8], size: u64, df: DataFile, spec: ScanSpec) -> Result<parquet.FileMetaData, u64> fails { parquet.Error } {
-    match parquet.read_schema(tail, size)? {
-        .Ok(m) => parquet.read_metadata_for(tail, size, .Some(wanted_leaves(m, df, spec)))?,
-        .Err(n) => .Err(n),
-    }
+    parquet.read_metadata_choosing(tail, size, |m: parquet.FileMetaData| -> Vec<bool> { wanted_leaves(m, df, spec) })?
 }
 
 /// The decoded footer of a local file, all of which is `data`: the one kept, if it has what a scan of `spec` needs.
@@ -313,7 +318,7 @@ priv fn check_kinds(meta: parquet.FileMetaData, df: DataFile, spec: ScanSpec) fa
     }
     for c in 0..cols.len() {
         let want: view Column = spec.columns[c]
-        if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 { check_type(meta, df, cols[c], want, t)? }
+        if want.of is .Some(t) && !(c < df.same.len() && df.same[c]) && want.nested.len() == 0 && !is_borrowed(nests, spec, c) { check_type(meta, df, cols[c], want, t)? }
         if cols[c] is .Some(k) && !is_borrowed(nests, spec, c) { check_kind(meta, k, want)? } else if absent_value(df, c) == .Unread {
             fail .Column { name: spec.columns[c].name.clone(), why: "has a default or partition value of an unsupported type" }
         }
@@ -344,7 +349,7 @@ priv fn check_type(meta: parquet.FileMetaData, df: DataFile, at: Option<u64>, wa
 priv fn check_kind(meta: parquet.FileMetaData, leaf: u64, want: Column) fails { ScanError } {
     let pt: parquet.PhysicalType = meta.leaves[leaf].phys_type
     let ok: bool = match want.kind {
-        .Int => pt == .Int96 && meta.leaves[leaf].converts(want.unit) || pt == .Int32 || pt == .Int64 || pt == .FixedLenByteArray || pt == .Boolean,
+        .Int => pt == .Int96 && meta.leaves[leaf].converts(want.unit) || pt == .Int32 || pt == .Int64 || pt == .FixedLenByteArray || pt == .Boolean || pt == .ByteArray && meta.leaves[leaf].unit is .Digits(_),
         .Float => pt == .Double || pt == .Float || meta.leaves[leaf].converts(want.unit),
         .Str => pt == .ByteArray || pt == .FixedLenByteArray,
     }
@@ -362,7 +367,7 @@ priv fn overlap_ppm(min: i64, max: i64, lo: i64, hi: i64) -> u64 {
     let b: i64 = if hi < max { hi } else { max }
     let all: f64 = (max - min).to_u64().to_f64() + 1.0
     let part: f64 = (b - a).to_u64().to_f64() + 1.0
-    std.num.min((part / all * 1000000.0).to_u64() + 1, 1000000)
+    std.num.clamp((part / all * 1000000.0).to_u64(), 1, 1000000)
 }
 
 /// Whether one of the strings `col` is filtered by could lie in `min..=max`. Truncated bounds are
@@ -645,7 +650,7 @@ priv fn plan_units(
                 filter = false
                 stats.proven += 1
             }
-            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt)?
+            let col: UnitColumn = plan_column(meta, g, cols[c], file_len, bytes, at, filter, spec.columns[c].part is .Some(_), spec.columns[c].unit, opt, filter || !is_only_filtered(spec, df, c))?
             col.spec.raw = spec.columns[c].kind == .Str
             col.used = filter || spec.columns[c].output
             col.absent = absent_value(df, c)
@@ -810,20 +815,24 @@ priv fn holds_key(c: Column, r: IntRange, x: i64) -> bool {
 /// Whether a row of row group `g` can have a value in `r`.
 priv fn group_may_reach(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
     let .Some(k) = leaf else { return match absent_value(df, r.col) { .Int(x) => holds_key(spec.columns[r.col], r, x), .Null => r.or_null, .Text(_) | .Long(_, _) | .Unread => true } }
-    if r.or_null && !(null_count(meta, g, k) is .Some(0)) { return true }
+    if r.or_null && group_nulls(meta, g, k) { return true }
     group_range_ppm(meta, g, k, df, spec, r) != .Some(0)
 }
 
-/// How many nulls column `k` has in row group `g`, if that is known.
-priv fn null_count(meta: parquet.FileMetaData, g: u64, k: u64) -> Option<i64> {
-    let cm: parquet.ColumnMetaData = meta.row_groups[g].columns[k].meta_data.clone()?
-    cm.statistics.clone()?.null_count
+/// Whether column `k` may have nulls in row group `g`.
+priv fn group_nulls(meta: parquet.FileMetaData, g: u64, k: u64) -> bool {
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return true }
+    let .Some(st) = cm.statistics else { return true }
+    may_have_nulls(meta, k, st)
 }
+
+/// Whether `n` nulls are all values of a column chunk in row group `g`. One with fewer values than rows is damaged, which reading it tells.
+priv fn all_null(meta: parquet.FileMetaData, g: u64, cm: parquet.ColumnMetaData, n: i64) -> bool { n >= std.num.max(cm.num_values, meta.row_groups[g].num_rows) }
 
 priv fn group_range_ppm(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, r: IntRange) -> Option<u64> {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return .None }
     let .Some(st) = cm.statistics else { return .None }
-    if st.null_count is .Some(n) && n >= cm.num_values { return .Some(0) }
+    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return .Some(0) }
     if !st.has_min_value || !st.has_max_value || !bounds_usable(meta.leaves[k], spec.columns[r.col]) { return .None }
     let .Some((min, max)) = ends_of(st.min_value, st.max_value, meta.leaves[k], r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, st.nan_count)) else { return .None }
     .Some(if members_meet(spec, r.col, min, max) { overlap_ppm(min, max, r.lo, r.hi) } else { 0 })
@@ -836,7 +845,7 @@ priv fn all_one(names: [Vec<u8>], min: [u8], max: [u8]) -> bool { std.slice.cmp(
 priv fn group_may_have(meta: parquet.FileMetaData, g: u64, k: u64, col: Column) -> bool {
     let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return true }
     let .Some(st) = cm.statistics else { return true }
-    if st.null_count is .Some(n) && n >= cm.num_values { return col.one_of.len() == 0 && (col.within.len() == 0 || col.within_or_null) }
+    if st.null_count is .Some(n) && all_null(meta, g, cm, n) { return col.one_of.len() == 0 && (col.within.len() == 0 || col.within_or_null) }
     // A count of no nulls means something only where the values were looked at.
     if !st.has_min_value || !st.has_max_value { return true }
     let nulls: bool = may_have_nulls(meta, k, st)
@@ -861,6 +870,7 @@ priv fn plan_column(
     leveled: bool,
     unit: parquet.TimeUnit,
     opt: ScanOptions,
+    paged: bool = true,
 ) -> UnitColumn fails { parquet.Error } {
     let none = objstore.Range { off: 0, len: 0 }
     let .Some(k) = leaf else {
@@ -883,10 +893,13 @@ priv fn plan_column(
     let cc: view parquet.ColumnChunk = meta.row_groups[g].columns[k]
     let unpacked: u64 = if cc.meta_data is .Some(m) { std.num.max(m.total_uncompressed_size, 0).to_u64() } else { 0 }
     let c = UnitColumn { missing: false, absent: .Null, spec: cs, start: start, len: len, unpacked: unpacked, dict: none, pages: [], filter: filter, used: filter, proven: [] }
-    if !opt.page_index || cc.offset_index_length <= 0 || cc.offset_index_offset <= 0 { return c }
+    if !paged || !opt.page_index || cc.offset_index_length <= 0 || cc.offset_index_offset <= 0 { return c }
     let n: u64 = cc.offset_index_length.to_u64()
     let .Some(p) = at.locate(cc.offset_index_offset.to_u64(), n) else { return c }
-    let pages: Vec<parquet.PageLocation> = parquet.parse_offset_index(bytes[p..p + n], c.spec.rows, file_len)?
+    let pages: Vec<parquet.PageLocation> = parquet.parse_offset_index(bytes[p..p + n], c.spec.rows, file_len) catch {
+        parquet.Error.InvalidPage => return c
+        _ => ?
+    }
     // Everything in the chunk before its first data page is the dictionary. An index that
     // disagrees with the footer is ignored, not trusted.
     if pages.len() == 0 || pages[0].offset < start || pages[0].offset > start + len { return c }
@@ -1002,7 +1015,7 @@ priv fn prune_either(
             let whole: Option<i64> = nan_count(meta, g, k)
             for i in 0..col.pages.len() {
                 let nans: Option<i64> = if whole != .Some(0) && i < ci.nans.len() { .Some(ci.nans[i]) } else { whole }
-                if page_may_reach(ci, i, meta.leaves[k], plain, r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, nans), r) { continue }
+                if page_may_reach(ci, i, meta.leaves[k], plain, page_nulls(meta, k, ci, i), r.hi == tabular.NAN_KEY && may_have_nans(df, r.col, nans), r) { continue }
                 let (from, to) = page_rows(col, i, u.rows)
                 clear_rows(mut left, from, to)
             }
@@ -1018,9 +1031,9 @@ priv fn nan_count(meta: parquet.FileMetaData, g: u64, k: u64) -> Option<i64> {
     st.nan_count
 }
 
-/// Whether page `i` can hold a value in `r`.
-priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, leaf: parquet.LeafColumn, plain: bool, nans: bool, r: IntRange) -> bool {
-    if r.or_null && (i >= ci.nulls.len() || ci.nulls[i] != 0) { return true }
+/// Whether page `i` can hold a value in `r`. `nulls` is whether it may have nulls beside values, `nans` the same for NaN.
+priv fn page_may_reach(ci: parquet.ColumnIndex, i: u64, leaf: parquet.LeafColumn, plain: bool, nulls: bool, nans: bool, r: IntRange) -> bool {
+    if r.or_null && (nulls || ci.null_pages[i]) { return true }
     if ci.null_pages[i] { return false }
     if !plain { return true }
     let .Some((min, max)) = ends_of(ci.mins[i], ci.maxs[i], leaf, nans) else { return true }

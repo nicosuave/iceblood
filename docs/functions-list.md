@@ -2,7 +2,7 @@
 
 <!-- Written by tests/docs/functions.py from the pages of docs/functions. -->
 
-All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 571 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
+All functions with their aliases, by page. The pages have signatures, behavior for `NULL` and errors, and examples. iceblood has all 572 functions of DuckDB 2.0.1, leaving out collations, settings, and Postgres catalog functions; [Differences from DuckDB](functions.md) lists what works differently.
 
 Table functions are described with their files: [`read_parquet`, `glob`, `read_text`, `read_blob`](parquet.md), [`read_csv`, `sniff_csv`](csv.md), [`read_json`, `read_ndjson`](json.md). Tables have [metadata tables](tables.md) and [maintenance procedures](maintenance.md).
 
@@ -62,6 +62,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`parse_dirpath`](functions/text.md#parse_dirpath) | The path without its last component |
 | [`parse_path`](functions/text.md#parse_path) | All components of a path |
 | [`path_join`](functions/text.md#path_join) | Joins path components and resolves `.` and `..` |
+| [`hive_partition_component`](functions/text.md#hive_partition_component) | Name of the Hive directory for a partition column and its value |
 
 ## Regular expressions
 
@@ -171,7 +172,7 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`nextafter`](functions/numeric.md#nextafter) | The next representable number after `x` in the direction of `y` |
 | [`random`](functions/numeric.md#random) | A pseudorandom number from 0 (inclusive) to 1 (exclusive), drawn for each row |
 | [`setseed`](functions/numeric.md#setseed) | Seeds `random` and `uuid`, with a number from -1 to 1 |
-| [`equi_width_bins`](functions/numeric.md#equi_width_bins) | Upper bounds of `bin_count` bins of equal width between two numeric constants |
+| [`equi_width_bins`](functions/numeric.md#equi_width_bins) | Upper bounds of `bin_count` bins of equal width between two numbers, dates or timestamps |
 | [`to_base`](functions/numeric.md#to_base) | Writes a non-negative integer in a base from 2 to 36, padded with zeros to `min_length` (at most 64) |
 
 ## Date and time functions

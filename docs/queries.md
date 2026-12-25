@@ -136,6 +136,31 @@ ORDER BY o.id;
 
 Order 2 has no rate, as the first one for `us` starts later. A plain `ASOF JOIN` would drop it.
 
+The columns of the inequality may have any type that sorts, texts and intervals included.
+
+### Mark joins
+
+`JOIN BY (TYPE MARK)` is DuckDB's syntax for the join behind `IN`: it returns each left row once, with a column `__mark_join_marker` that is `true` if the condition holds for some right row, `NULL` if it is `NULL` for one and holds for none, and `false` otherwise. `JOIN BY` also takes `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `RIGHT_SEMI`, `RIGHT_ANTI`, and `SINGLE`, a left join that fails if a left row has more than one match. DuckDB refuses to plan some mark conditions, such as `a = b AND c > d`, which iceblood evaluates.
+
+### `NEAREST` joins
+
+`NEAREST n BY DISTANCE e` joins each row to the `n` rows of the right table with the smallest `e`, `BY SIMILARITY e` to those with the largest. Without `n` it is one. Rows where `e` is `NULL` never match:
+
+```sql
+WITH shops(shop, x) AS (VALUES ('a', 10), ('b', 20)), depots(depot, y) AS (VALUES (1, 12), (2, 19), (3, 100))
+SELECT shop, depot FROM shops LEFT JOIN depots NEAREST 1 BY DISTANCE abs(x - y) ORDER BY shop;
+```
+
+```text
+┌─────────┬───────┐
+│  shop   │ depot │
+│ varchar │ int32 │
+├─────────┼───────┤
+│ a       │     1 │
+│ b       │     2 │
+└─────────┴───────┘
+```
+
 ### `LATERAL` subqueries
 
 A subquery in `FROM` can refer to tables before it. This returns the two largest orders per region:
@@ -161,7 +186,7 @@ ORDER BY r.region, t.total DESC;
 
 ## Aggregation
 
-`GROUP BY ALL` groups by every select item that has no aggregate. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
+`GROUP BY ALL` groups by every select item that has no aggregate, and by columns that only `HAVING` uses. `FILTER` restricts one aggregate, and `ORDER BY` inside it sets the order for functions such as `list`:
 
 ```sql
 SELECT region,
@@ -181,7 +206,7 @@ FROM orders GROUP BY ALL ORDER BY region;
 └─────────┴───────┴───────────────┴───────────────────┘
 ```
 
-`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. This returns the months of one region, the subtotals of both, and the total:
+`ROLLUP`, `CUBE`, and `GROUPING SETS` compute several groupings in one pass. `grouping(x)` is 1 in the subtotals over `x`, which tells their `NULL` from one in the data. `grouping(x, y)` puts the bits of several columns into one number, with the last column's lowest. Without arguments, `grouping()` takes all keys. Parentheses make one key of several, as in `ROLLUP ((region, country), month)`, `()` is the grand total, and `GROUPING SETS` can contain `ROLLUP`, `CUBE`, and further `GROUPING SETS`. This returns the months of one region, the subtotals of both, and the total:
 
 ```sql
 SELECT region, date_trunc('month', day) AS month, sum(total) AS total
@@ -245,6 +270,7 @@ ORDER BY id;
 - **Frames**: `ROWS`, `RANGE`, and `GROUPS` with `BETWEEN ... AND ...`, and `EXCLUDE CURRENT ROW`, `GROUP`, or `TIES`. `RANGE BETWEEN INTERVAL 30 DAYS PRECEDING AND CURRENT ROW` covers a time span regardless of the number of rows.
 - **Shared windows**: `WINDOW w AS (PARTITION BY a)`, then `OVER w` or `OVER (w ORDER BY b)`.
 - **`NULL`s and duplicates**: `lag(x IGNORE NULLS)`, and `count(DISTINCT x) OVER (...)`.
+- **Without an `ORDER BY`**: `row_number() OVER ()`, `lag`, and `ROWS` frames follow the order of an ordered subquery that is alone in `FROM`.
 - **An order of its own**: `rank(ORDER BY x) OVER (ORDER BY day ROWS 6 PRECEDING)` ranks within the frame.
 - **Row patterns**: [`MATCH_RECOGNIZE`](sql.md#row-pattern-matching) finds sequences of rows that a window can't express.
 
@@ -292,6 +318,8 @@ SELECT list(node ORDER BY node) AS nodes FROM reachable;
 │ [1, 2, 3, 4] │
 └──────────────┘
 ```
+
+A `LIMIT` above the CTE ends a recursion without an end once enough rows are found, also where only a filter stands between them.
 
 With `USING KEY`, the CTE keeps one row per key and updates it, instead of adding rows. This computes shortest paths without enumerating all of them:
 
@@ -385,12 +413,12 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel.
+Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
 
-- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`. It passes through expressions, subqueries, and views. Each group returns one of its input values.
+- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 
@@ -479,17 +507,29 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Earlier table states | `FROM orders TIMESTAMP AS OF '2026-12-01'`, see [Time travel](tables.md#time-travel-and-branching) |
 | Table metadata | `FROM orders.files`, see [Metadata tables](tables.md#metadata-tables) |
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |
+| The same row n times | `FROM repeat('a', 3)`, `FROM repeat_row(1, 'a', num_rows = 3)` |
 | Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
 | Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
 
 `rowid` numbers the rows of a table within a snapshot, starting at 0. Range predicates on it prune data files and row groups.
 
+Iceberg tables also have these virtual columns, which `*` leaves out. A column of the table with the same name takes precedence.
+
+| Column | Value |
+|---|---|
+| `filename` | Path of the data file |
+| `file_row_number` | Position in the data file, starting at 0, deleted rows included |
+| `_row_id` | Format version 3: the row's id, which updates and compaction keep |
+| `_last_updated_sequence_number` | Format version 3: sequence number of the commit that last changed the row |
+
+The last two are `NULL` in a snapshot from before the upgrade to version 3. Filters on `filename` skip data files, filters on the others read all of them.
+
 ## Other syntax
 
-- **Operators**: `x > ANY (SELECT ...)`, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
+- **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).
 - **Implicit casts**: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`).
 - **PostgreSQL and other dialects**: `E'a\n'` strings, backtick-quoted identifiers, `m.key` for `m['key']` on a `MAP`, `INTERVAL DAY TO SECOND` as a cast target, and `CURRENT_USER`, `CURRENT_SCHEMA`, and `CURRENT_CATALOG` without parentheses. `x OPERATOR(+) y`, also with a schema (`OPERATOR(pg_catalog.~)`), binds looser than arithmetic regardless of the operator. Functions can be qualified by `main`, `pg_catalog`, or `system.main`.
 - **PostgreSQL catalog functions**: `format_type`, `pg_get_expr`, `pg_size_pretty`, `current_schemas`, `pg_*_is_visible`, `has_*_privilege`, `obj_description`, and `inet_*_addr`. As in DuckDB, privileges and visibility are always `true`, and descriptions and addresses `NULL`.
-- **Parameters**: `?` and `$1`, through the [HTTP server and ADBC driver](server.md) or `PREPARE`.
+- **Parameters**: `?` and `$1`, through the [HTTP server and ADBC driver](server.md) or `PREPARE`. In a prepared `COPY` they may also stand for the file and for options, as in `COPY t TO $1 (FORMAT csv, DELIMITER $2)`.

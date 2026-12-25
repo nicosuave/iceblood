@@ -127,10 +127,8 @@ def start_iceblood(clients):
         f.write(f"ATTACH '' AS big (TYPE iceberg, URI '{CATALOG}', AUTHORIZATION_TYPE 'none');\n" if a.mix == "events" else "")
     where = ["--init", f"{work.name}/init.sql"] if a.mix == "events" else ["--folder", f"s3://{a.lake}"]
     options = a.options.split()
-    if "--queries" not in options:
-        options += ["--queries", str(min(clients, 32))]
-    if "--memory" not in options:
-        options += ["--memory", str((a.memory_mb - a.cache_mb) // int(options[options.index("--queries") + 1]))]
+    if "--memory" not in options and "--total-memory" not in options:
+        options += ["--total-memory", str(a.memory_mb - a.cache_mb)]
     env = dict(os.environ, AWS_ENDPOINT_URL=f"https://{a.store}", AWS_ACCESS_KEY_ID="k", AWS_SECRET_ACCESS_KEY="s", AWS_REGION="us-east-1", AWS_CA_BUNDLE=a.ca)
     log = open(f"{work.name}/log", "w")
     server = subprocess.Popen(["taskset", "-c", a.cpus, a.iceblood, "serve", "--listen", "127.0.0.1:8123", *where, "--cache-memory", str(a.cache_mb), *options],

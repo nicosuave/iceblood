@@ -86,7 +86,7 @@ Wall time at 4 threads and 100M rows. The first two rows are what the technique 
 | 4 | `COUNT(DISTINCT)` straight into hash buckets (Y18) | Up to 1,120 ms on Q5, 260 on Q4 | Q4, Q5 |
 | 5 | Idle cores: the end of the scan, late table growth, uneven splits | Up to 75 ms on Q15, 60 on Q12, 500 on Q16 | Rows 1 to 3 remove part of it |
 
-**Snappy.** The public files are Snappy, and there iceblood's string scans are slower: `SUM(LENGTH(URL))` takes 1,304 ms against 774 on one core. `snappy_decode_fast` is 46% of our time, about 2.0 GB/s, against about 3.4 GB/s for the library in ClickHouse. zstd files don't show this.
+**Snappy.** The public files are Snappy, and there iceblood's string scans are slower: `SUM(LENGTH(URL))` takes 1,304 ms against 774 on one core. `snappy_decode_fast` is 46% of our time, about 2.0 GB/s, against about 3.4 GB/s for the library in ClickHouse. zstd files don't show this. Since then a decoder without branches on the token type does 2.8 GB/s on `URL` (PD25).
 
 ## Limits
 

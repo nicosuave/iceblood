@@ -25,7 +25,10 @@ pub struct Site {
     priv slots: Vec<Slot>,
     /// Slots not in use, the last used one last, since its caches are the warmest.
     priv free: std.sync.Mutex<Vec<u64>>,
-    priv permits: std.sync.Semaphore,
+    /// Turns to run a query, and who waits for one.
+    priv line: std.sync.Mutex<Line>,
+    /// Wakes the thread that waits on all connections, once it does.
+    priv bell: std.sync.Mutex<Option<std.sys.Waker>>,
     priv waiting: std.sync.Atomic<u64>,
     /// Bytes that connections gather for bodies. See [[BODIES]].
     priv bodies: std.sync.Atomic<u64>,
@@ -41,14 +44,13 @@ pub struct Site {
     priv out: Option<std.sync.Shared<otlp.Exporter>>,
 }
 
-priv fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
+fn Site.fronts(s: Site) -> bool { s.cfg.program.len() > 0 }
 
 pub const MAX_STREAMS: u64 = 16
 priv const ARROW: str = "application/vnd.apache.arrow.stream"
-/// Requests that may wait for something other than their client, such as a slot, and for how long. Each holds a worker, and
-/// there are that many more workers than [[WORKERS]].
+/// Requests that may wait in a worker for something other than their client or a turn, such as a query's other streams. There are that
+/// many more workers than [[WORKERS]].
 priv const MAX_WAITING: u64 = 64
-priv const MAX_WAIT_S: i64 = 30
 
 /// A worker's own things: its poller, and memory to encode in.
 priv struct Desk {
@@ -58,12 +60,14 @@ priv struct Desk {
     /// What is recorded of the request at hand, if its spans have a place in a trace.
     priv trace: trace.Recorder,
     priv place: Option<otlp.Place>,
+    /// When the request got in line for its turn, or 0 if it didn't have to.
+    priv lined_ns: u64,
 }
 
-priv fn open_desk(move p: std.sys.Poller) -> Desk { Desk { poller: move p, head: std.bytes.Bytes.new(), batches: [], trace: trace.Recorder.new(), place: .None } }
+priv fn open_desk(move p: std.sys.Poller) -> Desk { Desk { poller: move p, head: std.bytes.Bytes.new(), batches: [], trace: trace.Recorder.new(), place: .None, lined_ns: 0 } }
 
 priv fn close_desk(move d: Desk) needs { std.sys.Poll } {
-    let Desk { poller, trace: log, head: _, batches: _, place: _ } = move d
+    let Desk { poller, trace: log, head: _, batches: _, place: _, lined_ns: _ } = move d
     log.close()
     let p: std.sys.Poller = move poller
     std.sys.Poll.close(mut p) ?? ()
@@ -101,6 +105,7 @@ priv fn admit(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool needs { std
 priv fn answer(mut c: Conn, mut d: Desk, s: Site, r: Request) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost }
 {
+    d.lined_ns = c.lined_ns
     begin_request(mut d, s, r)
     let status: u64 = 0
     let got: Result<bool, Lost> = try answer_admitted(mut c, mut d, s, r, mut status)
@@ -134,6 +139,11 @@ priv fn route(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, objstore.Host, objstore.Memory } fails { Lost, Fault }
 {
     let p: view Vec<str> = r.path
+    if c.turn is .No(f) {
+        let why: Fault = f.clone()
+        c.turn = .None
+        fail why
+    }
     if p.len() < 2 || p[0] != "v1" { fail fault(404, "08P01", "there is nothing here") }
     if p.len() == 2 {
         match p[1] {
@@ -241,26 +251,12 @@ priv fn push_names(mut out: std.bytes.Bytes, what: str, names: Vec<Vec<str>>) {
 // ---- Slots ----
 
 /// Waits for a slot.
-priv fn enter(s: Site) -> u64 fails { Fault } {
-    wait_turn(s)?
+priv fn enter(s: Site) -> u64 needs { std.sys.Clock } fails { Fault } {
+    stand(s, "", || -> bool { false })?
     s.free.with(|mut f: Vec<u64>| -> u64 { f.try_pop() ?? 0 })
 }
 
-/// Waits until there are fewer queries running than may.
-priv fn wait_turn(s: Site) fails { Fault } {
-    s.begin_wait() catch { f => {
-        // Others may be waiting for something else.
-        if s.permits.acquire_timeout(1, std.time.millis(0)) { return }
-        fail f
-    } }
-    let got: bool = s.permits.acquire_timeout(1, std.time.seconds(MAX_WAIT_S))
-    s.end_wait()
-    if !got { fail too_many() }
-}
-
-priv fn too_many() -> Fault { fault(503, "53300", "too many queries at once") }
-
-/// Counts a request that is about to wait in its worker, or refuses it. Everything that waits for longer than moments goes
+/// Counts a request that is about to wait in its worker, or refuses it. Everything that waits there for longer than moments goes
 /// through here, so that workers are left for the rest. [[Site.end_wait]] must follow.
 fn Site.begin_wait(s: Site) fails { Fault } {
     if s.waiting.fetch_add(1, .AcqRel) < MAX_WAITING { return }
@@ -272,7 +268,7 @@ fn Site.end_wait(s: Site) { let _ = s.waiting.fetch_sub(1, .AcqRel) }
 
 priv fn leave(s: Site, k: u64) {
     s.free.with(|mut f: Vec<u64>| { f.push(k) })
-    s.permits.release(1)
+    s.end_turn()
 }
 
 priv fn list(d: Desk, s: Site, r: Request, name: str, tables: bool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, objstore.Host } fails { Fault } {
@@ -312,8 +308,14 @@ priv fn run_on(slot: Slot, text: str, values: Vec<engine.Value>, most: engine.Li
 priv fn cache_of(s: Site, k: u64) -> u64 { if s.cfg.engine { s.slots[k].pool.cache_share() } else { s.cfg.cache ?? 0 } }
 
 priv fn workers_for(cfg: Config, r: Request) -> u64 {
-    if cfg.cores > 0 && r.grant is .Some(g) { std.num.min(cfg.workers, share_cores(cfg.cores, g.running)) } else { cfg.workers }
+    let .Some(g) = r.grant else { return cfg.workers }
+    if cfg.cores == 0 { return cfg.workers }
+    let n: u64 = std.num.min(cfg.workers, share_cores(cfg.cores, g.running))
+    if g.memory > 0 { objstore.workers_within(n, g.memory) } else { n }
 }
+
+/// What a query may hold beside the cache.
+priv fn memory_for(cfg: Config, r: Request) -> u64 { if r.grant is .Some(g) && g.memory > 0 { g.memory } else { cfg.memory } }
 
 /// Carries out a statement. Nothing else uses the slot meanwhile, so it can hold on to the lake.
 priv fn execute(d: Desk, s: Site, k: u64, r: Request, id: str, text: str, values: Vec<engine.Value>) -> engine.Answer
@@ -321,7 +323,7 @@ priv fn execute(d: Desk, s: Site, k: u64, r: Request, id: str, text: str, values
 {
     check_affinity(s, k, r)?
     // The cache counts towards what the process may hold.
-    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(s.cfg.memory, cache_of(s, k)), dir: s.cfg.temp.clone() }
+    let most = engine.Limits { scan: scan.ScanOptions { workers: workers_for(s.cfg, r) }, memory: std.u64.saturating_add(memory_for(s.cfg, r), cache_of(s, k)), dir: s.cfg.temp.clone() }
     let w: Watched = begin_watch(s, k, r, id, d, "", text)
     // Without engines queries share the process, so what it holds says nothing about any of them.
     let got: Result<engine.Answer, engine.Error> = if s.cfg.engine { s.slots[k].pool.governed(|| -> Result<engine.Answer, engine.Error> { run_on(s.slots[k], text, values, most) }) } else { run_on(s.slots[k], text, values, most) }
@@ -404,7 +406,7 @@ priv fn run(d: Desk, s: Site, r: Request, id: str, text: str, values: Vec<engine
     if !go { fail cancelled() }
     if s.cfg.engine { if r.grant is .Some(g) { s.slots[k].pool.share_cache(std.num.min(g.cache, s.cfg.most_cache)) } }
     // Giving memory back takes time, so a part of the next query's stays.
-    defer if s.cfg.engine { objstore.Memory.give_back(std.u64.saturating_add(cache_of(s, k), s.cfg.memory / 2)) }
+    defer if s.cfg.engine { objstore.Memory.give_back(std.u64.saturating_add(cache_of(s, k), s.cfg.keep)) }
     let a: engine.Answer = execute(d, s, k, r, id, text, values)?
     if results.too_wide(a) is .Some(c) { fail fault(400, "22003", "column ${a.names[c]} has a number of more than 38 digits") }
     let shape: results.Shape = results.Shape.of(a)

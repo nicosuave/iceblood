@@ -216,7 +216,7 @@ stateDiagram-v2
     D --> [*]
 ```
 
-- **Footer estimation**: The first read from the end of a file is sized from manifest metadata, so that one request usually covers the footer and page indexes ([foot.blood](../pkg/scan/foot.blood)). Up to 64 footers are read ahead.
+- **Footer estimation**: The first read from the end of a file is sized from manifest metadata, so that one request usually covers the footer and page indexes ([foot.blood](../pkg/scan/foot.blood)). Up to 64 footers are read ahead. Page indexes of a column that is only filtered are left out where row group statistics prove the filter.
 - **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
 - **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
 - **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
@@ -385,8 +385,9 @@ flowchart LR
 
 - **Process isolation**: `iceblood serve` runs each query in an engine subprocess, so a crash or an out-of-memory failure ends that query and not the server. An engine runs one query at a time and listens only on loopback, with a secret of its own ([fleet.blood](../pkg/server/fleet.blood)).
 - **Routing**: The front process prefers the idle engine with the largest cache share, then the one used most recently. Spare engines exit after 60 s idle.
-- **Shares**: With each query the front process grants its engine a part of `--cache-memory` and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)).
-- **Connections**: One poller waits on all idle connections, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
+- **Turns**: At most `--queries` run at once, and the others start in the order of their arrival. A waiting query holds no thread: its connection stays with the poller, which also notices a client that leaves, until a query that ends passes its turn on ([line.blood](../pkg/server/line.blood)).
+- **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory`, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
+- **Connections**: One poller waits on all idle connections and those of waiting queries, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
