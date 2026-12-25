@@ -4,6 +4,7 @@ Environment setup and analysis scripts for [apps/bench](../../apps/bench/README.
 
 | Script | Description |
 |---|---|
+| `series.py plan\|make\|link\|run\|report` | Builds the lakes and runs all queries in rounds, resumable, with one memory limit for every engine; for macOS, which has no core pinning, and Linux |
 | `tls.py DIR` | Starts nginx as a TLS terminator in front of `s3sim`, with a self-signed CA |
 | `pin.py LAKE_DIR` | Pins the lake's files in the page cache, to exclude store disk I/O |
 | `fallback.py DIR` | Rewrites Parquet files to force dictionary fallback; used by `bench make --rewriter` for the `fallback` layout |

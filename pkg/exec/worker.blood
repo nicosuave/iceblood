@@ -191,6 +191,8 @@ pub struct Worker {
 
 /// More groups than this no longer fit the cache.
 priv const LOCAL_GROUPS: u64 = 65_536
+/// The same where strings are among the keys, which take the cache too.
+priv const LOCAL_TEXTS: u64 = 16_384
 /// A frozen table of groups is set aside once it has so many times as many, see [[Groups.freeze]].
 priv const FROZEN_GROUPS: u64 = 12
 /// Rows to take without looking keys up before trying again, as many as in DuckDB.
@@ -222,6 +224,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     for _ in p.meta { w.regs.push(Reg.new()) }
     for _ in 0..p.owns { w.own.push(parquet.StrTable.new()) }
     w.storing = storing(p)
+    if w.storing.contains(.Keys) { w.limit = LOCAL_TEXTS }
     for _ in p.trees { w.kids.push([]) }
     for t in p.looks { w.sights.push(Sight.new(t.len())) }
     for _ in p.calls { w.caches.push(Cache { state: [], vals: [] }) }
@@ -242,6 +245,7 @@ pub fn Worker.new(cx: Context, branch: u64) -> Worker {
     }
     w.groups.slides = true
     w.groups.rising = w.groups.nk > 0
+    w.groups.serial = w.groups.nk == 1
     w.groups.slide_bits = SLIDE_BITS
     if p.sink is .Touch {
         let j: view JoinRun = p.joins[p.joins.len() - 1]
@@ -1016,6 +1020,7 @@ pub fn Reg.convert(mut r: Reg, how: Conv, a: Reg, n: u64) {
         }
         .Part { f, time } => {
             let out: [i64] = r.vals.slice_mut(0, n)
+            if time && clocks_fast(f, xs[0..n], mut out) { return r.clean(n) }
             if time { for i in 0..n { out[i] = day_of(xs[i]) } } else { for i in 0..n { out[i] = xs[i] } }
             if !parts_fast(f, mut out) { for i in 0..n { out[i] = date_part(f, xs[i], time) } }
         }
@@ -1121,6 +1126,10 @@ pub fn Worker.eval_text(mut w: Worker, cx: Context, names: [parquet.StrTable], x
         if a.nulls && !lax && (!joins || call.args[0].reg == .Some(r)) { for i in 0..n { if !bit(a.valid, i) { d.set_null(i) } } }
     }
     if call.op is .Plain(.Cast | .Concat | .Call(.Word(.Md5) | .Json(.Make))) && w.spelled(cx, names, call, mut d, n) {
+        w.regs[at] = move d
+        return
+    }
+    if w.codes(cx, names, call, mut d, n) {
         w.regs[at] = move d
         return
     }
@@ -1682,15 +1691,56 @@ priv fn find_pattern(mut w: Worker, cx: Context, names: [parquet.StrTable], call
     w.regexes = move k
 }
 
+/// Puts what the cache has for each of `ids` in `out`, and the rows for which it has nothing in `left`. Returns how many those are.
+@overflow(wrap)
+priv fn gather_known(state: [u8], vals: [i64], ids: [i64], lasting: u64, mut out: [i64], mut left: [u32]) -> u64
+    requires ids.len() == out.len() && ids.len() <= left.len() && lasting > 0 && lasting <= state.len() && lasting <= vals.len()
+{
+    let m: u64 = 0
+    for i in 0..ids.len() {
+        let id: u64 = ids[i].to_u64()
+        let k: u64 = if id < lasting { id } else { 0 }
+        out[i] = vals[k]
+        left[m] = i.to_u32()
+        m += if id < lasting && state[k] == 1 { 0u64 } else { 1u64 }
+    }
+    m
+}
+
+/// Whether each number is greater than the one before.
+priv fn ascending(vals: [i64]) -> bool {
+    let down: u64 = 0
+    for k in 1..vals.len() { if vals[k] <= vals[k - 1] { down += 1 } }
+    down == 0
+}
+
 /// Copies the strings of the first `n` rows of register `r` to dictionary `out`.
 priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from: Names, r: u64, out: u64, mut cache: Cache, lasting: u64, mut d: Reg, n: u64) {
     let rows: Vec<u64> = []
     let ids: Vec<u64> = []
     // Rows whose string an earlier one of the batch has, as strings can be long. Its state is 2 until it is copied.
     let again: Vec<u64> = []
-    for i in 0..n {
+    // Which rows have a string that was copied before is up to chance, so nothing branches on it.
+    let left: u64 = n
+    let plain: bool = !d.nulls && !d.bad && lasting > 0
+    if plain { left = gather_known(cache.state, cache.vals, w.regs[r].vals[0..n], lasting, mut d.vals.slice_mut(0, n), mut w.idx) }
+    // Where in `ids` each string of the batch alone is, plus one. Its rows have that place until it is copied.
+    let passing: Vec<u32> = []
+    let repeats: bool = d.nulls || d.bad || !ascending(w.regs[r].vals[0..n])
+    for j in 0..left {
+        let i: u64 = if plain { w.idx[j].to_u64() } else { j }
         if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
         let id: u64 = w.regs[r].vals[i].to_u64()
+        if repeats && id >= lasting && id - lasting < BATCH {
+            if passing.len() == 0 { passing = Vec.filled<u32>(BATCH, 0) }
+            if passing[id - lasting] == 0 {
+                rows.push(i)
+                ids.push(id)
+                passing[id - lasting] = ids.len().to_u32()
+            }
+            d.vals[i] = passing[id - lasting].to_i64() - 1
+            continue
+        }
         if id < lasting && cache.state[id] == 1 { d.vals[i] = cache.vals[id] } else if id < lasting && cache.state[id] == 2 {
             again.push(i)
         } else {
@@ -1709,6 +1759,13 @@ priv fn copy_strings(mut w: Worker, cx: Context, names: [parquet.StrTable], from
         .None | .Slot { .. } => into.intern_from(names[0], Vec.filled<u64>(ids.len(), 0), mut new),
     }
     w.own[out] = move into
+    if passing.len() > 0 {
+        for i in 0..n {
+            if d.nulls && !bit(d.valid, i) || d.bad && bit(d.err, i) { continue }
+            let id: u64 = w.regs[r].vals[i].to_u64()
+            if id >= lasting && id - lasting < BATCH { d.vals[i] = new[d.vals[i].to_u64()] }
+        }
+    }
     for k in 0..new.len() {
         d.vals[rows[k]] = new[k]
         if ids[k] < lasting {
@@ -1818,11 +1875,12 @@ pub fn Worker.set_aside(mut w: Worker, cx: Context) {
             return
         }
         // Keys that come back mostly are among the first ones, as frequent keys are.
-        if w.loose == 0 && !distinct && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze() {
+        if w.loose == 0 && !distinct && (w.fed - n) * 20 >= w.fed && w.groups.can_freeze(w.storing.contains(.Keys)) {
             w.groups.freeze()
+            for d in 0..w.own.len() { if w.storing[d] == .Keys { w.own[d].freeze() } }
             return
         }
-    } else if n < w.limit * FROZEN_GROUPS { return }
+    } else if n < std.num.max(w.limit, LOCAL_GROUPS) * FROZEN_GROUPS { return }
     // Rising keys cost no look, and the merge can pass by tables that share none.
     let few: bool = !w.groups.rising && w.groups.frozen == 0 && (w.fed - n) * 20 < w.fed
     let was: u64 = w.loose
