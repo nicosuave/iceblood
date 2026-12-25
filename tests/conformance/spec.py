@@ -252,13 +252,36 @@ class Check:
                 if d.get('content') == 2: s.ok('file.equality-ids', bool(d.get('equality_ids')), path)
                 else: s.ok('file.equality-ids', not d.get('equality_ids'), path)
                 if d.get('content') == 1: s.ok('file.no-sort-order-of-deletes', d.get('sort_order_id') is None, (path, d.get('sort_order_id')))
-                elif d.get('sort_order_id'): s.ok('file.sort-order-id', d['sort_order_id'] in s.orders, d['sort_order_id'])
+                elif d.get('sort_order_id'): s.ok('file.sort-order-id', d['sort_order_id'] in s.orders, d['sort_order_id']); s.in_order(d, path)
                 if d['file_format'].lower() == 'puffin': s.vector(d, path)
                 elif d['file_format'].lower() == 'parquet':
                     # A table that is checked after every change has mostly files that were right before.
                     what = (repr({k: v for k, v in d.items() if k not in ('manifest', 'st', 'by')}), repr(s.types), repr(s.specs)); n = len(s.bad)
                     if what not in RIGHT: s.parquet(d, path)
                     if len(s.bad) == n: RIGHT.add(what)
+
+    def in_order(s, d, path):
+        """Whether a file's rows have the order that it says, as far as the order is one of columns themselves. Readers then leave out a sort."""
+        import pyarrow.orc
+        kind = d['file_format'].lower(); by = s.orders.get(d['sort_order_id'], [])
+        if not by or kind == 'avro' or any(f['transform'] != 'identity' for f in by): return
+        a = pq.read_table(path) if kind == 'parquet' else pyarrow.orc.read_table(path)
+        at = {int((f.metadata or {}).get(b'PARQUET:field_id', (f.metadata or {}).get(b'iceberg.id', b'-1'))): f.name for f in a.schema}
+        if not all(f['source-id'] in at for f in by): return
+        cols = [a[at[f['source-id']]].to_pylist() for f in by]
+        def key(f, x):
+            # NaN comes after all other numbers, and both zeros are one here: engines don't agree on their order.
+            v = None if x is None else (x != x, 0 if x != x else x) if isinstance(x, float) else x.encode() if isinstance(x, str) else x
+            return v
+        def after(x, y):
+            for f, p, q in zip(by, x, y):
+                p, q = key(f, p), key(f, q)
+                if p == q: continue
+                if p is None or q is None: return (p is None) == (f['null-order'] == 'nulls-first')
+                return (p < q) == (f['direction'] == 'asc')
+            return True
+        rs = list(zip(*cols)); wrong = next((i for i in range(1, len(rs)) if not after(rs[i - 1], rs[i])), None)
+        s.ok('file.rows-in-order', wrong is None, (path, by, wrong, rs[max(0, (wrong or 0) - 1):(wrong or 0) + 1]))
 
     def v3_from(s): return min((x['sequence-number'] for x in s.snaps.values() if 'first-row-id' in x), default=1 << 62)
 
@@ -344,8 +367,10 @@ class Check:
             t = s.types[i][1]; vs = set(plain(leaves[i][1], t)); vt = s.value_type(f); v = raw(v, vt)
             tr = parse_transform(f['transform']).transform(Schema.model_validate({'type': 'struct', 'schema-id': 0, 'fields': [{'id': 1, 'name': 'x', 'type': t, 'required': False}]}).find_type(1))
             w = {None if x is None else tr(x) for x in vs} if len(vs) < 20000 else {tr(x) for x in list(vs)[:1000]}
-            # Below the least whole number Iceberg Java wraps around, and the spec doesn't say what else to do.
-            if vt in ('int', 'long') and f['transform'].startswith('trunc'): n = 1 << (32 if vt == 'int' or leaves[i][0].type == pa.int32() else 64); w = {x if x is None or x >= -n // 2 else x + n for x in w}
+            # Below the least whole number Iceberg Java wraps around, and the spec doesn't say what else to do. PyIceberg does so in the
+            # 32 bits of the rows it is given, also for a column of 64.
+            if vt in ('int', 'long') and f['transform'].startswith('trunc'):
+                for n in (1 << 32, 1 << 64): w = {v if x is not None and x < -n // 2 and x + n == v else x for x in w}
             s.ok('partition.values', w <= {v} or all(x != x for x in w | {v} if x is not None) and v is not None, (path, f['name'], v, list(w)[:3]))
 
     def deletes(s):

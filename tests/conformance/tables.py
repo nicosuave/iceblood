@@ -5,7 +5,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 from lab import Lab
 from pyiceberg.catalog.rest import RestCatalog
 import spec
-from data import LAYOUTS, rows, text, filters
+from data import LAYOUTS, SORTED, rows, text, filters, orders
 from trino import Trino
 warnings.filterwarnings('ignore'); logging.disable(logging.WARNING)
 
@@ -46,6 +46,7 @@ def make_by_spark(t, props):
     """The table `t` in the catalog, made by Spark with the properties `props`."""
     part = re.sub(r'\b(day|year|hour)\(', r'\1s(', t.part); props = {'format-version': t.v, **props}
     L.spark(f"create table d.{t.name} ({', '.join(f'{c} {SPARK_TYPES.get(y, y)}' for c, y in t.cols)}) using iceberg {f'partitioned by ({part})' if part else ''} tblproperties({', '.join(f"'{k}'='{v}'" for k, v in props.items())})")
+    if t.order: L.spark(f'alter table d.{t.name} write ordered by {t.order}')
 
 
 def end(began):
@@ -58,7 +59,7 @@ def end(began):
 
 class Table:
     def __init__(s, name, layout, v):
-        s.name = name; s.v = v; part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.now = [c for c, _ in s.cols]
+        s.name = name; s.v = v; s.order = SORTED.get(layout); part, s.cols = LAYOUTS[layout]; s.cols = list(s.cols); s.spark = s.cols[-1][0] != 'u'; s.ids = {}; s.part = part; s.what = 'create'; s.alone = False; s.now = [c for c, _ in s.cols]
         D.execute(f"create table {s.name} ({', '.join(f'{c} {t}' for c, t in s.cols)})")
 
     def do(s, what, ice, duck=None):
@@ -90,7 +91,7 @@ class Table:
         n = len(BAD); want = s.text(s.name); t = P.load_table('d.' + s.name); meta = spec.local(t.metadata_location); out = f'{L.W}/{s.name}.parquet'
         try: L.ice(f"copy (select * from d.{s.name}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
         except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
-        fs, q = filters(s.names); s.pruned(fs, q)
+        fs, q = filters(s.names); s.pruned(fs, q); s.ordered()
         if s.alone and len(BAD) == n: s.spec(meta); return
         s.compare('DuckDB', f"iceberg_scan('{meta}')", want)
         try: a = t.scan().to_arrow()
@@ -127,6 +128,17 @@ class Table:
         m = re.sub(r'\s+', ' ', str(e))[:160]
         if any(x in m for x in ('not yet supported', 'not yet support', 'Unsupported', 'not supported', 'Not implemented', "must have a non-negative 'sequence-number'")): m = re.sub(r'\d{6,}', '#', m); TALLY[who, "can't"] += 1; CANT[who, m] += 1
         else: s.say('REFUSED', who, f'{type(e).__name__} {m}')
+
+    def ordered(s):
+        """Whether ORDER BY gives the order that DuckDB finds in its own table."""
+        qs = orders(s.names); want = [[str(x) for x, in D.execute(q.replace('{t}', s.name)).fetchall()] for q in qs]; got = {0: []}; now = got[0]
+        try:
+            for r in L.ice('; '.join(qs).replace('{t}', 'd.' + s.name)):
+                if re.fullmatch(r'o\d+', r[0]): now = got.setdefault(int(r[0][1:]), [])
+                else: now.append(r[0])
+        except RuntimeError as e: s.say('REFUSED', 'order', str(e)); return
+        bad = [(q, a[:9], got.get(i, [])[:9]) for i, (q, a) in enumerate(zip(qs, want)) if got.get(i, []) != a]
+        s.say('WRONG' if bad else 'right', 'order', f'{len(bad)} of {len(qs)}: {bad[:2]}')
 
     def lineage(s):
         """Version 3: ids are unique, and a row keeps its own for good."""
