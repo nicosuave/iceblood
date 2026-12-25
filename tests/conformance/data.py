@@ -30,11 +30,11 @@ def rows(a, b):
       from range({a}, {b}) z(k)"""
 
 
-def text(names, who=''):
-    """The columns as texts that are equal for equal values."""
+def text(columns):
+    """The columns, name and DuckDB's type of each, as texts that are equal for equal values."""
     # iceblood has one zero (docs/functions.md), and PyIceberg 0.12 reads a null list of structs as an empty one, from its own files too. Trino writes the
     # entries of a map in any order.
-    return ', '.join(f'cast({c} + 0.0::float as varchar)' if c in ('r', 'f') else f"coalesce(cast({c} as varchar), '[]')" if c == 'ls' else f'cast(list_sort(map_entries({c})) as varchar)' if c == 'm' else f'cast({c} as varchar)' for c in names)
+    return ', '.join(f'cast({c} + 0.0::float as varchar)' if y in ('FLOAT', 'DOUBLE') else f"coalesce(cast({c} as varchar), '[]')" if y.startswith('STRUCT') and y.endswith('[]') else f'cast(list_sort(map_entries({c})) as varchar)' if y.startswith('MAP') else f'cast({c} as varchar)' for c, y in columns)
 
 
 EDGES = {'k': ['0', '100', '199', '-1'], 'g': ['0', '1', '3', '4'], 'b': ['true', 'false'], 'i': ['2147483647', '-2147483648', '0', '-7', '37'], 'n': ['9223372036854775807', '(-9223372036854775807 - 1)', '4000012'], 'r': ["'nan'::float", "'-inf'::float", '0::float', '2.5::float'],
