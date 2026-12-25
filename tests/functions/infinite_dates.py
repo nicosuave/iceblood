@@ -15,6 +15,8 @@ def table(path, far):
         rows.append(f"({i}, {', '.join((C(TIMES[:5]) if R.random() < (.05 if near else .7) else C(TIMES[4:])) + '::' + t for t in KINDS.values())}, {C(['1', '-3', '20', 'null'])}::int, {C(TIMES)}::varchar)")
     db.sql(f"copy (select * from (values {', '.join(rows)}) x(i, {', '.join(KINDS)}, k, w) order by {C(['i', 'i', 't', 'd'])}) to '{path}' (row_group_size 100)")
 UNITS = ['year', 'month', 'day', 'hour', 'week', 'quarter', 'decade', 'minute', 'second', 'millisecond', 'microsecond', 'isoyear', 'century']
+# DuckDB compares the minute, second and so on of a date before 1970 as if it were later: only longer units of dates.
+LONG = ['year', 'month', 'day', 'week', 'quarter', 'decade', 'isoyear', 'century']
 PARTS = UNITS + ['epoch', 'dow', 'isodow', 'doy', 'yearweek', 'era', 'julian']
 STEPS = ["interval '1 day'", "interval '-3 months'", "interval '2 hours'", "interval '1 year 5 days'", "interval '0 days'"]
 def x(kinds='dtznsm'):
@@ -25,7 +27,7 @@ def moment(depth=2):
     for _ in range(R.randint(0, depth)):
         f = R.randint(0, 9)
         if f == 0: a, k = f'({a})::{KINDS[(j := C("dtz" if k != "n" else "dtzn"))]}', j
-        elif f == 1: a, k = f"date_trunc('{C(UNITS)}', {a})", ('z' if k == 'z' else 't')
+        elif f == 1: a, k = f"date_trunc('{C(UNITS if k != 'd' else LONG)}', {a})", ('z' if k == 'z' else 't')
         elif f == 2: a, k = f'({a} {C("+-")} {C(STEPS)})', {'d': 't', 's': 't', 'm': 't'}.get(k, k)
         elif f == 3 and k == 'd': a = f'({a} {C("+-")} {C(["k", "5"])})'
         elif f == 4: a = f'{C(["greatest", "least", "coalesce"])}({a}, {const(k)})'
