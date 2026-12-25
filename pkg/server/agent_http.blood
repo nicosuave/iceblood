@@ -1,0 +1,114 @@
+/// The Model Context Protocol over HTTP: each request is a POST to `/mcp`, answered with JSON, or with a stream of events when it takes long.
+///
+/// There are no sessions, for clients of earlier versions either: whatever they said with `initialize` changes no answer.
+namespace server
+
+/// How long a stream may be silent before a comment keeps proxies from closing it.
+priv const SILENT_NS: u64 = 15_000_000_000
+/// How long a client may listen for news of tasks. It takes a worker, and the client can ask again.
+priv const LISTEN_NS: u64 = 600_000_000_000
+
+/// The body of an answer to a request that isn't let in, for people: clients go by the header.
+priv fn denial(d: Denied) -> str { "{\"error\":${mcp.quoted(if d.error.len() > 0 { d.error } else { "unauthorized" })},\"error_description\":${mcp.quoted(d.why)}}" }
+
+/// Answers one message.
+priv fn converse(mut c: Conn, mut d: Desk, s: Site, r: Request, body: [u8]) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Lost, Fault }
+{
+    if !(r.method is .Post) { fail wrong_method() }
+    // The protocol asks for this with a token too.
+    if r.foreign { fail fault(403, "28000", "web pages of other sites can't use this server") }
+    let who: Caller = s.settled_caller(r) catch { no => {
+        send_text(mut c, mut d, r, no.status, denial(no), challenge(s.cfg, no))?
+        return true
+    } }
+    let m: mcp.Message = mcp.read(body) catch { mcp.Unread { id, why } => {
+        send_text(mut c, mut d, r, why.status, mcp.refusal(id, why))?
+        return true
+    } }
+    let parent: Option<trace.Remote> = if d.place is .Some(at) { .Some(at.as_parent(1)) } else { .None }
+    if m.method == "subscriptions/listen" && m.is_request() && !r.events { fail fault(406, "08P01", "subscriptions/listen is answered with events, so it needs Accept: text/event-stream") }
+    // Before anything is begun, so that a refused request has done nothing.
+    let waits: bool = m.is_request() && m.method is "tools/call" | "resources/read" | "subscriptions/listen"
+    if waits { s.begin_wait()? }
+    defer if waits { s.end_wait() }
+    let got: Result<Begun, mcp.Failure> = try {
+        r.mcp.check(m)?
+        s.begin_talk(mut d, m, true, who, parent)?
+    }
+    match move got {
+        .Err(e) => {
+            // To clients of earlier versions 404 means that their session is gone.
+            let status: u64 = if e.status == 404 && !m.is_current() { 200 } else { e.status }
+            send_text(mut c, mut d, r, status, mcp.refusal(m.id, e), if status == 403 { challenge(s.cfg, too_narrow()) } else { "" })?
+        }
+        // What to cancel isn't known here: an id is unique only for one client, and a client that closes its request has cancelled it.
+        .Ok(.Nothing) | .Ok(.Dropped(_)) => {
+            d.told = 202
+            c.send(mut d.poller, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n${closing(r.close)}\r\n", "")?
+        }
+        .Ok(.Now(text)) => send_text(mut c, mut d, r, 200, text)?,
+        .Ok(.Later(t)) => {
+            let end: Result<(), Lost> = try {
+                attend_talk(mut c, mut d, s, r, mut t)?
+            }
+            if end is .Err(_) { s.abandon(mut d, t) }
+            end?
+        }
+    }
+    true
+}
+
+priv fn send_text(mut c: Conn, mut d: Desk, r: Request, status: u64, text: str, more: str = "") needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    d.told = status
+    let later: str = if status == 503 { "Retry-After: 1\r\n" } else { "" }
+    c.send(mut d.poller, "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: application/json\r\nContent-Length: ${text.len()}\r\n$later$more${closing(r.close)}\r\n", std.bytes.of_str(text))?
+}
+
+/// Tells the client of `t` until it is answered. A client that hangs up has cancelled its request.
+priv fn attend_talk(mut c: Conn, mut d: Desk, s: Site, r: Request, mut t: Talk) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    let (open, last, nap): (bool, u64, i64) = (false, std.sys.Clock.now(), 1)
+    let listens: bool = t.want is .Listen { .. }
+    let began: u64 = last
+    loop {
+        let word: Say = s.next_word(mut t)
+        if word is .Quiet && listens && std.sys.Clock.now() - began >= LISTEN_NS { word = .End(s.agent.offer.goodbye(t.m)) }
+        match word {
+            .Note(text) if r.events => {
+                send_event(mut c, mut d, r, mut open, "data: $text\n\n", false)?
+                last = std.sys.Clock.now()
+                nap = 1
+            }
+            .End(text) => {
+                if open || listens && r.events { send_event(mut c, mut d, r, mut open, "data: $text\n\n", true)? } else { send_text(mut c, mut d, r, 200, text)? }
+                return
+            }
+            _ => {
+                if c.rx.len() < 65_536 { let _ = c.receive()? }
+                let now: u64 = std.sys.Clock.now()
+                if r.events && now - last >= SILENT_NS {
+                    send_event(mut c, mut d, r, mut open, ": still here\n\n", false)?
+                    last = now
+                }
+                std.sys.Clock.sleep(std.time.millis(nap))
+                nap = std.num.min(nap * 2, if listens { 100 } else { 20 })
+            }
+        }
+    }
+}
+
+/// Sends `text` as part of a stream of events, which it begins if it isn't `open` and ends if `last`.
+priv fn send_event(mut c: Conn, mut d: Desk, r: Request, mut open: bool, text: str, last: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Lost } {
+    d.head.clear()
+    if !open {
+        let framing: str = if r.old { "" } else { "Transfer-Encoding: chunked\r\n" }
+        d.head.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\n$framing${closing(r.close)}\r\n")
+        open = true
+    }
+    open_chunk(mut d.head, r, text.len())
+    d.head.push_str(text)
+    close_chunk(mut d.head, r)
+    if last && !r.old { d.head.push_str("0\r\n\r\n") }
+    c.send(mut d.poller, d.head, "")?
+    d.head.clear()
+}

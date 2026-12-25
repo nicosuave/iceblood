@@ -18,6 +18,8 @@ logic/suite.py
 shell/check.py
 logic/selftest.py
 notebook/check.py
+mcp/check.py
+mcp/oauth.py
 python/check.py
 security/files.py
 plain-parquet/large_pages.py

@@ -1,0 +1,212 @@
+/// Who may use `/mcp`: the bearer of the server's one token, or of a token that an identity provider signed (OAuth 2.1).
+///
+/// This server only checks such tokens. It tells clients where to get them (RFC 9728), gives none out itself, and asks the provider for
+/// nothing but its public keys.
+namespace server
+
+/// The scope of all requests, and the one that calls which change something need too.
+priv const READ_SCOPE: str = "iceblood.read"
+priv const WRITE_SCOPE: str = "iceblood.write"
+
+/// How often the provider's keys are fetched, how soon again for a token of an unknown key, and how long they count without that.
+priv const REFRESH_NS: u64 = 600_000_000_000
+priv const AGAIN_NS: u64 = 30_000_000_000
+priv const STALE_NS: u64 = 3_600_000_000_000
+/// How long a request waits for new keys, and a fetch for the provider.
+priv const KEYS_WAIT_NS: u64 = 5_000_000_000
+priv const FETCH_MS: u64 = 5_000
+/// How many requests may wait for new keys at once, as each holds a thread.
+priv const MOST_WAITING: u64 = 4
+/// The longest document that is taken from the provider.
+priv const MOST_DOCUMENT: u64 = 1_048_576
+
+/// The keys of the provider.
+pub struct Ring {
+    priv held: std.sync.Mutex<Held>,
+    /// Asks for new keys.
+    priv pokes: std.sync.Channel<u64>,
+}
+
+priv struct Held {
+    priv keys: Vec<oauth.Key>,
+    priv got_ns: u64,
+    /// When the last try ended, successful or not. 0 before the first.
+    priv tried_ns: u64,
+    /// Requests that wait for the next.
+    priv waiting: u64,
+}
+
+fn Ring.new() -> Ring { Ring { held: std.sync.Mutex.new<Held>(Held { keys: [], got_ns: 0, tried_ns: 0, waiting: 0 }), pokes: std.sync.Channel.unbounded<u64>() } }
+
+fn Ring.close(move r: Ring) {
+    let Ring { held, pokes } = move r
+    let _ = held.into_inner()
+    pokes.release()
+}
+
+/// Who asks.
+@derive(Eq, Show)
+priv struct Caller {
+    /// Tells apart those who may not see each other's tasks. Empty for the bearer of the server's own token, and without one.
+    priv owner: str = "",
+    /// Whether calls may change something, as far as the server lets anyone.
+    priv writes: bool = true,
+}
+
+/// Why a request isn't let in, as RFC 6750 has it.
+@derive(Eq, Show)
+priv struct Denied { priv status: u64, priv error: str, priv why: str, priv scope: str }
+
+/// The scopes that may be asked for here. A client without a token hears of all of them: one that registers itself with Keycloak for only
+/// the first could never ask for the other.
+priv fn scopes(cfg: Config) -> Vec<str> { if cfg.max_transactions > 0 || cfg.books.len() > 0 { [READ_SCOPE.clone(), WRITE_SCOPE.clone()] } else { [READ_SCOPE.clone()] } }
+
+/// A call that changes something needs more than its caller has.
+priv fn too_narrow() -> Denied { Denied { status: 403, error: "insufficient_scope", why: "this changes something, which takes the scope $WRITE_SCOPE", scope: "$READ_SCOPE $WRITE_SCOPE" } }
+
+/// Finds out who sent `r`. `.None` is for a token whose key isn't known, or not yet.
+fn Site.caller(s: Site, r: Request) -> Option<Caller> needs { std.sys.Clock } fails { Denied } {
+    let own: bool = s.cfg.token.len() > 0 && std.crypto.ct_eq(std.bytes.of_str(r.token), std.bytes.of_str(s.cfg.token))
+    if own || s.cfg.token.len() == 0 && s.cfg.issuer.len() == 0 { return .Some(Caller {}) }
+    if r.token.len() == 0 { fail Denied { status: 401, error: "", why: "a token is needed", scope: every_scope(s.cfg) } }
+    if s.cfg.issuer.len() == 0 { fail not_valid(s.cfg, "the token is wrong") }
+    let now: u64 = std.sys.Clock.now()
+    let keys: Vec<oauth.Key> = s.agent.ring.held.with(|mut h: Held| -> Vec<oauth.Key> { if h.got_ns > 0 && now - h.got_ns < STALE_NS { h.keys.clone() } else { [] } })
+    let g: oauth.Grant = oauth.check(r.token, keys, oauth.Wanted { issuer: s.cfg.issuer.clone(), audiences: s.cfg.audiences.clone() }, (wall_ms() / 1000).to_i64()) catch {
+        oauth.Refused.NewKey => return .None,
+        oauth.Refused.Bad { what } => fail not_valid(s.cfg, what),
+    }
+    let writes: bool = g.scopes.contains(WRITE_SCOPE)
+    if !writes && !g.scopes.contains(READ_SCOPE) { fail Denied { status: 403, error: "insufficient_scope", why: "the token lacks the scope $READ_SCOPE", scope: READ_SCOPE.clone() } }
+    // A client gets only its own tasks, also from another client of the same user.
+    // Where nobody says whose the token is, it stands for itself.
+    let (kind, name): (str, str) = if g.subject.len() > 0 { ("user", g.subject.clone()) } else if g.session.len() > 0 { ("session", g.session.clone()) } else { ("token", r.token.clone()) }
+    .Some(Caller { owner: "$kind ${name.len()} $name ${g.client}", writes: writes })
+}
+
+priv fn not_valid(cfg: Config, why: str) -> Denied { Denied { status: 401, error: "invalid_token", why: why.clone(), scope: every_scope(cfg) } }
+
+priv fn every_scope(cfg: Config) -> str { std.text.join(scopes(cfg), " ") }
+
+/// [[Site.caller]], after a look for new keys if that is what it takes.
+fn Site.settled_caller(s: Site, r: Request) -> Caller needs { std.sys.Clock } fails { Denied } {
+    if s.caller(r)? is .Some(c) { return c }
+    let from: u64 = std.sys.Clock.now()
+    // Anyone can send a token with a made-up key, so that doesn't make for more than a fetch now and then.
+    let waits: Option<u64> = s.agent.ring.held.with(|mut h: Held| -> Option<u64> {
+        if h.waiting == MOST_WAITING || h.tried_ns > 0 && from - h.tried_ns < AGAIN_NS { return .None }
+        h.waiting += 1
+        .Some(h.tried_ns)
+    })
+    if waits is .Some(last) {
+        let _ = s.agent.ring.pokes.try_send(from)
+        while std.sys.Clock.now() - from < KEYS_WAIT_NS && s.agent.ring.held.with(|mut h: Held| -> bool { h.tried_ns == last }) { std.sys.Clock.sleep(std.time.millis(5)) }
+        s.agent.ring.held.with(|mut h: Held| { h.waiting -= 1 })
+    }
+    s.caller(r)? ?? fail not_valid(s.cfg, "the token is signed with a key that ${s.cfg.issuer} doesn't have")
+}
+
+/// The header that says what a client lacks and where to get it.
+priv fn challenge(cfg: Config, d: Denied) -> str {
+    let parts: Vec<str> = []
+    if d.error.len() > 0 { parts.push("error=\"${d.error}\", error_description=\"${d.why.replace("\\", "").replace("\"", "'")}\"") }
+    if cfg.issuer.len() > 0 {
+        parts.push("resource_metadata=\"${cfg.public}$METADATA/mcp\"")
+        parts.push("scope=\"${d.scope}\"")
+    }
+    if parts.len() == 0 { "WWW-Authenticate: Bearer\r\n" } else { "WWW-Authenticate: Bearer ${std.text.join(parts, ", ")}\r\n" }
+}
+
+priv const METADATA: str = "/.well-known/oauth-protected-resource"
+
+/// Whether `r` asks where to get tokens, which takes none.
+priv fn asks_for_metadata(cfg: Config, r: Request) -> bool {
+    let p: view Vec<str> = r.path
+    cfg.issuer.len() > 0 && r.method is .Get && r.body_len == 0 && (p.len() == 2 || p.len() == 3 && p[2] == "mcp") && p[0] == ".well-known" && p[1] == "oauth-protected-resource"
+}
+
+/// What this server is and whose tokens it takes (RFC 9728).
+priv fn metadata(cfg: Config) -> str {
+    "{\"resource\":${mcp.quoted("${cfg.public}/mcp")},\"authorization_servers\":[${mcp.quoted(cfg.issuer)}],\"scopes_supported\":[${std.text.join([mcp.quoted(x) for x in scopes(cfg)], ",")}],\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"iceblood\"}"
+}
+
+/// Whether `url` is one that secrets or keys may be fetched from: over TLS, or from this machine.
+priv fn is_safe_url(url: str) -> bool {
+    if url.contains("\"") || url.contains("\\") || url.contains(" ") || url.contains("?") || url.contains("#") || url.contains("@") { return false }
+    if url.starts_with("https://") { return url.len() > 8 }
+    if !url.starts_with("http://") { return false }
+    let rest: str = url[7..url.len()].clone()
+    is_local(rest[0..(try rest.find("/")).ok() ?? rest.len()])
+}
+
+// ---- The provider's keys ----
+
+/// Keeps the keys fresh until [[Ring.pokes]] closes. `complain` hears when that starts to fail.
+priv fn keep_keys(s: Site, complain: |str| -> ()) needs { std.sys.Clock, std.sys.Fs, objstore.Host } {
+    if s.cfg.issuer.len() == 0 { return }
+    let told: bool = false
+    loop {
+        let got: Result<Vec<oauth.Key>, oauth.BadDocument> = try fetch_keys(s.cfg)
+        let now: u64 = std.sys.Clock.now()
+        if got is .Err(e) && !told { complain("no new keys from ${s.cfg.issuer}, whose tokens /mcp takes: ${e.what}") }
+        told = got is .Err(_)
+        s.agent.ring.held.with(|mut h: Held| {
+            h.tried_ns = now
+            if got is .Ok(keys) {
+                h.keys = keys.clone()
+                h.got_ns = now
+            }
+        })
+        // One that failed is tried again soon.
+        let left: Result<u64, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(s.agent.ring.pokes, if told { AGAIN_NS } else { REFRESH_NS })
+        if !(left is .Ok(_) || left is .Err(.Timeout)) { return }
+    }
+}
+
+/// Where a provider describes itself: RFC 8414 puts the known part before the issuer's path, and OpenID Connect behind it.
+priv fn described_at(issuer: str) -> Vec<str> {
+    let bare: str = if issuer.ends_with("/") { issuer[0..issuer.len() - 1].clone() } else { issuer.clone() }
+    let from: u64 = if bare.starts_with("https://") { 8 } else { 7 }
+    let cut: u64 = from + ((try bare[from..bare.len()].find("/")).ok() ?? bare.len() - from)
+    let (host, path): (str, str) = (bare[0..cut].clone(), bare[cut..bare.len()].clone())
+    let out: Vec<str> = ["$host/.well-known/oauth-authorization-server$path", "$host/.well-known/openid-configuration$path"]
+    if path.len() > 0 { out.push("$bare/.well-known/openid-configuration") }
+    out
+}
+
+priv fn fetch_keys(cfg: Config) -> Vec<oauth.Key> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let why: oauth.BadDocument = oauth.BadDocument { what: "it doesn't describe itself" }
+    for at in described_at(cfg.issuer) {
+        let text: Vec<u8> = fetch(cfg, at) catch { e => {
+            why = e.clone()
+            continue
+        } }
+        let c: std.json.Cursor = std.json.Cursor.new(text)
+        // Otherwise one provider could pass for another.
+        if mcp.text_at(c, "issuer") != .Some(cfg.issuer.clone()) { fail oauth.BadDocument { what: "$at names another issuer" } }
+        let keys: str = mcp.text_at(c, "jwks_uri") ?? fail oauth.BadDocument { what: "$at has no jwks_uri" }
+        if !(keys.starts_with("https://") || is_safe_url(keys)) { fail oauth.BadDocument { what: "its keys aren't at an https address" } }
+        return oauth.read_keys(fetch(cfg, keys)?)?
+    }
+    fail why
+}
+
+priv fn fetch(cfg: Config, url: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let l: objstore.Loop = objstore.Loop.open(objstore.StoreConfig { proxy: cfg.proxy.clone(), ca_pem: cfg.trusted.clone() }, 1) catch { e => fail oauth.BadDocument { what: objstore.error_text(e) } }
+    let got: Result<Vec<u8>, oauth.BadDocument> = try l.document(url)
+    l.close()
+    got?
+}
+
+priv fn objstore.Loop.document(mut l: objstore.Loop, url: str) -> Vec<u8> needs { std.sys.Clock, std.sys.Fs, objstore.Host } fails { oauth.BadDocument } {
+    let until: u64 = std.sys.Clock.now() + FETCH_MS * 1_000_000
+    l.submit_call(0, objstore.Request { url: url.clone(), headers: [("Accept", "application/json")], wait_ms: FETCH_MS, tries: 2 }) catch { e => fail oauth.BadDocument { what: "$url: ${objstore.error_text(e)}" } }
+    loop {
+        if std.sys.Clock.now() >= until { fail oauth.BadDocument { what: "$url doesn't answer" } }
+        let got: Option<objstore.Fetched> = l.next(100) catch { e => fail oauth.BadDocument { what: "$url: ${objstore.error_text(e)}" } }
+        let .Some(f) = got else { continue }
+        if f.status != 200 { fail oauth.BadDocument { what: "$url: ${objstore.fault_text(f.status)}" } }
+        if f.bytes.len() > MOST_DOCUMENT { fail oauth.BadDocument { what: "$url is too long" } }
+        return f.bytes.clone()
+    }
+}

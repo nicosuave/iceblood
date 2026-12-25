@@ -1,6 +1,6 @@
 # Command line
 
-`iceblood` runs SQL statements from an argument, a file, or standard input, and starts the shell, the notebook, and the server. One binary contains all of them.
+`iceblood` runs SQL statements from an argument, a file, or standard input, and starts the shell, the notebook, the server, and the MCP server. One binary contains all of them.
 
 ## Commands
 
@@ -12,9 +12,10 @@
 | `iceblood tables [NAMESPACE]` | Lists the namespaces of the current catalog, or the tables of a namespace |
 | `iceblood notebook [FILE]` | Opens a [notebook](notebook.md) window |
 | `iceblood serve [OPTIONS]` | Starts the [HTTP server](server.md), which has its own [options](server.md#server-options) |
+| `iceblood mcp [OPTIONS]` | Offers tables and notebooks to AI models over standard input and output, see [MCP server](mcp.md) |
 | `iceblood pipe [OPTIONS]` | A session over standard input and output for language bindings, see the [pipe protocol](pipe.md) |
 | `iceblood fetch URL [KB]` | Downloads one object in ranges of 8 MiB, or of `KB`, and prints its length and SHA-256. Tests storage credentials and throughput without a table |
-| `iceblood --help`, `iceblood serve --help` | Lists the options |
+| `iceblood --help`, `iceblood serve --help`, `iceblood mcp --help` | Lists the options |
 | `iceblood --version` | Prints the version and the commit that it was built from, as [`version()`](functions.md#version) does |
 
 ## Examples
