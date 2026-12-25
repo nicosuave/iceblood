@@ -19,6 +19,8 @@
   with a model. Statements on entries that lost different rows may be refused.
 - `collated_columns.py ICEBLOOD SEED TABLES`: tables whose text columns have a collation, with changes, partitions and sort orders
   by them, then filters, joins, groupings and top-N that don't name it, compared with DuckDB.
+- `checked_columns.py ICEBLOOD SEED [TABLES]`: random `CHECK`s and `RETURNING` over columns with collations and of declared types, compared with DuckDB.
+- `overlapping_keys.py ICEBLOOD SEED [TABLES]`: `INSERT OR IGNORE` with several keys that overlap, with much and little memory, compared with a model.
 - `blooms.py ICEBLOOD SEED FILES`: Bloom filters of random columns of every type, looked up by DuckDB and by the format's rules.
 - `sizes.py ICEBLOOD SEED TABLES`: tables with random limits for row groups, pages and dictionaries, filled, changed and compacted. Every page
   header is read and held against the limits, and PyArrow, DuckDB and PyIceberg read the rows. Ten tables take a minute.
