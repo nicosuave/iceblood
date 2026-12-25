@@ -1,5 +1,5 @@
 """run.py TARGET.. [--seconds N] [--jobs N] [--asan] [--no-build] [--work DIR], or run.py TARGET FILE: README.md explains both."""
-import argparse, collections, concurrent.futures, os, pathlib, re, subprocess, sys
+import argparse, collections, concurrent.futures, os, pathlib, re, resource, subprocess, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -64,6 +64,8 @@ def main():
     again = o.what[1] if len(o.what) == 2 and o.what[1] not in TARGETS + CODECS else None
     targets = TARGETS + CODECS if o.what == ['all'] else o.what[:1] if again else o.what
     if unknown := set(targets) - set(TARGETS + CODECS): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS + CODECS)}')
+    # Coverage counters and AddressSanitizer make frames several times as large, and what limits the depth of nesting goes by the usual ones.
+    resource.setrlimit(resource.RLIMIT_STACK, (128 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     work = o.work.resolve() / ('asan' if o.asan else 'plain')
     work.mkdir(parents=True, exist_ok=True)
     for package in dict.fromkeys(program(work, t).name for t in targets):
