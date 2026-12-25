@@ -125,6 +125,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `readers_first.py BIN SEED N`: queries below `UNION ALL`, `FULL JOIN` or a limit that each join one CTE's grouping to filtered facts of their own, against DuckDB, with and without `--without split-unions`.
 - `matches_first.py BIN SEED N`: a large grouping left joined to two others of which a filter needs a match in one or either, with anti joins, `HAVING`, null and text keys, against DuckDB, and how many looked up matches among ungrouped rows
 - `asof.py BIN SEED N`: ASOF joins of every kind over numbers, dates and times. DuckDB 2.0.1 loses rows in some RIGHT and FULL ones and sometimes hangs; the script allows for both.
+- `chains.py BIN SEED N`: two to four steps in a row that give more rows than they got (joins by `<`, `BETWEEN`, few keys, ASOF, cross joins, `unnest`), and `EXISTS`. The first makes many times the 65,536 pairs after which a join passes them on, so what follows runs before it is done. Six sessions with other numbers of workers, little memory and shortcuts off, against DuckDB. 70 queries take a minute.
 - `text_order.py BIN SEED N`: ORDER BY and windows over text with shared starts, zero bytes and nulls.
 - `text_groups.py BIN SEED N`: GROUP BY, DISTINCT and grouping sets on string keys that nearly all differ, repeat far apart or start to repeat, ordered, joined or grouped again.
 - `rare_firsts.py BIN SEED N`: `ORDER BY` one or two keys with small limits over filters that few rows pass, with ties, nulls, unions, joins and groupings, against DuckDB.

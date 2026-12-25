@@ -135,6 +135,7 @@ expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
 sql-compare/asof.py 1 200
+sql-compare/chains.py 1 12
 sql-compare/positional.py 1 150
 sql-compare/texts.py 1 150
 sql-compare/new_texts.py 1 100
