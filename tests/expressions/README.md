@@ -7,6 +7,7 @@ The measurements behind [the research](../../docs/research/expressions-strings-j
 | `speed.py BINARY [REGEX]` | Times 60 queries over 1.5 million events, 4 threads each, best of 4: iceblood, DuckDB, and the ratio. About two minutes; `REGEX` picks queries by name. |
 | `calls.py BINARY [REGEX]` | Nanoseconds per row of 70 functions and casts over 10 million generated rows whose values mostly differ, 4 threads each: iceblood, DuckDB, and the ratio, worst first. About four minutes. Its table of 1.3 GB stays in the temp folder. |
 | `split_items.py BINARY SEED N` | Elements of `string_split` against DuckDB: positions from both ends and past them, and separators that are empty, null or computed. |
+| `unrolled.py BINARY SEED N` | Hashes and loops as SQL macros write them, against DuckDB: the lowest 64 bits of UHUGEINT arithmetic, lambdas over lists of a known length, and `array_to_string` of those. |
 | `macro_hash.py BINARY [SEED N]` | XXHash64 written as SQL macros: nanoseconds a row for all of it and for its parts, with one worker and four. With a seed, random `HUGEINT` arithmetic, characters by their number and repeated lambdas against DuckDB. |
 | `replaced.py BINARY SEED N` | `regexp_replace` with constant patterns and replacements against DuckDB, over pages with and without a dictionary, printed, grouped, filtered and nested. |
 | `anchored.py BINARY SEED N` | `regexp_replace`, `regexp_extract` and `regexp_matches` against DuckDB with random patterns that mostly are matched without an automaton, over 3,000 texts like URLs. |

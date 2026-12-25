@@ -20,6 +20,9 @@ priv const MORE_BITS: u64 = 2
 /// With more groups than this the first ones of each worker aren't looked up in the tables of all.
 priv const MOST_LEADERS: u64 = 2_048
 
+/// The most that a worker's bin holds. It is narrow so that all of them fit the cache, as in ClickHouse.
+priv const FULL: u64 = 0xffff
+
 /// Where the shares of a value to be bounded come from.
 @derive(Copy)
 pub enum Shares {
@@ -184,18 +187,29 @@ priv fn in_marked(bins: [u32], marks: [u64]) -> Vec<u32> {
     out
 }
 
+/// So many groups are hashed at a time, which keeps their hashes in the cache.
+priv const HASHED_GROUPS: u64 = 2_048
+
 /// The bin of each group of `x`. `halves` has the hashes of the strings in the worker's dictionaries that keys use.
 @overflow(wrap)
 priv fn Part.bins(x: Part, p: Prog, halves: Vec<Vec<u32>>, bits: u64) -> Vec<u32> {
-    let hs: Vec<u64> = Vec.filled<u64>(x.n, 0)
-    for k in 0..x.keys.len() {
-        let xs: [i64] = x.keys[k]
-        if p.meta[p.outs[k].to_u64()].names is .Own(d) {
-            let of: [u32] = halves[d]
-            for e in 0..x.n { hs[e] = mix(hs[e], if x.is_null(e, k) { 0 } else { of[xs[e].to_u64()].to_i64() }) }
-        } else if x.marks.len() > 0 { for e in 0..x.n { hs[e] = mix(hs[e], if x.is_null(e, k) { 0 } else { xs[e] }) } } else { for e in 0..x.n { hs[e] = mix(hs[e], xs[e]) } }
+    let out: Vec<u32> = Vec.with_capacity<u32>(x.n)
+    let hs: Vec<u64> = Vec.filled<u64>(HASHED_GROUPS, 0)
+    let from: u64 = 0
+    while from < x.n {
+        let m: u64 = std.num.min(HASHED_GROUPS, x.n - from)
+        std.slice.fill<u64>(mut hs.slice_mut(0, m), 0)
+        for k in 0..x.keys.len() {
+            let xs: [i64] = x.keys[k][from..from + m]
+            if p.meta[p.outs[k].to_u64()].names is .Own(d) {
+                let of: [u32] = halves[d]
+                for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { of[xs[e].to_u64()].to_i64() }) }
+            } else if x.marks.len() > 0 { for e in 0..m { hs[e] = mix(hs[e], if x.is_null(from + e, k) { 0 } else { xs[e] }) } } else { hash_column(xs, m, k == 0, mut hs.slice_mut(0, m)) }
+        }
+        for h in hs[0..m] { out.push(((h * PRIME) >> (64 - bits)).to_u32()) }
+        from += m
     }
-    [((h * PRIME) >> (64 - bits)).to_u32() for h in hs]
+    out
 }
 
 @inline
@@ -240,35 +254,40 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
     let size: u64 = 1u64 << bits
     let keyed: Vec<bool> = Vec.filled<bool>(used.len(), false)
     for r in p.outs { if p.meta[r.to_u64()].names is .Own(d) { keyed[d] = true } }
-    let filled: Vec<(Vec<Vec<u32>>, Vec<u32>)> = std.tasks.par_map<Worker, (Vec<Vec<u32>>, Vec<u32>)>(ws, |w: Worker| -> (Vec<Vec<u32>>, Vec<u32>) {
+    // Shares are rounded up to multiples of a power of two, so that what will likely decide fits a bin.
+    let shift: u64 = 0
+    while std.num.max(floor, likely).to_u64() >> shift > FULL { shift += 1 }
+    let filled: Vec<(Vec<Vec<u32>>, Vec<u16>)> = std.tasks.par_map<Worker, (Vec<Vec<u32>>, Vec<u16>)>(ws, |w: Worker| -> (Vec<Vec<u32>>, Vec<u16>) {
         let halves: Vec<Vec<u32>> = [if keyed[d] { w.own[d].halves() } else { [] } for d in 0..keyed.len()]
-        let sums: Vec<u32> = Vec.filled<u32>(size, 0)
+        let sums: Vec<u16> = Vec.filled<u16>(size, 0)
         let bins: Vec<Vec<u32>> = []
         for x in w.parts {
             let of: Vec<u32> = x.bins(p, halves, bits)
-            add_shares(of, x.shares(from), mut sums.slice_mut(0, size))
+            add_shares(of, x.shares(from), shift, mut sums.slice_mut(0, size))
             bins.push(move of)
         }
         (move bins, move sums)
     })
     let bins: Vec<Vec<Vec<u32>>> = []
-    let shares: Vec<Vec<u32>> = []
+    let shares: Vec<Vec<u16>> = []
     for (b, s) in move filled {
         bins.push(move b)
         shares.push(move s)
     }
     if looks { floor = std.num.max(floor, leaders_floor(p, ws, from, found, bins, bits, want)) }
     if floor.to_u64() <= total >> bits { return }
-    let bound: Vec<u32> = Vec.filled<u32>(size, 0)
-    std.tasks.par_for_chunks_mut<u32>(mut bound.slice_mut(0, size), size / 16, |k: u64, mut to: [u32]| {
-        let at: u64 = k * (size / 16)
-        for sums in shares { for i in 0..to.len() { to[i] = std.u32.saturating_add(to[i], sums[at + i]) } }
-    })
     // A full bin may hold any number.
-    let reach: u32 = std.num.min(floor.to_u64(), std.u32.MAX.to_u64()).to_u32()
+    let enough: u64 = std.num.min(floor.to_u64() >> shift, FULL)
+    let live: Vec<u64> = Vec.filled<u64>(size / 64, 0)
+    std.tasks.par_for_chunks_mut<u64>(mut live.slice_mut(0, size / 64), LIVE_WORDS, |k: u64, mut to: [u64]| {
+        let bound: Vec<u64> = Vec.filled<u64>(to.len() * 64, 0)
+        let at: u64 = k * LIVE_WORDS * 64
+        for sums in shares { add_bins(sums[at..at + bound.len()], mut bound.slice_mut(0, bound.len())) }
+        for i in 0..bound.len() { if bound[i] >= enough { to[i >> 6] = to[i >> 6] | (1u64 << (i & 63)) } }
+    })
     std.tasks.par_for_chunks_mut<Worker>(mut ws.slice_mut(0, ws.len()), 1, |k: u64, mut some: [Worker]| {
         for q in 0..some[0].parts.len() {
-            let at: Vec<u32> = reaching(bins[k][q], bound, reach)
+            let at: Vec<u32> = reaching(bins[k][q], live)
             if at.len() * 4 > some[0].parts[q].n * 3 { continue }
             let x: Part = some[0].parts[q].choose(at)
             x.loose = some[0].parts[q].loose
@@ -283,19 +302,31 @@ priv fn drop_bounded(p: Prog, mut ws: Vec<Worker>, used: Vec<bool>) needs { std.
 
 priv fn Worker.drop_empty(mut w: Worker) { w.parts.retain(|x: Part| -> bool { x.n > 0 }) }
 
+/// So many words of the bitmap of bins are made at a time.
+priv const LIVE_WORDS: u64 = 256
+
 @overflow(wrap)
-priv fn add_shares(bins: [u32], xs: [i64], mut sums: [u32]) requires xs.len() >= bins.len() {
+priv fn add_shares(bins: [u32], xs: [i64], shift: u64, mut sums: [u16]) requires xs.len() >= bins.len() {
+    let up: u64 = (1u64 << shift) - 1
     for i in 0..bins.len() {
         let b: u64 = bins[i].to_u64()
-        sums[b] = std.num.min(std.u64.saturating_add(sums[b].to_u64(), xs[i].to_u64()), std.u32.MAX.to_u64()).to_u32()
+        // Shares are below 2^63, so rounding them up can't wrap.
+        let v: u64 = std.num.min((xs[i].to_u64() + up) >> shift, FULL)
+        sums[b] = std.num.min(sums[b].to_u64() + v, FULL).to_u16()
     }
 }
 
-/// The groups whose bin holds at least `floor`.
 @overflow(wrap)
-priv fn reaching(bins: [u32], bound: [u32], floor: u32) -> Vec<u32> {
+priv fn add_bins(sums: [u16], mut bound: [u64]) requires sums.len() == bound.len() { for i in 0..bound.len() { bound[i] = bound[i] + sums[i].to_u64() } }
+
+/// The groups whose bin is in the bitmap `live`, which fits the cache, unlike the sums.
+@overflow(wrap)
+priv fn reaching(bins: [u32], live: [u64]) -> Vec<u32> {
     let out: Vec<u32> = []
-    for i in 0..bins.len() { if bound[bins[i].to_u64()] >= floor { out.push(i.to_u32()) } }
+    for i in 0..bins.len() {
+        let b: u64 = bins[i].to_u64()
+        if (live[b >> 6] >> (b & 63)) & 1 != 0 { out.push(i.to_u32()) }
+    }
     out
 }
 
