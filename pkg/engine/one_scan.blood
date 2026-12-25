@@ -1,0 +1,150 @@
+/// A table joined to a grouping of itself that leaves one value of a column per key, as in TPC-H Q21: orders with one late supplier, of
+/// several, and the lines that this one was late with. [[in_one_grouping]] leaves a scan of the table for the late lines and a
+/// grouping of the table by order.
+///
+/// The conditions ask that all rows of a key which pass the scan's filter have the same `x`, as `NOT EXISTS (.. t.x <> o.x)`
+/// holds for each of them. So the groups know what the scan would give: the key, `x`, which is the least and the greatest one, and
+/// how many rows there are. Counts above add those numbers up, and the table is read once.
+///
+/// This is the elimination of a self join by a window or grouping, as in Zuzarte et al. ("WinMagic: Subquery Elimination Using Window
+/// Aggregation", SIGMOD 2003), for a condition that is no equality. DuckDB 2.0.1 joins three scans here.
+///
+/// The grouping then has all keys and not only those of the joined rows. Where these are few, their keys keep most of the table from
+/// being read the second time, and it stays as it was.
+namespace engine
+
+/// One row in this many has to have a key that the joins ask for. With that, pages of 20,000 rows nearly all have one.
+priv const KEYS_IN_ALL_PAGES: f64 = 5000.0
+
+/// What the grouping has of each row of the scan.
+priv struct Itself {
+    /// The scan's columns, and what stands for each.
+    priv from: Vec<u64>,
+    priv to: Vec<exec.Ex>,
+    /// The region's conditions that hold by that, by their places.
+    priv met: Vec<u64>,
+    priv agg: AggInfo,
+    /// What the groups have to meet instead.
+    priv all: Vec<exec.Ex>,
+    priv count: exec.Ex,
+}
+
+/// `reg` under the aggregates `agg` with one scan less, if a part is a grouping of the same rows as another part, and that pays.
+priv fn in_one_scan(mut r: Runner, reg: Region, agg: AggInfo) -> Option<(Region, AggInfo)> {
+    if agg.keys.len() == 0 || !agg.aggs.all(|a: exec.Agg| -> bool { !a.distinct && a.filter.len() == 0 && (a.kind is .Min | .Max || a.kind == .Count && a.arg.len() == 0) }) { return .None }
+    for g in 0..reg.parts.len() {
+        for l in 0..reg.parts.len() {
+            if g == l { continue }
+            let .Some(x) = itself(mut r, reg, g, l) else { continue }
+            if !keys_everywhere(mut r, reg, g, l) { continue }
+            let .Aggregate { input, .. } = reg.parts[g] else { continue }
+            let out: Region = reg.clone()
+            out.parts[g] = Plan.Filter { input: Plan.Aggregate { input: input.clone(), agg: x.agg.clone() }, all: x.all.clone() }
+            out.parts = [out.parts[i].clone() for i in 0..out.parts.len() if i != l]
+            out.all = [reg.all[i].replace(x.from, x.to) for i in 0..reg.all.len() if !x.met.contains(i)]
+            for i in 0..out.hung.len() { out.hung[i].join.on = [e.replace(x.from, x.to) for e in reg.hung[i].join.on] }
+            let ids: Vec<u64> = []
+            for id in reg.ids {
+                let new: u64 = if place_in(x.from, id) is .Some(i) { x.to[i].v.to_u64() } else { id }
+                if !ids.contains(new) { ids.push(new) }
+            }
+            ids.push(x.count.v.to_u64())
+            out.ids = move ids
+            let over: AggInfo = agg.clone()
+            over.keys = [(id, e.replace(x.from, x.to)) for (id, e) in agg.keys]
+            over.aggs = [if a.kind == .Count { exec.Agg { id: a.id, kind: .Sum, arg: [x.count.clone()] } } else { exec.Agg { id: a.id, kind: a.kind, arg: [e.replace(x.from, x.to) for e in a.arg] } } for a in agg.aggs]
+            return .Some((move out, move over))
+        }
+    }
+    .None
+}
+
+/// How part `g` of `reg`, a grouping, has the rows of part `l`, a scan of the same table.
+priv fn itself(mut r: Runner, reg: Region, g: u64, l: u64) -> Option<Itself> {
+    let .Aggregate { input, agg } = reg.parts[g] else { return .None }
+    let .Scan { table, ids, fields, filter, extra } = input else { return .None }
+    let .Scan { table: table2, ids: ids2, fields: fields2, filter: filter2, extra: extra2 } = reg.parts[l] else { return .None }
+    if table != table2 || agg.sets.len() > 0 || agg.keys.len() == 0 || agg.aggs.len() != 4 { return .None }
+    let (mine, theirs): (Vec<(u64, u64)>, Vec<(u64, u64)>) = (scanned(ids, fields, extra), scanned(ids2, fields2, extra2))
+    // The least and the greatest of all rows, and of those that pass.
+    if agg.aggs[0].arg.len() != 1 { return .None }
+    let value: exec.Ex = agg.aggs[0].arg[0].clone()
+    let narrow: Vec<exec.Ex> = agg.aggs[2].filter.clone()
+    if narrow.len() == 0 || value.op != .Col { return .None }
+    for i in 0..4u64 {
+        let a: view exec.Agg = agg.aggs[i]
+        if a.kind != (if i % 2 == 0 { exec.AggKind.Min } else { .Max }) || a.distinct || a.arg.len() != 1 || a.arg[0] != value || a.filter != (if i < 2 { [] } else { narrow }) { return .None }
+    }
+    // The scan's columns by those of the grouping's scan.
+    let from: Vec<u64> = []
+    let same: Vec<exec.Ex> = []
+    for (id2, field2) in theirs {
+        for (id, field) in mine {
+            if field != field2 || from.contains(id2) || r.columns[id].tally != r.columns[id2].tally { continue }
+            from.push(id2)
+            same.push(exec.Ex.col(id, r.columns[id].typ))
+        }
+    }
+    let want: Vec<exec.Ex> = filter.clone()
+    want.append_cloned(narrow)
+    let have: Vec<exec.Ex> = [e.replace(from, same) for e in filter2]
+    if !want.all(|e: exec.Ex| -> bool { have.contains(e) }) || !have.all(|e: exec.Ex| -> bool { want.contains(e) }) { return .None }
+    let ends: Vec<exec.Ex> = [exec.Ex.col(a.id, value.typ) for a in agg.aggs]
+    // Each column that the scan delivers has to be a key or the value.
+    let to: Vec<exec.Ex> = []
+    let met: Vec<u64> = []
+    for id2 in ids2 {
+        let at: u64 = place_in(from, id2)?
+        if same[at] == value {
+            to.push(ends[2].clone())
+            continue
+        }
+        let key: Option<exec.Ex> = .None
+        for (id, e) in agg.keys { if e == same[at] { key = .Some(exec.Ex.col(id, e.typ)) } }
+        to.push(key?)
+    }
+    let x: u64 = expr_at(to, ends[2])?
+    let theirs_x: exec.Ex = exec.Ex.col(ids2[x], value.typ)
+    for i in 0..agg.keys.len() {
+        let (id, e): (u64, exec.Ex) = (agg.keys[i].0, agg.keys[i].1.clone())
+        let at: u64 = expr_at(to, exec.Ex.col(id, e.typ))?
+        met.push(place_of_equal(reg.all, exec.Ex.col(id, e.typ), exec.Ex.col(ids2[at], e.typ))?)
+    }
+    met.push(expr_at(reg.all, differs(ends[0], ends[1], theirs_x))?)
+    met.push(expr_at(reg.all, exec.Ex.not(exec.Ex.call2(.Coalesce, .Bool, differs(ends[2], ends[3], theirs_x), exec.Ex { op: .Const, typ: .Bool, v: 0 })))?)
+    let count: u64 = new_id(mut r, .Int)
+    let all: Vec<exec.Ex> = [exec.Ex.eq(ends[2].clone(), ends[3].clone()), exec.Ex.call2(.NotEq, .Bool, ends[0].clone(), ends[1].clone())]
+    // A null key meets no row. Mostly another join leaves it out.
+    for (id, e) in agg.keys {
+        let k: exec.Ex = exec.Ex.col(id, e.typ)
+        let joined: bool = false
+        for i in 0..reg.all.len() { joined = joined || !met.contains(i) && reg.all[i].op == .Eq && reg.all[i].replace(ids2, to).args.contains(k) }
+        if !joined { all.push(not_null(k)) }
+    }
+    let wide: AggInfo = agg.clone()
+    wide.aggs.push(exec.Agg { id: count, kind: .Count, arg: [value.clone()], filter: narrow.clone() })
+    .Some(Itself { from: ids2.clone(), to: move to, met: move met, agg: move wide, all: move all, count: exec.Ex.col(count, .Int) })
+}
+
+/// `x <> v or y <> v`, as [[in_one_grouping]] writes it.
+priv fn differs(x: exec.Ex, y: exec.Ex, v: exec.Ex) -> exec.Ex { exec.Ex { op: .Or, typ: .Bool, args: [exec.Ex.call2(.NotEq, .Bool, x.clone(), v.clone()), exec.Ex.call2(.NotEq, .Bool, y.clone(), v.clone())] } }
+
+priv fn expr_at(all: Vec<exec.Ex>, e: exec.Ex) -> Option<u64> {
+    for i in 0..all.len() { if all[i] == e { return .Some(i) } }
+    .None
+}
+
+/// Where `all` has `a = b` or `b = a`.
+priv fn place_of_equal(all: Vec<exec.Ex>, a: exec.Ex, b: exec.Ex) -> Option<u64> {
+    for i in 0..all.len() { if all[i].op == .Eq && (all[i].args[0] == a && all[i].args[1] == b || all[i].args[0] == b && all[i].args[1] == a) { return .Some(i) } }
+    .None
+}
+
+/// Whether so many rows of part `l` are left by all of `reg` but part `g` that their keys are all over the table.
+priv fn keys_everywhere(mut r: Runner, reg: Region, g: u64, l: u64) -> bool {
+    let made: Vec<u64> = reg.parts[g].outputs()
+    let rest = Region { parts: [reg.parts[i].clone() for i in 0..reg.parts.len() if i != g], hung: [], all: [e.clone() for e in reg.all if !e.touches(made)], ids: reg.parts[l].outputs() }
+    let (left, _) = estimate(mut r, Plan.Region { inner: move rest })
+    let (_, raw) = estimate(mut r, reg.parts[l])
+    left * KEYS_IN_ALL_PAGES >= raw
+}

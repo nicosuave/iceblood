@@ -42,9 +42,18 @@ pub struct Goal {
     priv bar: std.sync.Atomic<i64>,
     /// How the bar comes about when no worker has enough rows for one.
     priv cutoff: std.sync.Mutex<Cutoff>,
+    /// Pooled top-K distinct integer keys across workers for `first_groups` over filters/joins.
+    priv top_keys: std.sync.Mutex<TopCutoff>,
 }
 
-priv fn new_goal() -> Goal { Goal { rows: std.sync.Atomic.new(0u64), bar: std.sync.Atomic.new(std.i64.MAX), cutoff: std.sync.Mutex.new<Cutoff>(Cutoff.new()) } }
+priv fn new_goal() -> Goal {
+    Goal {
+        rows: std.sync.Atomic.new(0u64),
+        bar: std.sync.Atomic.new(std.i64.MAX),
+        cutoff: std.sync.Mutex.new<Cutoff>(Cutoff.new()),
+        top_keys: std.sync.Mutex.new<TopCutoff>(TopCutoff.new()),
+    }
+}
 
 fn Work.goal(w: Work, branch: u64) -> u64 { if branch < w.of.len() { w.of[branch] } else { 0 } }
 
@@ -62,8 +71,7 @@ priv fn wanted_order(p: Pipeline) -> Option<Leading> {
 }
 
 /// The column of the scan that [[wanted_order]] is about, if it is one whose bounds are known to order
-/// the same way. A file's bounds may leave out the NaNs among doubles. Groups have no
-/// bar for text, so there the scan must know how many different ones are wanted.
+/// the same way. A file's bounds may leave out the NaNs among doubles.
 priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> Option<scan.ScanOrder> {
     let .Some(l) = wanted_order(p) else { return .None }
     let (key, want): (SortKey, u64) = (l.key.clone(), l.want)
@@ -75,11 +83,11 @@ priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> O
     // Rows of one group may come one after the other, so for groups there is no telling.
     let reach: u64 = if p.leading is .Some(_) { 0 } else { (l.want.to_f64() * spec.per_row).to_u64() }
     if want > MAX_WANT { want = 0 }
-    let .Some(id) = source_of(p, key.id) else { return .None }
+    let .Some(id) = source_of(p, key.id, true) else { return .None }
     for i in 0..ids.len() {
         let ordered: bool = match spec.columns[i].kind {
             .Int => !spec.columns[i].wide && !spec.is_made(i),
-            .Str => want > 0 || p.leading is .None,
+            .Str => true,
             .Float => false,
         }
         if ids[i] == .Some(id) && ordered { return .Some(scan.ScanOrder { col: i, descending: key.descending, nulls_first: key.nulls_first, want: want, reach: reach, distinct: p.leading is .Some(_) }) }
@@ -87,19 +95,31 @@ priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> O
     .None
 }
 
-/// The column of the source that column `of` is after the steps of `p`, unless something computes it.
-priv fn source_of(p: Pipeline, of: u64) -> Option<u64> {
+/// The column of the source that column `of` is after the steps of `p`, unless something computes it. With `tied`, a column of
+/// an inner join's build side counts as the one it must equal.
+priv fn source_of(p: Pipeline, of: u64, tied: bool) -> Option<u64> {
     let id: u64 = of
     let k: u64 = p.steps.len()
     while k > 0 {
         k -= 1
-        let .Compute { items } = p.steps[k] else { continue }
-        for (to, e) in items {
-            if to != id { continue }
-            if e.op != .Col { return .None }
-            // A projection may have renamed it.
-            id = e.v.to_u64()
-            break
+        match p.steps[k] {
+            .Compute { items } => {
+                for (to, e) in items {
+                    if to != id { continue }
+                    if e.op != .Col { return .None }
+                    // A projection may have renamed it.
+                    id = e.v.to_u64()
+                    break
+                }
+            }
+            .Join { join } if tied && join.kind == .Inner => {
+                for j in 0..join.built.len() {
+                    if join.built[j] != id { continue }
+                    if join.probe[j].op == .Col { id = join.probe[j].v.to_u64() }
+                    break
+                }
+            }
+            _ => {}
         }
     }
     .Some(id)
@@ -173,6 +193,7 @@ priv fn Context.scan_into(mut cx: Context, mut p: Pipeline, pool: objstore.Pool,
     let (ws, stats) = cx.run_scan(mut p, pool, opt, outlet, sets)?
     check_all(ws)?
     cx.tally(ws, sets)
+    sets.ledger.settle(mut cx, mut ws)
     sets.settle(mut cx, 0, mut ws)?
     (move ws, stats)
 }
@@ -206,6 +227,7 @@ priv fn Context.run_into(mut cx: Context, p: Pipeline, flags: Flags, sets: Disti
     }
     check_all(ws)?
     cx.tally(ws, sets)
+    sets.ledger.settle(mut cx, mut ws)
     sets.settle(mut cx, 0, mut ws)?
     move ws
 }
@@ -412,13 +434,12 @@ priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, lone: bool, o
         read.order = if opt.takes(.Bar) { scan_order(p, read, ids) } else { .None }
         read.brief = prog.order.len() == 0 || read.order is .Some(_)
     } else if prog.order.len() > 0 { read.order = if opt.takes(.Bar) { scan_order(p, read, ids) } else { .None } } else if p.leading is .Some(_) && opt.takes(.Bar) {
-        // Without a count the scan can't find a bar, and groups have none to give.
-        if scan_order(p, read, ids) is .Some(o) && o.want > 0 {
+        if scan_order(p, read, ids) is .Some(o) && (o.want > 0 || prog.leading is .Some(_)) {
             read.order = .Some(o)
             read.brief = true
         }
     }
-    if lone && opt.takes(.CompleteGroups) { if prog.complete_by() is .Some(k) { if source_of(p, prog.out_ids[k]) is .Some(id) {
+    if lone && opt.takes(.CompleteGroups) { if prog.complete_by() is .Some(k) { if source_of(p, prog.out_ids[k], false) is .Some(id) {
         for c in 0..read.columns.len() {
             let col: view scan.Column = read.columns[c]
             if ids[c] == .Some(id) && col.kind == .Int && !col.wide && !read.is_made(c) && col.nested.len() == 0 && col.part is .None { read.parted = .Some(c) }
@@ -444,8 +465,9 @@ priv fn Context.read_all(cx: Context, move reads: Vec<Read>, mut lent: Vec<Vec<s
     for t in of { while goals.len() <= t { goals.push(new_goal()) } }
     let got: Result<Vec<scan.ScanResult<Worker>>, scan.ScanError> = try scan.run_all<Work, Worker>(move rels, mut specs, pool, opt, Work { cx: cx, halt: pool.halted(), tight: pool.tight(), goals: goals, of: of, outlet: outlet, sets: sets, yard: yard }, sinks)
     for g in move goals {
-        let Goal { cutoff, .. } = move g
+        let Goal { cutoff, top_keys, .. } = move g
         let _ = cutoff.into_inner()
+        let _ = top_keys.into_inner()
     }
     for s in mut specs { lent.push(std.mem.replace<Vec<scan.Members>>(mut s.members, [])) }
     match move got {
@@ -648,6 +670,7 @@ pub fn Worker.run_rows(mut w: Worker, cx: Context, halt: std.sync.Atomic<bool>, 
         if outlet is .Some(o) { w.hand_over(cx, o) } else {
             let near: bool = is_set(tight)
             w.share_pairs(cx, sets, near)
+            w.hand_in_groups(cx, sets.ledger)
             w.relieve(cx, near)
         }
         if w.ticks.len() > 0 { w.tick(w.ticks.len() - 1, 0) }

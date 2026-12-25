@@ -14,7 +14,7 @@ mkdir -p "$into"
 rm -rf "$into/apps" "$into/pkg"
 mkdir -p "$into/apps/notebook" "$into/pkg"
 cp apps/notebook/*.blood "$into/apps/notebook/"
-for p in notebook sequence sql trace; do cp -R "pkg/$p" "$into/pkg/"; done
+for p in arrow json lz4 notebook sequence sql trace; do cp -R "pkg/$p" "$into/pkg/"; done
 cp apps/notebook/workspace/workspace.blood apps/notebook/workspace/package.lock "$into/"
 # AppKit draws the window buttons, corners and menus of macOS 26 only for programs linked with its SDK. The oldest
 # system that the window runs on stays Blood's, macOS 15.

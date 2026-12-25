@@ -81,7 +81,7 @@ for name, (q, options, more) in SHAPES.items():
             if what in seen: return True
         return False
 
-    until(b".help", 5)
+    until(b"iceblood> ", 5)  # what is typed before the prompt is there is lost
     os.write(me, f"copy ({q}) to '{out}/x' {options};\r".encode())
     busy(out, temp, p, .2); seen = b""
     p.send_signal(signal.SIGINT); t = time.time()
@@ -94,7 +94,8 @@ for name, (q, options, more) in SHAPES.items():
     p = subprocess.run([ICE, "--no-init", "--temp", temp, *more, f"copy ({q}) to '{out}/x' {options}"], capture_output=True, text=True)
     check(f"{name}, full disk: an error that says so", p.returncode == 1 and ("no space" in p.stderr.lower() or "disk is full" in p.stderr.lower()), (p.returncode, p.stderr[-300:]))
     after(f"{name}, full disk", out, temp, there)
-    if "--memory" in more:
+    # What goes into directories waits in memory
+    if "--memory" in more and name != "in directories":
         out, temp = fresh(W, there)
         os.rmdir(temp); temp = tempfile.mkdtemp(dir=SMALL)
         p = subprocess.run([ICE, "--no-init", "--temp", temp, *more, f"copy ({q}) to '{out}/x' {options}"], capture_output=True, text=True)

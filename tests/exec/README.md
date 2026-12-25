@@ -24,9 +24,11 @@ with the peak memory of iceblood's process.
 
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
+`short_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT t)` over texts of up to 15 bytes, whole, by week and over nine ranges, with and without `id-texts`, and in DuckDB.
+
 `repeated_values_speed.py BIN...` times `count(DISTINCT)` over integers and texts that repeat 5 to 8 times, far apart, without and with 200 groups, with peak RSS, in each build and in DuckDB.
 
-`distinct_texts_speed.py BIN...` times count(DISTINCT text) without GROUP BY, over mostly empty, repeated and unique texts, in each build and in DuckDB.
+`distinct_texts_speed.py BIN...` times count(DISTINCT text) without GROUP BY, over mostly empty texts in plain and in dictionary pages, repeated and unique texts, in each build and in DuckDB.
 
 `distinct_numbers_speed.py BIN...` times count(DISTINCT) of integers in runs, of repeated integers and of unique UUIDs, in each build and in DuckDB.
 
@@ -43,6 +45,9 @@ and 32 workers.
 without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
 
 `text_extremes_speed.py BIN..` measures `MIN` and `MAX` of strings on one thread against DuckDB, for each build given.
+
+`probe_speed.py BIN DIR [OTHER_BIN]` times `LEFT JOIN`, `ASOF JOIN`, `EXISTS` with `OR`, a semi join with many rows a key and `length`
+of texts with nulls, for one or two builds and DuckDB.
 
 `exists_speed.py BIN DIR [CASE..]` measures `EXISTS`, `NOT EXISTS`, `IN`, `ANY` and `LEFT JOIN .. IS NULL` with residual conditions
 against DuckDB, at 10, 1,000 and 10,000 matches per row and with either side as the build side.

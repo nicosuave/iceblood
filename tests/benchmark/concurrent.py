@@ -42,7 +42,7 @@ ap.add_argument("--extensions", default="")
 ap.add_argument("--iceblood", default="iceblood")
 ap.add_argument("--clickhouse", default="clickhouse")
 ap.add_argument("--cpus", default="0-2", help="cores for the engine")
-ap.add_argument("--threads", type=int, default=3, help="iceblood's workers for each query")
+ap.add_argument("--threads", type=int, default=3, help="iceblood's workers for each query, 0 for its default")
 ap.add_argument("--other-threads", type=int, default=12)
 ap.add_argument("--at-once", type=int, default=0, help="queries iceblood runs at once (default: as many as streams)")
 ap.add_argument("--cache-mb", type=int, default=4000)
@@ -139,7 +139,7 @@ def post(url, text):
 if a.engine == "iceblood":
     import pyarrow.ipc
 
-    start([a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--folder", f"s3://{a.lake}", "--workers", str(a.threads),
+    start([a.iceblood, "serve", "--listen", "127.0.0.1:8123", "--folder", f"s3://{a.lake}", *(["--workers", str(a.threads)] if a.threads else []),
            "--queries", str(a.at_once or a.streams), "--cache-memory", str(a.cache_mb),
            "--memory", str((a.memory_mb - a.cache_mb) // (a.at_once or a.streams))], "http://127.0.0.1:8123/")
 
