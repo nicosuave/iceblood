@@ -1,0 +1,651 @@
+/// Exact sort elimination and reverse row-group emission (`L5`/`Y4`).
+///
+/// Eliminates `exec.sort` when every surviving Parquet file declares a matching sort order
+/// (Iceberg `sort-orders` / `sort_order_id` or Parquet `RowGroup.sorting_columns`) AND exact,
+/// non-truncated column bounds prove pairwise non-overlapping total order (respecting
+/// `NULLS FIRST`/`LAST`, excluding `NaN` floats unless `nan_count == 0`, and respecting deletes).
+/// Supports forward (`ASC`) and reversed (`DESC`) emission with $O(N)$ runtime monotonicity
+/// verification and automatic fallback on any violation.
+namespace engine
+
+/// Maximum surviving files whose Parquet footers are inspected eagerly for string/float/plain-Parquet proofs.
+priv const SORT_ELIM_MAX_FOOTERS: u64 = 128
+
+/// Number of upcoming files to prefetch ahead when streaming `ORDER BY ... LIMIT` chunks.
+priv const SORT_ELIM_PREFETCH: u64 = 4
+
+@derive(Copy, Eq)
+priv enum NullBucket {
+    AllNull
+    Mixed
+    NoNull
+}
+
+priv struct BoundSpan {
+    priv idx: u64,
+    priv bucket: NullBucket,
+    priv lo: i64,
+    priv hi: i64,
+    priv lo_bytes: Vec<u8>,
+    priv hi_bytes: Vec<u8>,
+}
+
+/// Attempts exact sort elimination for `Sort { input, keys, limit, offset }`.
+/// Returns `.Some(table)` on verified elimination, or `.None` to fall back to normal `lower_sort`.
+priv fn sort_elim(mut r: Runner, input: Plan, keys: Vec<exec.SortKey>, limit: Option<u64>, offset: u64, pool: objstore.Pool) -> Option<u64>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.SortElim) || keys.len() == 0 { return .None }
+    let .Some(.Scan { table, .. }) = lone_scan(input) else { return .None }
+    if r.stats[table].partly || r.tables[table].held.len() > 0 { return .None }
+    let ids: Vec<u64> = input.outputs()
+    // Keep nested output columns on the standard path (avoids `Prog.keeps` interaction).
+    for id in ids { if r.columns[id].typ is .Nested(_) { return .None } }
+    let p: Pipe = lower(mut r, input, [], pool)?
+    let .Scan(d) = p.source else { return .None }
+    if d.spec.only is .Some(_) { return .None }
+    for s in p.steps {
+        if !(s is .Filter { .. } | .Compute { .. }) { return .None }
+    }
+    let t: view tabular.Table = r.tables[table].table
+    // Resolve every sort key through optional Compute aliases back to a plain scan column.
+    let key_cols: Vec<u64> = []
+    let key_fields: Vec<tabular.Field> = []
+    let key_specs: Vec<scan.Column> = []
+    for k in keys {
+        let .Some(src_id) = trace_col_in_pipe(p, k.id) else { return .None }
+        let .Some(ci) = scan_col_for(d, src_id) else { return .None }
+        let sc: scan.Column = d.spec.columns[ci].clone()
+        if sc.wide || d.spec.is_made(ci) || sc.nested.len() > 0 { return .None }
+        let .Some(fi) = field_index_by_id(t, sc.field_id) else { return .None }
+        let f: tabular.Field = t.fields[fi].clone()
+        if !sortable_field_type(f.typ) { return .None }
+        key_cols.push(ci)
+        key_fields.push(f.clone())
+        let kc: scan.Column = move sc
+        kc.aliases = t.aliases_of(f.id)
+        key_specs.push(move kc)
+    }
+    let f0: view tabular.Field = key_fields[0]
+    let is_bytes: bool = f0.typ is .Text | .Binary
+    let is_float: bool = f0.typ is .Float | .Double
+    // Prune surviving files using the table's scan filters.
+    let raw_files: Vec<tabular.Entry> = scan.files_for(t, d.spec, r.stats[table].files, r.stats[table].scans)
+    let files: Vec<tabular.Entry> = []
+    for e in move raw_files {
+        if e.counted && e.rows == 0 { continue }
+        if e.format != "parquet" { return .None }
+        files.push(move e)
+    }
+    if files.len() == 0 { return .None }
+    // Determine whether we must inspect Parquet footers up front:
+    // - always for Text/Binary (mandatory exact min/max verification against truncated bounds),
+    // - always when any file lacks Iceberg `sort_order_id` (plain Parquet `sorting_columns`),
+    // - always for Float/Double if any file lacks manifest `b.nans == 0`.
+    let need_footers: bool = is_bytes
+    if !need_footers {
+        for e in files {
+            if !(e.sort_order_id is .Some(sid) && sid > 0 && t.sort_order(sid) is .Some(_)) {
+                need_footers = true
+                break
+            }
+            if is_float {
+                let .Some(b) = entry_bounds_of(e, f0.id) else { need_footers = true; break }
+                if b.nans != 0 { need_footers = true; break }
+            }
+        }
+    }
+    if need_footers && files.len() > SORT_ELIM_MAX_FOOTERS { return .None }
+    let infos: Vec<scan.FileSortInfo> = []
+    if need_footers {
+        let plain: Vec<scan.PlainFile> = [scan.PlainFile { name: "", url: e.url.clone(), size: e.size, end: [] } for e in files]
+        let names: Vec<str> = []
+        for f in key_fields {
+            names.push(f.name.clone())
+            names.append_cloned(t.aliases_of(f.id))
+        }
+        let metas: scan.OpenFooters = scan.open_footers(plain, pool, .Some(move names)) catch { e => fail .Scan { error: e } }
+        defer metas.free()
+        for i in 0..files.len() {
+            let info: scan.FileSortInfo = metas.with<scan.FileSortInfo>(i, |m: parquet.FileMetaData| -> scan.FileSortInfo {
+                scan.inspect_file_sort(m, key_specs)
+            })
+            infos.push(move info)
+        }
+    }
+    // Verify every file declares a compatible sort order (all forward or all reversed) and extract exact bounds.
+    let want_reverse: Option<bool> = .None
+    let spans: Vec<BoundSpan> = []
+    for i in 0..files.len() {
+        let e: view tabular.Entry = files[i]
+        let info_opt: Option<scan.FileSortInfo> = if need_footers { .Some(infos[i].clone()) } else { .None }
+        let .Some(rev) = check_file_sort_order(t, e, info_opt, keys, key_fields) else { return .None }
+        if want_reverse is .Some(prev_rev) {
+            if prev_rev != rev { return .None }
+        } else {
+            want_reverse = .Some(rev)
+        }
+        let .Some(sp) = file_bound_span(i, e, info_opt, f0, is_bytes, is_float, keys[0].descending, keys[0].nulls_first, rev, keys.len() > 1) else { return .None }
+        spans.push(move sp)
+    }
+    let reverse: bool = want_reverse ?? false
+    // Sort files into exact output order and verify pairwise non-overlapping bounds + null placement.
+    let .Some(order_idx) = order_and_check_bounds(spans, keys[0].descending, keys[0].nulls_first, is_bytes, keys.len() > 1) else { return .None }
+    let ordered_files: Vec<tabular.Entry> = [files[i].clone() for i in order_idx]
+    let ordered_infos: Vec<scan.FileSortInfo> = if need_footers { [infos[i].clone() for i in order_idx] } else { [] }
+    let seen_count: u64 = r.stats[table].files.len()
+    // Ensure output columns needed by runtime verification are included on the scan side when needed.
+    if limit is .None {
+        return run_ordered_full(mut r, p, d, table, t, ordered_files, seen_count, ids, keys, reverse, offset, pool)?
+    }
+    let lim: u64 = limit ?? 0
+    run_ordered_limit(mut r, p, d, table, t, ordered_files, ordered_infos, key_cols[0], key_fields, key_specs, seen_count, ids, keys, reverse, lim, offset, is_bytes, is_float, pool)?
+}
+
+/// Path A: full `ORDER BY` (no LIMIT) — single parallel scan over all ordered files with bounded prefetch,
+/// per-RG rank assembly (reversed for `DESC`), and $O(N)$ runtime verification (in-place fallback on mismatch).
+priv fn run_ordered_full(
+    mut r: Runner, p: Pipe, d: ScanDraft, table: u64, t: tabular.Table, ordered_files: Vec<tabular.Entry>,
+    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, offset: u64, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let from: Since = begun(r, "ordered scan ${r.table_name(d)}", pool)
+    let rel: scan.Relation = .Listed { table: t.clone(), files: ordered_files.clone(), seen: seen_count }
+    let own: Pipe = p.clone()
+    let whole = exec.Pipeline {
+        source: source_of(r, own, 0.0, .Some(move rel)),
+        steps: own.steps.clone(),
+        finish: .Collect { ids: ids.clone() },
+        ordered: .Some(exec.OrderedEmit { keys: keys.clone(), reverse: reverse, limit: .None, offset: offset, complete: true }),
+    }
+    let ran: exec.Ran = exec.run(mut r.ctx, mut whole, pool, r.opt)?
+    r.fetched([table])
+    if r.ctx.ordered_failed {
+        r.ctx.ordered_failed = false
+        let sorted: u64 = exec.sort(mut r.ctx, ran.table, keys, .None, offset)?
+        noted(mut r, "ordered scan ${r.table_name(d)} (spilled, sorted)", from, r.ctx.rows(sorted), [(0, ran.stats)], pool)
+        told(mut r, d, ran.stats, p.steps.len(), ", ${r.ctx.rows(sorted)} out")
+        return .Some(sorted)
+    }
+    let rows: u64 = r.ctx.rows(ran.table)
+    noted(mut r, "ordered scan ${r.table_name(d)}", from, rows, [(0, ran.stats)], pool)
+    told(mut r, d, ran.stats, p.steps.len(), ", $rows out (sort-elim)")
+    .Some(ran.table)
+}
+
+/// Whether `p` and `d` have zero row-dropping filters (so page-level ColumnIndex LIMIT trimming is safe when delete-free).
+priv fn pipe_has_no_filters(p: Pipe, d: ScanDraft) -> bool {
+    if p.steps.any(|s: exec.Step| -> bool { !(s is .Compute { .. }) }) { return false }
+    if d.spec.ranges.len() > 0 || d.spec.either.len() > 0 || d.spec.search.len() > 0 || d.spec.members.len() > 0 || d.spec.inside.len() > 0 || d.spec.among.len() > 0 || d.spec.nearest is .Some(_) {
+        return false
+    }
+    for c in d.spec.columns {
+        if c.one_of.len() > 0 || c.holds is .Some(_) || c.within.len() > 0 || c.only_null || c.area is .Some(_) || c.near is .Some(_) {
+            return false
+        }
+    }
+    true
+}
+
+/// Path B: `ORDER BY ... LIMIT n [OFFSET m]` — streams ordered files (and individual RGs within multi-RG files)
+/// with bounded footer prefetch ahead, stopping immediately once `offset + limit` post-delete/post-filter rows arrive.
+priv fn run_ordered_limit(
+    mut r: Runner, p: Pipe, d: ScanDraft, table: u64, t: tabular.Table, ordered_files: Vec<tabular.Entry>,
+    ordered_infos: Vec<scan.FileSortInfo>, key0_col: u64, key_fields: Vec<tabular.Field>, key_specs: Vec<scan.Column>,
+    seen_count: u64, ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, lim: u64, offset: u64,
+    is_bytes: bool, is_float: bool, pool: objstore.Pool,
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let from: Since = begun(r, "ordered limit scan ${r.table_name(d)}", pool)
+    let want: u64 = std.u64.saturating_add(lim, offset)
+    let can_trim: bool = !is_bytes && !is_float && pipe_has_no_filters(p, d)
+    // Include sort keys in per-chunk collection so inter-chunk boundaries can be verified in O(k).
+    let collect_ids: Vec<u64> = ids.clone()
+    for k in keys { if !collect_ids.contains(k.id) { collect_ids.push(k.id) } }
+    let key_names: Vec<str> = []
+    for f in key_fields {
+        key_names.push(f.name.clone())
+        key_names.append_cloned(t.aliases_of(f.id))
+    }
+    let chunks: Vec<u64> = []
+    let gathered: u64 = 0
+    let total_stats = scan.ScanStats {}
+    let strict: bool = keys.len() > 1
+    let fi: u64 = 0
+    while fi < ordered_files.len() && gathered < want {
+        let e: view tabular.Entry = ordered_files[fi]
+        // Bounded prefetch ahead of upcoming files so sequential emission doesn't starve remote I/O.
+        let ahead: Vec<scan.Coming> = []
+        let next_end: u64 = std.num.min(fi + 1 + SORT_ELIM_PREFETCH, ordered_files.len())
+        let beside: u64 = next_end - (fi + 1)
+        for af in fi + 1..next_end {
+            ahead.push(scan.Coming { url: ordered_files[af].url.clone(), size: ordered_files[af].size, beside: beside, sure: true })
+        }
+        // Inspect this file's row groups if we want fewer rows than the file holds (enables single-RG emission for DESC LIMIT!).
+        let rg_order: Option<Vec<u64>> = .None
+        if !e.counted || e.rows > (want - gathered) {
+            let info: Option<scan.FileSortInfo> = if fi < ordered_infos.len() {
+                .Some(ordered_infos[fi].clone())
+            } else {
+                let pf: Vec<scan.PlainFile> = [scan.PlainFile { name: "", url: e.url.clone(), size: e.size, end: [] }]
+                let got: Result<scan.OpenFooters, scan.ScanError> = try scan.open_footers(pf, pool, .Some(key_names.clone()))
+                match move got {
+                    .Ok(metas) => {
+                        let inf: scan.FileSortInfo = metas.with<scan.FileSortInfo>(0, |m: parquet.FileMetaData| -> scan.FileSortInfo {
+                            scan.inspect_file_sort(m, key_specs)
+                        })
+                        metas.free()
+                        .Some(move inf)
+                    }
+                    .Err(_) => .None,
+                }
+            }
+            if info is .Some(inf) && inf.groups.len() > 1 {
+                rg_order = verified_rg_order(inf, keys[0].descending, keys[0].nulls_first, reverse, is_bytes, is_float, strict)
+            }
+        }
+        if rg_order is .Some(rgs) {
+            for gi in 0..rgs.len() {
+                if gathered >= want { break }
+                let g: u64 = rgs[gi]
+                let step_ahead: Vec<scan.Coming> = if gi == 0 { ahead.clone() } else { [] }
+                let trim: Option<scan.EmitTrim> = if can_trim {
+                    .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+                } else { .None }
+                let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .Some((g, g + 1)), trim, step_ahead, pool)?
+                total_stats.add(ran.stats)
+                if r.ctx.ordered_failed {
+                    r.ctx.ordered_failed = false
+                    return .None
+                }
+                let n: u64 = r.ctx.rows(ran.table)
+                if n > 0 {
+                    if chunks.len() > 0 && !r.ctx.boundary_ordered(chunks[chunks.len() - 1], ran.table, keys) { return .None }
+                    chunks.push(ran.table)
+                    gathered += n
+                }
+            }
+        } else {
+            let trim: Option<scan.EmitTrim> = if can_trim {
+                .Some(scan.EmitTrim { col: key0_col, limit: want - gathered, descending: keys[0].descending, nulls_first: keys[0].nulls_first, strict: strict })
+            } else { .None }
+            let ran: exec.Ran = run_ordered_chunk(mut r, p, t, e, seen_count, collect_ids, keys, reverse, .None, trim, ahead, pool)?
+            total_stats.add(ran.stats)
+            if r.ctx.ordered_failed {
+                r.ctx.ordered_failed = false
+                return .None
+            }
+            let n: u64 = r.ctx.rows(ran.table)
+            if n > 0 {
+                if chunks.len() > 0 && !r.ctx.boundary_ordered(chunks[chunks.len() - 1], ran.table, keys) { return .None }
+                chunks.push(ran.table)
+                gathered += n
+            }
+        }
+        fi += 1
+    }
+    r.fetched([table])
+    let out: u64 = if chunks.len() == 0 {
+        r.ctx.add(exec.Rows.of(0, [exec.Col.new(r.columns[id].typ, 0) for id in ids]), ids)
+    } else {
+        r.ctx.concat_ordered(chunks, ids, offset, .Some(lim))
+    }
+    let rows: u64 = r.ctx.rows(out)
+    noted(mut r, "ordered limit scan ${r.table_name(d)}", from, rows, [(0, total_stats)], pool)
+    told(mut r, d, total_stats, p.steps.len(), ", $rows out (sort-elim)")
+    .Some(out)
+}
+
+/// Runs a single ordered file or single-RG chunk through `exec.run` with runtime monotonicity verification.
+priv fn run_ordered_chunk(
+    mut r: Runner, p: Pipe, t: tabular.Table, e: tabular.Entry, seen_count: u64,
+    collect_ids: Vec<u64>, keys: Vec<exec.SortKey>, reverse: bool, only_groups: Option<(u64, u64)>,
+    emit_trim: Option<scan.EmitTrim>, ahead: Vec<scan.Coming>, pool: objstore.Pool,
+) -> exec.Ran needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
+    let own: Pipe = p.clone()
+    if own.source is .Scan(d) {
+        let mod_d: ScanDraft = d.clone()
+        mod_d.spec.only_groups = only_groups
+        mod_d.spec.emit_trim = emit_trim
+        own.source = .Scan(move mod_d)
+    }
+    let rel: scan.Relation = .Listed { table: t.clone(), files: [e.clone()], seen: seen_count }
+    let src: exec.Source = source_of(r, own, 0.0, .Some(move rel))
+    if src is .Scan { rel: sr, spec: ss, ids: si, types: st } {
+        let ms: scan.ScanSpec = ss.clone()
+        if ahead.len() > 0 { ms.ahead = ahead.clone() }
+        src = .Scan { rel: sr.clone(), spec: move ms, ids: si.clone(), types: st.clone() }
+    }
+    let pipe = exec.Pipeline {
+        source: move src,
+        steps: own.steps.clone(),
+        finish: .Collect { ids: collect_ids.clone() },
+        ordered: .Some(exec.OrderedEmit { keys: keys.clone(), reverse: reverse, limit: .None, offset: 0, complete: false }),
+    }
+    exec.run(mut r.ctx, mut pipe, pool, r.opt)?
+}
+
+// ---- Verification Helpers ----
+
+/// Walks `Pipe.steps` backwards to find the scan column ID for `col_id`, rejecting any computed expression.
+priv fn trace_col_in_pipe(p: Pipe, col_id: u64) -> Option<u64> {
+    let cur: u64 = col_id
+    let i: u64 = p.steps.len()
+    while i > 0 {
+        i -= 1
+        let .Compute { items } = p.steps[i] else { continue }
+        for (to, e) in items {
+            if to != cur { continue }
+            if e.op != .Col { return .None }
+            cur = e.v.to_u64()
+            break
+        }
+    }
+    .Some(cur)
+}
+
+priv fn scan_col_for(d: ScanDraft, id: u64) -> Option<u64> {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return .Some(i) } }
+    .None
+}
+
+priv fn field_index_by_id(t: tabular.Table, id: i32) -> Option<u64> {
+    for i in 0..t.fields.len() { if t.fields[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn entry_bounds_of(e: tabular.Entry, id: i32) -> Option<tabular.Bounds> {
+    for b in e.bounds { if b.field_id == id { return .Some(b.clone()) } }
+    .None
+}
+
+priv fn sortable_field_type(t: tabular.Type) -> bool {
+    match t {
+        .Int | .Long | .Bool | .Date | .Time | .Timestamp | .TimestampTz | .TimestampNs | .TimestampTzNs | .Float | .Double | .Text | .Binary => true,
+        .Decimal { precision, .. } => precision <= 18,
+        _ => false,
+    }
+}
+
+/// Checks whether file `e` declares a sort order matching `keys` (all forward or all reversed) and returns `reverse`.
+priv fn check_file_sort_order(
+    t: tabular.Table, e: tabular.Entry, info: Option<scan.FileSortInfo>,
+    keys: Vec<exec.SortKey>, key_fields: Vec<tabular.Field>,
+) -> Option<bool> {
+    // 1. Prefer Iceberg `sort_order_id` -> `Table.sort_orders`.
+    if e.sort_order_id is .Some(sid) && sid > 0 {
+        if t.sort_order(sid) is .Some(order) && order.fields.len() >= keys.len() {
+            let fwd: bool = true
+            let rev: bool = true
+            for i in 0..keys.len() {
+                let sf: view tabular.SortField = order.fields[i]
+                let f: view tabular.Field = key_fields[i]
+                if sf.source_id != f.id || sf.transform != .Identity { return .None }
+                let no_nulls: bool = key_has_zero_nulls(e, info, f, i)
+                if sf.descending != keys[i].descending || (!no_nulls && sf.nulls_first != keys[i].nulls_first) { fwd = false }
+                if sf.descending != !keys[i].descending || (!no_nulls && sf.nulls_first != !keys[i].nulls_first) { rev = false }
+            }
+            if fwd { return .Some(false) }
+            if rev { return .Some(true) }
+            return .None
+        }
+    }
+    // 2. Fallback to Parquet `RowGroup.sorting_columns` for plain Parquet files.
+    let .Some(inf) = info else { return .None }
+    if inf.sorting.len() < keys.len() { return .None }
+    let fwd: bool = true
+    let rev: bool = true
+    for i in 0..keys.len() {
+        let .Some(leaf_idx) = inf.leaves[i] else { return .None }
+        let sc: view parquet.SortingColumn = inf.sorting[i]
+        if sc.column_idx < 0 || sc.column_idx.to_u64() != leaf_idx { return .None }
+        let no_nulls: bool = key_has_zero_nulls(e, info, key_fields[i], i)
+        if sc.descending != keys[i].descending || (!no_nulls && sc.nulls_first != keys[i].nulls_first) { fwd = false }
+        if sc.descending != !keys[i].descending || (!no_nulls && sc.nulls_first != !keys[i].nulls_first) { rev = false }
+    }
+    if fwd { return .Some(false) }
+    if rev { return .Some(true) }
+    .None
+}
+
+priv fn key_has_zero_nulls(e: tabular.Entry, info: Option<scan.FileSortInfo>, f: tabular.Field, key_idx: u64) -> bool {
+    if f.required { return true }
+    if info is .Some(inf) && key_idx < inf.key_nulls.len() {
+        if inf.key_nulls[key_idx] == .Some(0) { return true }
+    }
+    if entry_bounds_of(e, f.id) is .Some(b) {
+        if b.nulls == 0 && b.lo is .Some(_) && b.hi is .Some(_) { return true }
+    }
+    false
+}
+
+/// Extracts exact file-level bounds for the primary sort key, rejecting truncated bounds, unknown nulls, or possible NaNs.
+priv fn file_bound_span(
+    idx: u64, e: tabular.Entry, info: Option<scan.FileSortInfo>, f0: tabular.Field,
+    is_bytes: bool, is_float: bool, descending: bool, nulls_first: bool, reverse: bool, strict: bool,
+) -> Option<BoundSpan> {
+    if info is .Some(inf) {
+        if !inf.usable || inf.groups.len() == 0 { return .None }
+        // Verify every RG has exact bounds, known null count, and nan_count == 0 for floats.
+        let total_rows: u64 = 0
+        let total_nulls: i64 = 0
+        let has_val: bool = false
+        let lo_i: i64 = 0
+        let hi_i: i64 = 0
+        let lo_b: Vec<u8> = []
+        let hi_b: Vec<u8> = []
+        for g in inf.groups {
+            if g.rows == 0 { continue }
+            if !g.exact { return .None }
+            let .Some(nc) = g.nulls else { return .None }
+            if is_float && g.nans != .Some(0) { return .None }
+            total_rows += g.rows
+            total_nulls += nc
+            if nc == g.rows.to_i64() { continue }
+            if is_bytes {
+                let .Some(a) = g.lo_bytes else { return .None }
+                let .Some(z) = g.hi_bytes else { return .None }
+                if !has_val {
+                    lo_b = a.clone()
+                    hi_b = z.clone()
+                    has_val = true
+                } else {
+                    if std.slice.cmp(a, lo_b) == .Less { lo_b = a.clone() }
+                    if std.slice.cmp(z, hi_b) == .Greater { hi_b = z.clone() }
+                }
+            } else {
+                let .Some(a) = g.lo else { return .None }
+                let .Some(z) = g.hi else { return .None }
+                if !has_val {
+                    lo_i = a
+                    hi_i = z
+                    has_val = true
+                } else {
+                    lo_i = std.num.min(lo_i, a)
+                    hi_i = std.num.max(hi_i, z)
+                }
+            }
+        }
+        // For multi-RG files, also verify RGs themselves are non-overlapping in the exact emission direction!
+        if inf.groups.len() > 1 && !rgs_monotonic(inf, descending, nulls_first, reverse, is_bytes, is_float, strict) { return .None }
+        let bucket: NullBucket = if total_nulls == 0 { .NoNull } else if total_nulls.to_u64() >= total_rows { .AllNull } else { .Mixed }
+        if bucket != .AllNull && !has_val { return .None }
+        return .Some(BoundSpan { idx: idx, bucket: bucket, lo: lo_i, hi: hi_i, lo_bytes: move lo_b, hi_bytes: move hi_b })
+    }
+    // Manifest-only path (fixed-width non-string Iceberg columns with verified nans == 0 for floats).
+    if is_bytes { return .None }
+    let .Some(b) = entry_bounds_of(e, f0.id) else { return .None }
+    if is_float && b.nans != 0 { return .None }
+    let nulls: i64 = if f0.required { 0 } else { b.nulls }
+    if nulls < 0 { return .None }
+    let total_rows: u64 = if e.counted { e.rows } else if b.values > 0 { b.values.to_u64() } else { return .None }
+    let bucket: NullBucket = if nulls == 0 { .NoNull } else if nulls.to_u64() >= total_rows { .AllNull } else { .Mixed }
+    if bucket == .AllNull {
+        return .Some(BoundSpan { idx: idx, bucket: .AllNull, lo: 0, hi: 0, lo_bytes: [], hi_bytes: [] })
+    }
+    let (dlo, dhi) = tabular.ends(f0.typ, b.lo, b.hi, false)
+    let .Int(a) = dlo else { return .None }
+    let .Int(z) = dhi else { return .None }
+    if a > z || (is_float && (a == tabular.NAN_KEY || z == tabular.NAN_KEY)) { return .None }
+    .Some(BoundSpan { idx: idx, bucket: bucket, lo: a, hi: z, lo_bytes: [], hi_bytes: [] })
+}
+
+/// Checks whether the row groups of `inf` in forward (`!reverse`) or reversed (`reverse`) order form a valid
+/// pairwise non-overlapping sequence matching `(descending, nulls_first)`.
+priv fn rgs_monotonic(
+    inf: scan.FileSortInfo, descending: bool, nulls_first: bool, reverse: bool,
+    is_bytes: bool, is_float: bool, strict: bool,
+) -> bool {
+    verified_rg_order(inf, descending, nulls_first, reverse, is_bytes, is_float, strict) is .Some(_)
+}
+
+/// Returns the non-empty row-group indices of `inf` in output order (`0..G` or `G-1..0`) if every RG has
+/// exact non-overlapping bounds in that exact order, or `.None` otherwise.
+priv fn verified_rg_order(
+    inf: scan.FileSortInfo, descending: bool, nulls_first: bool, reverse: bool,
+    is_bytes: bool, is_float: bool, strict: bool,
+) -> Option<Vec<u64>> {
+    if !inf.usable || inf.groups.len() == 0 { return .None }
+    let g_count: u64 = inf.groups.len()
+    let seq: Vec<BoundSpan> = []
+    let out_rgs: Vec<u64> = []
+    for step in 0..g_count {
+        let g: u64 = if reverse { g_count - 1 - step } else { step }
+        let gb: view scan.GroupSortBounds = inf.groups[g]
+        if gb.rows == 0 { continue }
+        if !gb.exact { return .None }
+        let .Some(nc) = gb.nulls else { return .None }
+        if is_float && gb.nans != .Some(0) { return .None }
+        let bucket: NullBucket = if nc == 0 { .NoNull } else if nc.to_u64() >= gb.rows { .AllNull } else { .Mixed }
+        let (lo_i, hi_i): (i64, i64) = (0, 0)
+        let (lo_b, hi_b): (Vec<u8>, Vec<u8>) = ([], [])
+        if bucket != .AllNull {
+            if is_bytes {
+                let .Some(a) = gb.lo_bytes else { return .None }
+                let .Some(z) = gb.hi_bytes else { return .None }
+                lo_b = a.clone()
+                hi_b = z.clone()
+            } else {
+                let .Some(a) = gb.lo else { return .None }
+                let .Some(z) = gb.hi else { return .None }
+                lo_i = a
+                hi_i = z
+            }
+        }
+        seq.push(BoundSpan { idx: g, bucket: bucket, lo: lo_i, hi: hi_i, lo_bytes: move lo_b, hi_bytes: move hi_b })
+        out_rgs.push(g)
+    }
+    if !sequence_is_ordered(seq, descending, nulls_first, is_bytes, strict) { return .None }
+    .Some(move out_rgs)
+}
+
+/// Orders `spans` into output order and verifies null-bucket placement and pairwise non-overlapping bounds.
+priv fn order_and_check_bounds(spans: Vec<BoundSpan>, descending: bool, nulls_first: bool, is_bytes: bool, strict: bool) -> Option<Vec<u64>> {
+    let all_null: Vec<BoundSpan> = []
+    let mixed: Vec<BoundSpan> = []
+    let no_null: Vec<BoundSpan> = []
+    for sp in spans {
+        match sp.bucket {
+            .AllNull => all_null.push(sp.clone()),
+            .Mixed => mixed.push(sp.clone()),
+            .NoNull => no_null.push(sp.clone()),
+        }
+    }
+    // Two mixed spans both contain nulls and non-nulls, so neither can precede the other without sorting.
+    if mixed.len() > 1 { return .None }
+    // For multi-key ORDER BY, multiple spans containing nulls on key 0 can overlap on key 1.
+    if strict && all_null.len() + mixed.len() > 1 { return .None }
+    // Sort `no_null` spans by their leading bound.
+    for i in 1..no_null.len() {
+        let x: BoundSpan = no_null[i].clone()
+        let j: u64 = i
+        while j > 0 && bound_span_before(x, no_null[j - 1], descending, is_bytes) {
+            no_null[j] = no_null[j - 1].clone()
+            j -= 1
+        }
+        no_null[j] = move x
+    }
+    let seq: Vec<BoundSpan> = []
+    if nulls_first {
+        for x in all_null { seq.push(x.clone()) }
+        for x in mixed { seq.push(x.clone()) }
+        for x in no_null { seq.push(x.clone()) }
+    } else {
+        for x in no_null { seq.push(x.clone()) }
+        for x in mixed { seq.push(x.clone()) }
+        for x in all_null { seq.push(x.clone()) }
+    }
+    if !sequence_is_ordered(seq, descending, nulls_first, is_bytes, strict) { return .None }
+    .Some([x.idx for x in seq])
+}
+
+/// Verifies an already-ordered sequence of `BoundSpan`s satisfies null placement and pairwise non-overlapping bounds.
+priv fn sequence_is_ordered(seq: Vec<BoundSpan>, descending: bool, nulls_first: bool, is_bytes: bool, strict: bool) -> bool {
+    let null_count_spans: u64 = 0
+    // Phase tracking:
+    // nulls_first:  0 = AllNull, 1 = Mixed (at most one), 2 = NoNull
+    // !nulls_first: 0 = NoNull, 1 = Mixed (at most one), 2 = AllNull
+    let phase: u64 = 0
+    let prev_val: Option<u64> = .None
+    for i in 0..seq.len() {
+        let b: NullBucket = seq[i].bucket
+        if b != .NoNull { null_count_spans += 1 }
+        if nulls_first {
+            match b {
+                .AllNull => if phase > 0 { return false },
+                .Mixed => {
+                    if phase >= 1 { return false }
+                    phase = 1
+                }
+                .NoNull => phase = 2,
+            }
+        } else {
+            match b {
+                .NoNull => if phase > 0 { return false },
+                .Mixed => {
+                    if phase >= 1 { return false }
+                    phase = 1
+                }
+                .AllNull => phase = 2,
+            }
+        }
+        if b != .AllNull {
+            if prev_val is .Some(pi) {
+                if !pair_non_overlapping(seq[pi], seq[i], descending, is_bytes, strict) { return false }
+            }
+            prev_val = .Some(i)
+        }
+    }
+    if strict && null_count_spans > 1 { return false }
+    true
+}
+
+priv fn bound_span_before(a: BoundSpan, b: BoundSpan, descending: bool, is_bytes: bool) -> bool {
+    if is_bytes {
+        if !descending {
+            let c: std.Ordering = std.slice.cmp(a.lo_bytes, b.lo_bytes)
+            c == .Less || (c == .Equal && std.slice.cmp(a.hi_bytes, b.hi_bytes) == .Less)
+        } else {
+            let c: std.Ordering = std.slice.cmp(a.hi_bytes, b.hi_bytes)
+            c == .Greater || (c == .Equal && std.slice.cmp(a.lo_bytes, b.lo_bytes) == .Greater)
+        }
+    } else if !descending {
+        a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi)
+    } else {
+        a.hi > b.hi || (a.hi == b.hi && a.lo > b.lo)
+    }
+}
+
+priv fn pair_non_overlapping(prev: BoundSpan, cur: BoundSpan, descending: bool, is_bytes: bool, strict: bool) -> bool {
+    if is_bytes {
+        if !descending {
+            let c: std.Ordering = std.slice.cmp(prev.hi_bytes, cur.lo_bytes)
+            if strict { c == .Less } else { c != .Greater }
+        } else {
+            let c: std.Ordering = std.slice.cmp(prev.lo_bytes, cur.hi_bytes)
+            if strict { c == .Greater } else { c != .Less }
+        }
+    } else if !descending {
+        if strict { prev.hi < cur.lo } else { prev.hi <= cur.lo }
+    } else {
+        if strict { prev.lo > cur.hi } else { prev.lo >= cur.hi }
+    }
+}

@@ -296,6 +296,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `keys` | Finished inputs of a join filter the scans still to come by their keys |
 | `latest` | A join makes only the pairs with the latest rows, where a grouping looks at no others |
 | `leaps` | Long runs of one variable in a row pattern gone through by the bounds of 64 rows |
+| `limit-order` | Filtered unordered `LIMIT` schedules proven 100%-match, delete-free files and row groups first and drops uncertain ones once proven live rows satisfy the limit |
 | `linear-sums` | Sums of `x + 1` and `x + 2` are worked out from one of `x` |
 | `lists-apart` | Lists with a FILTER get a scan of their own beside the other aggregates |
 | `narrow-windows` | Windows over wide rows run on the columns they read, and the wide rows gain the results in place |
@@ -312,6 +313,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `share` | Scans that read the same rows run once |
 | `skip` | Files, row groups and pages that metadata shows to have no row that passes are skipped, and filters that it shows every row to pass aren't applied |
 | `some-groups` | Only as many groups as an unordered limit asks for are made |
+| `sort-elim` | Eliminates sort when declared file/row-group sort order and exact non-truncated bounds prove non-overlapping total order, emitting forward or reversed with runtime monotonicity verification |
 | `split-unions` | Shared unions whose readers want one side each are taken apart, and what all readers of a shared query are joined to limits what it computes |
 | `text-index` | Text indexes say which rows can have the words that a filter wants |
 | `text-search` | Texts that a `LIKE` needs are searched for in the pages, before their strings are copied and other columns read |
