@@ -1,0 +1,184 @@
+/// Chains of windows over wide rows, with projections between them. The columns that only pass through stay where they are, and
+/// the chain runs on the others: see [[exec.Context.narrowed]].
+namespace engine
+
+/// Rows of `p`, a window, where its chain can leave out columns that take much to carry along. `.None` if it can't.
+priv fn narrow_windows(mut r: Runner, p: Plan, ks: Vec<Keys>, pool: objstore.Pool) -> Option<Pipe>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    if !r.opt.takes(.NarrowWindows) { return .None }
+    let (levels, base) = window_chain(p)
+    if base is .Stored { .. } { return .None }
+    let limited: bool = r.ctx.memory() != std.u64.MAX
+    let copies: u64 = [q.clone() for q in levels if computes(q)].len()
+    if copies == 0 && !limited || split_outputs(levels, p.outputs()).wide == 0 { return .None }
+
+    // From here on the rows are there, and whatever comes next starts from them.
+    let calls: Vec<exec.WindowCall> = calls_of(levels[levels.len() - 1])
+    let t: u64 = rows_to_rank(mut r, base, keys_through_chain(r, levels, ks), calls, .None, pool)?
+    let ids: Vec<u64> = base.outputs()
+    let leaf: Plan = .Stored { table: t, ids: ids.clone() }
+    let all: Split = split_outputs(levels, p.outputs())
+    let spills: bool = r.ctx.windows_spill(t, calls.len())
+    // Rows that are written from memory come in the order of the last window if that makes them smaller.
+    let ordered: bool = !spills && calls_of(p).len() > 0 && r.written.contains(calls_of(p)[0].id)
+    let pays: bool = if spills { r.ctx.is_wider(t, reads_below(levels, all.made))? } else { r.ctx.rows(t).to_f64() >= SMALL && copies * all.wide > 2 * all.made.len() + 2 }
+    if !pays { return .Some(lower(mut r, over_base(levels, 0, leaf), [], pool)?) }
+    if !ordered { return .Some(beside_rows(mut r, levels, p.outputs(), t, pool)?) }
+    let below: Vec<Plan> = levels[1..].to_vec()
+    if !below.any(|q: Plan| -> bool { q is .Window { .. } }) { return .Some(lower(mut r, over_base(levels, 0, leaf), [], pool)?) }
+    let need: Vec<u64> = p.inputs()[0].outputs()
+    let made: Pipe = beside_rows(mut r, below, need, t, pool)?
+    let .Table(u) = made.source else { return .Some(made) }
+    .Some(lower(mut r, .Window { input: .Stored { table: u, ids: move need }, calls: calls_of(p) }, [], pool)?)
+}
+
+/// The columns `outs` of the chain `levels` over table `t`: those it makes are computed apart and put beside the others.
+priv fn beside_rows(mut r: Runner, levels: Vec<Plan>, outs: Vec<u64>, t: u64, pool: objstore.Pool) -> Pipe
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let s: Split = split_outputs(levels, outs)
+    if s.made.len() == 0 { return table_pipe(r.ctx.rename(t, s.from, s.to)) }
+    let begin: Since = begun(r, "narrow rows for windows", pool)
+    let calls: u64 = calls_of(levels[levels.len() - 1]).len()
+    if r.ctx.windows_spill(t, calls) { r.ctx.evict(t)? }
+    let place: u64 = new_id(mut r, .Int)
+    let width: u64 = r.ctx.store_width(t)
+    let mark: exec.Mark = r.ctx.mark()
+    let reads: Vec<u64> = reads_below(levels, s.made)
+    let few: u64 = r.ctx.narrowed(t, reads, place, calls)?
+    noted(mut r, "narrow rows for windows", begin, r.ctx.rows(few), [], pool)
+    let ids: Vec<u64> = reads.clone()
+    ids.push(place)
+    let chain: Plan = narrow_chain(levels, 0, s.made, place, .Stored { table: few, ids: move ids })
+    // The rows get their old places back, so there is no use in ordering these.
+    let written: Vec<u64> = std.mem.take<Vec<u64>>(mut r.written)
+    let ran: Result<u64, exec.Error> = try run_chain(mut r, chain, s.made, place, pool)
+    r.written = move written
+    let made: u64 = ran?
+    let begin: Since = begun(r, "put windows beside rows", pool)
+    r.ctx.empty_since(mark, made)
+    let out: u64 = r.ctx.attached(t, width, s.from, s.to, made, s.made, place)?
+    noted(mut r, "put windows beside rows", begin, r.ctx.rows(out), [], pool)
+    table_pipe(out)
+}
+
+priv fn run_chain(mut r: Runner, chain: Plan, made: Vec<u64>, place: u64, pool: objstore.Pool) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let ids: Vec<u64> = made.clone()
+    ids.push(place)
+    let p: Pipe = lower(mut r, chain, [], pool)?
+    store(mut r, p, ids, pool)?
+}
+
+/// The windows from `p` down and the projections between them, and what the last window reads.
+priv fn window_chain(p: Plan) -> (Vec<Plan>, Plan) {
+    let levels: Vec<Plan> = []
+    let at: Plan = p.clone()
+    while true {
+        let next: Plan = match at {
+            .Window { input, .. } => input.clone(),
+            .Project { input, .. } if input is .Window { .. } => input.clone(),
+            _ => break,
+        }
+        levels.push(std.mem.replace<Plan>(mut at, move next))
+    }
+    (move levels, move at)
+}
+
+priv fn calls_of(p: Plan) -> Vec<exec.WindowCall> { if p is .Window { calls, .. } { calls.clone() } else { [] } }
+
+/// Whether `p` is a projection that does more than rename columns. Its rows are copied for the next window.
+priv fn computes(p: Plan) -> bool { if p is .Project { items, .. } { items.any(|x: (u64, exec.Ex)| -> bool { x.1.op != .Col }) } else { false } }
+
+/// The outputs of a chain.
+priv struct Split {
+    /// Columns `from` of its input come out as `to`.
+    from: Vec<u64>,
+    to: Vec<u64>,
+    /// How many of them the chain itself doesn't read.
+    wide: u64,
+    made: Vec<u64>,
+}
+
+priv fn split_outputs(levels: Vec<Plan>, outs: Vec<u64>) -> Split {
+    let out = Split { from: [], to: [], wide: 0, made: [] }
+    for id in outs {
+        if out.to.contains(id) || out.made.contains(id) { continue }
+        // A column can only have one name, so a second one makes a copy.
+        if came_from(levels, id) is .Some(b) && !out.from.contains(b) {
+            out.from.push(b)
+            out.to.push(id)
+        } else { out.made.push(id) }
+    }
+    let reads: Vec<u64> = reads_below(levels, out.made)
+    out.wide = [b for b in out.from if !reads.contains(b)].len()
+    out
+}
+
+/// The column of a chain's input that its output `id` is, if it is one.
+priv fn came_from(levels: Vec<Plan>, id: u64) -> Option<u64> {
+    let at: u64 = id
+    for q in levels {
+        match q {
+            .Window { calls, .. } => { if calls.any(|c: exec.WindowCall| -> bool { c.id == at }) { return .None } }
+            .Project { items, .. } => {
+                let e: exec.Ex = computed_as(items, at)?
+                if e.op != .Col { return .None }
+                at = e.v.to_u64()
+            }
+            _ => { return .None }
+        }
+    }
+    .Some(at)
+}
+
+/// What level `q` reads to give the columns `need`.
+priv fn reads_for(q: Plan, need: Vec<u64>) -> Vec<u64> {
+    let all: Vec<u64> = []
+    match q {
+        .Window { calls, .. } => {
+            all = [id for id in need if !calls.any(|c: exec.WindowCall| -> bool { c.id == id })]
+            for c in calls { all.append_copy(c.reads()) }
+        }
+        .Project { items, .. } => { for (id, e) in items { if need.contains(id) { e.columns(mut all) } } }
+        _ => {}
+    }
+    let out: Vec<u64> = []
+    for id in all { if !out.contains(id) { out.push(id) } }
+    out
+}
+
+/// The columns of a chain's input that it reads to give the columns `made`.
+priv fn reads_below(levels: Vec<Plan>, made: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = made.clone()
+    for q in levels { out = reads_for(q, out) }
+    out
+}
+
+/// Levels `k` and below over `leaf`, with only the columns that `need` takes and the rows' `place`.
+priv fn narrow_chain(levels: Vec<Plan>, k: u64, need: Vec<u64>, place: u64, leaf: Plan) -> Plan {
+    if k == levels.len() { return leaf.clone() }
+    let below: Plan = narrow_chain(levels, k + 1, reads_for(levels[k], need), place, leaf)
+    let .Project { items, .. } = levels[k] else { return levels[k].over([below]) }
+    let few: Vec<(u64, exec.Ex)> = [(id, e.clone()) for (id, e) in items if need.contains(id)]
+    few.push((place, exec.Ex.col(place, .Int)))
+    .Project { input: move below, items: move few }
+}
+
+/// Levels `k` and below over `leaf`.
+priv fn over_base(levels: Vec<Plan>, k: u64, leaf: Plan) -> Plan { if k == levels.len() { leaf.clone() } else { levels[k].over([over_base(levels, k + 1, leaf)]) } }
+
+/// Those of the keys `ks` on a chain's output that may filter its input.
+priv fn keys_through_chain(r: Runner, levels: Vec<Plan>, ks: Vec<Keys>) -> Vec<Keys> {
+    let out: Vec<Keys> = ks.clone()
+    for q in levels {
+        out = match q {
+            .Window { calls, .. } => window_keys(out, calls),
+            .Project { items, .. } => keys_through(r, out, [id for (id, _) in items], [e.clone() for (_, e) in items]),
+            _ => [],
+        }
+    }
+    out
+}
