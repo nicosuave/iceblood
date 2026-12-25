@@ -15,6 +15,7 @@ sql-compare/fuzz.py 1 600
 security/places.py
 shell/check.py
 notebook/check.py
+python/check.py
 security/files.py
 plain-parquet/large_pages.py
 sql-compare/sets.py 1 150
@@ -30,11 +31,14 @@ sql-compare/windows.py 1 100
 sql-compare/frames.py 1 100
 sql-compare/window_keys.py 1 100
 sql-compare/stacked_windows.py 1 40
+sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
+sql-compare/one_scan.py 1 150
+sql-compare/nearly_whole.py 1 150
 sql-compare/repeated.py 1 200
 sql-compare/fuse.py 1 150
 sql-compare/groups_fused.py 1 60
@@ -46,6 +50,7 @@ sql-compare/ranked_texts.py 1 40
 sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/whole_quantiles.py 1 100
+sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
 sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
@@ -55,6 +60,7 @@ sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
 sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
+sql-compare/in_nulls.py 1 300
 sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
@@ -67,6 +73,7 @@ sql-compare/best_groups.py 1 100
 sql-compare/complete_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
+sql-compare/shared_groups.py 1 12
 sql-compare/wide_order.py 1 40
 sql-compare/ordered_texts.py 1 25
 sql-compare/left_out.py 1 150
@@ -96,6 +103,8 @@ sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
 sql-compare/some_groups.py 1 60
 sql-compare/first_joined.py 1 100
+sql-compare/leading_keys.py 1 100
+sql-compare/in_values.py 1 300
 expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100

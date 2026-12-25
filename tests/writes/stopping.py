@@ -91,7 +91,8 @@ class Shell:
         self.p = subprocess.Popen([ICE, "--no-init"], stdin=its, stdout=its, stderr=its, env=env, start_new_session=True)
         os.close(its)
         self.seen = b""
-        self.until(b".help", 10)
+        # What is typed before the prompt is there is lost.
+        self.until(rb"default> ", 10)
 
     def until(self, what, seconds):
         end = time.time() + seconds
@@ -121,7 +122,11 @@ def run(sql, hold):
     Plan.log, Plan.hold, Plan.held, Plan.go, Plan.on = [], hold, threading.Event(), threading.Event(), True
     os.write(s.me, f"{sql}; select 70000 + 777 as after_it;\r".encode())
     s.seen = b""
-    while not Plan.held.is_set() and not s.until(b"70777", .02): pass
+    end = time.time() + 30
+    while not Plan.held.is_set() and not s.until(b"70777", .02):
+        if time.time() > end:
+            fail(sql, f"{hold}, after {len(Plan.log)} requests", "neither an answer nor that request in 30 s", s)
+            break
     if not Plan.held.is_set():
         Plan.on = False; s.p.kill(); os.close(s.me)
         return False

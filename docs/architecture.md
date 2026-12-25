@@ -1,6 +1,6 @@
 # Architecture
 
-iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://github.com/anomalyco/blood): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
+iceblood is a single-node, vectorized SQL engine for Iceberg tables on object storage. It is written entirely in [Blood](https://blood-lang.org): SQL parser, optimizer, execution engine, Parquet/ORC/Avro readers, Iceberg implementation, cloud storage clients, and TLS, with no C, C++, or Rust dependencies.
 
 This page describes the design as implemented and links each mechanism to its source. For flags, counters, and tuning, see [Performance and tuning](performance.md); for the origin of each technique and the differences from other engines, see [Research](research.md).
 
@@ -114,11 +114,12 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
 | Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
+| Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
 | Unrolled lambdas | Lambdas over lists of a known length, up to 64 elements, become plain expressions, as do `array_to_string` of such lists and the lowest 64 bits of `UHUGEINT` products and sums | [unrolled.blood](../pkg/engine/unrolled.blood), [kinds.blood](../pkg/engine/kinds.blood) |
-| Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
+| Late materialization in windows | Stacked windows run on the columns they read and a row position; results are attached to the wide rows by position. Rows over the memory limit are split once, by the partition keys that all windows share, and each piece runs all of them | [narrow_windows.blood](../pkg/engine/narrow_windows.blood) |
 
 Inner joins aren't ordered here. They are collected into a `Region`: a set of inputs and predicates, plus the outer, semi, and anti joins attached to it.
 
@@ -163,7 +164,8 @@ The filters take effect before data is requested: on manifests and files, then r
 
 ### Top-N
 
-- **Late row fetch**: `ORDER BY ... LIMIT` over a wide table first scans only the sort and filter columns, then fetches the other columns of the winning rows by position. It applies to at most 1,024 rows, over one table or above joins ([winners.blood](../pkg/engine/winners.blood), [joined_winners.blood](../pkg/engine/joined_winners.blood)).
+- **Late row fetch**: `ORDER BY ... LIMIT` over a wide table first scans only the sort and filter columns, then fetches the other columns of the winning rows by position. It applies to at most 1,024 rows, over one table or above joins ([winners.blood](../pkg/engine/winners.blood), [joined_winners.blood](../pkg/engine/joined_winners.blood)). Above joins, sort keys after the first wait too if few rows tie in the ones before.
+- **Late joins**: A join on an apparent foreign key that only adds columns runs after the top-N, for the rows found and a few spare ones. If a key turns out to repeat, or too many rows have no match, the query runs as written ([late_joins.blood](../pkg/engine/late_joins.blood)).
 - **Dynamic threshold**: Files are read in order of their best bound. The current n-th value is shared by all workers and prunes files, row groups, pages, and rows. The scan starts with few row groups and widens, unless the bounds show that the threshold won't prune much ([sched.blood](../pkg/scan/sched.blood), [outlook.blood](../pkg/scan/outlook.blood)).
 
 In Q3 the order is on an aggregate, so neither applies.
@@ -407,7 +409,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 
 | Package | Responsibility |
 |---|---|
-| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`) |
+| `apps/iceblood` | Main CLI binary (`iceblood`, `iceblood serve`, `tables`, `fetch`, `notebook`, `pipe`) |
+| `python` | Python package: runs `iceblood pipe` as a subprocess and reads Arrow from it ([protocol](pipe.md)) |
 | `pkg/shell` | Interactive shell: line editor, completion, dot commands, and output formats |
 | `apps/web` | WebAssembly module and its JavaScript host for browsers (see [WebAssembly](webassembly.md)) |
 | `apps/notebook`, `pkg/notebook` | The notebook's window; its file format, text editing, and the messages between window and engine |
@@ -467,6 +470,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `pkg/server` | HTTP server, worker-process pool, concurrency limits, and query cancellation |
 | `pkg/results` | Query result to Arrow record-batch conversion |
+| `pkg/desk` | Results that the engine keeps for the notebook's window: blocks of rows as Arrow, arrangements, queries, copies |
 | `pkg/arrow`, `pkg/lz4` | Arrow IPC and LZ4 from Blood 0.0.19 with direct columnar batch encoding |
 | `pkg/client` | Parallel HTTP Arrow stream client |
 | `pkg/adbc` | Native C-ABI ADBC driver shared library |
@@ -479,6 +483,8 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
+
+<!-- the site ends here -->
 
 ## Contributing and testing
 

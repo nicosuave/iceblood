@@ -12,6 +12,7 @@
 | `iceblood tables [NAMESPACE]` | Lists the namespaces of the current catalog, or the tables of a namespace |
 | `iceblood notebook [FILE]` | Opens a [notebook](notebook.md) window |
 | `iceblood serve [OPTIONS]` | Starts the [HTTP server](server.md), which has its own [options](server.md#server-options) |
+| `iceblood pipe [OPTIONS]` | A session over standard input and output for language bindings, see the [pipe protocol](pipe.md) |
 | `iceblood fetch URL [KB]` | Downloads one object in ranges of 8 MiB, or of `KB`, and prints its length and SHA-256. Tests storage credentials and throughput without a table |
 | `iceblood --help`, `iceblood serve --help` | Lists the options |
 | `iceblood --version` | Prints the version and the commit that it was built from, as [`version()`](functions.md#version) does |

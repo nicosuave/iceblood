@@ -62,7 +62,7 @@ The engine waits for the network synchronously. With [JavaScript Promise Integra
 
 ## Performance
 
-TPC-H and TPC-DS at SF1 in headless Chromium against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
+TPC-H and TPC-DS at SF1 in headless Chromium (iceblood 5660047) against DuckDB-Wasm 1.33.1-dev57.0 (`eh` bundle), 2026-12-24, on a 4-core machine with a local HTTP server. iceblood reads Iceberg tables and DuckDB-Wasm one Parquet file per table; answers match native DuckDB 2.0.1. Totals over all queries, without loading either module:
 
 | Suite | iceblood | DuckDB-Wasm | Speedup (geometric mean) | Data read (iceblood / DuckDB-Wasm) |
 |---|---:|---:|---:|---:|

@@ -12,6 +12,8 @@ priv struct Steps {
     /// The order for what is left, once nothing has to run before it, and the inputs it numbers.
     priv order: Option<(Tree, Vec<u64>)> = .None,
     priv ask: Option<Ask> = .None,
+    /// Whether it is a branch of a UNION ALL, see [[start_branches]].
+    priv branch: bool = false,
 }
 
 /// Something to run before the region can go on: the columns `ids` of `from` in a table.
@@ -52,7 +54,7 @@ priv fn start_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.P
     let late: Vec<u64> = []
     for h in reg.hung { late.append_copy(h.plan.outputs()) }
     let pairs: Vec<exec.Ex> = [e.clone() for e in reg.all if !e.touches(late)]
-    let w = Work { inputs: [], classes: equal_columns(pairs), others: [], keys: ks.clone(), late: late.clone(), ids: reg.ids.clone(), renamed: [], sizes: [], most_narrow: if r.opt.takes(.Turned) { r.ctx.memory().to_f64() / 32.0 } else { 0.0 } }
+    let w = Work { inputs: [], classes: equal_columns(pairs), others: [], keys: ks.clone(), late: late.clone(), ids: reg.ids.clone(), renamed: [], made: reg.made.clone(), sizes: [], most_narrow: if r.opt.takes(.Turned) { r.ctx.memory().to_f64() / 32.0 } else { 0.0 } }
     for p in reg.parts {
         let (n, raw) = estimate(mut r, p)
         w.inputs.push(Input { plan: p.clone(), ids: p.outputs(), join: .None, table: .None, rows: n, raw: raw, cuts: [1.0 for _ in w.classes], gone: false })
@@ -93,7 +95,12 @@ priv fn start_region(mut r: Runner, reg: Region, ks: Vec<Keys>, pool: objstore.P
 priv fn next_step(mut r: Runner, mut s: Steps, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error } {
     if s.order is .Some(_) || s.ask is .Some(_) { return }
     if !s.settling {
-        if next_early(mut r, s.w) is .Some(i) {
+        let early: Option<u64> = next_early(mut r, s.w)
+        if s.branch { if early is .Some(i) && probes_small(r, s.w, i) {
+            let first: Vec<u64> = [k for k in 0..s.w.inputs.len() if k != i && !s.w.inputs[k].gone && s.w.inputs[k].table is .None]
+            early = if first.len() > 0 { .Some(first[0]) } else { .None }
+        } }
+        if early is .Some(i) {
             note_beside(mut r, s.w, 1 << i, pool)?
             let (p, ks) = start_input(mut r, s.w, i, pool)?
             s.ask = .Some(Ask { from: move p, ids: s.w.inputs[i].ids.clone(), what: .Input { at: i, keys: move ks } })
@@ -113,6 +120,7 @@ priv fn next_step(mut r: Runner, mut s: Steps, pool: objstore.Pool) needs { std.
     let us: Vec<Unit> = units(r, s.w, live)
     for u in us { r.trace.push("U rows ${u.rows} built ${u.built} raw ${u.raw} read ${u.read} d ${u.distinct} cuts ${u.cuts} hung ${u.hung}") }
     let t: Tree = if s.old is .Some(o) { if s.fixed { placed(o, live) } else { better_order(us, edges, placed(o, live)) } } else { order(us, edges) }
+    if s.branch { if streamed(r, s.w, live) is .Some(all) { t = move all } }
     note_sizes(t, us, edges, live, mut s.w.sizes)
     r.trace.push("join order ${tree_text(t, live)}")
     let need: Option<Before> = if s.w.inputs.len() < 63 { first_before(r, t, mut s.w, live) } else { .None }
@@ -143,11 +151,40 @@ priv fn next_step(mut r: Runner, mut s: Steps, pool: objstore.Pool) needs { std.
             s.fixed = live.len() == 2
             // From here on by the numbers of the inputs, which stay the same.
             s.old = .Some(by_input(t, live, of, s.w.inputs.len()))
-            let ids: Vec<u64> = wanted(s.w, of)
             let p: Pipe = run_tree(mut r, mut s.w, b, live, pool)?
+            let ids: Vec<u64> = make_early(mut s.w, of, mut p)
             s.ask = .Some(Ask { from: move p, ids: move ids, what: .Build { of: of } })
         }
     }
+}
+
+/// The most rows that the build sides of a [[probes_small]] branch may have. Indexing them takes a few ms.
+priv const FEW_BUILT: f64 = 200_000.0
+
+/// Whether a branch probes small tables with input `i`, a scan of a large one, however few rows are expected of that. A table of
+/// them would be a step before the UNION ALL, whose other scans then wait for its round trips. TPC-DS Q76 keeps 7,165 of 1.4M
+/// sales, and joins them to 18,000 items.
+priv fn probes_small(r: Runner, w: Work, i: u64) -> bool {
+    let x: view Input = w.inputs[i]
+    if x.table is .Some(_) || x.join is .Some(_) || x.raw <= QUICK_TABLE || !scans(x.plan) || waits(r, x.plan) { return false }
+    let built: f64 = 0.0
+    for k in 0..w.inputs.len() {
+        let y: view Input = w.inputs[k]
+        if k == i || y.gone { continue }
+        if y.join is .Some(_) || y.table is .None && !scans(y.plan) { return false }
+        built += if y.table is .Some(_) { y.rows } else { y.raw }
+        if !w.classes.any(|c: Vec<u64>| -> bool { c.any(|id: u64| -> bool { x.ids.contains(id) }) && c.any(|id: u64| -> bool { y.ids.contains(id) }) }) { return false }
+    }
+    built <= FEW_BUILT
+}
+
+/// The order for a branch in which only an input that [[probes_small]] isn't in a table.
+priv fn streamed(r: Runner, w: Work, live: Vec<u64>) -> Option<Tree> {
+    let open: Vec<u64> = [k for k in 0..live.len() if w.inputs[live[k]].table is .None]
+    if open.len() != 1 || !probes_small(r, w, live[open[0]]) { return .None }
+    let out: Tree = .Leaf(open[0])
+    for k in 0..live.len() { if k != open[0] { out = .Inner { probe: out, build: .Leaf(k) } } }
+    .Some(move out)
 }
 
 /// What has to be in a table before the rest of a tree can run.
@@ -227,6 +264,7 @@ priv fn end_region(mut r: Runner, move done: Steps, pool: objstore.Pool) -> Pipe
     let .Some((t, live)) = s.order.clone() else { fail wrong("a region was ended early") }
     let out: Pipe = run_tree(mut r, mut s.w, t, live, pool)?
     with_filter(mut out, [e.clone() for (e, mask) in s.w.others if mask == 0])
+    if s.w.made.len() > 0 { out.steps.push(.Compute { items: s.w.made.clone() }) }
     if s.w.renamed.len() > 0 { out.steps.push(.Compute { items: s.w.renamed.clone() }) }
     out
 }
