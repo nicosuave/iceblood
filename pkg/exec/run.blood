@@ -83,30 +83,7 @@ priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> O
     // Rows of one group may come one after the other, so for groups there is no telling.
     let reach: u64 = if p.leading is .Some(_) { 0 } else { (l.want.to_f64() * spec.per_row).to_u64() }
     if want > MAX_WANT { want = 0 }
-    // A projection may have renamed it on the way, and an inner equi-join ties build key to probe key.
-    let id: u64 = key.id
-    let k: u64 = p.steps.len()
-    while k > 0 {
-        k -= 1
-        match p.steps[k] {
-            .Compute { items } => {
-                for (to, e) in items {
-                    if to != id { continue }
-                    if e.op != .Col { return .None }
-                    id = e.v.to_u64()
-                    break
-                }
-            }
-            .Join { join } if join.kind == .Inner => {
-                for j in 0..join.built.len() {
-                    if join.built[j] != id { continue }
-                    if join.probe[j].op == .Col { id = join.probe[j].v.to_u64() }
-                    break
-                }
-            }
-            _ => {}
-        }
-    }
+    let .Some(id) = source_of(p, key.id, true) else { return .None }
     for i in 0..ids.len() {
         let ordered: bool = match spec.columns[i].kind {
             .Int => !spec.columns[i].wide && !spec.is_made(i),
@@ -116,6 +93,36 @@ priv fn scan_order(p: Pipeline, spec: scan.ScanSpec, ids: Vec<Option<u64>>) -> O
         if ids[i] == .Some(id) && ordered { return .Some(scan.ScanOrder { col: i, descending: key.descending, nulls_first: key.nulls_first, want: want, reach: reach, distinct: p.leading is .Some(_) }) }
     }
     .None
+}
+
+/// The column of the source that column `of` is after the steps of `p`, unless something computes it. With `tied`, a column of
+/// an inner join's build side counts as the one it must equal.
+priv fn source_of(p: Pipeline, of: u64, tied: bool) -> Option<u64> {
+    let id: u64 = of
+    let k: u64 = p.steps.len()
+    while k > 0 {
+        k -= 1
+        match p.steps[k] {
+            .Compute { items } => {
+                for (to, e) in items {
+                    if to != id { continue }
+                    if e.op != .Col { return .None }
+                    // A projection may have renamed it.
+                    id = e.v.to_u64()
+                    break
+                }
+            }
+            .Join { join } if tied && join.kind == .Inner => {
+                for j in 0..join.built.len() {
+                    if join.built[j] != id { continue }
+                    if join.probe[j].op == .Col { id = join.probe[j].v.to_u64() }
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    .Some(id)
 }
 
 /// Rows of an in-memory table that a worker takes at a time.
@@ -274,6 +281,13 @@ priv fn only_counted(p: Pipeline, id: u64) -> bool {
     true
 }
 
+/// Whether nothing but the set of values of column `id` matters to `p`.
+priv fn only_distinct(p: Pipeline, id: u64) -> bool {
+    let .Aggregate { keys, aggs, .. } = p.finish else { return false }
+    if keys.len() > 0 || p.steps.len() > 0 { return false }
+    !aggs.any(|a: Agg| -> bool { a.kind != .Count || !a.distinct || a.filter.len() > 0 || a.arg.len() != 1 || a.arg[0].op != .Col || a.arg[0].v.to_u64() != id })
+}
+
 /// Whether `p` asks of the text column `id` only for the number of characters, and besides at most whether it is null or empty.
 priv fn only_measured(p: Pipeline, id: u64) -> bool {
     let .Aggregate { keys, aggs, .. } = p.finish else { return false }
@@ -309,7 +323,7 @@ priv fn reads_length(e: Ex, id: u64, mut asked: bool) -> bool {
 pub fn Context.run_scan(mut cx: Context, mut p: Pipeline, pool: objstore.Pool, opt: scan.ScanOptions, outlet: Option<view Outlet>, sets: DistinctSets) -> (Vec<Worker>, scan.ScanStats)
     needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error }
 {
-    let read: Read = cx.read_of(mut p, 0, opt)?
+    let read: Read = cx.read_of(mut p, 0, true, opt)?
     let yard: Yard = Yard.new(cx)
     let ws: Vec<Worker> = []
     let stats = scan.ScanStats {}
@@ -331,7 +345,10 @@ pub fn Context.run_scans(mut cx: Context, mut all: Vec<Pipeline>, branches: Vec<
     requires all.len() == branches.len()
 {
     let reads: Vec<Read> = []
-    for i in 0..all.len() { reads.push(cx.read_of(mut all[i], branches[i], opt)?) }
+    for i in 0..all.len() {
+        let goal: u64 = of[branches[i]]
+        reads.push(cx.read_of(mut all[i], branches[i], of.count(|t: u64| -> bool { t == goal }) == 1, opt)?)
+    }
     let ws: Vec<Worker> = []
     let stats: Vec<scan.ScanStats> = []
     // These pipelines are only read once.
@@ -382,9 +399,9 @@ pub fn Source.swap_members(mut s: Source, move sets: Vec<scan.Members>) -> Vec<s
     }
 }
 
-/// The scan that `p` reads, for its program `branch`. It borrows the sets of keys of `p`, which take up to 16 MiB each, and
-/// [[Context.read_all]] gives them back.
-priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, opt: scan.ScanOptions) -> Read fails { Error } {
+/// The scan that `p` reads, for its program `branch`, which is `lone` if no other one adds to the same result. It borrows the sets of
+/// keys of `p`, which take up to 16 MiB each, and [[Context.read_all]] gives them back.
+priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, lone: bool, opt: scan.ScanOptions) -> Read fails { Error } {
     let sets: Vec<scan.Members> = p.source.swap_members([])
     let .Scan { rel, spec, ids, .. } = p.source else { fail wrong("a scan was expected") }
     let prog: view Prog = cx.progs[branch]
@@ -393,6 +410,7 @@ priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, opt: scan.Sca
         read.columns[c].loose = true
         if ids[c] is .Some(id) {
             read.columns[c].counted = only_counted(p, id)
+            read.columns[c].once = read.columns[c].kind == .Str && only_distinct(p, id)
             read.columns[c].measured = read.columns[c].kind == .Str && opt.takes(.TextSearch) && only_measured(p, id)
         }
     }
@@ -419,8 +437,12 @@ priv fn Context.read_of(cx: Context, mut p: Pipeline, branch: u64, opt: scan.Sca
             read.brief = true
         }
     }
-    // Another branch of a union has the same groups.
-    if cx.progs.len() == 1 { read.grouped = prog.settles() }
+    if lone && opt.takes(.CompleteGroups) { if prog.complete_by() is .Some(k) { if source_of(p, prog.out_ids[k], false) is .Some(id) {
+        for c in 0..read.columns.len() {
+            let col: view scan.Column = read.columns[c]
+            if ids[c] == .Some(id) && col.kind == .Int && !col.wide && !read.is_made(c) && col.nested.len() == 0 && col.part is .None { read.parted = .Some(c) }
+        }
+    } } }
     read.members = move sets
     Read { rel: rel.clone(), spec: move read, sink: Worker.blank(branch) }
 }
