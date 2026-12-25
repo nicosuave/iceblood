@@ -73,6 +73,7 @@ EXECUTE recent(region := 'eu');
 | `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
 | `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
 | `integer_division` | `false` | `true` makes `/` the same as `//` |
+| `verify_parquet_checksums` | `false` | `true` [verifies the checksums](parquet.md#page-checksums) of Parquet pages, as `--verify-checksums` does |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
