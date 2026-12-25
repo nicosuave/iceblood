@@ -12,13 +12,14 @@ import shutil
 import sys
 import tempfile
 import time
+import zoneinfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engines import Broken, Refused, Session, shortcuts
-from exprs import Col, CantEvaluate, E, Gen, Lit
+from exprs import Col, CantEvaluate, E, Gen, Lit, compare
 from queries import KnownSubs, Maker, Q, Rel, smaller, smaller_query, walk
 from tables import Database
-from values import KINDS, norm, row
+from values import KINDS, ZONES, norm, row
 
 
 class Wrong(Exception): pass
@@ -171,7 +172,7 @@ class Plans:
     """Differential query plans: the same answer without shortcuts, with little memory, with other numbers of workers, and from a build with small limits."""
     @staticmethod
     def make(m):
-        q = m.query(m.r.choice([0, 1, 1, 2]))
+        q = m.keyed() if m.chance(.2) else m.query(m.r.choice([0, 1, 1, 2]))
         return [q, sorted(m.r.sample(range(1, SESSIONS), min(3, SESSIONS - 1)))]
 
     @staticmethod
@@ -276,21 +277,27 @@ class Windows:
         if m.chance(.5):
             j = m.r.choice(s)
             q.items[1:2] = [j, m.r.choice(s), E('int', m.r.choice([f'count(*) over (partition by {j.sql()})', f'count({x.sql()}) over (partition by {j.sql()}, {k.sql()})', f'row_number() over (partition by {j.sql()} order by {order})']))]
-            return [q, None, m.gen.bool([Col('w', f'c{i}', y.kind) for i, y in enumerate(q.items[:m.r.choice([2, 2, 3])])], m.r.choice([0, 0, 1]))]
+            cols = [Col('w', f'c{i}', y.kind) for i, y in enumerate(q.items)]
+            if m.chance(.4): return [q, None, Gen(m.r).bool(cols, m.r.choice([0, 1, 1])), True]
+            return [q, None, m.gen.bool(cols[:m.r.choice([2, 2, 3])], m.r.choice([0, 0, 1])), False]
         a = Col('w', 'c0', k.kind)
-        return [q, k, Gen(m.r).simple([a])]
+        return [q, k, Gen(m.r).simple([a]), False]
 
     @staticmethod
     def check(case, run):
-        q, k, p = case
+        q, k, p, qualify = case
+        def moved(e, to): return to(e) if isinstance(e, Col) else e if isinstance(e, Lit) else E(e.kind, e.text, [moved(a, to) for a in e.args], e.fn)
         if k is None:
             if len(q.items) < 5: return
+            if qualify:
+                n, y = copy.copy(q), f'select * exclude (p) from (select *, {p.sql()} p from ({q.sql()}) w) where p'
+                n.qualify = moved(p, lambda c: q.items[int(c.name[1:])])
+                return same('Windows, QUALIFY', bag(run(n.sql())), bag(run(y)), n.sql(), y)
             x, y = f'select * from ({q.sql()}) w where {p.sql()}', f'select *, {p.sql()} from ({q.sql()}) w'
             return same('Windows, several', bag(run(x)), bag(v[:-1] for v in run(y) if v[-1] is True), x, y)
         if not q.items or q.items[0] is not k: return
         x = f'select * from ({q.sql()}) w where {p.sql()}'
-        def moved(e): return k if isinstance(e, Col) else e if isinstance(e, Lit) else E(e.kind, e.text, [moved(a) for a in e.args], e.fn)
-        y = q.sql(moved(p))
+        y = q.sql(moved(p, lambda _: k))
         same('Windows', bag(run(x)), bag(run(y)), x, y)
 
 
@@ -318,8 +325,108 @@ class Repeats:
         same('Repeats, GROUP BY', bag(run(x)), collections.Counter((*k, str(v)) for k, v in rows.items()), x, s)
 
 
-ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats}
-WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'rewritten': 2, 'windows': 2, 'repeats': 2}
+class Recursive:
+    """A recursive CTE that walks along the rows of a table gives what a walk in Python does, also below filters, groupings and joins."""
+    @staticmethod
+    def make(m):
+        r = m.r
+        known = [(t, [(a, b) for a, x in t.columns for b, y in t.columns if x == y and a != b]) for t in m.tables if t.data and len(t.data) <= 120]
+        known = [x for x in known if x[1]]
+        if not known: return None
+        t, pairs = r.choice(known)
+        a, b = r.choice(pairs)
+        g, kind = Gen(r), dict(t.columns)[a]
+        cols = lambda rel: [Col(rel, n, ty) for n, ty in t.columns]
+        return [t, a, b, g.bool(cols('s'), 1), g.bool(cols('t'), 1) if r.random() < .5 else Lit('bool', True), r.random() < .5, r.choice([1, 2, 3, 4]), r.choice(['rows', 'groups', 'filter', 'filter', 'in']), g.simple([Col('w', 'n', kind)])]
+
+    @staticmethod
+    def check(case, run):
+        t, a, b, first, step, all, deep, how, p = case
+        see = lambda e, rel, x: e.eval({(rel, c): v for c, v in x.items()}) is True
+        try:
+            new = [(x[a], 0) for x in t.data if see(first, 's', x)]
+            on = [(x[a], x[b]) for x in t.data if see(step, 't', x)]
+            rows, had = [], set()
+            while new:
+                if not all: new = list({norm(n): (n, 0) for n, _ in new if norm(n) not in had}.values())
+                had |= {norm(n) for n, _ in new}
+                rows += new
+                if len(rows) > 5000: raise CantEvaluate('many rows')
+                new = [(y, d + 1) for n, d in new if not all or d < deep for x, y in on if compare('=')(n, x) is True]
+            if how == 'filter': rows = [x for x in rows if p.eval({('w', 'n'): x[0]}) is True]
+        except (ArithmeticError, ValueError, OverflowError) as e: raise CantEvaluate(str(e)) from e
+        d, plus, until = (', d', ', d + 1', f' and d < {deep}') if all else ('', '', '')
+        s = f"with recursive w(n{d}) as (select {a}{', 0' if all else ''} from {t.sql} s where {first.sql()} union {'all ' if all else ''}select t.{b}{plus} from w join {t.sql} t on w.n = t.{a} where {step.sql()}{until}) "
+        if how == 'in':
+            s += f'select id from {t.sql} t where {b} in (select n from w)'
+            want = [(x['id'],) for x in t.data if any(compare('=')(n, x[b]) is True for n, _ in rows)]
+        elif how == 'groups':
+            s += 'select n, count(*) from w group by n'
+            by = {}
+            for n, _ in rows: by.setdefault(norm(n), []).append(n)
+            want = [(x[0], len(x)) for x in by.values()]
+        else:
+            s += f"select n{d} from w{f' where {p.sql()}' if how == 'filter' else ''}"
+            want = rows if all else [(n,) for n, _ in rows]
+        same('Recursive, engine and Python', bag(run(s)), bag(want), s, f'Python, over {t.name}')
+
+
+class Lateral:
+    """A scalar subquery gives the same as a LEFT JOIN LATERAL of it."""
+    @staticmethod
+    def make(m):
+        q = m.body(0, 3000)
+        s = q.scope()
+        q.items = m.items(s, m.r.choice([1, 2]), 0)
+        sub = m.scalar(s, m.gen.any(s, 0).kind, 1)
+        p = Gen(m.r).simple([Col('l', 'v', sub.kind)]) if m.chance(.6) else Lit('bool', True)
+        return [q, sub, p]
+
+    @staticmethod
+    def check(case, run):
+        q, sub, p = case
+        if not hasattr(sub, 'q'): return
+        items = ', '.join(f'{x.sql()} c{i}' for i, x in enumerate(q.items))
+        x = f'select * from (select {items}, {sub.sql()} v from {q.source()}) l where {p.sql()}'
+        y = f"select {items}, l.v from {q.source()} left join lateral {sub.sql()} l(v) on true where {p.sql()}"
+        same('Lateral', bag(run(x)), bag(run(y)), x, y)
+
+
+class Unnest:
+    """UNNEST beside its table gives the elements that Python takes out of the lists."""
+    OF = {'ilist': 'int', 'slist': 'str', 'lists': 'ilist', 'structs': 'struct'}
+
+    @staticmethod
+    def make(m):
+        known = [t for t in m.tables if t.data and len(t.data) <= 400]
+        if not known: return None
+        r, t = m.r, m.r.choice(known)
+        g, cols = Gen(r), [Col('t', n, ty) for n, ty in t.columns]
+        kind = r.choice([c.kind for c in cols if c.kind in Unnest.OF] or list(Unnest.OF))
+        v = Col('u', 'v', Unnest.OF[kind])
+        return [t, g.of(cols, kind, r.choice([0, 1, 2])), r.random() < .4, g.bool(cols + [v] * 4, r.choice([0, 1])) if r.random() < .6 else Lit('bool', True), r.random() < .3]
+
+    @staticmethod
+    def check(case, run):
+        t, xs, left, p, grouped = case
+        want = []
+        try:
+            for x in t.data:
+                row = {('t', c): v for c, v in x.items()}
+                for v in xs.eval(row) or ([None] if left else []):
+                    if p.eval({**row, ('u', 'v'): v}) is True: want.append((x['id'], v))
+        except (ArithmeticError, ValueError, OverflowError) as e: raise CantEvaluate(str(e)) from e
+        s = f"from {t.sql} t {'left join' if left else 'cross join'} unnest({xs.sql()}) u(v){' on true' if left else ''} where {p.sql()}"
+        if grouped:
+            s, by = f'select v, count(*), min(id) {s} group by v', {}
+            for i, v in want: by.setdefault(norm(v), []).append((i, v))
+            want = [(x[0][1], len(x), min(i for i, _ in x)) for x in by.values()]
+        else: s = f'select id, v {s}'
+        same('Unnest, engine and Python', bag(run(s)), bag(want), s, f'Python, over {t.name}')
+
+
+ORACLES = {'tlp': TLP, 'having': Having, 'norec': NoREC, 'pqs': PQS, 'plans': Plans, 'slices': Slices, 'joins': Joins, 'rewritten': Rewritten, 'windows': Windows, 'repeats': Repeats, 'recursive': Recursive, 'lateral': Lateral, 'unnest': Unnest}
+WEIGHTS = {'tlp': 4, 'having': 1, 'norec': 3, 'pqs': 5, 'plans': 8, 'slices': 2, 'joins': 2, 'rewritten': 2, 'windows': 2, 'repeats': 2, 'recursive': 2, 'lateral': 2, 'unnest': 1}
 SESSIONS = 6
 
 
@@ -363,11 +470,14 @@ def database(args):
     r = random.Random(f'{seed}/{at}')
     folder = tempfile.mkdtemp(prefix=f'oracles-{seed}-{at}-')
     count, found, refused = collections.Counter(), [], collections.Counter()
-    db = Database(r, folder, r.random() < .15)
+    db = Database(r, folder, r.random() < .2)
+    zone = r.choice(ZONES)
+    Gen.zone = zoneinfo.ZoneInfo(zone)
+    db.each.insert(0, f"set timezone = '{zone}'")
     names = shortcuts(binary)
-    base = ['--folder', folder, '--workers', '2']
+    base = ['--folder', folder, '--workers', str(r.choice([2, 4]))]
     options = [('default', binary, []), ('all shortcuts off', binary, ['--without', ','.join(names)]), ('some off', binary, ['--without', ','.join(sorted(r.sample(names, r.randrange(1, 12))))]),
-               ('memory 1', binary, ['--memory', '1', '--workers', str(r.choice([1, 2]))]), ('tiny', tiny or binary, ['--workers', str(r.choice([1, 3, 7]))]),
+               ('memory 1', binary, ['--memory', '1', '--workers', str(r.choice([1, 2, 4]))]), ('tiny', tiny or binary, ['--workers', str(r.choice([1, 3, 7]))]),
                ('tiny, some off, memory 4', tiny or binary, ['--memory', '4', '--payload', r.choice(['early', 'late']), '--without', ','.join(sorted(r.sample(names, r.randrange(1, 6))))])]
     sessions = [Session(f"{n}: {' '.join(o)}", b, base + o, db.each) for n, b, o in options]
     def run(sql, i=0): return sessions[i].rows(sql)

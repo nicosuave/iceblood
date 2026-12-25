@@ -109,6 +109,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Rewrite | Effect | Source |
 |---|---|---|
 | Predicate pushdown | Through projections, grouping and window partition keys, set operations, and `UNNEST` | [rewrite.blood](../pkg/engine/rewrite.blood) |
+| Joint bounds | Derives ranges of single columns from filters that compute with several, and drops queries whose filters contradict each other | [interval.blood](../pkg/engine/interval.blood) |
 | Range derivation | `date_trunc(...)`, casts, time zones, `lower(s) = 'x'`, and `LIKE` become ranges of the stored column | [span.blood](../pkg/engine/span.blood), [clock_span.blood](../pkg/engine/clock_span.blood), [text_span.blood](../pkg/engine/text_span.blood) |
 | Projection pushdown | Including single fields of JSON and nested columns | [extracts.blood](../pkg/engine/extracts.blood), [by_fields.blood](../pkg/engine/by_fields.blood) |
 | Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |

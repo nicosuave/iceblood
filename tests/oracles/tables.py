@@ -4,8 +4,12 @@ import os
 
 from values import KINDS, literal, maybe, of_type
 
-ICEBERG = ['integer', 'bigint', 'double', 'real', 'decimal(9,2)', 'decimal(38,10)', 'boolean', 'varchar', 'date', 'timestamp', 'time', 'uuid', 'blob', 'integer[]', 'varchar[]', 'struct(a integer, b varchar)']
-COMMON = ['integer', 'integer', 'bigint', 'varchar', 'varchar', 'varchar', 'double', 'date', 'decimal(9,2)', 'timestamp', 'boolean']
+ICEBERG = ['integer', 'bigint', 'double', 'real', 'decimal(9,2)', 'decimal(38,10)', 'boolean', 'varchar', 'date', 'timestamp', 'time', 'uuid', 'blob', 'integer[]', 'varchar[]', 'struct(a integer, b varchar)',
+           'timestamptz', 'integer[][]', 'struct(a integer, b varchar)[]', 'map(varchar, integer)']
+COMMON = ['integer', 'integer', 'bigint', 'varchar', 'varchar', 'varchar', 'double', 'date', 'decimal(9,2)', 'timestamp', 'boolean', 'timestamptz', 'decimal(38,10)']
+
+# What most columns of a database are of, so that a query meets several of them: keys past 64 bits, times under a zone, nested values.
+THEMES = [['decimal(38,10)', 'decimal(38,10)', 'integer', 'decimal(9,2)'], ['timestamptz', 'timestamptz', 'timestamp', 'date'], ['integer[]', 'varchar[]', 'struct(a integer, b varchar)', 'integer[][]', 'struct(a integer, b varchar)[]', 'map(varchar, integer)', 'integer']]
 
 
 class Table:
@@ -17,6 +21,7 @@ class Database:
     """`setup` has the statements that write to the folder, `each` those that every session runs first, for what only it has."""
     def __init__(self, r, folder, big):
         self.r, self.folder, self.setup, self.each, self.tables, self.equality = r, folder, [], [], [], []
+        self.theme = r.choice([None, None, None] + THEMES)
         for i in range(r.choice([2, 3, 4])): self.make(i, r.choice([0, 1, 1, 2, 5, 12, 30, 30, 120, 700]))
         if big: self.enlarge(r.choice([t for t in self.tables]))
 
@@ -33,6 +38,7 @@ class Database:
         r = self.r
         kind = r.choice(['temp', 'temp', 'iceberg', 'iceberg', 'iceberg', 'v3', 'parquet', 'view'])
         types = COMMON if r.random() < .5 else [t for t in KINDS if t in ICEBERG or kind in ('temp', 'parquet', 'view')]
+        if self.theme and r.random() < .8: types = self.theme
         columns = [('id', 'integer')] + [(f'c{j}', r.choice(types)) for j in range(r.choice([1, 2, 3, 4, 6]))]
         made = [list(range(n))] + [self.column(columns, t, n) for _, t in columns[1:]]
         rows = [dict(zip([c for c, _ in columns], x)) for x in zip(*made)]
@@ -42,9 +48,9 @@ class Database:
         old = 'was' if late and len(columns) > 3 and r.random() < .5 else columns[-2][0]
         spec = ', '.join(f'{c} {t}' for c, t in (columns if not late else columns[:-2] + [(old, columns[-2][1])]))
         part = ''
-        if kind in ('iceberg', 'v3') and r.random() < .35:
+        if kind in ('iceberg', 'v3') and r.random() < (.6 if self.theme else .35):
             c, t = r.choice([x for x in (columns[:-2] if late else columns) if KINDS[x[1]] in ('int', 'str', 'date')])
-            part = f" partitioned by ({r.choice([c, f'bucket(3, {c})', f'truncate(2, {c})' if KINDS[t] != 'date' else f'month({c})'])})"
+            part = f" partitioned by ({r.choice([c, f'bucket({r.choice([3, 16])}, {c})', f'truncate(2, {c})' if KINDS[t] != 'date' else f'month({c})'])})"
         out.append(f"create {'temp ' if kind == 'temp' else ''}table {name} ({spec}){part}" + (" with ('format-version' = '3')" if kind == 'v3' else ''))
         if kind in ('iceberg', 'v3', 'parquet') and r.random() < .3: out.append(f"alter table {name} set ('write.parquet.row-group-limit' = '{r.choice([1, 7, 50])}')")
         if kind in ('iceberg', 'v3') and r.random() < .2: out.append(f"alter table {name} set ('write.parquet.bloom-filter-enabled.column.{columns[1][0]}' = 'true')")
