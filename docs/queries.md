@@ -414,7 +414,7 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `SELECT DISTINCT ON (customer) ... ORDER BY customer, day DESC` | The first row for each customer |
 | `FROM orders TABLESAMPLE 10%` | Each row of one table with a probability of 10% (`BERNOULLI`). `reservoir(10%)` is exact |
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
-| `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
+| `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again while the files are the same: Iceberg tables, Parquet files, `range()`, and joins of those. Over subqueries, views, temporary tables and text files only with `--workers 1` |
 
 Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
