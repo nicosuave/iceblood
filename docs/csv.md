@@ -39,11 +39,33 @@ Detection follows DuckDB's sniffer on a sample from the start of the file:
 | `decimal_separator`, `thousands` | Number formatting characters |
 | `null_padding`, `strict_mode` | Fill missing trailing columns with `NULL`, and accept files that break the quoting rules |
 | `ignore_errors` | Skip rows that cannot be parsed or converted |
+| `store_rejects`, `rejects_table`, `rejects_scan`, `rejects_limit`, `rejects_line_size_limit` | Skip them and [record why](#rejected-rows) |
 | `normalize_names` | Turn column names into identifiers |
 | `max_line_size` | Maximum bytes per row (default: 2,000,000) |
 | `compression`, `encoding` | `'auto'`, `'none'`, `'gzip'`, or `'zstd'`, and `'utf-8'` (default), `'utf-16'`, or `'latin-1'` |
 | `parallel` | Set `false` to read each file on one worker |
-| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty` | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
+| `filename`, `hive_partitioning`, `hive_types`, `hive_types_autocast`, `union_by_name`, `allow_empty`, [`schema`](parquet.md#given-schemas) | Same semantics as [`read_parquet`](parquet.md#read_parquet-options) |
+
+## Rejected rows
+
+```sql
+SELECT * FROM read_csv('orders.csv', store_rejects = true);
+SELECT line, column_name, error_type, csv_line, error_message FROM reject_errors;
+```
+
+`store_rejects = true` skips the rows that `ignore_errors` skips and writes one row per error to the temporary table `reject_errors`, and one row per file with errors to `reject_scans`. Both share `scan_id` and `file_id`. A row of the file can have several errors.
+
+| Column of `reject_errors` | Description |
+|---|---|
+| `line` | Row number in the file, counting the header, blank lines, and comments. A row with line breaks in quotes counts once |
+| `line_byte_position`, `byte_position` | Where the row and the error start, from 1 |
+| `column_idx`, `column_name` | Column of the error. For missing columns, `column_idx` is the number of columns found |
+| `error_type` | `CAST`, `MISSING COLUMNS`, `TOO MANY COLUMNS`, `UNQUOTED VALUE`, `LINE SIZE OVER MAXIMUM`, or `INVALID ENCODING` |
+| `csv_line`, `error_message` | The row as written, cut to `rejects_line_size_limit` bytes, and the error |
+
+`reject_scans` holds the path, dialect, column types, and options of each file. `rejects_table` and `rejects_scan` rename the tables, and `rejects_limit` caps the errors per scan. Later statements with the same two names append to them, with a new `scan_id`. Servers do not support these options.
+
+The errors are found by a second scan after the query, and a file that has some is then read a third time on one worker, held in memory.
 
 ## Writing CSV and JSON files (`COPY`)
 
@@ -75,7 +97,8 @@ The format comes from the `format` option or the file name: `.json`, `.jsonl`, a
 - **Numeric types**: Integers beyond 64 bits are `DECIMAL(38, 0)` instead of `HUGEINT`, and those beyond 38 digits stay `VARCHAR`. `FLOAT` is read as `DOUBLE`, and `DECIMAL(p, s)` is not accepted in `auto_type_candidates`.
 - **Dates and times**: `epoch`, BC dates, `24:00:00`, and times with zone names (`Europe/Berlin`) are not inferred and stay `VARCHAR`.
 - **`union_by_name`**: Columns whose types have no common supertype become `VARCHAR`, where DuckDB picks one that can fail on conversion.
-- **`ignore_errors`**: A row is skipped if any typed column fails to convert, including columns the query does not select. Rejected rows cannot be stored (`store_rejects`).
+- **`ignore_errors`**: A row is skipped if any typed column fails to convert, including columns the query does not select.
+- **`store_rejects`**: Errors are recorded for every row of the files, also with `LIMIT` and for columns the query does not select. `byte_position` is set for every type, `error_type` is `VARCHAR` instead of an `ENUM`, and ids are `BIGINT`.
 - **Buffers**: Rows do not have to fit in `buffer_size`, which is accepted and otherwise ignored.
 - **Row order**: Parallel scans do not preserve input order unless `ORDER BY` is specified.
 - **`COPY ... TO`**: Columns created without quotes have lowercase names. Unnamed expressions are named by their text, `AB+1`, where DuckDB writes `(AB + 1)`. In JSON, `dateformat` and `timestampformat` apply inside nested columns too, except in unions.

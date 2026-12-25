@@ -5,7 +5,7 @@ runs DuckDB's own suite, `test/sql` of version 2.0.1. It fetches the sources onc
 DuckDB's is in this repository.
 
 ```sh
-python3 tests/logic/suite.py ./iceblood                        # the files that have passed whole; an error if one doesn't
+python3 tests/logic/suite.py ./iceblood                        # part of quick.sh: the files that have passed whole; an error if one doesn't
 python3 tests/logic/suite.py ./iceblood test/sql/window --show 5
 python3 tests/logic/suite.py ./iceblood all --out all.jsonl    # all 5,243 files, about 5 minutes on 4 cores
 python3 tests/logic/selftest.py ./iceblood                      # part of quick.sh
@@ -34,4 +34,5 @@ Only `passed` counts as passed. An expected error that is refused for one of the
   `//` throughout. `CREATE INDEX` is `unsupported`, and keys are left out of `CREATE TABLE`.
 - **Concurrent loops** run one round after the other.
 - **`selftest.py`** gives the runner records with wrong values, rows, orders, hashes, labels and errors, and checks the class of each.
-- **`passing.txt`** lists the files that passed whole, on DuckDB as well. Add to it when more do; never take one out to make a change pass.
+- **`passing.txt`** lists the files that passed whole, on DuckDB as well. The class `order` doesn't fail this run, as the order of a query without `ORDER BY` can
+  change from one to the next. Add to it when more do; never take one out to make a change pass.
