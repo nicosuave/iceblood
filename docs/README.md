@@ -55,6 +55,6 @@ Start with [Getting started](getting-started.md) to build iceblood and run your 
 | [Writing Blood](writing-blood.md) | Blood idioms, compiler pitfalls, and testing conventions for contributors |
 | [Verification](verification.md) | Property, differential, and model tests: checked code, references, and seeded bugs |
 | [HTTP protocol](protocol.md) | Wire format specification for `iceblood serve` |
-| [Benchmarks](benchmarks/tpch-sf10.md) | TPC-H, TPC-DS, layout, and concurrent stream benchmark reports |
+| [Benchmarks](benchmarks/README.md) | TPC-H, TPC-DS, layout, concurrent stream, and event query reports |
 | [Research](research.md) | Engine optimization tracker and technique notes |
 | [Original design](design.md) | Initial design document written before implementation |

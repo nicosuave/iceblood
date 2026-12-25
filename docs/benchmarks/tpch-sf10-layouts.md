@@ -12,6 +12,8 @@ TPC-H over Snappy-compressed, dictionary-fallback and skewed variants of the `pl
 
 Geometric mean time per query (lower is better). iceblood is faster on all 22 queries of every layout:
 
+<!-- chart: bars of Cold, Warm by Layout -->
+
 | Layout | Engine | Cold | Warm |
 |---|---|---:|---:|
 | `snappy` | **iceblood** | **1,147 ms** | **466 ms** |
@@ -47,6 +49,8 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 - Metric definitions and simulator limitations: [apps/bench](../../apps/bench/README.md). Reproduction: [tests/benchmark](../../tests/benchmark/README.md).
 
 ## snappy
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
@@ -119,6 +123,8 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 
 ## fallback
 
+<!-- chart: queries of Cold ms, Warm ms -->
+
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|
 | Q1 | iceblood | 1138 | 0 | 1138-1225 | 719 | 719-972 | 1151 | 170 | 418 | 0 | 0 | matches |
@@ -189,6 +195,8 @@ Geometric mean time per query (lower is better). iceblood is faster on all 22 qu
 | Q22 | clickhouse | 1348 | 240 | 1348-1361 | 611 | 611-617 | 1711 | 40 | 108 | 3 | 0 | matches |
 
 ## skewed
+
+<!-- chart: queries of Cold ms, Warm ms -->
 
 | Query | Engine | Cold ms | Opening ms | Cold range | Warm ms | Warm range | Process ms | Cold requests | Cold MB | Warm requests | Warm MB | Answer |
 |---|---|---:|---:|---|---:|---|---:|---:|---:|---:|---:|---|

@@ -10,6 +10,8 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 23 GB of Parquet; iceblood 1ffc6b3f, 2026-12-24; lower is better):
 
+<!-- chart: bars of Total, Peak memory -->
+
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Peak memory |
 |---|---:|---:|---:|---:|
 | **iceblood** | **11.7 s** | | | 26.6 GB |
@@ -28,6 +30,8 @@ Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads an
 ### Iceberg on object storage: TPC-H and TPC-DS SF10
 
 Geometric mean time per query on 4 x86 cores (iceblood 9163e068, 2026-12-24; lower is better):
+
+<!-- chart: bars of TPC-H cold, TPC-H warm, TPC-DS cold, TPC-DS warm -->
 
 | Engine | TPC-H cold | TPC-H warm | TPC-DS cold | TPC-DS warm |
 |---|---:|---:|---:|---:|

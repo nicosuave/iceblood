@@ -49,6 +49,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF1
 
+<!-- chart: queries -->
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 74 | 47 | 63 | 57 | 74 | 54 | 94 | 80 |
@@ -76,6 +78,8 @@ Milliseconds, first run and warm.
 
 ### TPC-H SF10
 
+<!-- chart: queries -->
+
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Q1 | 578 | 383 | 531 | 534 | 516 | 468 | 822 | 739 |
@@ -102,6 +106,8 @@ Milliseconds, first run and warm.
 | Q22 | 134 | 64 | 129 | 118 | 164 | 147 | 269 | 234 |
 
 ### TPC-DS SF1
+
+<!-- chart: queries -->
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -206,6 +212,8 @@ Milliseconds, first run and warm.
 | Q99 | 16 | 12 | 15 | 16 | 45 | 41 | 29 | 27 |
 
 ### TPC-DS SF10
+
+<!-- chart: queries -->
 
 | Query | iceblood | warm | no data cache | warm | Quixote | warm | DuckDB | warm |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

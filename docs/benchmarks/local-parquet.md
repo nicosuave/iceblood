@@ -4,6 +4,8 @@ Warm latency on an Apple M5 Pro laptop (18 threads, 64 GB), iceblood 1ffc6b3f, 2
 
 ## Results
 
+<!-- chart: bars of Total, Peak memory -->
+
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache | Peak memory |
 |---|---:|---:|---:|---:|
 | **iceblood** | **11.7 s** | | | 26.6 GB |
@@ -58,6 +60,8 @@ macOS 27.2.1.
 ## Per-query latency
 
 Medians of nine runs, ms:
+
+<!-- chart: queries -->
 
 | Query | iceblood | iceblood, no data cache | Quixote, hand-written plans | Quixote, SQL | Polars, hand-written plans | DuckDB, metadata cache | DuckDB |
 |---|---:|---:|---:|---:|---:|---:|---:|
