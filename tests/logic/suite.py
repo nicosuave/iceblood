@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Runs DuckDB's own sqllogictest files on iceblood. The sources are fetched once, at a pinned version, and aren't in this repository.
 
-suite.py ICEBLOOD                   the files that passed whole before (passing.txt); fails if one doesn't any more
+suite.py ICEBLOOD                   the files of passing.txt, which passed whole before or except for what is refused on purpose;
+                                    fails if one doesn't any more
 suite.py ICEBLOOD all [ARGS..]      all of test/sql, with a run on DuckDB as the control
 suite.py ICEBLOOD PATH.. [ARGS..]   these files or directories, such as test/sql/window
 """

@@ -126,7 +126,7 @@ Inner joins aren't ordered here. They are collected into a `Region`: a set of in
 
 ### Statistics
 
-Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. Estimates choose which input runs first; from there on, actual row counts replace them.
+Initial estimates come from manifests: row counts, null counts, and column bounds, with partition and file pruning already applied. Standalone Parquet files have no manifests, so up to 64 footers are read instead, or all if they answer the query, or part of it from local files ([stats.blood](../pkg/engine/stats.blood)). Distinct counts come from the table's Puffin statistics entry in its metadata where there is one; without them they are estimated. `LIKE` is taken to keep 10% of the rows, and half as many for each literal character past the fifth, down to 1%. Estimates choose which input runs first; from there on, actual row counts replace them.
 
 ### Adaptive join ordering
 
@@ -218,7 +218,7 @@ stateDiagram-v2
 ```
 
 - **Footer estimation**: The first read from the end of a file is sized from manifest metadata, so that one request usually covers the footer and page indexes ([foot.blood](../pkg/scan/foot.blood)). Up to 64 footers are read ahead. Page indexes of a column that is only filtered are left out where row group statistics prove the filter.
-- **Columns read ahead**: Small tables of a join are scanned first, and the link is mostly idle meanwhile. The columns of a later scan are fetched then, two round trips' worth of any table, and 24 per scan of a table that join keys won't spare: each file spans at least 90% of the join columns' values, or the column has a value for each row ([unspared.blood](../pkg/engine/unspared.blood)). These reads outlive the scan that started them.
+- **Columns read ahead**: Small tables of a join are scanned first, and the link is mostly idle meanwhile. The columns of a later scan are fetched then, two round trips' worth of any table, and 24 per scan of a table that join keys won't spare: each file spans at least 90% of the join columns' values, or the column has a value for each row ([unspared.blood](../pkg/engine/unspared.blood)). Join keys that are known by then rule out files, row groups and pages of what is fetched, and a first scan whose own bytes came with the footers leaves the guess to the next one, which has its keys ([known_keys.blood](../pkg/engine/known_keys.blood)). These reads outlive the scan that started them.
 - **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
 - **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
 - **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
