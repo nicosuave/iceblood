@@ -1,5 +1,5 @@
 """Places that a client or a catalog has no business with. places.py ICEBLOOD"""
-import json, os, pathlib, shutil, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid
+import ctypes, json, os, pathlib, platform, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -170,6 +170,30 @@ def false_places(d):
         bad("this machine", attach("evil", c) + q)
 
 
+def show_threads(pid, err):
+    """Prints what the threads of a server that gives no answer do, and where the busiest one of each process is. It stops the server."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64": return
+    def threads(p):
+        for t in pathlib.Path(f"/proc/{p}/task").iterdir():
+            f = (t / "stat").read_text().rpartition(")")[2].split()
+            yield int(t.name), int(f[11]) + int(f[12]), f[0], (t / "wchan").read_text()
+    pids = [pid]
+    for p in pids: pids += [int(k) for t in pathlib.Path(f"/proc/{p}/task").iterdir() for k in (t / "children").read_text().split()]
+    first = {p: {t: ran for t, ran, *_ in threads(p)} for p in pids}
+    time.sleep(1)
+    for p in reversed(pids):
+        now = sorted(((ran - first[p].get(t, 0), ran, t, state, at) for t, ran, state, at in threads(p)), reverse=True)
+        # quick.sh shows lines that begin so, up to 600 characters of each.
+        print("FAIL: process", p, "ticks in a second, in all, thread, state, where:", *now[:8])
+        had = err.stat().st_size
+        # The program says where the thread is that a signal stops: tgkill, as Python has nothing for the threads of others.
+        ctypes.CDLL(None).syscall(234, p, now[0][2], signal.SIGSEGV)
+        time.sleep(1)
+        calls = [l.split()[1] for l in err.read_text()[had:].splitlines() if l.startswith("  #")]
+        print("FAIL: its busiest thread is in", *calls[:12], flush=True)
+        print("FAIL: called from", *calls[-12:], flush=True)
+
+
 def clients(d):
     """What clients of a server that takes changes, but no paths, can name."""
     other = make(d / "other", "x")
@@ -181,7 +205,7 @@ def clients(d):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    server = subprocess.Popen([BIN, "serve", "--listen", f"127.0.0.1:{port}", "--folder", (d / "lake").as_posix(), "--init", str(init), "--allow-writes"], env=ENV, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server = subprocess.Popen([BIN, "serve", "--listen", f"127.0.0.1:{port}", "--folder", (d / "lake").as_posix(), "--init", str(init), "--allow-writes"], env=ENV, stdout=subprocess.DEVNULL, stderr=(d / "server.err").open("w"))
 
     def ask(q):
         try:
@@ -192,6 +216,7 @@ def clients(d):
             assert "crashed" not in what, (q[:300], len(q))
             return what
         except TimeoutError:
+            show_threads(server.pid, d / "server.err")
             raise AssertionError(("no answer within 60 s", q[:300], len(q))) from None
 
     try:
