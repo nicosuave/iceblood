@@ -1,12 +1,14 @@
-"""COPY of rows of 6 KB: a scan, a left join and ten fields taken out of a JSON column, into one Parquet file. Shows seconds, CPU time,
+"""COPY of rows of 6 KB: a scan, a left join and ten fields taken out of a JSON column, into one Parquet file, or with
+--spread into a file for each thread. Shows seconds, CPU time,
 peak anonymous memory, the file's size and its row groups for builds and DuckDB, and compares the rows. Linux only.
 
-    python3 write_wide.py [--rows 480000] [--workers 4] [--memory 12000] [--rounds 2] path/to/iceblood ..
+    python3 write_wide.py [--rows 480000] [--workers 4] [--memory 12000] [--rounds 2] [--spread] path/to/iceblood ..
 """
 
 import argparse
 import os
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +31,9 @@ DUCK = "import duckdb, sys; c = duckdb.connect(); c.execute(f'set threads = {sys
 
 
 def run(command, out):
-    if os.path.exists(out):
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    elif os.path.exists(out):
         os.remove(out)
     before, began, peak = resource.getrusage(resource.RUSAGE_CHILDREN), time.time(), 0
     p = subprocess.Popen(command, stdout=subprocess.DEVNULL)
@@ -43,11 +47,12 @@ def run(command, out):
     wall, after = time.time() - began, resource.getrusage(resource.RUSAGE_CHILDREN)
     if p.returncode:
         sys.exit(f"FAILED {command[0]}")
+    files = [os.path.join(out, f) for f in os.listdir(out)] if os.path.isdir(out) else [out]
     c = duckdb.connect()
-    groups, rows = c.execute(f"select count(*), median(n)::bigint from (select min(row_group_num_rows) n from parquet_metadata('{out}') group by row_group_id)").fetchone()
-    same = c.execute(f"select count(*), bit_xor(hash(x::varchar)) from read_parquet('{out}') x").fetchone()
+    groups, rows = c.execute(f"select count(*), median(n)::bigint from (select min(row_group_num_rows) n from parquet_metadata({files}) group by file_name, row_group_id)").fetchone()
+    same = c.execute(f"select count(*), bit_xor(hash(x::varchar)) from read_parquet({files}) x").fetchone()
     cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
-    return f"{wall:6.2f} s  {cpu:6.1f} CPU s  {peak:6} MB  {os.path.getsize(out) / 1e9:.2f} GB  {groups} row groups, median {rows} rows", same
+    return f"{wall:6.2f} s  {cpu:6.1f} CPU s  {peak:6} MB  {sum(map(os.path.getsize, files)) / 1e9:.2f} GB  {len(files)} files, {groups} row groups, median {rows} rows", same
 
 
 a = argparse.ArgumentParser()
@@ -55,6 +60,7 @@ a.add_argument("--rows", type=int, default=480_000)
 a.add_argument("--workers", type=int, default=4)
 a.add_argument("--memory", type=int, default=12_000)
 a.add_argument("--rounds", type=int, default=2)
+a.add_argument("--spread", action="store_true")
 a.add_argument("builds", nargs="+")
 a = a.parse_args()
 with tempfile.TemporaryDirectory() as d:
@@ -65,7 +71,7 @@ with tempfile.TemporaryDirectory() as d:
     c.execute(f"copy (select r k, 'n' || r name, r % 5 tier from range(15000) t(r)) to '{d}/names.parquet'")
     c.close()
     fields = ", ".join(f"cast(json_extract_string(event, '$.{f}') as {t}) f{i}" for i, (f, t) in enumerate(FIELDS.items()))
-    s = f"copy (select f.*, n.name, n.tier, {fields} from '{d}/facts.parquet' f left join '{d}/names.parquet' n on f.k = n.k) to '{d}/out.parquet'"
+    s = f"copy (select f.*, n.name, n.tier, {fields} from '{d}/facts.parquet' f left join '{d}/names.parquet' n on f.k = n.k) to '{d}/out.parquet'" + (" (per_thread_output)" if a.spread else "")
     limits = [str(a.workers), str(a.memory)]
     sides = [(b, [os.path.abspath(b), "--no-init", "--workers", limits[0], "--memory", limits[1], s]) for b in a.builds]
     sides.append(("DuckDB", [sys.executable, "-c", DUCK, s, *limits]))

@@ -38,9 +38,11 @@ class World:
         w.procs = [subprocess.Popen([sys.executable, HERE + '/../writes/rest_catalog.py', str(w.cat), store, 'lake'], env=os.environ | mode, **quiet)]
         up(w.cat)
         os.mkdir(w.home + '/.iceblood')
-        open(w.home + '/.iceblood/init.sql', 'w').write(f"ATTACH '' AS prod (TYPE iceberg, URI 'http://127.0.0.1:{w.cat}');\nUSE prod.default;\n")
+        open(w.home + '/.iceblood/init.sql', 'w').write(f"{w.attach()};\nUSE prod.default;\n")
         w.procs.append(subprocess.Popen([w.binary, 'serve', '--listen', f'127.0.0.1:{w.serve}', '--queries', '1'], env=w.env, **quiet))
         up(w.serve)
+
+    def attach(w): return f"ATTACH '' AS prod (TYPE iceberg, URI 'http://127.0.0.1:{w.cat}')"
 
     def run(w, sql):
         r = subprocess.run([w.binary, sql], env=w.env, capture_output=True, text=True, timeout=60)

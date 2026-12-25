@@ -70,6 +70,8 @@ ClickHouse's probe includes its count update. Its `memcpy` has no caller in most
 | A second cache miss for absent keys | Source of `Groups.find` | No: an absent key reads its slot, and a key column only if 32 bits of the hash agree. A present key does read two places, as slots and keys are separate arrays |
 | The exact freeze threshold | 0 to 262,144 keys, 16M rows | Within 14% of the default on Q35, Q12 and Q33, 22% on Q15 |
 
+`LENGTH` counts bytes in ClickHouse and characters in iceblood, which is up to 14% of iceblood's time in these scans, so its decoding is slightly better than they say.
+
 ClickHouse with `max_threads=1` still decodes on a second thread. Compare engines at one thread only with both pinned to one core.
 
 ## Ranking

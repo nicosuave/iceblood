@@ -7,7 +7,7 @@ namespace objstore
 
 /// Everything a loop asks of the machine.
 pub bundle objstore.Host = {
-    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.sys.SystemProcess, NoFiles
 }
 
 /// A finished read. `status` is 0, or why it failed: an HTTP status, or a negative [[Fault]] code.
@@ -166,8 +166,6 @@ priv struct Server {
     priv reached: bool,
     /// How long calls waited for its answers.
     priv calls: Meter,
-    /// The trust anchors, read on the first handshake.
-    priv roots: Option<tls.TrustStore>,
 }
 
 priv enum Link {
@@ -323,6 +321,10 @@ pub struct Loop {
     /// What a pool's loop hears of a stop, and whether it validates, which only the client can stop. See halt.blood.
     priv halt: Option<Shared<Halt>> = .None,
     priv validates: bool = false,
+    /// Shared trust anchors cached on first TLS handshake (shared across all loops via `board`).
+    priv roots: Option<Shared<tls.TrustStore>> = .None,
+    /// Cached 24-hour SigV4 signing keys for this loop.
+    priv sign_cache: SignV4Cache = SignV4Cache {},
 }
 
 /// Bodies shorter than this don't say how fast a connection is: most of their time is waiting. Manifests and footers
@@ -430,8 +432,10 @@ priv fn drop_notes(move n: Shared<Mutex<Noted>>) { Shared.release_with<Mutex<Not
 
 priv fn drop_board(move b: Shared<Mutex<Board>>) needs { std.sys.Net } {
     Shared.release_mutex_with<Board>(move b, |move x: Board| {
-        let Board { shelf, .. } = move x
+        let Board { shelf, roots, lookup_wait, .. } = move x
         close_shelved(move shelf)
+        if move roots is .Some(r) { Shared.release<tls.TrustStore>(move r) }
+        if move lookup_wait is .Some(w) { drop_lookup_wait(move w) }
     })
 }
 
@@ -587,7 +591,7 @@ priv fn server_for(mut l: Loop, move a: Address) -> u64 needs { std.sys.Dns } fa
         if same_server(b, a) { return i }
     }
     let addrs: Vec<std.sys.SocketAddr> = find_server(mut l, a, true)?
-    l.servers.push(Server { address: move a, addrs: move addrs, next_addr: 0, asked_ns: 0, reached: false, calls: Meter { mean: 0, dev: 0, n: 0 }, roots: .None })
+    l.servers.push(Server { address: move a, addrs: move addrs, next_addr: 0, asked_ns: 0, reached: false, calls: Meter { mean: 0, dev: 0, n: 0 } })
     l.servers.len() - 1
 }
 
@@ -660,7 +664,8 @@ pub fn Loop.reset(mut l: Loop) needs { std.sys.Net, std.sys.Poll } {
 pub fn Loop.close(move l: Loop) needs { std.sys.Net, std.sys.Poll } {
     leave_gate(l)
     settle_flying(mut l, 0)
-    let Loop { poller, conns, board, notes, halt, .. } = move l
+    let Loop { poller, conns, board, notes, halt, roots, .. } = move l
+    if move roots is .Some(r) { Shared.release<tls.TrustStore>(move r) }
     if move halt is .Some(h) { Shared.release<Halt>(move h) }
     drop_board(move board)
     drop_notes(move notes)
@@ -844,14 +849,24 @@ priv fn pass_others(mut l: Loop, c: u64, finished: bool) {
     }
 }
 
+/// Computes `(median, p90)` from copied latency samples outside the `Board` mutex.
+priv fn usual_from(move xs: Vec<u64>) -> (u64, u64) {
+    if xs.len() < ENOUGH { return (0, 0) }
+    xs.sort()
+    (xs[xs.len() / 2], xs[xs.len() * 9 / 10])
+}
+
 /// Duplicates reads that lag and gives up on those that are stuck.
 priv fn look_over(mut l: Loop, now: u64) needs { objstore.Host } {
     let at: u64 = own_time(l, now)
     let queue: u64 = queue_time(mut l, at)
     let next: u64 = race_dials(mut l, at, at + LOOK_NS)
-    let (first, quiet): ((u64, u64), (u64, u64)) = Shared.with_mutex<Board, ((u64, u64), (u64, u64))>(l.board, |mut b: Board| -> ((u64, u64), (u64, u64)) { (usual_of(b.firsts), usual_of(b.quiets)) })
-    l.firsts = first
-    l.quiets = quiet
+    let (first_seen, quiet_seen): (Vec<u64>, Vec<u64>) = Shared.with_mutex<Board, (Vec<u64>, Vec<u64>)>(l.board, |mut b: Board| -> (Vec<u64>, Vec<u64>) {
+        (if b.firsts.seen.len() < ENOUGH { [] } else { b.firsts.seen.clone() },
+         if b.quiets.seen.len() < ENOUGH { [] } else { b.quiets.seen.clone() })
+    })
+    l.firsts = usual_from(move first_seen)
+    l.quiets = usual_from(move quiet_seen)
     let busy: bool = crowded(l, at)
     // Without a byte from anywhere, one duplicate finds out whether anything still moves.
     let probe: bool = busy && at > l.flow_at + first_limit(l)
@@ -1319,20 +1334,59 @@ priv fn trusted(ca_pem: str) -> Option<tls.TrustStore> needs { std.sys.TlsRoots 
     (try tls.TrustStore.from_pem(ca_pem)).ok()
 }
 
+/// Returns a shared handle to the parsed `TrustStore` for `l.cfg.ca_pem`, caching on both `l`
+/// (lock-free fast path) and `l.board` (shared across all loops of a pool). Parsing happens
+/// outside the `Board` mutex so concurrent workers never block on PEM decoding.
+priv fn load_roots(mut l: Loop) -> Option<Shared<tls.TrustStore>> needs { std.sys.TlsRoots } {
+    if l.roots is .Some(r) { return .Some(r.share()) }
+    let ca_pem: str = l.cfg.ca_pem
+    let shared: Option<Shared<tls.TrustStore>> = Shared.with_mutex<Board, Option<Shared<tls.TrustStore>>>(l.board, |mut b: Board| -> Option<Shared<tls.TrustStore>> {
+        if b.roots_pem == ca_pem {
+            if b.roots is .Some(r) { return .Some(r.share()) }
+        }
+        .None
+    })
+    if move shared is .Some(r) {
+        let out: Shared<tls.TrustStore> = r.share()
+        if std.mem.replace(mut l.roots, .Some(move r)) is .Some(old) { Shared.release<tls.TrustStore>(move old) }
+        return .Some(move out)
+    }
+    let .Some(parsed) = trusted(ca_pem) else { return .None }
+    let fresh: Shared<tls.TrustStore> = Shared.new<tls.TrustStore>(move parsed)
+    let kept: Shared<tls.TrustStore> = Shared.with_mutex<Board, Shared<tls.TrustStore>>(l.board, |mut b: Board| -> Shared<tls.TrustStore> {
+        if b.roots_pem == ca_pem {
+            if b.roots is .Some(existing) { return existing.share() }
+        }
+        b.roots_pem = ca_pem.clone()
+        if std.mem.replace(mut b.roots, .Some(fresh.share())) is .Some(old) {
+            Shared.release<tls.TrustStore>(move old)
+        }
+        fresh.share()
+    })
+    Shared.release<tls.TrustStore>(move fresh)
+    let out: Shared<tls.TrustStore> = kept.share()
+    if std.mem.replace(mut l.roots, .Some(move kept)) is .Some(old) { Shared.release<tls.TrustStore>(move old) }
+    .Some(move out)
+}
+
 priv fn shake(mut l: Loop, c: u64, move fd: std.os.Fd) needs { objstore.Host } {
     let h: u64 = l.conns[c].server
-    if l.servers[h].roots is .None { l.servers[h].roots = trusted(l.cfg.ca_pem) }
     let seed: Vec<u8> = std.sys.Random.bytes(32) ?? []
     let name: Option<tls.ServerName> = (try tls.ServerName.parse(l.servers[h].address.host)).ok()
-    let hs: Option<tls.io.Handshake> = match (l.servers[h].roots, name) {
-        (.Some(roots), .Some(n)) if seed.len() == 32 => {
-            let cfg = tls.ClientConfig { server_name: n.clone(), roots: roots.clone(), alpn: ["http/1.1"] }
-            .Some(tls.io.Handshake.client_manual(cfg, move fd, tls.array32(seed), std.sys.Clock.wall()))
+    let hs: Option<tls.io.Handshake> = if seed.len() == 32 && name is .Some(n) {
+        match load_roots(mut l) {
+            .Some(roots) => {
+                let cfg = tls.SharedClientConfig { server_name: n.clone(), roots: move roots, alpn: ["http/1.1"] }
+                .Some(tls.io.Handshake.client_shared_manual(move cfg, move fd, tls.array32(seed), std.sys.Clock.wall()))
+            }
+            .None => {
+                std.sys.Net.close_quiet(move fd)
+                .None
+            }
         }
-        _ => {
-            std.sys.Net.close_quiet(move fd)
-            .None
-        }
+    } else {
+        std.sys.Net.close_quiet(move fd)
+        .None
     }
     match move hs {
         .None => {
@@ -1415,7 +1469,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         mine.heads = act_heads(r.act, store_of(store_name(r.url)))
         mine.length = r.body.len()
         if r.body.len() > 0 { mine.payload = hex(std.crypto.sha256(r.body)) }
-        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(l, g, mine) }
+        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(mut l, g, mine) }
         text = "${mine.verb} $to HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nContent-Length: ${r.body.len()}\r\n"
         for (name, value) in mine.heads { text = "$text$name: $value\r\n" }
         text = "$text$proof"
@@ -1425,7 +1479,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         mine.heads = r.headers.clone()
         mine.length = r.body.len()
         if g.grant is .Some(_) && r.body.len() > 0 { mine.payload = hex(std.crypto.sha256(r.body)) }
-        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(l, g, mine) }
+        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(mut l, g, mine) }
         text = "${r.method} $to HTTP/1.1\r\nHost: $host\r\nAccept-Encoding: gzip\r\n"
         if !r.headers.any(|h: (str, str)| -> bool { std.text.lower(h.0) == "user-agent" }) { text = "${text}User-Agent: iceblood\r\n" }
         if !names_accept(r.headers) { text = "${text}Accept: application/json\r\n" }
@@ -1436,7 +1490,8 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         if r.service.len() > 0 {
             let rg: str = if r.region_name.len() > 0 { r.region_name.clone() } else { l.cfg.region_name.clone() }
             let by: StoreConfig = match r.by { .Some(k) => StoreConfig { key: k.key.clone(), secret: k.secret.clone(), token: k.token.clone() }, .None => l.cfg.clone() }
-            text = "$text${sign_v4(by, rg, r.service, r.method, host, path, query, "", hex(std.crypto.sha256(r.body)), std.sys.Clock.wall())}"
+            let v4_req = V4Req { method: r.method.clone(), host: host.clone(), path: path.clone(), query: query.clone(), range: "", payload: hex(std.crypto.sha256(r.body)) }
+            text = "$text${sign_v4_cached(mut l.sign_cache, by, rg, r.service, v4_req, std.sys.Clock.wall())}"
         }
         body = r.body.clone()
     } else {
@@ -1445,7 +1500,7 @@ priv fn send_request(mut l: Loop, c: u64) needs { objstore.Host } {
         if range.len() > 0 { mine.heads.push(("Range", range.clone())) }
         if p.skip > 0 { mine.heads.push(("If-Match", l.tags[p.group].clone())) }
         mine.verb = verb.clone()
-        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(l, g, mine) }
+        let (to, proof): (str, str) = match signed { .Some(t) => (t.target.clone(), t.headers.clone()), .None => signed_by(mut l, g, mine) }
         text = "$verb $to HTTP/1.1\r\nHost: $host\r\nUser-Agent: iceblood\r\nAccept-Encoding: identity\r\n"
         for (name, value) in mine.heads { text = "$text$name: $value\r\n" }
         text = "$text$proof"
@@ -1477,11 +1532,21 @@ priv fn names_accept(hs: Vec<(str, str)>) -> bool {
 }
 
 /// [[authorize]] with the credentials of `g`'s grant, if it has one that may be shown there.
-priv fn signed_by(l: Loop, g: Group, r: Plain) -> (str, str) needs { std.sys.Clock } {
+priv fn signed_by(mut l: Loop, g: Group, r: Plain) -> (str, str) needs { std.sys.Clock } {
     let .Some(k) = g.grant else { return (g.target.clone(), "") }
     let name: str = store_name(g.object)
+    let store: Store = store_of(name)
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    if store == .S3 || store == .Web {
+        let target: str = if r.query.len() > 0 { "${r.path}?${r.query}" } else { r.path.clone() }
+        if !may_show(l.grants[k], name) || l.grants[k].cfg.key.len() == 0 { return (target, "") }
+        let range: str = ""
+        for (hk, hv) in r.heads { if hk == "Range" { range = hv.clone() } }
+        let v4_req = V4Req { method: r.verb.clone(), host: r.host.clone(), path: r.path.clone(), query: r.query.clone(), range: move range, payload: r.payload.clone() }
+        return (target, sign_v4_cached(mut l.sign_cache, l.grants[k].cfg, g.rg, "s3", v4_req, now))
+    }
     let none = StoreConfig {}
-    authorize(store_of(name), if may_show(l.grants[k], name) { l.grants[k].cfg } else { none }, g.rg, r, std.sys.Clock.wall())
+    authorize(store, if may_show(l.grants[k], name) { l.grants[k].cfg } else { none }, g.rg, r, now)
 }
 
 /// Hands `tx` to the TLS stream, which queues what the socket won't take.

@@ -23,10 +23,23 @@ metadata they have while the catalog is asked. Earlier versions, by snapshot, ti
 It takes a minute. `time_unchanged.py OLD NEW` times the current and an earlier version of a table with thousands of snapshots, without a
 network's delay.
 
+`s3_tables.py /path/to/iceblood` is about Amazon S3 Tables, whose own call names a table's metadata file sooner than a load does: a table that was
+loaded before goes by that call, only the two ends of a new metadata file are read, a new table of the same name or a dropped one is noticed, and
+after a refusal tables are loaded as from any catalog. It takes 40 seconds. `time_s3_tables.py OLD NEW` times the first query after a commit with
+the delays of S3 Tables and S3. `s3_tables_probe.py` measures those delays on a real table bucket, with reads only; its top says how.
+
 `together.py /path/to/iceblood` checks that the tables of a query are loaded from the catalog in one round trip and each once, also at
 snapshots, tags and branches. It takes 5 seconds.
 
 `slow_load.py /path/to/iceblood` checks that a load of a table that takes much longer than usual is sent once more, and only once, and
 not at all to a catalog that is slow throughout. It takes 5 seconds.
 
+`overlap.py /path/to/iceblood` checks that a server's first query after a change opens connections to the store before the catalog's
+answer has arrived in full, and that a repeat without a change opens none. It takes 10 seconds.
+
 Commits through a REST catalog are in [../writes](../writes/README.md), a real Lakekeeper in [../lakekeeper](../lakekeeper/README.md).
+
+`upserted.py /path/to/iceblood SEED ROUNDS` queries one server while other processes commit upserts (data and equality deletes in one
+snapshot), position deletes, updates, compactions, rollbacks and column changes, or replace a table, and compares with DuckDB, also for earlier
+snapshots and during a commit. It checks the kept index of deleted keys and planning on metadata that is still being validated. Needs
+`pip install moto[server] pyiceberg duckdb`. 100 rounds are about 600 queries and take a minute.

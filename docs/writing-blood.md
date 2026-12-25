@@ -29,6 +29,10 @@ Checked against Blood v0.0.19.
   versions of Blood refuse it. Take the value out, change it and put it back.
 - **`f(p, g(mut p))`** may show `f` the changed `p`. Compute `g` first.
 - **`"$a.b"`** prints `a` and then `.b`. Write `"${a.b}"`.
+- **`@inline` is a hint.** Whether LLVM follows it, or inlines a function of `std` such as `std.i64.div_floor`, depends on the rest
+  of the program, so an unrelated change can turn it into a call, and a division by a constant into an `idiv`. Mark small functions
+  in loops over rows `@inline(always)`. `valgrind --tool=callgrind --trace-children=yes` with `--workers 1` counts instructions
+  to about 0.1% and finds such changes.
 - **`Map` and `Set` have no random seed.** For keys that a stranger chooses, use `std.SecureMap`.
 
 ## What the compiler refuses, and what to do
