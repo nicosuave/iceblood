@@ -44,6 +44,8 @@ def ours(q):
     except subprocess.TimeoutExpired: return 'HUNG'
     return p.stderr[:300] if p.returncode else sorted(list(csv.reader(io.StringIO(p.stdout)))[1:])
 def near(a, b):
+    # The sign of a NaN isn't compared.
+    a, b = a.replace('-nan', 'nan'), b.replace('-nan', 'nan')
     try: return a == b or abs(float(a) - float(b)) <= 1e-9 * abs(float(b))
     except ValueError: return False
 asked = []; refused = both = bad = 0
