@@ -259,8 +259,10 @@ class Maker:
             below, a = self.body(0, 10**9, joins=0), self.name()
             below.items = self.r.sample(below.scope(), min(len(below.scope()), self.r.choice([1, 2])))
             below.items.append(below.items[0])
-            q = Q(Rel(below, a, [Col(a, f'c{i}', x.kind) for i, x in enumerate(below.items)], below.rows))
-            q.rows, keys = below.rows, self.r.sample(q.scope(), len(q.scope()))
+            # A projection alone would be seen through.
+            if self.chance(.7): below.setop = 'union all', copy.copy(below)
+            q = Q(Rel(below, a, [Col(a, f'c{i}', x.kind) for i, x in enumerate(below.items)], 2 * below.rows))
+            q.rows, keys = 2 * below.rows, self.r.sample(q.scope(), len(q.scope()))
         if self.chance(.3): q.items, q.distinct = keys, 'distinct '
         else: q.groups, q.items = keys, keys + [self.aggregate(q.scope()) for _ in range(self.r.choice([0, 0, 1]))]
         if self.chance(.3): q.where = self.filter(q, 1)
@@ -302,7 +304,7 @@ class Maker:
         """Makes `q` a UNION ALL of joins that deliver nothing but which of them a row is from."""
         all = [q]
         for _ in range(self.r.choice([1, 2])):
-            x = self.body(self.r.choice([0, 1]), 3000, joins=self.r.choice([1, 1, 2]))
+            x = self.body(self.r.choice([0, 1, 1]), 3000, joins=self.r.choice([1, 1, 2]))
             if self.chance(.3): x.where = self.filter(x, 1)
             all.append(x)
         for i, x in enumerate(all):
