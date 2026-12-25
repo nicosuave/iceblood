@@ -56,14 +56,14 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 The targets have one worker. ThreadSanitizer runs on the CLI instead, with any test script that takes a binary:
 
 ```sh
+export BLOOD_CC=$PWD/apps/fuzz/tsan_cc.sh TSAN_OPTIONS="log_path=$PWD/races:exitcode=0"
 blood build apps/iceblood --release --tsan --db /tmp/tsan-store -o iceblood-tsan    # 8 minutes on 4 cores
-export TSAN_OPTIONS="log_path=/tmp/tsan/r:exitcode=0:suppressions=$PWD/apps/fuzz/tsan.supp"
 python3 tests/shapes/shapes.py ./iceblood-tsan --rows 1000000 --runs 1
 bash tests/quick.sh ./iceblood-tsan
 ```
 
-Queries take 10 to 50 times as long. `tsan.supp` names the release of a `Shared` value, which is reported although it is right:
-the last owner synchronizes by a fence, and ThreadSanitizer doesn't know fences. Checks that limit the address space
-(`security/files.py`) or start `iceblood serve`, whose engines are forked, fail under it.
+Queries take 10 to 50 times as long. `tsan_cc.sh` makes the release of a `Shared` value acquire as well: the last owner
+synchronizes by a fence, which ThreadSanitizer doesn't know, so without the script it reports races where memory of a shared value
+is used again. Checks that limit the address space (`security/files.py`) or start `iceblood serve`, whose engines are forked, fail.
 
 A fix comes with a unit test of the package it is in. Crashes are not described in issues or pull requests before their fix is merged.

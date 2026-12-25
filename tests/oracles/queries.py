@@ -1,8 +1,9 @@
 """Random queries as trees over the tables of a database: joins of every kind, subqueries, CTEs, groupings, windows, set operations, limits."""
+import collections
 import copy
 
 from exprs import Col, E, Gen, Lit, SCALARS, any_of, both, compare, extreme, within
-from values import KINDS
+from values import KINDS, NESTED, norm
 
 JOINS = ['join', 'join', 'join', 'left join', 'left join', 'right join', 'full join', 'semi join', 'anti join', 'cross join']
 
@@ -18,6 +19,7 @@ class Q:
     def __init__(self, rel):
         self.ctes, self.rel, self.joins, self.where, self.groups, self.sets, self.having = [], rel, [], None, [], '', None
         self.items, self.distinct, self.order, self.limit, self.offset, self.setop = [], '', [], None, 0, None
+        self.qualify = None
 
     def scope(self):
         """The columns that conditions and results may use."""
@@ -41,6 +43,7 @@ class Q:
             keys = ', '.join(x.sql() for x in self.groups)
             s += ' group by ' + (f'{self.sets}({keys})' if self.sets else keys)
         if self.having: s += f' having {self.having.sql()}'
+        if self.qualify: s += f' qualify {self.qualify.sql()}'
         if self.setop: s += f' {self.setop[0]} {self.setop[1].sql()}'
         if self.order: s += ' order by ' + ', '.join(f'{i + 1}{d}' for i, d in self.order)
         if self.limit is not None: s += f' limit {self.limit}' + (f' offset {self.offset}' if self.offset else '')
@@ -101,7 +104,14 @@ class KnownSubs:
     def scalar(self, scope, kind, depth):
         q = self.inner(scope)
         if not q: return Gen(self.r).leaf(scope, kind)
+        if kind == 'int' and self.r.random() < .3:
+            q.items = [Agg(kind, 'count(*)')]
+            return KnownSub(kind, '({q})', q, [], len)
         name = self.r.choice(['min', 'max'])
+        if self.r.random() < .3:
+            q.items = [Gen(self.r).leaf(q.scope(), kind)]
+            pick = extreme(max if name == 'max' else min)
+            return KnownSub(kind, f"({{q}} order by 1 {'desc ' if name == 'max' else ''}nulls last limit 1)", q, [], lambda got: pick(*got))
         q.items = [Agg(kind, name + '({0})', [Gen(self.r).leaf(q.scope(), kind)])]
         pick = extreme(max if name == 'max' else min)
         return KnownSub(kind, '({q})', q, [], lambda got: pick(*got))
@@ -124,8 +134,11 @@ class KnownSubs:
         x = r.choice(both_have)
         q.items = [Gen(r).leaf(q.scope(), x.kind)]
         if k < 5:
-            no = r.random() < .5
-            return KnownSub('bool', f"({{0}} {'not in' if no else 'in'} ({{q}}))", q, [x], lambda got, v: (lambda y: y if not no or y is None else not y)(within(v, *got)))
+            no, most = r.random() < .5, r.choice([0, 0, 1, 2])
+            def often(got):
+                n = collections.Counter(map(norm, got))
+                return [y for y in got if n[norm(y)] > most]
+            return KnownSub('bool', f"({{0}} {'not in' if no else 'in'} ({{q}}{f' group by 1 having count(*) > {most}' if most else ''}))", q, [x], lambda got, v: (lambda y: y if not no or y is None else not y)(within(v, *often(got))))
         o, every = r.choice(['=', '<>', '<', '>=']), r.random() < .5
         def fold(got, v):
             out = every
@@ -141,7 +154,7 @@ class Agg(E):
 class Maker:
     """Makes queries over `tables`, objects with name, columns (name and type) and count."""
     def __init__(self, r, tables, budget=60_000):
-        self.r, self.tables, self.budget, self.names, self.gen = r, tables, budget, 0, Gen(r, self)
+        self.r, self.tables, self.budget, self.names, self.gen, self.level = r, tables, budget, 0, Gen(r, self), 0
 
     def chance(self, p): return self.r.random() < p
 
@@ -174,6 +187,9 @@ class Maker:
             a, b = r.choice(pairs)
             x = self.gen.of(left, a.kind, 1) if self.chance(.1) else a
             return E('bool', f"({{0}} {r.choice(['=', '=', '=', '=', '=', 'is not distinct from', '<', '>='])} {{1}})", [x, b])
+        # Keys past 64 bits go another way through a join, and so does all that is above it.
+        wide = [x for x in pairs if getattr(x[0], 'type', '') == getattr(x[1], 'type', '') in ('decimal(38,10)', 'hugeint')]
+        if wide and self.chance(.5): return E('bool', '({0} = {1})', r.choice(wide))
         c = one()
         for _ in range(r.choice([0, 0, 0, 1, 1, 2])):
             c = E('bool', f"({{0}} {r.choice(['and', 'and', 'and', 'or'])} {{1}})", [c, one() if self.chance(.5) else self.gen.bool(left + right, 1)])
@@ -199,11 +215,11 @@ class Maker:
     def filter(self, q, depth):
         s = self.about(q)
         if self.chance(.1): return E('bool', f"({{0}} is {self.r.choice(['', '', 'not '])}null)", [self.r.choice(s)])
-        plain = [c for c in s if c.kind in ('int', 'dec', 'date', 'ts', 'str')]
+        plain = [c for c in s if c.kind in ('int', 'dec', 'date', 'ts', 'str', 'tz')]
         if plain and self.chance(.12):
             # What statistics of files, row groups and pages answer: a column, or something that rises with it, among values or in a range.
             c, r = self.r.choice(plain), self.r
-            f = r.choice(['{0}'] + {'int': ['({0} + 1)', '(2 - {0})'], 'dec': ['({0} + 1)'], 'date': ["date_trunc('month', {0})::date"], 'ts': ["date_trunc('day', {0})::timestamp"], 'str': ['substr({0}, 1, 2)']}[c.kind])
+            f = r.choice(['{0}'] + {'int': ['({0} + 1)', '(2 - {0})'], 'dec': ['({0} + 1)'], 'date': ["date_trunc('month', {0})::date"], 'ts': ["date_trunc('day', {0})::timestamp"], 'str': ['substr({0}, 1, 2)'], 'tz': ['{0}::date', "date_trunc('day', {0})"]}[c.kind])
             n = r.choice([2, 3, 5])
             # The values go through the same function, so that some rows have them.
             text = ', '.join(f.replace('{0}', f'{{{i + 1}}}') for i in range(n))
@@ -211,9 +227,9 @@ class Maker:
         if self.chance(.12):
             # What makes something of a NULL, and a condition that holds for that.
             c, r = self.r.choice(s), self.r
-            v = self.gen.constant('str' if c.kind in ('ilist', 'slist', 'struct') else c.kind)
+            v = self.gen.constant('str' if c.kind in NESTED else c.kind)
             ways = ['coalesce({0}, {1})', 'case when {0} is null then {1} else {0} end', 'case when {0} = {1} then {0} else {1} end', 'greatest({0}, {1})', 'least({0}, {1})'] + ["concat({0}, {1})", "concat_ws('', {0}, {1})"] * 2 * (c.kind == 'str')
-            if c.kind not in ('ilist', 'slist', 'struct'): return E('bool', f"({r.choice(ways)} {r.choice(['=', '=', '<=', '>=', 'is not distinct from'])} {{1}})", [c, v])
+            if c.kind not in NESTED: return E('bool', f"({r.choice(ways)} {r.choice(['=', '=', '<=', '>=', 'is not distinct from'])} {{1}})", [c, v])
         return self.gen.bool(s, depth)
 
     def grouped(self, q, a):
@@ -253,9 +269,11 @@ class Maker:
     def lengths(self, scope, only=''): return Agg('int', f"{self.r.choice(['sum', 'sum', 'max', 'min'])}({self.r.choice(['length', 'strlen'])}({{0}})){only}", [self.gen.any(scope, self.r.choice([0, 0, 1]), ('str',))])
 
     def keyed(self):
-        """A grouping or DISTINCT by two or three columns."""
-        q = self.body(0, 10**9, joins=self.r.choice([0, 0, 0, 1]))
-        keys = self.r.sample(q.scope(), min(len(q.scope()), self.r.choice([2, 2, 3])))
+        """A grouping or DISTINCT by one to three columns."""
+        q = self.body(0, 10**9, joins=self.r.choice([0, 0, 1, 1]))
+        keys = self.r.sample(q.scope(), min(len(q.scope()), self.r.choice([1, 2, 2, 3])))
+        # Numbers without gaps, which groups are kept by in an array.
+        if len(keys) == 1 and self.chance(.7): keys = [self.r.choice([c for c in q.scope() if c.kind == 'int'])]
         if self.chance(.25):
             # One of them twice, under two names.
             below, a = self.body(0, 10**9, joins=0), self.name()
@@ -358,7 +376,11 @@ class Maker:
             q.items = q.groups + [self.aggregate(scope) for _ in range(r.choice([0, 1, 1, 2, 3]) if q.groups else r.choice([1, 2, 3]))]
             if self.chance(.25): q.having = self.grouped(q, self.aggregate(scope))
             if not q.groups: q.rows = 1
-        elif shape == 4: q.items = self.items(scope, r.choice([1, 2]), 1) + [self.window(scope) for _ in range(r.choice([1, 1, 2]))]
+        elif shape == 4:
+            q.items = self.items(scope, r.choice([1, 2]), 1) + [self.window(scope) for _ in range(r.choice([1, 1, 2]))]
+            if self.chance(.35):
+                w = q.items[-1]
+                q.qualify = E('bool', f"({{0}} {r.choice(['=', '<=', '>', '<'])} {{1}})", [w, self.gen.constant(w.kind) if w.kind != 'int' else Lit('int', r.choice([1, 1, 2, 5]))])
         elif shape == 5: q.items, q.distinct = self.items(scope, r.choice([1, 1, 2, 3]), 1), 'distinct '
         elif shape == 6 and self.chance(.3): self.beside(q)
         elif shape == 6 and self.chance(.2): self.told_apart(q)
@@ -388,17 +410,24 @@ class Maker:
         q = self.body(0, min(most, 3000), joins=self.r.choice([0, 0, 0, 1]))
         pairs = [(a, b) for a in q.scope() for b in scope if a.kind == b.kind]
         conditions = []
-        if pairs and self.chance(.65):
-            a, b = self.r.choice(pairs)
+        for a, b in self.r.sample(pairs, min(len(pairs), self.r.choice([0, 1, 1, 1, 2]))):
             conditions.append(E('bool', f"({{0}} {self.r.choice(['=', '=', '=', '=', 'is not distinct from', '<', '<>'])} {{1}})", [a, b]))
-        plain = Gen(self.r)
+        # Now and then a subquery in the subquery, which may read the columns of both.
+        plain, self.level = Gen(self.r, self if not self.level and self.chance(.15) else None), self.level + 1
         if self.chance(.5): conditions.append(plain.bool(q.scope() + (scope if self.chance(.15) else []), 1))
+        self.level -= 1
         for c in conditions: q.where = E('bool', '({0} and {1})', [q.where, c]) if q.where else c
         return q
 
     def scalar(self, scope, kind, depth):
         q = self.inner(scope)
         x = Gen(self.r).leaf(q.scope(), kind)
+        if kind == 'int' and self.chance(.25):
+            q.items = [Agg(kind, 'count(*)')]
+            return SubE(kind, '({q})', q)
+        if self.chance(.25):
+            q.items = [x]
+            return SubE(kind, f"({{q}} order by 1 {self.r.choice(['', 'desc '])}nulls {self.r.choice(['first', 'last'])} limit 1)", q)
         q.items = [Agg(kind, self.r.choice(['min', 'max']) + '({0})', [x])]
         return SubE(kind, '({q})', q)
 
@@ -417,7 +446,7 @@ class Maker:
         kind = self.kind(scope) if self.chance(.9) else 'int'
         q.items = [plain.leaf(q.scope(), kind)]
         x = plain.of(scope, kind, r.choice([0, 0, 1]))
-        if k == 1: return SubE('bool', f"({{0}} {r.choice(['in', 'not in'])} ({{q}}))", q, [x])
+        if k == 1: return SubE('bool', f"({{0}} {r.choice(['in', 'not in'])} ({{q}}{r.choice(['', '', '', ' group by 1 having count(*) > 1'])}))", q, [x])
         return SubE('bool', f"({{0}} {r.choice(['=', '<>', '<', '>='])} {r.choice(['any', 'all'])} ({{q}}))", q, [x])
 
 
@@ -444,7 +473,7 @@ def smaller_query(q, fixed=False):
         n = copy.copy(q)
         for k, v in changes.items(): setattr(n, k, v)
         return n
-    for name, empty in (('setop', None), ('where', None), ('having', None), ('distinct', ''), ('sets', ''), ('limit', None), ('order', [])):
+    for name, empty in (('setop', None), ('where', None), ('having', None), ('qualify', None), ('distinct', ''), ('sets', ''), ('limit', None), ('order', [])):
         if getattr(q, name) and not (name == 'order' and q.limit is not None): yield but(**{name: empty})
     if q.offset: yield but(offset=0)
     if q.ctes: yield but(ctes=[])
@@ -459,7 +488,7 @@ def smaller_query(q, fixed=False):
         for x in smaller_query(q.rel.source, True): yield but(rel=Rel(x, q.rel.alias, q.rel.cols, 0))
     if not fixed and not q.setop and not q.order and len(q.items) > 1:
         for i, x in enumerate(q.items): yield but(items=q.items[:i] + q.items[i + 1:], groups=[g for g in q.groups if g is not x])
-    for name in ('where', 'having'):
+    for name in ('where', 'having', 'qualify'):
         if e := getattr(q, name):
             for x in smaller(e): yield but(**{name: x})
     for i, x in enumerate(q.items):
