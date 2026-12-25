@@ -67,7 +67,7 @@ def digest(con, rel):
 wrong = 0
 for n in range(rounds):
     q = query()
-    memory = rnd.choice([[], [], ["--memory", "60"], ["--memory", "250"]])
+    memory = rnd.choice([[], [], ["--memory", "60"], ["--memory", "250"], ["--memory", "16000", "--workers", "8"]])
     how = rnd.choice(["ctas", "insert", "partitioned"])
     ours = named(q, SRC, DIM)
     by = f" partitioned by (bucket({rnd.choice([4, 60])}, id))" if how == "partitioned" else ""
