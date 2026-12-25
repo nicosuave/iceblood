@@ -198,7 +198,8 @@ Ordered by expected usage. `tests/syntax` covers every form in DuckDB's document
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`
 - `SAVEPOINT`
 - `DEFAULT NEXTVAL(...)` in `CREATE TABLE`: Iceberg stores only constant defaults. Use `INSERT INTO ... SELECT NEXTVAL(...)`
-- Subqueries that read both sides in the `ON` condition of an outer, `SEMI`, or `ANTI` join, and any subquery in the condition of an `ASOF` join
+- Subqueries in the condition of an `ASOF` join
+- A recursive CTE inside the recursive part of another
 - Subqueries inside lambdas
 
 ### Planner limits
