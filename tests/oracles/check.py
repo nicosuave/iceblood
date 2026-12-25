@@ -295,7 +295,8 @@ class Repeats:
     """DISTINCT and GROUP BY give what Python makes of the rows below them."""
     @staticmethod
     def make(m):
-        inner, a = m.query(m.r.choice([0, 0, 1]), below=True), m.name()
+        # Of the keys of a grouping some repeat, and all of them together don't.
+        inner, a = m.keyed() if m.chance(.5) else m.query(m.r.choice([0, 0, 1]), below=True), m.name()
         cols = [Col(a, f'c{i}', x.kind) for i, x in enumerate(inner.items)]
         q = Q(Rel(inner, a, cols, inner.rows))
         q.items = m.r.sample(cols, m.r.randrange(1, len(cols) + 1))

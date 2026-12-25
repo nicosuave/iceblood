@@ -250,6 +250,15 @@ class Maker:
 
     def lengths(self, scope, only=''): return Agg('int', f"{self.r.choice(['sum', 'sum', 'max', 'min'])}({self.r.choice(['length', 'strlen'])}({{0}})){only}", [self.gen.any(scope, self.r.choice([0, 0, 1]), ('str',))])
 
+    def keyed(self):
+        """A grouping or DISTINCT by two or three columns."""
+        q = self.body(0, 10**9, joins=self.r.choice([0, 0, 0, 1]))
+        keys = self.r.sample(q.scope(), min(len(q.scope()), self.r.choice([2, 2, 3])))
+        if self.chance(.3): q.items, q.distinct = keys, 'distinct '
+        else: q.groups, q.items = keys, keys + [self.aggregate(q.scope()) for _ in range(self.r.choice([0, 0, 1]))]
+        if self.chance(.3): q.where = self.filter(q, 1)
+        return q
+
     def beside(self, q):
         """Makes `q` a UNION ALL of two or three groupings of its table, which one scan can serve."""
         r, scope, all = self.r, q.scope(), [q]
