@@ -397,7 +397,7 @@ flowchart LR
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
-- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) lists those that don't). The server holds complete results in memory.
+- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't). The server holds complete results in memory.
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 
