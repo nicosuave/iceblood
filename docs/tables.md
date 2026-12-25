@@ -98,7 +98,7 @@ Set them with `WITH (...)` in `CREATE TABLE` or `ALTER TABLE ... SET (...)`. Pro
 |---|---|---|
 | `format-version` | `2` | Iceberg format version. Can only be raised |
 | `write.target-file-size-bytes` | `536870912` | Target size of data files |
-| `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `brotli` falls back to `zstd` |
+| `write.parquet.compression-codec` | adaptive | `zstd`, `gzip`, `snappy`, `lz4`, or `none` for all columns. `lz4` is Parquet's `LZ4_RAW`, which Trino 484 can't read. `brotli` falls back to `zstd` |
 | `write.parquet.bloom-filter-enabled.column.<name>` | `false` | [Bloom filter](performance.md#bloom-filters) for a column. Also `write.parquet.bloom-filter-fpp.column.<name>` (`0.01`) and `write.parquet.bloom-filter-max-bytes` (1 MiB per row group and column) |
 | `write.parquet.shred-variants` | `true` for tables created with a `VARIANT` column | [Shredding](sql.md#storage-shredding-and-arrow) |
 | `iceblood.parquet.delta-encodings` | `true` | `false` for Spark's vectorized reader before Iceberg 1.10 (integers) or 1.11 (strings) |

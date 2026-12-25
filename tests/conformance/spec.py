@@ -184,8 +184,9 @@ class Check:
         p = local(m['manifest_path']); s.ok('manifest-list.length', os.path.getsize(p) == m['manifest_length'], (p, os.path.getsize(p), m['manifest_length']))
         s.ok('manifest-list.spec-id', m['partition_spec_id'] in s.specs, m['partition_spec_id'])
         with open(p, 'rb') as f: r = fastavro.reader(f); es = list(r); schema = r.writer_schema; meta = r.metadata
-        # Iceberg Java, which leaves its own `iceberg.schema` behind, never writes the schema's id.
-        for k in ('schema', 'partition-spec') + (() if v == 1 or int(meta.get('format-version', 1)) == 1 else (*(() if 'iceberg.schema' in meta else ('schema-id',)), 'partition-spec-id', 'format-version', 'content')): s.ok('manifest.metadata', k in meta, k)
+        # Iceberg Java and PyIceberg never write the schema's id, so only iceblood is held to it.
+        ours = s.snaps.get(m['added_snapshot_id'], {}).get('summary', {}).get('engine-name') == 'iceblood'
+        for k in ('schema', 'partition-spec') + (() if v == 1 or int(meta.get('format-version', 1)) == 1 else (*(('schema-id',) if ours else ()), 'partition-spec-id', 'format-version', 'content')): s.ok('manifest.metadata', k in meta, k)
         mv = int(meta.get('format-version', 1)); spec = json.loads(meta['partition-spec']); names = {f.get('field-id'): f for f in schema['fields']}
         s.ok('manifest.metadata', 'partition-spec-id' not in meta or int(meta['partition-spec-id']) == m['partition_spec_id'], 'partition-spec-id'); s.ok('manifest.metadata', mv == 1 or meta['content'] == ('deletes' if m['content'] else 'data'), meta.get('content'))
         s.ok('manifest.metadata', isinstance(json.loads(meta['schema']).get('fields'), list) and isinstance(spec, list), 'schema')

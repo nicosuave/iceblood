@@ -52,7 +52,11 @@ class Trino:
         r = urllib.request.Request(s.uri + '/v1/statement', q.encode(), {'X-Trino-User': 'test', 'X-Trino-Catalog': 'l', 'X-Trino-Schema': 'd', 'X-Trino-Time-Zone': 'UTC', 'X-Trino-Client-Capabilities': 'PARAMETRIC_DATETIME'}); out = []
         while True:
             a = json.load(urllib.request.urlopen(r)); out += a.get('data') or []
-            if 'error' in a: raise RuntimeError(f"{a['error']['errorName']}: {a['error']['message']}")
+            if 'error' in a:
+                # What Trino says first is often only where it was, so the innermost cause comes first here.
+                e = a['error']; c = e.get('failureInfo') or {}
+                while c.get('cause'): c = c['cause']
+                raise RuntimeError(f"{e['errorName']}: {c.get('message') or ''}: {e['message']}")
             if 'nextUri' not in a: return [tuple(x) for x in out]
             r = a['nextUri']
 
