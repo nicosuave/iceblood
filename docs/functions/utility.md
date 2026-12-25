@@ -116,6 +116,16 @@ SELECT try_cast('abc' AS INTEGER);  -- NULL
 SELECT cast_to_type(' 42', NULL::INTEGER);  -- 42
 ```
 
+### replace_type
+
+`replace_type(value, old T, new U)`
+
+`value` with each part that has the type of `old` cast to the type of `new`, also inside lists, structs, maps and unions.
+
+```sql
+SELECT replace_type({'a': 3.14159::DOUBLE, 'b': 'x'}, NULL::DOUBLE, NULL::DECIMAL(15, 2));  -- {'a': 3.14, 'b': x}
+```
+
 ### constant_or_null
 
 `constant_or_null(value T, other, ...) → T`

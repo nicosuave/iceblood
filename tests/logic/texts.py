@@ -57,7 +57,9 @@ def kind_of(text):
     name, inside = name.strip().upper(), inside.rpartition(")")[0]
     if name == "MAP":
         return name, [kind_of(t) for t in _split(inside)]
-    if name in ("STRUCT", "UNION", "ROW", "TUPLE"):
+    if name == "TUPLE":
+        return "STRUCT", [(None, kind_of(t)) for t in _split(inside)]
+    if name in ("STRUCT", "UNION", "ROW"):
         return ("UNION" if name == "UNION" else "STRUCT"), [(n, kind_of(t)) for n, t in map(_field, _split(inside))]
     return name, []
 

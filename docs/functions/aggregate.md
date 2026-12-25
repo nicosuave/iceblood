@@ -88,6 +88,16 @@ Arithmetic mean. Also defined for dates, times, timestamps and intervals.
 SELECT avg(units) FROM sales;  -- 9.5
 ```
 
+### decimal_average
+
+`decimal_average(x DECIMAL) → type of x`
+
+Arithmetic mean as an exact decimal with as many decimal places as `x`, with halves to the nearest even digit.
+
+```sql
+SELECT decimal_average(x) FROM (VALUES (1.25), (2.50)) t(x);  -- 1.88
+```
+
 ### fsum
 
 `fsum(x DOUBLE) → DOUBLE`

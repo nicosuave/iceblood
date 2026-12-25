@@ -36,6 +36,9 @@ Versions: iceblood 0a1d2951 (SF10) and baaf653e (SF1), DuckDB 2.0.1 · [Methodol
 - **Later builds at SF1**, against DuckDB on Parquet with metadata caching, three rounds, iceblood on Iceberg / on Parquet: 1ed92206 0.95x (58) / 1.12x (34). With
   connections opened during metadata reads, no idle tail after small scans, and `UNION ALL` branches that stream their fact scan: 0.96x (54) / 1.17x (24).
   Alternating runs of the builds with and without the first two: 1.02x on Iceberg, 1.05x on Parquet.
+- **830febf8 (#1053) at SF1**, the same comparison, 2026-12-25, three rounds: 0.99x (47) / 1.21x (26), excluding startup 1.06x (39) / 1.31x (12), incl. `CREATE VIEW` 2.43x (0) /
+  2.97x (0). Alternating runs credit about 1.02x on Iceberg and on Parquet to #1033 (connections sized by the number of tables) and #1053 (small join inputs read together).
+  Many queries are within 5%, so the number of slower ones changes by several between runs.
 - **e34372db at SF1, cold and with metadata read beforehand**, against DuckDB 2.0.1 on Parquet with both metadata caches, three rounds:
 
   | iceblood on | Iceberg | Parquet |

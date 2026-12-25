@@ -18,8 +18,8 @@ def query():
     if R.random() < .3: o = f"SELECT {C(['*', 'i, g, s', 'i + 0 i, g, s'])} FROM ({o}) q{C(['', ' WHERE i % 2 = 0'])}{cut()}"
     f = C(['o', 'o', f'({o}) p', 'o x']); a = [C(AGG) for _ in range(C([1, 1, 2, 3]))]; w = [C(WIN) for _ in range(C([1, 2]))]
     named = lambda es: ', '.join(f'{e} c{k}' for k, e in enumerate(es)); r = R.random()
-    # Next to a window with an order, those without one see the rows in any order.
-    if len(w) > 1 and any('ORDER' in e for e in w): w = [e for e in w if 'ORDER' in e]
+    # Next to a window with keys, those without an order see the rows in any order.
+    if len(w) > 1 and any('BY' in e for e in w): w = [e for e in w if 'ORDER' in e] or w[:1]
     if r < .4: q = f"SELECT {named(a)} FROM {f}{C(['', '', ' WHERE i > 2', ' HAVING count(*) > 2'])}"
     elif r < .55: q = f"SELECT g, {named(a)} FROM {f} GROUP BY {C(['g', 'ALL', '1'])}{C(['', ' HAVING count(*) > 1', ' ORDER BY g'])}"
     elif r < .7: q = f'SELECT i, {named(w)} FROM {f}'
@@ -32,7 +32,8 @@ def query():
 def ours(q):
     try: p = subprocess.run([BIN, '--no-init', *OPTS, q], capture_output=True, text=True, timeout=60)
     except subprocess.TimeoutExpired: return 'HUNG'
-    return p.stderr[:200] if p.returncode else sorted(list(csv.reader(io.StringIO(p.stdout)))[1:])
+    # An empty line is one empty text.
+    return p.stderr[:200] if p.returncode else sorted([r or [""] for r in csv.reader(io.StringIO(p.stdout))][1:])
 asked = []; refused = bad = 0
 for _ in range(N):
     q = f'SELECT COLUMNS(*)::varchar FROM ({query()})'
