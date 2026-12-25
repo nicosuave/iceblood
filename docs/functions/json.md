@@ -401,6 +401,8 @@ SELECT json_group_structure(j::JSON) FROM (VALUES ('{"a": 1}'), ('{"a": 2.5, "b"
 
 ## VARIANT
 
+The functions that take the name of a field also take a list of names, and then return a list of results. A name is not a path: `'a.b'` is the field called `a.b`. For nested fields, use `v.a.b`.
+
 ### parse_json
 
 `parse_json(json VARCHAR) → VARIANT`
@@ -426,9 +428,10 @@ SELECT variant_extract([10, 20]::VARIANT, 1);         -- 10
 
 `variant_extract_string(v VARIANT, field VARCHAR) → VARCHAR`
 
-A field of an object as text. For nested fields, use `v.a.b::VARCHAR`.
+A field of an object as text.
 
 ```sql
+SELECT variant_extract_string({'a': 1, 'b': 'x'}::VARIANT, ['b', 'c']);  -- [x, NULL]
 SELECT variant_extract_string({'a': 'x'}::VARIANT, 'a');  -- 'x'
 ```
 
@@ -492,4 +495,35 @@ The exact type of the value, with the keys of an object and the length of an arr
 ```sql
 SELECT variant_typeof({'a': 1, 'b': 2}::VARIANT);   -- 'OBJECT(a, b)'
 SELECT variant_typeof(DATE '2026-12-25'::VARIANT);  -- 'DATE'
+```
+
+### variant_group_array
+
+`variant_group_array(value ANY) → VARIANT`
+
+Collects the values of a group into an array, `NULL` included. An empty group gives `NULL`.
+
+```sql
+SELECT variant_group_array(x) FROM (VALUES (1), (2), (NULL)) t(x);  -- [1, 2, NULL]
+```
+
+### variant_group_object
+
+`variant_group_object(key VARCHAR, value ANY) → VARIANT`
+
+Collects keys and values into an object. Fails if a key is `NULL` or occurs twice in a group.
+
+```sql
+SELECT variant_group_object(k, v) FROM (VALUES ('b', 1), ('a', 2)) t(k, v);
+-- {'a': 2, 'b': 1}
+```
+
+### variant_to_parquet_variant
+
+`variant_to_parquet_variant(v VARIANT) → STRUCT(metadata BLOB, value BLOB)`
+
+The value in the [Variant encoding](https://github.com/apache/parquet-format/blob/master/VariantEncoding.md) of Parquet. `NULL` gives an encoded null. The width of integers can differ from DuckDB's encoding.
+
+```sql
+SELECT variant_to_parquet_variant(true::VARIANT)['value'];  -- \x04
 ```

@@ -56,7 +56,7 @@ ap.add_argument("--engines", default="iceblood,duckdb,clickhouse")
 ap.add_argument("--rounds", type=int, default=3, help="each is one cold process and one warm process of every engine")
 ap.add_argument("--again", type=int, default=3, help="warm runs in a round")
 ap.add_argument("--threads", type=int, default=max(cores - 4, 1), help="iceblood's (default all cores but four)")
-ap.add_argument("--other-threads", type=int, default=0, help="DuckDB's and ClickHouse's (default four times --threads)")
+ap.add_argument("--other-threads", default="", help="DuckDB's and ClickHouse's: a number, or duckdb=N,clickhouse=N (default four times --threads)")
 ap.add_argument("--memory-mb", type=int, default=memory_mb // 2, help="each engine's limit (default half of the machine's)")
 ap.add_argument("--cache-mb", type=int, default=0, help="iceblood's and ClickHouse's data cache within it (default a quarter)")
 ap.add_argument("--latency-us", type=int, default=20000)
@@ -79,7 +79,7 @@ ap.add_argument("--block", choices=["engine", "query"], default="engine", help="
 ap.add_argument("--read-limit", type=int, default=110, help="report cold iceblood runs that read more than this percentage of DuckDB's bytes")
 ap.add_argument("--retry-failed", action="store_true", help="ask engines again that failed a query in an earlier round")
 a = ap.parse_args()
-a.other_threads = a.other_threads or 4 * a.threads
+a.other_threads = a.other_threads or str(4 * a.threads)
 a.cache_mb = a.cache_mb or a.memory_mb // 4
 root = os.path.abspath(a.dir)
 sets = [(s.split(":")[0], s.split(":")[1]) for s in a.sets.split(",")]
@@ -122,10 +122,18 @@ def made(suite, sf):
     return os.path.exists(f"{lake(suite, sf)}/made")
 
 
-def bench(suite, sf, *more):
+def threads_of(engine):
+    """How many threads --other-threads gives `engine`; the others' number doesn't concern iceblood."""
+    if "=" not in a.other_threads:
+        return a.other_threads
+    each = dict(x.split("=") for x in a.other_threads.split(","))
+    return each.get(engine, str(4 * a.threads))
+
+
+def bench(suite, sf, *more, engine=""):
     args = [tool("bench"), more[0], "--suite", suite, "--sf", sf, "--root", f"{root}/s3root", "--db", f"{root}/db",
             "--duckdb", a.duckdb, "--clickhouse", a.clickhouse, "--iceblood", tool("iceblood"), "--threads", str(a.threads),
-            "--other-threads", str(a.other_threads)]
+            "--other-threads", threads_of(engine)]
     if a.extensions:
         args += ["--extensions", a.extensions]
     return args + list(more[1:]) + ["plain"]
@@ -324,7 +332,7 @@ def measure(suite, sf, round_, query, engine):
         args = bench(suite, sf, "run", "--queries", str(query), "--engines", engine, "--rounds", "1", "--again", str(a.again),
                      "--store", store, "--tls", f"localhost:{a.port + 1}", "--ca", f"{root}/tls/ca.pem", "--latency-us", str(a.latency_us),
                      "--conn-mbps", str(a.conn_mbps), "--total-mbps", str(a.total_mbps), "--memory-mb", str(a.memory_mb),
-                     "--cache-mb", str(a.cache_mb), "--timeout", str(a.timeout or (900 if float(sf) >= 100 else 300)), "--out", out)
+                     "--cache-mb", str(a.cache_mb), "--timeout", str(a.timeout or (900 if float(sf) >= 100 else 300)), "--out", out, engine=engine)
         if a.cpus:
             args[-1:-1] = ["--cpus", a.cpus]
         env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
