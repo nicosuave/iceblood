@@ -114,6 +114,7 @@ The binder resolves names and types and turns subqueries into joins; uncorrelate
 | Outer-join simplification | Outer joins whose unmatched rows are filtered later become inner joins | [outer.blood](../pkg/engine/outer.blood) |
 | Semi-join reduction | Joins that only test existence become semi joins | [thin.blood](../pkg/engine/thin.blood) |
 | Early aggregation | Groups the right side of a left join by the join key before joining | [early.blood](../pkg/engine/early.blood) |
+| Early arithmetic | Computes arithmetic over several columns of a join before an intermediate is stored, in place of the columns | [early_values.blood](../pkg/engine/early_values.blood) |
 | Aggregate fusion | Scalar aggregates over the same input run in one scan | [fuse.blood](../pkg/engine/fuse.blood), [sides_fused.blood](../pkg/engine/sides_fused.blood) |
 | Common subplans | Repeated subplans and compatible scans run once | [repeated.blood](../pkg/engine/repeated.blood), [twins.blood](../pkg/engine/twins.blood) |
 | Window to aggregate | Windows over whole partitions become groupings | [whole.blood](../pkg/engine/whole.blood) |
