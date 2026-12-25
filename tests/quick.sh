@@ -56,6 +56,7 @@ sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
 sql-compare/far_keys.py 1 100
+sql-compare/hashes.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
@@ -64,6 +65,7 @@ sql-compare/kept_sides.py 1 100
 sql-compare/either_keys.py 1 100
 sql-compare/turned.py 1 100
 sql-compare/best_groups.py 1 100
+sql-compare/complete_groups.py 1 100
 sql-compare/listed_once.py 1 100
 sql-compare/sorted_groups.py 1 150
 sql-compare/wide_order.py 1 40

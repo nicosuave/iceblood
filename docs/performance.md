@@ -116,7 +116,7 @@ These read every file:
 - **Name the columns**: `SELECT *` for one user reads 2.6 MB from the sorted table above, `SELECT user_id, amount` 0.2 MB. Unused columns of subqueries and views are removed automatically.
 - **Top-N**: `ORDER BY ts DESC LIMIT 10` reads the sort column first and stops at files and row groups that can't beat the current tenth row, then fetches the other columns for the winners only.
 - **Metadata answers**: `count(*)`, with or without a filter on whole partitions, reads no data files. Neither do `count(x)`, and over plain Parquet files `min(x)` and `max(x)` of numbers, dates and timestamps, or of functions that keep their order such as `year(x)`.
-- **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
+- **`GROUP BY` a sorted column with `HAVING`**: Where row groups share few values of a whole-number or date key, one of several or the only one, groups that fail `HAVING` on a count, sum, minimum or maximum are dropped after each row group, before the merge. No `ORDER BY` is needed.
 - **Join order**: Written order doesn't matter. See the [example below](#example-a-join).
 
 ## Scan pruning pipeline
@@ -278,6 +278,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
 | `case-filters` | `agg(CASE WHEN c THEN x END)` is computed as `agg(x) FILTER (WHERE c)` |
+| `complete-groups` | Groups that a filter on an aggregate drops are dropped by the workers once their row group is read, if no other has rows of them |
 | `counts` | Counts and columns of one value come from metadata |
 | `dictionaries` | The dictionary of a column chunk isn't fetched for pages that come after the ones that use it |
 | `early-groups` | The right side of a left join is grouped before it is joined |

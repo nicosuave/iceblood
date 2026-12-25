@@ -239,7 +239,7 @@ For each unit the scheduler chooses between one round of requests (all columns) 
 | Equality delete files | Hash set per column set and partition, with sequence numbers | After the filters, on the surviving rows |
 
 - **Positional deletes** clear bits of the row bitmap used for page pruning, so a page whose rows are all deleted is never fetched. Delete files and data-file footers are read in the same round trip.
-- **Equality deletes** of all files with the same columns merge into one set that keeps the newest sequence number per key, so a row costs one lookup regardless of the number of delete files. A bitmap or Bloom filter in front of the set rejects most rows, and row groups outside its key range skip the check. Sets are kept between queries, with which rows of each data file they were asked about and which of those are deleted, so that a repeated query reads no key columns ([marks.blood](../pkg/keyset/marks.blood), [keyset.blood](../pkg/keyset/keyset.blood), [keyed.blood](../pkg/scan/keyed.blood)).
+- **Equality deletes** of all files with the same columns merge into one set that keeps the newest sequence number per key, so a row costs one lookup regardless of the number of delete files. A bitmap or Bloom filter in front of the set rejects most rows, and row groups outside its key range skip the check. Sets are kept between queries, with which rows of each data file they were asked about and which of those are deleted, so that a repeated query reads no key columns. After a commit, rows that were looked up before are looked up only among the keys added since, a small set with its own strings ([newer.blood](../pkg/scan/newer.blood), [marks.blood](../pkg/keyset/marks.blood), [keyset.blood](../pkg/keyset/keyset.blood), [keyed.blood](../pkg/scan/keyed.blood)).
 
 ### File formats
 
@@ -381,7 +381,8 @@ flowchart LR
 ```
 
 - **Process isolation**: `iceblood serve` runs each query in an engine subprocess, so a crash or an out-of-memory failure ends that query and not the server. An engine runs one query at a time and listens only on loopback, with a secret of its own ([fleet.blood](../pkg/server/fleet.blood)).
-- **Routing**: The front process prefers the engine used most recently, which has the warmest caches and connections. Spare engines exit after 60 s idle.
+- **Routing**: The front process prefers the idle engine with the largest cache share, then the one used most recently. Spare engines exit after 60 s idle.
+- **Shares**: With each query the front process grants its engine a part of `--cache-memory` and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)).
 - **Connections**: One poller waits on all idle connections, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).

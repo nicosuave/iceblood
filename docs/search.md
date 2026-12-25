@@ -97,7 +97,7 @@ SELECT id, bm25f([title, body], 'disk failure', [3, 1], 'english') AS score FROM
 - **Statistics**: As in Lucene's `CombinedFieldQuery`, term frequencies and lengths are weighted sums over the columns. The document frequency of a term and the number of documents are those of the column with the highest value.
 - **Compared with a sum**: `3 * bm25(title, q) + bm25(body, q)` also works, but saturates each column separately, so one term in both columns can outweigh two different terms, and a term that is common in `body` counts as rare in `title`.
 - **NULL**: A `NULL` column counts as empty; the score is `NULL` if all columns are.
-- **Indexes**: If each column has a text index with the same stemmer, `ORDER BY score DESC LIMIT k` reads the indexes and the selected rows only. It scores every row that has a term, without the block-max pruning of `bm25`: on 4 million rows, 56 ms for a rare term and 400 ms for two of the most frequent, against 12 to 18 s by scanning.
+- **Indexes**: If each column has a text index with the same stemmer, `ORDER BY score DESC LIMIT k` reads the indexes and the selected rows only. Block-max pruning bounds a term's score over all columns together, more loosely than `bm25` does for one: on 2 million rows and 4 cores, 57 to 63 ms for a rare term and 114 ms for `the quick`, against 38 ms with `bm25`.
 
 ### Inverted text indexes
 
