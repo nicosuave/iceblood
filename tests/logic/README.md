@@ -33,6 +33,7 @@ Only `passed` counts as passed. An expected error that is refused for one of the
 - **SQLite's dialect**: columns are compared as its runner prints them, `%d` for `I` and `%.3f` for `R`. `/` between integers becomes `//`; a wrong result of a query with `/` is asked again with
   `//` throughout. `CREATE INDEX` is `unsupported`, and keys are left out of `CREATE TABLE`.
 - **Concurrent loops** run one round after the other.
+- **`parquet_files.py`** reads the 500 Parquet files of DuckDB's test data with both engines and compares all values.
 - **`selftest.py`** gives the runner records with wrong values, rows, orders, hashes, labels and errors, and checks the class of each.
 - **`passing.txt`** lists the files that passed whole, on DuckDB as well. The class `order` doesn't fail this run, as the order of a query without `ORDER BY` can
   change from one to the next. Add to it when more do; never take one out to make a change pass.
