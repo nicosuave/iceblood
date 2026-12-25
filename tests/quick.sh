@@ -50,6 +50,7 @@ sql-compare/lists_apart.py 1 100
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
 sql-compare/latest.py 1 100
+sql-compare/far_keys.py 1 100
 sql-compare/text_bars.py 1 100
 sql-compare/made_extremes.py 1 100
 sql-compare/gaps.py 1 100
@@ -86,6 +87,7 @@ sql-compare/range_joins.py 1 100
 sql-compare/computed_keys.py 1 100
 sql-compare/shared_keys.py 1 80
 sql-compare/some_groups.py 1 60
+sql-compare/first_joined.py 1 100
 expressions/ranges.py 1 300
 sql-compare/apart.py 1 100
 sql-compare/scattered.py 1 100
