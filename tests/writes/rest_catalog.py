@@ -14,9 +14,12 @@ import boto3
 from pyiceberg.schema import Schema
 from pyiceberg.partitioning import PartitionSpec
 from pyiceberg.table.sorting import SortOrder
-from pyiceberg.table.metadata import new_table_metadata
+from pyiceberg.table.metadata import TableMetadataV3,new_table_metadata
 from pyiceberg.table.update import update_table_metadata
 from pyiceberg.table import CommitTableRequest
+# PyIceberg knows version 3 but refuses to write it, for want of row ids, which numbered() keeps.
+if 'model_dump_json' in vars(TableMetadataV3): del TableMetadataV3.model_dump_json
+def numbered(m): return m if m.format_version<3 else m.model_copy(update={'next_row_id':max([0,m.next_row_id or 0]+[(x.first_row_id or 0)+(x.added_rows or 0) for x in m.snapshots])})
 PORT,S3,BUCKET=int(sys.argv[1]),sys.argv[2],sys.argv[3]
 s3=boto3.client('s3',endpoint_url=S3,aws_access_key_id='test',aws_secret_access_key='test',region_name='us-east-1')
 FLAKY=int(os.environ.get('FLAKY','0')); ETAG=os.environ.get('ETAG',''); KEYS=os.environ.get('KEYS',''); BODY={}; SENT={'sent':0,'unchanged':0,'nested':0}; FLAT=os.environ.get('FLAT'); MORE=int(os.environ.get('SNAPSHOTS','0'))
@@ -102,6 +105,25 @@ class H(BaseHTTPRequestHandler):
             k=tuple(b['namespace'])
             if k in SPACES: return s.err(409,'AlreadyExistsException','there')
             SPACES[k]={}; return s.out(200,{'namespace':list(k),'properties':{}})
+        if p==['transactions','commit']:
+            # Every change is checked before the first is made. FLAKY loses these answers as well.
+            made=[]
+            for c in b['table-changes']:
+                i=c['identifier']; k=tuple(i['namespace'])+(i['name'],); ask=[q for q in c['requirements'] if q['type']!='assert-create']
+                new=len(ask)<len(c['requirements']); r=CommitTableRequest.model_validate(c|{'requirements':ask})
+                if new and k in T: return s.err(409,'CommitFailedException','exists')
+                if not new and k not in T: return s.err(404,'NoSuchTableException','no table')
+                for q in r.requirements:
+                    try: q.validate(T[k][1])
+                    except Exception as e: return s.err(409,'CommitFailedException',str(e))
+                if new:
+                    from pyiceberg.catalog import MetastoreCatalog
+                    made.append((k,update_table_metadata(MetastoreCatalog._empty_table_metadata(),r.updates)))
+                else: made.append((k,update_table_metadata(T[k][1],r.updates,metadata_location=T[k][0])))
+            for k,md in made: md=numbered(md); T[k]=(store(md,None),md)
+            N.append(1)
+            if FLAKY and len(N)%FLAKY==0: return s.err(500,'CommitStateUnknownException','lost')
+            return s.out(204)
         ns=tuple(p[1].split('\x1f'))
         if ns not in SPACES: return s.err(404,'NoSuchNamespaceException','no namespace')
         if len(p)==2:
@@ -120,8 +142,8 @@ class H(BaseHTTPRequestHandler):
             pr={x:str(y) for x,y in b.get('properties',{}).items()}
             md=new_table_metadata(Schema.model_validate(b['schema']),PartitionSpec.model_validate(b.get('partition-spec') or {'spec-id':0,'fields':[]}),SortOrder.model_validate(b.get('write-order') or {'order-id':0,'fields':[]}),b.get('location') or f"s3://{BUCKET}/{'/'.join(k)}-{uuid.uuid4().hex[:6]}",pr)
             if b.get('stage-create'):
-                STAGED[k]=md; return s.out(200,json.dumps({'metadata':json.loads(md.model_dump_json()),'config':CFG}).encode())
-            T[k]=(store(md,None),md); return s.table(k)
+                md=numbered(md); STAGED[k]=md; return s.out(200,json.dumps({'metadata':json.loads(md.model_dump_json()),'config':CFG}).encode())
+            md=numbered(md); T[k]=(store(md,None),md); return s.table(k)
         k=ns+(p[3],)
         if S is V:
             if k not in V: return s.err(404,'NoSuchViewException','no view')
@@ -140,7 +162,7 @@ class H(BaseHTTPRequestHandler):
                 r=CommitTableRequest.model_validate({'identifier':{'namespace':list(ns),'name':p[3]},**b})
                 from pyiceberg.catalog import MetastoreCatalog as SqlCatalog
                 md=update_table_metadata(SqlCatalog._empty_table_metadata(),r.updates)
-                T[k]=(store(md,None),md); return s.table(k)
+                md=numbered(md); T[k]=(store(md,None),md); return s.table(k)
             if k not in T: return s.err(404,'NoSuchTableException','no table')
             # Those that only SNAPSHOTS made up are gone from the next file anyway.
             if MORE and k in T:
@@ -151,7 +173,7 @@ class H(BaseHTTPRequestHandler):
             for q in r.requirements:
                 try: q.validate(md)
                 except Exception as e: return s.err(409,'CommitFailedException',str(e))
-            md=update_table_metadata(md,r.updates,metadata_location=u); T[k]=(store(md,None),md); N.append(1)
+            md=update_table_metadata(md,r.updates,metadata_location=u); md=numbered(md); T[k]=(store(md,None),md); N.append(1)
             if FLAKY and len(N)%FLAKY==0: return s.err(500,'CommitStateUnknownException','lost')
             return s.table(k)
         if k not in T: return s.err(404,'NoSuchTableException','no table')

@@ -4,6 +4,7 @@ another table in the place of one, or tag and expire snapshots. Queries read cur
 are compared with DuckDB. Checks what the server keeps: deleted keys to which later ones are added, and metadata on which it plans while it asks the
 catalog. Needs moto_server.
 With TWICE=8 tables also get data files that they have already, under another sequence number, which only queries and equality deletes handle.
+With V3=1 the tables have format version 3, so that iceblood's deletes are deletion vectors.
 With PLACES=1 the catalog is one of S3 Tables, whose metadata files are read by their ends, and are odd: see odd() in ../writes/rest_catalog.py."""
 import os, random, sys, threading, time, urllib.error, urllib.request, uuid
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
@@ -15,7 +16,7 @@ from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.table.update import AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate
 from pyiceberg.typedef import Record
 
-SEED, ROUNDS = int(sys.argv[2]), int(sys.argv[3])
+SEED, ROUNDS, V3 = int(sys.argv[2]), int(sys.argv[3]), bool(os.environ.get("V3"))
 R, db = random.Random(SEED), duckdb.connect()
 wrong = asked = made = raced = 0
 
@@ -24,6 +25,11 @@ class Deletes(ManifestWriterV2):
     def content(self): return ManifestContent.DELETES
     @property
     def _meta(self): return {**super()._meta, "content": "deletes"}
+
+
+def lineage(md):
+    """More ids than the snapshot has rows, which leaves a gap."""
+    return {"first_row_id": md.next_row_id or 0, "added_rows": 10**6} if V3 else {}
 
 
 class Table:
@@ -38,7 +44,7 @@ class Table:
         t.cols, t.span, t.id = ["k", "w", "p", "v"], R.choice([3000, 60000, 300000]), 0
         t.raw, t.off, t.odd = {}, [], set()
         made += 1
-        w.run(f"drop table if exists {t.name}; create table {t.name} (k {'int' if 'int' in t.key.split('::')[1] and 'big' not in t.key else 'bigint'}, w varchar, p int, v bigint){' partitioned by (p)' if t.part else ''}")
+        w.run(f"drop table if exists {t.name}; create table {t.name} (k {'int' if 'int' in t.key.split('::')[1] and 'big' not in t.key else 'bigint'}, w varchar, p int, v bigint){' partitioned by (p)' if t.part else ''}{V3 * " with ('format-version' = '3')"}")
         db.execute(f"create or replace table {t.name} as select 1::bigint k, ''::varchar w, 1::int p, 1::bigint v limit 0")
         t.insert(R.choice([5000, 80000]))
 
@@ -101,7 +107,7 @@ class Table:
             have.append(mw.to_manifest_file())
         path = f"{md.location}/metadata/snap-{sid}.avro"
         with ManifestListWriterV2(io.new_output(path), sid, now.snapshot_id if now else None, seq, "gzip") as lw: lw.add_manifests(have)
-        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id if now else None, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE if files[True] else Operation.APPEND), schema_id=md.current_schema_id)
+        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id if now else None, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE if files[True] else Operation.APPEND), schema_id=md.current_schema_id, **lineage(md))
         lake.commit_table(it, (AssertRefSnapshotId(ref="main", snapshot_id=now.snapshot_id if now else None),), (AddSnapshotUpdate(snapshot=s), SetSnapshotRefUpdate(ref_name="main", type="branch", snapshot_id=sid)))
 
     def files(t, how):
@@ -119,7 +125,9 @@ class Table:
         if not out and not add: return
         if how == "out": t.off.append(out[0].data_file)
         have = []
-        for content, cls in ((DataFileContent.DATA, ManifestWriterV2), (None, Deletes)):
+        # PyIceberg's writer would lose the places of deletion vectors.
+        if V3: have = [m for m in ms if m.content == ManifestContent.DELETES]
+        for content, cls in ((DataFileContent.DATA, ManifestWriterV2), (None, Deletes))[:1 if V3 else 2]:
             keep = [e for e in old if (e.data_file.content == DataFileContent.DATA) == (content is not None) and not any(e is x for x in out)]
             if not keep and not (content is not None and add): continue
             with cls(md.spec(), md.schema(), io.new_output(f"{md.location}/metadata/{uuid.uuid4()}-m.avro"), sid, "gzip") as mw:
@@ -129,7 +137,7 @@ class Table:
             have.append(mw.to_manifest_file())
         path = f"{md.location}/metadata/snap-{sid}.avro"
         with ManifestListWriterV2(io.new_output(path), sid, now.snapshot_id, seq, "gzip") as lw: lw.add_manifests(have)
-        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE), schema_id=md.current_schema_id)
+        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE), schema_id=md.current_schema_id, **lineage(md))
         lake.commit_table(it, (AssertRefSnapshotId(ref="main", snapshot_id=now.snapshot_id),), (AddSnapshotUpdate(snapshot=s), SetSnapshotRefUpdate(ref_name="main", type="branch", snapshot_id=sid)))
         for e in out: db.execute(f"delete from {t.name} where v in (select v from {t.raw[e.data_file.file_path][0]})")
         for f in add: db.execute(f"insert into {t.name} (k, {t.cols[1]}, p, v) from {t.raw[f.file_path][0]}")
