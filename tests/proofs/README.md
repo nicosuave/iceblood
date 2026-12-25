@@ -65,7 +65,7 @@ or three values, and SQLite answers the same. For statements that write, the fil
 statements that change rows, and what they mean as queries for SQLite. The engine is built three
 times: with its own limits, with those of [`tiny.sh`](../sql-compare/tiny.sh) and `FEW`, and with those of `SPILLING` besides, where tables of two rows
 go to disk with 100 or 400 bytes of memory. `--part joins|cases|bounds|shared|windows|limits|writes|sets|changes|turns`, `--limits` and `-k TEXT` select queries.
-A wrong answer is printed with its tables. All of it takes about two and a half hours on 4 cores, the
+A wrong answer is printed with its tables. All of it takes about four and a half hours on 4 cores, the
 parts for one build and one amount of memory from 2 to 20 minutes, and `--breaks` about an hour. SQLite 3.55 is wrong about `FILTER` in frames
 that start after the row, so it is asked with a `CASE`.
 
