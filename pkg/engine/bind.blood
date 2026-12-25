@@ -70,6 +70,8 @@ priv struct Scope {
     priv columns: Vec<ScopeColumn>,
     /// The select list's own names, which other clauses may use where no column has them.
     priv aliases: Vec<(str, exec.Ex)>,
+    /// Those among them that have a subquery.
+    priv asking: Vec<str> = [],
     priv ctes: Vec<CteName>,
     /// Whether a SELECT is bound in it.
     priv select: bool = false,
@@ -249,7 +251,8 @@ priv fn finished(mut b: Binder, move plan: Plan, output: Vec<Output>) -> Stateme
 
 // ---- Queries ----
 
-priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { exec.Error } {
+/// `alone` is whether it is all that a FROM has, so that its order may count there.
+priv fn bind_query(mut b: Binder, q: sql.Query, alone: bool = false) -> (Plan, Vec<Output>) fails { exec.Error } {
     // A query costs more than an expression.
     b.steps += QUERY_STEPS
     step(mut b)?
@@ -257,7 +260,7 @@ priv fn bind_query(mut b: Binder, q: sql.Query) -> (Plan, Vec<Output>) fails { e
     if q.arrows { b.arrows = true }
     b.scopes.push(empty_scope())
     bind_with(mut b, q.with)?
-    b.shows = q.order.len() == 0 && (b.scopes.len() == 2 || q.limit.len() + q.offset.len() > 0) && q.body is .Select { .. }
+    b.shows = q.order.len() == 0 && (b.scopes.len() == 2 || q.limit.len() + q.offset.len() > 0 || alone) && q.body is .Select { .. }
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     plan = limited(mut b, plan, q)?
     b.scopes.truncate(b.scopes.len() - 1)
@@ -672,12 +675,41 @@ priv fn ordinal(e: sql.Expr, n: u64, clause: str) -> Option<u64> fails { exec.Er
     .Some(k - 1)
 }
 
-/// `ORDER BY t.x` of a set operation, as the name or place of the output that one of its queries reads from `t.x`.
+/// `ORDER BY t.x` of a set operation, as the name or place of the output that one of its queries reads from `t.x`. The same for
+/// a name that only a later one of them gives the output, and for an expression that is an item of one.
 priv fn by_output(body: sql.Body, o: sql.OrderItem) -> sql.OrderItem {
+    if !(o.expr is .Column { .. } | .Number { .. } | .Star { .. }) || o.expr is .Column { path, .. } && path.len() == 1 {
+        let place: u64 = output_like(body, o) ?? return o.clone()
+        return sql.OrderItem { expr: .Number { text: "${place + 1}" }, ..o.clone() }
+    }
     let .Column { path, .. } = o.expr else { return o.clone() }
     if path.len() < 2 { return o.clone() }
     let found: sql.Expr = output_reading(body, path, false) ?? return o.clone()
     sql.OrderItem { expr: move found, ..o.clone() }
+}
+
+/// The place of the output that `o` names or repeats, by the first query of `body` that has it.
+priv fn output_like(body: sql.Body, o: sql.OrderItem) -> Option<u64> {
+    match body {
+        .Set { named: true, .. } => .None,
+        .Set { left, right, .. } => match output_like(left, o) {
+            .Some(i) => .Some(i),
+            .None => output_like(right, o),
+        },
+        .Nested { query } => output_like(query.body, o),
+        .Select { select } => {
+            for i in 0..select.items.len() {
+                let item: view sql.SelectItem = select.items[i]
+                // Before a `*` the place isn't known.
+                if item.expr is .Star { .. } | .Columns { .. } { return .None }
+                let same: bool = if o.expr is .Column { path, .. } { same_name(if item.alias.len() > 0 { item.alias } else if item.expr is .Column { path: from, .. } { from[from.len() - 1] } else { "" }, path[0]) }
+                    else { o.text.len() > 0 && std.text.eq_ignore_ascii_case(item.text, o.text) }
+                if same { return .Some(i) }
+            }
+            .None
+        }
+        _ => .None,
+    }
 }
 
 priv fn output_reading(body: sql.Body, path: Vec<str>, by_name: bool) -> Option<sql.Expr> {
@@ -902,7 +934,7 @@ priv fn bind_table_ref(mut b: Binder, t: sql.TableRef) -> Plan fails { exec.Erro
         }
         .Derived { query, alias, columns } => {
             // It may read the tables before it, for whose rows it is then run: see [[beside]].
-            let (plan, out) = bind_query(mut b, query)?
+            let (plan, out) = bind_query(mut b, query, alone)?
             add_columns(mut b, alias, out, columns)?
             numbered_or_not(mut b, plan, alone)
         }
@@ -1670,7 +1702,9 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     for i in 0..items.len() {
         let one: Option<exec.Ex> = .None
         for (k, e) in known { if k == i { one = .Some(e.clone()) } }
+        let asked: u64 = b.pending.len() + b.params.len()
         exprs.push(match one { .Some(e) => e.clone(), .None => bind_expr(mut b, items[i].expr)? })
+        if items[i].alias.len() > 0 && b.pending.len() + b.params.len() > asked { b.scopes[top].asking.push(items[i].alias.clone()) }
         // For the clauses to come, and for subqueries in the items after it.
         if items[i].alias.len() > 0 { b.scopes[top].aliases.push((items[i].alias.clone(), exprs[i].clone())) }
     }
@@ -1678,8 +1712,11 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     for e in s.having { condition(mut b, e)?.conjuncts(mut having) }
     let qualify: Vec<exec.Ex> = []
     for e in s.qualify { condition(mut b, e)?.conjuncts(mut qualify) }
+    let counted: bool = false
+    if place is .Some(id) { if s.group.len() == 0 && s.having.len() == 0 && sees_rows(b.calls[b.calls.len() - 1]) { counted = follow_order(mut b, id) } }
     if shows && place is .Some(id) && !s.distinct && on.len() == 0 && s.group.len() == 0 && s.having.len() == 0 && sees_rows(b.calls[b.calls.len() - 1]) {
-        let (ordered, keys) = by_own_keys(b, plan, id)
+        let own: exec.SortKey = exec.SortKey { id: id, descending: false, nulls_first: false }
+        let (ordered, keys): (Plan, Vec<exec.SortKey>) = if counted { (plan.clone(), [own]) } else { by_own_keys(b, plan, id) }
         plan = move ordered
         if any_draw(exprs) {
             // A sequence counts the rows in this order.
@@ -1698,7 +1735,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     b.calls.truncate(b.calls.len() - 1)
     // Grouping, and everything after it in terms of its output.
     if place is .Some(id) {
-        if calls.gathers.any(|g: GatherCall| -> bool { g.order.len() == 0 }) { number_shared(mut b, plan, id) }
+        if counted || calls.gathers.any(|g: GatherCall| -> bool { g.order.len() == 0 }) { number_shared(mut b, plan, id) }
         else if exprs.any(|e: exec.Ex| -> bool { e.counts() }) {
             // Numbers from a sequence follow the order of the rows.
             number_shared(mut b, plan, id)
@@ -2001,6 +2038,13 @@ priv fn expand_star(mut b: Binder, item: sql.SelectItem) -> Vec<sql.SelectItem> 
     let items: Vec<sql.SelectItem> = [item.clone()]
     let out: Vec<sql.SelectItem> = []
     let s: Scope = b.scopes[b.scopes.len() - 1].clone()
+    if item.expr is .Star { table, .. } && table.len() > 0 && !s.columns.any(|c: ScopeColumn| -> bool { same_name(c.table, table) || same_name(c.name, table) }) {
+        // A table of a query around this one.
+        for i in 1..b.scopes.len() {
+            let o: Scope = b.scopes[b.scopes.len() - 1 - i].clone()
+            if o.columns.any(|c: ScopeColumn| -> bool { same_name(c.table, table) }) { s = move o; break }
+        }
+    }
     for i in items {
         let .Star { table, .. } = i.expr else {
             if unnest_fields(mut b, i)? is .Some(fields) { out.append_cloned(fields) } else { out.push(i.clone()) }
