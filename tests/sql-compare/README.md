@@ -132,6 +132,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `few_valid.py BIN SEED N`: random aggregates that take few, most or none of the rows, by `FILTER`, `CASE` or nulls, of all numeric types with their edge values, over no to many groups, against DuckDB.
 - `text_extremes.py BIN SEED N`: random `MIN` and `MAX` of strings, and `arg_min` and the like by numbers, strings and structs of up to five fields, with and without groups, filters, joins and unions, against DuckDB.
 - `ranked_texts.py BIN SEED N`: random windows over joins and unions with texts that nearly all differ, which are then grouped, joined, compared or ranked again, against DuckDB.
+- `in_nulls.py BIN SEED N [WORKERS]`: random `IN` and `NOT IN` over queries, in `WHERE` and as values, of one to four columns with nulls on both sides, correlated or not, with empty groups and groups of only nulls, against DuckDB.
 - `by_several.py BIN SEED N`: random `arg_min`, `arg_max`, `first` and `last` by one to seven values of any type, of values and of structs of up to eight fields, with filters, groups, `ROLLUP`, joins, unions and little memory, against DuckDB.
 - `witness.py BIN SEED N`: random joins that only ask whether a match exists (`EXISTS`, `IN`, `ANY`, `ALL`, `SEMI`, `ANTI`, `LEFT JOIN .. IS NULL`, negated and as values) with residual conditions. Run it on a build of `tiny.sh` too.
 - `kept_sides.py BIN SEED N`: random `ORDER BY .. LIMIT` over left joins and others, against DuckDB. It fails too when few plans have the rewrite.

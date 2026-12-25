@@ -61,13 +61,12 @@ def query():
         lo = C(["b.t - interval 40 minutes and b.t", "b.t and b.t + interval 1 hour"])
         return f'select {sums()} from {a} a {C(["join", "left join"])} (select * from {b} where v < 3) b on a.t between {lo}'
     if kind == 'exists': return f'select {sums(False)} from {a} a where {C(["", "not "])}exists (select 1 from {b} b where {cond}{rest()})'
-    # Correlated by g, of 5 values, a NOT IN or an IN used as a value compares all pairs of a group and takes minutes.
     if kind == 'in':
         k = C(['k', 's', 'd', 'w'])
-        return f'select {sums(False)} from {a} a where a.{k} {C(["", "not "])}in (select b.{k} from {b} b {C(["", "where b.k is not null", "where b.d = a.d", "where b.d = a.d and b.v > 30"])})'
+        return f'select {sums(False)} from {a} a where a.{k} {C(["", "not "])}in (select b.{k} from {b} b {C(["", "where b.k is not null", "where b.g = a.g", "where b.d = a.d", "where b.g = a.g and b.v > 30"])})'
     if kind == 'mark':
         k = C(['k', 's', 'd'])
-        return f'select a.{k} in (select b.{k} from {b} b {C(["", "where b.d = a.d"])}) m, count(*), sum(a.v) from {a} a group by 1'
+        return f'select a.{k} in (select b.{k} from {b} b {C(["", "where b.g = a.g", "where b.d = a.d"])}) m, count(*), sum(a.v) from {a} a group by 1'
     if kind == 'parts': return f"select {C(['hour(a.t)', 'dayofweek(a.d)', 'minute(a.t)', 'second(a.t)', 'week(a.t)'])} p, date_trunc('{C(['day', 'week', 'hour', 'month'])}', b.t) q, count(*), sum(b.v) from {a} a {C(['join', 'left join'])} (select * from {b} where v < 10) b on {cond} group by 1, 2"
     key = C(['a.k', 'a.s', 'a.d', 'a.t', 'a.w', 'a.k, a.g', 'b.k', 'b.s', 'a.x'])
     how = C(['join', 'join', 'left join', 'right join', 'full join', 'semi join', 'anti join'])
