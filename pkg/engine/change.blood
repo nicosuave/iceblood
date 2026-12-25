@@ -272,8 +272,14 @@ priv fn run_statement_of(j: Job, s: sql.Statement, mut lake: Lake, pool: objstor
 priv fn change_rows(j: Job, s: sql.Statement, mut lake: Lake, pool: objstore.Pool) -> Answer needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let d: Done = if s is .Insert { name, columns, by_name, query } {
         let o: ledger.Open = open_rows(name, mut lake, pool)?
+        if lake.turn is .None && changes_keys(s, o.table) { return change_keyed(j, s, o, mut lake, pool)? }
         fill(j, mut o, name, columns, by_name, query, mut lake, pool)?
-    } else { amend(j, s, mut lake, pool)? }
+    } else {
+        let keyed: Option<ledger.Open> = .None
+        let done: Done = amend(j, s, mut keyed, mut lake, pool)?
+        if keyed is .Some(o) { return change_keyed(j, s, o, mut lake, pool)? }
+        move done
+    }
     if d.rows.len() == 0 { return counted(j, d.count, pool)? }
     d.rows.pop() catch { _ => fail said("there is no answer") }
 }
@@ -467,6 +473,7 @@ priv fn filling(o: ledger.Open, columns: Vec<str>, by_name: bool, lake: Lake) ->
         f.others.push(if x.preset.len() > 0 { preset_in(x, lake)? } else if default_of(defaults, x) is .Some(s) { .Text { value: s } } else { .Null })
         f.lengths.push(o.list_length(x.id))
     }
+    f.held = conditions_on(o.table, f.fields, lake)?
     f
 }
 
@@ -474,10 +481,7 @@ priv fn filling(o: ledger.Open, columns: Vec<str>, by_name: bool, lake: Lake) ->
 priv fn preset_in(f: tabular.Field, lake: Lake) -> sql.Expr fails { Error } {
     let bad: str = "the default of ${f.name}, ${f.preset},"
     let e: sql.Expr = sql.parse_condition(f.preset) catch { x => fail said("$bad can't be read: ${x.what}") }
-    let q: sql.Statement = .Query { query: sql.select_from([sql.SelectItem { expr: move e, alias: "", text: "" }], [], []) }
-    let filled: sql.Statement = lake.fill_in(q, f.preset, [], Limits {}) catch { x => fail said("$bad can't be worked out: $x") }
-    if filled is .Query { query } { if query.body is .Select { select } { return select.items[0].expr.clone() } }
-    fail said("$bad can't be read")
+    filled_expr(e, f.preset, lake) catch { x => fail said("$bad can't be worked out: ${reason(x)}") }
 }
 
 /// The query for the rows that go into `o`, called `name`: its columns, and then those that the statement returns.
@@ -535,7 +539,7 @@ priv fn fill(j: Job, mut o: ledger.Open, name: Vec<str>, columns: Vec<str>, by_n
         if o.is_coming() { commit_none(mut o, mut lake, pool)? }
     } else {
         let added: Vec<iceberg.FileRecord> = write_rows(a, Picked {}, fields, o, pool, j.limits.scan.workers)?
-        commit_files(mut o, ledger.Work { operation: "append", added: move added, spec_id: o.spec_id() }, [], mut lake, pool)?
+        commit_rows(j, mut o, move added, [], mut lake, pool)?
         follow_open(j, o, .Enough, mut lake, pool)
     }
     if j.returning.len() > 0 { d.rows.push(a.from(fields.len())) }
@@ -548,14 +552,24 @@ priv fn pour(j: Job, mut o: ledger.Open, p: Prepared, fields: Vec<tabular.Field>
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let k: FileSink = FileSink.new(layout_of(o)?, fields, Picked {})?
-    k.room = open_room(j)
+    k.fit(j)
     let done: Result<u64, Error> = try pour_into(j, o, p, fields, mut k, pool)
     if done is .Err(e) { k.undo(pool); fail e.clone() }
     let (added, unsent) = k.finish_unsent(pool) catch { e => { k.undo(pool); fail e } }
     let n: u64 = done.ok() ?? 0
-    if n > 0 { commit_files(mut o, ledger.Work { operation: "append", added: move added, spec_id: o.spec_id() }, move unsent, mut lake, pool)? }
+    if n > 0 { commit_rows(j, mut o, move added, move unsent, mut lake, pool)? }
     else if o.is_coming() { commit_none(mut o, mut lake, pool)? }
     n
+}
+
+/// Commits files `added` of new rows, of which `unsent` still have to be sent.
+priv fn commit_rows(j: Job, mut o: ledger.Open, move added: Vec<iceberg.FileRecord>, move unsent: Vec<(str, Vec<u8>)>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let w = ledger.Work { operation: "append", added: move added, spec_id: o.spec_id() }
+    if !o.table.rules.any(is_key) { return commit_files(mut o, w, move unsent, mut lake, pool)? }
+    w.basis = .Some(keys_basis([]))
+    let new: Vec<str> = if o.table.snapshot is .None { [] } else { [f.url.clone() for f in w.added] }
+    commit_files(mut o, w, move unsent, mut lake, pool)?
+    keys_differ(j, o, new, mut lake, pool)?
 }
 
 priv fn pour_into(j: Job, o: ledger.Open, p: Prepared, fields: Vec<tabular.Field>, mut k: FileSink, pool: objstore.Pool) -> u64
@@ -574,11 +588,14 @@ priv fn pour_into(j: Job, o: ledger.Open, p: Prepared, fields: Vec<tabular.Field
     n
 }
 
-/// Bytes that the ends of open files may take.
-priv fn open_room(j: Job) -> u64 { std.num.clamp(j.limits.memory / 8, SEND_BYTES, OPEN_BYTES * 2) }
+/// Limits what it keeps in memory to its share. The ends of open files get enough for a part that isn't full.
+fn FileSink.fit(mut k: FileSink, j: Job) {
+    k.room = std.num.clamp(j.limits.memory / 8, 2 * objstore.PART_BYTES, OPEN_BYTES * 2)
+    k.batch = std.num.clamp(j.limits.memory / 16, WRITTEN_BYTES, SEND_BYTES)
+}
 
 /// Bytes that rows may take which wait for others of their partition.
-priv fn piles_room(j: Job) -> u64 { std.num.clamp(j.limits.memory / 4, SEND_BYTES, 1 << 32) }
+priv fn piles_room(j: Job) -> u64 { std.num.clamp(j.limits.memory / 4, 2 * objstore.PART_BYTES, 1 << 32) }
 
 /// Runs `p`, with a task beside it that writes the row groups which leave it, spread over partitions as `splits` says. Files keep
 /// the leading column `last` as well. Returns their rows and the answer left.
@@ -590,7 +607,7 @@ priv fn run_pouring(j: Job, p: Prepared, splits: Vec<exec.Split>, mut k: FileSin
     let sinks: u64 = if splits.len() > 0 || !plain || ordered { 1 } else { sinks_for(j) }
     if sinks > 1 { return run_beside(j, p, sinks, mut k, pool)? }
     let blank: FileSink = FileSink.new(k.shape, k.fields, Picked {})?
-    let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, if k.struck.acts.len() > 0 { LEAD } else { 0 }, k.struck.writes(), splits, piles_room(j), last, true)
+    let o: exec.Outlet = exec.Outlet.new(k.s, k.shape.opt, j.limits.scan.workers * 2, if k.struck.acts.len() > 0 { LEAD } else { 0 }, k.struck.writes(), splits, piles_room(j), last, true, j.limits.memory / 8)
     let held: std.sync.Mutex<Option<FileSink>> = std.sync.Mutex.new<Option<FileSink>>(.Some(std.mem.replace<FileSink>(mut k, move blank)))
     let (wrote, ran): (Result<u64, Error>, Result<Answer, Error>) = write_while_running(j, p, held, o, pool)
     o.close()

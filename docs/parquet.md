@@ -120,6 +120,10 @@ COPY sales.orders FROM 'orders.parquet';
 - **Large writes & multipart uploads**: Collected rows exceeding `--memory` spill to temporary files and are flushed in chunks (each chunk starts a new row group per partition, so very low `--memory` with many partitions produces small row groups). On S3, GCS, and Azure, large files upload via 32 MB multipart uploads up to 320 GB per file (use multi-file options for larger exports; high-cardinality partitioned writes to object storage may emit multiple files per partition).
 - **`COPY ... FROM`**: Loads Parquet files into a table by column position (equivalent to `INSERT INTO ... SELECT * FROM read_parquet(...)`, which offers more options).
 
+### Page checksums
+
+`SET verify_parquet_checksums = true` or `--verify-checksums` compares each page with the CRC-32 in its header, if the writer left one (parquet-java does by default). A page that differs fails the query. It is off by default, as in DuckDB and Arrow: on warm TPC-H and ClickBench queries it adds 3% CPU time over Snappy files on average, up to 17% for some, and 0.4% over Zstandard. Pages of Iceberg data files from the data cache or a store are verified once, then their place is remembered.
+
 ### Reader limits
 
 | Limit | Value |

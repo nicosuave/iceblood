@@ -5,7 +5,8 @@ set -eu
 [ $# -gt 0 ] || { sed -n '2,3s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 root=$(cd "$(dirname "$0")/.." && pwd)
 binary=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
-version=$("$binary" --version | awk '{ print $2 }')
+# Debian and RPM write a development version with a tilde: 0.2.0~dev0 comes before 0.2.0.
+version=$("$binary" --version | awk '{ print $2 }' | tr - '~')
 # The newest glibc symbol version that the binary names is the oldest glibc that can run it.
 glibc=$(grep -ao 'GLIBC_2\.[0-9]*' "$binary" | sort -uV | tail -1 | cut -d_ -f2)
 if grep -aq GLIBC_ABI_DT_RELR "$binary"; then
