@@ -6,7 +6,7 @@
   350 steps take about 8 seconds. The same seed gives the same statements.
   `--catalog` puts the tables in the REST catalog that `ICEBERG_CATALOG_URI` names, and only PyIceberg reads them at
   the end. `--turns` makes each step a transaction of up to six statements, some of them rolled back, and looks for files that
-  are left over. `--v2` leaves out version 3, which `rest_catalog.py` can't take.
+  are left over. `--v2` leaves out version 3, for catalogs that can't take it.
 - `ddl_random.py ICEBLOOD SEED STEPS [--catalog]`: random `CREATE TABLE AS`, `CREATE OR REPLACE`, `ALTER`, `DROP` and
   changes of rows, compared with DuckDB after every statement, and read by PyIceberg and DuckDB's Iceberg extension at
   the end. With `--catalog` the catalog needs a namespace `default`.
@@ -56,7 +56,7 @@
   DuckDB's.
 - `rest_catalog.py PORT S3_ENDPOINT BUCKET`: a small Iceberg REST catalog that takes commits. PyIceberg applies them,
   so a commit it finds wrong is refused. With `FLAKY=5` in the environment every fifth commit is made but answered
-  with an error, as when the answer is lost.
+  with an error, as when the answer is lost. It takes format v3 and commits of several tables at once.
 - `duckdb_ext_dir.py`: loads DuckDB's Iceberg extension from PyPI, for `dml_random.py` and `ddl_random.py`.
 
 Two deliberate differences from DuckDB: a row that several source rows match counts once, and a `MERGE` that would
