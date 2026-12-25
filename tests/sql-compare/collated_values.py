@@ -1,5 +1,6 @@
 """Random comparisons, lookups, orders and groups of texts with a collation, alone and inside lists, structs and maps, against DuckDB:
-python3 tests/sql-compare/collated_values.py BIN SEED N"""
+python3 tests/sql-compare/collated_values.py BIN SEED N [stored]
+With `stored` the collations are those of the columns of tables that CREATE TABLE AS made."""
 import csv, io, os, random, re, subprocess, sys, tempfile
 import duckdb
 
@@ -13,6 +14,13 @@ con.execute("create table t(i int, s varchar, t varchar, l varchar[], r struct(x
 for i in range(300):
     con.execute(f"insert into t values ({i}, {quoted()}, {quoted()}, [{', '.join(quoted() for _ in range(rnd.randint(0, 4)))}]::varchar[], {{'x': {quoted()}, 'n': {rnd.randint(0, 2)}}})")
 con.execute(f"copy t to '{place}' (format parquet)")
+STORED = 'stored' in sys.argv
+COLLATIONS = ['nocase', 'noaccent', 'nocase.noaccent']
+folder = tempfile.mkdtemp()
+for k, c in enumerate(COLLATIONS if STORED else []):
+    make = f"create table t{k} as select i, s collate {c} as s, t, l, {{'x': r.x collate {c}, 'n': r.n}} as r from '{place}'"
+    con.execute(make)
+    subprocess.run([BIN, '--no-init', '--folder', folder, make], check=True, capture_output=True)
 
 COLLATION = ''
 def text(coll=False):
@@ -39,7 +47,7 @@ def cond():
 
 wrong = refused = 0
 for _ in range(N):
-    COLLATION = rnd.choice(['nocase', 'noaccent', 'nocase.noaccent'])
+    COLLATION = rnd.choice(COLLATIONS)
     shape = rnd.choice(SHAPES)
     x = shape(text(True))
     # Which of the equal values a group shows is up to the engine.
@@ -54,9 +62,11 @@ for _ in range(N):
         f"select {bare(f'list(distinct {x} order by {x})')} from t",
         f"select i, list_sort([{text(True)}, {text()}, 'B'])::varchar from t order by i", f"select i, list_max([{text(True)}, {text()}, 'B']), greatest({text(True)}, 'B') from t order by i",
     ])
+    if STORED: q = re.sub(r'from t\b', f'from t{COLLATIONS.index(COLLATION)}', re.sub(r'\((s|r\.x) collate [a-z.]+\)', r'\1', q))
     try: want = [['NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v) for v in r] for r in con.execute(q).fetchall()]
     except duckdb.Error: refused += 1; continue
-    p = subprocess.run([BIN, '--no-init', re.sub(r'from t( a)?\b(?! )', lambda m: f"from '{place}'" + (m[1] or ' t'), re.sub(r'from t (?!a\b)', f"from '{place}' t ", q).replace('from t a ', f"from '{place}' a "))], capture_output=True, text=True)
+    ours = q if STORED else re.sub(r'from t( a)?\b(?! )', lambda m: f"from '{place}'" + (m[1] or ' t'), re.sub(r'from t (?!a\b)', f"from '{place}' t ", q).replace('from t a ', f"from '{place}' a "))
+    p = subprocess.run([BIN, '--no-init', '--folder', folder, ours], capture_output=True, text=True)
     got = list(csv.reader(io.StringIO(p.stdout)))[1:] if p.returncode == 0 else p.stderr[:300]
     if isinstance(got, str) or [r or [''] for r in got] != want:
         wrong += 1
