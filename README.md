@@ -8,26 +8,27 @@ The SQL parser, planner, execution engine, Parquet/ORC/Avro readers, Iceberg imp
 
 ### Local Parquet: TPC-H SF100
 
-Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood 1ffc6b3f, 2026-12-24; lower is better):
+Total time of the 22 queries, warm, on an Apple M5 Pro laptop with 18 threads and 64 GB (600M lineitem rows, 24.3 GB of Parquet; iceblood c9bea8d4, 2026-12-25; lower is better):
 
-Versions: iceblood 1ffc6b3f, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1 · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
+Versions: iceblood c9bea8d4, Quixote 0.5.1 (main, aed2abd9), Polars 2.2.0, DuckDB 2.0.1, blood_sql 0.1.0 (522be255) · [Methodology](docs/benchmarks/methodology.md#local-parquet-laptop)
 
 <!-- chart: bars of Total -->
 
 | Engine | Total | iceblood's speedup | iceblood's speedup, no data cache |
 |---|---:|---:|---:|
-| **iceblood 1ffc6b3f** | **11.7 s** | | |
-| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.9 s | 1.36x | 0.93x |
-| **iceblood 1ffc6b3f, no data cache** | **17.0 s** | | |
-| Quixote 0.5.1 (aed2abd9), SQL | 18.3 s | 1.56x | 1.08x |
-| Polars 2.2.0, hand-written plans | 23.1 s | 1.85x | 1.27x |
-| DuckDB 2.0.1, metadata cache | 25.7 s | 2.16x | 1.49x |
-| DuckDB 2.0.1 | 27.8 s | 2.31x | 1.59x |
+| **iceblood c9bea8d4** | **9.7 s** | | |
+| **iceblood c9bea8d4, no data cache** | **14.3 s** | | |
+| Quixote 0.5.1 (aed2abd9), hand-written plans | 15.8 s | 1.63x | 1.13x |
+| Quixote 0.5.1 (aed2abd9), SQL | 18.5 s | 1.90x | 1.32x |
+| Polars 2.2.0, hand-written plans | 23.2 s | 2.25x | 1.56x |
+| DuckDB 2.0.1, metadata cache | 25.6 s | 2.60x | 1.81x |
+| DuckDB 2.0.1 | 27.9 s | 2.83x | 1.97x |
+| blood_sql 0.1.0 (522be255) | 28.9 s | 2.84x | 1.97x |
 
-- **Slower without the data cache**: Quixote's hand-written plans are faster on 13 of 22 queries, by the most on Q21 and Q18. With the cache on, they are faster on Q18 (0.50 s vs. 0.88 s), and Quixote's SQL on Q4 and Q18.
+- **Without the data cache**, iceblood is slower than Quixote's hand-written plans on Q21, Q13 and Q16, by the most on Q21 (1,636 ms vs. 1,455 ms), and faster than every other engine on all 22 queries. With the cache on, it is the fastest on all 22.
 - **Data cache**: iceblood keeps decompressed data in memory between queries by default, which uses more memory; the other engines read the files again from the OS page cache. The rows without it are the like-for-like comparison.
-- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB and Quixote's SQL row start from SQL text.
-- **Method**: three rounds, a cooled laptop before every engine, and a different engine order in each round; totals differ by at most 2.6% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
+- **Hand-written plans** skip SQL parsing and optimization. iceblood, DuckDB, blood_sql and Quixote's SQL row start from SQL text.
+- **Method**: three rounds, a cooled laptop and freshly reloaded files before every engine, and a different engine order in each round; totals differ by at most 3.0% between rounds. Speedups are geometric means over the queries. See [per-query times and setup](docs/benchmarks/local-parquet.md).
 
 ### Local Parquet: ClickBench
 

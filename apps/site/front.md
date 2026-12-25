@@ -4,13 +4,13 @@ iceblood queries Iceberg tables where they are, in S3, R2, GCS or Azure, and pla
 
 ## Benchmarks
 
-Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote and Polars, all on the same files.
+Each chart names the data size, the machine and the build. The other engines are DuckDB, ClickHouse, Quixote, Polars and blood_sql, all on the same files.
 
 ### Local Parquet: TPC-H SF100
 
 <!-- results of README.md -->
 
-iceblood keeps decompressed pages in memory between queries, which uses more memory than the other engines do. The row without this data cache is the like-for-like comparison, and there Quixote's hand-written plans are faster. iceblood, DuckDB and Quixote's SQL row start from SQL text.
+iceblood keeps decompressed pages in memory between queries, which takes more memory: 21 GiB at the peak, 4 GiB without. The row without this data cache is the like-for-like comparison; there Quixote's hand-written plans are faster on Q21, Q13 and Q16. iceblood, DuckDB, blood_sql and Quixote's SQL row start from SQL text.
 
 [Method, spread between rounds, per-query times](../../docs/benchmarks/local-parquet.md)
 
