@@ -2,6 +2,8 @@
 
 `apps/web` compiles the engine to a WebAssembly module that queries Iceberg tables and Parquet, CSV, and JSON files from a browser, without a server. It is the same parser, planner, scanner, and execution engine as the native binary. JavaScript supplies only HTTP (`fetch`), a clock, and random bytes.
 
+In Node.js, use the [`iceblood` package](node.md), which runs the native engine.
+
 ## Build
 
 The module needs Blood 0.0.22: the wasm32 target of 0.0.19, which the rest of the repository is pinned to, can't compile the engine. The script builds a copy of the working tree, since `package.lock` differs between the two versions.

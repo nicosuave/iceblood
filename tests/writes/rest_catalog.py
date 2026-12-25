@@ -5,7 +5,7 @@ Tables have ETags. ETAG=weak makes them weak ones, ETAG=bare has no quotes aroun
 KEYS=silent keys that may run out without saying when. SNAPSHOTS=N sends each snapshot N times more, as old ones. FLAT=1 refuses to list
 the namespaces in a namespace, as S3 Tables does. GET /v1/stats counts tables sent, those that hadn't changed, and such listings.
 S3TABLES=yes has the paths of S3 Tables, below /iceberg, and its call for the place of a table's metadata, whose answers and refusals are counted
-too: see H.place. SNAPSHOTS are in the metadata file as well then, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
+too: see H.place. SNAPSHOTS are in the metadata file as well then, which has line breaks and indentation like the service's own, and a load with snapshots=refs leaves them out. LOAD_MS=N delays each table sent.
 ODD=SEED writes the metadata files as other writers might, see odd(), and sometimes the call for their place fails."""
 import gzip,sys,json,os,random,threading,time,uuid
 from http.server import ThreadingHTTPServer,BaseHTTPRequestHandler
@@ -29,7 +29,7 @@ def store(m,loc):
     u=f"{m.location}/metadata/{N[0]:05}-{uuid.uuid4()}.metadata.json"; N[0]+=1
     if ODD:
         u,b=odd(u,more(m)); p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=b); return u
-    p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=(json.dumps(more(m)).replace(' ','') if S3T and MORE else m.model_dump_json()).encode()); return u
+    p=urlsplit(u); s3.put_object(Bucket=p.netloc,Key=p.path[1:],Body=(json.dumps(more(m),indent=2) if S3T and MORE else m.model_dump_json()).encode()); return u
 def more(m):
     d=json.loads(m.model_dump_json()); d['snapshots']=[x|{'snapshot-id':x['snapshot-id']-i} for x in d.get('snapshots') or [] for i in range(MORE,-1,-1)]; return d
 def odd(u,d):

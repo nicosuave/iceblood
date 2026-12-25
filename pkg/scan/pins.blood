@@ -1,64 +1,126 @@
-/// Lends a unit the pages of the cache that it reads, so that none is copied out.
+/// Lends a unit the decompressed pages that it reads, so that none is copied out: those of this process's cache and those that the
+/// processes of a server share.
 namespace scan
 
-/// The most pages lent to one unit. Others are copied. Each is a borrow of its own, and borrows nest.
+/// The most buffers lent to one unit. What is in others is copied or decompressed. Each is a borrow of its own, and borrows nest.
 priv const MOST_PINNED: u64 = 16
 
+/// Shorter column chunks, compressed, have no page worth sharing.
+priv const SHORT_CHUNK: u64 = 32_768
+
+/// The pages of one column chunk that a unit reads.
+priv struct ChunkPages {
+    /// Where the chunk starts, and how long it is.
+    priv start: u64,
+    priv len: u64,
+    priv places: Vec<u64>,
+}
+
 /// The places in the file of the pages with live rows that `u` reads, dictionaries included. `bytes` are laid out by `at`.
-priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan) -> Vec<u64> {
-    let out: Vec<u64> = []
+priv fn page_places(u: Unit, bytes: [u8], at: objstore.ReadPlan) -> Vec<ChunkPages> {
+    let all: Vec<ChunkPages> = []
     for c in u.columns {
         // Uncompressed pages aren't kept, and those with levels of lists are read by other code.
         if c.missing || !c.used || c.spec.codec == .Uncompressed || c.spec.leveled { continue }
+        let out: Vec<u64> = []
         if c.pages.len() > 0 {
             if c.dict.len > 0 { out.push(c.dict.off) }
             for i in 0..c.pages.len() {
                 let (from, to) = page_rows(c, i, u.rows)
                 if any_live(u.live, from, to) { out.push(c.pages[i].offset) }
             }
+            all.push(ChunkPages { start: c.start, len: c.len, places: move out })
             continue
         }
         let .Some(start) = at.locate(c.start, c.len) else { continue }
         let (before, pages) = parquet.walk_pages(bytes, start, start + c.len, u.rows)
         if before > 0 { out.push(c.start) }
         for p in pages { out.push(c.start + (p.offset - start)) }
+        all.push(ChunkPages { start: c.start, len: c.len, places: move out })
     }
-    out
+    all
 }
 
-/// The pages of `u` that the cache has, and their places. [[pages.Cache.unpin]] gives them back.
-priv fn pin_pages(pool: objstore.Pool, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan) -> (Vec<u64>, Vec<std.sync.Shared<Vec<u8>>>) {
-    let places: Vec<u64> = if file == 0 || u.orc.len() > 0 || pool.pages[0].held() == 0 { [] } else { page_places(u, bytes, at) }
-    pool.pages[0].pin(file, places, MOST_PINNED)
+/// What is lent to a unit. [[Lending.end]] gives it back.
+linear struct Lending {
+    priv file: u64,
+    /// [[pages.Cache.pages_let_in]] before the unit ran.
+    priv let_in: u64,
+    priv chunks: Vec<ChunkPages>,
+    homes: Vec<parquet.Home>,
+    priv pins: Vec<objstore.Pin>,
 }
 
-/// Runs `body` with all of `pins`, in their order.
-priv fn lend_all<R>(pins: [std.sync.Shared<Vec<u8>>], homes: [u64], body: |Option<[parquet.Pinned]>| -> R from {}) -> R {
-    if pins.len() == 0 { return body(.None) }
-    lend_four<R>(pins, homes, 0, |a: [parquet.Pinned]| -> R {
-        lend_four<R>(pins, homes, 4, |b: [parquet.Pinned]| -> R {
-            lend_four<R>(pins, homes, 8, |c: [parquet.Pinned]| -> R {
-                lend_four<R>(pins, homes, 12, |d: [parquet.Pinned]| -> R {
+/// The pages of `u` that are decompressed already. `file` is their file's number in this process's cache, or 0.
+priv fn lend_pages(pool: objstore.Pool, url: str, file: u64, u: Unit, bytes: [u8], at: objstore.ReadPlan) -> Lending needs { std.sys.Fs, std.sys.Clock } {
+    let shared: bool = pool.data.shares_pages()
+    let l = Lending { file: file, let_in: pool.pages[0].pages_let_in(), chunks: [], homes: [], pins: Vec.new_linear<objstore.Pin>() }
+    if file == 0 || u.orc.len() > 0 || !shared && pool.pages[0].held() == 0 { return l }
+    l.chunks = page_places(u, bytes, at)
+    if shared {
+        for c in l.chunks {
+            if c.len < SHORT_CHUNK || l.pins.len() >= MOST_PINNED { continue }
+            pool.data.shared_pages(url, file, c.start, c.places, mut l.pins)
+        }
+        for i in 0..std.num.min(l.pins.len(), MOST_PINNED) {
+            for p in l.pins[i].with<Vec<objstore.PagePlace>>(objstore.pages_in) { l.homes.push(parquet.Home { home: p.home, pin: i, at: p.at, size: p.size }) }
+        }
+    }
+    let rest: Vec<u64> = []
+    for c in l.chunks { for p in c.places { if !l.homes.any(|h: parquet.Home| -> bool { h.home == p }) { rest.push(p) } } }
+    let (own, buffers) = pool.pages[0].pin(file, rest, std.u64.saturating_sub(MOST_PINNED, l.pins.len()))
+    let k: u64 = 0
+    buffers.drain_with(|move b: std.sync.Shared<Vec<u8>>| {
+        l.homes.push(parquet.Home { home: own[k], pin: l.pins.len(), at: 0, size: b.with(|x: Vec<u8>| -> u64 { x.len() }) })
+        l.pins.push_linear(objstore.Pin.of(move b))
+        k += 1
+    })
+    l
+}
+
+/// Gives back what was lent, and shares the large pages that this process has kept of the unit since.
+fn Lending.end(move l: Lending, pool: objstore.Pool, url: str) needs { std.sys.Fs, std.sys.Clock } {
+    let Lending { file, let_in, chunks, homes: _, pins } = move l
+    // What didn't fit wouldn't next time either, so it stays in this process's cache.
+    let full: bool = pins.len() >= MOST_PINNED
+    pins.drain_with(|move p: objstore.Pin| { p.free() })
+    if full || !pool.data.shares_pages() || pool.pages[0].pages_let_in() == let_in { return }
+    for c in chunks {
+        if c.len < SHORT_CHUNK { continue }
+        let (at, own) = pool.pages[0].large(file, c.places, objstore.SHARED_PAGE)
+        if own.len() > 0 && pool.data.share_pages(url, c.start, at, own.view_linear()) { pool.pages[0].forget(file, at) }
+        pool.pages[0].unpin(move own)
+    }
+}
+
+/// Runs `body` with all that is lent.
+fn Lending.with<R>(l: Lending, body: |Option<parquet.Lent>| -> R from {}) -> R {
+    if l.pins.len() == 0 { return body(.None) }
+    let pins: [objstore.Pin] = l.pins.view_linear()
+    lend_four<R>(pins, 0, |a: [parquet.Pinned]| -> R {
+        lend_four<R>(pins, 4, |b: [parquet.Pinned]| -> R {
+            lend_four<R>(pins, 8, |c: [parquet.Pinned]| -> R {
+                lend_four<R>(pins, 12, |d: [parquet.Pinned]| -> R {
                     let all: [parquet.Pinned; 16] = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1], d[2], d[3]]
-                    body(.Some(all[0..pins.len()]))
+                    body(.Some(parquet.Lent { pins: all[0..16], homes: l.homes.view_of() }))
                 })
             })
         })
     })
 }
 
-/// Runs `body` with four pages from the one numbered `at` on. Those past the end are empty.
-priv fn lend_four<R>(pins: [std.sync.Shared<Vec<u8>>], homes: [u64], at: u64, body: |[parquet.Pinned]| -> R from {}) -> R {
-    lend<R>(pins, homes, at, |a: parquet.Pinned| -> R {
-        lend<R>(pins, homes, at + 1, |b: parquet.Pinned| -> R {
-            lend<R>(pins, homes, at + 2, |c: parquet.Pinned| -> R {
-                lend<R>(pins, homes, at + 3, |d: parquet.Pinned| -> R { body([a, b, c, d]) })
+/// Runs `body` with four buffers from the one numbered `at` on. Those past the end are empty.
+priv fn lend_four<R>(pins: [objstore.Pin], at: u64, body: |[parquet.Pinned]| -> R from {}) -> R {
+    lend<R>(pins, at, |a: parquet.Pinned| -> R {
+        lend<R>(pins, at + 1, |b: parquet.Pinned| -> R {
+            lend<R>(pins, at + 2, |c: parquet.Pinned| -> R {
+                lend<R>(pins, at + 3, |d: parquet.Pinned| -> R { body([a, b, c, d]) })
             })
         })
     })
 }
 
-priv fn lend<R>(pins: [std.sync.Shared<Vec<u8>>], homes: [u64], at: u64, body: |parquet.Pinned| -> R from {}) -> R {
-    if at >= pins.len() { return body(parquet.Pinned { bytes: [], home: 0 }) }
-    pins[at].with(|b: Vec<u8>| -> R { body(parquet.Pinned { bytes: b.view_of(), home: homes[at] }) })
+priv fn lend<R>(pins: [objstore.Pin], at: u64, body: |parquet.Pinned| -> R from {}) -> R {
+    if at >= pins.len() { return body(parquet.Pinned { bytes: [] }) }
+    pins[at].with<R>(|b: [u8]| -> R { body(parquet.Pinned { bytes: b }) })
 }
