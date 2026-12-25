@@ -1,0 +1,369 @@
+/// Inverted-predicate full-match LIMIT scheduling (K8): when a scan has a plain `LIMIT` (without
+/// `ORDER BY`) and a predicate `P`, files and row groups whose statistics prove `P` holds for 100%
+/// of rows AND that have zero active position/equality deletes are scheduled first. Once proven
+/// live rows satisfy an exact limit (no post-scan row-dropping steps), uncertain files/row groups
+/// are dropped immediately.
+namespace scan
+
+/// Whether `spec` is an unordered plain `LIMIT` eligible for full-match scheduling.
+priv fn spec_can_limit_order(spec: ScanSpec) -> bool {
+    spec.brief && spec.order is .None && !spec.blind && !spec.emit_ordered && !spec.whole && spec.place is .None && spec.parted is .None && !spec.counts() && spec.search.len() == 0 && spec.nearest is .None && spec.only is .None && spec.numbers is .None
+}
+
+/// Whether every filter on `spec` is represented by `ranges`, `one_of`, and `either` (no unproved
+/// residual text/sieve/bloom/geo/nested/screened filters).
+priv fn spec_exact_preds(spec: ScanSpec) -> bool {
+    if !spec_can_limit_order(spec) { return false }
+    if spec.members.len() > 0 || spec.sieves.len() > 0 || spec.inside.len() > 0 || spec.among.len() > 0 { return false }
+    !spec.columns.any(|c: Column| -> bool { c.holds is .Some(_) || c.area is .Some(_) || c.part is .Some(_) || c.screened || c.within.len() > 0 || c.only_null })
+}
+
+/// Whether `spec` has at least one predicate that could be proven across a file or row group.
+priv fn has_scan_pred(spec: ScanSpec) -> bool {
+    spec.ranges.len() > 0 || spec.either.len() > 0 || spec.columns.any(|c: Column| -> bool { c.one_of.len() > 0 })
+}
+
+/// Counts live rows in bitset `live` over `0..rows`.
+priv fn count_live_rows(live: [u64], rows: u64) -> u64 {
+    let full_words: u64 = rows >> 6
+    let total: u64 = 0
+    for w in 0..full_words { total += std.u64.popcount(live[w]) }
+    let rem: u64 = rows & 63
+    if rem > 0 && full_words < live.len() {
+        let mask: u64 = (1u64 << rem) - 1
+        total += std.u64.popcount(live[full_words] & mask)
+    }
+    total
+}
+
+/// File-level K8: moves proven full-match, delete-free files to the front of `p.files` (and `p.src`).
+/// If `p.spec.limit_exact > 0` and cumulative proven live rows reach `limit_exact`, drops all
+/// remaining files. Returns the number of dropped files.
+priv fn order_limit_files(mut p: Plan, t: tabular.Table, data: Vec<tabular.Entry>, preds: Vec<tabular.Pred>) -> u64 {
+    if !p.opt.takes(.LimitOrder) || !spec_exact_preds(p.spec) || preds.len() == 0 { return 0 }
+    let n: u64 = p.files.len()
+    if n <= 1 || data.len() != n { return 0 }
+    let full: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..n {
+        let f: view DataFile = p.files[i]
+        let e: view tabular.Entry = data[i]
+        // Mandatory delete safety: zero active position deletes, zero active equality deletes, known live row count.
+        let proven: bool = f.deleted.is_empty() && f.keyed.len() == 0 && f.keep.len() == 0 && e.counted && e.rows > 0 && tabular.entry_all_match(t, e, preds)
+        if proven { full.push(i) } else { rest.push(i) }
+    }
+    if full.len() == 0 { return 0 }
+    let keep: Vec<u64> = []
+    let proven_rows: u64 = 0
+    let exact: u64 = p.spec.limit_exact
+    for i in full {
+        keep.push(i)
+        proven_rows = std.u64.saturating_add(proven_rows, data[i].rows)
+        if exact > 0 && proven_rows >= exact { break }
+    }
+    if exact == 0 || proven_rows < exact {
+        for i in rest { keep.push(i) }
+    }
+    let dropped: u64 = n - keep.len()
+    if dropped == 0 && keep.len() == n {
+        // Check if already in exact same order to avoid copying.
+        let same: bool = for k in 0..n { if keep[k] != k { break false } } else { true }
+        if same { return 0 }
+    }
+    let old_files: Vec<DataFile> = std.mem.take(mut p.files)
+    let old_src: Vec<Source> = std.mem.take(mut p.src)
+    let new_files: Vec<DataFile> = []
+    let new_src: Vec<Source> = []
+    for idx in keep {
+        new_files.push(old_files[idx].clone())
+        new_src.push(old_src[idx].clone())
+    }
+    p.files = move new_files
+    p.src = move new_src
+    dropped
+}
+
+/// Whether row group `g`'s statistics prove `r` holds for 100% of rows (including non-null and non-NaN).
+priv fn group_proves_range(meta: parquet.FileMetaData, g: u64, leaf: Option<u64>, df: DataFile, spec: ScanSpec, r: IntRange) -> bool {
+    let .Some(k) = leaf else {
+        return match absent_value(df, r.col) {
+            .Int(x) => holds_key(spec.columns[r.col], r, x) && r.but != .Some(x),
+            .Null => r.or_null,
+            .Text(_) | .Long(_, _) | .Unread => false,
+        }
+    }
+    let .Some(cm) = meta.row_groups[g].columns[k].meta_data else { return false }
+    let .Some(st) = cm.statistics else { return false }
+    let lf: view parquet.LeafColumn = meta.leaves[k]
+    if !st.has_min_value || !st.has_max_value || !bounds_usable(lf, spec.columns[r.col]) { return false }
+    if may_have_nulls(meta, k, st) && !r.or_null { return false }
+    if st.null_count is .Some(nc) && nc >= cm.num_values { return r.or_null }
+    if lf.phys_type is .Float | .Double {
+        if may_have_nans(df, r.col, st.nan_count) { return false }
+        let .Some((a, b)) = ends_of(st.min_value, st.max_value, lf, false) else { return false }
+        return a <= b && a >= r.lo && b <= r.hi && !within(r.but, a, b)
+    }
+    let .Some(a) = whole_bound(st.min_value, lf) else { return false }
+    let .Some(b) = whole_bound(st.max_value, lf) else { return false }
+    a <= b && a >= r.lo && b <= r.hi && !within(r.but, a, b)
+}
+
+/// Whether row group `g` proves every `either` (OR) predicate in `spec` for 100% of its rows.
+priv fn group_proves_either(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    for lists in spec.either {
+        let one_ok: bool = for rs in lists {
+            if rs.len() > 0 && rs.all(|r: IntRange| -> bool { group_proves_range(meta, g, cols[r.col], df, spec, r) }) {
+                break true
+            }
+        } else { false }
+        if !one_ok { return false }
+    }
+    true
+}
+
+/// Whether row group `g` proves every column filter in `spec` from footer statistics alone (no deletes checked here).
+priv fn group_footer_proves_all(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec) -> bool {
+    if !spec_exact_preds(spec) || !has_scan_pred(spec) { return false }
+    if meta.row_groups[g].num_rows <= 0 { return false }
+    for c in 0..cols.len() {
+        if !is_filtered(spec, c) { continue }
+        match cols[c] {
+            .None => {
+                if !const_passes(spec, c, absent_value(df, c)) { return false }
+            }
+            .Some(k) => {
+                if !group_proves_col(meta, g, k, df, spec, c) { return false }
+            }
+        }
+    }
+    group_proves_either(meta, g, cols, df, spec)
+}
+
+/// Column-level footer proof including float/double ranges when `nan_count == 0`.
+priv fn group_proves_col(meta: parquet.FileMetaData, g: u64, k: u64, df: DataFile, spec: ScanSpec, c: u64) -> bool {
+    if group_proves(meta, g, k, spec, c) { return true }
+    let leaf: view parquet.LeafColumn = meta.leaves[k]
+    if !(leaf.phys_type is .Float | .Double) { return false }
+    let .Some(r) = range_of(spec, c) else { return false }
+    group_proves_range(meta, g, .Some(k), df, spec, r)
+}
+
+/// Returns which row groups of `meta` need page indexes when footer stats prove enough delete-free
+/// full-match rows to satisfy `spec.limit_exact`. Returns `.None` if all surviving RGs are needed.
+priv fn limit_index_mask(meta: parquet.FileMetaData, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec, opt: ScanOptions) -> Option<Vec<bool>> {
+    if !opt.takes(.LimitOrder) || spec.limit_exact == 0 || !spec_exact_preds(spec) || !has_scan_pred(spec) { return .None }
+    if !df.deleted.is_empty() || df.keyed.len() > 0 || df.keep.len() > 0 { return .None }
+    let ng: u64 = meta.row_groups.len()
+    if ng <= 1 { return .None }
+    let keep: Vec<bool> = Vec.filled<bool>(ng, false)
+    let proven_rows: u64 = 0
+    for g in 0..ng {
+        if !group_footer_proves_all(meta, g, cols, df, spec) { continue }
+        keep[g] = true
+        proven_rows = std.u64.saturating_add(proven_rows, meta.row_groups[g].num_rows.to_u64())
+        if proven_rows >= spec.limit_exact { return .Some(move keep) }
+    }
+    .None
+}
+
+/// Whether planned unit `u` for row group `g` is proven 100% matching with zero active deletes.
+priv fn unit_is_full_match(meta: parquet.FileMetaData, g: u64, cols: Vec<Option<u64>>, df: DataFile, spec: ScanSpec, u: Unit) -> bool {
+    if !spec_exact_preds(spec) || !has_scan_pred(spec) || u.rows == 0 { return false }
+    // Mandatory delete safety: zero position deletes, zero equality deletes, all rows in RG live.
+    if df.keep.len() > 0 || u.keyed.len() > 0 || count_live_rows(u.live, u.rows) != u.rows { return false }
+    for c in 0..spec.columns.len() {
+        if u.columns[c].filter { return false }
+    }
+    group_proves_either(meta, g, cols, df, spec)
+}
+
+/// Row-group-level K8: schedules proven full-match, delete-free units first and drops uncertain
+/// (and excess) units once proven live rows reach `spec.limit_exact`.
+priv fn order_limit_units(mut units: Vec<Unit>, spec: ScanSpec, opt: ScanOptions, mut stats: ScanStats) {
+    if !opt.takes(.LimitOrder) || !spec_can_limit_order(spec) || units.len() <= 1 { return }
+    let full: Vec<Unit> = []
+    let rest: Vec<Unit> = []
+    let given: Vec<Unit> = std.mem.replace<Vec<Unit>>(mut units, [])
+    for u in move given {
+        if u.full_match { full.push(move u) } else { rest.push(move u) }
+    }
+    if full.len() == 0 {
+        units = move rest
+        return
+    }
+    let exact: u64 = if spec_exact_preds(spec) { spec.limit_exact } else { 0 }
+    let out: Vec<Unit> = []
+    let proven_rows: u64 = 0
+    let dropped: u64 = 0
+    for u in move full {
+        if exact > 0 && proven_rows >= exact {
+            dropped += 1
+            continue
+        }
+        proven_rows = std.u64.saturating_add(proven_rows, u.rows)
+        out.push(move u)
+    }
+    if exact > 0 && proven_rows >= exact {
+        dropped += rest.len()
+        stats.groups_pruned += dropped
+        units = move out
+        return
+    }
+    for u in move rest { out.push(move u) }
+    units = move out
+}
+
+/// Moves a proven full-match unit to the end of `ready` so `next_job` pops it before uncertain units.
+priv fn full_match_last(mut ready: Vec<Unit>) {
+    let n: u64 = ready.len()
+    if n <= 1 || ready[n - 1].full_match { return }
+    let i: u64 = n - 1
+    while i > 0 {
+        i -= 1
+        if ready[i].full_match {
+            ready.swap(i, n - 1)
+            return
+        }
+    }
+}
+
+// ---- Exact Parquet Sort Inspection (L5 / Y4) ----
+
+/// Per-row-group exact statistics for the leading sort key column.
+pub struct GroupSortBounds {
+    pub rows: u64,
+    pub nulls: Option<i64> = .None,
+    pub nans: Option<i64> = .None,
+    pub exact: bool = false,
+    pub lo: Option<i64> = .None,
+    pub hi: Option<i64> = .None,
+    pub lo_bytes: Option<Vec<u8>> = .None,
+    pub hi_bytes: Option<Vec<u8>> = .None,
+}
+
+/// File-level Parquet footer inspection result for exact sort elimination.
+pub struct FileSortInfo {
+    /// Leaf column index for each requested sort key column (resolved by field_id / name).
+    pub leaves: Vec<Option<u64>> = [],
+    /// Consensus leading `RowGroup.sorting_columns` across all non-empty row groups (empty if absent or inconsistent).
+    pub sorting: Vec<parquet.SortingColumn> = [],
+    /// Total null count across the file for each sort key column, if exact on every row group.
+    pub key_nulls: Vec<Option<i64>> = [],
+    /// Whether the primary sort key leaf has usable, type-compatible bounds ordering.
+    pub usable: bool = false,
+    pub is_bytes: bool = false,
+    pub is_float: bool = false,
+    /// Per-row-group bounds for the primary sort key.
+    pub groups: Vec<GroupSortBounds> = [],
+}
+
+/// Inspects Parquet footer `meta` for exact sort-order metadata and non-truncated per-RG bounds of `cols`.
+pub fn inspect_file_sort(meta: parquet.FileMetaData, cols: Vec<Column>) -> FileSortInfo {
+    let out = FileSortInfo {}
+    if cols.len() == 0 { return out }
+    out.leaves = resolve_columns(meta, DataFile { url: "", size: 0 }, ScanSpec { columns: cols.clone(), ranges: [] })
+    // Consensus sorting_columns across all non-empty row groups.
+    let consensus: Option<Vec<parquet.SortingColumn>> = .None
+    let consistent: bool = for g in 0..meta.row_groups.len() {
+        let rg: view parquet.RowGroup = meta.row_groups[g]
+        if rg.num_rows == 0 { continue }
+        if rg.sorting_columns.len() < cols.len() { break false }
+        let lead: Vec<parquet.SortingColumn> = [rg.sorting_columns[i] for i in 0..cols.len()]
+        if consensus is .Some(prev) {
+            if prev != lead { break false }
+        } else {
+            consensus = .Some(move lead)
+        }
+    } else { true }
+    if consistent { if consensus is .Some(sc) { out.sorting = move sc } }
+    // Compute exact null count per sort key column across all row groups.
+    for ci in 0..cols.len() {
+        let .Some(k) = out.leaves[ci] else { out.key_nulls.push(.None); continue }
+        let leaf: view parquet.LeafColumn = meta.leaves[k]
+        if leaf.levels == 0 {
+            out.key_nulls.push(.Some(0))
+            continue
+        }
+        if !meta.counts_nulls {
+            out.key_nulls.push(.None)
+            continue
+        }
+        let total_nulls: i64 = 0
+        let ok: bool = for g in 0..meta.row_groups.len() {
+            let rg: view parquet.RowGroup = meta.row_groups[g]
+            if rg.num_rows == 0 { continue }
+            let .Some(cm) = rg.columns[k].meta_data else { break false }
+            let .Some(st) = cm.statistics else { break false }
+            let .Some(nc) = st.null_count else { break false }
+            if nc < 0 { break false }
+            total_nulls += nc
+        } else { true }
+        out.key_nulls.push(if ok { .Some(total_nulls) } else { .None })
+    }
+    let .Some(k0) = out.leaves[0] else { return out }
+    let leaf0: view parquet.LeafColumn = meta.leaves[k0]
+    out.is_bytes = cols[0].kind == .Str
+    out.is_float = leaf0.phys_type is .Float | .Double
+    out.usable = !cols[0].wide && bounds_usable(leaf0, cols[0]) && (!out.is_bytes || leaf0.phys_type is .ByteArray)
+    if !out.usable { return out }
+    for g in 0..meta.row_groups.len() {
+        let rg: view parquet.RowGroup = meta.row_groups[g]
+        let rows: u64 = std.num.max(rg.num_rows, 0).to_u64()
+        let gb = GroupSortBounds { rows: rows }
+        if rows == 0 {
+            gb.nulls = .Some(0)
+            gb.nans = .Some(0)
+            gb.exact = true
+            out.groups.push(move gb)
+            continue
+        }
+        let .Some(cm) = rg.columns[k0].meta_data else { out.groups.push(move gb); continue }
+        let .Some(st) = cm.statistics else { out.groups.push(move gb); continue }
+        if leaf0.levels == 0 {
+            gb.nulls = .Some(0)
+        } else if meta.counts_nulls {
+            if st.null_count is .Some(nc) && nc >= 0 { gb.nulls = .Some(nc) }
+        }
+        gb.nans = if !out.is_float { .Some(0) } else { st.nan_count }
+        if gb.nulls == .Some(rows.to_i64()) {
+            gb.exact = true
+            out.groups.push(move gb)
+            continue
+        }
+        if !st.has_min_value || !st.has_max_value {
+            out.groups.push(move gb)
+            continue
+        }
+        if out.is_bytes {
+            // Mandatory safeguard: strings/bytes require explicit exact min & max flags (no truncated bounds).
+            if st.is_min_value_exact != .Some(true) || st.is_max_value_exact != .Some(true) {
+                out.groups.push(move gb)
+                continue
+            }
+            if std.slice.cmp(st.min_value, st.max_value) == .Greater {
+                out.groups.push(move gb)
+                continue
+            }
+            gb.lo_bytes = .Some(st.min_value.clone())
+            gb.hi_bytes = .Some(st.max_value.clone())
+            gb.exact = true
+            out.groups.push(move gb)
+            continue
+        }
+        if st.is_min_value_exact == .Some(false) || st.is_max_value_exact == .Some(false) {
+            out.groups.push(move gb)
+            continue
+        }
+        if ends_of(st.min_value, st.max_value, leaf0, false) is .Some((a, b)) && a <= b {
+            if out.is_float && (a == tabular.NAN_KEY || b == tabular.NAN_KEY) {
+                out.groups.push(move gb)
+                continue
+            }
+            gb.lo = .Some(a)
+            gb.hi = .Some(b)
+            gb.exact = true
+        }
+        out.groups.push(move gb)
+    }
+    out
+}
