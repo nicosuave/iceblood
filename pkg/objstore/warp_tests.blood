@@ -1,0 +1,119 @@
+/// Unit and property tests for budget-aware cost-model range coalescing (`WaRP`, arXiv:2610.29689).
+namespace objstore
+
+test "cost model merges gaps below alpha/beta and splits gaps above it" {
+    // 20 ms TTFB at 100 MB/s -> alpha_bytes = 2,000,000 bytes.
+    let budget = CoalesceBudget { alpha_ns: 20_000_000, bps: 100_000_000, max_len: 8_388_608 }
+    assert budget.alpha_bytes() == 2_000_000
+    let wanted: Vec<Range> = [
+        Range { off: 0, len: 100_000 },
+        Range { off: 1_500_000, len: 100_000 },     // gap 1.4 MB < 2.0 MB -> merge
+        Range { off: 4_000_000, len: 100_000 },     // gap 2.4 MB > 2.0 MB -> separate
+    ]
+    let p: ReadPlan = plan_reads_budget(wanted, budget)
+    assert p.offs == [0u64, 4_000_000]
+    assert p.lens == [1_600_000u64, 100_000]
+    assert p.waste == 1_400_000
+}
+
+test "DP partitioning beats greedy when max_len cap binds" {
+    // Four 400 KiB ranges separated by gaps (10K, 5K, 10K) with max_len = 1,000 KiB:
+    // Greedy smallest-gap merges R1+R2 (805K) leaving R0 and R3 isolated (3 requests).
+    // DP pairs (R0+R1) and (R2+R3) into 2 requests of 810K each.
+    let wanted: Vec<Range> = [
+        Range { off: 0, len: 400_000 },
+        Range { off: 410_000, len: 400_000 },
+        Range { off: 815_000, len: 400_000 },
+        Range { off: 1_225_000, len: 400_000 },
+    ]
+    let p: ReadPlan = plan_reads_cost(wanted, 500_000, 1_000_000, std.u64.MAX)
+    assert p.offs == [0u64, 815_000]
+    assert p.lens == [810_000u64, 810_000]
+    assert p.waste == 20_000
+}
+
+test "cost model never merges a gap only to split across max_len" {
+    // Greedy plan_reads with gap=512K, max_len=1M merges [0..100K] and [600K..2100K] into [0..2100K],
+    // then splits into 3 requests while downloading 500K of wasted gap bytes.
+    // plan_reads_cost keeps them separate: same 3 requests, 0 waste.
+    let wanted: Vec<Range> = [Range { off: 0, len: 100_000 }, Range { off: 600_000, len: 1_500_000 }]
+    let greedy: ReadPlan = plan_reads(wanted, 512_000, 1_000_000)
+    let warp: ReadPlan = plan_reads_cost(wanted, 512_000, 1_000_000, std.u64.MAX)
+    assert greedy.offs.len() == 3 && greedy.waste == 500_000
+    assert warp.offs.len() == 3 && warp.waste == 0
+}
+
+test "waste budget picks smallest gaps up to cap including ties" {
+    // Six 100K ranges with gaps: 20K, 50K, 50K, 50K, 200K.
+    // alpha = 500K, max_waste = 125K: merges 20K + two 50K gaps (waste 120K <= 125K) -> 3 requests!
+    let wanted: Vec<Range> = [
+        Range { off: 0, len: 100_000 },
+        Range { off: 120_000, len: 100_000 },
+        Range { off: 270_000, len: 100_000 },
+        Range { off: 420_000, len: 100_000 },
+        Range { off: 570_000, len: 100_000 },
+        Range { off: 870_000, len: 100_000 },
+    ]
+    let p: ReadPlan = plan_reads_cost(wanted, 500_000, 8_000_000, 125_000)
+    assert p.waste == 120_000
+    assert p.offs.len() == 3
+    for r in wanted { assert p.locate(r.off, r.len) is .Some(_) }
+}
+
+test "overlapping, duplicate, adjacent, unsorted and huge ranges coalesce cleanly" {
+    let wanted: Vec<Range> = [
+        Range { off: 200, len: 0 },
+        Range { off: 100, len: 50 },
+        Range { off: 120, len: 60 },   // overlaps 100..150 -> 100..180
+        Range { off: 180, len: 20 },   // adjacent -> 100..200
+        Range { off: 100, len: 50 },   // duplicate
+        Range { off: 1_000, len: 2_500 }, // > max_len (1000) -> 3 near-equal parts
+    ]
+    let p: ReadPlan = plan_reads_cost(wanted, 100, 1_000, 0)
+    assert p.waste == 0
+    assert p.offs.len() == 4
+    assert p.locate(100, 100) == .Some(0)
+    assert p.locate(1_000, 2_500) == .Some(100)
+}
+
+test "multi-part range absorbs tiny adjacent range when no extra request is added" {
+    // R1 is 1,040 bytes with max_len = 1,000 (2 parts of 520). R0 (100B, gap 10B) and R2 (100B, gap 10B)
+    // fit in the same 2 parts (span 1,260 <= 2,000), saving 2 GET requests for 20 bytes of waste.
+    let wanted: Vec<Range> = [
+        Range { off: 0, len: 100 },
+        Range { off: 110, len: 1_040 },
+        Range { off: 1_160, len: 100 },
+    ]
+    let p: ReadPlan = plan_reads_cost(wanted, 500, 1_000, std.u64.MAX)
+    assert p.offs.len() == 2 && p.waste == 20
+    for r in wanted { assert p.locate(r.off, r.len) is .Some(_) }
+}
+
+test "warp coalescer covers every wanted byte, respects waste cap, and never loses to greedy" {
+    for seed in 1u64..80 {
+        let random: std.Tape = std.tape.fresh(seed)
+        let want: Vec<Range> = []
+        let n: u64 = 1 + random.pick(24)
+        for _ in 0..n { want.push(Range { off: random.pick(20_000), len: 1 + random.pick(1_200) }) }
+        let alpha: u64 = random.pick(1_500)
+        let max_len: u64 = 200 + random.pick(3_000)
+        // Unconstrained: DP cost must be <= greedy plan_reads cost.
+        let warp_u: ReadPlan = plan_reads_cost(want, alpha, max_len, std.u64.MAX)
+        let greedy: ReadPlan = plan_reads(want, alpha, max_len)
+        assert warp_u.offs.len() * alpha + warp_u.waste <= greedy.offs.len() * alpha + greedy.waste
+        // Verify exact byte mapping for both unconstrained and budget-capped plans.
+        let cap: u64 = random.pick(2_000)
+        let warp_b: ReadPlan = plan_reads_cost(want, alpha, max_len, cap)
+        assert warp_b.waste <= cap
+        let buf: Vec<u64> = []
+        for i in 0..warp_b.offs.len() {
+            assert warp_b.ats[i] == buf.len()
+            for k in 0..warp_b.lens[i] { buf.push(warp_b.offs[i] + k) }
+        }
+        assert buf.len() == warp_b.total
+        for r in want {
+            let .Some(at) = warp_b.locate(r.off, r.len) else { assert false; return }
+            for k in 0..r.len { assert buf[at + k] == r.off + k }
+        }
+    }
+}

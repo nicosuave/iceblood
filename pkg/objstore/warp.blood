@@ -1,0 +1,255 @@
+/// Budget-aware cost-model range coalescing (`WaRP`, arXiv:2610.29689, upgrading R1).
+///
+/// Partitions sorted byte ranges into HTTP range requests minimizing `alpha * requests + beta * bytes`
+/// subject to a per-request span cap (`max_len`) and a global unrequested-byte budget (`max_waste`).
+/// Uses an O(N) monotonic-deque DP per threshold and Lagrangian binary search with ascending-gap
+/// tie-breaking when the waste budget binds.
+namespace objstore
+
+/// Cost-model parameters for [[plan_reads_budget]]: fixed per-request latency `alpha_ns`,
+/// transfer rate `bps` (`1 / beta`), maximum single-request span `max_len`, and total waste cap.
+@derive(Copy, Eq, Show)
+pub struct CoalesceBudget {
+    /// Fixed per-request latency (TTFB), in nanoseconds.
+    pub alpha_ns: u64,
+    /// Per-connection transfer throughput in bytes per second (`1 / beta`). 0 uses [[ASSUMED_BPS]].
+    pub bps: u64,
+    /// Maximum span of one coalesced request.
+    pub max_len: u64,
+    /// Hard upper bound on total unrequested gap bytes across the plan.
+    pub max_waste: u64 = std.u64.MAX,
+    /// Minimum break-even gap in bytes even when `alpha_ns` is small or unmeasured.
+    pub min_gap: u64 = 0,
+}
+
+/// Break-even gap in bytes (`alpha / beta`): a gap shorter than this costs less to transfer than
+/// an extra request's fixed latency.
+pub fn CoalesceBudget.alpha_bytes(b: CoalesceBudget) -> u64 {
+    let bps: u64 = if b.bps == 0 { ASSUMED_BPS } else { std.num.min(b.bps, 10_000_000_000) }
+    let us: u64 = std.num.min(b.alpha_ns / 1_000, 1_000_000)
+    let cost_bytes: u64 = us * (bps / 1_000) / 1_000
+    std.num.max(b.min_gap, cost_bytes)
+}
+
+/// Plans reads covering `wanted` using the [[CoalesceBudget]] cost model.
+pub fn plan_reads_budget(wanted: Vec<Range>, budget: CoalesceBudget) -> ReadPlan requires budget.max_len > 0 {
+    plan_reads_cost(wanted, budget.alpha_bytes(), budget.max_len, budget.max_waste)
+}
+
+/// Plans reads covering `wanted` minimizing `requests * alpha_bytes + waste_bytes`, subject to
+/// splitting spans above `max_len` without merging across unprofitable splits and keeping total
+/// gap waste at most `max_waste`.
+pub fn plan_reads_cost(wanted: Vec<Range>, alpha_bytes: u64, max_len: u64, max_waste: u64) -> ReadPlan requires max_len > 0 {
+    let (starts, ends): (Vec<u64>, Vec<u64>) = merge_overlapping(wanted)
+    let m: u64 = starts.len()
+    if m == 0 { return ReadPlan { offs: [], lens: [], ats: [], total: 0, waste: 0 } }
+    if m == 1 || alpha_bytes == 0 || max_waste == 0 {
+        return emit_plan(starts, ends, single_groups(m), max_len)
+    }
+    let gaps: Vec<u64> = prefix_gaps(starts, ends)
+    let total_span: u64 = ends[m - 1] - starts[0]
+    let eff_alpha: u64 = std.num.min(alpha_bytes, std.num.min(total_span + 1, 1_000_000_000_000))
+    // Guard against synthetic petabyte-scale spans overflowing signed DP costs.
+    if total_span > 1_000_000_000_000_000 { return plan_reads(wanted, std.num.min(alpha_bytes, max_waste), max_len) }
+    let (groups, waste): (Vec<(u64, u64)>, u64) = dp_partition(starts, ends, gaps, eff_alpha, max_len)
+    if waste <= max_waste { return emit_plan(starts, ends, groups, max_len) }
+    // Lagrangian binary search for the highest per-request penalty whose optimal DP stays within `max_waste`.
+    let lo: u64 = 0
+    let hi: u64 = eff_alpha
+    let best_groups: Vec<(u64, u64)> = single_groups(m)
+    let best_waste: u64 = 0
+    for _ in 0..24 {
+        if hi <= lo + 1 { break }
+        let mid: u64 = lo + (hi - lo) / 2
+        let (cand_groups, cand_waste): (Vec<(u64, u64)>, u64) = dp_partition(starts, ends, gaps, mid, max_len)
+        if cand_waste <= max_waste {
+            lo = mid
+            best_groups = move cand_groups
+            best_waste = cand_waste
+        } else {
+            hi = mid
+        }
+    }
+    let filled: Vec<(u64, u64)> = fill_budget(starts, ends, move best_groups, best_waste, eff_alpha, max_len, max_waste)
+    emit_plan(starts, ends, filled, max_len)
+}
+
+/// Sorts non-empty ranges and merges overlapping or adjacent intervals (zero waste).
+priv fn merge_overlapping(wanted: Vec<Range>) -> (Vec<u64>, Vec<u64>) {
+    let rs: Vec<Range> = [r for r in wanted if r.len > 0]
+    rs.sort_by { a, b => a.off.cmp(b.off) }
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    while i < rs.len() {
+        let s: u64 = rs[i].off
+        let e: u64 = s + rs[i].len
+        i += 1
+        while i < rs.len() && rs[i].off <= e {
+            e = std.num.max(e, rs[i].off + rs[i].len)
+            i += 1
+        }
+        starts.push(s)
+        ends.push(e)
+    }
+    (starts, ends)
+}
+
+priv fn prefix_gaps(starts: Vec<u64>, ends: Vec<u64>) -> Vec<u64> {
+    let m: u64 = starts.len()
+    let gaps: Vec<u64> = [0]
+    let acc: u64 = 0
+    for k in 1..m {
+        acc += starts[k] - ends[k - 1]
+        gaps.push(acc)
+    }
+    gaps
+}
+
+priv fn single_groups(m: u64) -> Vec<(u64, u64)> { [(i, i + 1) for i in 0..m] }
+
+priv fn parts_needed(span: u64, max_len: u64) -> u64 requires max_len > 0 {
+    if span == 0 { 0 } else { (span - 1) / max_len + 1 }
+}
+
+/// Maximum exact lookback within one connected component (where every gap < alpha).
+priv const DP_LOOKBACK: u64 = 256
+
+/// Exact DP partition minimizing `requests * alpha + waste`, handling both single-request groups
+/// (`span <= max_len`) and multi-part merged spans (`span > max_len` split into near-equal parts).
+/// Splits strictly at every gap >= `alpha` (where merging can never beat cutting) and keeps O(m)
+/// worst-case runtime via a bounded lookback plus component-start and 1-part monotonic-deque checks.
+priv fn dp_partition(starts: Vec<u64>, ends: Vec<u64>, gaps: Vec<u64>, alpha: u64, max_len: u64) -> (Vec<(u64, u64)>, u64) requires max_len > 0 {
+    let m: u64 = starts.len()
+    let dp: Vec<i64> = [0]
+    let prev: Vec<u64> = [0]
+    let dq: Vec<u64> = []
+    let head: u64 = 0
+    let comp_start: u64 = 0
+    let alpha_i: i64 = alpha.to_i64()
+    for i in 1..(m + 1) {
+        let idx: u64 = i - 1
+        let e_cur: u64 = ends[idx]
+        let g_cur: i64 = gaps[idx].to_i64()
+        // Any gap >= alpha can never be crossed by an optimal group.
+        if idx > 0 && starts[idx] - ends[idx - 1] >= alpha {
+            comp_start = idx
+            head = dq.len()
+        }
+        let fj: i64 = dp[idx] - g_cur
+        while dq.len() > head {
+            let back: u64 = dq[dq.len() - 1]
+            if dp[back] - gaps[back].to_i64() >= fj { let _ = dq.try_pop() } else { break }
+        }
+        dq.push(idx)
+        while head < dq.len() && e_cur - starts[dq[head]] > max_len { head += 1 }
+        // Start with the single-range transition (or 1-part monotonic-deque optimum).
+        let (best_cost, best_prev): (i64, u64) = if head < dq.len() {
+            let j: u64 = dq[head]
+            ((dp[j] - gaps[j].to_i64()) + alpha_i + g_cur, j)
+        } else {
+            let pp: u64 = parts_needed(e_cur - starts[idx], max_len)
+            (dp[idx] + (pp * alpha).to_i64(), idx)
+        }
+        // Check multi-part merged groups inside the current connected component.
+        let win_lo: u64 = if idx > comp_start + DP_LOOKBACK { idx - DP_LOOKBACK } else { comp_start }
+        for j in win_lo..idx {
+            let pp: u64 = parts_needed(e_cur - starts[j], max_len)
+            let cand: i64 = dp[j] + (pp * alpha).to_i64() + (g_cur - gaps[j].to_i64())
+            if cand < best_cost {
+                best_cost = cand
+                best_prev = j
+            }
+        }
+        if comp_start < win_lo {
+            let pp: u64 = parts_needed(e_cur - starts[comp_start], max_len)
+            let cand: i64 = dp[comp_start] + (pp * alpha).to_i64() + (g_cur - gaps[comp_start].to_i64())
+            if cand < best_cost {
+                best_cost = cand
+                best_prev = comp_start
+            }
+        }
+        dp.push(best_cost)
+        prev.push(best_prev)
+    }
+    let rev: Vec<(u64, u64)> = []
+    let cur: u64 = m
+    let waste: u64 = 0
+    while cur > 0 {
+        let p: u64 = prev[cur]
+        waste += gaps[cur - 1] - gaps[p]
+        rev.push((p, cur))
+        cur = p
+    }
+    let groups: Vec<(u64, u64)> = []
+    let k: u64 = rev.len()
+    while k > 0 {
+        k -= 1
+        groups.push(rev[k])
+    }
+    (groups, waste)
+}
+
+/// Tie-breaking pass when `max_waste` leaves spare budget after Lagrangian search (e.g. equal-sized gaps):
+/// merges remaining adjacent groups in ascending gap order while each merge strictly reduces request count
+/// and stays within `max_waste`.
+priv fn fill_budget(
+    starts: Vec<u64>, ends: Vec<u64>, move groups: Vec<(u64, u64)>, waste_so_far: u64, alpha: u64, max_len: u64, max_waste: u64,
+) -> Vec<(u64, u64)> requires max_len > 0 {
+    let n: u64 = groups.len()
+    if n <= 1 || waste_so_far >= max_waste { return groups }
+    let cands: Vec<(u64, u64)> = []
+    for i in 0..(n - 1) {
+        let gap: u64 = starts[groups[i + 1].0] - ends[groups[i].1 - 1]
+        if gap < alpha && gap <= max_waste - waste_so_far { cands.push((gap, i)) }
+    }
+    if cands.len() == 0 { return groups }
+    cands.sort_by { a, b => a.0.cmp(b.0) }
+    // Track contiguous merged group runs with `left_end[i]` / `right_end[i]` over `0..n`.
+    let left_end: Vec<u64> = [i for i in 0..n]
+    let right_end: Vec<u64> = [i for i in 0..n]
+    let waste: u64 = waste_so_far
+    for (gap, i) in cands {
+        if waste + gap > max_waste { break }
+        let l: u64 = left_end[i]
+        let r: u64 = right_end[i + 1]
+        let span_l: u64 = ends[groups[i].1 - 1] - starts[groups[l].0]
+        let span_r: u64 = ends[groups[r].1 - 1] - starts[groups[i + 1].0]
+        let span_both: u64 = ends[groups[r].1 - 1] - starts[groups[l].0]
+        if parts_needed(span_both, max_len) < parts_needed(span_l, max_len) + parts_needed(span_r, max_len) {
+            right_end[l] = r
+            left_end[r] = l
+            waste += gap
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        let r: u64 = right_end[i]
+        out.push((groups[i].0, groups[r].1))
+        i = r + 1
+    }
+    out
+}
+
+/// Converts grouped range indices `(a, b)` into a [[ReadPlan]], splitting spans above `max_len`
+/// into near-equal contiguous parts and computing exact gap waste.
+priv fn emit_plan(starts: Vec<u64>, ends: Vec<u64>, groups: Vec<(u64, u64)>, max_len: u64) -> ReadPlan requires max_len > 0 {
+    let p = ReadPlan { offs: [], lens: [], ats: [], total: 0, waste: 0 }
+    for (a, b) in groups {
+        let start: u64 = starts[a]
+        let end: u64 = ends[b - 1]
+        for k in (a + 1)..b { p.waste += starts[k] - ends[k - 1] }
+        let parts: u64 = parts_needed(end - start, max_len)
+        let at: u64 = start
+        for k in 0..parts {
+            let stop: u64 = start + (end - start) * (k + 1) / parts
+            p.offs.push(at)
+            p.lens.push(stop - at)
+            p.ats.push(p.total)
+            p.total += stop - at
+            at = stop
+        }
+    }
+    p
+}

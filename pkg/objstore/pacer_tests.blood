@@ -1,0 +1,219 @@
+/// Unit and deterministic simulation tests for the adaptive S3 token-bucket pacer (Polars #30102).
+namespace objstore
+
+test "pacer cuts dispatch rate to 70% on throttle with round-trip cooldown and non-zero floor" {
+    let p = Pacer {}
+    let t: u64 = 10_000_000_000
+    // Initial throttle at 100 req/s cuts to 70 req/s.
+    pacer_on_throttle(mut p, t, 100_000, 30_000_000)
+    assert p.active && p.rate_mrps == 70_000
+    // Another 503 inside the 50 ms cooldown does not cut again.
+    pacer_on_throttle(mut p, t + 20_000_000, 100_000, 30_000_000)
+    assert p.rate_mrps == 70_000
+    // Past cooldown (50 ms), cuts again to 70% -> 49 req/s.
+    pacer_on_throttle(mut p, t + 60_000_000, 100_000, 30_000_000)
+    assert p.rate_mrps == 49_000
+    // Sustained 503s never stall the rate to zero: bounded by MIN_RATE_MRPS.
+    for k in 1..40 {
+        pacer_on_throttle(mut p, t + k * 250_000_000, 100_000, 30_000_000)
+    }
+    assert p.active && p.rate_mrps == MIN_RATE_MRPS
+    // Even at the floor, tokens still refill smoothly.
+    let (g0, _): (u64, u64) = pacer_take(mut p, t + 40 * 250_000_000, 10)
+    assert g0 >= 1
+    let (g1, next_at): (u64, u64) = pacer_take(mut p, t + 40 * 250_000_000, 1)
+    assert g1 == 0 && next_at > t + 40 * 250_000_000
+    let (g2, _): (u64, u64) = pacer_take(mut p, next_at, 1)
+    assert g2 == 1
+}
+
+test "pacer ramps back up smoothly on clean responses and deactivates after sustained calm" {
+    let p = Pacer {}
+    let t: u64 = 10_000_000_000
+    pacer_on_throttle(mut p, t, 100_000, 20_000_000)
+    assert p.rate_mrps == 70_000
+    // Pre-cut in-flight completions within cooldown must not undo the cut.
+    pacer_on_success(mut p, t + 10_000_000, 20_000_000)
+    assert p.rate_mrps == 70_000
+    // Clean responses every 50 ms ramp rate smoothly without jumping in one step.
+    let prev: u64 = p.rate_mrps
+    let now: u64 = t + 60_000_000
+    for _ in 0..20 {
+        pacer_on_success(mut p, now, 20_000_000)
+        assert p.rate_mrps >= prev && p.rate_mrps <= prev + prev / 20 + 500
+        prev = p.rate_mrps
+        now += 50_000_000
+    }
+    assert p.rate_mrps > 85_000
+    // After 6 s of clean responses past peak, pacing turns itself off cleanly.
+    for _ in 0..120 {
+        pacer_on_success(mut p, now, 20_000_000)
+        now += 50_000_000
+    }
+    assert !p.active
+}
+
+test "pacer refill has no drift and refund restores unused tokens" {
+    let p = Pacer {}
+    let t: u64 = 5_000_000_000
+    pacer_on_throttle(mut p, t, 100_000, 20_000_000)
+    // Set rate to exactly 100 req/s (1 token every 10 ms) and drain initial token.
+    p.rate_mrps = 100_000
+    p.tokens_m = 0
+    p.last_refill_ns = t
+    // Advance in tiny 100 us steps for 10 ms: must yield exactly 1 token without rounding loss.
+    let now: u64 = t
+    for _ in 0..99 {
+        now += 100_000
+        let (g, _): (u64, u64) = pacer_take(mut p, now, 1)
+        assert g == 0
+    }
+    now += 100_000
+    let (g, _): (u64, u64) = pacer_take(mut p, now, 1)
+    assert g == 1
+    // Refunding 2 unused tokens makes them immediately available (up to burst).
+    pacer_refund(mut p, 2)
+    let (g2, _): (u64, u64) = pacer_take(mut p, now, 2)
+    assert g2 == 2
+}
+
+/// Deterministic simulated S3 server enforcing a request-rate limit (503 SlowDown above `max_rps`).
+priv struct ThrottledStore {
+    priv door: i32,
+    priv peers: Vec<Peer>,
+    priv max_rps: u64,
+    priv burst_m: u64,
+    priv tokens_m: u64,
+    priv last_ns: u64,
+    priv latency_ns: u64,
+    priv ok: u64 = 0,
+    priv refused: u64 = 0,
+    priv ready_at: Vec<u64>,
+}
+
+priv fn open_throttled(max_rps: u64, latency_ns: u64) -> ThrottledStore needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    let burst_m: u64 = std.num.max(max_rps / 10, 2) * 1_000
+    ThrottledStore {
+        door: std.sim.NetCtrl.listen(std.sys.SocketAddr.localhost(PORT), std.sys.ListenOptions { backlog: 128 })?,
+        peers: [], max_rps: max_rps, burst_m: burst_m, tokens_m: burst_m, last_ns: std.sim.ClockCtrl.peek_ns(),
+        latency_ns: latency_ns, ready_at: [],
+    }
+}
+
+priv fn throttled_admit(mut s: ThrottledStore, now: u64) -> bool {
+    if now > s.last_ns {
+        let dt_us: u64 = std.num.min((now - s.last_ns) / 1_000, 10_000_000)
+        let add_m: u64 = dt_us * s.max_rps / 1_000
+        if add_m > 0 {
+            s.tokens_m = std.num.min(s.tokens_m + add_m, s.burst_m)
+            s.last_ns = now
+        }
+    }
+    if s.tokens_m < 1_000 { return false }
+    s.tokens_m -= 1_000
+    true
+}
+
+priv fn throttled_turn(mut s: ThrottledStore) needs { std.sim.NetCtrl, std.sim.ClockCtrl } {
+    let now: u64 = std.sim.ClockCtrl.peek_ns()
+    while (try std.sim.NetCtrl.accept(s.door, true, now, false)) is .Ok(fd) {
+        s.peers.push(Peer { fd: fd, got: [], out: [], end: NEVER, closes: false, sent: 0 })
+        s.ready_at.push(0)
+    }
+    let i: u64 = 0
+    while i < s.peers.len() {
+        let alive: bool = true
+        loop {
+            match (try std.sim.NetCtrl.recv_chunk(s.peers[i].fd, 65536, now, std.sim.NetDecision {})) {
+                .Ok(b) => {
+                    if b.len() == 0 { alive = false; break }
+                    s.peers[i].got.append_copy(b)
+                }
+                .Err(e) => { if e.kind is .WouldBlock { break } else { alive = false; break } }
+            }
+        }
+        if alive {
+            let text: str = std.bytes.to_str(s.peers[i].got) ?? ""
+            if text.ends_with("\r\n\r\n") {
+                s.peers[i].got.clear()
+                let head: [u8] = std.bytes.of_str(text)
+                let (from, to): (u64, u64) = asked_range(header_value(head, "range") ?? "")
+                if throttled_admit(mut s, now) {
+                    s.ok += 1
+                    let body: Vec<u8> = [byte_of(0, k) for k in from..to]
+                    let h: str = "HTTP/1.1 206 Partial Content\r\nContent-Length: ${body.len()}\r\nContent-Range: bytes $from-${to - 1}/10000000\r\nETag: \"v0\"\r\n\r\n"
+                    let out: Vec<u8> = std.bytes.of_str(h)
+                    out.append_copy(body)
+                    s.peers[i].out = move out
+                } else {
+                    s.refused += 1
+                    s.peers[i].out = std.bytes.of_str("HTTP/1.1 503 Slow Down\r\nContent-Length: 0\r\n\r\n")
+                }
+                s.peers[i].sent = 0
+                s.ready_at[i] = now + s.latency_ns
+            }
+            if s.peers[i].sent < s.peers[i].out.len() && now >= s.ready_at[i] {
+                let p: view Peer = s.peers[i]
+                let n: u64 = std.sim.NetCtrl.send_chunk(p.fd, p.out[p.sent..p.out.len()].to_vec(), now, std.sim.NetDecision {}) ?? 0
+                s.peers[i].sent += n
+            }
+        }
+        if alive {
+            i += 1
+        } else {
+            std.sim.NetCtrl.close(s.peers[i].fd, now) ?? ()
+            let last: u64 = s.peers.len() - 1
+            s.peers[i] = s.peers[last].clone()
+            s.ready_at[i] = s.ready_at[last]
+            s.peers.truncate(last)
+            s.ready_at.truncate(last)
+        }
+    }
+}
+
+test "loop paces smoothly under sustained 503 rate limiting without collapsing" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(7), 16)?
+        defer (move l).close()
+        // Server enforces 50 req/s with 20 ms TTFB; 16 concurrent conns unpaced would blast ~800 req/s.
+        let s: ThrottledStore = open_throttled(50, 20_000_000)?
+        let total: u64 = 120
+        let t0: u64 = std.sys.Clock.now()
+        for k in 0..total { l.submit(k, PLACE, one_read(4096))? }
+        let done: u64 = 0
+        for _ in 0..500_000 {
+            throttled_turn(mut s)
+            if l.next(2)? is .Some(f) {
+                assert f.status == 0 && f.bytes.len() == 4096 && holds(f.bytes, 1000, 0)
+                done += 1
+                if done == total { break }
+            }
+        }
+        let elapsed_ns: u64 = std.sys.Clock.now() - t0
+        assert done == total && s.ok == total && l.stats.throttles > 0
+        // At 50 req/s theoretical minimum for 120 reads is 2.4 s; adaptive pacing sustains high
+        // throughput (< 5.0 s, > 24 req/s) without collapsing to the 4 req/s floor or retrying to death.
+        assert elapsed_ns < 5_000_000_000
+        assert s.refused < total
+    }
+}
+
+test "retry jitter and Retry-After stay separate from steady-state pacer" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sys.Dns.Memory, Pretend } {
+        let l: Loop = Loop.open(start(11), 4)?
+        defer (move l).close()
+        // First request gets 429 with Retry-After: 1s; second request succeeds right away.
+        let s: Fake = open_store([.Refuse { status: 429, wait: 1 }, .Serve, .Serve])?
+        l.submit(1, PLACE, one_read(1000))?
+        l.submit(2, PLACE, one_read(1000))?
+        let f1: Fetched = finish(mut l, mut s)?
+        let f2: Fetched = finish(mut l, mut s)?
+        assert f1.status == 0 && f2.status == 0 && l.stats.throttles == 1
+        // Request 2 must not have been forced to wait the 1 s Retry-After of request 1.
+        assert s.asks.len() == 3
+        let first_ok_gap: u64 = s.asks[1].at_ns - s.asks[0].at_ns
+        let retry_gap: u64 = s.asks[2].at_ns - s.asks[0].at_ns
+        assert first_ok_gap < 500_000_000
+        assert retry_gap >= 1_000_000_000 && retry_gap < 2_000_000_000
+    }
+}
