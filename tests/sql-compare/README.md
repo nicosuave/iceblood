@@ -73,6 +73,7 @@ python3 tests/sql-compare/fuzz.py ./iceblood 1 300
 - `unused_joins.py BIN SEED N`: left joins whose columns nothing reads, over inputs that are unique on the join key or not, and `DISTINCT` over both, against DuckDB.
 - `unread_values.py BIN SEED N`: counts of columns with and without nulls, also under outer joins, and `NOT LIKE` and `contains` over columns that nothing else reads, over Parquet files with and without dictionaries, against DuckDB.
 - `whole_quantiles.py BIN SEED N`: medians and quantiles over all rows, of sorted, skewed, repeated and missing values.
+- `counted_quantiles.py BIN SEED N`: medians and quantiles by group, of columns with few and many values, beside other aggregates and in `HAVING`, with and without `--without gather`.
 - `quantile_digits.py BIN SEED N`: `quantile_cont`, `median` and `mad` over many equal values, by groups, over all rows and over windows, which must equal DuckDB's to the last bit.
 - `near_shares.py BIN SEED N`: `approx_quantile`, which is exact by group, against its definition written out in DuckDB.
 - `wholes.py BIN SEED N`: totals over whole partitions below DISTINCT and groupings, against DuckDB. Says how many were computed as groupings.
