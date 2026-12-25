@@ -59,7 +59,7 @@ class Mixed(Table):
         except Exception as e:
             m = re.sub(r'\s+', ' ', f'{type(e).__name__} {e}')[:300]
             if who == 'ice': s.say('REFUSED', 'iceblood', f'{do if not callable(do) else what}: {m}'); raise RuntimeError(m)
-            w = 'write by ' + who; tables.TALLY[w, "can't"] += 1; tables.CANT[w, f"{what.split(' of ')[0]}: " + re.sub(r'[0-9a-f-]{20,}|\d{3,}|pool_\w+', '#', m)[:170]] += 1
+            w = 'write by ' + who; tables.TALLY[w, "can't"] += 1; tables.CANT[w, f"{s.name}, {what.split(' of ')[0]}: " + re.sub(r'[0-9a-f-]{20,}|\d{3,}|pool_\w+', '#', m)[:170]] += 1
             # Even so another reader has to find the table as it was. The statement may have been several commits.
             s.what += ' (failed)'; s.still = None; s.check(); return False
         for q in duck: D.execute(q.replace('{t}', s.name).replace('{pool}', 'pool_' + s.name))
