@@ -277,7 +277,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 
 | Name | Optimization |
 |---|---|
-| `ahead` | Footers of later scans are fetched beside the first |
+| `ahead` | Footers and first columns of later scans are fetched beside the first, and more columns of tables whose files' bounds say that join keys won't rule out any file |
 | `apart` | Each reader of a `WITH` query that only names or filters a table reads the table itself |
 | `bar` | The scan stops looking at rows that can't be among the first of an order |
 | `best-groups` | Only the first groups in the order of an aggregate are finalized in each partition of the merge |
