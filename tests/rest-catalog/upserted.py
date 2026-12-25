@@ -3,6 +3,8 @@ snapshot, by one or two columns, within partitions or not), rows, position delet
 another table in the place of one, or tag and expire snapshots. Queries read current and earlier snapshots, also while a commit is being made, and
 are compared with DuckDB. Checks what the server keeps: deleted keys to which later ones are added, and metadata on which it plans while it asks the
 catalog. Needs moto_server.
+With TWICE=8 tables also get data files that they have already, under another sequence number, which only queries and equality deletes handle.
+With V3=1 the tables have format version 3, so that iceblood's deletes are deletion vectors.
 With PLACES=1 the catalog is one of S3 Tables, whose metadata files are read by their ends, and are odd: see odd() in ../writes/rest_catalog.py."""
 import os, random, sys, threading, time, urllib.error, urllib.request, uuid
 import duckdb, pyarrow as pa, pyarrow.parquet as pq
@@ -14,7 +16,7 @@ from pyiceberg.table.snapshots import Operation, Snapshot, Summary
 from pyiceberg.table.update import AddSnapshotUpdate, AssertRefSnapshotId, SetSnapshotRefUpdate
 from pyiceberg.typedef import Record
 
-SEED, ROUNDS = int(sys.argv[2]), int(sys.argv[3])
+SEED, ROUNDS, V3 = int(sys.argv[2]), int(sys.argv[3]), bool(os.environ.get("V3"))
 R, db = random.Random(SEED), duckdb.connect()
 wrong = asked = made = raced = 0
 
@@ -23,6 +25,11 @@ class Deletes(ManifestWriterV2):
     def content(self): return ManifestContent.DELETES
     @property
     def _meta(self): return {**super()._meta, "content": "deletes"}
+
+
+def lineage(md):
+    """More ids than the snapshot has rows, which leaves a gap."""
+    return {"first_row_id": md.next_row_id or 0, "added_rows": 10**6} if V3 else {}
 
 
 class Table:
@@ -35,8 +42,9 @@ class Table:
         global made
         t.part, t.n, t.old, t.tags, t.key = R.random() < .4, t.n + 1, [], [], R.choice(["a::bigint", "a::bigint * 70000000000 - 900000000000000", "a::int"])
         t.cols, t.span, t.id = ["k", "w", "p", "v"], R.choice([3000, 60000, 300000]), 0
+        t.raw, t.off, t.odd = {}, [], set()
         made += 1
-        w.run(f"drop table if exists {t.name}; create table {t.name} (k {'int' if 'int' in t.key.split('::')[1] and 'big' not in t.key else 'bigint'}, w varchar, p int, v bigint){' partitioned by (p)' if t.part else ''}")
+        w.run(f"drop table if exists {t.name}; create table {t.name} (k {'int' if 'int' in t.key.split('::')[1] and 'big' not in t.key else 'bigint'}, w varchar, p int, v bigint){' partitioned by (p)' if t.part else ''}{V3 * " with ('format-version' = '3')"}")
         db.execute(f"create or replace table {t.name} as select 1::bigint k, ''::varchar w, 1::int p, 1::bigint v limit 0")
         t.insert(R.choice([5000, 80000]))
 
@@ -45,7 +53,7 @@ class Table:
         t.id += 1
         s, lo = R.randrange(10**6), R.choice([0, 0, 0, -50, t.span])
         db.execute(f"""create or replace temp table fresh as select case when hash(x, {s}, 1) % 50 = 0 then null else {t.key.replace('a::', 'a::hugeint::')} end::bigint k,
-          case when hash(x, {s}, 2) % 50 = 0 then null else {R.choice(["'w' || hash(x, %d, 3) %% %d" % (s, t.span), "'w' || a"])} end w, (hash(x, {s}, 4) % 3)::int p, x::bigint + {t.id * 1000000} v
+          case when hash(x, {s}, 2) % 50 = 0 then null else {R.choice(["'w' || hash(x, %d, 3) %% %d" % (s, t.span), "'w' || a"])} end w, (hash(x, {s}, 4) % 3)::int p, (x::bigint + {t.id * 1000000}) * 1000 v
           from (select range x, ({lo} + hash(range, {s}) % {R.choice([t.span, t.span, t.span // 50])})::bigint a from range({n})) r""")
 
     def add(t, col="k, w, p, v"):
@@ -80,6 +88,7 @@ class Table:
             schema = pa.schema([pa.field(t.cols[1] if c == "w" else c, pa.string() if c == "w" else pa.int32() if c == "p" or c == "k" and str(types["k"]) == "int" else pa.int64(), metadata={"PARQUET:field_id": str(ids[c])}) for c in cols])
             tab = rows.rename_columns(schema.names).cast(schema)
             path = f"{md.location}/data/{uuid.uuid4()}.parquet"
+            if not deletes: t.raw[path] = (f'raw{len(t.raw)}_{t.name}_{t.n}', part); db.register('now_', rows); db.execute(f'create or replace table {t.raw[path][0]} as select k::bigint k, w, p, v from now_')
             with io.new_output(path).create() as o: pq.write_table(tab, o, use_dictionary=R.random() < .6, row_group_size=R.choice([700, 100000]))
             return ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=sid, data_file=DataFile.from_args(content=DataFileContent.EQUALITY_DELETES if deletes else DataFileContent.DATA, file_path=path, file_format=FileFormat.PARQUET,
                 partition=Record(part) if t.part else Record(), record_count=len(tab), file_size_in_bytes=len(io.new_input(path)), **({"equality_ids": [ids[c] for c in cols]} if deletes else {})))
@@ -98,8 +107,40 @@ class Table:
             have.append(mw.to_manifest_file())
         path = f"{md.location}/metadata/snap-{sid}.avro"
         with ManifestListWriterV2(io.new_output(path), sid, now.snapshot_id if now else None, seq, "gzip") as lw: lw.add_manifests(have)
-        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id if now else None, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE if files[True] else Operation.APPEND), schema_id=md.current_schema_id)
+        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id if now else None, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE if files[True] else Operation.APPEND), schema_id=md.current_schema_id, **lineage(md))
         lake.commit_table(it, (AssertRefSnapshotId(ref="main", snapshot_id=now.snapshot_id if now else None),), (AddSnapshotUpdate(snapshot=s), SetSnapshotRefUpdate(ref_name="main", type="branch", snapshot_id=sid)))
+
+    def files(t, how):
+        """Takes a data file out of the table, puts one back that was, both at once, or adds one that is there a second time."""
+        it = lake.load_table(("default", t.name)); md, io = it.metadata, it.io
+        now, sid = md.current_snapshot(), R.getrandbits(62); seq = md.last_sequence_number + 1
+        if not now: return
+        ms = now.manifests(io); old = [e for m in ms for e in m.fetch_manifest_entry(io, discard_deleted=True)]
+        mine = [e for e in old if e.data_file.content == DataFileContent.DATA and e.data_file.file_path in t.raw and e.data_file.file_path not in t.odd]
+        out, add = [], []
+        if how in ("out", "again") and mine: out = [R.choice(mine)]
+        if how == "back" and t.off: add = [t.off.pop(R.randrange(len(t.off)))]
+        if how == "again": add = [e.data_file for e in out]
+        if how == "twice" and mine: add = [R.choice(mine).data_file]; t.odd.add(add[0].file_path)
+        if not out and not add: return
+        if how == "out": t.off.append(out[0].data_file)
+        have = []
+        # PyIceberg's writer would lose the places of deletion vectors.
+        if V3: have = [m for m in ms if m.content == ManifestContent.DELETES]
+        for content, cls in ((DataFileContent.DATA, ManifestWriterV2), (None, Deletes))[:1 if V3 else 2]:
+            keep = [e for e in old if (e.data_file.content == DataFileContent.DATA) == (content is not None) and not any(e is x for x in out)]
+            if not keep and not (content is not None and add): continue
+            with cls(md.spec(), md.schema(), io.new_output(f"{md.location}/metadata/{uuid.uuid4()}-m.avro"), sid, "gzip") as mw:
+                for e in keep: mw.existing(e)
+                if content is not None:
+                    for f in add: mw.add_entry(ManifestEntry.from_args(status=ManifestEntryStatus.ADDED, snapshot_id=sid, data_file=f))
+            have.append(mw.to_manifest_file())
+        path = f"{md.location}/metadata/snap-{sid}.avro"
+        with ManifestListWriterV2(io.new_output(path), sid, now.snapshot_id, seq, "gzip") as lw: lw.add_manifests(have)
+        s = Snapshot(snapshot_id=sid, parent_snapshot_id=now.snapshot_id, sequence_number=seq, timestamp_ms=max(int(time.time() * 1000), md.last_updated_ms + 1), manifest_list=path, summary=Summary(Operation.OVERWRITE), schema_id=md.current_schema_id, **lineage(md))
+        lake.commit_table(it, (AssertRefSnapshotId(ref="main", snapshot_id=now.snapshot_id),), (AddSnapshotUpdate(snapshot=s), SetSnapshotRefUpdate(ref_name="main", type="branch", snapshot_id=sid)))
+        for e in out: db.execute(f"delete from {t.name} where v in (select v from {t.raw[e.data_file.file_path][0]})")
+        for f in add: db.execute(f"insert into {t.name} (k, {t.cols[1]}, p, v) from {t.raw[f.file_path][0]}")
 
     def noted(t):
         """Keeps what is in the newest snapshot for later questions about it."""
@@ -111,13 +152,15 @@ class Table:
 
 
 def change(t):
-    kind = R.choice(["upsert"] * 9 + ["insert", "insert", "large", "delete", "delete", "update", "compact", "compact", "rename", "add", "replace", "back", "back", "tag", "tag", "expire"])
+    kind = R.choice(["upsert"] * 9 + ["insert", "insert", "large", "delete", "delete", "update", "compact", "compact", "rename", "add", "replace", "back", "back", "tag", "tag", "expire"] + ["file out", "file back", "file back", "file again", "file again", "widen"] * 2 + ["file twice"] * int(os.environ.get("TWICE", "0")))
+    # Position deletes reach only one of two entries of a file, on main too.
+    if t.odd and kind in ('delete', 'update'): kind = 'upsert'
     run = lambda q: (w.run(q.replace("T ", t.name + " ")), db.execute(q.replace("T ", t.name + " ")))
     if kind == "upsert": t.upsert()
     elif kind == "insert": t.insert(R.choice([1, 30]))
     elif kind == "large": t.insert(R.choice([3000, 50000]))
     elif kind == "delete": run("delete from T " + R.choice([f"where v % 97 = {R.randrange(97)}", f"where p = {R.randrange(3)} and v % 5 = 1", f"where k is null", f"where {t.cols[1]} like '%7{R.randrange(10)}'"]))
-    elif kind == "update": run("update T " + R.choice([f"set v = v + 1 where v % 211 = {R.randrange(211)}", f"set {t.cols[1]} = 'new' where v % 911 = 5", f"set k = k + 1 where v % 503 = 7"]))
+    elif kind == "update": run("update T " + R.choice([f"set v = v + 1 where v % 211 = {R.randrange(211)}", f"set {t.cols[1]} = 'new', v = v + 1 where v % 911 = 5", f"set k = k + 1, v = v + 1 where v % 503 = 7"]))
     elif kind == "compact": w.run(f"call system.rewrite_data_files(table => 'default.{t.name}'" + R.choice(["", ", options => map('rewrite-all', 'true')"]) + ")")
     elif kind == "rename":
         new = f"w{R.randrange(10**6)}"
@@ -131,7 +174,11 @@ def change(t):
         if not same: return kind
         s, name, _ = R.choice(same)
         w.run(f"call system.set_current_snapshot('default.{t.name}', {s})")
-        db.execute(f"create or replace table {t.name} as from {name}")
+        db.execute(f"create or replace table {t.name} as from {name}"); t.off = []
+        t.odd |= set(t.raw)
+    elif kind.startswith('file '): t.files(kind[5:])
+    elif kind == "widen":
+        if 'big' not in t.key: w.run(f'alter table {t.name} alter column k type bigint'); t.key = 'a::bigint'
     elif kind == "tag" and t.old:
         x = R.choice(t.old)
         w.run(f"alter table {t.name} create tag g{made} as of version {x[0]}"); t.tags.append((f"g{made}", x))
@@ -140,6 +187,8 @@ def change(t):
         left = {s.snapshot_id for s in lake.load_table(("default", t.name)).metadata.snapshots}
         gone.extend((t.name, x) for x in t.old if x[0] not in left)
         t.old = [x for x in t.old if x[0] in left]
+        # Files that were taken out are deleted now.
+        t.off = []
     return kind
 
 
@@ -154,7 +203,11 @@ def question(ts):
         if t.tags and R.random() < .5: tag, (s, name, cols) = R.choice(t.tags); a, b, text = f"{t.name} at (tag => '{tag}')", name, cols[1]
     x, i = o[0], R.randrange(t.span)
     some = R.choice(["", "", f" where p = {i % 3}", f" where v % 7 = {i % 7}", f" where {text} = 'w{i}'", f" where {text} < 'w4'", " where k is null", f" where k > {R.choice([0, i])}"])
-    q = R.choice([f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select p, count(*), count(distinct k), count(distinct {text}) from T{some} group by p",
+    key = R.choice(["k", text, "k", "k, " + text])
+    if R.random() < .3: some += (" and " if some else " where ") + R.choice([f"k between {i} and {i + t.span // 3}", f"k % 5 <> {i % 5}", f"{text} >= 'w5'", f"k in (select k from {x.name} where v % 9000 = 0)", f"k is not null", f"(k < {i} or {text} = 'w{i}')", f"{text} is not null"])
+    if R.random() < .35: q = R.choice([f"select {key}, v from T{some} order by {key.replace(',', ' desc nulls last,')} nulls first, v limit {R.choice([1, 20, 3000])}", f"select v from T{some} order by v limit 7", f"select count(*) from (select {key} from T{some} limit {R.choice([5, 2000])})",
+        f"select {key}, count(*), sum(v) from T{some} group by all order by all limit 30", f"select count(*), count(distinct k), count(distinct {text}) from T{some}", f"select count(*), sum(a.v) from (select * from T{some}) a, (select * from T) b where a.v = b.v and a.k = b.k"])
+    else: q = R.choice([f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select count(*), sum(v), max({text}), min(k) from T{some}", f"select p, count(*), count(distinct k), count(distinct {text}) from T{some} group by p",
                   f"select sum(v), count({text}) from T{some}", f"select v, k from T{some} order by v desc limit 5", f"select count(*), sum(q.v), sum(y.v) from (select * from T{some}) q join {x.name} y on q.k = y.k",
                   f"select count(*) from T{some}", f"select count(*), sum(v) from (select * from T{some}) q where k in (select k from {x.name} where p = 1)"])
     return q.replace("from T", f"from {a}"), q.replace("from T", f"from {b}")
@@ -188,7 +241,14 @@ with u.store() as at:
         for _ in range(ROUNDS):
             t = R.choice(ts)
             qs = [question(ts) for _ in range(3)]
-            for q, mine in qs: compare(q, truth(mine))
+            for q, mine in qs:
+                want = truth(mine)
+                compare(q, want)
+                if R.random() < .5:
+                    # Others at the same time, each with what the ones before have left behind.
+                    ths = [threading.Thread(target=compare, args=(q, want)) for _ in range(2)]
+                    for th in ths: th.start()
+                    for th in ths: th.join()
             if R.random() < .4:
                 # Asked while the change is made: the answer is that of before or after, and after it only the latter.
                 q = f"select count(*), sum(v), min(k) from {t.name}"

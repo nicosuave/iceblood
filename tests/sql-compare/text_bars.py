@@ -1,6 +1,7 @@
 # text_bars.py BIN SEED N: random ORDER BY text LIMIT n, MIN and MAX of text against DuckDB where many files, row groups and pages
 # start with the same string, so that which of them may be left out is about ties. Few or many strings, nulls, filters, offsets,
-# a second key, joins and unions.
+# a second key, joins and unions. One query in eight reads long URLs that nearly all differ, with little memory, so that workers drop
+# the strings of earlier row groups and number later ones anew.
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
 
@@ -17,8 +18,9 @@ for k in range(6):
         n = C([100, 9000, 60000])
         db.execute(f"COPY (SELECT i, i % 50 g, {text} s FROM range({f * 50000}, {f * 50000 + n}) t(i)) TO '{T}/t{k}/{f}.parquet' (ROW_GROUP_SIZE {C([2048, 10000, 122880])}{C(['', ', DICTIONARY_SIZE_LIMIT 1'])})")
     tables.append(f"'{T}/t{k}/*.parquet'")
-def query():
-    t = C(tables)
+os.mkdir(f'{T}/urls')
+db.execute(f"COPY (SELECT i, i % 50 g, 'https://a.b/' || lpad((hash(i // 3) % 100000000)::VARCHAR, 9, '0') || repeat('x', 40) s FROM range(1200000) t(i)) TO '{T}/urls/0.parquet' (ROW_GROUP_SIZE {C([60000, 122880])}, DICTIONARY_SIZE_LIMIT 200000)")
+def query(t):
     where = C(['', '', '', f'WHERE i % {C([2, 500])} = 1', "WHERE s > '2'", 'WHERE g < 7'])
     if R.random() < .3: return f"SELECT {C(['min', 'max'])}(s){C(['', '', ' FILTER (WHERE g = 3)'])} FROM {t} {where}"
     way = f"{C(['', ' DESC'])} NULLS {C(['FIRST', 'LAST'])}"
@@ -30,11 +32,13 @@ def query():
     return f'SELECT s FROM {t} {where} ORDER BY s{way} {limit}'
 bad = 0
 for _ in range(N):
-    q = query()
+    many = R.random() < .125
+    q = query(f"'{T}/urls/*.parquet'" if many else C(tables))
+    how = ['--no-init', '--workers', C(['1', '2']), '--memory', '200'] if many else []
     want = [['NULL' if v is None else str(v) for v in r] for r in db.execute(q).fetchall()]
-    p = subprocess.run([BIN, q], capture_output=True, text=True, timeout=120)
+    p = subprocess.run([BIN, *how, q], capture_output=True, text=True, timeout=120)
     got = list(csv.reader(io.StringIO(p.stdout)))[1:]
     got = [r or [''] for r in got if not (r and r[0].startswith('time_us='))]
     if p.returncode or got != want:
-        bad += 1; print('BAD', q, p.stderr[:300], got[:3], want[:3], len(got), len(want))
+        bad += 1; print('BAD', how, q, p.stderr[:300], got[:3], want[:3], len(got), len(want))
 print(f'{seed}: {N} queries, {bad} bad')
