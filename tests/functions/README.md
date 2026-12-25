@@ -37,6 +37,7 @@ under `iceblood-functions` in the temporary directory.
 | `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
 | `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
 | `written_types.py BINARY [--seed N] [--files N]` | Whole numbers of every width, `TIMETZ` and `TIME_NS` that `COPY` writes to Parquet, read back by both engines: types, rows, directories, and counts for filters at the types' limits. |
+| `copy_stats.py BINARY [--seed N] [--files N]` | What `COPY` with `RETURN_STATS` says of files of random nested rows with nulls and NaNs, also in directories: DuckDB says the same, and sizes are those of the files. |
 | `copy_options.py BINARY [--seed N] [--files N]` | `COPY` with random limits on row groups, pages and dictionaries, `PARQUET_VERSION`, `ORDER_BY`, `PARTITION_BY`, as Parquet, CSV and JSON: rows, order in each file and the size of row groups, checked by DuckDB. |
 | `repeated_names.py BINARY [--seed N] [--files N]` | Parquet files in which columns share a name, or are called like another's field: names, rows, filters and pairs of files. Needs `pyarrow`. |
 | `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |

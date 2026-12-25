@@ -99,12 +99,15 @@ COPY sales.orders FROM 'orders.parquet';
 | `field_ids` | Field ids of the columns: `'auto'` numbers them from 0, `{id: 1, s: {__duckdb_field_id: 2, x: 3}}` sets those of `id`, `s` and its field `x` |
 | `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
+| `return_stats` | Return a row for each file: `filename`, `count`, `file_size_bytes`, `footer_size_bytes`, `column_statistics` (for each column, list, map and struct a map of `num_values`, `null_count`, `min`, `max`, …), `partition_keys` and `extra_info` with `row_group_count`. Not for CSV or JSON |
+| `return_column_types` | Add a column `columns` with the name and type of each column of the query |
 | `write_empty_file` | Set `false` to skip writing a file when the query produces zero rows |
 
 ### Write behavior and memory limits
 
 - **Format**: Without a `format` option, targets ending in `.parquet` are written as Parquet, `.json`/`.jsonl`/`.ndjson` as JSON, and everything else as [CSV](csv.md#writing-csv-and-json-files-copy), as in DuckDB. Directories of Parquet files therefore need `FORMAT parquet`.
 - **Target semantics & atomicity**: When `partition_by` or a multi-file option is specified, the target is treated as a directory; otherwise it is a single file (overwritten if present). Files are written atomically. On failure, newly created files are cleaned up, though previously overwritten files remain replaced. `overwrite` deletes old files last and refuses to target an Iceberg table directory. `SIGINT`, `SIGTERM` and `SIGHUP` clean up too, spilled files included, but leave multipart uploads that were under way to the store's rule for incomplete ones.
+- **Inside `WITH`**: `WITH stats AS (COPY t TO 'f.parquet' (RETURN_STATS)) SELECT filename, count FROM stats` runs the `COPY` once, whether or not the query reads it. The clause has to come first in a query or in the query of another `COPY`, and copies run in the order in which they are written.
 - **Ordering and types**: Output row order is only guaranteed when the query specifies `ORDER BY`. Below window functions without one, rows are written in the order of the window (`PARTITION BY`, then `ORDER BY`) when a sample of 16,384 neighboring rows repeats more bytes that way, which dictionary pages and compression turn into smaller files. See [Data types](sql.md#data-types) for how each type is written.
 - **Integer columns of different widths**: Without `union_by_name`, every file is read with the types of the first one, and a later file with a value outside that range raises an error.
 - **Older timestamps**: `INT64` columns that have only the converted type `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`, which doesn't say what they are relative to, are read as `TIMESTAMP`, as in DuckDB.
