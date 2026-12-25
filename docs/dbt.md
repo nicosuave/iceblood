@@ -154,6 +154,6 @@ The settings apply when a table is created or replaced. For an incremental model
 - **Models**: Python models, materialized views, and models of type `function` aren't supported. `dbt clone` creates views, since Iceberg has no copies of tables that share files.
 - **Transactions**: A model is one commit or one transaction, but statements in hooks and in `run-operation` commit one by one.
 - **Servers**: A server has no temporary tables. Strategies that need one use a table called `<model>__dbt_tmp` in the same schema and drop it afterwards. `SET` in a `sql_header` isn't available.
-- **Folders**: Tables in a folder can't be renamed, and one transaction can change only one of them.
+- **Folders**: `dbt-iceblood` names tables without the database, `schema.table`. SQL written by hand should do the same, since iceblood 0.1 takes `iceberg.schema.table` only in some statements there. Tables in a folder can't be renamed, and one transaction can change only one of them.
 
 The adapter runs dbt's own test suite for adapters. See [tests/dbt](../tests/dbt/README.md) for the results and what is left out.
