@@ -5,6 +5,9 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 *Write* is about tables that iceblood writes, *read* about tables of others. Tests, all in this folder unless a path says otherwise:
 
 - `spec:name` is a check of `spec.py`, made on every table of `writes.py` (written by iceblood) and `foreign.py` (written by Spark, Trino, PyIceberg and Flink, then changed by iceblood).
+- `change:name` is a check of `history.py`, made on every pair of successive metadata files of those tables.
+- **mixed** is `mixed.py`: iceblood, Spark, Trino, PyIceberg and Flink change the same table in random turns, and all read it after each. It makes both kinds of checks too, and stands below only where the other two scripts don't reach.
+- **forbidden** is `crafted.py forbidden`: what the specification forbids writers is refused and leaves the metadata as it was.
 - **writes** and **foreign** are the rows: DuckDB, holding the same rows, says what each reader should have found.
 - **metadata**, **vectors**, **variants** and **duckdb** are `metadata_files.py`, `vectors.py`, `variants.py` and `duckdb_iceberg.py`.
 
@@ -19,9 +22,16 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | `geometry`, `geography` with CRS and edges | 3 | `../variant/geo.py` | duckdb |
 | Structs, lists and maps, with an id for each part | 1 2 3 | `spec:parquet.field-ids`, writes | foreign, `../nested` |
 | Ids are unique in a schema; `last-column-id` is the highest | 1 2 3 | `spec:schema.unique-field-ids`, `spec:metadata.last-column-id` | not checked, first one wins |
+| A new column gets an id that no schema had before | 1 2 3 | `change:new-field-ids` | does not apply |
+| Schemas never change once written | 1 2 3 | `change:schemas-stay` | does not apply |
 | `initial-default` and `write-default` | 3 | `spec:schema.v3-defaults`, writes | duckdb, `../nested/dflt.py` |
+| `initial-default` never changes, `write-default` may | 3 | `change:initial-default-stays`, mixed | mixed |
+| A new required column has both defaults, and neither is null | 3 | `change:new-required-has-default`, forbidden. Allowed without them while the table has no snapshot, so no row could miss the value | does not apply |
+| Defaults of `variant`, `geometry`, `geography` and `unknown` are null; none before version 3 | 2 3 | forbidden | not checked |
+| A required column may become optional; the reverse is not evolution | 1 2 3 | `change:required-only-relaxed`. `SET NOT NULL` is allowed after a scan that finds no null: `pkg/engine/alter_tests.blood` | read as optional |
+| Types of version 3 only in version 3 | 2 | forbidden, `spec:schema.v3-types` | duckdb |
 | Default of a struct's field where the struct is there | 3 | `pkg/scan` "a field added since has its default" | duckdb |
-| Promotions: int to long, float to double, wider decimal | 1 2 3 | writes | foreign, duckdb |
+| Promotions: int to long, float to double, wider decimal | 1 2 3 | writes, `change:promotion`; all others: forbidden | foreign, duckdb |
 | Promotion of `date` to `timestamp` and `timestamp_ns` | 3 | `pkg/tabular` "bounds from before a column of dates" | the same |
 | No promotion that changes a partition value | 1 2 3 | crafted, `pkg/engine/alter_tests.blood` | crafted: read all the same |
 | Columns are found by id after rename, reorder, drop, add of the same name | 1 2 3 | writes | foreign, duckdb |
@@ -36,8 +46,11 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 |---|---|---|---|
 | `next-row-id`, `first-row-id`, `added-rows` of table and snapshot | 3 | `spec:metadata.required`, `spec:snapshot.added-rows` | metadata |
 | `first_row_id` of data manifests, none for deletes | 3 | `spec:row-ids.manifests-have-one`, `spec:row-ids.no-deletes` | foreign |
+| A snapshot's `first-row-id` is the table's `next-row-id`, which then grows by at least the rows added | 3 | `change:first-row-id`, `change:next-row-id` | does not apply |
 | Existing files keep an explicit `first_row_id` | 3 | `spec:row-ids.existing-have-one` | foreign |
 | A changed row keeps `_row_id` and gets a new `_last_updated_sequence_number` | 3 | writes, foreign: Spark reads both before and after each statement | foreign, writes: `virtual` compares both columns, `filename` and `file_row_number` with Spark's metadata columns; `pkg/engine/virtual_columns_tests.blood` |
+| A row that is only moved, by compaction or beside a changed one, keeps both columns | 3 | `lineage` in `tables.py`: writes, foreign, mixed | foreign |
+| `next-row-id` starts at 0 on upgrade | 3 | `change:row-ids-start-at-0` | does not apply |
 | Upgraded tables: null until the first commit in version 3 | 3 | writes | foreign |
 
 ## Partitioning and sorting
@@ -50,6 +63,9 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Unknown transforms are ignored for filters | 1 2 3 | refused: crafted | crafted |
 | Transforms with several sources (`source-ids`) | 3 | not implemented, refused: crafted | crafted |
 | Partition fields have unique ids, at least 1000 | 2 3 | `spec:partition.field-ids`, `spec:partition.field-id-reuse` | foreign |
+| An equal spec is used again, not written twice, and an equal field keeps its id | 2 3 | `change:no-equal-spec`, `change:partition-field-ids` | does not apply |
+| Specs and sort orders never change once written | 1 2 3 | `change:specs-stay`, `change:orders-stay` | does not apply |
+| Transforms only of the types that have them, sources that are primitive and not inside lists or maps | 1 2 3 | forbidden | not checked |
 | Names are unique, in the whole history for Spark's sake | 1 2 3 | `spec:partition.unique-names`, `pkg/engine/alter_tests.blood` | does not apply |
 | Evolution: old files keep their spec | 1 2 3 | writes | foreign, duckdb |
 | Dropped source columns of old specs | 1 2 3 | writes | duckdb, metadata |
@@ -87,6 +103,10 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | `operation` fits what the snapshot did | 2 3 | `spec:snapshot.operation`, `-append`, `-delete` | does not apply |
 | Optional counts of a summary are right | 1 2 3 | `spec:snapshot.summary-counts` | crafted: false, not numbers, or left out |
 | Sequence numbers and times grow | 2 3 | `spec:snapshot.sequence-number-grows`, `spec:snapshot.time-grows` | does not apply |
+| A new snapshot has the next sequence number and an id that no other had | 2 3 | `change:next-sequence-number`, `change:snapshot-ids` | does not apply |
+| Snapshots never change once written; files of every one that is listed exist | 1 2 3 | `change:snapshots-stay`, `spec:snapshot.files-exist`, mixed: old snapshots are read again by iceblood and Spark until they expire | does not apply |
+| `table-uuid` never changes, `last-*` never go back, `format-version` only grows | 1 2 3 | `change:uuid`, `change:never-back`, `change:format-version`, forbidden | does not apply |
+| The snapshot log keeps its past, and loses what is before an expired snapshot | 1 2 3 | `change:snapshot-log`, `change:snapshot-log-kept` | does not apply |
 | `snapshot-log`, `metadata-log` | 1 2 3 | `spec:metadata.snapshot-log`, `spec:metadata.metadata-log` | duckdb: time travel |
 | Branches and tags, `main` is the current snapshot | 2 3 | `spec:refs.fields`, `spec:refs.tag-fields`, `spec:metadata.main-ref`, writes | duckdb, `../history` |
 | Retention: `min-snapshots-to-keep`, ages, unreferenced snapshots | 2 3 | `pkg/ledger/upkeep_model_tests.blood`, `../maintenance` | does not apply |
@@ -104,6 +124,7 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | New position deletes in version 3 are vectors | 3 | `spec:delete.v3-writes-vectors` | does not apply |
 | Vector blob: framing, checksum, Roaring layout, properties | 3 | `spec:vector.*`, `spec:puffin.*` | vectors: whole, and damaged in six ways |
 | One vector for a data file, of its partition, which replaces its delete files | 3 | `spec:delete.one-vector-per-file`, `spec:delete.vector-partition`, writes | foreign |
+| A vector goes when its data file goes | 3 | `spec:delete.no-vector-left-behind` | ignored |
 | Equality deletes apply to files with a lower sequence number, of the same partition or all | 2 3 | not written, compaction applies them: foreign; `spec:delete.equality-columns` | foreign (Flink), duckdb |
 | Equality deletes on columns dropped or promoted since, null equals null | 2 3 | does not apply | foreign, duckdb |
 | Equality deletes on `float`, `double` | 2 3 | does not apply | not allowed, refused: crafted |
@@ -114,7 +135,9 @@ Each requirement of [the table specification](https://github.com/apache/iceberg/
 | Requirement | Versions | Write | Read |
 |---|---|---|---|
 | Parquet: physical types, decimals by precision | 1 2 3 | `spec:parquet.types`, `spec:parquet.decimal-physical` | foreign, `parquet_files.py` |
+| A data file has all columns of the schema it is written with, nulls included | 1 2 3 | `spec:parquet.all-columns` | does not apply |
 | Parquet: files without ids need a name mapping | 1 2 3 | `../maintenance/adopt.py` | duckdb |
+| Tables of version 1 | 1 | changes are refused until the table is upgraded | foreign, mixed |
 | Avro data files, with their logical types and maps as arrays | 1 2 3 | not written | foreign |
 | ORC data files, `iceberg.id` and attributes | 1 2 3 | not written | foreign |
 | ORC times before 1970 with a fraction | 1 2 3 | not written | skipped: the format is ambiguous |
