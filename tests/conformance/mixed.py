@@ -7,7 +7,7 @@ statistics, expiry, rollback, a branch that is written to and then becomes main,
 `spec.py` and `history.py` check files and metadata against the specification, and states from before are read again until they expire.
 What an engine can't do is counted apart and leaves the table as it was; what iceblood can't is a fault. Without names it runs as up to four processes.
 """
-import random, re, sys, time
+import random, re, sys, time, traceback
 SEED, STEPS = (int(x) for x in (sys.argv[2:4] + ['1', '40'][len(sys.argv[2:4]):])); HOW = sys.argv[2:4]; sys.argv[2:4] = []
 import tables
 from tables import FLINK_TYPES, TRINO_TYPES, Table, in_parts
@@ -55,10 +55,13 @@ class Mixed(Table):
     def both(s, who, what, do, *duck, still=None):
         """`do` is what `who` runs, a statement, several or a function. The same change goes to DuckDB if it worked."""
         s.what = f'{s.count} {who}: {what}'; s.still = still
+        with open(L.W + '/steps.txt', 'a') as f: print(s.name, s.what, do if not callable(do) else '', file=f)
         try: do() if callable(do) else [s.run(who, q) for q in ([do] if isinstance(do, str) else do)]
         except Exception as e:
             m = re.sub(r'\s+', ' ', f'{type(e).__name__} {e}')[:300]
             if who == 'ice': s.say('REFUSED', 'iceblood', f'{do if not callable(do) else what}: {m}'); raise RuntimeError(m)
+            # What an engine doesn't know it refuses. When it fails within, that may be over something iceblood wrote.
+            if re.search('GENERIC_INTERNAL_ERROR|NullPointerException|ClassCastException|IndexOutOfBounds', m): s.say('REFUSED', who, f'{do if not callable(do) else what}: {m}'); return False
             w = 'write by ' + who; tables.TALLY[w, "can't"] += 1; tables.CANT[w, f"{s.name}, {what.split(' of ')[0]}: " + re.sub(r'[0-9a-f-]{20,}|\d{3,}|pool_\w+', '#', m)[:170]] += 1
             # Even so another reader has to find the table as it was. The statement may have been several commits.
             s.what += ' (failed)'; s.still = None; s.check(); return False
@@ -241,7 +244,7 @@ class Mixed(Table):
         there = {x['snapshot-id'] for x in s.meta['snapshots']}; s.old = [o for o in s.old if o[0] in there]; names = s.names
         for i, n, _, _ in s.old[-3:]:
             # An older snapshot has the columns of its own time.
-            s.names = [r[0] for r in D.execute(f'describe {n}').fetchall()]; want = s.text(n); out = f'{L.W}/old.parquet'; what = s.what; s.what += f', snapshot {i} of before'
+            s.columns = tables.columns(n); s.names = [c for c, _ in s.columns]; want = s.text(n); out = f'{L.W}/old.parquet'; what = s.what; s.what += f', snapshot {i} of before'
             try: L.ice(f"copy (select {', '.join(s.names)} from d.{s.name} version as of {i}) to '{out}' (format parquet)"); s.compare('iceblood', f"'{out}'", want)
             except RuntimeError as e: s.say('REFUSED', 'iceblood', str(e))
             try: D.register('spark_rows', L.S.sql(f"select {', '.join(s.names)} from d.{s.name} version as of {i}").toArrow()); s.compare('Spark', 'spark_rows', want)
@@ -280,5 +283,5 @@ class Mixed(Table):
 kinds = in_parts(__file__, list(KINDS), HOW or [str(SEED), str(STEPS)]); L, P, T, D = tables.start(); began = time.time(); F = Flink(L.uri) if any(k.startswith('flink') for k in kinds) else None
 for kind in kinds:
     try: Mixed(kind, *KINDS[kind]).life()
-    except RuntimeError as e: tables.TALLY['stopped early', 'WRONG'] += 1; tables.BAD.append((kind, '', '', '')); print(f'STOPPED {kind}: {str(e)[:700]}', flush=True)
+    except Exception as e: tables.TALLY['stopped early', 'WRONG'] += 1; tables.BAD.append((kind, '', '', '')); print(f'STOPPED {kind}: {str(e)[:700] if isinstance(e, RuntimeError) else traceback.format_exc()}', flush=True)
 print('seed', SEED); tables.end(began)
