@@ -418,7 +418,7 @@ SELECT * FROM table_changes('orders.branch_dev', identifier_columns => ['id']);
 CALL system.create_changelog_view(table => 'orders', options => map('start-snapshot-id', '5781947118336215154'));
 ```
 
-- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`.
+- Returns table columns plus `_change_type` (`INSERT`, `DELETE`, or `UPDATE_BEFORE`/`UPDATE_AFTER`), `_change_ordinal` (0-based snapshot step), and `_commit_snapshot_id`. A table column with any of these three names, ignoring case, makes `table_changes` fail.
 - Ranges are half-open: `(start_snapshot_id, end_snapshot_id]` (defaulting to current snapshot if end is omitted). Compaction and file-rewrite snapshots are skipped.
 - `net_changes => true` cancels out rows inserted and deleted within the range.
 - `identifier_columns => [...]` pairs a single `DELETE` and `INSERT` with matching key values in the same snapshot into `UPDATE_BEFORE` / `UPDATE_AFTER` (ambiguous multi-row matches remain `DELETE`/`INSERT`).
