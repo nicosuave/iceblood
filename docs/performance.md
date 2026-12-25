@@ -288,7 +288,7 @@ The number of concurrent bulk reads adapts to the link, between 8 and 256 connec
 | `fewer-keys` | Group keys computed from other keys are computed after grouping |
 | `fuse` | Totals over the same tables, and groupings by the same keys that are joined on them, are computed in one scan |
 | `gather` | Lists of the rows of each group are stretches of the sorted rows, and aren't written as bytes. Structs aren't either, to group by them |
-| `id-keys` | UUIDs in the keys of a `GROUP BY` are numbers of 128 bits |
+| `id-keys` | UUIDs and texts of up to 15 bytes in the keys of a `GROUP BY` are numbers of 64 or 128 bits |
 | `id-texts` | Counts distinct short texts, and UUIDs stored as text, as numbers of 64 or 128 bits |
 | `joined-winners` | The first rows of an order are found before their other columns are read, over a join |
 | `kept-sides` | A limit over left joins also limits their left side |

@@ -1,4 +1,5 @@
-"""short_texts_speed.py BIN [OPTIONS...]: count(DISTINCT t) of texts of up to 15 bytes, in DuckDB and with and without `id-texts`.
+"""short_texts_speed.py BIN [OPTIONS...]: count(DISTINCT t) and GROUP BY t for texts of up to 15 bytes, in DuckDB and
+with and without `id-texts` and `id-keys`.
 
 Makes 10 million payments of 2.4 million users as Parquet in a temporary directory (about 500 MB) and runs each query seven times in one
 process, so all but the first read cached pages. OPTIONS go to iceblood. Prints medians without the first run in milliseconds, and fails
@@ -23,6 +24,9 @@ CASES = {
                                       'c as (select w, sum(i) s from {t} ' + RANGES + " where kind = 'k2' group by w) select w, n, c, s from a join b using (w) join c using (w) order by w",
     '12 bytes': 'select count(distinct name) from {t}',
     '12 bytes, by kind': 'select kind, count(distinct name) from {t} group by kind order by kind',
+    'groups of decimals': 'select count(*), max(c) from (select num, count(*) c from {t} group by num)',
+    'most frequent decimals': 'select num, count(*) c from {t} group by num order by c desc, num limit 10',
+    'groups of 12 bytes': 'select count(*), max(c) from (select name, count(*) c from {t} group by name)',
 }
 
 with tempfile.TemporaryDirectory() as d:
@@ -51,6 +55,6 @@ with tempfile.TemporaryDirectory() as d:
 
     for name, query in CASES.items():
         q = query.format(t=f"'{d}/*.parquet'")
-        (old, a), (new, b), (duck, c) = ours(q, '--without', 'id-texts'), ours(q), theirs(q)
+        (old, a), (new, b), (duck, c) = ours(q, '--without', 'id-texts,id-keys'), ours(q), theirs(q)
         if not a == b == c: sys.exit(f'{name}: {a[:3]} {b[:3]} {c[:3]}')
         print(f'{name:32} without {old:6.0f}   with {new:6.0f}   DuckDB {duck:6.0f} ms', flush=True)
