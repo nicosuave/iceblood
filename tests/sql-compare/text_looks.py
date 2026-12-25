@@ -1,5 +1,5 @@
 """Random conditions over several text columns against DuckDB: most of them drop nearly all rows by one column, so that the pages of
-the others are read late or not at all. Also equality, prefixes and ranges with texts of the table, `length`, `=` and `<>` of texts without a dictionary, in ASCII and beyond, with nulls:
+the others are read late or not at all. Also equality, prefixes and ranges with texts of the table, `length`, `strlen`, `=` and `<>` of texts without a dictionary, in ASCII and beyond, with nulls:
 python3 tests/sql-compare/text_looks.py BIN SEED N"""
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
@@ -49,6 +49,8 @@ for _ in range(N):
         f"select count({x}), count({y}), count(distinct g) from t where {where}",
         f"select g, count({x}), count({y}) from t where i % 5 < 3 group by g order by g",
         f"select sum(length({x})), count(*) filter ({x} = ''), count(*) filter ({y} <> '') from t where {where}",
+        f"select g, sum(strlen({x})), max(strlen({x})), count(*) filter ({x} <> '') from t where {where} group by g order by g",
+        f"select avg(strlen({x})), min(strlen({x})), max({rnd.choice(['length', 'strlen', 'upper'])}({y})) from t where {where}",
     ]).replace('from t', f"from '{place}'")
     want = [['NULL' if v is None else str(v) for v in r] for r in con.execute(q).fetchall()]
     for more in ([], ['--without', 'screen']):
