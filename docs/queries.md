@@ -278,7 +278,7 @@ Ranks, running totals, `lag` and `lead` also work over partitions larger than me
 
 ## Subqueries and CTEs
 
-Subqueries can be scalar, or used with `EXISTS`, `IN`, `ANY`, and `ALL`, and can refer to the outer query. `ARRAY(SELECT ...)` collects one into a list. A `WITH` clause names subqueries:
+Subqueries can be scalar, or used with `EXISTS`, `IN`, `ANY`, and `ALL`, and can refer to the outer query. `ARRAY(SELECT ...)` collects one into a list. A `WITH` clause names subqueries. One that is never read is parsed but not bound, so its tables needn't exist:
 
 ```sql
 WITH totals AS (SELECT customer, sum(total) AS total FROM orders GROUP BY customer)
@@ -514,6 +514,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 
 ## Other syntax
 
+- **Names**: matched ignoring case, quoted or not. If no table, view, or namespace is stored under the name as written, the only one that differs in case is used, so `FROM orders` finds `"Orders"`. This lookup lists the namespace, and only happens when the exact name isn't found. A folder can't hold two tables whose names differ only in case; in a catalog that allows it, the exact name wins.
 - **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).

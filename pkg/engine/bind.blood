@@ -197,6 +197,8 @@ priv struct Binder {
     priv zone: str = "",
     /// Whether its `lambda_syntax` takes `x -> body`.
     priv arrows: bool = false,
+    /// Whether ORDER BY and DISTINCT ON may have constants.
+    priv literals: bool = false,
     /// See [[count_of_table]].
     priv marks: Vec<RowMark> = [],
 }
@@ -265,8 +267,9 @@ priv fn bind_query(mut b: Binder, q: sql.Query, alone: bool = false) -> (Plan, V
     step(mut b)?
     if q.zone.len() > 0 { b.zone = q.zone.clone() }
     if q.arrows { b.arrows = true }
+    if q.literals { b.literals = true }
     b.scopes.push(empty_scope())
-    bind_with(mut b, q.with)?
+    bind_with(mut b, read_with(q))?
     b.shows = q.order.len() == 0 && (b.scopes.len() == 2 || q.limit.len() + q.offset.len() > 0 || alone) && q.body is .Select { .. }
     let (plan, output) = bind_body(mut b, q.body, q.order)?
     plan = limited(mut b, plan, q)?
@@ -333,7 +336,7 @@ priv fn bind_recursion(mut b: Binder, c: sql.Cte, around: Vec<u64>) -> (Plan, Ve
     let .Set { all, left, right, named, .. } = q.body else { fail wrong("${c.name} isn't recursive") }
     if named { fail unsupported("UNION BY NAME in a query that reads itself") }
     b.scopes.push(empty_scope())
-    bind_with(mut b, q.with)?
+    bind_with(mut b, read_with(q))?
     let (first, bo) = bind_body(mut b, left, [])?
     let base: Plan = if first.outer_columns().len() == 0 { independent(mut b, first)? } else { move first }
     if c.columns.len() > bo.len() { fail wrong("${c.name} names more columns than its query returns") }
@@ -685,7 +688,11 @@ priv fn ordinal(e: sql.Expr, n: u64, clause: str) -> Option<u64> fails { exec.Er
 }
 
 /// Fails for a literal that isn't a column's number: it orders nothing, and is likely an argument in the wrong place.
-priv fn refuse_constant(e: sql.Expr, clause: str) fails { exec.Error } { if e is .Text { .. } | .Bool(_) | .Null { fail wrong("$clause takes a column, a position or an expression. A constant has no effect there") } }
+priv fn refuse_constant(b: Binder, e: sql.Expr, clause: str) fails { exec.Error } {
+    if b.literals { return }
+    let none: bool = e is .Text { .. } | .Bool(_) | .Null || e is .Number { text } && (text.contains(".") || text.contains("e") || text.contains("E"))
+    if none { fail wrong("$clause takes a column, a position or an expression. A constant has no effect there, unless order_by_non_integer_literal is true") }
+}
 
 /// `ORDER BY t.x` of a set operation, as the name or place of the output that one of its queries reads from `t.x`. The same for
 /// a name that only a later one of them gives the output, and for an expression that is an item of one.
@@ -694,8 +701,9 @@ priv fn by_output(body: sql.Body, o: sql.OrderItem) -> sql.OrderItem {
         let place: u64 = output_like(body, o) ?? return o.clone()
         return sql.OrderItem { expr: .Number { text: "${place + 1}" }, ..o.clone() }
     }
-    let .Column { path, .. } = o.expr else { return o.clone() }
+    let .Column { path, at } = o.expr else { return o.clone() }
     if path.len() < 2 { return o.clone() }
+    if starts_with_all(body, path[path.len() - 2]) { return sql.OrderItem { expr: .Column { path: [path[path.len() - 1].clone()], at: at }, ..o.clone() } }
     let found: sql.Expr = output_reading(body, path, false) ?? return o.clone()
     sql.OrderItem { expr: move found, ..o.clone() }
 }
@@ -726,17 +734,20 @@ priv fn output_like(body: sql.Body, o: sql.OrderItem) -> Option<u64> {
 
 priv fn output_reading(body: sql.Body, path: Vec<str>, by_name: bool) -> Option<sql.Expr> {
     match body {
-        .Set { named, left, right, .. } => match output_reading(left, path, by_name || named) {
-            .Some(e) => .Some(e.clone()),
-            .None => output_reading(right, path, by_name || named),
-        },
+        .Set { named, left, right, .. } => {
+            let (first, then): (Option<sql.Expr>, Option<sql.Expr>) = (output_reading(left, path, by_name || named), output_reading(right, path, by_name || named))
+            // The two sides may give it different names, and so make two columns of it.
+            if named && first is .Some(.Column { path: a, .. }) && then is .Some(.Column { path: z, .. }) && !std.text.eq_ignore_ascii_case(a[0], z[0]) { return .None }
+            if first is .Some(_) { first } else { then }
+        }
         .Select { select } => {
             for i in 0..select.items.len() {
                 let item: sql.SelectItem = select.items[i].clone()
                 let .Column { path: reads, at } = item.expr else { continue }
-                if reads.len() != path.len() { continue }
-                let equal: bool = true
-                for k in 0..path.len() { if !std.text.eq_ignore_ascii_case(reads[k], path[k]) { equal = false } }
+                // A column without its table is that of `path` if the table is one of those read.
+                let (n, m): (u64, u64) = (reads.len(), path.len())
+                let equal: bool = n == m || n == 1 && called_so(select.from, path[m - 2])
+                for k in 1..std.num.min(n, m) + 1 { if !std.text.eq_ignore_ascii_case(reads[n - k], path[m - k]) { equal = false } }
                 if !equal { continue }
                 if by_name { return .Some(sql.Expr.Column { path: [if item.alias.len() > 0 { item.alias.clone() } else { reads[reads.len() - 1].clone() }], at: at }) }
                 // Before a `*` the place isn't known.
@@ -747,6 +758,29 @@ priv fn output_reading(body: sql.Body, path: Vec<str>, by_name: bool) -> Option<
         }
         _ => .None,
     }
+}
+
+/// Whether the first query of `body`, which names the output, is all columns of the one table `name`.
+priv fn starts_with_all(body: sql.Body, name: str) -> bool {
+    match body {
+        .Set { left, .. } => starts_with_all(left, name),
+        .Select { select } => select.items.len() == 1 && select.from.len() == 1 && select.items[0].expr is .Star { rename, .. } && rename.len() == 0 && !(select.from[0] is .Join { .. }) && called_so(select.from, name),
+        _ => false,
+    }
+}
+
+/// Whether one of the tables `from` goes by `name`.
+priv fn called_so(from: Vec<sql.TableRef>, name: str) -> bool {
+    for t in from {
+        let same: bool = match t {
+            .Table { path, alias, .. } => std.text.eq_ignore_ascii_case(if alias.len() > 0 { alias } else { path[path.len() - 1] }, name),
+            .Derived { alias, .. } | .Function { alias, .. } => std.text.eq_ignore_ascii_case(alias, name),
+            .Join { left, right, .. } => called_so([left.clone(), right.clone()], name),
+            _ => false,
+        }
+        if same { return true }
+    }
+    false
 }
 
 /// Sorts a query whose own columns are all there is to sort by.
@@ -766,6 +800,7 @@ priv fn order_outputs(mut b: Binder, p: Plan, out: Vec<Output>, by: Vec<sql.Orde
             keys.push(sort_key(b, out[k].id, o)?)
             continue
         }
+        refuse_constant(b, o.expr, "ORDER BY")?
         let x: exec.Ex = if collated_place(o.expr, out.len())? is .Some((k, name)) { collate(b, col(b, out[k].id), name)? } else { bind_expr(mut b, o.expr)? }
         if x.op == .Col {
             keys.push(sort_key(b, x.v.to_u64(), o)?)
@@ -1069,7 +1104,10 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
     b.calls.push(new_calls("UNNEST"))
     let lists: Vec<exec.Ex> = bind_all(mut b, args)?
     b.calls.truncate(b.calls.len() - 1)
-    if b.pending.len() > waiting { fail unsupported("a subquery that uses the outer row in UNNEST") }
+    // Subqueries over the row that is unnested are joined to it first.
+    let from: Plan = left.clone()
+    for a in b.pending[waiting..b.pending.len()].to_vec() { from = attach(from, a) }
+    b.pending.truncate(waiting)
     let top: u64 = b.scopes.len() - 1
     for c in b.scopes[top].columns {
         for e in lists { if c.unread.len() == 0 && !mine.contains(c.id) && e.touches([c.id]) { fail at_error(at, "UNNEST can only use tables on its own side of a join") } }
@@ -1081,13 +1119,13 @@ priv fn bind_unnest(mut b: Binder, left: Plan, mine: Vec<u64>, t: sql.TableRef, 
         made.push(Output { id: new_column(mut b, name, typ), name: name.clone() })
     }
     if ordinal { made.push(Output { id: new_column(mut b, "ordinality", .Int), name: "ordinality" }) }
-    if left is .One && !keep && !ordinal && lists.len() == 1 {
+    if from is .One && !keep && !ordinal && lists.len() == 1 {
         if long_series(mut b, lists[0], made[0].id)? is .Some(p) {
             add_columns(mut b, name, made, columns)?
             return p
         }
     }
-    let plan = Plan.Unnest { input: left.clone(), lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
+    let plan = Plan.Unnest { input: move from, lists: move lists, ids: [o.id for o in made], place: ordinal, keep: keep }
     if rows is .Some(_) {
         // Each field of the row is a column, before the number of the row if that is asked for.
         let row: exec.Ex = col(b, made[0].id)
@@ -1818,7 +1856,7 @@ priv fn bind_select(mut b: Binder, s: sql.Select, by: Vec<sql.OrderItem>) -> (Pl
     for o in order { sort.push(order_expr(mut b, o.expr, items, exprs)?) }
     // What DISTINCT ON names comes after these.
     for e in on {
-        refuse_constant(e, "DISTINCT ON")?
+        refuse_constant(b, e, "DISTINCT ON")?
         sort.push(order_expr(mut b, e, items, exprs)?)
     }
     let calls: Calls = b.calls[b.calls.len() - 1].clone()
@@ -2054,7 +2092,7 @@ priv fn finish_select(mut b: Binder, input: Plan, unique: bool, items: Vec<sql.S
 /// An `ORDER BY` item: a position, a selected name, or an expression of its own.
 priv fn order_expr(mut b: Binder, e: sql.Expr, items: Vec<sql.SelectItem>, exprs: Vec<exec.Ex>) -> exec.Ex fails { exec.Error } {
     if ordinal(e, items.len(), "ORDER BY")? is .Some(k) { return exprs[k].clone() }
-    refuse_constant(e, "ORDER BY")?
+    refuse_constant(b, e, "ORDER BY")?
     if collated_place(e, items.len())? is .Some((k, name)) { return collate(b, exprs[k], name)? }
     if e is .Column { path, .. } && path.len() == 1 {
         // The last of several aliases counts, as in DuckDB, and any before a column's own name.
