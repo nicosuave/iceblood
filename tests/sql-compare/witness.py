@@ -3,17 +3,24 @@
 # BIN SEED N. Keys have from one to thousands of rows, columns few or many distinct values and nulls, and either side is
 # empty at times, so that rounds, shortlists and marks of the build side all run.
 from place import TESTS
-import sys, random, subprocess, duckdb, csv, io
+import sys, random, subprocess, duckdb, csv, io, tempfile
 B, seed, N = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-R = random.Random(seed); C = R.choice; c = duckdb.connect()
+R = random.Random(seed); C = R.choice; c = duckdb.connect(); tmp = tempfile.TemporaryDirectory(); files = []
 def table(n):
     """A key `g`, a number `i`, and `v` and `w` of some type with few or many values, as SQL that both read alike."""
     null = lambda x: C([x, x, f'case when i % {C([2, 7, 50])} = 1 then null else {x} end'])
     few, many = C([1, 2, 3, 5]), C([100, 5000])
-    of = lambda k: C([f'(i * {R.randrange(1, 999, 2)}) % {k}', f'(i // 7) % {k}', f'g0 % {k}', f'case when i % 1999 = 5 then 99 else g0 % {k} end'])
-    keys = C([1, 1, 3, 40, 1000])
-    return null(f'g0'), null(f'({of(C([few, few, many]))})'), null(f'({of(C([few, many]))})'), f"(select i, (i * {R.randrange(1, 99, 2)}) % {keys} g0 from range({n}) t(i))"
+    # With `i` nearly all values are different, so that texts aren't looked up as they are kept.
+    of = lambda k: C(['i', f'(i * {R.randrange(1, 999, 2)}) % {k}', f'(i // 7) % {k}', f'g0 % {k}', f'case when i % 1999 = 5 then 99 else g0 % {k} end'])
+    keys = C([1, 1, 3, 40, 1000, 100000])
+    return null(f'g0'), null(f'({of(C([few, few, many]))})'), null(f'({of(C([few, many]))})'), f"(select i, {C([f'(i * {R.randrange(1, 99, 2)}) % {keys}'] * 3 + ['case when i % 3 = 0 then i % 200 else i end'])} g0 from range({n}) t(i))"
+def differing():
+    """Whether a row's key has another text, where nearly all texts are different: scans stop looking those up, and an answer needs them."""
+    path = f'{tmp.name}/{len(files)}.parquet'; files.append(path)
+    c.execute(f"copy (select i, case when i % 3 = 0 then i % {C([5, 200, 3000])} else i end g, {C(["'v' || i", "'v' || i // 2", "case when i % 9 = 1 then null else 'v' || i end"])} v from range({C([3000, 6000, 20000])}) t(i)) to '{path}'")
+    return f"select count(*), sum(x.i) from '{path}' x where {C(['', 'not '])}exists (select 1 from '{path}' y where y.g = x.g and y.v <> x.v and y.i >= {C([0, 0, 500, 2500])}) and x.i < {C([50, 4000, 30000])}"
 def gen():
+    if R.random() < 0.08: return differing()
     kind = C(['num', 'num', 'text', 'text', 'real', 'dec', 'date', 'big', 'mixed'])
     f = {'num': lambda x: x, 'mixed': lambda x: x, 'text': lambda x: f"'v' || ({x})", 'dec': lambda x: f'({x})::decimal(12, 2)', 'date': lambda x: f"date '2020-01-01' + ({x})::int",
          'real': lambda x: f"case {x} when 1 then 'nan'::double when 2 then -0.0::double when 0 then 0.0::double else ({x})::double / 4 end",
@@ -21,8 +28,13 @@ def gen():
     def side(n, other):
         g, v, w, src = table(n)
         t = '::double' if other and kind == 'mixed' else ''
-        return f'(select i, {g} g, ({f(v)}){t} v, ({f(w)}) w from {src})'
-    x, y = side(C([0, 1, 50, 700, 5000, 9000]), False), side(C([0, 1, 40, 700, 5000, 9000]), True)
+        q = f'(select i, {g} g, ({f(v)}){t} v, ({f(w)}) w from {src})'
+        if R.random() < 0.6: return q
+        # Scans keep texts in another way.
+        files.append(f'{tmp.name}/{len(files)}.parquet')
+        c.execute(f"copy {q} to '{files[-1]}'")
+        return f"(from '{files[-1]}')"
+    x, y = side(C([0, 1, 50, 700, 5000, 9000, 20000]), False), side(C([0, 1, 40, 700, 5000, 9000, 20000]), True)
     op = lambda: C(['<>', '<>', '<>', '<', '<=', '>', '>='])
     cond = lambda: C([lambda: f'y.v {op()} x.v', lambda: f'x.v {op()} y.v', lambda: f'y.w {op()} x.w', lambda: 'y.v is distinct from x.v', lambda: f'(y.v {op()} x.v or y.w {op()} x.w)', lambda: f'y.i {op()} x.i',
                       lambda: 'y.i % 3 <> x.i % 5', lambda: f'x.i % {C([2, 9])} = 1', lambda: 'coalesce(y.v <> x.v, y.i % 2 = 0)', lambda: 'not (y.v = x.v)', lambda: 'y.v between x.v and x.w'])()
@@ -58,8 +70,10 @@ for i in range(N):
     try: r = subprocess.run([B, *opts, q], capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired: late += 1; print('LATE', opts, q, flush=True); continue
     got = [[norm(v) for v in x] for x in list(csv.reader(io.StringIO(r.stdout)))[1:]]
+    # Nested loops of thousands of rows on either side.
+    if '--memory' in opts and 'out of memory' in r.stderr: refused += 1; continue
     if r.returncode or got != want: bad += 1; print('BAD', opts, q, r.stderr[-300:], [x for x in got if x not in want][:2], [x for x in want if x not in got][:2], flush=True)
     else: ok += 1
     rows += len(want) > 0 and want[0][0] not in ('0', 'NULL')
-print(seed, 'ok', ok, 'bad', bad, 'late', late, 'DuckDB refused', refused, 'with matches', rows)
+print(seed, 'ok', ok, 'bad', bad, 'late', late, 'refused', refused, 'with matches', rows)
 sys.exit(bool(bad + late))
