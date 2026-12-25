@@ -387,7 +387,7 @@ flowchart LR
 - **Routing**: The front process prefers the idle engine with the largest cache share, then the one used most recently. Spare engines exit after 60 s idle.
 - **Turns**: At most `--queries` run at once, and the others start in the order of their arrival. A waiting query holds no thread: its connection stays with the poller, which also notices a client that leaves, until a query that ends passes its turn on ([line.blood](../pkg/server/line.blood)).
 - **Shares**: With each query the front process grants its engine a part of `--cache-memory`, half of what other queries leave of `--total-memory`, and tells it how many queries run, which sets the query's worker count ([fleet.blood](../pkg/server/fleet.blood)). A running query's memory isn't changed, as its operators have planned with it.
-- **Connections**: One poller waits on all idle connections and those of waiting queries, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)).
+- **Connections**: One poller waits on all idle connections and those of waiting queries, and a worker takes over once a request arrives ([serve.blood](../pkg/server/serve.blood)). Each worker waits on a channel of its own, and the one that became idle last is called, so a request wakes one thread ([crew.blood](../pkg/server/crew.blood)).
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
@@ -479,12 +479,13 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 | `pkg/trace` | Spans of a statement: recorder, text and JSON profiles, W3C trace context (pure, no I/O) |
 | `pkg/otlp` | OpenTelemetry settings, OTLP protobuf encoding, and the background exporter |
 
-### Benchmarks
+### Benchmarks and fuzzing
 
 | Package | Responsibility |
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
+| `apps/fuzz`, `apps/fuzz_codecs` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests; for decompressors alone (see [Verification](verification.md#fuzzing)) |
 
 <!-- the site ends here -->
 

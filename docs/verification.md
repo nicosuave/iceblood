@@ -90,6 +90,20 @@ The equivalent mutants cannot change a result: a refill threshold that no bit wi
 
 Of the errors, 874 are columns that are neither grouped nor aggregated, which DuckDB refuses as well, and 48 are joins of more than 60 tables, which iceblood doesn't support. The rest are integer overflows and SQLite syntax such as `IN ()` and `INSERT OR REPLACE`. The record without an answer drops a table with 13 GB of metadata after thousands of single-row deletes.
 
+## Fuzzing
+
+`apps/fuzz` mutates files, table metadata, SQL, requests and answers with [libFuzzer](https://llvm.org/docs/LibFuzzer.html), guided by the coverage of the whole engine. An input must be read or refused: a trap, a crash, over 10 s or over 2.5 GB is a failure. It is run by hand, not in CI. [Targets, seeds and commands](../apps/fuzz/README.md).
+
+| Targets | Input |
+|---|---|
+| `parquet`, `table_parquet`, `table_orc`, `table_avro` | Data files, by path and as part of an Iceberg table |
+| `position_deletes`, `equality_deletes`, `vector` | Delete files and deletion vectors |
+| `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
+| `sql_text`, `sql_run` | Parser alone; statements run over a table |
+| `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `answers` | What a REST catalog and S3 send: cut, late, mislabeled or replaced answers. While the bytes themselves are right, a query gives the right rows or an error |
+| `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
+
 ## Proofs
 
 [`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties for all inputs rather than for samples, with the SMT solver [Z3](https://github.com/Z3Prover/z3). *Proved* means for every value within the types' limits. *Bounded* means for every value, but only up to the given size. Everything else rests on the tests above and below.
@@ -124,7 +138,8 @@ A row group or page that holds a matching row is never skipped, and one whose fi
 | Text bounds against `IN` lists | Bounded | Lists of 2 texts up to 2 bytes, bounds of 1 and 2 bytes |
 | Clearing and testing the rows of a page | Bounded | Any page within 192 rows |
 | Bloom filters have what was added | Bounded | All hashes. In files: filters of up to 2^22 blocks, 2 values in a block. Of join keys: 2 keys in 8 blocks |
-| Page bounds of doubles, dictionaries, reading several pages together, columns in lists, statistics of converted timestamps and decimals | Not proved | Property tests above and random tests |
+| Row groups skipped by their dictionary, rows kept by its codes | Bounded | From the bytes of an uncompressed chunk on. Dictionaries of 2 values. 64-bit integers: any values, ranges with or without a value left out, sets of 128 bits, 8 rows. Texts: up to 2 bytes, lists of 2; only the decision to skip |
+| Page bounds of doubles, dictionaries of other types, nulls in dictionary pages, reading several pages together, columns in lists, statistics of converted timestamps and decimals | Not proved | Property tests above and random tests |
 
 Deletes drop a row exactly if the format says so.
 
@@ -157,7 +172,16 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | The loops that add 64-bit integers by group | Bounded | 6 rows of any values, the loops for one, up to 64 and more groups |
 | A join's build side lists each key's rows once and in order | Bounded | 4 rows, 3 keys |
 | `ASOF` joins find the nearest row, below or above, equal or not | Bounded | Up to 4 rows of a key, any values |
-| Hash tables of joins and groups, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
+| Keys of several columns packed into a word | Proved | 2 columns of any values, bases and widths up to 63 bits together: rows have the same word if and only if they have the same key, nulls equal to nulls |
+| Hash of a packed key, by which alone packed keys are compared | Proved | It can be undone, so different words have different hashes |
+| `GROUP BY`: equal keys get one group, different keys never do | Bounded | 3 rows in 1 or 2 batches after an empty table. Hash table: any values, 1 and 2 columns, at most one null in a row of two, 8 places, any hash function. Array: 1 column within 4 values anywhere, 2 columns of 2 values each |
+| The same for ascending, consecutive and partly sorted keys, which need no table | Bounded | Any values. Up to 2 groups, then 3 rows (2 where only one of two columns is sorted) |
+| The same for runs of equal keys | Bounded | 4 rows, 2 columns, any values |
+| Frozen tables find earlier groups, and never mix different keys | Bounded | 1 earlier group, 3 rows, 2 of the 4,096 places for recent keys |
+| A join's probe finds the key that equals its own, and no other | Bounded | 2 keys of 1 and 2 columns with any nulls, `=` and `IS NOT DISTINCT FROM`. Hash table, array, packed hashes and bitmap; the last three with 1 column |
+| Building a join's hash table by ranges | Bounded | 3 rows, 2 ranges of 4 places, any hashes. The two steps that fill the table, not the function that runs them on several threads |
+| Aggregates that share a scan get all that each reads of a column | Checked | All combinations for up to 4 pipelines of what `serve_too` reconciles for a column. That two pipelines may share a scan at all isn't proved |
+| Growing hash tables past their first size, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
 
 The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right.
 
@@ -195,7 +219,7 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 25 in pruning, 8 in deletes, 18 in sorting and spilling, 5 in joins and aggregation, 11 in the planner and 6 in commits. All 73 are detected.
+`--breaks` puts bugs into the production code, one at a time: 29 in pruning, 8 in deletes, 18 in sorting and spilling, 26 in joins and aggregation, 11 in the planner and 6 in commits. All 98 are detected.
 
 The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3).
 

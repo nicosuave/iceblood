@@ -285,6 +285,9 @@ class FileRun:
         if len(record.expected) == 1 and record.expected[0].startswith("<FILE>:"):
             return self.note(record, "limitation", sql, "the expected result is in a file")
         how, why = compare.check(record, types, rows, sort, self.threshold, self.labels, self.replaced)
+        if how == "wrong" and " for the label " in why and re.search(r"\blimit\b", sql, re.I) and not re.search(r"\border\s+by\b", sql, re.I):
+            # Any rows are right, not only those of the query before.
+            how = "order"
         if how in ("yes", "near"):
             self.note(record, "passed", sql, "near" if how == "near" else "")
             self.mends(sql)

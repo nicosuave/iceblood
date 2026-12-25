@@ -55,7 +55,7 @@ def main():
     root = source()
     if not rest:
         names = (HERE / "passing.txt").read_text().split()
-        return run(binary, [root / n for n in names], root)
+        return run(binary, [root / n for n in names], root, "--show", "5")
     if rest[0] != "all":
         flags = next((i for i, a in enumerate(rest) if a.startswith("--")), len(rest))
         return run(binary, [root / p for p in rest[:flags]], root, *rest[flags:])

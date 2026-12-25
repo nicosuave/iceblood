@@ -6,7 +6,7 @@ what is bounded and what isn't covered.
 ```sh
 apt-get install llvm-18        # llvm-link and opt, on the PATH; only for prove.py
 pip install -r tests/requirements.txt
-tests/proofs/prove.py          # functions: pruning, deletes, sort keys, sums, joins
+tests/proofs/prove.py          # functions: pruning, deletes, sort keys, sums, hash tables, joins
 tests/proofs/plans.py --random 16000 # the planner's rewrites of filters
 tests/proofs/commits.py        # the commit protocol
 ```
@@ -29,9 +29,11 @@ calls the production function itself, so a change of the code changes what is pr
 
 `/// Cases: k 0 1 2` above a theorem proves it once for each value of `k` and once for all others, which is faster and leaves nothing out.
 
-Some functions are replaced by what other theorems establish about them (`GROWING`, `ORDERED`, `ANY` and `EITHER` in `prove.py`): that the partition value
-of a time never decreases, and nothing at all about the steps of a hash
-or about a heuristic that only chooses between two ways to do the same.
+Some functions are replaced by what other theorems establish about them (`GROWING`, `ORDERED`, `ANY`, `UNDONE` and `EITHER` in `prove.py`):
+
+- the partition value of a time never decreases,
+- the hash of a key can be undone. What it is stays open, so theorems about hash tables hold for any collisions,
+- the steps of a bucket's hash, and a heuristic that only chooses between two ways to do the same, may return anything.
 
 What the proofs assume: `symbolic.py` and Z3 are right, the machine code does what the IR after `opt -O1` says, and allocations are fresh memory.
 Signed and unsigned overflow wraps, `nsw` and `nuw` flags are ignored.
