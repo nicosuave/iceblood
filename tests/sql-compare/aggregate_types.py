@@ -5,7 +5,7 @@ frames, against DuckDB.
 
 Prints the queries whose answers differ and, with --refused, those that only iceblood refuses.
 """
-import json, math, os, random, re, subprocess, sys, tempfile
+import json, os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import duckdb
 
@@ -55,7 +55,9 @@ def key(): return rnd.choice(["i % 3", "b", "i32", "s", "d1 > 0", "i % 100", "fa
 def aggregate(window=False):
     """An aggregate whose answer doesn't depend on the order of rows, as text."""
     x, y = any_column(), number()
-    # DuckDB's quantiles of TIMETZ over frames aren't those of the same rows as a group.
+    # DuckDB's quantiles of TIMETZ over frames aren't those of the same rows as a group, and neither are those of a
+    # negative fraction over frames with nulls.
+    low = "0.8" if window else "-0.2"
     if window and "TIMETZ" in x: x = "tm"
     distinct = "DISTINCT " if rnd.random() < 0.3 else ""
     tail = f" FILTER (WHERE {rnd.choice(['i32 > 0', 'b', 'i % 7 = 0', 'd < 5', 's IS NULL', 'false'])})" if rnd.random() < 0.3 else ""
@@ -68,7 +70,7 @@ def aggregate(window=False):
         lambda: f"sum({x}){tail}", lambda: f"any_value({x} ORDER BY i){tail}", lambda: f"first({x} ORDER BY {whole()}){tail}", lambda: f"last({x} ORDER BY {whole()}){tail}",
         lambda: f"hash(list({x} ORDER BY {whole()}){tail}::VARCHAR)", lambda: f"list_sort(list(DISTINCT {x}){tail})", lambda: f"list(DISTINCT {y} ORDER BY {y}{rnd.choice(['', ' DESC', ' NULLS FIRST'])}){tail}",
         lambda: f"hash(string_agg({x}, '-' ORDER BY {whole()}){tail})", lambda: f"string_agg(DISTINCT s, ',' ORDER BY s{rnd.choice(['', ' DESC'])}){tail}",
-        lambda: f"median({distinct}{x}){tail}", lambda: f"quantile_cont({y}, {rnd.choice(['0.3', '[0.1, 0.5, 1.0]', '-0.2'])}){tail}", lambda: f"quantile_disc({x}, {rnd.choice(['0.3', '[0, 0.5, 0.99]', '-0.2'])}){tail}",
+        lambda: f"median({distinct}{x}){tail}", lambda: f"quantile_cont({y}, {rnd.choice(['0.3', '[0.1, 0.5, 1.0]', low])}){tail}", lambda: f"quantile_disc({x}, {rnd.choice(['0.3', '[0, 0.5, 0.99]', low])}){tail}",
         lambda: f"mad({rnd.choice([x, y])}){tail}", lambda: f"entropy({x}){tail}", lambda: f"histogram({x}){tail}", lambda: f"histogram({y}, [-10, 0, 5.5]){tail}", lambda: f"count_if({rnd.choice(['b', 'i32 > 1', 'd1 = d'])}){tail}",
         lambda: f"arg_min({x}, i){tail}", lambda: f"arg_max(i, {y} * 10000 + i){tail}", lambda: f"arg_max(i, i, {rnd.randint(1, 5)}){tail}", lambda: f"min({y}, {rnd.randint(1, 5)}){tail}", lambda: f"max({x}, 3){tail}",
         lambda: f"bit_and({rnd.choice(['i8', 'i32', 'i64', 'u8', 'huge::HUGEINT'])}){tail}", lambda: f"bit_or({rnd.choice(['i8', 'i32', 'i64', 'u8', 'huge::HUGEINT'])}){tail}", lambda: f"bit_xor({rnd.choice(['i8', 'i32', 'i64', 'u8', 'huge::HUGEINT'])}){tail}",
@@ -78,11 +80,36 @@ def aggregate(window=False):
     ])()
 
 
+def nested(file, where):
+    """Aggregates over groups, over joins, in subqueries, and rows picked by DISTINCT ON and QUALIFY."""
+    k, x, y = key(), any_column(), number()
+    if "TIMETZ" in x: x = "tm"
+    inner = f"SELECT {k} AS k, i % 4 AS j, {aggregate()} AS a, {aggregate()} AS b, count(*) AS n FROM {file}{where} GROUP BY ALL"
+    joined = f"{file} t JOIN (SELECT i % 50 AS g, {x} AS y, {aggregate()} AS a FROM {file} WHERE i % 3 = 0 GROUP BY ALL) u"
+    return rnd.choice([
+        lambda: f"SELECT j, count(DISTINCT a), min(b), max(a), sum(n), count(b), any_value(k ORDER BY k) FROM ({inner}) GROUP BY j",
+        lambda: f"SELECT k, count(*), list_sort(list(a::VARCHAR)), max(b) FROM ({inner}) GROUP BY ROLLUP (k)",
+        lambda: f"SELECT a, count(*), min(j) FROM ({inner}) GROUP BY a",
+        lambda: f"SELECT DISTINCT a, b FROM ({inner})",
+        lambda: f"SELECT DISTINCT ON ({k}) {k} AS k, {x} AS x, i FROM {file}{where} ORDER BY {k}, {x} DESC NULLS LAST, i",
+        lambda: f"SELECT i, {x} AS x, row_number() OVER (PARTITION BY {k} ORDER BY {x}, i) AS n FROM {file}{where} QUALIFY n <= 2",
+        lambda: f"SELECT u.g, count(*), count(DISTINCT u.y), max(u.a), min(t.{rnd.choice(COLUMNS)[0]}) FROM {joined} ON t.i % 50 = u.g AND t.i32 > 1 GROUP BY u.g",
+        lambda: f"SELECT t.{rnd.choice(COLUMNS)[0]} AS v, count(*), count(u.y) FROM {joined.replace(' JOIN', ' LEFT JOIN')} ON t.i = u.g GROUP BY ALL",
+        lambda: f"SELECT i, (SELECT {aggregate().replace(path, '')} FROM {file} v WHERE v.i % 20 = o.r) AS a FROM (SELECT i, i % 25 AS r FROM {file} WHERE i < 60) o(i, r)",
+        lambda: f"SELECT {k} AS k, CASE WHEN count(*) > 9 THEN {aggregate()} END AS a, {aggregate()} IS NULL AS b, sum({y}) / count(*) AS c FROM {file}{where} GROUP BY 1",
+        lambda: f"SELECT {x} AS x FROM {file}{where} {rnd.choice(['INTERSECT', 'EXCEPT', 'UNION', 'INTERSECT ALL', 'EXCEPT ALL'])} SELECT {x} FROM {file} WHERE i % 3 = 1",
+        lambda: f"SELECT {k} AS k, {aggregate()} AS a, count(*) AS n FROM {file}{where} GROUP BY ALL ORDER BY n DESC, max(i) LIMIT 7",
+        lambda: f"SELECT k, rank() OVER (ORDER BY n DESC), sum(n) OVER (ORDER BY n DESC), max(a) OVER () FROM ({inner})",
+        lambda: f"PIVOT (SELECT i % 4 AS p, {k} AS k, {x} AS x FROM {file}{where}) ON p IN (0, 1, 2) USING count(x) AS c, max(x) AS m GROUP BY k",
+    ])()
+
+
 def query():
     file = f"'{path}'"
     where = rnd.choice(["", "", " WHERE i % 2 = 0", " WHERE i32 > 0", " WHERE false", " WHERE i < 40"])
     shape = rnd.random()
     if shape < 0.2: return f"SELECT {', '.join(aggregate() for _ in range(rnd.randint(1, 4)))} FROM {file}{where}"
+    if 0.4 <= shape < 0.6: return nested(file, where)
     if shape < 0.4:
         return f"SELECT i, {', '.join(aggregate(True) for _ in range(rnd.randint(1, 2)))} FROM {file}{where or ' WHERE i < 300'} ORDER BY i"
     keys = list(dict.fromkeys(key() for _ in range(rnd.randint(1, 3))))
@@ -94,38 +121,47 @@ def query():
     return f"SELECT {named}{level}, {', '.join(aggregate() for _ in range(rnd.randint(1, 3)))} FROM {file}{where} GROUP BY {how}{having}"
 
 
+NUMBER = re.compile(r"(?<![\w:.-])-?\d+\.\d+(?:e[+-]?\d+)?(?![\w:.])|(?<![\w:.-])-?\d+e[+-]?\d+(?![\w:.])")
+
+
 def shown(v):
-    """The text of a value, with numbers to 9 digits, and what rounding left of nothing as 0."""
-    if v is None or v == "NULL": return "NULL"
-    v = v.replace("'", "").replace('"', "").replace("\\", "")
-    def close(m):
-        x = float(m[0])
-        return "inf" if math.isinf(x) else f"{x:.9g}" if abs(x) > 1e-12 else "0"
-    return re.sub(r"(?<![\w:.-])-?\d+\.\d+(e[+-]?\d+)?(?![\w:.])|(?<![\w:.-])-?\d+e[+-]?\d+(?![\w:.])", close, v)
+    """The text of a value and the doubles in it. The sign of NaN depends on the machine."""
+    if v is None or v == "NULL": return "NULL", []
+    v = re.sub(r"-nan\b", "nan", v.replace("'", "").replace('"', "").replace("\\", ""))
+    return NUMBER.sub("#", v), [float(m) for m in NUMBER.findall(v)]
 
 
-def compare(sql):
-    ours = subprocess.run([iceblood, "--no-init", "--mode", "json", "--file", "/dev/stdin"], input=f"SELECT columns(*)::VARCHAR FROM ({sql}) q", text=True, capture_output=True, timeout=120)
+def same(a, b):
+    """Whether two values are equal but for the last digits of doubles."""
+    return a[0] == b[0] and len(a[1]) == len(b[1]) and all(x == y or abs(x - y) <= max(1e-8 * max(abs(x), abs(y)), 1e-11) for x, y in zip(a[1], b[1]))
+
+
+def rounded(row): return [(text, [float(f"{x:.8g}") if abs(x) > 1e-11 else 0.0 for x in numbers]) for text, numbers in row]
+
+
+def compare(job):
+    sql, memory = job
+    ours = subprocess.run([iceblood, "--no-init", *memory, "--mode", "json", "--file", "/dev/stdin"], input=f"SELECT columns(*)::VARCHAR FROM ({sql}) q", text=True, capture_output=True, timeout=120)
+    sql = f"{sql} {memory[0] + ' ' + memory[1] if memory else ''}".strip()
     try:
         cursor = con.cursor()
         cursor.execute("SET timezone = 'UTC'")
-        theirs = sorted(tuple(shown(v) for v in r) for r in cursor.execute(f"SELECT columns(*)::VARCHAR FROM ({sql}) q").fetchall())
+        theirs = sorted(([shown(v) for v in r] for r in cursor.execute(f"SELECT columns(*)::VARCHAR FROM ({job[0]}) q").fetchall()), key=rounded)
     except duckdb.Error as e:
-        return ("duckdb refuses", sql, str(e)[:200]) if ours.returncode == 0 else ("both refuse", sql, "")
+        return ("duckdb refuses", sql, str(e)[:200]) if ours.returncode == 0 else ("both refuse", sql, str(e)[:200])
     if ours.returncode: return ("refused", sql, ours.stderr.strip()[:300])
     rows = json.loads(ours.stdout, object_pairs_hook=lambda ps: [v for _, v in ps]) if ours.stdout.strip() else []
-    mine = sorted(tuple(shown(v) for v in r) for r in rows)
-    if mine == theirs: return ("equal", sql, "")
+    mine = sorted(([shown(v) for v in r] for r in rows), key=rounded)
+    if len(mine) != len(theirs): return ("differs", sql, f"{len(theirs)} and {len(mine)} rows")
     for a, b in zip(theirs, mine):
-        if a != b:
-            spot = next((n for n in range(min(len(a), len(b))) if a[n] != b[n]), 0)
-            return ("differs", sql, f"{len(theirs)} and {len(mine)} rows, column {spot + 1}: {a[spot][:200]} is {b[spot][:200]}; keys {b[:spot][:3]}")
-    return ("differs", sql, f"{len(theirs)} and {len(mine)} rows")
+        for n in range(len(a)):
+            if not same(a[n], b[n]): return ("differs", sql, f"{len(theirs)} and {len(mine)} rows, column {n + 1}: {str(a[n])[:200]} is {str(b[n])[:200]}; keys {[t for t, _ in b[:n]][:3]}")
+    return ("equal", sql, "")
 
 
 counts = {}
 with ThreadPoolExecutor(os.cpu_count()) as pool:
-    for kind, sql, why in pool.map(compare, [query() for _ in range(many)]):
+    for kind, sql, why in pool.map(compare, [(query(), rnd.choice([[], [], ["--memory", "1"]])) for _ in range(many)]):
         counts[kind] = counts.get(kind, 0) + 1
         if kind == "differs" or kind == "refused" and "--refused" in sys.argv: print(f"-- {kind}: {why}\n{sql.replace(path, 't.parquet')};")
 print(counts)
