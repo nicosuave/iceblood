@@ -1,0 +1,65 @@
+"""page.py DIR: opens what apps/notebook/web/build.sh wrote to DIR in Chromium, with JSPI and without it, and checks that a
+notebook runs, that cells further down wait until they are seen, that a long result scrolls, that a query can be stopped, that
+the sidebar lies over the page of a narrow window, and that a file and a link open. Needs playwright. CHROMIUM names another browser than playwright's own."""
+import functools,http.server,json,os,sys,threading
+from urllib.parse import quote
+from playwright.sync_api import sync_playwright
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self,*a): pass
+s=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(Quiet,directory=sys.argv[1])); threading.Thread(target=s.serve_forever,daemon=True).start()
+# What the engine says to the window, by the names of the messages.
+LISTEN="""window.said=[]; const W=Worker; window.Worker=class extends W { constructor(...a){ super(...a); this.addEventListener('message',({data})=>{
+  if(!data.said) return said.push(['Broken',data]); const t=new TextDecoder().decode(data.said); const n=t.indexOf('\\n'); const m=JSON.parse(new TextDecoder().decode(data.said.subarray(n+1,n+1+Number(t.slice(0,n).split(' ')[0]))));
+  said.push(Object.entries(m)[0]) }) } }"""
+SETUP=['create temp view numbers as select range as n from range(500000)']
+NOTEBOOK="""-- @parts
+select n % 5 as part, count(*) as numbers from numbers group by all order by all;
+
+-- @bars
+-- bar { x: "part", y: "numbers" }
+select * from parts;
+
+/* md
+"""+'A line.\n\n'*60+"""*/
+;
+
+-- @every
+select * from numbers order by n;
+"""
+bad=0
+def check(what,ok):
+    global bad; bad+=not ok; print('ok  ' if ok else 'BAD ',what,flush=True)
+with sync_playwright() as pw:
+    b=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM'))
+    for suspends in (True,False):
+        page=b.new_page(viewport={'width':1360,'height':900}); errors=[]; page.on('pageerror',lambda e: errors.append(str(e))); page.add_init_script(LISTEN)
+        if not suspends: page.route('**/host.js',lambda r: r.fulfill(content_type='text/javascript',body=r.fetch().text().replace("typeof WebAssembly.Suspending === 'function'",'false')))
+        page.route('**/sample.json',lambda r: r.fulfill(json={'notebook':'numbers.sql','setup':SETUP})); page.route('**/numbers.sql',lambda r: r.fulfill(body=NOTEBOOK))
+        said=lambda kind: page.evaluate('k => said.filter(m => m[0] === k).map(m => m[1])',kind)
+        until=lambda kind,n: page.wait_for_function('([k, n]) => said.filter(m => m[0] === k).length >= n',arg=[kind,n],timeout=60000)
+        page.goto(f'http://127.0.0.1:{s.server_port}/'); until('Done',2); page.wait_for_timeout(1000)
+        check('a cell further down waits',len(said('Done'))==2)
+        page.mouse.move(800,500)
+        for _ in range(30): page.mouse.wheel(0,250); page.wait_for_timeout(60)
+        until('Done',3)
+        check('the notebook runs, '+('with' if suspends else 'without')+' JSPI',not said('Failed') and not said('Broken') and not errors)
+        last=said('Done')[-1]['table']; check('the last result stays with the engine',last['rows']>400000 and last['result']>0)
+        page.mouse.click(430,560); page.keyboard.press('Control+ArrowDown'); until('Rows',1)
+        check('its end is fetched',any(r['span']['row']>400000 for r in said('Rows')))
+        page.mouse.click(688,800); page.wait_for_timeout(300); page.keyboard.type('select sum(a.range * b.range) from range(3000000) a, range(100000) b'); page.keyboard.press('Control+Enter'); page.wait_for_timeout(500)
+        page.keyboard.press('Control+.'); until('Ready',2); check('a query is stopped, and another engine is there',len(said('Done'))==3 and not errors)
+        # Without the title bar, whose button keeps a mark after a key. The button at the left opens the sidebar.
+        page.set_viewport_size({'width':390,'height':800}); page.wait_for_timeout(800); page.mouse.move(200,790); page.wait_for_timeout(400); body={'x':0,'y':50,'width':390,'height':700}; closed=page.screenshot(clip=body)
+        for how in ('Escape','a click beside it'):
+            page.mouse.click(24,20); page.mouse.move(200,790); page.wait_for_timeout(500); check('the sidebar opens in a narrow window',page.screenshot(clip=body)!=closed)
+            page.keyboard.press('Escape') if how=='Escape' else page.mouse.click(375,500)
+            page.mouse.move(200,790); page.wait_for_timeout(500); check('and closes by '+how,page.screenshot(clip=body)==closed)
+        # A file of the user's own, by the button's chooser, and a link to a cell.
+        page.set_viewport_size({'width':1360,'height':900}); page.wait_for_timeout(500); done=len(said('Done'))
+        page.on('filechooser',lambda c: c.set_files({'name':'Bus riders.csv','mimeType':'text/csv','buffer':b'city,riders\nMadrid,1000\nNew York,2500\n'})); page.wait_for_timeout(300); page.mouse.click(272,96); until('Done',done+2)
+        own=said('Done')[-1]['table']; check('a chosen file is a table',own['names']==['city','riders'] and own['rows']==2)
+        page.goto(f'http://127.0.0.1:{s.server_port}/#sql='+quote('-- @two\nselect 1 + 1 as a;\nselect a * 21 as b from two;')); page.wait_for_function("() => said.filter(m => m[0] === 'Done').at(-1)?.[1].table.names[0] === 'b'",timeout=60000)
+        check('a link opens its cells',len(said('Done'))==2 and not errors)
+        page.close()
+    b.close()
+print(bad,'bad'); sys.exit(bad>0)
