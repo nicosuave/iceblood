@@ -31,29 +31,50 @@ priv fn erase(o: ledger.Open, gone: Vec<Gone>, preds: Vec<tabular.Pred>, pool: o
     if gone.len() == 0 { return Erased {} }
     let found: ledger.Found = ledger.find_records(o, [g.url.clone() for g in gone], preds, pool) catch { e => fail ledger_error(e) }
     let known: Vec<(i32, iceberg.FileRecord)> = found.files.clone()
-    let at: Map<str, u64> = Map.new()
-    for i in 0..known.len() { if known[i].1.content == .Data { at.insert(known[i].1.url.clone(), i) } }
-    let files: Vec<(i32, iceberg.FileRecord)> = []
-    for g in gone {
-        let .Some(i) = at.lookup(g.url) else { fail .Ledger { error: .Conflict { name: o.name.clone() } } }
-        files.push(known[i].clone())
-    }
+    let (ones, entries): (Vec<Gone>, Vec<Vec<u64>>) = by_path(gone, known)
+    for es in entries { if es.len() == 0 { fail .Ledger { error: .Conflict { name: o.name.clone() } } } }
+    let files: Vec<(i32, iceberg.FileRecord)> = [known[es[0]].clone() for es in entries]
     let before: Vec<bitmap.Roaring64> = [bitmap.Roaring64.new() for _ in files]
-    let some: Vec<u64> = [i for i in 0..gone.len() if !gone[i].whole]
+    let some: Vec<(u64, u64)> = []
+    for i in 0..ones.len() { if !ones[i].whole { for k in entries[i] { some.push((i, k)) } } }
     if some.len() > 0 {
         let any: bool = ledger.has_deletes(o, pool) catch { e => fail ledger_error(e) }
         if any {
-            let k: u64 = 0
-            for rows in move erased_before(o, [files[i].clone() for i in some], pool, limits)? {
-                if newer && !rows.is_disjoint(gone[some[k]].rows) { fail .Ledger { error: .Conflict { name: o.name.clone() } } }
-                before[some[k]] = move rows
-                k += 1
+            let n: u64 = 0
+            for rows in move erased_before(o, [known[k].clone() for (_, k) in some], pool, limits)? {
+                let (i, k): (u64, u64) = some[n]
+                n += 1
+                if newer && !rows.is_disjoint(ones[i].rows) { fail .Ledger { error: .Conflict { name: o.name.clone() } } }
+                if k == entries[i][0] { before[i] = move rows; continue }
+                let both: bitmap.Roaring64 = before[i].intersection(rows)
+                // A deletion vector is about every entry of its file.
+                if o.table.version >= 3 && (both.len() < rows.len() || both.len() < before[i].len()) { fail .Unsupported { what: "deleting from a data file that the table lists twice, with other rows deleted in each entry, before rewrite_data_files" } }
+                before[i] = move both
             }
         }
     }
-    let out: Erased = write_deletes(o, files, before, gone, known, pool)?
+    let out: Erased = write_deletes(o, files, before, ones, known, pool)?
     out.within = found.within.clone()
     out
+}
+
+/// One [[Gone]] for each path, and the places in `known` of its entries: a snapshot may list a data file more than once, and
+/// what a DELETE does is about all of them.
+priv fn by_path(gone: Vec<Gone>, known: Vec<(i32, iceberg.FileRecord)>) -> (Vec<Gone>, Vec<Vec<u64>>) {
+    let at: Map<str, u64> = Map.new()
+    let ones: Vec<Gone> = []
+    for g in gone {
+        if at.lookup(g.url) is .Some(i) {
+            ones[i].rows.union_with(g.rows)
+            ones[i].whole = ones[i].whole || g.whole
+            continue
+        }
+        at.insert(g.url.clone(), ones.len())
+        ones.push(g.clone())
+    }
+    let entries: Vec<Vec<u64>> = [[] for _ in ones]
+    for k in 0..known.len() { if known[k].1.content == .Data && at.lookup(known[k].1.url) is .Some(i) { entries[i].push(k) } }
+    (move ones, move entries)
 }
 
 /// Makes deletes for the rows `gone[i]` of `files[i]`, which lost the rows `before[i]` earlier. `known` has the
@@ -120,9 +141,7 @@ fn send_deletes(mut e: Erased, pool: objstore.Pool) needs { std.sys.Fs, objstore
 /// The rows that earlier deletes by position took out of each of `files`.
 priv fn erased_before(o: ledger.Open, files: Vec<(i32, iceberg.FileRecord)>, pool: objstore.Pool, limits: Limits) -> Vec<bitmap.Roaring64> needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { Error } {
     let known: Vec<tabular.Entry> = []
-    let at: Map<str, u64> = Map.new()
     for (spec, f) in files {
-        at.insert(f.url.clone(), at.len())
         known.push(tabular.Entry {
             content: .Data, url: f.url.clone(), format: std.text.lower(f.format), spec_id: spec, partition: f.partition.clone(), rows: f.rows.to_u64(), size: f.size.to_u64(), seq: f.seq ?? 0,
             bounds: [], equality_ids: [], referenced: .None, blob_at: 0, blob_len: 0,
@@ -130,9 +149,17 @@ priv fn erased_before(o: ledger.Open, files: Vec<(i32, iceberg.FileRecord)>, poo
     }
     let spec = scan.ScanSpec { columns: [scan.Column { field_id: -1, name: "", kind: .Int }], ranges: [], place: .Some(0) }
     let p: scan.Plan = scan.plan_table(o.table, .Some(known), spec, pool, limits.scan) catch { e => fail .Scan { error: e.clone() } }
+    let at: Map<str, u64> = Map.new()
+    for k in 0..p.files.len() { at.insert("${p.files[k].seq} ${p.files[k].url}", k) }
     let out: Vec<bitmap.Roaring64> = [bitmap.Roaring64.new() for _ in files]
-    for f in p.files {
-        let .Some(i) = at.lookup(f.url) else { continue }
+    for i in 0..files.len() {
+        let .Some(k) = at.lookup("${files[i].1.seq ?? 0} ${files[i].1.url}") else {
+            // The scan leaves out the files that it knows to have no rows left.
+            let all: Vec<u64> = [r for r in 0..files[i].1.rows.to_u64()]
+            out[i] = bitmap.Roaring64.from_sorted(all)
+            continue
+        }
+        let f: view scan.DataFile = p.files[k]
         // A delete may name rows that the file doesn't have.
         let past: bool = f.deleted.max() is .Some(x) && x >= files[i].1.rows.to_u64()
         if !past { out[i] = f.deleted.clone(); continue }

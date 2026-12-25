@@ -1,0 +1,152 @@
+/// Has the block cache give way when the machine runs short of memory, whoever took it, long before the process is at its own
+/// limit. The system says when that is.
+///
+/// Linux drops cached files first and does nothing worse until they are gone, so `MemAvailable` tells in time, as does what a
+/// container's limit leaves. macOS compresses private memory while files are still cached, and mostly what was used longest ago,
+/// which the block cache has most of. It doesn't announce that: its levels of pressure and its share of available memory count
+/// private pages in use as available, and free pages are few whenever files were read. So there the sign is that it compresses.
+namespace objstore
+
+/// What the system says about its memory.
+@derive(Copy, Eq, Show)
+pub enum Strain {
+    /// So many bytes can still be taken, of so many in all.
+    Left { bytes: u64, all: u64 }
+    /// So many bytes were compressed since the system started.
+    Compressed { bytes: u64 }
+    Unknown
+}
+
+/// The share of memory that should stay available: one of so many parts.
+priv const KEPT_FREE: u64 = 10
+/// Every system compresses a little now and then, for other processes.
+priv const LITTLE: u64 = 33_554_432
+/// Samples between two cuts, so that the system has seen what the first gave back, and those without strain until the cache may
+/// grow again, by a step a sample.
+priv const SETTLES: u64 = 8
+priv const CALM: u64 = 200
+/// The parts of its configured size that one cut takes at least, that it gets back in a step, and that it keeps.
+priv const CUT: u64 = 16
+priv const STEP: u64 = 256
+priv const KEPT: u64 = 16
+
+/// How far the cache has given way.
+@derive(Copy, Eq, Show)
+struct Yield {
+    /// The most it may hold now.
+    cap: u64,
+    /// Bytes compressed when that was last looked at.
+    seen: Option<u64> = .None,
+    /// Samples since the last cut.
+    since: u64 = CALM,
+}
+
+/// Takes a sample while the cache holds `cached` bytes of `most`. Returns whether it has to give some back.
+fn Yield.look(mut y: Yield, s: Strain, cached: u64, most: u64) -> bool {
+    y.since = std.u64.saturating_add(y.since, 1)
+    if y.since <= SETTLES { return false }
+    let short: u64 = match s {
+        .Left { bytes, all } => std.u64.saturating_sub(all / KEPT_FREE, bytes),
+        .Compressed { bytes } => {
+            let more: u64 = std.u64.saturating_sub(bytes, y.seen ?? bytes)
+            y.seen = .Some(bytes)
+            if more < LITTLE { 0 } else { more }
+        }
+        .Unknown => 0,
+    }
+    if short > 0 {
+        y.since = 0
+        let had: u64 = std.num.min(y.cap, cached)
+        y.cap = std.num.min(y.cap, std.num.max(std.u64.saturating_sub(had, std.num.max(short, most / CUT)), most / KEPT))
+        return cached > y.cap
+    }
+    if y.since > CALM { y.cap = std.num.min(most, std.u64.saturating_add(y.cap, most / STEP + 1)) }
+    false
+}
+
+/// What Linux leaves this process: what is available, or what the limit of `g`, of which `used` is taken, has left with the files it could
+/// drop.
+priv fn linux_strain(info: str, g: Option<MemoryGroup>, used: str, stat: str) -> Strain {
+    let (all, left): (u64, u64) = (0, 0)
+    for l in info.lines() {
+        if l.starts_with("MemTotal:") { all = std.u64.saturating_mul(first_number(l), 1024) }
+        if l.starts_with("MemAvailable:") { left = std.u64.saturating_mul(first_number(l), 1024) }
+    }
+    if all == 0 { return .Unknown }
+    let .Some(o) = g else { return .Left { bytes: left, all: all } }
+    if o.limit >= all || used.len() == 0 { return .Left { bytes: left, all: all } }
+    let files: u64 = 0
+    for l in stat.lines() { if o.files.any(|f: str| -> bool { l.starts_with(f) }) { files = std.u64.saturating_add(files, first_number(l)) } }
+    let rest: u64 = std.num.min(std.u64.saturating_add(std.u64.saturating_sub(o.limit, first_number(used)), files), o.limit)
+    // The tighter of the two.
+    if rest / (o.limit / 1000 + 1) < left / (all / 1000 + 1) { .Left { bytes: rest, all: o.limit } } else { .Left { bytes: left, all: all } }
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+fn memory_strain(g: Option<MemoryGroup>) -> Strain needs { std.sys.Fs, Machine } {
+    match std.os.target() {
+        .Linux => {
+            let (used, stat): (str, str) = if g is .Some(o) { (text_of(o.used), text_of(o.stat)) } else { ("", "") }
+            linux_strain(text_of("/proc/meminfo"), g, used, stat)
+        }
+        .MacOs => {
+            let (n, len): (u64, u64) = (0, 8)
+            if Machine.sysctl(c"vm.compressor_input_bytes", mut n, mut len, 0, 0) == 0 { .Compressed { bytes: n } } else { .Unknown }
+        }
+        _ => .Unknown,
+    }
+}
+
+test "the cache gives way while the system compresses, and comes back when it stopped" {
+    let gb: u64 = 1_000_000_000
+    let y = Yield { cap: 16 * gb }
+    // What was compressed before says nothing.
+    assert !y.look(.Compressed { bytes: 90 * gb }, 16 * gb, 16 * gb) && y.cap == 16 * gb
+    assert !y.look(.Compressed { bytes: 90 * gb + 1_000_000 }, 16 * gb, 16 * gb)
+    assert y.look(.Compressed { bytes: 93 * gb }, 16 * gb, 16 * gb)
+    assert y.cap < 14 * gb && y.cap > 12 * gb
+    let after: u64 = y.cap
+    // The next cut waits until the first has worked.
+    for _ in 0..SETTLES { assert !y.look(.Compressed { bytes: 94 * gb }, after, 16 * gb) }
+    assert y.look(.Compressed { bytes: 94 * gb }, after, 16 * gb)
+    for k in 0..200 { let _ = y.look(.Compressed { bytes: (95 + k) * gb }, y.cap, 16 * gb) }
+    assert y.cap == gb
+    for _ in 0..CALM { let _ = y.look(.Compressed { bytes: 300 * gb }, y.cap, 16 * gb) }
+    assert y.cap <= 2 * gb
+    for _ in 0..STEP + SETTLES { let _ = y.look(.Compressed { bytes: 300 * gb }, y.cap, 16 * gb) }
+    assert y.cap == 16 * gb
+}
+
+test "the cache gives back what the system is short of" {
+    let gb: u64 = 1_000_000_000
+    let y = Yield { cap: 16 * gb }
+    assert !y.look(.Left { bytes: 7 * gb, all: 64 * gb }, 16 * gb, 16 * gb)
+    assert y.look(.Left { bytes: 3 * gb, all: 60 * gb }, 16 * gb, 16 * gb)
+    assert y.cap == 13 * gb
+    assert !y.look(.Unknown, 13 * gb, 16 * gb)
+}
+
+priv fn limit_file(path: str) -> str {
+    match path {
+        "/sys/fs/cgroup/a/memory.max" => "100000\n",
+        "/sys/fs/cgroup/a/b/memory.max" => "max\n",
+        "/sys/fs/cgroup/memory/x/memory.limit_in_bytes" => "9223372036854771712\n",
+        "/sys/fs/cgroup/memory/x/y/memory.limit_in_bytes" => "200000\n",
+        _ => "",
+    }
+}
+
+test "a container's limit counts where it leaves less than the machine" {
+    let info: str = "MemTotal:       1000 kB\nMemFree:  10 kB\nMemAvailable:   500 kB\n"
+    let all = Strain.Left { bytes: 512_000, all: 1_024_000 }
+    assert least_group("0::/\n", |path: str| -> str { limit_file(path) }) is .None && linux_strain(info, .None, "", "") == all
+    let .Some(two) = least_group("0::/a/b\n", |path: str| -> str { limit_file(path) }) else { return assert false }
+    assert two.limit == 100_000 && two.used == "/sys/fs/cgroup/a/memory.current"
+    assert linux_strain(info, .Some(two.clone()), "90000\n", "anon 1\ninactive_file 5000\nactive_file 1000\n") == .Left { bytes: 16_000, all: 100_000 }
+    assert linux_strain(info, .Some(two.clone()), "20000\n", "inactive_file 5000\n") == all
+    assert linux_strain(info, .Some(two.clone()), "", "") == all && linux_strain("", .Some(two), "5", "") == .Unknown
+    let .Some(one) = least_group("5:cpu,cpuacct:/q\n4:memory:/x/y\n0::/\n", |path: str| -> str { limit_file(path) }) else { return assert false }
+    assert one.limit == 200_000 && one.stat == "/sys/fs/cgroup/memory/x/y/memory.stat"
+    assert linux_strain(info, .Some(one), "190000\n", "inactive_file 7000\ntotal_inactive_file 2000\ntotal_active_file 1000\n") == .Left { bytes: 13_000, all: 200_000 }
+}
