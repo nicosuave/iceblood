@@ -150,6 +150,8 @@ class H(BaseHTTPRequestHandler):
             if m=='DELETE': del V[k]; return s.out(204)
             if m=='POST':
                 for u in b['updates']:
+                    if u['action']=='set-properties': V[k]['properties'].update(u['updates'])
+                    if u['action']=='remove-properties': V[k]['properties']={x:y for x,y in V[k]['properties'].items() if x not in u['removals']}
                     if u['action']=='add-schema': V[k]['schemas'].append(u['schema'])
                     if u['action']=='add-view-version': V[k]['versions'].append(u['view-version'])
                     if u['action']=='set-current-view-version': V[k]['current-version-id']=V[k]['versions'][-1]['version-id'] if u['view-version-id']==-1 else u['view-version-id']
