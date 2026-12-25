@@ -879,3 +879,16 @@ Ranked shortlist of single techniques from 2024–2026 engine releases and paper
 | FR4 | Push `TOP_KEY_FILTER` bounds across joins (D 28809) | Tighten bar only from post-join surviving rows; keep ties on secondary keys; match `NULLS FIRST`/`LAST` and total order | **Partly:** `engine/first_joined.blood`, part of `bar`. No running bound: the first 4 times as many keys as groups are wanted are found in the key's table and semi joined to it, so they also reach the other scans as join filters. All groups are made if the joins leave too few. TPC-DS SF10, warm, 4 workers: by `i_item_id` 140 to 50 ms, by `c_last_name, c_first_name` 226 to 62. **Limits:** only for keys of a table 8 times smaller than the join with 32 times as many keys as are wanted, as for keys of the big table the second scan cost more than it saved (105 to 201 ms); not with `NULLS FIRST`, `DOUBLE` keys, `HAVING`, or below right and full joins. Q15, Q17, Q35, Q43, Q50, Q62, Q69 and Q99 don't qualify; they were 1.8 to 6 times faster than DuckDB 2.0.1 before |
 | FR5 | Transcoded decoded-column cache in local memory/NVMe (`LiquidCache` PVLDB '25, `SqueezeCache` '26, CH `use_columns_cache` 26.11–26.12) | Keep S3 files standard Parquet; transcode lazily on 2nd read; strict admission and memory cap | **Missing:** `pages.Cache` holds raw decompressed Parquet pages; largest engineering scope here |
 | FR6 | Latency-/size-aware cache eviction (`LARA` 2611.33977, `Clock2Q+` PVLDB '26) and Phase-2 late-materialization cache bypass (Doris 66414) | Model miss cost as `α + β·s`; skip disk-cache writes for sparse Phase-2 late-mat fetches | **Missing:** C1/C2 use size-blind SLRU and `/dev/shm` `Disk.fetch` writes every fetched range (extends K9, OS9) |
+
+## Scrolling large results
+
+For the notebook's result tables. The whole write-up, with the design that follows: [research/large-result-grids.md](research/large-result-grids.md). GL stands for Glide Data Grid, HT for HighTable, RT for regular-table (Perspective).
+
+| # | Technique and source | Safeguards in the source | Status |
+|---|---|---|---|
+| UI1 | Only visible rows and columns are drawn (GL, RT) | Values cut to what fits before layout (GL) | Built |
+| UI2 | Rectangles of a result requested as they come into view (RT `view(x0, y0, x1, y1)`, HT `fetch(rows)`) | Placeholders instead of waiting; only the latest range counts while the thumb is dragged | **Missing.** The engine sends the first 10,000 rows |
+| UI3 | Sorted, filtered and pivoted views kept in the engine (Perspective) | A row count of their own | **Missing.** Computed in the window over the rows it has |
+| UI4 | Wheel by exact pixels, thumb by share of the whole (GL, HT) | Without the split, a wheel step skips rows once rows outnumber pixels (AG Grid) | **Missing.** Positions are 32-bit floats, which lose whole points from 16.7 million on |
+| UI5 | Blocks of rows evicted by distance from the view (GL, AG Grid) | A byte limit, not only a count | **Missing** |
+| UI6 | Damage regions and blitting the last frame (GL) | Off when both axes moved or under 150 px would be left | **Missing.** The window is redrawn by the GPU, so frame times decide |
