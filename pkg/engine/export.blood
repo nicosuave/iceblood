@@ -1,0 +1,195 @@
+/// `EXPORT DATABASE` and `IMPORT DATABASE`, with DuckDB's files: `schema.sql` makes everything again, `load.sql` fills the tables, and
+/// each table has a file of its own. So either engine can read what the other one wrote.
+namespace engine
+
+/// The options of `COPY .. TO` that reading a file takes, too.
+priv const READ_TOO: [str; 18] = [
+    "header", "delim", "delimiter", "sep", "separator", "quote", "escape", "null", "nullstr", "dateformat", "date_format", "timestampformat", "timestamp_format",
+    "compression", "codec", "comment", "strict_mode", "array",
+]
+
+/// How the refusal of an option that would write several files starts.
+priv const ONE_FILE: str = "EXPORT DATABASE writes one file for each table, so it has no option "
+
+/// Writes the current database, called `of` if it is named, into directory `to`.
+priv fn export_database(j: Job, of: str, to: str, options: Vec<sql.CopyOption>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    may_open(lake)?
+    if of.len() > 0 && !std.text.eq_ignore_ascii_case(of, lake.database()) { fail said("EXPORT DATABASE writes the current database, ${lake.database()}, and not $of: USE it first") }
+    // All tables are read as they are at one time.
+    let mine: bool = lake.turn is .None && lake.follows
+    if mine { lake.begin(true)? }
+    let done: Result<(), Error> = try export_all(j, to, options, mut lake, pool)
+    if mine { lake.end(false, pool)? }
+    if done is .Err(e) { fail e.clone() }
+}
+
+priv fn export_all(j: Job, to: str, given: Vec<sql.CopyOption>, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let options: Vec<sql.CopyOption> = given.clone()
+    if !options.any(|o: sql.CopyOption| -> bool { o.name == "format" }) { options.push(sql.CopyOption { name: "format", values: ["csv"], keys: [], at: 0 }) }
+    let plan: CopyPlan = copy_plan(sql.CopyTo { query: sql.table_query(["t"]), to: "t", options: options.clone() }, j.text)?
+    if makes_many(plan) || plan.files_back { fail said("$ONE_FILE${std.text.join([std.text.upper(o.name) for o in options if !(o.name is "format") && !is_one_of(READ_TOO, o.name)], ", ")}") }
+    let dir: str = to.clone()
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+
+    let all: Vec<Relation> = [r.clone() for r in relations(true, mut lake, pool)? if r.db != "temp"]
+    for r in all { if r.columns.len() == 0 { fail said("${relation_name(r)} can't be read, so the database can't be exported") } }
+    let tables: Vec<Relation> = [r.clone() for r in all if r.kind != "VIEW"]
+    let views: Vec<Relation> = views_ordered([r.clone() for r in all if r.kind == "VIEW"])?
+    let make: Vec<str> = []
+    for s in all_spaces([], mut lake, pool)? { make.push("CREATE SCHEMA IF NOT EXISTS ${std.text.join([quoted_name(p) for p in s], ".")};") }
+    for s in lake.kept.sequences { make.append_cloned(sequence_made(s)) }
+    for (name, typ) in lake.kept.types { make.push("CREATE TYPE ${quoted_name(name)} AS ${typ.written()};") }
+    for r in tables { make.push(relation_made(r)) }
+    for m in lake.kept.macros { make.push("CREATE MACRO ${quoted_name(m.name)}${m.text};") }
+    for r in views { make.push(relation_made(r)) }
+    for r in tables { make.append_cloned(comments_made(r)) }
+    for r in views { make.append_cloned(comments_made(r)) }
+
+    let load: Vec<str> = []
+    let files: Vec<str> = []
+    for r in tables {
+        let file: str = file_for(r, plan.ending, files)
+        files.push(file.clone())
+        let name: Vec<str> = if r.space.len() > 0 { r.space.split(".") } else { [] }
+        name.push(r.name.clone())
+        let c = sql.CopyTo { query: sql.table_query(name), to: "$dir/$file", options: options.clone() }
+        let done: Answer = copy_out(j, c, mut lake, pool)?
+        let n: i64 = if done.column(0).vals.len() > 0 { done.column(0).vals[0] } else { 0 }
+        done.close()
+        // CSV without a header and without rows is an empty file, which has no columns to find.
+        if n == 0 { continue }
+        load.push("COPY ${relation_name(r)} FROM '${"$dir/$file".replace("'", "''")}' (${std.text.join(options_back(r, options), ", ")});")
+    }
+    // The statements come last: without them there is no export.
+    let root: str = whole_path(if objstore.is_local(dir) { objstore.slashed(dir) } else { objstore.target(dir) })?
+    let texts: Vec<(str, Vec<u8>)> = []
+    for (name, lines) in [("schema.sql", make), ("load.sql", load)] {
+        lake.check_target("$root/$name", false, pool)?
+        texts.push(("$root/$name", std.bytes.of_str("${std.text.join(lines, "\n")}\n")))
+    }
+    pool.put_all(move texts) catch { e => fail store_failed(e) }
+}
+
+/// `CREATE SEQUENCE` for one that goes on where `s` is.
+priv fn sequence_made(s: sequence.Sequence) -> Vec<str> {
+    let name: str = quoted_name(s.name)
+    let end: i64 = if s.step > 0 { s.most } else { s.least }
+    let out: Vec<str> = ["CREATE SEQUENCE $name INCREMENT BY ${s.step} MINVALUE ${s.least} MAXVALUE ${s.most} START ${if s.spent { end } else { s.next }}${if s.cycle { " CYCLE" } else { " NO CYCLE" }};"]
+    // One that has come to its end can't start after it.
+    if s.spent { out.push("SELECT nextval('${name.replace("'", "''")}');") }
+    out
+}
+
+/// `views` with each after those that it reads.
+priv fn views_ordered(views: Vec<Relation>) -> Vec<Relation> fails { Error } {
+    let reads: Vec<Vec<Vec<str>>> = []
+    for r in views {
+        let (q, _) = sql.parse_counting(r.text) catch { sql.SyntaxError { what, .. } => fail said("in view ${relation_name(r)}: $what") }
+        reads.push(names_in(q).paths.clone())
+    }
+    let left: Vec<u64> = [i for i in 0..views.len()]
+    let out: Vec<Relation> = []
+    while left.len() > 0 {
+        let free: Vec<u64> = [i for i in left if !left.any(|k: u64| -> bool { k != i && reads[i].any(|p: Vec<str>| -> bool { may_mean(p, views[k]) }) })]
+        // Views of the same name in two schemas may look as if they read each other.
+        if free.len() == 0 { free = left.clone() }
+        for i in free { out.push(views[i].clone()) }
+        left = [i for i in left if !free.contains(i)]
+    }
+    out
+}
+
+/// Whether a query may mean `r` by `path`.
+priv fn may_mean(path: Vec<str>, r: Relation) -> bool {
+    let n: u64 = path.len()
+    let spaces: Vec<str> = r.space.split(".")
+    std.text.eq_ignore_ascii_case(path[n - 1], r.name) && (n == 1 || std.text.eq_ignore_ascii_case(path[n - 2], spaces[spaces.len() - 1]))
+}
+
+/// Statements for its comments.
+priv fn comments_made(r: Relation) -> Vec<str> {
+    let out: Vec<str> = []
+    if r.note.len() > 0 { out.push("COMMENT ON ${if r.kind == "VIEW" { "VIEW" } else { "TABLE" }} ${relation_name(r)} IS '${r.note.replace("'", "''")}';") }
+    for i in 0..r.docs.len() { if r.docs[i].len() > 0 { out.push("COMMENT ON COLUMN ${relation_name(r)}.${quoted_name(shown_word(r.columns[i][0]))} IS '${r.docs[i].replace("'", "''")}';") } }
+    out
+}
+
+/// The name of the file of table `r`, as DuckDB makes it, and other than those in `taken`.
+priv fn file_for(r: Relation, ending: str, taken: Vec<str>) -> str {
+    let base: str = file_word(r.name)
+    if r.space.len() > 0 { base = "${file_word(r.space)}_$base" }
+    let n: u64 = 0
+    loop {
+        let name: str = if n == 0 { "$base.$ending" } else { "${base}_$n.$ending" }
+        if !taken.contains(name) { return name }
+        n += 1
+    }
+}
+
+/// `s` in small letters, with `_` for each byte that is none.
+priv fn file_word(s: str) -> str {
+    let bytes: Vec<u8> = [if c >= 'a' && c <= 'z' { c } else if c >= 'A' && c <= 'Z' { c + 32 } else { '_' } for c in std.bytes.of_str(s)]
+    std.text.from_utf8_lossy(bytes).clone()
+}
+
+/// The options with which `COPY .. FROM` reads the file of `r` that was written with `options`.
+priv fn options_back(r: Relation, options: Vec<sql.CopyOption>) -> Vec<str> {
+    let format: str = ""
+    for o in options { if o.name == "format" { format = std.text.lower(o.values[0]) } }
+    let out: Vec<str> = ["FORMAT '$format'"]
+    if format == "csv" {
+        // Empty texts are in quotes, and nulls aren't.
+        out.push("allow_quoted_nulls false")
+        let filled: Vec<str> = [shown_word(c[0]) for c in r.columns if c[2] is .Text { value: "NO" }]
+        if filled.len() > 0 { out.push(sql.CopyOption { name: "force_not_null", values: move filled, keys: [], at: 0 }.written()) }
+        if !options.any(|o: sql.CopyOption| -> bool { o.name == "header" }) { out.push("header true") }
+        if !options.any(|o: sql.CopyOption| -> bool { o.name is "delim" | "delimiter" | "sep" | "separator" }) { out.push("delimiter ','") }
+        if !options.any(|o: sql.CopyOption| -> bool { o.name == "quote" }) { out.push("quote '\"'") }
+    }
+    for o in options { if o.name != "format" && is_one_of(READ_TOO, o.name) { out.push(o.written()) } }
+    out
+}
+
+// ---- IMPORT ----
+
+/// Carries out the statements in `schema.sql` and `load.sql` of directory `from`.
+priv fn import_database(j: Job, from: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    may_open(lake)?
+    let dir: str = from.clone()
+    while dir.len() > 1 && dir.ends_with("/") { dir = dir[0..dir.len() - 1].clone() }
+    let root: str = if objstore.is_local(dir) { objstore.slashed(dir) } else { objstore.typed(dir) }
+    let schema: str = read_statements("$root/schema.sql", pool)?
+    let load: str = read_statements("$root/load.sql", pool)?
+    let made: Vec<(u64, str)> = sql.split(schema) catch { sql.SyntaxError { at, what } => fail in_file("$dir/schema.sql", schema, 0, syntax_error(schema, at, what)) }
+    let filled: Vec<str> = sql.load_statements(load, dir) catch { sql.SyntaxError { at, what } => fail in_file("$dir/load.sql", load, 0, syntax_error(load, at, what)) }
+    for (_, s) in made { import_one(j, s, mut lake, pool) catch { e => fail in_step("$dir/schema.sql", s, e) } }
+    for s in filled { import_one(j, s, mut lake, pool) catch { e => fail in_step("$dir/load.sql", s, e) } }
+}
+
+priv fn read_statements(url: str, pool: objstore.Pool) -> str needs { std.sys.Fs, objstore.Host } fails { Error } {
+    for b in pool.read_all([url.clone()]) catch { e => fail store_failed(e) } { return std.text.from_utf8(b) catch { _ => fail said("$url isn't UTF-8") } }
+    ""
+}
+
+/// `e` with the statement of `file` that it came of, where it says what is wrong.
+priv fn in_step(file: str, s: str, e: Error) -> Error {
+    let start: str = if s.len() > 60 { "${std.text.from_utf8_lossy(std.bytes.of_str(s)[0..60])}.." } else { s.clone() }
+    match e {
+        .Query { what, .. } => said("$file, `$start`: $what"),
+        .Unsupported { what } => .Unsupported { what: "$file, `$start`: $what" },
+        _ => e.clone(),
+    }
+}
+
+priv fn import_one(j: Job, text: str, mut lake: Lake, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let (s, _) = sql.parse_statement(text) catch { sql.SyntaxError { at, what } => fail syntax_error(text, at, what) }
+    if s is .Import { .. } | .Export { .. } | .Begin { .. } | .Commit | .Rollback { fail said("this statement can't be part of an import") }
+    // Defaults need a newer format than tables have by default.
+    if s is .CreateTable { make } && make.columns.any(|c: sql.ColumnDef| -> bool { c.initial.len() > 0 }) && given_prop(make.options, VERSION_KEY) is .None && given_prop(make.options, "format_version") is .None {
+        let options: Vec<(str, str)> = make.options.clone()
+        options.push((VERSION_KEY.clone(), "3"))
+        s = .CreateTable { make: sql.CreateTable { options: move options, ..make.clone() } }
+    }
+    let done: Answer = run_filled(s, 0, text, [], mut lake, pool, j.limits)?
+    done.close()
+}

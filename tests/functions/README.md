@@ -30,6 +30,9 @@ under `iceblood-functions` in the temporary directory.
 | `csv_files_speed.py BINARY [REGEX]` | Times reading CSV files of 100 to 550 MB. |
 | `copy_text.py BINARY [REGEX]` | `COPY .. TO` for CSV and JSON: the files of both, byte for byte. |
 | `copy_from.py BINARY` | `COPY .. FROM` for CSV and JSON into a table: the rows of both, or whether it fails. |
+| `csv_rejects.py BINARY SEED N` | `read_csv` with `store_rejects` on random faulty files: the rows, and both tables of errors. |
+| `given_schema.py BINARY SEED N` | `read_parquet`, `read_csv` and `read_json` with the option `schema`, by field id and by name, over files whose columns differ. |
+| `exports.py BINARY SEED N` | Random databases, with schemas, types, sequences, nested columns, macros and views, exported by both engines as CSV, Parquet and JSON and imported by both. Counts apart what DuckDB can't import again itself. |
 | `copy_text_speed.py BINARY` | Times writing CSV and JSON files of 4 million rows. |
 | `catalog_rows.py BINARY` | Writes `pkg/sql/function_rows.blood`, the rows of `duckdb_functions()`, from DuckDB's own table without the functions that iceblood lacks. |
 | `list.py BINARY` | Asks iceblood for each of DuckDB's functions and rewrites the names that Tab completion offers, `pkg/engine/function_names.blood`. Run it on main after functions have merged, not in the pull request that adds them. [`tests/docs/functions.py`](../docs/functions.py) then reports those without documentation. |
