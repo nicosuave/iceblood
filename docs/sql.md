@@ -217,7 +217,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 Ordered by expected usage. `tests/syntax` covers every form in DuckDB's documentation.
 
 - `FOREIGN KEY` and `REFERENCES`. [`PRIMARY KEY`, `UNIQUE`, and `CHECK`](tables.md#constraints) are enforced on iceblood's own writes
-- Generated columns
+- `STORED` generated columns, and `ADD COLUMN` of a generated one. [Virtual ones](tables.md#generated-columns) work
 - Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
