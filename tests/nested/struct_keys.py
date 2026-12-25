@@ -1,4 +1,4 @@
-"""Compares GROUP BY, DISTINCT, max and min of struct columns with DuckDB, on random structs with nulls inside and out, read
+"""Compares GROUP BY, DISTINCT, count(DISTINCT), max and min of struct columns with DuckDB, on random structs with nulls inside and out, read
 from a file: python3 tests/nested/struct_keys.py BINARY SEED N"""
 import csv, io, os, random, subprocess, sys, tempfile
 import duckdb
@@ -31,6 +31,13 @@ def query():
     aggs = ', '.join(rnd.sample(['count(*)', 'sum(k)', 'max(g)', 'min(k)', f'count(s.{f})', f'count(distinct s.{f})', 'max(s)::varchar', '(min(s) filter (k > 5))::varchar', 'count(distinct s)'], rnd.randint(1, 3)))
     other = rnd.choice(['', '', 'g, ', f's.{f}::varchar, '])
     m = rnd.choice(['max', 'min'])
+    if rnd.random() < .35:
+        # Different structs, read or made, beside what else two groupings can take and not.
+        e = rnd.choice(['s', 's', '(g, k % 3)', f'(s.{f}, g)', f"{{'a': s.{f}, 'b': 7, 'c': null}}", '(1, 2)', '(k, g, k > 9)', '(s, g)'])
+        beside = ''.join(', ' + x for x in rnd.sample(['count(*)', 'sum(k)', 'count(g)', 'min(k)', 'max(g)', 'sum(k) filter (k > 5)', 'count(*) filter (g = 1)', f'count(distinct {e})', 'count(distinct g)', 'avg(k)', f'count(distinct {e}) filter (k > 5)'], rnd.choice([0, 0, 1, 2])))
+        by = rnd.choice(['', '', 'g', f's.{f}', 'k % 2', 's', 'rollup (g)'])
+        q = f"select {by.replace('rollup (g)', 'g') + '::varchar, ' if by else ''}count(distinct {e}){beside} from {t}{' group by ' + by if by else ''}"
+        return rnd.choice([q, q, q, q.replace(' from ', ' n from ', 1) + ' having count(*) > 2' if by else f'select * from ({q}) where 1 = 1', f'select count(distinct x) from (select unnest(l) x from {t})', f'select count(distinct x), count(*), sum(k) from (select {e} x, k from {t})'])
     return rnd.choice([
         f'select {other}s::varchar, {aggs} from {t} group by {other}s',
         f"select {other}x::varchar, {aggs} from (select *, {{'u': s.{f}, 'v': k % 2, 'w': 7}} x from {t}) group by {other}x",
