@@ -1,0 +1,78 @@
+/// Totals of whole partitions joined to the rows, for windows whose rows are needed one by one: `x / sum(x) over (partition by k)`.
+///
+/// The totals come from a grouping, so the rows aren't put in order, and they stream out of the join instead of being stored a
+/// second time. After DuckDB's `WindowSelfJoinOptimizer`. A plain scan is read twice, any other input is stored once.
+namespace engine
+
+/// From how many rows a partition on, by the estimates.
+priv const TOTAL_ROWS: f64 = 4.0
+
+/// Whether all of `calls` are totals of the same partitions, which nobody wants to have together in the output, and none of the
+/// keys `ks` leaves out partitions before they are totalled.
+priv fn are_totals(r: Runner, ks: Vec<Keys>, calls: Vec<exec.WindowCall>) -> bool {
+    if !r.opt.takes(.WholeWindows) || calls.len() == 0 || calls[0].partition.len() == 0 || r.written.contains(calls[0].id) { return false }
+    window_keys(ks, calls).len() == 0 && calls.all(|c: exec.WindowCall| -> bool { spans_partition(c) && same_keys(c.partition, calls[0].partition) && minds_no_order(c.kind) })
+}
+
+/// Whether a kind of aggregate gives the same in whatever order it gets its rows, but for the last digits of a double.
+priv fn minds_no_order(k: exec.WindowKind) -> bool {
+    k is .Aggregate(.Count | .Sum | .Avg | .Min | .Max | .StddevSamp | .StddevPop | .VarSamp | .VarPop | .BitAnd | .BitOr | .BitXor)
+}
+
+/// A plan for the rows of `rows` with what `calls` give for each, for which [[are_totals]] holds. These are grouped from `rows` too if it is a
+/// table in memory, and from a second scan otherwise. None if there are too many partitions.
+priv fn totals_joined(mut r: Runner, rows: Plan, calls: Vec<exec.WindowCall>, pool: objstore.Pool) -> Option<Plan>
+    needs { std.sys.Fs, std.tasks.Tasks, objstore.Host } fails { exec.Error }
+{
+    let keys: Vec<u64> = calls[0].partition.clone()
+    let known: Map<u64, tabular.ColumnStats> = r.known.clone()
+    let (all, _) = estimate(mut r, rows)
+    let groups: f64 = 1.0
+    for k in keys { groups = groups * held_values(r, rows, k, all) }
+    r.known = move known
+    if groups * TOTAL_ROWS > all { return .None }
+    let (old, new): (Vec<u64>, Vec<exec.Ex>) = ([], [])
+    let from: Plan = if rows is .Stored { .. } { rows.clone() } else { copied(rows, mut r.columns, mut old, mut new) }
+    let agg = AggInfo { keys: [], aggs: [] }
+    let (on, ids): (Vec<exec.Ex>, Vec<u64>) = ([], [])
+    for k in keys {
+        let id: u64 = new_id(mut r, r.columns[k].typ)
+        agg.keys.push((id, held_column(r, k).replace(old, new)))
+        ids.push(id)
+        on.push(exec.Ex.call2(.Same, .Bool, held_column(r, k), held_column(r, id)))
+    }
+    for c in calls {
+        let .Aggregate(kind) = c.kind else { return .None }
+        agg.aggs.push(exec.Agg { id: c.id, kind: kind, arg: [held_column(r, a).replace(old, new) for a in c.args], filter: [held_column(r, a).replace(old, new) for a in c.keep] })
+        ids.push(c.id)
+    }
+    let read: Vec<Vec<u64>> = [[] for _ in r.shared]
+    let totals: Pipe = lower(mut r, prune(.Aggregate { input: move from, agg: move agg }, ids, mut read), [], pool)?
+    let t: u64 = store(mut r, totals, ids, pool)?
+    // A text key's number of values isn't known before.
+    if r.ctx.rows(t).to_f64() * TOTAL_ROWS > all { return .None }
+    let out: Vec<u64> = rows.outputs()
+    for c in calls { out.push(c.id) }
+    .Some(.Region { inner: Region { parts: [rows.clone()], hung: [Hung { plan: .Stored { table: t, ids: ids.clone(), keys: .Some(ids[0..keys.len()].to_vec()) }, join: JoinInfo { kind: .Left, on: move on } }], all: [], ids: move out } })
+}
+
+/// About how many values column `id` of the `all` rows of `p` has. One that is computed has at most those of what it is computed from.
+priv fn held_values(r: Runner, p: Plan, id: u64, all: f64) -> f64 {
+    if r.known.lookup(id) is .Some(c) { if !c.assumed { return std.num.max(c.distinct, 1.0) } }
+    if r.columns[id].typ == .Bool { return 3.0 }
+    match p {
+        .Filter { input, .. } => held_values(r, input, id, all),
+        .Project { input, items } => {
+            let e: exec.Ex = for (x, e) in items { if x == id { break e.clone() } } else { return all }
+            let from: Vec<u64> = []
+            e.columns(mut from)
+            let out: f64 = 1.0
+            for i in from { out = out * held_values(r, input, i, all) }
+            if e.op == .Mod && e.args[1].op == .Const { out = std.num.min(out, 2.0 * std.num.max(e.args[1].v.to_f64().abs(), 1.0)) }
+            std.num.min(out, all)
+        }
+        _ => all,
+    }
+}
+
+priv fn held_column(r: Runner, id: u64) -> exec.Ex { exec.Ex.col(id, r.columns[id].typ) }

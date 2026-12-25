@@ -12,16 +12,15 @@ for n,k,a in rows:
     if al: alias[n]=al[0]
 win=[r[0] for r in con.execute("select distinct function_name from duckdb_functions() where function_type='window'").fetchall()]
 for n in win: kinds.setdefault(n,set()).add('window')
-# Known to the binder only as names that begin with variant_, so has() can't tell.
-MISSING={'variant_group_array','variant_group_object','variant_to_parquet_variant'}
 def has(n):
-    if n in MISSING: return False
     for call in (f'{n}(1)',f'{n}([1])',f'{n}([1],1)',f'{n}([1],1,1)',f'{n}(1,1,1)',f'{n}(1) over ()',f'{n}()',n,f'* from {n}(null::varchar)'):
         r=subprocess.run([B,'--folder',LAKE,'select '+call],capture_output=True,text=True)
         if not re.search(r'there is no function|there is no table|no table function|there is no column|not a window function|no window function',r.stderr): return True
     return False
-names=sorted(kinds)
+# Those of Trino that DuckDB lacks.
+OWN=['from_big_endian_64','xxhash64']
+names=sorted(set(kinds)|set(OWN))
 with ThreadPoolExecutor(4) as ex: ok=dict(zip(names,ex.map(has,names)))
-print(sum(ok.values()),'of',len(names)); print('missing:',' '.join(n for n in names if not ok[n]))
+print(sum(ok[n] for n in kinds),'of',len(kinds)); print('missing:',' '.join(n for n in names if not ok[n]))
 with open(os.path.join(HERE,'..','..','pkg','engine','function_names.blood'),'w') as f:
     f.write('/// Written by tests/functions/list.py.\nnamespace engine\n\n/// DuckDB\'s functions that expressions can call here.\npriv const FUNCTION_NAMES: str = "'+' '.join(n for n in names if ok[n])+'"\n')
