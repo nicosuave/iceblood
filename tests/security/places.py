@@ -1,5 +1,5 @@
 """Places that a client or a catalog has no business with. places.py ICEBLOOD"""
-import ctypes, json, os, pathlib, platform, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid
+import ctypes, json, os, pathlib, platform, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
@@ -254,6 +254,16 @@ def clients(d):
                 q = inner
                 for _ in range(n): q = part.replace("X", q)
                 ask(f"select * from {q}" if "1 b" in part else f"select {q}")
+        # Rows of operators, which are as deep as they are long, up to more than the parser takes.
+        numbers = "from range(3) t(x)"
+        for row in ["select x{+ 1} N", "select x{- x} N", "select x{* 1} N", "select x{% 7} N", "select x{| 1} N", "select x{/ 2} N", "select x{// 2} N", "select x::double{+ 1} N", "select x::decimal(9, 2){+ 1} N", "select x{+ 0.5} N",
+                    "select date '2020-01-01'{+ x::int} N", "select date '2020-01-01'{+ interval 1 day} N", "select x{= 1} N", "select x{is null} N", "select x::varchar{|| 'a'} N", "select [x]{|| [1]} N", "select x N where x{+ 1} > 5", "select x N order by x{+ 1}",
+                    "select sum(x{+ 1}) N", "select x{+ 1}, count(*) N group by 1", "select x N group by x having count(*){+ 1} > 5", "select count(*) N join range(3) u(y) on x{+ 1} = y", "select sum(x{+ 1}) over () N", "select case when x > 1 then x{+ 1} end N", "pivot (select 1 a) on 0{, 1} using count(*)"]:
+            head, part, tail = re.split("[{}]", row)
+            for n in [350, 600, 980, 1200]:
+                ask(head + f" {part}" * n + tail.replace("N", numbers))
+        for n in [100, 200, 400]:
+            ask("select x a0, " + ", ".join(f"a{i} + 1 a{i + 1}" for i in range(n)) + f" {numbers}")
         for body in ["select a.x from P a join P b on a.x = b.x", "select max(x) x from P", "select x from P union select x from P", "select x + 1 - 1 x from P", "select distinct x from P order by x limit 5", "select x, row_number() over () r from P"]:
             for n in [60, 90, 110, 240, 330, 500, 700, 1500]:
                 chain = ", ".join(["c0 as (select 1 x)"] + [f"c{i} as ({body.replace('P', f'c{i - 1}')})" for i in range(1, n)])
