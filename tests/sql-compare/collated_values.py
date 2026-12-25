@@ -1,6 +1,6 @@
 """Random comparisons, lookups, orders and groups of texts with a collation, alone and inside lists, structs and maps, against DuckDB:
-python3 tests/sql-compare/collated_values.py BIN SEED N [stored]
-With `stored` the collations are those of the columns of tables that CREATE TABLE AS made."""
+python3 tests/sql-compare/collated_values.py BIN SEED N [stored | default]
+With `stored` the collations are those of the columns of tables that CREATE TABLE AS made, with `default` that of SET default_collation."""
 import csv, io, os, random, re, subprocess, sys, tempfile
 import duckdb
 
@@ -14,7 +14,7 @@ con.execute("create table t(i int, s varchar, t varchar, l varchar[], r struct(x
 for i in range(300):
     con.execute(f"insert into t values ({i}, {quoted()}, {quoted()}, [{', '.join(quoted() for _ in range(rnd.randint(0, 4)))}]::varchar[], {{'x': {quoted()}, 'n': {rnd.randint(0, 2)}}})")
 con.execute(f"copy t to '{place}' (format parquet)")
-STORED = 'stored' in sys.argv
+STORED, DEFAULT = 'stored' in sys.argv, 'default' in sys.argv
 COLLATIONS = ['nocase', 'noaccent', 'nocase.noaccent']
 folder = tempfile.mkdtemp()
 for k, c in enumerate(COLLATIONS if STORED else []):
@@ -25,7 +25,7 @@ for k, c in enumerate(COLLATIONS if STORED else []):
 COLLATION = ''
 def text(coll=False):
     x = rnd.choice(['s', 't', 's', 't', 'r.x', "'" + rnd.choice(WORDS) + "'", "(s || 'a')"])
-    return f"({x} collate {COLLATION})" if coll else x
+    return f"({x} collate {COLLATION})" if coll and not DEFAULT else x
 
 def pair(wrap):
     """Two values of the same shape, of which one or both have the collation."""
@@ -62,10 +62,12 @@ for _ in range(N):
         f"select {bare(f'list(distinct {x} order by {x})')} from t",
         f"select i, list_sort([{text(True)}, {text()}, 'B'])::varchar from t order by i", f"select i, list_max([{text(True)}, {text()}, 'B']), greatest({text(True)}, 'B') from t order by i",
     ])
+    if DEFAULT: con.execute(f"set default_collation = '{COLLATION}'")
     if STORED: q = re.sub(r'from t\b', f'from t{COLLATIONS.index(COLLATION)}', re.sub(r'\((s|r\.x) collate [a-z.]+\)', r'\1', q))
     try: want = [['NULL' if v is None else str(v).lower() if isinstance(v, bool) else str(v) for v in r] for r in con.execute(q).fetchall()]
     except duckdb.Error: refused += 1; continue
-    ours = q if STORED else re.sub(r'from t( a)?\b(?! )', lambda m: f"from '{place}'" + (m[1] or ' t'), re.sub(r'from t (?!a\b)', f"from '{place}' t ", q).replace('from t a ', f"from '{place}' a "))
+    ours = q if STORED else re.sub(r'(?<!distinct )from t( a)?\b(?! )', lambda m: f"from '{place}'" + (m[1] or ' t'), re.sub(r'(?<!distinct )from t (?!a\b)', f"from '{place}' t ", q).replace('from t a ', f"from '{place}' a "))
+    if DEFAULT: ours = f"set default_collation = '{COLLATION}'; {ours}"
     p = subprocess.run([BIN, '--no-init', '--folder', folder, ours], capture_output=True, text=True)
     got = list(csv.reader(io.StringIO(p.stdout)))[1:] if p.returncode == 0 else p.stderr[:300]
     if isinstance(got, str) or [r or [''] for r in got] != want:

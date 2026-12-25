@@ -63,11 +63,12 @@ EXECUTE recent(region := 'eu');
 | `immediate_transaction_mode` | `false` | With `true`, `BEGIN` fixes the snapshots of all tables in the current schema. Otherwise a transaction fixes each table's when it first reads it |
 | `max_execution_time` | `0` | Milliseconds after which a statement is stopped with an error, including the time to plan it. `0` is no limit. A commit that has been sent is not stopped |
 | `pivot_limit` | `100000` | A `PIVOT` has to make fewer columns than this |
+| `default_collation` | | The [collation](queries.md#text-time-zones-and-collations) of text that has none of its own: `NOCASE`, `NOACCENT`, `NFC`, or several with dots between |
 | `schema`, `search_path` | | One schema, as with `USE` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
-`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, and `search_path` have one value for both.
+`SET GLOBAL` sets the value that `RESET` goes back to, and `RESET GLOBAL` removes it. `RESET` of `default_order`, `default_null_order`, `default_collation`, and `immediate_transaction_mode` goes back to the default instead, as in DuckDB. Both affect only this session. `threads`, `memory_limit`, `temp_directory`, `schema`, and `search_path` have one value for both.
 
 Options about DuckDB's progress bar, caches, extensions, file format, and choice of operators are accepted and have no effect. `current_setting('threads')` reads an option as text, `duckdb_settings()` lists all of them, and `SHOW timezone`, `memory_limit`, `search_path`, `temp_directory`, or `default_null_order` returns one. `SHOW` followed by any other name describes a table. All other options are errors.
 
@@ -186,7 +187,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros with `macro_definition` `NULL`. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog and the session's temporary relations. Object ids are 0. `estimated_size` is `total-records` from the snapshot summary. Tables at the root of `--folder` have an empty `table_schema`, where DuckDB uses `main`.
-- **`COLLATE`**: `mode` compares text without its collation.
+- **`COLLATE`**: `histogram` orders the keys of its map by their bytes, where DuckDB orders them by the collation.
 - **Samples**: `SYSTEM` draws single rows like `BERNOULLI`, where DuckDB draws blocks of 2,048 rows. A seed gives the same rows again only with `--workers 1`.
 - **`lag` and `lead` with `IGNORE NULLS` and an `ORDER BY` of their own**: both the current row's position and the offset count only rows with a value. DuckDB counts the position among all rows.
 - **DML duplicate-match semantics**: `UPDATE ... FROM` and `DELETE ... USING` modify each target row at most once; `MERGE` raises an error if multiple source rows match the same target row.
@@ -198,7 +199,7 @@ See [Functions](functions.md#intentional-differences-from-duckdb) for function-l
 
 Ordered by expected usage. `tests/syntax` covers every form in DuckDB's documentation.
 
-- Collations of a language (`COLLATE de`) and `SET default_collation`
+- Collations of a language (`COLLATE de`, `SET default_collation = 'de'`)
 - `BIGNUM`
 - Fixed-length lists inside lists (`INT[3][2]`) as column types in `CREATE TABLE`. Casts to them work
 - In recursive CTEs with `USING KEY`: `ORDER BY` and `LIMIT`, and `FILTER`, `DISTINCT` or `ORDER BY` in the aggregates of the key list. `recurring.t` without `USING KEY`

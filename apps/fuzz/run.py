@@ -4,7 +4,7 @@ import argparse, collections, concurrent.futures, os, pathlib, re, subprocess, s
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_deletes', 'equality_deletes', 'vector', 'list_of_manifests', 'one_manifest', 'table_metadata',
-           'sql_text', 'sql_run', 'csv', 'json', 'arrow', 'http', 'answers']
+           'sql_text', 'sql_run', 'csv', 'json', 'arrow', 'http', 'answers', 'copies']
 # These are in a package of their own, without the engine.
 CODECS = ['snappy', 'lz4', 'zstd']
 # An input of a few kilobytes needs none of these.

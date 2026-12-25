@@ -527,6 +527,8 @@ Table functions are described with their files: [`read_parquet`, `glob`, `read_t
 | [`assert_true`](functions/utility.md#assert_true) | Makes the query fail if the condition isn't true, else returns `NULL` |
 | [`typeof`](functions/utility.md#typeof) | Name of the type of an expression |
 | [`try_cast`](functions/utility.md#try_cast) | Like `CAST`, but `NULL` if the value can't be converted |
+| [`cast_to_type`](functions/utility.md#cast_to_type) | `value` as the type of `other`, whose value doesn't matter |
+| [`constant_or_null`](functions/utility.md#constant_or_null) | `value`, or `NULL` if any of the others is `NULL` |
 | [`uuid`](functions/utility.md#uuid), [`gen_random_uuid`](functions/utility.md#uuid), [`uuidv4`](functions/utility.md#uuid) | A random UUID (version 4), drawn for each row |
 | [`uuidv7`](functions/utility.md#uuidv7) | A UUID of version 7, which starts with the time of the query and so sorts by it |
 | [`uuid_extract_version`](functions/utility.md#uuid_extract_version) | The version of a UUID |
