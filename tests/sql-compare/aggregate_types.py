@@ -52,6 +52,17 @@ def order(): return ", ".join(f"{rnd.choice(COLUMNS)[0]}{rnd.choice(['', ' DESC'
 def key(): return rnd.choice(["i % 3", "b", "i32", "s", "d1 > 0", "i % 100", "far", "u", "l", "st", "i // 1000", "dt < DATE '1990-01-01'", "tz", "i32::BIT", "nans"])
 
 
+def condition():
+    """What HAVING may ask of a group."""
+    x = rnd.choice(COLUMNS)[0]
+    count = rnd.choice(["count(*)", f"count({x})", f"count(DISTINCT {x})", f"count(DISTINCT {x}) FILTER (WHERE i % 7 = 0)"])
+    return rnd.choice([
+        f"{count} {rnd.choice(['>', '>=', '<', '<=', '=', '<>'])} {rnd.choice([0, 1, 2, 5, 40])}", f"{count} BETWEEN 2 AND {rnd.choice([3, 9, 300])}", f"{count} {rnd.choice(['=', '<>', '<'])} count(DISTINCT {rnd.choice(COLUMNS)[0]})",
+        f"{rnd.choice(['min', 'max', 'sum'])}({rnd.choice(['i8', 'i32', 'i', 'd1', 'd', 'dt'])}) {rnd.choice(['>', '<=', '='])} {rnd.choice(['min', 'max'])}(i32)" if rnd.random() < 0.3 else f"{rnd.choice(['min', 'max', 'sum'])}({rnd.choice(['i8', 'i32', 'i', 'd1', 'd'])}) {rnd.choice(['>', '<=', '='])} {rnd.choice([-3, 0, 2, 3])}",
+        "max(i) % 2 = 0", f"min(s) = max(s)", f"max(s) > 'b'", f"count(DISTINCT s) > {rnd.randint(1, 8)}",
+    ])
+
+
 def aggregate(window=False):
     """An aggregate whose answer doesn't depend on the order of rows, as text."""
     x, y = any_column(), number()
@@ -117,7 +128,7 @@ def query():
     listed = ", ".join(keys)
     how = rnd.choice([listed, listed, "ALL", f"ROLLUP ({listed})", f"CUBE ({listed})", f"GROUPING SETS (({listed}), (), ({keys[0]}))"])
     level = f", GROUPING({listed})" if "(" in how and how[:2] in ("RO", "CU", "GR") else ""
-    having = f" HAVING {rnd.choice(['count(*) > 5', 'sum(i32) > 0', 'max(i) % 2 = 0', 'count(DISTINCT s) > 2'])}" if rnd.random() < 0.25 else ""
+    having = f" HAVING {' AND '.join(condition() for _ in range(rnd.randint(1, 2)))}" if rnd.random() < 0.35 else ""
     return f"SELECT {named}{level}, {', '.join(aggregate() for _ in range(rnd.randint(1, 3)))} FROM {file}{where} GROUP BY {how}{having}"
 
 
