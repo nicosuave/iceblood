@@ -97,7 +97,8 @@ Columns of type `INTERVAL`, `UHUGEINT`, `HUGEINT`, `TIMETZ`, `TIME_NS`, `BIT`, `
 - **Values are checked when they are read**, as another engine may have written them. Text that is not of the declared type (`'later'` for an `INTERVAL`, a name the `ENUM` does not have) and a union with no or several members fail the query that reads them. Filters on an `ENUM` compare the stored text, so a query that does not return the value counts such rows.
 - **Pruning**: Filters that compare an `ENUM` with text use file and page statistics. Filters on the other types stored as text are evaluated for each row.
 - **Nested types**: The types also work inside lists, maps, and structs, except `ENUM`, which becomes `VARCHAR` there.
-- **`HUGEINT`** is limited to 38 digits. `ALTER COLUMN ... TYPE` changes a text column to a declared type if all of its values fit.
+- **Schema changes**: `ALTER COLUMN ... TYPE` to or from these types rewrites the column. Members cannot be added to a `UNION` or dropped from it. If another engine adds, drops, or moves its fields, the column reads as the stored struct. `CREATE OR REPLACE TABLE` in Spark and Trino keeps field ids and properties, so a new column with the name of an old one also keeps its declared type.
+- **`HUGEINT`** is limited to 38 digits.
 
 ### Partition transforms
 
