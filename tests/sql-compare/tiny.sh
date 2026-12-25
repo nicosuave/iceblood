@@ -102,6 +102,8 @@ sed -i 's/^\(priv const EVICTED_ROWS: u64 = \).*/\14096/; s/^\(priv const STRING
 sed -i 's/^\(priv const MOST_FEW: u64 = \).*/\112/; s/^\(priv const FEW_SAMPLED: u64 = \).*/\18/' pkg/exec/few_values.blood
 sed -i 's/^\(priv const PAGED_ROWS: u64 = \).*/\116/' pkg/exec/piles.blood
 sed -i 's/^\(priv const LEAST_JOINED: u64 = \).*/\14096/; s/^\(priv const ASIDE_BYTES: u64 = \).*/\14096/' pkg/exec/set_aside.blood
+sed -i 's/^\(priv const SHARE_BYTES: u64 = \).*/\11/; s/std.num.max(spare . cx.workers, SHARE_BYTES)/SHARE_BYTES/' pkg/exec/apart.blood
+sed -i 's/^\( *w.pressed = tight\)$/\1 || (w.chunks.len() + w.saved.len()) % 3 == 2/' pkg/exec/spill.blood
 sed -i 's/std.num.clamp(j.limits.memory \/ 8, SEND_BYTES, OPEN_BYTES \* 2)/65_536/' pkg/engine/change.blood
 # Every instruction's result is checked, too: a null's value has to be 0.
 sed -i 's/^\(priv const CHECKS_NULLS: bool = \).*/\1true/' pkg/exec/worker.blood
