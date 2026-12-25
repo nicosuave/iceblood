@@ -27,6 +27,7 @@ They talk to a running `iceblood serve` with pyarrow, Polars and DuckDB. Linux o
 | `waiting.py` | With 1,500 queries waiting for one, `GET /v1/server` answers within a second and none is refused; they start in the order of arrival, and those cancelled or left end at once. `--max-waiting`, `--wait-timeout`, and the limits on other waits. Starts its own servers |
 | `trials.py` | While a long query has the only place, short ones are answered in under 0.4 s. A long one that waits is tried, keeps its place in the queue, and can be cancelled or left; writes aren't tried. `--max-waiting 0` still refuses. Starts its own servers |
 | `stalled.py` | With 200 clients that stop reading their results, others are answered within a second, 128 of the 200 are kept, and a slow reader from another address gets everything. Starts its own server |
+| `streaming.py` | Results of 6 million rows sent while their query runs: every row once over 1 to 4 streams and each codec, joins, unions and spilled sorts, a reader that stops while another query needs the only turn, clients that leave, cancelling, an error and a killed engine in the middle, and no files left. Starts its own servers |
 | `hard.py` | Malformed requests, cancelling, 48 clients at once, HTTPS and tokens |
 | `greedy.py` | Connections that are silent, never finish what they send or never read keep nobody out, and a slow reader gets everything. Starts its own servers |
 | `limit.py` | A query that needs more than `--engine-memory` ends its engine and nothing else. Linux only. Starts its own server |

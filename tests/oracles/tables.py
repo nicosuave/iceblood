@@ -4,12 +4,10 @@ import os
 
 from values import KINDS, literal, maybe, of_type
 
-ICEBERG = ['integer', 'bigint', 'double', 'real', 'decimal(9,2)', 'decimal(38,10)', 'boolean', 'varchar', 'date', 'timestamp', 'time', 'uuid', 'blob', 'integer[]', 'varchar[]', 'struct(a integer, b varchar)',
-           'timestamptz', 'double[]', 'integer[][]', 'struct(a integer, b varchar)[]', 'map(varchar, integer)']
 COMMON = ['integer', 'integer', 'bigint', 'varchar', 'varchar', 'varchar', 'double', 'date', 'decimal(9,2)', 'timestamp', 'boolean', 'timestamptz', 'decimal(38,10)']
 
 # What most columns of a database are of, so that a query meets several of them: keys past 64 bits, times under a zone, nested values.
-THEMES = [['decimal(38,10)', 'decimal(38,10)', 'integer', 'decimal(9,2)'], ['timestamptz', 'timestamptz', 'timestamp', 'date'], ['integer[]', 'varchar[]', 'struct(a integer, b varchar)', 'integer[][]', 'struct(a integer, b varchar)[]', 'map(varchar, integer)', 'integer', 'double[]'], ['timestamp', 'timestamp', 'integer', 'date']]
+THEMES = [['decimal(38,10)', 'decimal(38,10)', 'integer', 'decimal(9,2)'], ['timestamptz', 'timestamptz', 'timestamp', 'date'], ['integer[]', 'varchar[]', 'struct(a integer, b varchar)', 'integer[][]', 'struct(a integer, b varchar)[]', 'map(varchar, integer)', 'integer', 'double[]'], ['interval', 'interval', 'timestamp', 'integer', 'date'], ['tinyint', 'usmallint', 'hugeint', 'ubigint', 'smallint', 'integer']]
 
 
 class Table:
@@ -23,7 +21,7 @@ class Database:
         self.r, self.folder, self.setup, self.each, self.tables, self.equality = r, folder, [], [], [], []
         self.theme = r.choice([None, None, None, None] + THEMES)
         for i in range(r.choice([2, 3, 4])): self.make(i, r.choice([0, 1, 1, 2, 5, 12, 30, 30, 120, 700]))
-        if big: self.enlarge(r.choice([t for t in self.tables]))
+        if big: self.enlarge(r.choice([t for t in self.tables if 'interval' not in dict(t.columns).values()] or [None]))
 
     def column(self, columns, t, n):
         """Values for a column: few or many different ones, with or without NULLs, or sorted."""
@@ -37,8 +35,10 @@ class Database:
     def make(self, i, n):
         r = self.r
         kind = r.choice(['temp', 'temp', 'iceberg', 'iceberg', 'iceberg', 'v3', 'parquet', 'view'])
-        types = COMMON if r.random() < .5 else [t for t in KINDS if t in ICEBERG or kind in ('temp', 'parquet', 'view') and t != 'interval']
+        types = COMMON if r.random() < .5 else list(KINDS)
         if self.theme and r.random() < .8: types = self.theme
+        # Parquet files have no intervals here.
+        if kind == 'parquet': types = [t for t in types if t != 'interval']
         columns = [('id', 'integer')] + [(f'c{j}', r.choice(types)) for j in range(r.choice([1, 2, 3, 4, 6]))]
         made = [list(range(n))] + [self.column(columns, t, n) for _, t in columns[1:]]
         rows = [dict(zip([c for c, _ in columns], x)) for x in zip(*made)]
@@ -100,7 +100,7 @@ class Database:
 
     def enlarge(self, t):
         """A table of some 100,000 rows made of `t`, so that work is split among workers and memory limits matter."""
-        if not t.count: return
+        if t is None or not t.count: return
         times = self.r.choice([20_000, 100_000, 200_000]) // t.count + 1
         self.setup.append(f"copy (select {', '.join(c if c != 'id' else f'(id + {len(t.data) + 1000} * x)::integer id' for c, _ in t.columns)} from {t.sql if t.how not in ('temp', 'view') else t.name}, range({times}) r(x)) to '{self.folder}/big.parquet' (format parquet, row_group_size 9000)") \
             if t.how != 'temp' else None

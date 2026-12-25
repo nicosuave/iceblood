@@ -218,7 +218,7 @@ stateDiagram-v2
 ```
 
 - **Footer estimation**: The first read from the end of a file is sized from manifest metadata, so that one request usually covers the footer and page indexes ([foot.blood](../pkg/scan/foot.blood)). Up to 64 footers are read ahead. Page indexes of a column that is only filtered are left out where row group statistics prove the filter.
-- **Columns read ahead**: Small tables of a join are scanned first, and the link is mostly idle meanwhile. The columns of a later scan are fetched then, two round trips' worth of any table, and 24 per scan of a table that join keys won't spare: each file spans at least 90% of the join columns' values, or the column has a value for each row ([unspared.blood](../pkg/engine/unspared.blood)). Join keys that are known by then rule out files, row groups and pages of what is fetched, and a first scan whose own bytes came with the footers leaves the guess to the next one, which has its keys ([known_keys.blood](../pkg/engine/known_keys.blood)). These reads outlive the scan that started them.
+- **Columns read ahead**: Small tables of a join are scanned first, and the link is mostly idle meanwhile. The columns of a later scan are fetched then, two round trips' worth of any table, and per scan what all connections that the link serves bring in one, but at least 24 times what one brings, of a table that join keys won't spare ([rest_ahead.blood](../pkg/scan/rest_ahead.blood)): each file spans at least 90% of the join columns' values, or the column has a value for each row ([unspared.blood](../pkg/engine/unspared.blood)). Join keys that are known by then rule out files, row groups and pages of what is fetched, and a first scan whose own bytes came with the footers leaves the guess to the next one, which has its keys ([known_keys.blood](../pkg/engine/known_keys.blood)). These reads outlive the scan that started them.
 - **Request shaping**: A request is at most 8 MiB and is sized from the measured latency and bandwidth. Gaps between ranges are read through only if connections are scarce, up to 1 MiB and about a tenth of the request. Small neighboring units share a request.
 - **Admission control**: Fetched but undecoded bytes are bounded by a memory budget. Units whose filters are done have priority for their payload, so that units in progress can always finish.
 - **Work splitting**: Large row groups are split at page boundaries, so that the last row group of a scan occupies all workers.
@@ -395,6 +395,8 @@ flowchart LR
 - **Shared cache**: On Linux, engines share fetched blocks and large decompressed pages through `/dev/shm` ([shared.blood](../pkg/server/shared.blood)). The front process raises its limit by what running queries leave of `--total-memory`, and lowers it when they need more ([loan.blood](../pkg/objstore/loan.blood), [lending.blood](../pkg/server/lending.blood)).
 - **Transactions**: A transaction is pinned to one engine. Its outcome is kept in the front process, so a client that loses the response to `COMMIT` can ask again ([transactions.blood](../pkg/server/transactions.blood)).
 - **Results**: Arrow record batches over one or several HTTP streams ([pkg/results](../pkg/results), [HTTP protocol](protocol.md)). The [ADBC driver](server.md) is built on the same client.
+- **Streamed results**: Workers encode their rows as record batches while the query runs and hand them to the streams round-robin ([flow.blood](../pkg/exec/flow.blood)), with at most 64 MB waiting in memory. The schema goes out before any row, so this needs output types that no value can outgrow, which interval arithmetic over column types and filters proves, and rows without an order ([streamed.blood](../pkg/engine/streamed.blood)). Batches of a speculative execution are held back until the catalog has confirmed the snapshot. Any other result is sent once the query is done, from spill files in pieces if it didn't fit in memory ([pour.blood](../pkg/results/pour.blood)). Results of fewer rows than a batch per worker take that path too, and their row count is known.
+- **Slow readers**: Once clients have held up a query for 1 s in all, its waiting batches move to a file, so that it can finish and give back its engine, memory and turn. The front process asks the engine whether it is done ([flowing.blood](../pkg/server/flowing.blood)). A query stops when all its readers have left.
 
 ## Current limitations
 
@@ -402,7 +404,7 @@ flowchart LR
 - **No code generation**: Expressions and pipelines are interpreted over vectors.
 - **No result cache**: Repeated queries reuse metadata, blocks, and pages, not results.
 - **HTTP/1.1 only**: Concurrency comes from connections, not HTTP/2 multiplexing.
-- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't). The server holds complete results in memory.
+- **Operators that can't spill**: Non-equi joins, `list()` without `GROUP BY`, and window calls that need a whole partition at hand ([window_ranges.blood](../pkg/exec/window_ranges.blood) and [window_carries.blood](../pkg/exec/window_carries.blood) list those that don't).
 - **No copy-on-write or equality-delete writes**: Row-level changes are always merge-on-read with positional deletes; the `write.delete.mode`, `write.update.mode`, and `write.merge.mode` table properties have no effect.
 - **WebAssembly**: The [browser build](webassembly.md) is single-threaded and read-only.
 
@@ -489,7 +491,7 @@ Unsupported SQL and file-format features are listed in the [README](../README.md
 |---|---|
 | `apps/bench`, `pkg/bench`, `pkg/lake` | Benchmark harness and synthetic Iceberg dataset generators |
 | `apps/s3sim`, `pkg/s3sim` | Local simulated S3 server for repeatable benchmarking |
-| `apps/fuzz`, `apps/fuzz_codecs` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests; for decompressors alone (see [Verification](verification.md#fuzzing)) |
+| `apps/fuzz`, `apps/fuzz_codecs`, `apps/fuzz_protocol` | Coverage-guided fuzz targets for file formats, metadata, SQL and requests; for decompressors alone; for MCP messages, notebook edits and access tokens (see [Verification](verification.md#fuzzing)) |
 
 <!-- the site ends here -->
 
