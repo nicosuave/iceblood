@@ -95,6 +95,9 @@ def workspace(name, into):
         f = into / 'pkg' / n / 'package.blood'
         text = re.sub(r',?\s*test_deps:\s*\[.*?\]', '', f.read_text(), flags=re.S)
         if n == name:
+            # The main function takes arguments, which a package without capabilities can't.
+            text = re.sub(r'\n    (test_)?caps: \[.*?\]', '', text)
+            text = re.sub(r'\n    batches: \[.*?\n    \]', '', text, flags=re.S)
             end = text.rindex('}')
             body = re.sub(r'\bffi: Ffi \{ symbols: \[', 'ffi: Ffi { symbols: ["prove_*", ', text[:end])
             text = body.rstrip().rstrip(',') + f'\n    entry: "{name}.main"\n' + ('' if 'ffi: Ffi' in body else '    ffi: Ffi { symbols: ["prove_*"] }\n') + '}\n'
@@ -284,7 +287,8 @@ def seeded(tmp, only, timeout):
         if text.count(old) != 1:
             sys.exit(f'{place} has {text.count(old)} places like: {old}')
         f.write_text(text.replace(old, new))
-        found = next((t for t, ok, why in attempt(pkg, into, lambda t: t in names, timeout) if not ok), None)
+        # A theorem that Z3 can't decide with the bug hasn't noticed it.
+        found = next((t for t, ok, why in attempt(pkg, into, lambda t: t in names, timeout) if not ok and not why.startswith('unknown')), None)
         total += 1
         missed += not found
         print(f'{"found" if found else "MISSED":8} {place}: {new.strip()}  {found or ""}', flush=True)
