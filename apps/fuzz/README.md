@@ -8,6 +8,7 @@ depends on it.
 pip install -r tests/requirements.txt                    # pyarrow and fastavro write the seeds
 python3 apps/fuzz/run.py all --seconds 600               # every target for 10 minutes, one process per core
 python3 apps/fuzz/run.py parquet sql_run --asan          # with AddressSanitizer
+python3 apps/fuzz/run.py snappy lz4 zstd --asan          # after a change to a decompressor: builds in a minute
 python3 apps/fuzz/run.py parquet FILE                    # one input again, with the outcome of each statement
 ```
 
@@ -27,6 +28,7 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
 | `csv`, `json` | Text files, with types detected and as text |
 | `arrow` | Arrow IPC streams and the parameters of a request |
 | `http` | Heads of HTTP requests |
+| `snappy`, `lz4`, `zstd` | A compressed block, against a second decoder: the same bytes or both refuse it, and nothing written outside of the output |
 
 ## How it works
 
@@ -36,6 +38,8 @@ input. Corpora, failures and logs stay in `$TMPDIR/iceblood-fuzz` (`--work`), so
   of the unit tests and the examples in `docs/functions`, with a dictionary of all function names. No corpus is committed.
 - **Tables:** one file of the table is the input. Where the manifest states its size, the target writes the input's, or every
   input of another length would be refused before it is decoded.
+- **Decompressors:** the last three targets are in `apps/fuzz_codecs`, without the engine. They run 10,000 inputs a second and more,
+  and their input has no spare capacity behind it, so AddressSanitizer sees any read past its end.
 - **Coverage:** `cc.sh` is Blood's C compiler for the build. Packages that parse bytes also record comparisons, so that libFuzzer
   finds magic numbers and lengths; the planner and operators only count edges, which makes runs 2 to 3 times faster.
 - **Limits:** one worker, 256 MiB of memory. Races between workers are not covered.

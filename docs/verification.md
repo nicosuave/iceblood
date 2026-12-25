@@ -101,6 +101,7 @@ Of the errors, 874 are columns that are neither grouped nor aggregated, which Du
 | `one_manifest`, `list_of_manifests`, `table_metadata` | Iceberg metadata |
 | `sql_text`, `sql_run` | Parser alone; statements run over a table |
 | `csv`, `json`, `arrow`, `http` | Text files, Arrow IPC streams, HTTP request heads |
+| `snappy`, `lz4`, `zstd` | Compressed blocks, against a second decoder |
 
 ## Proofs
 

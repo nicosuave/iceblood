@@ -1,7 +1,7 @@
 """seeds.py TARGET DIR: writes small valid inputs for a fuzz target into DIR, always the same ones.
 
 Tables also get DIR.fixture, the other files, and SQL gets DIR.dict, words for libFuzzer to insert."""
-import datetime, decimal, io, itertools, json, os, re, struct, sys
+import datetime, decimal, hashlib, io, itertools, json, os, re, struct, sys
 import fastavro, pyarrow as pa, pyarrow.orc as orc, pyarrow.parquet as pq
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../..')
@@ -267,6 +267,35 @@ def arrow(put):
     for c, a in all.items(): write(c, pa.table({c: a}))
     for k in ['lz4', 'zstd']: write(k, pa.table({c: rows(1)[c] for c in 'ls'}), compression=k)
     write('dict', pa.table({'s': pa.array(['x']).dictionary_encode()}))
+
+def plains():
+    """Bytes as columns have them, long enough for the fast paths of decompressors."""
+    for n in [5, 60, 300, 2000]:
+        yield b''.join(struct.pack('<q', k * k) for k in range(n // 8 + 1))
+        yield b''.join(struct.pack('<i', k // 5) for k in range(n // 4))
+        yield b''.join(b'%d-%x,' % (k % 7, k * 7919 % 256) for k in range(n // 5))
+        yield b''.join(hashlib.sha256(bytes([k])).digest() for k in range(n // 32 + 1))
+        yield b'x' * n
+        for period in [2, 3, 7, 15, 16, 17, 31, 33, 63]: yield (bytes(range(period)) * n)[:n]
+
+def snappy(put):
+    codec = pa.Codec('snappy')
+    for k, b in enumerate(plains()):
+        packed = codec.compress(b, asbytes=True)
+        put(f's{k}', b'\0\0' + packed[next(i for i, x in enumerate(packed) if x < 128) + 1:])
+    # Elements that no compressor writes: every offset from 1 to 70 with every kind of copy, and literals with 1 to 4 bytes of length.
+    for k in range(1, 71):
+        body = bytes([59 << 2]) + bytes(range(60)) + bytes([9 << 2]) + bytes(10) + struct.pack('<BBBHBI', 1 | (k % 8) << 2, k, 2 | (k % 64) << 2, k, 3 | 63 << 2, k)
+        put(f'e{k}', b'\0\0' + body * 3 + bytes([20 << 2]) + bytes(21))
+    for n in [1, 2, 3, 4]: put(f'l{n}', b'\0\0' + bytes([59 + n << 2]) + (99).to_bytes(n, 'little') + bytes(100) + b'\xfe\x01\x00' * 40)
+
+def lz4(put):
+    codec = pa.Codec('lz4_raw')
+    for k, b in enumerate(plains()): put(f's{k}', b'\0\0' + codec.compress(b, asbytes=True))
+
+def zstd(put):
+    for k, b in enumerate(plains()):
+        for level in [1, 3, 19]: put(f's{k}-{level}', b'\0\0' + pa.Codec('zstd', level).compress(b, asbytes=True))
 
 def http(put):
     head = 'Host: localhost\r\nUser-Agent: x\r\n'

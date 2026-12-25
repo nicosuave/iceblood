@@ -5,14 +5,18 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 TARGETS = ['parquet', 'table_parquet', 'table_orc', 'table_avro', 'position_deletes', 'equality_deletes', 'vector', 'list_of_manifests', 'one_manifest', 'table_metadata',
            'sql_text', 'sql_run', 'csv', 'json', 'arrow', 'http']
+# These are in a package of their own, without the engine.
+CODECS = ['snappy', 'lz4', 'zstd']
 # An input of a few kilobytes needs none of these.
 LIMITS = ['-timeout=10', '-rss_limit_mb=2500', '-malloc_limit_mb=1500']
 
-def build(work, asan):
-    """Links the package `fuzz` with libFuzzer. The store is apart, since its objects have coverage counters in them."""
-    store, lib = work / 'store', work / 'libfuzz.a'
-    subprocess.run(['blood', 'build', 'fuzz', '--release', '--emit', 'staticlib', '--db', store, '-o', lib] + ['--asan'] * asan, cwd=ROOT, env={**os.environ, 'BLOOD_CC': str(HERE / 'cc.sh')}, check=True)
-    subprocess.run(['clang', '-fsanitize=fuzzer' + ',address' * asan, lib, '-lm', '-lpthread', '-ldl', '-o', work / 'fuzz'], check=True)
+def program(work, target): return work / ('fuzz_codecs' if target in CODECS else 'fuzz')
+
+def build(work, package, asan):
+    """Links `package` with libFuzzer. The store is apart, since its objects have coverage counters in them."""
+    store, lib = work / 'store', work / f'lib{package}.a'
+    subprocess.run(['blood', 'build', package, '--release', '--emit', 'staticlib', '--db', store, '-o', lib] + ['--asan'] * asan, cwd=ROOT, env={**os.environ, 'BLOOD_CC': str(HERE / 'cc.sh')}, check=True)
+    subprocess.run(['clang', '-fsanitize=fuzzer' + ',address' * asan, lib, '-lm', '-lpthread', '-ldl', '-o', work / package], check=True)
 
 def environment(work, target):
     return {**os.environ, 'FUZZ_TARGET': target, 'FUZZ_FIXTURE': str(work / f'{target}.seeds.fixture'), 'ASAN_OPTIONS': 'detect_leaks=0:allocator_may_return_null=0'}
@@ -22,7 +26,7 @@ def seeds(work, target):
 
 def failure(work, target, file):
     """The first line that says why `file` fails, or None."""
-    try: done = subprocess.run([work / 'fuzz', *LIMITS, file], env=environment(work, target), capture_output=True, timeout=60)
+    try: done = subprocess.run([program(work, target), *LIMITS, file], env=environment(work, target), capture_output=True, timeout=60)
     except subprocess.TimeoutExpired: return 'no end within 60 s'
     if done.returncode == 0: return None
     for line in done.stderr.decode(errors='replace').splitlines():
@@ -38,7 +42,7 @@ def hunt(work, target, seconds, jobs):
     log = work / f'{target}.log'
     with open(log, 'w') as out:
         # Each child is a process of its own, so that one failure doesn't end the run.
-        subprocess.run([work / 'fuzz', corpus, work / f'{target}.seeds', f'-fork={jobs}', '-ignore_crashes=1', '-ignore_timeouts=1', '-ignore_ooms=1', '-print_funcs=0', f'-max_total_time={seconds}', f'-artifact_prefix={found}/', *how, *LIMITS],
+        subprocess.run([program(work, target), corpus, work / f'{target}.seeds', f'-fork={jobs}', '-ignore_crashes=1', '-ignore_timeouts=1', '-ignore_ooms=1', '-print_funcs=0', f'-max_total_time={seconds}', f'-artifact_prefix={found}/', *how, *LIMITS],
                        env=environment(work, target), stdout=out, stderr=out)
     runs = re.findall(r'^#(\d+): cov: (\d+)', log.read_text(errors='replace'), re.M)
     kinds = collections.defaultdict(list)
@@ -57,15 +61,16 @@ def main():
     a.add_argument('--no-build', action='store_true')
     a.add_argument('--work', type=pathlib.Path, default=pathlib.Path(os.environ.get('TMPDIR', '/tmp')) / 'iceblood-fuzz')
     o = a.parse_args()
-    again = o.what[1] if len(o.what) == 2 and o.what[1] not in TARGETS else None
-    targets = TARGETS if o.what == ['all'] else o.what[:1] if again else o.what
-    if unknown := set(targets) - set(TARGETS): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS)}')
+    again = o.what[1] if len(o.what) == 2 and o.what[1] not in TARGETS + CODECS else None
+    targets = TARGETS + CODECS if o.what == ['all'] else o.what[:1] if again else o.what
+    if unknown := set(targets) - set(TARGETS + CODECS): sys.exit(f'no target {", ".join(unknown)}; there are {", ".join(TARGETS + CODECS)}')
     work = o.work.resolve() / ('asan' if o.asan else 'plain')
     work.mkdir(parents=True, exist_ok=True)
-    if not o.no_build: build(work, o.asan)
+    for package in dict.fromkeys(program(work, t).name for t in targets):
+        if not o.no_build: build(work, package, o.asan)
     for t in targets: seeds(work, t)
     if again:
-        sys.exit(subprocess.run([work / 'fuzz', *LIMITS, again], env={**environment(work, targets[0]), 'FUZZ_SHOW': '1'}).returncode)
+        sys.exit(subprocess.run([program(work, targets[0]), *LIMITS, again], env={**environment(work, targets[0]), 'FUZZ_SHOW': '1'}).returncode)
     bad = False
     with concurrent.futures.ThreadPoolExecutor(min(o.jobs, len(targets))) as pool:
         for done in concurrent.futures.as_completed([pool.submit(hunt, work, t, o.seconds, max(1, o.jobs // len(targets))) for t in targets]):
