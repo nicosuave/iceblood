@@ -19,7 +19,7 @@ Versions: iceblood c9bea8d4, ClickHouse 26.12.2.9, Quixote 0.5.1 (main, aed2abd9
 | blood_sql 0.1.0 (522be255) | 11.10 s | 3.30x (slower on 0) | 2.41x (slower on 0) |
 
 - **Total** is the sum of the query times. **Speedup** is the geometric mean over the queries of the engine's time divided by iceblood's; below 1x iceblood is slower. In parentheses: the number of the 43 queries on which iceblood is slower.
-- **With the data cache**, iceblood is slower than ClickHouse on Q28, Q35, Q5, Q15 and Q4, and than Quixote on Q37, Q29, Q39, Q36, Q2 and Q42, there by 2 ms or less.
+- **With the data cache**, iceblood is slower than ClickHouse on Q28, Q35, Q5, Q15 and Q4, and than Quixote on Q37, Q29, Q39, Q36, Q2 and Q42, there by less than 3 ms.
 - **Without it, slower than ClickHouse on 16 queries**, mostly aggregations with many groups: Q33, Q34, Q28, Q5, Q13, Q32, Q35, Q18, Q14, Q12, Q15, Q39, Q4, Q30, Q37 and Q36, by the most on Q33 (546 ms vs. 464 ms) and Q34 (552 ms vs. 486 ms).
 - **Without it, slower than Quixote on 13 queries**: Q39, Q25, Q23, Q38, Q36, Q37, Q26, Q2, Q24, Q42, Q29, Q41 and Q40, on seven of them by 2 ms or less, by the most on Q39 (46 ms vs. 32 ms) and Q25 (72 ms vs. 61 ms).
 - **Short queries**: `clickhouse-local` takes about 20 ms for the shortest ones, which raises the geometric mean. On the 28 queries for which it takes at least 30 ms, iceblood's speedup is 1.63x, and 1.08x without the data cache.
