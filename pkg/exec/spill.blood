@@ -243,13 +243,21 @@ priv fn put_narrow(mut out: Vec<u8>, xs: [i64], base: i64, width: u64) {
     let n: u64 = xs.len()
     let to: u64 = at + n * width
     if to > out.cap() { out.reserve(std.num.max(to, out.cap() * 2) - at) }
+    if width == 0 { return }
+    out.resize_u8(to, 0)
+    store_narrow(mut out.slice_mut(at, to), xs, base, width)
+}
+
+/// Stores the low `width` bytes of each value less `base`. Pushing them one at a time keeps the compiler from doing several at once.
+@overflow(wrap)
+priv fn store_narrow(mut to: [u8], xs: [i64], base: i64, width: u64) requires to.len() == xs.len() * width {
     if width == 8 {
-        for x in xs { out.push_u64_le(x.to_u64()) }
+        for i in 0..xs.len() { std.bytes.store_u64_le_slice(mut to, i * 8, xs[i].to_u64()) }
     } else if width == 4 {
-        for x in xs { out.push_u32_le((x - base).to_u64().to_u32()) }
+        for i in 0..xs.len() { std.bytes.store_u32_le_slice(mut to, i * 4, (xs[i] - base).to_u64().to_u32()) }
     } else if width == 2 {
-        for x in xs { out.push_u16_le((x - base).to_u64().to_u16()) }
-    } else if width == 1 { for x in xs { out.push((x - base).to_u64().to_u8()) } }
+        for i in 0..xs.len() { std.bytes.store_u16_le_slice(mut to, i * 2, (xs[i] - base).to_u64().to_u16()) }
+    } else if width == 1 { for i in 0..xs.len() { to[i] = (xs[i] - base).to_u64().to_u8() } }
 }
 
 /// Adds rows `from..from + n` of a column to a file's bytes. `names` holds the strings of a text
@@ -440,11 +448,11 @@ priv fn rows_at_once(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, sha
 
 /// Adds rows to a file's bytes, as many stretches as they need. `place` is as [[encode]] wants it: it gets as long as the
 /// dictionaries, so it should serve many calls.
-priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>) -> Vec<Chunk> {
+priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>, widest: u64 = std.u64.MAX) -> Vec<Chunk> {
     let out: Vec<Chunk> = []
     let from: u64 = 0
     while from < r.n {
-        out.push(encode_stretch(r, names, own, shared, from, r.n - from, path, mut place, mut bytes))
+        out.push(encode_stretch(r, names, own, shared, from, r.n - from, path, mut place, mut bytes, widest))
         from += out[out.len() - 1].n
     }
     out
@@ -453,7 +461,8 @@ priv fn encode_rows(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shar
 /// The same for the first stretch of the `most` rows from row `from` on. No row has more than `widest` bytes of text.
 pub fn encode_stretch(r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>, shared: Vec<parquet.StrTable>, from: u64, most: u64, path: str, mut place: Vec<i64>, mut bytes: Vec<u8>, widest: u64 = std.u64.MAX) -> Chunk {
     let n: u64 = if widest <= CHUNK_TEXT / CHUNK { std.num.min(CHUNK, most) } else { rows_at_once(r, names, own, shared, from, most) }
-    let segs: Vec<Seg> = []
+    // A query can have a hundred thousand stretches, so none has room for more columns.
+    let segs: Vec<Seg> = Vec.with_capacity<Seg>(r.cols.len())
     for c in 0..r.cols.len() { segs.push(encode(r.cols[c], from, n, table_of(own, shared, names[c]), mut place, mut bytes, path.len() > 0)) }
     Chunk { path: path.clone(), n: n, segs: move segs }
 }
@@ -516,6 +525,10 @@ pub fn Cut.place(c: Cut, r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>,
             for k in cols {
                 let col: view Col = r.cols[k]
                 let t: Option<view parquet.StrTable> = table_of(own, shared, names[k])
+                if t is .None && !col.nulls && col.high.len() == 0 {
+                    mix_whole(col.vals[0..r.n], mut h.slice_mut(0, r.n))
+                    continue
+                }
                 let apart: bool = t is .Some(d) && !d.is_flat()
                 let seen: u64 = 0
                 for i in 0..r.n {
@@ -553,6 +566,9 @@ pub fn Cut.place(c: Cut, r: Rows, names: Vec<Names>, own: Vec<parquet.StrTable>,
         }
     }
 }
+
+@overflow(wrap)
+priv fn mix_whole(xs: [i64], mut h: [u64]) requires xs.len() == h.len() { for i in 0..xs.len() { h[i] = mix(h[i], xs[i]) } }
 
 /// Where the rows of each piece start once they are together, and where they end.
 priv fn piece_starts(of: Vec<u32>, pieces: u64) -> Vec<u64> {
@@ -598,6 +614,24 @@ pub fn by_piece(of: Vec<u32>, pieces: u64) -> (Vec<u32>, Vec<u64>) {
         next[x] = next[x] + 1
     }
     (move list, move starts)
+}
+
+/// Rows to split at a time, about: with their strings they fit a core's own cache, where the rows of a piece are picked from all over.
+priv const BLOCK_ROWS: u64 = 131_072
+/// Rows of a piece in a block at least, on average. Shorter stretches would cost more to read.
+priv const LEAST_SHARE: u64 = 8_192
+
+/// Gives each block of rows pieces of its own, `pieces` for the first one and so on. How many blocks there are.
+@overflow(wrap)
+priv fn split_blocks(mut of: Vec<u32>, pieces: u64) -> u64 {
+    let rows: u64 = std.num.max(BLOCK_ROWS, pieces * LEAST_SHARE)
+    let at: u64 = rows
+    while at < of.len() {
+        let first: u32 = (at / rows * pieces).to_u32()
+        for i in at..std.num.min(at + rows, of.len()) { of[i] = of[i] + first }
+        at += rows
+    }
+    std.num.max((of.len() + rows - 1) / rows, 1)
 }
 
 /// Groups that a worker wrote out, of one piece.
@@ -655,9 +689,11 @@ pub struct Leaving {
     priv rows: Rows,
     priv names: Vec<Names>,
     priv own: Vec<parquet.StrTable>,
-    /// The rows of each piece in turn, unless they aren't split, and where each piece's begin.
+    /// The rows of each piece in turn, unless they aren't split, and where each piece's begin. Each block of rows has its own
+    /// `pieces`, see [[split_blocks]].
     priv list: Vec<u32>,
     priv starts: Vec<u64>,
+    priv pieces: u64,
     /// The rows' key words where the run is partitioned by a sort key. Its ranges are no pieces of the table.
     priv words: Vec<i64>,
     /// What [[encode]] looks strings up in. It can get as long as the dictionaries, so all files share it.
@@ -697,8 +733,8 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
             let place: Vec<i64> = std.mem.replace<Vec<i64>>(mut l.place, [])
             let before: u64 = w.chunks.len()
             while l.next + 1 < l.starts.len() && (if stays { w.chunks.len() == before } else { bytes.len() < FILE_BYTES }) {
-                let (k, from): (u64, u64) = (l.next, l.starts[l.next] + l.at)
-                let n: u64 = if k < kept.len() && kept[k] { 0 } else { std.num.min(l.starts[k + 1] - from, CHUNK) }
+                let (k, from): (u64, u64) = (l.next % l.pieces, l.starts[l.next] + l.at)
+                let n: u64 = if k < kept.len() && kept[k] { 0 } else { std.num.min(l.starts[l.next + 1] - from, CHUNK) }
                 if n == 0 {
                     l.next += 1
                     l.at = 0
@@ -709,7 +745,7 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
                     w.chunks.push((if l.words.len() > 0 { 0 } else { k }, move x))
                 } else {
                     let mine: Rows = l.rows.take_rows(l.list[from..from + n].to_vec())
-                    for x in encode_rows(mine, l.names, l.own, cx.dicts, path, mut place, mut bytes) { w.chunks.push((k, x.clone())) }
+                    for x in encode_rows(mine, l.names, l.own, cx.dicts, path, mut place, mut bytes, l.widest) { w.chunks.push((k, x.clone())) }
                     l.at += n
                 }
             }
@@ -732,16 +768,26 @@ pub fn Worker.next_file(mut w: Worker, cx: Context) -> Option<scan.Write> {
         }
         if w.parting.try_pop() is .Some(given) {
             let l: Parting = given
-            let path: str = cx.new_path()
+            // As with collected rows. Distinct values are looked for before the workers give up what they hold.
+            let stays: bool = !w.pressed && !cx.progs[w.branch].states.any(|s: StateSpec| -> bool { s.distinct }) && cx.may_hold(FILE_BYTES, w.ended)
+            let path: str = if stays { "" } else { cx.new_path() }
+            let before: u64 = w.saved.len()
             let bytes: Vec<u8> = []
             // The parts name strings by the tables that the worker had then.
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
             while bytes.len() < FILE_BYTES && l.parts.try_pop() is .Some(x) { w.save_part(cx, mut x, 0, path, mut l.place, mut bytes) }
             std.mem.swap<Vec<parquet.StrTable>>(mut w.own, mut l.own)
             if l.parts.len() > 0 { w.parting.push(move l) }
+            if stays {
+                for i in before..w.saved.len() { w.saved[i].groups.held = .Some(w.held.len()) }
+                let _ = cx.disk.held.kept.fetch_add(bytes.len(), .Relaxed)
+                w.held.push(bytes.clone())
+                continue
+            }
             let _ = cx.disk.wrote.fetch_add(bytes.len(), .Relaxed)
             return .Some(scan.Write { path: move path, bytes: move bytes })
         }
+        if w.pressed { if w.put_out(cx) is .Some(x) { return .Some(move x) } }
         // What the worker beside it flushed.
         if w.inner.len() == 0 { return .None }
         return w.inner[0].next_file(cx)
@@ -779,15 +825,18 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
             let own: Vec<parquet.StrTable> = std.mem.replace<Vec<parquet.StrTable>>(mut w.own, [])
             for _ in own { w.own.push(parquet.StrTable.new()) }
             let (list, starts, words): (Vec<u32>, Vec<u64>, Vec<i64>) = ([], [0, r.n], [])
+            let pieces: u64 = 0
             if (if p.cut is .Some(_) { p.cut.clone() } else { p.early.clone() }) is .Some(c) {
                 let of: Vec<u32> = c.place(r, names, own, cx.dicts)
+                pieces = c.pieces()
+                let blocks: u64 = split_blocks(mut of, pieces)
                 // Rows that go on in memory are found by their numbers.
                 if p.kept.len() > 0 || r.cols.any(|x: Col| -> bool { x.high.len() > 0 }) {
-                    let (rows, ends) = by_piece(of, c.pieces())
+                    let (rows, ends) = by_piece(of, pieces * blocks)
                     list = move rows
                     starts = move ends
                 } else {
-                    starts = piece_starts(of, c.pieces())
+                    starts = piece_starts(of, pieces * blocks)
                     for x in mut r.cols { x = x.scatter(of, starts) }
                 }
             } else if p.first is .Some((at, key)) {
@@ -795,9 +844,10 @@ pub fn Worker.flush(mut w: Worker, cx: Context) {
                 words = move by
                 starts = move ends
             }
+            if pieces == 0 { pieces = starts.len() - 1 }
             let texts: Vec<Option<u64>> = w.share_texts(cx, mut r, mut names, own)
             let widest: u64 = widest_text(r.n, names, own, cx.dicts)
-            w.leaving.push(Leaving { widest: widest, rows: move r, names: move names, own: move own, list: move list, starts: move starts, words: move words, place: [], next: 0, at: 0, texts: move texts })
+            w.leaving.push(Leaving { widest: widest, rows: move r, names: move names, own: move own, list: move list, starts: move starts, pieces: pieces, words: move words, place: [], next: 0, at: 0, texts: move texts })
             w.forget(cx)
             w.floor = w.gathered(p)
             return
@@ -1264,6 +1314,9 @@ priv fn group_bytes(p: Prog) -> u64 { 24 + 8 * p.outs.len() + 24 * p.states.len(
 /// What all workers of the pipeline may gather together. Branches of a union share it.
 pub fn Context.budget(cx: Context, p: Prog) -> u64 { std.u64.saturating_mul(p.room, cx.workers * cx.progs.len()) }
 
+/// Pieces from which on workers gather more before they write.
+priv const MANY_PIECES: u64 = 32
+
 /// Counts what the worker gathered, and says whether it should write that out. Rows spread unevenly over workers, so each may
 /// take what others leave until all together have more than the budget. From then on everything goes to disk in the end, what
 /// is still in memory too, so holding more than a worker's share gains nothing. While the process is near its limit, `tight`, a quarter of it is enough.
@@ -1282,7 +1335,10 @@ fn Worker.over_budget(mut w: Worker, cx: Context, p: Prog, tight: bool) -> bool 
     w.counted = weight
     // Empty tables take some room too, and a write should be worth its while however little there is.
     // Collected rows go in pieces anyway, and the first ones have already taken all there is.
-    mine > std.num.max(if tight { p.room / 4 } else if p.sink is .Collect { p.room / 2 } else { p.room }, w.floor * 2)
+    let most: u64 = if tight { p.room / 4 } else if p.sink is .Collect { p.room / 2 } else { p.room }
+    // Each piece gets a stretch of its own, and what says where those are stays in memory. A hundred rows each would be too few.
+    if p.cut is .Some(c) { if c.pieces() >= MANY_PIECES { most *= 2 } }
+    mine > std.num.max(most, w.floor * 2)
 }
 
 /// Makes room between batches when the workers have gathered what they may, or memory is `tight`.
@@ -1296,6 +1352,8 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
         .Group => !w.states.any(|s: State| -> bool { s.spec.kind == .Sample }),
         _ => false,
     }
+    // What it kept goes to files too then, see [[Worker.put_out]].
+    w.pressed = tight
     if !able || !w.over_budget(cx, p, tight) { return }
     // Whoever runs the pipeline has another way, which sorts the rows and goes to disk with them.
     if w.states.any(|s: State| -> bool { s.spec.keeps() }) { return w.stop(wrong(NO_ROOM)) }
@@ -1305,7 +1363,6 @@ pub fn Worker.relieve(mut w: Worker, cx: Context, tight: bool) {
         // That may be room enough for a while.
         if w.fed < had / 2 { return }
     }
-    w.pressed = tight
     w.flush(cx)
 }
 

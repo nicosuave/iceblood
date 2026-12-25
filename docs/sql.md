@@ -70,6 +70,9 @@ EXECUTE recent(region := 'eu');
 | `schema`, `search_path` | | One schema, as with `USE`. `RESET` goes back to `--folder` |
 | `lambda_syntax` | `DEFAULT` | `ENABLE_SINGLE_ARROW` accepts lambdas written `x -> x + 1`; `DEFAULT` and `DISABLE_SINGLE_ARROW` reject them |
 | `scalar_subquery_error_on_multiple_rows` | `true` | `false` takes the first row of a scalar subquery that returns several |
+| `error_on_division_by_zero` | `true` | `false` makes `//`, `%`, `mod()`, and `INTERVAL / 0` return `NULL` for a zero divisor instead of raising an error |
+| `ieee_floating_point_ops` | `true` | `false` treats `DOUBLE` and `FLOAT` divisions by zero like those of integers, and refuses arguments such as `sqrt(-1)` and `ln(0)` |
+| `integer_division` | `false` | `true` makes `/` the same as `//` |
 | `order_by_non_integer_literal` | `false` | `true` accepts constants such as `'a'` in `ORDER BY` and `DISTINCT ON`, where they have no effect |
 | `TimeZone` | `UTC` | Any IANA zone, such as `'Europe/Berlin'`, or an offset such as `'GMT+3'` |
 
@@ -92,23 +95,26 @@ Literals, casts, arithmetic, comparisons, and result types follow DuckDB 2.0.1. 
 | `UTINYINT`, `USMALLINT` | Yes | `INTEGER` | `INTEGER` |
 | `UINTEGER` | Yes | `BIGINT` | `BIGINT` |
 | `UBIGINT` | Yes | `DECIMAL(20, 0)` | `DECIMAL(20, 0)` |
-| `HUGEINT` | Yes | `DECIMAL(38, 0)` | `DECIMAL(38, 0)` |
-| `UHUGEINT` | Yes | Error | `VARCHAR` |
+| `HUGEINT` | Yes | `DECIMAL(38, 0)`, declared | `DECIMAL(38, 0)` |
+| `UHUGEINT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DECIMAL(p, s)` (precision up to 38) | Yes | Same type | Same type |
 | `VARCHAR`, `BLOB`, `UUID` | Yes | Same type | Same type |
-| `JSON` | Yes | `VARCHAR` | `VARCHAR` |
-| `ENUM(...)` | Yes | `VARCHAR` | `VARCHAR` |
-| `BIT` | Yes | Error | `VARCHAR` |
+| `JSON` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `ENUM(...)` | Yes | `VARCHAR`, declared; in nested types plain `VARCHAR` | `VARCHAR` |
+| `BIT` | Yes | `VARCHAR`, declared | `VARCHAR` |
 | `DATE`, `TIME`, `TIMESTAMP`, `TIMESTAMPTZ`, `TIMESTAMP_NS` | Yes | Same type | Same type |
 | `TIMESTAMP_S`, `TIMESTAMP_MS` | Yes | `TIMESTAMP` | `TIMESTAMP` |
-| `TIME_NS`, `TIMETZ` | Yes | Error | `VARCHAR` |
-| `INTERVAL` | Yes | Error | Error |
+| `TIME_NS`, `TIMETZ` | Yes | `VARCHAR`, declared | `VARCHAR` |
+| `INTERVAL` | Yes | `VARCHAR`, declared | Error |
 | Lists (`INT[]`), fixed-length lists (`FLOAT[3]`), structs (`STRUCT(a INT)`), maps (`MAP(VARCHAR, INT)`) | Yes | Same type, elements as above | Same type, elements as above |
+| `UNION(...)` | Yes | Struct of `_member` (which one, from 0) and the members, declared | Struct of the same, as in DuckDB |
 | `VARIANT`, `GEOMETRY`, `GEOGRAPHY` | Yes | Same type | Same type |
 | `BIGNUM` | No | Error | Error |
 
 Notes:
-- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit.
+- **Declared types**: The column is read as the type in the first column, which a table property keeps. See [Types that Iceberg lacks](tables.md#types-that-iceberg-lacks).
+- **Literals**: Integer literals are `INTEGER`, `BIGINT`, `HUGEINT`, or `UHUGEINT`, whichever fits first, and adopt the type of the other operand when they fit. In arithmetic, a text literal takes the type of the number beside it: `x + '12'` stays a `SMALLINT` for a `SMALLINT` `x`, but is a `DOUBLE` if the literal has a fraction or doesn't fit.
+- **JSON in comparisons**: `JSON` compared with a number, a truth value, or a date or time is cast to the other type (`DOUBLE` for a `DECIMAL`), so `'5'::JSON < 300` holds. A value that can't be cast raises an error. `GREATEST` and `LEAST` compare as `JSON`.
 - **Overflow**: Results outside the range of their type raise an error.
 - **Parquet integers**: Parquet files keep `TINYINT` through `UBIGINT` column types when read.
 - **Time zone**: The session time zone is UTC unless `SET TimeZone = 'Europe/Berlin'` changes it. It determines how `TIMESTAMPTZ` values are displayed and read, their parts, casts to and from types without a zone, and the length of days in interval arithmetic. The rules of all zones (IANA database 2026f) are built in.
@@ -192,7 +198,7 @@ See the [`MATCH_RECOGNIZE` research](research/match-recognize.md) for the algori
 - **Fixed-length lists**: The length in `INT[2]` is checked on cast but is not part of the result type.
 - **`HUGEINT` in files**: `COPY` writes `HUGEINT` as `DECIMAL(38, 0)`, where DuckDB writes `DOUBLE`. Values with more than 38 digits raise an error.
 - **Time zone**: The default is UTC, where DuckDB takes the system's zone. `TIMESTAMPTZ` values inside lists and structs, and in the CSV and JSON files that `COPY` writes, are always in UTC (`+00`). Outside UTC, `generate_series` by days or months, and `date_part` with a list of parts are not supported for `TIMESTAMPTZ`.
-- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type is stored as `VARCHAR`, which does not check values or keep the order of the names.
+- **`CREATE TYPE` and `CREATE SEQUENCE`**: Both last for the session, while DuckDB stores them in the database file. A column of an `ENUM` type keeps the names itself, not the type's name.
 - **`rowid`**: Computed as file row offset plus position, with data files ordered by sequence number. Values are deterministic within a snapshot and stable under appends and merge-on-read deletes. `UPDATE` assigns new values to modified rows; compaction, or dropping a fully deleted data file, renumbers later rows.
 - **`duckdb_functions()`**: Lists DuckDB's overloads and types of the functions that iceblood has, and the session's macros, with `macro_definition` as written. Functions that only iceblood has are not listed.
 - **Catalog views**: Cover the current catalog, `--folder` and all databases in memory if one of those is current, and the session's temporary relations. Object ids are hashes of names, so they join but change when something is renamed; the database's is 0. `estimated_size` is `total-records` from the snapshot summary. As in DuckDB, `schema_name` is the last level of a nested namespace, `duckdb_schemas()` has the one above it as `parent_schema`, and tables at the root of `--folder` are in `main`.

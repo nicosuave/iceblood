@@ -44,7 +44,7 @@ priv struct CopyPlan {
     /// Ids for the columns in the files: none, one for each, or those given.
     priv ids: FieldIds = .None,
     /// What is said for files of text. Parquet has none.
-    priv text: Option<TextPlan> = .None,
+    priv text: Option<exec.TextPlan> = .None,
 }
 
 /// Whether there may be more than one file, so that the target is a directory.
@@ -63,7 +63,7 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     match format {
         "parquet" => {}
         "csv" | "json" => {
-            p.text = .Some(TextPlan.new(format == "json", low))
+            p.text = .Some(exec.TextPlan.new(format == "json", low))
             p.ending = format.clone()
         }
         _ => fail .Unsupported { what: "COPY with FORMAT $format" },
@@ -71,15 +71,15 @@ priv fn copy_plan(c: sql.CopyTo, text: str) -> CopyPlan fails { Error } {
     for o in c.options {
         if o.name == "format" { continue }
         let taken: bool = if p.text is .Some(t) {
-            let x: TextPlan = t.clone()
-            let hit: bool = x.option(o) catch { e => fail located(text, e) }
+            let x: exec.TextPlan = t.clone()
+            let hit: bool = text_option(mut x, o) catch { e => fail located(text, e) }
             p.text = .Some(move x)
             hit
         } else { false }
         if !taken { copy_option(o, mut p, mut named) catch { e => fail located(text, e) } }
     }
     if p.text is .Some(t) {
-        t.check()?
+        check_text(t)?
         let more: str = match t.pack { .None => "", .Gzip => ".gz", .Zstd => ".zst" }
         if !p.ending.ends_with(more) { p.ending = "${p.ending}$more" }
     }
@@ -290,7 +290,13 @@ priv fn store_failed(e: objstore.StoreError) -> Error { .Ledger { error: .Store 
 /// The schema of files for the answer of `s`, if it is known before there are any rows: not the columns of a variant, nor where a value of
 /// `parts`, the columns of PARTITION_BY, has no name without the whole answer. Nor for several files of rows in an order, which goes on from one file to the next.
 priv fn schema_ahead(s: Statement, p: CopyPlan, parts: Vec<u64>, source: Map<u64, tabular.Field>, width: u64) -> Vec<pqwrite.Schema> fails { Error } {
-    if p.text is .Some(_) || parts.any(|c: u64| -> bool { !names_directory(s.types[c]) }) || (p.spread && puts_in_order(s.plan)) { return [] }
+    if parts.any(|c: u64| -> bool { !names_directory(s.types[c]) }) || (p.spread && puts_in_order(s.plan)) { return [] }
+    if p.text is .Some(_) {
+        // Several files of text only come from collected rows.
+        if p.spread { return [] }
+        let some: Vec<tabular.Field> = [tabular.Field { id: (c + 1).to_i32(), name: "c$c", typ: .Long, required: false, initial: .Null } for c in 0..width]
+        return [pqwrite.Schema.new(some) catch { e => fail write_error(e) }]
+    }
     let fields: Vec<tabular.Field> = copied_fields(s.names, s.types, s.shapes, s, source, width)
     if fields.any(|f: tabular.Field| -> bool { f.typ == .Variant }) { return [] }
     [file_schema(fields, [.None for _ in fields], p)?]
@@ -349,17 +355,28 @@ priv fn copy_running(j: Job, q: Prepared, mut w: Copying, schema: Vec<pqwrite.Sc
     let splits: Vec<exec.Split> = [exec.Split { column: c, typ: telling_type(q.statement.types[c]), transform: .Identity } for c in w.parts]
     let lanes: u64 = if splits.len() > 0 && w.plan.hive { sinks_for(j) } else { 1 }
     w.labels = [(q.statement.names[c].clone(), q.statement.types[c]) for c in w.parts]
-    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], splits, piles_room(j), .None, true, w.memory / 8, GATHERED_BYTES, lanes)
+    let form: Option<exec.TextForm> = .None
+    if w.plan.text is .Some(t) {
+        let columns: Vec<exec.TextColumn> = text_columns(t, q.statement.names, q.statement.types, q.statement.shapes, width)?
+        w.head = t.head(columns)
+        form = .Some(exec.TextForm { plan: t.clone(), columns: move columns })
+    }
+    let o: exec.Outlet = exec.Outlet.new(schema[0], opt, w.workers * 2, 0, [], splits, piles_room(j), .None, form is .None, w.memory / 8, GATHERED_BYTES, lanes, 0, form)
     let memory: u64 = w.memory
     let given: Vec<std.sync.Mutex<Option<Copying>>> = []
-    for _ in 1..lanes { given.push(std.sync.Mutex.new<Option<Copying>>(.Some(Copying { plan: w.plan.clone(), to: w.to.clone(), parts: w.parts.clone(), labels: w.labels.clone(), workers: w.workers, pieces: false, memory: memory / lanes, there: w.there.clone() }))) }
+    for _ in 1..lanes { given.push(std.sync.Mutex.new<Option<Copying>>(.Some(Copying { plan: w.plan.clone(), to: w.to.clone(), parts: w.parts.clone(), labels: w.labels.clone(), head: w.head.clone(), workers: w.workers, pieces: false, memory: memory / lanes, there: w.there.clone() }))) }
     w.memory = memory / lanes
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
     given.push(std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank))))
     let (each, ran): (Vec<Result<u64, Error>>, Result<Answer, Error>) = scope {
         let writers: Vec<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<u64, Error>, std.tasks.NoError>>()
         for i in 0..lanes { writers.push_linear(fork { copy_along(given[i], o, schema, pool, i) }) }
-        let ran: Result<Answer, Error> = try run_out(j, q, o, pool)
+        let ran: Result<Answer, Error> = try {
+            let a: Answer = run_out(j, q, o, pool)?
+            // Without rows left over each task ends its own files.
+            if a.rows() == 0 { o.set_whole() }
+            move a
+        }
         for i in 0..lanes { o.end(i) }
         let each: Vec<Result<u64, Error>> = []
         for t in move writers { each.push(t.join_ok()) }
@@ -421,7 +438,7 @@ priv fn copy_end(mut w: Copying, move wrote: Result<u64, Error>, move ran: Resul
     let a: Answer = ran?
     let n: u64 = sent + a.rows()
     let writing: u64 = pool.trace.begin("write collected rows")
-    let done: Result<(), Error> = try { if sent == 0 { copy_pieces(mut a, mut w, q.statement, source, width, pool)? } else { copy_rest(mut a, mut w, schema, pool)? } }
+    let done: Result<(), Error> = try { if sent == 0 { copy_pieces(mut a, mut w, q.statement, source, width, pool)? } else { copy_rest(mut a, mut w, schema, width, pool)? } }
     pool.trace.end(writing)
     w.trace = a.trace()
     w.scans = a.scans()
@@ -558,10 +575,10 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
         if bad is .Some(_) { continue }
         let done: Result<(), Error> = try {
             match move x {
-                .Group { rows: n, chunks, part, .. } => {
+                .Group { rows: n, chunks, part, text, .. } => {
                     if n == 0 { continue }
                     let k: u64 = w.file_for(if w.plan.hive { directory_named(w.labels, part) } else { "" }, s, pool)?
-                    w.open[k].f.append_group(s[0], n, move chunks)
+                    if w.plan.text is .Some(t) { t.join(mut w.open[k].f, move text) } else { w.open[k].f.append_group(s[0], n, move chunks) }
                     rows += n
                     if w.is_full(k) { w.end_file(k, s, pool)? }
                     w.trim(s, pool)?
@@ -577,19 +594,20 @@ priv fn Copying.follow(mut w: Copying, o: exec.Outlet, s: Vec<pqwrite.Schema>, p
         }
         if done is .Err(e) { bad = .Some(e.clone()); o.shut() }
     }
+    if bad is .None && rows > 0 && o.is_whole() { if (try w.end_files(s, pool)) is .Err(e) { bad = .Some(e.clone()) } }
     if bad is .Some(e) { .Err(e) } else { .Ok(rows) }
 }
 
 /// Writes the rows of `a` behind those that were written while the query ran, and ends the files.
-priv fn copy_rest(mut a: Answer, mut w: Copying, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn copy_rest(mut a: Answer, mut w: Copying, s: Vec<pqwrite.Schema>, width: u64, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+    let columns: Vec<exec.TextColumn> = if w.plan.text is .Some(t) { text_columns(t, a.names, a.types, a.shapes(), width)? } else { [] }
     let opt: pqwrite.Options = w.plan.opt
     w.pieces = true
     w.plan.opt = pqwrite.Options { count_digits: true, ..opt }
     let at = Piece { rows: std.num.max(if a.on_disk() { a.rows_in(w.memory / 4) } else { a.rows() }, 1) }
-    while a.open_piece(mut at)? { w.add(a, s, [], pool)? }
+    while a.open_piece(mut at)? { w.add(a, s, columns, pool)? }
     w.plan.opt = opt
-    while w.open.len() > 0 { w.end_file(0, s, pool)? }
-    w.send(pool)?
+    w.end_files(s, pool)?
 }
 
 /// Writes the answer of statement `s`, whose first `width` columns go into files.
@@ -629,16 +647,15 @@ priv fn copy_pieces(mut a: Answer, mut w: Copying, s: Statement, source: Map<u64
         if w.parts.len() > 0 || !w.plan.empty { return }
         w.open.push(w.new_file(schema, ""))
     }
-    while w.open.len() > 0 { w.end_file(0, schema, pool)? }
-    w.send(pool)?
+    w.end_files(schema, pool)?
 }
 
 /// The same for files of text.
-priv fn copy_text(mut a: Answer, mut w: Copying, t: TextPlan, s: Statement, width: u64, most: u64, pool: objstore.Pool)
+priv fn copy_text(mut a: Answer, mut w: Copying, t: exec.TextPlan, s: Statement, width: u64, most: u64, pool: objstore.Pool)
     needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error }
 {
     let rows: u64 = a.rows()
-    let columns: Vec<TextColumn> = text_columns(a, t, width)?
+    let columns: Vec<exec.TextColumn> = text_columns(t, a.names, a.types, a.shapes(), width)?
     w.head = t.head(columns)
     if w.plan.spread { w.share = std.num.max(((rows + w.plan.opt.group_rows - 1) / w.plan.opt.group_rows + w.workers - 1) / w.workers, 1) }
     let at = Piece { rows: most, loosely: w.parts.len() == 0 }
@@ -647,8 +664,7 @@ priv fn copy_text(mut a: Answer, mut w: Copying, t: TextPlan, s: Statement, widt
         if w.parts.len() > 0 || !w.plan.empty { return }
         w.open.push(w.new_file([], ""))
     }
-    while w.open.len() > 0 { w.end_file(0, [], pool)? }
-    w.send(pool)?
+    w.end_files([], pool)?
 }
 
 /// Whether a column of type `t` can hold values that need a wider type in a file. Those that come as they are from
@@ -943,14 +959,14 @@ priv struct Copying {
 priv const OPEN_FILES: u64 = 10_000
 
 priv fn Copying.new_file(w: Copying, s: Vec<pqwrite.Schema>, dir: str) -> OpenFile {
-    if s.len() > 0 { return OpenFile { f: pqwrite.File.new(s[0]), dir: dir.clone() } }
+    if w.plan.text is .None { return OpenFile { f: pqwrite.File.new(s[0]), dir: dir.clone() } }
     let f: pqwrite.File = pqwrite.File.plain()
     f.bytes.push_bytes(w.head)
     OpenFile { f: move f, dir: dir.clone() }
 }
 
 /// Adds the rows of `a`, for Parquet as `s` says and else as the text of `columns`.
-priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: Vec<TextColumn>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
+priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: Vec<exec.TextColumn>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks, objstore.Host } fails { Error } {
     let spread: Spread = spread_values(a, w.parts)
     let opt: pqwrite.Options = w.plan.opt
     let batches: Vec<Batch> = []
@@ -964,7 +980,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
     }
     // While one wave is encoded, the one before goes to its files.
     let blank = Copying { plan: CopyPlan {}, to: "", parts: [], workers: w.workers, pieces: false, memory: w.memory }
-    let plan: Option<TextPlan> = w.plan.text.clone()
+    let plan: Option<exec.TextPlan> = w.plan.text.clone()
     let workers: u64 = w.workers
     let rows: u64 = a.rows_in(w.memory / 16)
     let held: std.sync.Mutex<Option<Copying>> = std.sync.Mutex.new<Option<Copying>>(.Some(std.mem.replace<Copying>(mut w, move blank)))
@@ -989,7 +1005,7 @@ priv fn Copying.add(mut w: Copying, a: Answer, s: Vec<pqwrite.Schema>, columns: 
         let (placed, made): (Result<(), Error>, Vec<Made>) = scope {
             let placing: std.tasks.Task<Result<(), Error>, std.tasks.NoError> = fork { place_made(held, before, a, batches, spread.order, s, pool) }
             let made: Vec<Made> = std.tasks.par_map_dynamic<u64, Made>(wave, 1, |k: u64| -> Made {
-                if plan is .Some(t) { return Made { batch: k, chunks: .Ok([]), text: t.batch(a, columns, spread.order, batches[k]) } }
+                if plan is .Some(t) { return Made { batch: k, chunks: .Ok([]), text: text_batch(t, a, columns, spread.order, batches[k]) } }
                 Made { batch: k, chunks: try encode_batch(a, Picked {}, s[0], spread.order, batches[k], opt) }
             })
             (placing.join_ok(), move made)
@@ -1021,13 +1037,13 @@ priv fn place_made(held: view std.sync.Mutex<Option<Copying>>, before: view std.
 
 /// Adds what was `made` of `batches` to the files of their directories.
 priv fn Copying.place(mut w: Copying, move made: Vec<Made>, a: Answer, batches: Vec<Batch>, order: Vec<u32>, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
-    let plan: Option<TextPlan> = w.plan.text.clone()
+    let plan: Option<exec.TextPlan> = w.plan.text.clone()
     for m in move made {
         let b: Batch = batches[m.batch]
         let last: bool = !w.pieces && (m.batch + 1 == batches.len() || batches[m.batch + 1].part != b.part)
         let dir: str = if w.plan.hive && w.parts.len() > 0 { directory_of(a, w.parts, exec.row_at(order, b.from)) } else { "" }
         let o: u64 = w.file_for(dir, s, pool)?
-        if plan is .Some(t) { t.join(mut w.open[o].f, m.text) } else { match move m.chunks {
+        if plan is .Some(t) { t.join(mut w.open[o].f, std.mem.take(mut m.text)) } else { match move m.chunks {
             .Ok(chunks) => w.open[o].f.append_group(s[0], b.to - b.from, move chunks),
             .Err(e) => {
                 w.outgrown = w.plan.opt.count_digits && e is .Range { .. }
@@ -1137,6 +1153,12 @@ priv fn Copying.end_file(mut w: Copying, k: u64, s: Vec<pqwrite.Schema>, pool: o
     if w.waiting >= SEND_BYTES || w.ready.len() >= 1_000 { w.send(pool)? }
 }
 
+/// Finishes all open files and sends them.
+priv fn Copying.end_files(mut w: Copying, s: Vec<pqwrite.Schema>, pool: objstore.Pool) needs { std.sys.Fs, std.sys.Random, objstore.Host } fails { Error } {
+    while w.open.len() > 0 { w.end_file(w.open.len() - 1, s, pool)? }
+    w.send(pool)?
+}
+
 /// Notes that there may be a file at `url` from now on. If the process has to end, a file of many that wasn't there before goes with it, as
 /// it does when the statement fails.
 priv fn Copying.note_sent(mut w: Copying, url: str, pool: objstore.Pool) {
@@ -1192,7 +1214,8 @@ priv fn exceeds(col: exec.Col, precision: u32) -> bool {
 pub fn Answer.too_wide(a: Answer) -> Option<u64> {
     for c in 0..a.types.len() {
         let col: view exec.Col = a.column(c)
-        for i in 0..col.high.len() {
+        // An interval has its months at the top, and isn't a decimal.
+        for i in 0..(if a.types[c] == .Interval { 0 } else { col.high.len() }) {
             if col.has(i) && (col.at(i).abs() ?? LIMIT).cmp(LIMIT) != .Less { return .Some(c) }
         }
         if !a.has_huge(c) { continue }

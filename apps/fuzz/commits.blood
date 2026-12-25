@@ -1,0 +1,574 @@
+/// Writes to a catalog and a store that fail as the input says.
+///
+/// Two sessions change two tables in turns. Whatever gets lost, no row may be lost or doubled, and what a statement says of itself must be
+/// true: one that succeeds has made its change, one that fails hasn't, and only one that says so may have done either.
+namespace fuzz
+
+/// The changes of a store and a catalog, which decide as Iceberg's reference implementation does.
+struct Keeper {
+    /// The metadata of each table by its name.
+    priv tables: Vec<(str, ledger.Doc)> = [],
+    /// Uploads in parts: where they go, and what there is by number.
+    priv uploads: Vec<(str, Vec<(u64, Vec<u8>)>)> = [],
+    /// Requests that are still on their way, and when they arrive.
+    priv late: Vec<(u64, str, Vec<u8>)> = [],
+    /// Snapshots that others added.
+    priv others: i64 = 0,
+    /// Nothing arrives any more, as if the process had been killed.
+    priv dead: bool = false,
+    /// Deeds count from here on.
+    priv from: u64 = std.u64.MAX,
+}
+
+/// What can happen to a request that changes something, after the ways in which an answer gets spoiled.
+priv const REFUSED: u8 = 14
+priv const CUT: u8 = 15
+priv const LATE: u8 = 16
+priv const TWICE: u8 = 17
+priv const RIVAL: u8 = 18
+priv const DEAD: u8 = 19
+priv const RIVAL_AFTER: u8 = 20
+priv const COMMIT_DEEDS: u64 = 21
+
+/// Commits by others at most, and tables made. A statement tries at least 20 times.
+priv const MOST_RIVALS: i64 = 12
+
+/// What an answer may say when the change was made, or wasn't.
+/// The deed of [[World.answer]] that redirects.
+priv const REDIRECT: u8 = 10
+
+priv const DOUBTFUL: [u64; 8] = [500, 502, 503, 504, 408, 429, 409, 500]
+priv const REFUSALS: [u64; 12] = [500, 502, 503, 504, 408, 429, 409, 400, 401, 403, 419, 503]
+
+priv fn changes(head: str) -> bool { !head.starts_with("GET ") && !head.starts_with("HEAD ") }
+
+fn World.status_for(w: World, head: str, at: u64) -> u64 {
+    if w.keeper.len() == 0 { return STATUSES[at % 16] }
+    // Only what goes out twice conflicts with itself.
+    let conflicts: bool = head.starts_with("POST /v1/namespaces/default/tables/") || head.starts_with("POST /v1/transactions/") || std.text.lower(head).contains("\nif-none-match: *")
+    if changes(head) { return if DOUBTFUL[at % 8] == 409 && !conflicts { 500 } else { DOUBTFUL[at % 8] } }
+    // A store or a catalog doesn't deny what it has, nor take an error for an answer.
+    match STATUSES[at % 16] { 200 | 204 | 206 | 304 | 403 | 404 => 503, s => s }
+}
+
+priv fn plain(status: u64, body: str) -> Reply { Reply { status: status, heads: [("Content-Type", "application/json")], body: std.bytes.of_str(body) } }
+
+priv fn refusal(status: u64, kind: str) -> Reply { plain(status, "{\"error\":{\"message\":\"no\",\"type\":\"$kind\",\"code\":$status}}") }
+
+/// Answers a request as [[World.answer]] does, and makes the change that it asks for.
+fn World.keep(mut w: World, i: u64, head: str, body: [u8], now: u64) {
+    w.let_in(now)
+    let from: u64 = w.keeper[0].from
+    let n: u64 = w.asked
+    w.asked += 1
+    let deeds: Vec<Deed> = if n >= from { w.deeds_for(n - from) } else { [] }
+    if deeds.any(|d: Deed| -> bool { d.kind == DEAD }) { w.keeper[0].dead = true }
+    let (made, twice): (bool, bool) = (true, false)
+    let r: Option<Reply> = .None
+    for d in deeds {
+        match d.kind {
+            REFUSED => {
+                made = false
+                r = .Some(refusal(if changes(head) { REFUSALS[d.at % 12] } else { w.status_for(head, d.at) }, "No"))
+            }
+            CUT => {
+                made = false
+                w.peers[i].broken = true
+            }
+            LATE => {
+                made = false
+                w.peers[i].broken = true
+                w.keeper[0].late.push((now + d.at * 1_000_000, head.clone(), body.to_vec()))
+            }
+            // Whoever sends elsewhere hasn't made the change.
+            REDIRECT => if changes(head) { made = false },
+            TWICE => { twice = true }
+            RIVAL => if changes(head) { w.rival(d.by) },
+            _ => {}
+        }
+    }
+    if w.keeper[0].dead {
+        made = false
+        w.peers[i].broken = true
+    }
+    if made {
+        if twice { let _ = w.carry_out(head, body) }
+        r = .Some(w.carry_out(head, body))
+    }
+    for d in deeds { if d.kind == RIVAL_AFTER && changes(head) {
+        w.rival(d.by)
+        w.peers[i].broken = true
+    } }
+    if w.peers[i].broken { return }
+    w.say(i, head, r ?? refusal(503, "No"), [d for d in deeds if d.kind < FORGED], now)
+}
+
+/// Makes the changes that were on their way until `now`.
+fn World.let_in(mut w: World, now: u64) {
+    let due: Vec<(str, Vec<u8>)> = [(h.clone(), b.clone()) for (at, h, b) in w.keeper[0].late if at <= now]
+    w.keeper[0].late = [(at, h.clone(), b.clone()) for (at, h, b) in w.keeper[0].late if at > now]
+    for (h, b) in due { let _ = w.carry_out(h, b) }
+}
+
+fn World.place_of(w: World, path: str) -> Option<u64> {
+    for k in 0..w.parts.len() { if w.parts[k].path == path { return .Some(k) } }
+    .None
+}
+
+fn World.store(mut w: World, path: str, b: [u8]) { if w.place_of(path) is .Some(k) { w.parts[k].bytes = b.to_vec() } else { w.parts.push(Part { path: path.clone(), bytes: b.to_vec() }) } }
+
+/// The value of `key` in what follows the question mark of a URL.
+priv fn asked_for(ask: str, key: str) -> Option<str> {
+    for x in ask.split("&") { if x == key || x.starts_with("$key=") { return .Some(objstore.decode_part(x[std.num.min(x.len(), key.len() + 1)..x.len()].clone())) } }
+    .None
+}
+
+/// Does what a request asks for, and says how it went.
+fn World.carry_out(mut w: World, head: str, body: [u8]) -> Reply {
+    let words: Vec<str> = head.split("\r\n")[0].split(" ")
+    if words.len() < 2 { return refusal(400, "Bad") }
+    let (how, url): (str, str) = (words[0].clone(), words[1].clone())
+    let mark: u64 = url.find("?") ?? url.len()
+    let path: str = objstore.decode_part(url[0..mark].clone())
+    let ask: str = url[std.num.min(mark + 1, url.len())..url.len()].clone()
+    if path.starts_with("/v1/") { return w.ask_catalog(how, path, std.text.from_utf8_lossy(body)) catch { _ => refusal(400, "Bad") } }
+    if asked_for(ask, "list-type") is .Some(_) { return w.listing(asked_for(ask, "prefix") ?? "", asked_for(ask, "delimiter") ?? "") }
+    match how {
+        "PUT" => {
+            if asked_for(ask, "uploadId") is .Some(id) {
+                let (k, n): (u64, u64) = (std.text.parse_u64(id) ?? 0, std.text.parse_u64(asked_for(ask, "partNumber") ?? "") ?? 0)
+                if k >= w.keeper[0].uploads.len() || w.keeper[0].uploads[k].0 != path { return refusal(404, "NoSuchUpload") }
+                w.keeper[0].uploads[k] = (path.clone(), [(m, b.clone()) for (m, b) in w.keeper[0].uploads[k].1 if m != n])
+                w.keeper[0].uploads[k].1.push((n, body.to_vec()))
+                return Reply { status: 200, heads: [("ETag", "\"${std.hash.crc32(body)}\"")], body: [] }
+            }
+            if std.text.lower(head).contains("\nif-none-match: *") && w.place_of(path) is .Some(_) { return refusal(412, "PreconditionFailed") }
+            w.store(path, body)
+            Reply { status: 200, heads: [("ETag", "\"${std.hash.crc32(body)}\"")], body: [] }
+        }
+        "DELETE" => {
+            if asked_for(ask, "uploadId") is .None { w.parts.retain(|p: Part| -> bool { p.path != path }) }
+            Reply { status: 204, heads: [], body: [] }
+        }
+        "POST" => {
+            if asked_for(ask, "uploads") is .Some(_) {
+                w.keeper[0].uploads.push((path.clone(), []))
+                return plain(200, "<InitiateMultipartUploadResult><UploadId>${w.keeper[0].uploads.len() - 1}</UploadId></InitiateMultipartUploadResult>")
+            }
+            let k: u64 = std.text.parse_u64(asked_for(ask, "uploadId") ?? "") ?? std.u64.MAX
+            if k >= w.keeper[0].uploads.len() || w.keeper[0].uploads[k].0 != path { return refusal(404, "NoSuchUpload") }
+            let all: Vec<u8> = []
+            for n in 1..w.keeper[0].uploads[k].1.len() + 1 { for (m, b) in w.keeper[0].uploads[k].1 { if m == n { all.push_bytes(b) } } }
+            w.keeper[0].uploads[k] = ("", [])
+            w.store(path, all)
+            plain(200, "<CompleteMultipartUploadResult><ETag>\"x\"</ETag></CompleteMultipartUploadResult>")
+        }
+        _ => {
+            let r: Reply = w.reply(head)
+            if w.place_of(path) is .Some(k) { r.heads.push(("ETag", "\"${std.hash.crc32(w.parts[k].bytes)}\"")) }
+            r
+        }
+    }
+}
+
+fn World.listing(w: World, prefix: str, stop: str) -> Reply {
+    let (out, dirs): (str, Vec<str>) = ("", [])
+    for p in w.parts {
+        if !p.path.starts_with("/b/$prefix") { continue }
+        let rest: str = p.path[3 + prefix.len()..p.path.len()].clone()
+        if stop.len() > 0 && rest.contains(stop) {
+            let dir: str = "$prefix${rest[0..(rest.find(stop) ?? 0) + 1]}"
+            if !dirs.contains(dir) { dirs.push(dir) }
+            continue
+        }
+        out = "$out<Contents><Key>$prefix$rest</Key><LastModified>2024-01-01T00:00:00.000Z</LastModified><ETag>&quot;${std.hash.crc32(p.bytes)}&quot;</ETag><Size>${p.bytes.len()}</Size></Contents>"
+    }
+    for d in dirs { out = "$out<CommonPrefixes><Prefix>$d</Prefix></CommonPrefixes>" }
+    plain(200, "<?xml version=\"1.0\"?><ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>$out</ListBucketResult>")
+}
+
+priv const TABLES: str = "/v1/namespaces/default/tables"
+priv const KEYS: str = "{\"s3.endpoint\":\"http://store:9000\",\"s3.access-key-id\":\"a\",\"s3.secret-access-key\":\"b\",\"client.region\":\"us-east-1\",\"s3.path-style-access\":\"true\"}"
+priv const CONFIG: str = "{\"defaults\":{},\"overrides\":{},\"endpoints\":[\"GET /v1/{prefix}/namespaces\",\"GET /v1/{prefix}/namespaces/{namespace}\",\"GET /v1/{prefix}/namespaces/{namespace}/tables\",\"POST /v1/{prefix}/namespaces/{namespace}/tables\",\"GET /v1/{prefix}/namespaces/{namespace}/tables/{table}\",\"POST /v1/{prefix}/namespaces/{namespace}/tables/{table}\",\"DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}\",\"POST /v1/{prefix}/transactions/commit\"]}"
+
+priv fn loaded(d: ledger.Doc) -> Reply {
+    let text: str = d.encode()
+    let r: Reply = plain(200, "{\"metadata-location\":\"s3://b/w/metadata/${std.hash.crc32(std.bytes.of_str(text))}.metadata.json\",\"metadata\":$text,\"config\":$KEYS}")
+    r.heads.push(("ETag", "\"${std.hash.crc32(std.bytes.of_str(text))}\""))
+    r
+}
+
+fn World.ask_catalog(mut w: World, how: str, path: str, body: str) -> Reply fails { std.json.Bad } {
+    if path == "/v1/config" { return plain(200, CONFIG) }
+    if path == "/v1/namespaces" { return plain(200, "{\"namespaces\":[[\"default\"]]}") }
+    if path == "/v1/namespaces/default" { return plain(200, "{\"namespace\":[\"default\"],\"properties\":{}}") }
+    if path == "/v1/transactions/commit" {
+        let next: Vec<(str, ledger.Doc)> = w.keeper[0].tables.clone()
+        for c in ledger.Doc.parse(body)?.list("table-changes")? {
+            let d: ledger.Doc = ledger.Doc.parse(c)?
+            let bad: u64 = change(mut next, d.object("identifier")?.text("name") ?? "", d)?
+            if bad != 200 { return refusal(bad, "CommitFailedException") }
+        }
+        w.keeper[0].tables = next
+        return Reply { status: 204, heads: [], body: [] }
+    }
+    if path == TABLES {
+        if how == "GET" { return plain(200, "{\"identifiers\":[${std.text.join(["{\"namespace\":[\"default\"],\"name\":\"$n\"}" for (n, _) in w.keeper[0].tables], ",")}]}") }
+        let d: ledger.Doc = ledger.Doc.parse(body)?
+        let name: str = d.text("name") ?? ""
+        if w.keeper[0].tables.any(|t: (str, ledger.Doc)| -> bool { t.0 == name }) { return refusal(409, "AlreadyExistsException") }
+        w.keeper[0].others += 1
+        let t: ledger.Doc = fresh(d, name, w.keeper[0].others)?
+        if d.get("stage-create") != .Some("true") { w.keeper[0].tables.push((name, t.clone())) }
+        return loaded(t)
+    }
+    if !path.starts_with("$TABLES/") { return refusal(404, "NoSuchViewException") }
+    let name: str = path[TABLES.len() + 1..path.len()].clone()
+    match how {
+        "DELETE" => {
+            let n: u64 = w.keeper[0].tables.len()
+            w.keeper[0].tables = [(m.clone(), d.clone()) for (m, d) in w.keeper[0].tables if m != name]
+            if w.keeper[0].tables.len() == n { refusal(404, "NoSuchTableException") } else { Reply { status: 204, heads: [], body: [] } }
+        }
+        "POST" => {
+            let next: Vec<(str, ledger.Doc)> = w.keeper[0].tables.clone()
+            let bad: u64 = change(mut next, name, ledger.Doc.parse(body)?)?
+            if bad != 200 { return refusal(bad, "CommitFailedException") }
+            w.keeper[0].tables = next
+            for (n, d) in w.keeper[0].tables { if n == name { return loaded(d) } }
+            refusal(500, "No")
+        }
+        _ => {
+            for (n, d) in w.keeper[0].tables { if n == name { return loaded(d) } }
+            refusal(404, "NoSuchTableException")
+        }
+    }
+}
+
+/// The metadata of a new table that `ask` describes.
+priv fn fresh(ask: ledger.Doc, name: str, n: i64) -> ledger.Doc fails { std.json.Bad } {
+    let schema: ledger.Doc = ask.object("schema")?
+    schema.set("schema-id", "0")
+    let top: i64 = 0
+    for f in schema.list("fields")? { top = std.num.max(top, ledger.Doc.parse(f)?.long("id") ?? 0) }
+    let props: ledger.Doc = ask.object("properties")?
+    let version: str = props.text("format-version") ?? "2"
+    props.remove("format-version")
+    let tail: str = "$n"
+    while tail.len() < 12 { tail = "0$tail" }
+    ledger.Doc.parse("{\"format-version\":$version,\"table-uuid\":\"7ce3b1db-13b8-49b8-85b7-$tail\",\"location\":\"${ask.text("location") ?? "s3://b/w/$name-$n"}\",\"last-sequence-number\":0,\"last-updated-ms\":1700000000000,\"last-column-id\":$top,\"current-schema-id\":0,\"schemas\":[${schema.encode()}],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"last-partition-id\":999,\"default-sort-order-id\":0,\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"properties\":${props.encode()},\"snapshots\":[],\"refs\":{},\"snapshot-log\":[],\"metadata-log\":[]}")?
+}
+
+/// Makes the change `ask` to the table `name`, or returns another status than 200.
+priv fn change(mut tables: Vec<(str, ledger.Doc)>, name: str, ask: ledger.Doc) -> u64 fails { std.json.Bad } {
+    let at: Option<u64> = .None
+    for k in 0..tables.len() { if tables[k].0 == name { at = .Some(k) } }
+    let needs_: Vec<ledger.Doc> = [ledger.Doc.parse(x)? for x in ask.list("requirements")?]
+    let new: bool = needs_.any(|n: ledger.Doc| -> bool { n.text("type") == .Some("assert-create") })
+    if new && at is .Some(_) { return 409 }
+    if !new && at is .None { return 404 }
+    let d: ledger.Doc = if at is .Some(k) { tables[k].1.clone() } else { ledger.Doc.parse("{\"format-version\":2,\"last-sequence-number\":0,\"last-updated-ms\":1700000000000,\"last-partition-id\":999,\"properties\":{},\"snapshots\":[],\"refs\":{},\"snapshot-log\":[],\"metadata-log\":[]}")? }
+    for n in needs_ {
+        let holds: bool = match n.text("type") ?? "" {
+            "assert-create" => true,
+            "assert-table-uuid" => n.text("uuid") == d.text("table-uuid"),
+            "assert-ref-snapshot-id" => d.object("refs")?.object(n.text("ref") ?? "")?.long("snapshot-id") == n.long("snapshot-id"),
+            "assert-last-assigned-field-id" => d.long("last-column-id") == n.long("last-assigned-field-id"),
+            "assert-last-assigned-partition-id" => d.long("last-partition-id") == n.long("last-assigned-partition-id"),
+            // The current schema, spec or order.
+            x => { let key: str = x["assert-".len()..x.len()].clone(); d.long(key) == n.long(key) }
+        }
+        if !holds { return 409 }
+    }
+    for text in ask.list("updates")? {
+        let u: ledger.Doc = ledger.Doc.parse(text)?
+        match u.text("action") ?? "" {
+            "assign-uuid" => d.set("table-uuid", u.get("uuid") ?? ""),
+            "upgrade-format-version" => d.set("format-version", u.get("format-version") ?? "2"),
+            "add-schema" => {
+                let s: ledger.Doc = u.object("schema")?
+                s.set("schema-id", "${d.list("schemas")?.len()}")
+                let top: i64 = d.long("last-column-id") ?? 0
+                for f in s.list("fields")? { top = std.num.max(top, ledger.Doc.parse(f)?.long("id") ?? 0) }
+                d.append("schemas", s.encode())
+                d.set("last-column-id", "$top")
+            }
+            "add-spec" => d.append("partition-specs", u.get("spec") ?? "{}"),
+            "add-sort-order" => d.append("sort-orders", u.get("sort-order") ?? "{}"),
+            "set-current-schema" => pick(mut d, "schemas", "schema-id", "current-schema-id", u.long("schema-id") ?? -1)?,
+            "set-default-spec" => pick(mut d, "partition-specs", "spec-id", "default-spec-id", u.long("spec-id") ?? -1)?,
+            "set-default-sort-order" => pick(mut d, "sort-orders", "order-id", "default-sort-order-id", u.long("sort-order-id") ?? -1)?,
+            "set-location" => d.set("location", u.get("location") ?? ""),
+            "set-properties" => {
+                let ps: ledger.Doc = d.object("properties")?
+                for (k, v) in u.object("updates")?.items { ps.set(k, v) }
+                d.set("properties", ps.encode())
+            }
+            "add-snapshot" => {
+                let s: ledger.Doc = u.object("snapshot")?
+                let seq: i64 = s.long("sequence-number") ?? 0
+                if seq <= (d.long("last-sequence-number") ?? 0) { return 400 }
+                d.set("last-sequence-number", "$seq")
+                d.append("snapshots", s.encode())
+            }
+            "set-snapshot-ref" => {
+                let refs: ledger.Doc = d.object("refs")?
+                let name: str = u.text("ref-name") ?? ""
+                refs.set(name, "{\"snapshot-id\":${u.get("snapshot-id") ?? "0"},\"type\":\"branch\"}")
+                d.set("refs", refs.encode())
+                if name == "main" { d.set("current-snapshot-id", u.get("snapshot-id") ?? "0") }
+            }
+            _ => return 400,
+        }
+    }
+    if at is .Some(k) { tables[k] = (name.clone(), d) } else { tables.push((name.clone(), d)) }
+    200
+}
+
+/// Makes `id` the current one of the list under `list`, or the last for -1.
+priv fn pick(mut d: ledger.Doc, list: str, key: str, into: str, id: i64) fails { std.json.Bad } {
+    let all: Vec<str> = d.list(list)?
+    let at: i64 = if id < 0 && all.len() > 0 { ledger.Doc.parse(all[all.len() - 1])?.long(key) ?? 0 } else { id }
+    d.set(into, "$at")
+}
+
+/// Another writer commits to a table and leaves its rows as they are.
+fn World.rival(mut w: World, by: u64) {
+    if w.keeper[0].others >= MOST_RIVALS { return }
+    w.keeper[0].others += 1
+    let id: i64 = 7_000_000 + w.keeper[0].others
+    if w.keeper[0].tables.len() > 0 {
+        let at: u64 = by % w.keeper[0].tables.len()
+        let d: ledger.Doc = touched(w.keeper[0].tables[at].1, id) catch { _ => return }
+        w.keeper[0].tables[at] = (w.keeper[0].tables[at].0.clone(), d)
+        return
+    }
+    // Without a catalog the next version is a file.
+    let dir: str = "/b/w/${if (by & 1) == 0 { "a" } else { "b" }}/metadata"
+    let v: u64 = 0
+    while w.place_of("$dir/v${v + 1}.metadata.json") is .Some(_) { v += 1 }
+    let .Some(at) = w.place_of("$dir/v$v.metadata.json") else { return }
+    let d: ledger.Doc = touched(ledger.Doc.parse(w.parts[at].bytes) catch { _ => return }, id) catch { _ => return }
+    w.store("$dir/v${v + 1}.metadata.json", std.bytes.of_str(d.encode()))
+}
+
+/// `d` with a new snapshot of the same files.
+priv fn touched(d: ledger.Doc, id: i64) -> ledger.Doc fails { std.json.Bad } {
+    let out: ledger.Doc = d.clone()
+    let seq: i64 = (d.long("last-sequence-number") ?? 0) + 1
+    for text in d.list("snapshots")? {
+        let s: ledger.Doc = ledger.Doc.parse(text)?
+        if s.long("snapshot-id") != d.long("current-snapshot-id") { continue }
+        s.set("parent-snapshot-id", s.get("snapshot-id") ?? "")
+        s.set("snapshot-id", "$id")
+        s.set("sequence-number", "$seq")
+        out.append("snapshots", s.encode())
+        out.set("last-sequence-number", "$seq")
+        out.set("current-snapshot-id", "$id")
+        let refs: ledger.Doc = d.object("refs")?
+        refs.set("main", "{\"snapshot-id\":$id,\"type\":\"branch\"}")
+        out.set("refs", refs.encode())
+    }
+    out
+}
+
+// ---- What the tables should hold ----
+
+/// What may be true: the rows of both tables by id, or none for a table that isn't there, and which statements may still take effect.
+@derive(Eq)
+priv struct Belief { priv rows: Vec<Option<Vec<(i64, i64)>>>, priv late: Vec<(u8, i64)> }
+
+priv const NAMES: [str; 2] = ["a", "b"]
+priv const OPS: u8 = 8
+
+/// The statement `op` of an input, the `n`-th, with new ids from `n * 10` on. Bit 3 names the table.
+priv fn texts_of(op: u8, n: i64, front: str) -> Vec<str> {
+    let one: str = "$front${NAMES[(op >> 3 & 1).to_u64()]}"
+    let other: str = "$front${NAMES[1 - (op >> 3 & 1).to_u64()]}"
+    let (a, b): (i64, i64) = (n * 10, n * 10 + 1)
+    match op % OPS {
+        0 => ["INSERT INTO $one VALUES ($a, 1), ($b, 2)"],
+        1 => ["DELETE FROM $one WHERE id % 3 = 0"],
+        2 => ["UPDATE $one SET v = v + 1 WHERE id % 2 = 0"],
+        3 => ["MERGE INTO $one t USING (VALUES (1, 5), ($a, 6)) s(id, v) ON t.id = s.id WHEN MATCHED THEN UPDATE SET v = t.v + s.v WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v)"],
+        4 => ["CREATE TABLE $one AS SELECT * FROM (VALUES ($a::BIGINT, 3::BIGINT), ($b, 4)) s(id, v)"],
+        5 => ["DROP TABLE $one"],
+        6 => ["BEGIN", "INSERT INTO $one VALUES ($a, 7)", "UPDATE $other SET v = v - 1 WHERE id % 2 = 1", "COMMIT"],
+        _ => ["INSERT INTO $one SELECT id + ${n * 1000}, v FROM $other"],
+    }
+}
+
+/// What the statement leaves of `rows`, or none if it has to fail.
+priv fn after(rows: Vec<Option<Vec<(i64, i64)>>>, op: u8, n: i64) -> Option<Vec<Option<Vec<(i64, i64)>>>> {
+    let (k, j): (u64, u64) = ((op >> 3 & 1).to_u64(), 1 - (op >> 3 & 1).to_u64())
+    let out: Vec<Option<Vec<(i64, i64)>>> = rows.clone()
+    if op % OPS == 4 {
+        if rows[k] is .Some(_) { return .None }
+        out[k] = .Some([(n * 10, 3), (n * 10 + 1, 4)])
+        return .Some(out)
+    }
+    let .Some(mine) = rows[k].clone() else { return .None }
+    match op % OPS {
+        0 => { out[k] = .Some(sorted(mine, [(n * 10, 1), (n * 10 + 1, 2)])) }
+        1 => { out[k] = .Some([(i, v) for (i, v) in mine if i % 3 != 0]) }
+        2 => { out[k] = .Some([(i, if i % 2 == 0 { v + 1 } else { v }) for (i, v) in mine]) }
+        3 => { out[k] = .Some(sorted([(i, if i == 1 { v + 5 } else if i == n * 10 { v + 6 } else { v }) for (i, v) in mine], [(i, v) for (i, v) in [(1i64, 5i64), (n * 10, 6)] if !mine.any(|m: (i64, i64)| -> bool { m.0 == i })])) }
+        5 => { out[k] = .None }
+        _ => {
+            let .Some(theirs) = rows[j].clone() else { return .None }
+            if op % OPS == 6 {
+                out[k] = .Some(sorted(mine, [(n * 10, 7)]))
+                out[j] = .Some([(i, if i % 2 == 1 { v - 1 } else { v }) for (i, v) in theirs])
+            } else { out[k] = .Some(sorted(mine, [(i + n * 1000, v) for (i, v) in theirs])) }
+        }
+    }
+    .Some(out)
+}
+
+priv fn sorted(a: Vec<(i64, i64)>, b: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = a.clone()
+    for x in b {
+        let at: u64 = 0
+        while at < out.len() && out[at] < x { at += 1 }
+        out.insert(at, x) ?? ()
+    }
+    out
+}
+
+priv fn add(mut to: Vec<Belief>, b: Belief) { if !to.contains(b) { to.push(b.clone()) } }
+
+/// `all`, and what they become if statements that are on their way take effect now.
+priv fn settled(all: Vec<Belief>) -> Vec<Belief> {
+    let out: Vec<Belief> = all.clone()
+    let k: u64 = 0
+    while k < out.len() {
+        let b: Belief = Belief { rows: out[k].rows.clone(), late: out[k].late.clone() }
+        for i in 0..b.late.len() {
+            let (op, n) = b.late[i]
+            let left: Vec<(u8, i64)> = [b.late[j] for j in 0..b.late.len() if j != i]
+            if after(b.rows, op, n) is .Some(r) { add(mut out, Belief { rows: r, late: left }) }
+        }
+        k += 1
+    }
+    out
+}
+
+priv fn shown(rows: Option<Vec<(i64, i64)>>) -> str { if rows is .Some(r) { std.text.join(["$i|$v" for (i, v) in r], " ") } else { "no table" } }
+
+/// How a statement ended.
+priv enum End { Done, Failed { why: str } }
+
+priv fn run(text: str, mut lake: engine.Lake, pool: objstore.Pool) -> (End, Vec<str>) needs { Tell, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, objstore.Host } {
+    let done: Result<engine.Answer, engine.Error> = try engine.execute(text, [], mut lake, pool, engine.Limits { scan: scan.ScanOptions { workers: 1 }, memory: 268_435_456, dir: "/tmp" })
+    let tells: bool = Tell.wanted(c"FUZZ_SHOW") is .Some(_)
+    match move done {
+        .Ok(a) => {
+            if tells { std.sys.Stdio.eprintln("$text: ${a.rows()} rows") }
+            (.Done, [std.text.join([a.show(r, c) for c in 0..a.names.len()], "|") for r in 0..a.rows()])
+        }
+        .Err(e) => {
+            if tells { std.sys.Stdio.eprintln("$text: ${engine.reason(e)}") }
+            (.Failed { why: engine.reason(e) }, [])
+        }
+    }
+}
+
+/// Whether a failure says that the change may have been made all the same.
+priv fn is_unsure(why: str) -> bool { why.contains("may or may not") || why.contains("may have") }
+
+/// Runs the statements `ops` in two sessions, against a catalog or right in the store. Returns what is wrong.
+priv fn changed(wire: std.sync.Shared<std.sync.Mutex<World>>, ops: Vec<u8>, folder: bool) -> Option<str> needs { Tell, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, std.sys.Env, objstore.Host, std.sim.ClockCtrl } fails { engine.Error, objstore.StoreError } {
+    let pool: objstore.Pool = objstore.Pool.open(objstore.StoreConfig { endpoint: "http://store:9000", key: "k", secret: "s", alone: true }, 1)?
+    defer pool.close()
+    let front: str = if folder { "" } else { "c.default." }
+    let lakes: Vec<engine.Lake> = [if folder { engine.Lake.folder("s3://b/w") } else { engine.Lake.empty() } for _ in 0..3]
+    if !folder { for l in mut lakes { let _ = engine.set_up(ATTACH, mut l)? } }
+    for t in NAMES { if run("CREATE TABLE $front$t AS SELECT * FROM (VALUES (1::BIGINT, 0::BIGINT), (2, 0), (3, 0)) s(id, v)", mut lakes[0], pool).0 is .Failed { why } { return .Some("no table: $why") } }
+    std.sync.Shared.with_mutex<World, ()>(wire, |mut w: World| { w.keeper[0].from = w.asked })
+    let start: Option<Vec<(i64, i64)>> = .Some([(1, 0), (2, 0), (3, 0)])
+    let all: Vec<Belief> = [Belief { rows: [start.clone(), start], late: [] }]
+    for i in 0..ops.len() {
+        let (op, n): (u8, i64) = (ops[i] & 31, i.to_i64() + 1)
+        let me: u64 = (op >> 4 & 1).to_u64()
+        // Without a catalog a table is a directory, which goes file by file, and there are no changes to two at once.
+        if folder && (op % OPS == 5 || op % OPS == 6) { continue }
+        let end: End = .Done
+        for text in texts_of(op, n, front) {
+            end = run(text, mut lakes[me], pool).0
+            if end is .Failed { .. } { break }
+        }
+        if op % OPS == 6 && end is .Failed { .. } { let _ = run("ROLLBACK", mut lakes[me], pool) }
+        let next: Vec<Belief> = []
+        for b in settled(all) {
+            let r: Option<Vec<Option<Vec<(i64, i64)>>>> = after(b.rows, op, n)
+            // A table that isn't there is dropped, whoever did it.
+            if op % OPS == 5 && (end is .Done || end is .Failed { why } && why.contains("no table")) {
+                let left: Vec<Option<Vec<(i64, i64)>>> = b.rows.clone()
+                left[(op >> 3 & 1).to_u64()] = .None
+                add(mut next, Belief { rows: left, late: b.late.clone() })
+                continue
+            }
+            match end {
+                .Done => if r is .Some(x) { add(mut next, Belief { rows: x, late: b.late.clone() }) },
+                .Failed { why } => {
+                    add(mut next, b)
+                    if is_unsure(why) {
+                        if r is .Some(x) { add(mut next, Belief { rows: x, late: b.late.clone() }) }
+                        let late: Vec<(u8, i64)> = b.late.clone()
+                        late.push((op, n))
+                        add(mut next, Belief { rows: b.rows.clone(), late: late })
+                    }
+                }
+            }
+        }
+        all = next
+        if all.len() == 0 { return .Some("${texts_of(op, n, front)[0]} can't have succeeded") }
+        // Either session sees what is there.
+        let t: u64 = (op >> 3 & 1).to_u64()
+        let (seen, rows) = run("SELECT * FROM $front${NAMES[t]} ORDER BY id, v", mut lakes[(i & 1)], pool)
+        all = settled(all)
+        if seen is .Done {
+            let got: str = std.text.join(rows, " ")
+            let left: Vec<Belief> = []
+            for b in all { if b.rows[t] is .Some(_) && shown(b.rows[t]) == got { add(mut left, b) } }
+            if left.len() == 0 { return .Some("after ${texts_of(op, n, front)[0]}, ${NAMES[t]} has $got, not ${shown(all[0].rows[t])}") }
+            all = left
+        }
+    }
+    // Whatever is on its way arrives, and nothing fails any more.
+    std.sync.Shared.with_mutex<World, ()>(wire, |mut w: World| {
+        w.let_in(std.u64.MAX)
+        w.deeds = []
+        w.keeper[0].dead = false
+    })
+    let got: Vec<str> = []
+    for t in NAMES {
+        let (end, rows) = run("SELECT * FROM $front$t ORDER BY id, v", mut lakes[2], pool)
+        got.push(match end { .Done => std.text.join(rows, " "), .Failed { why } => if why.contains("no table") { "no table" } else { "an error: $why" } })
+    }
+    for l in mut lakes { l.close() }
+    all = settled(all)
+    if all.any(|b: Belief| -> bool { shown(b.rows[0]) == got[0] && shown(b.rows[1]) == got[1] }) { return .None }
+    .Some("the tables have ${got[0]} and ${got[1]}, not ${shown(all[0].rows[0])} and ${shown(all[0].rows[1])}")
+}
+
+/// The number of deeds, that of statements with a bit for the folder, the statements, and five bytes for each deed.
+@export("fuzz_commits")
+pub fn fuzz_commits(b: [u8]) -> i32 {
+    if b.len() < 2 { return 1 }
+    let m: u64 = std.num.min((b[1] % 7).to_u64(), b.len() - 2)
+    let n: u64 = std.num.min((b[0] % 5).to_u64(), (b.len() - 2 - m) / 5)
+    let deeds: Vec<Deed> = [Deed { nth: b[k].to_u64(), kind: (b[k + 1].to_u64() % COMMIT_DEEDS).to_u8(), at: b[k + 2].to_u64() + b[k + 3].to_u64() * 256, by: b[k + 4].to_u64() } for k in [2 + m + i * 5 for i in 0..n]]
+    provide { Tell, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let wire: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex<World>(World { parts: [], deeds: deeds, other: [], keeper: [Keeper {}] })
+        defer std.sync.Shared.release_mutex<World>(move wire)
+        provide { Around, OneAddress, Answers(wire), Waits(wire) } {
+            let wrong: Option<str> = changed(wire, b[2..2 + m].to_vec(), b[1] >= 128) catch { _ => .Some("the target can't be set up") }
+            if wrong is .Some(what) {
+                std.sys.Stdio.eprintln("trap: $what")
+                return 2
+            }
+        }
+    }
+    1
+}

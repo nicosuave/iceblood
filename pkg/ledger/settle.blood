@@ -72,7 +72,12 @@ fn settle(xs: Vec<Asking>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) n
             if k > 0 { std.sys.Clock.sleep(std.time.millis(std.num.min(100 << k, 2_000).to_i64())) }
             for x in xs {
                 let now: Result<Open, LedgerError> = try open_whole(x.name, mut cat[0], pool)
-                seen.push(match now { .Ok(o) => .Some(standing(o, x)), .Err(_) => .None })
+                seen.push(match now {
+                    .Ok(o) => .Some(match standing(o, x) { .Doubtful if k == 0 && heard == .Conflict => standing_in_log(o, x, pool), s => s }),
+                    // Nothing was made of a table that isn't there, as far as one answer tells.
+                    .Err(.NoTable { .. }) if k == 0 && heard == .Conflict => .Some(.Never),
+                    .Err(_) => .None,
+                })
             }
         }
         match verdict(k, heard, seen) {
@@ -96,12 +101,13 @@ fn settle(xs: Vec<Asking>, mut cat: Vec<catalog.Catalog>, pool: objstore.Pool) n
 priv fn makes_some(xs: Vec<Asking>) -> bool { xs.any(|x: Asking| -> bool { x.needs_.contains(.New) }) }
 
 /// Whether the answer to try `k` isn't enough. A catalog refuses a snapshot whose sequence number another branch has
-/// taken, which is a conflict that only the metadata shows.
+/// taken, which is a conflict that only the metadata shows. And what stands before a catalog may send a request twice, so that a commit
+/// conflicts with itself.
 fn must_look(k: u64, heard: Heard, xs: Vec<Asking>) -> bool {
     match heard {
         .Made => false,
         .Lost => true,
-        .Conflict => k > 0,
+        .Conflict => k > 0 || xs.any(|x: Asking| -> bool { new_snapshots(x.updates).len() > 0 || x.needs_.contains(.New) }),
         .Refused => k > 0 || xs.any(|x: Asking| -> bool { new_snapshots(x.updates).len() > 0 && !x.needs_.contains(.New) }),
     }
 }
@@ -109,8 +115,8 @@ fn must_look(k: u64, heard: Heard, xs: Vec<Asking>) -> bool {
 /// What to make of the answer to try `k`, and of what the tables look like after it, as far as they could be read.
 fn verdict(k: u64, heard: Heard, seen: Vec<Option<Standing>>) -> Verdict {
     if heard == .Made { return .Made }
-    // Nothing was sent before that could come through.
-    if k == 0 && heard == .Conflict { return .Conflict }
+    // Nothing was sent before that could come through, but this request may have come through twice.
+    if k == 0 && heard == .Conflict && !seen.contains(.Some(.Made)) { return if seen.contains(.Some(.Doubtful)) { .Unsure } else if seen.contains(.None) { .Again } else { .Conflict } }
     // All or none are made, so one table is enough to tell, but two that disagree mean that the catalog broke its word.
     let made: bool = seen.contains(.Some(.Made))
     // A catalog that refuses it now would refuse whatever else is on its way, too.
@@ -163,15 +169,41 @@ fn standing(now: Open, x: Asking) -> Standing {
 priv fn standing_of_snapshot(now: Open, x: Asking, new: Vec<(i64, i64)>) -> Standing {
     // Another table has the name.
     for n in x.needs_ { if n is .Uuid { uuid } && now.doc.text("table-uuid") != .Some(uuid.clone()) { return .Doubtful } }
-    let ss: Vec<Snap> = snaps_in(now.doc) catch { std.json.Bad { .. } => return .Doubtful }
-    let taken: bool = false
-    for s in ss {
-        for (id, _) in new { if s.id == id || s.parent == .Some(id) { return .Made } }
-        if s.seq == new[0].1 { taken = true }
-    }
-    if taken { return if moved_away(now, x.needs_, x.updates).len() > 0 { .Never } else { .Outrun } }
+    let who: Option<Standing> = who_took(now.doc, new)
+    if who == .Some(.Made) { return .Made }
+    if who is .Some(_) { return if moved_away(now, x.needs_, x.updates).len() > 0 { .Never } else { .Outrun } }
     if (now.doc.long("last-sequence-number") ?? 0) >= new[0].1 { return .Doubtful }
     .Pending
+}
+
+/// The same for a change that is `.Doubtful` by the newest metadata, going by the older files that it names, newest first. Those still have
+/// the snapshots that were expired since. Else a statement that runs while others commit and expire couldn't be repeated.
+priv fn standing_in_log(now: Open, x: Asking, pool: objstore.Pool) -> Standing needs { objstore.Host, std.sys.Fs } {
+    let new: Vec<(i64, i64)> = new_snapshots(x.updates)
+    if new.is_empty() { return .Doubtful }
+    // What was asked for can't have been made in another table.
+    for n in x.needs_ { if n is .Uuid { uuid } && now.doc.text("table-uuid") != .Some(uuid.clone()) { return .Never } }
+    let files: Vec<(i64, str)> = now.metadata_files() catch { _ => return .Doubtful }
+    for back in 2..std.num.min(files.len(), MOST_LOOKED_AT) + 1 {
+        let got: Vec<Result<Vec<u8>, objstore.StoreError>> = pool.read_each([files[files.len() - back].1.clone()]) catch { _ => return .Doubtful }
+        let .Ok(b) = got[0] else { return .Doubtful }
+        let plain: Vec<u8> = iceberg.plain_metadata(b) catch { _ => return .Doubtful }
+        let d: Doc = Doc.parse(plain) catch { _ => return .Doubtful }
+        let who: Option<Standing> = who_took(d, new)
+        if who is .Some(s) { return s }
+        if (d.long("last-sequence-number") ?? 0) < new[0].1 { return .Doubtful }
+    }
+    .Doubtful
+}
+
+/// How many metadata files [[standing_in_log]] reads at most.
+priv const MOST_LOOKED_AT: u64 = 32
+
+/// Whether the table `d` has one of the snapshots `new`, or another one with the sequence number of the first.
+priv fn who_took(d: Doc, new: Vec<(i64, i64)>) -> Option<Standing> {
+    let ss: Vec<Snap> = snaps_in(d) catch { std.json.Bad { .. } => return .None }
+    for s in ss { for (id, _) in new { if s.id == id || s.parent == .Some(id) { return .Some(.Made) } } }
+    if ss.any(|s: Snap| -> bool { s.seq == new[0].1 }) { .Some(.Never) } else { .None }
 }
 
 /// Whether a branch that `needs_` pins is elsewhere now, or another table has the name.
