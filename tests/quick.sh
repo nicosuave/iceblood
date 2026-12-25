@@ -36,6 +36,8 @@ sql-compare/split_windows.py 1 8
 sql-compare/branches.py 1 150
 sql-compare/wholes.py 1 150
 sql-compare/joined_totals.py 1 200
+sql-compare/late_texts.py 1 300
+sql-compare/recursion.py 1 200
 sql-compare/twins.py 1 150
 sql-compare/regrouped.py 1 200
 sql-compare/two_exists.py 1 200
@@ -53,6 +55,7 @@ sql-compare/by_several.py 1 60
 sql-compare/huge_partitions.py 1 30
 sql-compare/window_carries.py 1 8
 sql-compare/month_frames.py 1 80
+sql-compare/computed_prefixes.py 1 60
 sql-compare/whole_quantiles.py 1 100
 sql-compare/quantile_digits.py 1 80
 sql-compare/near_shares.py 1 60
@@ -60,8 +63,10 @@ sql-compare/rows_counted.py 1 100
 sql-compare/few_valid.py 1 100
 sql-compare/lists_apart.py 1 100
 nested/short_lists.py 1 150
+nested/struct_keys.py 1 200
 sql-compare/linear_sums.py 1 100
 sql-compare/fewer_keys.py 1 100
+sql-compare/made_texts.py 1 200
 sql-compare/latest.py 1 100
 sql-compare/approx_counts.py 1 60
 sql-compare/any_texts.py 1 100
@@ -133,7 +138,9 @@ sql-compare/parts_cmp.py 1 300
 sql-compare/deletes_cmp.py 1 300
 sql-compare/repeats.py 1 150
 sql-compare/relisted.py 1 100
+oracles/check.py 1 12
 reals/check.py 1 60
+functions/column_parts.py 1 12
 match/compare.py 1 1500
 writes/dml_random.py 1 350
 writes/dml_random.py 2 350
@@ -143,6 +150,7 @@ writes/writers_random.py 2
 remote/dead_files.py --rows 300000
 parquet-decoding/alp.py
 scan-random/no_nulls.py 1 150
+scan-random/proven_texts.py 1 150
 scan-random/plainly.py 1 150
 scan-random/text_lists.py 1 150
 history/past.py

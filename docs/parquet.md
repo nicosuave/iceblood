@@ -27,13 +27,13 @@ SELECT * FROM glob('data/*');
 |---|---|
 | `filename` | Adds a string column with each row's file path (`filename = 'source'` customizes the column name). Virtual columns `filename`, `file_row_number`, and `file_index` can also be selected directly by name |
 | `file_row_number` | Adds a column with each row's 0-based index within its file |
-| `union_by_name` | Merges files with differing schemas: missing columns produce `NULL`, and differing types widen to a common supertype. Reads footers from all matching files upfront |
+| `union_by_name` | Merges files with differing schemas: missing columns produce `NULL`, and differing types widen to a common supertype, also inside lists, maps and structs, whose fields are matched by name. Reads footers from all matching files upfront |
 | `hive_partitioning` | Explicitly enable/disable Hive partition columns (default: enabled automatically if all files share the same partition keys) |
 | `hive_types`, `hive_types_autocast` | Specify explicit Hive partition column types (e.g. `{'year': INTEGER}`) and control automatic type inference for unspecified partition columns |
 | `binary_as_string` | Treat untyped Parquet `BYTE_ARRAY` columns as `VARCHAR` instead of `BLOB` |
 | `allow_empty` | Return zero rows instead of an error when a glob matches no files |
 
-Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type fail the query. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
+Without `union_by_name`, the schema of the first file governs the query; subsequent files missing a referenced column or using an incompatible type, nested ones included, fail the query, where DuckDB casts. If a file is modified in place mid-scan, the query fails rather than returning inconsistent data.
 
 ### File metadata
 
@@ -70,7 +70,7 @@ COPY sales.orders FROM 'orders.parquet';
 | `overwrite`, `overwrite_or_ignore`, `append` | Directory conflict modes (non-empty target directories error by default): replace **all** files in the directory, replace only colliding filenames, or add uniquely named files |
 | `filename_pattern`, `file_extension`, `hive_file_pattern` | Customize output filenames (`{i}` = sequence number, `{uuid}` = random UUID). Set `hive_file_pattern false` to write flat files without partition directories |
 | `write_bloom_filter`, `bloom_filter_false_positive_ratio` | Dictionary-encoded columns get Bloom filters unless set to `false`; share of absent values one may let through (default `0.01`) |
-| `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`) |
+| `kv_metadata` | Custom Parquet footer key-value metadata (e.g. `{source: 'crm'}`). A value can be a blob, `'\xC3\xB6'::BLOB`, whose bytes have to be UTF-8 |
 | `return_files` | Include written file paths in the statement result |
 | `write_empty_file` | Set `false` to skip writing a file when the query produces zero rows |
 
@@ -80,6 +80,8 @@ COPY sales.orders FROM 'orders.parquet';
 - **Target semantics & atomicity**: When `partition_by` or a multi-file option is specified, the target is treated as a directory; otherwise it is a single file (overwritten if present). Files are written atomically. On failure, newly created files are cleaned up, though previously overwritten files remain replaced. `overwrite` deletes old files last and refuses to target an Iceberg table directory. `SIGINT`, `SIGTERM` and `SIGHUP` clean up too, spilled files included, but leave multipart uploads that were under way to the store's rule for incomplete ones.
 - **Ordering and types**: Output row order is only guaranteed when the query specifies `ORDER BY`. Below window functions without one, rows are written in the order of the window (`PARTITION BY`, then `ORDER BY`) when a sample of 16,384 neighboring rows repeats more bytes that way, which dictionary pages and compression turn into smaller files. See [Data types](sql.md#data-types) for how each type is written.
 - **Integer columns of different widths**: Without `union_by_name`, every file is read with the types of the first one, and a later file with a value outside that range raises an error.
+- **Older timestamps**: `INT64` columns that have only the converted type `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`, which doesn't say what they are relative to, are read as `TIMESTAMP`, as in DuckDB.
+- **Types that don't fit their storage**: A column whose annotation the format doesn't allow for its physical type, such as `TIMESTAMP_MICROS` on `INT32`, can't be read. The other columns of the file can.
 - **Unsupported Parquet types**: `INTERVAL` columns cannot be read. Nanosecond times are read as `TIME`, and times adjusted to UTC as `TIME` without a zone.
 - **Streaming**: Row groups are encoded and written while the query runs, so a scan, filter, join or `UNION ALL` of these holds at most one row group per thread in memory, of up to 256 MB before encoding. Encoded row groups waiting for the disk or the store take up to an eighth of `--memory`; workers pause beyond that. With `partition_by`, rows wait per partition until they fill a row group, in up to a quarter of `--memory`, and up to 8 tasks write files, each for partitions of its own. `partition_by` on a nested, `BLOB`, `BIT`, `ENUM`, `INTERVAL` or `TIMETZ` column or together with `ORDER BY`, `per_thread_output` with `ORDER BY`, `variant` columns, and `overwrite` or `overwrite_or_ignore` into a non-empty directory collect the result first. So does a result with a number that outgrows its column's 64 bits or decimal precision: the query then runs a second time to find the wider type.
 - **Nested columns**: Lists, maps and structs read from files or built with `[...]`, `{...}`, `list_transform`, `list_filter`, `list_sort` or `list_distinct`, and `list(...)` per group, stay columnar up to the encoder, which derives repetition and definition levels from list lengths and validity bits. After `order by`, with `partition_by`, and for `variant` or `hugeint` elements, they are serialized per row and shredded again.
@@ -97,5 +99,5 @@ COPY sales.orders FROM 'orders.parquet';
 
 ## Unsupported formats and codecs
 
-- **Parquet**: Pages compressed with Brotli or LZO, `FLOAT16`, decimals in `BYTE_ARRAY`, and Parquet Modular Encryption are not supported. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
+- **Parquet**: Pages compressed with Brotli or LZO and Parquet Modular Encryption are not supported. A map without values is read as a list of its keys. `FLOAT16` is read as `FLOAT`, and a repeated field without a `LIST` or `MAP` annotation as a list. An unknown encoding or codec raises `UnsupportedEncoding` or `UnsupportedCodec` only in queries that read a column using it.
 - **Other file formats**: For JSON/NDJSON files, see [JSON files](json.md). For CSV files, see [CSV files](csv.md).

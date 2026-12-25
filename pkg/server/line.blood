@@ -1,0 +1,224 @@
+/// Who runs next: queries get their turns in the order in which they came.
+///
+/// A query that has to wait holds no worker. Its connection goes back to the thread that waits on all of them ([[greet]]), and is called
+/// when a turn is free. What a transaction does waits in its worker ([[stand]]), since there are no more of those than transactions.
+///
+/// A turn that is given back goes to the one who waited longest, and never to one who comes just then. With a semaphore, which anyone
+/// may win, some of 32 clients waited for over a minute while others were served again and again.
+namespace server
+
+@derive(Eq, Hash, Show)
+priv struct Waiter {
+    priv ticket: u64,
+    /// Its query, or empty for what isn't one.
+    priv id: str,
+}
+
+/// Someone whose wait is over.
+@derive(Copy, Eq, Hash, Show)
+priv struct Called {
+    priv ticket: u64,
+    /// Whether it has a turn. Otherwise it was cancelled, or waited too long.
+    priv turn: bool,
+}
+
+@derive(Eq, Hash, Show)
+pub struct Line {
+    /// Turns that nobody has. There are none while anyone waits.
+    priv free: u64,
+    priv next: u64,
+    /// Who waits, in order.
+    priv queue: Vec<Waiter>,
+    /// Who was called and hasn't heard of it yet.
+    priv called: Vec<Called>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Entered {
+    Turn
+    /// Waits with this ticket.
+    Waits(u64)
+    Full
+}
+
+pub fn Line.new(turns: u64) -> Line { Line { free: turns, next: 0, queue: [], called: [] } }
+
+/// Takes a turn, or a place in the line if fewer than `most` wait there.
+pub fn Line.enter(mut l: Line, id: str, most: u64) -> Entered {
+    if l.free > 0 {
+        l.free -= 1
+        return .Turn
+    }
+    if l.queue.len() >= most { return .Full }
+    l.next += 1
+    l.queue.push(Waiter { ticket: l.next, id: id.clone() })
+    .Waits(l.next)
+}
+
+/// Gives a turn back, to the first in the line if anyone waits.
+pub fn Line.give_back(mut l: Line) {
+    if l.queue.try_remove(0) is .Some(first) { l.called.push(Called { ticket: first.ticket, turn: true }) } else { l.free += 1 }
+}
+
+/// Ends the wait of `ticket` without a turn.
+pub fn Line.call_off(mut l: Line, ticket: u64) {
+    for i in 0..l.queue.len() {
+        if l.queue[i].ticket != ticket { continue }
+        let _ = l.queue.try_remove(i)
+        l.called.push(Called { ticket: ticket, turn: false })
+        return
+    }
+}
+
+/// The same for query `id`.
+pub fn Line.cancel(mut l: Line, id: str) { for w in l.queue { if w.id == id { return l.call_off(w.ticket) } } }
+
+/// Tells `ticket` whether its wait is over, and if so whether it has a turn.
+pub fn Line.hear(mut l: Line, ticket: u64) -> Option<bool> {
+    for i in 0..l.called.len() {
+        if l.called[i].ticket != ticket { continue }
+        let turn: bool = l.called[i].turn
+        let _ = l.called.try_remove(i)
+        return .Some(turn)
+    }
+    .None
+}
+
+/// Forgets `ticket`, whose client is gone. A turn that it was called for goes on to the next.
+pub fn Line.leave(mut l: Line, ticket: u64) {
+    if l.hear(ticket) is .Some(turn) {
+        if turn { l.give_back() }
+        return
+    }
+    l.queue.retain { w => w.ticket != ticket }
+}
+
+// ---- The server's ----
+
+/// Where a connection's request is on its way to a turn.
+priv enum InLine {
+    None
+    Waits { ticket: u64, id: str }
+    /// The turn is the connection's to give back until an engine is picked.
+    Has
+    No(Fault)
+}
+
+priv fn too_many() -> Fault { fault(503, "53300", "too many queries at once") }
+
+priv fn waited_out() -> Fault { fault(503, "53300", "the query waited longer than --wait-timeout for its turn") }
+
+/// Does something to the line, and wakes the thread that has the connections if anyone was called.
+fn Site.move_line(s: Site, what: |mut Line| -> () from {}) {
+    let calls: bool = s.line.with(|mut l: Line| -> bool {
+        what(mut l)
+        l.called.len() > 0
+    })
+    if calls { s.ring() }
+}
+
+/// Keeps `w`, which wakes the thread that waits on all connections, for [[Site.ring]].
+fn Site.hang_bell(s: Site, w: std.sys.Waker) { s.bell.with(|mut b: Option<std.sys.Waker>| { if std.mem.replace<Option<std.sys.Waker>>(mut b, .Some(w.share())) is .Some(old) { old.release() } }) }
+
+/// Wakes that thread, if there is one.
+fn Site.ring(s: Site) {
+    let bell: Option<std.sys.Waker> = s.bell.with(|mut b: Option<std.sys.Waker>| -> Option<std.sys.Waker> { match b { .Some(w) => .Some(w.share()), .None => .None } })
+    if move bell is .Some(w) {
+        w.wake()
+        w.release()
+    }
+}
+
+fn Site.end_turn(s: Site) { s.move_line { mut l => l.give_back() } }
+
+/// Whether a request waits in line with its connection.
+priv fn lines_up(r: Request) -> bool {
+    if r.path.len() != 2 || r.path[0] != "v1" || r.transaction.len() > 0 { return false }
+    if r.method is .Post { r.path[1] == "query" || r.path[1] == "schema" } else { r.method is .Get && (r.path[1] == "namespaces" || r.path[1] == "tables") }
+}
+
+/// Finds out if the request that `c` brought can go on: with a turn, or to be told why not. Otherwise its connection has to be put aside
+/// until [[Line.hear]] has news, or the client leaves or sends more. A query counts as running from here on, so that it can be
+/// cancelled.
+priv fn line_up(mut c: Conn, s: Site, mut r: Request) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Lost } {
+    if c.turn is .Waits { ticket, id } {
+        let (mine, name): (u64, str) = (ticket, id.clone())
+        let .Some(turn) = s.line.with(|mut l: Line| -> Option<bool> { l.hear(mine) }) else {
+            while c.receive()? { if c.rx.len() > r.body_len + MOST_AHEAD { fail Lost {} } }
+            return false
+        }
+        c.turn = if turn { .Has } else { .No(s.refused(name, waited_out())) }
+        return true
+    }
+    let now: u64 = std.sys.Clock.now()
+    let is_query: bool = r.path[1] == "query"
+    let added: Result<(), Fault> = try {
+        if is_query {
+            if r.query_id.len() == 0 { r.query_id = new_id()? }
+            let got: Result<(), Fault> = s.queries.with(|mut q: Registry| -> Result<(), Fault> { try q.add(r.query_id, now) })
+            got?
+        }
+    }
+    if added is .Err(f) {
+        c.turn = .No(f)
+        return true
+    }
+    let id: str = if is_query { r.query_id.clone() } else { "" }
+    match s.line.with(|mut l: Line| -> Entered { l.enter(id, s.cfg.max_waiting) }) {
+        .Turn => { c.turn = .Has }
+        .Full => { c.turn = .No(s.refused(id, too_many())) }
+        .Waits(ticket) => {
+            c.turn = .Waits { ticket: ticket, id: id }
+            c.lined_ns = std.perf.now_ns()
+            c.wait_until = std.u64.saturating_add(now, s.cfg.wait_ns)
+            return false
+        }
+    }
+    true
+}
+
+/// What a client may send behind a request that waits. More than that isn't kept.
+priv const MOST_AHEAD: u64 = 1_048_576
+
+/// Why query `id` gets no turn: it was cancelled, or `f`, with which it then ends.
+fn Site.refused(s: Site, id: str, f: Fault) -> Fault needs { std.sys.Clock } {
+    if id.len() == 0 { return f.clone() }
+    let now: u64 = std.sys.Clock.now()
+    s.queries.with(|mut q: Registry| -> Fault {
+        if q.is_cancelled(id) { return cancelled() }
+        q.end(id, f, now)
+        f.clone()
+    })
+}
+
+/// Gives up the place or the turn of a connection that closes, or whose request came to nothing.
+priv fn drop_turn(s: Site, mut c: Conn) needs { std.sys.Clock } {
+    match std.mem.replace<InLine>(mut c.turn, .None) {
+        .Waits { ticket, id } => {
+            s.move_line { mut l => l.leave(ticket) }
+            if id.len() > 0 { let _ = s.refused(id, fault(499, "08006", "the client left")) }
+        }
+        .Has => s.end_turn(),
+        .None | .No(_) => {}
+    }
+}
+
+/// Waits in line in the caller's worker, for as long as `gone` doesn't say that nobody is interested any more.
+priv fn stand(s: Site, id: str, gone: || -> bool from {}) needs { std.sys.Clock } fails { Fault } {
+    let .Waits(ticket) = s.line.with(|mut l: Line| -> Entered { l.enter(id, std.u64.MAX) }) else { return }
+    let until: u64 = std.u64.saturating_add(std.sys.Clock.now(), s.cfg.wait_ns)
+    let nap: i64 = 1
+    loop {
+        if s.line.with(|mut l: Line| -> Option<bool> { l.hear(ticket) }) is .Some(turn) {
+            if turn { return }
+            fail if id.len() > 0 && s.queries.with(|mut q: Registry| -> bool { q.is_cancelled(id) }) { cancelled() } else { waited_out() }
+        }
+        if gone() {
+            s.move_line { mut l => l.leave(ticket) }
+            fail cancelled()
+        }
+        if std.sys.Clock.now() >= until { s.move_line { mut l => l.call_off(ticket) } }
+        std.sys.Clock.sleep(std.time.millis(nap))
+        nap = std.num.min(nap * 2, 10)
+    }
+}

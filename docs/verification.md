@@ -42,6 +42,54 @@ Each implementation is compared with a reference written from the format specifi
 
 The equivalent mutants cannot change a result: a refill threshold that no bit width reaches, a load threshold that only selects the slower path, and a run count check that the cardinality check repeats. The first round left 16 other mutants undetected, in LZ4 copy length thresholds, match offsets just before the block, order checks of array and run containers, 10-byte varints, 64-bit first values of 32-bit delta columns, page row counts that contradict the offset index, selection windows that end or start next to the first position of a container, and merges of 16 partial bitmaps. The properties now generate these inputs.
 
+## Wrong results without a reference
+
+[`tests/oracles`](https://github.com/nicosuave/iceblood/tree/main/tests/oracles) applies the oracles of [SQLancer](https://github.com/sqlancer/sqlancer) to random databases and queries: ternary logic partitioning (TLP), NoREC, pivoted query synthesis (PQS) with an evaluator in Python, and differential plans over the planner's switches, a memory limit of 1 MB and a build with tiny limits. Six more compare `LIMIT` with the whole order, outer joins with the inner and the anti join, groups under `HAVING`, filters above and below windows, rewritten expressions, and `DISTINCT` and `GROUP BY` with what Python makes of their input. Tables have several files, position and equality deletes, deletion vectors, partitions and changed columns.
+
+| Found | Effect |
+|---|---|
+| `concat` and `concat_ws` counted as null for a null argument | Outer joins became inner joins and lost rows |
+| `UNION ALL` branches over joins that deliver only constants | A branch returned the rows of another |
+| One column under two names among the keys | Groups of `GROUP BY` and `DISTINCT` got mixed up |
+| Constants of type REAL compared by their bits | `'-2.25'::real <= '-inf'::real` was true |
+| `sum(strlen(s))` beside `sum(length(s))` in one scan | Both counted bytes, or both characters |
+| A join condition that folds to an equality within one table, `CASE WHEN true THEN b.x = b.y ELSE a.z > 2 END` | The condition didn't filter |
+| Filters on a TIME column cast to VARCHAR | Overflow trap |
+| Correlated subqueries over DECIMAL, `NOT IN` over a query with a correlated subquery, `ORDER BY .. LIMIT` over a join with a repeated column | Internal error |
+
+### Wrong rewrites
+
+`tests/oracles/mutants.py` measures the oracles: it builds the engine with one wrong rewrite or operator at a time and runs three rounds of 20 databases with 100 queries each. The unchanged engine passes the same rounds first.
+
+| Kind of wrong rewrite | Built | Found in 3 rounds |
+|---|---|---|
+| Null semantics of functions, `OR`, `NOT IN`, join keys and null counts | 6 | 6 |
+| Outer, anti and full joins | 6 | 6 |
+| Filters moved below `LIMIT`, windows and grouping sets, or drawn from an `OR` | 6 | 5 |
+| `EXISTS`, `DISTINCT` and `CASE` removed or folded | 4 | 4 |
+| Skipped pages and row groups, bounds of `IN` lists | 3 | 3 |
+| Ties at a top-N limit, repeated keys, joins below a `UNION ALL` | 3 | 1 |
+| **Total** | **28** | **25** |
+
+21 are found in the first round. With ten rounds, 20,000 queries, the filter moved below `LIMIT` and the repeated key are found as well, both in the seventh. The last one is never found: joins below a `UNION ALL` that are taken for each other, a former bug that a unit test covers. The generators were extended after earlier counts, which had missed up to 8 of 17, so these mutants no longer say how many unknown bugs the oracles would miss.
+
+### SQLite's sqllogictest corpus
+
+`tests/logic/sqlite.sh` runs the 622 files of SQLite's [sqllogictest](https://sqlite.org/sqllogictest/doc/trunk/about.wiki), with DuckDB's records where a file distinguishes systems.
+
+| Class | Records |
+|---|---|
+| Passed | 5,921,395 |
+| Wrong result | 0 |
+| Refused with an error | 971 |
+| Unsupported: `CREATE INDEX` and other index statements | 17,314 |
+| Blocked by an earlier refusal | 33 |
+| No answer in 20 s | 1 |
+| Not run by the runner | 1 |
+| Skipped: records for other systems | 1,480,999 |
+
+Of the errors, 874 are columns that are neither grouped nor aggregated, which DuckDB refuses as well, and 48 are joins of more than 60 tables, which iceblood doesn't support. The rest are integer overflows and SQLite syntax such as `IN ()` and `INSERT OR REPLACE`. The record without an answer drops a table with 13 GB of metadata after thousands of single-row deletes.
+
 ## Proofs
 
 [`tests/proofs`](https://github.com/nicosuave/iceblood/tree/main/tests/proofs) proves properties for all inputs rather than for samples, with the SMT solver [Z3](https://github.com/Z3Prover/z3). *Proved* means for every value within the types' limits. *Bounded* means for every value, but only up to the given size. Everything else rests on the tests above and below.
@@ -63,7 +111,29 @@ Pruning is sound if a file, manifest or partition that holds a row matching the 
 | Text bounds, ranges and equality | Bounded | Texts up to 3 bytes for equality and 2 bytes for ranges |
 | Text order keys (first 8 bytes) | Bounded | All pairs of texts up to 4 bytes, and texts that share a prefix of 8 bytes |
 | `truncate(w)` of text, `OR` across columns, decimals over 64 bits, UUID and binary bounds | Not proved | Unit and random tests |
-| Row group, page and dictionary pruning (`pkg/scan`, `pkg/parquet`) | Not proved | Property tests above and random tests |
+
+A row group or page that holds a matching row is never skipped, and one whose filter is left out because statistics prove it holds has no other rows. The statistics are assumed to be true, except for what some writers are known to get wrong.
+
+| Rule (`pkg/scan`, `pkg/parquet`) | Status | Domain |
+|---|---|---|
+| Row group statistics and column indexes of integers against ranges with or without `OR .. IS NULL` | Proved | All values and bounds, signed and unsigned (also in files that ordered them as signed), missing statistics, null counts of writers that undercount |
+| Row group statistics of doubles, NaN included | Proved | All bit patterns, files that count NaN and files that don't |
+| Statistics proving that all rows match, constant columns | Proved | All values and bounds, ranges with one value left out |
+| Row group statistics against sets of integers, such as the keys of a join | Bounded | Any values: bitmaps of 128 bits, lists of 3 |
+| Bounds of decimals in fixed-length byte arrays | Proved | All values of 1 to 16 bytes |
+| Text bounds against `IN` lists | Bounded | Lists of 2 texts up to 2 bytes, bounds of 1 and 2 bytes |
+| Clearing and testing the rows of a page | Bounded | Any page within 192 rows |
+| Bloom filters have what was added | Bounded | All hashes. In files: filters of up to 2^22 blocks, 2 values in a block. Of join keys: 2 keys in 8 blocks |
+| Page bounds of doubles, dictionaries, reading several pages together, columns in lists, statistics of converted timestamps and decimals | Not proved | Property tests above and random tests |
+
+Deletes drop a row exactly if the format says so.
+
+| Rule (`pkg/keyset`, `pkg/bitmap`) | Status | Domain |
+|---|---|---|
+| Equality deletes: a row is dropped if and only if a delete with its key, nulls equal to nulls, has a greater sequence number | Bounded | Any sequence numbers. 2 keys of one column up to 7 apart in arrays (15 apart where all deletes are newer, or where a key is added to a kept set), 2 keys of two columns in hash tables with any hashes |
+| Row groups spared the look have no deleted key | Bounded | Any values and nulls, 2 keys |
+| Positions and deletion vectors clear the bits of the deleted rows and no others | Bounded | Batches of up to 128 rows across the edges of a container, one container in each of 2 places, lists of 3 positions, 2 runs of any length. Bitset containers aren't proved |
+| Which delete files apply to a data file (partition, path, sequence number), Bloom filters over many deleted keys, tables filled by several workers | Not proved | Property tests and [`tests/writes`](https://github.com/nicosuave/iceblood/tree/main/tests/writes) |
 
 Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare words that stand for keys. A row is lost or misplaced if the words order differently.
 
@@ -78,7 +148,16 @@ Sorting, partitioned runs on disk and the bar of `ORDER BY .. LIMIT` compare wor
 | Stretches that a range reads or takes whole | Proved | All bounds and words |
 | Shared bar of `ORDER BY .. LIMIT` | Bounded | At least `LIMIT` rows are at or below it and it never rises: 3 histogram buckets told in 2 steps |
 | Addition, subtraction, negation, narrowing and overflow of 128-bit numbers | Proved | All values |
-| 128-bit multiplication and division, radix sort, ranks of texts, joins, aggregation, windows, exchange between workers | Not proved | Unit, property and random tests |
+| 128-bit multiplication and division, radix sort, ranks of texts, windows, exchange between workers | Not proved | Unit, property and random tests |
+
+| Rule for joins and aggregation (`pkg/exec`) | Status | Domain |
+|---|---|---|
+| `SUM` of 64-bit integers is exact in 128 bits | Proved by induction over batches | Any number of batches of 2 rows, all values and nulls, 1 and 2 groups. Overflow of 128 bits isn't covered |
+| `MIN` and `MAX` of integers and doubles by group, with nulls | Bounded | 3 rows of any values, the loops for one, few and more than 64 groups |
+| The loops that add 64-bit integers by group | Bounded | 6 rows of any values, the loops for one, up to 64 and more groups |
+| A join's build side lists each key's rows once and in order | Bounded | 4 rows, 3 keys |
+| `ASOF` joins find the nearest row, below or above, equal or not | Bounded | Up to 4 rows of a key, any values |
+| Hash tables of joins and groups, outer joins, `AVG` and sums of doubles, distinct aggregates, merging of groups, spilling | Not proved | Unit, property and random tests |
 
 The proofs hold for the IR after LLVM's `-O1`, not for the machine code. They assume that the allocator returns fresh memory and that Z3 and the symbolic executor (`symbolic.py`) are right.
 
@@ -116,9 +195,9 @@ The decisions of the client are the answers of `standing`, `verdict` and `must_l
 
 ### Seeded bugs and findings
 
-`--breaks` puts bugs into the production code, one at a time: 10 in pruning, 18 in sorting and spilling, 11 in the planner and 6 in commits. All 45 are detected.
+`--breaks` puts bugs into the production code, one at a time: 25 in pruning, 8 in deletes, 18 in sorting and spilling, 5 in joins and aggregation, 11 in the planner and 6 in commits. All 73 are detected.
 
-The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two.
+The proofs found one bug: an `IN` list with a value within `w` of the minimum of `BIGINT` skipped the partition of that value under `truncate(w)` with `w` a power of two. Stating the theorems about row groups uncovered another: `x = 5 OR x IS NULL` skipped rows with NULL in files whose writer undercounts nulls (parquet-mr before 1.10, parquet-cpp before 1.3).
 
 ## Commits and maintenance
 
@@ -159,6 +238,7 @@ A model lists the states of a protocol and its atomic steps. `explore` visits ev
 | Code | Model | Properties | Bounds | Seeded bugs |
 |---|---|---|---|---|
 | Transaction registry (`pkg/server/transactions.blood`), client and driver (`pkg/client/transaction.blood`) | `transaction_model_tests.blood`: one `INSERT`, then commits and rollbacks. Requests and responses are lost, delayed or arrive after the client gave up; the engine crashes, the server restarts, idle transactions are evicted, outcomes are forgotten. Every transition calls the production functions, so no separate conformance run is needed | The `INSERT` takes effect at most once; a reported commit contains exactly the statements reported as successful; a reported rollback or failure means that nothing was committed; anything else is reported as unknown (`08007`) or still in progress (`55006`) | 2 calls of commit or rollback with 3 attempts each: 63,883 states. 3 calls, run once: 453,946 | `INSERT` resent after a lost response, commit after a lost `INSERT`, rollback of a committed transaction taken for a success, earlier lost commit forgotten, engine crash during a commit taken for a failure |
+| Queue of waiting queries (`pkg/server/line.blood`) | `line_tests.blood`: every order in which queries arrive, wait, are called, are cancelled, leave and end, on the code's own `Line` | Every turn is free, given or running; none is free while a query waits; turns go to the first in the queue | 4 queries, 1 and 2 turns, at most 2 waiting | None |
 | Engines of the server (`pkg/server/fleet.blood`, `registry.blood`) | `fleet_model_tests.blood`: queries and a transaction wait for a permit, take an engine, run and send their rows; clients cancel or leave, engines crash or don't start. Calls the code's functions for each critical section | An engine runs one query or transaction at a time, a permit always finds an engine, engines with unread results are taken last, permits and engines are given back, an error says cancelled only after a cancel and crashed only after a crash, deadlock freedom | 2 queries, 1 transaction, 1 crash, 1 permit with 2 cancels or 2 permits with none (up to 167,621 states) | Engine not pinned, crashed engine keeps its number, results overlooked, crash reported as a cancel, permit kept |
 
 Commits of autocommit statements are covered by the models above: the client resends only statements that read, and `tests/adbc/check_lost_responses.py` counts the requests that a server receives.

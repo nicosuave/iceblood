@@ -1,7 +1,7 @@
 """range_speed.py ICEBLOOD [RANGES..]: latency of inequality joins by build side size, against DuckDB, on local files.
 
 Joins 1 million events to 10, 100, 1,000 .. short ranges (RANGES picks the counts), alone and with an equality of 10 values
-beside them, and counts overlaps between two tables of ranges. Best of 3 with 4 threads; a query over 20 s is given up.
+beside them, and counts overlaps between two tables of ranges, alone, with that key, and by ASOF JOIN. Best of 3 with 4 threads; a query over 20 s is given up.
 Needs pyarrow, numpy and duckdb 2.0.1.
 """
 import os, subprocess, sys, tempfile, time
@@ -69,4 +69,7 @@ for n in SIZES:
     compare(f'{n:,} ranges, point in range', f'SELECT count(*), sum(v) FROM {e} e JOIN {r} r ON e.p >= r.a AND e.p < r.b')
     compare(f'{n:,} ranges, with a key', f'SELECT count(*), sum(v) FROM {e} e JOIN {r} r ON e.g = r.g AND e.p >= r.a AND e.p < r.b')
     compare(f'{n:,} ranges, overlap', f'SELECT count(*), sum(x.g) FROM {r} x JOIN {r} y ON x.a < y.b AND y.a < x.b')
+    # Both sides have as many rows, so the build side is large too with RANGES of a million and more.
+    compare(f'{n:,} ranges, overlap with a key', f'SELECT count(*), sum(x.a) FROM {r} x JOIN {r} y ON x.g = y.g AND x.a < y.b AND y.a < x.b')
+    compare(f'{n:,} ranges, ASOF with a key', f'SELECT count(*), sum(y.a) FROM {r} x ASOF JOIN {r} y ON x.g = y.g AND x.b >= y.a')
 sys.exit(bad > 0)

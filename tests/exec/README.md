@@ -24,6 +24,8 @@ with the peak memory of iceblood's process.
 
 `uuid_texts_speed.py BIN [OPTIONS...]` times `count(DISTINCT id)` and `GROUP BY id` over UUIDs stored as text with and without `id-texts` and `id-keys`, and in DuckDB.
 
+`survey.py DATA BIN [NAME...]` times 104 joins, groupings, sorts, windows and set operations over 16 million sales, in a build and in DuckDB. `top_groups_speed.py DATA BIN...` times groupings with a top 10 by an aggregate in several builds. `set_groups_speed.py DATA BIN...` times `GROUPING SETS` and several groupings of the table that `survey.py` leaves in DATA.
+
 `unordered_keys_speed.py BIN...` times `INTERSECT`, `EXCEPT`, joins on two keys in random order and a full sort over 16 million rows, with 4 and 18 workers, in each build and in DuckDB.
 
 `sparse_keys_speed.py BIN...` times a semi join and an inner join of 60 million rows with 5.7 and 13.5 million sparse keys, with 1 and 4 workers, in each build and in DuckDB.
@@ -46,7 +48,7 @@ with the peak memory of iceblood's process.
 and 32 workers.
 
 `range_speed.py BIN [RANGES..]` measures inequality joins against DuckDB by build side size: point in range with and
-without an equality key, overlap, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
+without an equality key, overlap with and without one, ASOF, and nine `TIMESTAMPTZ` ranges over 3.9 million rows.
 
 `text_extremes_speed.py BIN..` measures `MIN` and `MAX` of strings on one thread against DuckDB, for each build given.
 

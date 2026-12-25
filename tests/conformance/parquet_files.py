@@ -14,9 +14,7 @@ from compare import duck
 
 BIN = os.path.abspath(sys.argv[1]); ROOT = corpora.fetch('apache/parquet-testing') + '/'
 UNSUPPORTED = {
-    'data/float16': 'FLOAT16', 'data/floating_orders_nan_count': 'FLOAT16', 'data/byte_stream_split_extended.gzip': 'FLOAT16',
-    'data/byte_array_decimal': 'decimals in BYTE_ARRAY', 'data/int32_with_uuid_logical_type': 'an annotation that does not fit its type',
-    'data/map_no_value': 'maps without values', 'data/repeated_no_annotation': 'repeated fields that are not lists', 'data/repeated_primitive_no_list': 'repeated fields that are not lists',
+    'data/int32_with_uuid_logical_type': 'an annotation that does not fit its type',
     'data/finite_vector': 'VECTOR, a draft', 'data/encrypt': 'encryption', 'data/uniform_encryption': 'encryption', 'data/aes256': 'encryption',
     'data/int96_from_spark': 'an INT96 whose day number overflowed in Spark', 'data/nation.dict-malformed': 'a dictionary page whose size is wrong', 'data/large_string_map.brotli': 'Brotli',
 }
@@ -37,7 +35,7 @@ def one(f):
         if name.startswith('bad_data/') or d[0] is None and arrow is None: return 'refused, damaged', name, rows
         return 'REFUSED', name, f"{rows} | DuckDB {'can' if d[0] is not None else 'cannot'}, pyarrow {'can' if arrow is not None else 'cannot'}"
     if d[0] is not None:
-        a, b = sorted(map(tuple, rows)), sorted(map(tuple, d[1]))
+        a, b = sorted(map(tuple, rows)), sorted(tuple({'-0.0': '0.0', '-nan': 'nan'}.get(x, x) for x in r) for r in d[1])  # iceblood has one zero and one NaN, see docs/functions.md.
         if names == d[0] and a == b: return 'same as DuckDB', name, ''
         if name in KNOWN: return 'known difference', name, KNOWN[name]
         return 'WRONG', name, f'{len(a)} rows, DuckDB {len(b)}: {str([(x, y) for x, y in zip(a, b) if x != y][:1])[:400]}'

@@ -22,6 +22,7 @@ makes a run repeatable. A script ends with an error when an answer differs.
   dictionaries and data page v2.
 - `extremes.py BIN SEED N`: `min`, `max`, `arg_max` and the like, and `ORDER BY` with `LIMIT`, with filters over a table of several files, before and after a delete.
 - `no_nulls.py BIN SEED N`: filters that ask about nulls, over columns that have none, some, or none in some files.
+- `proven_texts.py BIN SEED N`: filters on text at and around the bounds of files, which prove some of them for every row.
 - `plainly.py BIN SEED N`: filters said in a roundabout way (`CASE`, `abs`, `greatest`, rounding, casts to text, lists of days, rows of columns), and that they open only the files they need.
 - `weak.py BIN SEED N`: filters that pass most rows beside the keys of a join, with columns read at once, after the filters and as the engine likes. Reads through
   the simulated store, as `eqbyt.py` does.

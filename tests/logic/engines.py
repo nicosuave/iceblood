@@ -69,7 +69,7 @@ class Iceblood:
             raise Failed(str(e), e.sqlstate) from e
         finally:
             timer.cancel()
-        if re.match(r"\s*(set|reset|pragma|call)\b.*time_?zone", sql, re.I | re.S):
+        if re.match(r"\s*(set|reset|pragma|call)\b.*time[_\s]*zone", sql, re.I | re.S):
             self.zone = None
         if not types:
             return None
