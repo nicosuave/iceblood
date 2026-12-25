@@ -113,7 +113,7 @@ With write permissions on the catalog, run one or more semicolon-separated state
 Output:
 
 ```text
-region,count,sum
+region,count_star(),sum(total)
 eu,1,99.00
 us,1,12.50
 time_us=57589
