@@ -136,6 +136,12 @@ ORDER BY o.id;
 
 Order 2 has no rate, as the first one for `us` starts later. A plain `ASOF JOIN` would drop it.
 
+The columns of the inequality may have any type that sorts, texts and intervals included.
+
+### Mark joins
+
+`JOIN BY (TYPE MARK)` is DuckDB's syntax for the join behind `IN`: it returns each left row once, with a column `__mark_join_marker` that is `true` if the condition holds for some right row, `NULL` if it is `NULL` for one and holds for none, and `false` otherwise. `JOIN BY` also takes `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `RIGHT_SEMI`, `RIGHT_ANTI`, and `SINGLE`, a left join that fails if a left row has more than one match. DuckDB refuses to plan some mark conditions, such as `a = b AND c > d`, which iceblood evaluates.
+
 ### `NEAREST` joins
 
 `NEAREST n BY DISTANCE e` joins each row to the `n` rows of the right table with the smallest `e`, `BY SIMILARITY e` to those with the largest. Without `n` it is one. Rows where `e` is `NULL` never match:
@@ -407,12 +413,12 @@ UNPIVOT (SELECT id, day::VARCHAR AS day, region FROM orders WHERE id = 1) ON day
 | `... USING SAMPLE 1000 ROWS` | Exactly 1,000 rows of the whole `FROM` clause |
 | `... TABLESAMPLE bernoulli(10%) REPEATABLE (42)` | A seed gives the same rows again, with `--workers 1` |
 
-Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel.
+Without `ORDER BY`, the order of rows is undefined and changes between runs, since files are scanned in parallel. A query that only selects and filters the rows of a subquery, view or `WITH` query keeps the order of that one's `ORDER BY`, also through `unnest` in its select list, and window functions without an order go by it.
 
 ## Text, time zones, and collations
 
-- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
-- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
+- **Patterns**: `LIKE` and `ILIKE` (ignores case), also with a pattern from a column, `GLOB` (`*`, `?`, `[a-z]`, `[!a-z]`), and `SIMILAR TO` or `regexp_matches` for regular expressions.
+- **Collations**: `name COLLATE NOCASE`, `NOACCENT`, or `NOCASE.NOACCENT` compares without regard to case or accents, and `NFC` treats composed and decomposed characters as equal, in `=`, `LIKE`, `IN`, joins, `GROUP BY`, `DISTINCT`, and `ORDER BY`, also for text inside lists and structs. It passes through expressions, subqueries, and views, and a table column [can have one](tables.md#creating-tables). Each group returns one of its input values.
 - **Time zones**: `ts AT TIME ZONE 'Europe/Berlin'` converts a local `TIMESTAMP` in that zone to a `TIMESTAMPTZ`, and a `TIMESTAMPTZ` to local time. Zones are IANA names or offsets such as `GMT+3`, and can come from a column.
 - **Literals**: `TIMESTAMP` and `DATE` ignore a zone in the text; `TIMESTAMPTZ '2026-09-21 00:00:00 America/Los_Angeles'` applies it.
 
@@ -501,6 +507,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 | Earlier table states | `FROM orders TIMESTAMP AS OF '2026-12-01'`, see [Time travel](tables.md#time-travel-and-branching) |
 | Table metadata | `FROM orders.files`, see [Metadata tables](tables.md#metadata-tables) |
 | Results of statements | `FROM (DESCRIBE orders)`, `FROM (SUMMARIZE orders)`, `FROM (SHOW TABLES)` |
+| The same row n times | `FROM repeat('a', 3)`, `FROM repeat_row(1, 'a', num_rows = 3)` |
 | Generated rows | `FROM range(10)`, `FROM generate_series(DATE '2026-01-01', DATE '2026-12-31', INTERVAL 1 MONTH)` |
 | Names in variables | `FROM query_table('orders')`, `FROM query_table(['a', 'b'])`, `FROM query('SELECT 42')` |
 
@@ -508,7 +515,7 @@ Parquet stores each struct field as a column of its own, so `items[1].sku` doesn
 
 ## Other syntax
 
-- **Operators**: `x > ANY (SELECT ...)`, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
+- **Operators**: `x > ANY (SELECT ...)`, `name ~ ANY(['^a', 'b$'])` and `!~* ALL(list)` with a list of patterns, `x IN list`, `x IS TRUE`, list operators `@>`, `<@` (containment), and `&&` (overlap).
 - **Method calls**: `name.upper().length()` is `length(upper(name))`.
 - **Shorthand**: aliases in front (`total: sum(x)`), a comma after the last list item, `1_000_000`, `INTEGER '5'`, `FROM VALUES (1), (2) AS t(x)`, `TABLE t`, and columns by position (`SELECT #2, #1 FROM t`).
 - **Implicit casts**: numbers, `VARCHAR`, and `JSON` in boolean context; `VARCHAR` to the type of the other operand in `=`, `<>`, `IN`, `IS DISTINCT FROM`, and equi-joins (`ON a.code = b.id`).
