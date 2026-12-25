@@ -7,6 +7,14 @@ This guide walks through installing iceblood, connecting to an Iceberg REST cata
 
 ## Install
 
+```sh
+brew install nicosuave/tap/iceblood   # macOS 15+ (Apple Silicon), Linux
+pip install iceblood                  # Python package and the iceblood command
+npm install iceblood                  # Node.js package, npx iceblood
+```
+
+Each contains the engine. [Python](python.md#installation) and [Node.js](node.md#installation) list what the packages require. Without a package manager, or with the system's:
+
 | System | Command |
 |---|---|
 | macOS 15+ (Apple Silicon) | `curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblood-0.1.1-macos-arm64.tar.gz \| tar -xz iceblood` |
@@ -21,7 +29,7 @@ curl -fsSL https://github.com/nicosuave/iceblood/releases/download/v0.1.1/iceblo
 ./iceblood "SELECT version()"
 ```
 
-The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; `curl` downloads run.
+The macOS binary is not notarized by Apple. macOS refuses to open a copy that a browser downloaded; Homebrew and `curl` downloads run.
 
 The examples below run `./iceblood` from the current directory. With an installed package, drop the `./`.
 
