@@ -1,5 +1,5 @@
 """One table in Iceberg's REST catalog and its twin in DuckDB, read by every engine and checked against the specification. For the other scripts here."""
-import os, sys, re, time, logging, subprocess, threading, warnings, traceback
+import json, os, sys, re, time, logging, subprocess, threading, warnings, traceback
 from collections import Counter
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'spark'))
 from lab import Lab
@@ -104,7 +104,9 @@ class Table:
             try: a = L.S.table('d.' + s.name).toArrow()
             except Exception as e: a = None; s.cant('Spark', e)
             if a is not None: D.register('spark_rows', a); s.compare('Spark', 'spark_rows', want)
-            if s.v >= 3: s.lineage()
+            # After an upgrade rows have no ids until the first commit.
+            now = t.current_snapshot()
+            if s.v >= 3 and (now is None or any(x.get('first-row-id') is not None for x in json.load(open(meta))['snapshots'] if x['snapshot-id'] == now.snapshot_id)): s.lineage()
         s.spec(meta)
 
     def spec(s, meta):
